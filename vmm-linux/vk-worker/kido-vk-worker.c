@@ -4522,6 +4522,62 @@ static int run_selftest(void) {
   return 0;
 }
 
+static int run_probe(void) {
+  VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "kido-vk-worker",
+      .applicationVersion = VK_MAKE_VERSION(0, 1, 0),
+      .pEngineName = "kido",
+      .engineVersion = VK_MAKE_VERSION(0, 1, 0),
+      .apiVersion = VK_API_VERSION_1_3,
+  };
+  VkInstanceCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app,
+  };
+  VkInstance instance = VK_NULL_HANDLE;
+  if (vkCreateInstance(&ici, NULL, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+    return 1;
+  }
+
+  uint32_t dev_count = 0;
+  VkResult vr = vkEnumeratePhysicalDevices(instance, &dev_count, NULL);
+  if ((vr != VK_SUCCESS && vr != VK_INCOMPLETE) || dev_count == 0) {
+    vkDestroyInstance(instance, NULL);
+    return 1;
+  }
+
+  VkPhysicalDevice *devs = calloc(dev_count, sizeof(*devs));
+  if (!devs) {
+    vkDestroyInstance(instance, NULL);
+    return 1;
+  }
+
+  bool found_compute = false;
+  vr = vkEnumeratePhysicalDevices(instance, &dev_count, devs);
+  if (vr == VK_SUCCESS || vr == VK_INCOMPLETE) {
+    for (uint32_t i = 0; i < dev_count && !found_compute; i++) {
+      uint32_t qcount = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcount, NULL);
+      if (qcount == 0) continue;
+      VkQueueFamilyProperties *qprops = calloc(qcount, sizeof(*qprops));
+      if (!qprops) continue;
+      vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qcount, qprops);
+      for (uint32_t q = 0; q < qcount; q++) {
+        if (qprops[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+          found_compute = true;
+          break;
+        }
+      }
+      free(qprops);
+    }
+  }
+
+  free(devs);
+  vkDestroyInstance(instance, NULL);
+  return found_compute ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
 #ifdef KIDO_HAVE_AIR2SPV
@@ -4540,6 +4596,7 @@ int main(int argc, char **argv) {
   int shm_fd = -1;
   uint64_t shm_bytes = 0;
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--probe") == 0) return run_probe();
     if (strcmp(argv[i], "--selftest") == 0) return run_selftest();
     if (strcmp(argv[i], "--sock-fd") == 0 && i + 1 < argc) sock_fd = atoi(argv[++i]);
     else if (strcmp(argv[i], "--shm-fd") == 0 && i + 1 < argc) shm_fd = atoi(argv[++i]);
@@ -4547,7 +4604,7 @@ int main(int argc, char **argv) {
   }
   if (sock_fd < 0 || shm_fd < 0 || shm_bytes < (64ULL << 20) ||
       shm_bytes > KMTL_MAX_SHM_BYTES || (shm_bytes & (KMTL_DARWIN_PAGE_SIZE - 1)) != 0) {
-    fprintf(stderr, "usage: kido-vk-worker --sock-fd FD --shm-fd FD --shm-bytes N | --selftest\n");
+    fprintf(stderr, "usage: kido-vk-worker --sock-fd FD --shm-fd FD --shm-bytes N | --probe | --selftest\n");
     return 2;
   }
 
