@@ -6,13 +6,18 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,4 +254,151 @@ func TestPreAuthLimits(t *testing.T) {
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func startAgentWithEnv(t *testing.T, extraEnv []string) (string, ed25519.PrivateKey) {
+	t.Helper()
+	localOnly(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{
+		"--listen", "127.0.0.1:0",
+		"--key", proto.EncodeKey(pub),
+		"--secret", proto.EncodeSecret(proto.BootSecret(priv)),
+	}
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.Env = append(os.Environ(), append([]string{"KIDO_AGENT_TEST_MAIN=1"}, extraEnv...)...)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	sc := bufio.NewScanner(stderr)
+	re := regexp.MustCompile(`listening on (\S+) .*key authentication`)
+	for sc.Scan() {
+		if m := re.FindStringSubmatch(sc.Text()); m != nil {
+			go io.Copy(io.Discard, stderr)
+			return m[1], priv
+		}
+	}
+	t.Fatal("fork agent did not start")
+	return "", nil
+}
+
+func TestForkInitTenConcurrentUniqueEntropyAndKeyRotation(t *testing.T) {
+	dir := t.TempDir()
+	const N = 10
+
+	type outcome struct {
+		entropyHex  string
+		agentKeyHex string
+		err         error
+	}
+	outcomes := make([]outcome, N)
+	var wg sync.WaitGroup
+
+	for i := range N {
+		entPath := filepath.Join(dir, fmt.Sprintf("entropy-%d.bin", i))
+		if err := os.WriteFile(entPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		addr, initKey := startAgentWithEnv(t, []string{"KIDO_AGENT_ENTROPY_PATH=" + entPath})
+
+		wg.Add(1)
+		go func(idx int, addr string, initKey ed25519.PrivateKey, entPath string) {
+			defer wg.Done()
+
+			initAgent, resp, err := keyRequest(t, addr, initKey, nil, proto.Request{Op: proto.OpPing})
+			if err != nil || !resp.OK {
+				outcomes[idx].err = fmt.Errorf("initial ping: %v %+v", err, resp)
+				return
+			}
+
+			// Malformed fork_init (wrong entropy size) must fail and preserve credentials.
+			_, badResp, err := keyRequest(t, addr, initKey, initAgent, proto.Request{
+				Op:         proto.OpForkInit,
+				Entropy:    []byte("too-short"),
+				NewHostKey: make([]byte, ed25519.PublicKeySize),
+				AuthToken:  make([]byte, proto.ForkTokenSize),
+			})
+			if err != nil || badResp.OK {
+				outcomes[idx].err = fmt.Errorf("expected malformed fork_init rejection, got err=%v resp=%+v", err, badResp)
+				return
+			}
+
+			ent := make([]byte, proto.ForkEntropySize)
+			tok := make([]byte, proto.ForkTokenSize)
+			_, _ = rand.Read(ent)
+			_, _ = rand.Read(tok)
+			newHostPub, newHostPriv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				outcomes[idx].err = err
+				return
+			}
+
+			_, fresp, err := keyRequest(t, addr, initKey, initAgent, proto.Request{
+				Op:         proto.OpForkInit,
+				Entropy:    ent,
+				NewHostKey: newHostPub,
+				AuthToken:  tok,
+			})
+			if err != nil || !fresp.OK {
+				outcomes[idx].err = fmt.Errorf("fork_init: %v %+v", err, fresp)
+				return
+			}
+			if len(fresp.NewAgentKey) != ed25519.PublicKeySize {
+				outcomes[idx].err = fmt.Errorf("bad NewAgentKey length %d", len(fresp.NewAgentKey))
+				return
+			}
+			if bytes.Equal(fresp.NewAgentKey, initAgent) {
+				outcomes[idx].err = errors.New("agent identity key was not rotated on fork_init")
+				return
+			}
+
+			// Old snapshot host key must immediately be rejected as unauthorized.
+			_, oldResp, err := keyRequest(t, addr, initKey, ed25519.PublicKey(fresp.NewAgentKey), proto.Request{Op: proto.OpPing})
+			if err != nil || oldResp.OK || oldResp.Error != "unauthorized" {
+				outcomes[idx].err = fmt.Errorf("old host key was not rejected: err=%v resp=%+v", err, oldResp)
+				return
+			}
+
+			// New rotated host key + new agent identity must immediately authenticate Ping.
+			_, okResp, err := keyRequest(t, addr, newHostPriv, ed25519.PublicKey(fresp.NewAgentKey), proto.Request{Op: proto.OpPing})
+			if err != nil || !okResp.OK {
+				outcomes[idx].err = fmt.Errorf("rotated ping failed: err=%v resp=%+v", err, okResp)
+				return
+			}
+
+			gotEnt, err := os.ReadFile(entPath)
+			if err != nil || !bytes.Equal(gotEnt, ent) {
+				outcomes[idx].err = fmt.Errorf("entropy file mismatch: err=%v len=%d", err, len(gotEnt))
+				return
+			}
+
+			outcomes[idx].entropyHex = hex.EncodeToString(gotEnt)
+			outcomes[idx].agentKeyHex = hex.EncodeToString(fresp.NewAgentKey)
+		}(i, addr, initKey, entPath)
+	}
+	wg.Wait()
+
+	entSet := make(map[string]bool)
+	keySet := make(map[string]bool)
+	for i, o := range outcomes {
+		if o.err != nil {
+			t.Fatalf("fork %d: %v", i, o.err)
+		}
+		if entSet[o.entropyHex] {
+			t.Fatalf("duplicate entropy across forks!")
+		}
+		entSet[o.entropyHex] = true
+		if keySet[o.agentKeyHex] {
+			t.Fatalf("duplicate rotated agent identity key across forks!")
+		}
+		keySet[o.agentKeyHex] = true
+	}
 }

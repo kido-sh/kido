@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log"
@@ -88,14 +89,25 @@ func (s *server) authenticate(conn net.Conn, br *bufio.Reader) (*proto.Request, 
 		return nil, nil, errors.New("client did not start with a hello carrying an ephemeral key")
 	}
 	s.pending.helloSeen(conn)
-	c, ch, err := proto.AgentChallenge(s.identity, s.boot, h, conn, br)
+	s.credMu.RLock()
+	idKey := append(ed25519.PrivateKey(nil), s.identity...)
+	var bootCopy []byte
+	if s.boot != nil {
+		bootCopy = append([]byte(nil), s.boot...)
+	}
+	hostKey := append(ed25519.PublicKey(nil), s.hostKey...)
+	s.credMu.RUnlock()
+	defer clear(idKey)
+	defer clear(bootCopy)
+
+	c, ch, err := proto.AgentChallenge(idKey, bootCopy, h, conn, br)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := proto.WriteLine(conn, c); err != nil {
 		return nil, nil, err
 	}
-	req, err := ch.ReadRequest(s.hostKey)
+	req, err := ch.ReadRequest(hostKey)
 	switch {
 	case errors.Is(err, proto.ErrUnauthorized):
 		ch.WriteMessage(proto.FrameResponse, proto.Response{Error: proto.ErrUnauthorized.Error()})

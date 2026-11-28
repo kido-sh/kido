@@ -23,7 +23,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::auth::{MAX_PRE_AUTH, PRE_AUTH_TIMEOUT, Pending, RateLog};
 use crate::notify::{MountTable, SysMounts};
 use crate::proto::{
-    DEFAULT_PORT, FRAME_RESPONSE, OP_EXEC, OP_NOTIFY, OP_PING, OP_SHUTDOWN, Response, VERSION,
+    DEFAULT_PORT, FORK_ENTROPY_SIZE, FORK_TOKEN_SIZE, FRAME_RESPONSE, OP_EXEC, OP_FORK_INIT,
+    OP_NOTIFY, OP_PING, OP_SHUTDOWN, Request, Response, VERSION,
 };
 
 const MAX_CONNS: usize = 256;
@@ -223,10 +224,14 @@ fn parse_flags() -> CliFlags {
     flags
 }
 
-struct Server {
+struct AgentCreds {
     host_key: VerifyingKey,
     identity: SigningKey,
     boot: Option<Zeroizing<[u8; 32]>>,
+}
+
+struct Server {
+    creds: RwLock<AgentCreds>,
     pending: Pending,
     live_pre_auth: AtomicUsize,
     active_conns: AtomicUsize,
@@ -307,10 +312,18 @@ impl Server {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "unknown".into());
+        let (identity_snap, boot_snap, host_key_snap) = {
+            let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+            (
+                SigningKey::from_bytes(&g.identity.to_bytes()),
+                g.boot.as_ref().map(|b| Zeroizing::new(**b)),
+                g.host_key,
+            )
+        };
         let auth_res = auth::authenticate(
-            &self.identity,
-            self.boot.as_deref(),
-            &self.host_key,
+            &identity_snap,
+            boot_snap.as_deref(),
+            &host_key_snap,
             &self.pending,
             conn_id,
             Arc::clone(&stream),
@@ -319,7 +332,7 @@ impl Server {
         self.pending.remove(conn_id);
         drop(pre_auth_permit);
 
-        let (req, mut cw, cr) = match auth_res {
+        let (mut req, mut cw, cr) = match auth_res {
             Ok(v) => v,
             Err(e) => {
                 self.refusals.log(&format!("{peer}: {e}"));
@@ -340,6 +353,10 @@ impl Server {
         match req.op.as_str() {
             OP_PING => {
                 let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version());
+            }
+            OP_FORK_INIT => {
+                let resp = self.handle_fork_init(&mut req);
+                let _ = cw.write_message(FRAME_RESPONSE, &resp);
             }
             OP_EXEC => {
                 exec::handle_exec(Arc::clone(&stream), cw, cr, &req);
@@ -375,6 +392,79 @@ impl Server {
         }
         let _ = stream.shutdown(Shutdown::Both);
     }
+
+    fn handle_fork_init(&self, req: &mut Request) -> Response {
+        let res = (|| -> Result<Response, String> {
+            if req.entropy.len() != FORK_ENTROPY_SIZE {
+                return Err(format!(
+                    "fork_init requires {FORK_ENTROPY_SIZE} bytes of entropy"
+                ));
+            }
+            let host_arr: [u8; 32] = req
+                .new_host_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| "fork_init requires 32-byte ed25519 new_host_key".to_string())?;
+            let new_host_key = VerifyingKey::from_bytes(&host_arr)
+                .map_err(|_| "fork_init invalid ed25519 new_host_key".to_string())?;
+            let token_arr: [u8; FORK_TOKEN_SIZE] = req
+                .auth_token
+                .as_slice()
+                .try_into()
+                .map_err(|_| format!("fork_init requires {FORK_TOKEN_SIZE}-byte auth_token"))?;
+
+            inject_guest_entropy(&req.entropy)?;
+            let new_identity = SigningKey::generate(&mut OsRng);
+            let new_pub = new_identity.verifying_key().to_bytes();
+
+            if !req.hostname.is_empty() {
+                let bytes = req.hostname.as_bytes();
+                let rc = unsafe {
+                    libc::sethostname(bytes.as_ptr().cast::<libc::c_char>(), bytes.len() as _)
+                };
+                if rc != 0 && env::var_os("KIDO_AGENT_TEST_MAIN").is_none() {
+                    let e = io::Error::last_os_error();
+                    log_line(&format!("fork_init sethostname({:?}): {e}", req.hostname));
+                }
+            }
+
+            let mut g = self.creds.write().unwrap_or_else(|e| e.into_inner());
+            g.host_key = new_host_key;
+            g.identity = new_identity;
+            g.boot = Some(Zeroizing::new(token_arr));
+            Ok(Response::ok_fork_init(new_pub))
+        })();
+
+        req.entropy.zeroize();
+        req.auth_token.zeroize();
+        match res {
+            Ok(r) => r,
+            Err(e) => Response::err(e),
+        }
+    }
+}
+
+fn inject_guest_entropy(entropy: &[u8]) -> Result<(), String> {
+    let path = env::var("KIDO_AGENT_ENTROPY_PATH").unwrap_or_else(|_| "/dev/random".to_string());
+    let mut f = match std::fs::OpenOptions::new().write(true).open(&path) {
+        Ok(f) => f,
+        Err(e)
+            if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                && e.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(format!("open {path}: {e}")),
+    };
+    if let Err(e) = f.write_all(entropy) {
+        if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+            && e.kind() == io::ErrorKind::PermissionDenied
+        {
+            return Ok(());
+        }
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
 }
 
 fn run_with_timeout(prog: &str) {
@@ -521,9 +611,11 @@ fn main() {
     ));
 
     let server = Arc::new(Server {
-        host_key,
-        identity,
-        boot,
+        creds: RwLock::new(AgentCreds {
+            host_key,
+            identity,
+            boot,
+        }),
         pending: Pending::default(),
         live_pre_auth: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
@@ -600,6 +692,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand_core::RngCore;
+    use std::collections::HashSet;
 
     #[test]
     fn listen_host_checks() {
@@ -607,5 +701,106 @@ mod tests {
         assert_eq!(listen_host("").unwrap(), "0.0.0.0");
         assert!(listen_host("not-an-ip").is_err());
         assert!(listen_host("::1").is_err());
+    }
+
+    #[test]
+    fn fork_init_rotates_keys_writes_unique_entropy_and_rejects_malformed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let base_host = SigningKey::generate(&mut OsRng);
+        let base_ident = SigningKey::generate(&mut OsRng);
+        let dir = std::env::temp_dir().join(format!(
+            "kido-agent-rs-fork-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut seen_entropy: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_agent_keys: HashSet<Vec<u8>> = HashSet::new();
+
+        for i in 0..10u8 {
+            let ent_path = dir.join(format!("entropy-{i}.bin"));
+            std::fs::File::create(&ent_path).unwrap();
+            unsafe {
+                std::env::set_var("KIDO_AGENT_ENTROPY_PATH", &ent_path);
+            }
+
+            let srv = Server {
+                creds: RwLock::new(AgentCreds {
+                    host_key: base_host.verifying_key(),
+                    identity: SigningKey::from_bytes(&base_ident.to_bytes()),
+                    boot: Some(Zeroizing::new([0x42u8; 32])),
+                }),
+                pending: Pending::default(),
+                live_pre_auth: AtomicUsize::new(0),
+                active_conns: AtomicUsize::new(0),
+                refusals: RateLog::default(),
+                halt: Once::new(),
+                mounts: Arc::new(SysMounts),
+                notify_conn: Mutex::new(None),
+                notify_send: Mutex::new(()),
+                notify_log: RateLog::default(),
+            };
+
+            // Malformed entropy length must fail without mutating credentials.
+            let mut bad_req = Request {
+                op: OP_FORK_INIT.to_string(),
+                entropy: vec![0xAA; 16],
+                new_host_key: vec![0u8; 32],
+                auth_token: vec![0u8; FORK_TOKEN_SIZE],
+                ..Default::default()
+            };
+            let bad_resp = srv.handle_fork_init(&mut bad_req);
+            assert!(!bad_resp.ok);
+            assert_eq!(
+                srv.creds.read().unwrap().host_key.to_bytes(),
+                base_host.verifying_key().to_bytes()
+            );
+
+            // Valid fork_init with unique 64-byte CSPRNG entropy and new host key.
+            let new_host = SigningKey::generate(&mut OsRng);
+            let mut ent = [0u8; FORK_ENTROPY_SIZE];
+            let mut tok = [0u8; FORK_TOKEN_SIZE];
+            OsRng.fill_bytes(&mut ent);
+            OsRng.fill_bytes(&mut tok);
+
+            let mut req = Request {
+                op: OP_FORK_INIT.to_string(),
+                entropy: ent.to_vec(),
+                new_host_key: new_host.verifying_key().to_bytes().to_vec(),
+                auth_token: tok.to_vec(),
+                ..Default::default()
+            };
+            let resp = srv.handle_fork_init(&mut req);
+            assert!(resp.ok, "fork_init failed: {:?}", resp.error);
+            let new_key = resp.new_agent_key.as_ref().expect("new_agent_key present");
+            assert_eq!(new_key.len(), 32);
+            assert_ne!(new_key.as_slice(), &base_ident.verifying_key().to_bytes());
+            assert!(seen_agent_keys.insert(new_key.clone()));
+
+            // Request secret buffers were zeroized after handling.
+            assert!(req.entropy.iter().all(|&b| b == 0));
+            assert!(req.auth_token.iter().all(|&b| b == 0));
+
+            // Credentials were atomically rotated to new_host + new_identity.
+            let g = srv.creds.read().unwrap();
+            assert_eq!(g.host_key.to_bytes(), new_host.verifying_key().to_bytes());
+            assert_eq!(
+                g.identity.verifying_key().to_bytes().as_slice(),
+                new_key.as_slice()
+            );
+            assert_eq!(g.boot.as_ref().unwrap().as_slice(), &tok);
+
+            // Entropy file received exact unique 64 bytes.
+            let written = std::fs::read(&ent_path).unwrap();
+            assert_eq!(written.as_slice(), &ent);
+            assert!(seen_entropy.insert(written));
+        }
+        unsafe {
+            std::env::remove_var("KIDO_AGENT_ENTROPY_PATH");
+        }
+        assert_eq!(seen_entropy.len(), 10);
+        assert_eq!(seen_agent_keys.len(), 10);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

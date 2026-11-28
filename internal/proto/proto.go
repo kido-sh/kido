@@ -17,10 +17,12 @@ import (
 )
 
 const (
-	Version     = "2"
-	DefaultPort = 1023
-	MaxLine     = 1 << 16
-	MaxFrame    = 1 << 20
+	Version         = "2"
+	DefaultPort     = 1023
+	MaxLine         = 1 << 16
+	MaxFrame        = 1 << 20
+	ForkEntropySize = 64
+	ForkTokenSize   = 32
 )
 
 const (
@@ -28,24 +30,32 @@ const (
 	OpExec     = "exec"
 	OpShutdown = "shutdown"
 	OpNotify   = "notify"
+	OpForkInit = "fork_init"
 )
 
 type Request struct {
-	Op   string   `json:"op"`
-	Args []string `json:"args,omitempty"`
-	Env  []string `json:"env,omitempty"`
-	Dir  string   `json:"dir,omitempty"`
-	User string   `json:"user,omitempty"`
-	TTY  bool     `json:"tty,omitempty"`
-	Rows uint16   `json:"rows,omitempty"`
-	Cols uint16   `json:"cols,omitempty"`
+	Op         string   `json:"op"`
+	Args       []string `json:"args,omitempty"`
+	Env        []string `json:"env,omitempty"`
+	Dir        string   `json:"dir,omitempty"`
+	User       string   `json:"user,omitempty"`
+	TTY        bool     `json:"tty,omitempty"`
+	Rows       uint16   `json:"rows,omitempty"`
+	Cols       uint16   `json:"cols,omitempty"`
+	Entropy    []byte   `json:"entropy,omitempty"`
+	NewHostKey []byte   `json:"new_host_key,omitempty"`
+	AuthToken  []byte   `json:"auth_token,omitempty"`
+	Hostname   string   `json:"hostname,omitempty"`
+	GuestIP    string   `json:"guest_ip,omitempty"`
+	GuestMAC   string   `json:"guest_mac,omitempty"`
 }
 
 type Response struct {
-	OK      bool   `json:"ok"`
-	Error   string `json:"error,omitempty"`
-	Version string `json:"version,omitempty"`
-	PID     int    `json:"pid,omitempty"`
+	OK          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+	Version     string `json:"version,omitempty"`
+	PID         int    `json:"pid,omitempty"`
+	NewAgentKey []byte `json:"new_agent_key,omitempty"`
 }
 
 const (

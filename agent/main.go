@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/kido-sh/kido/internal/proto"
 
@@ -30,6 +31,7 @@ const (
 )
 
 type server struct {
+	credMu   sync.RWMutex
 	hostKey  ed25519.PublicKey  // verifies requests
 	identity ed25519.PrivateKey // proves this agent to the host; memory only
 	boot     []byte             // this boot's secret, proven at the host's first contact
@@ -200,6 +202,8 @@ func (s *server) serve(conn net.Conn) {
 	switch req.Op {
 	case proto.OpPing:
 		respond(proto.Response{OK: true, Version: proto.Version})
+	case proto.OpForkInit:
+		respond(s.forkInit(req))
 	case proto.OpExec:
 		s.exec(conn, ch, req)
 	case proto.OpNotify:
@@ -212,6 +216,106 @@ func (s *server) serve(conn net.Conn) {
 	default:
 		respond(proto.Response{Error: fmt.Sprintf("unknown op %q", req.Op)})
 	}
+}
+
+func injectGuestEntropy(entropy []byte) error {
+	path := os.Getenv("KIDO_AGENT_ENTROPY_PATH")
+	if path == "" {
+		path = "/dev/random"
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		if os.Getenv("KIDO_AGENT_TEST_MAIN") == "1" && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)) {
+			return nil
+		}
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	for len(entropy) > 0 {
+		n, err := f.Write(entropy)
+		if err != nil {
+			if os.Getenv("KIDO_AGENT_TEST_MAIN") == "1" && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)) {
+				return nil
+			}
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+		entropy = entropy[n:]
+	}
+	return nil
+}
+
+func (s *server) forkInit(req *proto.Request) proto.Response {
+	defer func() {
+		clear(req.Entropy)
+		clear(req.AuthToken)
+	}()
+	if len(req.Entropy) != proto.ForkEntropySize {
+		return proto.Response{Error: fmt.Sprintf("fork_init requires %d bytes of entropy", proto.ForkEntropySize)}
+	}
+	if len(req.NewHostKey) != ed25519.PublicKeySize {
+		return proto.Response{Error: "fork_init requires 32-byte ed25519 new_host_key"}
+	}
+	if len(req.AuthToken) != proto.ForkTokenSize {
+		return proto.Response{Error: fmt.Sprintf("fork_init requires %d-byte auth_token", proto.ForkTokenSize)}
+	}
+	if err := injectGuestEntropy(req.Entropy); err != nil {
+		return proto.Response{Error: fmt.Sprintf("inject entropy: %v", err)}
+	}
+	newPub, newIdentity, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		return proto.Response{Error: fmt.Sprintf("rotate agent key: %v", err)}
+	}
+	if req.Hostname != "" {
+		if err := setDarwinHostname(req.Hostname); err != nil {
+			if os.Getenv("KIDO_AGENT_TEST_MAIN") != "1" {
+				log.Printf("fork_init sethostname(%q): %v", req.Hostname, err)
+			}
+		}
+	}
+
+	newHost := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	copy(newHost, req.NewHostKey)
+	newBoot := make([]byte, proto.ForkTokenSize)
+	copy(newBoot, req.AuthToken)
+
+	s.credMu.Lock()
+	clear(s.boot)
+	clear(s.identity)
+	s.hostKey = newHost
+	s.identity = newIdentity
+	s.boot = newBoot
+	s.credMu.Unlock()
+
+	return proto.Response{
+		OK:          true,
+		Version:     proto.Version,
+		NewAgentKey: newPub,
+	}
+}
+
+func setDarwinHostname(name string) error {
+	const (
+		ctlKern      = 1
+		kernHostname = 10
+	)
+	mib := [2]int32{ctlKern, kernHostname}
+	b := []byte(name)
+	if len(b) == 0 {
+		return nil
+	}
+	_, _, errno := unix.Syscall6(
+		unix.SYS_SYSCTL,
+		uintptr(unsafe.Pointer(&mib[0])),
+		uintptr(len(mib)),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&b[0])),
+		uintptr(len(b)),
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func poweroff() {

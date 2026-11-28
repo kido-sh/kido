@@ -24,12 +24,15 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const NONCE_SIZE: usize = 32;
 pub const FRAME_HEADER_SIZE: usize = 5;
 pub const GCM_TAG_SIZE: usize = 16;
+pub const FORK_ENTROPY_SIZE: usize = 64;
+pub const FORK_TOKEN_SIZE: usize = 32;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_PING: &str = "ping";
 pub const OP_EXEC: &str = "exec";
 pub const OP_SHUTDOWN: &str = "shutdown";
 pub const OP_NOTIFY: &str = "notify";
+pub const OP_FORK_INIT: &str = "fork_init";
 
 pub const AGENT_DOMAIN: &[u8] = b"kido-auth-v2 agent\x00";
 pub const REQUEST_DOMAIN: &[u8] = b"kido-auth-v2 request\x00";
@@ -83,6 +86,13 @@ where
         Some(b) => s.serialize_str(&B64_STD.encode(b)),
         None => s.serialize_none(),
     }
+}
+
+fn ser_vec_b64<S>(v: &[u8], s: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    s.serialize_str(&B64_STD.encode(v))
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -146,6 +156,33 @@ pub struct Request {
     pub rows: u16,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_u16")]
     pub cols: u16,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub entropy: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub new_host_key: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub auth_token: Vec<u8>,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub hostname: String,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub guest_ip: String,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub guest_mac: String,
 }
 
 impl fmt::Debug for Request {
@@ -159,6 +196,8 @@ impl fmt::Debug for Request {
             .field("tty", &self.tty)
             .field("rows", &self.rows)
             .field("cols", &self.cols)
+            .field("has_entropy", &(!self.entropy.is_empty()))
+            .field("hostname", &self.hostname)
             .finish()
     }
 }
@@ -172,6 +211,8 @@ pub struct Response {
     pub version: String,
     #[serde(skip_serializing_if = "is_zero_i32")]
     pub pid: i32,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_b64")]
+    pub new_agent_key: Option<Vec<u8>>,
 }
 
 impl Response {
@@ -179,6 +220,15 @@ impl Response {
         Self {
             ok: true,
             version: VERSION.to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn ok_fork_init(new_agent_key: [u8; 32]) -> Self {
+        Self {
+            ok: true,
+            version: VERSION.to_string(),
+            new_agent_key: Some(new_agent_key.to_vec()),
             ..Default::default()
         }
     }
