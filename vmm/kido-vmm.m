@@ -26,16 +26,23 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
 #include "metal.h"
+#include "nat_proxy.h"
 #include "notify.h"
 
 #if defined(__MAC_27_0)
+@class KidoVirtioNet;
 API_AVAILABLE(macos(27.0))
 static KidoMetalDevice *gMetalDevice;
+API_AVAILABLE(macos(27.0))
+static KidoVirtioNet *gVirtioNet;
 #endif
+
+static void shutdownVirtioNet(void);
 
 static void shutdownMetal(void) {
 #if defined(__MAC_27_0)
@@ -48,8 +55,62 @@ static void shutdownMetal(void) {
 
 static NSDate *gStarted;
 static NSString *gStateFile;
+static NSString *gControlSockPath;
+static int gControlListenFD = -1;
+static dispatch_source_t gControlSource;
+static dispatch_queue_t gControlIOQueue;
 static atomic_long gLogLeft = 8 << 20;
 static atomic_bool gLogFull;
+
+static interface_ref gNatIface;
+static dispatch_queue_t gNatQueue;
+static dispatch_source_t gNatGuestSource;
+static int gNatProxyFD = -1;
+static kido_nat_state gNatState;
+
+static void stopVmnetInterface(interface_ref iface) {
+  if (!iface) return;
+  vmnet_interface_set_event_callback(iface, 0, NULL, NULL);
+  dispatch_queue_t sq = dispatch_queue_create("kido-vmm.vmnet-stop", DISPATCH_QUEUE_SERIAL);
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  vmnet_return_t rc = vmnet_stop_interface(iface, sq, ^(vmnet_return_t status) {
+    (void)status;
+    dispatch_semaphore_signal(sem);
+  });
+  if (rc == VMNET_SUCCESS) {
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC));
+  }
+}
+
+static void cleanupRuntime(void) {
+  shutdownMetal();
+  shutdownVirtioNet();
+  if (gControlSource) {
+    dispatch_source_cancel(gControlSource);
+    gControlSource = nil;
+  }
+  if (gControlListenFD >= 0) {
+    close(gControlListenFD);
+    gControlListenFD = -1;
+  }
+  if (gControlSockPath) {
+    unlink(gControlSockPath.fileSystemRepresentation);
+    gControlSockPath = nil;
+  }
+  if (gNatGuestSource) {
+    dispatch_source_cancel(gNatGuestSource);
+    gNatGuestSource = nil;
+  }
+  if (gNatProxyFD >= 0) {
+    close(gNatProxyFD);
+    gNatProxyFD = -1;
+  }
+  if (gNatIface) {
+    interface_ref iface = gNatIface;
+    gNatIface = NULL;
+    stopVmnetInterface(iface);
+  }
+}
 
 static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void vlogf_(const char *fmt, va_list ap) {
@@ -569,6 +630,7 @@ static int holdNetwork(const char *subnet, bool hostOnly, const char *path, cons
     if (flock(lock, LOCK_EX | LOCK_NB) == 0) break;
   }
   unlinkHeld();
+  CFRelease(network);
   logf_("no VM uses the network any more");
   return 0;
 }
@@ -590,12 +652,12 @@ static int holdNetworkMain(int argc, const char **argv) {
 }
 
 API_AVAILABLE(macos(26.0))
-static VZNetworkDeviceAttachment *vmnetAttachment(NSString *path) {
+static vmnet_network_ref loadVmnetNetwork(NSString *path) {
   NSError *error = nil;
   NSData *d = [NSData dataWithContentsOfFile:path options:0 error:&error];
   if (!d) {
     fprintf(stderr, "kido-vmm: network %s: %s\n", path.UTF8String, error.localizedDescription.UTF8String);
-    return nil;
+    return NULL;
   }
   xpc_object_t dict = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_data(dict, serializationKey, d.bytes, d.length);
@@ -603,9 +665,736 @@ static VZNetworkDeviceAttachment *vmnetAttachment(NSString *path) {
   vmnet_network_ref network = vmnet_network_create_with_serialization(dict, &st);
   if (!network) {
     fprintf(stderr, "kido-vmm: network %s: vmnet status %u\n", path.UTF8String, st);
+    return NULL;
+  }
+  return network;
+}
+
+API_AVAILABLE(macos(26.0))
+static VZNetworkDeviceAttachment *vmnetAttachment(NSString *path) {
+  vmnet_network_ref network = loadVmnetNetwork(path);
+  if (!network) return nil;
+  return [[VZVmnetNetworkDeviceAttachment alloc] initWithNetwork:network];
+}
+
+// MARK: 1:1 vmnet NAT proxy for forked VMs
+
+// parseNetProxy reads ORIG_IP:ORIG_GW:ORIG_MASK:EXT_IP:EXT_GW.
+static bool parseNetProxy(const char *spec, kido_nat_state *out) {
+  char *dup = strdup(spec);
+  if (!dup) return false;
+  char *parts[5], *save = NULL;
+  int n = 0;
+  for (char *tok = strtok_r(dup, ":", &save); tok && n < 5; tok = strtok_r(NULL, ":", &save)) parts[n++] = tok;
+  struct in_addr a[5];
+  bool ok = (n == 5 && !strtok_r(NULL, ":", &save));
+  for (int i = 0; ok && i < 5; i++) {
+    if (inet_pton(AF_INET, parts[i], &a[i]) != 1) ok = false;
+  }
+  if (ok) {
+    out->orig_ip = a[0].s_addr;
+    out->orig_gw = a[1].s_addr;
+    out->orig_mask = a[2].s_addr;
+    out->ext_ip = a[3].s_addr;
+    out->ext_gw = a[4].s_addr;
+  }
+  free(dup);
+  return ok;
+}
+
+static VZNetworkDeviceAttachment *startNatProxyAttachment(const kido_nat_state *cfg, NSString *networkPath) {
+  int sv[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+    fprintf(stderr, "kido-vmm: net-proxy socketpair: %s\n", strerror(errno));
     return nil;
   }
-  return [[VZVmnetNetworkDeviceAttachment alloc] initWithNetwork:network];
+  int snd = 1 << 20, rcv = 4 << 20;
+  for (int i = 0; i < 2; i++) {
+    fcntl(sv[i], F_SETFD, FD_CLOEXEC);
+    setsockopt(sv[i], SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+    setsockopt(sv[i], SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+  }
+  fcntl(sv[1], F_SETFL, fcntl(sv[1], F_GETFL) | O_NONBLOCK);
+
+  gNatState = *cfg;
+  gNatQueue = dispatch_queue_create("kido-vmm.nat", DISPATCH_QUEUE_SERIAL);
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  __block vmnet_return_t startStatus = VMNET_FAILURE;
+  __block size_t maxPkt = 1518;
+  __block NSString *extMacStr = nil;
+
+  xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, true);
+
+  vmnet_start_interface_completion_handler_t doneBlock = ^(vmnet_return_t status, xpc_object_t params) {
+    startStatus = status;
+    if (status == VMNET_SUCCESS && params) {
+      const char *m = xpc_dictionary_get_string(params, vmnet_mac_address_key);
+      if (m) extMacStr = @(m);
+      uint64_t mp = xpc_dictionary_get_uint64(params, vmnet_max_packet_size_key);
+      if (mp >= 1514 && mp <= 65536) maxPkt = (size_t)mp;
+    }
+    dispatch_semaphore_signal(sem);
+  };
+
+  void *vnet = NULL;
+  if (networkPath) {
+    if (@available(macOS 26.0, *)) {
+      vmnet_network_ref loaded = loadVmnetNetwork(networkPath);
+      if (!loaded) {
+        close(sv[0]);
+        close(sv[1]);
+        return nil;
+      }
+      vnet = loaded;
+      gNatIface = vmnet_interface_start_with_network(loaded, desc, gNatQueue, doneBlock);
+    } else {
+      fprintf(stderr, "kido-vmm: --network with --net-proxy needs macOS 26 or later\n");
+      close(sv[0]);
+      close(sv[1]);
+      return nil;
+    }
+  } else {
+    xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_SHARED_MODE);
+    xpc_dictionary_set_bool(desc, vmnet_enable_isolation_key, true);
+    gNatIface = vmnet_start_interface(desc, gNatQueue, doneBlock);
+  }
+  if (gNatIface) {
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+  }
+  if (vnet) {
+    CFRelease(vnet);
+    vnet = NULL;
+  }
+
+  if (!gNatIface || startStatus != VMNET_SUCCESS || !extMacStr || !kido_parse_mac(extMacStr.UTF8String, gNatState.ext_mac)) {
+    fprintf(stderr, "kido-vmm: net-proxy vmnet start failed (status %u, mac '%s')\n", startStatus,
+            extMacStr ? extMacStr.UTF8String : "");
+    interface_ref started = (gNatIface && startStatus == VMNET_SUCCESS) ? gNatIface : NULL;
+    gNatIface = NULL;
+    stopVmnetInterface(started);
+    close(sv[0]);
+    close(sv[1]);
+    return nil;
+  }
+
+  gNatProxyFD = sv[1];
+  const size_t bufCap = maxPkt < 2048 ? 2048 : maxPkt;
+
+  // vmnet -> guest
+  vmnet_interface_set_event_callback(gNatIface, VMNET_INTERFACE_PACKETS_AVAILABLE, gNatQueue,
+      ^(interface_event_t mask, xpc_object_t event) {
+        (void)mask;
+        (void)event;
+        if (!gNatIface || gNatProxyFD < 0) return;
+        enum { batch = 32 };
+        uint8_t storage[batch][2048];
+        uint8_t *heapBuf = bufCap > sizeof(storage[0]) ? malloc(batch * bufCap) : NULL;
+        struct iovec iovs[batch];
+        struct vmpktdesc pkts[batch];
+        for (;;) {
+          int cnt = batch;
+          for (int i = 0; i < batch; i++) {
+            uint8_t *p = heapBuf ? (heapBuf + (size_t)i * bufCap) : storage[i];
+            iovs[i].iov_base = p;
+            iovs[i].iov_len = bufCap;
+            pkts[i].vm_pkt_size = bufCap;
+            pkts[i].vm_pkt_iov = &iovs[i];
+            pkts[i].vm_pkt_iovcnt = 1;
+            pkts[i].vm_flags = 0;
+          }
+          vmnet_return_t r = vmnet_read(gNatIface, pkts, &cnt);
+          if (r != VMNET_SUCCESS || cnt <= 0) break;
+          for (int i = 0; i < cnt; i++) {
+            uint8_t *p = (uint8_t *)iovs[i].iov_base;
+            bool learned = false;
+            bool deliver = kido_nat_ext_to_guest(&gNatState, p, pkts[i].vm_pkt_size, &learned);
+            if (learned) {
+              uint8_t garp[42];
+              size_t glen = kido_nat_build_gw_garp(&gNatState, garp);
+              if (glen > 0) (void)send(gNatProxyFD, garp, glen, 0);
+            }
+            if (deliver) {
+              (void)send(gNatProxyFD, p, pkts[i].vm_pkt_size, 0);
+            }
+          }
+          if (cnt < batch) break;
+        }
+        free(heapBuf);
+      });
+
+  // guest -> vmnet
+  gNatGuestSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)gNatProxyFD, 0, gNatQueue);
+  dispatch_source_set_event_handler(gNatGuestSource, ^{
+    if (!gNatIface || gNatProxyFD < 0) return;
+    uint8_t stackBuf[2048];
+    uint8_t *buf = bufCap > sizeof(stackBuf) ? malloc(bufCap) : stackBuf;
+    if (!buf) return;
+    for (;;) {
+      ssize_t n = recv(gNatProxyFD, buf, bufCap, 0);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (n == 0) break;
+      if (kido_nat_guest_to_ext(&gNatState, buf, (size_t)n)) {
+        struct iovec iov = {.iov_base = buf, .iov_len = (size_t)n};
+        struct vmpktdesc pkt = {.vm_pkt_size = (size_t)n, .vm_pkt_iov = &iov, .vm_pkt_iovcnt = 1, .vm_flags = 0};
+        int cnt = 1;
+        (void)vmnet_write(gNatIface, &pkt, &cnt);
+      }
+    }
+    if (buf != stackBuf) free(buf);
+  });
+  dispatch_resume(gNatGuestSource);
+
+  // Send an initial ARP probe so the bridge replies with its MAC immediately.
+  dispatch_async(gNatQueue, ^{
+    if (!gNatIface) return;
+    uint8_t probe[42];
+    size_t plen = kido_nat_build_arp_probe(&gNatState, probe);
+    struct iovec iov = {.iov_base = probe, .iov_len = plen};
+    struct vmpktdesc pkt = {.vm_pkt_size = plen, .vm_pkt_iov = &iov, .vm_pkt_iovcnt = 1, .vm_flags = 0};
+    int cnt = 1;
+    (void)vmnet_write(gNatIface, &pkt, &cnt);
+  });
+
+  logf_("nat-proxy vmnet ext_mac=%s max_pkt=%zu", extMacStr.UTF8String, maxPkt);
+  return [[VZFileHandleNetworkDeviceAttachment alloc]
+      initWithFileHandle:[[NSFileHandle alloc] initWithFileDescriptor:sv[0] closeOnDealloc:YES]];
+}
+
+#if defined(__MAC_27_0)
+// Save/restore-capable VirtIO 1.0 network device built on VZCustomVirtioDevice (macOS 27+).
+// Connects directly to vmnet with stateless 1:1 L2/L3 NAT (nat_proxy.h) so N simultaneous
+// restored forks share one saved guest IP/MAC cleanly without colliding on vmnet.
+enum {
+  KIDO_VNET_HDR_LEN = 12,
+  KIDO_VNET_STATE_MAGIC = 0x4b4e4554u, // "KNET"
+  KIDO_VNET_F_MAC = 5u,
+  KIDO_VNET_F_STATUS = 16u,
+  KIDO_VNET_S_LINK_UP = 1u,
+};
+
+struct __attribute__((packed)) kido_vnet_cfg {
+  uint8_t mac[6];
+  uint16_t status;
+};
+
+API_AVAILABLE(macos(27.0))
+@interface KidoVirtioNet : NSObject <VZCustomVirtioDeviceConfigurationDelegate, VZCustomVirtioDeviceDelegate> {
+  kido_nat_state _nat;
+  NSString *_networkPath;
+  interface_ref _iface;
+  size_t _maxPkt;
+  BOOL _stopped;
+}
+@property (nonatomic, strong) dispatch_queue_t deviceQueue;
+@property (nonatomic, weak, nullable) VZCustomVirtioDevice *device;
+@property (nonatomic, strong, nullable) VZVirtioQueue *rxQueue;
+@property (nonatomic, strong, nullable) VZVirtioQueue *txQueue;
+@property (nonatomic, assign) BOOL driverOK;
+@property (nonatomic, assign) BOOL running;
+@end
+
+API_AVAILABLE(macos(27.0))
+@implementation KidoVirtioNet
+
+- (instancetype)initWithNat:(const kido_nat_state *)cfg networkPath:(nullable NSString *)networkPath {
+  self = [super init];
+  if (self) {
+    _nat = *cfg;
+    _networkPath = [networkPath copy];
+    _maxPkt = 1518;
+    _deviceQueue = dispatch_queue_create("kido-vmm.vnet", DISPATCH_QUEUE_SERIAL);
+  }
+  return self;
+}
+
+- (BOOL)startVmnet {
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  __block vmnet_return_t startStatus = VMNET_FAILURE;
+  __block size_t maxPkt = 1518;
+  __block NSString *extMacStr = nil;
+
+  xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, true);
+
+  vmnet_start_interface_completion_handler_t doneBlock = ^(vmnet_return_t status, xpc_object_t params) {
+    startStatus = status;
+    if (status == VMNET_SUCCESS && params) {
+      const char *m = xpc_dictionary_get_string(params, vmnet_mac_address_key);
+      if (m) extMacStr = @(m);
+      uint64_t mp = xpc_dictionary_get_uint64(params, vmnet_max_packet_size_key);
+      if (mp >= 1514 && mp <= 65536) maxPkt = (size_t)mp;
+    }
+    dispatch_semaphore_signal(sem);
+  };
+
+  void *vnet = NULL;
+  if (_networkPath) {
+    vmnet_network_ref loaded = loadVmnetNetwork(_networkPath);
+    if (!loaded) return NO;
+    vnet = loaded;
+    _iface = vmnet_interface_start_with_network(loaded, desc, _deviceQueue, doneBlock);
+  } else {
+    xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_SHARED_MODE);
+    xpc_dictionary_set_bool(desc, vmnet_enable_isolation_key, true);
+    _iface = vmnet_start_interface(desc, _deviceQueue, doneBlock);
+  }
+  if (_iface) {
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+  }
+  if (vnet) {
+    CFRelease(vnet);
+    vnet = NULL;
+  }
+
+  if (!_iface || startStatus != VMNET_SUCCESS || !extMacStr ||
+      !kido_parse_mac(extMacStr.UTF8String, _nat.ext_mac)) {
+    fprintf(stderr, "kido-vmm: virtio-net vmnet start failed (status %u, mac '%s')\n", startStatus,
+            extMacStr ? extMacStr.UTF8String : "");
+    interface_ref started = (_iface && startStatus == VMNET_SUCCESS) ? _iface : NULL;
+    _iface = NULL;
+    stopVmnetInterface(started);
+    return NO;
+  }
+  _maxPkt = maxPkt;
+
+  __weak typeof(self) wself = self;
+  vmnet_interface_set_event_callback(_iface, VMNET_INTERFACE_PACKETS_AVAILABLE, _deviceQueue,
+      ^(interface_event_t mask, xpc_object_t event) {
+        (void)mask;
+        (void)event;
+        [wself drainVmnetRx];
+      });
+  logf_("virtio-net vmnet ext_mac=%s max_pkt=%zu", extMacStr.UTF8String, _maxPkt);
+  return YES;
+}
+
+- (void)sendArpProbe {
+  if (!_iface || _stopped) return;
+  uint8_t probe[42];
+  size_t plen = kido_nat_build_arp_probe(&_nat, probe);
+  struct iovec iov = {.iov_base = probe, .iov_len = plen};
+  struct vmpktdesc pkt = {.vm_pkt_size = plen, .vm_pkt_iov = &iov, .vm_pkt_iovcnt = 1, .vm_flags = 0};
+  int cnt = 1;
+  (void)vmnet_write(_iface, &pkt, &cnt);
+}
+
+- (void)deliverFrameToGuest:(const uint8_t *)frame len:(size_t)len {
+  if (!_running || !_driverOK || !_rxQueue || _stopped) return;
+  VZVirtioQueueElement *elem = [_rxQueue nextElement];
+  if (!elem) return;
+  uint8_t hdr[KIDO_VNET_HDR_LEN];
+  memset(hdr, 0, sizeof(hdr));
+  if (elem.writeBuffersAvailableByteCount >= sizeof(hdr) + len) {
+    NSError *err = nil;
+    if ([elem writeBuffer:hdr exactLength:sizeof(hdr) error:&err]) {
+      (void)[elem writeBuffer:(void *)frame exactLength:len error:&err];
+    }
+  }
+  [elem returnToQueue];
+}
+
+- (void)drainVmnetRx {
+  if (!_iface || !_running || !_driverOK || !_rxQueue || _stopped) return;
+  enum { batch = 32 };
+  const size_t bufCap = _maxPkt < 2048 ? 2048 : _maxPkt;
+  uint8_t stackBuf[batch][2048];
+  uint8_t *heapBuf = bufCap > sizeof(stackBuf[0]) ? malloc(batch * bufCap) : NULL;
+  if (bufCap > sizeof(stackBuf[0]) && !heapBuf) return;
+  struct iovec iovs[batch];
+  struct vmpktdesc pkts[batch];
+  for (;;) {
+    int cnt = batch;
+    for (int i = 0; i < batch; i++) {
+      uint8_t *p = heapBuf ? (heapBuf + (size_t)i * bufCap) : stackBuf[i];
+      iovs[i].iov_base = p;
+      iovs[i].iov_len = bufCap;
+      pkts[i].vm_pkt_size = bufCap;
+      pkts[i].vm_pkt_iov = &iovs[i];
+      pkts[i].vm_pkt_iovcnt = 1;
+      pkts[i].vm_flags = 0;
+    }
+    vmnet_return_t r = vmnet_read(_iface, pkts, &cnt);
+    if (r != VMNET_SUCCESS || cnt <= 0) break;
+    for (int i = 0; i < cnt; i++) {
+      uint8_t *p = (uint8_t *)iovs[i].iov_base;
+      size_t plen = pkts[i].vm_pkt_size;
+      if (plen > bufCap) continue;
+      bool learned = false;
+      bool deliver = kido_nat_ext_to_guest(&_nat, p, plen, &learned);
+      if (learned) {
+        uint8_t garp[42];
+        size_t glen = kido_nat_build_gw_garp(&_nat, garp);
+        if (glen > 0) [self deliverFrameToGuest:garp len:glen];
+      }
+      if (deliver) {
+        [self deliverFrameToGuest:p len:plen];
+      }
+    }
+    if (cnt < batch) break;
+  }
+  free(heapBuf);
+}
+
+- (void)shutdown {
+  __block interface_ref iface = NULL;
+  dispatch_sync(_deviceQueue, ^{
+    if (self->_stopped) return;
+    self->_stopped = YES;
+    self.running = NO;
+    self.driverOK = NO;
+    self.rxQueue = nil;
+    self.txQueue = nil;
+    iface = self->_iface;
+    self->_iface = NULL;
+    if (iface) {
+      vmnet_interface_set_event_callback(iface, 0, NULL, NULL);
+    }
+  });
+  stopVmnetInterface(iface);
+}
+
+- (VZCustomVirtioDeviceConfiguration *)makeConfiguration {
+  VZCustomVirtioDeviceConfiguration *cfg = [[VZCustomVirtioDeviceConfiguration alloc] init];
+  cfg.deviceID = 1;         // VIRTIO_ID_NET (PCI 1af4:1041)
+  cfg.PCIClassID = 0x02;    // Network controller
+  cfg.PCISubclassID = 0x00; // Ethernet controller
+  cfg.virtioQueueCount = 2; // 0 = RX, 1 = TX
+  cfg.optionalFeatures.subset0 = (1u << KIDO_VNET_F_MAC) | (1u << KIDO_VNET_F_STATUS);
+  struct kido_vnet_cfg nc;
+  memcpy(nc.mac, _nat.orig_mac, 6);
+  nc.status = KIDO_VNET_S_LINK_UP;
+  cfg.deviceSpecificConfiguration = [[VZVirtioDeviceSpecificConfiguration alloc]
+      initWithConfigurationData:[NSData dataWithBytes:&nc length:sizeof(nc)]];
+  cfg.supportsSaveRestore = YES;
+  cfg.provider = [[VZCustomVirtioDeviceDelegateProvider alloc] initWithDeviceQueue:_deviceQueue delegate:self];
+  return cfg;
+}
+
+- (void)customVirtioConfiguration:(VZCustomVirtioDeviceConfiguration *)configuration
+                  didCreateDevice:(VZCustomVirtioDevice *)device {
+  self.device = device;
+  device.delegate = self;
+}
+
+- (void)customVirtioDeviceDidAcceptDriverOk:(VZCustomVirtioDevice *)device {
+  self.rxQueue = [device queueAtIndex:0];
+  self.txQueue = [device queueAtIndex:1];
+  self.driverOK = (self.rxQueue != nil && self.txQueue != nil);
+  self.running = YES;
+  [self sendArpProbe];
+  [self drainVmnetRx];
+}
+
+- (void)customVirtioDevice:(VZCustomVirtioDevice *)device didReceiveNotificationForQueue:(VZVirtioQueue *)queue {
+  if (_stopped) return;
+  if (queue.queueIndex == 1) {
+    const size_t maxTotal = KIDO_VNET_HDR_LEN + _maxPkt;
+    uint8_t stackBuf[2048];
+    uint8_t *buf = maxTotal > sizeof(stackBuf) ? malloc(maxTotal) : stackBuf;
+    VZVirtioQueueElement *elem;
+    while ((elem = [queue nextElement]) != nil) {
+      NSUInteger total = elem.readBuffersByteCount;
+      if (buf && total >= KIDO_VNET_HDR_LEN + 14 && total <= maxTotal) {
+        NSError *err = nil;
+        if ([elem readBytesIntoBuffer:buf exactLength:total error:&err]) {
+          size_t flen = (size_t)(total - KIDO_VNET_HDR_LEN);
+          if (_running && _iface && kido_nat_guest_to_ext(&_nat, buf + KIDO_VNET_HDR_LEN, flen)) {
+            struct iovec iov = {.iov_base = buf + KIDO_VNET_HDR_LEN, .iov_len = flen};
+            struct vmpktdesc pkt = {.vm_pkt_size = flen, .vm_pkt_iov = &iov, .vm_pkt_iovcnt = 1, .vm_flags = 0};
+            int cnt = 1;
+            (void)vmnet_write(_iface, &pkt, &cnt);
+          }
+        }
+      }
+      [elem returnToQueue];
+    }
+    if (buf != stackBuf) free(buf);
+  } else if (queue.queueIndex == 0) {
+    [self drainVmnetRx];
+  }
+}
+
+- (void)customVirtioDeviceWillPause:(VZCustomVirtioDevice *)device {
+  self.running = NO;
+}
+
+- (void)customVirtioDeviceWillResume:(VZCustomVirtioDevice *)device {
+  self.rxQueue = [device queueAtIndex:0];
+  self.txQueue = [device queueAtIndex:1];
+  if (self.rxQueue && self.txQueue) self.driverOK = YES;
+  self.running = YES;
+  [self sendArpProbe];
+  [self drainVmnetRx];
+}
+
+- (void)customVirtioDeviceWillStop:(VZCustomVirtioDevice *)device {
+  self.running = NO;
+  self.driverOK = NO;
+  self.rxQueue = nil;
+  self.txQueue = nil;
+  interface_ref iface = _iface;
+  _iface = NULL;
+  if (iface) {
+    stopVmnetInterface(iface);
+  }
+}
+
+- (void)customVirtioDeviceWillReset:(VZCustomVirtioDevice *)device {
+  self.driverOK = NO;
+  self.rxQueue = nil;
+  self.txQueue = nil;
+}
+
+- (nullable NSData *)customVirtioDeviceSaveStateForRestore:(VZCustomVirtioDevice *)device {
+  uint32_t magic = KIDO_VNET_STATE_MAGIC;
+  return [NSData dataWithBytes:&magic length:sizeof(magic)];
+}
+
+- (BOOL)customVirtioDeviceShouldRestore:(VZCustomVirtioDevice *)device saveState:(NSData *)saveState {
+  if (saveState.length != sizeof(uint32_t)) return NO;
+  uint32_t magic = 0;
+  [saveState getBytes:&magic length:sizeof(magic)];
+  if (magic != KIDO_VNET_STATE_MAGIC) return NO;
+  self.rxQueue = [device queueAtIndex:0];
+  self.txQueue = [device queueAtIndex:1];
+  self.driverOK = (self.rxQueue != nil && self.txQueue != nil);
+  return YES;
+}
+
+@end
+#endif
+
+static void shutdownVirtioNet(void) {
+#if defined(__MAC_27_0)
+  if (@available(macOS 27.0, *)) {
+    [gVirtioNet shutdown];
+    gVirtioNet = nil;
+  }
+#endif
+}
+
+// MARK: control socket
+
+static void sendControlReply(int fd, const char *msg) {
+  size_t len = strlen(msg);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = write(fd, msg + off, len - off);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) break;
+    off += (size_t)w;
+  }
+  close(fd);
+}
+
+static bool validSnapshotTargetPath(const char *path) {
+  if (!path || path[0] != '/') return false;
+  for (const char *p = path; *p; p++) {
+    if (*p == '\r' || *p == '\n') return false;
+    if (p[0] == '/' && p[1] == '.' && p[2] == '.' && (p[3] == '/' || p[3] == '\0')) return false;
+  }
+  return true;
+}
+
+static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowSnapshot) {
+  const char *cpath = path.fileSystemRepresentation;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  if (strlen(cpath) >= sizeof(addr.sun_path)) {
+    fprintf(stderr, "kido-vmm: --control-sock path too long: %s\n", cpath);
+    return false;
+  }
+  struct stat st;
+  if (lstat(cpath, &st) == 0) {
+    if (S_ISSOCK(st.st_mode)) {
+      unlink(cpath);
+    } else {
+      fprintf(stderr, "kido-vmm: --control-sock %s exists and is not a socket\n", cpath);
+      return false;
+    }
+  }
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    fprintf(stderr, "kido-vmm: control socket: %s\n", strerror(errno));
+    return false;
+  }
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  addr.sun_family = AF_UNIX;
+  strlcpy(addr.sun_path, cpath, sizeof(addr.sun_path));
+  mode_t oldMask = umask(0177);
+  int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+  int savedErrno = errno;
+  umask(oldMask);
+  if (brc != 0) {
+    fprintf(stderr, "kido-vmm: bind control socket %s: %s\n", cpath, strerror(savedErrno));
+    close(fd);
+    return false;
+  }
+  chmod(cpath, 0600);
+  if (listen(fd, 16) != 0) {
+    fprintf(stderr, "kido-vmm: listen control socket %s: %s\n", cpath, strerror(errno));
+    close(fd);
+    unlink(cpath);
+    return false;
+  }
+
+  gControlListenFD = fd;
+  gControlSockPath = [path copy];
+  gControlIOQueue = dispatch_queue_create("kido-vmm.ctrl", DISPATCH_QUEUE_CONCURRENT);
+  gControlSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_get_main_queue());
+  dispatch_source_set_event_handler(gControlSource, ^{
+    for (;;) {
+      int cfd = accept(gControlListenFD, NULL, NULL);
+      if (cfd < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      fcntl(cfd, F_SETFD, FD_CLOEXEC);
+      uid_t euid = 0;
+      gid_t egid = 0;
+      if (getpeereid(cfd, &euid, &egid) != 0 || euid != geteuid()) {
+        close(cfd);
+        continue;
+      }
+      struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+      setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+      dispatch_async(gControlIOQueue, ^{
+        char buf[4096];
+        size_t len = 0;
+        bool sawNewline = false;
+        bool badByte = false;
+        while (len + 1 < sizeof(buf)) {
+          char ch = 0;
+          ssize_t n = read(cfd, &ch, 1);
+          if (n < 0 && errno == EINTR) continue;
+          if (n <= 0) break;
+          if (ch == '\0') {
+            badByte = true;
+            break;
+          }
+          if (ch == '\n') {
+            sawNewline = true;
+            break;
+          }
+          if (ch != '\r') buf[len++] = ch;
+        }
+        buf[len] = '\0';
+        if (badByte) {
+          sendControlReply(cfd, "ERR invalid command\n");
+          return;
+        }
+        if (!sawNewline && len + 1 >= sizeof(buf)) {
+          sendControlReply(cfd, "ERR command too long\n");
+          return;
+        }
+        if (len == 0) {
+          close(cfd);
+          return;
+        }
+        NSString *cmd = [NSString stringWithUTF8String:buf];
+        if (!cmd) {
+          sendControlReply(cfd, "ERR invalid utf-8 command\n");
+          return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if ([cmd isEqualToString:@"PAUSE"]) {
+            if (vm.state == VZVirtualMachineStatePaused) {
+              sendControlReply(cfd, "OK\n");
+              return;
+            }
+            if (!vm.canPause) {
+              char msg[128];
+              snprintf(msg, sizeof(msg), "ERR cannot pause in state %s\n", stateName(vm.state));
+              sendControlReply(cfd, msg);
+              return;
+            }
+            [vm pauseWithCompletionHandler:^(NSError *err) {
+              if (err) {
+                char msg[512];
+                snprintf(msg, sizeof(msg), "ERR pause: %s\n", err.localizedDescription.UTF8String);
+                sendControlReply(cfd, msg);
+              } else {
+                sendControlReply(cfd, "OK\n");
+              }
+            }];
+          } else if ([cmd isEqualToString:@"RESUME"]) {
+            if (vm.state == VZVirtualMachineStateRunning) {
+              sendControlReply(cfd, "OK\n");
+              return;
+            }
+            if (!vm.canResume) {
+              char msg[128];
+              snprintf(msg, sizeof(msg), "ERR cannot resume in state %s\n", stateName(vm.state));
+              sendControlReply(cfd, msg);
+              return;
+            }
+            [vm resumeWithCompletionHandler:^(NSError *err) {
+              if (err) {
+                char msg[512];
+                snprintf(msg, sizeof(msg), "ERR resume: %s\n", err.localizedDescription.UTF8String);
+                sendControlReply(cfd, msg);
+              } else {
+                sendControlReply(cfd, "OK\n");
+              }
+            }];
+          } else if ([cmd isEqualToString:@"STATUS"]) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "OK %s\n", stateName(vm.state));
+            sendControlReply(cfd, msg);
+          } else if ([cmd hasPrefix:@"SNAPSHOT "]) {
+            if (!allowSnapshot) {
+              sendControlReply(cfd, "ERR cannot snapshot VM with GPU or live virtio-fs shares\n");
+              return;
+            }
+            if (vm.state != VZVirtualMachineStatePaused) {
+              sendControlReply(cfd, "ERR VM must be paused before snapshot\n");
+              return;
+            }
+            NSString *target = [cmd substringFromIndex:9];
+            if (!validSnapshotTargetPath(target.UTF8String)) {
+              sendControlReply(cfd, "ERR invalid snapshot path\n");
+              return;
+            }
+            struct stat tst;
+            if (lstat(target.fileSystemRepresentation, &tst) == 0) {
+              sendControlReply(cfd, "ERR snapshot target already exists\n");
+              return;
+            }
+            if (@available(macOS 14.0, *)) {
+              NSURL *url = [NSURL fileURLWithPath:target];
+              [vm saveMachineStateToURL:url completionHandler:^(NSError *err) {
+                if (err) {
+                  char msg[512];
+                  snprintf(msg, sizeof(msg), "ERR save state: %s\n", err.localizedDescription.UTF8String);
+                  sendControlReply(cfd, msg);
+                } else {
+                  int tfd = open(target.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                  if (tfd >= 0) {
+                    fchmod(tfd, 0600);
+                    close(tfd);
+                  }
+                  sendControlReply(cfd, "OK\n");
+                }
+              }];
+            } else {
+              sendControlReply(cfd, "ERR VM state snapshot requires macOS 14 or later\n");
+            }
+          } else {
+            sendControlReply(cfd, "ERR unknown command\n");
+          }
+        });
+      });
+    }
+  });
+  dispatch_resume(gControlSource);
+  return true;
 }
 
 // MARK: notifications
@@ -734,13 +1523,13 @@ static bool notifyStart(int fd, NSArray<NSString *> *roots) {
 @implementation Watcher
 - (void)guestDidStopVirtualMachine:(VZVirtualMachine *)vm {
   logf_("guest powered off");
-  shutdownMetal();
+  cleanupRuntime();
   writeState(VZVirtualMachineStateStopped);
   exit(0);
 }
 - (void)virtualMachine:(VZVirtualMachine *)vm didStopWithError:(NSError *)error {
   logf_("stopped with error: %s", error.localizedDescription.UTF8String);
-  shutdownMetal();
+  cleanupRuntime();
   writeState(VZVirtualMachineStateError);
   exit(3);
 }
@@ -757,9 +1546,11 @@ static bool notifyStart(int fd, NSArray<NSString *> *roots) {
 @end
 
 static void usage(void) {
-  fprintf(stderr, "usage: kido-vmm --kernel IMAGE --initrd CPIO --disk RAW --cmdline-file FILE [--cpus N] [--memory MB]\n"
-                  "               [--mac MAC] [--console FILE [--console-max BYTES]] [--state-file FILE] [--disk-sync full|fsync|none]\n"
-                  "               [--network FILE] [--forward tcp|udp:HOSTIP:HOSTPORT:GUESTIP:GUESTPORT ...]\n"
+  fprintf(stderr, "usage: kido-vmm --kernel IMAGE --initrd CPIO --disk RAW [--cmdline-file FILE | --restore-state FILE]\n"
+                  "               [--cpus N] [--memory MB] [--mac MAC] [--machine-id FILE] [--control-sock PATH]\n"
+                  "               [--console FILE [--console-max BYTES]] [--state-file FILE] [--disk-sync full|fsync|none]\n"
+                  "               [--network FILE] [--net-proxy ORIG_IP:ORIG_GW:ORIG_MASK:EXT_IP:EXT_GW]\n"
+                  "               [--forward tcp|udp:HOSTIP:HOSTPORT:GUESTIP:GUESTPORT ...]\n"
                   "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
                   "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
                   "               [--gpu] [--gpu-memory MB]\n"
@@ -770,12 +1561,12 @@ static void usage(void) {
 static void hardStop(VZVirtualMachine *vm, const char *why) {
   logf_("%s: stopping (state %s)", why, stateName(vm.state));
   if (!vm.canStop) {
-    shutdownMetal();
+    cleanupRuntime();
     exit(0);
   }
   [vm stopWithCompletionHandler:^(NSError *err) {
     if (err) logf_("stop: %s", err.localizedDescription.UTF8String);
-    shutdownMetal();
+    cleanupRuntime();
     writeState(VZVirtualMachineStateStopped);
     exit(err ? 4 : 0);
   }];
@@ -799,6 +1590,7 @@ int main(int argc, const char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "hold-network")) return holdNetworkMain(argc - 2, argv + 2);
     NSString *kernel, *initrd, *disk, *cmdlineFile, *mac, *console, *network, *sync = @"full";
+    NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil;
     NSInteger cpus = 2, memoryMB = 1024;
     long long consoleMax = 2 << 20;
     BOOL useGPU = NO;
@@ -822,6 +1614,10 @@ int main(int argc, const char **argv) {
       else if (!strcmp(a, "--initrd")) initrd = v;
       else if (!strcmp(a, "--disk")) disk = v;
       else if (!strcmp(a, "--cmdline-file")) cmdlineFile = v;
+      else if (!strcmp(a, "--machine-id")) machineIdFile = v;
+      else if (!strcmp(a, "--control-sock")) controlSock = v;
+      else if (!strcmp(a, "--restore-state")) restoreState = v;
+      else if (!strcmp(a, "--net-proxy")) netProxy = v;
       else if (!strcmp(a, "--cpus")) cpus = v.integerValue;
       else if (!strcmp(a, "--memory")) memoryMB = v.integerValue;
       else if (!strcmp(a, "--gpu-memory")) {
@@ -884,24 +1680,59 @@ int main(int argc, const char **argv) {
         [forwards addObject:[NSValue valueWithPointer:f]];
       } else usage();
     }
-    if (!kernel || !initrd || !disk || !cmdlineFile) usage();
+    if (!kernel || !initrd || !disk || (!cmdlineFile && !restoreState)) usage();
+    if (restoreState && (useGPU || shares.count > 0)) {
+      fprintf(stderr, "kido-vmm: --restore-state cannot be combined with --gpu or --share\n");
+      return 2;
+    }
     if (notifyFD >= 0 && !watch.count) close(notifyFD);
     else if (notifyFD >= 0 && !notifyStart(notifyFD, watch)) logf_("notifications off");
 
     NSError *error = nil;
-    NSString *cmdline = [NSString stringWithContentsOfFile:cmdlineFile encoding:NSUTF8StringEncoding error:&error];
-    if (!cmdline) {
-      fprintf(stderr, "kido-vmm: %s\n", error.localizedDescription.UTF8String);
-      return 1;
+    NSString *cmdline = @"";
+    if (cmdlineFile) {
+      cmdline = [NSString stringWithContentsOfFile:cmdlineFile encoding:NSUTF8StringEncoding error:&error];
+      if (!cmdline) {
+        fprintf(stderr, "kido-vmm: %s\n", error.localizedDescription.UTF8String);
+        return 1;
+      }
+      unlink(cmdlineFile.fileSystemRepresentation);
     }
-    unlink(cmdlineFile.fileSystemRepresentation);
 
     VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:kernel]];
     boot.initialRamdiskURL = [NSURL fileURLWithPath:initrd];
     boot.commandLine = [cmdline stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 
     VZVirtualMachineConfiguration *config = [VZVirtualMachineConfiguration new];
-    config.platform = [[VZGenericPlatformConfiguration alloc] init];
+    VZGenericPlatformConfiguration *platform = [[VZGenericPlatformConfiguration alloc] init];
+    if (machineIdFile) {
+      NSData *existingID = [NSData dataWithContentsOfFile:machineIdFile];
+      if (existingID) {
+        VZGenericMachineIdentifier *mid = [[VZGenericMachineIdentifier alloc] initWithDataRepresentation:existingID];
+        if (!mid) {
+          fprintf(stderr, "kido-vmm: invalid machine identifier in %s\n", machineIdFile.UTF8String);
+          return 1;
+        }
+        platform.machineIdentifier = mid;
+      } else {
+        if (restoreState) {
+          fprintf(stderr, "kido-vmm: --restore-state requires an existing --machine-id file\n");
+          return 1;
+        }
+        NSData *rep = platform.machineIdentifier.dataRepresentation;
+        char tmpID[PATH_MAX];
+        snprintf(tmpID, sizeof(tmpID), "%s.tmp", machineIdFile.fileSystemRepresentation);
+        int idfd = open(tmpID, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        bool ok = idfd >= 0 && write(idfd, rep.bytes, rep.length) == (ssize_t)rep.length;
+        if (idfd >= 0) close(idfd);
+        if (!ok || rename(tmpID, machineIdFile.fileSystemRepresentation) != 0) {
+          fprintf(stderr, "kido-vmm: write --machine-id %s: %s\n", machineIdFile.UTF8String, strerror(errno));
+          unlink(tmpID);
+          return 1;
+        }
+      }
+    }
+    config.platform = platform;
     config.bootLoader = boot;
     config.CPUCount = (NSUInteger)cpus;
     config.memorySize = (unsigned long long)memoryMB << 20;
@@ -960,24 +1791,57 @@ int main(int argc, const char **argv) {
     }
     config.storageDevices = storage;
 
-    VZVirtioNetworkDeviceConfiguration *net = [[VZVirtioNetworkDeviceConfiguration alloc] init];
-    if (!network) {
-      net.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
-    } else if (@available(macOS 26, *)) {
-      if (!(net.attachment = vmnetAttachment(network))) return 1;
-    } else {
-      fprintf(stderr, "kido-vmm: --network needs macOS 26 or later\n");
-      return 2;
-    }
-    if (mac) {
-      VZMACAddress *m = [[VZMACAddress alloc] initWithString:mac];
-      if (!m) {
-        fprintf(stderr, "kido-vmm: bad MAC %s\n", mac.UTF8String);
+#if defined(__MAC_27_0)
+    NSMutableArray *customDevices = [NSMutableArray array];
+#endif
+    NSString *logMacStr = mac ?: @"auto";
+    BOOL useCustomVirtioNet = NO;
+    if (netProxy) {
+      kido_nat_state natCfg;
+      memset(&natCfg, 0, sizeof(natCfg));
+      VZMACAddress *m = mac ? [[VZMACAddress alloc] initWithString:mac] : nil;
+      if (!m || !parseNetProxy(netProxy.UTF8String, &natCfg) ||
+          !kido_parse_mac(m.string.UTF8String, natCfg.orig_mac)) {
+        fprintf(stderr, "kido-vmm: bad --net-proxy %s (or missing/invalid --mac)\n", netProxy.UTF8String);
         return 2;
       }
-      net.MACAddress = m;
+      logMacStr = m.string;
+#if defined(__MAC_27_0)
+      if (@available(macOS 27.0, *)) {
+        gVirtioNet = [[KidoVirtioNet alloc] initWithNat:&natCfg networkPath:network];
+        if (![gVirtioNet startVmnet]) return 1;
+        [customDevices addObject:[gVirtioNet makeConfiguration]];
+        useCustomVirtioNet = YES;
+      }
+#endif
+      if (!useCustomVirtioNet) {
+        VZVirtioNetworkDeviceConfiguration *net = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+        net.MACAddress = m;
+        net.attachment = startNatProxyAttachment(&natCfg, network);
+        if (!net.attachment) return 1;
+        config.networkDevices = @[ net ];
+      }
+    } else {
+      VZVirtioNetworkDeviceConfiguration *net = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+      if (mac) {
+        VZMACAddress *m = [[VZMACAddress alloc] initWithString:mac];
+        if (!m) {
+          fprintf(stderr, "kido-vmm: bad MAC %s\n", mac.UTF8String);
+          return 2;
+        }
+        net.MACAddress = m;
+      }
+      logMacStr = net.MACAddress.string;
+      if (!network) {
+        net.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
+      } else if (@available(macOS 26, *)) {
+        if (!(net.attachment = vmnetAttachment(network))) return 1;
+      } else {
+        fprintf(stderr, "kido-vmm: --network needs macOS 26 or later\n");
+        return 2;
+      }
+      config.networkDevices = @[ net ];
     }
-    config.networkDevices = @[ net ];
 
     if (shares.count) {
       VZVirtioFileSystemDeviceConfiguration *fs = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"kido"];
@@ -998,7 +1862,7 @@ int main(int argc, const char **argv) {
           fprintf(stderr, "kido-vmm: --gpu: %s\n", error.localizedDescription.UTF8String);
           return 1;
         }
-        config.customVirtioDevices = @[ [gMetalDevice makeConfiguration] ];
+        [customDevices addObject:[gMetalDevice makeConfiguration]];
       } else {
         fprintf(stderr, "kido-vmm: --gpu requires macOS 27 or later\n");
         return 2;
@@ -1009,10 +1873,29 @@ int main(int argc, const char **argv) {
       return 2;
 #endif
     }
+#if defined(__MAC_27_0)
+    if (@available(macOS 27.0, *)) {
+      if (customDevices.count > 0) {
+        config.customVirtioDevices = customDevices;
+      }
+    }
+#endif
 
     if (![config validateWithError:&error]) {
       fprintf(stderr, "kido-vmm: invalid configuration: %s\n", error.localizedDescription.UTF8String);
       return 1;
+    }
+    if (restoreState) {
+      if (@available(macOS 14.0, *)) {
+        if (![config validateSaveRestoreSupportWithError:&error]) {
+          fprintf(stderr, "kido-vmm: configuration does not support restore: %s\n",
+                  error.localizedDescription.UTF8String);
+          return 1;
+        }
+      } else {
+        fprintf(stderr, "kido-vmm: --restore-state requires macOS 14 or later\n");
+        return 2;
+      }
     }
     for (NSValue *v in forwards) {
       forward_t *f = v.pointerValue;
@@ -1028,6 +1911,11 @@ int main(int argc, const char **argv) {
     Watcher *watcher = [Watcher new];
     vm.delegate = watcher;
     [vm addObserver:watcher forKeyPath:@"state" options:NSKeyValueObservingOptionNew context:NULL];
+
+    if (controlSock && !startControlSocket(controlSock, vm, !useGPU && shares.count == 0)) {
+      cleanupRuntime();
+      return 1;
+    }
 
     dispatch_source_t term = onSignal(SIGTERM, ^{ hardStop(vm, "SIGTERM"); });
     dispatch_source_t intr = onSignal(SIGINT, ^{ hardStop(vm, "SIGINT"); });
@@ -1045,17 +1933,47 @@ int main(int argc, const char **argv) {
     });
     (void)term, (void)intr, (void)usr1, (void)usr2;
 
-    logf_("cpus %ld, memory %ld MB, MAC %s, %s, %lu forwards, %lu shares", (long)cpus, (long)memoryMB,
-          net.MACAddress.string.UTF8String, network ? "vmnet network" : "NAT", (unsigned long)forwards.count,
-          (unsigned long)shares.count);
-    [vm startWithCompletionHandler:^(NSError *err) {
-      if (err) {
-        logf_("start failed: %s", err.localizedDescription.UTF8String);
-        writeState(VZVirtualMachineStateError);
-        exit(1);
+    logf_("cpus %ld, memory %ld MB, MAC %s, %s, %lu forwards, %lu shares%s", (long)cpus, (long)memoryMB,
+          logMacStr.UTF8String,
+          useCustomVirtioNet ? "virtio-net" : (netProxy ? "nat-proxy" : (network ? "vmnet network" : "NAT")),
+          (unsigned long)forwards.count, (unsigned long)shares.count, restoreState ? ", restoring" : "");
+
+    if (restoreState) {
+      if (@available(macOS 14.0, *)) {
+        NSURL *stateURL = [NSURL fileURLWithPath:restoreState];
+        [vm restoreMachineStateFromURL:stateURL completionHandler:^(NSError *err) {
+          if (err) {
+            logf_("restore failed: %s", err.localizedDescription.UTF8String);
+            cleanupRuntime();
+            writeState(VZVirtualMachineStateError);
+            exit(1);
+          }
+          logf_("restored, resuming");
+          [vm resumeWithCompletionHandler:^(NSError *rerr) {
+            if (rerr) {
+              logf_("resume after restore failed: %s", rerr.localizedDescription.UTF8String);
+              cleanupRuntime();
+              writeState(VZVirtualMachineStateError);
+              exit(1);
+            }
+            logf_("resumed");
+          }];
+        }];
+      } else {
+        cleanupRuntime();
+        return 2;
       }
-      logf_("started");
-    }];
+    } else {
+      [vm startWithCompletionHandler:^(NSError *err) {
+        if (err) {
+          logf_("start failed: %s", err.localizedDescription.UTF8String);
+          cleanupRuntime();
+          writeState(VZVirtualMachineStateError);
+          exit(1);
+        }
+        logf_("started");
+      }];
+    }
     dispatch_main();
   }
 }
