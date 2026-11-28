@@ -64,7 +64,7 @@ struct CliConfig {
     restrict: bool,
     gpu: bool,
     gpu_memory_mib: usize,
-    vk_worker: Option<PathBuf>,
+    gpu_worker: Option<(&'static str, PathBuf)>,
 }
 
 fn default_linux_gpu_mib(memory_mib: usize) -> usize {
@@ -84,7 +84,7 @@ fn usage() -> ! {
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
          [--state-file PATH] [--control-sock PATH] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--gpu] [--gpu-memory MIB] [--vk-worker PATH] [--version]"
+         [--restrict] [--gpu] [--gpu-memory MIB] [--gpu-worker PATH] [--version]"
     );
     std::process::exit(2);
 }
@@ -117,7 +117,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut restrict = false;
     let mut gpu = false;
     let mut gpu_memory_mib: usize = 0;
-    let mut vk_worker: Option<PathBuf> = None;
+    let mut gpu_worker_flag: Option<PathBuf> = None;
+    let mut vk_worker_flag: Option<PathBuf> = None;
 
     while let Some(flag) = iter.next() {
         if flag == "--restrict" {
@@ -202,7 +203,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --gpu-memory '{val}'"))?;
             }
-            "--vk-worker" => vk_worker = Some(PathBuf::from(val)),
+            "--gpu-worker" => gpu_worker_flag = Some(PathBuf::from(val)),
+            "--vk-worker" => vk_worker_flag = Some(PathBuf::from(val)),
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -235,6 +237,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             MAX_RAM_SIZE >> 20
         ));
     }
+    let gpu_worker = match (gpu_worker_flag, vk_worker_flag) {
+        (Some(_), Some(_)) => {
+            return Err("--gpu-worker and --vk-worker cannot be used together".to_string());
+        }
+        (Some(p), None) => Some(("--gpu-worker", p)),
+        (None, Some(p)) => Some(("--vk-worker", p)),
+        (None, None) => None,
+    };
     if gpu_memory_mib != 0 && !gpu {
         return Err("--gpu-memory requires --gpu".to_string());
     }
@@ -290,7 +300,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         restrict,
         gpu,
         gpu_memory_mib,
-        vk_worker,
+        gpu_worker,
     })
 }
 
@@ -575,7 +585,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             ));
         }
         let shm_bytes = (cfg.gpu_memory_mib as u64) << 20;
-        let metal = VirtioMetal::launch(shm_bytes, cfg.vk_worker.as_deref())?;
+        let worker_override = cfg.gpu_worker.as_ref().map(|(flag, p)| (*flag, p.as_path()));
+        let metal = VirtioMetal::launch(shm_bytes, worker_override)?;
         let metal_spi = pci_intx_spi(3, 1);
         let metal_vpci = Arc::new(VirtioPciDevice::new(
             Box::new(VirtioMetalAdapter(Arc::clone(&metal))),
@@ -1015,5 +1026,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit.gpu_memory_mib, 1536);
+    }
+
+    #[test]
+    fn gpu_worker_flags_and_conflict_rejection() {
+        let primary = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--gpu-worker",
+                "/usr/libexec/example/metal-worker",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            primary.gpu_worker,
+            Some(("--gpu-worker", PathBuf::from("/usr/libexec/example/metal-worker")))
+        );
+
+        let alias = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--vk-worker",
+                "/usr/libexec/kido/kido-vk-worker",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            alias.gpu_worker,
+            Some(("--vk-worker", PathBuf::from("/usr/libexec/kido/kido-vk-worker")))
+        );
+
+        let conflict = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--gpu-worker",
+                "/a",
+                "--vk-worker",
+                "/b",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert!(conflict.is_err());
+        assert!(conflict.unwrap_err().contains("cannot be used together"));
     }
 }

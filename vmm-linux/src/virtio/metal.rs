@@ -1,14 +1,17 @@
+use std::collections::HashMap;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-#[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_METAL;
@@ -217,46 +220,736 @@ fn scatter_write(mem: &GuestMemory, segs: &[(u64, u32)], data: &[u8]) -> u32 {
     written as u32
 }
 
+pub const METAL_WORKER_API_VERSION: i64 = 1;
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+pub const WORKER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_MANIFEST_NAME_LEN: usize = 64;
+const MAX_JSON_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetalWorkerManifest {
+    pub name: String,
+    pub exec: PathBuf,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerSelection {
+    Explicit { path: PathBuf, source: &'static str },
+    Plugin(MetalWorkerManifest),
+    DefaultFallback(PathBuf),
+}
+
+impl WorkerSelection {
+    pub fn path(&self) -> &Path {
+        match self {
+            WorkerSelection::Explicit { path, .. } => path,
+            WorkerSelection::Plugin(m) => &m.exec,
+            WorkerSelection::DefaultFallback(path) => path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeOutcome {
+    Ready,
+    NotAvailable,
+    TimedOut,
+    SpawnError(String),
+}
+
 fn is_executable_file(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
-pub fn resolve_vk_worker_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        if is_executable_file(p) {
-            return Ok(p.to_path_buf());
-        }
-        return Err(format!("--vk-worker '{}' is not an executable file", p.display()));
+fn is_valid_manifest_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MANIFEST_NAME_LEN
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn validate_manifest_exec(exec: &Path) -> Result<(), String> {
+    if !exec.is_absolute() {
+        return Err(format!("exec '{}' must be an absolute path", exec.display()));
     }
-    if let Ok(env_p) = std::env::var("KIDO_VK_WORKER") {
-        let p = PathBuf::from(&env_p);
-        if is_executable_file(&p) {
-            return Ok(p);
+    if let Some(parent) = exec.parent() {
+        let pmeta = std::fs::metadata(parent)
+            .map_err(|e| format!("cannot stat parent of '{}': {e}", exec.display()))?;
+        let pmode = pmeta.permissions().mode();
+        if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+            return Err(format!(
+                "exec parent directory '{}' is world-writable without sticky bit",
+                parent.display()
+            ));
         }
-        return Err(format!("KIDO_VK_WORKER '{}' is not an executable file", p.display()));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidates = [
-                dir.join("kido-vk-worker"),
-                dir.join("..").join("libexec").join("kido").join("kido-vk-worker"),
-            ];
-            for c in candidates {
-                if is_executable_file(&c) {
-                    return Ok(c);
+    let resolved = std::fs::canonicalize(exec)
+        .map_err(|e| format!("cannot resolve exec '{}': {e}", exec.display()))?;
+    let meta = std::fs::metadata(&resolved)
+        .map_err(|e| format!("cannot stat exec '{}': {e}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err(format!("exec '{}' is not a regular file", exec.display()));
+    }
+    let mode = meta.permissions().mode();
+    if (mode & 0o111) == 0 {
+        return Err(format!("exec '{}' is not executable", exec.display()));
+    }
+    if (mode & 0o002) != 0 {
+        return Err(format!("exec '{}' must not be world-writable", exec.display()));
+    }
+    if let Some(parent) = resolved.parent() {
+        let pmeta = std::fs::metadata(parent)
+            .map_err(|e| format!("cannot stat parent of '{}': {e}", resolved.display()))?;
+        let pmode = pmeta.permissions().mode();
+        if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+            return Err(format!(
+                "exec parent directory '{}' is world-writable without sticky bit",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b) => Err(format!(
+                "expected '{}' at byte {}, got '{}'",
+                expected as char, self.pos, b as char
+            )),
+            None => Err(format!("unexpected end of JSON, expected '{}'", expected as char)),
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\u escape".to_string());
+        }
+        let hex = &self.src[self.pos..self.pos + 4];
+        let val = u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid \\u escape '{hex}'"))?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(format!("unescaped control byte 0x{b:02x} in string"));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self
+                    .peek()
+                    .ok_or_else(|| "unterminated escape sequence".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err("unpaired high UTF-16 surrogate".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low UTF-16 surrogate".to_string());
+                            }
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid Unicode scalar value".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unexpected low UTF-16 surrogate".to_string());
+                        } else {
+                            let ch = char::from_u32(code as u32)
+                                .ok_or_else(|| "invalid Unicode scalar value".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    other => return Err(format!("invalid string escape '\\{}'", other as char)),
+                }
+            } else {
+                let rest = &self.src[self.pos..];
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected end of string".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_integer(&mut self) -> Result<i64, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("leading zeros are not valid in JSON numbers".to_string());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("expected integer at byte {}", self.pos)),
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err("expected integer, got floating-point number".to_string());
+        }
+        self.src[start..self.pos]
+            .parse::<i64>()
+            .map_err(|_| format!("integer out of range: '{}'", &self.src[start..self.pos]))
+    }
+
+    fn skip_number(&mut self) -> Result<(), String> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("leading zeros are not valid in JSON numbers".to_string());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid JSON number at byte {}", self.pos)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("expected digit after decimal point".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("expected digit in exponent".to_string());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("unexpected token at byte {}", self.pos))
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    self.expect_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+                    }
+                }
+            }
+            Some(b't') => self.skip_literal(b"true"),
+            Some(b'f') => self.skip_literal(b"false"),
+            Some(b'n') => self.skip_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            _ => Err(format!("unexpected token at byte {}", self.pos)),
+        }
+    }
+}
+
+pub fn parse_manifest_json(input: &str) -> Result<MetalWorkerManifest, String> {
+    let mut parser = JsonParser::new(input);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+
+    let mut api_version: Option<i64> = None;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut priority: Option<i32> = None;
+
+    if parser.peek() != Some(b'}') {
+        loop {
+            parser.skip_ws();
+            let key = parser.parse_string()?;
+            parser.skip_ws();
+            parser.expect_byte(b':')?;
+            parser.skip_ws();
+            match key.as_str() {
+                "api_version" => {
+                    if api_version.is_some() {
+                        return Err("duplicate field 'api_version'".to_string());
+                    }
+                    api_version = Some(parser.parse_integer()?);
+                }
+                "name" => {
+                    if name.is_some() {
+                        return Err("duplicate field 'name'".to_string());
+                    }
+                    name = Some(parser.parse_string()?);
+                }
+                "exec" => {
+                    if exec.is_some() {
+                        return Err("duplicate field 'exec'".to_string());
+                    }
+                    exec = Some(parser.parse_string()?);
+                }
+                "priority" => {
+                    if priority.is_some() {
+                        return Err("duplicate field 'priority'".to_string());
+                    }
+                    let raw = parser.parse_integer()?;
+                    let p = i32::try_from(raw)
+                        .map_err(|_| format!("priority {raw} out of i32 range"))?;
+                    priority = Some(p);
+                }
+                _ => {
+                    parser.skip_value(1)?;
+                }
+            }
+            parser.skip_ws();
+            match parser.peek() {
+                Some(b',') => parser.pos += 1,
+                Some(b'}') => break,
+                _ => return Err(format!("expected ',' or '}}' at byte {}", parser.pos)),
+            }
+        }
+    }
+    parser.expect_byte(b'}')?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("unexpected trailing content at byte {}", parser.pos));
+    }
+
+    match api_version {
+        Some(METAL_WORKER_API_VERSION) => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported api_version {other} (expected {METAL_WORKER_API_VERSION})"
+            ));
+        }
+        None => return Err("missing required field 'api_version'".to_string()),
+    }
+
+    let name = name.ok_or_else(|| "missing required field 'name'".to_string())?;
+    if !is_valid_manifest_name(&name) {
+        return Err(format!(
+            "invalid worker name '{name}' (must be 1..={MAX_MANIFEST_NAME_LEN} ASCII [A-Za-z0-9._-])"
+        ));
+    }
+
+    let exec = exec.ok_or_else(|| "missing required field 'exec'".to_string())?;
+    if exec.is_empty() || exec.contains('\0') {
+        return Err("invalid empty or NUL-containing 'exec' path".to_string());
+    }
+
+    Ok(MetalWorkerManifest {
+        name,
+        exec: PathBuf::from(exec),
+        priority: priority.unwrap_or(0),
+    })
+}
+
+fn default_manifest_dirs_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(4);
+    if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
+        dirs.push(PathBuf::from(xdg).join("kido").join("metal-workers.d"));
+    } else if let Some(h) = home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
+        dirs.push(
+            PathBuf::from(h)
+                .join(".config")
+                .join("kido")
+                .join("metal-workers.d"),
+        );
+    }
+    dirs.push(PathBuf::from("/etc/kido/metal-workers.d"));
+    dirs.push(PathBuf::from("/usr/local/share/kido/metal-workers.d"));
+    dirs.push(PathBuf::from("/usr/share/kido/metal-workers.d"));
+    dirs
+}
+
+pub fn default_manifest_dirs() -> Vec<PathBuf> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    default_manifest_dirs_from(xdg.as_deref(), home.as_deref())
+}
+
+fn load_manifest_file(path: &Path) -> Result<MetalWorkerManifest, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
+        ));
+    }
+    if (meta.permissions().mode() & 0o002) != 0 {
+        return Err("manifest file must not be world-writable".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|_| "manifest is not valid UTF-8".to_string())?;
+    let manifest = parse_manifest_json(&text)?;
+    validate_manifest_exec(&manifest.exec)?;
+    Ok(manifest)
+}
+
+fn discover_manifest_candidates(dirs: &[PathBuf]) -> Vec<MetalWorkerManifest> {
+    let mut by_name: HashMap<String, MetalWorkerManifest> = HashMap::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut json_paths: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|s| s.ends_with(".json"))
+            })
+            .map(|e| e.path())
+            .collect();
+        json_paths.sort();
+
+        for path in json_paths {
+            match load_manifest_file(&path) {
+                Ok(manifest) => {
+                    by_name.entry(manifest.name.clone()).or_insert(manifest);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "kido-vmm: skipping invalid metal worker manifest '{}': {err}",
+                        path.display()
+                    );
                 }
             }
         }
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let c = dir.join("kido-vk-worker");
-            if is_executable_file(&c) {
-                return Ok(c);
+
+    let mut candidates: Vec<MetalWorkerManifest> = by_name.into_values().collect();
+    candidates.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    candidates
+}
+
+fn probe_worker_with_timeout(exec: &Path, timeout: Duration) -> ProbeOutcome {
+    let mut cmd = Command::new(exec);
+    cmd.arg("--probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ProbeOutcome::SpawnError(e.to_string()),
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    ProbeOutcome::Ready
+                } else {
+                    ProbeOutcome::NotAvailable
+                };
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 0 {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ProbeOutcome::TimedOut;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(e) => {
+                let pid = child.id() as libc::pid_t;
+                if pid > 0 {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return ProbeOutcome::SpawnError(e.to_string());
             }
         }
     }
-    Err("kido-vk-worker not found (install next to kido-vmm, in PATH, or pass --vk-worker)".to_string())
+}
+
+fn default_fallback_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("..").join("libexec").join("kido"));
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    dirs
+}
+
+struct WorkerResolveEnv<'a> {
+    explicit: Option<(&'static str, &'a Path)>,
+    env_metal_worker: Option<&'a str>,
+    env_vk_worker: Option<&'a str>,
+    manifest_dirs: &'a [PathBuf],
+    fallback_dirs: &'a [PathBuf],
+    probe_timeout: Duration,
+}
+
+fn resolve_metal_worker_with_env(env: &WorkerResolveEnv<'_>) -> Result<WorkerSelection, String> {
+    if let Some((flag, p)) = env.explicit {
+        if is_executable_file(p) {
+            return Ok(WorkerSelection::Explicit {
+                path: p.to_path_buf(),
+                source: flag,
+            });
+        }
+        return Err(format!("{flag} '{}' is not an executable file", p.display()));
+    }
+    if let Some(env_p) = env.env_metal_worker.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_p);
+        if is_executable_file(&p) {
+            return Ok(WorkerSelection::Explicit {
+                path: p,
+                source: "KIDO_METAL_WORKER",
+            });
+        }
+        return Err(format!(
+            "KIDO_METAL_WORKER '{}' is not an executable file",
+            p.display()
+        ));
+    }
+    if let Some(env_p) = env.env_vk_worker.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_p);
+        if is_executable_file(&p) {
+            return Ok(WorkerSelection::Explicit {
+                path: p,
+                source: "KIDO_VK_WORKER",
+            });
+        }
+        return Err(format!(
+            "KIDO_VK_WORKER '{}' is not an executable file",
+            p.display()
+        ));
+    }
+
+    for candidate in discover_manifest_candidates(env.manifest_dirs) {
+        match probe_worker_with_timeout(&candidate.exec, env.probe_timeout) {
+            ProbeOutcome::Ready => {
+                eprintln!(
+                    "kido-vmm: selected metal worker '{}' ({}, priority {})",
+                    candidate.name,
+                    candidate.exec.display(),
+                    candidate.priority
+                );
+                return Ok(WorkerSelection::Plugin(candidate));
+            }
+            ProbeOutcome::TimedOut => {
+                eprintln!(
+                    "kido-vmm: metal worker '{}' ({}) probe timed out after {} ms, skipping",
+                    candidate.name,
+                    candidate.exec.display(),
+                    env.probe_timeout.as_millis()
+                );
+            }
+            ProbeOutcome::SpawnError(err) => {
+                eprintln!(
+                    "kido-vmm: metal worker '{}' ({}) probe failed to start: {err}, skipping",
+                    candidate.name,
+                    candidate.exec.display()
+                );
+            }
+            ProbeOutcome::NotAvailable => {}
+        }
+    }
+
+    for dir in env.fallback_dirs {
+        let c = dir.join("kido-vk-worker");
+        if is_executable_file(&c) {
+            return Ok(WorkerSelection::DefaultFallback(c));
+        }
+    }
+
+    Err(
+        "no usable Metal GPU worker found (install a worker manifest in metal-workers.d, \
+         install kido-vk-worker next to kido-vmm or in PATH, set KIDO_METAL_WORKER, \
+         or pass --gpu-worker)"
+            .to_string(),
+    )
+}
+
+pub fn resolve_metal_worker(
+    explicit: Option<(&'static str, &Path)>,
+) -> Result<WorkerSelection, String> {
+    let env_metal = std::env::var("KIDO_METAL_WORKER").ok();
+    let env_vk = std::env::var("KIDO_VK_WORKER").ok();
+    let manifest_dirs = default_manifest_dirs();
+    let fallback_dirs = default_fallback_dirs();
+    resolve_metal_worker_with_env(&WorkerResolveEnv {
+        explicit,
+        env_metal_worker: env_metal.as_deref(),
+        env_vk_worker: env_vk.as_deref(),
+        manifest_dirs: &manifest_dirs,
+        fallback_dirs: &fallback_dirs,
+        probe_timeout: WORKER_PROBE_TIMEOUT,
+    })
 }
 
 pub struct VirtioMetal {
@@ -276,15 +969,29 @@ pub struct VirtioMetal {
 
 impl VirtioMetal {
     #[cfg(target_os = "linux")]
-    pub fn launch(shm_bytes: u64, vk_worker_hint: Option<&Path>) -> Result<Arc<Self>, String> {
+    pub fn launch(
+        shm_bytes: u64,
+        worker_override: Option<(&'static str, &Path)>,
+    ) -> Result<Arc<Self>, String> {
         use std::os::unix::io::FromRawFd;
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
 
         if shm_bytes < (MIN_GPU_MIB as u64) << 20 || (shm_bytes & 0x3fff) != 0 {
             return Err(format!("invalid GPU SHM size {shm_bytes:#x}"));
         }
-        let worker_path = resolve_vk_worker_path(vk_worker_hint)?;
+        let selection = resolve_metal_worker(worker_override)?;
+        let worker_path = selection.path().to_path_buf();
+        match &selection {
+            WorkerSelection::Explicit { path, source } => {
+                eprintln!(
+                    "kido-vmm: using metal worker '{}' (via {source})",
+                    path.display()
+                );
+            }
+            WorkerSelection::Plugin(_) => {}
+            WorkerSelection::DefaultFallback(path) => {
+                eprintln!("kido-vmm: using default metal worker '{}'", path.display());
+            }
+        }
 
         let shm_fd = unsafe {
             libc::syscall(
@@ -408,7 +1115,7 @@ impl VirtioMetal {
                 if status != 0 {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("kido-vk-worker GET_DEVICE_INFO failed (status {status})"));
+                    return Err(format!("metal worker GET_DEVICE_INFO failed (status {status})"));
                 }
                 match make_device_config_from_info(&extra, shm_bytes) {
                     Ok(cfg) => {
@@ -437,7 +1144,7 @@ impl VirtioMetal {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("kido-vk-worker handshake failed: {e}"));
+                return Err(format!("metal worker handshake failed: {e}"));
             }
         };
 
@@ -594,7 +1301,7 @@ fn metal_worker_loop(
                         Ok(r) => r,
                         Err(e) => {
                             if !shutdown_flag.load(Ordering::Acquire) {
-                                eprintln!("kido-vmm: kido-vk-worker RPC I/O error: {e}");
+                                eprintln!("kido-vmm: metal worker RPC I/O error: {e}");
                             }
                             sock_dead = true;
                             (make_error_resp(KMTL_ERR_IO), Vec::new())
@@ -910,5 +1617,570 @@ mod tests {
         assert_eq!(read_u64_le(&resp, 8), 42);
         assert_eq!(&extra, b"world");
         t.join().unwrap();
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "kido-metal-plugin-test-{}-{}-{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_script(path: &Path, body: &str, mode: u32) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn write_manifest(path: &Path, body: &str, mode: u32) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn json_escape_path(p: &Path) -> String {
+        p.to_str()
+            .unwrap()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    }
+
+    #[test]
+    fn default_manifest_dirs_follow_xdg_and_system_precedence() {
+        let with_xdg = default_manifest_dirs_from(Some("/custom/xdg"), Some("/opt/test-home"));
+        assert_eq!(
+            with_xdg,
+            vec![
+                PathBuf::from("/custom/xdg/kido/metal-workers.d"),
+                PathBuf::from("/etc/kido/metal-workers.d"),
+                PathBuf::from("/usr/local/share/kido/metal-workers.d"),
+                PathBuf::from("/usr/share/kido/metal-workers.d"),
+            ]
+        );
+
+        let with_home = default_manifest_dirs_from(None, Some("/opt/test-home"));
+        assert_eq!(
+            with_home,
+            vec![
+                PathBuf::from("/opt/test-home/.config/kido/metal-workers.d"),
+                PathBuf::from("/etc/kido/metal-workers.d"),
+                PathBuf::from("/usr/local/share/kido/metal-workers.d"),
+                PathBuf::from("/usr/share/kido/metal-workers.d"),
+            ]
+        );
+
+        let relative_xdg =
+            default_manifest_dirs_from(Some("relative/xdg"), Some("/opt/test-home"));
+        assert_eq!(
+            relative_xdg[0],
+            PathBuf::from("/opt/test-home/.config/kido/metal-workers.d")
+        );
+
+        let system_only = default_manifest_dirs_from(None, None);
+        assert_eq!(
+            system_only,
+            vec![
+                PathBuf::from("/etc/kido/metal-workers.d"),
+                PathBuf::from("/usr/local/share/kido/metal-workers.d"),
+                PathBuf::from("/usr/share/kido/metal-workers.d"),
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_json_parsing_and_validation() {
+        let ok = parse_manifest_json(
+            r#"{
+                "api_version": 1,
+                "name": "example.native_metal-1",
+                "exec": "/usr/libexec/example/metal-worker",
+                "priority": 100,
+                "description": "forward compatible extra field",
+                "meta": {"nested": [true, false, null, 3.14e-2, -42]}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(ok.name, "example.native_metal-1");
+        assert_eq!(ok.exec, PathBuf::from("/usr/libexec/example/metal-worker"));
+        assert_eq!(ok.priority, 100);
+
+        let default_prio = parse_manifest_json(
+            r#"{"api_version": 1, "name": "minimal", "exec": "/bin/true"}"#,
+        )
+        .unwrap();
+        assert_eq!(default_prio.priority, 0);
+
+        let negative_prio = parse_manifest_json(
+            r#"{"api_version": 1, "name": "low", "exec": "/bin/true", "priority": -5}"#,
+        )
+        .unwrap();
+        assert_eq!(negative_prio.priority, -5);
+
+        let escaped = parse_manifest_json(
+            r#"{"api_version": 1, "name": "esc", "exec": "/usr\/bin\/\u0074rue"}"#,
+        )
+        .unwrap();
+        assert_eq!(escaped.exec, PathBuf::from("/usr/bin/true"));
+
+        let long_name = format!(
+            r#"{{"api_version": 1, "name": "{}", "exec": "/bin/true"}}"#,
+            "a".repeat(65)
+        );
+        let bad_cases = [
+            "",
+            "[]",
+            r#"{"api_version": 1, "name": "a", "exec": "/bin/true"} trailing"#,
+            r#"{"api_version": 2, "name": "a", "exec": "/bin/true"}"#,
+            r#"{"api_version": 0, "name": "a", "exec": "/bin/true"}"#,
+            r#"{"name": "a", "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "name": "a"}"#,
+            r#"{"api_version": 1, "name": "", "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "name": "..", "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "name": "bad/name", "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "name": "bad name", "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "name": "dup", "name": "dup2", "exec": "/bin/true"}"#,
+            r#"{"api_version": 1, "name": "f", "exec": "/bin/true", "priority": 1.5}"#,
+            r#"{"api_version": 1, "name": "f", "exec": "/bin/true", "priority": 01}"#,
+            r#"{"api_version": 1, "name": "nul", "exec": "/bin/\u0000evil"}"#,
+            long_name.as_str(),
+        ];
+        for bad in bad_cases {
+            assert!(
+                parse_manifest_json(bad).is_err(),
+                "expected invalid manifest to fail: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_cli_and_env_precedence() {
+        let root = TempTestDir::new("precedence");
+        let bin_dir = root.path().join("bin");
+        let manifests_dir = root.path().join("manifests");
+        let fallback_dir = root.path().join("fallback");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&manifests_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let cli_worker = bin_dir.join("cli-worker");
+        let env_metal = bin_dir.join("env-metal-worker");
+        let env_vk = bin_dir.join("env-vk-worker");
+        let plugin_worker = bin_dir.join("plugin-worker");
+        let default_vk = fallback_dir.join("kido-vk-worker");
+        let non_exec = bin_dir.join("non-exec");
+
+        for p in [&cli_worker, &env_metal, &env_vk, &plugin_worker, &default_vk] {
+            write_script(p, "#!/bin/sh\nexit 0\n", 0o755);
+        }
+        write_script(&non_exec, "#!/bin/sh\nexit 0\n", 0o644);
+        write_manifest(
+            &manifests_dir.join("10-plugin.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"plugin","exec":"{}","priority":100}}"#,
+                json_escape_path(&plugin_worker)
+            ),
+            0o644,
+        );
+
+        let mdirs = vec![manifests_dir.clone()];
+        let fdirs = vec![fallback_dir.clone()];
+
+        // CLI --gpu-worker beats KIDO_METAL_WORKER, KIDO_VK_WORKER, and plugins.
+        let sel = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: Some(("--gpu-worker", &cli_worker)),
+            env_metal_worker: Some(env_metal.to_str().unwrap()),
+            env_vk_worker: Some(env_vk.to_str().unwrap()),
+            manifest_dirs: &mdirs,
+            fallback_dirs: &fdirs,
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert_eq!(
+            sel,
+            WorkerSelection::Explicit {
+                path: cli_worker.clone(),
+                source: "--gpu-worker",
+            }
+        );
+
+        // CLI --vk-worker alias works and reports --vk-worker on invalid file.
+        let err = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: Some(("--vk-worker", &non_exec)),
+            env_metal_worker: Some(env_metal.to_str().unwrap()),
+            env_vk_worker: None,
+            manifest_dirs: &mdirs,
+            fallback_dirs: &fdirs,
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap_err();
+        assert!(err.contains("--vk-worker"));
+
+        // KIDO_METAL_WORKER beats KIDO_VK_WORKER and plugins.
+        let sel = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: Some(env_metal.to_str().unwrap()),
+            env_vk_worker: Some(env_vk.to_str().unwrap()),
+            manifest_dirs: &mdirs,
+            fallback_dirs: &fdirs,
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert_eq!(
+            sel,
+            WorkerSelection::Explicit {
+                path: env_metal.clone(),
+                source: "KIDO_METAL_WORKER",
+            }
+        );
+
+        // Empty KIDO_METAL_WORKER falls through to KIDO_VK_WORKER.
+        let sel = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: Some(""),
+            env_vk_worker: Some(env_vk.to_str().unwrap()),
+            manifest_dirs: &mdirs,
+            fallback_dirs: &fdirs,
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert_eq!(
+            sel,
+            WorkerSelection::Explicit {
+                path: env_vk.clone(),
+                source: "KIDO_VK_WORKER",
+            }
+        );
+
+        // Non-executable KIDO_METAL_WORKER fails cleanly without silent fallback.
+        let err = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: Some(non_exec.to_str().unwrap()),
+            env_vk_worker: Some(env_vk.to_str().unwrap()),
+            manifest_dirs: &mdirs,
+            fallback_dirs: &fdirs,
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap_err();
+        assert!(err.contains("KIDO_METAL_WORKER"));
+    }
+
+    #[test]
+    fn manifest_discovery_overrides_sorts_and_hardens_security() {
+        let root = TempTestDir::new("discovery");
+        let bin_dir = root.path().join("bin");
+        let high_dir = root.path().join("etc");
+        let low_dir = root.path().join("usr_share");
+        let unsticky_dir = root.path().join("unsticky");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&high_dir).unwrap();
+        std::fs::create_dir_all(&low_dir).unwrap();
+        std::fs::create_dir_all(&unsticky_dir).unwrap();
+        std::fs::set_permissions(&unsticky_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let worker_override = bin_dir.join("worker-override");
+        let worker_orig = bin_dir.join("worker-orig");
+        let worker_alpha = bin_dir.join("worker-alpha");
+        let worker_beta = bin_dir.join("worker-beta");
+        let worker_non_exec = bin_dir.join("worker-non-exec");
+        let worker_world_writable = bin_dir.join("worker-world-writable");
+        let worker_in_unsticky = unsticky_dir.join("worker-unsticky");
+        let exec_subdir = bin_dir.join("exec-is-dir");
+        std::fs::create_dir_all(&exec_subdir).unwrap();
+
+        for p in [
+            &worker_override,
+            &worker_orig,
+            &worker_alpha,
+            &worker_beta,
+            &worker_in_unsticky,
+        ] {
+            write_script(p, "#!/bin/sh\nexit 0\n", 0o755);
+        }
+        write_script(&worker_non_exec, "#!/bin/sh\nexit 0\n", 0o644);
+        write_script(&worker_world_writable, "#!/bin/sh\nexit 0\n", 0o777);
+
+        // Higher-precedence dir overrides same name "shared-worker".
+        write_manifest(
+            &high_dir.join("50-shared.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"shared-worker","exec":"{}","priority":50}}"#,
+                json_escape_path(&worker_override)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &low_dir.join("50-shared.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"shared-worker","exec":"{}","priority":200}}"#,
+                json_escape_path(&worker_orig)
+            ),
+            0o644,
+        );
+
+        // Equal priority tie-broken lexicographically by name: alpha before beta.
+        write_manifest(
+            &low_dir.join("01-beta.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"beta","exec":"{}","priority":80}}"#,
+                json_escape_path(&worker_beta)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &low_dir.join("02-alpha.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"alpha","exec":"{}","priority":80}}"#,
+                json_escape_path(&worker_alpha)
+            ),
+            0o644,
+        );
+
+        // Non-.json file must be ignored.
+        write_manifest(
+            &high_dir.join("99-ignored.txt"),
+            &format!(
+                r#"{{"api_version":1,"name":"ignored","exec":"{}","priority":999}}"#,
+                json_escape_path(&worker_alpha)
+            ),
+            0o644,
+        );
+
+        // Broken & insecure manifests that must all be skipped without failing discovery.
+        write_manifest(&high_dir.join("bad-json.json"), "{not valid json", 0o644);
+        write_manifest(
+            &high_dir.join("bad-version.json"),
+            &format!(
+                r#"{{"api_version":99,"name":"v99","exec":"{}","priority":500}}"#,
+                json_escape_path(&worker_alpha)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &high_dir.join("bad-relative.json"),
+            r#"{"api_version":1,"name":"rel","exec":"relative/worker","priority":500}"#,
+            0o644,
+        );
+        write_manifest(
+            &high_dir.join("bad-non-exec.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"noexec","exec":"{}","priority":500}}"#,
+                json_escape_path(&worker_non_exec)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &high_dir.join("bad-dir-exec.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"direxec","exec":"{}","priority":500}}"#,
+                json_escape_path(&exec_subdir)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &high_dir.join("bad-world-writable.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"ww","exec":"{}","priority":500}}"#,
+                json_escape_path(&worker_world_writable)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &high_dir.join("bad-unsticky-parent.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"unsticky","exec":"{}","priority":500}}"#,
+                json_escape_path(&worker_in_unsticky)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &high_dir.join("bad-ww-manifest.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"wwm","exec":"{}","priority":500}}"#,
+                json_escape_path(&worker_alpha)
+            ),
+            0o666,
+        );
+        let oversized = format!(
+            r#"{{"api_version":1,"name":"big","exec":"{}","pad":"{}"}}"#,
+            json_escape_path(&worker_alpha),
+            "x".repeat((MAX_MANIFEST_BYTES as usize) + 128)
+        );
+        write_manifest(&high_dir.join("bad-oversized.json"), &oversized, 0o644);
+
+        let candidates = discover_manifest_candidates(&[high_dir, low_dir]);
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].name, "alpha");
+        assert_eq!(candidates[0].priority, 80);
+        assert_eq!(candidates[1].name, "beta");
+        assert_eq!(candidates[1].priority, 80);
+        assert_eq!(candidates[2].name, "shared-worker");
+        assert_eq!(candidates[2].priority, 50);
+        assert_eq!(candidates[2].exec, worker_override);
+    }
+
+    #[test]
+    fn probe_selects_skips_times_out_and_falls_back() {
+        let root = TempTestDir::new("probe");
+        let bin_dir = root.path().join("bin");
+        let fallback_dir = root.path().join("fallback");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let worker_ok = bin_dir.join("worker-ok");
+        let worker_fail = bin_dir.join("worker-fail");
+        let worker_hang = bin_dir.join("worker-hang");
+        let default_vk = fallback_dir.join("kido-vk-worker");
+
+        write_script(
+            &worker_ok,
+            "#!/bin/sh\nif [ \"$1\" = \"--probe\" ]; then exit 0; fi\nexit 1\n",
+            0o755,
+        );
+        write_script(
+            &worker_fail,
+            "#!/bin/sh\nexit 1\n",
+            0o755,
+        );
+        write_script(
+            &worker_hang,
+            "#!/bin/sh\nsleep 30\nexit 0\n",
+            0o755,
+        );
+        write_script(&default_vk, "#!/bin/sh\nexit 0\n", 0o755);
+
+        // Case 1: High-priority failing worker skipped, lower-priority ready worker selected.
+        let m1 = root.path().join("m1");
+        std::fs::create_dir_all(&m1).unwrap();
+        write_manifest(
+            &m1.join("10-fail.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"high-fail","exec":"{}","priority":200}}"#,
+                json_escape_path(&worker_fail)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &m1.join("20-ok.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"low-ok","exec":"{}","priority":50}}"#,
+                json_escape_path(&worker_ok)
+            ),
+            0o644,
+        );
+        let sel = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: None,
+            env_vk_worker: None,
+            manifest_dirs: &[m1],
+            fallback_dirs: std::slice::from_ref(&fallback_dir),
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert_eq!(
+            sel,
+            WorkerSelection::Plugin(MetalWorkerManifest {
+                name: "low-ok".to_string(),
+                exec: worker_ok.clone(),
+                priority: 50,
+            })
+        );
+
+        // Case 2: Hanging worker is timed out, killed promptly, and skipped to next candidate.
+        let m2 = root.path().join("m2");
+        std::fs::create_dir_all(&m2).unwrap();
+        write_manifest(
+            &m2.join("10-hang.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"high-hang","exec":"{}","priority":300}}"#,
+                json_escape_path(&worker_hang)
+            ),
+            0o644,
+        );
+        write_manifest(
+            &m2.join("20-ok.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"fallback-plugin","exec":"{}","priority":10}}"#,
+                json_escape_path(&worker_ok)
+            ),
+            0o644,
+        );
+        let start = Instant::now();
+        let sel = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: None,
+            env_vk_worker: None,
+            manifest_dirs: &[m2],
+            fallback_dirs: std::slice::from_ref(&fallback_dir),
+            probe_timeout: Duration::from_millis(200),
+        })
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging probe took too long: {elapsed:?}"
+        );
+        assert_eq!(
+            sel,
+            WorkerSelection::Plugin(MetalWorkerManifest {
+                name: "fallback-plugin".to_string(),
+                exec: worker_ok.clone(),
+                priority: 10,
+            })
+        );
+
+        // Case 3: All manifest probes fail -> falls back to built-in kido-vk-worker.
+        let m3 = root.path().join("m3");
+        std::fs::create_dir_all(&m3).unwrap();
+        write_manifest(
+            &m3.join("10-fail.json"),
+            &format!(
+                r#"{{"api_version":1,"name":"only-fail","exec":"{}","priority":100}}"#,
+                json_escape_path(&worker_fail)
+            ),
+            0o644,
+        );
+        let sel = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: None,
+            env_vk_worker: None,
+            manifest_dirs: std::slice::from_ref(&m3),
+            fallback_dirs: &[fallback_dir],
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert_eq!(sel, WorkerSelection::DefaultFallback(default_vk));
+
+        // Case 4: No ready plugins and no default worker -> clean error.
+        let err = resolve_metal_worker_with_env(&WorkerResolveEnv {
+            explicit: None,
+            env_metal_worker: None,
+            env_vk_worker: None,
+            manifest_dirs: &[m3],
+            fallback_dirs: &[],
+            probe_timeout: Duration::from_secs(1),
+        })
+        .unwrap_err();
+        assert!(err.contains("no usable Metal GPU worker found"));
     }
 }
