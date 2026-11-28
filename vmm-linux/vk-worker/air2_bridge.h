@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define KIDO_METALLIB_MAX_BYTES (32u * 1024u * 1024u)
+#define KIDO_METALLIB_MAX_BYTES (256u * 1024u * 1024u)
 #define KIDO_AIR2_LOCAL_SIZE_SPEC_ID_BASE 65536u
 #define KIDO_AIR2_MAX_SPIRV_BYTES (8u << 20)
 

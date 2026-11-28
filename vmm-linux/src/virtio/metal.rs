@@ -53,9 +53,9 @@ pub const KMTL_RESP_HDR_LEN: usize = 32;
 pub const KMTL_DEV_CFG_LEN: usize = 64;
 pub const KMTL_DEV_INFO_LEN: usize = 256;
 
-pub const KMTL_MAX_IN_PAYLOAD: usize = 64 * 1024 * 1024;
-pub const KMTL_MAX_OUT_PAYLOAD: usize = 1024 * 1024;
-pub const KMTL_MAX_INFLIGHT_BYTES: usize = 64 * 1024 * 1024;
+pub const KMTL_MAX_IN_PAYLOAD: usize = 256 * 1024 * 1024;
+pub const KMTL_MAX_OUT_PAYLOAD: usize = 8 * 1024 * 1024;
+pub const KMTL_MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_LINUX_GPU_MIB: usize = 512;
 pub const MIN_GPU_MIB: usize = 64;
 pub const MAX_GPU_MIB: usize = 131_072;

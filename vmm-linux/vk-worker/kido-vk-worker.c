@@ -60,8 +60,9 @@ extern char **environ;
 #define KMTL_DARWIN_PAGE_SIZE 16384u
 #define KMTL_MAX_LIB_SOURCE_BYTES (4u * 1024u * 1024u)
 #define KMTL_MAX_TOTAL_LIB_SOURCE_BYTES (32u * 1024u * 1024u)
-#define KMTL_MAX_TOTAL_LIB_BINARY_BYTES (64u * 1024u * 1024u)
-#define KMTL_MAX_TOTAL_FN_SPIRV_BYTES (64u * 1024u * 1024u)
+#define KMTL_MAX_TOTAL_LIB_BINARY_BYTES (512u * 1024u * 1024u)
+#define KMTL_MAX_TOTAL_FN_SPIRV_BYTES (256u * 1024u * 1024u)
+#define KMTL_MAX_FN_NAME_LEN 512u
 #define KMTL_MAX_SHM_BYTES (128ULL << 30)
 #define KMTL_COMPILE_TIMEOUT_MS 15000
 
@@ -123,7 +124,7 @@ typedef struct {
   bool active;
   uint64_t handle;
   uint32_t client_id;
-  char name[128];
+  char name[KMTL_MAX_FN_NAME_LEN + 1u];
   uint32_t *spirv;
   size_t spirv_bytes;
   uint32_t binding_mask;
@@ -1844,7 +1845,7 @@ static bool compile_metallib_sandboxed(worker_t *w,
                                        size_t err_cap) {
   memset(out, 0, sizeof(*out));
   size_t name_len = strlen(fn_name);
-  if (mlib_len == 0 || mlib_len > KIDO_METALLIB_MAX_BYTES || name_len == 0 || name_len > 127u) {
+  if (mlib_len == 0 || mlib_len > KIDO_METALLIB_MAX_BYTES || name_len == 0 || name_len > KMTL_MAX_FN_NAME_LEN) {
     snprintf(err_buf, err_cap, "invalid metallib compile request");
     return false;
   }
@@ -1925,11 +1926,11 @@ static int run_air_sandbox(int fd) {
   for (;;) {
     air_sb_req_t req;
     if (!read_full(fd, &req, sizeof(req))) break;
-    if (req.mlib_len == 0 || req.mlib_len > KIDO_METALLIB_MAX_BYTES || req.name_len == 0 || req.name_len > 127u) {
+    if (req.mlib_len == 0 || req.mlib_len > KIDO_METALLIB_MAX_BYTES || req.name_len == 0 || req.name_len > KMTL_MAX_FN_NAME_LEN) {
       break;
     }
     uint8_t *mlib = malloc(req.mlib_len);
-    char fn_name[128];
+    char fn_name[KMTL_MAX_FN_NAME_LEN + 1u];
     if (!mlib) break;
     if (!read_full(fd, mlib, req.mlib_len) || !read_full(fd, fn_name, req.name_len)) {
       free(mlib);
@@ -4166,11 +4167,11 @@ static bool handle_rpc(worker_t *w,
     struct kmtl_function_req fr;
     memcpy(&fr, in_payload, sizeof(fr));
     size_t pos = sizeof(fr);
-    if (fr.name_len == 0 || fr.name_len >= 128 || fr.name_len > in_len - pos || fr.num_constants > 256 ||
+    if (fr.name_len == 0 || fr.name_len > KMTL_MAX_FN_NAME_LEN || fr.name_len > in_len - pos || fr.num_constants > 256 ||
         memchr(in_payload + pos, 0, fr.name_len) != NULL) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "malformed function request", out_cap);
     }
-    char fn_name[128];
+    char fn_name[KMTL_MAX_FN_NAME_LEN + 1u];
     memcpy(fn_name, in_payload + pos, fr.name_len);
     fn_name[fr.name_len] = '\0';
     pos = (size_t)align_up(pos + fr.name_len, 8);

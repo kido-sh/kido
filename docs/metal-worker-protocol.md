@@ -170,7 +170,7 @@ followed by `in_len` bytes of payload:
 | --- | --- | --- | --- |
 | `0` | 1 | `frame_kind` | `0` (`KMTL_FRAME_GUEST_RPC`), `1` (`KMTL_FRAME_VMM_RESET`), or `2` (`KMTL_FRAME_GUEST_RPC_PREFLUSHED`) |
 | `1` | 40 | `req` | `struct kmtl_req_hdr` |
-| `41` | 4 | `in_len` | `uint32_t` payload byte count (`<= KMTL_MAX_IN_PAYLOAD`, 64 MiB) |
+| `41` | 4 | `in_len` | `uint32_t` payload byte count (`<= KMTL_MAX_IN_PAYLOAD`, 256 MiB) |
 | `45` | 4 | `out_cap` | `uint32_t` maximum response extra bytes accepted by VMM |
 | `49` | `in_len` | `in_payload` | Opcode-specific request payload |
 
@@ -199,7 +199,7 @@ For every request frame, the worker sends one response frame:
 Constraints:
 
 - `extra_len` MUST satisfy `extra_len <= out_cap` and
-  `extra_len <= KMTL_MAX_OUT_PAYLOAD` (1 MiB). Exceeding `out_cap` causes the
+  `extra_len <= KMTL_MAX_OUT_PAYLOAD` (8 MiB). Exceeding `out_cap` causes the
   VMM to treat the socket as corrupt and terminate the connection.
 - On EOF or socket error, the worker should tear down GPU resources and exit
   cleanly with status `0`.
