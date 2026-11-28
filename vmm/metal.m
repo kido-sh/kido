@@ -8,6 +8,7 @@
 
 #import "kmtl_proto.h"
 #import "kmtl_shm.h"
+#import "kmtl_trace.h"
 
 #import <Metal/Metal.h>
 #include <errno.h>
@@ -130,6 +131,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) uint64_t handle;
 @property (nonatomic) uint32_t clientId;
 @property (nonatomic, strong) id obj;
+@property (nonatomic, copy, nullable) NSString *debugName;
 @end
 
 @implementation KidoMetalObjEntry
@@ -137,6 +139,7 @@ API_AVAILABLE(macos(27.0))
 
 @interface KidoMetalDevice () {
   kmtl_shm_alloc_t _shmAlloc;
+  kmtl_tracer_t *_tracer;
   BOOL _loggedDriverReady;
 }
 @property (nonatomic, strong) id<MTLDevice> gpu;
@@ -266,7 +269,9 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
 
 @implementation KidoMetalDevice
 
-- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes error:(NSError **)errorOut {
+- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
+                                        tracePath:(nullable NSString *)tracePath
+                                            error:(NSError **)errorOut {
   self = [super init];
   if (!self) return nil;
 
@@ -304,6 +309,26 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
     return nil;
   }
 
+  if (tracePath.length > 0) {
+    char errBuf[256] = {0};
+    _tracer = kmtl_tracer_open(tracePath.fileSystemRepresentation,
+                               gpu.name.UTF8String ?: "Apple Silicon GPU",
+                               errBuf,
+                               sizeof(errBuf));
+    if (!_tracer) {
+      kmtl_shm_destroy(&_shmAlloc);
+      if (errorOut) {
+        NSString *msg = [NSString stringWithFormat:@"failed to open --gpu-trace %@: %s",
+                                                   tracePath, errBuf[0] ? errBuf : "unknown error"];
+        *errorOut = [NSError errorWithDomain:@"sh.kido.metal"
+                                        code:3
+                                    userInfo:@{NSLocalizedDescriptionKey : msg}];
+      }
+      return nil;
+    }
+    kido_vmm_logf("virtio-metal gpu-trace enabled: %s", tracePath.UTF8String);
+  }
+
   dispatch_queue_attr_t qattr =
       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
   _deviceQueue = dispatch_queue_create("sh.kido.vmm.metal", qattr);
@@ -323,6 +348,10 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
 }
 
 - (void)dealloc {
+  if (_tracer) {
+    kmtl_tracer_close(_tracer);
+    _tracer = NULL;
+  }
   kmtl_shm_destroy(&_shmAlloc);
 }
 
@@ -697,6 +726,10 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
       [self signalBufferReleaseGroups:slot];
     }
     [self.drainingBuffers removeAllObjects];
+    if (self->_tracer) {
+      kmtl_tracer_close(self->_tracer);
+      self->_tracer = NULL;
+    }
   });
 }
 
@@ -953,6 +986,9 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
     entry.clientId = req.client_id;
     entry.obj = [[KidoMetalQueueState alloc] initWithQueue:q];
     self.queues[@(h)] = entry;
+    if (_tracer) {
+      kmtl_tracer_register_queue(_tracer, h);
+    }
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.handle = h;
@@ -1212,6 +1248,9 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
   uint64_t sessionToken = cs.sessionToken;
   uint64_t gen = self.deviceGeneration;
   uint32_t maxExtra = maxExtraBytesForElem(elem);
+  uint64_t compileStartNs = _tracer ? kmtl_trace_now_ns() : 0;
+  uint64_t srcBytes = co.source_len;
+  uint32_t macroCount = co.num_macros;
   cs.pendingLibraries++;
   self.activeCompiles++;
   KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:cid sessionToken:sessionToken];
@@ -1228,9 +1267,14 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
                    return;
                  }
                  if (!lib) {
-                   [self failPendingElem:pe
-                                  status:KMTL_ERR_COMPILE
-                                 message:compErr.localizedDescription ?: @"shader compile failed"];
+                   NSString *msg = compErr.localizedDescription ?: @"shader compile failed";
+                   if (self->_tracer) {
+                     kmtl_tracer_record_compile(self->_tracer, "CREATE_LIBRARY_SOURCE",
+                                                "compile_library_source", NULL, cid, 0, 0,
+                                                srcBytes, macroCount, compileStartNs,
+                                                kmtl_trace_now_ns(), false, msg.UTF8String);
+                   }
+                   [self failPendingElem:pe status:KMTL_ERR_COMPILE message:msg];
                    return;
                  }
                  uint64_t h = self.nextHandle++;
@@ -1239,6 +1283,12 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
                  entry.clientId = cid;
                  entry.obj = lib;
                  self.libraries[@(h)] = entry;
+                 if (self->_tracer) {
+                   kmtl_tracer_record_compile(self->_tracer, "CREATE_LIBRARY_SOURCE",
+                                              "compile_library_source", NULL, cid, h, 0,
+                                              srcBytes, macroCount, compileStartNs,
+                                              kmtl_trace_now_ns(), true, NULL);
+                 }
                  struct kmtl_resp_hdr resp = {0};
                  resp.status = KMTL_OK;
                  resp.handle = h;
@@ -1249,7 +1299,13 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
   } @catch (NSException *ex) {
     if (cs.pendingLibraries > 0) cs.pendingLibraries--;
     if (self.activeCompiles > 0) self.activeCompiles--;
-    [self failPendingElem:pe status:KMTL_ERR_INVAL message:ex.reason ?: @"invalid compile options"];
+    NSString *msg = ex.reason ?: @"invalid compile options";
+    if (_tracer) {
+      kmtl_tracer_record_compile(_tracer, "CREATE_LIBRARY_SOURCE", "compile_library_source",
+                                 NULL, cid, 0, 0, srcBytes, macroCount, compileStartNs,
+                                 kmtl_trace_now_ns(), false, msg.UTF8String);
+    }
+    [self failPendingElem:pe status:KMTL_ERR_INVAL message:msg];
   }
 }
 
@@ -1274,16 +1330,29 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
     replyErrorNow(elem, KMTL_ERR_IO, err.localizedDescription);
     return;
   }
+  uint64_t compileStartNs = _tracer ? kmtl_trace_now_ns() : 0;
   id<MTLLibrary> lib = nil;
   @try {
     dispatch_data_t dd = dispatch_data_create(payload.bytes, payload.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     lib = [_gpu newLibraryWithData:dd error:&err];
   } @catch (NSException *ex) {
-    replyErrorNow(elem, KMTL_ERR_COMPILE, ex.reason ?: @"newLibraryWithData threw exception");
+    NSString *msg = ex.reason ?: @"newLibraryWithData threw exception";
+    if (_tracer) {
+      kmtl_tracer_record_compile(_tracer, "CREATE_LIBRARY_DATA", "load_library_metallib",
+                                 NULL, req.client_id, 0, 0, (uint64_t)payload.length, 0,
+                                 compileStartNs, kmtl_trace_now_ns(), false, msg.UTF8String);
+    }
+    replyErrorNow(elem, KMTL_ERR_COMPILE, msg);
     return;
   }
   if (!lib) {
-    replyErrorNow(elem, KMTL_ERR_COMPILE, err.localizedDescription ?: @"newLibraryWithData failed");
+    NSString *msg = err.localizedDescription ?: @"newLibraryWithData failed";
+    if (_tracer) {
+      kmtl_tracer_record_compile(_tracer, "CREATE_LIBRARY_DATA", "load_library_metallib",
+                                 NULL, req.client_id, 0, 0, (uint64_t)payload.length, 0,
+                                 compileStartNs, kmtl_trace_now_ns(), false, msg.UTF8String);
+    }
+    replyErrorNow(elem, KMTL_ERR_COMPILE, msg);
     return;
   }
   uint64_t h = self.nextHandle++;
@@ -1292,6 +1361,11 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
   entry.clientId = req.client_id;
   entry.obj = lib;
   self.libraries[@(h)] = entry;
+  if (_tracer) {
+    kmtl_tracer_record_compile(_tracer, "CREATE_LIBRARY_DATA", "load_library_metallib",
+                               NULL, req.client_id, h, 0, (uint64_t)payload.length, 0,
+                               compileStartNs, kmtl_trace_now_ns(), true, NULL);
+  }
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   resp.handle = h;
@@ -1364,6 +1438,7 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
     entry.handle = h;
     entry.clientId = req.client_id;
     entry.obj = fn;
+    if (_tracer) entry.debugName = fnName;
     self.functions[@(h)] = entry;
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
@@ -1437,6 +1512,7 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
                entry.handle = h;
                entry.clientId = cid;
                entry.obj = fn;
+               if (self->_tracer) entry.debugName = fnName;
                self.functions[@(h)] = entry;
                struct kmtl_resp_hdr resp = {0};
                resp.status = KMTL_OK;
@@ -1485,6 +1561,9 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
   uint32_t cid = req.client_id;
   uint64_t sessionToken = cs.sessionToken;
   uint64_t gen = self.deviceGeneration;
+  uint64_t fnHandle = req.handle;
+  NSString *fnName = _tracer ? (fnEntry.debugName ?: fn.name) : nil;
+  uint64_t compileStartNs = _tracer ? kmtl_trace_now_ns() : 0;
   cs.pendingPipelines++;
   self.activeCompiles++;
   KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:cid sessionToken:sessionToken];
@@ -1504,9 +1583,20 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
                                     return;
                                   }
                                   if (!pso) {
-                                    [self failPendingElem:pe
-                                                   status:KMTL_ERR_COMPILE
-                                                  message:psoErr.localizedDescription ?: @"pipeline failed"];
+                                    NSString *msg = psoErr.localizedDescription ?: @"pipeline failed";
+                                    if (self->_tracer) {
+                                      char evName[160];
+                                      if (fnName.length > 0) {
+                                        snprintf(evName, sizeof(evName), "compile_pipeline:%s", fnName.UTF8String);
+                                      } else {
+                                        snprintf(evName, sizeof(evName), "compile_pipeline");
+                                      }
+                                      kmtl_tracer_record_compile(self->_tracer, "CREATE_COMPUTE_PIPELINE",
+                                                                 evName, fnName.UTF8String, cid, 0, fnHandle,
+                                                                 0, 0, compileStartNs, kmtl_trace_now_ns(),
+                                                                 false, msg.UTF8String);
+                                    }
+                                    [self failPendingElem:pe status:KMTL_ERR_COMPILE message:msg];
                                     return;
                                   }
                                   uint64_t h = self.nextHandle++;
@@ -1514,6 +1604,19 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
                                   entry.handle = h;
                                   entry.clientId = cid;
                                   entry.obj = pso;
+                                  if (self->_tracer) {
+                                    entry.debugName = fnName;
+                                    char evName[160];
+                                    if (fnName.length > 0) {
+                                      snprintf(evName, sizeof(evName), "compile_pipeline:%s", fnName.UTF8String);
+                                    } else {
+                                      snprintf(evName, sizeof(evName), "compile_pipeline");
+                                    }
+                                    kmtl_tracer_record_compile(self->_tracer, "CREATE_COMPUTE_PIPELINE",
+                                                               evName, fnName.UTF8String, cid, h, fnHandle,
+                                                               0, 0, compileStartNs, kmtl_trace_now_ns(),
+                                                               true, NULL);
+                                  }
                                   self.pipelines[@(h)] = entry;
 
                                   struct kmtl_resp_hdr resp = {0};
@@ -1528,7 +1631,19 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
   } @catch (NSException *ex) {
     if (cs.pendingPipelines > 0) cs.pendingPipelines--;
     if (self.activeCompiles > 0) self.activeCompiles--;
-    [self failPendingElem:pe status:KMTL_ERR_INVAL message:ex.reason ?: @"pipeline descriptor invalid"];
+    NSString *msg = ex.reason ?: @"pipeline descriptor invalid";
+    if (_tracer) {
+      char evName[160];
+      if (fnName.length > 0) {
+        snprintf(evName, sizeof(evName), "compile_pipeline:%s", fnName.UTF8String);
+      } else {
+        snprintf(evName, sizeof(evName), "compile_pipeline");
+      }
+      kmtl_tracer_record_compile(_tracer, "CREATE_COMPUTE_PIPELINE", evName, fnName.UTF8String,
+                                 cid, 0, fnHandle, 0, 0, compileStartNs, kmtl_trace_now_ns(),
+                                 false, msg.UTF8String);
+    }
+    [self failPendingElem:pe status:KMTL_ERR_INVAL message:msg];
   }
 }
 
@@ -1591,6 +1706,9 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   id<MTLComputeCommandEncoder> compEnc = nil;
   id<MTLBlitCommandEncoder> blitEnc = nil;
   id<MTLComputePipelineState> currentPSO = nil;
+  kmtl_trace_cb_t *traceCB = _tracer ? calloc(1, sizeof(*traceCB)) : NULL;
+  NSString *currentPSOName = nil;
+  uint64_t currentPSOHandle = 0;
 
   const uint8_t *bytes = stream.bytes;
   size_t len = stream.length;
@@ -1625,6 +1743,8 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
                                     : MTLDispatchTypeSerial;
         compEnc = [cb computeCommandEncoderWithDispatchType:dtype];
         currentPSO = nil;
+        currentPSOName = nil;
+        currentPSOHandle = 0;
         for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
           boundBuffers[i] = nil;
           tgMemLengths[i] = 0;
@@ -1656,6 +1776,8 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
           [compEnc endEncoding];
           compEnc = nil;
           currentPSO = nil;
+          currentPSOName = nil;
+          currentPSOHandle = 0;
           for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
             boundBuffers[i] = nil;
             tgMemLengths[i] = 0;
@@ -1680,6 +1802,10 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
           break;
         }
         currentPSO = (id<MTLComputePipelineState>)pe.obj;
+        if (traceCB) {
+          currentPSOName = pe.debugName;
+          currentPSOHandle = c.pso_handle;
+        }
         [compEnc setComputePipelineState:currentPSO];
         break;
       }
@@ -1788,6 +1914,27 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         }
         [compEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)c.gx, (NSUInteger)c.gy, (NSUInteger)c.gz)
                 threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
+        if (traceCB) {
+          if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
+            kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
+            if (currentPSOName.length > 0) {
+              strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
+            } else {
+              snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+            }
+            d->mode = KMTL_DISPATCH_THREADGROUPS;
+            d->gx = c.gx;
+            d->gy = c.gy;
+            d->gz = c.gz;
+            d->tx = c.tx;
+            d->ty = c.ty;
+            d->tz = c.tz;
+            uint64_t tgTotal = 0;
+            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
+            d->tg_mem_bytes = tgTotal;
+          }
+          traceCB->dispatch_count++;
+        }
         break;
       }
 
@@ -1806,6 +1953,27 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         }
         [compEnc dispatchThreads:MTLSizeMake((NSUInteger)c.gx, (NSUInteger)c.gy, (NSUInteger)c.gz)
            threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
+        if (traceCB) {
+          if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
+            kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
+            if (currentPSOName.length > 0) {
+              strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
+            } else {
+              snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+            }
+            d->mode = KMTL_DISPATCH_THREADS;
+            d->gx = c.gx;
+            d->gy = c.gy;
+            d->gz = c.gz;
+            d->tx = c.tx;
+            d->ty = c.ty;
+            d->tz = c.tz;
+            uint64_t tgTotal = 0;
+            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
+            d->tg_mem_bytes = tgTotal;
+          }
+          traceCB->dispatch_count++;
+        }
         break;
       }
 
@@ -1827,6 +1995,27 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
                                    indirectBufferOffset:(NSUInteger)c.offset
                                   threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
         [pinnedBuffers addObject:slot];
+        if (traceCB) {
+          if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
+            kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
+            if (currentPSOName.length > 0) {
+              strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
+            } else {
+              snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+            }
+            d->mode = KMTL_DISPATCH_INDIRECT;
+            d->gx = 0;
+            d->gy = 0;
+            d->gz = 0;
+            d->tx = c.tx;
+            d->ty = c.ty;
+            d->tz = c.tz;
+            uint64_t tgTotal = 0;
+            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
+            d->tg_mem_bytes = tgTotal;
+          }
+          traceCB->dispatch_count++;
+        }
         break;
       }
 
@@ -1869,6 +2058,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
                              size:(NSUInteger)c.size];
           [pinnedBuffers addObject:src];
           [pinnedBuffers addObject:dst];
+          if (traceCB) traceCB->blit_count++;
         }
         break;
       }
@@ -1889,6 +2079,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         if (c.size > 0) {
           [blitEnc fillBuffer:dst.mtlBuffer range:NSMakeRange((NSUInteger)c.offset, (NSUInteger)c.size) value:c.value];
           [pinnedBuffers addObject:dst];
+          if (traceCB) traceCB->blit_count++;
         }
         break;
       }
@@ -1909,6 +2100,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   }
 
   if (bad) {
+    free(traceCB);
     replyErrorNow(elem, KMTL_ERR_INVAL, badReason);
     return;
   }
@@ -1919,6 +2111,12 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   dispatch_group_enter(_inFlightGroup);
 
   uint64_t seq = ++qs.submittedSeq;
+  if (traceCB) {
+    traceCB->cb_seq = seq;
+    traceCB->queue_id = req.handle;
+    traceCB->client_id = req.client_id;
+    traceCB->host_submit_ns = kmtl_trace_now_ns();
+  }
   [qs.pendingSeqs addObject:@(seq)];
   BOOL syncCompleted = (req.arg0 & KMTL_COMMIT_WAIT_COMPLETED) != 0;
   BOOL syncScheduled = !syncCompleted && ((req.arg0 & KMTL_COMMIT_WAIT_SCHEDULED) != 0);
@@ -1942,6 +2140,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   }
 
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    uint64_t hostDoneNs = traceCB ? kmtl_trace_now_ns() : 0;
     dispatch_async(self.deviceQueue, ^{
       for (KidoMetalBufferSlot *slot in pinnedBuffers) {
         if (slot.inFlightRefs > 0) slot.inFlightRefs--;
@@ -1959,6 +2158,21 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 
       BOOL ok = (done.status == MTLCommandBufferStatusCompleted);
       NSString *errMsg = ok ? nil : (done.error.localizedDescription ?: @"GPU command buffer failed");
+      if (traceCB) {
+        traceCB->host_complete_ns = hostDoneNs;
+        traceCB->gpu_start_ns = startNs;
+        traceCB->gpu_end_ns = endNs;
+        traceCB->kernel_start_ns = secondsToNsSafe(done.kernelStartTime);
+        traceCB->kernel_end_ns = secondsToNsSafe(done.kernelEndTime);
+        traceCB->ok = ok;
+        if (!ok && errMsg.length > 0) {
+          strlcpy(traceCB->error_msg, errMsg.UTF8String, sizeof(traceCB->error_msg));
+        }
+        if (self->_tracer) {
+          kmtl_tracer_record_cb(self->_tracer, traceCB);
+        }
+        free(traceCB);
+      }
       if (!ok && !syncCompleted) {
         [self recordQueueError:qs seq:seq message:errMsg];
       }

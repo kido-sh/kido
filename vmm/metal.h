@@ -18,7 +18,9 @@ void kido_vmm_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 API_AVAILABLE(macos(27.0))
 @interface KidoMetalDevice : NSObject <VZCustomVirtioDeviceConfigurationDelegate, VZCustomVirtioDeviceDelegate>
 
-- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes error:(NSError **)errorOut;
+- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
+                                        tracePath:(nullable NSString *)tracePath
+                                            error:(NSError **)errorOut;
 - (VZCustomVirtioDeviceConfiguration *)makeConfiguration;
 - (void)shutdown;
 

@@ -1553,7 +1553,7 @@ static void usage(void) {
                   "               [--forward tcp|udp:HOSTIP:HOSTPORT:GUESTIP:GUESTPORT ...]\n"
                   "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
                   "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
-                  "               [--gpu] [--gpu-memory MB]\n"
+                  "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE]\n"
                   "       kido-vmm hold-network --subnet A.B.C.D/N [--host-only] --network FILE --users FILE\n");
   exit(2);
 }
@@ -1590,7 +1590,7 @@ int main(int argc, const char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "hold-network")) return holdNetworkMain(argc - 2, argv + 2);
     NSString *kernel, *initrd, *disk, *cmdlineFile, *mac, *console, *network, *sync = @"full";
-    NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil;
+    NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil, *gpuTrace = nil;
     NSInteger cpus = 2, memoryMB = 1024;
     long long consoleMax = 2 << 20;
     BOOL useGPU = NO;
@@ -1631,6 +1631,7 @@ int main(int argc, const char **argv) {
         hasGPUMemory = YES;
         gpuMemoryMB = parsed;
       }
+      else if (!strcmp(a, "--gpu-trace")) gpuTrace = v;
       else if (!strcmp(a, "--mac")) mac = v;
       else if (!strcmp(a, "--console")) console = v;
       else if (!strcmp(a, "--console-max")) consoleMax = v.longLongValue;
@@ -1853,11 +1854,17 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "kido-vmm: --gpu-memory requires --gpu\n");
       return 2;
     }
+    if (gpuTrace && !useGPU) {
+      fprintf(stderr, "kido-vmm: --gpu-trace requires --gpu\n");
+      return 2;
+    }
     if (useGPU) {
 #if defined(__MAC_27_0)
       if (@available(macOS 27.0, *)) {
         uint64_t limitBytes = hasGPUMemory ? ((uint64_t)gpuMemoryMB << 20) : 0;
-        gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes error:&error];
+        gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes
+                                                               tracePath:gpuTrace
+                                                                   error:&error];
         if (!gMetalDevice) {
           fprintf(stderr, "kido-vmm: --gpu: %s\n", error.localizedDescription.UTF8String);
           return 1;
@@ -1869,6 +1876,7 @@ int main(int argc, const char **argv) {
       }
 #else
       (void)gpuMemoryMB;
+      (void)gpuTrace;
       fprintf(stderr, "kido-vmm: --gpu requires building with macOS 27 SDK or later\n");
       return 2;
 #endif
