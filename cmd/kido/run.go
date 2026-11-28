@@ -126,10 +126,11 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpu := fs.Bool("gpu", false, "enable Metal GPU passthrough (vz backend on macOS 27+ or kvm backend on Linux)")
 	gpuMemory := fs.String("gpu-memory", "", "GPU shared memory limit in MB, or with an m/g suffix (requires --gpu)")
 	gpuWorker := fs.String("gpu-worker", "", "path to a Metal GPU worker binary (Linux kvm backend, requires --gpu)")
+	gpuTrace := fs.String("gpu-trace", "", "write a Perfetto/Chrome Trace JSON of GPU execution to PATH (requires --gpu)")
 	pull := fs.String("pull", "missing", `pull the image before running ("missing" or "never")`)
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "memory", "m", "gpu-memory", "gpu-worker", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -169,8 +170,15 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 			return ctrFail(err)
 		}
 	}
+	tracePath := *gpuTrace
+	if tracePath != "" {
+		tracePath, err = filepath.Abs(tracePath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
-		GPUWorker: workerPath, Network: *network, CopyMounts: mounts.copyDirs}
+		GPUWorker: workerPath, GPUTrace: tracePath, Network: *network, CopyMounts: mounts.copyDirs}
 	for _, s := range ports {
 		p, err := ctrPort(s)
 		if err != nil {

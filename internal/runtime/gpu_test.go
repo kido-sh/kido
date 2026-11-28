@@ -48,6 +48,11 @@ func TestPrepareGPUValidation(t *testing.T) {
 		t.Fatalf("expected --gpu-worker requires --gpu error, got %v", err)
 	}
 
+	// --gpu-trace without --gpu must fail on any backend.
+	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPUTrace: filepath.Join(home, "trace.json")}); err == nil || !strings.Contains(err.Error(), "--gpu-trace requires --gpu") {
+		t.Fatalf("expected --gpu-trace requires --gpu error, got %v", err)
+	}
+
 	// --gpu on QEMU must fail cleanly.
 	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true}); err == nil || !strings.Contains(err.Error(), "vz backend") {
 		t.Fatalf("expected backend error on qemu, got %v", err)
@@ -80,22 +85,26 @@ func TestPrepareGPUValidation(t *testing.T) {
 				t.Fatalf("expected range error for GPUMemoryMB=%d, got %v", badMem, err)
 			}
 		}
-		info, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: 2048})
+		if _, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUTrace: filepath.Join(home, "no-such-dir", "trace.json")}); err == nil || !strings.Contains(err.Error(), "parent directory") {
+			t.Fatalf("expected missing parent dir error for GPUTrace, got %v", err)
+		}
+		traceOut := filepath.Join(home, "gpu-trace.json")
+		info, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: 2048, GPUTrace: traceOut})
 		if err != nil {
 			t.Fatalf("prepare valid --gpu failed: %v", err)
 		}
-		if !info.GPU || info.GPUMemoryMB != 2048 {
+		if !info.GPU || info.GPUMemoryMB != 2048 || info.GPUTrace != traceOut {
 			t.Fatalf("unexpected info GPU fields: %+v", info)
 		}
 		c := info.container()
-		if !c.GPU || c.GPUMemoryMB != 2048 {
+		if !c.GPU || c.GPUMemoryMB != 2048 || c.GPUTrace != traceOut {
 			t.Fatalf("container() omitted GPU fields: %+v", c)
 		}
 	}
 }
 
 func TestInfoGPUJSONRoundTrip(t *testing.T) {
-	in := Info{ID: "abc", Image: "darwin:latest", GPU: true, GPUMemoryMB: 4096, GPUWorker: "/usr/libexec/example/metal-worker"}
+	in := Info{ID: "abc", Image: "darwin:latest", GPU: true, GPUMemoryMB: 4096, GPUWorker: "/usr/libexec/example/metal-worker", GPUTrace: "/tmp/trace.json"}
 	b, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +113,7 @@ func TestInfoGPUJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !out.GPU || out.GPUMemoryMB != 4096 || out.GPUWorker != "/usr/libexec/example/metal-worker" {
+	if !out.GPU || out.GPUMemoryMB != 4096 || out.GPUWorker != "/usr/libexec/example/metal-worker" || out.GPUTrace != "/tmp/trace.json" {
 		t.Fatalf("round-trip mismatch: %+v", out)
 	}
 }

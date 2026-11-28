@@ -220,6 +220,13 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 			}
 			args = append(args, "--gpu-worker", w)
 		}
+		if info.GPUTrace != "" {
+			tracePath := info.GPUTrace
+			if abs, err := filepath.Abs(tracePath); err == nil {
+				tracePath = abs
+			}
+			args = append(args, "--gpu-trace", tracePath)
+		}
 	}
 	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
 	for _, p := range info.Ports {

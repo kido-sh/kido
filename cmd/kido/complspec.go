@@ -21,7 +21,7 @@ var ctrCompletionArgs = map[string]string{
 	"rename": "container", "restart": "container", "rm": "container", "start": "container",
 	"stop": "container", "wait": "container", "top": "container", "export": "container",
 	"create": "image", "run": "image", "rmi": "image", "tag": "image", "save": "image",
-	"push": "image", "history": "image",
+	"push": "image", "history": "image", "trace": "image",
 }
 
 // ctrCompletionSpecs is the command table as completion scripts need it, sorted by name, without

@@ -121,7 +121,7 @@ _kido() {
   case $cur in -*) COMPREPLY=($(compgen -W "$opts" -- "$cur")); return ;; esac
   case "$cmd$sub" in
   completion) COMPREPLY=($(compgen -W 'bash zsh fish' -- "$cur")); return ;;
-  run|create|exec|containerrun|containercreate|containerexec) [ $npos -ge 1 ] && return ;;
+  run|create|exec|trace|containerrun|containercreate|containerexec) [ $npos -ge 1 ] && return ;;
   esac
   local names=
   case $args in container|both|snapshot_or_container) names=$("$kido" ps -a --format '{{.Names}}' 2>/dev/null) ;; esac

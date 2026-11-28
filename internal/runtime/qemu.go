@@ -81,6 +81,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.GPUWorker != "" && !opts.GPU {
 		return nil, errors.New("--gpu-worker requires --gpu")
 	}
+	if opts.GPUTrace != "" && !opts.GPU {
+		return nil, errors.New("--gpu-trace requires --gpu")
+	}
 	if opts.GPU {
 		if r.Backend != backendVZ && r.Backend != backendKVM {
 			return nil, errors.New("--gpu requires the vz backend on macOS 27+ or the kvm backend on Linux")
@@ -93,6 +96,21 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		}
 		if opts.GPUMemoryMB != 0 && (opts.GPUMemoryMB < 64 || opts.GPUMemoryMB > 131072) {
 			return nil, fmt.Errorf("--gpu-memory %d: must be between 64 and 131072 MB", opts.GPUMemoryMB)
+		}
+		if opts.GPUTrace != "" {
+			absTrace, err := filepath.Abs(opts.GPUTrace)
+			if err != nil {
+				return nil, fmt.Errorf("--gpu-trace %q: %w", opts.GPUTrace, err)
+			}
+			if st, err := os.Stat(absTrace); err == nil && st.IsDir() {
+				return nil, fmt.Errorf("--gpu-trace %q is a directory", opts.GPUTrace)
+			}
+			parent := filepath.Dir(absTrace)
+			pst, err := os.Stat(parent)
+			if err != nil || !pst.IsDir() {
+				return nil, fmt.Errorf("--gpu-trace parent directory %q does not exist", parent)
+			}
+			opts.GPUTrace = absTrace
 		}
 	}
 	if opts.Network == "default" || opts.Network == "bridge" {
@@ -135,6 +153,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.GPU = opts.GPU
 		info.GPUMemoryMB = opts.GPUMemoryMB
 		info.GPUWorker = opts.GPUWorker
+		info.GPUTrace = opts.GPUTrace
 		info.Labels = opts.Labels
 		info.Backend = r.Backend
 		if info.Backend != backendVZ || info.Network == "" {
@@ -587,7 +606,7 @@ func killQEMU(info *Info) error {
 	if !processAlive(info.PID, info.PIDStart) {
 		return nil
 	}
-	if info.Backend == backendVZ {
+	if info.Backend == backendVZ || info.Backend == backendKVM {
 		if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("terminate vmm %d: %w", info.PID, err)
 		}

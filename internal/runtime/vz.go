@@ -352,6 +352,13 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		if info.GPUMemoryMB > 0 {
 			args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
 		}
+		if info.GPUTrace != "" {
+			tracePath := info.GPUTrace
+			if abs, err := filepath.Abs(tracePath); err == nil {
+				tracePath = abs
+			}
+			args = append(args, "--gpu-trace", tracePath)
+		}
 	}
 	args = append(args, margs...)
 	vmm := VMMPath()
