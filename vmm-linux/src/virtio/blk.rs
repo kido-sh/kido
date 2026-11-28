@@ -2,11 +2,14 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_BLK;
+use crate::virtio::cow::{
+    BackingChain, Cow2Disk, CowError, IsolationProfile, MemCowConfig, MemCowDisk, COW2_MAGIC,
+};
 use crate::virtio::queue::{DescriptorChain, QueueError, VirtQueue};
 use crate::virtio::{QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1};
 
@@ -491,6 +494,53 @@ impl Drop for CowDisk {
 enum DiskBackend {
     Raw(File),
     Cow(Mutex<CowDisk>),
+    Cow2(Box<Mutex<Cow2Disk>>),
+    MemCow(Box<Mutex<MemCowDisk>>),
+}
+
+pub struct VirtioBlkAdapter(pub Arc<VirtioBlk>);
+
+impl VirtioDevice for VirtioBlkAdapter {
+    fn pci_device_id(&self) -> u16 {
+        self.0.pci_device_id()
+    }
+
+    fn pci_subsystem_id(&self) -> u16 {
+        self.0.pci_subsystem_id()
+    }
+
+    fn pci_class_code(&self) -> u32 {
+        self.0.pci_class_code()
+    }
+
+    fn features(&self) -> u64 {
+        self.0.features()
+    }
+
+    fn queue_max_sizes(&self) -> &[u16] {
+        self.0.queue_max_sizes()
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        self.0.read_config(offset, data);
+    }
+
+    fn process_queue(
+        &self,
+        queue_index: u16,
+        queue: &mut VirtQueue,
+        mem: &GuestMemory,
+    ) -> QueueOutcome {
+        self.0.process_queue(queue_index, queue, mem)
+    }
+
+    fn reset(&self) {
+        self.0.reset();
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
 }
 
 pub struct VirtioBlk {
@@ -527,6 +577,7 @@ impl VirtioBlk {
         ))
     }
 
+    #[cfg(test)]
     pub fn open_cow(
         base_path: &Path,
         overlay_path: &Path,
@@ -534,7 +585,70 @@ impl VirtioBlk {
         sync_mode: DiskSyncMode,
         index: usize,
     ) -> Result<Self, String> {
-        let cow = CowDisk::open(base_path, overlay_path, read_only)?;
+        Self::open_cow_with_options(
+            Some(base_path),
+            overlay_path,
+            &[],
+            None,
+            read_only,
+            sync_mode,
+            IsolationProfile::Standard,
+            index,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cow_with_options(
+        base_path: Option<&Path>,
+        overlay_path: &Path,
+        ro_layers: &[PathBuf],
+        cow_store: Option<&Path>,
+        read_only: bool,
+        sync_mode: DiskSyncMode,
+        isolation: IsolationProfile,
+        index: usize,
+    ) -> Result<Self, String> {
+        // Peek magic safely without following symlinks to dispatch KIDOCOW2 vs KIDOCOW1.
+        let (probe, probe_len) = open_regular_nofollow(overlay_path, false, "disk overlay")?;
+        if probe_len < 8 {
+            return Err(format!(
+                "disk overlay '{}' too small ({probe_len} bytes)",
+                overlay_path.display()
+            ));
+        }
+        let mut magic = [0u8; 8];
+        read_exact_at_retry(&probe, 0, &mut magic)
+            .map_err(|_| format!("read CoW magic '{}'", overlay_path.display()))?;
+        drop(probe);
+
+        if magic == COW2_MAGIC {
+            let cow2 = if let Some(store_dir) = cow_store {
+                Cow2Disk::open_from_store(overlay_path, store_dir, read_only, isolation)?
+            } else {
+                let base = base_path.ok_or_else(|| {
+                    "KIDOCOW2 overlay requires --disk-base or --cow-store".to_string()
+                })?;
+                let chain = BackingChain::open_explicit(base, ro_layers, isolation, 1)?;
+                Cow2Disk::open_with_chain(overlay_path, chain, read_only)?
+            };
+            let disk_bytes = cow2.disk_bytes();
+            return Ok(Self::from_backend(
+                DiskBackend::Cow2(Box::new(Mutex::new(cow2))),
+                disk_bytes,
+                read_only,
+                sync_mode,
+                index,
+            ));
+        }
+
+        if !ro_layers.is_empty() || cow_store.is_some() {
+            return Err(format!(
+                "disk overlay '{}' is not KIDOCOW2 (multi-layer chains require KIDOCOW2)",
+                overlay_path.display()
+            ));
+        }
+        let base = base_path.ok_or_else(|| "KIDOCOW1 overlay requires --disk-base".to_string())?;
+        let cow = CowDisk::open(base, overlay_path, read_only)?;
         let disk_bytes = cow.disk_bytes;
         Ok(Self::from_backend(
             DiskBackend::Cow(Mutex::new(cow)),
@@ -543,6 +657,38 @@ impl VirtioBlk {
             sync_mode,
             index,
         ))
+    }
+
+    pub fn open_ephemeral(
+        base_path: &Path,
+        ro_layers: &[PathBuf],
+        read_only: bool,
+        sync_mode: DiskSyncMode,
+        mem_cfg: MemCowConfig,
+        index: usize,
+    ) -> Result<Self, String> {
+        let chain = BackingChain::open_explicit(base_path, ro_layers, mem_cfg.isolation, 0)?;
+        let mem_cow = MemCowDisk::new(chain, read_only, mem_cfg);
+        let disk_bytes = mem_cow.disk_bytes();
+        Ok(Self::from_backend(
+            DiskBackend::MemCow(Box::new(Mutex::new(mem_cow))),
+            disk_bytes,
+            read_only,
+            sync_mode,
+            index,
+        ))
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        matches!(self.backend, DiskBackend::MemCow(_))
+    }
+
+    /// Promotes an ephemeral `MemCowDisk` overlay into an immutable `KIDOCOW2` layer file.
+    pub fn promote_to_cow2(&self, dst_path: &Path) -> Result<u64, String> {
+        match &self.backend {
+            DiskBackend::MemCow(mem_cow) => mem_cow.lock().unwrap().promote_to_cow2(dst_path),
+            _ => Err("disk promotion is only applicable to ephemeral in-memory disks".to_string()),
+        }
     }
 
     fn from_backend(
@@ -650,6 +796,16 @@ impl VirtioBlk {
                     .unwrap()
                     .read_into_guest(file_off, d.addr, d.len as usize, mem)
                     .is_ok(),
+                DiskBackend::Cow2(cow2) => cow2
+                    .lock()
+                    .unwrap()
+                    .read_into_guest(file_off, d.addr, d.len as usize, mem)
+                    .is_ok(),
+                DiskBackend::MemCow(mcow) => mcow
+                    .lock()
+                    .unwrap()
+                    .read_into_guest(file_off, d.addr, d.len as usize, mem)
+                    .is_ok(),
             };
             if !ok {
                 return (VIRTIO_BLK_S_IOERR, written);
@@ -692,6 +848,16 @@ impl VirtioBlk {
                     .unwrap()
                     .write_from_guest(file_off, d.addr, d.len as usize, mem)
                     .is_ok(),
+                DiskBackend::Cow2(cow2) => cow2
+                    .lock()
+                    .unwrap()
+                    .write_from_guest(file_off, d.addr, d.len as usize, mem)
+                    .is_ok(),
+                DiskBackend::MemCow(mcow) => mcow
+                    .lock()
+                    .unwrap()
+                    .write_from_guest(file_off, d.addr, d.len as usize, mem)
+                    .is_ok(),
             };
             if !ok {
                 return (VIRTIO_BLK_S_IOERR, 0);
@@ -709,6 +875,8 @@ impl VirtioBlk {
         let ok = match &self.backend {
             DiskBackend::Raw(file) => !sync || sync_data_retry(file).is_ok(),
             DiskBackend::Cow(cow) => cow.lock().unwrap().flush(sync).is_ok(),
+            DiskBackend::Cow2(cow2) => cow2.lock().unwrap().flush(sync).is_ok(),
+            DiskBackend::MemCow(_) => true,
         };
         if ok {
             (VIRTIO_BLK_S_OK, 0)
@@ -786,6 +954,22 @@ impl VirtioBlk {
                     let res = match &self.backend {
                         DiskBackend::Raw(file) => punch_hole_range(file, off, bytes),
                         DiskBackend::Cow(cow) => cow.lock().unwrap().discard_range(off, bytes),
+                        DiskBackend::Cow2(cow2) => cow2
+                            .lock()
+                            .unwrap()
+                            .discard_range(off, bytes)
+                            .map_err(|e| match e {
+                                CowError::Unsupported => DiscardErr::Unsupported,
+                                _ => DiscardErr::Io,
+                            }),
+                        DiskBackend::MemCow(mcow) => mcow
+                            .lock()
+                            .unwrap()
+                            .discard_range(off, bytes)
+                            .map_err(|e| match e {
+                                CowError::Unsupported => DiscardErr::Unsupported,
+                                _ => DiscardErr::Io,
+                            }),
                     };
                     match res {
                         Ok(()) => {}
@@ -880,6 +1064,10 @@ impl VirtioDevice for VirtioBlk {
             DiskBackend::Cow(cow) => {
                 let _ = cow.lock().unwrap().flush(sync);
             }
+            DiskBackend::Cow2(cow2) => {
+                let _ = cow2.lock().unwrap().flush(sync);
+            }
+            DiskBackend::MemCow(_) => {}
         }
     }
 }

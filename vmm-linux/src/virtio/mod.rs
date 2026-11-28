@@ -1,10 +1,12 @@
 pub mod blk;
+pub mod cow;
 pub mod fs;
 pub mod metal;
 pub mod metal_trace;
 pub mod net;
 pub mod pci;
 pub mod queue;
+pub mod rng;
 
 use crate::memory::GuestMemory;
 use crate::virtio::queue::VirtQueue;
