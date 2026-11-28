@@ -201,7 +201,61 @@ pub struct Pl011 {
     irq: IrqLine,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pl011Snapshot {
+    pub rx_fifo: Vec<u8>,
+    pub rsr: u32,
+    pub ilpr: u32,
+    pub ibrd: u32,
+    pub fbrd: u32,
+    pub lcr_h: u32,
+    pub cr: u32,
+    pub ifls: u32,
+    pub imsc: u32,
+    pub ris: u32,
+    pub dmacr: u32,
+}
+
 impl Pl011 {
+    pub fn snapshot(&self) -> Pl011Snapshot {
+        let s = self.state.lock().unwrap();
+        Pl011Snapshot {
+            rx_fifo: s.rx_fifo.iter().copied().collect(),
+            rsr: s.rsr,
+            ilpr: s.ilpr,
+            ibrd: s.ibrd,
+            fbrd: s.fbrd,
+            lcr_h: s.lcr_h,
+            cr: s.cr,
+            ifls: s.ifls,
+            imsc: s.imsc,
+            ris: s.ris,
+            dmacr: s.dmacr,
+        }
+    }
+
+    pub fn restore(&self, snap: &Pl011Snapshot) -> Result<(), String> {
+        if snap.rx_fifo.len() > RX_FIFO_CAP {
+            return Err(format!(
+                "pl011 rx_fifo length {} exceeds cap {RX_FIFO_CAP}",
+                snap.rx_fifo.len()
+            ));
+        }
+        let mut s = self.state.lock().unwrap();
+        s.rx_fifo.clear();
+        s.rx_fifo.extend(snap.rx_fifo.iter().copied());
+        s.rsr = snap.rsr & 0xf;
+        s.ilpr = snap.ilpr & 0xff;
+        s.ibrd = snap.ibrd & 0xffff;
+        s.fbrd = snap.fbrd & 0x3f;
+        s.lcr_h = snap.lcr_h & 0xff;
+        s.cr = snap.cr & 0xffff;
+        s.ifls = snap.ifls & 0x3f;
+        s.imsc = snap.imsc & 0x7ff;
+        s.ris = snap.ris & 0x7ff;
+        s.dmacr = snap.dmacr & 0x7;
+        Ok(())
+    }
     pub fn new(sink: ConsoleSink, irq: IrqLine) -> Self {
         Self {
             state: Mutex::new(Pl011State {

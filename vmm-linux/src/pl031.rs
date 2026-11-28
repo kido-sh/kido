@@ -25,7 +25,38 @@ pub struct Pl031 {
     state: Mutex<Pl031State>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pl031Snapshot {
+    pub mr: u32,
+    pub lr: u32,
+    pub cr: u32,
+    pub imsc: u32,
+    pub ris: u32,
+}
+
 impl Pl031 {
+    pub fn snapshot(&self) -> Pl031Snapshot {
+        let s = self.state.lock().unwrap();
+        Pl031Snapshot {
+            mr: s.mr,
+            lr: s.lr,
+            cr: s.cr,
+            imsc: s.imsc,
+            ris: s.ris,
+        }
+    }
+
+    /// Restores PL031 control/match/load/mask/status registers and resets
+    /// `offset_secs` to 0 so `RTCDR` immediately tracks the live host wall clock.
+    pub fn restore(&self, snap: &Pl031Snapshot) {
+        let mut s = self.state.lock().unwrap();
+        s.offset_secs = 0;
+        s.mr = snap.mr;
+        s.lr = snap.lr;
+        s.cr = snap.cr & 1;
+        s.imsc = snap.imsc & 1;
+        s.ris = snap.ris & 1;
+    }
     pub fn new() -> Self {
         Self {
             state: Mutex::new(Pl031State {

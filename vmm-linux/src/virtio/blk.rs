@@ -577,6 +577,10 @@ impl VirtioBlk {
         }
     }
 
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk_bytes
+    }
+
     #[cfg(test)]
     pub fn capacity_sectors(&self) -> u64 {
         self.disk_bytes / SECTOR_SIZE

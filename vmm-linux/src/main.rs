@@ -15,6 +15,7 @@ mod notify;
 mod pci;
 mod pl011;
 mod pl031;
+mod snapshot;
 mod virtio;
 
 use std::fs::{self, OpenOptions};
@@ -39,8 +40,10 @@ struct DiskSpec {
 
 #[derive(Debug, Clone)]
 struct CliConfig {
-    kernel: PathBuf,
-    initrd: PathBuf,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    restore: Option<PathBuf>,
+    control_sock: Option<PathBuf>,
     root_disk: Option<PathBuf>,
     root_disk_base: Option<PathBuf>,
     extra_disks: Vec<DiskSpec>,
@@ -74,11 +77,12 @@ fn default_linux_gpu_mib(memory_mib: usize) -> usize {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: kido-vmm --kernel PATH --initrd PATH [--disk PATH [--disk-base PATH]] \
-         [--extra-disk PATH] [--extra-disk-ro PATH] [--share NAME=DIR] [--share-ro NAME=DIR] \
-         [--notify-fd N --watch DIR ...] [--memory MIB] [--cpus N] \
-         [--boot-args STR | --cmdline-file PATH] [--console-log PATH | --console PATH] \
-         [--console-max BYTES] [--pin-cpus LIST] [--state-file PATH] [--disk-sync full|none] \
+        "usage: kido-vmm (--kernel PATH --initrd PATH | --restore SNAPSHOT_DIR) \
+         [--disk PATH [--disk-base PATH]] [--extra-disk PATH] [--extra-disk-ro PATH] \
+         [--share NAME=DIR] [--share-ro NAME=DIR] [--notify-fd N --watch DIR ...] \
+         [--memory MIB] [--cpus N] [--boot-args STR | --cmdline-file PATH] \
+         [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
+         [--state-file PATH] [--control-sock PATH] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
          [--restrict] [--gpu] [--gpu-memory MIB] [--vk-worker PATH] [--version]"
     );
@@ -91,6 +95,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
 
     let mut kernel: Option<PathBuf> = None;
     let mut initrd: Option<PathBuf> = None;
+    let mut restore: Option<PathBuf> = None;
+    let mut control_sock: Option<PathBuf> = None;
     let mut root_disk: Option<PathBuf> = None;
     let mut root_disk_base: Option<PathBuf> = None;
     let mut extra_disks: Vec<DiskSpec> = Vec::new();
@@ -128,6 +134,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         match flag.as_str() {
             "--kernel" => kernel = Some(PathBuf::from(val)),
             "--initrd" => initrd = Some(PathBuf::from(val)),
+            "--restore" => restore = Some(PathBuf::from(val)),
+            "--control-sock" => control_sock = Some(PathBuf::from(val)),
             "--disk" => root_disk = Some(PathBuf::from(val)),
             "--disk-base" => root_disk_base = Some(PathBuf::from(val)),
             "--extra-disk" => extra_disks.push(DiskSpec {
@@ -199,8 +207,21 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         }
     }
 
-    let kernel = kernel.ok_or_else(|| "--kernel is required".to_string())?;
-    let initrd = initrd.ok_or_else(|| "--initrd is required".to_string())?;
+    if restore.is_some() {
+        if gpu || !shares.is_empty() || notify_fd.is_some() || !watch_paths.is_empty() {
+            return Err(
+                "--restore cannot be combined with --gpu, --share, --notify-fd, or --watch"
+                    .to_string(),
+            );
+        }
+    } else {
+        if kernel.is_none() {
+            return Err("--kernel is required".to_string());
+        }
+        if initrd.is_none() {
+            return Err("--initrd is required".to_string());
+        }
+    }
     if cpus == 0 || cpus > 32 {
         return Err(format!("--cpus {cpus} out of range 1..=32"));
     }
@@ -247,6 +268,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     Ok(CliConfig {
         kernel,
         initrd,
+        restore,
+        control_sock,
         root_disk,
         root_disk_base,
         extra_disks,
@@ -346,7 +369,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig, PL011_SPI,
     };
     use crate::irq::SpiMux;
-    use crate::kvm::{setup_control_signalfd, KvmVm};
+    use crate::kvm::{setup_control_signalfd, KvmVm, SnapshotContext};
     use crate::memory::{GuestMemory, RAM_BASE};
     use crate::mmio::MmioBus;
     use crate::net::NetEngine;
@@ -354,6 +377,9 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     use crate::pci::{pci_intx_spi, PciBus, ShmBarConfig};
     use crate::pl011::{ConsoleSink, Pl011};
     use crate::pl031::Pl031;
+    use crate::snapshot::{
+        current_host_page_size, VmSnapshot, RAM_FILE_NAME, STATE_FILE_NAME,
+    };
     use crate::virtio::blk::VirtioBlk;
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
     use crate::virtio::metal::{VirtioMetal, VirtioMetalAdapter};
@@ -382,66 +408,119 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     };
 
     write_state(cfg.state_file.as_deref(), "starting");
-    let mut boot_args = resolve_boot_args(&cfg)?;
-
     let sig_fd = setup_control_signalfd()?;
     let pin_cpus = resolve_and_pin_process(cfg.pin_cpus.as_deref())?;
+
+    let loaded_snap = match cfg.restore {
+        Some(ref snap_dir) => {
+            let state_path = snap_dir.join(STATE_FILE_NAME);
+            let snap = VmSnapshot::read_from_file(&state_path)?;
+            let cur_page = current_host_page_size();
+            if snap.meta.host_page_size != cur_page {
+                return Err(format!(
+                    "snapshot host page size {} does not match current host page size {cur_page}",
+                    snap.meta.host_page_size
+                ));
+            }
+            Some((snap_dir.clone(), snap))
+        }
+        None => None,
+    };
+
+    let guest_mac = loaded_snap
+        .as_ref()
+        .map(|(_, s)| s.meta.guest_mac)
+        .unwrap_or(cfg.mac);
 
     let net_channel = NetChannel::new();
     let net_engine = NetEngine::bind(
         Arc::clone(&net_channel),
-        cfg.mac,
+        guest_mac,
         &cfg.forwards,
         cfg.restrict,
     )?;
 
-    let ram_size = cfg.memory_mib * 1024 * 1024;
-    let mem = Arc::new(
-        GuestMemory::allocate(RAM_BASE, ram_size)
-            .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
-    );
+    let (mem, vm, ecam, pa_bits) = if let Some((ref snap_dir, ref snap)) = loaded_snap {
+        let ram_size = usize::try_from(snap.meta.ram_size)
+            .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
+        let ram_path = snap_dir.join(RAM_FILE_NAME);
+        let mem = Arc::new(GuestMemory::map_private_file(
+            snap.meta.ram_base,
+            &ram_path,
+            ram_size,
+        )?);
+        let vm = KvmVm::create_for_restore(
+            Arc::clone(&mem),
+            snap.meta.num_cpus as usize,
+            snap.meta.gic_version,
+        )?;
+        let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+        let ecam = ecam_layout_for_pa_bits(pa_bits);
+        if ecam.base != snap.meta.ecam_base || ecam.size != snap.meta.ecam_size {
+            return Err(format!(
+                "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
+                snap.meta.ecam_base, snap.meta.ecam_size, ecam.base, ecam.size
+            ));
+        }
+        (mem, vm, ecam, pa_bits)
+    } else {
+        let mut boot_args = resolve_boot_args(&cfg)?;
+        let ram_size = cfg.memory_mib * 1024 * 1024;
+        let mem = Arc::new(
+            GuestMemory::allocate(RAM_BASE, ram_size)
+                .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
+        );
+        let kernel = cfg
+            .kernel
+            .as_ref()
+            .ok_or_else(|| "--kernel is required".to_string())?;
+        let initrd = cfg
+            .initrd
+            .as_ref()
+            .ok_or_else(|| "--initrd is required".to_string())?;
+        let loaded = load_kernel_and_initrd(&mem, kernel, initrd)?;
 
-    let loaded = load_kernel_and_initrd(&mem, &cfg.kernel, &cfg.initrd)?;
+        let vm = KvmVm::create(Arc::clone(&mem), cfg.cpus)?;
+        let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+        let ecam = ecam_layout_for_pa_bits(pa_bits);
+        let ecam_end = ecam
+            .base
+            .checked_add(ecam.size)
+            .ok_or_else(|| "ECAM address overflow".to_string())?;
+        if mem.base() < ecam_end && mem.end() > ecam.base {
+            return Err(format!(
+                "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
+                mem.base(),
+                mem.end(),
+                ecam.base,
+                ecam_end
+            ));
+        }
 
-    let vm = KvmVm::create(Arc::clone(&mem), cfg.cpus)?;
-    let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-    let ecam = ecam_layout_for_pa_bits(pa_bits);
-    let ecam_end = ecam
-        .base
-        .checked_add(ecam.size)
-        .ok_or_else(|| "ECAM address overflow".to_string())?;
-    if mem.base() < ecam_end && mem.end() > ecam.base {
-        return Err(format!(
-            "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
-            mem.base(),
-            mem.end(),
-            ecam.base,
-            ecam_end
-        ));
-    }
+        let rng_seed = read_urandom_seed()?;
+        let mut dtb = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: ram_size as u64,
+            cpu_mpidrs: vm.mpidrs(),
+            gic_version: vm.gic_version(),
+            ecam,
+            boot_args: &boot_args,
+            initrd_start: loaded.initrd_gpa,
+            initrd_end: loaded.initrd_end,
+            rng_seed,
+        })?;
+        let fdt_res = write_fdt_to_ram(&mem, &dtb);
+        unsafe {
+            zeroize_bytes(boot_args.as_bytes_mut());
+        }
+        drop(boot_args);
+        zeroize_bytes(&mut dtb);
+        drop(dtb);
+        fdt_res?;
 
-    let rng_seed = read_urandom_seed()?;
-    let mut dtb = build_fdt(&FdtConfig {
-        ram_base: RAM_BASE,
-        ram_size: ram_size as u64,
-        cpu_mpidrs: vm.mpidrs(),
-        gic_version: vm.gic_version(),
-        ecam,
-        boot_args: &boot_args,
-        initrd_start: loaded.initrd_gpa,
-        initrd_end: loaded.initrd_end,
-        rng_seed,
-    })?;
-    let fdt_res = write_fdt_to_ram(&mem, &dtb);
-    unsafe {
-        zeroize_bytes(boot_args.as_bytes_mut());
-    }
-    drop(boot_args);
-    zeroize_bytes(&mut dtb);
-    drop(dtb);
-    fdt_res?;
-
-    vm.configure_vcpu0_boot()?;
+        vm.configure_vcpu0_boot()?;
+        (mem, vm, ecam, pa_bits)
+    };
 
     let spi_mux = SpiMux::new(vm.spi_backend());
 
@@ -454,6 +533,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     let pl031 = Arc::new(Pl031::new());
 
     let mut pci_bus = PciBus::new();
+    let mut disk_sizes: Vec<u64> = Vec::new();
 
     let mut disk_idx = 0usize;
     if let Some(ref root_path) = cfg.root_disk {
@@ -463,6 +543,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             }
             None => VirtioBlk::open(root_path, false, cfg.disk_sync, disk_idx)?,
         };
+        disk_sizes.push(blk.disk_bytes());
         disk_idx += 1;
         let spi = pci_intx_spi(1, 1);
         let vpci = Arc::new(VirtioPciDevice::new(
@@ -473,7 +554,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         pci_bus.add_virtio_device(1, vpci)?;
     }
 
-    let vnet = VirtioNet::new(cfg.mac, Arc::clone(&net_channel));
+    let vnet = VirtioNet::new(guest_mac, Arc::clone(&net_channel));
     let net_spi = pci_intx_spi(2, 1);
     let net_vpci = Arc::new(VirtioPciDevice::new(
         Box::new(vnet),
@@ -540,6 +621,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     for (i, spec) in cfg.extra_disks.iter().enumerate() {
         let dev_num = (next_slot + i) as u8;
         let blk = VirtioBlk::open(&spec.path, spec.read_only, cfg.disk_sync, disk_idx)?;
+        disk_sizes.push(blk.disk_bytes());
         disk_idx += 1;
         let spi = pci_intx_spi(dev_num, 1);
         let vpci = Arc::new(VirtioPciDevice::new(
@@ -551,9 +633,28 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     }
 
     let pci_bus = Arc::new(pci_bus);
+
+    if let Some((_, ref snap)) = loaded_snap {
+        if disk_sizes != snap.meta.disk_sizes {
+            return Err(format!(
+                "restored disk layout mismatch: snapshot {:?}, attached {:?}",
+                snap.meta.disk_sizes, disk_sizes
+            ));
+        }
+        spi_mux.restore(snap.devices.spi_sources);
+        pl011.restore(&snap.devices.pl011)?;
+        pl031.restore(&snap.devices.pl031);
+        pci_bus.restore(&snap.devices.pci)?;
+        vm.restore_state(snap)?;
+        if snap.vgic.level_spi.is_empty() {
+            spi_mux.sync_active_levels();
+        }
+    }
+    drop(loaded_snap);
+
     let mmio = Arc::new(MmioBus::new(
         Arc::clone(&pl011),
-        pl031,
+        Arc::clone(&pl031),
         Arc::clone(&pci_bus),
         ecam,
     ));
@@ -569,10 +670,24 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     let net_on_pause = Arc::clone(&net_pause);
     let net_on_resume = Arc::clone(&net_pause);
 
+    let snap_ctx = SnapshotContext {
+        control_sock: cfg.control_sock.clone(),
+        allow_snapshot: !cfg.gpu && cfg.shares.is_empty(),
+        mem: Arc::clone(&mem),
+        ecam,
+        guest_mac,
+        disk_sizes,
+        spi_mux: Arc::clone(&spi_mux),
+        pl011: Arc::clone(&pl011),
+        pl031: Arc::clone(&pl031),
+        pci_bus: Arc::clone(&pci_bus),
+    };
+
     let res = vm.run(
         mmio,
         &pin_cpus,
         &sig_fd,
+        snap_ctx,
         move || {
             net_on_pause.pause();
             pci_pause.flush_all();
@@ -684,8 +799,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(cfg.kernel, PathBuf::from("/boot/kernel"));
-        assert_eq!(cfg.initrd, PathBuf::from("/boot/initrd.cpio"));
+        assert_eq!(cfg.kernel, Some(PathBuf::from("/boot/kernel")));
+        assert_eq!(cfg.initrd, Some(PathBuf::from("/boot/initrd.cpio")));
         assert_eq!(cfg.root_disk, Some(PathBuf::from("/var/root.img")));
         assert_eq!(cfg.extra_disks.len(), 2);
         assert!(!cfg.extra_disks[0].read_only);
@@ -697,6 +812,61 @@ mod tests {
         assert_eq!(cfg.forwards[0].proto, ForwardProto::Tcp);
         assert_eq!(cfg.forwards[1].proto, ForwardProto::Udp);
         assert!(cfg.restrict);
+    }
+
+    #[test]
+    fn cli_parses_restore_and_control_sock_and_rejects_restore_with_gpu() {
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--restore",
+                "/var/snapshots/s1",
+                "--control-sock",
+                "control.sock",
+                "--disk",
+                "disk.cow",
+                "--disk-base",
+                "base.img",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cfg.restore, Some(PathBuf::from("/var/snapshots/s1")));
+        assert_eq!(cfg.control_sock, Some(PathBuf::from("control.sock")));
+        assert!(cfg.kernel.is_none());
+        assert!(cfg.initrd.is_none());
+
+        assert!(parse_args(
+            ["kido-vmm", "--restore", "/var/snapshots/s1", "--gpu"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--restore",
+                "/var/snapshots/s1",
+                "--share",
+                "m0=/tmp/rw",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--restore",
+                "/var/snapshots/s1",
+                "--watch",
+                "/tmp/rw",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
     }
 
     #[test]

@@ -50,6 +50,23 @@ impl SpiMux {
             source_id,
         }
     }
+
+    pub fn snapshot(&self) -> [u64; MAX_SPIS] {
+        *self.sources.lock().unwrap()
+    }
+
+    pub fn restore(&self, sources: [u64; MAX_SPIS]) {
+        *self.sources.lock().unwrap() = sources;
+    }
+
+    pub fn sync_active_levels(&self) {
+        let guard = self.sources.lock().unwrap();
+        for (idx, &mask) in guard.iter().enumerate() {
+            if mask != 0 {
+                self.backend.set_spi_level(idx as u32, true);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]

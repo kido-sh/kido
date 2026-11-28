@@ -7,7 +7,7 @@ use crate::pci::{
     VIRTIO_COMMON_LEN, VIRTIO_COMMON_OFF, VIRTIO_DEVICE_LEN, VIRTIO_DEVICE_OFF, VIRTIO_ISR_LEN,
     VIRTIO_ISR_OFF, VIRTIO_NOTIFY_LEN, VIRTIO_NOTIFY_MULT, VIRTIO_NOTIFY_OFF,
 };
-use crate::virtio::queue::VirtQueue;
+use crate::virtio::queue::{VirtQueue, VirtQueueSnapshot};
 use crate::virtio::{
     VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -75,7 +75,74 @@ pub struct VirtioPciDevice {
     state: Mutex<TransportState>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioPciSnapshot {
+    pub device_feature_select: u32,
+    pub driver_feature_select: u32,
+    pub driver_features: u64,
+    pub device_status: u8,
+    pub queue_select: u16,
+    pub isr_status: u8,
+    pub intx_disabled: bool,
+    pub bus_master: bool,
+    pub queues: Vec<VirtQueueSnapshot>,
+}
+
 impl VirtioPciDevice {
+    pub fn snapshot(&self) -> VirtioPciSnapshot {
+        let s = self.state.lock().unwrap();
+        VirtioPciSnapshot {
+            device_feature_select: s.device_feature_select,
+            driver_feature_select: s.driver_feature_select,
+            driver_features: s.driver_features,
+            device_status: s.device_status,
+            queue_select: s.queue_select,
+            isr_status: s.isr_status,
+            intx_disabled: s.intx_disabled,
+            bus_master: s.bus_master,
+            queues: s.queues.iter().map(VirtQueue::snapshot).collect(),
+        }
+    }
+
+    pub fn restore(&self, snap: &VirtioPciSnapshot) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        if snap.queues.len() != s.queues.len() {
+            return Err(format!(
+                "virtio device {:#x} queue count mismatch: snapshot has {}, device has {}",
+                self.device.pci_device_id(),
+                snap.queues.len(),
+                s.queues.len()
+            ));
+        }
+        if (snap.device_status & VIRTIO_STATUS_FEATURES_OK) != 0 {
+            let offered = self.device.features();
+            if (snap.driver_features & !offered) != 0 {
+                return Err(format!(
+                    "virtio device {:#x} snapshot negotiated unsupported features {:#x} (offered {:#x})",
+                    self.device.pci_device_id(),
+                    snap.driver_features,
+                    offered
+                ));
+            }
+        }
+        // Validate every queue before mutating live transport state.
+        let mut restored_queues = Vec::with_capacity(s.queues.len());
+        for (&max, qs) in self.device.queue_max_sizes().iter().zip(snap.queues.iter()) {
+            let mut q = VirtQueue::new(max);
+            q.restore(qs, &self.mem)?;
+            restored_queues.push(q);
+        }
+        s.device_feature_select = snap.device_feature_select;
+        s.driver_feature_select = snap.driver_feature_select;
+        s.driver_features = snap.driver_features;
+        s.device_status = snap.device_status;
+        s.queue_select = snap.queue_select;
+        s.isr_status = snap.isr_status & 0x3;
+        s.intx_disabled = snap.intx_disabled;
+        s.bus_master = snap.bus_master;
+        s.queues = restored_queues;
+        Ok(())
+    }
     pub fn new(device: Box<dyn VirtioDevice>, mem: Arc<GuestMemory>, irq: IrqLine) -> Self {
         let queues = device
             .queue_max_sizes()

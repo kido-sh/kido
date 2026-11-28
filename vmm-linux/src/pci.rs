@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::boot::{PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE};
-use crate::virtio::pci::VirtioPciDevice;
+use crate::virtio::pci::{VirtioPciDevice, VirtioPciSnapshot};
 
 pub const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 pub const PCI_DEVICE_VIRTIO_NET: u16 = 0x1041;
@@ -446,7 +446,103 @@ pub struct PciBus {
     slots: Vec<PciSlot>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciSlotSnapshot {
+    pub dev_num: u8,
+    pub pci_device_id: u16,
+    pub config: [u8; 256],
+    pub virtio: VirtioPciSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciBusSnapshot {
+    pub host_bridge_config: [u8; 256],
+    pub slots: Vec<PciSlotSnapshot>,
+}
+
 impl PciBus {
+    pub fn snapshot(&self) -> Result<PciBusSnapshot, String> {
+        let host_bridge_config = *self.host_bridge.config.lock().unwrap();
+        let mut slots = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            if slot.shm.is_some() {
+                return Err(format!(
+                    "cannot snapshot PCI slot {} with shared memory BAR (GPU passthrough)",
+                    slot.dev_num
+                ));
+            }
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_FS {
+                return Err(format!(
+                    "cannot snapshot PCI slot {} with live virtio-fs share",
+                    slot.dev_num
+                ));
+            }
+            let config = *slot.config.lock().unwrap();
+            slots.push(PciSlotSnapshot {
+                dev_num: slot.dev_num,
+                pci_device_id: slot.virtio.pci_device_id(),
+                config,
+                virtio: slot.virtio.snapshot(),
+            });
+        }
+        Ok(PciBusSnapshot {
+            host_bridge_config,
+            slots,
+        })
+    }
+
+    pub fn restore(&self, snap: &PciBusSnapshot) -> Result<(), String> {
+        if snap.slots.len() != self.slots.len() {
+            return Err(format!(
+                "PCI slot count mismatch: snapshot has {}, VM has {}",
+                snap.slots.len(),
+                self.slots.len()
+            ));
+        }
+        for (slot, ss) in self.slots.iter().zip(snap.slots.iter()) {
+            if slot.shm.is_some() {
+                return Err(format!(
+                    "cannot restore PCI slot {} with shared memory BAR",
+                    slot.dev_num
+                ));
+            }
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_FS {
+                return Err(format!(
+                    "cannot restore PCI slot {} with live virtio-fs share",
+                    slot.dev_num
+                ));
+            }
+            if slot.dev_num != ss.dev_num || slot.virtio.pci_device_id() != ss.pci_device_id {
+                return Err(format!(
+                    "PCI slot mismatch: snapshot slot {} dev {:#x}, VM slot {} dev {:#x}",
+                    ss.dev_num,
+                    ss.pci_device_id,
+                    slot.dev_num,
+                    slot.virtio.pci_device_id()
+                ));
+            }
+        }
+        {
+            let mut hb = self.host_bridge.config.lock().unwrap();
+            let cmd = read_le16(&snap.host_bridge_config, 0x04) & PCI_COMMAND_WRITABLE;
+            write_le16(&mut hb, 0x04, cmd);
+        }
+        for (slot, ss) in self.slots.iter().zip(snap.slots.iter()) {
+            let mut cfg = slot.config.lock().unwrap();
+            let cmd = read_le16(&ss.config, 0x04) & PCI_COMMAND_WRITABLE;
+            write_le16(&mut cfg, 0x04, cmd);
+            cfg[0x0c] = ss.config[0x0c];
+            let bar0 = read_le32(&ss.config, 0x10) & BAR0_SIZE_MASK;
+            write_le32(&mut cfg, 0x10, bar0);
+            cfg[0x3c] = ss.config[0x3c];
+            slot.update_active_bar0(&cfg);
+            let mut v_snap = ss.virtio.clone();
+            v_snap.intx_disabled = (cmd & PCI_COMMAND_INTX_DISABLE) != 0;
+            v_snap.bus_master = (cmd & PCI_COMMAND_BUS_MASTER) != 0;
+            slot.virtio.restore(&v_snap)?;
+        }
+        Ok(())
+    }
     pub fn new() -> Self {
         Self {
             host_bridge: HostBridge::new(),

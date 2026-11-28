@@ -482,6 +482,8 @@ impl NetEngine {
 
         let seed_bytes = read_urandom_seed()?;
         let random_seed = u64::from_le_bytes(seed_bytes[0..8].try_into().unwrap());
+        let ephem_start = 40000u16 + (u16::from_le_bytes([seed_bytes[8], seed_bytes[9]]) % 20000);
+        let init_ip_id = u16::from_le_bytes([seed_bytes[10], seed_bytes[11]]).max(1);
         let start_instant = StdInstant::now();
         let mut phy = VirtioPhy::new();
         let mut cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(ROUTER_MAC)));
@@ -516,13 +518,13 @@ impl NetEngine {
             udp_forwards,
             tcp_sessions: HashMap::new(),
             next_tcp_seq: 1,
-            next_ephemeral_port: 40000,
+            next_ephemeral_port: ephem_start,
             udp_inbound_by_ephem: HashMap::new(),
             udp_inbound_by_peer: HashMap::new(),
             udp_outbound_by_token: HashMap::new(),
             udp_outbound_by_key: HashMap::new(),
             next_udp_seq: 1,
-            ip_id: 1,
+            ip_id: init_ip_id,
         };
         eng.seed_guest_neighbor(GUEST_IP);
         Ok(eng)

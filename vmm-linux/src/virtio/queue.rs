@@ -60,6 +60,17 @@ pub enum QueueError {
     TotalBytesExceeded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtQueueSnapshot {
+    pub size: u16,
+    pub enabled: bool,
+    pub desc_table: u64,
+    pub avail_ring: u64,
+    pub used_ring: u64,
+    pub next_avail: u16,
+    pub next_used: u16,
+}
+
 pub struct VirtQueue {
     max_size: u16,
     size: u16,
@@ -72,6 +83,55 @@ pub struct VirtQueue {
 }
 
 impl VirtQueue {
+    pub fn snapshot(&self) -> VirtQueueSnapshot {
+        VirtQueueSnapshot {
+            size: self.size,
+            enabled: self.enabled,
+            desc_table: self.desc_table,
+            avail_ring: self.avail_ring,
+            used_ring: self.used_ring,
+            next_avail: self.next_avail,
+            next_used: self.next_used,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &VirtQueueSnapshot, mem: &GuestMemory) -> Result<(), String> {
+        if snap.size == 0 || !snap.size.is_power_of_two() || snap.size > self.max_size {
+            return Err(format!(
+                "invalid virtqueue size {} (max {})",
+                snap.size, self.max_size
+            ));
+        }
+        if snap.enabled {
+            if snap.desc_table == 0 || snap.avail_ring == 0 || snap.used_ring == 0 {
+                return Err("enabled virtqueue has zero ring GPA".to_string());
+            }
+            if (snap.desc_table & 0xf) != 0
+                || (snap.avail_ring & 0x1) != 0
+                || (snap.used_ring & 0x3) != 0
+            {
+                return Err("enabled virtqueue has misaligned ring GPA".to_string());
+            }
+            let qsz = snap.size as usize;
+            let desc_bytes = (DESC_SIZE as usize) * qsz;
+            let avail_bytes = (AVAIL_HDR_SIZE as usize) + (AVAIL_ELEM_SIZE as usize) * qsz;
+            let used_bytes = (USED_HDR_SIZE as usize) + (USED_ELEM_SIZE as usize) * qsz;
+            if mem.validate_range(snap.desc_table, desc_bytes).is_err()
+                || mem.validate_range(snap.avail_ring, avail_bytes).is_err()
+                || mem.validate_range(snap.used_ring, used_bytes).is_err()
+            {
+                return Err("enabled virtqueue ring GPA out of guest RAM bounds".to_string());
+            }
+        }
+        self.size = snap.size;
+        self.enabled = snap.enabled;
+        self.desc_table = snap.desc_table;
+        self.avail_ring = snap.avail_ring;
+        self.used_ring = snap.used_ring;
+        self.next_avail = snap.next_avail;
+        self.next_used = snap.next_used;
+        Ok(())
+    }
     pub fn new(max_size: u16) -> Self {
         Self {
             max_size,

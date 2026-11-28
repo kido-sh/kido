@@ -1,6 +1,9 @@
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64 as TestAtomicU64;
@@ -93,6 +96,174 @@ impl GuestMemory {
             ptr,
             len: size,
         })
+    }
+
+    /// Maps an existing snapshot RAM file with `MAP_PRIVATE` so unmodified
+    /// guest RAM pages are shared with hardware Copy-on-Write across forks.
+    pub fn map_private_file(base: u64, path: &Path, expected_size: usize) -> Result<Self, String> {
+        if (base & 0xfff) != 0 {
+            return Err(format!("guest memory base {base:#x} is not 4 KiB aligned"));
+        }
+        if expected_size == 0
+            || (expected_size & 0xfff) != 0
+            || base.checked_add(expected_size as u64).is_none()
+        {
+            return Err(format!(
+                "guest memory size {expected_size:#x} at {base:#x} is invalid"
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| format!("open snapshot RAM '{}': {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat snapshot RAM '{}': {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "snapshot RAM '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        if meta.len() != expected_size as u64 {
+            return Err(format!(
+                "snapshot RAM '{}' length {} does not match expected {expected_size}",
+                path.display(),
+                meta.len()
+            ));
+        }
+
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                expected_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "mmap snapshot RAM '{}' ({expected_size} bytes): {err}",
+                path.display()
+            ));
+        }
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| "mmap snapshot RAM returned null".to_string())?;
+        Ok(Self {
+            base,
+            ptr,
+            len: expected_size,
+        })
+    }
+
+    /// Saves guest RAM as a sparse file, skipping all-zero 4 KiB pages.
+    /// Caller must ensure all vCPUs and DMA writers are paused.
+    /// Returns the number of non-zero 4 KiB pages written.
+    pub fn save_sparse(&self, path: &Path) -> Result<u64, String> {
+        const PAGE: usize = 4096;
+        const MAX_BATCH: usize = 2 * 1024 * 1024;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("create snapshot RAM '{}': {e}", path.display()))?;
+
+        let cleanup = |err: String| -> String {
+            let _ = std::fs::remove_file(path);
+            err
+        };
+
+        if let Err(e) = file.set_len(self.len as u64) {
+            return Err(cleanup(format!(
+                "truncate snapshot RAM '{}' to {}: {e}",
+                path.display(),
+                self.len
+            )));
+        }
+
+        let total_pages = self.len / PAGE;
+        let base_ptr = self.ptr.as_ptr();
+        let mut nonzero_pages = 0u64;
+        let mut run_start: Option<usize> = None;
+        let mut page_idx = 0usize;
+
+        let write_run = |start_page: usize, end_page: usize| -> Result<(), String> {
+            let mut off = start_page * PAGE;
+            let end = end_page * PAGE;
+            while off < end {
+                let chunk = (end - off).min(MAX_BATCH);
+                let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), chunk) };
+                let mut written = 0usize;
+                while written < slice.len() {
+                    match file.write_at(&slice[written..], (off + written) as u64) {
+                        Ok(0) => {
+                            return Err(format!(
+                                "short write to snapshot RAM '{}' at offset {:#x}",
+                                path.display(),
+                                off + written
+                            ));
+                        }
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "write snapshot RAM '{}' at offset {:#x}: {e}",
+                                path.display(),
+                                off + written
+                            ));
+                        }
+                    }
+                }
+                off += chunk;
+            }
+            Ok(())
+        };
+
+        while page_idx < total_pages {
+            let off = page_idx * PAGE;
+            let words = unsafe {
+                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), PAGE / 8)
+            };
+            let is_zero = words.iter().all(|&w| w == 0);
+            if !is_zero {
+                nonzero_pages += 1;
+                if run_start.is_none() {
+                    run_start = Some(page_idx);
+                } else if let Some(s) = run_start {
+                    if (page_idx - s) * PAGE >= MAX_BATCH {
+                        if let Err(e) = write_run(s, page_idx) {
+                            return Err(cleanup(e));
+                        }
+                        run_start = Some(page_idx);
+                    }
+                }
+            } else if let Some(s) = run_start.take() {
+                if let Err(e) = write_run(s, page_idx) {
+                    return Err(cleanup(e));
+                }
+            }
+            page_idx += 1;
+        }
+        if let Some(s) = run_start {
+            if let Err(e) = write_run(s, total_pages) {
+                return Err(cleanup(e));
+            }
+        }
+        if let Err(e) = file.sync_all() {
+            return Err(cleanup(format!(
+                "sync snapshot RAM '{}': {e}",
+                path.display()
+            )));
+        }
+        Ok(nonzero_pages)
     }
 
     #[cfg(test)]

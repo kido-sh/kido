@@ -1,7 +1,15 @@
 #[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
 use std::mem::offset_of;
 #[cfg(target_os = "linux")]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
@@ -14,15 +22,21 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use kvm_bindings::{
     kvm_create_device, kvm_device_attr, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V2,
-    kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_regs, kvm_userspace_memory_region,
-    kvm_vcpu_init, user_pt_regs, KVM_ARM_IRQ_NUM_MASK, KVM_ARM_IRQ_TYPE_SHIFT,
-    KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
-    KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CTRL,
-    KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_REG_ARM64, KVM_REG_ARM64_SYSREG,
-    KVM_REG_ARM64_SYSREG_CRM_MASK, KVM_REG_ARM64_SYSREG_CRM_SHIFT, KVM_REG_ARM64_SYSREG_CRN_MASK,
-    KVM_REG_ARM64_SYSREG_CRN_SHIFT, KVM_REG_ARM64_SYSREG_OP0_MASK, KVM_REG_ARM64_SYSREG_OP0_SHIFT,
-    KVM_REG_ARM64_SYSREG_OP1_MASK, KVM_REG_ARM64_SYSREG_OP1_SHIFT, KVM_REG_ARM64_SYSREG_OP2_MASK,
-    KVM_REG_ARM64_SYSREG_OP2_SHIFT, KVM_REG_ARM_CORE, KVM_REG_SIZE_U64, KVM_SYSTEM_EVENT_RESET,
+    kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_mp_state, kvm_regs,
+    kvm_userspace_memory_region, kvm_vcpu_init, user_pt_regs, RegList, KVM_ARM_IRQ_NUM_MASK,
+    KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
+    KVM_DEV_ARM_VGIC_CPUID_SHIFT, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
+    KVM_DEV_ARM_VGIC_GRP_CPU_REGS, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_CTRL,
+    KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+    KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+    KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES, KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT, KVM_REG_ARM64,
+    KVM_REG_ARM64_SYSREG, KVM_REG_ARM64_SYSREG_CRM_MASK, KVM_REG_ARM64_SYSREG_CRM_SHIFT,
+    KVM_REG_ARM64_SYSREG_CRN_MASK, KVM_REG_ARM64_SYSREG_CRN_SHIFT,
+    KVM_REG_ARM64_SYSREG_OP0_MASK, KVM_REG_ARM64_SYSREG_OP0_SHIFT,
+    KVM_REG_ARM64_SYSREG_OP1_MASK, KVM_REG_ARM64_SYSREG_OP1_SHIFT,
+    KVM_REG_ARM64_SYSREG_OP2_MASK, KVM_REG_ARM64_SYSREG_OP2_SHIFT, KVM_REG_ARM_COPROC_MASK,
+    KVM_REG_ARM_CORE, KVM_REG_ARM_DEMUX, KVM_REG_ARM_FW, KVM_REG_ARM_FW_FEAT_BMAP,
+    KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT, KVM_REG_SIZE_U64, KVM_SYSTEM_EVENT_RESET,
     KVM_SYSTEM_EVENT_SHUTDOWN, KVM_VGIC_V2_ADDR_TYPE_CPU, KVM_VGIC_V2_ADDR_TYPE_DIST,
     KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
 };
@@ -32,15 +46,24 @@ use kvm_ioctls::{DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 #[cfg(target_os = "linux")]
 use crate::affinity::pin_current_thread;
 #[cfg(target_os = "linux")]
-use crate::boot::{GicVersion, FDT_GPA, GICC_BASE, GICD_BASE, GICR_BASE, KERNEL_GPA};
+use crate::boot::{EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICD_BASE, GICR_BASE, KERNEL_GPA};
 #[cfg(target_os = "linux")]
-use crate::irq::SpiBackend;
+use crate::irq::{SpiBackend, SpiMux};
 #[cfg(target_os = "linux")]
 use crate::memory::GuestMemory;
 #[cfg(target_os = "linux")]
 use crate::mmio::MmioBus;
 #[cfg(target_os = "linux")]
-use crate::pci::ShmRegionMapper;
+use crate::pci::{PciBus, ShmRegionMapper};
+#[cfg(target_os = "linux")]
+use crate::pl011::Pl011;
+#[cfg(target_os = "linux")]
+use crate::pl031::Pl031;
+#[cfg(target_os = "linux")]
+use crate::snapshot::{
+    current_host_page_size, validate_snapshot_dir, DevicesSnapshot, SnapshotMeta, VcpuReg,
+    VcpuSnapshot, VgicSnapshot, VmSnapshot, ARCH_AARCH64, RAM_FILE_NAME, STATE_FILE_NAME,
+};
 #[cfg(target_os = "linux")]
 use crate::virtio::metal::{ShmBacking, ShmDirtySync};
 
@@ -148,6 +171,38 @@ const REG_PSTATE: u64 =
 const SYSREG_MPIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 5);
 #[cfg(target_os = "linux")]
 const SYSREG_ID_AA64MMFR0_EL1: u64 = arm64_sys_reg(3, 0, 0, 7, 0);
+#[cfg(target_os = "linux")]
+const REG_TIMER_CNTVCT_EL0: u64 = arm64_sys_reg(3, 3, 14, 3, 2);
+#[cfg(target_os = "linux")]
+const REG_TIMER_CNTV_CTL_EL0: u64 = arm64_sys_reg(3, 3, 14, 3, 1);
+#[cfg(target_os = "linux")]
+const REG_TIMER_CNTV_CVAL_EL0: u64 = arm64_sys_reg(3, 3, 14, 0, 2);
+#[cfg(target_os = "linux")]
+const REG_TIMER_CNTP_CTL_EL0: u64 = arm64_sys_reg(3, 3, 14, 2, 1);
+
+#[cfg(target_os = "linux")]
+const fn vgic_v3_sysreg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+
+#[cfg(target_os = "linux")]
+const VGIC_V3_SYSREGS: &[u32] = &[
+    vgic_v3_sysreg(3, 0, 12, 12, 5), // ICC_SRE_EL1
+    vgic_v3_sysreg(3, 0, 12, 12, 4), // ICC_CTLR_EL1 (must precede BPR/AP/IGRPEN)
+    vgic_v3_sysreg(3, 0, 4, 6, 0),   // ICC_PMR_EL1
+    vgic_v3_sysreg(3, 0, 12, 8, 3),  // ICC_BPR0_EL1
+    vgic_v3_sysreg(3, 0, 12, 12, 3), // ICC_BPR1_EL1
+    vgic_v3_sysreg(3, 0, 12, 8, 4),  // ICC_AP0R0_EL1
+    vgic_v3_sysreg(3, 0, 12, 8, 5),  // ICC_AP0R1_EL1
+    vgic_v3_sysreg(3, 0, 12, 8, 6),  // ICC_AP0R2_EL1
+    vgic_v3_sysreg(3, 0, 12, 8, 7),  // ICC_AP0R3_EL1
+    vgic_v3_sysreg(3, 0, 12, 9, 0),  // ICC_AP1R0_EL1
+    vgic_v3_sysreg(3, 0, 12, 9, 1),  // ICC_AP1R1_EL1
+    vgic_v3_sysreg(3, 0, 12, 9, 2),  // ICC_AP1R2_EL1
+    vgic_v3_sysreg(3, 0, 12, 9, 3),  // ICC_AP1R3_EL1
+    vgic_v3_sysreg(3, 0, 12, 12, 6), // ICC_IGRPEN0_EL1
+    vgic_v3_sysreg(3, 0, 12, 12, 7), // ICC_IGRPEN1_EL1
+];
 
 #[cfg(target_os = "linux")]
 extern "C" fn noop_sig_handler(_sig: libc::c_int) {}
@@ -515,15 +570,32 @@ impl Drop for KvmShmMapper {
 }
 
 #[cfg(target_os = "linux")]
+pub struct SnapshotContext {
+    pub control_sock: Option<PathBuf>,
+    pub allow_snapshot: bool,
+    pub mem: Arc<GuestMemory>,
+    pub ecam: EcamLayout,
+    pub guest_mac: [u8; 6],
+    pub disk_sizes: Vec<u64>,
+    pub spi_mux: Arc<SpiMux>,
+    pub pl011: Arc<Pl011>,
+    pub pl031: Arc<Pl031>,
+    pub pci_bus: Arc<PciBus>,
+}
+
+#[cfg(target_os = "linux")]
 struct PauseState {
     paused: bool,
     parked: usize,
+    capture_epoch: u64,
+    captured: usize,
+    vcpu_snaps: Vec<Option<Result<VcpuSnapshot, String>>>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub struct KvmVm {
     vcpus: Vec<VcpuFd>,
-    _gic: DeviceFd,
+    gic: DeviceFd,
     gic_version: GicVersion,
     vm: Arc<VmFd>,
     _kvm: Kvm,
@@ -537,6 +609,23 @@ pub struct KvmVm {
 #[cfg(target_os = "linux")]
 impl KvmVm {
     pub fn create(mem: Arc<GuestMemory>, num_cpus: usize) -> Result<Self, String> {
+        Self::create_inner(mem, num_cpus, true, None)
+    }
+
+    pub fn create_for_restore(
+        mem: Arc<GuestMemory>,
+        num_cpus: usize,
+        expected_gic: GicVersion,
+    ) -> Result<Self, String> {
+        Self::create_inner(mem, num_cpus, false, Some(expected_gic))
+    }
+
+    fn create_inner(
+        mem: Arc<GuestMemory>,
+        num_cpus: usize,
+        power_off_secondaries: bool,
+        expected_gic: Option<GicVersion>,
+    ) -> Result<Self, String> {
         if num_cpus == 0 || num_cpus > 32 {
             return Err(format!("invalid vCPU count {num_cpus} (must be 1..=32)"));
         }
@@ -617,7 +706,7 @@ impl KvmVm {
                 .map_err(|e| format!("KVM_CREATE_VCPU({idx}): {e}"))?;
             let mut kvi = preferred;
             kvi.features[0] |= 1 << KVM_ARM_VCPU_PSCI_0_2;
-            if idx > 0 {
+            if power_off_secondaries && idx > 0 {
                 kvi.features[0] |= 1 << KVM_ARM_VCPU_POWER_OFF;
             }
             vcpu.vcpu_init(&kvi)
@@ -635,10 +724,17 @@ impl KvmVm {
         }
 
         let (gic, gic_version) = Self::init_vgic(&vm, num_cpus)?;
+        if let Some(want) = expected_gic {
+            if gic_version != want {
+                return Err(format!(
+                    "snapshot requires {want:?}, but host KVM created {gic_version:?}"
+                ));
+            }
+        }
 
         Ok(Self {
             vcpus,
-            _gic: gic,
+            gic,
             gic_version,
             vm,
             _kvm: kvm,
@@ -828,11 +924,40 @@ impl KvmVm {
         Ok(())
     }
 
+    pub fn restore_state(&self, snap: &VmSnapshot) -> Result<(), String> {
+        if snap.vcpus.len() != self.vcpus.len() {
+            return Err(format!(
+                "snapshot has {} vCPUs, VM has {}",
+                snap.vcpus.len(),
+                self.vcpus.len()
+            ));
+        }
+        if snap.vgic.gic_version != self.gic_version {
+            return Err(format!(
+                "snapshot GIC {:?} does not match host {:?}",
+                snap.vgic.gic_version, self.gic_version
+            ));
+        }
+        let vcpu0_timer_cnt = snap
+            .vcpus
+            .first()
+            .and_then(|v| v.regs.iter().find(|r| r.id == REG_TIMER_CNTVCT_EL0))
+            .and_then(|r| <[u8; 8]>::try_from(r.data.as_slice()).ok())
+            .map(u64::from_le_bytes);
+
+        for (idx, (vcpu, v_snap)) in self.vcpus.iter().zip(snap.vcpus.iter()).enumerate() {
+            restore_vcpu_state(vcpu, v_snap, idx, vcpu0_timer_cnt)?;
+        }
+        restore_vgic_state(&self.gic, self.gic_version, &self.mpidrs, &snap.vgic)?;
+        Ok(())
+    }
+
     pub fn run<FP, FR>(
         self,
         mmio: Arc<MmioBus>,
         pin_cpus: &[usize],
         sig_fd: &OwnedFd,
+        snap_ctx: SnapshotContext,
         on_pause: FP,
         on_resume: FR,
     ) -> Result<(), String>
@@ -842,14 +967,34 @@ impl KvmVm {
     {
         install_kick_signal_handler();
         let wake_fd = Arc::new(create_eventfd()?);
+        let ctrl_listener = match snap_ctx.control_sock {
+            Some(ref p) => Some(bind_control_socket(p)?),
+            None => None,
+        };
+        struct SockCleanup(Option<PathBuf>);
+        impl Drop for SockCleanup {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _sock_cleanup = SockCleanup(snap_ctx.control_sock.clone());
 
         let num_vcpus = self.vcpus.len();
+        let gic = self.gic;
+        let gic_version = self.gic_version;
+        let mpidrs = self.mpidrs;
+        let ipa_bits = self.ipa_bits;
         let shutdown = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let pause_sync = Arc::new((
             Mutex::new(PauseState {
                 paused: false,
                 parked: 0,
+                capture_epoch: 0,
+                captured: 0,
+                vcpu_snaps: (0..num_vcpus).map(|_| None).collect(),
             }),
             Condvar::new(),
         ));
@@ -913,6 +1058,7 @@ impl KvmVm {
                         return;
                     }
 
+                    let mut last_capture_epoch = 0u64;
                     while !t_shutdown.load(Ordering::Acquire) {
                         if t_paused.load(Ordering::Acquire) {
                             let (mu, cv) = &*t_pause_sync;
@@ -920,6 +1066,16 @@ impl KvmVm {
                             st.parked += 1;
                             cv.notify_all();
                             while st.paused && !t_shutdown.load(Ordering::Acquire) {
+                                if st.capture_epoch != last_capture_epoch {
+                                    last_capture_epoch = st.capture_epoch;
+                                    drop(st);
+                                    let cap = capture_vcpu_state(&vcpu);
+                                    st = mu.lock().unwrap();
+                                    st.vcpu_snaps[cpu_idx] = Some(cap);
+                                    st.captured += 1;
+                                    cv.notify_all();
+                                    continue;
+                                }
                                 st = cv.wait(st).unwrap();
                             }
                             st.parked = st.parked.saturating_sub(1);
@@ -1030,7 +1186,126 @@ impl KvmVm {
             }
         }
 
-        let mut fds = [
+        let mut is_paused = false;
+        let do_pause = |is_paused: &mut bool| {
+            if *is_paused {
+                return;
+            }
+            paused.store(true, Ordering::Release);
+            let (mu, cv) = &*pause_sync;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            while st.parked < *alive.0.lock().unwrap() && !shutdown.load(Ordering::Acquire) {
+                kick_all_vcpus(&tids, None);
+                let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
+                st = g;
+            }
+            drop(st);
+            if !shutdown.load(Ordering::Acquire) {
+                on_pause();
+                *is_paused = true;
+            }
+        };
+        let do_resume = |is_paused: &mut bool| {
+            if !*is_paused {
+                return;
+            }
+            if !shutdown.load(Ordering::Acquire) {
+                on_resume();
+            }
+            paused.store(false, Ordering::Release);
+            let (mu, cv) = &*pause_sync;
+            let mut st = mu.lock().unwrap();
+            st.paused = false;
+            cv.notify_all();
+            drop(st);
+            *is_paused = false;
+        };
+
+        let do_snapshot = |dir_str: &str, is_paused: bool| -> Result<(), String> {
+            if !snap_ctx.allow_snapshot {
+                return Err("cannot snapshot VM with GPU or live virtio-fs shares".to_string());
+            }
+            if !is_paused {
+                return Err("VM must be paused before snapshot".to_string());
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return Err("VM is shutting down".to_string());
+            }
+            let dir = validate_snapshot_dir(dir_str)?;
+            let expected_alive = *alive.0.lock().unwrap();
+            if expected_alive != num_vcpus {
+                return Err(format!(
+                    "expected {num_vcpus} live vCPU threads, found {expected_alive}"
+                ));
+            }
+            let vcpu_snaps = {
+                let (mu, cv) = &*pause_sync;
+                let mut st = mu.lock().unwrap();
+                st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
+                st.captured = 0;
+                for slot in &mut st.vcpu_snaps {
+                    *slot = None;
+                }
+                cv.notify_all();
+                while st.captured < num_vcpus && !shutdown.load(Ordering::Acquire) {
+                    let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
+                    st = g;
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    return Err("VM shut down during snapshot".to_string());
+                }
+                let mut out = Vec::with_capacity(num_vcpus);
+                for (idx, slot) in st.vcpu_snaps.iter_mut().enumerate() {
+                    match slot.take() {
+                        Some(Ok(v)) => out.push(v),
+                        Some(Err(e)) => return Err(format!("capture vcpu{idx}: {e}")),
+                        None => return Err(format!("missing vcpu{idx} snapshot")),
+                    }
+                }
+                out
+            };
+
+            let vgic_snap = capture_vgic_state(&gic, gic_version, &mpidrs)?;
+            let pci_snap = snap_ctx.pci_bus.snapshot()?;
+            let devices = DevicesSnapshot {
+                spi_sources: snap_ctx.spi_mux.snapshot(),
+                pl011: snap_ctx.pl011.snapshot(),
+                pl031: snap_ctx.pl031.snapshot(),
+                pci: pci_snap,
+            };
+
+            let ram_path = dir.join(RAM_FILE_NAME);
+            let state_path = dir.join(STATE_FILE_NAME);
+            let nonzero_pages = snap_ctx.mem.save_sparse(&ram_path)?;
+
+            let vm_snap = VmSnapshot {
+                meta: SnapshotMeta {
+                    arch_id: ARCH_AARCH64,
+                    gic_version,
+                    host_page_size: current_host_page_size(),
+                    ipa_bits,
+                    ecam_base: snap_ctx.ecam.base,
+                    ecam_size: snap_ctx.ecam.size,
+                    ram_base: snap_ctx.mem.base(),
+                    ram_size: snap_ctx.mem.len() as u64,
+                    ram_nonzero_pages: nonzero_pages,
+                    num_cpus: num_vcpus as u32,
+                    guest_mac: snap_ctx.guest_mac,
+                    disk_sizes: snap_ctx.disk_sizes.clone(),
+                },
+                vcpus: vcpu_snaps,
+                vgic: vgic_snap,
+                devices,
+            };
+            if let Err(e) = vm_snap.write_to_file(&state_path) {
+                let _ = std::fs::remove_file(&ram_path);
+                return Err(e);
+            }
+            Ok(())
+        };
+
+        let mut fds = vec![
             libc::pollfd {
                 fd: sig_fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -1042,8 +1317,18 @@ impl KvmVm {
                 revents: 0,
             },
         ];
+        if let Some(ref listener) = ctrl_listener {
+            fds.push(libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let err_mask = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
         loop {
+            for pfd in &mut fds {
+                pfd.revents = 0;
+            }
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error()
@@ -1066,35 +1351,8 @@ impl KvmVm {
                 let mut should_stop = false;
                 while let Some(sig) = read_signalfd_sig(sig_fd.as_raw_fd()) {
                     match sig {
-                        libc::SIGUSR1 => {
-                            paused.store(true, Ordering::Release);
-                            let (mu, cv) = &*pause_sync;
-                            let mut st = mu.lock().unwrap();
-                            st.paused = true;
-                            while st.parked < *alive.0.lock().unwrap()
-                                && !shutdown.load(Ordering::Acquire)
-                            {
-                                kick_all_vcpus(&tids, None);
-                                let (g, _) =
-                                    cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
-                                st = g;
-                            }
-                            drop(st);
-                            if !shutdown.load(Ordering::Acquire) {
-                                on_pause();
-                            }
-                        }
-                        libc::SIGUSR2 => {
-                            if !shutdown.load(Ordering::Acquire) {
-                                on_resume();
-                            }
-                            paused.store(false, Ordering::Release);
-                            let (mu, cv) = &*pause_sync;
-                            let mut st = mu.lock().unwrap();
-                            st.paused = false;
-                            cv.notify_all();
-                            drop(st);
-                        }
+                        libc::SIGUSR1 => do_pause(&mut is_paused),
+                        libc::SIGUSR2 => do_resume(&mut is_paused),
                         _ => {
                             should_stop = true;
                         }
@@ -1103,6 +1361,26 @@ impl KvmVm {
                 if should_stop {
                     shutdown.store(true, Ordering::Release);
                     break;
+                }
+            }
+            if fds.len() > 2 && (fds[2].revents & libc::POLLIN) != 0 {
+                if let Some(ref listener) = ctrl_listener {
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                handle_control_client(
+                                    stream,
+                                    &mut is_paused,
+                                    &do_pause,
+                                    &do_resume,
+                                    &do_snapshot,
+                                );
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
         }
@@ -1134,6 +1412,765 @@ impl KvmVm {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            return Err(format!(
+                "control socket path '{}' exists and is not a socket",
+                path.display()
+            ));
+        }
+    }
+    let old_mask = unsafe { libc::umask(0o177) };
+    let bind_res = UnixListener::bind(path);
+    unsafe {
+        libc::umask(old_mask);
+    }
+    let listener =
+        bind_res.map_err(|e| format!("bind control socket '{}': {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod control socket '{}': {e}", path.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set control socket nonblocking: {e}"))?;
+    Ok(listener)
+}
+
+#[cfg(target_os = "linux")]
+fn check_peer_uid(stream: &UnixStream) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() && cred.uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_control_client<FP, FR, FS>(
+    mut stream: UnixStream,
+    is_paused: &mut bool,
+    do_pause: &FP,
+    do_resume: &FR,
+    do_snapshot: &FS,
+) where
+    FP: Fn(&mut bool),
+    FR: Fn(&mut bool),
+    FS: Fn(&str, bool) -> Result<(), String>,
+{
+    if !check_peer_uid(&stream) {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(std::io::Read::take(reader_stream, 4096));
+    let mut line = String::new();
+    let Ok(n) = reader.read_line(&mut line) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let reply = if line.contains('\0') {
+        "ERR invalid command\n".to_string()
+    } else if n >= 4096 && !line.ends_with('\n') {
+        "ERR command too long\n".to_string()
+    } else {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed == "PAUSE" {
+            do_pause(is_paused);
+            if *is_paused {
+                "OK\n".to_string()
+            } else {
+                "ERR failed to pause VM\n".to_string()
+            }
+        } else if trimmed == "RESUME" {
+            do_resume(is_paused);
+            "OK\n".to_string()
+        } else if trimmed == "STATUS" {
+            if *is_paused {
+                "OK paused\n".to_string()
+            } else {
+                "OK running\n".to_string()
+            }
+        } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
+            match do_snapshot(dir, *is_paused) {
+                Ok(()) => "OK\n".to_string(),
+                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            }
+        } else {
+            "ERR unknown command\n".to_string()
+        }
+    };
+    let _ = stream.write_all(reply.as_bytes());
+    let _ = stream.flush();
+}
+
+#[cfg(target_os = "linux")]
+fn reg_byte_len(reg_id: u64) -> Result<usize, String> {
+    let shift = ((reg_id & KVM_REG_SIZE_MASK) >> KVM_REG_SIZE_SHIFT) as u32;
+    if shift > 8 {
+        return Err(format!("unsupported KVM register size shift {shift} for {reg_id:#x}"));
+    }
+    Ok(1usize << shift)
+}
+
+#[cfg(target_os = "linux")]
+fn get_one_reg_retry(vcpu: &VcpuFd, reg_id: u64, dst: &mut [u8]) -> Result<(), kvm_ioctls::Error> {
+    loop {
+        match vcpu.get_one_reg(reg_id, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.errno() == libc::EINTR => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_one_reg_retry(vcpu: &VcpuFd, reg_id: u64, src: &[u8]) -> Result<(), kvm_ioctls::Error> {
+    loop {
+        match vcpu.set_one_reg(reg_id, src) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.errno() == libc::EINTR => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_vcpu_state(vcpu: &VcpuFd) -> Result<VcpuSnapshot, String> {
+    let mp_state = vcpu
+        .get_mp_state()
+        .map_err(|e| format!("KVM_GET_MP_STATE: {e}"))?
+        .mp_state;
+    let mpidr = get_reg_u64(vcpu, SYSREG_MPIDR_EL1)
+        .map_err(|e| format!("read MPIDR_EL1: {e}"))?;
+
+    let mut reg_list = RegList::new(0).map_err(|e| format!("RegList::new(0): {e:?}"))?;
+    match vcpu.get_reg_list(&mut reg_list) {
+        Ok(()) => {}
+        Err(e) if e.errno() == libc::E2BIG => {
+            let count = reg_list.as_fam_struct_ref().n as usize;
+            reg_list =
+                RegList::new(count).map_err(|e| format!("RegList::new({count}): {e:?}"))?;
+            vcpu.get_reg_list(&mut reg_list)
+                .map_err(|e| format!("KVM_GET_REG_LIST({count}): {e}"))?;
+        }
+        Err(e) => return Err(format!("KVM_GET_REG_LIST: {e}")),
+    }
+
+    let mut ids: Vec<u64> = reg_list.as_slice().to_vec();
+    for extra in [
+        REG_TIMER_CNTVCT_EL0,
+        REG_TIMER_CNTV_CVAL_EL0,
+        REG_TIMER_CNTV_CTL_EL0,
+    ] {
+        if !ids.contains(&extra) {
+            ids.push(extra);
+        }
+    }
+
+    let mut regs = Vec::with_capacity(ids.len());
+    for reg_id in ids {
+        let len = reg_byte_len(reg_id)?;
+        let mut data = vec![0u8; len];
+        get_one_reg_retry(vcpu, reg_id, &mut data)
+            .map_err(|e| format!("KVM_GET_ONE_REG({reg_id:#x}): {e}"))?;
+        regs.push(VcpuReg { id: reg_id, data });
+    }
+    Ok(VcpuSnapshot {
+        mp_state,
+        mpidr,
+        regs,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_id_or_fw_reg(reg_id: u64) -> bool {
+    let coproc = (reg_id as u32) & KVM_REG_ARM_COPROC_MASK;
+    if coproc == KVM_REG_ARM_FW || coproc == KVM_REG_ARM_FW_FEAT_BMAP || coproc == KVM_REG_ARM_DEMUX {
+        return true;
+    }
+    if coproc == KVM_REG_ARM64_SYSREG {
+        let op0 = (reg_id & (KVM_REG_ARM64_SYSREG_OP0_MASK as u64)) >> KVM_REG_ARM64_SYSREG_OP0_SHIFT;
+        let op1 = (reg_id & (KVM_REG_ARM64_SYSREG_OP1_MASK as u64)) >> KVM_REG_ARM64_SYSREG_OP1_SHIFT;
+        let crn = (reg_id & (KVM_REG_ARM64_SYSREG_CRN_MASK as u64)) >> KVM_REG_ARM64_SYSREG_CRN_SHIFT;
+        return op0 == 3 && op1 == 0 && crn == 0;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_timer_reg(reg_id: u64) -> bool {
+    let coproc = (reg_id as u32) & KVM_REG_ARM_COPROC_MASK;
+    if coproc != KVM_REG_ARM64_SYSREG {
+        return false;
+    }
+    let op0 = (reg_id & (KVM_REG_ARM64_SYSREG_OP0_MASK as u64)) >> KVM_REG_ARM64_SYSREG_OP0_SHIFT;
+    let op1 = (reg_id & (KVM_REG_ARM64_SYSREG_OP1_MASK as u64)) >> KVM_REG_ARM64_SYSREG_OP1_SHIFT;
+    let crn = (reg_id & (KVM_REG_ARM64_SYSREG_CRN_MASK as u64)) >> KVM_REG_ARM64_SYSREG_CRN_SHIFT;
+    op0 == 3 && op1 == 3 && crn == 14
+}
+
+#[cfg(target_os = "linux")]
+fn set_reg_or_verify_invariant(
+    vcpu: &VcpuFd,
+    reg_id: u64,
+    data: &[u8],
+    allow_invariant_match: bool,
+) -> Result<(), String> {
+    match set_one_reg_retry(vcpu, reg_id, data) {
+        Ok(()) => Ok(()),
+        Err(e) if allow_invariant_match => {
+            let mut cur = vec![0u8; data.len()];
+            if get_one_reg_retry(vcpu, reg_id, &mut cur).is_ok() && cur == data {
+                Ok(())
+            } else {
+                Err(format!("KVM_SET_ONE_REG({reg_id:#x}): {e}"))
+            }
+        }
+        Err(e) => Err(format!("KVM_SET_ONE_REG({reg_id:#x}): {e}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_vcpu_state(
+    vcpu: &VcpuFd,
+    snap: &VcpuSnapshot,
+    cpu_idx: usize,
+    vcpu0_timer_cnt: Option<u64>,
+) -> Result<(), String> {
+    // Pass 1: firmware, demux, and ID/invariant sysregs.
+    for reg in &snap.regs {
+        if is_id_or_fw_reg(reg.id) {
+            set_reg_or_verify_invariant(vcpu, reg.id, &reg.data, true)
+                .map_err(|e| format!("vcpu{cpu_idx} pass1: {e}"))?;
+        }
+    }
+
+    // Pass 2: core, FP/SIMD, and general system registers (excluding timers).
+    for reg in &snap.regs {
+        if !is_id_or_fw_reg(reg.id) && !is_timer_reg(reg.id) {
+            set_reg_or_verify_invariant(vcpu, reg.id, &reg.data, true)
+                .map_err(|e| format!("vcpu{cpu_idx} pass2: {e}"))?;
+        }
+    }
+
+    // Pass 3: ARM generic timer registers.
+    // Set CNTVCT_EL0 once on vcpu0 so the VM-wide virtual counter offset (cntvoff)
+    // does not jitter backwards across secondary vCPUs.
+    if cpu_idx == 0 {
+        if let Some(cnt) = vcpu0_timer_cnt {
+            set_one_reg_retry(vcpu, REG_TIMER_CNTVCT_EL0, &cnt.to_le_bytes())
+                .map_err(|e| format!("vcpu0 set CNTVCT_EL0: {e}"))?;
+        }
+    }
+    // Restore CVAL and non-CTL timer regs before CTL so timers do not spuriously fire early.
+    for reg in &snap.regs {
+        if is_timer_reg(reg.id)
+            && reg.id != REG_TIMER_CNTVCT_EL0
+            && reg.id != REG_TIMER_CNTV_CTL_EL0
+            && reg.id != REG_TIMER_CNTP_CTL_EL0
+        {
+            set_reg_or_verify_invariant(vcpu, reg.id, &reg.data, true)
+                .map_err(|e| format!("vcpu{cpu_idx} timer cval: {e}"))?;
+        }
+    }
+    for reg in &snap.regs {
+        if reg.id == REG_TIMER_CNTV_CTL_EL0 || reg.id == REG_TIMER_CNTP_CTL_EL0 {
+            set_reg_or_verify_invariant(vcpu, reg.id, &reg.data, false)
+                .map_err(|e| format!("vcpu{cpu_idx} timer ctl: {e}"))?;
+        }
+    }
+
+    vcpu.set_mp_state(kvm_mp_state {
+        mp_state: snap.mp_state,
+    })
+    .map_err(|e| format!("vcpu{cpu_idx} KVM_SET_MP_STATE({}): {e}", snap.mp_state))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn mpidr_to_vgic_v3_attr(mpidr: u64) -> u64 {
+    let aff0 = mpidr & 0xff;
+    let aff1 = (mpidr >> 8) & 0xff;
+    let aff2 = (mpidr >> 16) & 0xff;
+    let aff3 = (mpidr >> 32) & 0xff;
+    let packed = (aff3 << 24) | (aff2 << 16) | (aff1 << 8) | aff0;
+    packed << KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT
+}
+
+#[cfg(target_os = "linux")]
+fn gic_get_u32(gic: &DeviceFd, group: u32, attr: u64) -> Result<u32, String> {
+    let mut val = 0u32;
+    let mut da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: (&mut val as *mut u32) as u64,
+    };
+    unsafe { gic.get_device_attr(&mut da) }
+        .map_err(|e| format!("vgic get_attr(group={group}, attr={attr:#x}): {e}"))?;
+    Ok(val)
+}
+
+#[cfg(target_os = "linux")]
+fn gic_set_u32(gic: &DeviceFd, group: u32, attr: u64, val: u32) -> Result<(), String> {
+    let da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: (&val as *const u32) as u64,
+    };
+    gic.set_device_attr(&da)
+        .map_err(|e| format!("vgic set_attr(group={group}, attr={attr:#x}, val={val:#x}): {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn gic_get_u64(gic: &DeviceFd, group: u32, attr: u64) -> Result<u64, String> {
+    let mut val = 0u64;
+    let mut da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: (&mut val as *mut u64) as u64,
+    };
+    unsafe { gic.get_device_attr(&mut da) }
+        .map_err(|e| format!("vgic get_attr64(group={group}, attr={attr:#x}): {e}"))?;
+    Ok(val)
+}
+
+#[cfg(target_os = "linux")]
+fn gic_set_u64(gic: &DeviceFd, group: u32, attr: u64, val: u64) -> Result<(), String> {
+    let da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: (&val as *const u64) as u64,
+    };
+    gic.set_device_attr(&da)
+        .map_err(|e| format!("vgic set_attr64(group={group}, attr={attr:#x}, val={val:#x}): {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn gic_get_u32_opt(gic: &DeviceFd, group: u32, attr: u64) -> Result<Option<u32>, String> {
+    let mut val = 0u32;
+    let mut da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: (&mut val as *mut u32) as u64,
+    };
+    match unsafe { gic.get_device_attr(&mut da) } {
+        Ok(()) => Ok(Some(val)),
+        Err(e) if matches!(e.errno(), libc::EINVAL | libc::ENOENT | libc::ENXIO) => Ok(None),
+        Err(e) => Err(format!("vgic get_attr(group={group}, attr={attr:#x}): {e}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gic_get_u64_opt(gic: &DeviceFd, group: u32, attr: u64) -> Result<Option<u64>, String> {
+    let mut val = 0u64;
+    let mut da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: (&mut val as *mut u64) as u64,
+    };
+    match unsafe { gic.get_device_attr(&mut da) } {
+        Ok(()) => Ok(Some(val)),
+        Err(e) if matches!(e.errno(), libc::EINVAL | libc::ENOENT | libc::ENXIO) => Ok(None),
+        Err(e) => Err(format!(
+            "vgic get_attr64(group={group}, attr={attr:#x}): {e}"
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gic_has_attr(gic: &DeviceFd, group: u32, attr: u64) -> bool {
+    let da = kvm_device_attr {
+        flags: 0,
+        group,
+        attr,
+        addr: 0,
+    };
+    gic.has_device_attr(&da).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn capture_vgic_state(
+    gic: &DeviceFd,
+    gic_version: GicVersion,
+    mpidrs: &[u64],
+) -> Result<VgicSnapshot, String> {
+    let nr_irqs = VGIC_NR_IRQS;
+    let mut snap = VgicSnapshot {
+        gic_version,
+        nr_irqs,
+        dist_u32: Vec::new(),
+        dist_u64: Vec::new(),
+        redist_u32: Vec::new(),
+        redist_u64: Vec::new(),
+        cpu_sysregs: Vec::new(),
+        gicv2_banked_dist: Vec::new(),
+        gicv2_cpu_regs: Vec::new(),
+        level_ppi: Vec::new(),
+        level_spi: Vec::new(),
+    };
+
+    match gic_version {
+        GicVersion::V3 => {
+            // Flush LPI pending tables if present (ENXIO/EOPNOTSUPP is expected when no ITS).
+            let _ = gic.set_device_attr(&kvm_device_attr {
+                flags: 0,
+                group: KVM_DEV_ARM_VGIC_GRP_CTRL,
+                attr: KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES as u64,
+                addr: 0,
+            });
+
+            // Shared Distributor registers
+            for off in [0x0000u32, 0x0010] {
+                snap.dist_u32.push((
+                    off,
+                    gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                ));
+            }
+            for i in 1..(nr_irqs / 32) {
+                for base in [0x0080u32, 0x0100, 0x0200, 0x0300] {
+                    let off = base + i * 4;
+                    snap.dist_u32.push((
+                        off,
+                        gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                    ));
+                }
+            }
+            for i in 8..(nr_irqs / 4) {
+                let off = 0x0400 + i * 4;
+                snap.dist_u32.push((
+                    off,
+                    gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                ));
+            }
+            for i in 2..(nr_irqs / 16) {
+                let off = 0x0c00 + i * 4;
+                snap.dist_u32.push((
+                    off,
+                    gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                ));
+            }
+            for irq in 32..nr_irqs {
+                let off = 0x6100 + (irq - 32) * 8;
+                snap.dist_u64.push((
+                    off,
+                    gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                ));
+            }
+
+            // Per-vCPU Redistributors + CPU interface sysregs + PPI line levels
+            for (cpu_idx, &mpidr) in mpidrs.iter().enumerate() {
+                let mpidr_attr = mpidr_to_vgic_v3_attr(mpidr);
+                let cpu_u32 = cpu_idx as u32;
+                let redist_u32_offs: &[u32] = &[
+                    0x0000, 0x0010, 0x0014, 0x10080, 0x10100, 0x10200, 0x10300, 0x10400, 0x10404,
+                    0x10408, 0x1040c, 0x10410, 0x10414, 0x10418, 0x1041c, 0x10c00, 0x10c04,
+                ];
+                for &off in redist_u32_offs {
+                    let val = gic_get_u32(
+                        gic,
+                        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+                        mpidr_attr | (off as u64),
+                    )?;
+                    snap.redist_u32.push((cpu_u32, off, val));
+                }
+                for &off in &[0x0070u32, 0x0078] {
+                    let val = gic_get_u64(
+                        gic,
+                        KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+                        mpidr_attr | (off as u64),
+                    )?;
+                    snap.redist_u64.push((cpu_u32, off, val));
+                }
+                for &enc in VGIC_V3_SYSREGS {
+                    let attr = mpidr_attr | (enc as u64);
+                    if gic_has_attr(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, attr) {
+                        if let Some(val) =
+                            gic_get_u64_opt(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, attr)?
+                        {
+                            snap.cpu_sysregs.push((cpu_u32, enc, val));
+                        }
+                    }
+                }
+                let ppi_lvl = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, mpidr_attr)?;
+                snap.level_ppi.push((cpu_u32, ppi_lvl));
+            }
+
+            // Shared SPI line levels
+            for base in (32..nr_irqs).step_by(32) {
+                let lvl = gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64)?;
+                snap.level_spi.push((base, lvl));
+            }
+        }
+        GicVersion::V2 => {
+            // Shared Distributor registers
+            snap.dist_u32.push((
+                0x0000,
+                gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000)?,
+            ));
+            for i in 1..(nr_irqs / 32) {
+                for base in [0x0080u32, 0x0100, 0x0200, 0x0300] {
+                    let off = base + i * 4;
+                    snap.dist_u32.push((
+                        off,
+                        gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                    ));
+                }
+            }
+            for i in 8..(nr_irqs / 4) {
+                for base in [0x0400u32, 0x0800] {
+                    let off = base + i * 4;
+                    snap.dist_u32.push((
+                        off,
+                        gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                    ));
+                }
+            }
+            for i in 2..(nr_irqs / 16) {
+                let off = 0x0c00 + i * 4;
+                snap.dist_u32.push((
+                    off,
+                    gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
+                ));
+            }
+
+            // Per-vCPU banked Distributor regs, CPU interface regs, and PPI levels
+            let banked_offs: &[u32] = &[
+                0x0080, 0x0100, 0x0200, 0x0300, 0x0400, 0x0404, 0x0408, 0x040c, 0x0410, 0x0414,
+                0x0418, 0x041c, 0x0c00, 0x0c04, 0x0f20, 0x0f24, 0x0f28, 0x0f2c,
+            ];
+            let cpu_offs: &[u32] = &[0x0000, 0x0004, 0x0008, 0x001c, 0x00d0, 0x00d4, 0x00d8, 0x00dc];
+            for cpu_idx in 0..mpidrs.len() {
+                let cpu_u32 = cpu_idx as u32;
+                let cpu_attr = (cpu_idx as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT;
+                for &off in banked_offs {
+                    let val = gic_get_u32(
+                        gic,
+                        KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                        cpu_attr | (off as u64),
+                    )?;
+                    snap.gicv2_banked_dist.push((cpu_u32, off, val));
+                }
+                for &off in cpu_offs {
+                    let attr = cpu_attr | (off as u64);
+                    if gic_has_attr(gic, KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr) {
+                        if let Some(val) = gic_get_u32_opt(gic, KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr)?
+                        {
+                            snap.gicv2_cpu_regs.push((cpu_u32, off, val));
+                        }
+                    }
+                }
+                if let Some(ppi_lvl) =
+                    gic_get_u32_opt(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, cpu_attr)?
+                {
+                    snap.level_ppi.push((cpu_u32, ppi_lvl));
+                }
+            }
+
+            // Shared SPI line levels (optional on GICv2 kernels that return ENXIO for LEVEL_INFO)
+            for base in (32..nr_irqs).step_by(32) {
+                if let Some(lvl) =
+                    gic_get_u32_opt(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64)?
+                {
+                    snap.level_spi.push((base, lvl));
+                }
+            }
+        }
+    }
+
+    Ok(snap)
+}
+
+#[cfg(target_os = "linux")]
+fn is_gic_icfgr(off: u32) -> bool {
+    (0x0c00..0x0d00).contains(&off) || (0x10c00..0x10d00).contains(&off)
+}
+
+#[cfg(target_os = "linux")]
+fn is_gic_pend_or_active(off: u32) -> bool {
+    (0x0200..0x0400).contains(&off)
+        || (0x10200..0x10400).contains(&off)
+        || (0x0f20..0x0f30).contains(&off)
+}
+
+#[cfg(target_os = "linux")]
+fn restore_vgic_state(
+    gic: &DeviceFd,
+    gic_version: GicVersion,
+    mpidrs: &[u64],
+    snap: &VgicSnapshot,
+) -> Result<(), String> {
+    if snap.nr_irqs != VGIC_NR_IRQS {
+        return Err(format!(
+            "snapshot vGIC nr_irqs {} does not match {VGIC_NR_IRQS}",
+            snap.nr_irqs
+        ));
+    }
+
+    let mpidr_for = |cpu: u32| -> Result<u64, String> {
+        mpidrs
+            .get(cpu as usize)
+            .copied()
+            .ok_or_else(|| format!("snapshot vGIC references out-of-range vCPU {cpu}"))
+    };
+
+    match gic_version {
+        GicVersion::V3 => {
+            // 1. ICFGR first so edge vs level sensitivity is set before LEVEL_INFO / ISPENDR.
+            for &(off, val) in &snap.dist_u32 {
+                if is_gic_icfgr(off) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
+            }
+            for &(cpu, off, val) in &snap.redist_u32 {
+                if is_gic_icfgr(off) {
+                    let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                }
+            }
+
+            // 2. General Distributor & Redistributor config (excluding GICD_CTLR and pend/active).
+            for &(off, val) in &snap.dist_u32 {
+                if off != 0x0000 && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
+            }
+            for &(off, val) in &snap.dist_u64 {
+                gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+            }
+            for &(cpu, off, val) in &snap.redist_u64 {
+                let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
+                gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+            }
+            for &(cpu, off, val) in &snap.redist_u32 {
+                if !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                    let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                }
+            }
+
+            // 3. Line levels (PPIs + SPIs).
+            for &(cpu, lvl) in &snap.level_ppi {
+                let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?);
+                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, lvl)?;
+            }
+            for &(base, lvl) in &snap.level_spi {
+                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64, lvl)?;
+            }
+
+            // 4. Pending & active bits.
+            for &(off, val) in &snap.dist_u32 {
+                if is_gic_pend_or_active(off) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
+            }
+            for &(cpu, off, val) in &snap.redist_u32 {
+                if is_gic_pend_or_active(off) {
+                    let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                }
+            }
+
+            // 5. GICD_CTLR last to enable distributor with full state in place.
+            for &(off, val) in &snap.dist_u32 {
+                if off == 0x0000 {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000, val)?;
+                }
+            }
+
+            // 6. CPU interface sysregs (stored in VGIC_V3_SYSREGS order: SRE, CTLR first).
+            for &(cpu, enc, val) in &snap.cpu_sysregs {
+                let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (enc as u64);
+                gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, attr, val)?;
+            }
+        }
+        GicVersion::V2 => {
+            // 1. ICFGR first.
+            for &(off, val) in &snap.dist_u32 {
+                if is_gic_icfgr(off) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
+            }
+            for &(cpu, off, val) in &snap.gicv2_banked_dist {
+                if is_gic_icfgr(off) {
+                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                }
+            }
+
+            // 2. General Distributor registers (excluding GICD_CTLR and pend/active/SGIR).
+            for &(off, val) in &snap.dist_u32 {
+                if off != 0x0000 && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
+            }
+            for &(cpu, off, val) in &snap.gicv2_banked_dist {
+                if !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                }
+            }
+
+            // 3. Line levels.
+            for &(cpu, lvl) in &snap.level_ppi {
+                let attr = (cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT;
+                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, lvl)?;
+            }
+            for &(base, lvl) in &snap.level_spi {
+                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64, lvl)?;
+            }
+
+            // 4. Pending, active, and SGI pending bits.
+            for &(off, val) in &snap.dist_u32 {
+                if is_gic_pend_or_active(off) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
+            }
+            for &(cpu, off, val) in &snap.gicv2_banked_dist {
+                if is_gic_pend_or_active(off) {
+                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                }
+            }
+
+            // 5. GICD_CTLR.
+            for &(off, val) in &snap.dist_u32 {
+                if off == 0x0000 {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000, val)?;
+                }
+            }
+
+            // 6. CPU interface registers.
+            for &(cpu, off, val) in &snap.gicv2_cpu_regs {
+                let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr, val)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
