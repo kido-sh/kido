@@ -33,6 +33,29 @@
 #define KMTL_FEAT_BFLOAT16 (1u << 2)
 #define KMTL_FEAT_SIMDGROUP_MATRIX (1u << 3)
 #define KMTL_FEAT_DMA_COHERENT (1u << 4)
+#define KMTL_FEAT_MULTI_DEVICE (1u << 5)
+
+/* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
+#define KMTL_SHM_OFFSET_NONE UINT64_MAX
+
+/* Metal MTLResourceOptions storage mode bits carried in CREATE_BUFFER arg1. */
+#define KMTL_RESOURCE_STORAGE_MODE_SHIFT 4u
+#define KMTL_RESOURCE_STORAGE_MODE_MASK (0xfULL << KMTL_RESOURCE_STORAGE_MODE_SHIFT)
+#define KMTL_STORAGE_MODE_SHARED 0u
+#define KMTL_STORAGE_MODE_MANAGED 1u
+#define KMTL_STORAGE_MODE_PRIVATE 2u
+#define KMTL_STORAGE_MODE_MEMORYLESS 3u
+
+/* Hard minimum attach lease floor at protocol level (5 ms). */
+#define KMTL_MIN_LEASE_NS (5ULL * 1000ULL * 1000ULL)
+
+/* Per-slot flags reported by KMTL_OP_LIST_DEVICES. */
+#define KMTL_SLOT_FLAG_REMOVABLE (1u << 0)
+#define KMTL_SLOT_FLAG_REMOTE (1u << 1)
+
+/* Legacy 64-byte config size vs Phase 2B 80-byte config size with topology_epoch. */
+#define KMTL_DEV_CFG_V1_LEN 64u
+#define KMTL_DEV_CFG_LEN 80u
 
 #define KMTL_COMMIT_WAIT_COMPLETED (1ULL << 0)
 #define KMTL_COMMIT_WAIT_SCHEDULED (1ULL << 1)
@@ -59,6 +82,7 @@ enum kmtl_opcode {
   KMTL_OP_GET_DEVICE_INFO = 1,
   KMTL_OP_CLIENT_OPEN = 2,
   KMTL_OP_CLIENT_CLOSE = 3,
+  KMTL_OP_LIST_DEVICES = 4,
 
   KMTL_OP_CREATE_BUFFER = 10,
   KMTL_OP_DESTROY_BUFFER = 11,
@@ -84,11 +108,20 @@ enum kmtl_status {
   KMTL_ERR_NOMEM = -12,
   KMTL_ERR_NOENT = -2,
   KMTL_ERR_PERM = -1,
+  KMTL_ERR_BUSY = -16,
   KMTL_ERR_NOSPC = -28,
   KMTL_ERR_IO = -5,
   KMTL_ERR_COMPILE = -100,
   KMTL_ERR_GPU = -101,
+  KMTL_ERR_DEV_REMOVED = -102,
   KMTL_ERR_UNSUPP = -95,
+};
+
+enum kmtl_slot_state {
+  KMTL_SLOT_STATE_OFFLINE = 0,
+  KMTL_SLOT_STATE_ONLINE = 1,
+  KMTL_SLOT_STATE_REMOVAL_REQUESTED = 2,
+  KMTL_SLOT_STATE_REMOVED = 3,
 };
 
 enum kmtl_cmd_op {
@@ -109,7 +142,7 @@ enum kmtl_cmd_op {
   KMTL_CMD_BLIT_FILL_BUFFER = 22,
 };
 
-/* VirtIO device-specific PCI configuration space (64 bytes). */
+/* VirtIO device-specific PCI configuration space (80 bytes; first 64 bytes v1 compatible). */
 struct kmtl_device_config {
   uint32_t magic;
   uint32_t version;
@@ -121,6 +154,10 @@ struct kmtl_device_config {
   uint32_t max_threads_per_threadgroup[3];
   uint32_t max_threadgroup_memory_length;
   uint64_t registry_id;
+  /* Phase 2B multi-device hotplug fields (offsets 64..80). */
+  uint64_t topology_epoch;
+  uint32_t active_devices;
+  uint32_t max_slots;
 };
 
 /* Request header placed at the start of every VQ0 readable chain (40 bytes). */
@@ -156,6 +193,26 @@ struct kmtl_device_info {
   uint32_t host_page_size;
   uint32_t flags;
   uint32_t reserved[16];
+};
+
+/* Header placed at the start of KMTL_OP_LIST_DEVICES extra payload (16 bytes). */
+struct kmtl_list_devices_hdr {
+  uint64_t topology_epoch;
+  uint32_t count;
+  uint32_t total_count;
+};
+
+/* Per-slot descriptor returned after kmtl_list_devices_hdr (304 bytes). */
+struct kmtl_device_slot_info {
+  uint32_t slot_id;
+  uint32_t generation;
+  uint32_t state;
+  uint32_t flags;
+  uint64_t bar4_offset;
+  uint64_t bar4_size;
+  uint64_t private_vram_bytes;
+  uint64_t lease_min_ns;
+  struct kmtl_device_info info;
 };
 
 /* Compile options prefix for KMTL_OP_CREATE_LIBRARY_SOURCE (24 bytes). */
@@ -264,8 +321,16 @@ struct kmtl_cmd_blit_fill {
   uint8_t pad[7];
 };
 
-/* IOUserClient externalMethod selector 0 input structure (64 bytes). */
+/* IOUserClient open types and externalMethod selectors. */
+#define KMTL_UC_TYPE_DEFAULT 0u
+#define KMTL_UC_TYPE_SLOT_DEFERRED 1u
+#define KMTL_UC_TYPE_CONTROL 0x4B4D544Cu
+
 #define KMTL_UC_SELECTOR_RPC 0u
+#define KMTL_UC_SELECTOR_MAP_BUFFER 1u
+#define KMTL_UC_SELECTOR_UNMAP_BUFFER 2u
+#define KMTL_UC_SELECTOR_OPEN_SLOT 3u
+#define KMTL_UC_SELECTOR_WAIT_TOPOLOGY 4u
 
 struct kmtl_uc_call {
   struct kmtl_req_hdr req;

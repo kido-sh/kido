@@ -35,7 +35,9 @@ use crate::virtio::cow::{
     MAX_COW_CHAIN_DEPTH,
 };
 use crate::virtio::fs::{parse_share_spec, ShareConfig};
-use crate::virtio::metal::{DEFAULT_LINUX_GPU_MIB, MAX_GPU_MIB, MIN_GPU_MIB};
+use crate::virtio::metal::{
+    parse_gpu_bar_size, DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
+};
 
 const PCI_SLOT_VIRTIO_RNG: u8 = 31;
 
@@ -83,6 +85,8 @@ struct CliConfig {
     isolation: IsolationProfile,
     gpu: bool,
     gpu_memory_mib: usize,
+    gpu_bar_size: Option<u64>,
+    gpu_max_slots: u32,
     gpu_worker: Option<(&'static str, PathBuf)>,
     gpu_trace: Option<PathBuf>,
 }
@@ -107,7 +111,8 @@ fn usage() -> ! {
          [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
          [--restrict] [--hugepages] [--isolation standard|strict] \
-         [--gpu] [--gpu-memory MIB] [--gpu-worker PATH] [--gpu-trace PATH] [--version]"
+         [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
+         [--gpu-worker PATH] [--gpu-trace PATH] [--version]"
     );
     std::process::exit(2);
 }
@@ -159,6 +164,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut isolation = IsolationProfile::Standard;
     let mut gpu = false;
     let mut gpu_memory_mib: usize = 0;
+    let mut gpu_bar_size: Option<u64> = None;
+    let mut gpu_max_slots: u32 = DEFAULT_MAX_GPU_SLOTS;
     let mut gpu_worker_flag: Option<PathBuf> = None;
     let mut vk_worker_flag: Option<PathBuf> = None;
     let mut gpu_trace: Option<PathBuf> = None;
@@ -294,6 +301,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --gpu-memory '{val}'"))?;
             }
+            "--gpu-bar-size" => {
+                gpu_bar_size = Some(parse_gpu_bar_size(&val)?);
+            }
+            "--gpu-max-slots" => {
+                let n = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --gpu-max-slots '{val}'"))?;
+                if n == 0 {
+                    return Err("--gpu-max-slots must be >= 1".to_string());
+                }
+                gpu_max_slots = n;
+            }
             "--gpu-worker" => gpu_worker_flag = Some(PathBuf::from(val)),
             "--vk-worker" => vk_worker_flag = Some(PathBuf::from(val)),
             "--gpu-trace" => gpu_trace = Some(PathBuf::from(val)),
@@ -375,8 +394,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             return Err(format!("duplicate share name '{}'", sh.name));
         }
     }
-    // Slot 31 is reserved for virtio-rng.
-    let max_extra_disks = 28 - usize::from(gpu) - usize::from(!shares.is_empty());
+    // Slot 3 is reserved for dormant virtio-metal; slot 31 is reserved for virtio-rng.
+    let max_extra_disks = 27 - usize::from(!shares.is_empty());
     if extra_disks.len() > max_extra_disks {
         return Err(format!(
             "too many extra disks ({}, max {max_extra_disks})",
@@ -431,6 +450,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         isolation,
         gpu,
         gpu_memory_mib,
+        gpu_bar_size,
+        gpu_max_slots,
         gpu_worker,
         gpu_trace,
     })
@@ -805,6 +826,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             Arc::clone(&mem),
             parsed.state.meta.num_cpus as usize,
             parsed.state.meta.gic_version,
+            parsed.state.meta.ipa_bits,
         )?;
         let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
         let ecam = ecam_layout_for_pa_bits(pa_bits);
@@ -905,18 +927,22 @@ fn run_prepared_vm(
     use std::sync::Arc;
 
     use crate::affinity::resolve_and_pin_process;
-    use crate::boot::PL011_SPI;
+    use crate::boot::{default_gpu_bar_size_for_pa_bits, PL011_SPI};
     use crate::irq::SpiMux;
     use crate::kvm::SnapshotContext;
     use crate::mmio::MmioBus;
     use crate::net::NetEngine;
     use crate::notify::{close_raw_fd, NotifyHandle};
-    use crate::pci::{pci_intx_spi, PciBus, ShmBarConfig, PCI_DEVICE_VIRTIO_RNG};
+    use crate::pci::{
+        pci_intx_spi, PciBus, ShmBarConfig, PCI_DEVICE_VIRTIO_METAL, PCI_DEVICE_VIRTIO_RNG,
+    };
     use crate::pl011::{ConsoleSink, Pl011};
     use crate::pl031::Pl031;
     use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
-    use crate::virtio::metal::{VirtioMetal, VirtioMetalAdapter};
+    use crate::virtio::metal::{
+        AttachRequest, Bar4SliceMapper, HotplugPolicy, VirtioMetal, VirtioMetalAdapter,
+    };
     use crate::virtio::net::{NetChannel, VirtioNet};
     use crate::virtio::pci::VirtioPciDevice;
     use crate::virtio::rng::VirtioRng;
@@ -1003,35 +1029,73 @@ fn run_prepared_vm(
     }));
     pci_bus.add_virtio_device(2, net_vpci)?;
 
-    let mut metal_dev: Option<Arc<VirtioMetal>> = None;
-    let extra_disk_slot_base: usize = if cfg.gpu {
-        if pa_bits < 40 {
-            return Err(format!(
-                "--gpu requires at least 40-bit KVM IPA for 64-bit GPU shared memory BAR (got {pa_bits}-bit)"
-            ));
+    let attach_metal_slot = match parsed_snap {
+        Some(ref parsed) => parsed
+            .state
+            .devices
+            .pci
+            .slots
+            .iter()
+            .any(|s| s.dev_num == 3 && s.pci_device_id == PCI_DEVICE_VIRTIO_METAL),
+        None => {
+            if cfg.gpu && pa_bits < 40 {
+                return Err(format!(
+                    "--gpu requires at least 40-bit KVM IPA for 64-bit GPU shared memory BAR (got {pa_bits}-bit)"
+                ));
+            }
+            pa_bits >= 40
         }
-        let shm_bytes = (cfg.gpu_memory_mib as u64) << 20;
-        let worker_override = cfg.gpu_worker.as_ref().map(|(flag, p)| (*flag, p.as_path()));
-        let metal = VirtioMetal::launch(shm_bytes, worker_override, cfg.gpu_trace.as_deref())?;
+    };
+
+    let mut metal_dev: Option<Arc<VirtioMetal>> = None;
+    let extra_disk_slot_base: usize = if attach_metal_slot {
+        let mut bar_size = cfg
+            .gpu_bar_size
+            .unwrap_or_else(|| default_gpu_bar_size_for_pa_bits(pa_bits));
+        if bar_size > ecam.mmio64_size {
+            if cfg.gpu_bar_size.is_some() {
+                return Err(format!(
+                    "--gpu-bar-size {bar_size:#x} exceeds host {pa_bits}-bit IPA 64-bit PCI MMIO window ({:#x})",
+                    ecam.mmio64_size
+                ));
+            }
+            bar_size = ecam.mmio64_size;
+        }
+        let bar4_mapper = vm.bar4_mapper();
+        let policy = HotplugPolicy {
+            max_slots: cfg.gpu_max_slots,
+            ..Default::default()
+        };
+        let metal = VirtioMetal::new_dormant(
+            bar_size,
+            policy,
+            Some(Arc::clone(&bar4_mapper) as Arc<dyn Bar4SliceMapper>),
+            cfg.gpu_worker.clone(),
+            cfg.gpu_trace.clone(),
+        )?;
         let metal_spi = pci_intx_spi(3, 1);
         let metal_vpci = Arc::new(VirtioPciDevice::new(
             Box::new(VirtioMetalAdapter(Arc::clone(&metal))),
             Arc::clone(&mem),
             spi_mux.line(metal_spi, 3),
         ));
-        let dma_coherent = metal.is_dma_coherent();
-        let shm_mapper = vm.shm_mapper(1, metal.shm_backing(), dma_coherent);
-        let dirty_sync = if dma_coherent {
-            None
-        } else {
-            Some(Arc::clone(&shm_mapper) as Arc<dyn crate::virtio::metal::ShmDirtySync>)
-        };
-        metal.start_worker(Arc::clone(&metal_vpci), Arc::clone(&mem), dirty_sync)?;
-        let shm_cfg = ShmBarConfig::new(
-            metal.shm_size(),
-            shm_mapper as Arc<dyn crate::pci::ShmRegionMapper>,
+        metal.set_vpci(&metal_vpci);
+        let shm_cfg = ShmBarConfig::new_in_window(
+            bar_size,
+            ecam.mmio64_base,
+            ecam.mmio64_size,
+            bar4_mapper as Arc<dyn crate::pci::ShmRegionMapper>,
         )?;
         pci_bus.add_virtio_device_with_shm(3, metal_vpci, Some(shm_cfg))?;
+        if cfg.gpu {
+            let shm_bytes = (cfg.gpu_memory_mib as u64) << 20;
+            metal.attach_initial_slot(AttachRequest {
+                spec: "auto".to_string(),
+                slot_id: Some(0),
+                memory_bytes: shm_bytes,
+                ..Default::default()
+            })?;
+        }
         metal_dev = Some(metal);
         4
     } else {
@@ -1142,7 +1206,7 @@ fn run_prepared_vm(
 
     let snap_ctx = SnapshotContext {
         control_sock: cfg.control_sock.clone(),
-        allow_snapshot: !cfg.gpu && cfg.shares.is_empty(),
+        allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
         ecam,
         guest_mac: device_mac,
@@ -1154,6 +1218,7 @@ fn run_prepared_vm(
         pci_bus: Arc::clone(&pci_bus),
         ready_fd,
         ready_msg,
+        metal: metal_dev.clone(),
     };
 
     let res = vm.run(
@@ -1679,5 +1744,58 @@ mod tests {
         .unwrap();
         assert_eq!(persist.disk_mode, DiskMode::Persistent);
         assert!(!persist.hugepages);
+    }
+
+    #[test]
+    fn gpu_bar_size_and_max_slots_flags_parse_and_validate() {
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu-bar-size",
+                "1T",
+                "--gpu-max-slots",
+                "64",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cfg.gpu_bar_size, Some(1u64 << 40));
+        assert_eq!(cfg.gpu_max_slots, 64);
+
+        let bar4t = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu-bar-size",
+                "4TiB",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(bar4t.gpu_bar_size, Some(4u64 << 40));
+
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu-max-slots",
+                "0",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
     }
 }

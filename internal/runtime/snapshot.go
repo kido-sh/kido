@@ -216,15 +216,23 @@ func (r *Runtime) checkForkable(info *Info) error {
 	if info.State != engine.StateRunning {
 		return fmt.Errorf("container %s is not running (state: %s); live memory snapshots require a running container", info.Name, info.State)
 	}
-	if info.GPU {
-		return fmt.Errorf("container %s uses --gpu; containers with GPU passthrough cannot be snapshotted or forked", info.Name)
-	}
 	if info.Backend != backendVZ && info.Backend != backendKVM {
 		backend := info.Backend
 		if backend == "" {
 			backend = backendQEMU
 		}
 		return fmt.Errorf("container %s uses backend %q; memory snapshots and forks require the vz (macOS) or kvm (ARM64 Linux) backend", info.Name, backend)
+	}
+	sockPath := r.file(info.ID, "control.sock")
+	sockSt, sockErr := os.Lstat(sockPath)
+	if info.GPU {
+		if sockErr != nil || sockSt.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("container %s uses --gpu; containers with GPU passthrough cannot be snapshotted or forked", info.Name)
+		}
+		devs, err := r.gpuListDir(context.Background(), r.dir(info.ID))
+		if err != nil || len(devs) > 0 {
+			return fmt.Errorf("container %s uses --gpu with %d active GPU(s); run 'kido gpu detach' before snapshotting or forking", info.Name, len(devs))
+		}
 	}
 	mounts, err := r.Mounts(info.ID)
 	if err != nil {
@@ -239,11 +247,11 @@ func (r *Runtime) checkForkable(info *Info) error {
 	if len(liveTargets) > 0 {
 		return fmt.Errorf("container %s has live virtio-fs host mount(s) (%s); recreate with --copy-mounts to allow snapshots and forks", info.Name, strings.Join(liveTargets, ", "))
 	}
-	if _, err := os.Lstat(r.file(info.ID, "control.sock")); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if sockErr != nil {
+		if errors.Is(sockErr, os.ErrNotExist) {
 			return fmt.Errorf("container %s has no VMM control socket; stop and start it again with a snapshot-capable kido", info.Name)
 		}
-		return err
+		return sockErr
 	}
 	return nil
 }

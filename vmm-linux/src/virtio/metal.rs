@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -7,9 +7,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,13 +28,50 @@ pub const KMTL_VIRTIO_DEVICE_ID: u16 = 0x0050;
 pub const KMTL_PCI_CLASS_CODE: u32 = 0x030200;
 
 pub const KMTL_OP_GET_DEVICE_INFO: u32 = 1;
+pub const KMTL_OP_CLIENT_OPEN: u32 = 2;
+pub const KMTL_OP_CLIENT_CLOSE: u32 = 3;
+pub const KMTL_OP_LIST_DEVICES: u32 = 4;
+pub const KMTL_OP_CREATE_BUFFER: u32 = 10;
+pub const KMTL_OP_DESTROY_BUFFER: u32 = 11;
+pub const KMTL_OP_CREATE_QUEUE: u32 = 30;
+pub const KMTL_OP_DESTROY_QUEUE: u32 = 31;
 pub const KMTL_OP_COMMIT_COMMAND_BUFFER: u32 = 40;
+#[allow(dead_code)]
+pub const KMTL_OP_WAIT_QUEUE: u32 = 41;
+
+pub const KMTL_CMD_END_ENCODER: u16 = 2;
+pub const KMTL_CMD_BEGIN_BLIT: u16 = 20;
+pub const KMTL_CMD_BLIT_FILL_BUFFER: u16 = 22;
+
+pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 
 pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
+pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
+
+pub const KMTL_SHM_OFFSET_NONE: u64 = u64::MAX;
+pub const KMTL_RESOURCE_STORAGE_MODE_SHIFT: u32 = 4;
+pub const KMTL_RESOURCE_STORAGE_MODE_MASK: u64 = 0xf << KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+pub const KMTL_STORAGE_MODE_PRIVATE: u64 = 2;
+
+pub const KMTL_SLOT_STATE_OFFLINE: u32 = 0;
+pub const KMTL_SLOT_STATE_ONLINE: u32 = 1;
+pub const KMTL_SLOT_STATE_REMOVAL_REQUESTED: u32 = 2;
+pub const KMTL_SLOT_STATE_REMOVED: u32 = 3;
+
+pub const KMTL_SLOT_FLAG_REMOVABLE: u32 = 1 << 0;
+pub const KMTL_SLOT_FLAG_REMOTE: u32 = 1 << 1;
 
 pub const KMTL_FRAME_GUEST_RPC: u8 = 0;
 pub const KMTL_FRAME_VMM_RESET: u8 = 1;
 pub const KMTL_FRAME_GUEST_RPC_PREFLUSHED: u8 = 2;
+
+pub const KMTL_MIN_LEASE_FLOOR: Duration = Duration::from_millis(5);
+#[allow(dead_code)]
+pub const KMTL_MIN_LEASE_NS: u64 = 5_000_000;
+pub const DEFAULT_MAX_GPU_SLOTS: u32 = 16;
+pub const DEFAULT_HOTPLUG_RATE_PER_SEC: f64 = 2.0;
+pub const DEFAULT_HOTPLUG_BURST: f64 = 4.0;
+pub const DEFAULT_PREWARM_POOL_CAP: usize = 4;
 
 pub trait ShmDirtySync: Send + Sync {
     /// Clean and invalidate all guest-dirtied BAR4 SHM pages to the ARM64 Point
@@ -43,15 +80,61 @@ pub trait ShmDirtySync: Send + Sync {
     fn sync_dirty_to_poc(&self) -> bool;
 }
 
-pub const KMTL_ERR_NOMEM: i32 = -12;
-pub const KMTL_ERR_INVAL: i32 = -22;
+pub trait Bar4SliceMapper: Send + Sync {
+    fn map_slice(
+        &self,
+        slice_id: u32,
+        bar4_offset: u64,
+        backing: Arc<ShmBacking>,
+        dma_coherent: bool,
+    ) -> Result<Option<Arc<dyn ShmDirtySync>>, String>;
+    fn unmap_slice(&self, slice_id: u32);
+    #[allow(dead_code)]
+    fn bar4_gpa(&self) -> Option<u64>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VramZeroizeEvent {
+    pub slot_id: u32,
+    pub generation: u32,
+    pub buffer_count: usize,
+    pub zeroized_bytes: u64,
+    pub shm_bytes: u64,
+    pub gpu_blit_executed: bool,
+}
+
+pub trait VramZeroizer: Send + Sync {
+    fn on_zeroize(&self, event: &VramZeroizeEvent);
+}
+
+struct NoopVramZeroizer;
+impl VramZeroizer for NoopVramZeroizer {
+    fn on_zeroize(&self, _event: &VramZeroizeEvent) {}
+}
+
+#[allow(dead_code)]
+pub const KMTL_ERR_PERM: i32 = -1;
+pub const KMTL_ERR_NOENT: i32 = -2;
 pub const KMTL_ERR_IO: i32 = -5;
+pub const KMTL_ERR_NOMEM: i32 = -12;
+#[allow(dead_code)]
+pub const KMTL_ERR_BUSY: i32 = -16;
+pub const KMTL_ERR_INVAL: i32 = -22;
+#[allow(dead_code)]
+pub const KMTL_ERR_NOSPC: i32 = -28;
 pub const KMTL_ERR_UNSUPP: i32 = -95;
+#[allow(dead_code)]
+pub const KMTL_ERR_GPU: i32 = -101;
+pub const KMTL_ERR_DEV_REMOVED: i32 = -102;
 
 pub const KMTL_REQ_HDR_LEN: usize = 40;
 pub const KMTL_RESP_HDR_LEN: usize = 32;
-pub const KMTL_DEV_CFG_LEN: usize = 64;
+#[allow(dead_code)]
+pub const KMTL_DEV_CFG_V1_LEN: usize = 64;
+pub const KMTL_DEV_CFG_LEN: usize = 80;
 pub const KMTL_DEV_INFO_LEN: usize = 256;
+pub const KMTL_LIST_DEVICES_HDR_LEN: usize = 16;
+pub const KMTL_DEVICE_SLOT_INFO_LEN: usize = 304;
 
 pub const KMTL_MAX_IN_PAYLOAD: usize = 256 * 1024 * 1024;
 pub const KMTL_MAX_OUT_PAYLOAD: usize = 8 * 1024 * 1024;
@@ -59,6 +142,8 @@ pub const KMTL_MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_LINUX_GPU_MIB: usize = 512;
 pub const MIN_GPU_MIB: usize = 64;
 pub const MAX_GPU_MIB: usize = 131_072;
+pub const MIN_GPU_BAR_BYTES: u64 = 64u64 << 20;
+pub const MAX_GPU_BAR_BYTES: u64 = 16u64 << 40;
 
 const QUEUE_MAX_SIZE: u16 = 128;
 const MAX_QUEUED_JOBS: usize = 64;
@@ -66,17 +151,135 @@ const MAX_QUEUED_JOBS: usize = 64;
 pub struct ShmBacking {
     ptr: usize,
     size: u64,
+    protected: AtomicBool,
     #[cfg(target_os = "linux")]
     fd: i32,
 }
 
 impl ShmBacking {
+    #[cfg(target_os = "linux")]
+    pub fn new_memfd(shm_bytes: u64) -> Result<Arc<Self>, String> {
+        if shm_bytes == 0 || (shm_bytes & 0x3fff) != 0 {
+            return Err(format!("invalid GPU SHM size {shm_bytes:#x}"));
+        }
+        let shm_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"kido-gpu-shm".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            ) as i32
+        };
+        if shm_fd < 0 {
+            return Err(format!(
+                "memfd_create(kido-gpu-shm) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if unsafe { libc::ftruncate(shm_fd, shm_bytes as libc::off_t) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(shm_fd) };
+            return Err(format!("ftruncate GPU SHM ({shm_bytes} B) failed: {err}"));
+        }
+        let _ = unsafe { libc::fcntl(shm_fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                shm_bytes as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                shm_fd,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(shm_fd) };
+            return Err(format!("mmap GPU SHM ({shm_bytes} B) failed: {err}"));
+        }
+        Ok(Arc::new(Self {
+            ptr: mapped as usize,
+            size: shm_bytes,
+            protected: AtomicBool::new(false),
+            fd: shm_fd,
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub fn new_anonymous(shm_bytes: u64) -> Result<Arc<Self>, String> {
+        if shm_bytes == 0 || (shm_bytes & 0x3fff) != 0 {
+            return Err(format!("invalid GPU SHM size {shm_bytes:#x}"));
+        }
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                shm_bytes as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(format!(
+                "anonymous mmap GPU SHM ({shm_bytes} B) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(Arc::new(Self {
+            ptr: mapped as usize,
+            size: shm_bytes,
+            protected: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            fd: -1,
+        }))
+    }
+
     pub fn host_ptr(&self) -> *mut u8 {
         self.ptr as *mut u8
     }
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn raw_fd(&self) -> i32 {
+        self.fd
+    }
+
+    /// Zeroes host SHM bytes, advises pages away with MADV_DONTNEED, and locks PROT_NONE.
+    pub fn teardown_zero_and_protect(&self) {
+        if self.ptr == 0 || self.size == 0 {
+            return;
+        }
+        if self.protected.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let len = self.size as usize;
+        unsafe {
+            std::ptr::write_bytes(self.ptr as *mut u8, 0, len);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            let _ = libc::madvise(self.ptr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+            let _ = libc::mprotect(self.ptr as *mut libc::c_void, len, libc::PROT_NONE);
+        }
+    }
+
+    /// Re-enables RW access for a scrubbed pre-warmed backing.
+    pub fn restore_rw(&self) -> bool {
+        if self.ptr == 0 || self.size == 0 {
+            return false;
+        }
+        let ok = unsafe {
+            libc::mprotect(
+                self.ptr as *mut libc::c_void,
+                self.size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) == 0
+        };
+        if ok {
+            self.protected.store(false, Ordering::Release);
+        }
+        ok
     }
 }
 
@@ -98,6 +301,250 @@ impl Drop for ShmBacking {
     }
 }
 
+/// Manages the IPA-adaptive virtual BAR4 hole (PROT_NONE when dormant, 0 bytes RSS)
+/// and tracks dynamically allocated shared memory slices for MTLStorageModeShared buffers.
+pub struct Bar4Aperture {
+    bar_size: u64,
+    hole_ptr: usize,
+    hole_len: usize,
+    free_spans: Vec<(u64, u64)>,
+}
+
+impl Bar4Aperture {
+    pub fn new(bar_size: u64) -> Result<Self, String> {
+        if bar_size < MIN_GPU_BAR_BYTES || !bar_size.is_power_of_two() || bar_size > MAX_GPU_BAR_BYTES
+        {
+            return Err(format!(
+                "BAR4 size {bar_size:#x} must be a power of two in [{MIN_GPU_BAR_BYTES:#x}, {MAX_GPU_BAR_BYTES:#x}]"
+            ));
+        }
+        // Reserve a PROT_NONE virtual hole when host address space allows (0 bytes physical RSS).
+        let (hole_ptr, hole_len) = Self::try_reserve_prot_none(bar_size);
+        Ok(Self {
+            bar_size,
+            hole_ptr,
+            hole_len,
+            free_spans: vec![(0, bar_size)],
+        })
+    }
+
+    fn try_reserve_prot_none(size: u64) -> (usize, usize) {
+        let Ok(len) = usize::try_from(size) else {
+            return (0, 0);
+        };
+        #[cfg(target_os = "linux")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, flags, -1, 0) };
+        if p == libc::MAP_FAILED {
+            (0, 0)
+        } else {
+            (p as usize, len)
+        }
+    }
+
+    pub fn bar_size(&self) -> u64 {
+        self.bar_size
+    }
+
+    #[allow(dead_code)]
+    pub fn has_prot_none_hole(&self) -> bool {
+        self.hole_ptr != 0 && self.hole_len as u64 == self.bar_size
+    }
+
+    pub fn alloc(&mut self, len: u64) -> Option<u64> {
+        if len == 0 || (len & 0x3fff) != 0 {
+            return None;
+        }
+        for i in 0..self.free_spans.len() {
+            let (off, span_len) = self.free_spans[i];
+            if span_len >= len {
+                if span_len == len {
+                    self.free_spans.remove(i);
+                } else {
+                    self.free_spans[i] = (off + len, span_len - len);
+                }
+                return Some(off);
+            }
+        }
+        None
+    }
+
+    pub fn free(&mut self, offset: u64, len: u64) -> bool {
+        if len == 0 || offset > self.bar_size || len > self.bar_size - offset {
+            return false;
+        }
+        let end = offset + len;
+        let mut pos = 0usize;
+        while pos < self.free_spans.len() && self.free_spans[pos].0 < offset {
+            pos += 1;
+        }
+        if pos > 0 && self.free_spans[pos - 1].0 + self.free_spans[pos - 1].1 > offset {
+            return false;
+        }
+        if pos < self.free_spans.len() && end > self.free_spans[pos].0 {
+            return false;
+        }
+        if self.hole_ptr != 0 && end <= self.hole_len as u64 {
+            unsafe {
+                let slice_ptr = (self.hole_ptr + offset as usize) as *mut libc::c_void;
+                let _ = libc::madvise(slice_ptr, len as usize, libc::MADV_DONTNEED);
+                let _ = libc::mprotect(slice_ptr, len as usize, libc::PROT_NONE);
+            }
+        }
+        let merge_prev = pos > 0 && self.free_spans[pos - 1].0 + self.free_spans[pos - 1].1 == offset;
+        let merge_next = pos < self.free_spans.len() && end == self.free_spans[pos].0;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_len = self.free_spans[pos].1;
+                self.free_spans[pos - 1].1 += len + next_len;
+                self.free_spans.remove(pos);
+            }
+            (true, false) => {
+                self.free_spans[pos - 1].1 += len;
+            }
+            (false, true) => {
+                self.free_spans[pos].0 = offset;
+                self.free_spans[pos].1 += len;
+            }
+            (false, false) => {
+                self.free_spans.insert(pos, (offset, len));
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Bar4Aperture {
+    fn drop(&mut self) {
+        if self.hole_ptr != 0 && self.hole_len > 0 {
+            unsafe {
+                libc::munmap(self.hole_ptr as *mut libc::c_void, self.hole_len);
+            }
+            self.hole_ptr = 0;
+            self.hole_len = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HotplugPolicy {
+    pub max_slots: u32,
+    pub min_lease_floor: Duration,
+    pub rate_per_sec: f64,
+    pub rate_burst: f64,
+    pub prewarm_pool_cap: usize,
+}
+
+impl Default for HotplugPolicy {
+    fn default() -> Self {
+        Self {
+            max_slots: DEFAULT_MAX_GPU_SLOTS,
+            min_lease_floor: KMTL_MIN_LEASE_FLOOR,
+            rate_per_sec: DEFAULT_HOTPLUG_RATE_PER_SEC,
+            rate_burst: DEFAULT_HOTPLUG_BURST,
+            prewarm_pool_cap: DEFAULT_PREWARM_POOL_CAP,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenBucket {
+    rate_per_sec: f64,
+    burst: f64,
+    tokens: f64,
+    last: Option<Instant>,
+}
+
+impl TokenBucket {
+    pub fn new(rate_per_sec: f64, burst: f64) -> Self {
+        let rate = if rate_per_sec > 0.0 {
+            rate_per_sec
+        } else {
+            DEFAULT_HOTPLUG_RATE_PER_SEC
+        };
+        let cap = burst.max(1.0);
+        Self {
+            rate_per_sec: rate,
+            burst: cap,
+            tokens: cap,
+            last: None,
+        }
+    }
+
+    pub fn try_take(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last {
+            if now > prev {
+                let dt = now.duration_since(prev).as_secs_f64();
+                self.tokens = (self.tokens + dt * self.rate_per_sec).min(self.burst);
+            }
+        }
+        self.last = Some(now);
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+pub fn parse_gpu_bar_size(input: &str) -> Result<u64, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("empty --gpu-bar-size".to_string());
+    }
+    let (num_str, mult): (&str, u64) = if let Some(v) = s.strip_suffix(['T', 't']) {
+        (v, 1u64 << 40)
+    } else if let Some(v) = s.strip_suffix("TiB").or_else(|| s.strip_suffix("TB")) {
+        (v, 1u64 << 40)
+    } else if let Some(v) = s.strip_suffix(['G', 'g']) {
+        (v, 1u64 << 30)
+    } else if let Some(v) = s.strip_suffix("GiB").or_else(|| s.strip_suffix("GB")) {
+        (v, 1u64 << 30)
+    } else if let Some(v) = s.strip_suffix(['M', 'm']) {
+        (v, 1u64 << 20)
+    } else if let Some(v) = s.strip_suffix("MiB").or_else(|| s.strip_suffix("MB")) {
+        (v, 1u64 << 20)
+    } else {
+        (s, 1u64)
+    };
+    let val = num_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --gpu-bar-size '{input}'"))?;
+    let bytes = val
+        .checked_mul(mult)
+        .ok_or_else(|| format!("--gpu-bar-size '{input}' overflows u64"))?;
+    let rounded = bytes
+        .checked_next_power_of_two()
+        .ok_or_else(|| format!("--gpu-bar-size '{input}' overflows power-of-two"))?;
+    if !(MIN_GPU_BAR_BYTES..=MAX_GPU_BAR_BYTES).contains(&rounded) {
+        return Err(format!(
+            "--gpu-bar-size '{input}' out of range (64M..=16T)"
+        ));
+    }
+    Ok(rounded)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 struct InflightBudgetGuard {
     counter: Arc<AtomicUsize>,
     bytes: usize,
@@ -109,13 +556,29 @@ impl Drop for InflightBudgetGuard {
     }
 }
 
-enum MetalJob {
+struct PendingCompletion {
+    head_index: u16,
+    expected_gen: u64,
+    out_segs: Vec<(u64, u32)>,
+    completed: AtomicBool,
+}
+
+impl PendingCompletion {
+    fn complete_once(&self, vpci: &VirtioPciDevice, payload: &[u8]) -> bool {
+        if !self.completed.swap(true, Ordering::AcqRel) {
+            vpci.complete_used_with_write(0, self.head_index, self.expected_gen, &self.out_segs, payload);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+enum SlotJob {
     Rpc {
-        head_index: u16,
-        expected_gen: u64,
+        pending: Arc<PendingCompletion>,
         req_hdr: [u8; KMTL_REQ_HDR_LEN],
         in_payload: Vec<u8>,
-        out_segs: Vec<(u64, u32)>,
         out_cap: u32,
         _budget: InflightBudgetGuard,
     },
@@ -130,7 +593,8 @@ fn read_u64_le(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
 
-pub fn make_device_config_from_info(info: &[u8], shm_size: u64) -> Result<[u8; KMTL_DEV_CFG_LEN], String> {
+#[allow(dead_code)]
+pub fn make_device_config_from_info(info: &[u8], shm_size: u64) -> Result<[u8; KMTL_DEV_CFG_V1_LEN], String> {
     if info.len() < KMTL_DEV_INFO_LEN {
         return Err(format!(
             "worker device info too short ({} bytes, expected {KMTL_DEV_INFO_LEN})",
@@ -147,7 +611,7 @@ pub fn make_device_config_from_info(info: &[u8], shm_size: u64) -> Result<[u8; K
     let host_page_size = read_u32_le(info, 184).max(16384);
     let flags = read_u32_le(info, 188);
 
-    let mut cfg = [0u8; KMTL_DEV_CFG_LEN];
+    let mut cfg = [0u8; KMTL_DEV_CFG_V1_LEN];
     cfg[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
     cfg[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
     cfg[8..12].copy_from_slice(&host_page_size.to_le_bytes());
@@ -161,6 +625,65 @@ pub fn make_device_config_from_info(info: &[u8], shm_size: u64) -> Result<[u8; K
     cfg[52..56].copy_from_slice(&max_tg_mem.to_le_bytes());
     cfg[56..64].copy_from_slice(&registry_id.to_le_bytes());
     Ok(cfg)
+}
+
+pub fn make_dormant_device_config(
+    bar_size: u64,
+    topology_epoch: u64,
+    active_devices: u32,
+    max_slots: u32,
+) -> [u8; KMTL_DEV_CFG_LEN] {
+    let mut cfg = [0u8; KMTL_DEV_CFG_LEN];
+    cfg[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+    cfg[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+    cfg[8..12].copy_from_slice(&16384u32.to_le_bytes());
+    cfg[12..16].copy_from_slice(&KMTL_FEAT_MULTI_DEVICE.to_le_bytes());
+    cfg[16..24].copy_from_slice(&0u64.to_le_bytes());
+    cfg[24..32].copy_from_slice(&0u64.to_le_bytes());
+    cfg[32..40].copy_from_slice(&bar_size.to_le_bytes());
+    cfg[40..44].copy_from_slice(&1024u32.to_le_bytes());
+    cfg[44..48].copy_from_slice(&1024u32.to_le_bytes());
+    cfg[48..52].copy_from_slice(&64u32.to_le_bytes());
+    cfg[52..56].copy_from_slice(&32768u32.to_le_bytes());
+    cfg[56..64].copy_from_slice(&0u64.to_le_bytes());
+    cfg[64..72].copy_from_slice(&topology_epoch.to_le_bytes());
+    cfg[72..76].copy_from_slice(&active_devices.to_le_bytes());
+    cfg[76..80].copy_from_slice(&max_slots.to_le_bytes());
+    cfg
+}
+
+pub fn make_multi_device_config(
+    primary_info: Option<&[u8]>,
+    bar_size: u64,
+    topology_epoch: u64,
+    active_devices: u32,
+    max_slots: u32,
+) -> [u8; KMTL_DEV_CFG_LEN] {
+    let mut cfg = make_dormant_device_config(bar_size, topology_epoch, active_devices, max_slots);
+    if let Some(info) = primary_info {
+        if info.len() >= KMTL_DEV_INFO_LEN {
+            let registry_id = read_u64_le(info, 128);
+            let max_buffer_length = read_u64_le(info, 136);
+            let rec_ws = read_u64_le(info, 144);
+            let max_tg_x = read_u32_le(info, 168);
+            let max_tg_y = read_u32_le(info, 172);
+            let max_tg_z = read_u32_le(info, 176);
+            let max_tg_mem = read_u32_le(info, 180);
+            let host_page_size = read_u32_le(info, 184).max(16384);
+            let flags = read_u32_le(info, 188) | KMTL_FEAT_MULTI_DEVICE;
+            cfg[8..12].copy_from_slice(&host_page_size.to_le_bytes());
+            cfg[12..16].copy_from_slice(&flags.to_le_bytes());
+            cfg[16..24].copy_from_slice(&max_buffer_length.to_le_bytes());
+            cfg[24..32].copy_from_slice(&rec_ws.to_le_bytes());
+            cfg[32..40].copy_from_slice(&bar_size.to_le_bytes());
+            cfg[40..44].copy_from_slice(&max_tg_x.to_le_bytes());
+            cfg[44..48].copy_from_slice(&max_tg_y.to_le_bytes());
+            cfg[48..52].copy_from_slice(&max_tg_z.to_le_bytes());
+            cfg[52..56].copy_from_slice(&max_tg_mem.to_le_bytes());
+            cfg[56..64].copy_from_slice(&registry_id.to_le_bytes());
+        }
+    }
+    cfg
 }
 
 fn make_error_resp(status: i32) -> [u8; KMTL_RESP_HDR_LEN] {
@@ -507,6 +1030,47 @@ impl<'a> JsonParser<'a> {
             }
         }
         Ok(())
+    }
+
+    fn parse_bool(&mut self) -> Result<bool, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b't') => {
+                self.skip_literal(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                self.skip_literal(b"false")?;
+                Ok(false)
+            }
+            _ => Err(format!("expected boolean at byte {}", self.pos)),
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, String> {
+        self.skip_ws();
+        let start = self.pos;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err("leading zeros are not valid in JSON numbers".to_string());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("expected unsigned integer at byte {}", self.pos)),
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err("expected unsigned integer, got floating-point number".to_string());
+        }
+        self.src[start..self.pos]
+            .parse::<u64>()
+            .map_err(|_| format!("u64 out of range: '{}'", &self.src[start..self.pos]))
     }
 
     fn skip_literal(&mut self, lit: &[u8]) -> Result<(), String> {
@@ -953,89 +1517,717 @@ pub fn resolve_metal_worker(
     })
 }
 
-pub struct VirtioMetal {
-    dev_config: [u8; KMTL_DEV_CFG_LEN],
+pub fn resolve_metal_worker_for_spec(
+    spec: &str,
+    explicit: Option<(&'static str, &Path)>,
+) -> Result<(WorkerSelection, Option<String>), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "auto" || trimmed == "local" {
+        return Ok((resolve_metal_worker(explicit)?, None));
+    }
+    if trimmed.starts_with('/') {
+        let p = PathBuf::from(trimmed);
+        if is_executable_file(&p) {
+            return Ok((
+                WorkerSelection::Explicit {
+                    path: p,
+                    source: "gpu-attach",
+                },
+                None,
+            ));
+        }
+        return Err(format!("GPU worker '{}' is not an executable file", p.display()));
+    }
+    let (name, subspec) = match trimmed.split_once(':') {
+        Some((n, rest)) => (n.trim(), Some(rest.trim().to_string())),
+        None => (trimmed, None),
+    };
+    if name == "auto" || name == "local" {
+        return Ok((resolve_metal_worker(explicit)?, subspec));
+    }
+    let manifest_dirs = default_manifest_dirs();
+    for candidate in discover_manifest_candidates(&manifest_dirs) {
+        if candidate.name == name {
+            match probe_worker_with_timeout(&candidate.exec, WORKER_PROBE_TIMEOUT) {
+                ProbeOutcome::Ready => return Ok((WorkerSelection::Plugin(candidate), subspec)),
+                ProbeOutcome::NotAvailable => {
+                    return Err(format!("metal worker '{name}' reported not available"));
+                }
+                ProbeOutcome::TimedOut => {
+                    return Err(format!("metal worker '{name}' probe timed out"));
+                }
+                ProbeOutcome::SpawnError(e) => {
+                    return Err(format!("metal worker '{name}' probe failed: {e}"));
+                }
+            }
+        }
+    }
+    if matches!(name, "vk" | "vulkan" | "kido-vk-worker") {
+        for dir in default_fallback_dirs() {
+            let c = dir.join("kido-vk-worker");
+            if is_executable_file(&c) {
+                return Ok((WorkerSelection::DefaultFallback(c), subspec));
+            }
+        }
+        return Err("kido-vk-worker not found in fallback directories".to_string());
+    }
+    Err(format!(
+        "unknown GPU worker spec '{trimmed}' (no matching manifest in metal-workers.d)"
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachRequest {
+    pub spec: String,
+    pub slot_id: Option<u32>,
+    pub memory_bytes: u64,
+    pub lease_min: Duration,
+    pub timeout: Duration,
+    pub private_vram_bytes: Option<u64>,
+    pub flags: u32,
+}
+
+impl Default for AttachRequest {
+    fn default() -> Self {
+        Self {
+            spec: "auto".to_string(),
+            slot_id: None,
+            memory_bytes: (DEFAULT_LINUX_GPU_MIB as u64) << 20,
+            lease_min: KMTL_MIN_LEASE_FLOOR,
+            timeout: Duration::from_secs(10),
+            private_vram_bytes: None,
+            flags: KMTL_SLOT_FLAG_REMOVABLE,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetachRequest {
+    pub slot_id: Option<u32>,
+    pub target: Option<String>,
+    pub timeout: Duration,
+    pub force: bool,
+}
+
+impl Default for DetachRequest {
+    fn default() -> Self {
+        Self {
+            slot_id: None,
+            target: None,
+            timeout: Duration::from_secs(30),
+            force: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotSummary {
+    pub slot_id: u32,
+    pub generation: u32,
+    pub state: u32,
+    pub flags: u32,
+    pub spec: String,
+    pub name: String,
+    pub registry_id: u64,
+    pub bar4_offset: u64,
+    pub bar4_size: u64,
+    pub private_vram_bytes: u64,
+    pub lease_min_ns: u64,
+    pub active_clients: usize,
+    pub inflight_rpcs: usize,
+    pub dma_coherent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachReport {
+    pub slot_id: u32,
+    pub generation: u32,
+    pub forced: bool,
+    pub failed_inflight: usize,
+    pub zeroized_bytes: u64,
+    pub gpu_blit_executed: bool,
+    pub topology_epoch: u64,
+    pub active_devices: u32,
+}
+
+fn slot_state_name(state: u32) -> &'static str {
+    match state {
+        KMTL_SLOT_STATE_OFFLINE => "offline",
+        KMTL_SLOT_STATE_ONLINE => "online",
+        KMTL_SLOT_STATE_REMOVAL_REQUESTED => "removal_requested",
+        KMTL_SLOT_STATE_REMOVED => "removed",
+        _ => "unknown",
+    }
+}
+
+fn spec_is_remote(spec: &str) -> bool {
+    let lower = spec.to_ascii_lowercase();
+    lower.starts_with("remote:")
+        || lower.starts_with("rdma:")
+        || lower.starts_with("tcp:")
+        || lower.starts_with("net:")
+}
+
+pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
+    let mut req = AttachRequest::default();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(req);
+    }
+    let mut parser = JsonParser::new(trimmed);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek() != Some(b'}') {
+        loop {
+            parser.skip_ws();
+            let key = parser.parse_string()?;
+            parser.skip_ws();
+            parser.expect_byte(b':')?;
+            parser.skip_ws();
+            match key.as_str() {
+                "spec" => {
+                    req.spec = parser.parse_string()?;
+                }
+                "slot_id" | "slot" => {
+                    let v = parser.parse_u64()?;
+                    req.slot_id = Some(
+                        u32::try_from(v).map_err(|_| format!("slot_id {v} out of u32 range"))?,
+                    );
+                }
+                "memory_mb" => {
+                    let mb = parser.parse_u64()?;
+                    req.memory_bytes = mb
+                        .checked_shl(20)
+                        .ok_or_else(|| format!("memory_mb {mb} overflows u64"))?;
+                }
+                "memory_bytes" | "shm_bytes" => {
+                    req.memory_bytes = parser.parse_u64()?;
+                }
+                "private_vram_bytes" => {
+                    req.private_vram_bytes = Some(parser.parse_u64()?);
+                }
+                "lease_min_ms" => {
+                    let ms = parser.parse_u64()?;
+                    req.lease_min = Duration::from_millis(ms);
+                }
+                "lease_min_ns" => {
+                    let ns = parser.parse_u64()?;
+                    req.lease_min = Duration::from_nanos(ns);
+                }
+                "timeout_ms" => {
+                    let ms = parser.parse_u64()?;
+                    req.timeout = Duration::from_millis(ms);
+                }
+                "flags" => {
+                    let f = parser.parse_u64()?;
+                    req.flags =
+                        u32::try_from(f).map_err(|_| format!("flags {f} out of u32 range"))?;
+                }
+                _ => parser.skip_value(1)?,
+            }
+            parser.skip_ws();
+            match parser.peek() {
+                Some(b',') => parser.pos += 1,
+                Some(b'}') => break,
+                _ => return Err(format!("expected ',' or '}}' at byte {}", parser.pos)),
+            }
+        }
+    }
+    parser.expect_byte(b'}')?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("unexpected trailing content at byte {}", parser.pos));
+    }
+    if req.spec.is_empty() {
+        req.spec = "auto".to_string();
+    }
+    if spec_is_remote(&req.spec) {
+        req.flags |= KMTL_SLOT_FLAG_REMOTE;
+    }
+    req.flags |= KMTL_SLOT_FLAG_REMOVABLE;
+    Ok(req)
+}
+
+pub fn parse_detach_request_json(input: &str) -> Result<DetachRequest, String> {
+    let mut req = DetachRequest::default();
+    let mut parser = JsonParser::new(input.trim());
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek() != Some(b'}') {
+        loop {
+            parser.skip_ws();
+            let key = parser.parse_string()?;
+            parser.skip_ws();
+            parser.expect_byte(b':')?;
+            parser.skip_ws();
+            match key.as_str() {
+                "slot_id" | "slot" => {
+                    let v = parser.parse_u64()?;
+                    req.slot_id = Some(
+                        u32::try_from(v).map_err(|_| format!("slot_id {v} out of u32 range"))?,
+                    );
+                }
+                "dev" | "target" | "device" => {
+                    req.target = Some(parser.parse_string()?);
+                }
+                "timeout_ms" => {
+                    let ms = parser.parse_u64()?;
+                    req.timeout = Duration::from_millis(ms);
+                }
+                "force" => {
+                    req.force = parser.parse_bool()?;
+                }
+                _ => parser.skip_value(1)?,
+            }
+            parser.skip_ws();
+            match parser.peek() {
+                Some(b',') => parser.pos += 1,
+                Some(b'}') => break,
+                _ => return Err(format!("expected ',' or '}}' at byte {}", parser.pos)),
+            }
+        }
+    }
+    parser.expect_byte(b'}')?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("unexpected trailing content at byte {}", parser.pos));
+    }
+    if req.slot_id.is_none() && req.target.is_none() {
+        return Err("detach requires 'slot_id' or 'dev'".to_string());
+    }
+    Ok(req)
+}
+
+struct ClientBinding {
+    slot_id: u32,
+    generation: u32,
+    removed: bool,
+}
+
+struct PrewarmedWorker {
+    key: String,
+    sock: UnixStream,
     shm: Arc<ShmBacking>,
+    dev_info: [u8; KMTL_DEV_INFO_LEN],
+    device_name: String,
     #[cfg(target_os = "linux")]
-    child: Mutex<Option<std::process::Child>>,
-    sock: Mutex<Option<UnixStream>>,
-    sock_shutdown: Mutex<Option<UnixStream>>,
+    child: Option<std::process::Child>,
+}
+
+impl PrewarmedWorker {
+    fn terminate(&mut self) {
+        let _ = self.sock.shutdown(Shutdown::Both);
+        #[cfg(target_os = "linux")]
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.shm.teardown_zero_and_protect();
+    }
+}
+
+impl Drop for PrewarmedWorker {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+struct SlotRuntime {
+    slot_id: u32,
+    generation: u32,
+    slice_id: u32,
+    spec: String,
+    device_name: String,
+    dev_info: [u8; KMTL_DEV_INFO_LEN],
+    bar4_offset: u64,
+    bar4_size: u64,
+    private_vram_bytes: u64,
+    flags: u32,
+    dma_coherent: bool,
+    attached_at: Instant,
+    lease_min: Duration,
+    state: AtomicU32,
     shutdown_flag: Arc<AtomicBool>,
     desired_reset_gen: Arc<AtomicU64>,
+    inflight_rpcs: AtomicUsize,
+    active_clients: AtomicUsize,
+    shm: Arc<ShmBacking>,
+    sock_shutdown: Mutex<Option<UnixStream>>,
+    returned_sock: Mutex<Option<UnixStream>>,
+    #[cfg(target_os = "linux")]
+    child: Mutex<Option<std::process::Child>>,
+    tx: Mutex<Option<SyncSender<SlotJob>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    pending_list: Mutex<Vec<Arc<PendingCompletion>>>,
+    tracked_buffers: Mutex<HashMap<(u32, u64), u64>>,
+    prewarm_key: Option<String>,
+}
+
+impl SlotRuntime {
+    fn summary(&self) -> SlotSummary {
+        SlotSummary {
+            slot_id: self.slot_id,
+            generation: self.generation,
+            state: self.state.load(Ordering::Acquire),
+            flags: self.flags,
+            spec: self.spec.clone(),
+            name: self.device_name.clone(),
+            registry_id: read_u64_le(&self.dev_info, 128),
+            bar4_offset: self.bar4_offset,
+            bar4_size: self.bar4_size,
+            private_vram_bytes: self.private_vram_bytes,
+            lease_min_ns: self.lease_min.as_nanos().min(u64::MAX as u128) as u64,
+            active_clients: self.active_clients.load(Ordering::Acquire),
+            inflight_rpcs: self.inflight_rpcs.load(Ordering::Acquire),
+            dma_coherent: self.dma_coherent,
+        }
+    }
+
+    fn encode_slot_info(&self, out: &mut Vec<u8>) {
+        let mut entry = [0u8; KMTL_DEVICE_SLOT_INFO_LEN];
+        entry[0..4].copy_from_slice(&self.slot_id.to_le_bytes());
+        entry[4..8].copy_from_slice(&self.generation.to_le_bytes());
+        entry[8..12].copy_from_slice(&self.state.load(Ordering::Acquire).to_le_bytes());
+        entry[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        entry[16..24].copy_from_slice(&self.bar4_offset.to_le_bytes());
+        entry[24..32].copy_from_slice(&self.bar4_size.to_le_bytes());
+        entry[32..40].copy_from_slice(&self.private_vram_bytes.to_le_bytes());
+        let lease_ns = self.lease_min.as_nanos().min(u64::MAX as u128) as u64;
+        entry[40..48].copy_from_slice(&lease_ns.to_le_bytes());
+        entry[48..48 + KMTL_DEV_INFO_LEN].copy_from_slice(&self.dev_info);
+        out.extend_from_slice(&entry);
+    }
+
+    fn summary_json(&self) -> String {
+        let s = self.summary();
+        format!(
+            "{{\"slot_id\":{},\"generation\":{},\"state\":{},\"flags\":{},\"spec\":{},\"name\":{},\"registry_id\":{},\"bar4_offset\":{},\"bar4_size\":{},\"private_vram_bytes\":{},\"lease_min_ns\":{},\"active_clients\":{},\"inflight_rpcs\":{},\"dma_coherent\":{}}}",
+            s.slot_id,
+            s.generation,
+            json_escape(slot_state_name(s.state)),
+            s.flags,
+            json_escape(&s.spec),
+            json_escape(&s.name),
+            s.registry_id,
+            s.bar4_offset,
+            s.bar4_size,
+            s.private_vram_bytes,
+            s.lease_min_ns,
+            s.active_clients,
+            s.inflight_rpcs,
+            if s.dma_coherent { "true" } else { "false" }
+        )
+    }
+
+    fn add_pending(&self, p: Arc<PendingCompletion>) {
+        let mut list = self.pending_list.lock().unwrap();
+        list.retain(|item| !item.completed.load(Ordering::Acquire));
+        list.push(p);
+    }
+
+    fn fail_all_pending(&self, vpci: Option<&VirtioPciDevice>, status: i32) -> usize {
+        let items: Vec<Arc<PendingCompletion>> = {
+            let mut list = self.pending_list.lock().unwrap();
+            std::mem::take(&mut *list)
+        };
+        let err_resp = make_error_resp(status);
+        let mut count = 0usize;
+        for p in items {
+            if let Some(v) = vpci {
+                if p.complete_once(v, &err_resp) {
+                    count += 1;
+                }
+            } else if !p.completed.swap(true, Ordering::AcqRel) {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+struct HotplugState {
+    dev_config: [u8; KMTL_DEV_CFG_LEN],
+    topology_epoch: u64,
+    next_generation: u32,
+    next_slice_id: u32,
+    bar4: Bar4Aperture,
+    rate_limiter: TokenBucket,
+    slots: BTreeMap<u32, Arc<SlotRuntime>>,
+    clients: HashMap<u32, ClientBinding>,
+    prewarmed: Vec<PrewarmedWorker>,
+    zeroize_passes: u64,
+    zeroized_bytes: u64,
+}
+
+impl HotplugState {
+    fn rebuild_dev_config(&mut self, max_slots: u32) {
+        let active: u32 = self
+            .slots
+            .values()
+            .filter(|s| {
+                let st = s.state.load(Ordering::Acquire);
+                st == KMTL_SLOT_STATE_ONLINE || st == KMTL_SLOT_STATE_REMOVAL_REQUESTED
+            })
+            .count() as u32;
+        let primary = self
+            .slots
+            .values()
+            .find(|s| s.state.load(Ordering::Acquire) == KMTL_SLOT_STATE_ONLINE)
+            .or_else(|| {
+                self.slots
+                    .values()
+                    .find(|s| s.state.load(Ordering::Acquire) == KMTL_SLOT_STATE_REMOVAL_REQUESTED)
+            })
+            .map(|s| s.dev_info.as_slice());
+        self.dev_config = make_multi_device_config(
+            primary,
+            self.bar4.bar_size(),
+            self.topology_epoch,
+            active,
+            max_slots,
+        );
+    }
+
+    fn active_device_count(&self) -> u32 {
+        self.slots
+            .values()
+            .filter(|s| {
+                let st = s.state.load(Ordering::Acquire);
+                st == KMTL_SLOT_STATE_ONLINE || st == KMTL_SLOT_STATE_REMOVAL_REQUESTED
+            })
+            .count() as u32
+    }
+
+    fn allocate_slot_id(&self, requested: Option<u32>, max_slots: u32) -> Result<u32, String> {
+        if self.slots.len() as u32 >= max_slots {
+            return Err(format!(
+                "ENOSPC: maximum GPU slots ({max_slots}) already attached"
+            ));
+        }
+        if let Some(id) = requested {
+            if self.slots.contains_key(&id) {
+                return Err(format!("EEXIST: GPU slot {id} is already attached"));
+            }
+            return Ok(id);
+        }
+        let mut candidate = 0u32;
+        while self.slots.contains_key(&candidate) {
+            candidate = candidate
+                .checked_add(1)
+                .ok_or_else(|| "ENOSPC: no free GPU slot_id".to_string())?;
+        }
+        Ok(candidate)
+    }
+
+    fn allocate_slice_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_slice_id;
+            self.next_slice_id = self.next_slice_id.wrapping_add(1).max(1);
+            if id != 0 && !self.slots.values().any(|s| s.slice_id == id) {
+                return id;
+            }
+        }
+    }
+
+    fn resolve_slot_id(&self, req: &DetachRequest) -> Result<u32, String> {
+        if let Some(id) = req.slot_id {
+            if self.slots.contains_key(&id) {
+                return Ok(id);
+            }
+            return Err(format!("ENOENT: GPU slot {id} is not attached"));
+        }
+        let Some(ref target) = req.target else {
+            return Err("EINVAL: missing detach target".to_string());
+        };
+        let t = target.trim();
+        if let Ok(id) = t.parse::<u32>() {
+            if self.slots.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+        if let Some(rest) = t
+            .strip_prefix("gpu")
+            .or_else(|| t.strip_prefix("slot"))
+            .or_else(|| t.strip_prefix("metal"))
+        {
+            if let Ok(id) = rest.parse::<u32>() {
+                if self.slots.contains_key(&id) {
+                    return Ok(id);
+                }
+            }
+        }
+        let matches: Vec<u32> = self
+            .slots
+            .values()
+            .filter(|s| s.spec == t || s.device_name == t)
+            .map(|s| s.slot_id)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0]),
+            0 => Err(format!("ENOENT: GPU '{t}' is not attached")),
+            _ => Err(format!(
+                "EINVAL: GPU target '{t}' matches multiple slots ({matches:?}); specify slot_id"
+            )),
+        }
+    }
+}
+
+pub struct VirtioMetal {
+    policy: HotplugPolicy,
+    #[allow(dead_code)]
+    bar_size: u64,
+    worker_override: Option<(&'static str, PathBuf)>,
+    trace_path: Option<PathBuf>,
+    slice_mapper: Option<Arc<dyn Bar4SliceMapper>>,
+    zeroizer: Mutex<Arc<dyn VramZeroizer>>,
+    state: Mutex<HotplugState>,
+    state_cv: Condvar,
     inflight_bytes: Arc<AtomicUsize>,
     vpci: Mutex<Option<Weak<VirtioPciDevice>>>,
-    tx: Mutex<Option<SyncSender<MetalJob>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
-    tracer: Mutex<Option<MetalTracer>>,
+}
+
+#[cfg(target_os = "linux")]
+struct SpawnedWorker {
+    sock: UnixStream,
+    shm: Arc<ShmBacking>,
+    child: std::process::Child,
+    dev_info: [u8; KMTL_DEV_INFO_LEN],
+    device_name: String,
 }
 
 impl VirtioMetal {
-    #[cfg(target_os = "linux")]
-    pub fn launch(
-        shm_bytes: u64,
-        worker_override: Option<(&'static str, &Path)>,
-        trace_path: Option<&Path>,
+    pub fn new_dormant(
+        bar_size: u64,
+        policy: HotplugPolicy,
+        slice_mapper: Option<Arc<dyn Bar4SliceMapper>>,
+        worker_override: Option<(&'static str, PathBuf)>,
+        trace_path: Option<PathBuf>,
     ) -> Result<Arc<Self>, String> {
+        let mut effective_policy = policy;
+        if effective_policy.min_lease_floor < KMTL_MIN_LEASE_FLOOR {
+            effective_policy.min_lease_floor = KMTL_MIN_LEASE_FLOOR;
+        }
+        if effective_policy.max_slots == 0 {
+            effective_policy.max_slots = DEFAULT_MAX_GPU_SLOTS;
+        }
+        let bar4 = Bar4Aperture::new(bar_size)?;
+        let dev_config = make_dormant_device_config(bar_size, 0, 0, effective_policy.max_slots);
+        let rate_limiter = TokenBucket::new(effective_policy.rate_per_sec, effective_policy.rate_burst);
+        Ok(Arc::new(Self {
+            policy: effective_policy,
+            bar_size,
+            worker_override,
+            trace_path,
+            slice_mapper,
+            zeroizer: Mutex::new(Arc::new(NoopVramZeroizer)),
+            state: Mutex::new(HotplugState {
+                dev_config,
+                topology_epoch: 0,
+                next_generation: 1,
+                next_slice_id: 1,
+                bar4,
+                rate_limiter,
+                slots: BTreeMap::new(),
+                clients: HashMap::new(),
+                prewarmed: Vec::new(),
+                zeroize_passes: 0,
+                zeroized_bytes: 0,
+            }),
+            state_cv: Condvar::new(),
+            inflight_bytes: Arc::new(AtomicUsize::new(0)),
+            vpci: Mutex::new(None),
+        }))
+    }
+
+    pub fn set_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
+        *self.vpci.lock().unwrap() = Some(Arc::downgrade(vpci));
+    }
+
+    #[allow(dead_code)]
+    pub fn set_zeroizer(&self, zeroizer: Arc<dyn VramZeroizer>) {
+        *self.zeroizer.lock().unwrap() = zeroizer;
+    }
+
+    #[allow(dead_code)]
+    pub fn bar_size(&self) -> u64 {
+        self.bar_size
+    }
+
+    pub fn is_dormant(&self) -> bool {
+        self.state.lock().unwrap().active_device_count() == 0
+    }
+
+    #[allow(dead_code)]
+    pub fn active_device_count(&self) -> u32 {
+        self.state.lock().unwrap().active_device_count()
+    }
+
+    pub fn topology_epoch(&self) -> u64 {
+        self.state.lock().unwrap().topology_epoch
+    }
+
+    #[allow(dead_code)]
+    pub fn zeroize_pass_count(&self) -> u64 {
+        self.state.lock().unwrap().zeroize_passes
+    }
+
+    #[allow(dead_code)]
+    pub fn total_zeroized_bytes(&self) -> u64 {
+        self.state.lock().unwrap().zeroized_bytes
+    }
+
+    #[allow(dead_code)]
+    pub fn prewarmed_count(&self) -> usize {
+        self.state.lock().unwrap().prewarmed.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn list_slots(&self) -> Vec<SlotSummary> {
+        let st = self.state.lock().unwrap();
+        st.slots.values().map(|s| s.summary()).collect()
+    }
+
+    pub fn list_slots_json(&self) -> String {
+        let st = self.state.lock().unwrap();
+        let mut out = String::from("[");
+        for (idx, slot) in st.slots.values().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&slot.summary_json());
+        }
+        out.push(']');
+        out
+    }
+
+    fn notify_config_change(&self) {
+        let vpci = self.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        if let Some(v) = vpci {
+            v.notify_config_change();
+        }
+    }
+
+    pub fn drain_prewarmed_pool(&self) {
+        let workers = {
+            let mut st = self.state.lock().unwrap();
+            std::mem::take(&mut st.prewarmed)
+        };
+        drop(workers);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_external_worker(
+        worker_path: &Path,
+        subspec: Option<&str>,
+        shm_bytes: u64,
+        handshake_timeout: Duration,
+    ) -> Result<SpawnedWorker, String> {
         use std::os::unix::io::FromRawFd;
 
-        if shm_bytes < (MIN_GPU_MIB as u64) << 20 || (shm_bytes & 0x3fff) != 0 {
-            return Err(format!("invalid GPU SHM size {shm_bytes:#x}"));
-        }
-        let selection = resolve_metal_worker(worker_override)?;
-        let worker_path = selection.path().to_path_buf();
-        match &selection {
-            WorkerSelection::Explicit { path, source } => {
-                eprintln!(
-                    "kido-vmm: using metal worker '{}' (via {source})",
-                    path.display()
-                );
-            }
-            WorkerSelection::Plugin(_) => {}
-            WorkerSelection::DefaultFallback(path) => {
-                eprintln!("kido-vmm: using default metal worker '{}'", path.display());
-            }
-        }
-
-        let shm_fd = unsafe {
-            libc::syscall(
-                libc::SYS_memfd_create,
-                c"kido-gpu-shm".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            ) as i32
-        };
-        if shm_fd < 0 {
-            return Err(format!(
-                "memfd_create(kido-gpu-shm) failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        if unsafe { libc::ftruncate(shm_fd, shm_bytes as libc::off_t) } != 0 {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(shm_fd) };
-            return Err(format!("ftruncate GPU SHM ({shm_bytes} B) failed: {err}"));
-        }
-        let _ = unsafe { libc::fcntl(shm_fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
-
-        let mapped = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                shm_bytes as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                shm_fd,
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            let err = io::Error::last_os_error();
-            unsafe { libc::close(shm_fd) };
-            return Err(format!("mmap GPU SHM ({shm_bytes} B) failed: {err}"));
-        }
-        let shm = Arc::new(ShmBacking {
-            ptr: mapped as usize,
-            size: shm_bytes,
-            fd: shm_fd,
-        });
+        let shm = ShmBacking::new_memfd(shm_bytes)?;
+        let shm_fd = shm.raw_fd();
 
         let mut sv = [-1i32; 2];
         if unsafe {
@@ -1053,7 +2245,7 @@ impl VirtioMetal {
         let child_sock_fd = sv[1];
 
         let parent_pid = unsafe { libc::getpid() };
-        let mut cmd = Command::new(&worker_path);
+        let mut cmd = Command::new(worker_path);
         cmd.stdin(Stdio::null());
         cmd.args([
             "--sock-fd",
@@ -1063,9 +2255,11 @@ impl VirtioMetal {
             "--shm-bytes",
             &shm_bytes.to_string(),
         ]);
+        if let Some(sub) = subspec.filter(|s| !s.is_empty()) {
+            cmd.env("KIDO_GPU_SPEC", sub);
+        }
         unsafe {
             cmd.pre_exec(move || {
-                // Restore default signal mask and SIGPIPE so worker & glslangValidator are killable.
                 let mut empty: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut empty);
                 libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
@@ -1076,7 +2270,6 @@ impl VirtioMetal {
                 if libc::getppid() != parent_pid {
                     libc::_exit(1);
                 }
-                // Clear CLOEXEC directly on the two passed FDs without clobbering low FDs.
                 if libc::fcntl(child_sock_fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -1098,160 +2291,598 @@ impl VirtioMetal {
         };
 
         let mut parent_sock = unsafe { UnixStream::from_raw_fd(parent_sock_fd) };
-        let _ = parent_sock.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = parent_sock.set_write_timeout(Some(Duration::from_secs(10)));
-
-        let mut info_req = [0u8; KMTL_REQ_HDR_LEN];
-        info_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
-        info_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
-        info_req[8..12].copy_from_slice(&KMTL_OP_GET_DEVICE_INFO.to_le_bytes());
-
-        let (dev_config, device_name) = match exchange_frame(
-            &mut parent_sock,
-            KMTL_FRAME_GUEST_RPC,
-            &info_req,
-            &[],
-            KMTL_DEV_INFO_LEN as u32,
-        ) {
-            Ok((resp_hdr, extra)) => {
-                let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
-                if status != 0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("metal worker GET_DEVICE_INFO failed (status {status})"));
-                }
-                match make_device_config_from_info(&extra, shm_bytes) {
-                    Ok(cfg) => {
-                        let name_end = extra
-                            .iter()
-                            .take(128)
-                            .position(|&b| b == 0)
-                            .unwrap_or(128.min(extra.len()));
-                        let name = String::from_utf8_lossy(&extra[..name_end]).into_owned();
-                        let coherent = (read_u32_le(&cfg, 12) & KMTL_FEAT_DMA_COHERENT) != 0;
-                        eprintln!(
-                            "kido-vmm: virtio-metal ready: {} (shm {} MiB, dma-coherent={})",
-                            name,
-                            shm_bytes >> 20,
-                            if coherent { "yes" } else { "no" }
-                        );
-                        (cfg, name)
-                    }
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(e);
-                    }
-                }
-            }
+        match handshake_worker_stream(&mut parent_sock, handshake_timeout) {
+            Ok((dev_info, device_name)) => Ok(SpawnedWorker {
+                sock: parent_sock,
+                shm,
+                child,
+                dev_info,
+                device_name,
+            }),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("metal worker handshake failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_slot(self: &Arc<Self>, req: AttachRequest) -> Result<SlotSummary, String> {
+        let explicit = self
+            .worker_override
+            .as_ref()
+            .map(|(f, p)| (*f, p.as_path()));
+        let (selection, subspec) = resolve_metal_worker_for_spec(&req.spec, explicit)?;
+        let worker_path = selection.path().to_path_buf();
+        let prewarm_key = format!(
+            "{}:{}:{}",
+            worker_path.display(),
+            subspec.as_deref().unwrap_or(""),
+            req.memory_bytes
+        );
+
+        let reused = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(pos) = st.prewarmed.iter().position(|w| w.key == prewarm_key) {
+                let mut w = st.prewarmed.remove(pos);
+                if w.shm.restore_rw() {
+                    Some((
+                        w.sock.try_clone().ok(),
+                        Arc::clone(&w.shm),
+                        w.child.take(),
+                        w.dev_info,
+                        w.device_name.clone(),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         };
 
-        let tracer = match trace_path {
-            Some(p) => match MetalTracer::open(p, &device_name) {
-                Ok(t) => {
-                    eprintln!("kido-vmm: virtio-metal gpu-trace enabled: {}", p.display());
-                    Some(t)
+        if let Some((Some(sock), shm, child, dev_info, device_name)) = reused {
+            return self.attach_slot_internal(
+                req,
+                sock,
+                shm,
+                child,
+                Some((dev_info, device_name)),
+                Some(prewarm_key),
+                true,
+            );
+        }
+
+        let spawned = Self::spawn_external_worker(
+            &worker_path,
+            subspec.as_deref(),
+            req.memory_bytes,
+            req.timeout,
+        )?;
+        self.attach_slot_internal(
+            req,
+            spawned.sock,
+            spawned.shm,
+            Some(spawned.child),
+            Some((spawned.dev_info, spawned.device_name)),
+            Some(prewarm_key),
+            true,
+        )
+    }
+
+    /// Cross-platform attach entry point accepting an already-connected worker UnixStream and ShmBacking.
+    #[allow(dead_code)]
+    pub fn attach_slot_with_stream(
+        self: &Arc<Self>,
+        req: AttachRequest,
+        sock: UnixStream,
+        shm: Arc<ShmBacking>,
+        allow_prewarm: bool,
+    ) -> Result<SlotSummary, String> {
+        let prewarm_key = if allow_prewarm {
+            Some(format!("stream:{}:{}", req.spec, shm.size()))
+        } else {
+            None
+        };
+        self.attach_slot_internal(
+            req,
+            sock,
+            shm,
+            #[cfg(target_os = "linux")]
+            None,
+            None,
+            prewarm_key,
+            true,
+        )
+    }
+
+    /// Boot-time attach used for `--gpu` that does not consume a hotplug rate-limit token.
+    #[cfg(target_os = "linux")]
+    pub fn attach_initial_slot(self: &Arc<Self>, req: AttachRequest) -> Result<SlotSummary, String> {
+        let explicit = self
+            .worker_override
+            .as_ref()
+            .map(|(f, p)| (*f, p.as_path()));
+        let (selection, subspec) = resolve_metal_worker_for_spec(&req.spec, explicit)?;
+        let worker_path = selection.path().to_path_buf();
+        let spawned = Self::spawn_external_worker(
+            &worker_path,
+            subspec.as_deref(),
+            req.memory_bytes,
+            req.timeout,
+        )?;
+        self.attach_slot_internal(
+            req,
+            spawned.sock,
+            spawned.shm,
+            Some(spawned.child),
+            Some((spawned.dev_info, spawned.device_name)),
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_slot_internal(
+        self: &Arc<Self>,
+        req: AttachRequest,
+        mut sock: UnixStream,
+        shm: Arc<ShmBacking>,
+        #[cfg(target_os = "linux")] mut child: Option<std::process::Child>,
+        pre_handshaked: Option<([u8; KMTL_DEV_INFO_LEN], String)>,
+        prewarm_key: Option<String>,
+        consume_rate_token: bool,
+    ) -> Result<SlotSummary, String> {
+        let shm_size = shm.size();
+        if shm_size == 0 || (shm_size & 0x3fff) != 0 {
+            #[cfg(target_os = "linux")]
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(format!("EINVAL: invalid GPU SHM size {shm_size:#x}"));
+        }
+
+        // Check rate limiter and reserve slot + BAR4 slice before handshaking/mapping.
+        let (slot_id, generation, slice_id, bar4_offset) = {
+            let mut st = self.state.lock().unwrap();
+            let now = Instant::now();
+            if consume_rate_token && !st.rate_limiter.try_take(now) {
+                #[cfg(target_os = "linux")]
+                if let Some(mut c) = child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
                 }
+                return Err("EBUSY: GPU hotplug rate limit exceeded".to_string());
+            }
+            let slot_id = match st.allocate_slot_id(req.slot_id, self.policy.max_slots) {
+                Ok(id) => id,
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    if let Some(mut c) = child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    return Err(e);
+                }
+            };
+            let Some(bar4_offset) = st.bar4.alloc(shm_size) else {
+                #[cfg(target_os = "linux")]
+                if let Some(mut c) = child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return Err(format!(
+                    "ENOSPC: insufficient BAR4 aperture for {} MiB GPU slice",
+                    shm_size >> 20
+                ));
+            };
+            let generation = st.next_generation;
+            st.next_generation = st.next_generation.wrapping_add(1).max(1);
+            let slice_id = st.allocate_slice_id();
+            (slot_id, generation, slice_id, bar4_offset)
+        };
+
+        let (mut dev_info, device_name) = match pre_handshaked {
+            Some(v) => v,
+            None => match handshake_worker_stream(&mut sock, req.timeout) {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut st = self.state.lock().unwrap();
+                    st.bar4.free(bar4_offset, shm_size);
+                    #[cfg(target_os = "linux")]
+                    if let Some(mut c) = child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    return Err(e);
+                }
+            },
+        };
+
+        // Ensure multi-device flag is advertised in per-slot device info.
+        let mut flags_word = read_u32_le(&dev_info, 188);
+        flags_word |= KMTL_FEAT_MULTI_DEVICE;
+        dev_info[188..192].copy_from_slice(&flags_word.to_le_bytes());
+        let dma_coherent = (flags_word & KMTL_FEAT_DMA_COHERENT) != 0;
+        let private_vram_bytes = req
+            .private_vram_bytes
+            .unwrap_or_else(|| read_u64_le(&dev_info, 144).max(shm_size));
+
+        // Map BAR4 shared slice into KVM if a slice mapper is attached.
+        let dirty_sync = match self.slice_mapper {
+            Some(ref mapper) => match mapper.map_slice(
+                slice_id,
+                bar4_offset,
+                Arc::clone(&shm),
+                dma_coherent,
+            ) {
+                Ok(ds) => ds,
+                Err(e) => {
+                    let mut st = self.state.lock().unwrap();
+                    st.bar4.free(bar4_offset, shm_size);
+                    #[cfg(target_os = "linux")]
+                    if let Some(mut c) = child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
                     return Err(e);
                 }
             },
             None => None,
         };
 
-        let _ = parent_sock.set_read_timeout(None);
-        let _ = parent_sock.set_write_timeout(None);
-        let sock_shutdown = parent_sock.try_clone().ok();
+        let _ = sock.set_read_timeout(None);
+        let _ = sock.set_write_timeout(None);
+        let sock_shutdown = sock.try_clone().ok();
+        let tracer = self
+            .trace_path
+            .as_ref()
+            .and_then(|p| MetalTracer::open(p, &device_name).ok());
 
-        Ok(Arc::new(Self {
-            dev_config,
-            shm,
-            child: Mutex::new(Some(child)),
-            sock: Mutex::new(Some(parent_sock)),
-            sock_shutdown: Mutex::new(sock_shutdown),
+        let (tx, rx) = mpsc::sync_channel::<SlotJob>(MAX_QUEUED_JOBS);
+        let effective_lease = req.lease_min.max(self.policy.min_lease_floor);
+
+        let slot = Arc::new(SlotRuntime {
+            slot_id,
+            generation,
+            slice_id,
+            spec: req.spec,
+            device_name: device_name.clone(),
+            dev_info,
+            bar4_offset,
+            bar4_size: shm_size,
+            private_vram_bytes,
+            flags: req.flags | KMTL_SLOT_FLAG_REMOVABLE,
+            dma_coherent,
+            attached_at: Instant::now(),
+            lease_min: effective_lease,
+            state: AtomicU32::new(KMTL_SLOT_STATE_ONLINE),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             desired_reset_gen: Arc::new(AtomicU64::new(0)),
-            inflight_bytes: Arc::new(AtomicUsize::new(0)),
-            vpci: Mutex::new(None),
-            tx: Mutex::new(None),
+            inflight_rpcs: AtomicUsize::new(0),
+            active_clients: AtomicUsize::new(0),
+            shm,
+            sock_shutdown: Mutex::new(sock_shutdown),
+            returned_sock: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            child: Mutex::new(child),
+            tx: Mutex::new(Some(tx)),
             worker: Mutex::new(None),
-            tracer: Mutex::new(tracer),
-        }))
-    }
+            pending_list: Mutex::new(Vec::new()),
+            tracked_buffers: Mutex::new(HashMap::new()),
+            prewarm_key,
+        });
 
-    pub fn shm_backing(&self) -> Arc<ShmBacking> {
-        Arc::clone(&self.shm)
-    }
-
-    pub fn shm_size(&self) -> u64 {
-        self.shm.size()
-    }
-
-    pub fn is_dma_coherent(&self) -> bool {
-        (read_u32_le(&self.dev_config, 12) & KMTL_FEAT_DMA_COHERENT) != 0
-    }
-
-    pub fn start_worker(
-        self: &Arc<Self>,
-        vpci: Arc<VirtioPciDevice>,
-        _mem: Arc<GuestMemory>,
-        dirty_sync: Option<Arc<dyn ShmDirtySync>>,
-    ) -> Result<(), String> {
-        let sock = self
-            .sock
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| "VirtioMetal worker already started".to_string())?;
-        *self.vpci.lock().unwrap() = Some(Arc::downgrade(&vpci));
-        let (tx, rx) = mpsc::sync_channel::<MetalJob>(MAX_QUEUED_JOBS);
-        *self.tx.lock().unwrap() = Some(tx);
-
-        let vpci_weak = Arc::downgrade(&vpci);
-        let shutdown_flag = Arc::clone(&self.shutdown_flag);
-        let desired_reset_gen = Arc::clone(&self.desired_reset_gen);
-        let tracer = self.tracer.lock().unwrap().take();
+        let metal_weak = Arc::downgrade(self);
+        let slot_for_thread = Arc::clone(&slot);
         let handle = thread::Builder::new()
-            .name("metal-rpc".to_string())
+            .name(format!("metal-slot-{slot_id}"))
             .spawn(move || {
-                metal_worker_loop(
-                    sock,
-                    rx,
-                    vpci_weak,
-                    shutdown_flag,
-                    desired_reset_gen,
-                    dirty_sync,
-                    tracer,
-                );
+                slot_worker_loop(metal_weak, slot_for_thread, sock, rx, dirty_sync, tracer);
             })
-            .map_err(|e| format!("spawn metal-rpc thread: {e}"))?;
-        *self.worker.lock().unwrap() = Some(handle);
-        Ok(())
+            .map_err(|e| {
+                if let Some(ref mapper) = self.slice_mapper {
+                    mapper.unmap_slice(slice_id);
+                }
+                let mut st = self.state.lock().unwrap();
+                st.bar4.free(bar4_offset, shm_size);
+                format!("spawn metal-slot-{slot_id} thread: {e}")
+            })?;
+        *slot.worker.lock().unwrap() = Some(handle);
+
+        let summary = slot.summary();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.slots.insert(slot_id, slot);
+            st.topology_epoch = st.topology_epoch.saturating_add(1);
+            st.rebuild_dev_config(self.policy.max_slots);
+        }
+        self.notify_config_change();
+        eprintln!(
+            "kido-vmm: virtio-metal attached slot={} gen={} name='{}' bar4={:#x}+{:#x} private_vram={} MiB",
+            slot_id,
+            generation,
+            device_name,
+            bar4_offset,
+            shm_size,
+            private_vram_bytes >> 20
+        );
+        Ok(summary)
+    }
+
+    pub fn detach_slot(&self, req: DetachRequest) -> Result<DetachReport, String> {
+        let now = Instant::now();
+        let slot = {
+            let mut st = self.state.lock().unwrap();
+            if !st.rate_limiter.try_take(now) {
+                return Err("EBUSY: GPU hotplug rate limit exceeded".to_string());
+            }
+            let slot_id = st.resolve_slot_id(&req)?;
+            let slot = Arc::clone(st.slots.get(&slot_id).unwrap());
+            let min_lease = slot.lease_min.max(self.policy.min_lease_floor);
+            let held = now.duration_since(slot.attached_at);
+            if held < min_lease {
+                let rem_ms = min_lease.saturating_sub(held).as_millis().max(1);
+                return Err(format!(
+                    "EBUSY: GPU slot {slot_id} minimum lease floor ({} ms) not elapsed ({rem_ms} ms remaining)",
+                    min_lease.as_millis()
+                ));
+            }
+            let prev = slot.state.swap(KMTL_SLOT_STATE_REMOVAL_REQUESTED, Ordering::AcqRel);
+            if prev == KMTL_SLOT_STATE_REMOVED {
+                return Err(format!("ENOENT: GPU slot {slot_id} already removed"));
+            }
+            st.topology_epoch = st.topology_epoch.saturating_add(1);
+            st.rebuild_dev_config(self.policy.max_slots);
+            slot
+        };
+
+        // Notify guest of removal request (MTLDeviceRemovalRequestedNotification).
+        self.notify_config_change();
+
+        // Phase 1: Graceful drain wait up to timeout unless --force.
+        if !req.force && !req.timeout.is_zero() {
+            let deadline = Instant::now() + req.timeout;
+            let mut st = self.state.lock().unwrap();
+            while slot.active_clients.load(Ordering::Acquire) > 0
+                || slot.inflight_rpcs.load(Ordering::Acquire) > 0
+            {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, timeout_res) = self.state_cv.wait_timeout(st, rem).unwrap();
+                st = guard;
+                if timeout_res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        let forced = req.force
+            || slot.active_clients.load(Ordering::Acquire) > 0
+            || slot.inflight_rpcs.load(Ordering::Acquire) > 0;
+
+        // Phase 2: Unconditional removal + tombstone clients + fail in-flight CBs with DEV_REMOVED.
+        slot.state.store(KMTL_SLOT_STATE_REMOVED, Ordering::Release);
+        let (topology_epoch, active_devices) = {
+            let mut st = self.state.lock().unwrap();
+            for binding in st.clients.values_mut() {
+                if binding.slot_id == slot.slot_id && binding.generation == slot.generation {
+                    binding.removed = true;
+                }
+            }
+            st.slots.remove(&slot.slot_id);
+            st.topology_epoch = st.topology_epoch.saturating_add(1);
+            st.rebuild_dev_config(self.policy.max_slots);
+            (st.topology_epoch, st.active_device_count())
+        };
+
+        let vpci_opt = self.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let failed_inflight = slot.fail_all_pending(vpci_opt.as_deref(), KMTL_ERR_DEV_REMOVED);
+
+        // Stop slot worker thread without hanging if worker is stalled on a hung CB.
+        slot.shutdown_flag.store(true, Ordering::Release);
+        drop(slot.tx.lock().unwrap().take());
+
+        let tracked: Vec<(u32, u64, u64)> = {
+            let mut map = slot.tracked_buffers.lock().unwrap();
+            map.drain().map(|((cid, h), sz)| (cid, h, sz)).collect()
+        };
+
+        if forced && slot.inflight_rpcs.load(Ordering::Acquire) > 0 {
+            if let Some(s) = slot.sock_shutdown.lock().unwrap().take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mut c) = slot.child.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+
+        if let Some(h) = slot.worker.lock().unwrap().take() {
+            let _ = h.join();
+        }
+
+        // Phase 3: Mandatory VRAM zeroization pass (GPU blit fill 0 + VMM_RESET + host SHM scrub).
+        let mut live_sock = slot.returned_sock.lock().unwrap().take();
+        let (gpu_blit_executed, blit_bytes, worker_clean_reset) = match live_sock.as_mut() {
+            Some(sock) => run_worker_vram_zeroize_and_reset(sock, &tracked),
+            None => (false, 0, false),
+        };
+
+        let mut total_zeroized = blit_bytes.max(slot.bar4_size);
+        for &(_, _, sz) in &tracked {
+            total_zeroized = total_zeroized.max(sz);
+        }
+
+        // Unmap KVM BAR4 slice BEFORE scrubbing/tearing down host SHM so guest cannot observe or dirty it.
+        if let Some(ref mapper) = self.slice_mapper {
+            mapper.unmap_slice(slot.slice_id);
+        }
+
+        // Scrub host SHM pages with zeros + MADV_DONTNEED + PROT_NONE.
+        slot.shm.teardown_zero_and_protect();
+
+        // Optionally stash clean scrubbed worker channel in prewarm pool for sub-ms re-attach.
+        let mut stashed_prewarm = false;
+        if worker_clean_reset && !forced {
+            if let (Some(key), Some(sock)) = (slot.prewarm_key.clone(), live_sock.take()) {
+                let mut st = self.state.lock().unwrap();
+                if st.prewarmed.len() < self.policy.prewarm_pool_cap {
+                    #[cfg(target_os = "linux")]
+                    let child = slot.child.lock().unwrap().take();
+                    st.prewarmed.push(PrewarmedWorker {
+                        key,
+                        sock,
+                        shm: Arc::clone(&slot.shm),
+                        dev_info: slot.dev_info,
+                        device_name: slot.device_name.clone(),
+                        #[cfg(target_os = "linux")]
+                        child,
+                    });
+                    stashed_prewarm = true;
+                }
+            }
+        }
+        if !stashed_prewarm {
+            drop(live_sock);
+            if let Some(s) = slot.sock_shutdown.lock().unwrap().take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mut c) = slot.child.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.bar4.free(slot.bar4_offset, slot.bar4_size);
+            st.zeroize_passes = st.zeroize_passes.saturating_add(1);
+            st.zeroized_bytes = st.zeroized_bytes.saturating_add(total_zeroized);
+        }
+
+        let z_event = VramZeroizeEvent {
+            slot_id: slot.slot_id,
+            generation: slot.generation,
+            buffer_count: tracked.len(),
+            zeroized_bytes: total_zeroized,
+            shm_bytes: slot.bar4_size,
+            gpu_blit_executed,
+        };
+        let zeroizer = Arc::clone(&self.zeroizer.lock().unwrap());
+        zeroizer.on_zeroize(&z_event);
+
+        // Notify guest that device is gone (MTLDeviceWasRemovedNotification).
+        self.notify_config_change();
+
+        eprintln!(
+            "kido-vmm: virtio-metal detached slot={} gen={} forced={} failed_inflight={} zeroized={} B gpu_blit={}",
+            slot.slot_id,
+            slot.generation,
+            forced,
+            failed_inflight,
+            total_zeroized,
+            gpu_blit_executed
+        );
+
+        Ok(DetachReport {
+            slot_id: slot.slot_id,
+            generation: slot.generation,
+            forced,
+            failed_inflight,
+            zeroized_bytes: total_zeroized,
+            gpu_blit_executed,
+            topology_epoch,
+            active_devices,
+        })
+    }
+
+    pub fn handle_control_command(self: &Arc<Self>, line: &str) -> Result<String, String> {
+        let trimmed = line.trim();
+        if trimmed == "GPU_LS" {
+            return Ok(self.list_slots_json());
+        }
+        if let Some(payload) = trimmed.strip_prefix("GPU_ATTACH") {
+            let req = parse_attach_request_json(payload.trim())?;
+            #[cfg(target_os = "linux")]
+            {
+                let summary = self.attach_slot(req)?;
+                return Ok(format!(
+                    "{{\"slot_id\":{},\"generation\":{},\"state\":{},\"spec\":{},\"name\":{},\"bar4_offset\":{},\"bar4_size\":{},\"private_vram_bytes\":{},\"topology_epoch\":{}}}",
+                    summary.slot_id,
+                    summary.generation,
+                    json_escape(slot_state_name(summary.state)),
+                    json_escape(&summary.spec),
+                    json_escape(&summary.name),
+                    summary.bar4_offset,
+                    summary.bar4_size,
+                    summary.private_vram_bytes,
+                    self.topology_epoch()
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = req;
+                return Err("GPU_ATTACH via external worker requires Linux host".to_string());
+            }
+        }
+        if let Some(payload) = trimmed.strip_prefix("GPU_DETACH") {
+            let req = parse_detach_request_json(payload.trim())?;
+            let rep = self.detach_slot(req)?;
+            return Ok(format!(
+                "{{\"slot_id\":{},\"generation\":{},\"forced\":{},\"failed_inflight\":{},\"zeroized_bytes\":{},\"gpu_blit_executed\":{},\"topology_epoch\":{},\"active_devices\":{}}}",
+                rep.slot_id,
+                rep.generation,
+                if rep.forced { "true" } else { "false" },
+                rep.failed_inflight,
+                rep.zeroized_bytes,
+                if rep.gpu_blit_executed { "true" } else { "false" },
+                rep.topology_epoch,
+                rep.active_devices
+            ));
+        }
+        Err(format!("unknown GPU control command '{trimmed}'"))
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::Release);
-        drop(self.tx.lock().unwrap().take());
-        if let Some(s) = self.sock_shutdown.lock().unwrap().take() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(h) = self.worker.lock().unwrap().take() {
-            let _ = h.join();
-        }
-        if let Some(mut t) = self.tracer.lock().unwrap().take() {
-            t.finish();
+        self.drain_prewarmed_pool();
+        let slots: Vec<Arc<SlotRuntime>> = {
+            let mut st = self.state.lock().unwrap();
+            let list: Vec<Arc<SlotRuntime>> = st.slots.values().cloned().collect();
+            st.slots.clear();
+            st.clients.clear();
+            st.rebuild_dev_config(self.policy.max_slots);
+            list
+        };
+        let vpci_opt = self.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        for slot in slots {
+            slot.state.store(KMTL_SLOT_STATE_REMOVED, Ordering::Release);
+            slot.shutdown_flag.store(true, Ordering::Release);
+            let _ = slot.fail_all_pending(vpci_opt.as_deref(), KMTL_ERR_DEV_REMOVED);
+            drop(slot.tx.lock().unwrap().take());
+            if let Some(s) = slot.sock_shutdown.lock().unwrap().take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mut child) = slot.child.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(h) = slot.worker.lock().unwrap().take() {
+                let _ = h.join();
+            }
+            if let Some(ref mapper) = self.slice_mapper {
+                mapper.unmap_slice(slot.slice_id);
+            }
+            slot.shm.teardown_zero_and_protect();
+            let mut st = self.state.lock().unwrap();
+            st.bar4.free(slot.bar4_offset, slot.bar4_size);
         }
     }
 }
@@ -1262,12 +2893,144 @@ impl Drop for VirtioMetal {
     }
 }
 
-fn metal_worker_loop(
+fn handshake_worker_stream(
+    sock: &mut UnixStream,
+    timeout: Duration,
+) -> Result<([u8; KMTL_DEV_INFO_LEN], String), String> {
+    let eff = if timeout.is_zero() {
+        Duration::from_secs(10)
+    } else {
+        timeout
+    };
+    let _ = sock.set_read_timeout(Some(eff));
+    let _ = sock.set_write_timeout(Some(eff));
+
+    let mut info_req = [0u8; KMTL_REQ_HDR_LEN];
+    info_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+    info_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+    info_req[8..12].copy_from_slice(&KMTL_OP_GET_DEVICE_INFO.to_le_bytes());
+
+    let (resp_hdr, extra) = exchange_frame(
+        sock,
+        KMTL_FRAME_GUEST_RPC,
+        &info_req,
+        &[],
+        KMTL_DEV_INFO_LEN as u32,
+    )
+    .map_err(|e| format!("metal worker handshake failed: {e}"))?;
+    let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+    if status != 0 {
+        return Err(format!(
+            "metal worker GET_DEVICE_INFO failed (status {status})"
+        ));
+    }
+    if extra.len() < KMTL_DEV_INFO_LEN {
+        return Err(format!(
+            "metal worker device info too short ({} bytes, expected {KMTL_DEV_INFO_LEN})",
+            extra.len()
+        ));
+    }
+    let mut dev_info = [0u8; KMTL_DEV_INFO_LEN];
+    dev_info.copy_from_slice(&extra[..KMTL_DEV_INFO_LEN]);
+    let name_end = dev_info[..128]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(128);
+    let device_name = String::from_utf8_lossy(&dev_info[..name_end]).into_owned();
+    Ok((dev_info, device_name))
+}
+
+fn run_worker_vram_zeroize_and_reset(
+    sock: &mut UnixStream,
+    tracked: &[(u32, u64, u64)],
+) -> (bool, u64, bool) {
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut gpu_blit_executed = false;
+    let mut blit_bytes = 0u64;
+
+    // Group tracked buffers by client_id and execute a synchronous GPU blit-fill-zero pass.
+    let mut by_client: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+    for &(cid, handle, size) in tracked {
+        if size > 0 {
+            by_client.entry(cid).or_default().push((handle, size));
+        }
+    }
+
+    for (cid, bufs) in by_client {
+        let mut q_req = [0u8; KMTL_REQ_HDR_LEN];
+        q_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+        q_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+        q_req[8..12].copy_from_slice(&KMTL_OP_CREATE_QUEUE.to_le_bytes());
+        q_req[12..16].copy_from_slice(&cid.to_le_bytes());
+
+        let Ok((q_resp, _)) = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &q_req, &[], 0) else {
+            return (gpu_blit_executed, blit_bytes, false);
+        };
+        if i32::from_le_bytes(q_resp[0..4].try_into().unwrap()) != 0 {
+            continue;
+        }
+        let queue_handle = read_u64_le(&q_resp, 8);
+
+        let mut payload = Vec::with_capacity(16 + bufs.len() * 40);
+        // KMTL_CMD_BEGIN_BLIT (8B)
+        payload.extend_from_slice(&KMTL_CMD_BEGIN_BLIT.to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
+        let mut client_bytes = 0u64;
+        for &(buf_handle, len) in &bufs {
+            // struct kmtl_cmd_blit_fill (40B): hdr(8) + dst_handle(8) + offset(8) + size(8) + value(1) + pad(7)
+            payload.extend_from_slice(&KMTL_CMD_BLIT_FILL_BUFFER.to_le_bytes());
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&40u32.to_le_bytes());
+            payload.extend_from_slice(&buf_handle.to_le_bytes());
+            payload.extend_from_slice(&0u64.to_le_bytes());
+            payload.extend_from_slice(&len.to_le_bytes());
+            payload.extend_from_slice(&[0u8; 8]);
+            client_bytes = client_bytes.saturating_add(len);
+        }
+        // KMTL_CMD_END_ENCODER (8B)
+        payload.extend_from_slice(&KMTL_CMD_END_ENCODER.to_le_bytes());
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
+
+        let mut cb_req = [0u8; KMTL_REQ_HDR_LEN];
+        cb_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+        cb_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+        cb_req[8..12].copy_from_slice(&KMTL_OP_COMMIT_COMMAND_BUFFER.to_le_bytes());
+        cb_req[12..16].copy_from_slice(&cid.to_le_bytes());
+        cb_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
+        cb_req[24..32].copy_from_slice(&KMTL_COMMIT_WAIT_COMPLETED.to_le_bytes());
+
+        if let Ok((cb_resp, _)) = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &cb_req, &payload, 0) {
+            if i32::from_le_bytes(cb_resp[0..4].try_into().unwrap()) == 0 {
+                gpu_blit_executed = true;
+                blit_bytes = blit_bytes.saturating_add(client_bytes);
+            }
+        }
+
+        let mut dq_req = [0u8; KMTL_REQ_HDR_LEN];
+        dq_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+        dq_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+        dq_req[8..12].copy_from_slice(&KMTL_OP_DESTROY_QUEUE.to_le_bytes());
+        dq_req[12..16].copy_from_slice(&cid.to_le_bytes());
+        dq_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
+        let _ = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &dq_req, &[], 0);
+    }
+
+    let mut reset_req = [0u8; KMTL_REQ_HDR_LEN];
+    reset_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+    reset_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+    let clean_reset = exchange_frame(sock, KMTL_FRAME_VMM_RESET, &reset_req, &[], 0).is_ok();
+    (gpu_blit_executed, blit_bytes, clean_reset)
+}
+
+fn slot_worker_loop(
+    metal_weak: Weak<VirtioMetal>,
+    slot: Arc<SlotRuntime>,
     mut sock: UnixStream,
-    rx: Receiver<MetalJob>,
-    vpci_weak: Weak<VirtioPciDevice>,
-    shutdown_flag: Arc<AtomicBool>,
-    desired_reset_gen: Arc<AtomicU64>,
+    rx: Receiver<SlotJob>,
     dirty_sync: Option<Arc<dyn ShmDirtySync>>,
     mut tracer: Option<MetalTracer>,
 ) {
@@ -1278,7 +3041,7 @@ fn metal_worker_loop(
                       sock_dead: &mut bool,
                       applied: &mut u64,
                       tracer: &mut Option<MetalTracer>| {
-        let want = desired_reset_gen.load(Ordering::Acquire);
+        let want = slot.desired_reset_gen.load(Ordering::Acquire);
         if want > *applied {
             *applied = want;
             if let Some(ref mut t) = tracer {
@@ -1296,32 +3059,70 @@ fn metal_worker_loop(
     };
 
     while let Ok(job) = rx.recv() {
-        if shutdown_flag.load(Ordering::Acquire) {
+        if slot.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
         sync_reset(&mut sock, &mut sock_dead, &mut applied_reset_gen, &mut tracer);
         match job {
-            MetalJob::WakeReset => {}
-            MetalJob::Rpc {
-                head_index,
-                expected_gen,
+            SlotJob::WakeReset => {}
+            SlotJob::Rpc {
+                pending,
                 req_hdr,
                 in_payload,
-                out_segs,
                 out_cap,
                 _budget,
             } => {
-                let Some(vpci) = vpci_weak.upgrade() else {
+                struct InflightGuard<'a> {
+                    slot: &'a SlotRuntime,
+                    metal_weak: &'a Weak<VirtioMetal>,
+                }
+                impl Drop for InflightGuard<'_> {
+                    fn drop(&mut self) {
+                        let prev = self.slot.inflight_rpcs.fetch_sub(1, Ordering::AcqRel);
+                        if prev == 1 {
+                            if let Some(m) = self.metal_weak.upgrade() {
+                                let _g = m.state.lock().unwrap();
+                                m.state_cv.notify_all();
+                            }
+                        }
+                    }
+                }
+                let _inflight_guard = InflightGuard {
+                    slot: &slot,
+                    metal_weak: &metal_weak,
+                };
+
+                let Some(metal) = metal_weak.upgrade() else {
                     break;
                 };
-                if vpci.reset_generation() != expected_gen || shutdown_flag.load(Ordering::Acquire) {
+                let vpci_opt = metal.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                if let Some(ref vpci) = vpci_opt {
+                    if vpci.reset_generation() != pending.expected_gen {
+                        continue;
+                    }
+                }
+                if slot.state.load(Ordering::Acquire) == KMTL_SLOT_STATE_REMOVED
+                    || slot.shutdown_flag.load(Ordering::Acquire)
+                {
+                    if let Some(ref vpci) = vpci_opt {
+                        let err_resp = make_error_resp(KMTL_ERR_DEV_REMOVED);
+                        pending.complete_once(vpci, &err_resp);
+                    }
                     continue;
                 }
+
+                let opcode = read_u32_le(&req_hdr, 8);
+                let client_id = read_u32_le(&req_hdr, 12);
+                let mut forward_hdr = req_hdr;
+                if opcode == KMTL_OP_CLIENT_OPEN {
+                    // Preserve v1 compatibility with single-GPU external workers.
+                    forward_hdr[24..40].fill(0);
+                }
+
                 let trace_start_ns = if tracer.is_some() { trace_now_ns() } else { 0 };
-                let (resp_hdr, extra) = if sock_dead {
+                let (mut resp_hdr, extra) = if sock_dead {
                     (make_error_resp(KMTL_ERR_IO), Vec::new())
                 } else {
-                    let opcode = read_u32_le(&req_hdr, 8);
                     let frame_kind = if opcode == KMTL_OP_COMMIT_COMMAND_BUFFER
                         && dirty_sync.as_ref().is_some_and(|ds| ds.sync_dirty_to_poc())
                     {
@@ -1329,33 +3130,135 @@ fn metal_worker_loop(
                     } else {
                         KMTL_FRAME_GUEST_RPC
                     };
-                    match exchange_frame(&mut sock, frame_kind, &req_hdr, &in_payload, out_cap) {
+                    match exchange_frame(&mut sock, frame_kind, &forward_hdr, &in_payload, out_cap)
+                    {
                         Ok(r) => r,
                         Err(e) => {
-                            if !shutdown_flag.load(Ordering::Acquire) {
-                                eprintln!("kido-vmm: metal worker RPC I/O error: {e}");
+                            if !slot.shutdown_flag.load(Ordering::Acquire)
+                                && slot.state.load(Ordering::Acquire) != KMTL_SLOT_STATE_REMOVED
+                            {
+                                eprintln!(
+                                    "kido-vmm: metal slot {} worker RPC I/O error: {e}",
+                                    slot.slot_id
+                                );
                             }
                             sock_dead = true;
-                            (make_error_resp(KMTL_ERR_IO), Vec::new())
+                            let code = if slot.state.load(Ordering::Acquire)
+                                == KMTL_SLOT_STATE_REMOVED
+                            {
+                                KMTL_ERR_DEV_REMOVED
+                            } else {
+                                KMTL_ERR_IO
+                            };
+                            (make_error_resp(code), Vec::new())
                         }
                     }
                 };
+
+                let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+                if status == 0 {
+                    match opcode {
+                        KMTL_OP_CLIENT_OPEN => {
+                            resp_hdr[16..24].copy_from_slice(&(slot.slot_id as u64).to_le_bytes());
+                            resp_hdr[24..32]
+                                .copy_from_slice(&(slot.generation as u64).to_le_bytes());
+                            let mut st = metal.state.lock().unwrap();
+                            let prev = st.clients.insert(
+                                client_id,
+                                ClientBinding {
+                                    slot_id: slot.slot_id,
+                                    generation: slot.generation,
+                                    removed: false,
+                                },
+                            );
+                            if prev.is_none() {
+                                slot.active_clients.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        KMTL_OP_CLIENT_CLOSE => {
+                            {
+                                let mut bufs = slot.tracked_buffers.lock().unwrap();
+                                bufs.retain(|&(cid, _), _| cid != client_id);
+                            }
+                            let mut st = metal.state.lock().unwrap();
+                            if let Some(binding) = st.clients.remove(&client_id) {
+                                if binding.slot_id == slot.slot_id
+                                    && binding.generation == slot.generation
+                                {
+                                    slot.active_clients.fetch_sub(1, Ordering::AcqRel);
+                                    metal.state_cv.notify_all();
+                                }
+                            }
+                        }
+                        KMTL_OP_CREATE_BUFFER => {
+                            let buf_handle = read_u64_le(&resp_hdr, 8);
+                            let worker_off = read_u64_le(&resp_hdr, 16);
+                            let alloc_size = read_u64_le(&resp_hdr, 24).max(read_u64_le(&req_hdr, 24));
+                            let req_opts = read_u64_le(&req_hdr, 32);
+                            let storage_mode = (req_opts & KMTL_RESOURCE_STORAGE_MODE_MASK)
+                                >> KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+                            if worker_off == KMTL_SHM_OFFSET_NONE
+                                || storage_mode == KMTL_STORAGE_MODE_PRIVATE
+                            {
+                                resp_hdr[16..24]
+                                    .copy_from_slice(&KMTL_SHM_OFFSET_NONE.to_le_bytes());
+                            } else if let Some(abs_off) = slot.bar4_offset.checked_add(worker_off) {
+                                resp_hdr[16..24].copy_from_slice(&abs_off.to_le_bytes());
+                            } else {
+                                resp_hdr = make_error_resp(KMTL_ERR_NOMEM);
+                            }
+                            if i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap()) == 0 {
+                                slot.tracked_buffers
+                                    .lock()
+                                    .unwrap()
+                                    .insert((client_id, buf_handle), alloc_size);
+                            }
+                        }
+                        KMTL_OP_DESTROY_BUFFER => {
+                            let buf_handle = read_u64_le(&req_hdr, 16);
+                            slot.tracked_buffers
+                                .lock()
+                                .unwrap()
+                                .remove(&(client_id, buf_handle));
+                        }
+                        _ => {}
+                    }
+                }
+
                 if let Some(ref mut t) = tracer {
                     let trace_end_ns = trace_now_ns();
-                    t.record_rpc(&req_hdr, &in_payload, &resp_hdr, &extra, trace_start_ns, trace_end_ns);
+                    t.record_rpc(
+                        &req_hdr,
+                        &in_payload,
+                        &resp_hdr,
+                        &extra,
+                        trace_start_ns,
+                        trace_end_ns,
+                    );
                 }
-                if shutdown_flag.load(Ordering::Acquire) {
-                    break;
+
+                if let Some(ref vpci) = vpci_opt {
+                    let final_resp = if slot.state.load(Ordering::Acquire) == KMTL_SLOT_STATE_REMOVED
+                        && opcode != KMTL_OP_CLIENT_CLOSE
+                    {
+                        make_error_resp(KMTL_ERR_DEV_REMOVED).to_vec()
+                    } else {
+                        let mut combined = Vec::with_capacity(KMTL_RESP_HDR_LEN + extra.len());
+                        combined.extend_from_slice(&resp_hdr);
+                        combined.extend_from_slice(&extra);
+                        combined
+                    };
+                    pending.complete_once(vpci, &final_resp);
                 }
-                let mut combined = Vec::with_capacity(KMTL_RESP_HDR_LEN + extra.len());
-                combined.extend_from_slice(&resp_hdr);
-                combined.extend_from_slice(&extra);
-                vpci.complete_used_with_write(0, head_index, expected_gen, &out_segs, &combined);
             }
         }
     }
+
     if let Some(ref mut t) = tracer {
         t.finish();
+    }
+    if !sock_dead {
+        *slot.returned_sock.lock().unwrap() = Some(sock);
     }
 }
 
@@ -1382,10 +3285,15 @@ impl VirtioDevice for VirtioMetalAdapter {
         &[QUEUE_MAX_SIZE, QUEUE_MAX_SIZE]
     }
 
+    fn is_dormant(&self) -> bool {
+        self.0.is_dormant()
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let st = self.0.state.lock().unwrap();
         for (i, b) in data.iter_mut().enumerate() {
             let idx = offset as usize + i;
-            *b = self.0.dev_config.get(idx).copied().unwrap_or(0);
+            *b = st.dev_config.get(idx).copied().unwrap_or(0);
         }
     }
 
@@ -1475,7 +3383,12 @@ impl VirtioDevice for VirtioMetalAdapter {
                 if self
                     .0
                     .inflight_bytes
-                    .compare_exchange_weak(cur, cur + reserved, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange_weak(
+                        cur,
+                        cur + reserved,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
                     .is_ok()
                 {
                     budget_ok = true;
@@ -1541,7 +3454,18 @@ impl VirtioDevice for VirtioMetalAdapter {
                 continue;
             }
 
+            let magic = read_u32_le(&req_hdr, 0);
+            let version = read_u32_le(&req_hdr, 4);
             let opcode = read_u32_le(&req_hdr, 8);
+            let client_id = read_u32_le(&req_hdr, 12);
+            if magic != KMTL_MAGIC || version != KMTL_PROTO_VERSION {
+                let err_resp = make_error_resp(KMTL_ERR_INVAL);
+                let written = scatter_write(mem, &out_segs, &err_resp);
+                if queue.push_used(mem, chain.head_index, written) {
+                    raise_irq = true;
+                }
+                continue;
+            }
             if opcode >= 0xFFFF_0000 {
                 let err_resp = make_error_resp(KMTL_ERR_UNSUPP);
                 let written = scatter_write(mem, &out_segs, &err_resp);
@@ -1552,27 +3476,226 @@ impl VirtioDevice for VirtioMetalAdapter {
             }
 
             let out_cap = (total_write - KMTL_RESP_HDR_LEN).min(KMTL_MAX_OUT_PAYLOAD) as u32;
-            let send_status = match self.0.tx.lock().unwrap().as_ref() {
-                Some(tx) => match tx.try_send(MetalJob::Rpc {
-                    head_index: chain.head_index,
-                    expected_gen,
+
+            // Inline control-plane opcodes (never head-of-line blocked behind GPU workers).
+            if opcode == KMTL_OP_LIST_DEVICES {
+                if (out_cap as usize) < KMTL_LIST_DEVICES_HDR_LEN {
+                    let err_resp = make_error_resp(KMTL_ERR_INVAL);
+                    let written = scatter_write(mem, &out_segs, &err_resp);
+                    if queue.push_used(mem, chain.head_index, written) {
+                        raise_irq = true;
+                    }
+                    continue;
+                }
+                let start_idx = read_u64_le(&req_hdr, 24) as usize;
+                let max_entries =
+                    ((out_cap as usize) - KMTL_LIST_DEVICES_HDR_LEN) / KMTL_DEVICE_SLOT_INFO_LEN;
+                let (epoch, active_count, payload) = {
+                    let st = self.0.state.lock().unwrap();
+                    let visible: Vec<&Arc<SlotRuntime>> = st
+                        .slots
+                        .values()
+                        .filter(|s| {
+                            let state = s.state.load(Ordering::Acquire);
+                            state == KMTL_SLOT_STATE_ONLINE
+                                || state == KMTL_SLOT_STATE_REMOVAL_REQUESTED
+                        })
+                        .collect();
+                    let total = visible.len() as u32;
+                    let slice = if start_idx < visible.len() {
+                        let end = (start_idx + max_entries).min(visible.len());
+                        &visible[start_idx..end]
+                    } else {
+                        &[]
+                    };
+                    let mut buf = Vec::with_capacity(
+                        KMTL_LIST_DEVICES_HDR_LEN + slice.len() * KMTL_DEVICE_SLOT_INFO_LEN,
+                    );
+                    buf.extend_from_slice(&st.topology_epoch.to_le_bytes());
+                    buf.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&total.to_le_bytes());
+                    for s in slice {
+                        s.encode_slot_info(&mut buf);
+                    }
+                    (st.topology_epoch, total, buf)
+                };
+                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                resp[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                resp[16..24].copy_from_slice(&epoch.to_le_bytes());
+                resp[24..32].copy_from_slice(&(active_count as u64).to_le_bytes());
+                let mut combined = Vec::with_capacity(KMTL_RESP_HDR_LEN + payload.len());
+                combined.extend_from_slice(&resp);
+                combined.extend_from_slice(&payload);
+                let written = scatter_write(mem, &out_segs, &combined);
+                if queue.push_used(mem, chain.head_index, written) {
+                    raise_irq = true;
+                }
+                continue;
+            }
+
+            if opcode == KMTL_OP_GET_DEVICE_INFO {
+                let info_res: Result<[u8; KMTL_DEV_INFO_LEN], i32> = {
+                    let st = self.0.state.lock().unwrap();
+                    let target_slot = if client_id != 0 {
+                        match st.clients.get(&client_id) {
+                            Some(b) if b.removed => Err(KMTL_ERR_DEV_REMOVED),
+                            Some(b) => Ok(b.slot_id),
+                            None => Ok(read_u64_le(&req_hdr, 24) as u32),
+                        }
+                    } else {
+                        Ok(read_u64_le(&req_hdr, 24) as u32)
+                    };
+                    match target_slot {
+                        Ok(sid) => match st.slots.get(&sid) {
+                            Some(slot)
+                                if matches!(
+                                    slot.state.load(Ordering::Acquire),
+                                    KMTL_SLOT_STATE_ONLINE | KMTL_SLOT_STATE_REMOVAL_REQUESTED
+                                ) =>
+                            {
+                                Ok(slot.dev_info)
+                            }
+                            _ => Err(KMTL_ERR_NOENT),
+                        },
+                        Err(code) => Err(code),
+                    }
+                };
+                let combined = match info_res {
+                    Ok(info) if (out_cap as usize) >= KMTL_DEV_INFO_LEN => {
+                        let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                        resp[4..8].copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                        let mut v = Vec::with_capacity(KMTL_RESP_HDR_LEN + KMTL_DEV_INFO_LEN);
+                        v.extend_from_slice(&resp);
+                        v.extend_from_slice(&info);
+                        v
+                    }
+                    Ok(_) => make_error_resp(KMTL_ERR_INVAL).to_vec(),
+                    Err(code) => make_error_resp(code).to_vec(),
+                };
+                let written = scatter_write(mem, &out_segs, &combined);
+                if queue.push_used(mem, chain.head_index, written) {
+                    raise_irq = true;
+                }
+                continue;
+            }
+
+            // Route CLIENT_OPEN and client-scoped RPCs to the target slot's independent worker.
+            let target_slot: Result<Option<Arc<SlotRuntime>>, i32> = if opcode == KMTL_OP_CLIENT_OPEN {
+                if client_id == 0 {
+                    Err(KMTL_ERR_INVAL)
+                } else {
+                    let slot_id = read_u64_le(&req_hdr, 24) as u32;
+                    let expected_slot_gen = read_u64_le(&req_hdr, 32) as u32;
+                    let st = self.0.state.lock().unwrap();
+                    match st.slots.get(&slot_id) {
+                        Some(slot) => {
+                            let sstate = slot.state.load(Ordering::Acquire);
+                            if (sstate != KMTL_SLOT_STATE_ONLINE
+                                && sstate != KMTL_SLOT_STATE_REMOVAL_REQUESTED)
+                                || (expected_slot_gen != 0 && slot.generation != expected_slot_gen)
+                            {
+                                Err(KMTL_ERR_DEV_REMOVED)
+                            } else {
+                                Ok(Some(Arc::clone(slot)))
+                            }
+                        }
+                        None => Err(KMTL_ERR_DEV_REMOVED),
+                    }
+                }
+            } else {
+                let mut st = self.0.state.lock().unwrap();
+                match st.clients.get(&client_id) {
+                    Some(b) if b.removed => {
+                        if opcode == KMTL_OP_CLIENT_CLOSE {
+                            st.clients.remove(&client_id);
+                            Ok(None)
+                        } else {
+                            Err(KMTL_ERR_DEV_REMOVED)
+                        }
+                    }
+                    Some(b) => {
+                        let sid = b.slot_id;
+                        let sgen = b.generation;
+                        match st.slots.get(&sid) {
+                            Some(slot)
+                                if slot.generation == sgen
+                                    && slot.state.load(Ordering::Acquire)
+                                        != KMTL_SLOT_STATE_REMOVED =>
+                            {
+                                Ok(Some(Arc::clone(slot)))
+                            }
+                            _ => {
+                                if opcode == KMTL_OP_CLIENT_CLOSE {
+                                    st.clients.remove(&client_id);
+                                    Ok(None)
+                                } else {
+                                    Err(KMTL_ERR_DEV_REMOVED)
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if opcode == KMTL_OP_CLIENT_CLOSE {
+                            Ok(None)
+                        } else {
+                            Err(KMTL_ERR_INVAL)
+                        }
+                    }
+                }
+            };
+
+            let slot = match target_slot {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    // Tombstoned or already-closed client closed cleanly.
+                    let ok_resp = [0u8; KMTL_RESP_HDR_LEN];
+                    let written = scatter_write(mem, &out_segs, &ok_resp);
+                    if queue.push_used(mem, chain.head_index, written) {
+                        raise_irq = true;
+                    }
+                    continue;
+                }
+                Err(code) => {
+                    let err_resp = make_error_resp(code);
+                    let written = scatter_write(mem, &out_segs, &err_resp);
+                    if queue.push_used(mem, chain.head_index, written) {
+                        raise_irq = true;
+                    }
+                    continue;
+                }
+            };
+
+            let pending = Arc::new(PendingCompletion {
+                head_index: chain.head_index,
+                expected_gen,
+                out_segs: out_segs.clone(),
+                completed: AtomicBool::new(false),
+            });
+            slot.add_pending(Arc::clone(&pending));
+            slot.inflight_rpcs.fetch_add(1, Ordering::AcqRel);
+
+            let send_status = match slot.tx.lock().unwrap().as_ref() {
+                Some(tx) => match tx.try_send(SlotJob::Rpc {
+                    pending: Arc::clone(&pending),
                     req_hdr,
                     in_payload,
-                    out_segs: out_segs.clone(),
                     out_cap,
                     _budget: budget_guard,
                 }) {
                     Ok(()) => Ok(()),
                     Err(mpsc::TrySendError::Full(_)) => Err(KMTL_ERR_NOMEM),
-                    Err(mpsc::TrySendError::Disconnected(_)) => Err(KMTL_ERR_IO),
+                    Err(mpsc::TrySendError::Disconnected(_)) => Err(KMTL_ERR_DEV_REMOVED),
                 },
-                None => Err(KMTL_ERR_IO),
+                None => Err(KMTL_ERR_DEV_REMOVED),
             };
             if let Err(err_code) = send_status {
-                let err_resp = make_error_resp(err_code);
-                let written = scatter_write(mem, &out_segs, &err_resp);
-                if queue.push_used(mem, chain.head_index, written) {
-                    raise_irq = true;
+                slot.inflight_rpcs.fetch_sub(1, Ordering::AcqRel);
+                if !pending.completed.swap(true, Ordering::AcqRel) {
+                    let err_resp = make_error_resp(err_code);
+                    let written = scatter_write(mem, &out_segs, &err_resp);
+                    if queue.push_used(mem, chain.head_index, written) {
+                        raise_irq = true;
+                    }
                 }
             }
         }
@@ -1584,9 +3707,18 @@ impl VirtioDevice for VirtioMetalAdapter {
     }
 
     fn reset(&self) {
-        self.0.desired_reset_gen.fetch_add(1, Ordering::AcqRel);
-        if let Some(tx) = self.0.tx.lock().unwrap().as_ref() {
-            let _ = tx.try_send(MetalJob::WakeReset);
+        let slots: Vec<Arc<SlotRuntime>> = {
+            let mut st = self.0.state.lock().unwrap();
+            st.clients.clear();
+            st.slots.values().cloned().collect()
+        };
+        for slot in slots {
+            slot.active_clients.store(0, Ordering::Release);
+            slot.tracked_buffers.lock().unwrap().clear();
+            slot.desired_reset_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(tx) = slot.tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(SlotJob::WakeReset);
+            }
         }
     }
 }
@@ -2221,5 +4353,926 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("no usable Metal GPU worker found"));
+    }
+
+    struct MockWorkerBehavior {
+        name: String,
+        registry_id: u64,
+        max_buffer_length: u64,
+        rec_working_set: u64,
+        commit_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        commit_entered: Option<Arc<(Mutex<bool>, Condvar)>>,
+        blit_fills: Arc<Mutex<Vec<(u64, u64, u8)>>>,
+        reset_count: Arc<AtomicUsize>,
+    }
+
+    impl MockWorkerBehavior {
+        fn fast(name: &str, registry_id: u64) -> Self {
+            Self {
+                name: name.to_string(),
+                registry_id,
+                max_buffer_length: 64u64 << 30,
+                rec_working_set: 2u64 << 50, // 2 PiB to test full 64-bit PB-scale metadata
+                commit_gate: None,
+                commit_entered: None,
+                blit_fills: Arc::new(Mutex::new(Vec::new())),
+                reset_count: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    fn spawn_mock_worker(behavior: MockWorkerBehavior) -> (UnixStream, JoinHandle<()>) {
+        let (vmm_sock, mut worker_sock) = UnixStream::pair().unwrap();
+        let handle = thread::spawn(move || {
+            let mut next_handle = 100u64;
+            let mut next_shm_off = 0u64;
+            loop {
+                let mut fhdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+                if worker_sock.read_exact(&mut fhdr).is_err() {
+                    break;
+                }
+                let kind = fhdr[0];
+                let req = &fhdr[1..1 + KMTL_REQ_HDR_LEN];
+                let in_len = u32::from_le_bytes(fhdr[41..45].try_into().unwrap()) as usize;
+                let mut in_payload = vec![0u8; in_len];
+                if in_len > 0 && worker_sock.read_exact(&mut in_payload).is_err() {
+                    break;
+                }
+                if kind == KMTL_FRAME_VMM_RESET {
+                    behavior.reset_count.fetch_add(1, Ordering::AcqRel);
+                    let resp = [0u8; KMTL_RESP_HDR_LEN];
+                    if worker_sock.write_all(&resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let opcode = read_u32_le(req, 8);
+                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                let mut extra = Vec::new();
+                match opcode {
+                    KMTL_OP_GET_DEVICE_INFO => {
+                        let mut info = [0u8; KMTL_DEV_INFO_LEN];
+                        let nb = behavior.name.as_bytes();
+                        let copy_len = nb.len().min(127);
+                        info[..copy_len].copy_from_slice(&nb[..copy_len]);
+                        info[128..136].copy_from_slice(&behavior.registry_id.to_le_bytes());
+                        info[136..144].copy_from_slice(&behavior.max_buffer_length.to_le_bytes());
+                        info[144..152].copy_from_slice(&behavior.rec_working_set.to_le_bytes());
+                        info[152..160].copy_from_slice(&(64u64 << 20).to_le_bytes());
+                        info[168..172].copy_from_slice(&1024u32.to_le_bytes());
+                        info[172..176].copy_from_slice(&1024u32.to_le_bytes());
+                        info[176..180].copy_from_slice(&64u32.to_le_bytes());
+                        info[180..184].copy_from_slice(&32768u32.to_le_bytes());
+                        info[184..188].copy_from_slice(&16384u32.to_le_bytes());
+                        info[188..192].copy_from_slice(&(1u32 | KMTL_FEAT_DMA_COHERENT).to_le_bytes());
+                        resp[4..8].copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                        extra.extend_from_slice(&info);
+                    }
+                    KMTL_OP_CLIENT_OPEN | KMTL_OP_CLIENT_CLOSE | KMTL_OP_DESTROY_BUFFER
+                    | KMTL_OP_DESTROY_QUEUE => {}
+                    KMTL_OP_CREATE_BUFFER => {
+                        let length = read_u64_le(req, 24);
+                        let opts = read_u64_le(req, 32);
+                        let storage_mode = (opts & KMTL_RESOURCE_STORAGE_MODE_MASK)
+                            >> KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+                        let h = next_handle;
+                        next_handle += 1;
+                        resp[8..16].copy_from_slice(&h.to_le_bytes());
+                        if storage_mode == KMTL_STORAGE_MODE_PRIVATE {
+                            resp[16..24].copy_from_slice(&KMTL_SHM_OFFSET_NONE.to_le_bytes());
+                        } else {
+                            let aligned = (length + 0x3fff) & !0x3fff;
+                            resp[16..24].copy_from_slice(&next_shm_off.to_le_bytes());
+                            next_shm_off += aligned;
+                        }
+                        resp[24..32].copy_from_slice(&length.to_le_bytes());
+                    }
+                    KMTL_OP_CREATE_QUEUE => {
+                        let h = next_handle;
+                        next_handle += 1;
+                        resp[8..16].copy_from_slice(&h.to_le_bytes());
+                    }
+                    KMTL_OP_COMMIT_COMMAND_BUFFER => {
+                        // Parse blit fill commands if present to verify GPU zeroization.
+                        let mut off = 0usize;
+                        while off + 8 <= in_payload.len() {
+                            let op = u16::from_le_bytes(in_payload[off..off + 2].try_into().unwrap());
+                            let sz = u32::from_le_bytes(in_payload[off + 4..off + 8].try_into().unwrap())
+                                as usize;
+                            if sz < 8 || off + sz > in_payload.len() {
+                                break;
+                            }
+                            if op == KMTL_CMD_BLIT_FILL_BUFFER && sz >= 40 {
+                                let dst = read_u64_le(&in_payload, off + 8);
+                                let len = read_u64_le(&in_payload, off + 24);
+                                let val = in_payload[off + 32];
+                                behavior.blit_fills.lock().unwrap().push((dst, len, val));
+                            }
+                            off += sz;
+                        }
+                        if let Some(ref entered) = behavior.commit_entered {
+                            let mut g = entered.0.lock().unwrap();
+                            *g = true;
+                            entered.1.notify_all();
+                        }
+                        if let Some(ref gate) = behavior.commit_gate {
+                            let mut open = gate.0.lock().unwrap();
+                            while !*open {
+                                open = gate.1.wait(open).unwrap();
+                            }
+                        }
+                    }
+                    _ => {
+                        resp = make_error_resp(KMTL_ERR_UNSUPP);
+                    }
+                }
+                if worker_sock.write_all(&resp).is_err() {
+                    break;
+                }
+                if !extra.is_empty() && worker_sock.write_all(&extra).is_err() {
+                    break;
+                }
+            }
+        });
+        (vmm_sock, handle)
+    }
+
+    struct TestBar4Mapper {
+        mapped: Mutex<BTreeMap<u32, (u64, u64)>>,
+    }
+
+    impl TestBar4Mapper {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                mapped: Mutex::new(BTreeMap::new()),
+            })
+        }
+
+        fn active_count(&self) -> usize {
+            self.mapped.lock().unwrap().len()
+        }
+    }
+
+    impl Bar4SliceMapper for TestBar4Mapper {
+        fn map_slice(
+            &self,
+            slice_id: u32,
+            bar4_offset: u64,
+            backing: Arc<ShmBacking>,
+            _dma_coherent: bool,
+        ) -> Result<Option<Arc<dyn ShmDirtySync>>, String> {
+            self.mapped
+                .lock()
+                .unwrap()
+                .insert(slice_id, (bar4_offset, backing.size()));
+            Ok(None)
+        }
+        fn unmap_slice(&self, slice_id: u32) {
+            self.mapped.lock().unwrap().remove(&slice_id);
+        }
+        fn bar4_gpa(&self) -> Option<u64> {
+            Some(0x80_0000_0000)
+        }
+    }
+
+    struct RecordingZeroizer {
+        events: Mutex<Vec<VramZeroizeEvent>>,
+    }
+
+    impl RecordingZeroizer {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl VramZeroizer for RecordingZeroizer {
+        fn on_zeroize(&self, event: &VramZeroizeEvent) {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    struct TestVirtioHarness {
+        mem: Arc<GuestMemory>,
+        vpci: Arc<VirtioPciDevice>,
+        spi_backend: Arc<crate::irq::test_util::MockSpiBackend>,
+        desc_gpa: u64,
+        avail_gpa: u64,
+        used_gpa: u64,
+        next_avail: AtomicU32,
+        next_used: AtomicU32,
+        next_buf_slot: AtomicU32,
+    }
+
+    impl TestVirtioHarness {
+        fn new(metal: Arc<VirtioMetal>) -> Self {
+            use crate::irq::test_util::MockSpiBackend;
+            use crate::irq::SpiMux;
+            use crate::memory::RAM_BASE;
+            use crate::virtio::pci::{
+                COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT,
+                COMMON_QUEUE_DESC, COMMON_QUEUE_DEVICE, COMMON_QUEUE_DRIVER, COMMON_QUEUE_ENABLE,
+                COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
+            };
+            use crate::virtio::{VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK};
+            const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
+            const VIRTIO_STATUS_DRIVER: u8 = 2;
+
+            let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 4 * 1024 * 1024]));
+            let spi_backend = MockSpiBackend::new();
+            let mux = SpiMux::new(spi_backend.clone());
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioMetalAdapter(Arc::clone(&metal))),
+                Arc::clone(&mem),
+                mux.line(9, 3),
+            ));
+            metal.set_vpci(&vpci);
+            vpci.set_bus_master(true);
+
+            let desc_gpa = RAM_BASE + 0x1000;
+            let avail_gpa = RAM_BASE + 0x2000;
+            let used_gpa = RAM_BASE + 0x3000;
+
+            vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &1u32.to_le_bytes());
+            vpci.bar_write(COMMON_DRIVER_FEATURE, &1u32.to_le_bytes());
+            vpci.bar_write(
+                COMMON_DEVICE_STATUS,
+                &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
+            );
+            vpci.bar_write(COMMON_QUEUE_SELECT, &0u16.to_le_bytes());
+            vpci.bar_write(COMMON_QUEUE_SIZE, &32u16.to_le_bytes());
+            vpci.bar_write(COMMON_QUEUE_DESC, &desc_gpa.to_le_bytes());
+            vpci.bar_write(COMMON_QUEUE_DRIVER, &avail_gpa.to_le_bytes());
+            vpci.bar_write(COMMON_QUEUE_DEVICE, &used_gpa.to_le_bytes());
+            vpci.bar_write(COMMON_QUEUE_ENABLE, &1u16.to_le_bytes());
+            vpci.bar_write(
+                COMMON_DEVICE_STATUS,
+                &[VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK],
+            );
+
+            Self {
+                mem,
+                vpci,
+                spi_backend,
+                desc_gpa,
+                avail_gpa,
+                used_gpa,
+                next_avail: AtomicU32::new(0),
+                next_used: AtomicU32::new(0),
+                next_buf_slot: AtomicU32::new(0),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn submit_async(
+            &self,
+            opcode: u32,
+            client_id: u32,
+            handle: u64,
+            arg0: u64,
+            arg1: u64,
+            in_payload: &[u8],
+            out_extra_cap: usize,
+        ) -> (u16, u64) {
+            use crate::memory::RAM_BASE;
+            use crate::pci::VIRTIO_NOTIFY_OFF;
+
+            let slot = self.next_buf_slot.fetch_add(1, Ordering::AcqRel) % 16;
+            let d_in = (slot * 2) as u16;
+            let d_out = d_in + 1;
+            let req_gpa = RAM_BASE + 0x10000 + (slot as u64) * 0x20000;
+            let resp_gpa = req_gpa + 0x10000;
+
+            let mut req_buf = Vec::with_capacity(KMTL_REQ_HDR_LEN + in_payload.len());
+            req_buf.extend_from_slice(&KMTL_MAGIC.to_le_bytes());
+            req_buf.extend_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+            req_buf.extend_from_slice(&opcode.to_le_bytes());
+            req_buf.extend_from_slice(&client_id.to_le_bytes());
+            req_buf.extend_from_slice(&handle.to_le_bytes());
+            req_buf.extend_from_slice(&arg0.to_le_bytes());
+            req_buf.extend_from_slice(&arg1.to_le_bytes());
+            req_buf.extend_from_slice(in_payload);
+            self.mem.write_slice(req_gpa, &req_buf).unwrap();
+
+            let resp_len = KMTL_RESP_HDR_LEN + out_extra_cap;
+            self.mem.write_slice(resp_gpa, &vec![0u8; resp_len]).unwrap();
+
+            let write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&addr.to_le_bytes());
+                raw[8..12].copy_from_slice(&len.to_le_bytes());
+                raw[12..14].copy_from_slice(&flags.to_le_bytes());
+                raw[14..16].copy_from_slice(&next.to_le_bytes());
+                self.mem
+                    .write_slice(self.desc_gpa + (idx as u64) * 16, &raw)
+                    .unwrap();
+            };
+            // VIRTQ_DESC_F_NEXT = 1, VIRTQ_DESC_F_WRITE = 2
+            write_desc(d_in, req_gpa, req_buf.len() as u32, 1, d_out);
+            write_desc(d_out, resp_gpa, resp_len as u32, 2, 0);
+
+            let avail_idx = self.next_avail.fetch_add(1, Ordering::AcqRel) as u16;
+            let ring_off = self.avail_gpa + 4 + ((avail_idx % 32) as u64) * 2;
+            self.mem.write_slice(ring_off, &d_in.to_le_bytes()).unwrap();
+            let new_idx = avail_idx.wrapping_add(1);
+            self.mem
+                .write_slice(self.avail_gpa + 2, &new_idx.to_le_bytes())
+                .unwrap();
+
+            self.vpci
+                .bar_write(VIRTIO_NOTIFY_OFF as u64, &0u16.to_le_bytes());
+            (d_in, resp_gpa)
+        }
+
+        fn wait_completion(&self, timeout: Duration) -> Option<(u16, u32)> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let mut idx_bytes = [0u8; 2];
+                self.mem
+                    .read_slice(self.used_gpa + 2, &mut idx_bytes)
+                    .unwrap();
+                let used_idx = u16::from_le_bytes(idx_bytes);
+                let cur = self.next_used.load(Ordering::Acquire) as u16;
+                if used_idx != cur {
+                    let elem_off = self.used_gpa + 4 + ((cur % 32) as u64) * 8;
+                    let mut raw = [0u8; 8];
+                    self.mem.read_slice(elem_off, &mut raw).unwrap();
+                    let head = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as u16;
+                    let len = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                    self.next_used.store(cur.wrapping_add(1) as u32, Ordering::Release);
+                    return Some((head, len));
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn rpc(
+            &self,
+            opcode: u32,
+            client_id: u32,
+            handle: u64,
+            arg0: u64,
+            arg1: u64,
+            in_payload: &[u8],
+            out_extra_cap: usize,
+        ) -> ([u8; KMTL_RESP_HDR_LEN], Vec<u8>) {
+            let (head, resp_gpa) =
+                self.submit_async(opcode, client_id, handle, arg0, arg1, in_payload, out_extra_cap);
+            let (done_head, _len) = self
+                .wait_completion(Duration::from_secs(2))
+                .expect("RPC timed out");
+            assert_eq!(done_head, head);
+            let mut resp_hdr = [0u8; KMTL_RESP_HDR_LEN];
+            self.mem.read_slice(resp_gpa, &mut resp_hdr).unwrap();
+            let extra_len = read_u32_le(&resp_hdr, 4) as usize;
+            let mut extra = vec![0u8; extra_len];
+            if extra_len > 0 {
+                self.mem
+                    .read_slice(resp_gpa + KMTL_RESP_HDR_LEN as u64, &mut extra)
+                    .unwrap();
+            }
+            (resp_hdr, extra)
+        }
+    }
+
+    #[test]
+    fn phase2b_multi_gpu_0_to_2_to_1_to_0_and_zero_hol_blocking() {
+        use crate::pci::VIRTIO_ISR_OFF;
+
+        let mapper = TestBar4Mapper::new();
+        let zeroizer = RecordingZeroizer::new();
+        let policy = HotplugPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 100.0,
+            rate_burst: 16.0,
+            prewarm_pool_cap: 0,
+        };
+        let metal = VirtioMetal::new_dormant(
+            256u64 << 30,
+            policy,
+            Some(Arc::clone(&mapper) as Arc<dyn Bar4SliceMapper>),
+            None,
+            None,
+        )
+        .unwrap();
+        metal.set_zeroizer(Arc::clone(&zeroizer) as Arc<dyn VramZeroizer>);
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        // 0 active devices: dormant, LIST_DEVICES returns 0 entries, GET_DEVICE_INFO returns NOENT
+        assert!(metal.is_dormant());
+        assert_eq!(metal.active_device_count(), 0);
+        assert_eq!(metal.topology_epoch(), 0);
+        assert_eq!(mapper.active_count(), 0);
+
+        let (resp0, extra0) = harness.rpc(KMTL_OP_LIST_DEVICES, 0, 0, 0, 0, &[], 4096);
+        assert_eq!(i32::from_le_bytes(resp0[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u64_le(&extra0, 0), 0); // topology_epoch
+        assert_eq!(read_u32_le(&extra0, 8), 0); // count
+        assert_eq!(read_u32_le(&extra0, 12), 0); // total_count
+
+        let (info_err, _) = harness.rpc(KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, &[], 256);
+        assert_eq!(
+            i32::from_le_bytes(info_err[0..4].try_into().unwrap()),
+            KMTL_ERR_NOENT
+        );
+
+        // Attach slot 0 (fast) and slot 1 (slow gated) -> 0 -> 2
+        let (sock0, w0) = spawn_mock_worker(MockWorkerBehavior::fast("FastGPU-0", 0x100));
+        let shm0 = ShmBacking::new_anonymous(4 << 20).unwrap();
+        let s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "fast:0".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock0,
+                shm0,
+                false,
+            )
+            .unwrap();
+        assert_eq!(s0.slot_id, 0);
+        assert!(!metal.is_dormant());
+        assert_eq!(metal.topology_epoch(), 1);
+        assert!(harness.spi_backend.level(9));
+        let mut isr = [0u8; 1];
+        harness.vpci.bar_read(VIRTIO_ISR_OFF as u64, &mut isr);
+        assert_ne!(isr[0] & 2, 0);
+
+        let gate1 = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered1 = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut b1 = MockWorkerBehavior::fast("SlowGPU-1", 0x200);
+        b1.commit_gate = Some(Arc::clone(&gate1));
+        b1.commit_entered = Some(Arc::clone(&entered1));
+        let (sock1, w1) = spawn_mock_worker(b1);
+        let shm1 = ShmBacking::new_anonymous(4 << 20).unwrap();
+        let s1 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "slow:1".to_string(),
+                    slot_id: Some(1),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock1,
+                shm1,
+                false,
+            )
+            .unwrap();
+        assert_eq!(s1.slot_id, 1);
+        assert_ne!(s0.bar4_offset, s1.bar4_offset);
+        assert_eq!(metal.active_device_count(), 2);
+        assert_eq!(metal.topology_epoch(), 2);
+        assert_eq!(mapper.active_count(), 2);
+
+        // LIST_DEVICES reports 2 slots
+        let (list_r, list_extra) = harness.rpc(KMTL_OP_LIST_DEVICES, 0, 0, 0, 0, &[], 4096);
+        assert_eq!(i32::from_le_bytes(list_r[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u32_le(&list_extra, 8), 2);
+        assert_eq!(read_u32_le(&list_extra, 12), 2);
+
+        // Open client 1 on slot 0 and client 2 on slot 1
+        let (o0, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 1, 0, 0, s0.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(o0[0..4].try_into().unwrap()), 0);
+        let (o1, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 2, 0, 1, s1.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(o1[0..4].try_into().unwrap()), 0);
+
+        // Block slot 1 inside COMMIT_COMMAND_BUFFER, then verify slot 0 completes immediately (zero HoL blocking)
+        let (slow_head, _slow_resp) =
+            harness.submit_async(KMTL_OP_COMMIT_COMMAND_BUFFER, 2, 1, 0, 0, &[], 0);
+        {
+            let mut g = entered1.0.lock().unwrap();
+            while !*g {
+                g = entered1.1.wait(g).unwrap();
+            }
+        }
+        let (fast_head, fast_resp_gpa) =
+            harness.submit_async(KMTL_OP_CREATE_BUFFER, 1, 0, 65536, 0, &[], 0);
+        let (done_head, _) = harness
+            .wait_completion(Duration::from_millis(500))
+            .expect("fast slot 0 must not be head-of-line blocked by slow slot 1");
+        assert_eq!(done_head, fast_head);
+        let mut fast_hdr = [0u8; KMTL_RESP_HDR_LEN];
+        harness.mem.read_slice(fast_resp_gpa, &mut fast_hdr).unwrap();
+        assert_eq!(i32::from_le_bytes(fast_hdr[0..4].try_into().unwrap()), 0);
+
+        // Unblock slow slot 1 and close both clients
+        {
+            let mut g = gate1.0.lock().unwrap();
+            *g = true;
+            gate1.1.notify_all();
+        }
+        let (done_slow, _) = harness.wait_completion(Duration::from_secs(2)).unwrap();
+        assert_eq!(done_slow, slow_head);
+
+        let _ = harness.rpc(KMTL_OP_CLIENT_CLOSE, 2, 0, 0, 0, &[], 0);
+        let _ = harness.rpc(KMTL_OP_CLIENT_CLOSE, 1, 0, 0, 0, &[], 0);
+
+        thread::sleep(Duration::from_millis(8));
+
+        // Detach slot 1 (2 -> 1) and slot 0 (1 -> 0)
+        let d1 = metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(1),
+                target: None,
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        assert!(!d1.forced);
+        assert_eq!(d1.active_devices, 1);
+        assert!(!metal.is_dormant());
+        assert_eq!(mapper.active_count(), 1);
+
+        let d0 = metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        assert!(!d0.forced);
+        assert_eq!(d0.active_devices, 0);
+        assert!(metal.is_dormant());
+        assert_eq!(mapper.active_count(), 0);
+        assert_eq!(metal.zeroize_pass_count(), 2);
+        assert_eq!(zeroizer.events.lock().unwrap().len(), 2);
+
+        w0.join().unwrap();
+        w1.join().unwrap();
+    }
+
+    #[test]
+    fn phase2b_force_detach_timeout_escalation_returns_dev_removed() {
+        let policy = HotplugPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 100.0,
+            rate_burst: 16.0,
+            prewarm_pool_cap: 0,
+        };
+        let metal = VirtioMetal::new_dormant(256u64 << 30, policy, None, None, None).unwrap();
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut b = MockWorkerBehavior::fast("HungGPU", 0x300);
+        b.commit_gate = Some(Arc::clone(&gate));
+        b.commit_entered = Some(Arc::clone(&entered));
+        let (sock, w) = spawn_mock_worker(b);
+        let shm = ShmBacking::new_anonymous(4 << 20).unwrap();
+
+        metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "hung".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock,
+                shm,
+                false,
+            )
+            .unwrap();
+
+        let (o, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 7, 0, 0, 0, &[], 0);
+        assert_eq!(i32::from_le_bytes(o[0..4].try_into().unwrap()), 0);
+
+        // Submit hung CB
+        let (cb_head, cb_resp_gpa) =
+            harness.submit_async(KMTL_OP_COMMIT_COMMAND_BUFFER, 7, 1, 0, 0, &[], 0);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        thread::sleep(Duration::from_millis(8));
+        let start = Instant::now();
+        let rep = metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(25),
+                force: false,
+            })
+            .unwrap();
+        assert!(rep.forced);
+        assert_eq!(rep.failed_inflight, 1);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(metal.is_dormant());
+
+        // In-flight CB descriptor must be completed with KMTL_ERR_DEV_REMOVED
+        let (done_head, _) = harness.wait_completion(Duration::from_secs(1)).unwrap();
+        assert_eq!(done_head, cb_head);
+        let mut cb_hdr = [0u8; KMTL_RESP_HDR_LEN];
+        harness.mem.read_slice(cb_resp_gpa, &mut cb_hdr).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(cb_hdr[0..4].try_into().unwrap()),
+            KMTL_ERR_DEV_REMOVED
+        );
+
+        // Subsequent RPC on tombstoned client returns KMTL_ERR_DEV_REMOVED cleanly
+        let (post_hdr, _) = harness.rpc(KMTL_OP_CREATE_BUFFER, 7, 0, 4096, 0, &[], 0);
+        assert_eq!(
+            i32::from_le_bytes(post_hdr[0..4].try_into().unwrap()),
+            KMTL_ERR_DEV_REMOVED
+        );
+        // CLIENT_CLOSE succeeds cleanly on tombstoned client
+        let (close_hdr, _) = harness.rpc(KMTL_OP_CLIENT_CLOSE, 7, 0, 0, 0, &[], 0);
+        assert_eq!(i32::from_le_bytes(close_hdr[0..4].try_into().unwrap()), 0);
+
+        // Release gate so mock worker thread exits
+        {
+            let mut g = gate.0.lock().unwrap();
+            *g = true;
+            gate.1.notify_all();
+        }
+        w.join().unwrap();
+    }
+
+    #[test]
+    fn phase2b_antidos_lease_floor_and_token_bucket_rate_limit() {
+        let policy = HotplugPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 2.0,
+            rate_burst: 4.0,
+            prewarm_pool_cap: 0,
+        };
+        let metal = VirtioMetal::new_dormant(256u64 << 30, policy, None, None, None).unwrap();
+
+        // Attach with explicit 30ms lease floor (> 5ms)
+        let (sock0, w0) = spawn_mock_worker(MockWorkerBehavior::fast("LeaseGPU", 0x400));
+        metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "lease".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    lease_min: Duration::from_millis(30),
+                    ..Default::default()
+                },
+                sock0,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        // Immediate detach rejected with EBUSY (minimum lease floor)
+        let err = metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(50),
+                force: true,
+            })
+            .unwrap_err();
+        assert!(err.contains("EBUSY"), "expected EBUSY, got: {err}");
+
+        // Wait past lease floor and detach succeeds
+        thread::sleep(Duration::from_millis(35));
+        metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(50),
+                force: false,
+            })
+            .unwrap();
+        w0.join().unwrap();
+
+        // Token bucket exhaustion: burst=4 (we already spent 3 tokens above: attach, failed detach, detach)
+        let (sock1, w1) = spawn_mock_worker(MockWorkerBehavior::fast("BurstGPU-1", 0x401));
+        metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "b1".to_string(),
+                    slot_id: Some(1),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock1,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        // Next immediate attach exceeds burst -> EBUSY
+        let (sock2, w2) = spawn_mock_worker(MockWorkerBehavior::fast("BurstGPU-2", 0x402));
+        let rate_err = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "b2".to_string(),
+                    slot_id: Some(2),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock2,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap_err();
+        assert!(rate_err.contains("EBUSY"), "expected EBUSY, got: {rate_err}");
+
+        metal.shutdown();
+        w1.join().unwrap();
+        w2.join().unwrap();
+    }
+
+    #[test]
+    fn phase2b_vram_zeroization_gpu_blit_and_shm_scrub() {
+        let zeroizer = RecordingZeroizer::new();
+        let policy = HotplugPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 100.0,
+            rate_burst: 16.0,
+            prewarm_pool_cap: 0,
+        };
+        let metal = VirtioMetal::new_dormant(256u64 << 30, policy, None, None, None).unwrap();
+        metal.set_zeroizer(Arc::clone(&zeroizer) as Arc<dyn VramZeroizer>);
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        let behavior = MockWorkerBehavior::fast("ZeroizeGPU", 0x500);
+        let blit_fills = Arc::clone(&behavior.blit_fills);
+        let reset_count = Arc::clone(&behavior.reset_count);
+        let (sock, w) = spawn_mock_worker(behavior);
+        let shm = ShmBacking::new_anonymous(4 << 20).unwrap();
+        // Write tenant secrets into SHM backing
+        unsafe {
+            std::ptr::write_bytes(shm.host_ptr(), 0xA5, 4096);
+        }
+
+        metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "zeroize".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock,
+                shm,
+                false,
+            )
+            .unwrap();
+
+        let _ = harness.rpc(KMTL_OP_CLIENT_OPEN, 3, 0, 0, 0, &[], 0);
+        // Allocate both shared and private buffers and leave client open so detach forces zeroize pass
+        let (buf_sh, _) = harness.rpc(KMTL_OP_CREATE_BUFFER, 3, 0, 1 << 20, 0, &[], 0);
+        let h_sh = read_u64_le(&buf_sh, 8);
+        let (buf_pr, _) = harness.rpc(
+            KMTL_OP_CREATE_BUFFER,
+            3,
+            0,
+            2 << 20,
+            KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT,
+            &[],
+            0,
+        );
+        let h_pr = read_u64_le(&buf_pr, 8);
+
+        thread::sleep(Duration::from_millis(8));
+        let rep = metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(10),
+                force: false,
+            })
+            .unwrap();
+        assert!(rep.forced);
+        assert!(rep.gpu_blit_executed);
+        assert!(rep.zeroized_bytes >= (4 << 20));
+        assert_eq!(reset_count.load(Ordering::Acquire), 1);
+
+        let fills = blit_fills.lock().unwrap();
+        assert_eq!(fills.len(), 2);
+        assert!(fills.iter().any(|&(h, sz, val)| h == h_sh && sz == (1 << 20) && val == 0));
+        assert!(fills.iter().any(|&(h, sz, val)| h == h_pr && sz == (2 << 20) && val == 0));
+
+        let events = zeroizer.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].gpu_blit_executed);
+        assert_eq!(events[0].buffer_count, 2);
+
+        w.join().unwrap();
+    }
+
+    #[test]
+    fn phase2b_pb_scale_64bit_private_zero_bar4_and_unbounded_slot_id() {
+        assert_eq!(parse_gpu_bar_size("256G").unwrap(), 256u64 << 30);
+        assert_eq!(parse_gpu_bar_size("1T").unwrap(), 1u64 << 40);
+        assert_eq!(parse_gpu_bar_size("4TiB").unwrap(), 4u64 << 40);
+        assert_eq!(parse_gpu_bar_size("16T").unwrap(), 16u64 << 40);
+        assert!(parse_gpu_bar_size("32M").is_err());
+        assert!(parse_gpu_bar_size("64T").is_err());
+
+        let policy = HotplugPolicy {
+            max_slots: 64,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 100.0,
+            rate_burst: 16.0,
+            prewarm_pool_cap: 2,
+        };
+        // 4 TiB BAR4 virtual aperture
+        let metal = VirtioMetal::new_dormant(4u64 << 40, policy, None, None, None).unwrap();
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        // Attach at slot_id = 1000 (proves no 16-slot protocol cap) with 2 PiB private VRAM
+        let (sock, w) = spawn_mock_worker(MockWorkerBehavior::fast("PBScale-GPU", 0x999));
+        let s = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "remote:cluster-pb".to_string(),
+                    slot_id: Some(1000),
+                    memory_bytes: 8 << 20,
+                    private_vram_bytes: Some(2u64 << 50),
+                    ..Default::default()
+                },
+                sock,
+                ShmBacking::new_anonymous(8 << 20).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(s.slot_id, 1000);
+        assert_eq!(s.private_vram_bytes, 2u64 << 50);
+
+        let (list_r, list_extra) = harness.rpc(KMTL_OP_LIST_DEVICES, 0, 0, 0, 0, &[], 4096);
+        assert_eq!(i32::from_le_bytes(list_r[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u32_le(&list_extra, 8), 1);
+        let entry = &list_extra[KMTL_LIST_DEVICES_HDR_LEN..KMTL_LIST_DEVICES_HDR_LEN + KMTL_DEVICE_SLOT_INFO_LEN];
+        assert_eq!(read_u32_le(entry, 0), 1000);
+        assert_eq!(read_u64_le(entry, 32), 2u64 << 50); // 2 PiB private_vram_bytes
+
+        // Open slot_id = 1000 and allocate a zero-BAR4 MTLStorageModePrivate 64 GiB buffer
+        let (o, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 42, 0, 1000, s.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(o[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u64_le(&o, 16), 1000);
+
+        let (priv_buf, _) = harness.rpc(
+            KMTL_OP_CREATE_BUFFER,
+            42,
+            0,
+            64u64 << 30,
+            KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT,
+            &[],
+            0,
+        );
+        assert_eq!(i32::from_le_bytes(priv_buf[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u64_le(&priv_buf, 16), KMTL_SHM_OFFSET_NONE);
+        assert_eq!(read_u64_le(&priv_buf, 24), 64u64 << 30);
+
+        let _ = harness.rpc(KMTL_OP_CLIENT_CLOSE, 42, 0, 0, 0, &[], 0);
+
+        // Verify JSON parsing and GPU_LS formatting
+        let ls_json = metal.handle_control_command("GPU_LS").unwrap();
+        assert!(ls_json.contains("\"slot_id\":1000"));
+        assert!(ls_json.contains("2251799813685248")); // 2 PiB in bytes
+
+        let parsed_attach = parse_attach_request_json(
+            r#"{"spec":"remote:h200","slot_id":32,"memory_mb":256,"lease_min_ms":20,"timeout_ms":5000}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed_attach.spec, "remote:h200");
+        assert_eq!(parsed_attach.slot_id, Some(32));
+        assert_eq!(parsed_attach.memory_bytes, 256u64 << 20);
+        assert_ne!(parsed_attach.flags & KMTL_SLOT_FLAG_REMOTE, 0);
+
+        let parsed_detach =
+            parse_detach_request_json(r#"{"dev":"gpu1000","timeout_ms":1000,"force":true}"#)
+                .unwrap();
+        assert_eq!(parsed_detach.target.as_deref(), Some("gpu1000"));
+        assert!(parsed_detach.force);
+
+        // Graceful detach stashes clean worker into prewarm pool, drain_prewarmed_pool clears it
+        thread::sleep(Duration::from_millis(8));
+        metal
+            .detach_slot(DetachRequest {
+                slot_id: None,
+                target: Some("gpu1000".to_string()),
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        assert_eq!(metal.prewarmed_count(), 1);
+        metal.drain_prewarmed_pool();
+        assert_eq!(metal.prewarmed_count(), 0);
+        assert!(metal.is_dormant());
+        w.join().unwrap();
     }
 }

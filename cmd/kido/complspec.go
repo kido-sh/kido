@@ -48,6 +48,9 @@ func ctrCompletionSpecs() []ctrCompletion {
 				if name == "snapshot" {
 					sc.Args = map[string]string{"create": "container", "inspect": "snapshot", "rm": "snapshot"}[s.Name]
 				}
+				if name == "gpu" {
+					sc.Args = "container"
+				}
 				sc.Options = ctrCommandFlags(s.Run, nil)
 				c.Subs = append(c.Subs, sc)
 			}

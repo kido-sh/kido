@@ -52,6 +52,20 @@ int main(void) {
   assert(a.count == 1 && a.spans[0].offset == 0 && a.spans[0].length == 1024 * 1024);
   kmtl_shm_destroy(&a);
 
+  /* PB-scale 64-bit addressing (> 4 TiB / 4 PiB) without 32-bit truncation */
+  kmtl_shm_alloc_t pb;
+  uint64_t four_pb = 4ULL << 50;
+  uint64_t one_tb = 1ULL << 40;
+  uint64_t two_tb = 2ULL << 40;
+  assert(kmtl_shm_init(&pb, four_pb));
+  uint64_t p1 = 0, p2 = 0;
+  assert(kmtl_shm_alloc(&pb, two_tb, &p1) && p1 == 0);
+  assert(kmtl_shm_alloc(&pb, one_tb, &p2) && p2 == two_tb);
+  assert(kmtl_shm_free(&pb, p1, two_tb));
+  assert(kmtl_shm_free(&pb, p2, one_tb));
+  assert(pb.count == 1 && pb.spans[0].offset == 0 && pb.spans[0].length == four_pb);
+  kmtl_shm_destroy(&pb);
+
   /* Function constant allowlist */
   assert(kmtl_func_const_size(53) == 1);   /* Bool */
   assert(kmtl_func_const_size(3) == 4);    /* Float */

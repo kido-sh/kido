@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -48,5 +49,86 @@ func TestCtrMemoryFlag(t *testing.T) {
 		if !strings.Contains(err.Error(), in) {
 			t.Errorf("ctrMemoryFlag(%q) error %q does not include original input", in, err.Error())
 		}
+	}
+}
+
+func TestParseGPUMemoryMB(t *testing.T) {
+	cases := []struct {
+		in   string
+		want uint64
+		bad  bool
+	}{
+		{"", 0, false},
+		{"512", 512, false},
+		{"512m", 512, false},
+		{"512MiB", 512, false},
+		{"2g", 2048, false},
+		{"2GiB", 2048, false},
+		{"1T", 1024 * 1024, false},
+		{"0", 0, true},
+		{"abc", 0, true},
+	}
+	for _, tc := range cases {
+		got, err := parseGPUMemoryMB(tc.in)
+		if tc.bad {
+			if err == nil {
+				t.Errorf("parseGPUMemoryMB(%q) succeeded (%d), want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseGPUMemoryMB(%q): unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("parseGPUMemoryMB(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestGPUCommandRegistrationAndCompletion(t *testing.T) {
+	if _, ok := commands["gpu"]; !ok {
+		t.Fatal("gpu management command not registered")
+	}
+	subs := ctrGroups["gpu"]
+	if len(subs) != 3 {
+		t.Fatalf("gpu subcommands = %d, want 3", len(subs))
+	}
+	specs := ctrCompletionSpecs()
+	var found bool
+	for _, c := range specs {
+		if c.Name != "gpu" {
+			continue
+		}
+		found = true
+		if len(c.Subs) != 3 {
+			t.Fatalf("gpu completion subs = %d, want 3", len(c.Subs))
+		}
+		for _, sc := range c.Subs {
+			if sc.Args != "container" {
+				t.Errorf("gpu %s completion Args = %q, want container", sc.Name, sc.Args)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("gpu group missing from completion specs")
+	}
+
+	// Missing required args returns exit 125 without crashing.
+	if code := ctrGPUAttach(context.Background(), nil); code != 125 {
+		t.Errorf("gpu attach with no args = %d, want 125", code)
+	}
+	if code := ctrGPUDetach(context.Background(), nil); code != 125 {
+		t.Errorf("gpu detach with no args = %d, want 125", code)
+	}
+	if code := ctrGPULs(context.Background(), nil); code != 125 {
+		t.Errorf("gpu ls with no args = %d, want 125", code)
+	}
+
+	// Format helper handles PB-scale 64-bit byte counts cleanly.
+	if got := formatBytesIEC(2 << 50); !strings.HasSuffix(got, "PiB") {
+		t.Errorf("formatBytesIEC(2PiB) = %q, want PiB suffix", got)
+	}
+	if got := formatBytesIEC(4 << 40); !strings.HasSuffix(got, "TiB") {
+		t.Errorf("formatBytesIEC(4TiB) = %q, want TiB suffix", got)
 	}
 }

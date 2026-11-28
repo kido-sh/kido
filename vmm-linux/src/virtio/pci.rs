@@ -13,25 +13,25 @@ use crate::virtio::{
     VIRTIO_STATUS_FEATURES_OK,
 };
 
-const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
-const COMMON_DEVICE_FEATURE: u64 = 0x04;
-const COMMON_DRIVER_FEATURE_SELECT: u64 = 0x08;
-const COMMON_DRIVER_FEATURE: u64 = 0x0c;
-const COMMON_MSIX_CONFIG: u64 = 0x10;
-const COMMON_NUM_QUEUES: u64 = 0x12;
-const COMMON_DEVICE_STATUS: u64 = 0x14;
-const COMMON_CONFIG_GENERATION: u64 = 0x15;
-const COMMON_QUEUE_SELECT: u64 = 0x16;
-const COMMON_QUEUE_SIZE: u64 = 0x18;
-const COMMON_QUEUE_MSIX_VECTOR: u64 = 0x1a;
-const COMMON_QUEUE_ENABLE: u64 = 0x1c;
-const COMMON_QUEUE_NOTIFY_OFF: u64 = 0x1e;
-const COMMON_QUEUE_DESC: u64 = 0x20;
-const COMMON_QUEUE_DESC_HI: u64 = 0x24;
-const COMMON_QUEUE_DRIVER: u64 = 0x28;
-const COMMON_QUEUE_DRIVER_HI: u64 = 0x2c;
-const COMMON_QUEUE_DEVICE: u64 = 0x30;
-const COMMON_QUEUE_DEVICE_HI: u64 = 0x34;
+pub(crate) const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
+pub(crate) const COMMON_DEVICE_FEATURE: u64 = 0x04;
+pub(crate) const COMMON_DRIVER_FEATURE_SELECT: u64 = 0x08;
+pub(crate) const COMMON_DRIVER_FEATURE: u64 = 0x0c;
+pub(crate) const COMMON_MSIX_CONFIG: u64 = 0x10;
+pub(crate) const COMMON_NUM_QUEUES: u64 = 0x12;
+pub(crate) const COMMON_DEVICE_STATUS: u64 = 0x14;
+pub(crate) const COMMON_CONFIG_GENERATION: u64 = 0x15;
+pub(crate) const COMMON_QUEUE_SELECT: u64 = 0x16;
+pub(crate) const COMMON_QUEUE_SIZE: u64 = 0x18;
+pub(crate) const COMMON_QUEUE_MSIX_VECTOR: u64 = 0x1a;
+pub(crate) const COMMON_QUEUE_ENABLE: u64 = 0x1c;
+pub(crate) const COMMON_QUEUE_NOTIFY_OFF: u64 = 0x1e;
+pub(crate) const COMMON_QUEUE_DESC: u64 = 0x20;
+pub(crate) const COMMON_QUEUE_DESC_HI: u64 = 0x24;
+pub(crate) const COMMON_QUEUE_DRIVER: u64 = 0x28;
+pub(crate) const COMMON_QUEUE_DRIVER_HI: u64 = 0x2c;
+pub(crate) const COMMON_QUEUE_DEVICE: u64 = 0x30;
+pub(crate) const COMMON_QUEUE_DEVICE_HI: u64 = 0x34;
 
 const MSIX_NO_VECTOR: u16 = 0xffff;
 
@@ -40,6 +40,7 @@ struct TransportState {
     driver_feature_select: u32,
     driver_features: u64,
     device_status: u8,
+    config_generation: u8,
     queue_select: u16,
     isr_status: u8,
     intx_disabled: bool,
@@ -57,6 +58,7 @@ impl TransportState {
         self.driver_feature_select = 0;
         self.driver_features = 0;
         self.device_status = 0;
+        self.config_generation = 0;
         self.queue_select = 0;
         self.isr_status = 0;
         reset_gen.fetch_add(1, Ordering::AcqRel);
@@ -159,6 +161,7 @@ impl VirtioPciDevice {
                 driver_feature_select: 0,
                 driver_features: 0,
                 device_status: 0,
+                config_generation: 0,
                 queue_select: 0,
                 isr_status: 0,
                 intx_disabled: false,
@@ -226,6 +229,23 @@ impl VirtioPciDevice {
 
     pub fn pci_class_code(&self) -> u32 {
         self.device.pci_class_code()
+    }
+
+    pub fn is_dormant(&self) -> bool {
+        self.device.is_dormant()
+    }
+
+    /// Increment VirtIO config_generation and inject a standard Config-Change IRQ (ISR bit 1).
+    pub fn notify_config_change(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.config_generation = s.config_generation.wrapping_add(1);
+        let ready_mask = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+        if (s.device_status & ready_mask) == ready_mask
+            && (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) == 0
+        {
+            s.isr_status |= 2;
+            s.sync_irq(&self.irq);
+        }
     }
 
     pub fn flush(&self) {
@@ -339,7 +359,7 @@ impl VirtioPciDevice {
                 data[0] = s.device_status;
             }
             (COMMON_CONFIG_GENERATION, 1) => {
-                data[0] = 0;
+                data[0] = s.config_generation;
             }
             (COMMON_QUEUE_SELECT, 2) => {
                 data.copy_from_slice(&s.queue_select.to_le_bytes());
@@ -679,5 +699,45 @@ mod tests {
         vpci.bar_read(VIRTIO_ISR_OFF as u64, &mut sub);
         assert_eq!(sub[0], 1);
         assert!(!backend.level(4));
+    }
+
+    #[test]
+    fn config_change_notification_bumps_generation_and_raises_isr_bit1() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+        let backend = MockSpiBackend::new();
+        let mux = SpiMux::new(backend.clone());
+        let vpci = VirtioPciDevice::new(Box::new(StubDev { fail_queue: false }), mem, mux.line(5, 0));
+
+        // Before DRIVER_OK: config_generation bumps, IRQ is suppressed per VirtIO spec.
+        vpci.notify_config_change();
+        let mut gen = [0u8; 1];
+        vpci.bar_read(COMMON_CONFIG_GENERATION, &mut gen);
+        assert_eq!(gen[0], 1);
+        assert!(!backend.level(5));
+
+        // Bring device to FEATURES_OK | DRIVER_OK.
+        vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &1u32.to_le_bytes());
+        vpci.bar_write(COMMON_DRIVER_FEATURE, &1u32.to_le_bytes());
+        vpci.bar_write(
+            COMMON_DEVICE_STATUS,
+            &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
+        );
+        vpci.bar_write(
+            COMMON_DEVICE_STATUS,
+            &[VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK],
+        );
+
+        vpci.notify_config_change();
+        assert!(backend.level(5));
+        vpci.bar_read(COMMON_CONFIG_GENERATION, &mut gen);
+        assert_eq!(gen[0], 2);
+
+        let mut isr = [0u8; 1];
+        vpci.bar_read(VIRTIO_ISR_OFF as u64, &mut isr);
+        assert_eq!(isr[0], 2);
+        assert!(!backend.level(5));
     }
 }

@@ -44,11 +44,23 @@ pub trait ShmRegionMapper: Send + Sync {
 pub struct ShmBarConfig {
     pub size: u64,
     pub bar_size: u64,
+    pub mmio64_base: u64,
+    pub mmio64_size: u64,
     pub mapper: Arc<dyn ShmRegionMapper>,
 }
 
 impl ShmBarConfig {
+    #[allow(dead_code)]
     pub fn new(size: u64, mapper: Arc<dyn ShmRegionMapper>) -> Result<Self, String> {
+        Self::new_in_window(size, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE, mapper)
+    }
+
+    pub fn new_in_window(
+        size: u64,
+        mmio64_base: u64,
+        mmio64_size: u64,
+        mapper: Arc<dyn ShmRegionMapper>,
+    ) -> Result<Self, String> {
         if size == 0 || (size & 0x3fff) != 0 {
             return Err(format!("SHM size {size:#x} must be non-zero and 16 KiB aligned"));
         }
@@ -56,14 +68,16 @@ impl ShmBarConfig {
             .checked_next_power_of_two()
             .ok_or_else(|| format!("SHM size {size:#x} overflows power-of-two BAR"))?
             .max(64 * 1024 * 1024);
-        if bar_size > PCIE_MMIO64_SIZE {
+        if bar_size > mmio64_size {
             return Err(format!(
-                "SHM BAR size {bar_size:#x} exceeds 64-bit PCIe window {PCIE_MMIO64_SIZE:#x}"
+                "SHM BAR size {bar_size:#x} exceeds 64-bit PCIe window {mmio64_size:#x}"
             ));
         }
         Ok(Self {
             size,
             bar_size,
+            mmio64_base,
+            mmio64_size,
             mapper,
         })
     }
@@ -309,11 +323,11 @@ impl PciSlot {
         let gpa = ((hi as u64) << 32) | ((lo & !0x0f) as u64);
         let not_probe = !(lo == probe_lo && hi == probe_hi);
         let in_window = not_probe
-            && gpa >= PCIE_MMIO64_BASE
+            && gpa >= sc.mmio64_base
             && (gpa & (sc.bar_size - 1)) == 0
             && gpa
                 .checked_add(sc.bar_size)
-                .is_some_and(|end| end <= PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE);
+                .is_some_and(|end| end <= sc.mmio64_base + sc.mmio64_size);
         let desired = if mem_enabled && in_window { gpa } else { 0 };
         let prev = self.active_bar4.load(Ordering::Acquire);
         if desired == prev {
@@ -466,9 +480,9 @@ impl PciBus {
         let host_bridge_config = *self.host_bridge.config.lock().unwrap();
         let mut slots = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
-            if slot.shm.is_some() {
+            if slot.shm.is_some() && !slot.virtio.is_dormant() {
                 return Err(format!(
-                    "cannot snapshot PCI slot {} with shared memory BAR (GPU passthrough)",
+                    "cannot snapshot PCI slot {} with active shared memory BAR (GPU passthrough)",
                     slot.dev_num
                 ));
             }
@@ -501,9 +515,9 @@ impl PciBus {
             ));
         }
         for (slot, ss) in self.slots.iter().zip(snap.slots.iter()) {
-            if slot.shm.is_some() {
+            if slot.shm.is_some() && !slot.virtio.is_dormant() {
                 return Err(format!(
-                    "cannot restore PCI slot {} with shared memory BAR",
+                    "cannot restore PCI slot {} with active shared memory BAR",
                     slot.dev_num
                 ));
             }
@@ -535,6 +549,15 @@ impl PciBus {
             cfg[0x0c] = ss.config[0x0c];
             let bar0 = read_le32(&ss.config, 0x10) & BAR0_SIZE_MASK;
             write_le32(&mut cfg, 0x10, bar0);
+            if let Some(ref sc) = slot.shm {
+                let mask = !(sc.bar_size - 1);
+                let lo = ((read_le32(&ss.config, 0x20) & (mask as u32)) & !0x0f)
+                    | PCI_BAR_MEM64_PREFETCH;
+                let hi = read_le32(&ss.config, 0x24) & ((mask >> 32) as u32);
+                write_le32(&mut cfg, 0x20, lo);
+                write_le32(&mut cfg, 0x24, hi);
+                slot.update_active_bar4(&cfg);
+            }
             cfg[0x3c] = ss.config[0x3c];
             slot.update_active_bar0(&cfg);
             let mut v_snap = ss.virtio.clone();
@@ -839,5 +862,94 @@ mod tests {
         // Disabling memory space unmaps SHM slot
         bus.ecam_write(ecam_off(3, 0x04), &0u16.to_le_bytes());
         assert_eq!(*mapper.mapped.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn dormant_shm_slot_allows_snapshot_and_restore_while_active_rejects() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::virtio::queue::VirtQueue;
+        use crate::virtio::QueueOutcome;
+
+        struct ToggleDormantVirtio(Arc<AtomicBool>);
+        impl VirtioDevice for ToggleDormantVirtio {
+            fn pci_device_id(&self) -> u16 {
+                PCI_DEVICE_VIRTIO_METAL
+            }
+            fn pci_subsystem_id(&self) -> u16 {
+                0x0050
+            }
+            fn pci_class_code(&self) -> u32 {
+                0x030200
+            }
+            fn features(&self) -> u64 {
+                VIRTIO_F_VERSION_1
+            }
+            fn queue_max_sizes(&self) -> &[u16] {
+                &[16]
+            }
+            fn read_config(&self, _offset: u64, data: &mut [u8]) {
+                data.fill(0);
+            }
+            fn process_queue(
+                &self,
+                _queue_index: u16,
+                _queue: &mut VirtQueue,
+                _mem: &GuestMemory,
+            ) -> QueueOutcome {
+                QueueOutcome::default()
+            }
+            fn is_dormant(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+
+        struct RecordingMapper(Mutex<Option<u64>>);
+        impl ShmRegionMapper for RecordingMapper {
+            fn map(&self, gpa: u64) -> Result<(), String> {
+                *self.0.lock().unwrap() = Some(gpa);
+                Ok(())
+            }
+            fn unmap(&self) {
+                *self.0.lock().unwrap() = None;
+            }
+        }
+
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+        let backend = MockSpiBackend::new();
+        let mux = SpiMux::new(backend);
+        let dormant = Arc::new(AtomicBool::new(false));
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(ToggleDormantVirtio(Arc::clone(&dormant))),
+            Arc::clone(&mem),
+            mux.line(7, 3),
+        ));
+        let mapper = Arc::new(RecordingMapper(Mutex::new(None)));
+        let bar_size = 256u64 << 30;
+        let shm_cfg = ShmBarConfig::new_in_window(bar_size, 0x80_0000_0000, bar_size, mapper.clone()).unwrap();
+
+        let mut bus = PciBus::new();
+        bus.add_virtio_device_with_shm(3, vpci, Some(shm_cfg)).unwrap();
+        bus.ecam_write(ecam_off(3, 0x20), &(0x80_0000_0000u64 as u32).to_le_bytes());
+        bus.ecam_write(ecam_off(3, 0x24), &((0x80_0000_0000u64 >> 32) as u32).to_le_bytes());
+        bus.ecam_write(ecam_off(3, 0x04), &PCI_COMMAND_MEMORY.to_le_bytes());
+
+        // Active GPU rejects snapshot
+        assert!(bus.snapshot().is_err());
+
+        // Transitioning back to dormant permits snapshot + clean restore
+        dormant.store(true, Ordering::Release);
+        let snap = bus.snapshot().unwrap();
+
+        let mapper2 = Arc::new(RecordingMapper(Mutex::new(None)));
+        let vpci2 = Arc::new(VirtioPciDevice::new(
+            Box::new(ToggleDormantVirtio(Arc::new(AtomicBool::new(true)))),
+            mem,
+            mux.line(7, 4),
+        ));
+        let shm_cfg2 = ShmBarConfig::new_in_window(bar_size, 0x80_0000_0000, bar_size, mapper2.clone()).unwrap();
+        let mut bus2 = PciBus::new();
+        bus2.add_virtio_device_with_shm(3, vpci2, Some(shm_cfg2)).unwrap();
+        bus2.restore(&snap).unwrap();
+        assert_eq!(*mapper2.0.lock().unwrap(), Some(0x80_0000_0000));
     }
 }

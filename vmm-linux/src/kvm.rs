@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "linux")]
 use std::mem::offset_of;
@@ -72,7 +74,7 @@ use crate::snapshot::{
 #[cfg(target_os = "linux")]
 use crate::virtio::blk::VirtioBlk;
 #[cfg(target_os = "linux")]
-use crate::virtio::metal::{ShmBacking, ShmDirtySync};
+use crate::virtio::metal::{Bar4SliceMapper, ShmBacking, ShmDirtySync, VirtioMetal};
 
 #[cfg(target_os = "linux")]
 const KVM_API_VERSION: i32 = 12;
@@ -593,6 +595,133 @@ impl Drop for KvmShmMapper {
 }
 
 #[cfg(target_os = "linux")]
+struct Bar4SliceEntry {
+    bar4_offset: u64,
+    mapper: Arc<KvmShmMapper>,
+}
+
+#[cfg(target_os = "linux")]
+struct Bar4MapState {
+    bar4_gpa: Option<u64>,
+    slices: BTreeMap<u32, Bar4SliceEntry>,
+}
+
+/// Dynamic per-slice KVM BAR4 mapper. Registers zero KVM memslots while dormant
+/// (0 bytes RAM/bitmap overhead) and maps/unmaps individual GPU shared slices on demand.
+#[cfg(target_os = "linux")]
+pub struct KvmBar4Mapper {
+    vm: Arc<VmFd>,
+    host_page_size: usize,
+    manual_dirty_clear: bool,
+    state: Mutex<Bar4MapState>,
+}
+
+#[cfg(target_os = "linux")]
+impl ShmRegionMapper for KvmBar4Mapper {
+    fn map(&self, gpa: u64) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        if st.bar4_gpa == Some(gpa) {
+            return Ok(());
+        }
+        st.bar4_gpa = Some(gpa);
+        for entry in st.slices.values() {
+            let slice_gpa = gpa
+                .checked_add(entry.bar4_offset)
+                .ok_or_else(|| "BAR4 slice GPA overflow".to_string())?;
+            entry.mapper.map(slice_gpa)?;
+        }
+        Ok(())
+    }
+
+    fn unmap(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.bar4_gpa = None;
+        for entry in st.slices.values() {
+            entry.mapper.unmap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Bar4SliceMapper for KvmBar4Mapper {
+    fn map_slice(
+        &self,
+        slice_id: u32,
+        bar4_offset: u64,
+        backing: Arc<ShmBacking>,
+        dma_coherent: bool,
+    ) -> Result<Option<Arc<dyn ShmDirtySync>>, String> {
+        let allow_dirty_log =
+            !dma_coherent && std::env::var_os("KIDO_VMM_NO_DIRTY_LOG").is_none();
+        let kvm_slot = 1u32
+            .checked_add(slice_id)
+            .ok_or_else(|| format!("KVM memslot overflow for slice_id {slice_id}"))?;
+        let mapper = Arc::new(KvmShmMapper {
+            vm: Arc::clone(&self.vm),
+            slot: kvm_slot,
+            backing,
+            host_page_size: self.host_page_size,
+            manual_dirty_clear: self.manual_dirty_clear,
+            allow_dirty_log,
+            dma_coherent,
+            state: Mutex::new(ShmMapState {
+                gpa: None,
+                dirty_log_enabled: false,
+                dirty_bitmap: Vec::new(),
+            }),
+        });
+        let mut st = self.state.lock().unwrap();
+        if let Some(base) = st.bar4_gpa {
+            let slice_gpa = base
+                .checked_add(bar4_offset)
+                .ok_or_else(|| "BAR4 slice GPA overflow".to_string())?;
+            mapper.map(slice_gpa)?;
+        }
+        let dirty_sync = if dma_coherent {
+            None
+        } else {
+            Some(Arc::clone(&mapper) as Arc<dyn ShmDirtySync>)
+        };
+        st.slices.insert(
+            slice_id,
+            Bar4SliceEntry {
+                bar4_offset,
+                mapper,
+            },
+        );
+        Ok(dirty_sync)
+    }
+
+    fn unmap_slice(&self, slice_id: u32) {
+        let removed = {
+            let mut st = self.state.lock().unwrap();
+            st.slices.remove(&slice_id)
+        };
+        if let Some(entry) = removed {
+            entry.mapper.unmap();
+        }
+    }
+
+    fn bar4_gpa(&self) -> Option<u64> {
+        self.state.lock().unwrap().bar4_gpa
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for KvmBar4Mapper {
+    fn drop(&mut self) {
+        let slices = {
+            let mut st = self.state.lock().unwrap();
+            st.bar4_gpa = None;
+            std::mem::take(&mut st.slices)
+        };
+        for (_, entry) in slices {
+            entry.mapper.unmap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub struct SnapshotContext {
     pub control_sock: Option<PathBuf>,
     pub allow_snapshot: bool,
@@ -607,6 +736,7 @@ pub struct SnapshotContext {
     pub pci_bus: Arc<PciBus>,
     pub ready_fd: Option<OwnedFd>,
     pub ready_msg: &'static str,
+    pub metal: Option<Arc<VirtioMetal>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -635,22 +765,29 @@ pub struct KvmVm {
 #[cfg(target_os = "linux")]
 impl KvmVm {
     pub fn create(mem: Arc<GuestMemory>, num_cpus: usize) -> Result<Self, String> {
-        Self::create_inner(Some(mem), num_cpus, true, None)
+        Self::create_inner(Some(mem), num_cpus, true, None, None)
     }
 
     pub fn create_for_restore(
         mem: Arc<GuestMemory>,
         num_cpus: usize,
         expected_gic: GicVersion,
+        expected_ipa_bits: u32,
     ) -> Result<Self, String> {
-        Self::create_inner(Some(mem), num_cpus, false, Some(expected_gic))
+        Self::create_inner(
+            Some(mem),
+            num_cpus,
+            false,
+            Some(expected_gic),
+            Some(expected_ipa_bits),
+        )
     }
 
     /// Creates a tenant-agnostic empty KVM VM shell (only `/dev/kvm`, empty `KVM_CREATE_VM`,
     /// empty vCPUs, and empty initialized GICv3/v2, with NO guest RAM memslot attached yet).
     /// Used by `kido-vmm --slot-wait` for one-shot Mode B pre-warmed slot pooling.
     pub fn create_empty_slot(num_cpus: usize) -> Result<Self, String> {
-        Self::create_inner(None, num_cpus, false, None)
+        Self::create_inner(None, num_cpus, false, None, None)
     }
 
     /// Attaches mapped `GuestMemory` to slot 0 of an empty pre-warmed KVM VM.
@@ -749,6 +886,7 @@ impl KvmVm {
         num_cpus: usize,
         power_off_secondaries: bool,
         expected_gic: Option<GicVersion>,
+        expected_ipa_bits: Option<u32>,
     ) -> Result<Self, String> {
         if num_cpus == 0 || num_cpus > 32 {
             return Err(format!("invalid vCPU count {num_cpus} (must be 1..=32)"));
@@ -764,11 +902,28 @@ impl KvmVm {
 
         let host_ipa = kvm.get_host_ipa_limit();
         let (vm, ipa_bits) = if host_ipa > 0 {
-            let ipa = (host_ipa as u32).min(40);
-            let vm = kvm
-                .create_vm_with_ipa_size(ipa)
-                .map_err(|e| format!("KVM_CREATE_VM (ipa={ipa}): {e}"))?;
-            (vm, ipa)
+            let max_supported = (host_ipa as u32).min(48);
+            let target_ipa = match expected_ipa_bits {
+                Some(want) if want > 0 => {
+                    if want > max_supported {
+                        return Err(format!(
+                            "snapshot requires {want}-bit KVM IPA, host supports at most {max_supported}-bit"
+                        ));
+                    }
+                    want
+                }
+                _ => max_supported,
+            };
+            match kvm.create_vm_with_ipa_size(target_ipa) {
+                Ok(vm) => (vm, target_ipa),
+                Err(_) if expected_ipa_bits.is_none() && target_ipa > 40 => {
+                    let vm = kvm
+                        .create_vm_with_ipa_size(40)
+                        .map_err(|e| format!("KVM_CREATE_VM (ipa=40): {e}"))?;
+                    (vm, 40)
+                }
+                Err(e) => return Err(format!("KVM_CREATE_VM (ipa={target_ipa}): {e}")),
+            }
         } else {
             let vm = kvm
                 .create_vm()
@@ -999,6 +1154,7 @@ impl KvmVm {
         })
     }
 
+    #[allow(dead_code)]
     pub fn shm_mapper(
         &self,
         slot: u32,
@@ -1021,6 +1177,20 @@ impl KvmVm {
                 gpa: None,
                 dirty_log_enabled: false,
                 dirty_bitmap: Vec::new(),
+            }),
+        })
+    }
+
+    pub fn bar4_mapper(&self) -> Arc<KvmBar4Mapper> {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let host_page_size = if ps > 0 { ps as usize } else { 4096 };
+        Arc::new(KvmBar4Mapper {
+            vm: Arc::clone(&self.vm),
+            host_page_size,
+            manual_dirty_clear: self.manual_dirty_clear,
+            state: Mutex::new(Bar4MapState {
+                bar4_gpa: None,
+                slices: BTreeMap::new(),
             }),
         })
     }
@@ -1365,7 +1535,16 @@ impl KvmVm {
 
         let do_snapshot = |dir_str: &str, is_paused: bool| -> Result<(), String> {
             if !snap_ctx.allow_snapshot {
-                return Err("cannot snapshot VM with GPU or live virtio-fs shares".to_string());
+                return Err("cannot snapshot VM with live virtio-fs shares".to_string());
+            }
+            if let Some(ref metal) = snap_ctx.metal {
+                if !metal.is_dormant() {
+                    return Err(
+                        "cannot snapshot VM with active GPU attached (detach all GPUs first)"
+                            .to_string(),
+                    );
+                }
+                metal.drain_prewarmed_pool();
             }
             if !is_paused {
                 return Err("VM must be paused before snapshot".to_string());
@@ -1564,6 +1743,7 @@ impl KvmVm {
                                     &do_resume,
                                     &do_snapshot,
                                     &do_promote_disk,
+                                    snap_ctx.metal.as_ref(),
                                 );
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1655,6 +1835,7 @@ fn handle_control_client<FP, FR, FS, FD>(
     do_resume: &FR,
     do_snapshot: &FS,
     do_promote_disk: &FD,
+    metal: Option<&Arc<VirtioMetal>>,
 ) where
     FP: Fn(&mut bool),
     FR: Fn(&mut bool),
@@ -1669,7 +1850,7 @@ fn handle_control_client<FP, FR, FS, FD>(
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(std::io::Read::take(reader_stream, 4096));
+    let mut reader = BufReader::new(std::io::Read::take(reader_stream, 16384));
     let mut line = String::new();
     let Ok(n) = reader.read_line(&mut line) else {
         return;
@@ -1679,7 +1860,7 @@ fn handle_control_client<FP, FR, FS, FD>(
     }
     let reply = if line.contains('\0') {
         "ERR invalid command\n".to_string()
-    } else if n >= 4096 && !line.ends_with('\n') {
+    } else if n >= 16384 && !line.ends_with('\n') {
         "ERR command too long\n".to_string()
     } else {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
@@ -1709,6 +1890,34 @@ fn handle_control_client<FP, FR, FS, FD>(
                 Ok(()) => "OK\n".to_string(),
                 Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
             }
+        } else if trimmed == "GPU_LS" {
+            match metal {
+                Some(m) => format!("OK {}\n", m.list_slots_json()),
+                None => "OK []\n".to_string(),
+            }
+        } else if trimmed.starts_with("GPU_ATTACH") || trimmed.starts_with("GPU_DETACH") {
+            let Some(m) = metal else {
+                let _ = stream.write_all(b"ERR virtio-metal device is not available on this VM\n");
+                let _ = stream.flush();
+                return;
+            };
+            let m_clone = Arc::clone(m);
+            let cmd = trimmed.to_string();
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+            let spawn_res = thread::Builder::new()
+                .name("gpu-ctrl".to_string())
+                .spawn(move || {
+                    let out = match m_clone.handle_control_command(&cmd) {
+                        Ok(json) => format!("OK {json}\n"),
+                        Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+                    };
+                    let _ = stream.write_all(out.as_bytes());
+                    let _ = stream.flush();
+                });
+            if spawn_res.is_err() {
+                // Stream already moved into closure on spawn; nothing left to write.
+            }
+            return;
         } else {
             "ERR unknown command\n".to_string()
         }

@@ -1350,9 +1350,17 @@ static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowS
             sendControlReply(cfd, msg);
           } else if ([cmd hasPrefix:@"SNAPSHOT "]) {
             if (!allowSnapshot) {
-              sendControlReply(cfd, "ERR cannot snapshot VM with GPU or live virtio-fs shares\n");
+              sendControlReply(cfd, "ERR cannot snapshot VM with live virtio-fs shares\n");
               return;
             }
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+              if (gMetalDevice && ![gMetalDevice isDormant]) {
+                sendControlReply(cfd, "ERR cannot snapshot VM with active GPU devices; detach GPUs first\n");
+                return;
+              }
+            }
+#endif
             if (vm.state != VZVirtualMachineStatePaused) {
               sendControlReply(cfd, "ERR VM must be paused before snapshot\n");
               return;
@@ -1386,6 +1394,90 @@ static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowS
             } else {
               sendControlReply(cfd, "ERR VM state snapshot requires macOS 14 or later\n");
             }
+          } else if ([cmd isEqualToString:@"GPU_LS"]) {
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+              if (!gMetalDevice) {
+                sendControlReply(cfd, "OK []\n");
+                return;
+              }
+              NSString *json = [gMetalDevice listDevicesJSON];
+              NSString *reply = [NSString stringWithFormat:@"OK %@\n", json ?: @"[]"];
+              sendControlReply(cfd, reply.UTF8String);
+              return;
+            }
+#endif
+            sendControlReply(cfd, "OK []\n");
+          } else if ([cmd hasPrefix:@"GPU_ATTACH "]) {
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+              if (!gMetalDevice) {
+                sendControlReply(cfd, "ERR VM does not have a virtio-metal hotplug device\n");
+                return;
+              }
+              NSString *payload = [cmd substringFromIndex:11];
+              NSData *pdata = [payload dataUsingEncoding:NSUTF8StringEncoding];
+              NSDictionary *obj = pdata ? [NSJSONSerialization JSONObjectWithData:pdata options:0 error:nil] : nil;
+              if (![obj isKindOfClass:[NSDictionary class]]) {
+                sendControlReply(cfd, "ERR EINVAL: malformed GPU_ATTACH JSON\n");
+                return;
+              }
+              NSString *spec = [obj[@"spec"] isKindOfClass:[NSString class]] ? obj[@"spec"] : @"local";
+              uint64_t memMB = [obj[@"memory_mb"] isKindOfClass:[NSNumber class]] ? [obj[@"memory_mb"] unsignedLongLongValue] : 0;
+              uint64_t leaseMs = [obj[@"lease_min_ms"] isKindOfClass:[NSNumber class]] ? [obj[@"lease_min_ms"] unsignedLongLongValue] : 5;
+              BOOL hasSlot = [obj[@"slot_id"] isKindOfClass:[NSNumber class]];
+              uint32_t slotId = hasSlot ? [obj[@"slot_id"] unsignedIntValue] : 0;
+              [gMetalDevice attachDeviceWithSpec:spec
+                                        memoryMB:memMB
+                                      leaseMinMs:leaseMs
+                                 hasExplicitSlot:hasSlot
+                                    explicitSlot:slotId
+                                      completion:^(NSString *okJSON, NSString *errMsg) {
+                                        if (errMsg) {
+                                          NSString *clean = [errMsg stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+                                          sendControlReply(cfd, [NSString stringWithFormat:@"ERR %@\n", clean].UTF8String);
+                                        } else {
+                                          sendControlReply(cfd, [NSString stringWithFormat:@"OK %@\n", okJSON ?: @"{}"].UTF8String);
+                                        }
+                                      }];
+              return;
+            }
+#endif
+            sendControlReply(cfd, "ERR GPU hotplug requires macOS 27 or later\n");
+          } else if ([cmd hasPrefix:@"GPU_DETACH "]) {
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+              if (!gMetalDevice) {
+                sendControlReply(cfd, "ERR ENOENT: no GPU attached\n");
+                return;
+              }
+              NSString *payload = [cmd substringFromIndex:11];
+              NSData *pdata = [payload dataUsingEncoding:NSUTF8StringEncoding];
+              NSDictionary *obj = pdata ? [NSJSONSerialization JSONObjectWithData:pdata options:0 error:nil] : nil;
+              if (![obj isKindOfClass:[NSDictionary class]]) {
+                sendControlReply(cfd, "ERR EINVAL: malformed GPU_DETACH JSON\n");
+                return;
+              }
+              NSString *devSel = [obj[@"dev"] isKindOfClass:[NSString class]] ? obj[@"dev"] : @"0";
+              uint64_t timeoutMs = [obj[@"timeout_ms"] isKindOfClass:[NSNumber class]] ? [obj[@"timeout_ms"] unsignedLongLongValue] : 5000;
+              BOOL force = [obj[@"force"] isKindOfClass:[NSNumber class]] ? [obj[@"force"] boolValue] : NO;
+              struct timeval tv = {.tv_sec = (long)(timeoutMs / 1000ULL) + 15, .tv_usec = 0};
+              setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+              [gMetalDevice detachDeviceWithSelector:devSel
+                                           timeoutMs:timeoutMs
+                                               force:force
+                                          completion:^(NSString *okJSON, NSString *errMsg) {
+                                            if (errMsg) {
+                                              NSString *clean = [errMsg stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+                                              sendControlReply(cfd, [NSString stringWithFormat:@"ERR %@\n", clean].UTF8String);
+                                            } else {
+                                              sendControlReply(cfd, [NSString stringWithFormat:@"OK %@\n", okJSON ?: @"{}"].UTF8String);
+                                            }
+                                          }];
+              return;
+            }
+#endif
+            sendControlReply(cfd, "ERR GPU hotplug requires macOS 27 or later\n");
           } else {
             sendControlReply(cfd, "ERR unknown command\n");
           }
@@ -1594,6 +1686,7 @@ int main(int argc, const char **argv) {
     NSInteger cpus = 2, memoryMB = 1024;
     long long consoleMax = 2 << 20;
     BOOL useGPU = NO;
+    BOOL gpuDormant = NO;
     BOOL hasGPUMemory = NO;
     long long gpuMemoryMB = 0;
     NSMutableArray<NSValue *> *forwards = [NSMutableArray array];
@@ -1606,6 +1699,10 @@ int main(int argc, const char **argv) {
       const char *a = argv[i];
       if (!strcmp(a, "--gpu")) {
         useGPU = YES;
+        continue;
+      }
+      if (!strcmp(a, "--gpu-dormant")) {
+        gpuDormant = YES;
         continue;
       }
       if (i + 1 >= argc) usage();
@@ -1858,11 +1955,12 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "kido-vmm: --gpu-trace requires --gpu\n");
       return 2;
     }
-    if (useGPU) {
+    if (useGPU || gpuDormant) {
 #if defined(__MAC_27_0)
       if (@available(macOS 27.0, *)) {
         uint64_t limitBytes = hasGPUMemory ? ((uint64_t)gpuMemoryMB << 20) : 0;
         gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes
+                                                                 dormant:(!useGPU && gpuDormant)
                                                                tracePath:gpuTrace
                                                                    error:&error];
         if (!gMetalDevice) {
@@ -1870,15 +1968,17 @@ int main(int argc, const char **argv) {
           return 1;
         }
         [customDevices addObject:[gMetalDevice makeConfiguration]];
-      } else {
+      } else if (useGPU) {
         fprintf(stderr, "kido-vmm: --gpu requires macOS 27 or later\n");
         return 2;
       }
 #else
       (void)gpuMemoryMB;
       (void)gpuTrace;
-      fprintf(stderr, "kido-vmm: --gpu requires building with macOS 27 SDK or later\n");
-      return 2;
+      if (useGPU) {
+        fprintf(stderr, "kido-vmm: --gpu requires building with macOS 27 SDK or later\n");
+        return 2;
+      }
 #endif
     }
 #if defined(__MAC_27_0)
@@ -1920,7 +2020,7 @@ int main(int argc, const char **argv) {
     vm.delegate = watcher;
     [vm addObserver:watcher forKeyPath:@"state" options:NSKeyValueObservingOptionNew context:NULL];
 
-    if (controlSock && !startControlSocket(controlSock, vm, !useGPU && shares.count == 0)) {
+    if (controlSock && !startControlSocket(controlSock, vm, shares.count == 0)) {
       cleanupRuntime();
       return 1;
     }

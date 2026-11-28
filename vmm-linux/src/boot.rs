@@ -72,6 +72,8 @@ pub struct EcamLayout {
     pub base: u64,
     pub size: u64,
     pub max_bus: u32,
+    pub mmio64_base: u64,
+    pub mmio64_size: u64,
 }
 
 pub fn decode_pa_bits(id_aa64mmfr0_el1: u64) -> u32 {
@@ -80,18 +82,60 @@ pub fn decode_pa_bits(id_aa64mmfr0_el1: u64) -> u32 {
     PA_BITS.get(idx).copied().unwrap_or(52)
 }
 
-pub fn ecam_layout_for_pa_bits(pa_bits: u32) -> EcamLayout {
-    if pa_bits >= 40 {
-        EcamLayout {
-            base: PCIE_ECAM_HIGH_BASE,
-            size: PCIE_ECAM_HIGH_SIZE,
-            max_bus: 255,
-        }
+pub fn default_gpu_bar_size_for_pa_bits(pa_bits: u32) -> u64 {
+    if pa_bits < 40 {
+        0
+    } else if pa_bits < 42 {
+        256u64 << 30 // 256 GiB on 40-bit IPA (1 TiB total)
+    } else if pa_bits < 44 {
+        1u64 << 40 // 1 TiB on 42-bit IPA (4 TiB total)
+    } else if pa_bits < 48 {
+        2u64 << 40 // 2 TiB on 44-bit IPA (16 TiB total)
     } else {
+        4u64 << 40 // 4 TiB on 48-bit+ IPA (256 TiB total)
+    }
+}
+
+pub fn ecam_layout_for_pa_bits(pa_bits: u32) -> EcamLayout {
+    if pa_bits < 40 {
         EcamLayout {
             base: PCIE_ECAM_LOW_BASE,
             size: PCIE_ECAM_LOW_SIZE,
             max_bus: 15,
+            mmio64_base: 0,
+            mmio64_size: 0,
+        }
+    } else if pa_bits < 42 {
+        EcamLayout {
+            base: PCIE_ECAM_HIGH_BASE,
+            size: PCIE_ECAM_HIGH_SIZE,
+            max_bus: 255,
+            mmio64_base: PCIE_MMIO64_BASE,
+            mmio64_size: PCIE_MMIO64_SIZE,
+        }
+    } else if pa_bits < 44 {
+        EcamLayout {
+            base: PCIE_ECAM_HIGH_BASE,
+            size: PCIE_ECAM_HIGH_SIZE,
+            max_bus: 255,
+            mmio64_base: 1u64 << 40, // 1 TiB..3 TiB (within 4 TiB 42-bit IPA)
+            mmio64_size: 2u64 << 40,
+        }
+    } else if pa_bits < 48 {
+        EcamLayout {
+            base: PCIE_ECAM_HIGH_BASE,
+            size: PCIE_ECAM_HIGH_SIZE,
+            max_bus: 255,
+            mmio64_base: 2u64 << 40, // 2 TiB..6 TiB (within 16 TiB 44-bit IPA)
+            mmio64_size: 4u64 << 40,
+        }
+    } else {
+        EcamLayout {
+            base: PCIE_ECAM_HIGH_BASE,
+            size: PCIE_ECAM_HIGH_SIZE,
+            max_bus: 255,
+            mmio64_base: 4u64 << 40, // 4 TiB..12 TiB (within 256 TiB 48-bit IPA)
+            mmio64_size: 8u64 << 40,
         }
     }
 }
@@ -523,15 +567,15 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
         (PCIE_MMIO32_SIZE >> 32) as u32,
         PCIE_MMIO32_SIZE as u32,
     ];
-    if cfg.ecam.base >= 0x1_0000_0000 {
+    if cfg.ecam.mmio64_size > 0 {
         ranges.extend_from_slice(&[
             0x4300_0000,
-            (PCIE_MMIO64_BASE >> 32) as u32,
-            PCIE_MMIO64_BASE as u32,
-            (PCIE_MMIO64_BASE >> 32) as u32,
-            PCIE_MMIO64_BASE as u32,
-            (PCIE_MMIO64_SIZE >> 32) as u32,
-            PCIE_MMIO64_SIZE as u32,
+            (cfg.ecam.mmio64_base >> 32) as u32,
+            cfg.ecam.mmio64_base as u32,
+            (cfg.ecam.mmio64_base >> 32) as u32,
+            cfg.ecam.mmio64_base as u32,
+            (cfg.ecam.mmio64_size >> 32) as u32,
+            cfg.ecam.mmio64_size as u32,
         ]);
     }
     fdt.property_array_u32("ranges", &ranges)
@@ -784,5 +828,49 @@ mod tests {
             .2
             .clone();
         assert_eq!(ranges_low.len(), 28);
+    }
+
+    #[test]
+    fn ipa_adaptive_bar4_and_mmio64_sizing() {
+        assert_eq!(default_gpu_bar_size_for_pa_bits(36), 0);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(40), 256u64 << 30);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(42), 1u64 << 40);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(44), 2u64 << 40);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(48), 4u64 << 40);
+
+        let e40 = ecam_layout_for_pa_bits(40);
+        assert_eq!(e40.mmio64_base, 0x80_0000_0000);
+        assert_eq!(e40.mmio64_size, 256u64 << 30);
+
+        let e42 = ecam_layout_for_pa_bits(42);
+        assert_eq!(e42.mmio64_base, 1u64 << 40);
+        assert_eq!(e42.mmio64_size, 2u64 << 40);
+
+        let e48 = ecam_layout_for_pa_bits(48);
+        assert_eq!(e48.mmio64_base, 4u64 << 40);
+        assert_eq!(e48.mmio64_size, 8u64 << 40);
+
+        let dtb48 = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: 512 * 1024 * 1024,
+            cpu_mpidrs: &[0x8000_0000],
+            gic_version: GicVersion::V3,
+            ecam: e48,
+            boot_args: "serial=3",
+            initrd_start: 0x4040_0000,
+            initrd_end: 0x4050_0000,
+            rng_seed: [0x22; 32],
+        })
+        .unwrap();
+        let props = collect_fdt_paths_and_props(&dtb48);
+        let ranges = props
+            .iter()
+            .find(|(p, n, _)| p == "/pcie@10000000" && n == "ranges")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(ranges.len(), 56);
+        assert_eq!(u64::from_be_bytes(ranges[32..40].try_into().unwrap()), 4u64 << 40);
+        assert_eq!(u64::from_be_bytes(ranges[48..56].try_into().unwrap()), 8u64 << 40);
     }
 }

@@ -43,4 +43,7 @@ pub trait VirtioDevice: Send + Sync {
     ) -> QueueOutcome;
     fn reset(&self) {}
     fn flush(&self) {}
+    fn is_dormant(&self) -> bool {
+        false
+    }
 }
