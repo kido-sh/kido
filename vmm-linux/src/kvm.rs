@@ -46,7 +46,9 @@ use kvm_ioctls::{DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 #[cfg(target_os = "linux")]
 use crate::affinity::pin_current_thread;
 #[cfg(target_os = "linux")]
-use crate::boot::{EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICD_BASE, GICR_BASE, KERNEL_GPA};
+use crate::boot::{
+    read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICD_BASE, GICR_BASE, KERNEL_GPA,
+};
 #[cfg(target_os = "linux")]
 use crate::irq::{SpiBackend, SpiMux};
 #[cfg(target_os = "linux")]
@@ -60,10 +62,15 @@ use crate::pl011::Pl011;
 #[cfg(target_os = "linux")]
 use crate::pl031::Pl031;
 #[cfg(target_os = "linux")]
+use crate::slot::signal_ready_fd;
+#[cfg(target_os = "linux")]
 use crate::snapshot::{
-    current_host_page_size, validate_snapshot_dir, DevicesSnapshot, SnapshotMeta, VcpuReg,
-    VcpuSnapshot, VgicSnapshot, VmSnapshot, ARCH_AARCH64, RAM_FILE_NAME, STATE_FILE_NAME,
+    compute_fork_cntvct, current_host_page_size, validate_snapshot_dir, DevicesSnapshot, HotSet,
+    SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot, VmSnapshot, ARCH_AARCH64,
+    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME, STATE_FILE_NAME,
 };
+#[cfg(target_os = "linux")]
+use crate::virtio::blk::VirtioBlk;
 #[cfg(target_os = "linux")]
 use crate::virtio::metal::{ShmBacking, ShmDirtySync};
 
@@ -80,6 +87,8 @@ const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 #[cfg(target_os = "linux")]
 const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: libc::c_ulong = 168;
 #[cfg(target_os = "linux")]
+const KVM_CAP_PRE_FAULT_MEMORY: libc::c_ulong = 236;
+#[cfg(target_os = "linux")]
 const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1 << 0;
 #[cfg(target_os = "linux")]
 const KVM_CHECK_EXTENSION: libc::Ioctl = 0x0000_ae03u32 as libc::Ioctl;
@@ -89,6 +98,20 @@ const KVM_GET_DIRTY_LOG: libc::Ioctl = 0x4010_ae42u32 as libc::Ioctl;
 const KVM_ENABLE_CAP: libc::Ioctl = 0x4068_aea3u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
 const KVM_CLEAR_DIRTY_LOG: libc::Ioctl = 0xc018_aec0u32 as libc::Ioctl;
+#[cfg(target_os = "linux")]
+const KVM_PRE_FAULT_MEMORY: libc::Ioctl = 0xc040_aed5u32 as libc::Ioctl;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct KvmPreFaultMemory {
+    gpa: u64,
+    size: u64,
+    flags: u64,
+    padding: [u64; 5],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<KvmPreFaultMemory>() == 0x40);
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -577,10 +600,13 @@ pub struct SnapshotContext {
     pub ecam: EcamLayout,
     pub guest_mac: [u8; 6],
     pub disk_sizes: Vec<u64>,
+    pub root_blk: Option<Arc<VirtioBlk>>,
     pub spi_mux: Arc<SpiMux>,
     pub pl011: Arc<Pl011>,
     pub pl031: Arc<Pl031>,
     pub pci_bus: Arc<PciBus>,
+    pub ready_fd: Option<OwnedFd>,
+    pub ready_msg: &'static str,
 }
 
 #[cfg(target_os = "linux")]
@@ -599,7 +625,7 @@ pub struct KvmVm {
     gic_version: GicVersion,
     vm: Arc<VmFd>,
     _kvm: Kvm,
-    _mem: Arc<GuestMemory>,
+    _mem: Option<Arc<GuestMemory>>,
     mpidrs: Vec<u64>,
     id_aa64mmfr0_el1: u64,
     ipa_bits: u32,
@@ -609,7 +635,7 @@ pub struct KvmVm {
 #[cfg(target_os = "linux")]
 impl KvmVm {
     pub fn create(mem: Arc<GuestMemory>, num_cpus: usize) -> Result<Self, String> {
-        Self::create_inner(mem, num_cpus, true, None)
+        Self::create_inner(Some(mem), num_cpus, true, None)
     }
 
     pub fn create_for_restore(
@@ -617,11 +643,109 @@ impl KvmVm {
         num_cpus: usize,
         expected_gic: GicVersion,
     ) -> Result<Self, String> {
-        Self::create_inner(mem, num_cpus, false, Some(expected_gic))
+        Self::create_inner(Some(mem), num_cpus, false, Some(expected_gic))
+    }
+
+    /// Creates a tenant-agnostic empty KVM VM shell (only `/dev/kvm`, empty `KVM_CREATE_VM`,
+    /// empty vCPUs, and empty initialized GICv3/v2, with NO guest RAM memslot attached yet).
+    /// Used by `kido-vmm --slot-wait` for one-shot Mode B pre-warmed slot pooling.
+    pub fn create_empty_slot(num_cpus: usize) -> Result<Self, String> {
+        Self::create_inner(None, num_cpus, false, None)
+    }
+
+    /// Attaches mapped `GuestMemory` to slot 0 of an empty pre-warmed KVM VM.
+    pub fn attach_memory(&mut self, mem: Arc<GuestMemory>) -> Result<(), String> {
+        if self._mem.is_some() {
+            return Err("KVM slot 0 guest RAM is already attached".to_string());
+        }
+        let max_ipa = 1u64.checked_shl(self.ipa_bits).unwrap_or(u64::MAX);
+        if mem.end() > max_ipa {
+            return Err(format!(
+                "guest RAM end {:#x} exceeds KVM IPA limit {max_ipa:#x} ({}-bit)",
+                mem.end(),
+                self.ipa_bits
+            ));
+        }
+        let mem_region = kvm_userspace_memory_region {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: mem.base(),
+            memory_size: mem.len() as u64,
+            userspace_addr: mem.host_ptr() as u64,
+        };
+        unsafe {
+            self.vm
+                .set_user_memory_region(mem_region)
+                .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION: {e}"))?;
+        }
+        self._mem = Some(mem);
+        Ok(())
+    }
+
+    /// Batch-populates KVM Stage-2 mappings for working-set hot extents via `KVM_PRE_FAULT_MEMORY`
+    /// (Linux 6.12+ ARM64). Gracefully returns 0 on kernels without support.
+    pub fn prefault_hotset(&self, hotset: &HotSet) -> usize {
+        if hotset.extents.is_empty() {
+            return 0;
+        }
+        let Some(ref mem) = self._mem else {
+            return 0;
+        };
+        let Some(vcpu0) = self.vcpus.first() else {
+            return 0;
+        };
+        let cap = unsafe {
+            libc::ioctl(
+                self.vm.as_raw_fd(),
+                KVM_CHECK_EXTENSION,
+                KVM_CAP_PRE_FAULT_MEMORY,
+            )
+        };
+        if cap <= 0 {
+            return 0;
+        }
+        let mut prefaulted_extents = 0usize;
+        for ext in &hotset.extents {
+            let Some(gpa) = mem.base().checked_add(ext.offset) else {
+                continue;
+            };
+            let Some(end) = gpa.checked_add(ext.len) else {
+                continue;
+            };
+            if end > mem.end() {
+                continue;
+            }
+            let mut req = KvmPreFaultMemory {
+                gpa,
+                size: ext.len,
+                flags: 0,
+                padding: [0u64; 5],
+            };
+            while req.size > 0 {
+                let rc = unsafe { libc::ioctl(vcpu0.as_raw_fd(), KVM_PRE_FAULT_MEMORY, &mut req) };
+                if rc == 0 {
+                    continue;
+                }
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL);
+                if err == libc::EINTR || err == libc::EAGAIN {
+                    continue;
+                }
+                if matches!(err, libc::ENOSYS | libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL) {
+                    return prefaulted_extents;
+                }
+                break;
+            }
+            if req.size == 0 {
+                prefaulted_extents += 1;
+            }
+        }
+        prefaulted_extents
     }
 
     fn create_inner(
-        mem: Arc<GuestMemory>,
+        mem: Option<Arc<GuestMemory>>,
         num_cpus: usize,
         power_off_secondaries: bool,
         expected_gic: Option<GicVersion>,
@@ -652,11 +776,13 @@ impl KvmVm {
             (vm, 40u32)
         };
         let max_ipa = 1u64.checked_shl(ipa_bits).unwrap_or(u64::MAX);
-        if mem.end() > max_ipa {
-            return Err(format!(
-                "guest RAM end {:#x} exceeds KVM IPA limit {max_ipa:#x} ({ipa_bits}-bit)",
-                mem.end()
-            ));
+        if let Some(ref m) = mem {
+            if m.end() > max_ipa {
+                return Err(format!(
+                    "guest RAM end {:#x} exceeds KVM IPA limit {max_ipa:#x} ({ipa_bits}-bit)",
+                    m.end()
+                ));
+            }
         }
         let vm = Arc::new(vm);
 
@@ -680,16 +806,18 @@ impl KvmVm {
             }
         }
 
-        let mem_region = kvm_userspace_memory_region {
-            slot: 0,
-            flags: 0,
-            guest_phys_addr: mem.base(),
-            memory_size: mem.len() as u64,
-            userspace_addr: mem.host_ptr() as u64,
-        };
-        unsafe {
-            vm.set_user_memory_region(mem_region)
-                .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION: {e}"))?;
+        if let Some(ref m) = mem {
+            let mem_region = kvm_userspace_memory_region {
+                slot: 0,
+                flags: 0,
+                guest_phys_addr: m.base(),
+                memory_size: m.len() as u64,
+                userspace_addr: m.host_ptr() as u64,
+            };
+            unsafe {
+                vm.set_user_memory_region(mem_region)
+                    .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION: {e}"))?;
+            }
         }
 
         let mut preferred = kvm_vcpu_init::default();
@@ -938,12 +1066,15 @@ impl KvmVm {
                 snap.vgic.gic_version, self.gic_version
             ));
         }
+        let seed = read_urandom_seed()?;
+        let jitter = u64::from_le_bytes(seed[0..8].try_into().unwrap());
         let vcpu0_timer_cnt = snap
             .vcpus
             .first()
             .and_then(|v| v.regs.iter().find(|r| r.id == REG_TIMER_CNTVCT_EL0))
             .and_then(|r| <[u8; 8]>::try_from(r.data.as_slice()).ok())
-            .map(u64::from_le_bytes);
+            .map(u64::from_le_bytes)
+            .map(|saved| compute_fork_cntvct(saved, jitter));
 
         for (idx, (vcpu, v_snap)) in self.vcpus.iter().zip(snap.vcpus.iter()).enumerate() {
             restore_vcpu_state(vcpu, v_snap, idx, vcpu0_timer_cnt)?;
@@ -967,6 +1098,7 @@ impl KvmVm {
     {
         install_kick_signal_handler();
         let wake_fd = Arc::new(create_eventfd()?);
+        let mut ready_fd = snap_ctx.ready_fd;
         let ctrl_listener = match snap_ctx.control_sock {
             Some(ref p) => Some(bind_control_socket(p)?),
             None => None,
@@ -1166,6 +1298,7 @@ impl KvmVm {
             match spawn_res {
                 Ok(h) => handles.push(h),
                 Err(e) => {
+                    signal_ready_fd(ready_fd.take(), &format!("ERR spawn vcpu-{cpu_idx}: {e}\n"));
                     *alive.0.lock().unwrap() -= 1;
                     shutdown.store(true, Ordering::Release);
                     let mut count = alive.0.lock().unwrap();
@@ -1185,6 +1318,14 @@ impl KvmVm {
                 }
             }
         }
+
+        // All vCPU threads and network/control sockets are live: wake parent immediately.
+        let ready_msg = if snap_ctx.ready_msg.is_empty() {
+            "READY\n"
+        } else {
+            snap_ctx.ready_msg
+        };
+        signal_ready_fd(ready_fd.take(), ready_msg);
 
         let mut is_paused = false;
         let do_pause = |is_paused: &mut bool| {
@@ -1275,7 +1416,32 @@ impl KvmVm {
 
             let ram_path = dir.join(RAM_FILE_NAME);
             let state_path = dir.join(STATE_FILE_NAME);
+            let hotset_path = dir.join(HOTSET_FILE_NAME);
+            let hot_extents = snap_ctx
+                .mem
+                .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
             let nonzero_pages = snap_ctx.mem.save_sparse(&ram_path)?;
+
+            if let Some(ref blk) = snap_ctx.root_blk {
+                if blk.is_ephemeral() {
+                    let cow_dst = dir.join("disk.cow");
+                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
+                        let _ = std::fs::remove_file(&ram_path);
+                        return Err(format!("promote ephemeral root disk: {e}"));
+                    }
+                }
+            }
+
+            if !hot_extents.is_empty() {
+                let hotset = HotSet {
+                    extents: hot_extents,
+                };
+                if let Err(e) = hotset.write_to_file(&hotset_path) {
+                    let _ = std::fs::remove_file(&ram_path);
+                    let _ = std::fs::remove_file(dir.join("disk.cow"));
+                    return Err(e);
+                }
+            }
 
             let vm_snap = VmSnapshot {
                 meta: SnapshotMeta {
@@ -1298,8 +1464,33 @@ impl KvmVm {
             };
             if let Err(e) = vm_snap.write_to_file(&state_path) {
                 let _ = std::fs::remove_file(&ram_path);
+                let _ = std::fs::remove_file(&hotset_path);
+                let _ = std::fs::remove_file(dir.join("disk.cow"));
                 return Err(e);
             }
+            Ok(())
+        };
+
+        let do_promote_disk = |dst_str: &str, is_paused: bool| -> Result<(), String> {
+            if !is_paused {
+                return Err("VM must be paused before PROMOTE_DISK".to_string());
+            }
+            if dst_str.is_empty() || dst_str.contains('\0') || dst_str.contains('\n') || dst_str.contains('\r') {
+                return Err("invalid promote disk destination path".to_string());
+            }
+            let p = Path::new(dst_str);
+            if !p.is_absolute() {
+                return Err("promote disk destination must be absolute".to_string());
+            }
+            for comp in p.components() {
+                if matches!(comp, std::path::Component::ParentDir) {
+                    return Err("promote disk destination must not contain '..'".to_string());
+                }
+            }
+            let Some(ref blk) = snap_ctx.root_blk else {
+                return Err("VM has no root disk attached".to_string());
+            };
+            blk.promote_to_cow2(p)?;
             Ok(())
         };
 
@@ -1372,6 +1563,7 @@ impl KvmVm {
                                     &do_pause,
                                     &do_resume,
                                     &do_snapshot,
+                                    &do_promote_disk,
                                 );
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1456,16 +1648,18 @@ fn check_peer_uid(stream: &UnixStream) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn handle_control_client<FP, FR, FS>(
+fn handle_control_client<FP, FR, FS, FD>(
     mut stream: UnixStream,
     is_paused: &mut bool,
     do_pause: &FP,
     do_resume: &FR,
     do_snapshot: &FS,
+    do_promote_disk: &FD,
 ) where
     FP: Fn(&mut bool),
     FR: Fn(&mut bool),
     FS: Fn(&str, bool) -> Result<(), String>,
+    FD: Fn(&str, bool) -> Result<(), String>,
 {
     if !check_peer_uid(&stream) {
         return;
@@ -1507,6 +1701,11 @@ fn handle_control_client<FP, FR, FS>(
             }
         } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
             match do_snapshot(dir, *is_paused) {
+                Ok(()) => "OK\n".to_string(),
+                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            }
+        } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
+            match do_promote_disk(dst, *is_paused) {
                 Ok(()) => "OK\n".to_string(),
                 Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
             }

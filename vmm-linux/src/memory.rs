@@ -2,16 +2,176 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::ptr::{self, NonNull};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64 as TestAtomicU64;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::snapshot::HotPageExtent;
+use crate::virtio::cow::IsolationProfile;
+
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const MIN_RAM_SIZE: usize = 256 * 1024 * 1024;
 pub const MAX_RAM_SIZE: usize = (crate::boot::PCIE_ECAM_HIGH_BASE - RAM_BASE) as usize;
+pub const DEFAULT_SLOT_MAX_RAM_MIB: usize = 8192;
+
+#[cfg(target_os = "linux")]
+const LINUX_MADV_POPULATE_READ: libc::c_int = 22;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryMappingOptions {
+    pub hugepages: bool,
+    pub isolation: IsolationProfile,
+}
+
+impl MemoryMappingOptions {
+    pub fn cold_boot(isolation: IsolationProfile) -> Self {
+        Self {
+            hugepages: true,
+            isolation,
+        }
+    }
+
+    pub fn fork_restore(hugepages: bool, isolation: IsolationProfile) -> Self {
+        Self {
+            hugepages,
+            isolation,
+        }
+    }
+}
+
+fn apply_memory_madvise(raw: *mut libc::c_void, size: usize, opts: MemoryMappingOptions) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if opts.hugepages {
+            libc::madvise(raw, size, libc::MADV_HUGEPAGE);
+        } else {
+            libc::madvise(raw, size, libc::MADV_NOHUGEPAGE);
+        }
+        if opts.isolation == IsolationProfile::Strict {
+            libc::madvise(raw, size, libc::MADV_UNMERGEABLE);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (raw, size, opts);
+    }
+}
+
+/// Pre-reserved `PROT_NONE` virtual address hole (0 bytes RSS) used by `kido-vmm --slot-wait`.
+/// Atomically overwritten via `MAP_FIXED | MAP_PRIVATE` on snapshot claim.
+pub struct ReservedMemory {
+    base: u64,
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+unsafe impl Send for ReservedMemory {}
+unsafe impl Sync for ReservedMemory {}
+
+impl ReservedMemory {
+    pub fn reserve(base: u64, size: usize) -> Result<Self, MemError> {
+        if (base & 0xfff) != 0 {
+            return Err(MemError::Misaligned {
+                gpa: base,
+                align: 4096,
+            });
+        }
+        if size == 0 || (size & 0xfff) != 0 || base.checked_add(size as u64).is_none() {
+            return Err(MemError::OutOfBounds { gpa: base, len: size });
+        }
+        #[cfg(target_os = "linux")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+
+        let raw = unsafe { libc::mmap(ptr::null_mut(), size, libc::PROT_NONE, flags, -1, 0) };
+        if raw == libc::MAP_FAILED {
+            let errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ENOMEM);
+            return Err(MemError::AllocFailed(errno));
+        }
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or(MemError::AllocFailed(libc::ENOMEM))?;
+        Ok(Self {
+            base,
+            ptr,
+            len: size,
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Atomically maps `ram_fd` into the reserved hole with `MAP_FIXED | MAP_PRIVATE`
+    /// and releases any unused trailing virtual address space.
+    pub fn map_private_fixed(
+        self,
+        ram_fd: RawFd,
+        ram_size: usize,
+        opts: MemoryMappingOptions,
+    ) -> Result<GuestMemory, String> {
+        if ram_size == 0 || (ram_size & 0xfff) != 0 {
+            return Err(format!("invalid snapshot RAM size {ram_size:#x}"));
+        }
+        if ram_size > self.len {
+            return Err(format!(
+                "snapshot RAM size {ram_size:#x} exceeds reserved slot VA hole {:#x}",
+                self.len
+            ));
+        }
+        let target = self.ptr.as_ptr().cast::<libc::c_void>();
+        let raw = unsafe {
+            libc::mmap(
+                target,
+                ram_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                ram_fd,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "mmap(MAP_FIXED|MAP_PRIVATE) snapshot RAM ({ram_size} bytes): {err}"
+            ));
+        }
+        apply_memory_madvise(raw, ram_size, opts);
+
+        let base = self.base;
+        let ptr = self.ptr;
+        let total_len = self.len;
+        // Disarm ReservedMemory Drop before unmapping the unused tail.
+        std::mem::forget(self);
+        if total_len > ram_size {
+            unsafe {
+                libc::munmap(
+                    ptr.as_ptr().add(ram_size).cast::<libc::c_void>(),
+                    total_len - ram_size,
+                );
+            }
+        }
+        Ok(GuestMemory {
+            base,
+            ptr,
+            len: ram_size,
+        })
+    }
+}
+
+impl Drop for ReservedMemory {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemError {
@@ -52,7 +212,20 @@ unsafe impl Send for GuestMemory {}
 unsafe impl Sync for GuestMemory {}
 
 impl GuestMemory {
+    #[cfg(test)]
     pub fn allocate(base: u64, size: usize) -> Result<Self, MemError> {
+        Self::allocate_with_options(
+            base,
+            size,
+            MemoryMappingOptions::cold_boot(IsolationProfile::Standard),
+        )
+    }
+
+    pub fn allocate_with_options(
+        base: u64,
+        size: usize,
+        opts: MemoryMappingOptions,
+    ) -> Result<Self, MemError> {
         if (base & 0xfff) != 0 {
             return Err(MemError::Misaligned {
                 gpa: base,
@@ -85,10 +258,7 @@ impl GuestMemory {
             return Err(MemError::AllocFailed(errno));
         }
 
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::madvise(raw, size, libc::MADV_HUGEPAGE);
-        }
+        apply_memory_madvise(raw, size, opts);
 
         let ptr = NonNull::new(raw.cast::<u8>()).ok_or(MemError::AllocFailed(libc::ENOMEM))?;
         Ok(Self {
@@ -100,7 +270,37 @@ impl GuestMemory {
 
     /// Maps an existing snapshot RAM file with `MAP_PRIVATE` so unmodified
     /// guest RAM pages are shared with hardware Copy-on-Write across forks.
+    #[cfg(test)]
     pub fn map_private_file(base: u64, path: &Path, expected_size: usize) -> Result<Self, String> {
+        Self::map_private_file_with_options(
+            base,
+            path,
+            expected_size,
+            MemoryMappingOptions::fork_restore(false, IsolationProfile::Standard),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn map_private_file_with_options(
+        base: u64,
+        path: &Path,
+        expected_size: usize,
+        opts: MemoryMappingOptions,
+    ) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| format!("open snapshot RAM '{}': {e}", path.display()))?;
+        Self::map_private_opened_file(base, &file, expected_size, opts)
+    }
+
+    pub fn map_private_opened_file(
+        base: u64,
+        file: &File,
+        expected_size: usize,
+        opts: MemoryMappingOptions,
+    ) -> Result<Self, String> {
         if (base & 0xfff) != 0 {
             return Err(format!("guest memory base {base:#x} is not 4 KiB aligned"));
         }
@@ -112,24 +312,15 @@ impl GuestMemory {
                 "guest memory size {expected_size:#x} at {base:#x} is invalid"
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|e| format!("open snapshot RAM '{}': {e}", path.display()))?;
         let meta = file
             .metadata()
-            .map_err(|e| format!("stat snapshot RAM '{}': {e}", path.display()))?;
+            .map_err(|e| format!("stat snapshot RAM: {e}"))?;
         if !meta.is_file() {
-            return Err(format!(
-                "snapshot RAM '{}' is not a regular file",
-                path.display()
-            ));
+            return Err("snapshot RAM is not a regular file".to_string());
         }
         if meta.len() != expected_size as u64 {
             return Err(format!(
-                "snapshot RAM '{}' length {} does not match expected {expected_size}",
-                path.display(),
+                "snapshot RAM length {} does not match expected {expected_size}",
                 meta.len()
             ));
         }
@@ -146,11 +337,9 @@ impl GuestMemory {
         };
         if raw == libc::MAP_FAILED {
             let err = io::Error::last_os_error();
-            return Err(format!(
-                "mmap snapshot RAM '{}' ({expected_size} bytes): {err}",
-                path.display()
-            ));
+            return Err(format!("mmap snapshot RAM ({expected_size} bytes): {err}"));
         }
+        apply_memory_madvise(raw, expected_size, opts);
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| "mmap snapshot RAM returned null".to_string())?;
         Ok(Self {
@@ -158,6 +347,143 @@ impl GuestMemory {
             ptr,
             len: expected_size,
         })
+    }
+
+    /// Prefetches hot working-set extents into host page tables via `MADV_POPULATE_READ`
+    /// (Linux 5.14+). Silently ignores `EINVAL` on older kernels.
+    pub fn prefetch_hot_extents(&self, extents: &[HotPageExtent]) {
+        #[cfg(target_os = "linux")]
+        {
+            for ext in extents {
+                let Ok(off) = usize::try_from(ext.offset) else {
+                    continue;
+                };
+                let Ok(len) = usize::try_from(ext.len) else {
+                    continue;
+                };
+                if off.checked_add(len).is_some_and(|end| end <= self.len) {
+                    unsafe {
+                        let rc = libc::madvise(
+                            self.ptr.as_ptr().add(off).cast::<libc::c_void>(),
+                            len,
+                            LINUX_MADV_POPULATE_READ,
+                        );
+                        if rc != 0 {
+                            let err = io::Error::last_os_error().raw_os_error();
+                            if err == Some(libc::EINVAL) {
+                                // Kernel does not support MADV_POPULATE_READ; stop trying.
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = extents;
+        }
+    }
+
+    /// Collects resident / active working-set extents up to `max_bytes` (e.g. 16 MiB)
+    /// for writing `hotset.bin` during snapshot creation.
+    pub fn collect_hot_extents(&self, max_bytes: usize, max_extents: usize) -> Vec<HotPageExtent> {
+        const PAGE: usize = 4096;
+        if self.len < PAGE || max_bytes < PAGE || max_extents == 0 {
+            return Vec::new();
+        }
+        let total_pages = self.len / PAGE;
+        let max_pages = max_bytes / PAGE;
+        let mut extents: Vec<HotPageExtent> = Vec::new();
+        let mut budget_pages = 0usize;
+
+        #[cfg(target_os = "linux")]
+        {
+            let host_ps = crate::snapshot::current_host_page_size() as usize;
+            let host_ps = host_ps.max(PAGE);
+            let host_pages = self.len / host_ps;
+            let mut vec = vec![0u8; host_pages];
+            let rc = unsafe {
+                libc::mincore(
+                    self.ptr.as_ptr().cast::<libc::c_void>(),
+                    host_pages * host_ps,
+                    vec.as_mut_ptr(),
+                )
+            };
+            if rc == 0 {
+                let mut run_start: Option<usize> = None;
+                for (i, &resident) in vec.iter().enumerate() {
+                    if (resident & 1) != 0 && budget_pages * PAGE < max_bytes {
+                        let pages_here = host_ps / PAGE;
+                        let take = pages_here.min(max_pages.saturating_sub(budget_pages));
+                        if take == 0 {
+                            break;
+                        }
+                        if run_start.is_none() {
+                            run_start = Some(i * host_ps);
+                        }
+                        budget_pages += take;
+                    } else if let Some(s) = run_start.take() {
+                        let end = (i * host_ps).min(self.len);
+                        if end > s {
+                            extents.push(HotPageExtent {
+                                offset: s as u64,
+                                len: (end - s) as u64,
+                            });
+                            if extents.len() >= max_extents {
+                                return extents;
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = run_start {
+                    let max_end = s.saturating_add(max_bytes);
+                    let end = (host_pages * host_ps).min(self.len).min(max_end);
+                    if end > s && extents.len() < max_extents {
+                        extents.push(HotPageExtent {
+                            offset: s as u64,
+                            len: (end - s) as u64,
+                        });
+                    }
+                }
+                return extents;
+            }
+        }
+
+        // Portable fallback: scan non-zero 4 KiB pages.
+        let base_ptr = self.ptr.as_ptr();
+        let mut run_start: Option<usize> = None;
+        for page_idx in 0..total_pages {
+            let off = page_idx * PAGE;
+            let words = unsafe {
+                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), PAGE / 8)
+            };
+            let is_nonzero = words.iter().any(|&w| w != 0);
+            if is_nonzero && budget_pages < max_pages {
+                if run_start.is_none() {
+                    run_start = Some(off);
+                }
+                budget_pages += 1;
+            } else if let Some(s) = run_start.take() {
+                extents.push(HotPageExtent {
+                    offset: s as u64,
+                    len: (off - s) as u64,
+                });
+                if extents.len() >= max_extents || budget_pages >= max_pages {
+                    return extents;
+                }
+            }
+        }
+        if let Some(s) = run_start {
+            let end = total_pages * PAGE;
+            if end > s && extents.len() < max_extents {
+                extents.push(HotPageExtent {
+                    offset: s as u64,
+                    len: (end - s) as u64,
+                });
+            }
+        }
+        extents
     }
 
     /// Saves guest RAM as a sparse file, skipping all-zero 4 KiB pages.
@@ -613,5 +939,72 @@ mod tests {
         mem.zero_range(RAM_BASE + 3, 37).unwrap();
         mem.read_slice(RAM_BASE + 3, &mut out).unwrap();
         assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn reserved_va_hole_map_private_fixed_isolates_forks_and_hot_extents_roundtrip() {
+        use std::os::unix::io::AsRawFd;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ram_path = std::env::temp_dir().join(format!(
+            "kido-mem-reserved-{}-{nanos}.bin",
+            std::process::id()
+        ));
+
+        let src = GuestMemory::allocate_with_options(
+            RAM_BASE,
+            512 * 1024,
+            MemoryMappingOptions::cold_boot(IsolationProfile::Strict),
+        )
+        .unwrap();
+        src.write_slice(RAM_BASE + 0x1000, b"PAGE_ONE_DATA").unwrap();
+        src.write_slice(RAM_BASE + 0x4000, b"PAGE_FOUR_DATA").unwrap();
+        let hot = src.collect_hot_extents(4096, 16 * 1024 * 1024);
+        assert!(!hot.is_empty(), "expected non-empty hot extents");
+        src.save_sparse(&ram_path).unwrap();
+
+        let file_a = File::open(&ram_path).unwrap();
+        let file_b = File::open(&ram_path).unwrap();
+        let hole_a = ReservedMemory::reserve(RAM_BASE, 1024 * 1024).unwrap();
+        assert_eq!(hole_a.len(), 1024 * 1024);
+        let hole_b = ReservedMemory::reserve(RAM_BASE, 1024 * 1024).unwrap();
+
+        let opts_std = MemoryMappingOptions::fork_restore(false, IsolationProfile::Standard);
+        assert!(!opts_std.hugepages);
+        let opts_strict = MemoryMappingOptions::fork_restore(true, IsolationProfile::Strict);
+        assert!(opts_strict.hugepages);
+
+        let fork_a = hole_a
+            .map_private_fixed(file_a.as_raw_fd(), 512 * 1024, opts_std)
+            .unwrap();
+        let fork_b = hole_b
+            .map_private_fixed(file_b.as_raw_fd(), 512 * 1024, opts_strict)
+            .unwrap();
+
+        fork_a.prefetch_hot_extents(&hot);
+
+        let mut buf = [0u8; 13];
+        fork_a.read_slice(RAM_BASE + 0x1000, &mut buf).unwrap();
+        assert_eq!(&buf, b"PAGE_ONE_DATA");
+        fork_a.write_slice(RAM_BASE + 0x1000, b"FORK_A_MUTATE").unwrap();
+
+        // Sibling fork B and on-disk ram.bin must never observe fork A's writes.
+        fork_b.read_slice(RAM_BASE + 0x1000, &mut buf).unwrap();
+        assert_eq!(&buf, b"PAGE_ONE_DATA");
+
+        let disk_bytes = std::fs::read(&ram_path).unwrap();
+        assert_eq!(&disk_bytes[0x1000..0x100d], b"PAGE_ONE_DATA");
+
+        // Oversized RAM request exceeding reserved hole must fail cleanly.
+        let small_hole = ReservedMemory::reserve(RAM_BASE, 256 * 1024).unwrap();
+        assert!(small_hole
+            .map_private_fixed(file_b.as_raw_fd(), 512 * 1024, opts_std)
+            .is_err());
+
+        let _ = std::fs::remove_file(&ram_path);
     }
 }

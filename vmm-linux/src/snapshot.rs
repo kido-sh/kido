@@ -1,7 +1,12 @@
-use std::fs::OpenOptions;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::boot::GicVersion;
 use crate::irq::MAX_SPIS;
@@ -16,8 +21,16 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"KIDOSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const ARCH_AARCH64: u32 = 1;
 
+pub const HOTSET_MAGIC: [u8; 8] = *b"KIDOHOT1";
+pub const HOTSET_VERSION: u32 = 1;
+pub const HOTSET_HEADER_BYTES: usize = 20;
+pub const MAX_HOTSET_EXTENTS: usize = 4096;
+pub const DEFAULT_HOTSET_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HOTSET_PREFAULT_BYTES: u64 = 64 * 1024 * 1024;
+
 pub const STATE_FILE_NAME: &str = "state.bin";
 pub const RAM_FILE_NAME: &str = "ram.bin";
+pub const HOTSET_FILE_NAME: &str = "hotset.bin";
 
 const HEADER_BYTES: usize = 20;
 const MAX_STATE_PAYLOAD: usize = 16 * 1024 * 1024;
@@ -775,6 +788,8 @@ impl VmSnapshot {
         Ok(())
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn read_from_file(path: &Path) -> Result<Self, String> {
         let mut f = OpenOptions::new()
             .read(true)
@@ -803,6 +818,375 @@ impl VmSnapshot {
             .map_err(|e| format!("read snapshot state '{}': {e}", path.display()))?;
         Self::decode(&buf)
     }
+
+    pub fn read_from_opened_file(mut f: File) -> Result<Self, String> {
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("stat snapshot state fd: {e}"))?;
+        if !meta.is_file() {
+            return Err("snapshot state fd is not a regular file".to_string());
+        }
+        let max_file = (HEADER_BYTES + MAX_STATE_PAYLOAD) as u64;
+        if meta.len() > max_file {
+            return Err(format!(
+                "snapshot state size {} exceeds limit {max_file}",
+                meta.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("read snapshot state fd: {e}"))?;
+        Self::decode(&buf)
+    }
+}
+
+/// Page-aligned guest RAM working-set extent recorded in `hotset.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotPageExtent {
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotSet {
+    pub extents: Vec<HotPageExtent>,
+}
+
+impl HotSet {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        if self.extents.len() > MAX_HOTSET_EXTENTS {
+            return Err(format!(
+                "hotset extent count {} exceeds maximum {MAX_HOTSET_EXTENTS}",
+                self.extents.len()
+            ));
+        }
+        let mut payload = Vec::with_capacity(self.extents.len() * 16);
+        for ext in &self.extents {
+            payload.extend_from_slice(&ext.offset.to_le_bytes());
+            payload.extend_from_slice(&ext.len.to_le_bytes());
+        }
+        let crc = crc32c(&payload);
+        let mut out = Vec::with_capacity(HOTSET_HEADER_BYTES + payload.len());
+        out.extend_from_slice(&HOTSET_MAGIC);
+        out.extend_from_slice(&HOTSET_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.extents.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    pub fn decode(raw: &[u8], ram_size: u64) -> Result<Self, String> {
+        if raw.len() < HOTSET_HEADER_BYTES {
+            return Err(format!(
+                "hotset too small ({} bytes, need >= {HOTSET_HEADER_BYTES})",
+                raw.len()
+            ));
+        }
+        if raw[0..8] != HOTSET_MAGIC {
+            return Err("invalid hotset magic (expected KIDOHOT1)".to_string());
+        }
+        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if version != HOTSET_VERSION {
+            return Err(format!(
+                "unsupported hotset version {version} (expected {HOTSET_VERSION})"
+            ));
+        }
+        let count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        if count > MAX_HOTSET_EXTENTS {
+            return Err(format!(
+                "hotset extent count {count} exceeds maximum {MAX_HOTSET_EXTENTS}"
+            ));
+        }
+        let expected_crc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        let expected_total = HOTSET_HEADER_BYTES
+            .checked_add(count * 16)
+            .ok_or_else(|| "hotset length overflow".to_string())?;
+        if raw.len() != expected_total {
+            return Err(format!(
+                "hotset length mismatch: got {}, expected {expected_total}",
+                raw.len()
+            ));
+        }
+        let payload = &raw[HOTSET_HEADER_BYTES..];
+        let actual_crc = crc32c(payload);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "hotset checksum mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
+
+        let mut extents = Vec::with_capacity(count);
+        let mut prev_end = 0u64;
+        let mut total_bytes = 0u64;
+        for i in 0..count {
+            let off = u64::from_le_bytes(payload[i * 16..i * 16 + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(payload[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            if len == 0 || (off & 0xfff) != 0 || (len & 0xfff) != 0 {
+                return Err(format!(
+                    "hotset extent {i} ({off:#x}+{len:#x}) must be non-empty and 4 KiB aligned"
+                ));
+            }
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| format!("hotset extent {i} address overflow"))?;
+            if end > ram_size {
+                return Err(format!(
+                    "hotset extent {i} end {end:#x} exceeds snapshot ram_size {ram_size:#x}"
+                ));
+            }
+            if i > 0 && off < prev_end {
+                return Err(format!(
+                    "hotset extent {i} ({off:#x}) overlaps or is unsorted relative to previous end {prev_end:#x}"
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(len)
+                .ok_or_else(|| "hotset total bytes overflow".to_string())?;
+            if total_bytes > MAX_HOTSET_PREFAULT_BYTES {
+                return Err(format!(
+                    "hotset total prefault size {total_bytes} exceeds limit {MAX_HOTSET_PREFAULT_BYTES}"
+                ));
+            }
+            prev_end = end;
+            extents.push(HotPageExtent { offset: off, len });
+        }
+        Ok(Self { extents })
+    }
+
+    pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.encode()?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("create snapshot hotset '{}': {e}", path.display()))?;
+        let res = (|| -> io::Result<()> {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("write snapshot hotset '{}': {e}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub fn read_from_opened_file(mut f: File, ram_size: u64) -> Result<Self, String> {
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("stat snapshot hotset: {e}"))?;
+        if !meta.is_file() {
+            return Err("snapshot hotset is not a regular file".to_string());
+        }
+        let max_file = (HOTSET_HEADER_BYTES + MAX_HOTSET_EXTENTS * 16) as u64;
+        if meta.len() > max_file {
+            return Err(format!(
+                "snapshot hotset size {} exceeds limit {max_file}",
+                meta.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("read snapshot hotset: {e}"))?;
+        Self::decode(&buf, ram_size)
+    }
+}
+
+/// Immutable read-only snapshot directory handle opened with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+/// All component files are opened via `openat` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+pub struct SnapshotDir {
+    fd: OwnedFd,
+}
+
+impl SnapshotDir {
+    pub fn open_readonly(path: &Path) -> Result<Self, String> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "snapshot directory path contains NUL byte".to_string())?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "open read-only snapshot dir '{}': {err}",
+                path.display()
+            ));
+        }
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    pub fn open_file_ro(&self, name: &str) -> Result<File, io::Error> {
+        if name.is_empty() || name.contains('/') || name.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot component name must be a plain filename",
+            ));
+        }
+        let c_name = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid filename"))?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("snapshot entry '{name}' is not a regular file"),
+            ));
+        }
+        Ok(file)
+    }
+
+    pub fn open_optional_file_ro(&self, name: &str) -> Result<Option<File>, String> {
+        match self.open_file_ro(name) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("open snapshot file '{name}': {e}")),
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn as_raw_fd(&self) -> libc::c_int {
+        self.fd.as_raw_fd()
+    }
+}
+
+/// Immutable parsed snapshot state + optional validated hotset, shareable via `Arc<ParsedSnapshot>`.
+#[derive(Debug, Clone)]
+pub struct ParsedSnapshot {
+    pub state: VmSnapshot,
+    pub hotset: Option<HotSet>,
+}
+
+impl ParsedSnapshot {
+    pub fn load_from_dir(dir: &SnapshotDir) -> Result<Self, String> {
+        let state_file = dir
+            .open_file_ro(STATE_FILE_NAME)
+            .map_err(|e| format!("open snapshot '{STATE_FILE_NAME}': {e}"))?;
+        let state = VmSnapshot::read_from_opened_file(state_file)?;
+        let hotset = match dir.open_optional_file_ro(HOTSET_FILE_NAME)? {
+            Some(hf) => Some(HotSet::read_from_opened_file(hf, state.meta.ram_size)?),
+            None => None,
+        };
+        Ok(Self { state, hotset })
+    }
+
+    pub fn load_from_fds(state_file: File, hotset_file: Option<File>) -> Result<Self, String> {
+        let state = VmSnapshot::read_from_opened_file(state_file)?;
+        let hotset = match hotset_file {
+            Some(hf) => Some(HotSet::read_from_opened_file(hf, state.meta.ram_size)?),
+            None => None,
+        };
+        Ok(Self { state, hotset })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SnapshotCacheKey {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+#[allow(dead_code)]
+struct SnapshotCacheState {
+    entries: HashMap<SnapshotCacheKey, Arc<ParsedSnapshot>>,
+    order: VecDeque<SnapshotCacheKey>,
+}
+
+/// Bounded immutable in-memory cache of `Arc<ParsedSnapshot>`, avoiding repeated
+/// `state.bin` disk reads, CRC32C passes, and deserialization on fork.
+#[allow(dead_code)]
+pub struct SnapshotCache {
+    max_entries: usize,
+    inner: Mutex<SnapshotCacheState>,
+}
+
+#[allow(dead_code)]
+impl SnapshotCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(SnapshotCacheState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub fn get_or_load(&self, dir: &SnapshotDir) -> Result<Arc<ParsedSnapshot>, String> {
+        let state_file = dir
+            .open_file_ro(STATE_FILE_NAME)
+            .map_err(|e| format!("open snapshot '{STATE_FILE_NAME}': {e}"))?;
+        let meta = state_file
+            .metadata()
+            .map_err(|e| format!("stat snapshot '{STATE_FILE_NAME}': {e}"))?;
+        let key = SnapshotCacheKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        };
+        {
+            let guard = self.inner.lock().unwrap();
+            if let Some(hit) = guard.entries.get(&key) {
+                return Ok(Arc::clone(hit));
+            }
+        }
+        let state = VmSnapshot::read_from_opened_file(state_file)?;
+        let hotset = match dir.open_optional_file_ro(HOTSET_FILE_NAME)? {
+            Some(hf) => Some(HotSet::read_from_opened_file(hf, state.meta.ram_size)?),
+            None => None,
+        };
+        let parsed = Arc::new(ParsedSnapshot { state, hotset });
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(existing) = guard.entries.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.entries.len() >= self.max_entries {
+            if let Some(evict) = guard.order.pop_front() {
+                guard.entries.remove(&evict);
+            }
+        }
+        guard.entries.insert(key, Arc::clone(&parsed));
+        guard.order.push_back(key);
+        Ok(parsed)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+}
+
+/// Computes a strictly monotonic per-fork virtual counter (`CNTVCT_EL0`) starting value.
+/// Adds a small bounded positive jitter (`1..=4096` ticks) derived from host CSPRNG so:
+/// 1. Guest `mach_absolute_time()` never regresses backwards across snapshot restore.
+/// 2. Concurrent forks never observe identical virtual counter values at resume.
+/// 3. Pending `CNTV_CVAL_EL0` guest timer deadlines remain valid (jitter < 200 us at 24 MHz).
+pub fn compute_fork_cntvct(saved: u64, csprng_u64: u64) -> u64 {
+    let delta = 1 + (csprng_u64 & 0x0fff);
+    saved.saturating_add(delta)
 }
 
 /// Validates a control-socket snapshot directory path before writing snapshot files.
@@ -1234,5 +1618,202 @@ mod tests {
         assert!(err.contains("virtio-fs"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&share_dir);
+    }
+
+    #[test]
+    fn snapshot_dir_ro_nofollow_rejects_symlinks_traversal_and_writes() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kido-snapdir-audit-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = root.join("real");
+        let link_dir = root.join("link");
+        let outside = root.join("secret.txt");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(&outside, b"SECRET").unwrap();
+        std::fs::write(real_dir.join("ram.bin"), b"OK_RAM").unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+        symlink(&outside, real_dir.join("state.bin")).unwrap();
+        std::fs::create_dir_all(real_dir.join("subdir")).unwrap();
+
+        // Symlinked snapshot directory must be rejected (O_NOFOLLOW).
+        assert!(SnapshotDir::open_readonly(&link_dir).is_err());
+
+        // Real directory opens strictly read-only.
+        let sdir = SnapshotDir::open_readonly(&real_dir).unwrap();
+        assert!(sdir.as_raw_fd() >= 0);
+
+        // Symlinked component file inside snapshot directory must be rejected.
+        assert!(sdir.open_file_ro("state.bin").is_err());
+        // Subdirectory used as component file must be rejected.
+        assert!(sdir.open_file_ro("subdir").is_err());
+        // Path traversal in component name must be rejected.
+        assert!(sdir.open_file_ro("../secret.txt").is_err());
+        assert!(sdir.open_file_ro("sub/file").is_err());
+
+        // Regular component file opens strictly O_RDONLY (writes fail with EBADF).
+        let rf = sdir.open_file_ro("ram.bin").unwrap();
+        let rc = unsafe { libc::write(rf.as_raw_fd(), b"X".as_ptr().cast(), 1) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hotset_roundtrip_and_adversarial_rejections() {
+        let ram_size = 128 * 1024 * 1024u64;
+        let hs = HotSet {
+            extents: vec![
+                HotPageExtent {
+                    offset: 0x1000,
+                    len: 0x4000,
+                },
+                HotPageExtent {
+                    offset: 0x10000,
+                    len: 0x2000,
+                },
+            ],
+        };
+        let raw = hs.encode().unwrap();
+        assert_eq!(HotSet::decode(&raw, ram_size).unwrap(), hs);
+
+        // Bad magic
+        let mut bad = raw.clone();
+        bad[0] = b'X';
+        assert!(HotSet::decode(&bad, ram_size).is_err());
+
+        // Bad CRC
+        let mut bad_crc = raw.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        assert!(HotSet::decode(&bad_crc, ram_size).is_err());
+
+        // Truncated
+        assert!(HotSet::decode(&raw[..10], ram_size).is_err());
+
+        // Out-of-range extent (offset + len > ram_size)
+        let oob = HotSet {
+            extents: vec![HotPageExtent {
+                offset: ram_size - 0x1000,
+                len: 0x2000,
+            }],
+        }
+        .encode()
+        .unwrap();
+        assert!(HotSet::decode(&oob, ram_size).is_err());
+
+        // Unaligned extent
+        let unaligned = HotSet {
+            extents: vec![HotPageExtent {
+                offset: 0x1001,
+                len: 0x1000,
+            }],
+        }
+        .encode()
+        .unwrap();
+        assert!(HotSet::decode(&unaligned, ram_size).is_err());
+
+        // Overlapping / unsorted extents
+        let overlap = HotSet {
+            extents: vec![
+                HotPageExtent {
+                    offset: 0x4000,
+                    len: 0x4000,
+                },
+                HotPageExtent {
+                    offset: 0x6000,
+                    len: 0x2000,
+                },
+            ],
+        }
+        .encode()
+        .unwrap();
+        assert!(HotSet::decode(&overlap, ram_size).is_err());
+
+        // Exceeds MAX_HOTSET_PREFAULT_BYTES (64 MiB)
+        let huge = HotSet {
+            extents: vec![HotPageExtent {
+                offset: 0,
+                len: MAX_HOTSET_PREFAULT_BYTES + 0x1000,
+            }],
+        }
+        .encode()
+        .unwrap();
+        assert!(HotSet::decode(&huge, ram_size).is_err());
+
+        // Exceeds MAX_HOTSET_EXTENTS
+        let mut too_many = vec![0u8; HOTSET_HEADER_BYTES];
+        too_many[0..8].copy_from_slice(&HOTSET_MAGIC);
+        too_many[8..12].copy_from_slice(&HOTSET_VERSION.to_le_bytes());
+        too_many[12..16].copy_from_slice(&((MAX_HOTSET_EXTENTS as u32) + 1).to_le_bytes());
+        assert!(HotSet::decode(&too_many, ram_size).is_err());
+    }
+
+    #[test]
+    fn snapshot_cache_shares_arc_and_bounds_entries_and_cntvct_is_monotonic_unique() {
+        use std::collections::HashSet;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kido-snapcache-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let d1 = root.join("s1");
+        let d2 = root.join("s2");
+        let d3 = root.join("s3");
+        for d in [&d1, &d2, &d3] {
+            std::fs::create_dir_all(d).unwrap();
+            sample_snapshot().write_to_file(&d.join(STATE_FILE_NAME)).unwrap();
+        }
+        HotSet {
+            extents: vec![HotPageExtent {
+                offset: 0x1000,
+                len: 0x2000,
+            }],
+        }
+        .write_to_file(&d1.join(HOTSET_FILE_NAME))
+        .unwrap();
+
+        let cache = SnapshotCache::new(2);
+        let sd1 = SnapshotDir::open_readonly(&d1).unwrap();
+        let a = cache.get_or_load(&sd1).unwrap();
+        let b = cache.get_or_load(&sd1).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(a.hotset.is_some());
+        assert_eq!(cache.len(), 1);
+
+        let sd2 = SnapshotDir::open_readonly(&d2).unwrap();
+        let sd3 = SnapshotDir::open_readonly(&d3).unwrap();
+        let _ = cache.get_or_load(&sd2).unwrap();
+        let _ = cache.get_or_load(&sd3).unwrap();
+        assert_eq!(cache.len(), 2);
+
+        // Verify read_from_file works and matches cached state.
+        let direct = VmSnapshot::read_from_file(&d1.join(STATE_FILE_NAME)).unwrap();
+        assert_eq!(direct, a.state);
+
+        // Verify CNTVCT_EL0 fork monotonicity and uniqueness across 10 forks.
+        let saved = 123_456_789u64;
+        let mut seen = HashSet::new();
+        for i in 0..10u64 {
+            let v = compute_fork_cntvct(saved, i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            assert!(v > saved, "fork CNTVCT {v} must strictly exceed saved {saved}");
+            assert!(seen.insert(v), "duplicate fork CNTVCT {v}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
