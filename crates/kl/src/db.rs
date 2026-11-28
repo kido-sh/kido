@@ -1,6 +1,6 @@
 use crate::manifest::{Manifest, check_name, fold_path};
 use anyhow::{Context, Result, bail, ensure};
-use kido_trust::BlobRef;
+use kido_trust::{BlobRef, MAX_ROOT_BYTES, VerifiedRoot, decode_root_envelope};
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, flock, mkdirat, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ pub struct Installed {
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct State {
     pub seen: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub root_seen: BTreeMap<String, u64>,
 }
 
 pub struct Db {
@@ -202,6 +204,48 @@ impl Db {
             &serde_json::to_vec_pretty(state)?,
         )
     }
+
+    #[must_use]
+    pub fn root_path(&self) -> PathBuf {
+        self.dir.join("root.json")
+    }
+
+    pub fn read_root(&self) -> Result<Option<Vec<u8>>> {
+        read_file_nofollow(&self.root_path(), MAX_ROOT_BYTES)
+    }
+
+    pub fn put_root(&self, root: &VerifiedRoot) -> Result<()> {
+        let mut state = self.state()?;
+        let seen = state.root_seen.get(root.kl_version()).copied().unwrap_or(0);
+        if root.version() < seen {
+            return Err(kido_trust::Error::RootRollback {
+                seen,
+                got: root.version(),
+            }
+            .into());
+        }
+        if let Some(existing) = self.read_root()? {
+            let (_, _, existing_meta) = decode_root_envelope(&existing)
+                .with_context(|| format!("decode cached {}", self.root_path().display()))?;
+            if existing_meta.kl_version == root.kl_version()
+                && root.version() < existing_meta.version
+            {
+                return Err(kido_trust::Error::RootRollback {
+                    seen: existing_meta.version,
+                    got: root.version(),
+                }
+                .into());
+            }
+        }
+        write_atomic(&self.root_path(), &root.raw_envelope)?;
+        let entry = state
+            .root_seen
+            .entry(root.kl_version().to_owned())
+            .or_default();
+        *entry = (*entry).max(root.version());
+        self.put_state(&state)?;
+        Ok(())
+    }
 }
 
 fn ensure_dir_chain(start: &rustix::fd::OwnedFd, parts: &[&str]) -> Result<rustix::fd::OwnedFd> {
@@ -252,9 +296,14 @@ pub fn read_file_nofollow(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
+    let raw_parent = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

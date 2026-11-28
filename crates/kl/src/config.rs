@@ -9,7 +9,7 @@ use rustix::io::Errno;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const CONFIG_REL_PATH: &str = "etc/kl.conf";
 pub const SYSTEM_VERSION_REL_PATH: &str = "System/Library/CoreServices/SystemVersion.plist";
@@ -27,6 +27,7 @@ pub struct KlConf {
     pub os_build: Option<String>,
     pub channel: Option<String>,
     pub arch: Option<String>,
+    pub root_bootstrap: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +120,9 @@ impl KlConf {
                     check_arch(val)?;
                     conf.arch = Some(val.to_owned());
                 }
+                "root_bootstrap" => {
+                    conf.root_bootstrap = Some(normalize_confined_path(val)?);
+                }
                 _ => bail!("line {line_no}: unknown configuration key"),
             }
         }
@@ -179,6 +183,13 @@ pub struct Overrides {
     pub os_build: Option<String>,
     pub channel: Option<String>,
     pub arch: Option<String>,
+    pub root_bootstrap: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootBootstrap {
+    HostPath(PathBuf),
+    ConfinedPath(String),
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +201,7 @@ pub struct EffectiveConfig {
     pub os_build: Option<String>,
     pub channel: String,
     pub arch: String,
+    pub root_bootstrap: Option<RootBootstrap>,
 }
 
 impl EffectiveConfig {
@@ -254,6 +266,12 @@ impl EffectiveConfig {
             .unwrap_or_else(default_arch);
         check_arch(&arch)?;
 
+        let root_bootstrap = match (&overrides.root_bootstrap, conf.root_bootstrap) {
+            (Some(host), _) => Some(RootBootstrap::HostPath(host.clone())),
+            (None, Some(rel)) => Some(RootBootstrap::ConfinedPath(rel)),
+            (None, None) => None,
+        };
+
         Ok(EffectiveConfig {
             repo,
             mirrors,
@@ -262,6 +280,7 @@ impl EffectiveConfig {
             os_build,
             channel,
             arch,
+            root_bootstrap,
         })
     }
 
@@ -445,12 +464,28 @@ fn resolve_confined_dir_symlink(
     Ok(())
 }
 
-fn read_confined_utf8(root: &Path, rel: &str, limit: u64) -> Result<Option<String>> {
+fn normalize_confined_path(raw: &str) -> Result<String> {
+    let rel = raw.strip_prefix('/').unwrap_or(raw);
+    ensure!(
+        !rel.is_empty()
+            && !rel.ends_with('/')
+            && !rel.contains('\0')
+            && !rel.contains('\\')
+            && !rel.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && rel
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".."),
+        "bad confined path {raw:?}"
+    );
+    Ok(rel.to_owned())
+}
+
+pub fn read_confined_bytes(root: &Path, rel: &str, limit: u64) -> Result<Option<Vec<u8>>> {
     let Some(file) = open_confined_regular_file(root, rel)? else {
         return Ok(None);
     };
     let mut buf = Vec::new();
-    file.take(limit + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut buf)
         .with_context(|| format!("read {}", root.join(rel).display()))?;
     ensure!(
@@ -458,6 +493,13 @@ fn read_confined_utf8(root: &Path, rel: &str, limit: u64) -> Result<Option<Strin
         "{} is larger than {limit} bytes",
         root.join(rel).display()
     );
+    Ok(Some(buf))
+}
+
+fn read_confined_utf8(root: &Path, rel: &str, limit: u64) -> Result<Option<String>> {
+    let Some(buf) = read_confined_bytes(root, rel, limit)? else {
+        return Ok(None);
+    };
     let text = String::from_utf8(buf)
         .with_context(|| format!("{} is not valid UTF-8", root.join(rel).display()))?;
     Ok(Some(text))
@@ -962,5 +1004,25 @@ mod tests {
         assert_eq!(eff2.mirrors, vec!["http://127.0.0.1:9999"]);
         let target2 = eff2.resolve_target(root).unwrap();
         assert_eq!(target2.to_string(), "v1/26/1/1/24B56/latest");
+    }
+
+    #[test]
+    fn parses_and_validates_root_bootstrap_in_kl_conf() {
+        let conf = KlConf::parse("root_bootstrap = /etc/kl/root.1.json\n").unwrap();
+        assert_eq!(conf.root_bootstrap.as_deref(), Some("etc/kl/root.1.json"));
+
+        let rel = KlConf::parse("root_bootstrap = etc/kl/root.json\n").unwrap();
+        assert_eq!(rel.root_bootstrap.as_deref(), Some("etc/kl/root.json"));
+
+        for bad in [
+            "root_bootstrap = /",
+            "root_bootstrap = ../etc/root.json",
+            "root_bootstrap = /etc/../root.json",
+            "root_bootstrap = /etc/kl/",
+            "root_bootstrap = /etc/./root.json",
+            "root_bootstrap = /etc\\root.json",
+        ] {
+            assert!(KlConf::parse(bad).is_err(), "{bad:?} was accepted");
+        }
     }
 }

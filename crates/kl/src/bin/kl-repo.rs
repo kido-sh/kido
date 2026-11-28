@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use goblin::mach::{Mach, MachO, SingleArch};
 use kido_trust::{
-    BlobRef, DEFAULT_CHANNEL, DEFAULT_KL_VERSION, HashingReader, OsVersion, RepoTarget, Timestamp,
-    valid_sha256,
+    BlobRef, DEFAULT_CHANNEL, DEFAULT_KL_VERSION, HashingReader, MAX_ROOT_HOPS, OsVersion,
+    ROOT_METADATA_SCHEMA, ROOT_SSHSIG_NAMESPACE, RepoTarget, RootKey, RootMetadata, RootSignature,
+    Timestamp, attach_root_signature, base64_decode_strict, build_root_envelope,
+    decode_root_envelope, parse_and_verify_bootstrap_root, parse_root_key_openssh, valid_sha256,
+    verify_root_not_expired, verify_root_signature_pem, verify_root_update,
 };
 use kl::db::write_atomic;
 use kl::index::{Index, Package};
@@ -16,8 +19,11 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
+
+static SIGN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Parser)]
 #[command(name = "kl-repo", version, about = "Build and sign a kl repository")]
@@ -71,11 +77,81 @@ enum Cmd {
         expires: Option<String>,
     },
     Sign {
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(long = "key", required = true)]
+        keys: Vec<PathBuf>,
         #[arg(long)]
         arch: Option<String>,
     },
+    RootInit(RootInitCli),
+    RootRotate(RootRotateCli),
+    RootExportPayload {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+    },
+    RootAttachSig {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        sig: PathBuf,
+        #[arg(long)]
+        prev: Option<PathBuf>,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+    RootVerify {
+        #[arg(required = true)]
+        roots: Vec<PathBuf>,
+        #[arg(long)]
+        timestamp: Option<PathBuf>,
+        #[arg(long)]
+        timestamp_sig: Option<PathBuf>,
+        #[arg(long)]
+        now: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct RootInitCli {
+    #[arg(long, default_value_t = 365)]
+    expires_days: i64,
+    #[arg(long)]
+    expires: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    root_threshold: u32,
+    #[arg(long = "root-key", required = true)]
+    root_keys: Vec<String>,
+    #[arg(long, default_value_t = 1)]
+    timestamp_threshold: u32,
+    #[arg(long = "timestamp-key", required = true)]
+    timestamp_keys: Vec<String>,
+    #[arg(long = "sign-key")]
+    sign_keys: Vec<PathBuf>,
+    #[arg(short = 'o', long = "output")]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct RootRotateCli {
+    #[arg(long)]
+    prev: PathBuf,
+    #[arg(long, default_value_t = 365)]
+    expires_days: i64,
+    #[arg(long)]
+    expires: Option<String>,
+    #[arg(long)]
+    root_threshold: Option<u32>,
+    #[arg(long = "root-key")]
+    root_keys: Vec<String>,
+    #[arg(long)]
+    timestamp_threshold: Option<u32>,
+    #[arg(long = "timestamp-key")]
+    timestamp_keys: Vec<String>,
+    #[arg(long = "sign-key")]
+    sign_keys: Vec<PathBuf>,
+    #[arg(short = 'o', long = "output")]
+    output: PathBuf,
 }
 
 struct PackArgs<'a> {
@@ -89,8 +165,7 @@ struct PackArgs<'a> {
     paths: &'a [String],
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn require_repo_target(cli: &Cli) -> Result<(&Path, RepoTarget)> {
     let repo = cli
         .repo
         .as_deref()
@@ -109,6 +184,11 @@ fn main() -> Result<()> {
         os_build,
         &cli.channel,
     )?;
+    Ok((repo, target))
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
     match &cli.cmd {
         Cmd::Pack {
             arch,
@@ -119,27 +199,60 @@ fn main() -> Result<()> {
             summary,
             depends,
             paths,
-        } => pack(
-            repo,
-            &target,
-            &PackArgs {
-                arch,
-                from,
-                name,
-                version,
-                license,
-                summary,
-                depends,
-                paths,
-            },
-        ),
-        Cmd::Index { arch, version } => index(repo, &target, arch, *version),
+        } => {
+            let (repo, target) = require_repo_target(&cli)?;
+            pack(
+                repo,
+                &target,
+                &PackArgs {
+                    arch,
+                    from,
+                    name,
+                    version,
+                    license,
+                    summary,
+                    depends,
+                    paths,
+                },
+            )
+        }
+        Cmd::Index { arch, version } => {
+            let (repo, target) = require_repo_target(&cli)?;
+            index(repo, &target, arch, *version)
+        }
         Cmd::Timestamp {
             version,
             days,
             expires,
-        } => timestamp(repo, &target, *version, *days, expires.as_deref()),
-        Cmd::Sign { key, arch } => sign(repo, &target, key, arch.as_deref()),
+        } => {
+            let (repo, target) = require_repo_target(&cli)?;
+            timestamp(repo, &target, *version, *days, expires.as_deref())
+        }
+        Cmd::Sign { keys, arch } => {
+            let (repo, target) = require_repo_target(&cli)?;
+            sign(repo, &target, keys, arch.as_deref())
+        }
+        Cmd::RootInit(args) => root_init(&cli.kl_version, args),
+        Cmd::RootRotate(args) => root_rotate(args),
+        Cmd::RootExportPayload { root, output } => root_export_payload(root, output),
+        Cmd::RootAttachSig {
+            root,
+            sig,
+            prev,
+            output,
+        } => root_attach_sig(root, sig, prev.as_deref(), output.as_deref()),
+        Cmd::RootVerify {
+            roots,
+            timestamp,
+            timestamp_sig,
+            now,
+        } => root_verify(
+            &cli,
+            roots,
+            timestamp.as_deref(),
+            timestamp_sig.as_deref(),
+            now.as_deref(),
+        ),
     }
 }
 
@@ -599,7 +712,36 @@ fn ssh_keygen_bin() -> &'static str {
     "ssh-keygen"
 }
 
-fn sign(repo: &Path, target: &RepoTarget, key: &Path, arch: Option<&str>) -> Result<()> {
+fn sign_bytes_with_ssh_keygen(
+    work_dir: &Path,
+    namespace: &str,
+    key: &Path,
+    payload: &[u8],
+) -> Result<String> {
+    let seq = SIGN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_in = work_dir.join(format!(".kl-sign.{}.{seq}.tmp", std::process::id()));
+    let tmp_sig = work_dir.join(format!(".kl-sign.{}.{seq}.tmp.sig", std::process::id()));
+    let _ = fs::remove_file(&tmp_in);
+    let _ = fs::remove_file(&tmp_sig);
+    let res = (|| -> Result<String> {
+        fs::write(&tmp_in, payload)?;
+        let status = Command::new(ssh_keygen_bin())
+            .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
+            .arg(key)
+            .arg("--")
+            .arg(&tmp_in)
+            .status()
+            .context("run ssh-keygen")?;
+        ensure!(status.success(), "ssh-keygen failed for {}", key.display());
+        let sig_text = fs::read_to_string(&tmp_sig).context("read generated signature")?;
+        Ok(sig_text)
+    })();
+    let _ = fs::remove_file(&tmp_in);
+    let _ = fs::remove_file(&tmp_sig);
+    res
+}
+
+fn sign(repo: &Path, target: &RepoTarget, keys: &[PathBuf], arch: Option<&str>) -> Result<()> {
     if let Some(a) = arch {
         kl::check_arch(a)?;
     }
@@ -632,29 +774,357 @@ fn sign(repo: &Path, target: &RepoTarget, key: &Path, arch: Option<&str>) -> Res
     }
 
     // Sign a temporary copy and atomically replace timestamp.json.sig (no unsigned window).
-    let tmp_stamp = dir.join(format!(".timestamp.sign.{}.json", std::process::id()));
-    let tmp_sig = dir.join(format!(".timestamp.sign.{}.json.sig", std::process::id()));
-    let _ = fs::remove_file(&tmp_stamp);
-    let _ = fs::remove_file(&tmp_sig);
-    let res = (|| -> Result<()> {
-        fs::write(&tmp_stamp, &stamp_bytes)?;
-        let status = Command::new(ssh_keygen_bin())
-            .args(["-q", "-Y", "sign", "-n", kl::NAMESPACE, "-f"])
-            .arg(key)
-            .arg("--")
-            .arg(&tmp_stamp)
-            .status()
-            .context("run ssh-keygen")?;
+    let mut combined = String::new();
+    for key in keys {
+        let sig_text = sign_bytes_with_ssh_keygen(&dir, kl::NAMESPACE, key, &stamp_bytes)?;
+        combined.push_str(&sig_text);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    write_atomic(&dir.join("timestamp.json.sig"), combined.as_bytes())
+}
+
+fn parse_key_specs(specs: &[String]) -> Result<Vec<RootKey>> {
+    let mut out = Vec::new();
+    for spec in specs {
+        let trimmed = spec.trim();
+        if trimmed.starts_with("ssh-ed25519 ") {
+            out.push(parse_root_key_openssh(trimmed, None)?);
+        } else {
+            let text = fs::read_to_string(trimmed)
+                .with_context(|| format!("read public key file {trimmed}"))?;
+            let mut found = 0usize;
+            for line in text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                out.push(parse_root_key_openssh(line, None)?);
+                found += 1;
+            }
+            ensure!(found > 0, "public key file {trimmed} contains no keys");
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_expires(days: i64, explicit: Option<&str>) -> Result<String> {
+    if let Some(e) = explicit {
+        OffsetDateTime::parse(e, &Rfc3339).with_context(|| format!("bad --expires {e:?}"))?;
+        Ok(e.to_owned())
+    } else {
+        ensure!(days >= 1, "--expires-days must be at least 1");
+        Ok((OffsetDateTime::now_utc() + Duration::days(days)).format(&Rfc3339)?)
+    }
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<PathBuf> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+    Ok(parent)
+}
+
+fn root_init(kl_version: &str, a: &RootInitCli) -> Result<()> {
+    let root_keys = parse_key_specs(&a.root_keys)?;
+    let timestamp_keys = parse_key_specs(&a.timestamp_keys)?;
+    let expires = resolve_expires(a.expires_days, a.expires.as_deref())?;
+    let meta = RootMetadata {
+        schema: ROOT_METADATA_SCHEMA.to_owned(),
+        kl_version: kl_version.to_owned(),
+        version: 1,
+        expires,
+        root_threshold: a.root_threshold,
+        root_keys,
+        timestamp_threshold: a.timestamp_threshold,
+        timestamp_keys,
+    };
+
+    let unsigned = build_root_envelope(&meta, Vec::new())?;
+    let payload_bytes = base64_decode_strict(&unsigned.payload)?;
+    let work_dir = ensure_parent_dir(&a.output)?;
+    let allowed_ids: BTreeSet<&str> = meta.root_keys.iter().map(|k| k.id.as_str()).collect();
+    let mut seen_signers = BTreeSet::new();
+    let mut signatures = Vec::new();
+    for key in &a.sign_keys {
+        let sig_pem =
+            sign_bytes_with_ssh_keygen(&work_dir, ROOT_SSHSIG_NAMESPACE, key, &payload_bytes)?;
+        let key_id = verify_root_signature_pem(&payload_bytes, &sig_pem)?;
         ensure!(
-            status.success(),
-            "ssh-keygen could not sign {}",
-            stamp.display()
+            allowed_ids.contains(key_id.as_str()),
+            "signing key {} ({key_id}) is not listed in --root-key",
+            key.display()
         );
-        let sig_bytes = fs::read(&tmp_sig).context("read generated signature")?;
-        write_atomic(&dir.join("timestamp.json.sig"), &sig_bytes)?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(&tmp_stamp);
-    let _ = fs::remove_file(&tmp_sig);
-    res
+        ensure!(
+            seen_signers.insert(key_id.clone()),
+            "duplicate signing key {} ({key_id})",
+            key.display()
+        );
+        signatures.push(RootSignature {
+            key_id,
+            sshsig: sig_pem,
+        });
+    }
+
+    let envelope = build_root_envelope(&meta, signatures)?;
+    let mut out_bytes = serde_json::to_vec_pretty(&envelope)?;
+    out_bytes.push(b'\n');
+
+    if envelope.signatures.len() >= a.root_threshold as usize {
+        parse_and_verify_bootstrap_root(&out_bytes, kl_version)?;
+        write_atomic(&a.output, &out_bytes)?;
+        println!(
+            "wrote verified root v1 ({}, {}/{} root signatures) to {}",
+            meta.kl_version,
+            envelope.signatures.len(),
+            meta.root_threshold,
+            a.output.display()
+        );
+    } else {
+        write_atomic(&a.output, &out_bytes)?;
+        println!(
+            "wrote partially signed root v1 ({}, {}/{} root signatures) to {}; use root-export-payload and root-attach-sig to complete signing",
+            meta.kl_version,
+            envelope.signatures.len(),
+            meta.root_threshold,
+            a.output.display()
+        );
+    }
+    Ok(())
+}
+
+fn root_rotate(a: &RootRotateCli) -> Result<()> {
+    let prev_bytes =
+        fs::read(&a.prev).with_context(|| format!("read previous root {}", a.prev.display()))?;
+    let (_, _, prev_meta_raw) = decode_root_envelope(&prev_bytes)?;
+    let prev = parse_and_verify_bootstrap_root(&prev_bytes, &prev_meta_raw.kl_version)
+        .with_context(|| format!("verify previous root {}", a.prev.display()))?;
+
+    let next_version = prev
+        .version()
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("root version overflow"))?;
+    let root_keys = if a.root_keys.is_empty() {
+        prev.metadata.root_keys.clone()
+    } else {
+        parse_key_specs(&a.root_keys)?
+    };
+    let timestamp_keys = if a.timestamp_keys.is_empty() {
+        prev.metadata.timestamp_keys.clone()
+    } else {
+        parse_key_specs(&a.timestamp_keys)?
+    };
+    let root_threshold = a.root_threshold.unwrap_or(prev.metadata.root_threshold);
+    let timestamp_threshold = a
+        .timestamp_threshold
+        .unwrap_or(prev.metadata.timestamp_threshold);
+    let expires = resolve_expires(a.expires_days, a.expires.as_deref())?;
+
+    let next_meta = RootMetadata {
+        schema: ROOT_METADATA_SCHEMA.to_owned(),
+        kl_version: prev.kl_version().to_owned(),
+        version: next_version,
+        expires,
+        root_threshold,
+        root_keys,
+        timestamp_threshold,
+        timestamp_keys,
+    };
+
+    let unsigned = build_root_envelope(&next_meta, Vec::new())?;
+    let payload_bytes = base64_decode_strict(&unsigned.payload)?;
+    let work_dir = ensure_parent_dir(&a.output)?;
+    let next_ids: BTreeSet<&str> = next_meta.root_keys.iter().map(|k| k.id.as_str()).collect();
+    let mut seen_signers = BTreeSet::new();
+    let mut signatures = Vec::new();
+    for key in &a.sign_keys {
+        let sig_pem =
+            sign_bytes_with_ssh_keygen(&work_dir, ROOT_SSHSIG_NAMESPACE, key, &payload_bytes)?;
+        let key_id = verify_root_signature_pem(&payload_bytes, &sig_pem)?;
+        ensure!(
+            prev.has_root_key(&key_id) || next_ids.contains(key_id.as_str()),
+            "signing key {} ({key_id}) is not authorized in previous or new root keys",
+            key.display()
+        );
+        ensure!(
+            seen_signers.insert(key_id.clone()),
+            "duplicate signing key {} ({key_id})",
+            key.display()
+        );
+        signatures.push(RootSignature {
+            key_id,
+            sshsig: sig_pem,
+        });
+    }
+
+    let envelope = build_root_envelope(&next_meta, signatures)?;
+    let mut out_bytes = serde_json::to_vec_pretty(&envelope)?;
+    out_bytes.push(b'\n');
+
+    match verify_root_update(&prev, &out_bytes) {
+        Ok(verified) => {
+            write_atomic(&a.output, &out_bytes)?;
+            println!(
+                "wrote verified root v{} -> v{} ({}, {} signatures) to {}",
+                prev.version(),
+                verified.version(),
+                verified.kl_version(),
+                envelope.signatures.len(),
+                a.output.display()
+            );
+        }
+        Err(kido_trust::Error::RootThreshold { role, need, got }) => {
+            write_atomic(&a.output, &out_bytes)?;
+            println!(
+                "wrote partially signed root v{} ({}, missing {role} signatures: {got}/{need}) to {}; use root-export-payload and root-attach-sig to complete signing",
+                next_meta.version,
+                next_meta.kl_version,
+                a.output.display()
+            );
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn root_export_payload(root: &Path, output: &Path) -> Result<()> {
+    let bytes = fs::read(root).with_context(|| format!("read {}", root.display()))?;
+    let (_, payload_bytes, meta) = decode_root_envelope(&bytes)?;
+    let _ = ensure_parent_dir(output)?;
+    write_atomic(output, &payload_bytes)?;
+    println!(
+        "exported root v{} ({}) payload ({} bytes) to {}; sign with: ssh-keygen -Y sign -n {ROOT_SSHSIG_NAMESPACE} -f <key> {}",
+        meta.version,
+        meta.kl_version,
+        payload_bytes.len(),
+        output.display(),
+        output.display()
+    );
+    Ok(())
+}
+
+fn root_attach_sig(
+    root: &Path,
+    sig_path: &Path,
+    prev_path: Option<&Path>,
+    output: Option<&Path>,
+) -> Result<()> {
+    let root_bytes = fs::read(root).with_context(|| format!("read {}", root.display()))?;
+    let sig_pem =
+        fs::read_to_string(sig_path).with_context(|| format!("read {}", sig_path.display()))?;
+    let prev = match prev_path {
+        Some(p) => {
+            let prev_bytes = fs::read(p).with_context(|| format!("read {}", p.display()))?;
+            let (_, _, prev_meta) = decode_root_envelope(&prev_bytes)?;
+            Some(parse_and_verify_bootstrap_root(
+                &prev_bytes,
+                &prev_meta.kl_version,
+            )?)
+        }
+        None => None,
+    };
+
+    let (updated, key_id, meta) = attach_root_signature(&root_bytes, &sig_pem, prev.as_ref())?;
+    let dst = output.unwrap_or(root);
+    let _ = ensure_parent_dir(dst)?;
+    write_atomic(dst, &updated)?;
+    if let Some(prev_root) = &prev {
+        match verify_root_update(prev_root, &updated) {
+            Ok(_) => println!(
+                "attached signature {key_id} to root v{} (transition v{} -> v{} complete)",
+                meta.version,
+                prev_root.version(),
+                meta.version
+            ),
+            Err(kido_trust::Error::RootThreshold { role, need, got }) => println!(
+                "attached signature {key_id} to root v{} (still needs {role} signatures: {got}/{need})",
+                meta.version
+            ),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        println!("attached signature {key_id} to root v{}", meta.version);
+    }
+    Ok(())
+}
+
+fn root_verify(
+    cli: &Cli,
+    roots: &[PathBuf],
+    timestamp_path: Option<&Path>,
+    timestamp_sig_path: Option<&Path>,
+    now_str: Option<&str>,
+) -> Result<()> {
+    ensure!(!roots.is_empty(), "at least one root file is required");
+    let now = match now_str {
+        Some(s) => {
+            OffsetDateTime::parse(s, &Rfc3339).with_context(|| format!("bad --now {s:?}"))?
+        }
+        None => OffsetDateTime::now_utc(),
+    };
+
+    let first_bytes =
+        fs::read(&roots[0]).with_context(|| format!("read {}", roots[0].display()))?;
+    let mut current = parse_and_verify_bootstrap_root(&first_bytes, &cli.kl_version)
+        .with_context(|| format!("verify bootstrap root {}", roots[0].display()))?;
+    let start_version = current.version();
+
+    let mut hops = 0u64;
+    for path in &roots[1..] {
+        hops = hops.saturating_add(1);
+        ensure!(
+            hops <= MAX_ROOT_HOPS,
+            "root chain exceeds maximum of {MAX_ROOT_HOPS} hops"
+        );
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        current = verify_root_update(&current, &bytes)
+            .with_context(|| format!("verify root update {}", path.display()))?;
+    }
+
+    verify_root_not_expired(&current, now)?;
+
+    if let Some(ts_path) = timestamp_path {
+        let sig_path = match timestamp_sig_path {
+            Some(p) => p.to_path_buf(),
+            None => PathBuf::from(format!("{}.sig", ts_path.display())),
+        };
+        let ts_bytes = fs::read(ts_path).with_context(|| format!("read {}", ts_path.display()))?;
+        let sig_bytes =
+            fs::read(&sig_path).with_context(|| format!("read {}", sig_path.display()))?;
+        let parsed: Timestamp = serde_json::from_slice(&ts_bytes)
+            .with_context(|| format!("parse {}", ts_path.display()))?;
+        let want_target = match (&cli.os_version, &cli.os_build) {
+            (Some(v), Some(b)) => {
+                RepoTarget::new(&cli.kl_version, OsVersion::parse(v)?, b, &cli.channel)?
+            }
+            (None, None) => parsed.target.clone(),
+            _ => bail!("pass both --os-version and --os-build or neither"),
+        };
+        let ts = current
+            .verify_timestamp(kl::NAMESPACE, &ts_bytes, &sig_bytes, &want_target, now, 1)
+            .with_context(|| format!("verify timestamp {}", ts_path.display()))?;
+        println!(
+            "verified root chain v{start_version} -> v{} ({}, expires {}) and timestamp v{} for {}",
+            current.version(),
+            current.kl_version(),
+            current.metadata.expires,
+            ts.version,
+            ts.target
+        );
+    } else {
+        println!(
+            "verified root chain v{start_version} -> v{} ({}, expires {}, root {}/{}, timestamp {}/{})",
+            current.version(),
+            current.kl_version(),
+            current.metadata.expires,
+            current.metadata.root_threshold,
+            current.metadata.root_keys.len(),
+            current.metadata.timestamp_threshold,
+            current.metadata.timestamp_keys.len()
+        );
+    }
+    Ok(())
 }

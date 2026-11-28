@@ -4,6 +4,7 @@ pub mod index;
 pub mod install;
 pub mod manifest;
 pub mod repo;
+pub mod trust;
 
 pub use kido_trust::{ARCHES, CHANNELS, DEFAULT_CHANNEL, DEFAULT_KL_VERSION};
 

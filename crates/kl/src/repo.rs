@@ -176,6 +176,57 @@ impl Repo {
         );
         Ok(buf)
     }
+
+    /// Reads a file from the repository, returning `Ok(None)` ONLY when the resource is absent
+    /// (HTTP 404 or local `NotFound`). Any other HTTP status (5xx, 403, 302 redirect), network/TLS
+    /// failure, I/O error, or oversized payload fails closed with `Err`.
+    pub fn read_optional(&self, rel: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        check_repo_rel(rel)?;
+        let reader: Box<dyn Read> = match &self.agent {
+            None => {
+                let root = self
+                    .base
+                    .strip_prefix("file://")
+                    .ok_or_else(|| anyhow::anyhow!("bad file:// URL"))?;
+                let path = PathBuf::from(root).join(rel);
+                match File::open(&path) {
+                    Ok(f) => Box::new(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+                }
+            }
+            Some(agent) => {
+                let url = format!("{}/{rel}", self.base);
+                let req = agent
+                    .get(&url)
+                    .config()
+                    .timeout_global(Some(METADATA_GLOBAL_TIMEOUT))
+                    .build();
+                match req.call() {
+                    Ok(response) => {
+                        if response.status() == 404 {
+                            return Ok(None);
+                        }
+                        ensure!(
+                            response.status() == 200,
+                            "GET {url} returned HTTP {} (redirects and non-200 responses are refused)",
+                            response.status()
+                        );
+                        Box::new(response.into_body().into_reader())
+                    }
+                    Err(ureq::Error::StatusCode(404)) => return Ok(None),
+                    Err(e) => return Err(e).with_context(|| format!("GET {url}")),
+                }
+            }
+        };
+        let mut buf = Vec::new();
+        reader.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+        ensure!(
+            buf.len() as u64 <= limit,
+            "{rel} is larger than {limit} bytes"
+        );
+        Ok(Some(buf))
+    }
 }
 
 pub struct RepoSet {

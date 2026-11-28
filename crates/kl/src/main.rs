@@ -1,17 +1,16 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
-use kido_trust::{RepoTarget, Timestamp, TrustedKeys, verify_timestamp};
+use kido_trust::{RepoTarget, Timestamp};
 use kl::config::{EffectiveConfig, Overrides};
-use kl::db::{Db, read_file_nofollow};
+use kl::db::Db;
 use kl::index::Index;
 use kl::install::{self, closure, installed_index};
 use kl::manifest::Kind;
 use kl::repo::{Repo, RepoSet};
+use kl::trust::{TimestampVerifier, TrustMode, refresh_tuf_root, resolve_trust_mode};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-const EMBEDDED_KEYS: &str = include_str!("../keys/trusted.pub");
-const MAX_KEYS_FILE_SIZE: u64 = 64 << 10;
 const MAX_INDEX_SIZE: u64 = 64 << 20;
 
 #[derive(Parser)]
@@ -59,6 +58,12 @@ struct Cli {
     arch: Option<String>,
     #[arg(long, global = true)]
     keys: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        help = "Pinned TUF bootstrap root envelope (root.<N>.json)"
+    )]
+    root_bootstrap: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -87,6 +92,15 @@ enum Cmd {
         name: Option<String>,
     },
     Update,
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    Status,
 }
 
 impl Cmd {
@@ -122,6 +136,7 @@ fn run() -> Result<ExitCode> {
         os_build: cli.os_build.clone(),
         channel: cli.channel.clone(),
         arch: cli.arch.clone(),
+        root_bootstrap: cli.root_bootstrap.clone(),
     };
     let cfg = EffectiveConfig::resolve(&cli.root, &overrides, host_arch)?;
     let db = open_db_and_recover(&cli.root, cli.cmd.is_mutating())?;
@@ -134,6 +149,9 @@ fn run() -> Result<ExitCode> {
         Cmd::Which { path } => which(&cli, &cfg, &db, path),
         Cmd::Verify { name } => verify(&db, name.as_deref()),
         Cmd::Update => update(&cli, &cfg, &db),
+        Cmd::Key {
+            cmd: KeyCmd::Status,
+        } => key_status(&cli, &cfg, &db),
     }
 }
 
@@ -170,7 +188,7 @@ fn open_db_and_recover(root: &std::path::Path, mutating: bool) -> Result<Db> {
 }
 
 fn add(cli: &Cli, cfg: &EffectiveConfig, db: &Db, names: &[String]) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db)?;
+    let fetched = fetch(cli, cfg, db, true)?;
     let mut world = db.world()?;
     for n in names {
         ensure!(fetched.index.find(n).is_some(), "no package named {n}");
@@ -225,7 +243,7 @@ fn list(db: &Db) -> Result<ExitCode> {
 }
 
 fn search(cli: &Cli, cfg: &EffectiveConfig, db: &Db, term: &str) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db)?;
+    let fetched = fetch(cli, cfg, db, false)?;
     let term = term.to_lowercase();
     for p in fetched.index.packages.iter().filter(|p| {
         p.name.to_lowercase().contains(&term) || p.summary.to_lowercase().contains(&term)
@@ -236,7 +254,7 @@ fn search(cli: &Cli, cfg: &EffectiveConfig, db: &Db, term: &str) -> Result<ExitC
 }
 
 fn info(cli: &Cli, cfg: &EffectiveConfig, db: &Db, name: &str) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db)?;
+    let fetched = fetch(cli, cfg, db, false)?;
     let p = fetched
         .index
         .find(name)
@@ -285,7 +303,7 @@ fn verify(db: &Db, name: Option<&str>) -> Result<ExitCode> {
 }
 
 fn update(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db)?;
+    let fetched = fetch(cli, cfg, db, true)?;
     let mut state = db.state()?;
     let seen = state.seen.entry(fetched.target.state_key()?).or_default();
     *seen = (*seen).max(fetched.version);
@@ -300,28 +318,95 @@ fn update(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn fetch(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<Fetched> {
-    let keys = match &cli.keys {
-        Some(path) => {
-            let bytes = read_file_nofollow(path, MAX_KEYS_FILE_SIZE)?
-                .ok_or_else(|| anyhow!("keys file {} not found", path.display()))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| anyhow!("keys file {} is not UTF-8", path.display()))?;
-            TrustedKeys::parse(&text)?
+fn key_status(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
+    let now = time::OffsetDateTime::now_utc();
+    match resolve_trust_mode(cli.keys.as_deref(), cfg, db, &cfg.kl_version)? {
+        TrustMode::Tuf {
+            bootstrap_source,
+            cached_path,
+            cached_present,
+            root,
+        } => {
+            let meta = &root.metadata;
+            let cache_state = if cached_present {
+                "present"
+            } else {
+                "not cached yet"
+            };
+            let expiry_state = if root.is_expired(now) {
+                "EXPIRED"
+            } else {
+                "valid"
+            };
+            println!("mode: tuf-two-tier-root");
+            println!("kl_version: {}", meta.kl_version);
+            println!(
+                "bootstrap_root: {}",
+                bootstrap_source.as_deref().unwrap_or("none")
+            );
+            println!("cached_root: {} ({cache_state})", cached_path.display());
+            println!("root_version: {}", meta.version);
+            println!("expires: {} ({expiry_state})", meta.expires);
+            println!(
+                "root_threshold: {}/{}",
+                meta.root_threshold,
+                meta.root_keys.len()
+            );
+            println!("root_keys:");
+            for rk in &meta.root_keys {
+                if let Some(comment) = &rk.comment {
+                    println!("  {} {} ({comment})", rk.id, rk.public_key);
+                } else {
+                    println!("  {} {}", rk.id, rk.public_key);
+                }
+            }
+            println!(
+                "timestamp_threshold: {}/{}",
+                meta.timestamp_threshold,
+                meta.timestamp_keys.len()
+            );
+            println!("timestamp_keys:");
+            for tk in &meta.timestamp_keys {
+                if let Some(comment) = &tk.comment {
+                    println!("  {} {} ({comment})", tk.id, tk.public_key);
+                } else {
+                    println!("  {} {}", tk.id, tk.public_key);
+                }
+            }
         }
-        None => TrustedKeys::parse(EMBEDDED_KEYS)?,
-    };
-    ensure!(
-        !keys.is_empty(),
-        "this kl has no trusted keys built in; pass --keys"
-    );
+        TrustMode::Legacy {
+            keys_source,
+            cached_path,
+            keys,
+        } => {
+            println!("mode: legacy-single-key");
+            println!("keys_source: {keys_source}");
+            println!("cached_root: {} (not configured)", cached_path.display());
+            println!("trusted_keys:");
+            for (id, openssh) in keys.key_entries() {
+                println!("  {id} {openssh}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn fetch(cli: &Cli, cfg: &EffectiveConfig, db: &Db, persist_root: bool) -> Result<Fetched> {
     let target = cfg.resolve_target(&db.root)?;
     let repos = RepoSet::new(&cfg.mirrors, &cfg.repo)?;
     let state_key = target.state_key()?;
     let seen = db.state()?.seen.get(&state_key).copied().unwrap_or(0);
     let now = time::OffsetDateTime::now_utc();
 
-    let ts = fetch_authoritative_timestamp(&repos, &keys, &target, now, seen)?;
+    let verifier = match resolve_trust_mode(cli.keys.as_deref(), cfg, db, &target.kl_version)? {
+        TrustMode::Tuf { root, .. } => {
+            let active = refresh_tuf_root(repos.primary(), db, *root, now, persist_root)?;
+            TimestampVerifier::Tuf(Box::new(active))
+        }
+        TrustMode::Legacy { keys, .. } => TimestampVerifier::Legacy(keys),
+    };
+
+    let ts = fetch_authoritative_timestamp(&repos, &verifier, &target, now, seen)?;
     let blob = ts
         .indexes
         .get(&cfg.arch)
@@ -373,12 +458,12 @@ fn fetch(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<Fetched> {
 /// verified timestamp version across all reachable mirrors.
 fn fetch_authoritative_timestamp(
     repos: &RepoSet,
-    keys: &TrustedKeys,
+    verifier: &TimestampVerifier,
     target: &RepoTarget,
     now: time::OffsetDateTime,
     seen: u64,
 ) -> Result<Timestamp> {
-    let primary_err = match fetch_timestamp_from(repos.primary(), keys, target, now, seen) {
+    let primary_err = match fetch_timestamp_from(repos.primary(), verifier, target, now, seen) {
         Ok(ts) => return Ok(ts),
         Err(e) => e,
     };
@@ -394,7 +479,7 @@ fn fetch_authoritative_timestamp(
 
     let mut best: Option<Timestamp> = None;
     for mirror in repos.mirrors() {
-        match fetch_timestamp_from(mirror, keys, target, now, seen) {
+        match fetch_timestamp_from(mirror, verifier, target, now, seen) {
             Ok(ts) => {
                 if best.as_ref().is_none_or(|b| ts.version > b.version) {
                     best = Some(ts);
@@ -413,22 +498,14 @@ fn fetch_authoritative_timestamp(
 
 fn fetch_timestamp_from(
     repo: &Repo,
-    keys: &TrustedKeys,
+    verifier: &TimestampVerifier,
     target: &RepoTarget,
     now: time::OffsetDateTime,
     seen: u64,
 ) -> Result<Timestamp> {
     let stamp = repo.read(&target.timestamp_path()?, 1 << 20)?;
     let sig = repo.read(&target.timestamp_sig_path()?, 64 << 10)?;
-    Ok(verify_timestamp(
-        keys,
-        kl::NAMESPACE,
-        &stamp,
-        &sig,
-        target,
-        now,
-        seen,
-    )?)
+    verifier.verify_timestamp(kl::NAMESPACE, &stamp, &sig, target, now, seen)
 }
 
 fn which(cli: &Cli, cfg: &EffectiveConfig, db: &Db, path: &str) -> Result<ExitCode> {
@@ -454,7 +531,7 @@ fn which(cli: &Cli, cfg: &EffectiveConfig, db: &Db, path: &str) -> Result<ExitCo
             return Ok(ExitCode::SUCCESS);
         }
     }
-    let fetched = fetch(cli, cfg, db)?;
+    let fetched = fetch(cli, cfg, db, false)?;
     if let Some(p) = fetched
         .index
         .owner_of(rel)
@@ -488,7 +565,8 @@ fn host_arch() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use kido_trust::TrustedKeys;
+    use kl::trust::EMBEDDED_KEYS;
 
     #[test]
     fn embedded_trusted_keys_parse() {
