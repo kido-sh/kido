@@ -1244,9 +1244,7 @@ impl KvmVm {
                 let mut st = mu.lock().unwrap();
                 st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
                 st.captured = 0;
-                for slot in &mut st.vcpu_snaps {
-                    *slot = None;
-                }
+                st.vcpu_snaps.fill(None);
                 cv.notify_all();
                 while st.captured < num_vcpus && !shutdown.load(Ordering::Acquire) {
                     let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();

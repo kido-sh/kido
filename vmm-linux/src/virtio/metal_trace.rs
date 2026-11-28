@@ -632,15 +632,11 @@ impl MetalTracer {
                     }
                     out.dispatch_count = out.dispatch_count.saturating_add(1);
                 }
-                KMTL_CMD_BLIT_COPY_BUFFER if size >= 48 => {
-                    if read_u64_le(rec, 40) > 0 {
-                        out.blit_count = out.blit_count.saturating_add(1);
-                    }
+                KMTL_CMD_BLIT_COPY_BUFFER if size >= 48 && read_u64_le(rec, 40) > 0 => {
+                    out.blit_count = out.blit_count.saturating_add(1);
                 }
-                KMTL_CMD_BLIT_FILL_BUFFER if size >= 40 => {
-                    if read_u64_le(rec, 24) > 0 {
-                        out.blit_count = out.blit_count.saturating_add(1);
-                    }
+                KMTL_CMD_BLIT_FILL_BUFFER if size >= 40 && read_u64_le(rec, 24) > 0 => {
+                    out.blit_count = out.blit_count.saturating_add(1);
                 }
                 _ => {}
             }
@@ -1004,7 +1000,7 @@ mod tests {
         let mut p = vec![0u8; 16];
         p[0..4].copy_from_slice(&(name.len() as u32).to_le_bytes());
         p.extend_from_slice(name.as_bytes());
-        while p.len() % 8 != 0 {
+        while !p.len().is_multiple_of(8) {
             p.push(0);
         }
         p
