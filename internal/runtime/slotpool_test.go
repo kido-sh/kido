@@ -1,0 +1,658 @@
+package runtime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"hash/crc32"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kido-sh/kido/internal/proto"
+	"golang.org/x/sys/unix"
+)
+
+func makeValidSnapshotStateBytes(ramSize uint64, numCPUs uint32) []byte {
+	payload := make([]byte, 64)
+	binary.LittleEndian.PutUint32(payload[0:4], snapshotArchAArch64)
+	payload[4] = 3 // GICv3
+	binary.LittleEndian.PutUint32(payload[5:9], 4096)
+	binary.LittleEndian.PutUint32(payload[9:13], 40)
+	binary.LittleEndian.PutUint64(payload[13:21], 0x40_1000_0000)
+	binary.LittleEndian.PutUint64(payload[21:29], 0x1000_0000)
+	binary.LittleEndian.PutUint64(payload[29:37], snapshotRAMBase)
+	binary.LittleEndian.PutUint64(payload[37:45], ramSize)
+	binary.LittleEndian.PutUint64(payload[45:53], 4)
+	binary.LittleEndian.PutUint32(payload[53:57], numCPUs)
+
+	crc := crc32.Checksum(payload, castagnoliTable)
+	out := make([]byte, snapshotStateHeaderSize+len(payload))
+	copy(out[0:8], snapshotStateMagic)
+	binary.LittleEndian.PutUint32(out[8:12], snapshotStateVersion)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(out[16:20], crc)
+	copy(out[snapshotStateHeaderSize:], payload)
+	return out
+}
+
+func makeHotSetBytes(extents [][2]uint64) []byte {
+	payload := make([]byte, len(extents)*16)
+	for i, e := range extents {
+		binary.LittleEndian.PutUint64(payload[i*16:i*16+8], e[0])
+		binary.LittleEndian.PutUint64(payload[i*16+8:i*16+16], e[1])
+	}
+	crc := crc32.Checksum(payload, castagnoliTable)
+	out := make([]byte, hotsetHeaderSize+len(payload))
+	copy(out[0:8], hotsetMagic)
+	binary.LittleEndian.PutUint32(out[8:12], hotsetVersion)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(len(extents)))
+	binary.LittleEndian.PutUint32(out[16:20], crc)
+	copy(out[hotsetHeaderSize:], payload)
+	return out
+}
+
+func createTestSnapDir(t *testing.T, ramSize uint64, cpus uint32, hotExtents [][2]uint64) string {
+	t.Helper()
+	dir := t.TempDir()
+	stateBytes := makeValidSnapshotStateBytes(ramSize, cpus)
+	if err := os.WriteFile(filepath.Join(dir, "state.bin"), stateBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ramFile, err := os.OpenFile(filepath.Join(dir, "ram.bin"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ramFile.Truncate(int64(ramSize)); err != nil {
+		ramFile.Close()
+		t.Fatal(err)
+	}
+	if _, err := ramFile.WriteAt([]byte("SNAP_RAM_HDR"), 0); err != nil {
+		ramFile.Close()
+		t.Fatal(err)
+	}
+	ramFile.Close()
+
+	if len(hotExtents) > 0 {
+		if err := os.WriteFile(filepath.Join(dir, "hotset.bin"), makeHotSetBytes(hotExtents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
+	const ramSize = 64 << 20
+	snapDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{0x1000, 0x4000}, {0x10000, 0x2000}})
+
+	cache := NewSnapshotPoolCache(4)
+	defer cache.Close()
+
+	// Miss then Hit.
+	c1, hit1, err := cache.GetOrLoad(snapDir)
+	if err != nil || hit1 {
+		t.Fatalf("first GetOrLoad = (hit=%v, err=%v), want miss + nil", hit1, err)
+	}
+	if c1.NumCPUs != 2 || c1.RAMSize != ramSize || !c1.HasHotset {
+		t.Fatalf("unexpected cached meta: %+v", c1)
+	}
+	c2, hit2, err := cache.GetOrLoad(snapDir)
+	if err != nil || !hit2 || c1 != c2 {
+		t.Fatalf("second GetOrLoad = (hit=%v, err=%v), want hit", hit2, err)
+	}
+	cnt, hits, misses := cache.Stats()
+	if cnt != 1 || hits != 1 || misses != 1 {
+		t.Fatalf("stats = (%d,%d,%d), want (1,1,1)", cnt, hits, misses)
+	}
+
+	// OpenClaimFDs yields independent fds starting at offset 0.
+	r1, s1, h1, err := c1.OpenClaimFDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, s2, h2, err := c1.OpenClaimFDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, fd := range []int{r1, s1, h1, r2, s2, h2} {
+			_ = unix.Close(fd)
+		}
+	}()
+	b1, err := readFDAllBounded(s1, 4096)
+	if err != nil || len(b1) == 0 {
+		t.Fatalf("read s1: len=%d err=%v", len(b1), err)
+	}
+	b2, err := readFDAllBounded(s2, 4096)
+	if err != nil || !bytes.Equal(b1, b2) {
+		t.Fatalf("read s2 mismatch (shared offset bug?): len=%d err=%v", len(b2), err)
+	}
+
+	// Symlinked snapshot directory must be rejected.
+	symDir := filepath.Join(t.TempDir(), "sym-snap")
+	if err := os.Symlink(snapDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.GetOrLoad(symDir); err == nil {
+		t.Fatal("expected symlinked snapshot directory to be rejected")
+	}
+
+	// Symlinked state.bin inside snapshot dir must be rejected.
+	badSym := t.TempDir()
+	_ = os.Symlink(filepath.Join(snapDir, "state.bin"), filepath.Join(badSym, "state.bin"))
+	_ = os.WriteFile(filepath.Join(badSym, "ram.bin"), make([]byte, 16), 0o600)
+	if _, _, err := cache.GetOrLoad(badSym); err == nil {
+		t.Fatal("expected symlinked state.bin to be rejected")
+	}
+
+	// Corrupt state.bin CRC rejected.
+	corruptDir := createTestSnapDir(t, ramSize, 2, nil)
+	raw, _ := os.ReadFile(filepath.Join(corruptDir, "state.bin"))
+	raw[len(raw)-1] ^= 0xff
+	_ = os.WriteFile(filepath.Join(corruptDir, "state.bin"), raw, 0o600)
+	if _, _, err := cache.GetOrLoad(corruptDir); err == nil {
+		t.Fatal("expected corrupt state.bin CRC to be rejected")
+	}
+
+	// Out-of-range hotset.bin rejected.
+	oobHotDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{ramSize - 0x1000, 0x2000}})
+	if _, _, err := cache.GetOrLoad(oobHotDir); err == nil {
+		t.Fatal("expected out-of-range hotset.bin to be rejected")
+	}
+
+	// Overlapping hotset.bin rejected.
+	ovlHotDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{0x2000, 0x4000}, {0x4000, 0x2000}})
+	if _, _, err := cache.GetOrLoad(ovlHotDir); err == nil {
+		t.Fatal("expected overlapping hotset.bin to be rejected")
+	}
+}
+
+func recvClaimWithFDsForTest(sockFD int) (string, []int, error) {
+	buf := make([]byte, 8192)
+	oob := make([]byte, unix.CmsgSpace(4*4))
+	var payload []byte
+	var fds []int
+	for {
+		n, oobn, _, _, err := unix.Recvmsg(sockFD, buf, oob, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return "", fds, err
+		}
+		if oobn > 0 {
+			msgs, perr := unix.ParseSocketControlMessage(oob[:oobn])
+			if perr != nil {
+				return "", fds, perr
+			}
+			for _, m := range msgs {
+				rfds, rerr := unix.ParseUnixRights(&m)
+				if rerr == nil {
+					fds = append(fds, rfds...)
+				}
+			}
+		}
+		if n == 0 {
+			return string(payload), fds, nil
+		}
+		payload = append(payload, buf[:n]...)
+		if strings.HasSuffix(string(payload), "\nEND\n") {
+			return string(payload), fds, nil
+		}
+	}
+}
+
+func TestSlotPoolDaemonPrewarmOneShotRefillAndIdleExit(t *testing.T) {
+	const ramSize = 64 << 20
+	snapDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{0x1000, 0x2000}})
+	workDir := t.TempDir()
+	sockDir, err := os.MkdirTemp("", "kido-d-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "kido-d.sock")
+
+	var nextPID atomic.Int32
+	nextPID.Store(40000)
+	var eofClosed atomic.Int32
+	var claimedCount atomic.Int32
+	var claimMu sync.Mutex
+	var claimPayloads []string
+
+	mockSpawner := func(_ context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+		pFD, cFD, err := socketpairUnix()
+		if err != nil {
+			return nil, err
+		}
+		pid := int(nextPID.Add(1))
+		go func(fd int) {
+			defer unix.Close(fd)
+			payload, fds, rerr := recvClaimWithFDsForTest(fd)
+			defer func() {
+				for _, f := range fds {
+					_ = unix.Close(f)
+				}
+			}()
+			if rerr != nil || payload == "" {
+				eofClosed.Add(1)
+				return
+			}
+			if len(fds) != 3 {
+				_, _ = unix.Write(fd, []byte("ERR expected 3 fds\n"))
+				return
+			}
+			// Verify every received SCM_RIGHTS fd is readable starting from offset 0!
+			var hdr [12]byte
+			if n, err := unix.Read(fds[0], hdr[:]); err != nil || n != 12 || string(hdr[:]) != "SNAP_RAM_HDR" {
+				_, _ = unix.Write(fd, []byte("ERR bad ram_fd content\n"))
+				return
+			}
+			stBytes, err := readFDAllBounded(fds[1], 4096)
+			if err != nil || len(stBytes) < snapshotStateHeaderSize || string(stBytes[0:8]) != snapshotStateMagic {
+				_, _ = unix.Write(fd, []byte("ERR bad state_fd content\n"))
+				return
+			}
+			hotBytes, err := readFDAllBounded(fds[2], 4096)
+			if err != nil || len(hotBytes) < hotsetHeaderSize || string(hotBytes[0:8]) != hotsetMagic {
+				_, _ = unix.Write(fd, []byte("ERR bad hotset_fd content\n"))
+				return
+			}
+			claimMu.Lock()
+			claimPayloads = append(claimPayloads, payload)
+			claimMu.Unlock()
+			claimedCount.Add(1)
+			_, _ = unix.Write(fd, []byte("CLAIMED ok\n"))
+		}(cFD)
+
+		return &WarmSlot{
+			PID:       pid,
+			PIDStart:  int64(pid) * 10,
+			CPUs:      cpus,
+			GIC:       "v3",
+			IPABits:   40,
+			PageSize:  4096,
+			MaxRAMMiB: cfg.MaxRAMMiB,
+			CtrlFD:    pFD,
+			CreatedAt: time.Now().UTC(),
+		}, nil
+	}
+
+	d, err := NewSlotPoolDaemon(SlotPoolConfig{
+		SocketPath:  sockPath,
+		PoolSize:    2,
+		Shapes:      []int{2},
+		MaxRAMMiB:   1024,
+		IdleTimeout: 0,
+		Isolation:   IsolationStrict,
+		Spawner:     mockSpawner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Serve(ctx) }()
+
+	// Wait for daemon socket & pre-warmed pool of 2 slots.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := SlotDaemonRPC(ctx, sockPath, SlotClaimRPC{Op: "status"})
+		if err == nil && resp.Status != nil && resp.Status.WarmSlots[2] == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon did not pre-warm 2 slots in time: err=%v resp=%+v", err, resp)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Claim 5 forks: every single claim must receive a UNIQUE slot PID (one-shot, NEVER recycled!).
+	seenPIDs := make(map[int]bool)
+	for i := range 5 {
+		resp, err := SlotDaemonRPC(ctx, sockPath, SlotClaimRPC{
+			Op:            "claim",
+			SnapDir:       snapDir,
+			WorkDir:       workDir,
+			CPUs:          2,
+			DiskMode:      DiskModeEphemeral,
+			DiskBase:      "/tmp/base.img",
+			DiskRAMBudget: 64 << 20,
+			DiskQuota:     512 << 20,
+			MAC:           "02:dc:72:00:00:0" + strconv.Itoa(i+1),
+			Forwards:      []string{"tcp:127.0.0.1:41000:10.0.2.15:1023"},
+			Isolation:     IsolationStrict,
+		})
+		if err != nil || !resp.OK {
+			t.Fatalf("claim %d failed: err=%v resp=%+v", i, err, resp)
+		}
+		if seenPIDs[resp.PID] {
+			t.Fatalf("slot PID %d was illegally recycled!", resp.PID)
+		}
+		seenPIDs[resp.PID] = true
+	}
+	if len(seenPIDs) != 5 || claimedCount.Load() != 5 {
+		t.Fatalf("unique claims = %d (mock=%d), want 5", len(seenPIDs), claimedCount.Load())
+	}
+
+	// Verify async refill replenishes pool back to 2 and snapshot cache recorded 1 miss + 4 hits!
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		resp, err := SlotDaemonRPC(ctx, sockPath, SlotClaimRPC{Op: "status"})
+		if err == nil && resp.Status != nil && resp.Status.WarmSlots[2] == 2 {
+			if resp.Status.CacheMisses != 1 || resp.Status.CacheHits != 4 {
+				t.Fatalf("cache stats = (misses=%d hits=%d), want (1, 4)", resp.Status.CacheMisses, resp.Status.CacheHits)
+			}
+			if resp.Status.ClaimsServed != 5 {
+				t.Fatalf("claimsServed = %d, want 5", resp.Status.ClaimsServed)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool did not asynchronously refill back to 2")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify stop RPC cleanly exits daemon, closes unclaimed slots via EOF, and removes socket.
+	if _, err := SlotDaemonRPC(ctx, sockPath, SlotClaimRPC{Op: "stop"}); err != nil {
+		t.Fatalf("stop RPC: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned error on stop: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not exit after stop RPC")
+	}
+	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("daemon socket %s was not cleaned up", sockPath)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for eofClosed.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if eofClosed.Load() < 2 {
+		t.Fatalf("unclaimed warm slots closed via EOF = %d, want >= 2", eofClosed.Load())
+	}
+
+	// Verify idle auto-exit timeout cleanly terminates daemon without needing stop RPC.
+	dIdle, err := NewSlotPoolDaemon(SlotPoolConfig{
+		SocketPath:  sockPath,
+		PoolSize:    1,
+		Shapes:      []int{2},
+		IdleTimeout: 60 * time.Millisecond,
+		Spawner:     mockSpawner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idleDone := make(chan error, 1)
+	go func() { idleDone <- dIdle.Serve(context.Background()) }()
+	select {
+	case err := <-idleDone:
+		if err != nil {
+			t.Fatalf("idle daemon exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		dIdle.Stop()
+		t.Fatal("daemon did not auto-exit after IdleTimeout")
+	}
+}
+
+func TestWaitReadyPipeInstantAndErrors(t *testing.T) {
+	ctx := context.Background()
+	exited := make(chan struct{})
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = w.WriteString("READY\n")
+		w.Close()
+	}()
+	start := time.Now()
+	if err := waitReadyPipe(ctx, r, exited, time.Second); err != nil {
+		t.Fatalf("waitReadyPipe(READY): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("waitReadyPipe took %s (expected instant wakeup)", elapsed)
+	}
+
+	r2, w2, _ := os.Pipe()
+	go func() {
+		_, _ = w2.WriteString("ERR failed to map ram\n")
+		w2.Close()
+	}()
+	if err := waitReadyPipe(ctx, r2, exited, time.Second); err == nil || !strings.Contains(err.Error(), "failed to map ram") {
+		t.Fatalf("waitReadyPipe(ERR) = %v, want error message", err)
+	}
+
+	r3, w3, _ := os.Pipe()
+	defer w3.Close()
+	closedExit := make(chan struct{})
+	close(closedExit)
+	if err := waitReadyPipe(ctx, r3, closedExit, time.Second); err == nil {
+		t.Fatal("expected error when VM exited before READY")
+	}
+}
+
+func TestWaitAgentForkUniqueTenConcurrentForks(t *testing.T) {
+	origAlive := checkVMAlive
+	checkVMAlive = func(pid int, _ int64) bool { return pid == os.Getpid() }
+	t.Cleanup(func() { checkVMAlive = origAlive })
+
+	home := t.TempDir()
+	rt, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shared base snapshot credentials (copied by all 10 forks before OpForkInit rotates them).
+	snapHostPub, snapHostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapAgentPub, snapAgentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapDir := filepath.Join(home, "snapshots", "base")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "key"), snapHostPriv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "agent.pub"), snapAgentPub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type forkResult struct {
+		entropy  string
+		token    string
+		newHost  string
+		newAgent string
+		hostname string
+		guestMAC string
+		err      error
+	}
+
+	const N = 10
+	results := make([]forkResult, N)
+	var wg sync.WaitGroup
+
+	for i := range N {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := "00000000000" + strconv.Itoa(idx)
+			cDir := rt.dir(id)
+			if err := os.MkdirAll(cDir, 0o700); err != nil {
+				results[idx].err = err
+				return
+			}
+			info := &Info{
+				ID:       id,
+				Name:     "fork-" + strconv.Itoa(idx),
+				PID:      os.Getpid(),
+				PIDStart: procStart(os.Getpid()),
+			}
+			if err := rt.save(info); err != nil {
+				results[idx].err = err
+				return
+			}
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				results[idx].err = err
+				return
+			}
+			defer ln.Close()
+			port := ln.Addr().(*net.TCPAddr).Port
+
+			// Run mock guest agent verifying OpForkInit and rotating credentials.
+			var curMu sync.Mutex
+			curHost := snapHostPub
+			curIdent := snapAgentPriv
+			curBoot := proto.BootSecret(snapHostPriv)
+			agentDone := make(chan struct{})
+			go func() {
+				defer close(agentDone)
+				for range 3 {
+					conn, aerr := ln.Accept()
+					if aerr != nil {
+						return
+					}
+					curMu.Lock()
+					hk, idKey, bt := curHost, curIdent, curBoot
+					curMu.Unlock()
+					br := bufio.NewReader(conn)
+					var h proto.Hello
+					if err := proto.ReadLine(br, &h); err != nil {
+						conn.Close()
+						continue
+					}
+					c, ch, herr := proto.AgentChallenge(idKey, bt, h, conn, br)
+					if herr != nil {
+						conn.Close()
+						continue
+					}
+					if err := proto.WriteLine(conn, c); err != nil {
+						conn.Close()
+						continue
+					}
+					req, rerr := ch.ReadRequest(hk)
+					if rerr != nil {
+						if errors.Is(rerr, proto.ErrUnauthorized) {
+							_ = ch.WriteMessage(proto.FrameResponse, proto.Response{Error: proto.ErrUnauthorized.Error()})
+						}
+						conn.Close()
+						continue
+					}
+					if req.Op == proto.OpForkInit {
+						newAPub, newAPriv, _ := ed25519.GenerateKey(rand.Reader)
+						results[idx].entropy = hex.EncodeToString(req.Entropy)
+						results[idx].token = hex.EncodeToString(req.AuthToken)
+						results[idx].newHost = hex.EncodeToString(req.NewHostKey)
+						results[idx].newAgent = hex.EncodeToString(newAPub)
+						results[idx].hostname = req.Hostname
+						results[idx].guestMAC = req.GuestMAC
+						curMu.Lock()
+						curHost = ed25519.PublicKey(append([]byte(nil), req.NewHostKey...))
+						curIdent = newAPriv
+						curBoot = append([]byte(nil), req.AuthToken...)
+						curMu.Unlock()
+						_ = ch.WriteMessage(proto.FrameResponse, proto.Response{
+							OK:          true,
+							Version:     proto.Version,
+							NewAgentKey: newAPub,
+						})
+					} else if req.Op == proto.OpPing {
+						_ = ch.WriteMessage(proto.FrameResponse, proto.Response{OK: true, Version: proto.Version})
+					}
+					conn.Close()
+				}
+			}()
+
+			readyCh := make(chan error, 1)
+			readyCh <- nil
+			exited := make(chan struct{})
+			mac := "02:dc:72:00:00:0" + strconv.Itoa(idx)
+			if err := rt.waitAgentForkUnique(context.Background(), id, snapDir, port, forkUniqueParams{
+				Hostname: info.Name,
+				GuestIP:  "10.0.2.15",
+				GuestMAC: mac,
+			}, readyCh, exited, 5*time.Second); err != nil {
+				results[idx].err = err
+				return
+			}
+
+			// Verify persisted credentials authenticate Ping and old snapshot creds are rejected!
+			newCred, err := rt.agentCred(id)
+			if err != nil {
+				results[idx].err = err
+				return
+			}
+			if err := ping(context.Background(), port, newCred, 2*time.Second); err != nil {
+				results[idx].err = err
+				return
+			}
+			oldCred := &agentCred{key: snapHostPriv, agent: snapAgentPub}
+			if err := ping(context.Background(), port, oldCred, 2*time.Second); err == nil {
+				results[idx].err = errors.New("old snapshot credentials were not rejected after fork_init")
+				return
+			}
+			<-agentDone
+		}(i)
+	}
+	wg.Wait()
+
+	entSet := make(map[string]bool)
+	tokSet := make(map[string]bool)
+	hostSet := make(map[string]bool)
+	agentSet := make(map[string]bool)
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("fork %d failed: %v", i, res.err)
+		}
+		if len(res.entropy) != proto.ForkEntropySize*2 {
+			t.Fatalf("fork %d entropy hex len = %d", i, len(res.entropy))
+		}
+		if !entSet[res.entropy] {
+			entSet[res.entropy] = true
+		} else {
+			t.Fatalf("duplicate 64-byte CSPRNG entropy across forks!")
+		}
+		if !tokSet[res.token] {
+			tokSet[res.token] = true
+		} else {
+			t.Fatalf("duplicate auth token across forks!")
+		}
+		if !hostSet[res.newHost] {
+			hostSet[res.newHost] = true
+		} else {
+			t.Fatalf("duplicate rotated host key across forks!")
+		}
+		if !agentSet[res.newAgent] {
+			agentSet[res.newAgent] = true
+		} else {
+			t.Fatalf("duplicate rotated agent key across forks!")
+		}
+	}
+}

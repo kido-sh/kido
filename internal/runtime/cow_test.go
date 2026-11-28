@@ -143,3 +143,242 @@ func TestCowRejectsSymlinkAndBadHeaders(t *testing.T) {
 		t.Fatal("createCowOverlay accepted unaligned disk size")
 	}
 }
+
+func TestCow2CreateTombstoneAndMultiLayerFlatten(t *testing.T) {
+	dir := t.TempDir()
+	const numBlocks = 12
+	const diskSize = numBlocks * cowBlockSize
+
+	// Build raw base disk with distinct non-zero byte pattern per block.
+	baseData := make([]byte, diskSize)
+	for blk := range numBlocks {
+		fill := byte(0x10 + blk)
+		for i := range cowBlockSize {
+			baseData[blk*cowBlockSize+i] = fill
+		}
+	}
+	basePath := filepath.Join(dir, "base.img")
+	if err := os.WriteFile(basePath, baseData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err := sha256FileNoFollow(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build an 8-layer KIDOCOW2 chain (maximum allowed depth = 8).
+	parentSHA := baseSHA
+	layers := make([]string, cowMaxChainDepth)
+	setStateAndData := func(cowPath string, blk int64, state byte, data []byte) {
+		f, err := os.OpenFile(cowPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := readCow2Meta(f, st.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data != nil {
+			if _, err := f.WriteAt(data, meta.dataOffset+blk*cowBlockSize); err != nil {
+				t.Fatal(err)
+			}
+		}
+		byteIdx := cow2HeaderSize + blk/4
+		shift := uint((blk % 4) * 2)
+		var b [1]byte
+		if _, err := f.ReadAt(b[:], byteIdx); err != nil {
+			t.Fatal(err)
+		}
+		b[0] = (b[0] &^ (0x03 << shift)) | ((state & 0x03) << shift)
+		if _, err := f.WriteAt(b[:], byteIdx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := range cowMaxChainDepth {
+		lp := filepath.Join(dir, "layer-"+string(rune('0'+i))+".cow")
+		if err := createCow2Overlay(lp, diskSize, parentSHA); err != nil {
+			t.Fatalf("create layer %d: %v", i, err)
+		}
+		// Header must contain ONLY content-addressed SHA-256 parent reference, ZERO host paths!
+		hdrBytes, err := os.ReadFile(lp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(hdrBytes[:cow2HeaderSize], []byte(dir)) || bytes.Contains(hdrBytes[:cow2HeaderSize], []byte("base.img")) {
+			t.Fatalf("KIDOCOW2 header leaked host filesystem path")
+		}
+		// Layer i writes block i with 0x80+i.
+		setStateAndData(lp, int64(i), cow2StateAllocated, bytes.Repeat([]byte{byte(0x80 + i)}, cowBlockSize))
+		if i == cowMaxChainDepth-1 {
+			// Top layer discards (Tombstone 10) block 2 (written by layer 2) and block 10 (parent raw base).
+			setStateAndData(lp, 2, cow2StateTombstone, nil)
+			setStateAndData(lp, 10, cow2StateTombstone, nil)
+		}
+		parentSHA, err = sha256FileNoFollow(lp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layers[i] = lp
+	}
+
+	flatPath := filepath.Join(dir, "flat2.img")
+	if err := flattenCow2Chain(basePath, layers, flatPath); err != nil {
+		t.Fatalf("flattenCow2Chain(depth=8): %v", err)
+	}
+	got, err := os.ReadFile(flatPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != diskSize {
+		t.Fatalf("flattened size = %d, want %d", len(got), diskSize)
+	}
+
+	for blk := range numBlocks {
+		seg := got[blk*cowBlockSize : (blk+1)*cowBlockSize]
+		var want byte
+		switch {
+		case blk == 2 || blk == 10:
+			// Tombstoned blocks MUST return all zeros (zero parent resurrection!).
+			want = 0x00
+		case blk < cowMaxChainDepth:
+			want = byte(0x80 + blk)
+		default:
+			want = byte(0x10 + blk)
+		}
+		if !bytes.Equal(seg, bytes.Repeat([]byte{want}, cowBlockSize)) {
+			t.Fatalf("block %d first byte = 0x%02x, want 0x%02x", blk, seg[0], want)
+		}
+	}
+}
+
+func TestCow2AdversarialRejections(t *testing.T) {
+	dir := t.TempDir()
+	const diskSize = 5 * cowBlockSize // 5 blocks -> byte 1 has 3 unused trailing 2-bit slots
+	basePath := filepath.Join(dir, "base.img")
+	if err := os.WriteFile(basePath, bytes.Repeat([]byte{0x44}, diskSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err := sha256FileNoFollow(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(dir, "out.img")
+
+	// 1. Invalid 0b11 block state rejected.
+	invPath := filepath.Join(dir, "invalid11.cow")
+	if err := createCow2Overlay(invPath, diskSize, baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(invPath, os.O_RDWR, 0)
+	_, _ = f.WriteAt([]byte{0x03}, cow2HeaderSize) // block 0 = 11 (invalid)
+	f.Close()
+	if err := flattenCowOverlay(basePath, invPath, out); err == nil {
+		t.Fatal("expected invalid 0b11 block state to be rejected")
+	}
+
+	// 2. Non-zero unused trailing bits rejected.
+	trailPath := filepath.Join(dir, "trailing.cow")
+	if err := createCow2Overlay(trailPath, diskSize, baseSHA); err != nil {
+		t.Fatal(err)
+	}
+	f, _ = os.OpenFile(trailPath, os.O_RDWR, 0)
+	_, _ = f.WriteAt([]byte{0x04}, cow2HeaderSize+1) // bit 2 of byte 1 is unused (block 5)
+	f.Close()
+	if err := flattenCowOverlay(basePath, trailPath, out); err == nil {
+		t.Fatal("expected non-zero trailing state bits to be rejected")
+	}
+
+	// 3. Parent SHA-256 mismatch rejected.
+	var wrongSHA [32]byte
+	wrongSHA[0] = 0xFF
+	mismatchPath := filepath.Join(dir, "mismatch.cow")
+	if err := createCow2Overlay(mismatchPath, diskSize, wrongSHA); err != nil {
+		t.Fatal(err)
+	}
+	if err := flattenCowOverlay(basePath, mismatchPath, out); err == nil {
+		t.Fatal("expected parent SHA-256 mismatch to be rejected")
+	}
+
+	// 4. Depth > 8 rejected.
+	var nine []string
+	pSHA := baseSHA
+	for i := range cowMaxChainDepth + 1 {
+		lp := filepath.Join(dir, "d-"+string(rune('a'+i))+".cow")
+		if err := createCow2Overlay(lp, diskSize, pSHA); err != nil {
+			t.Fatal(err)
+		}
+		pSHA, err = sha256FileNoFollow(lp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nine = append(nine, lp)
+	}
+	if err := flattenCow2Chain(basePath, nine, out); err == nil {
+		t.Fatal("expected backing chain depth 9 (> 8) to be rejected")
+	}
+
+	// 5. Circular backing chain (same file repeated) rejected.
+	if err := flattenCow2Chain(basePath, []string{nine[0], nine[0]}, out); err == nil {
+		t.Fatal("expected circular backing chain to be rejected")
+	}
+
+	// 6. Symlink layer rejected with ELOOP.
+	sym := filepath.Join(dir, "sym.cow")
+	if err := os.Symlink(nine[0], sym); err != nil {
+		t.Fatal(err)
+	}
+	if err := flattenCowOverlay(basePath, sym, out); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("symlink cow2 err = %v, want ELOOP", err)
+	}
+}
+
+func TestDiskModeIsolationAndByteSizeParsing(t *testing.T) {
+	if got, err := ResolveDiskMode("", true); err != nil || got != DiskModeEphemeral {
+		t.Fatalf("ResolveDiskMode('', true) = %q, %v", got, err)
+	}
+	if got, err := ResolveDiskMode("auto", true); err != nil || got != DiskModeEphemeral {
+		t.Fatalf("ResolveDiskMode(auto, true) = %q, %v", got, err)
+	}
+	if got, err := ResolveDiskMode("auto", false); err != nil || got != DiskModePersistent {
+		t.Fatalf("ResolveDiskMode(auto, false) = %q, %v", got, err)
+	}
+	if got, err := ResolveDiskMode("ephemeral", false); err != nil || got != DiskModeEphemeral {
+		t.Fatalf("ResolveDiskMode(ephemeral, false) = %q, %v", got, err)
+	}
+	if _, err := ResolveDiskMode("bogus", false); err == nil {
+		t.Fatal("expected invalid disk mode to fail")
+	}
+
+	if got, err := NormalizeIsolation(""); err != nil || got != IsolationStandard {
+		t.Fatalf("NormalizeIsolation('') = %q, %v", got, err)
+	}
+	if got, err := NormalizeIsolation("strict"); err != nil || got != IsolationStrict {
+		t.Fatalf("NormalizeIsolation(strict) = %q, %v", got, err)
+	}
+	if _, err := NormalizeIsolation("paranoid"); err == nil {
+		t.Fatal("expected invalid isolation to fail")
+	}
+
+	if got, err := ParseByteSize("", DefaultDiskRAMBudgetBytes); err != nil || got != DefaultDiskRAMBudgetBytes {
+		t.Fatalf("ParseByteSize default = %d, %v", got, err)
+	}
+	if got, err := ParseByteSize("128M", 0); err != nil || got != 128<<20 {
+		t.Fatalf("ParseByteSize(128M) = %d, %v", got, err)
+	}
+	if got, err := ParseByteSize("2G", 0); err != nil || got != 2<<30 {
+		t.Fatalf("ParseByteSize(2G) = %d, %v", got, err)
+	}
+	if _, err := ParseByteSize("-5M", 0); err == nil {
+		t.Fatal("expected negative byte size to fail")
+	}
+	if _, err := ParseByteSize("999999999999T", 0); err == nil {
+		t.Fatal("expected overflowing byte size to fail")
+	}
+}

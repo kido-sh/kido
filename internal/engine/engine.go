@@ -23,19 +23,25 @@ type Mount struct {
 }
 
 type CreateOptions struct {
-	Name        string // optional; generated when empty
-	Image       string // local image name, e.g. "darwin" or "darwin:latest"
-	Ports       []PortMapping
-	CPUs        int // default 2
-	MemoryMB    int // default 1024
-	GPU         bool
-	GPUMemoryMB int
-	GPUWorker   string
-	GPUTrace    string
-	Labels      map[string]string
-	Mounts      []Mount
-	CopyMounts  bool   // copy directories in and back even where they could be mounted live
-	Network     string // "": user-mode NAT; "none": the guest reaches neither the host nor the outside
+	Name          string // optional; generated when empty
+	Image         string // local image name, e.g. "darwin" or "darwin:latest"
+	Ports         []PortMapping
+	CPUs          int // default 2
+	MemoryMB      int // default 1024
+	GPU           bool
+	GPUMemoryMB   int
+	GPUWorker     string
+	GPUTrace      string
+	Labels        map[string]string
+	Mounts        []Mount
+	CopyMounts    bool   // copy directories in and back even where they could be mounted live
+	Network       string // "": user-mode NAT; "none": the guest reaches neither the host nor the outside
+	AutoRemove    bool   // true when --rm is passed; routes --disk-mode=auto to ephemeral
+	DiskMode      string // auto, ephemeral, or persistent
+	DiskRAMBudget string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota     string // hard write quota for ephemeral MemCowDisk (default 2G)
+	Hugepages     bool   // opt-in MADV_HUGEPAGE (cold boot defaults enabled; fork defaults disabled)
+	Isolation     string // standard or strict
 }
 
 type ProcessSpec struct {

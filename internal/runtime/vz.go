@@ -521,8 +521,37 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 	parentDir := parent.Dir(r.Home)
 	return r.storeImage(target, &imageJSON{RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
 		cowPath := filepath.Join(dir, "disk.cow")
-		if _, err := os.Lstat(cowPath); err == nil {
-			if err := flattenCowOverlay(filepath.Join(dir, "base.img"), cowPath, filepath.Join(tmp, "disk.img")); err != nil {
+		if info.DiskMode == DiskModeEphemeral && info.Backend == backendKVM {
+			basePath := info.DiskBase
+			if basePath == "" {
+				basePath = filepath.Join(parentDir, "disk.img")
+			}
+			if info.State == engine.StateRunning {
+				promotedCow := filepath.Join(tmp, "promoted.cow")
+				if _, err := vmmControl(dir, "PROMOTE_DISK "+promotedCow, snapshotSaveTimeout); err != nil {
+					return fmt.Errorf("promote ephemeral disk: %w", err)
+				}
+				defer os.Remove(promotedCow)
+				layers := append(append([]string(nil), info.DiskLayers...), promotedCow)
+				if err := flattenCow2Chain(basePath, layers, filepath.Join(tmp, "disk.img")); err != nil {
+					return err
+				}
+			} else if err := cloneFile(basePath, filepath.Join(tmp, "disk.img")); err != nil {
+				return err
+			}
+		} else if _, err := os.Lstat(cowPath); err == nil {
+			basePath := filepath.Join(dir, "base.img")
+			if info.DiskBase != "" {
+				if _, berr := os.Lstat(basePath); errors.Is(berr, os.ErrNotExist) {
+					basePath = info.DiskBase
+				}
+			}
+			if len(info.DiskLayers) > 0 {
+				layers := append(append([]string(nil), info.DiskLayers...), cowPath)
+				if err := flattenCow2Chain(basePath, layers, filepath.Join(tmp, "disk.img")); err != nil {
+					return err
+				}
+			} else if err := flattenCowOverlay(basePath, cowPath, filepath.Join(tmp, "disk.img")); err != nil {
 				return err
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {

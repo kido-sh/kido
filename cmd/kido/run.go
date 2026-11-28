@@ -129,8 +129,13 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuTrace := fs.String("gpu-trace", "", "write a Perfetto/Chrome Trace JSON of GPU execution to PATH (requires --gpu)")
 	pull := fs.String("pull", "missing", `pull the image before running ("missing" or "never")`)
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
+	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
+	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
+	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 2G)")
+	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
+	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -178,7 +183,9 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 		}
 	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
-		GPUWorker: workerPath, GPUTrace: tracePath, Network: *network, CopyMounts: mounts.copyDirs}
+		GPUWorker: workerPath, GPUTrace: tracePath, Network: *network, CopyMounts: mounts.copyDirs,
+		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota,
+		Hugepages: *hugepages, Isolation: *isolation}
 	for _, s := range ports {
 		p, err := ctrPort(s)
 		if err != nil {

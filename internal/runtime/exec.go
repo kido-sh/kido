@@ -89,6 +89,21 @@ func ping(ctx context.Context, port int, cred *agentCred, timeout time.Duration)
 	return nil
 }
 
+// forkInit sends the mandatory post-fork uniqueness control frame (64-byte CSPRNG entropy,
+// fresh Ed25519 host public key, fresh 32-byte auth token, hostname/MAC/IP) over the sealed
+// channel and returns the agent's freshly rotated Ed25519 identity public key.
+func forkInit(ctx context.Context, port int, cred *agentCred, req proto.Request, timeout time.Duration) ([]byte, error) {
+	conn, _, resp, err := request(ctx, port, cred, req, timeout)
+	if err != nil {
+		return nil, err
+	}
+	conn.Close()
+	if !resp.OK {
+		return nil, fmt.Errorf("agent refused fork_init: %s", resp.Error)
+	}
+	return resp.NewAgentKey, nil
+}
+
 func shutdown(port int, cred *agentCred) error {
 	conn, _, resp, err := request(context.Background(), port, cred, proto.Request{Op: proto.OpShutdown}, 2*time.Second)
 	if err != nil {

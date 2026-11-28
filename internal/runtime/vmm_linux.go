@@ -142,6 +142,25 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 			os.RemoveAll(r.dir(info.ID))
 		}
 	}
+	diskMode, err := ResolveDiskMode(info.DiskMode, info.AutoRemove)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	info.DiskMode = diskMode
+	if diskMode == DiskModeEphemeral {
+		if err := requireRegularFile(backing); err != nil {
+			cleanup()
+			return nil, err
+		}
+		info.DiskBase = backing
+		if err := r.save(info); err != nil {
+			cleanup()
+			return nil, err
+		}
+		return info, nil
+	}
+
 	ok, err := tryReflink(backing, r.file(info.ID, "disk.img"))
 	if err != nil {
 		cleanup()
@@ -171,7 +190,12 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 			return r.vzPrepareDisk(info, backing)
 		}
 		diskSize := (bst.Size() / cowSectorSize) * cowSectorSize
-		if err := createCowOverlay(r.file(info.ID, "disk.cow"), diskSize); err != nil {
+		baseSHA, herr := sha256FileNoFollow(basePath)
+		if herr != nil {
+			cleanup()
+			return nil, herr
+		}
+		if err := createCow2Overlay(r.file(info.ID, "disk.cow"), diskSize, baseSHA); err != nil {
 			cleanup()
 			return nil, err
 		}
@@ -189,10 +213,31 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 		"--kernel", filepath.Join(imgDir, "kernel"),
 		"--initrd", filepath.Join(imgDir, "initrd.cpio"),
 	}
-	if cow {
-		args = append(args, "--disk-base", "base.img", "--disk", "disk.cow")
+	if info.DiskMode == DiskModeEphemeral {
+		base := info.DiskBase
+		if base == "" {
+			base = filepath.Join(imgDir, "disk.img")
+		}
+		args = append(args, "--disk-mode", DiskModeEphemeral, "--disk-base", base)
+		for _, layer := range info.DiskLayers {
+			args = append(args, "--disk-layer", layer)
+		}
+		if info.DiskRAMBudget != "" {
+			args = append(args, "--disk-ram-budget", info.DiskRAMBudget)
+		}
+		if info.DiskQuota != "" {
+			args = append(args, "--disk-quota", info.DiskQuota)
+		}
+	} else if cow {
+		args = append(args, "--disk-mode", DiskModePersistent, "--disk-base", "base.img", "--disk", "disk.cow")
+		for _, layer := range info.DiskLayers {
+			args = append(args, "--disk-layer", layer)
+		}
 	} else {
 		args = append(args, "--disk", "disk.img")
+	}
+	if info.Isolation != "" && info.Isolation != IsolationStandard {
+		args = append(args, "--isolation", info.Isolation)
 	}
 	args = append(args,
 		"--cmdline-file", "boot-args",

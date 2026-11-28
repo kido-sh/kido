@@ -38,8 +38,8 @@ SIGN_DEP      := sign
 KIDO_ENV      := GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
-BINARIES      := kido kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-agent $(OUT)/kido-vmm
+BINARIES      := kido kido-d kido-agent kido-vmm
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
 ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 BINARIES      += kido-probe
 BUILD_TARGETS += $(OUT)/kido-probe
@@ -93,6 +93,9 @@ $(OUT)/.version: FORCE
 
 $(OUT)/kido: $(GO_SOURCES) $(OUT)/.version
 	$(KIDO_ENV) $(GOBUILD) -o $@ ./cmd/kido
+
+$(OUT)/kido-d: $(GO_SOURCES) $(OUT)/.version
+	$(KIDO_ENV) $(GOBUILD) -o $@ ./cmd/kido-d
 
 ifeq ($(HAVE_AGENT),)
 $(OUT)/kido-agent:
@@ -149,6 +152,7 @@ ifeq ($(HAVE_VMM),yes)
 	install -m 0755 $(OUT)/kido-vmm $(DIST_ROOT)/libexec/kido/kido-vmm
 endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
+	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
 	@for h in kido-vk-worker kido-probe; do \
 	  if [ -f "$(OUT)/$$h" ]; then install -m 0755 "$(OUT)/$$h" "$(DIST_ROOT)/libexec/kido/$$h"; fi; \
 	done
@@ -182,6 +186,7 @@ ifeq ($(HAVE_VMM),yes)
 	install -m 0755 $(OUT)/kido-vmm $(LIBEXECDIR)/kido-vmm
 endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
+	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
 	@for h in kido-vk-worker kido-probe; do \
 	  if [ -f "$(OUT)/$$h" ]; then echo "install -m 0755 $(OUT)/$$h $(LIBEXECDIR)/$$h"; \
 	    install -m 0755 "$(OUT)/$$h" "$(LIBEXECDIR)/$$h"; fi; \
@@ -191,7 +196,7 @@ endif
 	install -m 0644 LICENSE $(DOCDIR)/LICENSE
 
 uninstall:
-	rm -f $(BINDIR)/kido $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
+	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
 	-rmdir $(LIBEXECDIR) $(DOCDIR) 2>/dev/null
 
 ifeq ($(TARGET_OS),darwin)

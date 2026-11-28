@@ -46,6 +46,6 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
 	return cloneFile(rawSrc, filepath.Join(dstDir, "disk.img"))
 }
 
-func (r *Runtime) kvmRestore(_ context.Context, _ *Info, _ *Snapshot, _ string) error {
+func (r *Runtime) kvmRestore(_ context.Context, _ *Info, _ *Snapshot, _ string, _ ForkOptions) error {
 	return errors.New("kvm snapshots can only be restored on ARM64 Linux")
 }

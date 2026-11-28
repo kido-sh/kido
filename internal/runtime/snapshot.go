@@ -71,9 +71,16 @@ type SnapshotOptions struct {
 
 // ForkOptions controls Fork.
 type ForkOptions struct {
-	Name    string
-	Ports   []engine.PortMapping
-	Network string
+	Name          string
+	Ports         []engine.PortMapping
+	Network       string
+	AutoRemove    bool   // --rm: routes --disk-mode=auto deterministically to ephemeral
+	NoDaemon      bool   // --no-daemon: Mode A cold-process kido-vmm --restore
+	DiskMode      string // auto, ephemeral, or persistent
+	DiskRAMBudget string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota     string // hard write quota for ephemeral MemCowDisk (default 2G)
+	Hugepages     bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
+	Isolation     string // standard or strict
 }
 
 func (r *Runtime) snapshotsDir() string           { return filepath.Join(r.Home, "snapshots") }
@@ -399,13 +406,35 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 
 	// Snapshot root disk.
 	diskFormat := "raw"
+	promotedCow := filepath.Join(tmpDir, "disk.cow")
 	cowPath := filepath.Join(srcDir, "disk.cow")
-	if st, err := os.Lstat(cowPath); err == nil {
+	if info.DiskMode == DiskModeEphemeral && info.Backend == backendKVM {
+		// kido-vmm's SNAPSHOT command already promoted MemCowDisk dirty blocks into tmpDir/disk.cow.
+		if err := requireRegularFile(promotedCow); err != nil {
+			return nil, fmt.Errorf("snapshot promoted ephemeral disk: %w", err)
+		}
+		diskFormat = "cow"
+		basePath := info.DiskBase
+		if basePath == "" {
+			basePath = filepath.Join(srcDir, "base.img")
+		}
+		if err := requireRegularFile(basePath); err != nil {
+			return nil, fmt.Errorf("snapshot ephemeral base disk: %w", err)
+		}
+		if err := hardlinkOrClone(basePath, filepath.Join(tmpDir, "base.img")); err != nil {
+			return nil, fmt.Errorf("snapshot ephemeral base disk: %w", err)
+		}
+	} else if st, err := os.Lstat(cowPath); err == nil {
 		if !st.Mode().IsRegular() {
 			return nil, fmt.Errorf("container %s: disk.cow is not a regular file", info.Name)
 		}
 		diskFormat = "cow"
 		basePath := filepath.Join(srcDir, "base.img")
+		if info.DiskBase != "" {
+			if _, berr := os.Lstat(basePath); errors.Is(berr, os.ErrNotExist) {
+				basePath = info.DiskBase
+			}
+		}
 		if err := requireRegularFile(basePath); err != nil {
 			return nil, fmt.Errorf("snapshot base disk: %w", err)
 		}
@@ -683,6 +712,20 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 	if err != nil {
 		return nil, err
 	}
+	diskMode, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove)
+	if err != nil {
+		return nil, err
+	}
+	isolation, err := NormalizeIsolation(opts.Isolation)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
+		return nil, fmt.Errorf("--disk-ram-budget: %w", err)
+	}
+	if _, err := ParseByteSize(opts.DiskQuota, DefaultDiskQuotaBytes); err != nil {
+		return nil, fmt.Errorf("--disk-quota: %w", err)
+	}
 
 	var (
 		snap     *Snapshot
@@ -780,6 +823,12 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 		info.Labels = labels
 		info.Backend = snap.Backend
 		info.Detached = true
+		info.AutoRemove = opts.AutoRemove
+		info.DiskMode = diskMode
+		info.DiskRAMBudget = opts.DiskRAMBudget
+		info.DiskQuota = opts.DiskQuota
+		info.Hugepages = opts.Hugepages
+		info.Isolation = isolation
 		if info.Backend != backendVZ || info.Network == "" {
 			return nil
 		}
@@ -803,10 +852,62 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 		}
 	}
 
-	// Clone root disk and any extra disks into the new container directory.
-	if err := forkDiskFromSnapshot(snap, snapDir, dstDir); err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("clone root disk: %w", err)
+	// Prepare root disk:
+	// - Ephemeral KVM mode: zero filesystem disk copy; MemCowDisk layers directly in RAM over RO base.
+	// - Persistent mode: FICLONE reflink or KIDOCOW2 multi-layer overlay.
+	if snap.Backend == backendKVM && diskMode == DiskModeEphemeral {
+		if snap.DiskFormat == "cow" {
+			baseSrc := filepath.Join(snapDir, "base.img")
+			cowSrc := filepath.Join(snapDir, "disk.cow")
+			if err := requireRegularFile(baseSrc); err != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("ephemeral fork base disk: %w", err)
+			}
+			if err := requireRegularFile(cowSrc); err != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("ephemeral fork parent overlay: %w", err)
+			}
+			if ephemDir != "" {
+				// Live-container ephemeral fork: ephemDir is removed after Fork returns,
+				// so retain hardlinks inside dstDir so base/layer stay accessible for mid-run promote.
+				dstBase := filepath.Join(dstDir, "base.img")
+				dstLayer := filepath.Join(dstDir, "parent.cow")
+				if err := hardlinkOrClone(baseSrc, dstBase); err != nil {
+					cleanupOnErr()
+					return nil, fmt.Errorf("link ephemeral base disk: %w", err)
+				}
+				if err := hardlinkOrClone(cowSrc, dstLayer); err != nil {
+					cleanupOnErr()
+					return nil, fmt.Errorf("link ephemeral parent layer: %w", err)
+				}
+				info.DiskBase = dstBase
+				info.DiskLayers = []string{dstLayer}
+			} else {
+				info.DiskBase = baseSrc
+				info.DiskLayers = []string{cowSrc}
+			}
+		} else {
+			rawSrc := filepath.Join(snapDir, "disk.img")
+			if err := requireRegularFile(rawSrc); err != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("ephemeral fork raw disk: %w", err)
+			}
+			if ephemDir != "" {
+				dstBase := filepath.Join(dstDir, "base.img")
+				if err := hardlinkOrClone(rawSrc, dstBase); err != nil {
+					cleanupOnErr()
+					return nil, fmt.Errorf("link ephemeral raw disk: %w", err)
+				}
+				info.DiskBase = dstBase
+			} else {
+				info.DiskBase = rawSrc
+			}
+		}
+	} else {
+		if err := forkDiskFromSnapshot(snap, snapDir, dstDir); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("clone root disk: %w", err)
+		}
 	}
 	var dstExtras []SnapshotDisk
 	if len(snap.ExtraDisks) > 0 {
@@ -835,21 +936,23 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 	}
 	info.ExtraDisks = dstExtras
 
-	// Copy pinned agent credentials (0600).
-	if err := copyRegularFile0600(filepath.Join(snapDir, "key"), filepath.Join(dstDir, "key"), ed25519.SeedSize); err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("copy host key: %w", err)
-	}
-	if err := copyRegularFile0600(filepath.Join(snapDir, "agent.pub"), filepath.Join(dstDir, "agent.pub"), ed25519.PublicKeySize); err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("copy agent identity: %w", err)
+	if snap.Backend == backendVZ {
+		// VZ copies pinned agent credentials (0600) before restore.
+		if err := copyRegularFile0600(filepath.Join(snapDir, "key"), filepath.Join(dstDir, "key"), ed25519.SeedSize); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("copy host key: %w", err)
+		}
+		if err := copyRegularFile0600(filepath.Join(snapDir, "agent.pub"), filepath.Join(dstDir, "agent.pub"), ed25519.PublicKeySize); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("copy agent identity: %w", err)
+		}
 	}
 
 	switch snap.Backend {
 	case backendVZ:
 		err = r.vzRestore(ctx, info, snap, snapDir)
 	case backendKVM:
-		err = r.kvmRestore(ctx, info, snap, snapDir)
+		err = r.kvmRestore(ctx, info, snap, snapDir, opts)
 	}
 	if err != nil {
 		cleanupOnErr()

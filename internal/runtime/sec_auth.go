@@ -2,14 +2,19 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kido-sh/kido/internal/proto"
@@ -111,9 +116,204 @@ func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exi
 	return writeFileAtomic(r.file(id, "agent.pub"), cred.agent)
 }
 
+// waitReadyPipe blocks until kido-vmm writes "READY\n" (or "ERR ...\n") to its --ready-fd pipe,
+// avoiding polling sleep backoff on the hot fork path.
+func waitReadyPipe(ctx context.Context, r *os.File, exited <-chan struct{}, timeout time.Duration) error {
+	ch := make(chan error, 1)
+	go func() {
+		line, err := bufio.NewReader(io.LimitReader(r, 4096)).ReadString('\n')
+		r.Close()
+		line = strings.TrimSpace(line)
+		if line == "READY" || line == "CLAIMED ok" {
+			ch <- nil
+			return
+		}
+		if msg, ok := strings.CutPrefix(line, "ERR "); ok {
+			ch <- errors.New(Sanitize(msg))
+			return
+		}
+		if err != nil {
+			ch <- err
+			return
+		}
+		ch <- fmt.Errorf("unexpected VMM readiness signal %q", Sanitize(line))
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-ch:
+		return err
+	case <-exited:
+		r.Close()
+		return errors.New("the VM exited before signaling readiness")
+	case <-ctx.Done():
+		r.Close()
+		return ctx.Err()
+	case <-timer.C:
+		r.Close()
+		return fmt.Errorf("VMM did not signal readiness within %s", timeout)
+	}
+}
+
+func readSnapshotCreds(snapDir string) (*agentCred, error) {
+	keyFile, err := openNoFollowReadOnly(filepath.Join(snapDir, "key"))
+	if err != nil {
+		return nil, fmt.Errorf("open snapshot key: %w", err)
+	}
+	defer keyFile.Close()
+	seed, err := io.ReadAll(io.LimitReader(keyFile, ed25519.SeedSize+1))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("snapshot has malformed key file")
+	}
+	pubFile, err := openNoFollowReadOnly(filepath.Join(snapDir, "agent.pub"))
+	if err != nil {
+		return nil, fmt.Errorf("open snapshot agent.pub: %w", err)
+	}
+	defer pubFile.Close()
+	pub, err := io.ReadAll(io.LimitReader(pubFile, ed25519.PublicKeySize+1))
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return nil, errors.New("snapshot has malformed agent.pub file")
+	}
+	return &agentCred{key: ed25519.NewKeyFromSeed(seed), agent: ed25519.PublicKey(pub)}, nil
+}
+
+// forkUniqueParams describes the mandatory per-fork uniqueness material injected via OpForkInit.
+type forkUniqueParams struct {
+	Hostname string
+	GuestIP  string
+	GuestMAC string
+}
+
+// checkVMAlive can be overridden in unit tests that exercise waitAgentForkUnique without spawning kido-vmm.
+var checkVMAlive = processAlive
+
+// waitAgentForkUnique waits for VMM readiness (event-driven via readyCh when available), then
+// executes the mandatory OpForkInit control frame over the sealed channel to inject 64 bytes of
+// fresh host CSPRNG entropy into guest /dev/random, rotate host and agent Ed25519 keys, rotate
+// the per-VM auth token, and set hostname/MAC/IP before persisting the new unique credentials.
+func (r *Runtime) waitAgentForkUnique(
+	ctx context.Context,
+	id string,
+	snapDir string,
+	port int,
+	params forkUniqueParams,
+	readyCh <-chan error,
+	exited <-chan struct{},
+	timeout time.Duration,
+) error {
+	snapCred, err := readSnapshotCreds(snapDir)
+	if err != nil {
+		return err
+	}
+	info, err := r.load(id)
+	if err != nil {
+		return err
+	}
+
+	if readyCh != nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case err := <-readyCh:
+			if err != nil {
+				return err
+			}
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return fmt.Errorf("VMM did not become ready within %s", timeout)
+		}
+	} else {
+		if err := waitListenerFast(ctx, info.PID, port, exited, timeout); err != nil {
+			return err
+		}
+	}
+
+	// Generate fresh per-VM uniqueness material before contacting the guest.
+	entropy := make([]byte, proto.ForkEntropySize)
+	if _, err := rand.Read(entropy); err != nil {
+		return fmt.Errorf("generate fork entropy: %w", err)
+	}
+	defer clear(entropy)
+
+	authToken := make([]byte, proto.ForkTokenSize)
+	if _, err := rand.Read(authToken); err != nil {
+		return fmt.Errorf("generate fork auth token: %w", err)
+	}
+	defer clear(authToken)
+
+	newPub, newPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate fork host key: %w", err)
+	}
+
+	req := proto.Request{
+		Op:         proto.OpForkInit,
+		Entropy:    entropy,
+		NewHostKey: newPub,
+		AuthToken:  authToken,
+		Hostname:   params.Hostname,
+		GuestIP:    params.GuestIP,
+		GuestMAC:   params.GuestMAC,
+	}
+
+	deadline := time.Now().Add(timeout)
+	backoff := 200 * time.Microsecond
+	var last error
+	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		newAgentKey, ferr := forkInit(ctx, port, snapCred, req, 500*time.Millisecond)
+		if ferr == nil {
+			if len(newAgentKey) != ed25519.PublicKeySize {
+				return errors.New("fork_init returned malformed agent identity key")
+			}
+			if bytes.Equal(newAgentKey, snapCred.agent) {
+				return errors.New("fork_init failed to rotate guest agent identity key")
+			}
+			if !checkVMAlive(info.PID, info.PIDStart) {
+				return errors.New("the VM process exited during restore")
+			}
+			if err := writeFileAtomic(r.file(id, "key"), newPriv.Seed()); err != nil {
+				return fmt.Errorf("persist rotated fork host key: %w", err)
+			}
+			if err := writeFileAtomic(r.file(id, "agent.pub"), newAgentKey); err != nil {
+				return fmt.Errorf("persist rotated fork agent identity: %w", err)
+			}
+			return nil
+		}
+		last = ferr
+		select {
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Millisecond {
+			backoff *= 2
+			if backoff > 2*time.Millisecond {
+				backoff = 2 * time.Millisecond
+			}
+		}
+	}
+	return fmt.Errorf("restored guest agent did not complete fork_init within %s (last error: %v)", timeout, last)
+}
+
 // waitAgentPinned polls the restored agent of a forked container using its already-pinned
-// host key and agent public key, with low-latency initial polling for fast fork readiness.
+// host key and agent public key, with low-latency event readiness when readyCh is provided.
 func (r *Runtime) waitAgentPinned(ctx context.Context, id string, port int, exited <-chan struct{}, timeout time.Duration) error {
+	return r.waitAgentPinnedWithReady(ctx, id, port, nil, exited, timeout)
+}
+
+func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port int, readyCh <-chan error, exited <-chan struct{}, timeout time.Duration) error {
 	cred, err := r.agentCred(id)
 	if err != nil {
 		return err
@@ -122,11 +322,28 @@ func (r *Runtime) waitAgentPinned(ctx context.Context, id string, port int, exit
 	if err != nil {
 		return err
 	}
-	if err := waitListenerFast(ctx, info.PID, port, exited, timeout); err != nil {
-		return err
+	if readyCh != nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case err := <-readyCh:
+			if err != nil {
+				return err
+			}
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return fmt.Errorf("VMM did not become ready within %s", timeout)
+		}
+	} else {
+		if err := waitListenerFast(ctx, info.PID, port, exited, timeout); err != nil {
+			return err
+		}
 	}
 	deadline := time.Now().Add(timeout)
-	start := time.Now()
+	backoff := 200 * time.Microsecond
 	var last error
 	for time.Now().Before(deadline) {
 		select {
@@ -137,21 +354,23 @@ func (r *Runtime) waitAgentPinned(ctx context.Context, id string, port int, exit
 		default:
 		}
 		if last = ping(ctx, port, cred, 500*time.Millisecond); last == nil {
-			if !processAlive(info.PID, info.PIDStart) {
+			if !checkVMAlive(info.PID, info.PIDStart) {
 				return errors.New("the VM process exited during restore")
 			}
 			return nil
-		}
-		delay := 2 * time.Millisecond
-		if time.Since(start) > 200*time.Millisecond {
-			delay = 10 * time.Millisecond
 		}
 		select {
 		case <-exited:
 			return errors.New("the VM exited during restore")
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(delay):
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Millisecond {
+			backoff *= 2
+			if backoff > 2*time.Millisecond {
+				backoff = 2 * time.Millisecond
+			}
 		}
 	}
 	return fmt.Errorf("restored guest agent did not answer within %s (last error: %v)", timeout, last)

@@ -180,3 +180,57 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 		t.Fatalf("expected drop-in manifest to satisfy gpuSupported, got %v", err)
 	}
 }
+
+func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
+	info := &Info{
+		ID:            "a1b2c3d4e5f6",
+		CPUs:          4,
+		MemoryMB:      1024,
+		Network:       NetworkNone,
+		DiskMode:      DiskModeEphemeral,
+		DiskBase:      "/snap/base.img",
+		DiskLayers:    []string{"/snap/disk.cow"},
+		DiskRAMBudget: "64M",
+		DiskQuota:     "512M",
+		Hugepages:     true,
+		Isolation:     IsolationStrict,
+	}
+	args := kvmRestoreArgs(info, "/var/lib/kido/snapshots/warm", "02:dc:72:a1:b2:c3", 41234, []int{4, 5, 6, 7}, nil, false, 3)
+	for _, want := range []string{
+		"--restore", "/var/lib/kido/snapshots/warm",
+		"--disk-mode", "ephemeral",
+		"--disk-base", "/snap/base.img",
+		"--disk-layer", "/snap/disk.cow",
+		"--disk-ram-budget", "64M",
+		"--disk-quota", "512M",
+		"--ready-fd", "3",
+		"--mac", "02:dc:72:a1:b2:c3",
+		"--hugepages",
+		"--isolation", "strict",
+		"--restrict",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("kvmRestoreArgs(ephemeral) missing %q in %v", want, args)
+		}
+	}
+
+	persistInfo := &Info{
+		ID:        "a1b2c3d4e5f6",
+		CPUs:      2,
+		MemoryMB:  512,
+		DiskMode:  DiskModePersistent,
+		Isolation: IsolationStandard,
+	}
+	pArgs := kvmRestoreArgs(persistInfo, "/var/lib/kido/snapshots/warm", "02:dc:72:a1:b2:c3", 41235, nil, nil, true, 3)
+	for _, want := range []string{"--restore", "/var/lib/kido/snapshots/warm", "--disk-mode", "persistent", "--disk-base", "base.img", "--disk", "disk.cow", "--ready-fd", "3"} {
+		if !slices.Contains(pArgs, want) {
+			t.Errorf("kvmRestoreArgs(persistent cow) missing %q in %v", want, pArgs)
+		}
+	}
+	if slices.Contains(pArgs, "--hugepages") {
+		t.Errorf("kvmRestoreArgs should default to MADV_NOHUGEPAGE (no --hugepages): %v", pArgs)
+	}
+	if slices.Contains(pArgs, "--isolation") {
+		t.Errorf("kvmRestoreArgs should omit default standard isolation: %v", pArgs)
+	}
+}

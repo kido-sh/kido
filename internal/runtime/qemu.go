@@ -142,6 +142,20 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err := mount.Check(opts.Mounts); err != nil {
 		return nil, err
 	}
+	diskMode, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove)
+	if err != nil {
+		return nil, err
+	}
+	isolation, err := NormalizeIsolation(opts.Isolation)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
+		return nil, fmt.Errorf("--disk-ram-budget: %w", err)
+	}
+	if _, err := ParseByteSize(opts.DiskQuota, DefaultDiskQuotaBytes); err != nil {
+		return nil, fmt.Errorf("--disk-quota: %w", err)
+	}
 
 	info, err := r.allocate(opts.Name, func(info *Info) error {
 		info.Image = ref.String()
@@ -156,6 +170,12 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.GPUTrace = opts.GPUTrace
 		info.Labels = opts.Labels
 		info.Backend = r.Backend
+		info.AutoRemove = opts.AutoRemove
+		info.DiskMode = diskMode
+		info.DiskRAMBudget = opts.DiskRAMBudget
+		info.DiskQuota = opts.DiskQuota
+		info.Hugepages = opts.Hugepages
+		info.Isolation = isolation
 		if info.Backend != backendVZ || info.Network == "" {
 			return nil
 		}
