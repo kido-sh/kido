@@ -7,9 +7,8 @@
 #include "../../vmm/kmtl_proto.h"
 #include "../../vmm/kmtl_shm.h"
 #include "msl2glsl.h"
-#ifdef KIDO_HAVE_AIR2SPV
-#include "air2spv.h"
-#include "metallib.h"
+#ifdef KIDO_HAVE_AIR2
+#include "air2_bridge.h"
 #endif
 
 #include <errno.h>
@@ -235,7 +234,7 @@ typedef struct {
   uint64_t next_handle;
   char self_exe[4096];
   char glslang_path[4096];
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
   int air_sb_fd;
   pid_t air_sb_pid;
 #endif
@@ -295,6 +294,8 @@ typedef struct {
   bool has_storage_16bit;
   bool has_storage_8bit;
   bool has_int64;
+  bool has_coop_matrix_fp16_8x8;
+  bool has_coop_matrix_fp32_8x8;
   bool logged_buf_mode;
   bool logged_dmabuf_fallback;
   PFN_vkGetMemoryFdPropertiesKHR pfn_get_mem_fd_props;
@@ -497,6 +498,7 @@ static bool vk_init(worker_t *w) {
   bool has_ext_pci = false;
   bool has_ext_drm = false;
   bool has_ext_bf16 = false;
+  bool has_ext_coop_mat = false;
   if (exts && ext_count > 0) {
     vkEnumerateDeviceExtensionProperties(w->phys_dev, NULL, &ext_count, exts);
     for (uint32_t i = 0; i < ext_count; i++) {
@@ -508,10 +510,14 @@ static bool vk_init(worker_t *w) {
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
       if (strcmp(exts[i].extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0) has_ext_bf16 = true;
 #endif
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) has_ext_coop_mat = true;
+#endif
     }
   }
   free(exts);
   (void)has_ext_bf16;
+  (void)has_ext_coop_mat;
 
   VkPhysicalDeviceSubgroupProperties sg_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
@@ -525,6 +531,11 @@ static bool vk_init(worker_t *w) {
   VkPhysicalDeviceDrmPropertiesEXT drm_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
   };
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+  VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+  };
+#endif
   void *props_chain = &sg_props;
   if (has_ext_host_ptr) {
     host_mem_props.pNext = props_chain;
@@ -538,6 +549,12 @@ static bool vk_init(worker_t *w) {
     drm_props.pNext = props_chain;
     props_chain = &drm_props;
   }
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+  if (has_ext_coop_mat) {
+    coop_props.pNext = props_chain;
+    props_chain = &coop_props;
+  }
+#endif
   VkPhysicalDeviceProperties2 props2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
       .pNext = props_chain,
@@ -579,16 +596,28 @@ static bool vk_init(worker_t *w) {
     }
   }
 
+  void *feat12_avail_next = NULL;
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
   VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
   };
+  if (has_ext_bf16) {
+    bf16_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &bf16_avail;
+  }
+#endif
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+  };
+  if (has_ext_coop_mat) {
+    coop_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &coop_avail;
+  }
 #endif
   VkPhysicalDeviceVulkan12Features feat12_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
-      .pNext = has_ext_bf16 ? &bf16_avail : NULL,
-#endif
+      .pNext = feat12_avail_next,
   };
   VkPhysicalDeviceVulkan11Features feat11_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -599,6 +628,64 @@ static bool vk_init(worker_t *w) {
       .pNext = &feat11_avail,
   };
   vkGetPhysicalDeviceFeatures2(w->phys_dev, &feat2_avail);
+
+  w->has_fp16 = feat12_avail.shaderFloat16 && feat11_avail.storageBuffer16BitAccess;
+  w->has_int16 = feat2_avail.features.shaderInt16 != VK_FALSE;
+  w->has_int8 = feat12_avail.shaderInt8 != VK_FALSE;
+  w->has_storage_16bit = feat11_avail.storageBuffer16BitAccess != VK_FALSE;
+  w->has_storage_8bit = feat12_avail.storageBuffer8BitAccess != VK_FALSE;
+  w->has_int64 = feat2_avail.features.shaderInt64 != VK_FALSE;
+
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+  if (has_ext_coop_mat && coop_avail.cooperativeMatrix &&
+      (coop_props.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+      feat12_avail.vulkanMemoryModel && feat12_avail.vulkanMemoryModelDeviceScope) {
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR pfn_coop =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+            w->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (pfn_coop) {
+      uint32_t cm_count = 0;
+      if (pfn_coop(w->phys_dev, &cm_count, NULL) == VK_SUCCESS && cm_count > 0) {
+        VkCooperativeMatrixPropertiesKHR *cm_props = calloc(cm_count, sizeof(*cm_props));
+        if (cm_props) {
+          for (uint32_t i = 0; i < cm_count; i++) {
+            cm_props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+          }
+          VkResult cmr = pfn_coop(w->phys_dev, &cm_count, cm_props);
+          if (cmr == VK_SUCCESS || cmr == VK_INCOMPLETE) {
+            bool fp16_f16 = false;
+            bool fp16_f32 = false;
+            bool fp32_f32 = false;
+            for (uint32_t i = 0; i < cm_count; i++) {
+              const VkCooperativeMatrixPropertiesKHR *m = &cm_props[i];
+              if (m->scope != VK_SCOPE_SUBGROUP_KHR || m->saturatingAccumulation) continue;
+              if (m->MSize != 8u || m->NSize != 8u || m->KSize != 8u) continue;
+              if (m->AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                  m->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                  m->CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                  m->ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR) {
+                fp16_f16 = true;
+              } else if (m->AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                         m->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                         m->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                         m->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                fp16_f32 = true;
+              } else if (m->AType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                         m->BType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                         m->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                         m->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                fp32_f32 = true;
+              }
+            }
+            w->has_coop_matrix_fp16_8x8 = w->has_fp16 && fp16_f16 && fp16_f32;
+            w->has_coop_matrix_fp32_8x8 = fp32_f32;
+          }
+          free(cm_props);
+        }
+      }
+    }
+  }
+#endif
 
   const char *enabled_exts[8];
   uint32_t enabled_ext_count = 0;
@@ -612,6 +699,7 @@ static bool vk_init(worker_t *w) {
     w->has_host_ptr_ext = true;
   }
 
+  void *feat12_en_next = NULL;
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
   VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16_en = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
@@ -619,18 +707,32 @@ static bool vk_init(worker_t *w) {
   if (has_ext_bf16 && bf16_avail.shaderBFloat16Type) {
     enabled_exts[enabled_ext_count++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
     bf16_en.shaderBFloat16Type = VK_TRUE;
+    bf16_en.pNext = feat12_en_next;
+    feat12_en_next = &bf16_en;
     w->has_bf16 = true;
   }
 #endif
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+  };
+  if (w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8) {
+    enabled_exts[enabled_ext_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    coop_en.cooperativeMatrix = VK_TRUE;
+    coop_en.pNext = feat12_en_next;
+    feat12_en_next = &coop_en;
+  }
+#endif
 
+  bool enable_vk_mem_model = w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8;
   VkPhysicalDeviceVulkan12Features feat12_en = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
-      .pNext = w->has_bf16 ? &bf16_en : NULL,
-#endif
+      .pNext = feat12_en_next,
       .shaderFloat16 = feat12_avail.shaderFloat16,
       .shaderInt8 = feat12_avail.shaderInt8,
       .storageBuffer8BitAccess = feat12_avail.storageBuffer8BitAccess,
+      .vulkanMemoryModel = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
+      .vulkanMemoryModelDeviceScope = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
   };
   VkPhysicalDeviceVulkan11Features feat11_en = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -642,12 +744,6 @@ static bool vk_init(worker_t *w) {
       .shaderInt16 = feat2_avail.features.shaderInt16,
       .shaderInt64 = feat2_avail.features.shaderInt64,
   };
-  w->has_fp16 = feat12_avail.shaderFloat16 && feat11_avail.storageBuffer16BitAccess;
-  w->has_int16 = feat2_avail.features.shaderInt16 != VK_FALSE;
-  w->has_int8 = feat12_avail.shaderInt8 != VK_FALSE;
-  w->has_storage_16bit = feat11_avail.storageBuffer16BitAccess != VK_FALSE;
-  w->has_storage_8bit = feat12_avail.storageBuffer8BitAccess != VK_FALSE;
-  w->has_int64 = feat2_avail.features.shaderInt64 != VK_FALSE;
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo qci = {
@@ -824,8 +920,9 @@ static bool vk_init(worker_t *w) {
                           : (w->buf_tier == KMTL_BUF_TIER_HOST_PTR) ? "host_ptr"
                                                                     : "staging";
   fprintf(stderr,
-          "kido-vk-worker: GPU=%s (subgroup=%u fp16=%d bf16=%d tier=%s dma_coherent=%d vmm_coherent=%d timestamps=%d slots=%u pad=%llu)\n",
-          w->props.deviceName, w->subgroup_size, w->has_fp16 ? 1 : 0, w->has_bf16 ? 1 : 0, tier_name,
+          "kido-vk-worker: GPU=%s (subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d tier=%s dma_coherent=%d vmm_coherent=%d timestamps=%d slots=%u pad=%llu)\n",
+          w->props.deviceName, w->subgroup_size, w->has_fp16 ? 1 : 0, w->has_bf16 ? 1 : 0,
+          w->has_coop_matrix_fp16_8x8 ? 1 : 0, w->has_coop_matrix_fp32_8x8 ? 1 : 0, tier_name,
           w->dma_coherent ? 1 : 0, w->vmm_dma_coherent ? 1 : 0, w->has_timestamps ? 1 : 0,
           KMTL_MAX_INFLIGHT_CMDS, (unsigned long long)w->buf_extra_pad);
   return true;
@@ -1598,7 +1695,7 @@ static void close_fds_from(int min_fd) {
   }
 }
 
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
 static void resolve_self_exe(char *out, size_t out_cap) {
   out[0] = '\0';
   ssize_t n = readlink("/proc/self/exe", out, out_cap - 1);
@@ -1610,7 +1707,7 @@ static void resolve_self_exe(char *out, size_t out_cap) {
 }
 
 typedef struct {
-  air2spv_caps_t caps;
+  air2_target_caps_t caps;
   uint32_t mlib_len;
   uint32_t name_len;
 } air_sb_req_t;
@@ -1723,7 +1820,7 @@ static bool air_sandbox_ensure_started(worker_t *w, char *err_buf, size_t err_ca
     }
     if (fcntl(3, F_SETFD, 0) < 0) _exit(126);
     close_fds_from(4);
-    struct rlimit rl_as = {1024ULL << 20, 1024ULL << 20};
+    struct rlimit rl_as = {2048ULL << 20, 2048ULL << 20};
     struct rlimit rl_fsize = {0, 0};
     setrlimit(RLIMIT_AS, &rl_as);
     setrlimit(RLIMIT_FSIZE, &rl_fsize);
@@ -1741,13 +1838,13 @@ static bool compile_metallib_sandboxed(worker_t *w,
                                        const uint8_t *mlib,
                                        size_t mlib_len,
                                        const char *fn_name,
-                                       const air2spv_caps_t *caps,
-                                       air2spv_result_t *out,
+                                       const air2_target_caps_t *caps,
+                                       kido_air2_spirv_t *out,
                                        char *err_buf,
                                        size_t err_cap) {
   memset(out, 0, sizeof(*out));
   size_t name_len = strlen(fn_name);
-  if (mlib_len == 0 || mlib_len > METALLIB_MAX_BYTES || name_len == 0 || name_len > 127u) {
+  if (mlib_len == 0 || mlib_len > KIDO_METALLIB_MAX_BYTES || name_len == 0 || name_len > 127u) {
     snprintf(err_buf, err_cap, "invalid metallib compile request");
     return false;
   }
@@ -1794,7 +1891,7 @@ static bool compile_metallib_sandboxed(worker_t *w,
     return false;
   }
 
-  if (resp.payload_len < 20u || (resp.payload_len & 3u) != 0 || resp.payload_len > (8u << 20)) {
+  if (resp.payload_len < 20u || (resp.payload_len & 3u) != 0 || resp.payload_len > KIDO_AIR2_MAX_SPIRV_BYTES) {
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox returned invalid SPIR-V size");
     return false;
@@ -1811,8 +1908,8 @@ static bool compile_metallib_sandboxed(worker_t *w,
     snprintf(err_buf, err_cap, "AIR compiler sandbox truncated SPIR-V payload");
     return false;
   }
-  out->spirv = words;
-  out->spirv_bytes = resp.payload_len;
+  out->words = words;
+  out->bytes = resp.payload_len;
   out->binding_mask = resp.binding_mask;
   out->readonly_mask = resp.readonly_mask;
   return true;
@@ -1820,10 +1917,15 @@ static bool compile_metallib_sandboxed(worker_t *w,
 
 static int run_air_sandbox(int fd) {
   if (fd < 0) return 2;
+  kido_air2_session_t sess;
+  if (!kido_air2_session_init(&sess)) {
+    close(fd);
+    return 1;
+  }
   for (;;) {
     air_sb_req_t req;
     if (!read_full(fd, &req, sizeof(req))) break;
-    if (req.mlib_len == 0 || req.mlib_len > METALLIB_MAX_BYTES || req.name_len == 0 || req.name_len > 127u) {
+    if (req.mlib_len == 0 || req.mlib_len > KIDO_METALLIB_MAX_BYTES || req.name_len == 0 || req.name_len > 127u) {
       break;
     }
     uint8_t *mlib = malloc(req.mlib_len);
@@ -1835,25 +1937,25 @@ static int run_air_sandbox(int fd) {
     }
     fn_name[req.name_len] = '\0';
 
-    air2spv_result_t ar = {0};
+    kido_air2_spirv_t ar = {0};
     char err[1024] = {0};
-    bool ok = air2spv_compile_metallib(mlib, req.mlib_len, fn_name, &req.caps, &ar, err, sizeof(err));
+    bool ok = kido_air2_compile_metallib(&sess, mlib, req.mlib_len, fn_name, &req.caps, &ar, err, sizeof(err));
     free(mlib);
 
     air_sb_resp_t resp;
     memset(&resp, 0, sizeof(resp));
-    if (ok && ar.spirv_bytes <= (8u << 20)) {
+    if (ok && ar.bytes <= KIDO_AIR2_MAX_SPIRV_BYTES) {
       resp.ok = 1;
       resp.binding_mask = ar.binding_mask;
       resp.readonly_mask = ar.readonly_mask;
-      resp.payload_len = (uint32_t)ar.spirv_bytes;
+      resp.payload_len = (uint32_t)ar.bytes;
       bool wok = write_full(fd, &resp, sizeof(resp)) &&
-                 (ar.spirv_bytes == 0 || write_full(fd, ar.spirv, ar.spirv_bytes));
-      free(ar.spirv);
+                 (ar.bytes == 0 || write_full(fd, ar.words, ar.bytes));
+      kido_air2_spirv_free(&ar);
       if (!wok) break;
     } else {
       if (ok) {
-        free(ar.spirv);
+        kido_air2_spirv_free(&ar);
         snprintf(err, sizeof(err), "AIR SPIR-V output exceeded 8 MiB limit");
       }
       size_t elen = strlen(err);
@@ -1862,6 +1964,7 @@ static int run_air_sandbox(int fd) {
       if (!write_full(fd, &resp, sizeof(resp)) || (elen > 0 && !write_full(fd, err, elen))) break;
     }
   }
+  kido_air2_session_destroy(&sess);
   close(fd);
   return 0;
 }
@@ -3656,8 +3759,11 @@ static bool handle_rpc(worker_t *w,
     info.max_threadgroup_memory_length = w->props.limits.maxComputeSharedMemorySize;
     info.host_page_size = w->host_page_size;
     info.flags = KMTL_FEAT_UNIFIED_MEMORY
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
                  | KMTL_FEAT_NATIVE_METALLIB
+                 | ((w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8)
+                        ? KMTL_FEAT_SIMDGROUP_MATRIX
+                        : 0u)
 #endif
                  | (w->has_bf16 ? KMTL_FEAT_BFLOAT16 : 0u)
                  | (w->vmm_dma_coherent ? KMTL_FEAT_DMA_COHERENT : 0u);
@@ -3973,29 +4079,24 @@ static bool handle_rpc(worker_t *w,
   }
 
   case KMTL_OP_CREATE_LIBRARY_DATA: {
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
     if (!has_client(w, req->client_id)) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
     if (count_client_libraries(w, req->client_id) >= KMTL_MAX_LIBS_PER_CLIENT) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "library limit reached", out_cap);
     }
-    if (!in_payload || in_len == 0 || in_len > METALLIB_MAX_BYTES) {
+    if (!in_payload || in_len == 0 || in_len > KIDO_METALLIB_MAX_BYTES) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "metallib payload empty or oversized", out_cap);
     }
     if (w->total_lib_binary_bytes > KMTL_MAX_TOTAL_LIB_BINARY_BYTES - in_len) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "binary library memory quota exhausted", out_cap);
     }
-    metallib_index_t midx = {0};
+    size_t max_names = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? (size_t)out_cap : (size_t)KMTL_MAX_OUT_PAYLOAD;
+    char *names_buf = NULL;
+    size_t names_len = 0;
     char perr[512] = {0};
-    if (!metallib_parse(in_payload, in_len, &midx, perr, sizeof(perr))) {
+    if (!kido_air2_inspect_metallib_names(in_payload, in_len, &names_buf, &names_len, max_names, perr, sizeof(perr))) {
       return send_err(w->sock_fd, KMTL_ERR_COMPILE, perr, out_cap);
     }
-
-    size_t max_names = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? (size_t)out_cap : (size_t)KMTL_MAX_OUT_PAYLOAD;
-    size_t need_names = metallib_encode_compute_names(&midx, NULL, 0);
-    size_t names_cap = (need_names < max_names) ? need_names : max_names;
-    char *names_buf = names_cap > 0 ? malloc(names_cap) : NULL;
-    size_t names_len = names_buf ? metallib_encode_compute_names(&midx, names_buf, names_cap) : 0;
-    metallib_index_free(&midx);
 
     uint8_t *bin_copy = malloc(in_len);
     if (!bin_copy) {
@@ -4115,27 +4216,35 @@ static bool handle_rpc(worker_t *w,
     char err[1024] = {0};
 
     if (lib->is_binary) {
-#ifdef KIDO_HAVE_AIR2SPV
-      air2spv_caps_t caps = {
+#ifdef KIDO_HAVE_AIR2
+      kido_air2_hw_info_t hw = {
           .has_float16 = w->has_fp16,
+          .has_bfloat16 = w->has_bf16,
           .has_int16 = w->has_int16,
           .has_int8 = w->has_int8,
           .has_storage_16bit = w->has_storage_16bit,
           .has_storage_8bit = w->has_storage_8bit,
           .has_int64 = w->has_int64,
+          .has_coop_matrix_fp16_8x8 = w->has_coop_matrix_fp16_8x8,
+          .has_coop_matrix_fp32_8x8 = w->has_coop_matrix_fp32_8x8,
           .max_workgroup_memory = w->props.limits.maxComputeSharedMemorySize,
           .subgroup_ops = w->subgroup_ops,
           .subgroup_size = w->subgroup_size,
           .ssbo_offset_align = (uint32_t)w->staging_align,
       };
-      air2spv_result_t ar = {0};
+      air2_target_caps_t caps;
+      if (!kido_air2_build_caps(&hw, &caps)) {
+        free(consts);
+        return send_err(w->sock_fd, KMTL_ERR_COMPILE, "failed to initialize air2 target capabilities", out_cap);
+      }
+      kido_air2_spirv_t ar = {0};
       if (!compile_metallib_sandboxed(w, lib->binary, lib->binary_len, fn_name, &caps, &ar, err, sizeof(err))) {
         fprintf(stderr, "kido-vk-worker: AIR compile error for %s: %.512s\n", fn_name, err);
         free(consts);
         return send_err(w->sock_fd, KMTL_ERR_COMPILE, err, out_cap);
       }
-      spirv = ar.spirv;
-      spirv_bytes = ar.spirv_bytes;
+      spirv = ar.words;
+      spirv_bytes = ar.bytes;
       binding_mask = ar.binding_mask;
       readonly_mask = ar.readonly_mask;
 #else
@@ -4580,7 +4689,7 @@ static int run_probe(void) {
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--air-sandbox") == 0) {
       int sb_fd = -1;
@@ -4623,7 +4732,7 @@ int main(int argc, char **argv) {
   w.sock_fd = sock_fd;
   w.shm_fd = shm_fd;
   w.udmabuf_fd = -1;
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
   w.air_sb_fd = -1;
   w.air_sb_pid = -1;
 #endif
@@ -4631,7 +4740,7 @@ int main(int argc, char **argv) {
   w.host_page_size = (uint32_t)getpagesize();
   if (w.host_page_size < KMTL_DARWIN_PAGE_SIZE) w.host_page_size = KMTL_DARWIN_PAGE_SIZE;
   w.next_handle = 1;
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
   resolve_self_exe(w.self_exe, sizeof(w.self_exe));
 #endif
   resolve_executable_in_path("glslangValidator", w.glslang_path, sizeof(w.glslang_path));
@@ -4676,7 +4785,7 @@ int main(int argc, char **argv) {
   }
 
   bool clean_reset = reset_all(&w);
-#ifdef KIDO_HAVE_AIR2SPV
+#ifdef KIDO_HAVE_AIR2
   air_sandbox_kill(&w);
 #endif
 #if defined(__aarch64__)
