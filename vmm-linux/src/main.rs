@@ -65,6 +65,7 @@ struct CliConfig {
     gpu: bool,
     gpu_memory_mib: usize,
     gpu_worker: Option<(&'static str, PathBuf)>,
+    gpu_trace: Option<PathBuf>,
 }
 
 fn default_linux_gpu_mib(memory_mib: usize) -> usize {
@@ -84,7 +85,7 @@ fn usage() -> ! {
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
          [--state-file PATH] [--control-sock PATH] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--gpu] [--gpu-memory MIB] [--gpu-worker PATH] [--version]"
+         [--restrict] [--gpu] [--gpu-memory MIB] [--gpu-worker PATH] [--gpu-trace PATH] [--version]"
     );
     std::process::exit(2);
 }
@@ -119,6 +120,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut gpu_memory_mib: usize = 0;
     let mut gpu_worker_flag: Option<PathBuf> = None;
     let mut vk_worker_flag: Option<PathBuf> = None;
+    let mut gpu_trace: Option<PathBuf> = None;
 
     while let Some(flag) = iter.next() {
         if flag == "--restrict" {
@@ -205,6 +207,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--gpu-worker" => gpu_worker_flag = Some(PathBuf::from(val)),
             "--vk-worker" => vk_worker_flag = Some(PathBuf::from(val)),
+            "--gpu-trace" => gpu_trace = Some(PathBuf::from(val)),
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -247,6 +250,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     };
     if gpu_memory_mib != 0 && !gpu {
         return Err("--gpu-memory requires --gpu".to_string());
+    }
+    if gpu_trace.is_some() && !gpu {
+        return Err("--gpu-trace requires --gpu".to_string());
     }
     if gpu {
         if gpu_memory_mib == 0 {
@@ -301,6 +307,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         gpu,
         gpu_memory_mib,
         gpu_worker,
+        gpu_trace,
     })
 }
 
@@ -586,7 +593,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         }
         let shm_bytes = (cfg.gpu_memory_mib as u64) << 20;
         let worker_override = cfg.gpu_worker.as_ref().map(|(flag, p)| (*flag, p.as_path()));
-        let metal = VirtioMetal::launch(shm_bytes, worker_override)?;
+        let metal = VirtioMetal::launch(shm_bytes, worker_override, cfg.gpu_trace.as_deref())?;
         let metal_spi = pci_intx_spi(3, 1);
         let metal_vpci = Arc::new(VirtioPciDevice::new(
             Box::new(VirtioMetalAdapter(Arc::clone(&metal))),
@@ -1088,5 +1095,41 @@ mod tests {
         );
         assert!(conflict.is_err());
         assert!(conflict.unwrap_err().contains("cannot be used together"));
+    }
+
+    #[test]
+    fn gpu_trace_flag_requires_gpu_and_parses_path() {
+        let missing_gpu = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu-trace",
+                "/tmp/trace.json",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert!(missing_gpu.is_err());
+        assert!(missing_gpu.unwrap_err().contains("--gpu-trace requires --gpu"));
+
+        let ok = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--gpu-trace",
+                "/tmp/trace.json",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(ok.gpu_trace, Some(PathBuf::from("/tmp/trace.json")));
     }
 }

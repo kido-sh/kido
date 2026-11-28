@@ -1,6 +1,7 @@
 pub mod blk;
 pub mod fs;
 pub mod metal;
+pub mod metal_trace;
 pub mod net;
 pub mod pci;
 pub mod queue;

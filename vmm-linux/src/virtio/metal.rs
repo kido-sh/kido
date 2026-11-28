@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_METAL;
+use crate::virtio::metal_trace::{trace_now_ns, MetalTracer};
 use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::queue::{QueueError, VirtQueue};
 use crate::virtio::{
@@ -965,6 +966,7 @@ pub struct VirtioMetal {
     vpci: Mutex<Option<Weak<VirtioPciDevice>>>,
     tx: Mutex<Option<SyncSender<MetalJob>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    tracer: Mutex<Option<MetalTracer>>,
 }
 
 impl VirtioMetal {
@@ -972,6 +974,7 @@ impl VirtioMetal {
     pub fn launch(
         shm_bytes: u64,
         worker_override: Option<(&'static str, &Path)>,
+        trace_path: Option<&Path>,
     ) -> Result<Arc<Self>, String> {
         use std::os::unix::io::FromRawFd;
 
@@ -1103,7 +1106,7 @@ impl VirtioMetal {
         info_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
         info_req[8..12].copy_from_slice(&KMTL_OP_GET_DEVICE_INFO.to_le_bytes());
 
-        let dev_config = match exchange_frame(
+        let (dev_config, device_name) = match exchange_frame(
             &mut parent_sock,
             KMTL_FRAME_GUEST_RPC,
             &info_req,
@@ -1124,7 +1127,7 @@ impl VirtioMetal {
                             .take(128)
                             .position(|&b| b == 0)
                             .unwrap_or(128.min(extra.len()));
-                        let name = String::from_utf8_lossy(&extra[..name_end]);
+                        let name = String::from_utf8_lossy(&extra[..name_end]).into_owned();
                         let coherent = (read_u32_le(&cfg, 12) & KMTL_FEAT_DMA_COHERENT) != 0;
                         eprintln!(
                             "kido-vmm: virtio-metal ready: {} (shm {} MiB, dma-coherent={})",
@@ -1132,7 +1135,7 @@ impl VirtioMetal {
                             shm_bytes >> 20,
                             if coherent { "yes" } else { "no" }
                         );
-                        cfg
+                        (cfg, name)
                     }
                     Err(e) => {
                         let _ = child.kill();
@@ -1146,6 +1149,21 @@ impl VirtioMetal {
                 let _ = child.wait();
                 return Err(format!("metal worker handshake failed: {e}"));
             }
+        };
+
+        let tracer = match trace_path {
+            Some(p) => match MetalTracer::open(p, &device_name) {
+                Ok(t) => {
+                    eprintln!("kido-vmm: virtio-metal gpu-trace enabled: {}", p.display());
+                    Some(t)
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            },
+            None => None,
         };
 
         let _ = parent_sock.set_read_timeout(None);
@@ -1164,6 +1182,7 @@ impl VirtioMetal {
             vpci: Mutex::new(None),
             tx: Mutex::new(None),
             worker: Mutex::new(None),
+            tracer: Mutex::new(tracer),
         }))
     }
 
@@ -1198,6 +1217,7 @@ impl VirtioMetal {
         let vpci_weak = Arc::downgrade(&vpci);
         let shutdown_flag = Arc::clone(&self.shutdown_flag);
         let desired_reset_gen = Arc::clone(&self.desired_reset_gen);
+        let tracer = self.tracer.lock().unwrap().take();
         let handle = thread::Builder::new()
             .name("metal-rpc".to_string())
             .spawn(move || {
@@ -1208,6 +1228,7 @@ impl VirtioMetal {
                     shutdown_flag,
                     desired_reset_gen,
                     dirty_sync,
+                    tracer,
                 );
             })
             .map_err(|e| format!("spawn metal-rpc thread: {e}"))?;
@@ -1229,6 +1250,9 @@ impl VirtioMetal {
         if let Some(h) = self.worker.lock().unwrap().take() {
             let _ = h.join();
         }
+        if let Some(mut t) = self.tracer.lock().unwrap().take() {
+            t.finish();
+        }
     }
 }
 
@@ -1245,14 +1269,21 @@ fn metal_worker_loop(
     shutdown_flag: Arc<AtomicBool>,
     desired_reset_gen: Arc<AtomicU64>,
     dirty_sync: Option<Arc<dyn ShmDirtySync>>,
+    mut tracer: Option<MetalTracer>,
 ) {
     let mut sock_dead = false;
     let mut applied_reset_gen = 0u64;
 
-    let sync_reset = |sock: &mut UnixStream, sock_dead: &mut bool, applied: &mut u64| {
+    let sync_reset = |sock: &mut UnixStream,
+                      sock_dead: &mut bool,
+                      applied: &mut u64,
+                      tracer: &mut Option<MetalTracer>| {
         let want = desired_reset_gen.load(Ordering::Acquire);
         if want > *applied {
             *applied = want;
+            if let Some(ref mut t) = tracer {
+                t.on_reset();
+            }
             if !*sock_dead {
                 let mut reset_req = [0u8; KMTL_REQ_HDR_LEN];
                 reset_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
@@ -1268,7 +1299,7 @@ fn metal_worker_loop(
         if shutdown_flag.load(Ordering::Acquire) {
             break;
         }
-        sync_reset(&mut sock, &mut sock_dead, &mut applied_reset_gen);
+        sync_reset(&mut sock, &mut sock_dead, &mut applied_reset_gen, &mut tracer);
         match job {
             MetalJob::WakeReset => {}
             MetalJob::Rpc {
@@ -1286,6 +1317,7 @@ fn metal_worker_loop(
                 if vpci.reset_generation() != expected_gen || shutdown_flag.load(Ordering::Acquire) {
                     continue;
                 }
+                let trace_start_ns = if tracer.is_some() { trace_now_ns() } else { 0 };
                 let (resp_hdr, extra) = if sock_dead {
                     (make_error_resp(KMTL_ERR_IO), Vec::new())
                 } else {
@@ -1308,6 +1340,10 @@ fn metal_worker_loop(
                         }
                     }
                 };
+                if let Some(ref mut t) = tracer {
+                    let trace_end_ns = trace_now_ns();
+                    t.record_rpc(&req_hdr, &in_payload, &resp_hdr, &extra, trace_start_ns, trace_end_ns);
+                }
                 if shutdown_flag.load(Ordering::Acquire) {
                     break;
                 }
@@ -1317,6 +1353,9 @@ fn metal_worker_loop(
                 vpci.complete_used_with_write(0, head_index, expected_gen, &out_segs, &combined);
             }
         }
+    }
+    if let Some(ref mut t) = tracer {
+        t.finish();
     }
 }
 
