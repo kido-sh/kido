@@ -560,12 +560,21 @@ static const char *map_msl_ident(const char *tok, size_t len, ext_flags_t *ext) 
       {"char4", "i8vec4", 3},
       {"ulong", "uint64_t", 4},
       {"long", "int64_t", 4},
+      {"atomic_uint", "uint", 0},
+      {"atomic_int", "int", 0},
       {"rsqrt", "inversesqrt", 0},
       {"simd_sum", "subgroupAdd", 5},
       {"simd_max", "subgroupMax", 5},
       {"simd_min", "subgroupMin", 5},
       {"simd_broadcast", "subgroupBroadcast", 5},
       {"simd_shuffle", "subgroupShuffle", 5},
+      {"simd_shuffle_xor", "subgroupShuffleXor", 5},
+      {"simd_shuffle_down", "subgroupShuffleDown", 5},
+      {"simd_shuffle_up", "subgroupShuffleUp", 5},
+      {"simd_prefix_exclusive_sum", "subgroupExclusiveAdd", 5},
+      {"simd_prefix_inclusive_sum", "subgroupInclusiveAdd", 5},
+      {"simd_ballot", "subgroupBallot", 5},
+      {"simd_vote", "uvec4", 5},
       {"constexpr", "const", 0},
       /* Escape GLSL-reserved keywords that are ordinary identifiers in Metal/C++ */
       {"flat", "_msl_flat", 0},
@@ -696,6 +705,89 @@ static void rewrite_code_tokens(const char *s,
         prev_nonws = ')';
         continue;
       }
+    }
+    if (match_word_at(s, len, i, "simd_vote") && i + 9 + 8 <= len &&
+        memcmp(s + i + 9, "::vote_t", 8) == 0) {
+      size_t p = i + 17;
+      skip_ws_and_comments(s, len, &p);
+      size_t close_p = 0;
+      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
+        ext->uses_subgroup = true;
+        sb_append(out, "((");
+        rewrite_code_tokens(s + p + 1, close_p - p - 1, remaps, num_remaps, ext, out);
+        sb_append(out, ").x)");
+        i = close_p + 1;
+        prev_nonws = ')';
+        continue;
+      }
+    }
+    {
+      static const struct {
+        const char *msl;
+        size_t mlen;
+        const char *glsl;
+      } atom_ops[] = {
+          {"atomic_fetch_add_explicit", 25, "atomicAdd"},
+          {"atomic_fetch_sub_explicit", 25, "atomicAdd"},
+          {"atomic_fetch_min_explicit", 25, "atomicMin"},
+          {"atomic_fetch_max_explicit", 25, "atomicMax"},
+          {"atomic_fetch_and_explicit", 25, "atomicAnd"},
+          {"atomic_fetch_or_explicit", 24, "atomicOr"},
+          {"atomic_fetch_xor_explicit", 25, "atomicXor"},
+          {"atomic_exchange_explicit", 24, "atomicExchange"},
+      };
+      bool matched_atom = false;
+      for (size_t ao = 0; ao < sizeof(atom_ops) / sizeof(atom_ops[0]); ao++) {
+        if (match_word_at(s, len, i, atom_ops[ao].msl)) {
+          size_t p = i + atom_ops[ao].mlen;
+          skip_ws_and_comments(s, len, &p);
+          size_t close_p = 0;
+          if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
+            /* Split top-level args: arg0 = ptr, arg1 = val, arg2 = memory_order (dropped) */
+            size_t c1 = 0, c2 = 0;
+            int depth = 0;
+            for (size_t q = p + 1; q < close_p; q++) {
+              if (s[q] == '(' || s[q] == '[' || s[q] == '{') depth++;
+              else if (s[q] == ')' || s[q] == ']' || s[q] == '}') depth--;
+              else if (s[q] == ',' && depth == 0) {
+                if (!c1) c1 = q;
+                else if (!c2) {
+                  c2 = q;
+                  break;
+                }
+              }
+            }
+            if (c1 > p + 1) {
+              size_t a0_s = p + 1, a0_e = c1;
+              while (a0_s < a0_e && isspace((unsigned char)s[a0_s])) a0_s++;
+              while (a0_e > a0_s && isspace((unsigned char)s[a0_e - 1])) a0_e--;
+              bool had_amp = false;
+              if (a0_s < a0_e && s[a0_s] == '&') {
+                had_amp = true;
+                a0_s++;
+                while (a0_s < a0_e && isspace((unsigned char)s[a0_s])) a0_s++;
+              }
+              size_t a1_s = c1 + 1, a1_e = c2 ? c2 : close_p;
+              while (a1_s < a1_e && isspace((unsigned char)s[a1_s])) a1_s++;
+              while (a1_e > a1_s && isspace((unsigned char)s[a1_e - 1])) a1_e--;
+              sb_append(out, atom_ops[ao].glsl);
+              sb_append_c(out, '(');
+              rewrite_code_tokens(s + a0_s, a0_e - a0_s, remaps, num_remaps, ext, out);
+              if (!had_amp && memchr(s + a0_s, '[', a0_e - a0_s) == NULL) sb_append(out, "[0]");
+              sb_append(out, ", ");
+              if (ao == 1) sb_append(out, "-(");
+              rewrite_code_tokens(s + a1_s, a1_e - a1_s, remaps, num_remaps, ext, out);
+              if (ao == 1) sb_append_c(out, ')');
+              sb_append_c(out, ')');
+              i = close_p + 1;
+              prev_nonws = ')';
+              matched_atom = true;
+              break;
+            }
+          }
+        }
+      }
+      if (matched_atom) continue;
     }
     if (match_word_at(s, len, i, "static_cast")) {
       size_t p = i + 11;
@@ -1188,6 +1280,7 @@ bool msl_translate_kernel(const char *src,
       sb_append(&final_src, "#extension GL_KHR_shader_subgroup_arithmetic : enable\n");
       sb_append(&final_src, "#extension GL_KHR_shader_subgroup_ballot : enable\n");
       sb_append(&final_src, "#extension GL_KHR_shader_subgroup_shuffle : enable\n");
+      sb_append(&final_src, "#extension GL_KHR_shader_subgroup_shuffle_relative : enable\n");
     }
     sb_append(&final_src, "layout(local_size_x_id = 65536, local_size_y_id = 65537, local_size_z_id = 65538) in;\n");
     size_t preamble_end = final_src.len;

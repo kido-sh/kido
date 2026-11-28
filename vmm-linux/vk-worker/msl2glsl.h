@@ -31,7 +31,7 @@ size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, 
 
 /*
  * Translate a single named compute kernel from an MSL library into a GLSL 450
- * compute shader using specialization constants 1000/1001/1002 for local_size.
+ * compute shader using specialization constants 65536/65537/65538 for local_size.
  * On success returns true and sets out->glsl (caller must free(out->glsl)).
  * On failure returns false and writes a diagnostic into err_buf.
  */
