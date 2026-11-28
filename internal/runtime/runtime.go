@@ -65,7 +65,7 @@ func New(home string) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i, d := range []string{abs, filepath.Join(abs, "images"), filepath.Join(abs, "containers"), filepath.Join(abs, "networks")} {
+	for i, d := range []string{abs, filepath.Join(abs, "images"), filepath.Join(abs, "containers"), filepath.Join(abs, "networks"), filepath.Join(abs, "snapshots")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
@@ -114,6 +114,11 @@ type Info struct {
 	UserStop    bool                 `json:"userStopped,omitempty"` // kido stop or kill: no restart until a kido start
 	Backend     string               `json:"backend,omitempty"`
 	AgentPort   int                  `json:"agentPort,omitempty"`
+	GuestIP     string               `json:"guestIP,omitempty"`
+	GuestGW     string               `json:"guestGW,omitempty"`
+	GuestMask   string               `json:"guestMask,omitempty"`
+	GuestMAC    string               `json:"guestMAC,omitempty"`
+	ExtraDisks  []SnapshotDisk       `json:"extraDisks,omitempty"`
 	PID         int                  `json:"pid,omitempty"`
 	PIDStart    int64                `json:"pidStart,omitempty"`
 	StartedAt   time.Time            `json:"startedAt,omitzero"`

@@ -284,13 +284,14 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 	dir := r.dir(info.ID)
-	for _, f := range []string{"agent.port", "vmm.state", "boot-args"} {
+	for _, f := range []string{"agent.port", "vmm.state", "boot-args", "control.sock", "vm.vzsave"} {
 		os.Remove(filepath.Join(dir, f))
 	}
 	margs, shares, err := mount.VZArgs(dir)
 	if err != nil {
 		return err
 	}
+	extraDisks := parseExtraDiskArgs(dir, margs)
 	margs = append(margs, dev...)
 	for _, f := range []string{"console.log", "vmm.log"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
@@ -321,12 +322,27 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 	if err := os.WriteFile(filepath.Join(dir, "boot-args"), []byte(bootArgs), 0o600); err != nil {
 		return err
 	}
+	guestMask := nw.Mask
+	if guestMask == "" {
+		if p, perr := vzSubnet(); perr == nil {
+			m := net.CIDRMask(p.Bits(), 32)
+			guestMask = fmt.Sprintf("%d.%d.%d.%d", m[0], m[1], m[2], m[3])
+		} else {
+			guestMask = "255.255.255.0"
+		}
+	}
 	kernel, initrd := vzBootFiles(ref.Dir(r.Home))
 	args := []string{
 		"--kernel", kernel, "--initrd", initrd, "--disk", "disk.img", "--cmdline-file", "boot-args",
 		"--cpus", strconv.Itoa(info.CPUs), "--memory", strconv.Itoa(info.MemoryMB), "--mac", nw.MAC,
+		"--machine-id", "machine.id", "--control-sock", "control.sock",
 		"--console", "console.log", "--state-file", "vmm.state",
 		"--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, nw.Guest, proto.DefaultPort),
+	}
+	// Use the save/restore-capable VirtIO-Net proxy on forkable VMs so source and forked clones
+	// expose the exact same PCI device topology across Virtualization.framework save/restore.
+	if !info.GPU && len(shares) == 0 && len(dev) == 0 {
+		args = append(args, "--net-proxy", fmt.Sprintf("%s:%s:%s:%s:%s", nw.Guest, nw.Gateway, guestMask, nw.Guest, nw.Gateway))
 	}
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
@@ -375,6 +391,11 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 	info.PID = cmd.Process.Pid
 	info.PIDStart = procStart(info.PID)
 	info.AgentPort = agentPort
+	info.GuestIP = nw.Guest.String()
+	info.GuestGW = nw.Gateway.String()
+	info.GuestMask = guestMask
+	info.GuestMAC = nw.MAC
+	info.ExtraDisks = extraDisks
 	info.StartedAt = time.Now().UTC()
 	info.FinishedAt = time.Time{}
 	info.ExitCode = nil

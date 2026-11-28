@@ -124,9 +124,10 @@ _kido() {
   run|create|exec|containerrun|containercreate|containerexec) [ $npos -ge 1 ] && return ;;
   esac
   local names=
-  case $args in container|both) names=$("$kido" ps -a --format '{{.Names}}' 2>/dev/null) ;; esac
+  case $args in container|both|snapshot_or_container) names=$("$kido" ps -a --format '{{.Names}}' 2>/dev/null) ;; esac
   case $args in image|both) names="$names $("$kido" images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)" ;; esac
   case $args in network) names=$("$kido" network ls --format '{{.Name}}' 2>/dev/null) ;; esac
+  case $args in snapshot|snapshot_or_container) names="$names $("$kido" snapshot ls -q 2>/dev/null)" ;; esac
   [ -n "$args" ] || return
   COMPREPLY=($(compgen -W "$names" -- "$word"))
   if [[ $word == *:* && $COMP_WORDBREAKS == *:* ]]; then
@@ -160,7 +161,7 @@ func ctrFishOptions(b *strings.Builder, cond string, opts []ctrOption) {
 }
 
 func ctrFishArgs(b *strings.Builder, cond, args string) {
-	if args == "container" || args == "both" {
+	if args == "container" || args == "both" || args == "snapshot_or_container" {
 		fmt.Fprintf(b, "complete -c kido -n %s -f -a %s\n", ctrFishQuote(cond), ctrFishQuote(`(kido ps -a --format "{{.Names}}" 2>/dev/null)`))
 	}
 	if args == "image" || args == "both" {
@@ -168,6 +169,9 @@ func ctrFishArgs(b *strings.Builder, cond, args string) {
 	}
 	if args == "network" {
 		fmt.Fprintf(b, "complete -c kido -n %s -f -a %s\n", ctrFishQuote(cond), ctrFishQuote(`(kido network ls --format "{{.Name}}" 2>/dev/null)`))
+	}
+	if args == "snapshot" || args == "snapshot_or_container" {
+		fmt.Fprintf(b, "complete -c kido -n %s -f -a %s\n", ctrFishQuote(cond), ctrFishQuote(`(kido snapshot ls -q 2>/dev/null)`))
 	}
 }
 

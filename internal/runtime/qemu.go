@@ -541,7 +541,7 @@ func (r *Runtime) Stop(ctx context.Context, ref string, timeout time.Duration) e
 		info.FinishedAt = time.Now().UTC()
 	}
 	info.Stopping = false
-	for _, f := range []string{"qemu.pid", "monitor.sock", "agent.port"} {
+	for _, f := range []string{"qemu.pid", "monitor.sock", "control.sock", "agent.port"} {
 		os.Remove(r.file(info.ID, f))
 	}
 	return r.save(info)
@@ -579,6 +579,17 @@ func (r *Runtime) Kill(ctx context.Context, ref string) error {
 func killQEMU(info *Info) error {
 	if !processAlive(info.PID, info.PIDStart) {
 		return nil
+	}
+	if info.Backend == backendVZ {
+		if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("terminate vmm %d: %w", info.PID, err)
+		}
+		for range 200 {
+			if !processAlive(info.PID, info.PIDStart) {
+				return nil
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	if err := syscall.Kill(info.PID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return fmt.Errorf("kill qemu %d: %w", info.PID, err)

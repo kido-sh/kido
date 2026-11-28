@@ -111,6 +111,80 @@ func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exi
 	return writeFileAtomic(r.file(id, "agent.pub"), cred.agent)
 }
 
+// waitAgentPinned polls the restored agent of a forked container using its already-pinned
+// host key and agent public key, with low-latency initial polling for fast fork readiness.
+func (r *Runtime) waitAgentPinned(ctx context.Context, id string, port int, exited <-chan struct{}, timeout time.Duration) error {
+	cred, err := r.agentCred(id)
+	if err != nil {
+		return err
+	}
+	info, err := r.load(id)
+	if err != nil {
+		return err
+	}
+	if err := waitListenerFast(ctx, info.PID, port, exited, timeout); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	var last error
+	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if last = ping(ctx, port, cred, 500*time.Millisecond); last == nil {
+			if !processAlive(info.PID, info.PIDStart) {
+				return errors.New("the VM process exited during restore")
+			}
+			return nil
+		}
+		delay := 2 * time.Millisecond
+		if time.Since(start) > 200*time.Millisecond {
+			delay = 10 * time.Millisecond
+		}
+		select {
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return fmt.Errorf("restored guest agent did not answer within %s (last error: %v)", timeout, last)
+}
+
+func waitListenerFast(ctx context.Context, pid, port int, exited <-chan struct{}, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	for {
+		ok, err := processListensLoopback(ctx, pid, port)
+		if err == nil && ok {
+			return nil
+		}
+		delay := 2 * time.Millisecond
+		if time.Since(start) > 200*time.Millisecond {
+			delay = 10 * time.Millisecond
+		}
+		select {
+		case <-exited:
+			return fmt.Errorf("the VM process exited before it listened on the agent port 127.0.0.1:%d; another process may have taken that port", port)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("the VM process does not listen on the agent port 127.0.0.1:%d (%v)", port, err)
+			}
+			return fmt.Errorf("the VM process does not listen on the agent port 127.0.0.1:%d", port)
+		}
+	}
+}
+
 // waitListener waits until process pid listens on 127.0.0.1:port. Once it does, the kernel keeps
 // every other process off that address and port.
 func waitListener(ctx context.Context, pid, port int, exited <-chan struct{}) error {

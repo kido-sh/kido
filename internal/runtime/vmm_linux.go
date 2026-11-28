@@ -148,6 +148,7 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 		"--mac", mac,
 		"--console-log", "console.log",
 		"--state-file", "vmm.state",
+		"--control-sock", "control.sock",
 	)
 	if len(pinCPUs) > 0 {
 		args = append(args, "--pin-cpus", FormatCPUList(pinCPUs))
@@ -212,7 +213,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 	dir := r.dir(info.ID)
-	for _, f := range []string{"agent.port", "vmm.state", "boot-args", "console.log.1"} {
+	for _, f := range []string{"agent.port", "vmm.state", "boot-args", "console.log.1", "control.sock", "ram.bin", "state.bin"} {
 		os.Remove(filepath.Join(dir, f))
 	}
 	margs, shares, err := mount.VZArgs(dir)
@@ -226,6 +227,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		}
 		margs = append(margs, dev...)
 	}
+	extraDisks := parseExtraDiskArgs(dir, margs)
 	for _, f := range []string{"console.log", "vmm.log"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
 			return err
@@ -259,7 +261,8 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		os.Remove(filepath.Join(dir, "boot-args"))
 		return err
 	}
-	args := kvmBootArgs(info, ref.Dir(r.Home), kvmMAC(info.ID), agentPort, plan.PinCPUs, margs, cow)
+	mac := kvmMAC(info.ID)
+	args := kvmBootArgs(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow)
 	var extra []*os.File
 	if nb != nil {
 		args = append(args, nb.vmmArgs(3+len(extra))...)
@@ -288,6 +291,11 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 	info.PID = cmd.Process.Pid
 	info.PIDStart = procStart(info.PID)
 	info.AgentPort = agentPort
+	info.GuestIP = kvmGuestIP
+	info.GuestGW = kvmGatewayIP
+	info.GuestMask = "255.255.255.0"
+	info.GuestMAC = mac
+	info.ExtraDisks = extraDisks
 	info.StartedAt = time.Now().UTC()
 	info.FinishedAt = time.Time{}
 	info.ExitCode = nil

@@ -7,8 +7,8 @@ type ctrCompletion struct {
 	Name    string
 	Summary string
 	Options []ctrOption
-	// Args is what positional arguments complete to: "container", "image", "both", "network" or ""
-	// (files).
+	// Args is what positional arguments complete to: "container", "image", "both", "network",
+	// "snapshot", "snapshot_or_container" or "" (files).
 	Args string
 	Subs []ctrCompletion
 }
@@ -16,6 +16,7 @@ type ctrCompletion struct {
 // ctrCompletionArgs says what the positional arguments of each command name.
 var ctrCompletionArgs = map[string]string{
 	"attach": "container", "commit": "container", "cp": "container", "exec": "container",
+	"fork":    "snapshot_or_container",
 	"inspect": "both", "kill": "container", "logs": "container", "port": "container",
 	"rename": "container", "restart": "container", "rm": "container", "start": "container",
 	"stop": "container", "wait": "container", "top": "container", "export": "container",
@@ -43,6 +44,9 @@ func ctrCompletionSpecs() []ctrCompletion {
 				}
 				if name == "network" {
 					sc.Args = map[string]string{"inspect": "network", "rm": "network"}[s.Name]
+				}
+				if name == "snapshot" {
+					sc.Args = map[string]string{"create": "container", "inspect": "snapshot", "rm": "snapshot"}[s.Name]
 				}
 				sc.Options = ctrCommandFlags(s.Run, nil)
 				c.Subs = append(c.Subs, sc)

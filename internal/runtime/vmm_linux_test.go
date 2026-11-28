@@ -37,6 +37,7 @@ func TestKVMBootArgs(t *testing.T) {
 		"--initrd", "/img/initrd.cpio",
 		"--disk", "disk.img",
 		"--cmdline-file", "boot-args",
+		"--control-sock", "control.sock",
 		"--pin-cpus", "4-7",
 		"--restrict",
 		"tcp:127.0.0.1:41234:10.0.2.15:1023",
