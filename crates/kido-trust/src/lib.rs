@@ -1,3 +1,14 @@
+pub mod root;
+
+pub use root::{
+    MAX_ROOT_BYTES, MAX_ROOT_HOPS, MAX_ROOT_KEYS, MAX_ROOT_SIGNATURES, ROOT_ENVELOPE_SCHEMA,
+    ROOT_METADATA_SCHEMA, ROOT_SSHSIG_NAMESPACE, RootEnvelope, RootKey, RootMetadata,
+    RootSignature, VerifiedRoot, attach_root_signature, base64_decode_strict, base64_encode,
+    build_root_envelope, decode_root_envelope, ed25519_key_id, parse_and_verify_bootstrap_root,
+    parse_root_key_openssh, public_key_id, root_path, split_sshsig_pems, verify_root_chain,
+    verify_root_not_expired, verify_root_signature_pem, verify_root_update,
+};
+
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +51,35 @@ pub enum Error {
         got: u64,
     },
     Parse(String),
+    InvalidRoot(String),
+    RootThreshold {
+        role: &'static str,
+        need: u32,
+        got: u32,
+    },
+    RootVersion {
+        want: u64,
+        got: u64,
+    },
+    RootRollback {
+        seen: u64,
+        got: u64,
+    },
+    RootExpired {
+        version: u64,
+        expires: String,
+    },
+    RootVersionMismatch {
+        want: String,
+        got: String,
+    },
+    RootChainLimit {
+        max_hops: u64,
+    },
+    RootTooLarge {
+        limit: u64,
+        got: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -63,6 +103,37 @@ impl fmt::Display for Error {
             Error::Hash { want, got } => write!(f, "sha256 {got} does not match {want}"),
             Error::Size { want, got } => write!(f, "size {got} does not match {want}"),
             Error::Parse(e) => write!(f, "cannot parse signed metadata: {e}"),
+            Error::InvalidRoot(e) => write!(f, "invalid root metadata: {e}"),
+            Error::RootThreshold { role, need, got } => {
+                write!(
+                    f,
+                    "insufficient {role} signatures: need {need}, verified {got}"
+                )
+            }
+            Error::RootVersion { want, got } => {
+                write!(f, "expected root version {want}, got {got}")
+            }
+            Error::RootRollback { seen, got } => {
+                write!(
+                    f,
+                    "root version {got} is older than root version {seen} seen before"
+                )
+            }
+            Error::RootExpired { version, expires } => {
+                write!(f, "root metadata version {version} expired at {expires}")
+            }
+            Error::RootVersionMismatch { want, got } => {
+                write!(f, "root metadata is for {got}, not {want}")
+            }
+            Error::RootChainLimit { max_hops } => {
+                write!(f, "root update chain exceeds maximum of {max_hops} hops")
+            }
+            Error::RootTooLarge { limit, got } => {
+                write!(
+                    f,
+                    "root metadata size {got} bytes exceeds maximum {limit} bytes"
+                )
+            }
         }
     }
 }
@@ -259,6 +330,10 @@ impl RepoTarget {
         Ok(format!("{}/{sha256}", self.blobs_prefix()?))
     }
 
+    pub fn root_path(&self, version: u64) -> Result<String, Error> {
+        root_path(&self.kl_version, version)
+    }
+
     pub fn state_key(&self) -> Result<String, Error> {
         self.metadata_prefix()
     }
@@ -274,6 +349,27 @@ impl fmt::Display for RepoTarget {
     }
 }
 
+pub(crate) fn parse_ed25519_public_key(line: &str) -> Result<(PublicKey, [u8; 32]), Error> {
+    let key = PublicKey::from_openssh(line).map_err(|e| Error::BadKey(e.to_string()))?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(Error::BadKey(format!(
+            "unsupported key algorithm {}, expected ssh-ed25519",
+            key.algorithm()
+        )));
+    }
+    let raw = key
+        .key_data()
+        .ed25519()
+        .ok_or_else(|| Error::BadKey("missing ed25519 key material".to_owned()))?
+        .0;
+    let vk = VerifyingKey::from_bytes(&raw)
+        .map_err(|e| Error::BadKey(format!("invalid ed25519 public key: {e}")))?;
+    if vk.is_weak() {
+        return Err(Error::BadKey("small-order ed25519 public key".to_owned()));
+    }
+    Ok((key, raw))
+}
+
 #[derive(Debug, Default)]
 pub struct TrustedKeys(Vec<PublicKey>);
 
@@ -285,22 +381,7 @@ impl TrustedKeys {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
-            let key = PublicKey::from_openssh(line).map_err(|e| Error::BadKey(e.to_string()))?;
-            if key.algorithm() != Algorithm::Ed25519 {
-                return Err(Error::BadKey(format!(
-                    "unsupported key algorithm {}, expected ssh-ed25519",
-                    key.algorithm()
-                )));
-            }
-            let ed = key
-                .key_data()
-                .ed25519()
-                .ok_or_else(|| Error::BadKey("missing ed25519 key material".to_owned()))?;
-            let vk = VerifyingKey::from_bytes(&ed.0)
-                .map_err(|e| Error::BadKey(format!("invalid ed25519 public key: {e}")))?;
-            if vk.is_weak() {
-                return Err(Error::BadKey("small-order ed25519 public key".to_owned()));
-            }
+            let (key, _) = parse_ed25519_public_key(line)?;
             keys.push(key);
         }
         Ok(TrustedKeys(keys))
@@ -309,6 +390,19 @@ impl TrustedKeys {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn key_entries(&self) -> Vec<(String, String)> {
+        self.0
+            .iter()
+            .filter_map(|k| {
+                let ed = k.key_data().ed25519()?;
+                let id = ed25519_key_id(&ed.0);
+                let openssh = k.to_openssh().ok()?;
+                Some((id, openssh))
+            })
+            .collect()
     }
 
     pub fn verify(&self, namespace: &str, msg: &[u8], sig_pem: &[u8]) -> Result<(), Error> {
@@ -398,6 +492,15 @@ pub fn verify_timestamp(
 ) -> Result<Timestamp, Error> {
     want_target.validate()?;
     keys.verify(namespace, bytes, sig)?;
+    verify_timestamp_body(bytes, want_target, now, seen)
+}
+
+pub(crate) fn verify_timestamp_body(
+    bytes: &[u8],
+    want_target: &RepoTarget,
+    now: OffsetDateTime,
+    seen: u64,
+) -> Result<Timestamp, Error> {
     let ts: Timestamp = serde_json::from_slice(bytes).map_err(|e| Error::Parse(e.to_string()))?;
     ts.target.validate()?;
     if ts.target != *want_target {
