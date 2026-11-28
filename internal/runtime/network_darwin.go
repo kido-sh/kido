@@ -21,9 +21,12 @@ func vmnetSupported() error {
 	return nil
 }
 
-func gpuSupported(backend string) error {
+func gpuSupported(backend, gpuWorker string) error {
 	if backend != backendVZ {
 		return errors.New("--gpu on macOS requires the vz backend on macOS 27 or later")
+	}
+	if gpuWorker != "" {
+		return errors.New("--gpu-worker is only supported on Linux with the kvm backend")
 	}
 	v, err := unix.Sysctl("kern.osproductversion")
 	if err != nil {

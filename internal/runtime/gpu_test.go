@@ -43,6 +43,11 @@ func TestPrepareGPUValidation(t *testing.T) {
 		t.Fatalf("expected --gpu-memory requires --gpu error, got %v", err)
 	}
 
+	// --gpu-worker without --gpu must fail on any backend.
+	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPUWorker: "/usr/libexec/example/metal-worker"}); err == nil || !strings.Contains(err.Error(), "--gpu-worker requires --gpu") {
+		t.Fatalf("expected --gpu-worker requires --gpu error, got %v", err)
+	}
+
 	// --gpu on QEMU must fail cleanly.
 	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true}); err == nil || !strings.Contains(err.Error(), "vz backend") {
 		t.Fatalf("expected backend error on qemu, got %v", err)
@@ -59,8 +64,16 @@ func TestPrepareGPUValidation(t *testing.T) {
 		t.Fatalf("expected --gpu to fail on mismatched backend %s", wrongBackend)
 	}
 
+	// --gpu-worker on vz (macOS) must fail cleanly without touching VZ behavior.
+	if goruntime.GOOS == "darwin" {
+		rVZ := &Runtime{Home: home, Backend: backendVZ}
+		if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUWorker: "/bin/true"}); err == nil || !strings.Contains(err.Error(), "--gpu-worker is only supported on Linux") {
+			t.Fatalf("expected --gpu-worker unsupported error on macOS, got %v", err)
+		}
+	}
+
 	// Range checks on host's native GPU backend (only run if host supports GPU).
-	if gpuSupported(nativeBackend) == nil {
+	if gpuSupported(nativeBackend, "") == nil {
 		rNative := &Runtime{Home: home, Backend: nativeBackend}
 		for _, badMem := range []int{32, 131073} {
 			if _, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: badMem}); err == nil || !strings.Contains(err.Error(), "between 64 and 131072") {
@@ -82,7 +95,7 @@ func TestPrepareGPUValidation(t *testing.T) {
 }
 
 func TestInfoGPUJSONRoundTrip(t *testing.T) {
-	in := Info{ID: "abc", Image: "darwin:latest", GPU: true, GPUMemoryMB: 4096}
+	in := Info{ID: "abc", Image: "darwin:latest", GPU: true, GPUMemoryMB: 4096, GPUWorker: "/usr/libexec/example/metal-worker"}
 	b, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +104,7 @@ func TestInfoGPUJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !out.GPU || out.GPUMemoryMB != 4096 {
+	if !out.GPU || out.GPUMemoryMB != 4096 || out.GPUWorker != "/usr/libexec/example/metal-worker" {
 		t.Fatalf("round-trip mismatch: %+v", out)
 	}
 }

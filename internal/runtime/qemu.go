@@ -78,11 +78,17 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.GPUMemoryMB != 0 && !opts.GPU {
 		return nil, errors.New("--gpu-memory requires --gpu")
 	}
+	if opts.GPUWorker != "" && !opts.GPU {
+		return nil, errors.New("--gpu-worker requires --gpu")
+	}
 	if opts.GPU {
 		if r.Backend != backendVZ && r.Backend != backendKVM {
 			return nil, errors.New("--gpu requires the vz backend on macOS 27+ or the kvm backend on Linux")
 		}
-		if err := gpuSupported(r.Backend); err != nil {
+		if opts.GPUWorker != "" && r.Backend != backendKVM {
+			return nil, errors.New("--gpu-worker is only supported on Linux with the kvm backend")
+		}
+		if err := gpuSupported(r.Backend, opts.GPUWorker); err != nil {
 			return nil, err
 		}
 		if opts.GPUMemoryMB != 0 && (opts.GPUMemoryMB < 64 || opts.GPUMemoryMB > 131072) {
@@ -128,6 +134,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.MemoryMB = opts.MemoryMB
 		info.GPU = opts.GPU
 		info.GPUMemoryMB = opts.GPUMemoryMB
+		info.GPUWorker = opts.GPUWorker
 		info.Labels = opts.Labels
 		info.Backend = r.Backend
 		if info.Backend != backendVZ || info.Network == "" {

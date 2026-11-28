@@ -104,6 +104,7 @@ type Info struct {
 	MemoryMB    int                  `json:"memoryMB"`
 	GPU         bool                 `json:"gpu,omitempty"`
 	GPUMemoryMB int                  `json:"gpuMemoryMB,omitempty"`
+	GPUWorker   string               `json:"gpuWorker,omitempty"`
 	Labels      map[string]string    `json:"labels,omitempty"`
 	RootUUID    string               `json:"rootUUID"`
 	Main        *Process             `json:"main,omitempty"`
@@ -134,7 +135,7 @@ func (i *Info) container() *engine.Container {
 	return &engine.Container{
 		ID: i.ID, Name: i.Name, Image: i.Image, State: i.State, Created: i.Created,
 		Ports: i.Ports, CPUs: i.CPUs, MemoryMB: i.MemoryMB, GPU: i.GPU, GPUMemoryMB: i.GPUMemoryMB,
-		Labels: i.Labels,
+		GPUWorker: i.GPUWorker, Labels: i.Labels,
 	}
 }
 

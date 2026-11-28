@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,12 +14,33 @@ func vmnetSupported() error {
 	return errors.New("user networks require macOS 26 or later (vmnet is not available on Linux)")
 }
 
-func gpuSupported(backend string) error {
+func gpuSupported(backend, gpuWorker string) error {
 	if backend != backendKVM {
 		return errors.New("--gpu on Linux requires the kvm backend")
 	}
+	if gpuWorker != "" {
+		if !isExecutableRegularFile(gpuWorker) {
+			return fmt.Errorf("--gpu-worker %q is not an executable file", gpuWorker)
+		}
+		return nil
+	}
+	if p := os.Getenv("KIDO_METAL_WORKER"); p != "" {
+		if !isExecutableRegularFile(p) {
+			return fmt.Errorf("KIDO_METAL_WORKER %q is not an executable file", p)
+		}
+		return nil
+	}
+	if p := os.Getenv("KIDO_VK_WORKER"); p != "" {
+		if !isExecutableRegularFile(p) {
+			return fmt.Errorf("KIDO_VK_WORKER %q is not an executable file", p)
+		}
+		return nil
+	}
+	if hasMetalWorkerManifest() {
+		return nil
+	}
 	if VKWorkerPath() == "" {
-		return errors.New("--gpu on Linux requires kido-vk-worker (install it next to kido-vmm, in PATH, or set KIDO_VK_WORKER)")
+		return errors.New("--gpu on Linux requires a Metal worker manifest in metal-workers.d, kido-vk-worker (next to kido-vmm or in PATH), KIDO_METAL_WORKER, or --gpu-worker")
 	}
 	matches, _ := filepath.Glob("/dev/dri/renderD*")
 	if len(matches) == 0 {

@@ -60,21 +60,60 @@ func TestKVMBootArgs(t *testing.T) {
 	infoGPU := *info
 	infoGPU.GPU = true
 	infoGPU.GPUMemoryMB = 512
-	tmpWorker := filepath.Join(t.TempDir(), "kido-vk-worker")
-	if err := os.WriteFile(tmpWorker, []byte("#!/bin/sh\n"), 0o700); err != nil {
-		t.Fatal(err)
+
+	// Without explicit worker or env vars, kido-vmm performs drop-in discovery itself.
+	t.Setenv("KIDO_METAL_WORKER", "")
+	t.Setenv("KIDO_VK_WORKER", "")
+	autoArgs := kvmBootArgs(&infoGPU, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
+	for _, want := range []string{"--gpu", "--gpu-memory", "512"} {
+		if !slices.Contains(autoArgs, want) {
+			t.Errorf("kvmBootArgs(gpu auto) missing %q in %v", want, autoArgs)
+		}
 	}
-	t.Setenv("KIDO_VK_WORKER", tmpWorker)
+	if slices.Contains(autoArgs, "--gpu-worker") || slices.Contains(autoArgs, "--vk-worker") {
+		t.Errorf("kvmBootArgs(gpu auto) unexpectedly forced worker flag: %v", autoArgs)
+	}
+
+	tmpDir := t.TempDir()
+	tmpVKWorker := filepath.Join(tmpDir, "kido-vk-worker")
+	tmpMetalWorker := filepath.Join(tmpDir, "custom-metal-worker")
+	tmpFlagWorker := filepath.Join(tmpDir, "flag-metal-worker")
+	for _, p := range []string{tmpVKWorker, tmpMetalWorker, tmpFlagWorker} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// KIDO_VK_WORKER is passed as --gpu-worker for backward compatibility.
+	t.Setenv("KIDO_VK_WORKER", tmpVKWorker)
 	gpuArgs := kvmBootArgs(&infoGPU, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
-	for _, want := range []string{"--gpu", "--gpu-memory", "512", "--vk-worker", tmpWorker} {
+	for _, want := range []string{"--gpu", "--gpu-memory", "512", "--gpu-worker", tmpVKWorker} {
 		if !slices.Contains(gpuArgs, want) {
-			t.Errorf("kvmBootArgs(gpu) missing %q in %v", want, gpuArgs)
+			t.Errorf("kvmBootArgs(gpu vk env) missing %q in %v", want, gpuArgs)
+		}
+	}
+
+	// KIDO_METAL_WORKER overrides KIDO_VK_WORKER.
+	t.Setenv("KIDO_METAL_WORKER", tmpMetalWorker)
+	metalArgs := kvmBootArgs(&infoGPU, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
+	for _, want := range []string{"--gpu", "--gpu-memory", "512", "--gpu-worker", tmpMetalWorker} {
+		if !slices.Contains(metalArgs, want) {
+			t.Errorf("kvmBootArgs(gpu metal env) missing %q in %v", want, metalArgs)
+		}
+	}
+
+	// Explicit --gpu-worker on container Info overrides both env vars.
+	infoGPU.GPUWorker = tmpFlagWorker
+	flagArgs := kvmBootArgs(&infoGPU, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
+	for _, want := range []string{"--gpu", "--gpu-memory", "512", "--gpu-worker", tmpFlagWorker} {
+		if !slices.Contains(flagArgs, want) {
+			t.Errorf("kvmBootArgs(gpu flag) missing %q in %v", want, flagArgs)
 		}
 	}
 }
 
 func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
-	if err := gpuSupported(backendVZ); err == nil {
+	if err := gpuSupported(backendVZ, ""); err == nil {
 		t.Fatal("expected gpuSupported(backendVZ) to fail on Linux")
 	}
 
@@ -83,20 +122,40 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 	if err := os.WriteFile(nonExec, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("KIDO_METAL_WORKER", "")
 	t.Setenv("KIDO_VK_WORKER", nonExec)
 	if got := VKWorkerPath(); got != "" {
 		t.Fatalf("expected non-executable KIDO_VK_WORKER to return empty, got %q", got)
+	}
+	if err := gpuSupported(backendKVM, nonExec); err == nil {
+		t.Fatal("expected non-executable --gpu-worker to fail gpuSupported")
 	}
 
 	execPath := filepath.Join(dir, "kido-vk-worker")
 	if err := os.WriteFile(execPath, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := gpuSupported(backendKVM, execPath); err != nil {
+		t.Fatalf("expected executable --gpu-worker to pass gpuSupported, got %v", err)
+	}
 	t.Setenv("KIDO_VK_WORKER", execPath)
 	if got := VKWorkerPath(); got != execPath {
 		t.Fatalf("VKWorkerPath = %q, want %q", got, execPath)
 	}
 
+	metalExec := filepath.Join(dir, "native-metal-worker")
+	if err := os.WriteFile(metalExec, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KIDO_METAL_WORKER", metalExec)
+	if got := VKWorkerPath(); got != metalExec {
+		t.Fatalf("VKWorkerPath with KIDO_METAL_WORKER = %q, want %q", got, metalExec)
+	}
+	if err := gpuSupported(backendKVM, ""); err != nil {
+		t.Fatalf("expected executable KIDO_METAL_WORKER to pass gpuSupported, got %v", err)
+	}
+
+	t.Setenv("KIDO_METAL_WORKER", "")
 	t.Setenv("KIDO_VK_WORKER", "")
 	t.Setenv("KIDO_VMM", filepath.Join(dir, "kido-vmm"))
 	if err := os.WriteFile(filepath.Join(dir, "kido-vmm"), []byte("#!/bin/sh\n"), 0o700); err != nil {
@@ -104,5 +163,19 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 	}
 	if got := VKWorkerPath(); got != execPath {
 		t.Fatalf("VKWorkerPath sibling = %q, want %q", got, execPath)
+	}
+
+	// Drop-in manifest under XDG_CONFIG_HOME enables gpuSupported even without /dev/dri.
+	xdg := t.TempDir()
+	mdir := filepath.Join(xdg, "kido", "metal-workers.d")
+	if err := os.MkdirAll(mdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mdir, "10-test.json"), []byte(`{"api_version":1,"name":"test","exec":"/bin/true"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if err := gpuSupported(backendKVM, ""); err != nil {
+		t.Fatalf("expected drop-in manifest to satisfy gpuSupported, got %v", err)
 	}
 }

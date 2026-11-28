@@ -30,9 +30,62 @@ const (
 	vkWorkerComm = "kido-vk-worker"
 )
 
-func VKWorkerPath() string {
+func isExecutableRegularFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0
+}
+
+func metalWorkerManifestDirs() []string {
+	var dirs []string
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" && filepath.IsAbs(xdg) {
+		dirs = append(dirs, filepath.Join(xdg, "kido", "metal-workers.d"))
+	} else if home := os.Getenv("HOME"); home != "" && filepath.IsAbs(home) {
+		dirs = append(dirs, filepath.Join(home, ".config", "kido", "metal-workers.d"))
+	}
+	return append(dirs,
+		"/etc/kido/metal-workers.d",
+		"/usr/local/share/kido/metal-workers.d",
+		"/usr/share/kido/metal-workers.d",
+	)
+}
+
+func hasMetalWorkerManifest() bool {
+	for _, dir := range metalWorkerManifestDirs() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".json") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func explicitMetalWorker(info *Info) string {
+	if info.GPUWorker != "" {
+		return info.GPUWorker
+	}
+	if p := os.Getenv("KIDO_METAL_WORKER"); p != "" {
+		return p
+	}
 	if p := os.Getenv("KIDO_VK_WORKER"); p != "" {
-		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+		return p
+	}
+	return ""
+}
+
+func VKWorkerPath() string {
+	if p := os.Getenv("KIDO_METAL_WORKER"); p != "" {
+		if isExecutableRegularFile(p) {
+			return p
+		}
+		return ""
+	}
+	if p := os.Getenv("KIDO_VK_WORKER"); p != "" {
+		if isExecutableRegularFile(p) {
 			return p
 		}
 		return ""
@@ -53,7 +106,7 @@ func VKWorkerPath() string {
 	}
 	for _, d := range dirs {
 		p := filepath.Join(d, vkWorkerComm)
-		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
+		if isExecutableRegularFile(p) {
 			return p
 		}
 	}
@@ -161,8 +214,11 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 		if info.GPUMemoryMB > 0 {
 			args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
 		}
-		if w := VKWorkerPath(); w != "" {
-			args = append(args, "--vk-worker", w)
+		if w := explicitMetalWorker(info); w != "" {
+			if abs, err := filepath.Abs(w); err == nil {
+				w = abs
+			}
+			args = append(args, "--gpu-worker", w)
 		}
 	}
 	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))

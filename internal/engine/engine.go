@@ -30,6 +30,7 @@ type CreateOptions struct {
 	MemoryMB    int // default 1024
 	GPU         bool
 	GPUMemoryMB int
+	GPUWorker   string
 	Labels      map[string]string
 	Mounts      []Mount
 	CopyMounts  bool   // copy directories in and back even where they could be mounted live
@@ -73,6 +74,7 @@ type Container struct {
 	MemoryMB    int
 	GPU         bool
 	GPUMemoryMB int
+	GPUWorker   string
 	Labels      map[string]string
 }
 

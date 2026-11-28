@@ -123,12 +123,13 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	network := fs.String("network", "", "a network from 'kido network create' (vz backend), or none: no outside access (published ports still work)")
 	memory := fs.String("memory", "", "memory in MB, or with an m/g suffix (default 1024)")
 	fs.StringVar(memory, "m", "", "memory (same as --memory)")
-	gpu := fs.Bool("gpu", false, "enable Metal GPU passthrough (vz backend, macOS 27+)")
+	gpu := fs.Bool("gpu", false, "enable Metal GPU passthrough (vz backend on macOS 27+ or kvm backend on Linux)")
 	gpuMemory := fs.String("gpu-memory", "", "GPU shared memory limit in MB, or with an m/g suffix (requires --gpu)")
+	gpuWorker := fs.String("gpu-worker", "", "path to a Metal GPU worker binary (Linux kvm backend, requires --gpu)")
 	pull := fs.String("pull", "missing", `pull the image before running ("missing" or "never")`)
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "memory", "m", "gpu-memory", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "memory", "m", "gpu-memory", "gpu-worker", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -161,8 +162,15 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	if err != nil {
 		return ctrFail(err)
 	}
+	workerPath := *gpuWorker
+	if workerPath != "" {
+		workerPath, err = filepath.Abs(workerPath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
-		Network: *network, CopyMounts: mounts.copyDirs}
+		GPUWorker: workerPath, Network: *network, CopyMounts: mounts.copyDirs}
 	for _, s := range ports {
 		p, err := ctrPort(s)
 		if err != nil {
