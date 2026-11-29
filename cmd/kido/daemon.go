@@ -107,6 +107,7 @@ func ctrDaemonStatus(ctx context.Context, args []string) int {
 	fmt.Printf("Max RAM Hole:     %d MiB\n", st.MaxRAMMiB)
 	fmt.Printf("Isolation:        %s\n", st.Isolation)
 	fmt.Printf("Claims Served:    %d\n", st.ClaimsServed)
+	fmt.Printf("Forks Served:     %d\n", st.ForksServed)
 	fmt.Printf("Snapshot Cache:   %d entries (hits=%d, misses=%d)\n", st.CachedSnapshots, st.CacheHits, st.CacheMisses)
 	var keys []int
 	for k := range st.WarmSlots {

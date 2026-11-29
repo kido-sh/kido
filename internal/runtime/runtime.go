@@ -44,6 +44,10 @@ type Runtime struct {
 	QEMUErr error
 	// Backend ($KIDO_BACKEND, qemu or vz) runs the containers this Runtime creates.
 	Backend string
+
+	// Optional in-process hooks set by SlotPoolDaemon for zero-hop direct FORK RPCs.
+	slotClaimer func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error)
+	vmmPath     string
 }
 
 var _ engine.Engine = (*Runtime)(nil)

@@ -656,3 +656,202 @@ func TestWaitAgentForkUniqueTenConcurrentForks(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonClientPersistentForkPrewarmAndReconnect(t *testing.T) {
+	const ramSize = 64 << 20
+	// Create a 4-vCPU snapshot while daemon initially pre-warms only shape 2, to verify
+	// PREWARM dynamically warms shape 4 and caches the validated snapshot metadata.
+	snapDir := createTestSnapDir(t, ramSize, 4, [][2]uint64{{0x1000, 0x2000}})
+	home, err := os.MkdirTemp("", "kido-d-fork-rpc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	sockPath := SlotDaemonSocketPath(home)
+
+	var nextPID atomic.Int32
+	nextPID.Store(50000)
+	mockSpawner := func(_ context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+		pFD, cFD, err := socketpairUnix()
+		if err != nil {
+			return nil, err
+		}
+		go func(fd int) {
+			defer unix.Close(fd)
+			buf := make([]byte, 64)
+			_, _ = unix.Read(fd, buf)
+		}(cFD)
+		pid := int(nextPID.Add(1))
+		return &WarmSlot{
+			PID:       pid,
+			PIDStart:  int64(pid) * 10,
+			CPUs:      cpus,
+			GIC:       "v3",
+			IPABits:   40,
+			PageSize:  4096,
+			MaxRAMMiB: cfg.MaxRAMMiB,
+			CtrlFD:    pFD,
+			CreatedAt: time.Now().UTC(),
+		}, nil
+	}
+
+	var forkSeq atomic.Int32
+	forkHandler := func(_ context.Context, req *ForkRPCRequest) (*ForkRPCResult, error) {
+		if req.Source == "missing-snap" {
+			return nil, errors.New("no such snapshot or container: missing-snap")
+		}
+		seq := forkSeq.Add(1)
+		id := "abcdef0000" + strconv.Itoa(10+int(seq))
+		return &ForkRPCResult{
+			ID:        id,
+			Name:      req.Name,
+			State:     "running",
+			Backend:   backendKVM,
+			PID:       60000 + int(seq),
+			AgentPort: 42000 + int(seq),
+			GuestIP:   "10.0.2.15",
+			GuestMAC:  "02:dc:72:00:01:" + strconv.Itoa(10+int(seq)),
+			DiskMode:  req.DiskMode,
+			Isolation: req.Isolation,
+		}, nil
+	}
+
+	d, err := NewSlotPoolDaemon(SlotPoolConfig{
+		Home:        home,
+		SocketPath:  sockPath,
+		PoolSize:    2,
+		Shapes:      []int{2},
+		MaxRAMMiB:   1024,
+		Isolation:   IsolationStandard,
+		Spawner:     mockSpawner,
+		ForkHandler: forkHandler,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Serve(ctx) }()
+
+	// Wait for daemon socket to listen.
+	deadline := time.Now().Add(3 * time.Second)
+	var client *DaemonClient
+	for {
+		client, err = DialDaemonSocket(ctx, sockPath)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("dial daemon socket: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer client.Close()
+
+	// 1. Prewarm the 4-vCPU snapshot over the persistent socket and verify cache + warm slots.
+	if _, err := client.Prewarm(ctx, snapDir, 0); err != nil {
+		t.Fatalf("Prewarm failed: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st, err := client.Status(ctx)
+		if err == nil && st.CachedSnapshots == 1 && st.WarmSlots[4] == 2 && st.WarmSlots[2] == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("PREWARM did not populate cache and warm shape 4 slots: err=%v st=%+v", err, st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. Run 12 sequential direct FORK RPCs over the single persistent Unix socket connection.
+	seenIDs := make(map[string]bool)
+	for i := range 12 {
+		res, err := client.Fork(ctx, "base-snap", ForkOptions{
+			Name:          "rpc-fork-" + strconv.Itoa(i),
+			AutoRemove:    true,
+			DiskMode:      DiskModeEphemeral,
+			DiskRAMBudget: "128M",
+			DiskQuota:     "512M",
+			Hugepages:     true,
+			Isolation:     IsolationStrict,
+		})
+		if err != nil {
+			t.Fatalf("direct Fork %d failed: %v", i, err)
+		}
+		if res.ID == "" || seenIDs[res.ID] {
+			t.Fatalf("fork %d returned empty or duplicate ID %q", i, res.ID)
+		}
+		seenIDs[res.ID] = true
+		if res.Name != "rpc-fork-"+strconv.Itoa(i) || res.DiskMode != DiskModeEphemeral || res.Isolation != IsolationStrict {
+			t.Fatalf("fork %d options mismatch: %+v", i, res)
+		}
+		if res.AgentPort == 0 || res.PID == 0 {
+			t.Fatalf("fork %d missing runtime metadata: %+v", i, res)
+		}
+	}
+
+	// 3. Application error keeps the persistent connection alive for subsequent RPCs.
+	if _, err := client.Fork(ctx, "missing-snap", ForkOptions{}); err == nil || !strings.Contains(err.Error(), "missing-snap") {
+		t.Fatalf("expected missing-snap error, got %v", err)
+	}
+	st, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status after application error failed: %v", err)
+	}
+	if st.ForksServed != 12 {
+		t.Fatalf("ForksServed = %d, want 12", st.ForksServed)
+	}
+
+	// 4. Verify uppercase op names work via SlotDaemonRPC.
+	upperResp, err := SlotDaemonRPC(ctx, sockPath, SlotClaimRPC{
+		Op: "FORK",
+		Fork: &ForkRPCRequest{
+			Source:   "base-snap",
+			Name:     "upper-fork",
+			DiskMode: DiskModePersistent,
+		},
+	})
+	if err != nil || !upperResp.OK || upperResp.Fork == nil || upperResp.Fork.Name != "upper-fork" {
+		t.Fatalf("uppercase FORK RPC failed: err=%v resp=%+v", err, upperResp)
+	}
+
+	// 5. Simulate a broken persistent connection and verify transparent reconnect.
+	client.mu.Lock()
+	if client.conn != nil {
+		_ = client.conn.Close()
+	}
+	client.mu.Unlock()
+	if st2, err := client.Status(ctx); err != nil || st2.ForksServed != 13 {
+		t.Fatalf("Status after socket drop did not reconnect cleanly: err=%v st=%+v", err, st2)
+	}
+
+	// 6. Verify TryDirectDaemonFork behavior for absent socket, live success, and app error.
+	emptyHome := t.TempDir()
+	if _, err := TryDirectDaemonFork(ctx, emptyHome, "base-snap", ForkOptions{}); !errors.Is(err, ErrDaemonUnreachable) {
+		t.Fatalf("TryDirectDaemonFork(empty home) = %v, want ErrDaemonUnreachable", err)
+	}
+	directRes, err := TryDirectDaemonFork(ctx, home, "base-snap", ForkOptions{Name: "direct-cli-fork"})
+	if err != nil || directRes == nil || directRes.Name != "direct-cli-fork" {
+		t.Fatalf("TryDirectDaemonFork(live) = (%+v, %v), want direct-cli-fork", directRes, err)
+	}
+	if _, err := TryDirectDaemonFork(ctx, home, "missing-snap", ForkOptions{}); err == nil || errors.Is(err, ErrDaemonUnreachable) {
+		t.Fatalf("TryDirectDaemonFork(app error) = %v, want non-unreachable error", err)
+	}
+
+	// 7. Stop daemon via uppercase SHUTDOWN RPC on a second connection while client stays open;
+	// daemon must close idle persistent connections and exit cleanly without hanging.
+	if _, err := SlotDaemonRPC(ctx, sockPath, SlotClaimRPC{Op: "SHUTDOWN"}); err != nil {
+		t.Fatalf("SHUTDOWN RPC failed: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned error after SHUTDOWN: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon hung on shutdown with open persistent client connection")
+	}
+}

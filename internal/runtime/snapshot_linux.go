@@ -141,7 +141,10 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	if mode == KVMModeTCG {
 		return errors.New("KIDO_ACCEL=tcg is not supported by the kvm backend; unset KIDO_ACCEL")
 	}
-	vmm := VMMPath()
+	vmm := r.vmmPath
+	if vmm == "" {
+		vmm = VMMPath()
+	}
 	if vmm == "" {
 		return errors.New("the kvm backend needs kido-vmm: install it next to kido or in ../libexec/kido, or set KIDO_VMM")
 	}

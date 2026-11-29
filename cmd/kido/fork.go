@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -53,13 +54,23 @@ func ctrFork(ctx context.Context, args []string) int {
 		}
 		opts.Ports = append(opts.Ports, p)
 	}
+	forkCtx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP)
+	defer cancel()
+	if !opts.NoDaemon {
+		res, derr := runtime.TryDirectDaemonFork(forkCtx, runtime.DefaultHome(), fs.Arg(0), opts)
+		if derr == nil {
+			fmt.Println(res.ID)
+			return 0
+		}
+		if !errors.Is(derr, runtime.ErrDaemonUnreachable) {
+			return ctrFail(derr)
+		}
+	}
 	rt, err := ctrOpen()
 	if err != nil {
 		return ctrFail(err)
 	}
 	defer ctrGuard()()
-	forkCtx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP)
-	defer cancel()
 	c, err := rt.Fork(forkCtx, fs.Arg(0), opts)
 	if err != nil {
 		return ctrFail(err)

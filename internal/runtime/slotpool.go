@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kido-sh/kido/internal/engine"
 	"golang.org/x/sys/unix"
 )
 
@@ -55,38 +56,71 @@ func DefaultSlotPoolShapes() []int {
 	return []int{2, 4}
 }
 
-// SlotClaimRPC is the local JSON RPC request sent by kido CLI to kido-d.
-type SlotClaimRPC struct {
-	Op            string         `json:"op"`
-	SnapDir       string         `json:"snapDir,omitempty"`
-	WorkDir       string         `json:"workDir,omitempty"`
-	CPUs          int            `json:"cpus,omitempty"`
-	DiskMode      string         `json:"diskMode,omitempty"`
-	DiskPath      string         `json:"diskPath,omitempty"`
-	DiskBase      string         `json:"diskBase,omitempty"`
-	DiskLayers    []string       `json:"diskLayers,omitempty"`
-	CowStore      string         `json:"cowStore,omitempty"`
-	DiskRAMBudget int64          `json:"diskRamBudget,omitempty"`
-	DiskQuota     int64          `json:"diskQuota,omitempty"`
-	MAC           string         `json:"mac,omitempty"`
-	Forwards      []string       `json:"forwards,omitempty"`
-	Restrict      bool           `json:"restrict,omitempty"`
-	ConsoleLog    string         `json:"consoleLog,omitempty"`
-	StateFile     string         `json:"stateFile,omitempty"`
-	ControlSock   string         `json:"controlSock,omitempty"`
-	PinCPUs       string         `json:"pinCPUs,omitempty"`
-	Hugepages     bool           `json:"hugepages,omitempty"`
-	Isolation     string         `json:"isolation,omitempty"`
-	ExtraDisks    []SnapshotDisk `json:"extraDisks,omitempty"`
+// ForkRPCRequest carries the parameters for a direct kido-d FORK RPC.
+type ForkRPCRequest struct {
+	Source        string               `json:"source"`
+	Name          string               `json:"name,omitempty"`
+	Ports         []engine.PortMapping `json:"ports,omitempty"`
+	Network       string               `json:"network,omitempty"`
+	AutoRemove    bool                 `json:"autoRemove,omitempty"`
+	NoDaemon      bool                 `json:"noDaemon,omitempty"`
+	DiskMode      string               `json:"diskMode,omitempty"`
+	DiskRAMBudget string               `json:"diskRamBudget,omitempty"`
+	DiskQuota     string               `json:"diskQuota,omitempty"`
+	Hugepages     bool                 `json:"hugepages,omitempty"`
+	Isolation     string               `json:"isolation,omitempty"`
 }
 
-// SlotClaimResponse is the reply from kido-d to kido CLI.
+// ForkRPCResult describes the running forked container returned by a direct kido-d FORK RPC.
+type ForkRPCResult struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	State          string `json:"state"`
+	Backend        string `json:"backend,omitempty"`
+	PID            int    `json:"pid,omitempty"`
+	AgentPort      int    `json:"agentPort,omitempty"`
+	GuestIP        string `json:"guestIP,omitempty"`
+	GuestMAC       string `json:"guestMAC,omitempty"`
+	DiskMode       string `json:"diskMode,omitempty"`
+	Isolation      string `json:"isolation,omitempty"`
+	ForkDurationNs int64  `json:"forkDurationNs,omitempty"`
+}
+
+// SlotClaimRPC is the local JSON RPC request sent by kido CLI or DaemonClient to kido-d.
+type SlotClaimRPC struct {
+	Op            string          `json:"op"`
+	Source        string          `json:"source,omitempty"`
+	SnapDir       string          `json:"snapDir,omitempty"`
+	WorkDir       string          `json:"workDir,omitempty"`
+	CPUs          int             `json:"cpus,omitempty"`
+	DiskMode      string          `json:"diskMode,omitempty"`
+	DiskPath      string          `json:"diskPath,omitempty"`
+	DiskBase      string          `json:"diskBase,omitempty"`
+	DiskLayers    []string        `json:"diskLayers,omitempty"`
+	CowStore      string          `json:"cowStore,omitempty"`
+	DiskRAMBudget int64           `json:"diskRamBudget,omitempty"`
+	DiskQuota     int64           `json:"diskQuota,omitempty"`
+	MAC           string          `json:"mac,omitempty"`
+	Forwards      []string        `json:"forwards,omitempty"`
+	Restrict      bool            `json:"restrict,omitempty"`
+	ConsoleLog    string          `json:"consoleLog,omitempty"`
+	StateFile     string          `json:"stateFile,omitempty"`
+	ControlSock   string          `json:"controlSock,omitempty"`
+	PinCPUs       string          `json:"pinCPUs,omitempty"`
+	Hugepages     bool            `json:"hugepages,omitempty"`
+	Isolation     string          `json:"isolation,omitempty"`
+	ExtraDisks    []SnapshotDisk  `json:"extraDisks,omitempty"`
+	Fork          *ForkRPCRequest `json:"fork,omitempty"`
+}
+
+// SlotClaimResponse is the reply from kido-d to kido CLI or DaemonClient.
 type SlotClaimResponse struct {
 	OK       bool              `json:"ok"`
 	Error    string            `json:"error,omitempty"`
 	PID      int               `json:"pid,omitempty"`
 	PIDStart int64             `json:"pidStart,omitempty"`
 	Status   *SlotDaemonStatus `json:"status,omitempty"`
+	Fork     *ForkRPCResult    `json:"fork,omitempty"`
 }
 
 // SlotDaemonStatus summarizes live kido-d slot pool and snapshot cache state.
@@ -101,6 +135,7 @@ type SlotDaemonStatus struct {
 	CacheHits       uint64      `json:"cacheHits"`
 	CacheMisses     uint64      `json:"cacheMisses"`
 	ClaimsServed    uint64      `json:"claimsServed"`
+	ForksServed     uint64      `json:"forksServed"`
 	StartedAt       time.Time   `json:"startedAt"`
 }
 
@@ -161,6 +196,9 @@ func (s *WarmSlot) CloseAndDiscard() {
 // SlotSpawner creates one pre-warmed empty slot for the requested vCPU shape.
 type SlotSpawner func(ctx context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error)
 
+// ForkRPCHandler overrides direct FORK RPC execution for testing.
+type ForkRPCHandler func(ctx context.Context, req *ForkRPCRequest) (*ForkRPCResult, error)
+
 // SlotPoolConfig configures SlotPoolDaemon.
 type SlotPoolConfig struct {
 	Home        string
@@ -172,6 +210,7 @@ type SlotPoolConfig struct {
 	IdleTimeout time.Duration
 	Isolation   string
 	Spawner     SlotSpawner
+	ForkHandler ForkRPCHandler
 }
 
 // CachedSnapshot holds immutable validated metadata and a pinned read-only directory fd for a snapshot.
@@ -727,11 +766,16 @@ type SlotPoolDaemon struct {
 	mu      sync.Mutex
 	pools   map[int][]*WarmSlot
 	inFill  map[int]int
+	conns   map[*net.UnixConn]struct{}
 	closing bool
 	ln      *net.UnixListener
 
+	rtMu sync.Mutex
+	rt   *Runtime
+
 	lastActivity atomic.Int64
 	claimsServed atomic.Uint64
+	forksServed  atomic.Uint64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -748,6 +792,8 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 	}
 	if len(cfg.Shapes) == 0 {
 		cfg.Shapes = DefaultSlotPoolShapes()
+	} else {
+		cfg.Shapes = slices.Clone(cfg.Shapes)
 	}
 	for _, cpus := range cfg.Shapes {
 		if cpus < 1 || cpus > snapshotMaxCPUs {
@@ -764,6 +810,7 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 		if home == "" {
 			home = DefaultHome()
 		}
+		cfg.Home = home
 		cfg.SocketPath = SlotDaemonSocketPath(home)
 	}
 	spawner := cfg.Spawner
@@ -777,6 +824,7 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 		startedAt: time.Now().UTC(),
 		pools:     make(map[int][]*WarmSlot),
 		inFill:    make(map[int]int),
+		conns:     make(map[*net.UnixConn]struct{}),
 		stopCh:    make(chan struct{}),
 	}
 	d.touchActivity()
@@ -902,10 +950,17 @@ func (d *SlotPoolDaemon) Stop() {
 		d.mu.Lock()
 		d.closing = true
 		ln := d.ln
+		active := make([]*net.UnixConn, 0, len(d.conns))
+		for c := range d.conns {
+			active = append(active, c)
+		}
 		d.mu.Unlock()
 		close(d.stopCh)
 		if ln != nil {
 			_ = ln.Close()
+		}
+		for _, c := range active {
+			_ = c.Close()
 		}
 	})
 }
@@ -929,12 +984,21 @@ func (d *SlotPoolDaemon) cleanup() {
 	_ = os.Remove(d.cfg.SocketPath)
 }
 
-func (d *SlotPoolDaemon) scheduleRefill(ctx context.Context, cpus int) {
-	if !slices.Contains(d.cfg.Shapes, cpus) {
-		return
+func (d *SlotPoolDaemon) ensureShape(cpus int) bool {
+	if cpus < 1 || cpus > snapshotMaxCPUs {
+		return false
 	}
 	d.mu.Lock()
-	if d.closing {
+	defer d.mu.Unlock()
+	if !slices.Contains(d.cfg.Shapes, cpus) {
+		d.cfg.Shapes = append(d.cfg.Shapes, cpus)
+	}
+	return true
+}
+
+func (d *SlotPoolDaemon) scheduleRefill(ctx context.Context, cpus int) {
+	d.mu.Lock()
+	if d.closing || !slices.Contains(d.cfg.Shapes, cpus) {
 		d.mu.Unlock()
 		return
 	}
@@ -980,33 +1044,241 @@ func (d *SlotPoolDaemon) popWarmSlot(cpus int, minRAMBytes uint64) *WarmSlot {
 	return nil
 }
 
+func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > maxBytes {
+			return nil, fmt.Errorf("request exceeds maximum size of %d bytes", maxBytes)
+		}
+		line = append(line, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
+}
+
 func (d *SlotPoolDaemon) handleConn(ctx context.Context, conn *net.UnixConn) {
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	d.mu.Lock()
+	if d.closing {
+		d.mu.Unlock()
+		conn.Close()
+		return
+	}
+	d.conns[conn] = struct{}{}
+	d.mu.Unlock()
+
+	defer func() {
+		d.mu.Lock()
+		delete(d.conns, conn)
+		d.mu.Unlock()
+		conn.Close()
+	}()
 
 	if err := checkPeerUID(conn); err != nil {
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		writeSlotRPCResp(conn, SlotClaimResponse{OK: false, Error: "unauthorized peer: " + err.Error()})
 		return
 	}
 
-	var req SlotClaimRPC
-	if err := json.NewDecoder(io.LimitReader(conn, maxSlotClaimRPC)).Decode(&req); err != nil {
-		writeSlotRPCResp(conn, SlotClaimResponse{OK: false, Error: "decode request: " + err.Error()})
-		return
-	}
-	d.touchActivity()
+	br := bufio.NewReaderSize(conn, 8192)
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		line, err := readBoundedLine(br, maxSlotClaimRPC)
+		trimmed := strings.TrimSpace(string(line))
+		if err != nil {
+			if errors.Is(err, io.EOF) && trimmed == "" {
+				return
+			}
+			if trimmed == "" {
+				return
+			}
+		}
+		if trimmed == "" {
+			if err != nil {
+				return
+			}
+			continue
+		}
 
-	switch req.Op {
-	case "status":
-		writeSlotRPCResp(conn, SlotClaimResponse{OK: true, Status: d.status()})
-	case "stop":
-		writeSlotRPCResp(conn, SlotClaimResponse{OK: true})
-		d.Stop()
-	case "claim":
+		var req SlotClaimRPC
+		if jerr := json.Unmarshal([]byte(trimmed), &req); jerr != nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			writeSlotRPCResp(conn, SlotClaimResponse{OK: false, Error: "decode request: " + jerr.Error()})
+			return
+		}
+		d.touchActivity()
+
+		op := strings.ToLower(strings.TrimSpace(req.Op))
+		switch op {
+		case "status":
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			writeSlotRPCResp(conn, SlotClaimResponse{OK: true, Status: d.status()})
+		case "stop", "shutdown":
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			writeSlotRPCResp(conn, SlotClaimResponse{OK: true})
+			d.Stop()
+			return
+		case "prewarm":
+			resp := d.handlePrewarm(ctx, req)
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			writeSlotRPCResp(conn, resp)
+		case "claim":
+			resp := d.handleClaim(ctx, req)
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			writeSlotRPCResp(conn, resp)
+		case "fork":
+			resp := d.handleFork(ctx, req)
+			_ = conn.SetWriteDeadline(time.Now().Add(forkReadyTimeout + 15*time.Second))
+			writeSlotRPCResp(conn, resp)
+		default:
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			writeSlotRPCResp(conn, SlotClaimResponse{OK: false, Error: fmt.Sprintf("unknown op %q", req.Op)})
+		}
+
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (d *SlotPoolDaemon) daemonRuntime() (*Runtime, error) {
+	d.rtMu.Lock()
+	defer d.rtMu.Unlock()
+	if d.rt != nil {
+		return d.rt, nil
+	}
+	home := d.cfg.Home
+	if home == "" {
+		home = DefaultHome()
+	}
+	rt, err := New(home)
+	if err != nil {
+		return nil, err
+	}
+	rt.vmmPath = d.cfg.VMMPath
+	rt.slotClaimer = func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
 		resp := d.handleClaim(ctx, req)
-		writeSlotRPCResp(conn, resp)
-	default:
-		writeSlotRPCResp(conn, SlotClaimResponse{OK: false, Error: fmt.Sprintf("unknown op %q", req.Op)})
+		if !resp.OK {
+			if resp.Error != "" {
+				return &resp, errors.New(resp.Error)
+			}
+			return &resp, errors.New("in-process slot claim failed")
+		}
+		return &resp, nil
+	}
+	d.rt = rt
+	return rt, nil
+}
+
+func (d *SlotPoolDaemon) handlePrewarm(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
+	snapDir := req.SnapDir
+	if snapDir == "" && req.Source != "" {
+		if !ValidName(req.Source) {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("invalid snapshot name %q", req.Source)}
+		}
+		home := d.cfg.Home
+		if home == "" {
+			home = DefaultHome()
+		}
+		snapDir = filepath.Join(home, "snapshots", req.Source)
+	}
+
+	targetCPUs := req.CPUs
+	if snapDir != "" {
+		cached, _, err := d.cache.GetOrLoad(snapDir)
+		if err != nil {
+			return SlotClaimResponse{OK: false, Error: err.Error()}
+		}
+		if targetCPUs == 0 {
+			targetCPUs = cached.NumCPUs
+		}
+	}
+	if targetCPUs > 0 {
+		if !d.ensureShape(targetCPUs) {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("invalid cpus %d (want 1..%d)", targetCPUs, snapshotMaxCPUs)}
+		}
+		d.scheduleRefill(ctx, targetCPUs)
+	} else {
+		d.mu.Lock()
+		shapes := slices.Clone(d.cfg.Shapes)
+		d.mu.Unlock()
+		for _, s := range shapes {
+			d.scheduleRefill(ctx, s)
+		}
+	}
+	return SlotClaimResponse{OK: true, Status: d.status()}
+}
+
+func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
+	if req.Fork == nil {
+		return SlotClaimResponse{OK: false, Error: "fork RPC requires fork parameters"}
+	}
+	fReq := req.Fork
+	if strings.TrimSpace(fReq.Source) == "" {
+		return SlotClaimResponse{OK: false, Error: "fork source must not be empty"}
+	}
+
+	start := time.Now()
+	if d.cfg.ForkHandler != nil {
+		res, err := d.cfg.ForkHandler(ctx, fReq)
+		if err != nil {
+			return SlotClaimResponse{OK: false, Error: err.Error()}
+		}
+		if res == nil {
+			return SlotClaimResponse{OK: false, Error: "fork handler returned nil result"}
+		}
+		if res.ForkDurationNs == 0 {
+			res.ForkDurationNs = time.Since(start).Nanoseconds()
+		}
+		d.forksServed.Add(1)
+		d.touchActivity()
+		return SlotClaimResponse{OK: true, PID: res.PID, Fork: res}
+	}
+
+	rt, err := d.daemonRuntime()
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
+	}
+	forkOpts := ForkOptions{
+		Name:          fReq.Name,
+		Ports:         fReq.Ports,
+		Network:       fReq.Network,
+		AutoRemove:    fReq.AutoRemove,
+		NoDaemon:      fReq.NoDaemon,
+		DiskMode:      fReq.DiskMode,
+		DiskRAMBudget: fReq.DiskRAMBudget,
+		DiskQuota:     fReq.DiskQuota,
+		Hugepages:     fReq.Hugepages,
+		Isolation:     fReq.Isolation,
+	}
+	ctr, err := rt.Fork(ctx, fReq.Source, forkOpts)
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	elapsed := time.Since(start)
+	res := &ForkRPCResult{
+		ID:             ctr.ID,
+		Name:           ctr.Name,
+		State:          string(ctr.State),
+		ForkDurationNs: elapsed.Nanoseconds(),
+	}
+	if info, ierr := rt.load(ctr.ID); ierr == nil {
+		res.Backend = info.Backend
+		res.PID = info.PID
+		res.AgentPort = info.AgentPort
+		res.GuestIP = info.GuestIP
+		res.GuestMAC = info.GuestMAC
+		res.DiskMode = info.DiskMode
+		res.Isolation = info.Isolation
+	}
+	d.forksServed.Add(1)
+	d.touchActivity()
+	return SlotClaimResponse{
+		OK:   true,
+		PID:  res.PID,
+		Fork: res,
 	}
 }
 
@@ -1032,6 +1304,7 @@ func (d *SlotPoolDaemon) status() *SlotDaemonStatus {
 		CacheHits:       hits,
 		CacheMisses:     misses,
 		ClaimsServed:    d.claimsServed.Load(),
+		ForksServed:     d.forksServed.Load(),
 		StartedAt:       d.startedAt,
 	}
 }
@@ -1279,6 +1552,9 @@ func EnsureSlotDaemon(ctx context.Context, home string) (string, error) {
 }
 
 func (r *Runtime) claimSlotViaDaemon(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
+	if r.slotClaimer != nil {
+		return r.slotClaimer(ctx, req)
+	}
 	sock, err := EnsureSlotDaemon(ctx, r.Home)
 	if err != nil {
 		return nil, err
