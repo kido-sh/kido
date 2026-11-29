@@ -227,6 +227,135 @@ int main(void) {
   free(res.glsl);
   free(dos);
 
+  /* Stage G3 graphics: vertex + fragment shaders, stage_in, varyings, textures, samplers, MRT */
+  const char *gfx_msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct VertexIn {\n"
+      "  float3 pos [[attribute(0)]];\n"
+      "  float4 color [[attribute(1)]];\n"
+      "  float2 uv [[attribute(2)]];\n"
+      "};\n"
+      "struct VertexOut {\n"
+      "  float4 position [[position]];\n"
+      "  float4 color;\n"
+      "  float2 uv;\n"
+      "  uint tag;\n"
+      "};\n"
+      "struct Uniforms {\n"
+      "  float4x4 mvp;\n"
+      "};\n"
+      "struct FragOut {\n"
+      "  float4 color0 [[color(0)]];\n"
+      "  float4 color1 [[color(1)]];\n"
+      "};\n"
+      "vertex VertexOut vs_main(\n"
+      "    VertexIn in [[stage_in]],\n"
+      "    constant Uniforms &u [[buffer(1)]],\n"
+      "    uint vid [[vertex_id]],\n"
+      "    uint iid [[instance_id]]) {\n"
+      "  VertexOut out;\n"
+      "  out.position = u.mvp * float4(in.pos, 1.0f);\n"
+      "  out.color = in.color;\n"
+      "  out.uv = in.uv;\n"
+      "  out.tag = vid + iid;\n"
+      "  return out;\n"
+      "}\n"
+      "fragment float4 fs_textured(\n"
+      "    VertexOut in [[stage_in]],\n"
+      "    texture2d<float> tex [[texture(0)]],\n"
+      "    sampler samp [[sampler(0)]],\n"
+      "    constant float4 &tint [[buffer(0)]]) {\n"
+      "  float4 s = tex.sample(samp, in.uv);\n"
+      "  if (s.a < 0.01f) discard_fragment();\n"
+      "  return saturate(s * in.color * tint);\n"
+      "}\n"
+      "fragment FragOut fs_mrt(VertexOut in [[stage_in]]) {\n"
+      "  FragOut o;\n"
+      "  o.color0 = in.color;\n"
+      "  o.color1 = float4(in.uv, 0.0f, 1.0f);\n"
+      "  return o;\n"
+      "}\n";
+
+  /* Compute-only extraction skips vertex/fragment; graphics-enabled extraction includes them. */
+  assert(msl_extract_kernel_names(gfx_msl, strlen(gfx_msl), names, sizeof(names)) == 0);
+  size_t gfn_len = msl_extract_function_names(gfx_msl, strlen(gfx_msl), true, names, sizeof(names));
+  const char expected_gfx_names[] = "vs_main\0fs_textured\0fs_mrt";
+  assert(gfn_len == sizeof(expected_gfx_names));
+  assert(memcmp(names, expected_gfx_names, sizeof(expected_gfx_names)) == 0);
+
+  /* Compute-only mode must reject vertex/fragment functions. */
+  assert(!msl_translate_function(gfx_msl, strlen(gfx_msl), NULL, 0, "vs_main", false, &res, err, sizeof(err)));
+  assert(!msl_translate_function(gfx_msl, strlen(gfx_msl), NULL, 0, "fs_textured", false, &res, err, sizeof(err)));
+
+  /* Vertex shader translation (set = 0, locations 0..2, gl_Position, flat uint varying). */
+  assert(msl_translate_function(gfx_msl, strlen(gfx_msl), NULL, 0, "vs_main", true, &res, err, sizeof(err)));
+  assert(res.stage == MSL_STAGE_VERTEX);
+  assert(res.binding_mask == (1u << 1));
+  assert(res.readonly_mask == (1u << 1));
+  assert(strstr(res.glsl, "layout(std430, set = 0, binding = 1) readonly buffer") != NULL);
+  assert(strstr(res.glsl, "layout(location = 0) in vec3 _kmtl_attr_0;") != NULL);
+  assert(strstr(res.glsl, "layout(location = 1) in vec4 _kmtl_attr_1;") != NULL);
+  assert(strstr(res.glsl, "layout(location = 2) in vec2 _kmtl_attr_2;") != NULL);
+  assert(strstr(res.glsl, "layout(location = 0) out vec4 _kmtl_vout_0;") != NULL);
+  assert(strstr(res.glsl, "layout(location = 1) out vec2 _kmtl_vout_1;") != NULL);
+  assert(strstr(res.glsl, "layout(location = 2) flat out uint _kmtl_vout_2;") != NULL);
+  assert(strstr(res.glsl, "gl_Position = _kmtl_ret.position;") != NULL);
+  assert(strstr(res.glsl, "uint(gl_VertexIndex)") != NULL);
+  assert(strstr(res.glsl, "uint(gl_InstanceIndex)") != NULL);
+  assert(strstr(res.glsl, "mat4 mvp;") != NULL);
+  assert(strstr(res.glsl, "local_size_x_id") == NULL);
+  free(res.glsl);
+
+  /* Fragment shader translation (set = 1, binding 0 buffer, binding 32 texture, binding 48 sampler). */
+  assert(msl_translate_function(gfx_msl, strlen(gfx_msl), NULL, 0, "fs_textured", true, &res, err, sizeof(err)));
+  assert(res.stage == MSL_STAGE_FRAGMENT);
+  assert(res.binding_mask == (1u << 0));
+  assert(res.texture_mask == (1u << 0));
+  assert(res.sampler_mask == (1u << 0));
+  assert(strstr(res.glsl, "layout(std430, set = 1, binding = 0) readonly buffer") != NULL);
+  assert(strstr(res.glsl, "layout(set = 1, binding = 32) uniform texture2D _kmtl_tex0;") != NULL);
+  assert(strstr(res.glsl, "layout(set = 1, binding = 48) uniform sampler _kmtl_samp0;") != NULL);
+  assert(strstr(res.glsl, "texture(sampler2D(_kmtl_tex0, _kmtl_samp0), _msl_in.uv)") != NULL);
+  assert(strstr(res.glsl, "discard;") != NULL);
+  assert(strstr(res.glsl, "clamp((") != NULL);
+  assert(strstr(res.glsl, "layout(location = 0) out vec4 _kmtl_color_0;") != NULL);
+  free(res.glsl);
+
+  /* MRT fragment shader translation (color(0) + color(1)). */
+  assert(msl_translate_function(gfx_msl, strlen(gfx_msl), NULL, 0, "fs_mrt", true, &res, err, sizeof(err)));
+  assert(res.stage == MSL_STAGE_FRAGMENT);
+  assert(strstr(res.glsl, "layout(location = 0) out vec4 _kmtl_color_0;") != NULL);
+  assert(strstr(res.glsl, "layout(location = 1) out vec4 _kmtl_color_1;") != NULL);
+  assert(strstr(res.glsl, "_kmtl_color_0 = _kmtl_ret.color0;") != NULL);
+  assert(strstr(res.glsl, "_kmtl_color_1 = _kmtl_ret.color1;") != NULL);
+  free(res.glsl);
+
+  /* Compute shader reading a texture via texelFetch / texture.read() + sampler. */
+  const char *comp_tex_msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void sample_tex(\n"
+      "    texture2d<float> img [[texture(0)]],\n"
+      "    sampler s [[sampler(0)]],\n"
+      "    device float4 *out [[buffer(0)]],\n"
+      "    uint2 gid [[thread_position_in_grid]]) {\n"
+      "  uint w = img.get_width();\n"
+      "  float4 a = img.read(gid);\n"
+      "  float4 b = img.sample(s, float2(gid) / float(w));\n"
+      "  out[gid.y * w + gid.x] = a + b;\n"
+      "}\n";
+  assert(msl_translate_function(comp_tex_msl, strlen(comp_tex_msl), NULL, 0, "sample_tex", true, &res, err, sizeof(err)));
+  assert(res.stage == MSL_STAGE_COMPUTE);
+  assert(res.binding_mask == 1u);
+  assert(res.texture_mask == 1u);
+  assert(res.sampler_mask == 1u);
+  assert(strstr(res.glsl, "GL_EXT_samplerless_texture_functions") != NULL);
+  assert(strstr(res.glsl, "layout(set = 0, binding = 32) uniform texture2D _kmtl_tex0;") != NULL);
+  assert(strstr(res.glsl, "layout(set = 0, binding = 48) uniform sampler _kmtl_samp0;") != NULL);
+  assert(strstr(res.glsl, "texelFetch(_kmtl_tex0, ivec2(gid), 0)") != NULL);
+  free(res.glsl);
+
   printf("msl2glsl_test: all checks passed\n");
   return 0;
 }

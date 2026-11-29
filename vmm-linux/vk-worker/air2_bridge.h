@@ -59,6 +59,7 @@ typedef struct kido_air2_spirv {
   size_t bytes;
   uint32_t binding_mask;
   uint32_t readonly_mask;
+  uint32_t mtl_fn_type; /* 1=vertex, 2=fragment, 3=kernel, 0=unknown */
 } kido_air2_spirv_t;
 
 /* Reusable air2 compiler session backed by air2_context_t. */
@@ -86,6 +87,9 @@ void kido_air2_eval_coop_matrix_modes(const kido_air2_coop_mode_t *modes,
  */
 bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out_caps);
 
+/* Convert AIR2_FN_{VERTEX,FRAGMENT,COMPUTE} (0,1,2) to Apple MTLFunctionType (1,2,3). */
+uint32_t kido_air2_fn_type_to_mtl(uint8_t air2_fn_type);
+
 /*
  * Encode NUL-separated compute kernel names from an air2_metallib_index_t into
  * out_buf (same wire format as msl_extract_kernel_names). When out_buf is NULL,
@@ -94,6 +98,16 @@ bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out
 size_t kido_air2_encode_compute_names(const air2_metallib_index_t *idx,
                                       char *out_buf,
                                       size_t out_cap);
+
+/*
+ * Encode NUL-separated function names from an air2_metallib_index_t into out_buf.
+ * When include_graphics is true, includes vertex, fragment, and compute functions;
+ * when false, includes only compute kernels.
+ */
+size_t kido_air2_encode_all_names(const air2_metallib_index_t *idx,
+                                  bool include_graphics,
+                                  char *out_buf,
+                                  size_t out_cap);
 
 /*
  * Inspect a .metallib archive via libair2 and allocate a NUL-separated buffer
@@ -106,6 +120,31 @@ bool kido_air2_inspect_metallib_names(const uint8_t *mlib,
                                       size_t max_names_bytes,
                                       char *err_buf,
                                       size_t err_cap);
+
+/*
+ * Inspect a .metallib archive via libair2 and allocate a NUL-separated buffer
+ * of function names (all stages when include_graphics is true, compute-only
+ * otherwise), bounded by max_names_bytes. Caller frees *out_names.
+ */
+bool kido_air2_inspect_metallib_names_ex(const uint8_t *mlib,
+                                         size_t mlib_len,
+                                         bool include_graphics,
+                                         char **out_names,
+                                         size_t *out_names_len,
+                                         size_t max_names_bytes,
+                                         char *err_buf,
+                                         size_t err_cap);
+
+/*
+ * Look up a function by name in a .metallib archive and return its Apple
+ * MTLFunctionType (1=vertex, 2=fragment, 3=kernel).
+ */
+bool kido_air2_find_metallib_fn_type(const uint8_t *mlib,
+                                     size_t mlib_len,
+                                     const char *fn_name,
+                                     uint32_t *out_mtl_fn_type,
+                                     char *err_buf,
+                                     size_t err_cap);
 
 /* Initialize and destroy a reusable air2 compiler session. */
 bool kido_air2_session_init(kido_air2_session_t *sess);

@@ -83,15 +83,34 @@ bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out
   return true;
 }
 
-size_t kido_air2_encode_compute_names(const air2_metallib_index_t *idx,
-                                      char *out_buf,
-                                      size_t out_cap) {
+uint32_t kido_air2_fn_type_to_mtl(uint8_t air2_fn_type) {
+  switch (air2_fn_type) {
+  case AIR2_FN_VERTEX:
+    return 1u; /* MTLFunctionTypeVertex */
+  case AIR2_FN_FRAGMENT:
+    return 2u; /* MTLFunctionTypeFragment */
+  case AIR2_FN_COMPUTE:
+    return 3u; /* MTLFunctionTypeKernel */
+  default:
+    return 0u;
+  }
+}
+
+size_t kido_air2_encode_all_names(const air2_metallib_index_t *idx,
+                                  bool include_graphics,
+                                  char *out_buf,
+                                  size_t out_cap) {
   if (!idx) return 0;
   if (out_buf && out_cap == 0) return 0;
 
   size_t pos = 0;
   for (size_t i = 0; i < idx->count; i++) {
-    if (idx->funcs[i].fn_type != AIR2_FN_COMPUTE) continue;
+    uint8_t ft = idx->funcs[i].fn_type;
+    if (include_graphics) {
+      if (ft != AIR2_FN_COMPUTE && ft != AIR2_FN_VERTEX && ft != AIR2_FN_FRAGMENT) continue;
+    } else {
+      if (ft != AIR2_FN_COMPUTE) continue;
+    }
     const char *name = idx->funcs[i].name;
     if (!name) continue;
     size_t nlen = strlen(name);
@@ -105,13 +124,20 @@ size_t kido_air2_encode_compute_names(const air2_metallib_index_t *idx,
   return pos;
 }
 
-bool kido_air2_inspect_metallib_names(const uint8_t *mlib,
-                                      size_t mlib_len,
-                                      char **out_names,
-                                      size_t *out_names_len,
-                                      size_t max_names_bytes,
-                                      char *err_buf,
-                                      size_t err_cap) {
+size_t kido_air2_encode_compute_names(const air2_metallib_index_t *idx,
+                                      char *out_buf,
+                                      size_t out_cap) {
+  return kido_air2_encode_all_names(idx, false, out_buf, out_cap);
+}
+
+bool kido_air2_inspect_metallib_names_ex(const uint8_t *mlib,
+                                         size_t mlib_len,
+                                         bool include_graphics,
+                                         char **out_names,
+                                         size_t *out_names_len,
+                                         size_t max_names_bytes,
+                                         char *err_buf,
+                                         size_t err_cap) {
   if (out_names) *out_names = NULL;
   if (out_names_len) *out_names_len = 0;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
@@ -132,7 +158,7 @@ bool kido_air2_inspect_metallib_names(const uint8_t *mlib,
     return false;
   }
 
-  size_t need_names = kido_air2_encode_compute_names(&idx, NULL, 0);
+  size_t need_names = kido_air2_encode_all_names(&idx, include_graphics, NULL, 0);
   size_t names_cap = (need_names < max_names_bytes) ? need_names : max_names_bytes;
   char *names_buf = NULL;
   size_t names_len = 0;
@@ -140,15 +166,68 @@ bool kido_air2_inspect_metallib_names(const uint8_t *mlib,
     names_buf = (char *)malloc(names_cap);
     if (!names_buf) {
       air2_index_free(&idx);
-      set_err(err_buf, err_cap, "host OOM allocating metallib kernel name list");
+      set_err(err_buf, err_cap, "host OOM allocating metallib function name list");
       return false;
     }
-    names_len = kido_air2_encode_compute_names(&idx, names_buf, names_cap);
+    names_len = kido_air2_encode_all_names(&idx, include_graphics, names_buf, names_cap);
   }
   air2_index_free(&idx);
 
   *out_names = names_buf;
   *out_names_len = names_len;
+  return true;
+}
+
+bool kido_air2_inspect_metallib_names(const uint8_t *mlib,
+                                      size_t mlib_len,
+                                      char **out_names,
+                                      size_t *out_names_len,
+                                      size_t max_names_bytes,
+                                      char *err_buf,
+                                      size_t err_cap) {
+  return kido_air2_inspect_metallib_names_ex(mlib, mlib_len, false, out_names, out_names_len,
+                                             max_names_bytes, err_buf, err_cap);
+}
+
+bool kido_air2_find_metallib_fn_type(const uint8_t *mlib,
+                                     size_t mlib_len,
+                                     const char *fn_name,
+                                     uint32_t *out_mtl_fn_type,
+                                     char *err_buf,
+                                     size_t err_cap) {
+  if (out_mtl_fn_type) *out_mtl_fn_type = 0u;
+  if (err_buf && err_cap > 0) err_buf[0] = '\0';
+
+  if (!mlib || mlib_len == 0 || mlib_len > KIDO_METALLIB_MAX_BYTES || !fn_name ||
+      fn_name[0] == '\0' || !out_mtl_fn_type) {
+    set_err(err_buf, err_cap, "invalid metallib function lookup request");
+    return false;
+  }
+
+  air2_metallib_index_t idx;
+  memset(&idx, 0, sizeof(idx));
+  air2_status_t st = air2_metallib_inspect(mlib, mlib_len, &idx, err_buf, err_cap);
+  if (st != AIR2_OK) {
+    if (err_buf && err_cap > 0 && err_buf[0] == '\0') {
+      set_err(err_buf, err_cap, "failed to inspect metallib archive");
+    }
+    air2_index_free(&idx);
+    return false;
+  }
+
+  bool found = false;
+  for (size_t i = 0; i < idx.count; i++) {
+    if (idx.funcs[i].name && strcmp(idx.funcs[i].name, fn_name) == 0) {
+      *out_mtl_fn_type = kido_air2_fn_type_to_mtl(idx.funcs[i].fn_type);
+      found = (*out_mtl_fn_type != 0u);
+      break;
+    }
+  }
+  air2_index_free(&idx);
+  if (!found) {
+    set_err(err_buf, err_cap, "function not found in metallib archive");
+    return false;
+  }
   return true;
 }
 
@@ -237,8 +316,14 @@ bool kido_air2_compile_metallib(kido_air2_session_t *sess,
                                 kido_air2_spirv_t *out,
                                 char *err_buf,
                                 size_t err_cap) {
-  return compile_air_input(sess, mlib, mlib_len, AIR2_INPUT_METALLIB, fn_name, caps, out, err_buf,
-                           err_cap);
+  uint32_t mtl_fn_type = 0u;
+  (void)kido_air2_find_metallib_fn_type(mlib, mlib_len, fn_name, &mtl_fn_type, NULL, 0);
+  if (!compile_air_input(sess, mlib, mlib_len, AIR2_INPUT_METALLIB, fn_name, caps, out, err_buf,
+                         err_cap)) {
+    return false;
+  }
+  out->mtl_fn_type = mtl_fn_type;
+  return true;
 }
 
 bool kido_air2_compile_bitcode(kido_air2_session_t *sess,

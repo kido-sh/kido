@@ -378,133 +378,26 @@ static bool find_matching_delim(const char *s, size_t len, size_t open_pos, char
   return false;
 }
 
-typedef struct {
-  char name[128];
-  size_t start;
-  size_t params_open;
-  size_t params_close;
-  size_t body_open;
-  size_t body_close;
-} kernel_span_t;
-
-static bool find_kernels(const char *s, size_t len, kernel_span_t **out_spans, size_t *out_count) {
-  *out_spans = NULL;
-  *out_count = 0;
-  size_t cap = 0;
-  size_t count = 0;
-  kernel_span_t *arr = NULL;
-
-  size_t i = 0;
-  int brace_depth = 0;
-  while (i < len) {
-    if (s[i] == '{') {
-      brace_depth++;
-      i++;
-      continue;
-    }
-    if (s[i] == '}') {
-      if (brace_depth > 0) brace_depth--;
-      i++;
-      continue;
-    }
-    if (brace_depth == 0 && match_word_at(s, len, i, "kernel")) {
-      size_t kstart = i;
-      size_t p = i + 6;
-      skip_ws_and_comments(s, len, &p);
-      if (!match_word_at(s, len, p, "void")) {
-        i += 6;
-        continue;
-      }
-      p += 4;
-      skip_ws_and_comments(s, len, &p);
-      if (p >= len || !is_ident_start(s[p])) {
-        i = p;
-        continue;
-      }
-      size_t nstart = p;
-      while (p < len && is_ident_char(s[p])) p++;
-      size_t nlen = p - nstart;
-      skip_ws_and_comments(s, len, &p);
-      if (p >= len || s[p] != '(') {
-        i = p;
-        continue;
-      }
-      size_t pclose = 0;
-      if (!find_matching_delim(s, len, p, '(', ')', &pclose)) {
-        i = p + 1;
-        continue;
-      }
-      size_t bopen = pclose + 1;
-      skip_ws_and_comments(s, len, &bopen);
-      if (bopen >= len || s[bopen] != '{') {
-        i = bopen;
-        continue;
-      }
-      size_t bclose = 0;
-      if (!find_matching_delim(s, len, bopen, '{', '}', &bclose)) {
-        i = bopen + 1;
-        continue;
-      }
-      if (nlen > 0 && nlen < sizeof(arr[0].name)) {
-        if (count == cap) {
-          size_t ncap = cap ? cap * 2 : 16;
-          if (ncap > 4096) {
-            free(arr);
-            return false;
-          }
-          kernel_span_t *narr = realloc(arr, ncap * sizeof(*narr));
-          if (!narr) {
-            free(arr);
-            return false;
-          }
-          arr = narr;
-          cap = ncap;
-        }
-        memcpy(arr[count].name, s + nstart, nlen);
-        arr[count].name[nlen] = '\0';
-        arr[count].start = kstart;
-        arr[count].params_open = p;
-        arr[count].params_close = pclose;
-        arr[count].body_open = bopen;
-        arr[count].body_close = bclose;
-        count++;
-      }
-      i = bclose + 1;
-      continue;
-    }
-    i++;
-  }
-  *out_spans = arr;
-  *out_count = count;
+static bool parse_uint_in_parens(const char *s, unsigned long *out_val) {
+  while (*s == ' ' || *s == '\t') s++;
+  if (!isdigit((unsigned char)*s)) return false;
+  char *endp = NULL;
+  unsigned long v = strtoul(s, &endp, 10);
+  if (endp == s) return false;
+  while (*endp == ' ' || *endp == '\t') endp++;
+  if (*endp != ')') return false;
+  *out_val = v;
   return true;
 }
 
-size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, size_t out_cap) {
-  if (!src || src_len == 0) return 0;
-  if (out_buf && out_cap == 0) return 0;
-  strbuf_t clean;
-  if (!strip_comments(src, src_len, &clean)) {
-    sb_free(&clean);
-    return 0;
-  }
-  kernel_span_t *spans = NULL;
-  size_t n = 0;
-  if (!find_kernels(clean.data, clean.len, &spans, &n)) {
-    sb_free(&clean);
-    return 0;
-  }
-  size_t pos = 0;
-  for (size_t i = 0; i < n; i++) {
-    size_t nl = strlen(spans[i].name);
-    if (out_buf) {
-      if (nl + 1 > out_cap - pos) break;
-      memcpy(out_buf + pos, spans[i].name, nl + 1);
-    }
-    pos += nl + 1;
-  }
-  free(spans);
-  sb_free(&clean);
-  return pos;
+/* Trim leading/trailing whitespace into dst (NUL-terminated). */
+static void trim_copy(const char *s, size_t len, char *dst, size_t dst_cap) {
+  while (len > 0 && isspace((unsigned char)*s)) { s++; len--; }
+  while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
+  if (dst_cap == 0) return;
+  if (len >= dst_cap) len = dst_cap - 1;
+  memcpy(dst, s, len);
+  dst[len] = '\0';
 }
 
 typedef struct {
@@ -513,12 +406,59 @@ typedef struct {
   bool uses_int8;
   bool uses_int64;
   bool uses_subgroup;
+  bool uses_samplerless_tex;
 } ext_flags_t;
 
 typedef struct {
   char from[64];
   char to[96];
 } ident_remap_t;
+
+typedef struct {
+  char msl_name[64];
+  char glsl_name[64];
+  char sampler_ctor[32];        /* e.g. "sampler2D", "usampler2D", "samplerCube" */
+  char shadow_ctor[32];         /* e.g. "sampler2DShadow" */
+  char coord_ivec[16];          /* e.g. "ivec2", "ivec3", "int" */
+  bool is_storage;
+  bool is_depth;
+} tex_binding_t;
+
+typedef struct {
+  char name[64];
+  char glsl_type[64];
+  bool is_position;
+  bool is_point_size;
+  bool is_flat;
+  bool is_depth;
+  bool has_attr_idx;
+  uint32_t attr_idx;
+  bool has_color_idx;
+  uint32_t color_idx;
+  bool has_user_loc;
+  uint32_t user_loc;
+} msl_struct_field_t;
+
+#define MSL_MAX_STRUCT_FIELDS 32u
+#define MSL_MAX_STRUCTS 64u
+
+typedef struct {
+  char name[64];
+  msl_struct_field_t fields[MSL_MAX_STRUCT_FIELDS];
+  size_t num_fields;
+} msl_struct_t;
+
+typedef struct {
+  char name[128];
+  msl_stage_t stage;
+  char ret_type_raw[128];
+  char ret_attr[128];
+  size_t start;
+  size_t params_open;
+  size_t params_close;
+  size_t body_open;
+  size_t body_close;
+} fn_span_t;
 
 static const char *map_msl_ident(const char *tok, size_t len, ext_flags_t *ext) {
   static const struct {
@@ -530,9 +470,21 @@ static const char *map_msl_ident(const char *tok, size_t len, ext_flags_t *ext) 
       {"half2", "f16vec2", 1},
       {"half3", "f16vec3", 1},
       {"half4", "f16vec4", 1},
+      {"half2x2", "f16mat2", 1},
+      {"half3x3", "f16mat3", 1},
+      {"half4x4", "f16mat4", 1},
       {"float2", "vec2", 0},
       {"float3", "vec3", 0},
       {"float4", "vec4", 0},
+      {"float2x2", "mat2", 0},
+      {"float2x3", "mat2x3", 0},
+      {"float2x4", "mat2x4", 0},
+      {"float3x2", "mat3x2", 0},
+      {"float3x3", "mat3", 0},
+      {"float3x4", "mat3x4", 0},
+      {"float4x2", "mat4x2", 0},
+      {"float4x3", "mat4x3", 0},
+      {"float4x4", "mat4", 0},
       {"int2", "ivec2", 0},
       {"int3", "ivec3", 0},
       {"int4", "ivec4", 0},
@@ -563,6 +515,10 @@ static const char *map_msl_ident(const char *tok, size_t len, ext_flags_t *ext) 
       {"atomic_uint", "uint", 0},
       {"atomic_int", "int", 0},
       {"rsqrt", "inversesqrt", 0},
+      {"dfdx", "dFdx", 0},
+      {"dfdy", "dFdy", 0},
+      {"fmod", "mod", 0},
+      {"atan2", "atan", 0},
       {"simd_sum", "subgroupAdd", 5},
       {"simd_max", "subgroupMax", 5},
       {"simd_min", "subgroupMin", 5},
@@ -630,7 +586,8 @@ static void translate_type_str(const char *in, size_t in_len, char *out, size_t 
           (tl == 8 && memcmp(in + st, "constant", 8) == 0) ||
           (tl == 5 && memcmp(in + st, "const", 5) == 0) ||
           (tl == 6 && memcmp(in + st, "thread", 6) == 0) ||
-          (tl == 11 && memcmp(in + st, "threadgroup", 11) == 0)) {
+          (tl == 11 && memcmp(in + st, "threadgroup", 11) == 0) ||
+          (tl == 6 && memcmp(in + st, "struct", 6) == 0)) {
         continue;
       }
       const char *mapped = map_msl_ident(in + st, tl, ext);
@@ -649,22 +606,378 @@ static void translate_type_str(const char *in, size_t in_len, char *out, size_t 
   sb_free(&sb);
 }
 
-static bool parse_uint_in_parens(const char *s, unsigned long *out_val) {
-  while (*s == ' ' || *s == '\t') s++;
-  if (!isdigit((unsigned char)*s)) return false;
-  char *endp = NULL;
-  unsigned long v = strtoul(s, &endp, 10);
-  if (endp == s) return false;
-  while (*endp == ' ' || *endp == '\t') endp++;
-  if (*endp != ')') return false;
-  *out_val = v;
+static bool is_integer_glsl_type(const char *t) {
+  return strcmp(t, "int") == 0 || strcmp(t, "uint") == 0 ||
+         strcmp(t, "int8_t") == 0 || strcmp(t, "uint8_t") == 0 ||
+         strcmp(t, "int16_t") == 0 || strcmp(t, "uint16_t") == 0 ||
+         strcmp(t, "int64_t") == 0 || strcmp(t, "uint64_t") == 0 ||
+         strncmp(t, "ivec", 4) == 0 || strncmp(t, "uvec", 4) == 0 ||
+         strncmp(t, "i16vec", 6) == 0 || strncmp(t, "u16vec", 6) == 0 ||
+         strncmp(t, "i8vec", 5) == 0 || strncmp(t, "u8vec", 5) == 0 ||
+         strcmp(t, "bool") == 0 || strncmp(t, "bvec", 4) == 0;
+}
+
+static void parse_struct_field_attr(const char *attr_raw, size_t attr_len, msl_struct_field_t *f) {
+  char attr[128];
+  trim_copy(attr_raw, attr_len, attr, sizeof(attr));
+  if (strcmp(attr, "position") == 0) {
+    f->is_position = true;
+  } else if (strcmp(attr, "point_size") == 0) {
+    f->is_point_size = true;
+  } else if (strcmp(attr, "flat") == 0) {
+    f->is_flat = true;
+  } else if (strncmp(attr, "depth(", 6) == 0) {
+    f->is_depth = true;
+  } else if (strncmp(attr, "attribute(", 10) == 0) {
+    unsigned long v = 0;
+    if (parse_uint_in_parens(attr + 10, &v) && v < 31ul) {
+      f->has_attr_idx = true;
+      f->attr_idx = (uint32_t)v;
+    }
+  } else if (strncmp(attr, "color(", 6) == 0) {
+    unsigned long v = 0;
+    if (parse_uint_in_parens(attr + 6, &v) && v < 8ul) {
+      f->has_color_idx = true;
+      f->color_idx = (uint32_t)v;
+    }
+  } else if (strncmp(attr, "user(", 5) == 0) {
+    const char *u = attr + 5;
+    while (*u == ' ' || *u == '\t') u++;
+    if (strncmp(u, "locn", 4) == 0) u += 4;
+    else if (strncmp(u, "loc", 3) == 0) u += 3;
+    unsigned long v = 0;
+    if (parse_uint_in_parens(u, &v) && v < 32ul) {
+      f->has_user_loc = true;
+      f->user_loc = (uint32_t)v;
+    }
+  }
+}
+
+static size_t parse_structs(const char *s, size_t len, msl_struct_t *out_structs, size_t max_structs) {
+  size_t count = 0;
+  size_t i = 0;
+  int brace_depth = 0;
+  while (i < len && count < max_structs) {
+    if (s[i] == '{') { brace_depth++; i++; continue; }
+    if (s[i] == '}') { if (brace_depth > 0) brace_depth--; i++; continue; }
+    if (brace_depth == 0 && match_word_at(s, len, i, "struct")) {
+      size_t p = i + 6;
+      skip_ws_and_comments(s, len, &p);
+      if (p >= len || !is_ident_start(s[p])) { i = p; continue; }
+      size_t nstart = p;
+      while (p < len && is_ident_char(s[p])) p++;
+      size_t nlen = p - nstart;
+      skip_ws_and_comments(s, len, &p);
+      if (p >= len || s[p] != '{') { i = p; continue; }
+      size_t bclose = 0;
+      if (!find_matching_delim(s, len, p, '{', '}', &bclose)) { i = p + 1; continue; }
+
+      if (nlen > 0 && nlen < sizeof(out_structs[0].name)) {
+        msl_struct_t *st = &out_structs[count];
+        memset(st, 0, sizeof(*st));
+        memcpy(st->name, s + nstart, nlen);
+        st->name[nlen] = '\0';
+
+        /* Parse semicolon-delimited fields inside { ... }. */
+        size_t q = p + 1;
+        while (q < bclose && st->num_fields < MSL_MAX_STRUCT_FIELDS) {
+          size_t fstart = q;
+          while (q < bclose && s[q] != ';') q++;
+          size_t fend = q;
+          if (q < bclose && s[q] == ';') q++;
+
+          while (fstart < fend && isspace((unsigned char)s[fstart])) fstart++;
+          while (fend > fstart && isspace((unsigned char)s[fend - 1])) fend--;
+          if (fstart >= fend) continue;
+
+          msl_struct_field_t field;
+          memset(&field, 0, sizeof(field));
+
+          /* Scan and record all [[...]] attributes on this field; track first attribute start. */
+          size_t decl_end = fend;
+          for (size_t k = fstart; k + 1 < fend; k++) {
+            if (s[k] == '[' && s[k + 1] == '[') {
+              if (decl_end == fend) decl_end = k;
+              size_t m = k + 2;
+              while (m + 1 < fend && !(s[m] == ']' && s[m + 1] == ']')) m++;
+              if (m + 1 < fend) {
+                parse_struct_field_attr(s + k + 2, m - (k + 2), &field);
+                k = m + 1;
+              }
+            }
+          }
+          while (decl_end > fstart && isspace((unsigned char)s[decl_end - 1])) decl_end--;
+          /* Ignore array bracket suffix for name extraction if present. */
+          size_t name_end = decl_end;
+          if (name_end > fstart && s[name_end - 1] == ']') {
+            while (name_end > fstart && s[name_end - 1] != '[') name_end--;
+            if (name_end > fstart) name_end--;
+            while (name_end > fstart && isspace((unsigned char)s[name_end - 1])) name_end--;
+          }
+          size_t name_start = name_end;
+          while (name_start > fstart && is_ident_char(s[name_start - 1])) name_start--;
+          size_t fnlen = name_end - name_start;
+          if (fnlen == 0 || fnlen >= sizeof(field.name)) continue;
+          memcpy(field.name, s + name_start, fnlen);
+          field.name[fnlen] = '\0';
+
+          translate_type_str(s + fstart, name_start - fstart, field.glsl_type, sizeof(field.glsl_type), NULL);
+          if (field.glsl_type[0] == '\0') continue;
+
+          st->fields[st->num_fields++] = field;
+        }
+        count++;
+      }
+      i = bclose + 1;
+      continue;
+    }
+    i++;
+  }
+  return count;
+}
+
+static const msl_struct_t *find_struct(const msl_struct_t *structs, size_t n_structs, const char *name) {
+  for (size_t i = 0; i < n_structs; i++) {
+    if (strcmp(structs[i].name, name) == 0) return &structs[i];
+  }
+  return NULL;
+}
+
+static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, size_t *out_count) {
+  *out_spans = NULL;
+  *out_count = 0;
+  size_t cap = 0;
+  size_t count = 0;
+  fn_span_t *arr = NULL;
+
+  size_t i = 0;
+  int brace_depth = 0;
+  while (i < len) {
+    if (s[i] == '{') {
+      brace_depth++;
+      i++;
+      continue;
+    }
+    if (s[i] == '}') {
+      if (brace_depth > 0) brace_depth--;
+      i++;
+      continue;
+    }
+    msl_stage_t stage = MSL_STAGE_UNKNOWN;
+    size_t kw_len = 0;
+    if (brace_depth == 0) {
+      if (match_word_at(s, len, i, "kernel")) {
+        stage = MSL_STAGE_COMPUTE;
+        kw_len = 6;
+      } else if (match_word_at(s, len, i, "vertex")) {
+        stage = MSL_STAGE_VERTEX;
+        kw_len = 6;
+      } else if (match_word_at(s, len, i, "fragment")) {
+        stage = MSL_STAGE_FRAGMENT;
+        kw_len = 8;
+      }
+    }
+    if (stage != MSL_STAGE_UNKNOWN) {
+      size_t kstart = i;
+      size_t p = i + kw_len;
+      skip_ws_and_comments(s, len, &p);
+
+      /* Parse return type up to function name + '('. */
+      size_t ret_start = p;
+      /* Find the opening '(' of the parameter list before any '{' or ';'. */
+      size_t popen = p;
+      int angle = 0;
+      bool found_paren = false;
+      while (popen < len) {
+        if (s[popen] == '<') angle++;
+        else if (s[popen] == '>' && angle > 0) angle--;
+        else if (angle == 0 && (s[popen] == '{' || s[popen] == ';')) break;
+        else if (angle == 0 && s[popen] == '(') {
+          /* Skip attributes like [[color(0)]] that contain parentheses. */
+          bool in_attr = false;
+          for (size_t back = popen; back > ret_start + 1; back--) {
+            if (s[back - 1] == ']' && s[back - 2] == ']') break;
+            if (s[back - 1] == '[' && s[back - 2] == '[') { in_attr = true; break; }
+          }
+          if (!in_attr) {
+            found_paren = true;
+            break;
+          }
+        }
+        popen++;
+      }
+      if (!found_paren) {
+        i += kw_len;
+        continue;
+      }
+
+      /* Extract function name immediately preceding '('. */
+      size_t nend = popen;
+      while (nend > ret_start && isspace((unsigned char)s[nend - 1])) nend--;
+      size_t nstart = nend;
+      while (nstart > ret_start && is_ident_char(s[nstart - 1])) nstart--;
+      size_t nlen = nend - nstart;
+      if (nlen == 0 || !is_ident_start(s[nstart]) || nstart == ret_start) {
+        i += kw_len;
+        continue;
+      }
+
+      /* Validate compute kernels return void. */
+      char ret_raw[128];
+      trim_copy(s + ret_start, nstart - ret_start, ret_raw, sizeof(ret_raw));
+      if (stage == MSL_STAGE_COMPUTE && strcmp(ret_raw, "void") != 0) {
+        i += kw_len;
+        continue;
+      }
+
+      size_t pclose = 0;
+      if (!find_matching_delim(s, len, popen, '(', ')', &pclose)) {
+        i = popen + 1;
+        continue;
+      }
+      size_t after_p = pclose + 1;
+      skip_ws_and_comments(s, len, &after_p);
+
+      /* Optional trailing return attribute between ')' and '{', e.g. [[color(0)]]. */
+      char ret_attr[128] = {0};
+      if (after_p + 1 < len && s[after_p] == '[' && s[after_p + 1] == '[') {
+        size_t aend = after_p + 2;
+        while (aend + 1 < len && !(s[aend] == ']' && s[aend + 1] == ']')) aend++;
+        if (aend + 1 < len) {
+          trim_copy(s + after_p + 2, aend - (after_p + 2), ret_attr, sizeof(ret_attr));
+          after_p = aend + 2;
+          skip_ws_and_comments(s, len, &after_p);
+        }
+      }
+
+      size_t bopen = after_p;
+      if (bopen >= len || s[bopen] != '{') {
+        i = bopen;
+        continue;
+      }
+      size_t bclose = 0;
+      if (!find_matching_delim(s, len, bopen, '{', '}', &bclose)) {
+        i = bopen + 1;
+        continue;
+      }
+      if (nlen > 0 && nlen < sizeof(arr[0].name)) {
+        if (count == cap) {
+          size_t ncap = cap ? cap * 2 : 16;
+          if (ncap > 4096) {
+            free(arr);
+            return false;
+          }
+          fn_span_t *narr = realloc(arr, ncap * sizeof(*narr));
+          if (!narr) {
+            free(arr);
+            return false;
+          }
+          arr = narr;
+          cap = ncap;
+        }
+        memset(&arr[count], 0, sizeof(arr[count]));
+        memcpy(arr[count].name, s + nstart, nlen);
+        arr[count].name[nlen] = '\0';
+        arr[count].stage = stage;
+        snprintf(arr[count].ret_type_raw, sizeof(arr[count].ret_type_raw), "%s", ret_raw);
+        snprintf(arr[count].ret_attr, sizeof(arr[count].ret_attr), "%s", ret_attr);
+        arr[count].start = kstart;
+        arr[count].params_open = popen;
+        arr[count].params_close = pclose;
+        arr[count].body_open = bopen;
+        arr[count].body_close = bclose;
+        count++;
+      }
+      i = bclose + 1;
+      continue;
+    }
+    i++;
+  }
+  *out_spans = arr;
+  *out_count = count;
   return true;
+}
+
+size_t msl_extract_function_names(const char *src,
+                                  size_t src_len,
+                                  bool include_graphics,
+                                  char *out_buf,
+                                  size_t out_cap) {
+  if (!src || src_len == 0) return 0;
+  if (out_buf && out_cap == 0) return 0;
+  strbuf_t clean;
+  if (!strip_comments(src, src_len, &clean)) {
+    sb_free(&clean);
+    return 0;
+  }
+  fn_span_t *spans = NULL;
+  size_t n = 0;
+  if (!find_functions(clean.data, clean.len, &spans, &n)) {
+    sb_free(&clean);
+    return 0;
+  }
+  size_t pos = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (!include_graphics && spans[i].stage != MSL_STAGE_COMPUTE) continue;
+    size_t nl = strlen(spans[i].name);
+    if (out_buf) {
+      if (nl + 1 > out_cap - pos) break;
+      memcpy(out_buf + pos, spans[i].name, nl + 1);
+    }
+    pos += nl + 1;
+  }
+  free(spans);
+  sb_free(&clean);
+  return pos;
+}
+
+size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, size_t out_cap) {
+  return msl_extract_function_names(src, src_len, false, out_buf, out_cap);
+}
+
+/* Split top-level comma-separated argument ranges inside s[start..end]. */
+static size_t split_call_args(const char *s, size_t start, size_t end, size_t *arg_s, size_t *arg_e, size_t max_args) {
+  size_t count = 0;
+  size_t cur = start;
+  int depth = 0;
+  for (size_t q = start; q <= end; q++) {
+    if (q < end) {
+      if (s[q] == '(' || s[q] == '[' || s[q] == '{' || s[q] == '<') depth++;
+      else if (s[q] == ')' || s[q] == ']' || s[q] == '}' || s[q] == '>') {
+        if (depth > 0) depth--;
+      }
+    }
+    if (q == end || (s[q] == ',' && depth == 0)) {
+      size_t a = cur;
+      size_t b = q;
+      while (a < b && isspace((unsigned char)s[a])) a++;
+      while (b > a && isspace((unsigned char)s[b - 1])) b--;
+      if (a < b && count < max_args) {
+        arg_s[count] = a;
+        arg_e[count] = b;
+        count++;
+      }
+      cur = q + 1;
+    }
+  }
+  return count;
+}
+
+static const tex_binding_t *find_tex_binding(const tex_binding_t *texs, size_t num_texs, const char *tok, size_t len) {
+  for (size_t i = 0; i < num_texs; i++) {
+    if (strlen(texs[i].msl_name) == len && memcmp(texs[i].msl_name, tok, len) == 0) {
+      return &texs[i];
+    }
+  }
+  return NULL;
 }
 
 static void rewrite_code_tokens(const char *s,
                                 size_t len,
                                 const ident_remap_t *remaps,
                                 size_t num_remaps,
+                                const tex_binding_t *texs,
+                                size_t num_texs,
                                 ext_flags_t *ext,
                                 strbuf_t *out) {
   size_t i = 0;
@@ -695,6 +1008,30 @@ static void rewrite_code_tokens(const char *s,
         }
       }
     }
+    if (match_word_at(s, len, i, "discard_fragment")) {
+      size_t p = i + 16;
+      skip_ws_and_comments(s, len, &p);
+      size_t close_p = 0;
+      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
+        sb_append(out, "discard");
+        i = close_p + 1;
+        prev_nonws = 'x';
+        continue;
+      }
+    }
+    if (match_word_at(s, len, i, "saturate")) {
+      size_t p = i + 8;
+      skip_ws_and_comments(s, len, &p);
+      size_t close_p = 0;
+      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
+        sb_append(out, "clamp((");
+        rewrite_code_tokens(s + p + 1, close_p - p - 1, remaps, num_remaps, texs, num_texs, ext, out);
+        sb_append(out, "), 0.0, 1.0)");
+        i = close_p + 1;
+        prev_nonws = ')';
+        continue;
+      }
+    }
     if (match_word_at(s, len, i, "threadgroup_barrier")) {
       size_t p = i + 19;
       skip_ws_and_comments(s, len, &p);
@@ -714,7 +1051,7 @@ static void rewrite_code_tokens(const char *s,
       if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
         ext->uses_subgroup = true;
         sb_append(out, "((");
-        rewrite_code_tokens(s + p + 1, close_p - p - 1, remaps, num_remaps, ext, out);
+        rewrite_code_tokens(s + p + 1, close_p - p - 1, remaps, num_remaps, texs, num_texs, ext, out);
         sb_append(out, ").x)");
         i = close_p + 1;
         prev_nonws = ')';
@@ -743,7 +1080,6 @@ static void rewrite_code_tokens(const char *s,
           skip_ws_and_comments(s, len, &p);
           size_t close_p = 0;
           if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
-            /* Split top-level args: arg0 = ptr, arg1 = val, arg2 = memory_order (dropped) */
             size_t c1 = 0, c2 = 0;
             int depth = 0;
             for (size_t q = p + 1; q < close_p; q++) {
@@ -772,11 +1108,11 @@ static void rewrite_code_tokens(const char *s,
               while (a1_e > a1_s && isspace((unsigned char)s[a1_e - 1])) a1_e--;
               sb_append(out, atom_ops[ao].glsl);
               sb_append_c(out, '(');
-              rewrite_code_tokens(s + a0_s, a0_e - a0_s, remaps, num_remaps, ext, out);
+              rewrite_code_tokens(s + a0_s, a0_e - a0_s, remaps, num_remaps, texs, num_texs, ext, out);
               if (!had_amp && memchr(s + a0_s, '[', a0_e - a0_s) == NULL) sb_append(out, "[0]");
               sb_append(out, ", ");
               if (ao == 1) sb_append(out, "-(");
-              rewrite_code_tokens(s + a1_s, a1_e - a1_s, remaps, num_remaps, ext, out);
+              rewrite_code_tokens(s + a1_s, a1_e - a1_s, remaps, num_remaps, texs, num_texs, ext, out);
               if (ao == 1) sb_append_c(out, ')');
               sb_append_c(out, ')');
               i = close_p + 1;
@@ -843,6 +1179,145 @@ static void rewrite_code_tokens(const char *s,
       size_t st = i;
       while (i < len && is_ident_char(s[i])) i++;
       size_t tl = i - st;
+
+      /* Intercept MSL texture method calls: tex.sample(...), tex.read(...), tex.write(...), tex.get_width(). */
+      if (prev_nonws != '.' && num_texs > 0) {
+        const tex_binding_t *tb = find_tex_binding(texs, num_texs, s + st, tl);
+        if (tb) {
+          size_t p = i;
+          skip_ws_and_comments(s, len, &p);
+          if (p < len && s[p] == '.') {
+            p++;
+            skip_ws_and_comments(s, len, &p);
+            size_t mstart = p;
+            while (p < len && is_ident_char(s[p])) p++;
+            size_t mlen = p - mstart;
+            skip_ws_and_comments(s, len, &p);
+            size_t close_p = 0;
+            if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
+              size_t as[6], ae[6];
+              size_t nargs = split_call_args(s, p + 1, close_p, as, ae, 6);
+              if (mlen == 6 && memcmp(s + mstart, "sample", 6) == 0 && nargs >= 2) {
+                /* tex.sample(samp, uv) or tex.sample(samp, uv, level(lod)) / bias(b) */
+                bool is_lod = false;
+                bool is_bias = false;
+                size_t extra_s = 0, extra_e = 0;
+                if (nargs >= 3) {
+                  if (match_word_at(s, ae[2], as[2], "level")) {
+                    size_t lp = as[2] + 5;
+                    skip_ws_and_comments(s, ae[2], &lp);
+                    size_t lc = 0;
+                    if (lp < ae[2] && s[lp] == '(' && find_matching_delim(s, ae[2], lp, '(', ')', &lc)) {
+                      is_lod = true;
+                      extra_s = lp + 1;
+                      extra_e = lc;
+                    }
+                  } else if (match_word_at(s, ae[2], as[2], "bias")) {
+                    size_t bp = as[2] + 4;
+                    skip_ws_and_comments(s, ae[2], &bp);
+                    size_t bc = 0;
+                    if (bp < ae[2] && s[bp] == '(' && find_matching_delim(s, ae[2], bp, '(', ')', &bc)) {
+                      is_bias = true;
+                      extra_s = bp + 1;
+                      extra_e = bc;
+                    }
+                  }
+                }
+                if (tb->is_depth) sb_append_c(out, '(');
+                sb_append(out, is_lod ? "textureLod(" : "texture(");
+                sb_append(out, tb->sampler_ctor);
+                sb_append_c(out, '(');
+                sb_append(out, tb->glsl_name);
+                sb_append(out, ", ");
+                rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                sb_append(out, "), ");
+                rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
+                if (is_lod || is_bias) {
+                  sb_append(out, ", ");
+                  rewrite_code_tokens(s + extra_s, extra_e - extra_s, remaps, num_remaps, texs, num_texs, ext, out);
+                }
+                sb_append_c(out, ')');
+                if (tb->is_depth) sb_append(out, ".x)");
+                i = close_p + 1;
+                prev_nonws = ')';
+                continue;
+              } else if (mlen == 14 && memcmp(s + mstart, "sample_compare", 14) == 0 && nargs >= 3) {
+                sb_append(out, "texture(");
+                sb_append(out, tb->shadow_ctor);
+                sb_append_c(out, '(');
+                sb_append(out, tb->glsl_name);
+                sb_append(out, ", ");
+                rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                sb_append(out, "), vec3(");
+                rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
+                sb_append(out, ", ");
+                rewrite_code_tokens(s + as[2], ae[2] - as[2], remaps, num_remaps, texs, num_texs, ext, out);
+                sb_append(out, "))");
+                i = close_p + 1;
+                prev_nonws = ')';
+                continue;
+              } else if (mlen == 4 && memcmp(s + mstart, "read", 4) == 0 && nargs >= 1) {
+                if (tb->is_storage) {
+                  sb_printf(out, "imageLoad(%s, %s(", tb->glsl_name, tb->coord_ivec);
+                  rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                  sb_append(out, "))");
+                } else {
+                  if (ext) ext->uses_samplerless_tex = true;
+                  if (tb->is_depth) sb_append_c(out, '(');
+                  sb_printf(out, "texelFetch(%s, %s(", tb->glsl_name, tb->coord_ivec);
+                  rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                  sb_append(out, "), ");
+                  if (nargs >= 2) {
+                    sb_append(out, "int(");
+                    rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
+                    sb_append_c(out, ')');
+                  } else {
+                    sb_append_c(out, '0');
+                  }
+                  sb_append_c(out, ')');
+                  if (tb->is_depth) sb_append(out, ".x)");
+                }
+                i = close_p + 1;
+                prev_nonws = ')';
+                continue;
+              } else if (mlen == 5 && memcmp(s + mstart, "write", 5) == 0 && nargs >= 2) {
+                sb_printf(out, "imageStore(%s, %s(", tb->glsl_name, tb->coord_ivec);
+                rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
+                sb_append(out, "), ");
+                rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                sb_append_c(out, ')');
+                i = close_p + 1;
+                prev_nonws = ')';
+                continue;
+              } else if ((mlen == 9 && memcmp(s + mstart, "get_width", 9) == 0) ||
+                         (mlen == 10 && memcmp(s + mstart, "get_height", 10) == 0) ||
+                         (mlen == 9 && memcmp(s + mstart, "get_depth", 9) == 0)) {
+                const char *comp = (mlen == 9 && s[mstart + 4] == 'w') ? ".x"
+                                   : (mlen == 10)                      ? ".y"
+                                                                       : ".z";
+                if (tb->is_storage) {
+                  sb_printf(out, "uint(imageSize(%s)%s)", tb->glsl_name, comp);
+                } else {
+                  if (ext) ext->uses_samplerless_tex = true;
+                  sb_printf(out, "uint(textureSize(%s, ", tb->glsl_name);
+                  if (nargs >= 1) {
+                    sb_append(out, "int(");
+                    rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                    sb_append_c(out, ')');
+                  } else {
+                    sb_append_c(out, '0');
+                  }
+                  sb_printf(out, ")%s)", comp);
+                }
+                i = close_p + 1;
+                prev_nonws = ')';
+                continue;
+              }
+            }
+          }
+        }
+      }
+
       if (prev_nonws != '.') {
         bool replaced = false;
         for (size_t r = 0; r < num_remaps; r++) {
@@ -875,6 +1350,28 @@ static const char *default_zero_for_type(const char *t) {
   if (strcmp(t, "float16_t") == 0) return "float16_t(0.0)";
   if (strcmp(t, "uint") == 0) return "0u";
   return "0";
+}
+
+/* Strip [[...]] attributes from a top-level struct body line before token rewriting. */
+static void rewrite_top_level_line(const char *s, size_t len, ext_flags_t *ext, strbuf_t *out) {
+  size_t i = 0;
+  size_t seg = 0;
+  while (i + 1 < len) {
+    if (s[i] == '[' && s[i + 1] == '[') {
+      if (i > seg) {
+        rewrite_code_tokens(s + seg, i - seg, NULL, 0, NULL, 0, ext, out);
+      }
+      size_t m = i + 2;
+      while (m + 1 < len && !(s[m] == ']' && s[m + 1] == ']')) m++;
+      i = (m + 1 < len) ? (m + 2) : len;
+      seg = i;
+      continue;
+    }
+    i++;
+  }
+  if (len > seg) {
+    rewrite_code_tokens(s + seg, len - seg, NULL, 0, NULL, 0, ext, out);
+  }
 }
 
 static bool translate_top_level(const char *s,
@@ -949,7 +1446,7 @@ static bool translate_top_level(const char *s,
     size_t st = i;
     while (i < len && s[i] != '\n') i++;
     if (i < len) i++;
-    rewrite_code_tokens(s + st, i - st, NULL, 0, ext, out);
+    rewrite_top_level_line(s + st, i - st, ext, out);
   }
   return true;
 }
@@ -959,6 +1456,8 @@ static void hoist_threadgroup_vars(const char *body,
                                    size_t len,
                                    const ident_remap_t *remaps,
                                    size_t num_remaps,
+                                   const tex_binding_t *texs,
+                                   size_t num_texs,
                                    ext_flags_t *ext,
                                    strbuf_t *shared_out,
                                    strbuf_t *body_out) {
@@ -970,10 +1469,10 @@ static void hoist_threadgroup_vars(const char *body,
       while (semi < len && body[semi] != ';') semi++;
       if (semi >= len) break;
       if (i > seg_start) {
-        rewrite_code_tokens(body + seg_start, i - seg_start, remaps, num_remaps, ext, body_out);
+        rewrite_code_tokens(body + seg_start, i - seg_start, remaps, num_remaps, texs, num_texs, ext, body_out);
       }
       sb_append(shared_out, "shared ");
-      rewrite_code_tokens(body + i + 11, semi - (i + 11), remaps, num_remaps, ext, shared_out);
+      rewrite_code_tokens(body + i + 11, semi - (i + 11), remaps, num_remaps, texs, num_texs, ext, shared_out);
       sb_append(shared_out, ";\n");
       i = semi + 1;
       seg_start = i;
@@ -982,31 +1481,129 @@ static void hoist_threadgroup_vars(const char *body,
     i++;
   }
   if (len > seg_start) {
-    rewrite_code_tokens(body + seg_start, len - seg_start, remaps, num_remaps, ext, body_out);
+    rewrite_code_tokens(body + seg_start, len - seg_start, remaps, num_remaps, texs, num_texs, ext, body_out);
   }
 }
 
-static bool parse_kernel_params(const char *params,
-                                size_t len,
-                                ext_flags_t *ext,
-                                uint32_t *binding_mask,
-                                uint32_t *readonly_mask,
-                                strbuf_t *bindings_out,
-                                strbuf_t *shared_out,
-                                strbuf_t *prologue_out,
-                                ident_remap_t *remaps,
-                                size_t *num_remaps,
-                                size_t max_remaps,
-                                char *err_buf,
-                                size_t err_cap) {
+/* Parse MSL texture type prefix (e.g. texture2d<float, access::sample>, depth2d<float>). */
+static bool parse_texture_type_decl(const char *decl,
+                                    size_t decl_len,
+                                    char *out_glsl_tex_type,
+                                    size_t glsl_cap,
+                                    char *out_sampler_ctor,
+                                    size_t ctor_cap,
+                                    char *out_shadow_ctor,
+                                    size_t shadow_cap,
+                                    char *out_coord_ivec,
+                                    size_t coord_cap,
+                                    bool *out_is_storage,
+                                    bool *out_is_writeonly,
+                                    bool *out_is_depth) {
+  *out_is_storage = false;
+  *out_is_writeonly = false;
+  *out_is_depth = false;
+
+  const char *p = decl;
+  size_t rem = decl_len;
+  while (rem > 0 && isspace((unsigned char)*p)) { p++; rem--; }
+
+  const char *dim_suffix = "2D";
+  const char *coord_iv = "ivec2";
+  if (rem >= 15 && memcmp(p, "texture2d_array", 15) == 0 && (rem == 15 || !is_ident_char(p[15]))) {
+    dim_suffix = "2DArray";
+    coord_iv = "ivec3";
+  } else if (rem >= 11 && memcmp(p, "texturecube", 11) == 0 && (rem == 11 || !is_ident_char(p[11]))) {
+    dim_suffix = "Cube";
+    coord_iv = "ivec3";
+  } else if (rem >= 9 && memcmp(p, "texture3d", 9) == 0 && (rem == 9 || !is_ident_char(p[9]))) {
+    dim_suffix = "3D";
+    coord_iv = "ivec3";
+  } else if (rem >= 9 && memcmp(p, "texture1d", 9) == 0 && (rem == 9 || !is_ident_char(p[9]))) {
+    dim_suffix = "1D";
+    coord_iv = "int";
+  } else if (rem >= 7 && memcmp(p, "depth2d", 7) == 0 && (rem == 7 || !is_ident_char(p[7]))) {
+    dim_suffix = "2D";
+    coord_iv = "ivec2";
+    *out_is_depth = true;
+  } else if (rem >= 9 && memcmp(p, "texture2d", 9) == 0 && (rem == 9 || !is_ident_char(p[9]))) {
+    dim_suffix = "2D";
+    coord_iv = "ivec2";
+  } else {
+    return false;
+  }
+
+  /* Inspect template arguments <T, access::...>. */
+  const char *prefix = "";
+  const char *img_fmt = "rgba32f";
+  const char *lt = memchr(p, '<', rem);
+  const char *gt = lt ? memchr(lt, '>', (size_t)((p + rem) - lt)) : NULL;
+  if (lt && gt && gt > lt + 1) {
+    size_t tlen = (size_t)(gt - (lt + 1));
+    const char *ts = lt + 1;
+    if (strstr(ts, "access::write") && strstr(ts, "access::write") < gt) {
+      *out_is_storage = true;
+      *out_is_writeonly = true;
+    } else if (strstr(ts, "access::read_write") && strstr(ts, "access::read_write") < gt) {
+      *out_is_storage = true;
+    }
+    /* First template param: float / half / uint / int / ushort / short. */
+    size_t k = 0;
+    while (k < tlen && isspace((unsigned char)ts[k])) k++;
+    if (match_word_at(ts, tlen, k, "uint") || match_word_at(ts, tlen, k, "ushort") ||
+        match_word_at(ts, tlen, k, "uchar")) {
+      prefix = "u";
+      img_fmt = "rgba32ui";
+    } else if (match_word_at(ts, tlen, k, "int") || match_word_at(ts, tlen, k, "short") ||
+               match_word_at(ts, tlen, k, "char")) {
+      prefix = "i";
+      img_fmt = "rgba32i";
+    }
+  }
+
+  if (*out_is_storage) {
+    snprintf(out_glsl_tex_type, glsl_cap, "%s, %simage%s", img_fmt, prefix, dim_suffix);
+  } else {
+    snprintf(out_glsl_tex_type, glsl_cap, "%stexture%s", prefix, dim_suffix);
+  }
+  snprintf(out_sampler_ctor, ctor_cap, "%ssampler%s", prefix, dim_suffix);
+  snprintf(out_shadow_ctor, shadow_cap, "sampler%sShadow", dim_suffix);
+  snprintf(out_coord_ivec, coord_cap, "%s", coord_iv);
+  return true;
+}
+
+static bool parse_fn_params(msl_stage_t stage,
+                            const char *params,
+                            size_t len,
+                            const msl_struct_t *structs,
+                            size_t n_structs,
+                            ext_flags_t *ext,
+                            uint32_t *binding_mask,
+                            uint32_t *readonly_mask,
+                            uint32_t *texture_mask,
+                            uint32_t *storage_tex_mask,
+                            uint32_t *sampler_mask,
+                            strbuf_t *bindings_out,
+                            strbuf_t *io_out,
+                            strbuf_t *shared_out,
+                            strbuf_t *prologue_out,
+                            ident_remap_t *remaps,
+                            size_t *num_remaps,
+                            size_t max_remaps,
+                            tex_binding_t *texs,
+                            size_t *num_texs,
+                            size_t max_texs,
+                            char *err_buf,
+                            size_t err_cap) {
+  uint32_t desc_set = (stage == MSL_STAGE_FRAGMENT) ? 1u : 0u;
   size_t i = 0;
   while (i < len) {
     size_t st = i;
     int depth = 0;
     while (i < len) {
       if (params[i] == '(' || params[i] == '[' || params[i] == '<') depth++;
-      else if (params[i] == ')' || params[i] == ']' || params[i] == '>') depth--;
-      else if (params[i] == ',' && depth == 0) break;
+      else if (params[i] == ')' || params[i] == ']' || params[i] == '>') {
+        if (depth > 0) depth--;
+      } else if (params[i] == ',' && depth == 0) break;
       i++;
     }
     size_t plen = i - st;
@@ -1032,21 +1629,19 @@ static bool parse_kernel_params(const char *params,
       }
     }
     if (!attr_open || !attr_close) {
-      snprintf(err_buf, err_cap, "kernel parameter missing [[...]] attribute");
+      snprintf(err_buf, err_cap, "shader parameter missing [[...]] attribute");
       return false;
     }
 
     char attr[128] = {0};
-    size_t alen = (size_t)(attr_close - attr_open);
-    if (alen >= sizeof(attr)) alen = sizeof(attr) - 1;
-    memcpy(attr, attr_open, alen);
+    trim_copy(attr_open, (size_t)(attr_close - attr_open), attr, sizeof(attr));
 
     const char *decl_end = attr_open - 2;
     while (decl_end > p && isspace((unsigned char)decl_end[-1])) decl_end--;
     const char *name_s = decl_end;
     while (name_s > p && is_ident_char(name_s[-1])) name_s--;
     if (name_s == decl_end) {
-      snprintf(err_buf, err_cap, "kernel parameter missing identifier name");
+      snprintf(err_buf, err_cap, "shader parameter missing identifier name");
       return false;
     }
     char pname[64] = {0};
@@ -1085,8 +1680,8 @@ static bool parse_kernel_params(const char *params,
       if (is_ref && !is_ptr) {
         *readonly_mask |= (1u << slot);
         sb_printf(bindings_out,
-                  "layout(std430, set = 0, binding = %lu) readonly buffer _KmtlUBuf%lu { %s val; } _kmtl_ubuf%lu;\n",
-                  slot, slot, tbuf, slot);
+                  "layout(std430, set = %u, binding = %lu) readonly buffer _KmtlUBuf%lu { %s val; } _kmtl_ubuf%lu;\n",
+                  desc_set, slot, slot, tbuf, slot);
         if (*num_remaps < max_remaps) {
           snprintf(remaps[*num_remaps].from, sizeof(remaps[*num_remaps].from), "%s", pname);
           snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_ubuf%lu.val", slot);
@@ -1095,15 +1690,138 @@ static bool parse_kernel_params(const char *params,
       } else {
         if (is_const) *readonly_mask |= (1u << slot);
         sb_printf(bindings_out,
-                  "layout(std430, set = 0, binding = %lu) %sbuffer _KmtlBuf%lu { %s data[]; } _kmtl_buf%lu;\n",
-                  slot, is_const ? "readonly " : "", slot, tbuf, slot);
+                  "layout(std430, set = %u, binding = %lu) %sbuffer _KmtlBuf%lu { %s data[]; } _kmtl_buf%lu;\n",
+                  desc_set, slot, is_const ? "readonly " : "", slot, tbuf, slot);
         if (*num_remaps < max_remaps) {
           snprintf(remaps[*num_remaps].from, sizeof(remaps[*num_remaps].from), "%s", pname);
           snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_buf%lu.data", slot);
           (*num_remaps)++;
         }
       }
-    } else if (strncmp(attr, "threadgroup(", 12) == 0) {
+    } else if (strncmp(attr, "texture(", 8) == 0) {
+      unsigned long slot = 0;
+      if (!parse_uint_in_parens(attr + 8, &slot) || slot >= 16) {
+        snprintf(err_buf, err_cap, "invalid or out-of-range texture attribute [[%s]]", attr);
+        return false;
+      }
+      char glsl_tex_type[64] = {0};
+      char sampler_ctor[32] = {0};
+      char shadow_ctor[32] = {0};
+      char coord_ivec[16] = {0};
+      bool is_storage = false;
+      bool is_writeonly = false;
+      bool is_depth = false;
+      if (!parse_texture_type_decl(p, (size_t)(type_end - p),
+                                   glsl_tex_type, sizeof(glsl_tex_type),
+                                   sampler_ctor, sizeof(sampler_ctor),
+                                   shadow_ctor, sizeof(shadow_ctor),
+                                   coord_ivec, sizeof(coord_ivec),
+                                   &is_storage, &is_writeonly, &is_depth)) {
+        snprintf(err_buf, err_cap, "unsupported Metal texture type for [[%s]]", attr);
+        return false;
+      }
+      *texture_mask |= (1u << slot);
+      if (is_storage) {
+        *storage_tex_mask |= (1u << slot);
+        const char *comma = strchr(glsl_tex_type, ',');
+        char fmt_part[32] = "rgba32f";
+        const char *img_part = "image2D";
+        if (comma) {
+          size_t fl = (size_t)(comma - glsl_tex_type);
+          if (fl < sizeof(fmt_part)) {
+            memcpy(fmt_part, glsl_tex_type, fl);
+            fmt_part[fl] = '\0';
+          }
+          img_part = comma + 2;
+        }
+        sb_printf(bindings_out,
+                  "layout(set = %u, binding = %lu, %s) uniform %s%s _kmtl_tex%lu;\n",
+                  desc_set, 32ul + slot, fmt_part, is_writeonly ? "writeonly " : "", img_part, slot);
+      } else {
+        sb_printf(bindings_out,
+                  "layout(set = %u, binding = %lu) uniform %s _kmtl_tex%lu;\n",
+                  desc_set, 32ul + slot, glsl_tex_type, slot);
+      }
+      if (*num_texs < max_texs) {
+        tex_binding_t *tb = &texs[*num_texs];
+        memset(tb, 0, sizeof(*tb));
+        snprintf(tb->msl_name, sizeof(tb->msl_name), "%s", pname);
+        snprintf(tb->glsl_name, sizeof(tb->glsl_name), "_kmtl_tex%lu", slot);
+        snprintf(tb->sampler_ctor, sizeof(tb->sampler_ctor), "%s", sampler_ctor);
+        snprintf(tb->shadow_ctor, sizeof(tb->shadow_ctor), "%s", shadow_ctor);
+        snprintf(tb->coord_ivec, sizeof(tb->coord_ivec), "%s", coord_ivec);
+        tb->is_storage = is_storage;
+        tb->is_depth = is_depth;
+        (*num_texs)++;
+      }
+    } else if (strncmp(attr, "sampler(", 8) == 0) {
+      unsigned long slot = 0;
+      if (!parse_uint_in_parens(attr + 8, &slot) || slot >= 16) {
+        snprintf(err_buf, err_cap, "invalid or out-of-range sampler attribute [[%s]]", attr);
+        return false;
+      }
+      *sampler_mask |= (1u << slot);
+      sb_printf(bindings_out,
+                "layout(set = %u, binding = %lu) uniform sampler _kmtl_samp%lu;\n",
+                desc_set, 48ul + slot, slot);
+      if (*num_remaps < max_remaps) {
+        snprintf(remaps[*num_remaps].from, sizeof(remaps[*num_remaps].from), "%s", pname);
+        snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_samp%lu", slot);
+        (*num_remaps)++;
+      }
+    } else if (strcmp(attr, "stage_in") == 0) {
+      if (stage == MSL_STAGE_COMPUTE) {
+        snprintf(err_buf, err_cap, "[[stage_in]] is not valid in compute kernels");
+        return false;
+      }
+      const msl_struct_t *st_def = find_struct(structs, n_structs, tbuf);
+      if (!st_def) {
+        snprintf(err_buf, err_cap, "[[stage_in]] struct '%s' not found", tbuf);
+        return false;
+      }
+      sb_printf(prologue_out, "  %s %s;\n", tbuf, glsl_pname);
+      if (stage == MSL_STAGE_VERTEX) {
+        for (size_t fi = 0; fi < st_def->num_fields; fi++) {
+          const msl_struct_field_t *f = &st_def->fields[fi];
+          uint32_t loc = f->has_attr_idx ? f->attr_idx : (uint32_t)fi;
+          sb_printf(io_out, "layout(location = %u) in %s _kmtl_attr_%u;\n", loc, f->glsl_type, loc);
+          sb_printf(prologue_out, "  %s.%s = _kmtl_attr_%u;\n", glsl_pname, f->name, loc);
+        }
+      } else {
+        uint32_t next_loc = 0;
+        for (size_t fi = 0; fi < st_def->num_fields; fi++) {
+          const msl_struct_field_t *f = &st_def->fields[fi];
+          if (f->is_position) {
+            sb_printf(prologue_out, "  %s.%s = gl_FragCoord;\n", glsl_pname, f->name);
+            continue;
+          }
+          if (f->is_point_size) continue;
+          uint32_t loc = f->has_user_loc ? f->user_loc : next_loc++;
+          bool need_flat = f->is_flat || is_integer_glsl_type(f->glsl_type);
+          sb_printf(io_out, "layout(location = %u) %sin %s _kmtl_vin_%u;\n",
+                    loc, need_flat ? "flat " : "", f->glsl_type, loc);
+          sb_printf(prologue_out, "  %s.%s = _kmtl_vin_%u;\n", glsl_pname, f->name, loc);
+        }
+      }
+    } else if (stage == MSL_STAGE_VERTEX && strcmp(attr, "vertex_id") == 0) {
+      sb_printf(prologue_out, "  %s %s = %s(gl_VertexIndex);\n", tbuf, glsl_pname, tbuf);
+    } else if (stage == MSL_STAGE_VERTEX && strcmp(attr, "instance_id") == 0) {
+      sb_printf(prologue_out, "  %s %s = %s(gl_InstanceIndex);\n", tbuf, glsl_pname, tbuf);
+    } else if (stage == MSL_STAGE_VERTEX && strcmp(attr, "base_vertex") == 0) {
+      sb_printf(prologue_out, "  %s %s = %s(gl_BaseVertex);\n", tbuf, glsl_pname, tbuf);
+    } else if (stage == MSL_STAGE_VERTEX && strcmp(attr, "base_instance") == 0) {
+      sb_printf(prologue_out, "  %s %s = %s(gl_BaseInstance);\n", tbuf, glsl_pname, tbuf);
+    } else if (stage == MSL_STAGE_FRAGMENT && strcmp(attr, "position") == 0) {
+      sb_printf(prologue_out, "  %s %s = gl_FragCoord;\n", tbuf, glsl_pname);
+    } else if (stage == MSL_STAGE_FRAGMENT && strcmp(attr, "front_facing") == 0) {
+      sb_printf(prologue_out, "  %s %s = gl_FrontFacing;\n", tbuf, glsl_pname);
+    } else if (stage == MSL_STAGE_FRAGMENT && strcmp(attr, "sample_id") == 0) {
+      sb_printf(prologue_out, "  %s %s = %s(gl_SampleID);\n", tbuf, glsl_pname, tbuf);
+    } else if (stage == MSL_STAGE_FRAGMENT && strcmp(attr, "primitive_id") == 0) {
+      sb_printf(prologue_out, "  %s %s = %s(gl_PrimitiveID);\n", tbuf, glsl_pname, tbuf);
+    } else if (stage == MSL_STAGE_FRAGMENT && strcmp(attr, "point_coord") == 0) {
+      sb_printf(prologue_out, "  %s %s = gl_PointCoord;\n", tbuf, glsl_pname);
+    } else if (stage == MSL_STAGE_COMPUTE && strncmp(attr, "threadgroup(", 12) == 0) {
       unsigned long idx = 0;
       if (!parse_uint_in_parens(attr + 12, &idx) || idx >= 31) {
         snprintf(err_buf, err_cap, "invalid threadgroup attribute [[%s]]", attr);
@@ -1115,54 +1833,147 @@ static bool parse_kernel_params(const char *params,
         snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_tg%lu", idx);
         (*num_remaps)++;
       }
-    } else if (strcmp(attr, "thread_position_in_grid") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "thread_position_in_grid") == 0) {
       const char *sw = strcmp(tbuf, "uvec3") == 0 ? "" : (strcmp(tbuf, "uvec2") == 0 ? ".xy" : ".x");
       sb_printf(prologue_out, "  %s %s = gl_GlobalInvocationID%s;\n", tbuf, glsl_pname, sw);
-    } else if (strcmp(attr, "thread_position_in_threadgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "thread_position_in_threadgroup") == 0) {
       const char *sw = strcmp(tbuf, "uvec3") == 0 ? "" : (strcmp(tbuf, "uvec2") == 0 ? ".xy" : ".x");
       sb_printf(prologue_out, "  %s %s = gl_LocalInvocationID%s;\n", tbuf, glsl_pname, sw);
-    } else if (strcmp(attr, "threadgroup_position_in_grid") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "threadgroup_position_in_grid") == 0) {
       const char *sw = strcmp(tbuf, "uvec3") == 0 ? "" : (strcmp(tbuf, "uvec2") == 0 ? ".xy" : ".x");
       sb_printf(prologue_out, "  %s %s = gl_WorkGroupID%s;\n", tbuf, glsl_pname, sw);
-    } else if (strcmp(attr, "thread_index_in_threadgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "thread_index_in_threadgroup") == 0) {
       sb_printf(prologue_out, "  %s %s = gl_LocalInvocationIndex;\n", tbuf, glsl_pname);
-    } else if (strcmp(attr, "threads_per_threadgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "threads_per_threadgroup") == 0) {
       const char *sw = strcmp(tbuf, "uvec3") == 0 ? "" : (strcmp(tbuf, "uvec2") == 0 ? ".xy" : ".x");
       sb_printf(prologue_out, "  %s %s = gl_WorkGroupSize%s;\n", tbuf, glsl_pname, sw);
-    } else if (strcmp(attr, "threads_per_grid") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "threads_per_grid") == 0) {
       const char *sw = strcmp(tbuf, "uvec3") == 0 ? "" : (strcmp(tbuf, "uvec2") == 0 ? ".xy" : ".x");
       sb_printf(prologue_out, "  %s %s = (gl_NumWorkGroups * gl_WorkGroupSize)%s;\n", tbuf, glsl_pname, sw);
-    } else if (strcmp(attr, "thread_index_in_simdgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "thread_index_in_simdgroup") == 0) {
       ext->uses_subgroup = true;
       sb_printf(prologue_out, "  %s %s = gl_SubgroupInvocationID;\n", tbuf, glsl_pname);
-    } else if (strcmp(attr, "simdgroup_index_in_threadgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "simdgroup_index_in_threadgroup") == 0) {
       ext->uses_subgroup = true;
       sb_printf(prologue_out, "  %s %s = gl_SubgroupID;\n", tbuf, glsl_pname);
-    } else if (strcmp(attr, "threads_per_simdgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "threads_per_simdgroup") == 0) {
       ext->uses_subgroup = true;
       sb_printf(prologue_out, "  %s %s = gl_SubgroupSize;\n", tbuf, glsl_pname);
-    } else if (strcmp(attr, "simdgroups_per_threadgroup") == 0) {
+    } else if (stage == MSL_STAGE_COMPUTE && strcmp(attr, "simdgroups_per_threadgroup") == 0) {
       ext->uses_subgroup = true;
       sb_printf(prologue_out, "  %s %s = gl_NumSubgroups;\n", tbuf, glsl_pname);
     } else {
-      snprintf(err_buf, err_cap, "unsupported Metal kernel attribute [[%s]]", attr);
+      snprintf(err_buf, err_cap, "unsupported Metal shader attribute [[%s]]", attr);
       return false;
     }
   }
   return true;
 }
 
-bool msl_translate_kernel(const char *src,
-                          size_t src_len,
-                          const msl_macro_t *macros,
-                          size_t num_macros,
-                          const char *kernel_name,
-                          msl_translate_result_t *out,
-                          char *err_buf,
-                          size_t err_cap) {
+static bool emit_graphics_entry_wrapper(const fn_span_t *fn,
+                                        const msl_struct_t *structs,
+                                        size_t n_structs,
+                                        ext_flags_t *ext,
+                                        strbuf_t *io_out,
+                                        strbuf_t *main_out,
+                                        char *ret_glsl_type,
+                                        size_t ret_cap,
+                                        char *err_buf,
+                                        size_t err_cap) {
+  translate_type_str(fn->ret_type_raw, strlen(fn->ret_type_raw), ret_glsl_type, ret_cap, ext);
+  if (ret_glsl_type[0] == '\0') {
+    snprintf(err_buf, err_cap, "invalid return type for shader '%s'", fn->name);
+    return false;
+  }
+
+  if (strcmp(ret_glsl_type, "void") == 0) {
+    sb_append(main_out, "void main() {\n  _kmtl_entry();\n}\n");
+    return true;
+  }
+
+  const msl_struct_t *st_def = find_struct(structs, n_structs, ret_glsl_type);
+
+  if (fn->stage == MSL_STAGE_VERTEX) {
+    if (st_def) {
+      sb_printf(main_out, "void main() {\n  %s _kmtl_ret = _kmtl_entry();\n", ret_glsl_type);
+      uint32_t next_loc = 0;
+      for (size_t fi = 0; fi < st_def->num_fields; fi++) {
+        const msl_struct_field_t *f = &st_def->fields[fi];
+        if (f->is_position) {
+          sb_printf(main_out, "  gl_Position = _kmtl_ret.%s;\n", f->name);
+        } else if (f->is_point_size) {
+          sb_printf(main_out, "  gl_PointSize = _kmtl_ret.%s;\n", f->name);
+        } else {
+          uint32_t loc = f->has_user_loc ? f->user_loc : next_loc++;
+          bool need_flat = f->is_flat || is_integer_glsl_type(f->glsl_type);
+          sb_printf(io_out, "layout(location = %u) %sout %s _kmtl_vout_%u;\n",
+                    loc, need_flat ? "flat " : "", f->glsl_type, loc);
+          sb_printf(main_out, "  _kmtl_vout_%u = _kmtl_ret.%s;\n", loc, f->name);
+        }
+      }
+      sb_append(main_out, "}\n");
+    } else {
+      /* Direct vec4 return from vertex shader -> gl_Position. */
+      sb_append(main_out, "void main() {\n  gl_Position = _kmtl_entry();\n}\n");
+    }
+    return true;
+  }
+
+  if (fn->stage == MSL_STAGE_FRAGMENT) {
+    if (st_def) {
+      sb_printf(main_out, "void main() {\n  %s _kmtl_ret = _kmtl_entry();\n", ret_glsl_type);
+      uint32_t next_color = 0;
+      for (size_t fi = 0; fi < st_def->num_fields; fi++) {
+        const msl_struct_field_t *f = &st_def->fields[fi];
+        if (f->is_depth) {
+          sb_printf(main_out, "  gl_FragDepth = float(_kmtl_ret.%s);\n", f->name);
+        } else {
+          uint32_t cidx = f->has_color_idx ? f->color_idx : next_color++;
+          if (strcmp(f->glsl_type, "f16vec4") == 0) {
+            sb_printf(io_out, "layout(location = %u) out vec4 _kmtl_color_%u;\n", cidx, cidx);
+            sb_printf(main_out, "  _kmtl_color_%u = vec4(_kmtl_ret.%s);\n", cidx, f->name);
+          } else {
+            sb_printf(io_out, "layout(location = %u) out %s _kmtl_color_%u;\n", cidx, f->glsl_type, cidx);
+            sb_printf(main_out, "  _kmtl_color_%u = _kmtl_ret.%s;\n", cidx, f->name);
+          }
+        }
+      }
+      sb_append(main_out, "}\n");
+    } else {
+      uint32_t cidx = 0;
+      if (strncmp(fn->ret_attr, "color(", 6) == 0) {
+        unsigned long v = 0;
+        if (parse_uint_in_parens(fn->ret_attr + 6, &v) && v < 8ul) {
+          cidx = (uint32_t)v;
+        }
+      }
+      if (strcmp(ret_glsl_type, "f16vec4") == 0) {
+        sb_printf(io_out, "layout(location = %u) out vec4 _kmtl_color_%u;\n", cidx, cidx);
+        sb_printf(main_out, "void main() {\n  _kmtl_color_%u = vec4(_kmtl_entry());\n}\n", cidx);
+      } else {
+        sb_printf(io_out, "layout(location = %u) out %s _kmtl_color_%u;\n", cidx, ret_glsl_type, cidx);
+        sb_printf(main_out, "void main() {\n  _kmtl_color_%u = _kmtl_entry();\n}\n", cidx);
+      }
+    }
+    return true;
+  }
+
+  snprintf(err_buf, err_cap, "unexpected shader stage");
+  return false;
+}
+
+bool msl_translate_function(const char *src,
+                            size_t src_len,
+                            const msl_macro_t *macros,
+                            size_t num_macros,
+                            const char *fn_name,
+                            bool allow_graphics,
+                            msl_translate_result_t *out,
+                            char *err_buf,
+                            size_t err_cap) {
   memset(out, 0, sizeof(*out));
-  if (!src || src_len == 0 || !kernel_name || !kernel_name[0]) {
-    snprintf(err_buf, err_cap, "empty MSL source or kernel name");
+  if (!src || src_len == 0 || !fn_name || !fn_name[0]) {
+    snprintf(err_buf, err_cap, "empty MSL source or function name");
     return false;
   }
   if (!validate_macros(macros, num_macros, err_buf, err_cap)) {
@@ -1182,40 +1993,57 @@ bool msl_translate_kernel(const char *src,
   }
   sb_free(&stripped);
 
-  kernel_span_t *spans = NULL;
-  size_t n_kernels = 0;
-  if (!find_kernels(clean.data, clean.len, &spans, &n_kernels)) {
+  fn_span_t *spans = NULL;
+  size_t n_fns = 0;
+  if (!find_functions(clean.data, clean.len, &spans, &n_fns)) {
     sb_free(&clean);
-    snprintf(err_buf, err_cap, "failed scanning MSL kernels");
+    snprintf(err_buf, err_cap, "failed scanning MSL functions");
     return false;
   }
-  size_t target_idx = n_kernels;
-  for (size_t i = 0; i < n_kernels; i++) {
-    if (strcmp(spans[i].name, kernel_name) == 0) {
+  size_t target_idx = n_fns;
+  for (size_t i = 0; i < n_fns; i++) {
+    if (strcmp(spans[i].name, fn_name) == 0) {
       target_idx = i;
       break;
     }
   }
-  if (target_idx == n_kernels) {
+  if (target_idx == n_fns) {
     free(spans);
     sb_free(&clean);
-    snprintf(err_buf, err_cap, "compute kernel '%s' not found in MSL library", kernel_name);
+    snprintf(err_buf, err_cap, "function '%s' not found in MSL library", fn_name);
     return false;
   }
+  if (!allow_graphics && spans[target_idx].stage != MSL_STAGE_COMPUTE) {
+    free(spans);
+    sb_free(&clean);
+    snprintf(err_buf, err_cap, "graphics function '%s' rejected in compute-only mode", fn_name);
+    return false;
+  }
+
+  msl_struct_t *structs = calloc(MSL_MAX_STRUCTS, sizeof(*structs));
+  if (!structs) {
+    free(spans);
+    sb_free(&clean);
+    snprintf(err_buf, err_cap, "out of memory allocating struct table");
+    return false;
+  }
+  size_t n_structs = parse_structs(clean.data, clean.len, structs, MSL_MAX_STRUCTS);
 
   ext_flags_t ext;
   memset(&ext, 0, sizeof(ext));
 
-  strbuf_t top_level, bindings, shared_decls, prologue, body_glsl;
+  strbuf_t top_level, bindings, io_decls, shared_decls, prologue, body_glsl, main_wrapper;
   sb_init(&top_level);
   sb_init(&bindings);
+  sb_init(&io_decls);
   sb_init(&shared_decls);
   sb_init(&prologue);
   sb_init(&body_glsl);
+  sb_init(&main_wrapper);
 
   bool ok = true;
   size_t cur = 0;
-  for (size_t i = 0; i < n_kernels && ok; i++) {
+  for (size_t i = 0; i < n_fns && ok; i++) {
     if (spans[i].start > cur) {
       ok = translate_top_level(clean.data + cur, spans[i].start - cur, &ext, &top_level, err_buf, err_cap);
     }
@@ -1225,35 +2053,70 @@ bool msl_translate_kernel(const char *src,
     ok = translate_top_level(clean.data + cur, clean.len - cur, &ext, &top_level, err_buf, err_cap);
   }
 
-  kernel_span_t *k = &spans[target_idx];
-  ident_remap_t remaps[48];
+  fn_span_t *fn = &spans[target_idx];
+  ident_remap_t remaps[64];
   size_t num_remaps = 0;
+  tex_binding_t texs[16];
+  size_t num_texs = 0;
   uint32_t binding_mask = 0;
   uint32_t readonly_mask = 0;
+  uint32_t texture_mask = 0;
+  uint32_t storage_tex_mask = 0;
+  uint32_t sampler_mask = 0;
 
   if (ok) {
-    ok = parse_kernel_params(clean.data + k->params_open + 1,
-                             k->params_close - k->params_open - 1,
-                             &ext,
-                             &binding_mask,
-                             &readonly_mask,
-                             &bindings,
-                             &shared_decls,
-                             &prologue,
-                             remaps,
-                             &num_remaps,
-                             48,
-                             err_buf,
-                             err_cap);
+    ok = parse_fn_params(fn->stage,
+                         clean.data + fn->params_open + 1,
+                         fn->params_close - fn->params_open - 1,
+                         structs,
+                         n_structs,
+                         &ext,
+                         &binding_mask,
+                         &readonly_mask,
+                         &texture_mask,
+                         &storage_tex_mask,
+                         &sampler_mask,
+                         &bindings,
+                         &io_decls,
+                         &shared_decls,
+                         &prologue,
+                         remaps,
+                         &num_remaps,
+                         64,
+                         texs,
+                         &num_texs,
+                         16,
+                         err_buf,
+                         err_cap);
   }
+
+  char ret_glsl_type[128] = "void";
+  if (ok && fn->stage != MSL_STAGE_COMPUTE) {
+    ok = emit_graphics_entry_wrapper(fn, structs, n_structs, &ext, &io_decls, &main_wrapper,
+                                     ret_glsl_type, sizeof(ret_glsl_type), err_buf, err_cap);
+  }
+
   if (ok) {
-    hoist_threadgroup_vars(clean.data + k->body_open + 1,
-                           k->body_close - k->body_open - 1,
-                           remaps,
-                           num_remaps,
-                           &ext,
-                           &shared_decls,
-                           &body_glsl);
+    if (fn->stage == MSL_STAGE_COMPUTE) {
+      hoist_threadgroup_vars(clean.data + fn->body_open + 1,
+                             fn->body_close - fn->body_open - 1,
+                             remaps,
+                             num_remaps,
+                             texs,
+                             num_texs,
+                             &ext,
+                             &shared_decls,
+                             &body_glsl);
+    } else {
+      rewrite_code_tokens(clean.data + fn->body_open + 1,
+                          fn->body_close - fn->body_open - 1,
+                          remaps,
+                          num_remaps,
+                          texs,
+                          num_texs,
+                          &ext,
+                          &body_glsl);
+    }
   }
 
   strbuf_t final_src;
@@ -1282,7 +2145,12 @@ bool msl_translate_kernel(const char *src,
       sb_append(&final_src, "#extension GL_KHR_shader_subgroup_shuffle : enable\n");
       sb_append(&final_src, "#extension GL_KHR_shader_subgroup_shuffle_relative : enable\n");
     }
-    sb_append(&final_src, "layout(local_size_x_id = 65536, local_size_y_id = 65537, local_size_z_id = 65538) in;\n");
+    if (ext.uses_samplerless_tex) {
+      sb_append(&final_src, "#extension GL_EXT_samplerless_texture_functions : enable\n");
+    }
+    if (fn->stage == MSL_STAGE_COMPUTE) {
+      sb_append(&final_src, "layout(local_size_x_id = 65536, local_size_y_id = 65537, local_size_z_id = 65538) in;\n");
+    }
     size_t preamble_end = final_src.len;
     for (size_t m = 0; m < num_macros; m++) {
       sb_append(&final_src, "#define ");
@@ -1296,28 +2164,42 @@ bool msl_translate_kernel(const char *src,
     if (top_level.len > 0) sb_append_n(&final_src, top_level.data, top_level.len);
     sb_append_c(&final_src, '\n');
     if (bindings.len > 0) sb_append_n(&final_src, bindings.data, bindings.len);
+    if (io_decls.len > 0) sb_append_n(&final_src, io_decls.data, io_decls.len);
     if (shared_decls.len > 0) sb_append_n(&final_src, shared_decls.data, shared_decls.len);
-    sb_append(&final_src, "void main() {\n");
-    if (prologue.len > 0) sb_append_n(&final_src, prologue.data, prologue.len);
-    if (body_glsl.len > 0) sb_append_n(&final_src, body_glsl.data, body_glsl.len);
-    sb_append(&final_src, "\n}\n");
+    if (fn->stage == MSL_STAGE_COMPUTE) {
+      sb_append(&final_src, "void main() {\n");
+      if (prologue.len > 0) sb_append_n(&final_src, prologue.data, prologue.len);
+      if (body_glsl.len > 0) sb_append_n(&final_src, body_glsl.data, body_glsl.len);
+      sb_append(&final_src, "\n}\n");
+    } else {
+      sb_printf(&final_src, "%s _kmtl_entry() {\n", ret_glsl_type);
+      if (prologue.len > 0) sb_append_n(&final_src, prologue.data, prologue.len);
+      if (body_glsl.len > 0) sb_append_n(&final_src, body_glsl.data, body_glsl.len);
+      sb_append(&final_src, "\n}\n");
+      sb_append_n(&final_src, main_wrapper.data, main_wrapper.len);
+    }
     if (!final_src.oom && preamble_end <= final_src.len) {
       ok = verify_emitted_user_glsl(final_src.data + preamble_end, final_src.len - preamble_end, err_buf, err_cap);
     }
   }
 
-  if (ok && (top_level.oom || bindings.oom || shared_decls.oom || prologue.oom || body_glsl.oom || final_src.oom)) {
+  if (ok && (top_level.oom || bindings.oom || io_decls.oom || shared_decls.oom ||
+             prologue.oom || body_glsl.oom || main_wrapper.oom || final_src.oom)) {
     snprintf(err_buf, err_cap, "out of memory translating MSL shader");
     ok = false;
   }
 
+  msl_stage_t out_stage = fn->stage;
+  free(structs);
   free(spans);
   sb_free(&clean);
   sb_free(&top_level);
   sb_free(&bindings);
+  sb_free(&io_decls);
   sb_free(&shared_decls);
   sb_free(&prologue);
   sb_free(&body_glsl);
+  sb_free(&main_wrapper);
 
   if (!ok) {
     sb_free(&final_src);
@@ -1325,7 +2207,22 @@ bool msl_translate_kernel(const char *src,
   }
   out->glsl = final_src.data;
   out->glsl_len = final_src.len;
+  out->stage = out_stage;
   out->binding_mask = binding_mask;
   out->readonly_mask = readonly_mask;
+  out->texture_mask = texture_mask;
+  out->storage_tex_mask = storage_tex_mask;
+  out->sampler_mask = sampler_mask;
   return true;
+}
+
+bool msl_translate_kernel(const char *src,
+                          size_t src_len,
+                          const msl_macro_t *macros,
+                          size_t num_macros,
+                          const char *kernel_name,
+                          msl_translate_result_t *out,
+                          char *err_buf,
+                          size_t err_cap) {
+  return msl_translate_function(src, src_len, macros, num_macros, kernel_name, false, out, err_buf, err_cap);
 }

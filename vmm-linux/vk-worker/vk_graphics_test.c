@@ -1,0 +1,1208 @@
+/*
+ * Copyright (c) 2026 The kido authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Stage G3 unit + end-to-end Lavapipe Vulkan 1.3 Dynamic Rendering test suite.
+ * Drives kido-vk-worker over a real socketpair + memfd using Stage G1 wire RPCs
+ * and asserts pixel-exact 3D rendering, depth testing, texture sampling/mipmaps,
+ * negative viewport Y-up NDC, winding/culling, compute-only gating, and zero
+ * Vulkan validation errors.
+ */
+#define _GNU_SOURCE
+#include "msl2glsl.h"
+#include "vk_gfx_util.h"
+#include "../../vmm/kmtl_proto.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define KMTL_FRAME_GUEST_RPC 0u
+
+/* --- Unit Tests for vk_gfx_util & SPIR-V Reflection --- */
+
+static void test_vk_gfx_util_tables(void) {
+  kido_vk_pixfmt_t pf;
+  assert(kido_vk_map_pixel_format(70u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_R8G8B8A8_UNORM && pf.block_bytes == 4u && !pf.is_depth);
+  assert(kido_vk_map_pixel_format(80u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_B8G8R8A8_UNORM);
+  assert(kido_vk_map_pixel_format(71u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_R8G8B8A8_SRGB && pf.is_srgb);
+  assert(kido_vk_map_pixel_format(115u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT && pf.block_bytes == 8u);
+  assert(kido_vk_map_pixel_format(125u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_R32G32B32A32_SFLOAT && pf.block_bytes == 16u);
+  assert(kido_vk_map_pixel_format(252u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_D32_SFLOAT && pf.is_depth && !pf.is_stencil);
+  assert(kido_vk_map_pixel_format(260u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT && pf.is_depth && pf.is_stencil);
+  assert(kido_vk_map_pixel_format(255u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_D24_UNORM_S8_UINT && pf.is_depth && pf.is_stencil);
+  assert(kido_vk_map_pixel_format(255u, true, &pf));
+  assert(pf.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT && pf.is_depth && pf.is_stencil);
+  assert(kido_vk_map_pixel_format(253u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_S8_UINT && !pf.is_depth && pf.is_stencil);
+  assert(kido_vk_map_pixel_format(90u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  assert(kido_vk_map_pixel_format(92u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+  assert(kido_vk_map_pixel_format(1u, false, &pf));
+  assert(pf.vk_format == VK_FORMAT_R8_UNORM && pf.is_a8_swizzle);
+  assert(!kido_vk_map_pixel_format(0u, false, &pf));
+  assert(!kido_vk_map_pixel_format(9999u, false, &pf));
+
+  /* MTLColorWriteMask has REVERSED bits compared to Vulkan (Red=8, Green=4, Blue=2, Alpha=1). */
+  assert(kido_vk_map_color_write_mask(0x0u) == 0u);
+  assert(kido_vk_map_color_write_mask(0x8u) == VK_COLOR_COMPONENT_R_BIT);
+  assert(kido_vk_map_color_write_mask(0x4u) == VK_COLOR_COMPONENT_G_BIT);
+  assert(kido_vk_map_color_write_mask(0x2u) == VK_COLOR_COMPONENT_B_BIT);
+  assert(kido_vk_map_color_write_mask(0x1u) == VK_COLOR_COMPONENT_A_BIT);
+  assert(kido_vk_map_color_write_mask(0xFu) ==
+         (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+          VK_COLOR_COMPONENT_A_BIT));
+
+  VkFormat vf = VK_FORMAT_UNDEFINED;
+  assert(kido_vk_map_vertex_format(28u, &vf) && vf == VK_FORMAT_R32_SFLOAT);
+  assert(kido_vk_map_vertex_format(29u, &vf) && vf == VK_FORMAT_R32G32_SFLOAT);
+  assert(kido_vk_map_vertex_format(30u, &vf) && vf == VK_FORMAT_R32G32B32_SFLOAT);
+  assert(kido_vk_map_vertex_format(31u, &vf) && vf == VK_FORMAT_R32G32B32A32_SFLOAT);
+  assert(kido_vk_map_vertex_format(9u, &vf) && vf == VK_FORMAT_R8G8B8A8_UNORM);
+  assert(!kido_vk_map_vertex_format(0u, &vf));
+
+  VkImageType it;
+  VkImageViewType ivt;
+  assert(kido_vk_map_texture_type(2u, &it, &ivt) && it == VK_IMAGE_TYPE_2D && ivt == VK_IMAGE_VIEW_TYPE_2D);
+  assert(kido_vk_map_texture_type(5u, &it, &ivt) && it == VK_IMAGE_TYPE_2D && ivt == VK_IMAGE_VIEW_TYPE_CUBE);
+  assert(kido_vk_map_texture_type(7u, &it, &ivt) && it == VK_IMAGE_TYPE_3D && ivt == VK_IMAGE_VIEW_TYPE_3D);
+
+  VkCompareOp cmp;
+  assert(kido_vk_map_compare_op(1u, &cmp) && cmp == VK_COMPARE_OP_LESS);
+  assert(kido_vk_map_compare_op(7u, &cmp) && cmp == VK_COMPARE_OP_ALWAYS);
+  assert(!kido_vk_map_compare_op(8u, &cmp));
+
+  VkAttachmentLoadOp lop;
+  VkAttachmentStoreOp sop;
+  bool res = false;
+  assert(kido_vk_map_load_op(2u, &lop) && lop == VK_ATTACHMENT_LOAD_OP_CLEAR);
+  assert(kido_vk_map_store_op(1u, &sop, &res) && sop == VK_ATTACHMENT_STORE_OP_STORE && !res);
+  assert(kido_vk_map_store_op(2u, &sop, &res) && sop == VK_ATTACHMENT_STORE_OP_DONT_CARE && res);
+  assert(kido_vk_map_store_op(3u, &sop, &res) && sop == VK_ATTACHMENT_STORE_OP_STORE && res);
+
+  /* Validate texture region bounds checks. */
+  assert(kido_vk_map_pixel_format(70u, false, &pf));
+  struct kmtl_tex_region_req rr = {
+      .x = 0, .y = 0, .z = 0, .width = 4, .height = 4, .depth = 1,
+      .mipmap_level = 0, .slice = 0, .bytes_per_row = 16, .bytes_per_image = 64, .data_len = 64,
+  };
+  uint64_t min_row = 0;
+  assert(kido_vk_validate_tex_region(4, 4, 1, 3, 1, &pf, &rr, 64, &min_row));
+  assert(min_row == 16u);
+  rr.width = 5;
+  assert(!kido_vk_validate_tex_region(4, 4, 1, 3, 1, &pf, &rr, 64, &min_row));
+  rr.width = 4;
+  rr.bytes_per_row = 12; /* smaller than min_row=16 */
+  assert(!kido_vk_validate_tex_region(4, 4, 1, 3, 1, &pf, &rr, 64, &min_row));
+
+  printf("vk_graphics_test: vk_gfx_util tables OK\n");
+}
+
+/* --- Wire Harness for Forked kido-vk-worker --- */
+
+typedef struct {
+  pid_t pid;
+  int sock_fd;
+  int shm_fd;
+  int err_fd;
+  uint8_t *shm;
+  size_t shm_size;
+} test_worker_t;
+
+static bool read_all(int fd, void *buf, size_t n) {
+  uint8_t *p = (uint8_t *)buf;
+  size_t done = 0;
+  while (done < n) {
+    ssize_t r = read(fd, p + done, n - done);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    done += (size_t)r;
+  }
+  return true;
+}
+
+static bool write_all(int fd, const void *buf, size_t n) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t done = 0;
+  while (done < n) {
+    ssize_t w = write(fd, p + done, n - done);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return false;
+    done += (size_t)w;
+  }
+  return true;
+}
+
+static void spawn_worker(test_worker_t *tw, bool compute_only) {
+  memset(tw, 0, sizeof(*tw));
+  tw->shm_size = 64u * 1024u * 1024u;
+  tw->shm_fd = memfd_create("kido-vk-test-shm", 0);
+  assert(tw->shm_fd >= 0);
+  assert(ftruncate(tw->shm_fd, (off_t)tw->shm_size) == 0);
+  tw->shm = mmap(NULL, tw->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, tw->shm_fd, 0);
+  assert(tw->shm != MAP_FAILED);
+
+  int sv[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  int err_pipe[2];
+  assert(pipe(err_pipe) == 0);
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    close(sv[0]);
+    close(err_pipe[0]);
+    dup2(err_pipe[1], STDOUT_FILENO);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(err_pipe[1]);
+    if (compute_only) {
+      setenv("KIDO_VK_COMPUTE_ONLY", "1", 1);
+    } else {
+      unsetenv("KIDO_VK_COMPUTE_ONLY");
+    }
+    setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation", 1);
+    char sfd[32], mfd[32], msz[32];
+    snprintf(sfd, sizeof(sfd), "%d", sv[1]);
+    snprintf(mfd, sizeof(mfd), "%d", tw->shm_fd);
+    snprintf(msz, sizeof(msz), "%zu", tw->shm_size);
+    char *argv[] = {"./kido-vk-worker", "--sock-fd", sfd, "--shm-fd", mfd, "--shm-bytes", msz, NULL};
+    execv("./kido-vk-worker", argv);
+    perror("execv kido-vk-worker");
+    _exit(127);
+  }
+  close(sv[1]);
+  close(err_pipe[1]);
+  tw->pid = pid;
+  tw->sock_fd = sv[0];
+  tw->err_fd = err_pipe[0];
+}
+
+static void shutdown_worker_check_validation(test_worker_t *tw, const char *label) {
+  close(tw->sock_fd);
+  tw->sock_fd = -1;
+
+  char log[65536];
+  size_t len = 0;
+  for (;;) {
+    ssize_t r = read(tw->err_fd, log + len, sizeof(log) - 1 - len);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    len += (size_t)r;
+    if (len >= sizeof(log) - 1) break;
+  }
+  log[len] = '\0';
+  close(tw->err_fd);
+
+  int st = 0;
+  assert(waitpid(tw->pid, &st, 0) == tw->pid);
+  munmap(tw->shm, tw->shm_size);
+  close(tw->shm_fd);
+
+  if (strstr(log, "Validation Error") != NULL || strstr(log, "VUID-") != NULL ||
+      strstr(log, "UNASSIGNED-") != NULL) {
+    fprintf(stderr, "FAIL [%s]: Vulkan validation layer reported errors:\n%s\n", label, log);
+    abort();
+  }
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    fprintf(stderr, "FAIL [%s]: worker exited abnormally (status=%d):\n%s\n", label, st, log);
+    abort();
+  }
+  printf("vk_graphics_test: [%s] worker exited cleanly with ZERO validation errors\n", label);
+}
+
+static struct kmtl_resp_hdr rpc_call(test_worker_t *tw,
+                                     uint32_t opcode,
+                                     uint32_t client_id,
+                                     uint64_t handle,
+                                     uint64_t arg0,
+                                     uint64_t arg1,
+                                     const void *in_data,
+                                     uint32_t in_len,
+                                     void *out_buf,
+                                     uint32_t out_cap) {
+  struct kmtl_req_hdr req = {0};
+  req.magic = KMTL_MAGIC;
+  req.version = KMTL_PROTO_VERSION;
+  req.opcode = opcode;
+  req.client_id = client_id;
+  req.handle = handle;
+  req.arg0 = arg0;
+  req.arg1 = arg1;
+
+  uint8_t frame[1 + sizeof(req) + 8];
+  frame[0] = KMTL_FRAME_GUEST_RPC;
+  memcpy(frame + 1, &req, sizeof(req));
+  memcpy(frame + 1 + sizeof(req), &in_len, 4);
+  memcpy(frame + 1 + sizeof(req) + 4, &out_cap, 4);
+  assert(write_all(tw->sock_fd, frame, sizeof(frame)));
+  if (in_len > 0) assert(write_all(tw->sock_fd, in_data, in_len));
+
+  struct kmtl_resp_hdr resp = {0};
+  assert(read_all(tw->sock_fd, &resp, sizeof(resp)));
+  assert(resp.extra_len <= out_cap);
+  if (resp.extra_len > 0) {
+    if (out_buf) {
+      assert(read_all(tw->sock_fd, out_buf, resp.extra_len));
+    } else {
+      uint8_t *sink = malloc(resp.extra_len);
+      assert(sink && read_all(tw->sock_fd, sink, resp.extra_len));
+      free(sink);
+    }
+  }
+  return resp;
+}
+
+static struct kmtl_resp_hdr rpc_ok(test_worker_t *tw,
+                                   uint32_t opcode,
+                                   uint32_t client_id,
+                                   uint64_t handle,
+                                   uint64_t arg0,
+                                   uint64_t arg1,
+                                   const void *in_data,
+                                   uint32_t in_len,
+                                   void *out_buf,
+                                   uint32_t out_cap) {
+  char err[1024] = {0};
+  void *dst = out_buf ? out_buf : err;
+  uint32_t cap = out_buf ? out_cap : (uint32_t)(sizeof(err) - 1);
+  struct kmtl_resp_hdr r = rpc_call(tw, opcode, client_id, handle, arg0, arg1, in_data, in_len, dst, cap);
+  if (r.status != KMTL_OK) {
+    fprintf(stderr, "RPC op=%u failed: status=%d msg=%.*s\n", opcode, r.status,
+            (int)(out_buf ? 0 : r.extra_len), err);
+    abort();
+  }
+  return r;
+}
+
+typedef struct {
+  uint8_t *buf;
+  size_t len;
+  size_t cap;
+} cmd_stream_t;
+
+static void cs_push(cmd_stream_t *cs, const void *data, size_t n) {
+  size_t aligned = (n + 7u) & ~7u;
+  if (cs->len + aligned > cs->cap) {
+    size_t ncap = cs->cap ? cs->cap * 2 : 4096;
+    while (ncap < cs->len + aligned) ncap *= 2;
+    cs->buf = realloc(cs->buf, ncap);
+    assert(cs->buf != NULL);
+    cs->cap = ncap;
+  }
+  memcpy(cs->buf + cs->len, data, n);
+  if (aligned > n) memset(cs->buf + cs->len + n, 0, aligned - n);
+  cs->len += aligned;
+}
+
+static void cs_hdr(cmd_stream_t *cs, uint16_t op, uint16_t flags) {
+  struct kmtl_cmd_hdr h = {.op = op, .flags = flags, .size = 8};
+  cs_push(cs, &h, sizeof(h));
+}
+
+static uint64_t create_lib_src(test_worker_t *tw, uint32_t cid, const char *msl) {
+  struct kmtl_compile_opts lreq = {0};
+  lreq.source_len = (uint32_t)strlen(msl);
+  size_t tot = sizeof(lreq) + lreq.source_len;
+  uint8_t *pay = malloc(tot);
+  assert(pay != NULL);
+  memcpy(pay, &lreq, sizeof(lreq));
+  memcpy(pay + sizeof(lreq), msl, lreq.source_len);
+  char names[4096];
+  struct kmtl_resp_hdr r =
+      rpc_ok(tw, KMTL_OP_CREATE_LIBRARY_SOURCE, cid, 0, 0, 0, pay, (uint32_t)tot, names, sizeof(names));
+  free(pay);
+  return r.handle;
+}
+
+static struct kmtl_resp_hdr create_fn_raw(test_worker_t *tw, uint32_t cid, uint64_t lib, const char *name) {
+  struct kmtl_function_req freq = {0};
+  freq.name_len = (uint32_t)strlen(name);
+  size_t aligned_name = (freq.name_len + 7u) & ~7u;
+  size_t tot = sizeof(freq) + aligned_name;
+  uint8_t *pay = calloc(1, tot);
+  assert(pay != NULL);
+  memcpy(pay, &freq, sizeof(freq));
+  memcpy(pay + sizeof(freq), name, freq.name_len);
+  char err[1024] = {0};
+  struct kmtl_resp_hdr r =
+      rpc_call(tw, KMTL_OP_CREATE_FUNCTION, cid, lib, 0, 0, pay, (uint32_t)tot, err, sizeof(err) - 1);
+  free(pay);
+  return r;
+}
+
+static uint64_t create_tex_2d(test_worker_t *tw,
+                              uint32_t cid,
+                              uint32_t fmt,
+                              uint32_t w,
+                              uint32_t h,
+                              uint32_t mips,
+                              uint32_t usage) {
+  struct kmtl_texture_desc td = {0};
+  td.texture_type = 2u; /* Texture2D */
+  td.pixel_format = fmt;
+  td.width = w;
+  td.height = h;
+  td.depth = 1u;
+  td.mipmap_level_count = mips;
+  td.sample_count = 1u;
+  td.array_length = 1u;
+  td.storage_mode = KMTL_STORAGE_MODE_SHARED;
+  td.usage = usage;
+  struct kmtl_resp_hdr r =
+      rpc_ok(tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &td, sizeof(td), NULL, 0);
+  return r.handle;
+}
+
+static void tex_get_rgba8(test_worker_t *tw,
+                          uint32_t cid,
+                          uint64_t tex,
+                          uint32_t mip,
+                          uint32_t w,
+                          uint32_t h,
+                          uint8_t *out_rgba) {
+  struct kmtl_tex_region_req rr = {
+      .x = 0, .y = 0, .z = 0, .width = w, .height = h, .depth = 1,
+      .mipmap_level = mip, .slice = 0, .bytes_per_row = (uint64_t)w * 4u,
+      .bytes_per_image = (uint64_t)w * h * 4u, .data_len = (uint64_t)w * h * 4u,
+  };
+  rpc_ok(tw, KMTL_OP_TEXTURE_GET_BYTES, cid, tex, 0, 0, &rr, sizeof(rr), out_rgba, w * h * 4u);
+}
+
+static void tex_put_rgba8(test_worker_t *tw,
+                          uint32_t cid,
+                          uint64_t tex,
+                          uint32_t mip,
+                          uint32_t w,
+                          uint32_t h,
+                          const uint8_t *rgba) {
+  uint32_t nbytes = w * h * 4u;
+  struct kmtl_tex_region_req rr = {
+      .x = 0, .y = 0, .z = 0, .width = w, .height = h, .depth = 1,
+      .mipmap_level = mip, .slice = 0, .bytes_per_row = (uint64_t)w * 4u,
+      .bytes_per_image = nbytes, .data_len = nbytes,
+  };
+  uint8_t *pay = malloc(sizeof(rr) + nbytes);
+  assert(pay != NULL);
+  memcpy(pay, &rr, sizeof(rr));
+  memcpy(pay + sizeof(rr), rgba, nbytes);
+  rpc_ok(tw, KMTL_OP_TEXTURE_REPLACE_REGION, cid, tex, 0, 0, pay, (uint32_t)(sizeof(rr) + nbytes), NULL, 0);
+  free(pay);
+}
+
+static void assert_pixel_near(const uint8_t *img,
+                              uint32_t w,
+                              uint32_t x,
+                              uint32_t y,
+                              uint8_t r,
+                              uint8_t g,
+                              uint8_t b,
+                              uint8_t a,
+                              int tol,
+                              const char *tag) {
+  const uint8_t *p = img + ((size_t)y * w + x) * 4u;
+  if (abs((int)p[0] - (int)r) > tol || abs((int)p[1] - (int)g) > tol ||
+      abs((int)p[2] - (int)b) > tol || abs((int)p[3] - (int)a) > tol) {
+    fprintf(stderr, "PIXEL MISMATCH [%s] at (%u,%u): got (%u,%u,%u,%u) want (%u,%u,%u,%u) tol=%d\n",
+            tag, x, y, p[0], p[1], p[2], p[3], r, g, b, a, tol);
+    abort();
+  }
+}
+
+/* --- End-to-End Lavapipe Vulkan 1.3 Graphics & Compute Suite --- */
+
+static void test_e2e_lavapipe_graphics(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+
+  /* 1. Device info: KMTL_FEAT_GRAPHICS set, KMTL_FEAT_DISPLAY clear. */
+  struct kmtl_device_info dinfo = {0};
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  printf("vk_graphics_test: device='%s' flags=0x%x\n", dinfo.name, dinfo.flags);
+  assert((dinfo.flags & KMTL_FEAT_GRAPHICS) != 0);
+  assert((dinfo.flags & KMTL_FEAT_DISPLAY) == 0);
+
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* Stage G2 display opcodes & commands must return KMTL_ERR_UNSUPP on Linux worker. */
+  for (uint32_t dop = KMTL_OP_CREATE_SURFACE; dop <= KMTL_OP_PRESENT_DRAWABLE; dop++) {
+    assert(rpc_call(&tw, dop, cid, 0, 0, 0, NULL, 0, NULL, 0).status == KMTL_ERR_UNSUPP);
+  }
+  {
+    cmd_stream_t pcs = {0};
+    struct kmtl_cmd_hdr ph = {.op = KMTL_CMD_PRESENT_DRAWABLE, .flags = 0, .size = 16};
+    uint64_t pad = 0;
+    uint8_t prec[16];
+    memcpy(prec, &ph, 8);
+    memcpy(prec + 8, &pad, 8);
+    cs_push(&pcs, prec, sizeof(prec));
+    assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, pcs.buf,
+                    (uint32_t)pcs.len, NULL, 0).status == KMTL_ERR_UNSUPP);
+    free(pcs.buf);
+  }
+
+  /* Compile shared MSL library covering triangle, depth, textured quad, and compute vadd. */
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct TriOut {\n"
+      "  float4 position [[position]];\n"
+      "  float4 color;\n"
+      "};\n"
+      "struct TriParams {\n"
+      "  float4 color;\n"
+      "  float zval;\n"
+      "  float scale;\n"
+      "};\n"
+      "vertex TriOut vs_tri(constant TriParams &p [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+      "  TriOut out;\n"
+      "  float2 pos;\n"
+      "  if (vid == 0u) pos = float2(0.0f, 0.6f);\n"
+      "  else if (vid == 1u) pos = float2(0.6f, -0.4f);\n"
+      "  else pos = float2(-0.6f, -0.4f);\n"
+      "  out.position = float4(pos * p.scale, p.zval, 1.0f);\n"
+      "  out.color = p.color;\n"
+      "  return out;\n"
+      "}\n"
+      "vertex TriOut vs_full(constant TriParams &p [[buffer(0)]], uint vid [[vertex_id]]) {\n"
+      "  TriOut out;\n"
+      "  float2 pos;\n"
+      "  if (vid == 0u) pos = float2(-1.0f, 3.0f);\n"
+      "  else if (vid == 1u) pos = float2(3.0f, -1.0f);\n"
+      "  else pos = float2(-1.0f, -1.0f);\n"
+      "  out.position = float4(pos, p.zval, 1.0f);\n"
+      "  out.color = p.color;\n"
+      "  return out;\n"
+      "}\n"
+      "fragment float4 fs_color(TriOut in [[stage_in]]) {\n"
+      "  return in.color;\n"
+      "}\n"
+      "struct QuadIn {\n"
+      "  float2 pos [[attribute(0)]];\n"
+      "  float2 uv [[attribute(1)]];\n"
+      "};\n"
+      "struct QuadOut {\n"
+      "  float4 position [[position]];\n"
+      "  float2 uv;\n"
+      "};\n"
+      "vertex QuadOut vs_quad(QuadIn in [[stage_in]]) {\n"
+      "  QuadOut out;\n"
+      "  out.position = float4(in.pos, 0.5f, 1.0f);\n"
+      "  out.uv = in.uv;\n"
+      "  return out;\n"
+      "}\n"
+      "fragment float4 fs_tex(QuadOut in [[stage_in]],\n"
+      "                       texture2d<float> tex [[texture(0)]],\n"
+      "                       sampler samp [[sampler(0)]]) {\n"
+      "  return tex.sample(samp, in.uv);\n"
+      "}\n"
+      "kernel void vadd(device const float *a [[buffer(0)]],\n"
+      "                 device const float *b [[buffer(1)]],\n"
+      "                 device float *c [[buffer(2)]],\n"
+      "                 uint tid [[thread_position_in_grid]]) {\n"
+      "  c[tid] = a[tid] + b[tid];\n"
+      "}\n"
+      "kernel void k_sample(texture2d<float> img [[texture(0)]],\n"
+      "                     sampler s [[sampler(0)]],\n"
+      "                     device float4 *out [[buffer(0)]],\n"
+      "                     uint tid [[thread_position_in_grid]]) {\n"
+      "  if (tid == 0u) out[0] = img.sample(s, float2(0.5f, 0.5f));\n"
+      "}\n";
+
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+
+  struct kmtl_resp_hdr r_vs_tri = create_fn_raw(&tw, cid, lib, "vs_tri");
+  assert(r_vs_tri.status == KMTL_OK && r_vs_tri.arg0 == KMTL_FN_TYPE_VERTEX);
+  struct kmtl_resp_hdr r_vs_full = create_fn_raw(&tw, cid, lib, "vs_full");
+  assert(r_vs_full.status == KMTL_OK && r_vs_full.arg0 == KMTL_FN_TYPE_VERTEX);
+  struct kmtl_resp_hdr r_fs_col = create_fn_raw(&tw, cid, lib, "fs_color");
+  assert(r_fs_col.status == KMTL_OK && r_fs_col.arg0 == KMTL_FN_TYPE_FRAGMENT);
+  struct kmtl_resp_hdr r_vs_quad = create_fn_raw(&tw, cid, lib, "vs_quad");
+  assert(r_vs_quad.status == KMTL_OK && r_vs_quad.arg0 == KMTL_FN_TYPE_VERTEX);
+  struct kmtl_resp_hdr r_fs_tex = create_fn_raw(&tw, cid, lib, "fs_tex");
+  assert(r_fs_tex.status == KMTL_OK && r_fs_tex.arg0 == KMTL_FN_TYPE_FRAGMENT);
+  struct kmtl_resp_hdr r_vadd = create_fn_raw(&tw, cid, lib, "vadd");
+  assert(r_vadd.status == KMTL_OK && r_vadd.arg0 == KMTL_FN_TYPE_KERNEL);
+
+  /* --- Test A: Colored 3D Triangle + Negative Viewport Y-up NDC + Winding/Culling + WriteMask --- */
+  uint64_t rt_col = create_tex_2d(&tw, cid, 70u, 64u, 64u, 1u, 0x5u); /* ShaderRead | RenderTarget */
+  struct kmtl_render_pipeline_desc rpd = {0};
+  rpd.vertex_fn_handle = r_vs_tri.handle;
+  rpd.fragment_fn_handle = r_fs_col.handle;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = 70u;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  uint64_t rpso_tri = rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+
+  /* Helper struct matching MSL TriParams (24 bytes). */
+  struct { float r, g, b, a, zval, scale; } tri_params = {1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f};
+
+  /* Pass A1: Back-face culling + CW front face -> CW triangle must be VISIBLE and Y-up! */
+  {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt_col;
+    brp.ca.load_action = 2u;  /* Clear */
+    brp.ca.store_action = 1u; /* Store */
+    brp.ca.clear_b = 1.0;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_tri};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_u32 cull = {{KMTL_CMD_SET_CULL_MODE, 0, sizeof(cull)}, 2u /* Back */, 0};
+    cs_push(&cs, &cull, sizeof(cull));
+    struct kmtl_cmd_set_u32 wind = {{KMTL_CMD_SET_FRONT_FACING_WINDING, 0, sizeof(wind)}, 0u /* CW */, 0};
+    cs_push(&cs, &wind, sizeof(wind));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb)}, 0u, sizeof(tri_params)},
+            {tri_params.r, tri_params.g, tri_params.b, tri_params.a, tri_params.zval, tri_params.scale}};
+    cs_push(&cs, &vb, sizeof(vb));
+    struct kmtl_cmd_draw_primitives dr = {
+        {KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u /* Triangle */, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[64 * 64 * 4];
+    tex_get_rgba8(&tw, cid, rt_col, 0, 64, 64, img);
+    /* Metal Y-up: top apex at y=+0.6 -> framebuffer y=12.8; base at y=-0.4 -> framebuffer y=44.8. */
+    assert_pixel_near(img, 64, 32, 16, 255, 0, 0, 255, 0, "A1-yup-top-apex");
+    assert_pixel_near(img, 64, 32, 32, 255, 0, 0, 255, 0, "A1-center");
+    assert_pixel_near(img, 64, 32, 56, 0, 0, 255, 255, 0, "A1-below-base-blue");
+    assert_pixel_near(img, 64, 2, 2, 0, 0, 255, 255, 0, "A1-corner-blue");
+    printf("vk_graphics_test: Test A1 (colored triangle + Y-up negative viewport + CW front) OK\n");
+  }
+
+  /* Pass A2: Same triangle with Back-face culling + CCW front face -> MUST be 100% culled! */
+  {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt_col;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_b = 1.0;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_tri};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_u32 cull = {{KMTL_CMD_SET_CULL_MODE, 0, sizeof(cull)}, 2u /* Back */, 0};
+    cs_push(&cs, &cull, sizeof(cull));
+    struct kmtl_cmd_set_u32 wind = {{KMTL_CMD_SET_FRONT_FACING_WINDING, 0, sizeof(wind)}, 1u /* CCW */, 0};
+    cs_push(&cs, &wind, sizeof(wind));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb)}, 0u, sizeof(tri_params)},
+            {1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f}};
+    cs_push(&cs, &vb, sizeof(vb));
+    struct kmtl_cmd_draw_primitives dr = {
+        {KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[64 * 64 * 4];
+    tex_get_rgba8(&tw, cid, rt_col, 0, 64, 64, img);
+    assert_pixel_near(img, 64, 32, 16, 0, 0, 255, 255, 0, "A2-culled-apex");
+    assert_pixel_near(img, 64, 32, 32, 0, 0, 255, 255, 0, "A2-culled-center");
+    printf("vk_graphics_test: Test A2 (CCW winding back-face culling under negative viewport) OK\n");
+  }
+
+  /* Pass A3: Verify reversed MTLColorWriteMask (Green = 0x4 in Metal -> G bit in Vulkan). */
+  {
+    struct kmtl_render_pipeline_desc rpd_g = rpd;
+    rpd_g.color_attachments[0].write_mask = 0x4u; /* MTLColorWriteMaskGreen */
+    uint64_t rpso_g =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_g, sizeof(rpd_g), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt_col;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_b = 1.0;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_g};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb)}, 0u, sizeof(tri_params)},
+            {1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 1.0f}};
+    cs_push(&cs, &vb, sizeof(vb));
+    struct kmtl_cmd_draw_primitives dr = {
+        {KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[64 * 64 * 4];
+    tex_get_rgba8(&tw, cid, rt_col, 0, 64, 64, img);
+    assert_pixel_near(img, 64, 32, 32, 0, 255, 255, 255, 0, "A3-green-write-mask-cyan");
+    rpc_ok(&tw, KMTL_OP_DESTROY_RENDER_PIPELINE, cid, rpso_g, 0, 0, NULL, 0, NULL, 0);
+    printf("vk_graphics_test: Test A3 (MTLColorWriteMask bit-order reversal) OK\n");
+  }
+
+  /* --- Test B: Depth-Tested Overlapping Triangles (Near GREEN first, Far RED second) --- */
+  {
+    uint64_t rt_depth = create_tex_2d(&tw, cid, 252u /* Depth32Float */, 64u, 64u, 1u, 0x4u);
+    struct kmtl_depth_stencil_desc dsd = {0};
+    dsd.depth_compare_function = 1u; /* MTLCompareFunctionLess */
+    dsd.depth_write_enabled = 1u;
+    uint64_t ds_less =
+        rpc_ok(&tw, KMTL_OP_CREATE_DEPTH_STENCIL, cid, 0, 0, 0, &dsd, sizeof(dsd), NULL, 0).handle;
+
+    struct kmtl_render_pipeline_desc rpd_d = rpd;
+    rpd_d.depth_pixel_format = 252u;
+    uint64_t rpso_near =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_d, sizeof(rpd_d), NULL, 0).handle;
+    rpd_d.vertex_fn_handle = r_vs_full.handle;
+    uint64_t rpso_far =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_d, sizeof(rpd_d), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt_col;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_a = 1.0;
+    brp.rp.depth.tex_handle = rt_depth;
+    brp.rp.depth.load_action = 2u;
+    brp.rp.depth.store_action = 0u; /* DontCare */
+    brp.rp.depth.clear_depth = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+
+    struct kmtl_cmd_set_state sds = {{KMTL_CMD_SET_DEPTH_STENCIL_STATE, 0, sizeof(sds)}, ds_less};
+    cs_push(&cs, &sds, sizeof(sds));
+
+    /* Draw 1: Near GREEN triangle at z=0.25. */
+    struct kmtl_cmd_set_state sp1 = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp1)}, rpso_near};
+    cs_push(&cs, &sp1, sizeof(sp1));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb1 = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb1)}, 0u, sizeof(tri_params)},
+             {0.0f, 1.0f, 0.0f, 1.0f, 0.25f, 1.0f}};
+    cs_push(&cs, &vb1, sizeof(vb1));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+
+    /* Draw 2: Far RED fullscreen triangle at z=0.75 (must NOT overwrite center GREEN!). */
+    struct kmtl_cmd_set_state sp2 = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp2)}, rpso_far};
+    cs_push(&cs, &sp2, sizeof(sp2));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb2 = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb2)}, 0u, sizeof(tri_params)},
+             {1.0f, 0.0f, 0.0f, 1.0f, 0.75f, 1.0f}};
+    cs_push(&cs, &vb2, sizeof(vb2));
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[64 * 64 * 4];
+    tex_get_rgba8(&tw, cid, rt_col, 0, 64, 64, img);
+    assert_pixel_near(img, 64, 32, 32, 0, 255, 0, 255, 0, "B-near-green-wins-depth");
+    assert_pixel_near(img, 64, 4, 4, 255, 0, 0, 255, 0, "B-far-red-corner");
+
+    rpc_ok(&tw, KMTL_OP_DESTROY_RENDER_PIPELINE, cid, rpso_near, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_RENDER_PIPELINE, cid, rpso_far, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_DEPTH_STENCIL, cid, ds_less, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, rt_depth, 0, 0, NULL, 0, NULL, 0);
+    printf("vk_graphics_test: Test B (depth-tested overlapping triangles) OK\n");
+  }
+
+  /* --- Test C: Textured Indexed Quad + MTLVertexDescriptor + Mipmap Gen + Blit Tex->Buf --- */
+  {
+    /* 4x4 4-quadrant texture with 3 mip levels (4x4, 2x2, 1x1). */
+    uint64_t src_tex = create_tex_2d(&tw, cid, 70u, 4u, 4u, 3u, 0x1u);
+    uint8_t checker[4 * 4 * 4];
+    for (uint32_t y = 0; y < 4; y++) {
+      for (uint32_t x = 0; x < 4; x++) {
+        uint8_t *p = checker + (y * 4u + x) * 4u;
+        if (y < 2 && x < 2) { p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255; }       /* Top-left: RED */
+        else if (y < 2 && x >= 2) { p[0] = 0; p[1] = 255; p[2] = 0; p[3] = 255; } /* Top-right: GREEN */
+        else if (y >= 2 && x < 2) { p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 255; } /* Bottom-left: BLUE */
+        else { p[0] = 255; p[1] = 255; p[2] = 0; p[3] = 255; }                    /* Bottom-right: YELLOW */
+      }
+    }
+    tex_put_rgba8(&tw, cid, src_tex, 0, 4, 4, checker);
+
+    /* Generate mipmaps via blit command and check 1x1 average mip2. */
+    {
+      cmd_stream_t cs = {0};
+      cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_gen_mipmaps gm = {{KMTL_CMD_BLIT_GENERATE_MIPMAPS, 0, sizeof(gm)}, src_tex};
+      cs_push(&cs, &gm, sizeof(gm));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+      rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+             NULL, 0);
+      free(cs.buf);
+      uint8_t mip2[4];
+      tex_get_rgba8(&tw, cid, src_tex, 2, 1, 1, mip2);
+      /* Avg of (255,0,0), (0,255,0), (0,0,255), (255,255,0) = (127.5, 127.5, 63.75, 255). */
+      assert_pixel_near(mip2, 1, 0, 0, 128, 128, 64, 255, 2, "C-mipmap-1x1-avg");
+    }
+
+    struct kmtl_sampler_desc sd = {0};
+    sd.min_filter = 0u; /* Nearest */
+    sd.mag_filter = 0u;
+    sd.mip_filter = 0u; /* NotMipmapped */
+    sd.max_anisotropy = 1u;
+    sd.s_address_mode = 0u; /* ClampToEdge */
+    sd.t_address_mode = 0u;
+    sd.r_address_mode = 0u;
+    sd.normalized_coordinates = 1u;
+    uint64_t samp = rpc_ok(&tw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+    /* Create vertex buffer (4 vertices: pos.xy, uv.xy) and uint16 index buffer (6 indices). */
+    struct kmtl_resp_hdr r_vb = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+    struct kmtl_resp_hdr r_ib = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+    struct kmtl_resp_hdr r_rb = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 64 * 64 * 4, 0, NULL, 0, NULL, 0);
+    const float verts[4 * 4] = {
+        /* pos.x, pos.y (Metal Y-up NDC), uv.x, uv.y (Metal top-left UV 0,0) */
+        -1.0f,  1.0f,  0.0f, 0.0f, /* top-left */
+         1.0f,  1.0f,  1.0f, 0.0f, /* top-right */
+         1.0f, -1.0f,  1.0f, 1.0f, /* bottom-right */
+        -1.0f, -1.0f,  0.0f, 1.0f, /* bottom-left */
+    };
+    const uint16_t idxs[6] = {0, 1, 2, 0, 2, 3};
+    memcpy(tw.shm + r_vb.arg0, verts, sizeof(verts));
+    memcpy(tw.shm + r_ib.arg0, idxs, sizeof(idxs));
+
+    /* Build render pipeline descriptor with 2 vertex attrs + 1 vertex layout. */
+    struct {
+      struct kmtl_render_pipeline_desc desc;
+      struct kmtl_vertex_attr_desc attrs[2];
+      struct kmtl_vertex_layout_desc layout;
+    } qpipe;
+    memset(&qpipe, 0, sizeof(qpipe));
+    qpipe.desc.vertex_fn_handle = r_vs_quad.handle;
+    qpipe.desc.fragment_fn_handle = r_fs_tex.handle;
+    qpipe.desc.raster_sample_count = 1u;
+    qpipe.desc.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    qpipe.desc.num_vertex_attrs = 2u;
+    qpipe.desc.num_vertex_layouts = 1u;
+    qpipe.desc.color_attachments[0].pixel_format = 70u;
+    qpipe.desc.color_attachments[0].write_mask = 0xFu;
+    qpipe.attrs[0] = (struct kmtl_vertex_attr_desc){.attr_index = 0, .format = 29u /* Float2 */, .offset = 0, .buffer_index = 0};
+    qpipe.attrs[1] = (struct kmtl_vertex_attr_desc){.attr_index = 1, .format = 29u /* Float2 */, .offset = 8, .buffer_index = 0};
+    qpipe.layout = (struct kmtl_vertex_layout_desc){.layout_index = 0, .stride = 16, .step_function = 1u /* PerVertex */, .step_rate = 1};
+    uint64_t rpso_quad =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &qpipe, sizeof(qpipe), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt_col;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_quad};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer svb = {{KMTL_CMD_SET_VERTEX_BUFFER, 0, sizeof(svb)}, 0u, 0u, r_vb.handle, 0u};
+    cs_push(&cs, &svb, sizeof(svb));
+    struct kmtl_cmd_set_texture sft = {{KMTL_CMD_SET_FRAGMENT_TEXTURE, 0, sizeof(sft)}, 0u, 0u, src_tex};
+    cs_push(&cs, &sft, sizeof(sft));
+    struct kmtl_cmd_set_sampler sfs = {{KMTL_CMD_SET_FRAGMENT_SAMPLER, 0, sizeof(sfs)}, 0u, 0u, samp, 0.0f, 0.0f};
+    cs_push(&cs, &sfs, sizeof(sfs));
+    struct kmtl_cmd_draw_indexed di = {
+        {KMTL_CMD_DRAW_INDEXED_PRIMITIVES, 0, sizeof(di)},
+        3u /* Triangle */, 0u /* UInt16 */, 6u, r_ib.handle, 0u, 1u, 0, 0u};
+    cs_push(&cs, &di, sizeof(di));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    /* Also blit rt_col -> readback buffer in the same command buffer! */
+    cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_blit_buf_tex t2b = {
+        {KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER, 0, sizeof(t2b)},
+        r_rb.handle, 0u, 64u * 4u, 64u * 64u * 4u, rt_col, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, 0u, 0u};
+    cs_push(&cs, &t2b, sizeof(t2b));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[64 * 64 * 4];
+    tex_get_rgba8(&tw, cid, rt_col, 0, 64, 64, img);
+    const uint8_t *rb = tw.shm + r_rb.arg0;
+    assert(memcmp(img, rb, sizeof(img)) == 0);
+    assert_pixel_near(img, 64, 16, 16, 255, 0, 0, 255, 0, "C-quad-TL-red");
+    assert_pixel_near(img, 64, 48, 16, 0, 255, 0, 255, 0, "C-quad-TR-green");
+    assert_pixel_near(img, 64, 16, 48, 0, 0, 255, 255, 0, "C-quad-BL-blue");
+    assert_pixel_near(img, 64, 48, 48, 255, 255, 0, 255, 0, "C-quad-BR-yellow");
+
+    rpc_ok(&tw, KMTL_OP_DESTROY_RENDER_PIPELINE, cid, rpso_quad, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_SAMPLER, cid, samp, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, src_tex, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, r_vb.handle, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, r_ib.handle, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, r_rb.handle, 0, 0, NULL, 0, NULL, 0);
+    printf("vk_graphics_test: Test C (textured indexed quad + vertex desc + mipmaps + blit t2b) OK\n");
+  }
+
+  /* --- Test D: Alpha Blending + Scissor Rect --- */
+  {
+    struct kmtl_render_pipeline_desc rpd_b = {0};
+    rpd_b.vertex_fn_handle = r_vs_full.handle;
+    rpd_b.fragment_fn_handle = r_fs_col.handle;
+    rpd_b.raster_sample_count = 1u;
+    rpd_b.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd_b.color_attachments[0].pixel_format = 70u;
+    rpd_b.color_attachments[0].write_mask = 0xFu;
+    rpd_b.color_attachments[0].blending_enabled = 1u;
+    rpd_b.color_attachments[0].rgb_blend_op = 0u;     /* Add */
+    rpd_b.color_attachments[0].alpha_blend_op = 0u;   /* Add */
+    rpd_b.color_attachments[0].src_rgb_blend = 4u;    /* SourceAlpha */
+    rpd_b.color_attachments[0].dst_rgb_blend = 5u;    /* OneMinusSourceAlpha */
+    rpd_b.color_attachments[0].src_alpha_blend = 1u;  /* One */
+    rpd_b.color_attachments[0].dst_alpha_blend = 5u;  /* OneMinusSourceAlpha */
+    uint64_t rpso_blend =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_b, sizeof(rpd_b), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt_col;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_blend};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_scissor sc = {{KMTL_CMD_SET_SCISSOR_RECT, 0, sizeof(sc)}, {16u, 16u, 32u, 32u}};
+    cs_push(&cs, &sc, sizeof(sc));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb)}, 0u, sizeof(tri_params)},
+            {1.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f}};
+    cs_push(&cs, &vb, sizeof(vb));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[64 * 64 * 4];
+    tex_get_rgba8(&tw, cid, rt_col, 0, 64, 64, img);
+    assert_pixel_near(img, 64, 32, 32, 128, 0, 0, 255, 2, "D-inside-scissor-blended");
+    assert_pixel_near(img, 64, 4, 4, 0, 0, 0, 255, 0, "D-outside-scissor-clear");
+
+    rpc_ok(&tw, KMTL_OP_DESTROY_RENDER_PIPELINE, cid, rpso_blend, 0, 0, NULL, 0, NULL, 0);
+    printf("vk_graphics_test: Test D (alpha blending + scissor rect) OK\n");
+  }
+
+  /* --- Test E: Compute Regression on Graphics-Capable Worker --- */
+  {
+    uint64_t cpso =
+        rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_vadd.handle, 0, 0, NULL, 0, NULL, 0).handle;
+    struct kmtl_resp_hdr ba = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+    struct kmtl_resp_hdr bb = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+    struct kmtl_resp_hdr bc = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+    float *pa = (float *)(tw.shm + ba.arg0);
+    float *pb = (float *)(tw.shm + bb.arg0);
+    float *pc = (float *)(tw.shm + bc.arg0);
+    for (int i = 0; i < 64; i++) { pa[i] = (float)i; pb[i] = (float)(i * 2); pc[i] = -1.0f; }
+
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_set_pipeline sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp)}, cpso};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer sb0 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb0)}, 0, 0, ba.handle, 0};
+    struct kmtl_cmd_set_buffer sb1 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb1)}, 1, 0, bb.handle, 0};
+    struct kmtl_cmd_set_buffer sb2 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb2)}, 2, 0, bc.handle, 0};
+    cs_push(&cs, &sb0, sizeof(sb0));
+    cs_push(&cs, &sb1, sizeof(sb1));
+    cs_push(&cs, &sb2, sizeof(sb2));
+    struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp)}, 64, 1, 1, 16, 1, 1};
+    cs_push(&cs, &dp, sizeof(dp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+    for (int i = 0; i < 64; i++) {
+      assert(fabsf(pc[i] - (float)(i * 3)) < 1e-5f);
+    }
+    printf("vk_graphics_test: Test E (compute regression on graphics worker) OK\n");
+  }
+
+  /* --- Test F: MSAA 4x Hardware Resolve + Swizzled Texture View + Compute Texture Sampling --- */
+  {
+    struct kmtl_texture_desc msaa_td = {0};
+    msaa_td.texture_type = 4u; /* Texture2DMultisample */
+    msaa_td.pixel_format = 70u;
+    msaa_td.width = 32u;
+    msaa_td.height = 32u;
+    msaa_td.depth = 1u;
+    msaa_td.mipmap_level_count = 1u;
+    msaa_td.sample_count = 4u;
+    msaa_td.array_length = 1u;
+    msaa_td.storage_mode = KMTL_STORAGE_MODE_PRIVATE;
+    msaa_td.usage = 0x4u; /* RenderTarget */
+    uint64_t msaa_tex =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &msaa_td, sizeof(msaa_td), NULL, 0).handle;
+    uint64_t res_tex = create_tex_2d(&tw, cid, 70u, 32u, 32u, 1u, 0x5u);
+
+    struct kmtl_render_pipeline_desc rpd_ms = {0};
+    rpd_ms.vertex_fn_handle = r_vs_full.handle;
+    rpd_ms.fragment_fn_handle = r_fs_col.handle;
+    rpd_ms.raster_sample_count = 4u;
+    rpd_ms.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd_ms.color_attachments[0].pixel_format = 70u;
+    rpd_ms.color_attachments[0].write_mask = 0xFu;
+    uint64_t rpso_ms =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_ms, sizeof(rpd_ms), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = msaa_tex;
+    brp.ca.resolve_tex_handle = res_tex;
+    brp.ca.load_action = 2u;  /* Clear */
+    brp.ca.store_action = 2u; /* MultisampleResolve */
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_ms};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb)}, 0u, sizeof(tri_params)},
+            {1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f}};
+    cs_push(&cs, &vb, sizeof(vb));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf, (uint32_t)cs.len,
+           NULL, 0);
+    free(cs.buf);
+
+    uint8_t img[32 * 32 * 4];
+    tex_get_rgba8(&tw, cid, res_tex, 0, 32, 32, img);
+    assert_pixel_near(img, 32, 16, 16, 255, 0, 0, 255, 0, "F-msaa4x-resolve-red");
+
+    /* Create a BGRA-swizzled texture view of res_tex (RED -> BLUE) and sample it from compute! */
+    struct kmtl_texture_desc vtd = {0};
+    vtd.texture_type = 2u;
+    vtd.pixel_format = 70u;
+    vtd.parent_handle = res_tex;
+    vtd.base_level = 0u;
+    vtd.level_count = 1u;
+    vtd.base_slice = 0u;
+    vtd.slice_count = 1u;
+    vtd.swizzle[0] = 4u; /* Blue -> R */
+    vtd.swizzle[1] = 3u; /* Green -> G */
+    vtd.swizzle[2] = 2u; /* Red -> B */
+    vtd.swizzle[3] = 5u; /* Alpha -> A */
+    vtd.flags = KMTL_TEX_DESC_FLAG_VIEW | KMTL_TEX_DESC_FLAG_SWIZZLE;
+    uint64_t view_tex =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vtd, sizeof(vtd), NULL, 0).handle;
+
+    struct kmtl_sampler_desc sd = {.max_anisotropy = 1u, .normalized_coordinates = 1u};
+    uint64_t samp = rpc_ok(&tw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+    struct kmtl_resp_hdr r_ks = create_fn_raw(&tw, cid, lib, "k_sample");
+    assert(r_ks.status == KMTL_OK && r_ks.arg0 == KMTL_FN_TYPE_KERNEL);
+    uint64_t cpso_s =
+        rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_ks.handle, 0, 0, NULL, 0, NULL, 0).handle;
+    struct kmtl_resp_hdr bout = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+
+    cmd_stream_t ccs = {0};
+    cs_hdr(&ccs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_set_pipeline csp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(csp)}, cpso_s};
+    cs_push(&ccs, &csp, sizeof(csp));
+    struct kmtl_cmd_set_buffer csb = {{KMTL_CMD_SET_BUFFER, 0, sizeof(csb)}, 0, 0, bout.handle, 0};
+    cs_push(&ccs, &csb, sizeof(csb));
+    struct kmtl_cmd_set_texture cst = {{KMTL_CMD_SET_COMPUTE_TEXTURE, 0, sizeof(cst)}, 0, 0, view_tex};
+    cs_push(&ccs, &cst, sizeof(cst));
+    struct kmtl_cmd_set_sampler css = {{KMTL_CMD_SET_COMPUTE_SAMPLER, 0, sizeof(css)}, 0, 0, samp, 0.0f, 0.0f};
+    cs_push(&ccs, &css, sizeof(css));
+    struct kmtl_cmd_dispatch cdp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(cdp)}, 1, 1, 1, 1, 1, 1};
+    cs_push(&ccs, &cdp, sizeof(cdp));
+    cs_hdr(&ccs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, ccs.buf,
+           (uint32_t)ccs.len, NULL, 0);
+    free(ccs.buf);
+
+    float *po = (float *)(tw.shm + bout.arg0);
+    assert(fabsf(po[0] - 0.0f) < 1e-3f && fabsf(po[1] - 0.0f) < 1e-3f &&
+           fabsf(po[2] - 1.0f) < 1e-3f && fabsf(po[3] - 1.0f) < 1e-3f);
+    printf("vk_graphics_test: Test F (MSAA 4x resolve + swizzle view + compute texture sample) OK\n");
+  }
+
+  /* Clean client teardown must release all remaining resources without Vulkan leaks. */
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "graphics-lavapipe");
+}
+
+static void test_e2e_compute_only_gating(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, true);
+
+  struct kmtl_device_info dinfo = {0};
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  assert((dinfo.flags & KMTL_FEAT_GRAPHICS) == 0);
+  assert((dinfo.flags & KMTL_FEAT_DISPLAY) == 0);
+
+  const uint32_t cid = 2u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* All graphics resource opcodes must return KMTL_ERR_UNSUPP (-95). */
+  struct kmtl_texture_desc td = {.texture_type = 2, .pixel_format = 70, .width = 8, .height = 8,
+                                 .depth = 1, .mipmap_level_count = 1, .sample_count = 1, .array_length = 1};
+  assert(rpc_call(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &td, sizeof(td), NULL, 0).status ==
+         KMTL_ERR_UNSUPP);
+  struct kmtl_sampler_desc sd = {.max_anisotropy = 1, .normalized_coordinates = 1};
+  assert(rpc_call(&tw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).status ==
+         KMTL_ERR_UNSUPP);
+  struct kmtl_depth_stencil_desc dsd = {0};
+  assert(rpc_call(&tw, KMTL_OP_CREATE_DEPTH_STENCIL, cid, 0, 0, 0, &dsd, sizeof(dsd), NULL, 0).status ==
+         KMTL_ERR_UNSUPP);
+  struct kmtl_render_pipeline_desc rpd = {0};
+  assert(rpc_call(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).status ==
+         KMTL_ERR_UNSUPP);
+
+  /* Render pass command in commit stream must return KMTL_ERR_UNSUPP. */
+  cmd_stream_t cs = {0};
+  struct kmtl_cmd_begin_render_pass brp = {0};
+  brp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.hdr.size = sizeof(brp);
+  cs_push(&cs, &brp, sizeof(brp));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+                  (uint32_t)cs.len, NULL, 0).status == KMTL_ERR_UNSUPP);
+  free(cs.buf);
+
+  /* Compute shaders still work in compute-only mode, while vertex shaders are rejected. */
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "vertex float4 vs_nope(uint vid [[vertex_id]]) { return float4(0.0f); }\n"
+      "kernel void k_ok(device float *o [[buffer(0)]], uint tid [[thread_position_in_grid]]) {\n"
+      "  o[tid] = float(tid) + 42.0f;\n"
+      "}\n";
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  assert(create_fn_raw(&tw, cid, lib, "vs_nope").status != KMTL_OK);
+  struct kmtl_resp_hdr rk = create_fn_raw(&tw, cid, lib, "k_ok");
+  assert(rk.status == KMTL_OK && rk.arg0 == KMTL_FN_TYPE_KERNEL);
+
+  uint64_t cpso = rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, rk.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  struct kmtl_resp_hdr bo = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096, 0, NULL, 0, NULL, 0);
+  cmd_stream_t ccs = {0};
+  cs_hdr(&ccs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_pipeline sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp)}, cpso};
+  cs_push(&ccs, &sp, sizeof(sp));
+  struct kmtl_cmd_set_buffer sb = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb)}, 0, 0, bo.handle, 0};
+  cs_push(&ccs, &sb, sizeof(sb));
+  struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp)}, 16, 1, 1, 8, 1, 1};
+  cs_push(&ccs, &dp, sizeof(dp));
+  cs_hdr(&ccs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, ccs.buf,
+         (uint32_t)ccs.len, NULL, 0);
+  free(ccs.buf);
+
+  float *po = (float *)(tw.shm + bo.arg0);
+  for (int i = 0; i < 16; i++) assert(fabsf(po[i] - ((float)i + 42.0f)) < 1e-5f);
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "compute-only-gating");
+}
+
+int main(void) {
+  setvbuf(stdout, NULL, _IONBF, 0);
+  test_vk_gfx_util_tables();
+  test_e2e_lavapipe_graphics();
+  test_e2e_compute_only_gating();
+  printf("vk_graphics_test: ALL TESTS PASSED\n");
+  return 0;
+}

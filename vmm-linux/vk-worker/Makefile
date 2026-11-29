@@ -89,11 +89,14 @@ endif
 
 all: $(OUT)
 
-kido-vk-worker.o: kido-vk-worker.c msl2glsl.h ../../vmm/kmtl_shm.h ../../vmm/kmtl_proto.h $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge.h)
+kido-vk-worker.o: kido-vk-worker.c msl2glsl.h vk_gfx_util.h ../../vmm/kmtl_shm.h ../../vmm/kmtl_proto.h $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge.h)
 	$(CC) $(CFLAGS) $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
 
 msl2glsl.o: msl2glsl.c msl2glsl.h
 	$(CC) $(CFLAGS) -c -o $@ msl2glsl.c
+
+vk_gfx_util.o: vk_gfx_util.c vk_gfx_util.h ../../vmm/kmtl_proto.h
+	$(CC) $(CFLAGS) -c -o $@ vk_gfx_util.c
 
 kmtl_shm.o: ../../vmm/kmtl_shm.c ../../vmm/kmtl_shm.h
 	$(CC) $(CFLAGS) -c -o $@ ../../vmm/kmtl_shm.c
@@ -101,8 +104,8 @@ kmtl_shm.o: ../../vmm/kmtl_shm.c ../../vmm/kmtl_shm.h
 air2_bridge.o: air2_bridge.c air2_bridge.h
 	$(CC) $(CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
 
-$(OUT): kido-vk-worker.o msl2glsl.o kmtl_shm.o $(AIR_OBJS)
-	$(CC) -o $@ kido-vk-worker.o msl2glsl.o kmtl_shm.o $(AIR_OBJS) $(AIR2_LIBS) $(LDFLAGS)
+$(OUT): kido-vk-worker.o msl2glsl.o vk_gfx_util.o kmtl_shm.o $(AIR_OBJS)
+	$(CC) -o $@ kido-vk-worker.o msl2glsl.o vk_gfx_util.o kmtl_shm.o $(AIR_OBJS) $(AIR2_LIBS) $(LDFLAGS)
 
 test: msl2glsl_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
 	./msl2glsl_test
@@ -116,5 +119,8 @@ msl2glsl_test: msl2glsl_test.c msl2glsl.c msl2glsl.h
 air2_bridge_test: air2_bridge_test.c air2_bridge.c air2_bridge.h
 	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(AIR2_CFLAGS) -o $@ air2_bridge_test.c air2_bridge.c $(AIR2_LIBS)
 
+vk_graphics_test: vk_graphics_test.c vk_gfx_util.c vk_gfx_util.h msl2glsl.c msl2glsl.h ../../vmm/kmtl_proto.h
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror -o $@ vk_graphics_test.c vk_gfx_util.c msl2glsl.c -lm
+
 clean:
-	rm -rf kido-vk-worker msl2glsl_test air2_bridge_test *.o *.dSYM
+	rm -rf kido-vk-worker msl2glsl_test air2_bridge_test vk_graphics_test *.o *.dSYM

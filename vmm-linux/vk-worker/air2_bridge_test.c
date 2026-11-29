@@ -542,20 +542,26 @@ int main(int argc, char **argv) {
   uint8_t *bc_fp16 = assemble_llvm_ir(llvm_as, kIrCoopFp16, &bc_fp16_len);
   uint8_t *bc_fp32 = assemble_llvm_ir(llvm_as, kIrCoopFp32, &bc_fp32_len);
 
-  /* Build a synthetic .metallib containing compute kernels plus a vertex entry to verify filtering. */
-  synth_fn_t synth_fns[5] = {
+  /* Build a synthetic .metallib containing vertex, fragment, and compute functions. */
+  synth_fn_t synth_fns[6] = {
       {"skip_vertex", AIR2_FN_VERTEX, bc_vec, bc_vec_len},
+      {"frag_main", AIR2_FN_FRAGMENT, bc_vec, bc_vec_len},
       {"vec_add", AIR2_FN_COMPUTE, bc_vec, bc_vec_len},
       {"tg_48k", AIR2_FN_COMPUTE, bc_tg, bc_tg_len},
       {"gemm_fp16_8x8", AIR2_FN_COMPUTE, bc_fp16, bc_fp16_len},
       {"gemm_fp32_8x8", AIR2_FN_COMPUTE, bc_fp32, bc_fp32_len},
   };
   size_t mlib_len = 0;
-  uint8_t *mlib = build_synth_metallib(synth_fns, 5, &mlib_len);
+  uint8_t *mlib = build_synth_metallib(synth_fns, 6, &mlib_len);
   size_t fat_len = 0;
   uint8_t *fat_mlib = wrap_macho_fat(mlib, mlib_len, &fat_len);
 
-  /* 1. Metallib inspection (MTLB and Mach-O FAT) and NUL-separated compute name encoding. */
+  /* 1. Metallib inspection (MTLB and Mach-O FAT), compute-only vs all-stage name encoding. */
+  assert(kido_air2_fn_type_to_mtl(AIR2_FN_VERTEX) == 1u);
+  assert(kido_air2_fn_type_to_mtl(AIR2_FN_FRAGMENT) == 2u);
+  assert(kido_air2_fn_type_to_mtl(AIR2_FN_COMPUTE) == 3u);
+  assert(kido_air2_fn_type_to_mtl(99u) == 0u);
+
   char err[512] = {0};
   char *names = NULL;
   size_t names_len = 0;
@@ -565,6 +571,25 @@ int main(int argc, char **argv) {
   assert(names_len == sizeof(expected_names));
   assert(memcmp(names, expected_names, sizeof(expected_names)) == 0);
   free(names);
+
+  names = NULL;
+  names_len = 0;
+  assert(kido_air2_inspect_metallib_names_ex(mlib, mlib_len, true, &names, &names_len, 4096u, err,
+                                             sizeof(err)));
+  const char expected_all_names[] = "skip_vertex\0frag_main\0vec_add\0tg_48k\0gemm_fp16_8x8\0gemm_fp32_8x8";
+  assert(names_len == sizeof(expected_all_names));
+  assert(memcmp(names, expected_all_names, sizeof(expected_all_names)) == 0);
+  free(names);
+
+  uint32_t mtl_ft = 0u;
+  assert(kido_air2_find_metallib_fn_type(fat_mlib, fat_len, "skip_vertex", &mtl_ft, err, sizeof(err)));
+  assert(mtl_ft == 1u);
+  assert(kido_air2_find_metallib_fn_type(fat_mlib, fat_len, "frag_main", &mtl_ft, err, sizeof(err)));
+  assert(mtl_ft == 2u);
+  assert(kido_air2_find_metallib_fn_type(fat_mlib, fat_len, "vec_add", &mtl_ft, err, sizeof(err)));
+  assert(mtl_ft == 3u);
+  assert(!kido_air2_find_metallib_fn_type(fat_mlib, fat_len, "missing_fn", &mtl_ft, err, sizeof(err)));
+  assert(mtl_ft == 0u);
 
   names = NULL;
   names_len = 0;

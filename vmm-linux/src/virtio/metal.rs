@@ -85,9 +85,11 @@ pub const KMTL_FEAT_BFLOAT16: u32 = 1 << 2;
 pub const KMTL_FEAT_SIMDGROUP_MATRIX: u32 = 1 << 3;
 pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
 pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
+#[allow(dead_code)]
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 #[allow(dead_code)]
 pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
+/// Stage G2 macOS display presentation bit; never advertised on Linux VMM.
 #[allow(dead_code)]
 pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
 
@@ -388,7 +390,7 @@ impl GpuProfile {
     }
 
     pub fn apply(&self, hw_features: u64, hw_family_mask: u64) -> (u64, u64) {
-        let mut eff_feat = hw_features;
+        let mut eff_feat = hw_features & !(KMTL_FEAT_DISPLAY as u64);
         let mut eff_fam = hw_family_mask;
 
         if self.mode == GpuMode::Compute {
@@ -3024,9 +3026,11 @@ impl VirtioMetal {
             },
         };
 
-        // Ensure multi-device flag is advertised in per-slot device info, then validate and apply GPU profile.
+        // Ensure multi-device flag is advertised and macOS-only KMTL_FEAT_DISPLAY is never exposed.
         let mut raw_dev_info = dev_info;
-        let raw_flags = (read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) as u64;
+        let raw_flags =
+            ((read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) & !KMTL_FEAT_DISPLAY)
+                as u64;
         raw_dev_info[188..192].copy_from_slice(&(raw_flags as u32).to_le_bytes());
         let raw_family_mask = read_u64_le(&raw_dev_info, 160);
         if let Err(e) = req.profile.validate_hardware(raw_flags, raw_family_mask) {
@@ -6090,6 +6094,18 @@ mod tests {
         assert_eq!(s1.mode, "graphics");
         assert_eq!(s1.metal_api, "metal4");
         assert_eq!(s1.family, "apple10");
+        assert_ne!(s1.features & KMTL_FEAT_GRAPHICS as u64, 0);
+        assert_eq!(s1.features & KMTL_FEAT_DISPLAY as u64, 0);
+        let (eff_no_disp, _) = GpuProfile {
+            mode: GpuMode::Graphics,
+            ..Default::default()
+        }
+        .apply(
+            (KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY) as u64,
+            KMTL_FAM_COMMON3,
+        );
+        assert_ne!(eff_no_disp & KMTL_FEAT_GRAPHICS as u64, 0);
+        assert_eq!(eff_no_disp & KMTL_FEAT_DISPLAY as u64, 0);
         let (o1, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 8, 0, 1, s1.generation as u64, &[], 0);
         assert_eq!(i32::from_le_bytes(o1[0..4].try_into().unwrap()), 0);
         let (tex1, _) = harness.rpc(KMTL_OP_CREATE_TEXTURE, 8, 0, 0, 0, &[0u8; 80], 0);
