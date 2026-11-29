@@ -7,8 +7,13 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/kido-sh/kido/internal/upgrade"
 	"golang.org/x/sys/unix"
 )
+
+func canAutoDownloadVKWorker() bool {
+	return upgrade.IsReleaseVersion(Version) && os.Getenv("KIDO_NO_AUTO_DOWNLOAD") != "1"
+}
 
 func vmnetSupported() error {
 	return errors.New("user networks require macOS 26 or later (vmnet is not available on Linux)")
@@ -39,7 +44,7 @@ func gpuSupported(backend, gpuWorker string) error {
 	if hasMetalWorkerManifest() {
 		return nil
 	}
-	if VKWorkerPath() == "" {
+	if VKWorkerPath() == "" && !canAutoDownloadVKWorker() {
 		return errors.New("--gpu on Linux requires a Metal worker manifest in metal-workers.d, kido-vk-worker (next to kido-vmm or in PATH), KIDO_METAL_WORKER, or --gpu-worker")
 	}
 	matches, _ := filepath.Glob("/dev/dri/renderD*")

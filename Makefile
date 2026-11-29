@@ -69,7 +69,7 @@ endif
 
 SHA256       := $(shell if command -v shasum >/dev/null 2>&1; then echo "shasum -a 256"; else echo "sha256sum"; fi)
 ENTITLEMENTS := packaging/entitlements
-LDFLAGS      := -s -w -X main.version=$(VERSION) -X github.com/kido-sh/kido/internal/setup.DevQEMU=$(DEV_QEMU) -X github.com/kido-sh/kido/internal/runtime.DevVMM=$(DEV_VMM)
+LDFLAGS      := -s -w -X main.version=$(VERSION) -X github.com/kido-sh/kido/internal/runtime.Version=$(VERSION) -X github.com/kido-sh/kido/internal/setup.DevQEMU=$(DEV_QEMU) -X github.com/kido-sh/kido/internal/runtime.DevVMM=$(DEV_VMM)
 GOBUILD       = $(GO) build -trimpath -ldflags '$(LDFLAGS)'
 GO_SOURCES   := $(shell find . -path ./.git -prune -o -name '*.go' -print) go.mod go.sum
 VMM_LINUX_SOURCES := $(shell find vmm-linux/src -name '*.rs' 2>/dev/null) vmm-linux/Cargo.toml vmm-linux/Cargo.lock vmm-linux/.cargo/config.toml
@@ -167,12 +167,12 @@ ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	@if [ "$(REQUIRE_VK_WORKER)" = "1" ] && [ ! -f "$(OUT)/kido-vk-worker" ]; then \
 	  echo "error: $(OUT)/kido-vk-worker is missing (install libvulkan-dev and rebuild on linux/arm64)" >&2; exit 1; \
 	fi
-	@if [ ! -f "$(OUT)/kido-vk-worker" ]; then \
-	  echo "warning: $(OUT)/kido-vk-worker not built; Linux tarball omits built-in Vulkan GPU worker" >&2; \
+	@if [ -f "$(OUT)/kido-probe" ]; then install -m 0755 "$(OUT)/kido-probe" "$(DIST_ROOT)/libexec/kido/kido-probe"; fi
+	@if [ -f "$(OUT)/kido-vk-worker" ]; then \
+	  install -m 0755 "$(OUT)/kido-vk-worker" "$(DISTDIR)/kido-vk-worker-$(VERSION)-linux-arm64"; \
+	else \
+	  echo "warning: $(OUT)/kido-vk-worker not built; standalone kido-vk-worker asset omitted" >&2; \
 	fi
-	@for h in kido-vk-worker kido-probe; do \
-	  if [ -f "$(OUT)/$$h" ]; then install -m 0755 "$(OUT)/$$h" "$(DIST_ROOT)/libexec/kido/$$h"; fi; \
-	done
 endif
 	install -m 0644 README.md $(DIST_ROOT)/share/doc/kido/README.md
 	install -m 0644 LICENSE $(DIST_ROOT)/share/doc/kido/LICENSE
@@ -180,7 +180,7 @@ endif
 	rm -rf $(DIST_ROOT)
 	install -m 0755 install.sh $(DISTDIR)/install.sh
 	rm -f $(DISTDIR)/SHA256SUMS $(DISTDIR)/SHA256SUMS.sig
-	cd $(DISTDIR) && $(SHA256) $(DIST_NAME).tar.gz install.sh > SHA256SUMS
+	cd $(DISTDIR) && $(SHA256) $(DIST_NAME).tar.gz install.sh $$(test -f kido-vk-worker-$(VERSION)-linux-arm64 && echo kido-vk-worker-$(VERSION)-linux-arm64) > SHA256SUMS
 	@cat $(DISTDIR)/SHA256SUMS
 
 sign-dist:

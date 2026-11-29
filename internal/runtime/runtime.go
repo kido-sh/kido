@@ -27,6 +27,9 @@ var (
 	uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
+// Version is injected at link time by Makefile for release builds.
+var Version = ""
+
 var (
 	ErrNotFound   = errors.New("no such container")
 	ErrNotRunning = errors.New("container is not running")

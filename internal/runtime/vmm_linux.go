@@ -19,6 +19,7 @@ import (
 	"github.com/kido-sh/kido/internal/imageref"
 	"github.com/kido-sh/kido/internal/mount"
 	"github.com/kido-sh/kido/internal/proto"
+	"github.com/kido-sh/kido/internal/upgrade"
 	"golang.org/x/sys/unix"
 )
 
@@ -77,19 +78,7 @@ func explicitMetalWorker(info *Info) string {
 	return ""
 }
 
-func VKWorkerPath() string {
-	if p := os.Getenv("KIDO_METAL_WORKER"); p != "" {
-		if isExecutableRegularFile(p) {
-			return p
-		}
-		return ""
-	}
-	if p := os.Getenv("KIDO_VK_WORKER"); p != "" {
-		if isExecutableRegularFile(p) {
-			return p
-		}
-		return ""
-	}
+func prefixVKWorkerPath() string {
 	var dirs []string
 	if vmm := VMMPath(); vmm != "" {
 		if real, err := filepath.EvalSymlinks(vmm); err == nil {
@@ -109,6 +98,28 @@ func VKWorkerPath() string {
 		if isExecutableRegularFile(p) {
 			return p
 		}
+	}
+	return ""
+}
+
+func VKWorkerPath() string {
+	if p := os.Getenv("KIDO_METAL_WORKER"); p != "" {
+		if isExecutableRegularFile(p) {
+			return p
+		}
+		return ""
+	}
+	if p := os.Getenv("KIDO_VK_WORKER"); p != "" {
+		if isExecutableRegularFile(p) {
+			return p
+		}
+		return ""
+	}
+	if p := prefixVKWorkerPath(); p != "" {
+		return p
+	}
+	if p := upgrade.CachedVKWorkerPath(Version); p != "" {
+		return p
 	}
 	if p, err := exec.LookPath(vkWorkerComm); err == nil {
 		return p
@@ -264,6 +275,10 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 				w = abs
 			}
 			args = append(args, "--gpu-worker", w)
+		} else if !hasMetalWorkerManifest() {
+			if p := upgrade.CachedVKWorkerPath(Version); p != "" && prefixVKWorkerPath() == "" {
+				args = append(args, "--gpu-worker", p)
+			}
 		}
 		if info.GPUTrace != "" {
 			tracePath := info.GPUTrace
@@ -301,6 +316,14 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 	}
 	if _, err := probeDevKVM(); err != nil {
 		return err
+	}
+	if info.GPU && explicitMetalWorker(info) == "" && !hasMetalWorkerManifest() && VKWorkerPath() == "" && canAutoDownloadVKWorker() {
+		if _, err := upgrade.EnsureVKWorker(ctx, upgrade.WorkerOptions{
+			Version: Version,
+			Log:     os.Stderr,
+		}); err != nil {
+			return fmt.Errorf("download kido-vk-worker %s: %w", Version, err)
+		}
 	}
 	plan, err := SelectLinuxKVMAffinity()
 	if err != nil {

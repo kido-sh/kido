@@ -63,6 +63,7 @@ var payload = []struct {
 	{"libexec/kido/kido-probe", 0o755},
 	{"share/doc/kido/README.md", 0o644},
 	{"share/doc/kido/LICENSE", 0o644},
+	{"bin/kido-d", 0o755},
 	{"bin/kido", 0o755},
 }
 
@@ -190,6 +191,7 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if err := swap(files); err != nil {
 		return res, err
 	}
+	o.syncCachedWorkerOnUpgrade(ctx, version, goruntime.GOOS, goruntime.GOARCH, sums)
 	res.Upgraded = true
 	return res, nil
 }
