@@ -8,7 +8,9 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -21,6 +23,9 @@ enum {
   KMTL_CAP_FIRST_FRAME = 1,
   KMTL_CAP_WARMUP_FRAME = 30,
   KMTL_CAP_DEF_EVERY = 120,
+  KMTL_MB_SLOTS = 3,
+  KMTL_TITLE_PERIOD_NS = 500000000ULL,
+  KMTL_GC_SCROLL_WIN_NS = 50000000ULL,
 };
 
 static uint64_t parseCaptureEveryEnv(void) {
@@ -42,6 +47,20 @@ static uint64_t kmtl_display_uptime_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_UPTIME_RAW, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t kmtl_mach_continuous_ns(void) {
+  static mach_timebase_info_data_t tb = {0, 0};
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    mach_timebase_info(&tb);
+    if (tb.denom == 0) {
+      tb.numer = 1;
+      tb.denom = 1;
+    }
+  });
+  uint64_t ticks = mach_continuous_time();
+  return (uint64_t)(((__uint128_t)ticks * (__uint128_t)tb.numer) / (__uint128_t)tb.denom);
 }
 
 static NSString *const kKidoPresentShaderMSL =
@@ -218,7 +237,7 @@ API_AVAILABLE(macos(27.0))
   NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
   double topY = (double)self.bounds.size.height - (double)pt.y;
   kmtl_input_event_t ev = {
-    .timestamp_ns = kmtl_display_uptime_ns(),
+    .timestamp_ns = kmtl_mach_continuous_ns(),
     .type = type,
     .code = code,
     .flags = flags | kmtl_mods_from_nsevent(event.modifierFlags),
@@ -299,7 +318,7 @@ API_AVAILABLE(macos(27.0))
 
 - (void)emitTouches:(NSSet<NSTouch *> *)touches phaseType:(uint16_t)type event:(NSEvent *)event {
   if (!self.onInputEvent) return;
-  uint64_t ts = kmtl_display_uptime_ns();
+  uint64_t ts = kmtl_mach_continuous_ns();
   uint32_t mods = kmtl_mods_from_nsevent(event.modifierFlags);
   uint16_t idx = 0;
   for (NSTouch *t in touches) {
@@ -400,15 +419,35 @@ API_AVAILABLE(macos(27.0))
   BOOL _lastDisplaySync;
   BOOL _headless;
 
+  atomic_bool _lastDisplaySyncAtomic;
+  atomic_uint _stateFlagsAtomic;
   atomic_ullong _presentSeq;
+  atomic_ullong _submittedFrames;
   atomic_bool _shuttingDown;
   atomic_bool _captureBusy;
   uint64_t _captureEvery;
-  uint64_t _presentedFrames;
   uint64_t _fpsWindowStartNs;
-  uint64_t _fpsWindowFrames;
+  uint64_t _lastTitleSubmitted;
+
+  os_unfair_lock _mbLock;
+  id<MTLTexture> _mbTex[KMTL_MB_SLOTS];
+  uint64_t _mbSlotSeq[KMTL_MB_SLOTS];
+  uintptr_t _mbSlotQueue[KMTL_MB_SLOTS];
+  int _mbPresentingIdx;
+  int _mbLatestIdx;
+  uint64_t _mbLatestSeq;
+  BOOL _mbDrainScheduled;
+
+  os_unfair_lock _inputLock;
   kmtl_input_ring_t _inputRing;
+  kmtl_input_mux_t _inputMux;
   BOOL _inputRingInit;
+  atomic_uint _lastModFlags;
+  atomic_int _lastPtrXQ16;
+  atomic_int _lastPtrYQ16;
+  atomic_ullong _lastGCScrollNs;
+  atomic_bool _gcActiveAtomic;
+  atomic_uint _gcCountAtomic;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> presentQueue;
@@ -418,11 +457,15 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong, nullable) id<MTLTexture> captureTex;
 @property (nonatomic, strong) dispatch_queue_t displayQueue;
 @property (nonatomic, strong) dispatch_queue_t captureQueue;
+@property (nonatomic, strong, nullable) dispatch_queue_t inputQueue;
 @property (nonatomic, strong) dispatch_group_t presentGroup;
 @property (nonatomic, strong) dispatch_group_t captureGroup;
 @property (nonatomic, strong, nullable) NSWindow *window;
 @property (nonatomic, strong, nullable) KidoMetalDisplayView *displayView;
 @property (nonatomic, strong, nullable) CAMetalLayer *metalLayer;
+@property (nonatomic, strong, nullable) NSMutableSet<GCMouse *> *attachedMice;
+@property (nonatomic, strong, nullable) id<NSObject> gcConnectObs;
+@property (nonatomic, strong, nullable) id<NSObject> gcDisconnectObs;
 @property (nonatomic, copy) NSString *baseTitle;
 @property (nonatomic, copy, nullable) NSString *capturePath;
 @end
@@ -454,6 +497,10 @@ API_AVAILABLE(macos(27.0))
   }
 
   _geomLock = OS_UNFAIR_LOCK_INIT;
+  _mbLock = OS_UNFAIR_LOCK_INIT;
+  _inputLock = OS_UNFAIR_LOCK_INIT;
+  _mbPresentingIdx = -1;
+  _mbLatestIdx = -1;
   _device = device;
   _initialWidth = width;
   _initialHeight = height;
@@ -461,15 +508,25 @@ API_AVAILABLE(macos(27.0))
   _capturePath = (capturePath.length > 0) ? [capturePath copy] : nil;
   _captureEvery = parseCaptureEveryEnv();
   _lastDisplaySync = YES;
+  atomic_init(&_lastDisplaySyncAtomic, true);
+  atomic_init(&_stateFlagsAtomic, 0u);
+  atomic_init(&_lastModFlags, 0u);
+  atomic_init(&_lastPtrXQ16, 0);
+  atomic_init(&_lastPtrYQ16, 0);
+  atomic_init(&_lastGCScrollNs, 0);
+  atomic_init(&_gcActiveAtomic, false);
+  atomic_init(&_gcCountAtomic, 0u);
   /*
-   * Plain AppKit NSEvent is coalesced by macOS WindowServer to display refresh (60-120 Hz),
-   * so report KMTL_INPUT_TIER_FRAME_SYNC until a raw HID source attaches.
+   * Starts in KMTL_INPUT_TIER_FRAME_SYNC (AppKit NSEvent fallback) and dynamically upgrades
+   * to KMTL_INPUT_TIER_RAW_HID whenever an active GCMouse is connected and window is focused.
    */
   uint32_t inCaps = KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR |
                     KMTL_INPUT_CAP_SCROLL | KMTL_INPUT_CAP_GESTURE | KMTL_INPUT_CAP_TOUCH;
+  kmtl_input_mux_init(&_inputMux, false, inCaps);
   _inputRingInit = kmtl_input_ring_init(&_inputRing, KMTL_IN_RING_DEF_CAP,
                                         KMTL_INPUT_TIER_FRAME_SYNC, 0u, inCaps);
   atomic_init(&_presentSeq, 0);
+  atomic_init(&_submittedFrames, 0);
   atomic_init(&_shuttingDown, false);
   atomic_init(&_captureBusy, false);
 
@@ -514,6 +571,7 @@ API_AVAILABLE(macos(27.0))
   dispatch_queue_attr_t dqAttr =
       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
   _displayQueue = dispatch_queue_create("sh.kido.vmm.metal.display", dqAttr);
+  _inputQueue = dispatch_queue_create("sh.kido.vmm.metal.input", dqAttr);
   dispatch_queue_attr_t cqAttr =
       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
   _captureQueue = dispatch_queue_create("sh.kido.vmm.metal.capture", cqAttr);
@@ -552,7 +610,7 @@ API_AVAILABLE(macos(27.0))
   view.onInputEvent = ^(kmtl_input_event_t ev) {
     KidoMetalDisplay *strongSelf = weakSelf;
     if (!strongSelf) return;
-    [strongSelf pushInputEvent:ev];
+    [strongSelf handleNSEventInput:ev];
   };
 
   win.contentView = view;
@@ -569,6 +627,7 @@ API_AVAILABLE(macos(27.0))
   _metalLayer = view.metalLayer;
 
   [self updateGeometryWithPoints:rect.size scale:scale markResized:NO];
+  [self setupGCMouse];
 
   kido_vmm_logf("virtio-metal display ready: %ux%u pt (%ux%u px @ %.2fx) title=\"%s\"%s%s",
                 _windowWidth, _windowHeight, _backingWidth, _backingHeight,
@@ -601,6 +660,10 @@ API_AVAILABLE(macos(27.0))
   }
 
   _geomLock = OS_UNFAIR_LOCK_INIT;
+  _mbLock = OS_UNFAIR_LOCK_INIT;
+  _inputLock = OS_UNFAIR_LOCK_INIT;
+  _mbPresentingIdx = -1;
+  _mbLatestIdx = -1;
   _device = device;
   _initialWidth = width;
   _initialHeight = height;
@@ -608,12 +671,22 @@ API_AVAILABLE(macos(27.0))
   _capturePath = (capturePath.length > 0) ? [capturePath copy] : nil;
   _captureEvery = parseCaptureEveryEnv();
   _lastDisplaySync = NO;
+  atomic_init(&_lastDisplaySyncAtomic, false);
+  atomic_init(&_stateFlagsAtomic, KMTL_SURFACE_STATE_HIDDEN);
+  atomic_init(&_lastModFlags, 0u);
+  atomic_init(&_lastPtrXQ16, 0);
+  atomic_init(&_lastPtrYQ16, 0);
+  atomic_init(&_lastGCScrollNs, 0);
+  atomic_init(&_gcActiveAtomic, false);
+  atomic_init(&_gcCountAtomic, 0u);
   _headless = YES;
   uint32_t inCaps = KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR |
                     KMTL_INPUT_CAP_SCROLL | KMTL_INPUT_CAP_GESTURE | KMTL_INPUT_CAP_TOUCH;
+  kmtl_input_mux_init(&_inputMux, true, inCaps);
   _inputRingInit = kmtl_input_ring_init(&_inputRing, KMTL_IN_RING_DEF_CAP,
                                         KMTL_INPUT_TIER_FRAME_SYNC, 0u, inCaps);
   atomic_init(&_presentSeq, 0);
+  atomic_init(&_submittedFrames, 0);
   atomic_init(&_shuttingDown, false);
   atomic_init(&_captureBusy, false);
 
@@ -671,11 +744,344 @@ API_AVAILABLE(macos(27.0))
   return _headless;
 }
 
+- (BOOL)isGCMouseActive {
+  return atomic_load_explicit(&_gcActiveAtomic, memory_order_acquire) ? YES : NO;
+}
+
+- (uint32_t)gcMouseCount {
+  return atomic_load_explicit(&_gcCountAtomic, memory_order_acquire);
+}
+
 - (void)dealloc {
+  if (_gcConnectObs) {
+    [[NSNotificationCenter defaultCenter] removeObserver:_gcConnectObs];
+    _gcConnectObs = nil;
+  }
+  if (_gcDisconnectObs) {
+    [[NSNotificationCenter defaultCenter] removeObserver:_gcDisconnectObs];
+    _gcDisconnectObs = nil;
+  }
   if (_inputRingInit) {
     kmtl_input_ring_destroy(&_inputRing);
     _inputRingInit = NO;
   }
+}
+
+#pragma mark - GCMouse Raw Input & Input Multiplexer
+
+- (void)syncInputMuxStateWithLog:(BOOL)logTransition {
+  if (!_inputRingInit) return;
+  uint64_t nowNs = kmtl_mach_continuous_ns();
+  uint32_t mods = atomic_load_explicit(&_lastModFlags, memory_order_relaxed);
+  int32_t px = atomic_load_explicit(&_lastPtrXQ16, memory_order_relaxed);
+  int32_t py = atomic_load_explicit(&_lastPtrYQ16, memory_order_relaxed);
+
+  os_unfair_lock_lock(&_inputLock);
+  bool changed = kmtl_input_mux_sync(&_inputMux, &_inputRing, nowNs, mods, px, py);
+  bool active = _inputMux.raw_active;
+  uint32_t count = _inputMux.raw_mouse_count;
+  bool focused = _inputMux.window_focused;
+  os_unfair_lock_unlock(&_inputLock);
+
+  atomic_store_explicit(&_gcActiveAtomic, active, memory_order_release);
+  atomic_store_explicit(&_gcCountAtomic, count, memory_order_release);
+  if (logTransition && changed) {
+    kido_vmm_logf("virtio-metal input: tier=%s (GCMouse count=%u focused=%d)",
+                  active ? "RAW_HID (GCMouse uncoalesced)" : "FRAME_SYNC (AppKit NSEvent)",
+                  count, focused ? 1 : 0);
+  }
+}
+
+- (void)setWindowFocused:(BOOL)focused {
+  if (!_inputRingInit || _headless) return;
+  uint64_t nowNs = kmtl_mach_continuous_ns();
+  uint32_t mods = atomic_load_explicit(&_lastModFlags, memory_order_relaxed);
+  int32_t px = atomic_load_explicit(&_lastPtrXQ16, memory_order_relaxed);
+  int32_t py = atomic_load_explicit(&_lastPtrYQ16, memory_order_relaxed);
+
+  os_unfair_lock_lock(&_inputLock);
+  bool prevFocused = _inputMux.window_focused;
+  _inputMux.window_focused = focused ? true : false;
+  bool changed = kmtl_input_mux_sync(&_inputMux, &_inputRing, nowNs, mods, px, py);
+  bool active = _inputMux.raw_active;
+  uint32_t count = _inputMux.raw_mouse_count;
+  if (prevFocused != _inputMux.window_focused) {
+    kmtl_input_event_t fev = {
+      .timestamp_ns = nowNs,
+      .type = KMTL_IN_EV_FOCUS,
+      .code = focused ? 1u : 0u,
+      .flags = mods,
+      .x_q16 = px,
+      .y_q16 = py,
+    };
+    (void)kmtl_input_mux_push_live(&_inputMux, &_inputRing, fev);
+  }
+  os_unfair_lock_unlock(&_inputLock);
+
+  atomic_store_explicit(&_gcActiveAtomic, active, memory_order_release);
+  atomic_store_explicit(&_gcCountAtomic, count, memory_order_release);
+  if (changed) {
+    kido_vmm_logf("virtio-metal input: tier=%s (GCMouse count=%u focused=%d)",
+                  active ? "RAW_HID (GCMouse uncoalesced)" : "FRAME_SYNC (AppKit NSEvent)",
+                  count, focused ? 1 : 0);
+  }
+}
+
+- (void)setGCMouseCount:(uint32_t)count {
+  os_unfair_lock_lock(&_inputLock);
+  _inputMux.raw_mouse_count = count;
+  os_unfair_lock_unlock(&_inputLock);
+  [self syncInputMuxStateWithLog:YES];
+}
+
+- (void)handleNSEventInput:(kmtl_input_event_t)ev {
+  if (!_inputRingInit || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) return;
+  uint32_t mods = ev.flags & (KMTL_INPUT_MOD_SHIFT | KMTL_INPUT_MOD_CTRL |
+                              KMTL_INPUT_MOD_ALT | KMTL_INPUT_MOD_META | KMTL_INPUT_MOD_CAPS);
+  atomic_store_explicit(&_lastModFlags, mods, memory_order_relaxed);
+  if (ev.type == KMTL_IN_EV_PTR_MOVE || ev.type == KMTL_IN_EV_BTN_DOWN ||
+      ev.type == KMTL_IN_EV_BTN_UP || ev.type == KMTL_IN_EV_SCROLL) {
+    atomic_store_explicit(&_lastPtrXQ16, ev.x_q16, memory_order_relaxed);
+    atomic_store_explicit(&_lastPtrYQ16, ev.y_q16, memory_order_relaxed);
+  }
+
+  uint64_t nowNs = kmtl_mach_continuous_ns();
+  ev.timestamp_ns = nowNs;
+  bool preciseScroll = (ev.flags & KMTL_INPUT_FLAG_PRECISE) != 0;
+  uint64_t lastGCScroll = (uint64_t)atomic_load_explicit(&_lastGCScrollNs, memory_order_relaxed);
+  bool recentGCScroll = (lastGCScroll > 0 && nowNs >= lastGCScroll &&
+                         (nowNs - lastGCScroll) < KMTL_GC_SCROLL_WIN_NS);
+
+  os_unfair_lock_lock(&_inputLock);
+  if (!kmtl_input_mux_suppress_os(&_inputMux, ev.type, preciseScroll, recentGCScroll)) {
+    (void)kmtl_input_mux_push_live(&_inputMux, &_inputRing, ev);
+  }
+  os_unfair_lock_unlock(&_inputLock);
+}
+
+- (void)handleGCMouseMoveDX:(float)deltaX dy:(float)deltaY {
+  if (!_inputRingInit || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) return;
+  if (deltaX == 0.0f && deltaY == 0.0f) return;
+  uint64_t nowNs = kmtl_mach_continuous_ns();
+  /* GCMouse deltaY is positive upward; flip to top-left screen coordinates (+down). */
+  int32_t dxQ16 = kmtl_double_to_q16((double)deltaX);
+  int32_t dyQ16 = kmtl_double_to_q16(-(double)deltaY);
+  uint32_t mods = atomic_load_explicit(&_lastModFlags, memory_order_relaxed);
+  int32_t px = atomic_load_explicit(&_lastPtrXQ16, memory_order_relaxed);
+  int32_t py = atomic_load_explicit(&_lastPtrYQ16, memory_order_relaxed);
+
+  os_unfair_lock_lock(&_inputLock);
+  if (!_inputMux.raw_active) {
+    os_unfair_lock_unlock(&_inputLock);
+    return;
+  }
+  kmtl_input_event_t ev = {
+    .timestamp_ns = nowNs,
+    .type = KMTL_IN_EV_PTR_MOVE,
+    .code = 0u,
+    .flags = KMTL_INPUT_FLAG_RAW | mods,
+    .x_q16 = px,
+    .y_q16 = py,
+    .dx_q16 = dxQ16,
+    .dy_q16 = dyQ16,
+  };
+  (void)kmtl_input_mux_push_live(&_inputMux, &_inputRing, ev);
+  os_unfair_lock_unlock(&_inputLock);
+}
+
+- (void)handleGCMouseButton:(uint16_t)code pressed:(BOOL)pressed {
+  if (!_inputRingInit || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) return;
+  uint64_t nowNs = kmtl_mach_continuous_ns();
+  uint32_t mods = atomic_load_explicit(&_lastModFlags, memory_order_relaxed);
+  int32_t px = atomic_load_explicit(&_lastPtrXQ16, memory_order_relaxed);
+  int32_t py = atomic_load_explicit(&_lastPtrYQ16, memory_order_relaxed);
+
+  os_unfair_lock_lock(&_inputLock);
+  if (!_inputMux.raw_active) {
+    os_unfair_lock_unlock(&_inputLock);
+    return;
+  }
+  kmtl_input_mux_note_btn(&_inputMux, code, pressed ? true : false);
+  kmtl_input_event_t ev = {
+    .timestamp_ns = nowNs,
+    .type = pressed ? KMTL_IN_EV_BTN_DOWN : KMTL_IN_EV_BTN_UP,
+    .code = code,
+    .flags = KMTL_INPUT_FLAG_RAW | mods,
+    .x_q16 = px,
+    .y_q16 = py,
+  };
+  (void)kmtl_input_mux_push_live(&_inputMux, &_inputRing, ev);
+  os_unfair_lock_unlock(&_inputLock);
+}
+
+- (void)handleGCMouseScrollX:(float)xValue y:(float)yValue {
+  if (!_inputRingInit || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) return;
+  if (xValue == 0.0f && yValue == 0.0f) return;
+  uint64_t nowNs = kmtl_mach_continuous_ns();
+  uint32_t mods = atomic_load_explicit(&_lastModFlags, memory_order_relaxed);
+  int32_t px = atomic_load_explicit(&_lastPtrXQ16, memory_order_relaxed);
+  int32_t py = atomic_load_explicit(&_lastPtrYQ16, memory_order_relaxed);
+
+  os_unfair_lock_lock(&_inputLock);
+  if (!_inputMux.raw_active) {
+    os_unfair_lock_unlock(&_inputLock);
+    return;
+  }
+  atomic_store_explicit(&_lastGCScrollNs, nowNs, memory_order_relaxed);
+  kmtl_input_event_t ev = {
+    .timestamp_ns = nowNs,
+    .type = KMTL_IN_EV_SCROLL,
+    .code = 0u,
+    .flags = KMTL_INPUT_FLAG_RAW | mods,
+    .x_q16 = px,
+    .y_q16 = py,
+    .dx_q16 = kmtl_double_to_q16((double)xValue),
+    .dy_q16 = kmtl_double_to_q16((double)yValue),
+  };
+  (void)kmtl_input_mux_push_live(&_inputMux, &_inputRing, ev);
+  os_unfair_lock_unlock(&_inputLock);
+}
+
+- (void)bindGCButton:(nullable GCControllerButtonInput *)btn code:(uint16_t)code {
+  if (!btn) return;
+  __weak KidoMetalDisplay *weakSelf = self;
+  btn.pressedChangedHandler = ^(GCControllerButtonInput *b, float value, BOOL pressed) {
+    (void)b;
+    (void)value;
+    KidoMetalDisplay *strongSelf = weakSelf;
+    if (!strongSelf) return;
+    [strongSelf handleGCMouseButton:code pressed:pressed];
+  };
+}
+
+- (void)clearGCMouseHandlers:(GCMouse *)mouse {
+  GCMouseInput *mi = mouse.mouseInput;
+  if (!mi) return;
+  mi.mouseMovedHandler = nil;
+  if (mi.scroll) mi.scroll.valueChangedHandler = nil;
+  if (mi.leftButton) mi.leftButton.pressedChangedHandler = nil;
+  if (mi.rightButton) mi.rightButton.pressedChangedHandler = nil;
+  if (mi.middleButton) mi.middleButton.pressedChangedHandler = nil;
+  for (GCControllerButtonInput *btn in mi.auxiliaryButtons) {
+    btn.pressedChangedHandler = nil;
+  }
+}
+
+- (void)attachGCMouse:(GCMouse *)mouse {
+  if (!mouse || _headless || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) return;
+  if (!_attachedMice) _attachedMice = [NSMutableSet set];
+  if ([_attachedMice containsObject:mouse]) return;
+  [_attachedMice addObject:mouse];
+
+  if (_inputQueue) {
+    mouse.handlerQueue = _inputQueue;
+  }
+  GCMouseInput *mi = mouse.mouseInput;
+  if (mi) {
+    __weak KidoMetalDisplay *weakSelf = self;
+    mi.mouseMovedHandler = ^(GCMouseInput *m, float deltaX, float deltaY) {
+      (void)m;
+      KidoMetalDisplay *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      [strongSelf handleGCMouseMoveDX:deltaX dy:deltaY];
+    };
+    if (mi.scroll) {
+      mi.scroll.valueChangedHandler = ^(GCControllerDirectionPad *dpad, float xValue, float yValue) {
+        (void)dpad;
+        if (xValue == 0.0f && yValue == 0.0f) return;
+        KidoMetalDisplay *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf handleGCMouseScrollX:xValue y:yValue];
+      };
+    }
+    [self bindGCButton:mi.leftButton code:0u];
+    [self bindGCButton:mi.rightButton code:1u];
+    [self bindGCButton:mi.middleButton code:2u];
+    NSArray<GCControllerButtonInput *> *aux = mi.auxiliaryButtons;
+    for (NSUInteger i = 0; i < aux.count && (3u + i) < KMTL_IN_MAX_BTNS; i++) {
+      [self bindGCButton:aux[i] code:(uint16_t)(3u + i)];
+    }
+  }
+
+  uint32_t count = (uint32_t)_attachedMice.count;
+  const char *vendor = (mouse.vendorName.length > 0) ? mouse.vendorName.UTF8String : "Generic HID Mouse";
+  const char *cat = (mouse.productCategory.length > 0) ? mouse.productCategory.UTF8String : "Mouse";
+  kido_vmm_logf("virtio-metal input: GCMouse connected (%s, category=%s, total=%u)",
+                vendor, cat, count);
+  [self setGCMouseCount:count];
+}
+
+- (void)detachGCMouse:(GCMouse *)mouse {
+  if (!mouse || !_attachedMice || ![_attachedMice containsObject:mouse]) return;
+  [self clearGCMouseHandlers:mouse];
+  [_attachedMice removeObject:mouse];
+  uint32_t count = (uint32_t)_attachedMice.count;
+  const char *vendor = (mouse.vendorName.length > 0) ? mouse.vendorName.UTF8String : "Generic HID Mouse";
+  kido_vmm_logf("virtio-metal input: GCMouse disconnected (%s, remaining=%u)", vendor, count);
+  [self setGCMouseCount:count];
+}
+
+- (void)setupGCMouse {
+  if (_headless) return;
+  _attachedMice = [NSMutableSet set];
+  __weak KidoMetalDisplay *weakSelf = self;
+  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+  NSOperationQueue *mainQ = [NSOperationQueue mainQueue];
+
+  _gcConnectObs = [nc addObserverForName:GCMouseDidConnectNotification
+                                  object:nil
+                                   queue:mainQ
+                              usingBlock:^(NSNotification *note) {
+                                KidoMetalDisplay *strongSelf = weakSelf;
+                                if (!strongSelf) return;
+                                GCMouse *mouse = (GCMouse *)note.object;
+                                if ([mouse isKindOfClass:[GCMouse class]]) {
+                                  [strongSelf attachGCMouse:mouse];
+                                }
+                              }];
+  _gcDisconnectObs = [nc addObserverForName:GCMouseDidDisconnectNotification
+                                     object:nil
+                                      queue:mainQ
+                                 usingBlock:^(NSNotification *note) {
+                                   KidoMetalDisplay *strongSelf = weakSelf;
+                                   if (!strongSelf) return;
+                                   GCMouse *mouse = (GCMouse *)note.object;
+                                   if ([mouse isKindOfClass:[GCMouse class]]) {
+                                     [strongSelf detachGCMouse:mouse];
+                                   }
+                                 }];
+
+  NSArray<GCMouse *> *existing = [GCMouse mice];
+  for (GCMouse *mouse in existing) {
+    [self attachGCMouse:mouse];
+  }
+}
+
+- (void)teardownGCMouse {
+  if (_gcConnectObs) {
+    [[NSNotificationCenter defaultCenter] removeObserver:_gcConnectObs];
+    _gcConnectObs = nil;
+  }
+  if (_gcDisconnectObs) {
+    [[NSNotificationCenter defaultCenter] removeObserver:_gcDisconnectObs];
+    _gcDisconnectObs = nil;
+  }
+  if (_attachedMice.count > 0) {
+    NSArray<GCMouse *> *mice = [_attachedMice allObjects];
+    for (GCMouse *mouse in mice) {
+      [self clearGCMouseHandlers:mouse];
+    }
+    [_attachedMice removeAllObjects];
+  }
+  os_unfair_lock_lock(&_inputLock);
+  _inputMux.raw_mouse_count = 0;
+  _inputMux.window_focused = false;
+  if (_inputRingInit) {
+    (void)kmtl_input_mux_sync(&_inputMux, &_inputRing, kmtl_mach_continuous_ns(), 0u, 0, 0);
+  }
+  os_unfair_lock_unlock(&_inputLock);
+  atomic_store_explicit(&_gcActiveAtomic, false, memory_order_release);
+  atomic_store_explicit(&_gcCountAtomic, 0u, memory_order_release);
 }
 
 - (BOOL)pushInputEvent:(kmtl_input_event_t)ev {
@@ -720,6 +1126,14 @@ API_AVAILABLE(macos(27.0))
   }
 }
 
+- (void)syncStateFlagsLocked {
+  uint32_t sf = 0;
+  if (_windowClosed) sf |= KMTL_SURFACE_STATE_CLOSED;
+  if (_windowResized) sf |= KMTL_SURFACE_STATE_RESIZED;
+  if (_headless) sf |= KMTL_SURFACE_STATE_HIDDEN;
+  atomic_store_explicit(&_stateFlagsAtomic, sf, memory_order_release);
+}
+
 - (void)updateGeometryWithPoints:(CGSize)pts scale:(CGFloat)scale markResized:(BOOL)markResized {
   if (scale < 1.0) scale = 1.0;
   if (scale > 4.0) scale = 4.0;
@@ -741,6 +1155,7 @@ API_AVAILABLE(macos(27.0))
   if (markResized && changed) {
     _windowResized = YES;
   }
+  [self syncStateFlagsLocked];
   os_unfair_lock_unlock(&_geomLock);
 }
 
@@ -751,13 +1166,11 @@ API_AVAILABLE(macos(27.0))
   if (@available(macOS 14.0, *)) {
     [NSApp activate];
   }
+  [self setWindowFocused:win.isKeyWindow];
 }
 
 - (BOOL)isClosed {
-  os_unfair_lock_lock(&_geomLock);
-  BOOL c = _windowClosed;
-  os_unfair_lock_unlock(&_geomLock);
-  return c;
+  return (atomic_load_explicit(&_stateFlagsAtomic, memory_order_acquire) & KMTL_SURFACE_STATE_CLOSED) != 0;
 }
 
 - (void)getGeometryOutWidth:(uint32_t *_Nullable)backingW
@@ -766,6 +1179,12 @@ API_AVAILABLE(macos(27.0))
                windowHeight:(uint32_t *_Nullable)winH
                  scaleMilli:(uint32_t *_Nullable)scaleMilli
                  stateFlags:(uint32_t *_Nullable)stateFlags {
+  if (!backingW && !backingH && !winW && !winH && !scaleMilli) {
+    if (stateFlags) {
+      *stateFlags = atomic_load_explicit(&_stateFlagsAtomic, memory_order_acquire);
+    }
+    return;
+  }
   os_unfair_lock_lock(&_geomLock);
   if (backingW) *backingW = _backingWidth;
   if (backingH) *backingH = _backingHeight;
@@ -785,13 +1204,18 @@ API_AVAILABLE(macos(27.0))
 - (void)clearResizedFlag {
   os_unfair_lock_lock(&_geomLock);
   _windowResized = NO;
+  [self syncStateFlagsLocked];
   os_unfair_lock_unlock(&_geomLock);
 }
 
 - (void)setDisplaySyncEnabled:(BOOL)enabled {
+  if (atomic_load_explicit(&_lastDisplaySyncAtomic, memory_order_relaxed) == (bool)enabled) {
+    return;
+  }
   os_unfair_lock_lock(&_geomLock);
   BOOL changed = (_lastDisplaySync != enabled);
   _lastDisplaySync = enabled;
+  atomic_store_explicit(&_lastDisplaySyncAtomic, (bool)enabled, memory_order_relaxed);
   os_unfair_lock_unlock(&_geomLock);
   if (!changed) return;
 
@@ -814,15 +1238,52 @@ API_AVAILABLE(macos(27.0))
   [_displayView syncLayerGeometry];
 }
 
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+  (void)notification;
+  [self setWindowFocused:YES];
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+  (void)notification;
+  [self setWindowFocused:NO];
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
   (void)notification;
   os_unfair_lock_lock(&_geomLock);
   _windowClosed = YES;
+  [self syncStateFlagsLocked];
   os_unfair_lock_unlock(&_geomLock);
+  [self setWindowFocused:NO];
   kido_vmm_logf("virtio-metal display: window closed by user");
 }
 
 #pragma mark - Presentation Pipeline
+
+- (void)maybeUpdateTitleOnDisplayQueueWidth:(NSUInteger)sw height:(NSUInteger)sh closed:(BOOL)closed {
+  if (closed || !_window) return;
+  uint64_t nowNs = kmtl_display_now_ns();
+  uint64_t total = (uint64_t)atomic_load_explicit(&_submittedFrames, memory_order_relaxed);
+  if (_fpsWindowStartNs == 0) {
+    _fpsWindowStartNs = nowNs;
+    _lastTitleSubmitted = total;
+    return;
+  }
+  uint64_t elapsedNs = nowNs - _fpsWindowStartNs;
+  if (elapsedNs >= KMTL_TITLE_PERIOD_NS) {
+    uint64_t delta = total >= _lastTitleSubmitted ? (total - _lastTitleSubmitted) : 0;
+    double fps = (double)delta * 1e9 / (double)elapsedNs;
+    NSString *newTitle = [NSString stringWithFormat:@"%@ - %.1f FPS (%lux%lu)",
+                                                    _baseTitle, fps,
+                                                    (unsigned long)sw, (unsigned long)sh];
+    NSWindow *win = _window;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (win && win.visible) win.title = newTitle;
+    });
+    _fpsWindowStartNs = nowNs;
+    _lastTitleSubmitted = total;
+  }
+}
 
 - (void)encodeBlitOrScaleFrom:(id<MTLTexture>)srcTex
                            to:(id<MTLTexture>)dstTex
@@ -864,6 +1325,104 @@ API_AVAILABLE(macos(27.0))
   [renc endEncoding];
 }
 
+/*
+ * Non-blocking mailbox consumer on _displayQueue for uncapped (displaySync=NO) frames.
+ * Decouples guest render throughput from WindowServer CAMetalLayer nextDrawable pacing:
+ * grabs the latest completed mailbox texture after nextDrawable wakes up so screen latency
+ * stays minimal while the guest runs at 1000+ FPS without WindowServer stalls.
+ */
+- (void)drainMailboxOnDisplayQueue {
+  @autoreleasepool {
+    uint32_t sf = atomic_load_explicit(&_stateFlagsAtomic, memory_order_acquire);
+    BOOL closed = ((sf & KMTL_SURFACE_STATE_CLOSED) != 0) ||
+                  atomic_load_explicit(&_shuttingDown, memory_order_acquire);
+
+    os_unfair_lock_lock(&_mbLock);
+    if (closed || _mbLatestIdx < 0 || _mbPresentingIdx >= 0 || !_metalLayer) {
+      if (_mbPresentingIdx < 0) {
+        _mbDrainScheduled = NO;
+        if (closed) _mbLatestIdx = -1;
+        os_unfair_lock_unlock(&_mbLock);
+        dispatch_group_leave(_presentGroup);
+        return;
+      }
+      os_unfair_lock_unlock(&_mbLock);
+      return;
+    }
+    int idx = _mbLatestIdx;
+    uint64_t waitSeq = _mbLatestSeq;
+    _mbLatestIdx = -1;
+    _mbPresentingIdx = idx;
+    id<MTLTexture> mbTex = _mbTex[idx];
+    os_unfair_lock_unlock(&_mbLock);
+
+    if (!mbTex) {
+      os_unfair_lock_lock(&_mbLock);
+      _mbPresentingIdx = -1;
+      BOOL more = (_mbLatestIdx >= 0 && !atomic_load_explicit(&_shuttingDown, memory_order_acquire));
+      if (!more) _mbDrainScheduled = NO;
+      os_unfair_lock_unlock(&_mbLock);
+      if (more) {
+        dispatch_async(_displayQueue, ^{
+          [self drainMailboxOnDisplayQueue];
+        });
+      } else {
+        dispatch_group_leave(_presentGroup);
+      }
+      return;
+    }
+
+    id<CAMetalDrawable> hostDrawable = [_metalLayer nextDrawable];
+    if (!hostDrawable || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) {
+      os_unfair_lock_lock(&_mbLock);
+      _mbPresentingIdx = -1;
+      _mbDrainScheduled = NO;
+      os_unfair_lock_unlock(&_mbLock);
+      dispatch_group_leave(_presentGroup);
+      return;
+    }
+
+    /* Promote to any fresher frame that landed in the mailbox while nextDrawable waited. */
+    os_unfair_lock_lock(&_mbLock);
+    if (_mbLatestIdx >= 0 && _mbTex[_mbLatestIdx]) {
+      idx = _mbLatestIdx;
+      waitSeq = _mbLatestSeq;
+      _mbLatestIdx = -1;
+      _mbPresentingIdx = idx;
+      mbTex = _mbTex[idx];
+    }
+    os_unfair_lock_unlock(&_mbLock);
+
+    id<MTLCommandBuffer> pcb = [_presentQueue commandBuffer];
+    if (waitSeq > 0) {
+      [pcb encodeWaitForEvent:_presentEvent value:waitSeq];
+    }
+    [self encodeBlitOrScaleFrom:mbTex to:hostDrawable.texture commandBuffer:pcb aspectFit:YES];
+    [pcb presentDrawable:hostDrawable];
+    [self maybeUpdateTitleOnDisplayQueueWidth:mbTex.width height:mbTex.height closed:NO];
+
+    [pcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      (void)done;
+      os_unfair_lock_lock(&self->_mbLock);
+      self->_mbPresentingIdx = -1;
+      BOOL more = (self->_mbLatestIdx >= 0 &&
+                   !atomic_load_explicit(&self->_shuttingDown, memory_order_acquire));
+      if (!more) {
+        self->_mbDrainScheduled = NO;
+      }
+      os_unfair_lock_unlock(&self->_mbLock);
+      if (more) {
+        dispatch_async(self->_displayQueue, ^{
+          [self drainMailboxOnDisplayQueue];
+        });
+      } else {
+        dispatch_group_leave(self->_presentGroup);
+      }
+    }];
+    [pcb commit];
+  }
+}
+
 - (void)presentTexture:(id<MTLTexture>)srcTex
           afterGuestCB:(nullable id<MTLCommandBuffer>)guestCB
            displaySync:(BOOL)displaySync
@@ -871,35 +1430,143 @@ API_AVAILABLE(macos(27.0))
           targetTimeNs:(uint64_t)targetTimeNs
          minDurationNs:(uint64_t)minDurationNs
             completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion {
-  if (!srcTex || atomic_load(&_shuttingDown)) {
-    uint32_t sf = 0;
-    [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL scaleMilli:NULL stateFlags:&sf];
+  if (!srcTex || atomic_load_explicit(&_shuttingDown, memory_order_acquire)) {
+    uint32_t sf = atomic_load_explicit(&_stateFlagsAtomic, memory_order_acquire);
     if (completion) completion(kmtl_display_uptime_ns(), sf);
     return;
   }
 
   [self setDisplaySyncEnabled:displaySync];
 
+  uint64_t frameIdx = atomic_fetch_add_explicit(&_submittedFrames, 1ULL, memory_order_relaxed) + 1ULL;
+  BOOL wantCapture = (_capturePath.length > 0) &&
+                     (frameIdx == KMTL_CAP_FIRST_FRAME || frameIdx == KMTL_CAP_WARMUP_FRAME ||
+                      (frameIdx % _captureEvery == 0)) &&
+                     !atomic_exchange(&_captureBusy, true);
+
+  /* Headless fast path (no capture): avoid extra presentQueue syncCB round-trip. */
+  if (_headless && !wantCapture) {
+    if (guestCB) {
+      [guestCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
+        if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+      }];
+    } else {
+      uint32_t sf = atomic_load_explicit(&_stateFlagsAtomic, memory_order_acquire);
+      if (completion) completion(kmtl_display_uptime_ns(), sf);
+    }
+    return;
+  }
+
+  BOOL isTimed = (presentFlags & (KMTL_PRESENT_FLAG_AT_TIME | KMTL_PRESENT_FLAG_AFTER_MIN_DUR)) != 0;
+  BOOL useMailbox = (!displaySync && guestCB != nil && !wantCapture && !isTimed && _metalLayer != nil);
+  if (useMailbox) {
+    uint32_t sf = atomic_load_explicit(&_stateFlagsAtomic, memory_order_acquire);
+    if ((sf & KMTL_SURFACE_STATE_CLOSED) != 0) {
+      [guestCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
+        if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+      }];
+      return;
+    }
+
+    os_unfair_lock_lock(&_mbLock);
+    int writeIdx = -1;
+    for (int i = 0; i < KMTL_MB_SLOTS; i++) {
+      if (i != _mbPresentingIdx && i != _mbLatestIdx) {
+        writeIdx = i;
+        break;
+      }
+    }
+    uint64_t prevSlotSeq = (writeIdx >= 0) ? _mbSlotSeq[writeIdx] : 0;
+    uintptr_t prevSlotQueue = (writeIdx >= 0) ? _mbSlotQueue[writeIdx] : 0;
+    id<MTLTexture> mbTex = (writeIdx >= 0) ? _mbTex[writeIdx] : nil;
+    os_unfair_lock_unlock(&_mbLock);
+
+    if (writeIdx >= 0) {
+      if (!mbTex || mbTex.width != srcTex.width || mbTex.height != srcTex.height ||
+          mbTex.pixelFormat != srcTex.pixelFormat) {
+        MTLTextureDescriptor *td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex.pixelFormat
+                                                               width:srcTex.width
+                                                              height:srcTex.height
+                                                           mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        mbTex = [_device newTextureWithDescriptor:td];
+        os_unfair_lock_lock(&_mbLock);
+        _mbTex[writeIdx] = mbTex;
+        os_unfair_lock_unlock(&_mbLock);
+      }
+
+      if (mbTex) {
+        uintptr_t curQueuePtr = (uintptr_t)(__bridge void *)guestCB.commandQueue;
+        if (prevSlotSeq > 0 && prevSlotQueue != 0 && prevSlotQueue != curQueuePtr) {
+          [guestCB encodeWaitForEvent:_presentEvent value:prevSlotSeq];
+        }
+        id<MTLBlitCommandEncoder> benc = [guestCB blitCommandEncoder];
+        [benc copyFromTexture:srcTex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(srcTex.width, srcTex.height, 1)
+                    toTexture:mbTex
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [benc endEncoding];
+
+        uint64_t waitSeq = atomic_fetch_add_explicit(&_presentSeq, 1ULL, memory_order_relaxed) + 1ULL;
+        [guestCB encodeSignalEvent:_presentEvent value:waitSeq];
+
+        [guestCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
+          (void)done;
+          uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
+          if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+        }];
+
+        BOOL shouldDispatch = NO;
+        os_unfair_lock_lock(&_mbLock);
+        _mbLatestIdx = writeIdx;
+        _mbLatestSeq = waitSeq;
+        _mbSlotSeq[writeIdx] = waitSeq;
+        _mbSlotQueue[writeIdx] = curQueuePtr;
+        if (!_mbDrainScheduled && !atomic_load_explicit(&_shuttingDown, memory_order_acquire)) {
+          _mbDrainScheduled = YES;
+          dispatch_group_enter(_presentGroup);
+          shouldDispatch = YES;
+        }
+        os_unfair_lock_unlock(&_mbLock);
+
+        if (shouldDispatch) {
+          dispatch_async(_displayQueue, ^{
+            [self drainMailboxOnDisplayQueue];
+          });
+        }
+        return;
+      }
+    }
+  }
+
   uint64_t waitSeq = 0;
   if (guestCB) {
-    waitSeq = atomic_fetch_add(&_presentSeq, 1ULL) + 1ULL;
+    waitSeq = atomic_fetch_add_explicit(&_presentSeq, 1ULL, memory_order_relaxed) + 1ULL;
     [guestCB encodeSignalEvent:_presentEvent value:waitSeq];
   }
 
   dispatch_group_enter(_presentGroup);
   dispatch_async(_displayQueue, ^{
     @autoreleasepool {
-      uint32_t sf = 0;
-      [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL scaleMilli:NULL stateFlags:&sf];
-      BOOL closed = ((sf & KMTL_SURFACE_STATE_CLOSED) != 0) || atomic_load(&self->_shuttingDown);
+      /* Drop any older uncapped mailbox frame so a VSync/timed/capture frame wins cleanly. */
+      os_unfair_lock_lock(&self->_mbLock);
+      self->_mbLatestIdx = -1;
+      os_unfair_lock_unlock(&self->_mbLock);
 
-      self->_presentedFrames++;
-      uint64_t frameIdx = self->_presentedFrames;
-
-      BOOL wantCapture = (self->_capturePath.length > 0) &&
-                         (frameIdx == KMTL_CAP_FIRST_FRAME || frameIdx == KMTL_CAP_WARMUP_FRAME ||
-                          (frameIdx % self->_captureEvery == 0)) &&
-                         !atomic_exchange(&self->_captureBusy, true);
+      uint32_t sf = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
+      BOOL closed = ((sf & KMTL_SURFACE_STATE_CLOSED) != 0) ||
+                    atomic_load_explicit(&self->_shuttingDown, memory_order_acquire);
 
       id<CAMetalDrawable> hostDrawable = nil;
       if (!closed && self->_metalLayer) {
@@ -913,9 +1580,7 @@ API_AVAILABLE(macos(27.0))
           [syncCB encodeWaitForEvent:self->_presentEvent value:waitSeq];
           [syncCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
             (void)done;
-            uint32_t doneFlags = 0;
-            [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
-                           scaleMilli:NULL stateFlags:&doneFlags];
+            uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
             if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
             dispatch_group_leave(self->_presentGroup);
           }];
@@ -937,7 +1602,8 @@ API_AVAILABLE(macos(27.0))
       }
 
       id<MTLTexture> capTex = nil;
-      if (wantCapture) {
+      BOOL doCapture = wantCapture;
+      if (doCapture) {
         if (!self->_captureTex || self->_captureTex.width != srcTex.width ||
             self->_captureTex.height != srcTex.height) {
           MTLTextureDescriptor *td =
@@ -954,7 +1620,7 @@ API_AVAILABLE(macos(27.0))
           [self encodeBlitOrScaleFrom:srcTex to:capTex commandBuffer:pcb aspectFit:NO];
         } else {
           atomic_store(&self->_captureBusy, false);
-          wantCapture = NO;
+          doCapture = NO;
         }
       }
 
@@ -968,35 +1634,13 @@ API_AVAILABLE(macos(27.0))
         }
       }
 
-      /* Track live FPS and update window title smoothly every ~0.5s. */
-      uint64_t nowNs = kmtl_display_now_ns();
-      if (self->_fpsWindowStartNs == 0) {
-        self->_fpsWindowStartNs = nowNs;
-        self->_fpsWindowFrames = 1;
-      } else {
-        self->_fpsWindowFrames++;
-        uint64_t elapsedNs = nowNs - self->_fpsWindowStartNs;
-        if (elapsedNs >= 500000000ULL && !closed) {
-          double fps = (double)self->_fpsWindowFrames * 1e9 / (double)elapsedNs;
-          NSUInteger sw = srcTex.width;
-          NSUInteger sh = srcTex.height;
-          NSString *newTitle = [NSString stringWithFormat:@"%@ - %.1f FPS (%lux%lu)",
-                                                          self->_baseTitle, fps,
-                                                          (unsigned long)sw, (unsigned long)sh];
-          NSWindow *win = self->_window;
-          dispatch_async(dispatch_get_main_queue(), ^{
-            if (win && win.visible) win.title = newTitle;
-          });
-          self->_fpsWindowStartNs = nowNs;
-          self->_fpsWindowFrames = 0;
-        }
-      }
+      [self maybeUpdateTitleOnDisplayQueueWidth:srcTex.width height:srcTex.height closed:closed];
 
-      NSString *capPath = wantCapture ? [self->_capturePath copy] : nil;
+      NSString *capPath = doCapture ? [self->_capturePath copy] : nil;
       NSUInteger capFrame = (NSUInteger)frameIdx;
       [pcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)done;
-        if (wantCapture && capTex && capPath) {
+        if (doCapture && capTex && capPath) {
           dispatch_group_enter(self->_captureGroup);
           dispatch_async(self->_captureQueue, ^{
             @autoreleasepool {
@@ -1009,9 +1653,7 @@ API_AVAILABLE(macos(27.0))
                               capPath.UTF8String);
               }
               atomic_store(&self->_captureBusy, false);
-              uint32_t doneFlags = 0;
-              [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
-                             scaleMilli:NULL stateFlags:&doneFlags];
+              uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
               if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
               dispatch_group_leave(self->_presentGroup);
               dispatch_group_leave(self->_captureGroup);
@@ -1019,9 +1661,7 @@ API_AVAILABLE(macos(27.0))
           });
           return;
         }
-        uint32_t doneFlags = 0;
-        [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
-                       scaleMilli:NULL stateFlags:&doneFlags];
+        uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
         if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
         dispatch_group_leave(self->_presentGroup);
       }];
@@ -1042,20 +1682,40 @@ API_AVAILABLE(macos(27.0))
   if (_captureGroup) {
     dispatch_group_wait(_captureGroup, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
   }
+  os_unfair_lock_lock(&_mbLock);
+  _mbLatestIdx = -1;
+  if (_mbPresentingIdx < 0) {
+    for (int i = 0; i < KMTL_MB_SLOTS; i++) {
+      _mbTex[i] = nil;
+      _mbSlotSeq[i] = 0;
+      _mbSlotQueue[i] = 0;
+    }
+  }
+  os_unfair_lock_unlock(&_mbLock);
   if (_window) {
     NSWindow *win = _window;
     _window = nil;
     _displayView = nil;
     _metalLayer = nil;
     if ([NSThread isMainThread]) {
+      [self teardownGCMouse];
       win.delegate = nil;
       [win orderOut:nil];
       [win close];
     } else {
       dispatch_async(dispatch_get_main_queue(), ^{
+        [self teardownGCMouse];
         win.delegate = nil;
         [win orderOut:nil];
         [win close];
+      });
+    }
+  } else if (!_headless) {
+    if ([NSThread isMainThread]) {
+      [self teardownGCMouse];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self teardownGCMouse];
       });
     }
   }
@@ -1264,7 +1924,8 @@ fail:
                     outEvents:(kmtl_input_event_t *_Nullable)outEvents
                       outResp:(kmtl_input_poll_resp_t *)outResp {
   if (outResp) memset(outResp, 0, sizeof(*outResp));
-  KidoMetalClientState *cs = self.clients[@(clientId)];
+  kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.fast_clients, clientId);
+  KidoMetalClientState *cs = (ce && ce->obj) ? (__bridge KidoMetalClientState *)ce->obj : nil;
   if (!cs) return KMTL_ERR_PERM;
   if (cs.removed) return KMTL_ERR_DEV_REMOVED;
   const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&self->_hotplug, cs.slotId);
@@ -1320,7 +1981,8 @@ fail:
     return YES;
   }
 
-  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.fast_clients, req.client_id);
+  KidoMetalClientState *cs = (ce && ce->obj) ? (__bridge KidoMetalClientState *)ce->obj : nil;
   if (!cs) {
     kmtl_reply_error_now(elem, KMTL_ERR_PERM, @"unknown client");
     return YES;

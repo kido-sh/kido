@@ -514,7 +514,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 
 - (BOOL)isSessionValid:(uint32_t)clientId token:(uint64_t)token generation:(uint64_t)gen {
   if (self.stopped || self.vmStopped || gen != self.deviceGeneration) return NO;
-  KidoMetalClientState *cs = self.clients[@(clientId)];
+  kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.fast_clients, clientId);
+  KidoMetalClientState *cs = (ce && ce->obj) ? (__bridge KidoMetalClientState *)ce->obj : nil;
   return cs != nil && cs.sessionToken == token;
 }
 

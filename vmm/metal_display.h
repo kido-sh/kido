@@ -23,6 +23,8 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, readonly) uint32_t initialHeight;
 @property (nonatomic, readonly) BOOL isClosed;
 @property (nonatomic, readonly) BOOL isHeadless;
+@property (nonatomic, readonly) BOOL isGCMouseActive;
+@property (nonatomic, readonly) uint32_t gcMouseCount;
 
 /* Must be called on the main thread after NSApplication is initialized. */
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device

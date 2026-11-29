@@ -9,7 +9,11 @@
 
 static inline void ring_lock(kmtl_input_ring_t *r) {
   while (atomic_flag_test_and_set_explicit(&r->lock, memory_order_acquire)) {
-    /* Spin briefly; critical sections are ~20ns. */
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
   }
 }
 
@@ -249,4 +253,92 @@ uint32_t kmtl_input_ring_poll(kmtl_input_ring_t *r,
   }
   ring_unlock(r);
   return n;
+}
+
+void kmtl_input_mux_init(kmtl_input_mux_t *m, bool headless, uint32_t cap_flags) {
+  if (!m) return;
+  memset(m, 0, sizeof(*m));
+  m->headless = headless;
+  m->cap_flags = cap_flags;
+  m->active_tier = KMTL_INPUT_TIER_FRAME_SYNC;
+  m->raw_active = false;
+}
+
+void kmtl_input_mux_note_btn(kmtl_input_mux_t *m, uint16_t code, bool pressed) {
+  if (!m || code >= KMTL_IN_MAX_BTNS) return;
+  uint32_t bit = 1u << code;
+  if (pressed) {
+    m->raw_buttons_mask |= bit;
+  } else {
+    m->raw_buttons_mask &= ~bit;
+  }
+}
+
+bool kmtl_input_mux_push_live(kmtl_input_mux_t *m,
+                              kmtl_input_ring_t *r,
+                              kmtl_input_event_t ev) {
+  if (!m || !r) return false;
+  if (ev.timestamp_ns < m->last_live_ts_ns) {
+    ev.timestamp_ns = m->last_live_ts_ns;
+  } else {
+    m->last_live_ts_ns = ev.timestamp_ns;
+  }
+  return kmtl_input_ring_push(r, &ev);
+}
+
+bool kmtl_input_mux_sync(kmtl_input_mux_t *m,
+                         kmtl_input_ring_t *r,
+                         uint64_t now_ns,
+                         uint32_t mod_flags,
+                         int32_t ptr_x_q16,
+                         int32_t ptr_y_q16) {
+  if (!m) return false;
+  bool next_active = (!m->headless && m->window_focused && m->raw_mouse_count > 0u);
+  bool changed = (next_active != m->raw_active);
+  m->raw_active = next_active;
+  m->active_tier = next_active ? KMTL_INPUT_TIER_RAW_HID : KMTL_INPUT_TIER_FRAME_SYNC;
+
+  if (!next_active && m->raw_buttons_mask != 0u && r) {
+    uint32_t held = m->raw_buttons_mask;
+    m->raw_buttons_mask = 0u;
+    for (uint16_t b = 0; b < KMTL_IN_MAX_BTNS; b++) {
+      if ((held & (1u << b)) != 0u) {
+        kmtl_input_event_t up = {
+          .timestamp_ns = now_ns,
+          .type = KMTL_IN_EV_BTN_UP,
+          .code = b,
+          .flags = KMTL_INPUT_FLAG_SYNTHETIC | mod_flags,
+          .x_q16 = ptr_x_q16,
+          .y_q16 = ptr_y_q16,
+          .dx_q16 = 0,
+          .dy_q16 = 0,
+        };
+        (void)kmtl_input_mux_push_live(m, r, up);
+      }
+    }
+  } else if (!next_active) {
+    m->raw_buttons_mask = 0u;
+  }
+
+  if (r) {
+    kmtl_input_ring_set_caps(r, m->active_tier, 0u, m->cap_flags);
+  }
+  return changed;
+}
+
+bool kmtl_input_mux_suppress_os(const kmtl_input_mux_t *m,
+                                uint16_t ev_type,
+                                bool precise_scroll,
+                                bool recent_raw_scroll) {
+  if (!m || !m->raw_active) return false;
+  switch (ev_type) {
+  case KMTL_IN_EV_PTR_MOVE:
+  case KMTL_IN_EV_BTN_DOWN:
+  case KMTL_IN_EV_BTN_UP:
+    return true;
+  case KMTL_IN_EV_SCROLL:
+    return (!precise_scroll || recent_raw_scroll);
+  default:
+    return false;
+  }
 }
