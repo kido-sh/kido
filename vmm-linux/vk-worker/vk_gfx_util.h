@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#include "../../vmm/kmtl_proto.h"
+#include "kmtl_proto.h"
 
 #include <stdbool.h>
 #include <stddef.h>

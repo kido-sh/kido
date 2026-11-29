@@ -480,9 +480,12 @@ impl PciBus {
         let host_bridge_config = *self.host_bridge.config.lock().unwrap();
         let mut slots = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
-            if slot.shm.is_some() && !slot.virtio.is_dormant() {
+            if slot.shm.is_some()
+                && !slot.virtio.is_dormant()
+                && slot.virtio.pci_device_id() != PCI_DEVICE_VIRTIO_METAL
+            {
                 return Err(format!(
-                    "cannot snapshot PCI slot {} with active shared memory BAR (GPU passthrough)",
+                    "cannot snapshot PCI slot {} with active shared memory BAR",
                     slot.dev_num
                 ));
             }
@@ -515,7 +518,10 @@ impl PciBus {
             ));
         }
         for (slot, ss) in self.slots.iter().zip(snap.slots.iter()) {
-            if slot.shm.is_some() && !slot.virtio.is_dormant() {
+            if slot.shm.is_some()
+                && !slot.virtio.is_dormant()
+                && slot.virtio.pci_device_id() != PCI_DEVICE_VIRTIO_METAL
+            {
                 return Err(format!(
                     "cannot restore PCI slot {} with active shared memory BAR",
                     slot.dev_num
@@ -865,15 +871,15 @@ mod tests {
     }
 
     #[test]
-    fn dormant_shm_slot_allows_snapshot_and_restore_while_active_rejects() {
+    fn metal_shm_slot_allows_active_snapshot_while_unknown_active_shm_rejects() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use crate::virtio::queue::VirtQueue;
         use crate::virtio::QueueOutcome;
 
-        struct ToggleDormantVirtio(Arc<AtomicBool>);
+        struct ToggleDormantVirtio(u16, Arc<AtomicBool>);
         impl VirtioDevice for ToggleDormantVirtio {
             fn pci_device_id(&self) -> u16 {
-                PCI_DEVICE_VIRTIO_METAL
+                self.0
             }
             fn pci_subsystem_id(&self) -> u16 {
                 0x0050
@@ -899,7 +905,7 @@ mod tests {
                 QueueOutcome::default()
             }
             fn is_dormant(&self) -> bool {
-                self.0.load(Ordering::Acquire)
+                self.1.load(Ordering::Acquire)
             }
         }
 
@@ -919,7 +925,10 @@ mod tests {
         let mux = SpiMux::new(backend);
         let dormant = Arc::new(AtomicBool::new(false));
         let vpci = Arc::new(VirtioPciDevice::new(
-            Box::new(ToggleDormantVirtio(Arc::clone(&dormant))),
+            Box::new(ToggleDormantVirtio(
+                PCI_DEVICE_VIRTIO_METAL,
+                Arc::clone(&dormant),
+            )),
             Arc::clone(&mem),
             mux.line(7, 3),
         ));
@@ -933,17 +942,15 @@ mod tests {
         bus.ecam_write(ecam_off(3, 0x24), &((0x80_0000_0000u64 >> 32) as u32).to_le_bytes());
         bus.ecam_write(ecam_off(3, 0x04), &PCI_COMMAND_MEMORY.to_le_bytes());
 
-        // Active GPU rejects snapshot
-        assert!(bus.snapshot().is_err());
-
-        // Transitioning back to dormant permits snapshot + clean restore
-        dormant.store(true, Ordering::Release);
+        // Active virtio-metal allows live GPU snapshot and restore
         let snap = bus.snapshot().unwrap();
-
         let mapper2 = Arc::new(RecordingMapper(Mutex::new(None)));
         let vpci2 = Arc::new(VirtioPciDevice::new(
-            Box::new(ToggleDormantVirtio(Arc::new(AtomicBool::new(true)))),
-            mem,
+            Box::new(ToggleDormantVirtio(
+                PCI_DEVICE_VIRTIO_METAL,
+                Arc::new(AtomicBool::new(false)),
+            )),
+            Arc::clone(&mem),
             mux.line(7, 4),
         ));
         let shm_cfg2 = ShmBarConfig::new_in_window(bar_size, 0x80_0000_0000, bar_size, mapper2.clone()).unwrap();
@@ -951,5 +958,20 @@ mod tests {
         bus2.add_virtio_device_with_shm(3, vpci2, Some(shm_cfg2)).unwrap();
         bus2.restore(&snap).unwrap();
         assert_eq!(*mapper2.0.lock().unwrap(), Some(0x80_0000_0000));
+
+        // Unknown active SHM device still rejects snapshot until dormant
+        let unk_dormant = Arc::new(AtomicBool::new(false));
+        let vpci_unk = Arc::new(VirtioPciDevice::new(
+            Box::new(ToggleDormantVirtio(0x1055, Arc::clone(&unk_dormant))),
+            mem,
+            mux.line(7, 5),
+        ));
+        let mapper_unk = Arc::new(RecordingMapper(Mutex::new(None)));
+        let shm_cfg_unk = ShmBarConfig::new_in_window(bar_size, 0x80_0000_0000, bar_size, mapper_unk).unwrap();
+        let mut bus_unk = PciBus::new();
+        bus_unk.add_virtio_device_with_shm(3, vpci_unk, Some(shm_cfg_unk)).unwrap();
+        assert!(bus_unk.snapshot().is_err());
+        unk_dormant.store(true, Ordering::Release);
+        assert!(bus_unk.snapshot().is_ok());
     }
 }

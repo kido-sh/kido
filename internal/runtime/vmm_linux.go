@@ -425,48 +425,53 @@ func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, m
 		args = append(args, "--restrict")
 	}
 	if info.GPU {
-		args = append(args, "--gpu")
-		if info.GPUMemoryMB > 0 {
-			args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
-		}
-		if w := explicitMetalWorker(info); w != "" {
-			if abs, err := filepath.Abs(w); err == nil {
-				w = abs
-			}
-			args = append(args, "--gpu-worker", w)
-		} else if !hasMetalWorkerManifest() {
-			if p := upgrade.CachedVKWorkerPath(Version); p != "" && prefixVKWorkerPath() == "" {
-				args = append(args, "--gpu-worker", p)
-			}
-		}
-		if info.GPUTrace != "" {
-			tracePath := info.GPUTrace
-			if abs, err := filepath.Abs(tracePath); err == nil {
-				tracePath = abs
-			}
-			args = append(args, "--gpu-trace", tracePath)
-		}
-		if info.GPUMode != "" {
-			args = append(args, "--gpu-mode", info.GPUMode)
-		}
-		if info.GPUMinMetal != "" {
-			args = append(args, "--gpu-min-metal", info.GPUMinMetal)
-		}
-		if info.GPUMaxMetal != "" {
-			args = append(args, "--gpu-max-metal", info.GPUMaxMetal)
-		}
-		if info.GPUMinFamily != "" {
-			args = append(args, "--gpu-min-family", info.GPUMinFamily)
-		}
-		if info.GPUMaxFamily != "" {
-			args = append(args, "--gpu-max-family", info.GPUMaxFamily)
-		}
+		args = appendKVMGPUArgs(args, info)
 	}
 	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, kvmGuestIP, p.GuestPort))
 	}
 	return append(args, mountArgs...)
+}
+
+func appendKVMGPUArgs(args []string, info *Info) []string {
+	args = append(args, "--gpu")
+	if info.GPUMemoryMB > 0 {
+		args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
+	}
+	if w := explicitMetalWorker(info); w != "" {
+		if abs, err := filepath.Abs(w); err == nil {
+			w = abs
+		}
+		args = append(args, "--gpu-worker", w)
+	} else if !hasMetalWorkerManifest() {
+		if p := upgrade.CachedVKWorkerPath(Version); p != "" && prefixVKWorkerPath() == "" {
+			args = append(args, "--gpu-worker", p)
+		}
+	}
+	if info.GPUTrace != "" {
+		tracePath := info.GPUTrace
+		if abs, err := filepath.Abs(tracePath); err == nil {
+			tracePath = abs
+		}
+		args = append(args, "--gpu-trace", tracePath)
+	}
+	if info.GPUMode != "" {
+		args = append(args, "--gpu-mode", info.GPUMode)
+	}
+	if info.GPUMinMetal != "" {
+		args = append(args, "--gpu-min-metal", info.GPUMinMetal)
+	}
+	if info.GPUMaxMetal != "" {
+		args = append(args, "--gpu-max-metal", info.GPUMaxMetal)
+	}
+	if info.GPUMinFamily != "" {
+		args = append(args, "--gpu-min-family", info.GPUMinFamily)
+	}
+	if info.GPUMaxFamily != "" {
+		args = append(args, "--gpu-max-family", info.GPUMaxFamily)
+	}
+	return args
 }
 
 func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {

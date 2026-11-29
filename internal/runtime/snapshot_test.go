@@ -157,7 +157,7 @@ func TestCheckForkableInvariants(t *testing.T) {
 		t.Fatalf("vz gpu container with control.sock should be forkable, got err=%v", err)
 	}
 
-	// 2c. KVM GPU container with active GPU -> still requires detach.
+	// 2c. KVM GPU container with active GPU and control.sock -> forkable (live GPU checkpoint).
 	kvmGpuCtr := makeFakeContainer(t, vzRt, "000000000013", "kvm-gpu-c", backendKVM, true, true)
 	stopKvmGpu := startMockControlSock(t, vzRt.dir(kvmGpuCtr.ID), func(cmd string) string {
 		if cmd == "GPU_LS" {
@@ -167,8 +167,8 @@ func TestCheckForkableInvariants(t *testing.T) {
 	})
 	defer stopKvmGpu()
 	kvmGpuCtr, _ = vzRt.load(kvmGpuCtr.ID)
-	if err := vzRt.checkForkable(kvmGpuCtr); err == nil || !strings.Contains(err.Error(), "--gpu") {
-		t.Fatalf("kvm active gpu container: got err=%v, want --gpu detach error", err)
+	if err := vzRt.checkForkable(kvmGpuCtr); err != nil {
+		t.Fatalf("kvm active gpu container with control.sock should be forkable, got err=%v", err)
 	}
 
 	// 3. QEMU backend -> rejected.
@@ -568,6 +568,87 @@ func TestVZLiveGPUSnapshotPersistsMetadataAndArtifacts(t *testing.T) {
 	for _, f := range []string{"vm.vzsave", "metal-state.kmst", "metal-bar4.shm", "machine.id", "disk.img"} {
 		if err := requireRegularFile(filepath.Join(snapDir, f)); err != nil {
 			t.Fatalf("expected snapshot artifact %s: %v", f, err)
+		}
+	}
+}
+
+func TestCreateSnapshotKVMLiveGPU(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "kido-kvm-gpu-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	rt, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Backend = backendKVM
+
+	ctr := makeFakeContainer(t, rt, "00000000002d", "kvm-gpu-live", backendKVM, true, true)
+	ctrDir := rt.dir(ctr.ID)
+	loaded, err := rt.load(ctr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.GPUMemoryMB = 512
+	loaded.GPUWorker = "/usr/local/bin/kido-vk-worker"
+	loaded.GPUMode = "graphics"
+	if err := rt.save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "disk.img"), []byte("stub-disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "key"), priv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "agent.pub"), pub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeBar4 := true
+	stop := startMockControlSock(t, ctrDir, func(cmd string) string {
+		switch {
+		case cmd == "PAUSE", cmd == "RESUME":
+			return "OK"
+		case strings.HasPrefix(cmd, "SNAPSHOT "):
+			dir := strings.TrimPrefix(cmd, "SNAPSHOT ")
+			_ = os.WriteFile(filepath.Join(dir, "ram.bin"), []byte("ram"), 0o600)
+			_ = os.WriteFile(filepath.Join(dir, "state.bin"), []byte("state"), 0o600)
+			_ = os.WriteFile(filepath.Join(dir, "metal-state.kmst"), []byte("KMST"), 0o600)
+			if writeBar4 {
+				_ = os.WriteFile(filepath.Join(dir, "metal-bar4.shm"), []byte("BAR4"), 0o600)
+			}
+			return "OK"
+		default:
+			return "ERR unknown"
+		}
+	})
+	defer stop()
+
+	// Missing metal-bar4.shm when metal-state.kmst exists must fail cleanly.
+	writeBar4 = false
+	if _, err := rt.CreateSnapshot(context.Background(), "kvm-gpu-live", "kvm-gpu-bad", SnapshotOptions{}); err == nil || !strings.Contains(err.Error(), "metal-bar4.shm") {
+		t.Fatalf("expected missing metal-bar4.shm error, got %v", err)
+	}
+
+	// Full live KVM GPU snapshot succeeds and records GPU metadata including GPUWorker.
+	writeBar4 = true
+	snap, err := rt.CreateSnapshot(context.Background(), "kvm-gpu-live", "kvm-gpu-ok", SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("CreateSnapshot(kvm live GPU): %v", err)
+	}
+	if !snap.GPU || snap.GPUMemoryMB != 512 || snap.GPUWorker != "/usr/local/bin/kido-vk-worker" || snap.GPUMode != "graphics" {
+		t.Fatalf("unexpected KVM GPU snapshot metadata: %+v", snap)
+	}
+	snapDir := rt.snapshotDir("kvm-gpu-ok")
+	for _, f := range []string{"ram.bin", "state.bin", "metal-state.kmst", "metal-bar4.shm", "disk.img"} {
+		if err := requireRegularFile(filepath.Join(snapDir, f)); err != nil {
+			t.Fatalf("expected KVM snapshot artifact %s: %v", f, err)
 		}
 	}
 }

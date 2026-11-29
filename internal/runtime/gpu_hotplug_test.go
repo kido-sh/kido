@@ -155,13 +155,13 @@ func TestGPUHotplugAttachListDetachAndDormantForkability(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Active GPU blocks snapshot/fork.
+	// 1. Active GPU on KVM is forkable via live GPU checkpoint when control.sock is present.
 	loaded, err := rt.load(ctr.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.checkForkable(loaded); err == nil || !strings.Contains(err.Error(), "--gpu") {
-		t.Fatalf("expected active GPU container to reject fork, got %v", err)
+	if err := rt.checkForkable(loaded); err != nil {
+		t.Fatalf("expected active GPU container on KVM to be forkable, got %v", err)
 	}
 
 	// 2. Rejects --lease-min below 5ms floor client-side.

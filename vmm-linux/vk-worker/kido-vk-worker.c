@@ -4,13 +4,11 @@
  */
 #define _GNU_SOURCE
 
-#include "../../vmm/kmtl_proto.h"
-#include "../../vmm/kmtl_shm.h"
-#include "msl2glsl.h"
-#include "vk_gfx_util.h"
-#ifdef KIDO_HAVE_AIR2
+#include "kmtl_proto.h"
+#include "kmtl_shm.h"
 #include "air2_bridge.h"
-#endif
+#include "vk_gfx_util.h"
+#include "vk_kmst.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,6 +42,8 @@ extern char **environ;
 #define KMTL_FRAME_GUEST_RPC 0u
 #define KMTL_FRAME_VMM_RESET 1u
 #define KMTL_FRAME_GUEST_RPC_PREFLUSHED 2u
+#define KMTL_FRAME_CHECKPOINT 3u
+#define KMTL_FRAME_RESTORE 4u
 #define KMTL_FLUSH_HELPERS 3u
 #define KMTL_FLUSH_PAR_MIN_BYTES (1u << 20)
 #define KMTL_MAX_CLIENTS 256u
@@ -98,10 +98,34 @@ typedef struct {
 } vk_client_t;
 
 typedef struct {
+  uint32_t ref_count;
+  uint32_t kind; /* KMST_LIB_SOURCE or KMST_LIB_DATA */
+  uint8_t sha256[KMST_SHA256_LEN];
+  uint8_t *payload;
+  size_t payload_len;
+} vk_lib_blob_t;
+
+typedef struct {
+  uint32_t ref_count;
+  uint8_t sha256[KMST_SHA256_LEN];
+  vk_lib_blob_t *lib_blob;
+  char name[KMTL_MAX_FN_NAME_LEN + 1u];
+  uint8_t *payload;
+  size_t payload_len;
+  uint32_t fn_type;
+  bool is_binary;
+  uint32_t binding_mask;
+  uint32_t readonly_mask;
+  uint32_t *spirv;
+  size_t spirv_bytes;
+} vk_fn_spec_t;
+
+typedef struct {
   bool active;
   bool pending_destroy;
   uint64_t handle;
   uint32_t client_id;
+  uint64_t resource_options;
   uint64_t shm_offset;
   uint64_t shm_len;
   uint64_t aligned_len;
@@ -127,10 +151,11 @@ typedef struct {
   size_t source_len;
   uint8_t *binary;
   size_t binary_len;
-  msl_macro_t *macros;
+  air2_msl_macro_t *macros;
   char **macro_keys;
   char **macro_vals;
   size_t num_macros;
+  vk_lib_blob_t *blob;
 } vk_library_t;
 
 typedef struct {
@@ -154,6 +179,7 @@ typedef struct {
   vk_func_const_t *consts;
   uint32_t num_consts;
   bool is_binary;
+  vk_fn_spec_t *spec;
 } vk_function_t;
 
 typedef struct {
@@ -174,11 +200,13 @@ typedef struct {
   uint32_t readonly_mask;
   kido_spv_info_t spv_info;
   uint32_t max_tg;
+  uint64_t pso_flags;
   bool is_binary;
   vk_func_const_t *consts;
   uint32_t num_consts;
   vk_pso_spec_t specs[KMTL_MAX_PSO_SPECS];
   uint32_t num_specs;
+  vk_fn_spec_t *fn_spec;
 } vk_pipeline_t;
 
 typedef struct {
@@ -195,6 +223,7 @@ typedef struct {
   uint32_t sample_count;
   VkImageLayout mip_layouts[16];
   uint64_t allocated_bytes;
+  struct kmtl_texture_desc create_desc;
 } vk_image_backing_t;
 
 typedef struct {
@@ -224,6 +253,7 @@ typedef struct {
   VkComponentMapping swizzle;
   bool is_view;
   bool can_linear_blit;
+  struct kmtl_texture_desc desc;
 } vk_texture_t;
 
 typedef struct {
@@ -233,6 +263,7 @@ typedef struct {
   uint32_t client_id;
   uint32_t inflight_refs;
   VkSampler sampler;
+  struct kmtl_sampler_desc desc;
 } vk_sampler_t;
 
 typedef struct {
@@ -245,6 +276,7 @@ typedef struct {
   bool stencil_test;
   VkStencilOpState front;
   VkStencilOpState back;
+  struct kmtl_depth_stencil_desc desc;
 } vk_depth_stencil_t;
 
 typedef struct {
@@ -295,6 +327,10 @@ typedef struct {
 
   vk_rpso_variant_t variants[KMTL_MAX_RPSO_VARIANTS];
   uint32_t num_variants;
+  vk_fn_spec_t *vtx_spec;
+  vk_fn_spec_t *frag_spec;
+  uint8_t *desc_payload;
+  size_t desc_len;
 } vk_render_pipeline_t;
 
 typedef struct {
@@ -390,10 +426,9 @@ typedef struct {
   uint64_t next_handle;
   char self_exe[4096];
   char glslang_path[4096];
-#ifdef KIDO_HAVE_AIR2
   int air_sb_fd;
   pid_t air_sb_pid;
-#endif
+  kido_air2_session_t air_sess;
 #if defined(__aarch64__)
   flush_pool_t flush_pool;
 #endif
@@ -558,6 +593,115 @@ static bool send_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint
   if (!write_full(fd, &resp, sizeof(resp))) return false;
   if (resp.extra_len > 0 && !write_full(fd, extra, resp.extra_len)) return false;
   return true;
+}
+
+static bool send_vmm_blob_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint32_t extra_len,
+                               uint32_t out_cap) {
+  if (out_cap > 0 && extra_len > out_cap) extra_len = out_cap;
+  if (extra_len > KMST_MAX_WORKER_BLOB) extra_len = KMST_MAX_WORKER_BLOB;
+  resp.extra_len = extra ? extra_len : 0;
+  if (!write_full(fd, &resp, sizeof(resp))) return false;
+  if (resp.extra_len > 0 && !write_full(fd, extra, resp.extra_len)) return false;
+  return true;
+}
+
+static vk_lib_blob_t *lib_blob_create(uint32_t kind, const uint8_t *payload, size_t payload_len) {
+  vk_lib_blob_t *b = calloc(1, sizeof(*b));
+  if (!b) return NULL;
+  if (payload_len > 0) {
+    b->payload = malloc(payload_len);
+    if (!b->payload) {
+      free(b);
+      return NULL;
+    }
+    memcpy(b->payload, payload, payload_len);
+  }
+  b->ref_count = 1u;
+  b->kind = kind;
+  b->payload_len = payload_len;
+  kmst_sha256_tagged(kind, b->payload, b->payload_len, b->sha256);
+  return b;
+}
+
+static vk_lib_blob_t *lib_blob_retain(vk_lib_blob_t *b) {
+  if (b) b->ref_count++;
+  return b;
+}
+
+static void lib_blob_release(vk_lib_blob_t *b) {
+  if (!b) return;
+  if (b->ref_count > 1u) {
+    b->ref_count--;
+    return;
+  }
+  free(b->payload);
+  free(b);
+}
+
+static vk_fn_spec_t *fn_spec_create(vk_lib_blob_t *lib_blob,
+                                    const char *name,
+                                    const uint8_t *payload,
+                                    size_t payload_len,
+                                    uint32_t fn_type,
+                                    bool is_binary,
+                                    uint32_t binding_mask,
+                                    uint32_t readonly_mask,
+                                    const uint32_t *spirv,
+                                    size_t spirv_bytes) {
+  vk_fn_spec_t *s = calloc(1, sizeof(*s));
+  if (!s) return NULL;
+  if (payload_len > 0) {
+    s->payload = malloc(payload_len);
+    if (!s->payload) {
+      free(s);
+      return NULL;
+    }
+    memcpy(s->payload, payload, payload_len);
+  }
+  if (spirv && spirv_bytes > 0) {
+    s->spirv = malloc(spirv_bytes);
+    if (!s->spirv) {
+      free(s->payload);
+      free(s);
+      return NULL;
+    }
+    memcpy(s->spirv, spirv, spirv_bytes);
+  }
+  s->ref_count = 1u;
+  s->lib_blob = lib_blob_retain(lib_blob);
+  snprintf(s->name, sizeof(s->name), "%s", name ? name : "");
+  s->payload_len = payload_len;
+  s->fn_type = fn_type;
+  s->is_binary = is_binary;
+  s->binding_mask = binding_mask;
+  s->readonly_mask = readonly_mask;
+  s->spirv_bytes = spirv_bytes;
+  kmst_sha256_ctx_t ctx;
+  uint32_t tag = 0x10u;
+  uint8_t zero_h[KMST_SHA256_LEN] = {0};
+  kmst_sha256_init(&ctx);
+  kmst_sha256_update(&ctx, &tag, sizeof(tag));
+  kmst_sha256_update(&ctx, lib_blob ? lib_blob->sha256 : zero_h, KMST_SHA256_LEN);
+  if (s->payload && s->payload_len > 0) kmst_sha256_update(&ctx, s->payload, s->payload_len);
+  kmst_sha256_final(&ctx, s->sha256);
+  return s;
+}
+
+static vk_fn_spec_t *fn_spec_retain(vk_fn_spec_t *s) {
+  if (s) s->ref_count++;
+  return s;
+}
+
+static void fn_spec_release(vk_fn_spec_t *s) {
+  if (!s) return;
+  if (s->ref_count > 1u) {
+    s->ref_count--;
+    return;
+  }
+  lib_blob_release(s->lib_blob);
+  free(s->payload);
+  free(s->spirv);
+  free(s);
 }
 
 static bool send_err(int fd, int32_t status, const char *msg, uint32_t out_cap) {
@@ -1515,6 +1659,7 @@ static void destroy_library_slot(worker_t *w, vk_library_t *l) {
   free(l->macro_keys);
   free(l->macro_vals);
   free(l->macros);
+  lib_blob_release(l->blob);
   memset(l, 0, sizeof(*l));
 }
 
@@ -1524,6 +1669,7 @@ static void destroy_function_slot(worker_t *w, vk_function_t *f) {
   else w->total_fn_spirv_bytes = 0;
   free(f->spirv);
   free(f->consts);
+  fn_spec_release(f->spec);
   memset(f, 0, sizeof(*f));
 }
 
@@ -1536,6 +1682,7 @@ static void destroy_pipeline_slot_now(worker_t *w, vk_pipeline_t *p) {
   if (p->ds_layout) vkDestroyDescriptorSetLayout(w->device, p->ds_layout, NULL);
   if (p->shader) vkDestroyShaderModule(w->device, p->shader, NULL);
   free(p->consts);
+  fn_spec_release(p->fn_spec);
   memset(p, 0, sizeof(*p));
 }
 
@@ -1617,6 +1764,9 @@ static void destroy_render_pipeline_slot_now(worker_t *w, vk_render_pipeline_t *
   if (rp->frag_shader) vkDestroyShaderModule(w->device, rp->frag_shader, NULL);
   free(rp->vtx_consts);
   free(rp->frag_consts);
+  fn_spec_release(rp->vtx_spec);
+  fn_spec_release(rp->frag_spec);
+  free(rp->desc_payload);
   memset(rp, 0, sizeof(*rp));
 }
 
@@ -2248,6 +2398,8 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
   int dfd = -1;
+  uint8_t *saved_shm = NULL;
+  bool touched_shm = false;
   if (try_alloc_dmabuf_vk_buffer(w, 0, probe_bytes, probe_shm_dmabuf, &buf, &mem, &dfd, NULL)) {
     w->buf_tier = KMTL_BUF_TIER_DMABUF;
     probe_shm = probe_shm_dmabuf;
@@ -2280,6 +2432,15 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   if (!fw_coh && !(env && strcmp(env, "1") == 0)) {
     goto cleanup;
   }
+
+  /* Save original SHM bytes before writing probe patterns so pre-populated restored BAR4
+     SHM (e.g. live GPU checkpoint/fork) is preserved byte-for-byte. */
+  saved_shm = malloc((size_t)probe_bytes);
+  if (!saved_shm) {
+    goto cleanup;
+  }
+  memcpy(saved_shm, w->shm_base, (size_t)probe_bytes);
+  touched_shm = true;
 
   /* Live 4-round L1-hot GPU coherency self-test: ZERO dc civac, only Outer Shareable dmb osh.
      src (32 KiB) and dst (32 KiB) both stay dirty+hot in L1 D-cache; a non-coherent GPU
@@ -2346,6 +2507,7 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   }
 
   if (gpu_wedged) {
+    free(saved_shm);
     return false;
   }
   vkResetCommandBuffer(cb, 0);
@@ -2370,10 +2532,13 @@ cleanup:
   vkDestroyBuffer(w->device, buf, NULL);
   vkFreeMemory(w->device, mem, NULL);
   if (dfd >= 0) close(dfd);
-  memset(w->shm_base, 0, (size_t)probe_shm);
+  if (touched_shm && saved_shm) {
+    memcpy(w->shm_base, saved_shm, (size_t)probe_bytes);
 #if defined(__aarch64__)
-  if (!w->dma_coherent) arm64_clean_inv_dcache_poc(w->shm_base, (size_t)probe_shm);
+    if (!w->dma_coherent) arm64_clean_inv_dcache_poc(w->shm_base, (size_t)probe_shm);
 #endif
+  }
+  free(saved_shm);
   return true;
 }
 
@@ -2459,7 +2624,6 @@ static void close_fds_from(int min_fd) {
   }
 }
 
-#ifdef KIDO_HAVE_AIR2
 static void resolve_self_exe(char *out, size_t out_cap) {
   out[0] = '\0';
   ssize_t n = readlink("/proc/self/exe", out, out_cap - 1);
@@ -2732,7 +2896,25 @@ static int run_air_sandbox(int fd) {
   close(fd);
   return 0;
 }
-#endif
+
+static bool build_worker_air2_caps(const worker_t *w, air2_target_caps_t *out_caps) {
+  kido_air2_hw_info_t hw = {
+      .has_float16 = w->has_fp16,
+      .has_bfloat16 = w->has_bf16,
+      .has_int16 = w->has_int16,
+      .has_int8 = w->has_int8,
+      .has_storage_16bit = w->has_storage_16bit,
+      .has_storage_8bit = w->has_storage_8bit,
+      .has_int64 = w->has_int64,
+      .has_coop_matrix_fp16_8x8 = w->has_coop_matrix_fp16_8x8,
+      .has_coop_matrix_fp32_8x8 = w->has_coop_matrix_fp32_8x8,
+      .max_workgroup_memory = w->props.limits.maxComputeSharedMemorySize,
+      .subgroup_ops = w->subgroup_ops,
+      .subgroup_size = w->subgroup_size,
+      .ssbo_offset_align = (uint32_t)w->staging_align,
+  };
+  return kido_air2_build_caps(&hw, out_caps);
+}
 
 static bool make_vk_temp_dir(char *out, size_t out_cap) {
   const char *base = getenv("TMPDIR");
@@ -2958,7 +3140,7 @@ static VkPipeline get_or_create_vk_pipeline(worker_t *w,
   uint32_t off = 0;
   uint32_t dims[3] = {tx, ty, tz};
   for (uint32_t d = 0; d < 3; d++) {
-    entries[d].constantID = MSL_LOCAL_SIZE_ID_X + d;
+    entries[d].constantID = AIR2_LOCAL_SIZE_ID_BASE + d;
     entries[d].offset = off;
     entries[d].size = 4;
     memcpy(sdata + off, &dims[d], 4);
@@ -7259,6 +7441,7 @@ static bool handle_create_texture(worker_t *w,
     bk->array_layers = total_slices;
     bk->sample_count = sample_count;
     bk->allocated_bytes = mr.size;
+    bk->create_desc = td;
     for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
   }
 
@@ -7364,6 +7547,7 @@ static bool handle_create_texture(worker_t *w,
   t->swizzle = swizzle;
   t->is_view = is_view;
   t->can_linear_blit = can_linear_blit;
+  t->desc = td;
 
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
@@ -7670,6 +7854,7 @@ static bool handle_create_sampler(worker_t *w,
   s->handle = handle;
   s->client_id = req->client_id;
   s->sampler = samp;
+  s->desc = sd;
 
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
@@ -7766,6 +7951,7 @@ static bool handle_create_depth_stencil(worker_t *w,
   d->stencil_test = (dsd.has_front_stencil != 0u) || (dsd.has_back_stencil != 0u);
   d->front = front;
   d->back = back;
+  d->desc = dsd;
 
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
@@ -8081,6 +8267,13 @@ static bool handle_create_render_pipeline(worker_t *w,
   tmp.active = true;
   tmp.handle = handle;
   tmp.client_id = req->client_id;
+  tmp.vtx_spec = fn_spec_retain(vtx_fn->spec);
+  tmp.frag_spec = frag_fn ? fn_spec_retain(frag_fn->spec) : NULL;
+  tmp.desc_payload = malloc(in_len);
+  if (tmp.desc_payload) {
+    memcpy(tmp.desc_payload, in_payload, in_len);
+    tmp.desc_len = in_len;
+  }
   w->render_pipelines[idx] = tmp;
 
   struct kmtl_resp_hdr resp = {0};
@@ -8107,6 +8300,8 @@ static bool handle_destroy_render_pipeline(worker_t *w, const struct kmtl_req_hd
   return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
 }
 
+#include "vk_checkpoint_impl.h"
+
 static bool handle_rpc(worker_t *w,
                        uint8_t frame_kind,
                        const struct kmtl_req_hdr *req,
@@ -8120,6 +8315,12 @@ static bool handle_rpc(worker_t *w,
     }
     struct kmtl_resp_hdr resp = {0};
     return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
+  }
+  if (frame_kind == KMTL_FRAME_CHECKPOINT) {
+    return handle_vmm_checkpoint(w, req, out_cap);
+  }
+  if (frame_kind == KMTL_FRAME_RESTORE) {
+    return handle_vmm_restore(w, req, in_payload, in_len, out_cap);
   }
   if (frame_kind != KMTL_FRAME_GUEST_RPC && frame_kind != KMTL_FRAME_GUEST_RPC_PREFLUSHED) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "unknown frame kind", out_cap);
@@ -8152,13 +8353,12 @@ static bool handle_rpc(worker_t *w,
     info.max_threads_per_threadgroup[2] = w->props.limits.maxComputeWorkGroupSize[2];
     info.max_threadgroup_memory_length = w->props.limits.maxComputeSharedMemorySize;
     info.host_page_size = w->host_page_size;
+    bool has_air2 = kido_air2_available();
     info.flags = KMTL_FEAT_UNIFIED_MEMORY
-#ifdef KIDO_HAVE_AIR2
-                 | KMTL_FEAT_NATIVE_METALLIB
-                 | ((w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8)
+                 | (has_air2 ? KMTL_FEAT_NATIVE_METALLIB : 0u)
+                 | ((has_air2 && (w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8))
                         ? KMTL_FEAT_SIMDGROUP_MATRIX
                         : 0u)
-#endif
                  | (w->has_bf16 ? KMTL_FEAT_BFLOAT16 : 0u)
                  | (w->vmm_dma_coherent ? KMTL_FEAT_DMA_COHERENT : 0u)
                  | (w->has_graphics ? KMTL_FEAT_GRAPHICS : 0u)
@@ -8405,6 +8605,7 @@ static bool handle_rpc(worker_t *w,
     slot->pending_destroy = false;
     slot->handle = handle;
     slot->client_id = req->client_id;
+    slot->resource_options = req->arg1;
     slot->shm_offset = shm_off;
     slot->shm_len = shm_len;
     slot->aligned_len = aligned_len;
@@ -8463,7 +8664,7 @@ static bool handle_rpc(worker_t *w,
     src[co.source_len] = '\0';
     pos += co.source_len;
 
-    msl_macro_t *macros = NULL;
+    air2_msl_macro_t *macros = NULL;
     char **mkeys = NULL;
     char **mvals = NULL;
     if (co.num_macros > 0) {
@@ -8529,13 +8730,18 @@ static bool handle_rpc(worker_t *w,
     lib->macro_keys = mkeys;
     lib->macro_vals = mvals;
     lib->num_macros = co.num_macros;
+    lib->blob = lib_blob_create(KMST_LIB_SOURCE, in_payload, in_len);
     w->total_lib_source_bytes += co.source_len;
 
     size_t max_names = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? (size_t)out_cap : (size_t)KMTL_MAX_OUT_PAYLOAD;
-    size_t need_names = msl_extract_function_names(src, co.source_len, w->has_graphics, NULL, 0);
-    size_t names_cap = (need_names < max_names) ? need_names : max_names;
-    char *names_buf = names_cap > 0 ? malloc(names_cap) : NULL;
-    size_t names_len = names_buf ? msl_extract_function_names(src, co.source_len, w->has_graphics, names_buf, names_cap) : 0;
+    char *names_buf = NULL;
+    size_t names_len = 0;
+    char perr[512] = {0};
+    if (kido_air2_available()) {
+      /* Preserve empty-name success on comments-only or non-matching MSL source. */
+      (void)kido_air2_inspect_msl_names(src, co.source_len, w->has_graphics, &names_buf, &names_len,
+                                        max_names, perr, sizeof(perr));
+    }
 
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
@@ -8553,7 +8759,9 @@ static bool handle_rpc(worker_t *w,
   }
 
   case KMTL_OP_CREATE_LIBRARY_DATA: {
-#ifdef KIDO_HAVE_AIR2
+    if (!kido_air2_available()) {
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "Vulkan backend missing libair2 support", out_cap);
+    }
     if (!has_client(w, req->client_id)) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
     if (count_client_libraries(w, req->client_id) >= KMTL_MAX_LIBS_PER_CLIENT) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "library limit reached", out_cap);
@@ -8605,6 +8813,7 @@ static bool handle_rpc(worker_t *w,
     lib->is_binary = true;
     lib->binary = bin_copy;
     lib->binary_len = in_len;
+    lib->blob = lib_blob_create(KMST_LIB_DATA, in_payload, in_len);
     w->total_lib_binary_bytes += in_len;
 
     struct kmtl_resp_hdr resp = {0};
@@ -8613,9 +8822,6 @@ static bool handle_rpc(worker_t *w,
     bool ok = send_resp(w->sock_fd, resp, names_buf, (uint32_t)names_len, out_cap);
     free(names_buf);
     return ok;
-#else
-    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "Vulkan backend built without AIR metallib support", out_cap);
-#endif
   }
 
   case KMTL_OP_DESTROY_LIBRARY: {
@@ -8691,7 +8897,10 @@ static bool handle_rpc(worker_t *w,
     char err[1024] = {0};
 
     if (lib->is_binary) {
-#ifdef KIDO_HAVE_AIR2
+      if (!kido_air2_available()) {
+        free(consts);
+        return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "binary metallib requires libair2", out_cap);
+      }
       uint32_t lib_fn_type = KMTL_FN_TYPE_UNKNOWN;
       if (kido_air2_find_metallib_fn_type(lib->binary, lib->binary_len, fn_name, &lib_fn_type, err, sizeof(err))) {
         if (!w->has_graphics && lib_fn_type != KMTL_FN_TYPE_KERNEL) {
@@ -8700,23 +8909,8 @@ static bool handle_rpc(worker_t *w,
         }
         fn_type = lib_fn_type;
       }
-      kido_air2_hw_info_t hw = {
-          .has_float16 = w->has_fp16,
-          .has_bfloat16 = w->has_bf16,
-          .has_int16 = w->has_int16,
-          .has_int8 = w->has_int8,
-          .has_storage_16bit = w->has_storage_16bit,
-          .has_storage_8bit = w->has_storage_8bit,
-          .has_int64 = w->has_int64,
-          .has_coop_matrix_fp16_8x8 = w->has_coop_matrix_fp16_8x8,
-          .has_coop_matrix_fp32_8x8 = w->has_coop_matrix_fp32_8x8,
-          .max_workgroup_memory = w->props.limits.maxComputeSharedMemorySize,
-          .subgroup_ops = w->subgroup_ops,
-          .subgroup_size = w->subgroup_size,
-          .ssbo_offset_align = (uint32_t)w->staging_align,
-      };
       air2_target_caps_t caps;
-      if (!kido_air2_build_caps(&hw, &caps)) {
+      if (!build_worker_air2_caps(w, &caps)) {
         free(consts);
         return send_err(w->sock_fd, KMTL_ERR_COMPILE, "failed to initialize air2 target capabilities", out_cap);
       }
@@ -8730,31 +8924,37 @@ static bool handle_rpc(worker_t *w,
       spirv_bytes = ar.bytes;
       binding_mask = ar.binding_mask;
       readonly_mask = ar.readonly_mask;
-#else
-      free(consts);
-      return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "binary metallib not enabled", out_cap);
-#endif
     } else {
-      msl_translate_result_t tr;
-      if (!msl_translate_function_ex(lib->source, lib->source_len, lib->macros, lib->num_macros, fn_name,
-                                     w->has_graphics, w->props.limits.maxComputeSharedMemorySize, &tr, err,
-                                     sizeof(err))) {
+      if (!kido_air2_available()) {
         free(consts);
-        return send_err(w->sock_fd, KMTL_ERR_COMPILE, err, out_cap);
+        return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "MSL compilation requires libair2", out_cap);
       }
-      fn_type = (uint32_t)tr.stage;
-      if (!compile_glsl_to_spirv(w->glslang_path, tr.glsl, tr.glsl_len, fn_type, &spirv, &spirv_bytes, err, sizeof(err))) {
+      air2_target_caps_t caps;
+      if (!build_worker_air2_caps(w, &caps)) {
+        free(consts);
+        return send_err(w->sock_fd, KMTL_ERR_COMPILE, "failed to initialize air2 target capabilities", out_cap);
+      }
+      kido_air2_glsl_t tr;
+      if (!kido_air2_compile_msl_glsl(&w->air_sess, lib->source, lib->source_len, lib->macros,
+                                      lib->num_macros, fn_name, w->has_graphics, &caps, &tr, err,
+                                      sizeof(err))) {
+        free(consts);
+        int32_t code = (strstr(err, "disabled on compute-only") != NULL) ? KMTL_ERR_UNSUPP : KMTL_ERR_COMPILE;
+        return send_err(w->sock_fd, code, err, out_cap);
+      }
+      fn_type = tr.mtl_fn_type ? tr.mtl_fn_type : KMTL_FN_TYPE_KERNEL;
+      if (!compile_glsl_to_spirv(w->glslang_path, tr.glsl, tr.bytes, fn_type, &spirv, &spirv_bytes, err, sizeof(err))) {
         fprintf(stderr, "kido-vk-worker: GLSL compile error for %s: %.512s\n", fn_name, err);
         if (getenv("KIDO_VK_DEBUG_SHADER") != NULL) {
           fprintf(stderr, "--- GLSL ---\n%.4096s\n", tr.glsl);
         }
-        free(tr.glsl);
+        kido_air2_glsl_free(&tr);
         free(consts);
         return send_err(w->sock_fd, KMTL_ERR_COMPILE, err, out_cap);
       }
-      free(tr.glsl);
       binding_mask = tr.binding_mask;
       readonly_mask = tr.readonly_mask;
+      kido_air2_glsl_free(&tr);
     }
 
     kido_spv_info_t spv_info;
@@ -8812,6 +9012,8 @@ static bool handle_rpc(worker_t *w,
     fn->consts = consts;
     fn->num_consts = fr.num_constants;
     fn->is_binary = lib->is_binary;
+    fn->spec = fn_spec_create(lib->blob, fn_name, in_payload, in_len, fn_type, lib->is_binary,
+                              binding_mask, readonly_mask, spirv, spirv_bytes);
     w->total_fn_spirv_bytes += spirv_bytes;
 
     struct kmtl_resp_hdr resp = {0};
@@ -8963,10 +9165,12 @@ static bool handle_rpc(worker_t *w,
     p->readonly_mask = fn->readonly_mask;
     p->spv_info = fn->spv_info;
     p->max_tg = max_tg;
+    p->pso_flags = req->arg1;
     p->is_binary = fn->is_binary;
     p->consts = consts_copy;
     p->num_consts = fn->num_consts;
     p->num_specs = 0;
+    p->fn_spec = fn_spec_retain(fn->spec);
 
     uint32_t eff_sg = (fn->is_binary && w->subgroup_size == 16u) ? 32u : w->subgroup_size;
     struct kmtl_resp_hdr resp = {0};
@@ -9233,22 +9437,41 @@ static int run_selftest(void) {
       "                 device float *c [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n"
       "  c[id] = a[id] + b[id];\n"
       "}\n";
-  msl_translate_result_t tr;
+  kido_air2_glsl_t tr;
   char err[512];
-  if (!msl_translate_kernel(msl, strlen(msl), NULL, 0, "vadd", &tr, err, sizeof(err))) {
+  if (!kido_air2_available()) {
+    fprintf(stderr, "selftest: libair2 is unavailable\n");
+    return 1;
+  }
+  air2_target_caps_t caps;
+  if (!build_worker_air2_caps(&w, &caps)) {
+    fprintf(stderr, "selftest: air2 caps init failed\n");
+    return 1;
+  }
+  kido_air2_session_t sess;
+  if (!kido_air2_session_init(&sess)) {
+    fprintf(stderr, "selftest: air2 session init failed\n");
+    return 1;
+  }
+  if (!kido_air2_compile_msl_glsl(&sess, msl, strlen(msl), NULL, 0, "vadd", false, &caps, &tr,
+                                  err, sizeof(err))) {
     fprintf(stderr, "selftest translate failed: %s\n", err);
+    kido_air2_session_destroy(&sess);
     return 1;
   }
   uint32_t *spv = NULL;
   size_t spv_len = 0;
   resolve_executable_in_path("glslangValidator", w.glslang_path, sizeof(w.glslang_path));
-  if (!compile_glsl_to_spirv(w.glslang_path, tr.glsl, tr.glsl_len, KMTL_FN_TYPE_KERNEL, &spv, &spv_len, err, sizeof(err))) {
+  if (!compile_glsl_to_spirv(w.glslang_path, tr.glsl, tr.bytes, KMTL_FN_TYPE_KERNEL, &spv, &spv_len, err, sizeof(err))) {
     fprintf(stderr, "selftest spirv failed: %s\n", err);
+    kido_air2_glsl_free(&tr);
+    kido_air2_session_destroy(&sess);
     return 1;
   }
-  printf("selftest: MSL -> GLSL -> SPIR-V compiled (%zu bytes)\n", spv_len);
+  printf("selftest: MSL -> air2 GLSL -> SPIR-V compiled (%zu bytes)\n", spv_len);
   free(spv);
-  free(tr.glsl);
+  kido_air2_glsl_free(&tr);
+  kido_air2_session_destroy(&sess);
   vk_destroy_device_objects(&w);
   munmap(w.shm_base, w.shm_size);
   close(w.shm_fd);
@@ -9343,7 +9566,6 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
-#ifdef KIDO_HAVE_AIR2
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--air-sandbox") == 0) {
       int sb_fd = -1;
@@ -9353,7 +9575,6 @@ int main(int argc, char **argv) {
       return run_air_sandbox(sb_fd);
     }
   }
-#endif
 
   int sock_fd = -1;
   int shm_fd = -1;
@@ -9388,17 +9609,14 @@ int main(int argc, char **argv) {
   w.sock_fd = sock_fd;
   w.shm_fd = shm_fd;
   w.udmabuf_fd = -1;
-#ifdef KIDO_HAVE_AIR2
   w.air_sb_fd = -1;
   w.air_sb_pid = -1;
-#endif
+  (void)kido_air2_session_init(&w.air_sess);
   w.shm_size = shm_bytes;
   w.host_page_size = (uint32_t)getpagesize();
   if (w.host_page_size < KMTL_DARWIN_PAGE_SIZE) w.host_page_size = KMTL_DARWIN_PAGE_SIZE;
   w.next_handle = 1;
-#ifdef KIDO_HAVE_AIR2
   resolve_self_exe(w.self_exe, sizeof(w.self_exe));
-#endif
   resolve_executable_in_path("glslangValidator", w.glslang_path, sizeof(w.glslang_path));
 
   w.shm_base = mmap_aligned_shm(shm_fd, shm_bytes, 65536u);
@@ -9424,7 +9642,8 @@ int main(int argc, char **argv) {
     memcpy(&req, frame_hdr + 1, sizeof(req));
     memcpy(&in_len, frame_hdr + 1 + sizeof(req), 4);
     memcpy(&out_cap, frame_hdr + 1 + sizeof(req) + 4, 4);
-    if (in_len > KMTL_MAX_IN_PAYLOAD) {
+    uint32_t max_in = (frame_kind == KMTL_FRAME_RESTORE) ? KMST_MAX_WORKER_BLOB : KMTL_MAX_IN_PAYLOAD;
+    if (in_len > max_in) {
       fprintf(stderr, "kido-vk-worker: oversized in_len %u\n", in_len);
       break;
     }
@@ -9442,9 +9661,8 @@ int main(int argc, char **argv) {
   }
 
   bool clean_reset = reset_all(&w);
-#ifdef KIDO_HAVE_AIR2
   air_sandbox_kill(&w);
-#endif
+  kido_air2_session_destroy(&w.air_sess);
 #if defined(__aarch64__)
   flush_pool_destroy(&w);
 #endif

@@ -1612,15 +1612,6 @@ impl KvmVm {
             if !snap_ctx.allow_snapshot {
                 return Err("cannot snapshot VM with live virtio-fs shares".to_string());
             }
-            if let Some(ref metal) = snap_ctx.metal {
-                if !metal.is_dormant() {
-                    return Err(
-                        "cannot snapshot VM with active GPU attached (detach all GPUs first)"
-                            .to_string(),
-                    );
-                }
-                metal.drain_prewarmed_pool();
-            }
             if !is_paused {
                 return Err("VM must be paused before snapshot".to_string());
             }
@@ -1628,6 +1619,10 @@ impl KvmVm {
                 return Err("VM is shutting down".to_string());
             }
             let dir = validate_snapshot_dir(dir_str)?;
+            if let Some(ref metal) = snap_ctx.metal {
+                metal.drain_prewarmed_pool();
+                metal.quiesce_for_snapshot()?;
+            }
             let expected_alive = *alive.0.lock().unwrap();
             if expected_alive != num_vcpus {
                 return Err(format!(
@@ -1697,6 +1692,15 @@ impl KvmVm {
                 }
             }
 
+            if let Some(ref metal) = snap_ctx.metal {
+                if let Err(e) = metal.checkpoint_to_dir(&dir) {
+                    let _ = std::fs::remove_file(&ram_path);
+                    let _ = std::fs::remove_file(&hotset_path);
+                    let _ = std::fs::remove_file(dir.join("disk.cow"));
+                    return Err(format!("checkpoint live GPU state: {e}"));
+                }
+            }
+
             let vm_snap = VmSnapshot {
                 meta: SnapshotMeta {
                     arch_id: ARCH_AARCH64,
@@ -1720,6 +1724,8 @@ impl KvmVm {
                 let _ = std::fs::remove_file(&ram_path);
                 let _ = std::fs::remove_file(&hotset_path);
                 let _ = std::fs::remove_file(dir.join("disk.cow"));
+                let _ = std::fs::remove_file(dir.join(crate::virtio::metal::KMST_FILE_NAME));
+                let _ = std::fs::remove_file(dir.join(crate::virtio::metal::KMST_BAR4_FILE_NAME));
                 return Err(e);
             }
             Ok(())

@@ -209,7 +209,7 @@ func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
 		Hugepages:     true,
 		Isolation:     IsolationStrict,
 	}
-	args := kvmRestoreArgs(info, "/var/lib/kido/snapshots/warm", "02:dc:72:a1:b2:c3", 41234, []int{4, 5, 6, 7}, nil, false, 3)
+	args := kvmRestoreArgs(info, "/var/lib/kido/snapshots/warm", "02:dc:72:a1:b2:c3", 41234, []int{4, 5, 6, 7}, nil, false, false, 3)
 	for _, want := range []string{
 		"--restore", "/var/lib/kido/snapshots/warm",
 		"--disk-mode", "ephemeral",
@@ -235,7 +235,7 @@ func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
 		DiskMode:  DiskModePersistent,
 		Isolation: IsolationStandard,
 	}
-	pArgs := kvmRestoreArgs(persistInfo, "/var/lib/kido/snapshots/warm", "02:dc:72:a1:b2:c3", 41235, nil, nil, true, 3)
+	pArgs := kvmRestoreArgs(persistInfo, "/var/lib/kido/snapshots/warm", "02:dc:72:a1:b2:c3", 41235, nil, nil, true, false, 3)
 	for _, want := range []string{"--restore", "/var/lib/kido/snapshots/warm", "--disk-mode", "persistent", "--disk-base", "base.img", "--disk", "disk.cow", "--ready-fd", "3"} {
 		if !slices.Contains(pArgs, want) {
 			t.Errorf("kvmRestoreArgs(persistent cow) missing %q in %v", want, pArgs)
@@ -246,5 +246,32 @@ func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
 	}
 	if slices.Contains(pArgs, "--isolation") {
 		t.Errorf("kvmRestoreArgs should omit default standard isolation: %v", pArgs)
+	}
+	if slices.Contains(pArgs, "--gpu") {
+		t.Errorf("kvmRestoreArgs(hasGPU=false) should omit --gpu: %v", pArgs)
+	}
+
+	gpuInfo := &Info{
+		ID:          "a1b2c3d4e5f6",
+		CPUs:        4,
+		MemoryMB:    1024,
+		GPU:         true,
+		GPUMemoryMB: 256,
+		GPUWorker:   "/opt/kido/kido-vk-worker",
+		GPUMode:     "graphics",
+		DiskMode:    DiskModePersistent,
+		Isolation:   IsolationStandard,
+	}
+	gArgs := kvmRestoreArgs(gpuInfo, "/var/lib/kido/snapshots/gpu-live", "02:dc:72:a1:b2:c3", 41236, nil, nil, true, true, 3)
+	for _, want := range []string{
+		"--restore", "/var/lib/kido/snapshots/gpu-live",
+		"--gpu",
+		"--gpu-memory", "256",
+		"--gpu-worker", "/opt/kido/kido-vk-worker",
+		"--gpu-mode", "graphics",
+	} {
+		if !slices.Contains(gArgs, want) {
+			t.Errorf("kvmRestoreArgs(hasGPU=true) missing %q in %v", want, gArgs)
+		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kido-sh/kido/internal/proto"
+	"github.com/kido-sh/kido/internal/upgrade"
 	"golang.org/x/sys/unix"
 )
 
@@ -80,7 +81,7 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
 	return cloneFile(src, filepath.Join(dstDir, "disk.img"))
 }
 
-func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []int, extraDisks []SnapshotDisk, cow bool, readyFD int) []string {
+func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []int, extraDisks []SnapshotDisk, cow bool, hasGPU bool, readyFD int) []string {
 	args := []string{"--restore", snapDir}
 	if info.DiskMode == DiskModeEphemeral {
 		args = append(args, "--disk-mode", DiskModeEphemeral, "--disk-base", info.DiskBase)
@@ -126,6 +127,9 @@ func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []in
 	if info.Isolation != "" && info.Isolation != IsolationStandard {
 		args = append(args, "--isolation", info.Isolation)
 	}
+	if hasGPU {
+		args = appendKVMGPUArgs(args, info)
+	}
 	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, kvmGuestIP, p.GuestPort))
@@ -170,6 +174,27 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	if err := requireRegularFile(filepath.Join(snapDir, "state.bin")); err != nil {
 		return fmt.Errorf("snapshot state.bin: %w", err)
 	}
+	hasGPUCheckpoint := false
+	if _, serr := os.Lstat(filepath.Join(snapDir, "metal-state.kmst")); serr == nil {
+		if err := requireRegularFile(filepath.Join(snapDir, "metal-state.kmst")); err != nil {
+			return fmt.Errorf("snapshot metal-state.kmst: %w", err)
+		}
+		if err := requireRegularFile(filepath.Join(snapDir, "metal-bar4.shm")); err != nil {
+			return fmt.Errorf("snapshot metal-bar4.shm: %w", err)
+		}
+		hasGPUCheckpoint = true
+		info.GPU = true
+		if explicitMetalWorker(info) == "" && !hasMetalWorkerManifest() && VKWorkerPath() == "" && canAutoDownloadVKWorker() {
+			if _, err := upgrade.EnsureVKWorker(ctx, upgrade.WorkerOptions{
+				Version: Version,
+				Log:     os.Stderr,
+			}); err != nil {
+				return fmt.Errorf("download kido-vk-worker %s: %w", Version, err)
+			}
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return fmt.Errorf("snapshot metal-state.kmst: %w", serr)
+	}
 
 	agentPort, err := freePort("127.0.0.1", "tcp")
 	if err != nil {
@@ -207,8 +232,9 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	)
 
 	// Mode B (Default): claim a pre-warmed one-shot empty hardware slot from kido-d.
+	// Live GPU checkpoints bypass the dormant slotpool and restore directly via Mode A.
 	claimedViaDaemon := false
-	if !opts.NoDaemon {
+	if !opts.NoDaemon && !hasGPUCheckpoint {
 		ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
 		diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
 		claimReq := SlotClaimRPC{
@@ -271,7 +297,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 			return fmt.Errorf("create readiness pipe: %w", err)
 		}
 
-		args := kvmRestoreArgs(info, snapDir, forkMAC, agentPort, plan.PinCPUs, info.ExtraDisks, cow, 3)
+		args := kvmRestoreArgs(info, snapDir, forkMAC, agentPort, plan.PinCPUs, info.ExtraDisks, cow, hasGPUCheckpoint, 3)
 		cmd := exec.Command(vmm, args...)
 		cmd.Dir = dir
 		cmd.Stdout = vlog

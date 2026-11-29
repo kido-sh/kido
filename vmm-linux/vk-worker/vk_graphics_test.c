@@ -9,9 +9,8 @@
  * Vulkan validation errors.
  */
 #define _GNU_SOURCE
-#include "msl2glsl.h"
 #include "vk_gfx_util.h"
-#include "../../vmm/kmtl_proto.h"
+#include "kmtl_proto.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -161,7 +160,10 @@ static bool write_all(int fd, const void *buf, size_t n) {
   return true;
 }
 
-static void spawn_worker(test_worker_t *tw, bool compute_only) {
+static void spawn_worker_with_shm(test_worker_t *tw,
+                                  bool compute_only,
+                                  const void *init_shm,
+                                  size_t init_len) {
   memset(tw, 0, sizeof(*tw));
   tw->shm_size = 64u * 1024u * 1024u;
   tw->shm_fd = memfd_create("kido-vk-test-shm", 0);
@@ -169,6 +171,10 @@ static void spawn_worker(test_worker_t *tw, bool compute_only) {
   assert(ftruncate(tw->shm_fd, (off_t)tw->shm_size) == 0);
   tw->shm = mmap(NULL, tw->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, tw->shm_fd, 0);
   assert(tw->shm != MAP_FAILED);
+  if (init_shm && init_len > 0) {
+    assert(init_len <= tw->shm_size);
+    memcpy(tw->shm, init_shm, init_len);
+  }
 
   int sv[2];
   assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -200,9 +206,16 @@ static void spawn_worker(test_worker_t *tw, bool compute_only) {
   }
   close(sv[1]);
   close(err_pipe[1]);
+  fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+  fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+  fcntl(tw->shm_fd, F_SETFD, FD_CLOEXEC);
   tw->pid = pid;
   tw->sock_fd = sv[0];
   tw->err_fd = err_pipe[0];
+}
+
+static void spawn_worker(test_worker_t *tw, bool compute_only) {
+  spawn_worker_with_shm(tw, compute_only, NULL, 0);
 }
 
 static void shutdown_worker_check_validation(test_worker_t *tw, const char *label) {
@@ -1208,11 +1221,264 @@ static void test_e2e_compute_only_gating(void) {
   shutdown_worker_check_validation(&tw, "compute-only-gating");
 }
 
+static struct kmtl_resp_hdr vmm_frame_call(test_worker_t *tw,
+                                           uint8_t frame_kind,
+                                           uint64_t arg0,
+                                           uint64_t arg1,
+                                           const void *in_data,
+                                           uint32_t in_len,
+                                           uint8_t **out_blob,
+                                           uint32_t *out_len) {
+  struct kmtl_req_hdr req = {0};
+  req.magic = KMTL_MAGIC;
+  req.version = KMTL_PROTO_VERSION;
+  req.arg0 = arg0;
+  req.arg1 = arg1;
+  uint32_t out_cap = 16u << 20;
+
+  uint8_t frame[1 + sizeof(req) + 8];
+  frame[0] = frame_kind;
+  memcpy(frame + 1, &req, sizeof(req));
+  memcpy(frame + 1 + sizeof(req), &in_len, 4);
+  memcpy(frame + 1 + sizeof(req) + 4, &out_cap, 4);
+  assert(write_all(tw->sock_fd, frame, sizeof(frame)));
+  if (in_len > 0) assert(write_all(tw->sock_fd, in_data, in_len));
+
+  struct kmtl_resp_hdr resp = {0};
+  assert(read_all(tw->sock_fd, &resp, sizeof(resp)));
+  if (out_blob) *out_blob = NULL;
+  if (out_len) *out_len = 0;
+  if (resp.extra_len > 0) {
+    uint8_t *buf = malloc(resp.extra_len + 1u);
+    assert(buf && read_all(tw->sock_fd, buf, resp.extra_len));
+    buf[resp.extra_len] = 0;
+    if (out_blob) {
+      *out_blob = buf;
+      if (out_len) *out_len = resp.extra_len;
+    } else {
+      free(buf);
+    }
+  }
+  return resp;
+}
+
+static void test_e2e_checkpoint_restore(void) {
+  printf("[Test G] Live GPU checkpoint & restore across fresh kido-vk-worker...\n");
+  test_worker_t w1;
+  spawn_worker(&w1, false);
+
+  const uint32_t cid = 11u;
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr cp = rpc_ok(&w1, KMTL_OP_GET_COMPLETION_PAGE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t comp_off = cp.arg0;
+  struct kmtl_resp_hdr qr = rpc_ok(&w1, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = qr.handle;
+  uint32_t q_slot = (uint32_t)qr.arg0;
+  assert(q_slot >= 1u);
+
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void add_const(device float *buf [[buffer(0)]],\n"
+      "                      constant float &delta [[buffer(1)]],\n"
+      "                      uint id [[thread_position_in_grid]]) {\n"
+      "  buf[id] = buf[id] + delta;\n"
+      "}\n"
+      "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+      "vertex VOut vs_quad(uint vid [[vertex_id]]) {\n"
+      "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+      "  VOut o; o.pos = float4(p[vid], 0, 1); o.uv = (p[vid] + 1.0f) * 0.5f; return o;\n"
+      "}\n"
+      "fragment float4 fs_sample(VOut in [[stage_in]], texture2d<float> t [[texture(0)]],\n"
+      "                          sampler s [[sampler(0)]]) {\n"
+      "  return t.sample(s, float2(0.5f, 0.5f));\n"
+      "}\n";
+  uint64_t lib = create_lib_src(&w1, cid, msl);
+  uint64_t fn_add = create_fn_raw(&w1, cid, lib, "add_const").handle;
+  uint64_t fn_vs = create_fn_raw(&w1, cid, lib, "vs_quad").handle;
+  uint64_t fn_fs = create_fn_raw(&w1, cid, lib, "fs_sample").handle;
+  uint64_t cpso = rpc_ok(&w1, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, fn_add, 0, 0, NULL, 0, NULL, 0).handle;
+
+  struct kmtl_render_pipeline_desc rpd = {0};
+  rpd.vertex_fn_handle = fn_vs;
+  rpd.fragment_fn_handle = fn_fs;
+  rpd.raster_sample_count = 1;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = 70; /* RGBA8Unorm */
+  rpd.color_attachments[0].write_mask = 0xF;
+  uint64_t rpso = rpc_ok(&w1, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+
+  /* Destroy library and functions immediately (MLX pattern): PSOs must still survive! */
+  rpc_ok(&w1, KMTL_OP_DESTROY_FUNCTION, cid, fn_add, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_DESTROY_FUNCTION, cid, fn_vs, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_DESTROY_FUNCTION, cid, fn_fs, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_DESTROY_LIBRARY, cid, lib, 0, 0, NULL, 0, NULL, 0);
+
+  struct kmtl_resp_hdr b_data = rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, cid, 0, 65536, 0, NULL, 0, NULL, 0);
+  float *host_f1 = (float *)(w1.shm + b_data.arg0);
+  for (int i = 0; i < 64; i++) host_f1[i] = (float)(10 + i);
+
+  /* Create 4x4 RGBA8 source texture, upload solid purple (200, 40, 180, 255), create view, destroy parent! */
+  struct kmtl_texture_desc td = {
+      .texture_type = 2, .pixel_format = 70, .width = 4, .height = 4, .depth = 1,
+      .mipmap_level_count = 1, .sample_count = 1, .array_length = 1, .storage_mode = 0, .usage = 0x15,
+  };
+  uint64_t src_tex = rpc_ok(&w1, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &td, sizeof(td), NULL, 0).handle;
+  uint8_t px_in[4 * 4 * 4];
+  for (int i = 0; i < 16; i++) {
+    px_in[i * 4 + 0] = 200; px_in[i * 4 + 1] = 40; px_in[i * 4 + 2] = 180; px_in[i * 4 + 3] = 255;
+  }
+  uint8_t up_buf[sizeof(struct kmtl_tex_region_req) + sizeof(px_in)];
+  struct kmtl_tex_region_req rr = {
+      .width = 4, .height = 4, .depth = 1, .bytes_per_row = 16, .bytes_per_image = 64, .data_len = sizeof(px_in),
+  };
+  memcpy(up_buf, &rr, sizeof(rr));
+  memcpy(up_buf + sizeof(rr), px_in, sizeof(px_in));
+  rpc_ok(&w1, KMTL_OP_TEXTURE_REPLACE_REGION, cid, src_tex, 0, 0, up_buf, (uint32_t)sizeof(up_buf), NULL, 0);
+
+  struct kmtl_texture_desc vtd = {
+      .texture_type = 2, .pixel_format = 70, .flags = KMTL_TEX_DESC_FLAG_VIEW,
+      .parent_handle = src_tex, .base_level = 0, .level_count = 1, .base_slice = 0, .slice_count = 1,
+  };
+  uint64_t src_view = rpc_ok(&w1, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vtd, sizeof(vtd), NULL, 0).handle;
+  rpc_ok(&w1, KMTL_OP_DESTROY_TEXTURE, cid, src_tex, 0, 0, NULL, 0, NULL, 0);
+
+  uint64_t dst_tex = rpc_ok(&w1, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &td, sizeof(td), NULL, 0).handle;
+  struct kmtl_sampler_desc sd = {.max_anisotropy = 1, .normalized_coordinates = 1};
+  uint64_t samp = rpc_ok(&w1, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+  /* Dispatch #1 on worker 1: +100.0 */
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_set_pipeline sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp)}, cpso};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer sb = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb)}, 0, 0, b_data.handle, 0};
+    cs_push(&cs, &sb, sizeof(sb));
+    float d1 = 100.0f;
+    struct { struct kmtl_cmd_set_bytes hdr; float val; uint32_t pad; } sby = {
+        {{KMTL_CMD_SET_BYTES, 0, (uint32_t)sizeof(sby)}, 1, sizeof(float)}, d1, 0u
+    };
+    cs_push(&cs, &sby, sizeof(sby));
+    struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp)}, 64, 1, 1, 32, 1, 1};
+    cs_push(&cs, &dp, sizeof(dp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+           (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+  assert(fabsf(host_f1[0] - 110.0f) < 1e-4f && fabsf(host_f1[63] - 173.0f) < 1e-4f);
+
+  /* Checkpoint worker 1 (KMTL_FRAME_VMM_CHECKPOINT = 3). */
+  uint8_t *kmst_blob = NULL;
+  uint32_t kmst_len = 0;
+  struct kmtl_resp_hdr ck = vmm_frame_call(&w1, 3u, 0u, (1ULL << 32) | 2ULL, NULL, 0, &kmst_blob, &kmst_len);
+  assert(ck.status == KMTL_OK && kmst_blob != NULL && kmst_len >= 64u);
+
+  /* Fork BAR4 SHM snapshot into fresh worker 2 BEFORE spawn (matches real kido-vmm restore order)
+     and restore (KMTL_FRAME_VMM_RESTORE = 4). */
+  test_worker_t w2;
+  spawn_worker_with_shm(&w2, false, w1.shm, w1.shm_size);
+  struct kmtl_resp_hdr rs = vmm_frame_call(&w2, 4u, 0u, 0u, kmst_blob, kmst_len, NULL, NULL);
+  assert(rs.status == KMTL_OK && rs.arg0 > 0 && rs.arg1 >= 3u); /* SPIR-V cache hits for all 3 shaders! */
+  printf("  restored objs=%llu spv_cache_hits=%llu kmst=%u B\n",
+         (unsigned long long)rs.arg0, (unsigned long long)rs.arg1, kmst_len);
+  free(kmst_blob);
+
+  /* Mutate parent (+1) vs child (+1000) independently on restored handles + render from detached-parent view! */
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_set_pipeline sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp)}, cpso};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer sb = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb)}, 0, 0, b_data.handle, 0};
+    cs_push(&cs, &sb, sizeof(sb));
+    float dp_parent = 1.0f;
+    struct { struct kmtl_cmd_set_bytes hdr; float val; uint32_t pad; } sby = {
+        {{KMTL_CMD_SET_BYTES, 0, (uint32_t)sizeof(sby)}, 1, sizeof(float)}, dp_parent, 0u
+    };
+    cs_push(&cs, &sby, sizeof(sby));
+    struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp)}, 64, 1, 1, 32, 1, 1};
+    cs_push(&cs, &dp, sizeof(dp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+           (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_set_pipeline sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp)}, cpso};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer sb = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb)}, 0, 0, b_data.handle, 0};
+    cs_push(&cs, &sb, sizeof(sb));
+    float dp_child = 1000.0f;
+    struct { struct kmtl_cmd_set_bytes hdr; float val; uint32_t pad; } sby = {
+        {{KMTL_CMD_SET_BYTES, 0, (uint32_t)sizeof(sby)}, 1, sizeof(float)}, dp_child, 0u
+    };
+    cs_push(&cs, &sby, sizeof(sby));
+    struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp)}, 64, 1, 1, 32, 1, 1};
+    cs_push(&cs, &dp, sizeof(dp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    /* Render fullscreen triangle on worker 2 sampling restored detached-parent view into dst_tex! */
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = dst_tex;
+    brp.ca.load_action = 2u;  /* Clear */
+    brp.ca.store_action = 1u; /* Store */
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state srp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(srp)}, rpso};
+    cs_push(&cs, &srp, sizeof(srp));
+    struct kmtl_cmd_set_viewport vp = {
+        {KMTL_CMD_SET_VIEWPORT, 0, sizeof(vp)}, {0.0, 0.0, 4.0, 4.0, 0.0, 1.0}};
+    cs_push(&cs, &vp, sizeof(vp));
+    struct kmtl_cmd_set_texture st = {{KMTL_CMD_SET_FRAGMENT_TEXTURE, 0, sizeof(st)}, 0, 0, src_view};
+    cs_push(&cs, &st, sizeof(st));
+    struct kmtl_cmd_set_sampler ss = {{KMTL_CMD_SET_FRAGMENT_SAMPLER, 0, sizeof(ss)}, 0, 0, samp, 0.0f, 1000.0f};
+    cs_push(&cs, &ss, sizeof(ss));
+    struct kmtl_cmd_draw_primitives dr = {
+        {KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&w2, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+           (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+
+  float *host_f2 = (float *)(w2.shm + b_data.arg0);
+  assert(fabsf(host_f1[0] - 111.0f) < 1e-4f && fabsf(host_f1[63] - 174.0f) < 1e-4f);
+  assert(fabsf(host_f2[0] - 1110.0f) < 1e-4f && fabsf(host_f2[63] - 1173.0f) < 1e-4f);
+
+  /* Verify completion page advanced from seq 1 -> 2 on both parent and child independently! */
+  struct kmtl_queue_completion *cs1 = ((struct kmtl_queue_completion *)(w1.shm + comp_off)) + (q_slot - 1u);
+  struct kmtl_queue_completion *cs2 = ((struct kmtl_queue_completion *)(w2.shm + comp_off)) + (q_slot - 1u);
+  assert(cs1->completed_seq == 2ULL && cs2->completed_seq == 2ULL);
+
+  /* Verify child rendered exact purple (200, 40, 180, 255) from restored detached-parent texture view! */
+  uint8_t px_out[4 * 4 * 4] = {0};
+  rpc_ok(&w2, KMTL_OP_TEXTURE_GET_BYTES, cid, dst_tex, 0, 0, &rr, sizeof(rr), px_out, sizeof(px_out));
+  assert(px_out[0] == 200 && px_out[1] == 40 && px_out[2] == 180 && px_out[3] == 255);
+
+  rpc_ok(&w1, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w2, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&w1, "checkpoint-parent");
+  shutdown_worker_check_validation(&w2, "checkpoint-child");
+  printf("  [Test G] PASS (compute + detached-parent texture view + render PSO + completion page isolated)\n");
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   test_vk_gfx_util_tables();
   test_e2e_lavapipe_graphics();
   test_e2e_compute_only_gating();
+  test_e2e_checkpoint_restore();
   printf("vk_graphics_test: ALL TESTS PASSED\n");
   return 0;
 }

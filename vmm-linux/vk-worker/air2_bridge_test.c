@@ -527,14 +527,125 @@ static const char *kIrCoopFp32 =
     "!4 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1}\n"
     "!5 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1}\n";
 
+static void test_msl_frontend_via_air2(void) {
+  static const char *kMslSrc =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct VIn { float3 pos [[attribute(0)]]; float2 uv [[attribute(1)]]; };\n"
+      "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+      "vertex VOut vs_main(VIn in [[stage_in]], constant float4x4 &mvp [[buffer(1)]]) {\n"
+      "  VOut o; o.pos = mvp * float4(in.pos, 1.0f); o.uv = in.uv; return o;\n"
+      "}\n"
+      "fragment float4 fs_main(VOut in [[stage_in]], texture2d<float> t [[texture(0)]],\n"
+      "                        sampler s [[sampler(0)]]) {\n"
+      "  return t.sample(s, in.uv);\n"
+      "}\n"
+      "kernel void tg_vec4(device float4 *out [[buffer(0)]],\n"
+      "                    threadgroup float4 *smem [[threadgroup(0)]],\n"
+      "                    uint tid [[thread_index_in_threadgroup]]) {\n"
+      "  smem[tid] = float4(SCALE_K * float(tid));\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[tid] = smem[tid];\n"
+      "}\n";
+
+  char err[512] = {0};
+  char *names = NULL;
+  size_t names_len = 0;
+
+  /* Compute-only inspection returns only tg_vec4. */
+  assert(kido_air2_inspect_msl_names(kMslSrc, strlen(kMslSrc), false, &names, &names_len, 4096u,
+                                     err, sizeof(err)));
+  const char exp_comp[] = "tg_vec4";
+  assert(names_len == sizeof(exp_comp));
+  assert(memcmp(names, exp_comp, sizeof(exp_comp)) == 0);
+  free(names);
+
+  /* Graphics-enabled inspection returns all 3 stages. */
+  names = NULL;
+  names_len = 0;
+  assert(kido_air2_inspect_msl_names(kMslSrc, strlen(kMslSrc), true, &names, &names_len, 4096u,
+                                     err, sizeof(err)));
+  const char exp_all[] = "vs_main\0fs_main\0tg_vec4";
+  assert(names_len == sizeof(exp_all));
+  assert(memcmp(names, exp_all, sizeof(exp_all)) == 0);
+  free(names);
+
+  kido_air2_session_t sess;
+  assert(kido_air2_session_init(&sess));
+
+  kido_air2_hw_info_t hw;
+  memset(&hw, 0, sizeof(hw));
+  hw.max_workgroup_memory = 16384u; /* Broadcom V3D 16 KiB budget */
+  hw.subgroup_size = 16u;
+  hw.ssbo_offset_align = 64u;
+  air2_target_caps_t caps16;
+  assert(kido_air2_build_caps(&hw, &caps16));
+
+  /* Macros + 16 KiB dynamic threadgroup sizing. */
+  air2_msl_macro_t mac = {.key = "SCALE_K", .key_len = 7u, .val = "2.5f", .val_len = 4u};
+  kido_air2_glsl_t glsl;
+  assert(kido_air2_compile_msl_glsl(&sess, kMslSrc, strlen(kMslSrc), &mac, 1u, "tg_vec4", true,
+                                    &caps16, &glsl, err, sizeof(err)));
+  assert(glsl.mtl_fn_type == 3u);
+  assert(glsl.binding_mask == 0x1u);
+  assert(strstr(glsl.glsl, "#define SCALE_K 2.5f") != NULL);
+  assert(strstr(glsl.glsl, "shared vec4 _kmtl_tg0[1024];") != NULL);
+  assert(strstr(glsl.glsl, "local_size_x_id = 65536") != NULL);
+  kido_air2_glsl_free(&glsl);
+
+  /* 32 KiB budget scales dynamic threadgroup array to 2048 vec4s. */
+  hw.max_workgroup_memory = 32768u;
+  air2_target_caps_t caps32;
+  assert(kido_air2_build_caps(&hw, &caps32));
+  assert(kido_air2_compile_msl_glsl(&sess, kMslSrc, strlen(kMslSrc), &mac, 1u, "tg_vec4", true,
+                                    &caps32, &glsl, err, sizeof(err)));
+  assert(strstr(glsl.glsl, "shared vec4 _kmtl_tg0[2048];") != NULL);
+  kido_air2_glsl_free(&glsl);
+
+  /* Vertex & fragment stages via session AIR2_INPUT_MSL_SOURCE + compute-only rejection. */
+  assert(!kido_air2_compile_msl_glsl(&sess, kMslSrc, strlen(kMslSrc), NULL, 0u, "vs_main", false,
+                                     &caps16, &glsl, err, sizeof(err)));
+  assert(glsl.glsl == NULL && err[0] != '\0');
+
+  assert(kido_air2_compile_msl_glsl(&sess, kMslSrc, strlen(kMslSrc), NULL, 0u, "vs_main", true,
+                                    &caps16, &glsl, err, sizeof(err)));
+  assert(glsl.mtl_fn_type == 1u);
+  assert(glsl.binding_mask == (1u << 1));
+  assert(glsl.ginfo.vertex_input_mask == 0x3u);
+  assert(strstr(glsl.glsl, "set = 0, binding = 1") != NULL);
+  kido_air2_glsl_free(&glsl);
+
+  assert(kido_air2_compile_msl_glsl(&sess, kMslSrc, strlen(kMslSrc), NULL, 0u, "fs_main", true,
+                                    &caps16, &glsl, err, sizeof(err)));
+  assert(glsl.mtl_fn_type == 2u);
+  assert(glsl.ginfo.texture_mask == 0x1u);
+  assert(glsl.ginfo.sampler_mask == 0x1u);
+  assert(strstr(glsl.glsl, "set = 1, binding = 32") != NULL);
+  assert(strstr(glsl.glsl, "set = 1, binding = 48") != NULL);
+  kido_air2_glsl_free(&glsl);
+
+  /* Security guard: arbitrary #include rejected. */
+  const char *bad = "#include \"/etc/passwd\"\nkernel void k(uint i [[thread_position_in_grid]]) {}\n";
+  assert(!kido_air2_compile_msl_glsl(&sess, bad, strlen(bad), NULL, 0u, "k", true, &caps16, &glsl,
+                                     err, sizeof(err)));
+  assert(glsl.glsl == NULL && err[0] != '\0');
+
+  kido_air2_session_destroy(&sess);
+}
+
 int main(int argc, char **argv) {
+  assert(kido_air2_available());
   assert(air2_abi_version() == AIR2_ABI_VERSION);
 
   test_coop_mode_evaluation();
   test_caps_builder();
+  test_msl_frontend_via_air2();
 
   char llvm_as[4096] = {0};
-  assert(resolve_llvm_as(llvm_as, sizeof(llvm_as)));
+  if (!resolve_llvm_as(llvm_as, sizeof(llvm_as))) {
+    printf("air2_bridge_test: llvm-as unavailable; skipped LLVM IR metallib checks (MSL+caps PASS)\n");
+    return 0;
+  }
 
   size_t bc_vec_len = 0, bc_tg_len = 0, bc_fp16_len = 0, bc_fp32_len = 0;
   uint8_t *bc_vec = assemble_llvm_ir(llvm_as, kIrVecAdd, &bc_vec_len);

@@ -371,10 +371,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             ));
         }
     } else if restore.is_some() {
-        if gpu || !shares.is_empty() || notify_fd.is_some() || !watch_paths.is_empty() {
+        if !shares.is_empty() || notify_fd.is_some() || !watch_paths.is_empty() {
             return Err(
-                "--restore cannot be combined with --gpu, --share, --notify-fd, or --watch"
-                    .to_string(),
+                "--restore cannot be combined with --share, --notify-fd, or --watch".to_string(),
             );
         }
     } else {
@@ -983,7 +982,8 @@ fn run_prepared_vm(
     use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
     use crate::virtio::metal::{
-        AttachRequest, Bar4SliceMapper, HotplugPolicy, VirtioMetal, VirtioMetalAdapter,
+        peek_kmst_bar_size, AttachRequest, Bar4SliceMapper, HotplugPolicy, VirtioMetal,
+        VirtioMetalAdapter,
     };
     use crate::virtio::net::{NetChannel, VirtioNet};
     use crate::virtio::pci::VirtioPciDevice;
@@ -1093,6 +1093,7 @@ fn run_prepared_vm(
     let extra_disk_slot_base: usize = if attach_metal_slot {
         let mut bar_size = cfg
             .gpu_bar_size
+            .or_else(|| cfg.restore.as_deref().and_then(peek_kmst_bar_size))
             .unwrap_or_else(|| default_gpu_bar_size_for_pa_bits(pa_bits));
         if bar_size > ecam.mmio64_size {
             if cfg.gpu_bar_size.is_some() {
@@ -1129,7 +1130,17 @@ fn run_prepared_vm(
             bar4_mapper as Arc<dyn crate::pci::ShmRegionMapper>,
         )?;
         pci_bus.add_virtio_device_with_shm(3, metal_vpci, Some(shm_cfg))?;
-        if cfg.gpu {
+        if parsed_snap.is_some() {
+            if let Some(ref rdir) = cfg.restore {
+                let restored_gpu = metal.restore_from_snapshot_dir(rdir)?;
+                if cfg.gpu && !restored_gpu {
+                    return Err(
+                        "--restore with --gpu requires metal-state.kmst in snapshot directory"
+                            .to_string(),
+                    );
+                }
+            }
+        } else if cfg.gpu {
             let shm_bytes = (cfg.gpu_memory_mib as u64) << 20;
             metal.attach_initial_slot(AttachRequest {
                 spec: "auto".to_string(),
@@ -1396,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_restore_and_control_sock_and_rejects_restore_with_gpu() {
+    fn cli_parses_restore_and_control_sock_and_allows_restore_with_gpu() {
         let cfg = parse_args(
             [
                 "kido-vmm",
@@ -1418,12 +1429,21 @@ mod tests {
         assert!(cfg.kernel.is_none());
         assert!(cfg.initrd.is_none());
 
-        assert!(parse_args(
-            ["kido-vmm", "--restore", "/var/snapshots/s1", "--gpu"]
-                .into_iter()
-                .map(String::from),
+        let gpu_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--restore",
+                "/var/snapshots/s1",
+                "--gpu",
+                "--gpu-worker",
+                "/usr/local/bin/kido-vk-worker",
+            ]
+            .into_iter()
+            .map(String::from),
         )
-        .is_err());
+        .unwrap();
+        assert!(gpu_cfg.gpu);
+        assert_eq!(gpu_cfg.restore, Some(PathBuf::from("/var/snapshots/s1")));
         assert!(parse_args(
             [
                 "kido-vmm",

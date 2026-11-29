@@ -55,6 +55,7 @@ type Snapshot struct {
 	MemoryMB       int               `json:"memoryMB"`
 	GPU            bool              `json:"gpu,omitempty"`
 	GPUMemoryMB    int               `json:"gpuMemoryMB,omitempty"`
+	GPUWorker      string            `json:"gpuWorker,omitempty"`
 	GPUMode        string            `json:"gpuMode,omitempty"`
 	GPUMinMetal    string            `json:"gpuMinMetal,omitempty"`
 	GPUMaxMetal    string            `json:"gpuMaxMetal,omitempty"`
@@ -243,14 +244,7 @@ func (r *Runtime) checkForkable(info *Info) error {
 		if sockErr != nil || sockSt.Mode()&os.ModeSocket == 0 {
 			return fmt.Errorf("container %s uses --gpu and has no VMM control socket; stop and start it again with a snapshot-capable kido", info.Name)
 		}
-		// macOS VZ supports live VirtioMetal GPU checkpoint and CoW fork without detaching.
-		// Linux KVM requires detaching active GPUs until Vulkan checkpointing is wired.
-		if info.Backend != backendVZ {
-			devs, err := r.gpuListDir(context.Background(), r.dir(info.ID))
-			if err != nil || len(devs) > 0 {
-				return fmt.Errorf("container %s uses --gpu with %d active GPU(s); run 'kido gpu detach' before snapshotting or forking on %s", info.Name, len(devs), info.Backend)
-			}
-		}
+		// Both macOS VZ and Linux KVM support live VirtioMetal GPU checkpoint and CoW fork without detaching.
 	}
 	mounts, err := r.Mounts(info.ID)
 	if err != nil {
@@ -401,6 +395,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		}
 	}()
 
+	hasKVMGPUCheckpoint := false
 	switch info.Backend {
 	case backendVZ:
 		if _, err := vmmControl(srcDir, "SNAPSHOT "+filepath.Join(tmpDir, "vm.vzsave"), snapshotSaveTimeout); err != nil {
@@ -424,6 +419,16 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	case backendKVM:
 		if _, err := vmmControl(srcDir, "SNAPSHOT "+tmpDir, snapshotSaveTimeout); err != nil {
 			return nil, fmt.Errorf("save KVM state for %s: %w", info.Name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(tmpDir, "metal-state.kmst")); err == nil {
+			for _, gf := range []string{"metal-state.kmst", "metal-bar4.shm"} {
+				if err := requireRegularFile(filepath.Join(tmpDir, gf)); err != nil {
+					return nil, fmt.Errorf("save GPU state (%s) for %s: %w", gf, info.Name, err)
+				}
+			}
+			hasKVMGPUCheckpoint = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat GPU state for %s: %w", info.Name, err)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported backend %q for snapshot", info.Backend)
@@ -550,8 +555,9 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		DiskFormat:     diskFormat,
 		CPUs:           info.CPUs,
 		MemoryMB:       info.MemoryMB,
-		GPU:            info.GPU,
+		GPU:            info.GPU || hasKVMGPUCheckpoint,
 		GPUMemoryMB:    info.GPUMemoryMB,
+		GPUWorker:      info.GPUWorker,
 		GPUMode:        info.GPUMode,
 		GPUMinMetal:    info.GPUMinMetal,
 		GPUMaxMetal:    info.GPUMaxMetal,
@@ -866,6 +872,7 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 		info.MemoryMB = snap.MemoryMB
 		info.GPU = snap.GPU
 		info.GPUMemoryMB = snap.GPUMemoryMB
+		info.GPUWorker = snap.GPUWorker
 		info.GPUMode = snap.GPUMode
 		info.GPUMinMetal = snap.GPUMinMetal
 		info.GPUMaxMetal = snap.GPUMaxMetal

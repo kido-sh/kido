@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -531,6 +531,21 @@ pub const KMTL_SLOT_FLAG_REMOTE: u32 = 1 << 1;
 pub const KMTL_FRAME_GUEST_RPC: u8 = 0;
 pub const KMTL_FRAME_VMM_RESET: u8 = 1;
 pub const KMTL_FRAME_GUEST_RPC_PREFLUSHED: u8 = 2;
+pub const KMTL_FRAME_CHECKPOINT: u8 = 3;
+pub const KMTL_FRAME_RESTORE: u8 = 4;
+
+pub const KMST_FILE_NAME: &str = "metal-state.kmst";
+pub const KMST_BAR4_FILE_NAME: &str = "metal-bar4.shm";
+pub const KMST_MAGIC: u32 = 0x5453_4D4B;
+pub const KMST_VERSION: u32 = 1;
+pub const KMST_HDR_LEN: usize = 64;
+pub const KMST_SEC_HDR_LEN: usize = 16;
+pub const KMST_SLOT_REC_LEN: usize = 448;
+pub const KMST_MAX_SECTIONS: usize = 256;
+pub const KMST_MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
+pub const KMST_SEC_SLOTS: u32 = 1;
+pub const KMST_SEC_CLIENTS: u32 = 2;
+pub const KMST_SEC_BUFFERS: u32 = 9;
 
 pub const KMTL_MIN_LEASE_FLOOR: Duration = Duration::from_millis(5);
 #[allow(dead_code)]
@@ -838,6 +853,43 @@ impl Bar4Aperture {
         None
     }
 
+    pub fn reserve(&mut self, offset: u64, len: u64) -> bool {
+        if len == 0
+            || (offset & SHM_PAGE_MASK) != 0
+            || (len & SHM_PAGE_MASK) != 0
+            || offset > self.bar_size
+            || len > self.bar_size - offset
+        {
+            return false;
+        }
+        let end = offset + len;
+        for i in 0..self.free_spans.len() {
+            let (s_off, s_len) = self.free_spans[i];
+            let s_end = s_off + s_len;
+            if offset >= s_off && end <= s_end {
+                let left = offset - s_off;
+                let right = s_end - end;
+                match (left > 0, right > 0) {
+                    (false, false) => {
+                        self.free_spans.remove(i);
+                    }
+                    (true, false) => {
+                        self.free_spans[i] = (s_off, left);
+                    }
+                    (false, true) => {
+                        self.free_spans[i] = (end, right);
+                    }
+                    (true, true) => {
+                        self.free_spans[i] = (s_off, left);
+                        self.free_spans.insert(i + 1, (end, right));
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn free(&mut self, offset: u64, len: u64) -> bool {
         if len == 0 || offset > self.bar_size || len > self.bar_size - offset {
             return false;
@@ -1049,6 +1101,15 @@ enum SlotJob {
         out_cap: u32,
         _budget: InflightBudgetGuard,
     },
+    Quiesce {
+        reply: SyncSender<Result<(), String>>,
+    },
+    Checkpoint {
+        slot_id: u32,
+        slot_gen: u32,
+        allow_graphics: bool,
+        reply: SyncSender<Result<Vec<u8>, String>>,
+    },
     WakeReset,
 }
 
@@ -1159,12 +1220,13 @@ fn make_error_resp(status: i32) -> [u8; KMTL_RESP_HDR_LEN] {
     resp
 }
 
-fn exchange_frame(
+fn exchange_frame_with_limit(
     sock: &mut UnixStream,
     kind: u8,
     req_hdr: &[u8; KMTL_REQ_HDR_LEN],
     in_payload: &[u8],
     out_cap: u32,
+    max_extra: usize,
 ) -> io::Result<([u8; KMTL_RESP_HDR_LEN], Vec<u8>)> {
     let mut frame_hdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
     frame_hdr[0] = kind;
@@ -1181,7 +1243,7 @@ fn exchange_frame(
     let mut resp_hdr = [0u8; KMTL_RESP_HDR_LEN];
     sock.read_exact(&mut resp_hdr)?;
     let extra_len = u32::from_le_bytes(resp_hdr[4..8].try_into().unwrap());
-    if extra_len > out_cap || extra_len as usize > KMTL_MAX_OUT_PAYLOAD {
+    if extra_len > out_cap || extra_len as usize > max_extra {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("worker extra_len {extra_len} exceeds cap {out_cap}"),
@@ -1192,6 +1254,26 @@ fn exchange_frame(
         sock.read_exact(&mut extra)?;
     }
     Ok((resp_hdr, extra))
+}
+
+fn exchange_frame(
+    sock: &mut UnixStream,
+    kind: u8,
+    req_hdr: &[u8; KMTL_REQ_HDR_LEN],
+    in_payload: &[u8],
+    out_cap: u32,
+) -> io::Result<([u8; KMTL_RESP_HDR_LEN], Vec<u8>)> {
+    exchange_frame_with_limit(sock, kind, req_hdr, in_payload, out_cap, KMTL_MAX_OUT_PAYLOAD)
+}
+
+fn exchange_blob_frame(
+    sock: &mut UnixStream,
+    kind: u8,
+    req_hdr: &[u8; KMTL_REQ_HDR_LEN],
+    in_payload: &[u8],
+    out_cap: u32,
+) -> io::Result<([u8; KMTL_RESP_HDR_LEN], Vec<u8>)> {
+    exchange_frame_with_limit(sock, kind, req_hdr, in_payload, out_cap, KMST_MAX_BLOB_BYTES)
 }
 
 fn scatter_write(mem: &GuestMemory, segs: &[(u64, u32)], data: &[u8]) -> u32 {
@@ -2805,9 +2887,20 @@ impl VirtioMetal {
         shm_bytes: u64,
         handshake_timeout: Duration,
     ) -> Result<SpawnedWorker, String> {
+        let shm = ShmBacking::new_memfd(shm_bytes)?;
+        Self::spawn_external_worker_with_shm(worker_path, subspec, shm, handshake_timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_external_worker_with_shm(
+        worker_path: &Path,
+        subspec: Option<&str>,
+        shm: Arc<ShmBacking>,
+        handshake_timeout: Duration,
+    ) -> Result<SpawnedWorker, String> {
         use std::os::unix::io::FromRawFd;
 
-        let shm = ShmBacking::new_memfd(shm_bytes)?;
+        let shm_bytes = shm.size();
         let shm_fd = shm.raw_fd();
 
         let mut sv = [-1i32; 2];
@@ -3473,6 +3566,505 @@ impl VirtioMetal {
         Err(format!("unknown GPU control command '{trimmed}'"))
     }
 
+    /// Drains all in-flight VirtIO GPU RPCs on every active slot so guest RAM,
+    /// VirtIO used rings, and vGIC IRQ lines are fully settled before VM capture.
+    pub fn quiesce_for_snapshot(&self) -> Result<(), String> {
+        let slots: Vec<Arc<SlotRuntime>> = {
+            let st = self.state.lock().unwrap();
+            st.slots
+                .values()
+                .filter(|s| {
+                    let cur = s.state.load(Ordering::Acquire);
+                    cur == KMTL_SLOT_STATE_ONLINE || cur == KMTL_SLOT_STATE_REMOVAL_REQUESTED
+                })
+                .cloned()
+                .collect()
+        };
+        for slot in slots {
+            let tx = slot.tx.lock().unwrap().clone();
+            let Some(tx) = tx else {
+                continue;
+            };
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            tx.send(SlotJob::Quiesce { reply: reply_tx })
+                .map_err(|_| format!("GPU slot {} worker thread stopped during quiesce", slot.slot_id))?;
+            reply_rx
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(|e| format!("GPU slot {} quiesce timed out: {e}", slot.slot_id))??;
+        }
+        Ok(())
+    }
+
+    /// Serializes all active GPU slots into `metal-state.kmst` v1 and sparse
+    /// `metal-bar4.shm` inside `dir`. Returns `Ok(false)` when dormant (writing
+    /// no files so non-GPU snapshot fast paths stay unchanged).
+    pub fn checkpoint_to_dir(&self, dir: &Path) -> Result<bool, String> {
+        let (slots, removed_clients, topology_epoch, next_generation, bar_size) = {
+            let st = self.state.lock().unwrap();
+            let active: Vec<Arc<SlotRuntime>> = st
+                .slots
+                .values()
+                .filter(|s| {
+                    let cur = s.state.load(Ordering::Acquire);
+                    cur == KMTL_SLOT_STATE_ONLINE || cur == KMTL_SLOT_STATE_REMOVAL_REQUESTED
+                })
+                .cloned()
+                .collect();
+            if active.is_empty() {
+                return Ok(false);
+            }
+            let removed: Vec<(u32, u32, u32)> = st
+                .clients
+                .iter()
+                .filter(|(_, b)| b.removed)
+                .map(|(&cid, b)| (cid, b.slot_id, b.generation))
+                .collect();
+            (
+                active,
+                removed,
+                st.topology_epoch,
+                st.next_generation,
+                st.bar4.bar_size(),
+            )
+        };
+
+        // 1. Checkpoint every active worker first so each worker drains
+        // in-flight Vulkan work, flushes GPU-dirty BAR4 buffers, and publishes
+        // final completion-page sequences before we snapshot BAR4 SHM.
+        let mut worker_blobs: Vec<Vec<u8>> = Vec::with_capacity(slots.len());
+        let mut max_next_handle = 1u64;
+        for slot in &slots {
+            let tx = slot
+                .tx
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| format!("GPU slot {} worker channel closed", slot.slot_id))?;
+            let allow_graphics = (slot.effective_features & KMTL_FEAT_GRAPHICS as u64) != 0;
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+            tx.send(SlotJob::Checkpoint {
+                slot_id: slot.slot_id,
+                slot_gen: slot.generation,
+                allow_graphics,
+                reply: reply_tx,
+            })
+            .map_err(|_| format!("GPU slot {} worker stopped before checkpoint", slot.slot_id))?;
+            let blob = reply_rx
+                .recv_timeout(Duration::from_secs(35))
+                .map_err(|e| format!("GPU slot {} checkpoint timed out: {e}", slot.slot_id))??;
+            let (whdr, _) = parse_kmst_sections(&blob)?;
+            max_next_handle = max_next_handle.max(whdr.next_handle);
+            worker_blobs.push(blob);
+        }
+
+        // 2. Save sparse BAR4 backing image (zero pages remain holes).
+        let bar4_path = dir.join(KMST_BAR4_FILE_NAME);
+        let kmst_path = dir.join(KMST_FILE_NAME);
+        let bar4_slices: Vec<(u64, Arc<ShmBacking>)> = slots
+            .iter()
+            .map(|s| (s.bar4_offset, Arc::clone(&s.shm)))
+            .collect();
+        if let Err(e) = write_bar4_sparse(&bar4_path, &bar4_slices) {
+            let _ = std::fs::remove_file(&bar4_path);
+            return Err(e);
+        }
+
+        // 3. Build merged metal-state.kmst v1 with KMST_SEC_SLOTS + worker sections.
+        let mut sections_buf = Vec::new();
+        let mut section_count = 0u32;
+
+        let mut slots_payload = Vec::with_capacity(slots.len() * KMST_SLOT_REC_LEN);
+        for slot in &slots {
+            let rec = KmstSlotRec {
+                slot_id: slot.slot_id,
+                generation: slot.generation,
+                state: slot.state.load(Ordering::Acquire),
+                flags: slot.flags,
+                bar4_offset: slot.bar4_offset,
+                bar4_size: slot.bar4_size,
+                private_vram_bytes: slot.private_vram_bytes,
+                lease_min_ns: slot.lease_min.as_nanos().min(u64::MAX as u128) as u64,
+                effective_features: slot.effective_features,
+                effective_family_mask: slot.effective_family_mask,
+                spec: slot.spec.clone(),
+                info: slot.dev_info,
+            };
+            rec.encode(&mut slots_payload);
+        }
+        append_kmst_section(
+            &mut sections_buf,
+            KMST_SEC_SLOTS,
+            slots.len() as u32,
+            &slots_payload,
+            &mut section_count,
+        );
+
+        if !removed_clients.is_empty() {
+            let mut rem_payload = Vec::with_capacity(removed_clients.len() * 24);
+            for (cid, sid, sgen) in &removed_clients {
+                rem_payload.extend_from_slice(&cid.to_le_bytes());
+                rem_payload.extend_from_slice(&sid.to_le_bytes());
+                rem_payload.extend_from_slice(&sgen.to_le_bytes());
+                rem_payload.extend_from_slice(&1u32.to_le_bytes()); // removed flag
+                rem_payload.extend_from_slice(&0u64.to_le_bytes()); // session token
+            }
+            append_kmst_section(
+                &mut sections_buf,
+                KMST_SEC_CLIENTS,
+                removed_clients.len() as u32,
+                &rem_payload,
+                &mut section_count,
+            );
+        }
+
+        for blob in &worker_blobs {
+            let (_, secs) = parse_kmst_sections(blob)?;
+            for (sec_type, count, data) in secs {
+                if sec_type == KMST_SEC_SLOTS {
+                    continue;
+                }
+                if (section_count as usize) >= KMST_MAX_SECTIONS {
+                    let _ = std::fs::remove_file(&bar4_path);
+                    return Err("KMST checkpoint exceeded maximum section count".to_string());
+                }
+                append_kmst_section(&mut sections_buf, sec_type, count, data, &mut section_count);
+            }
+        }
+
+        let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let hdr = KmstHeader {
+            flags: 0,
+            host_page_size: if host_page > 0 { host_page as u32 } else { DARWIN_PAGE_SIZE },
+            shm_limit_bytes: bar_size,
+            next_handle: max_next_handle,
+            next_session_tok: 0,
+            topology_epoch,
+            hotplug_next_gen: next_generation,
+            hotplug_max_slots: self.policy.max_slots,
+            section_count,
+        };
+        let mut out = Vec::with_capacity(KMST_HDR_LEN + sections_buf.len());
+        out.extend_from_slice(&hdr.encode());
+        out.extend_from_slice(&sections_buf);
+
+        if let Err(e) = write_file_atomic(&kmst_path, &out) {
+            let _ = std::fs::remove_file(&bar4_path);
+            let _ = std::fs::remove_file(&kmst_path);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Restores GPU slots, sparse BAR4 SHM, and worker objects from `dir/metal-state.kmst`
+    /// and `dir/metal-bar4.shm` using the configured Linux worker binary.
+    #[cfg(target_os = "linux")]
+    pub fn restore_from_snapshot_dir(self: &Arc<Self>, dir: &Path) -> Result<bool, String> {
+        self.restore_from_snapshot_dir_with_factory(dir, |spec, bar4_size, load_fn| {
+            let explicit = self
+                .worker_override
+                .as_ref()
+                .map(|(f, p)| (*f, p.as_path()));
+            let (selection, subspec) = resolve_metal_worker_for_spec(spec, explicit)?;
+            let worker_path = selection.path().to_path_buf();
+            let shm = ShmBacking::new_memfd(bar4_size)?;
+            load_fn(&shm)?;
+            let spawned = Self::spawn_external_worker_with_shm(
+                &worker_path,
+                subspec.as_deref(),
+                shm,
+                Duration::from_secs(10),
+            )?;
+            Ok(RestoredWorker {
+                sock: spawned.sock,
+                shm: spawned.shm,
+                child: Some(spawned.child),
+                raw_dev_info: spawned.dev_info,
+                device_name: spawned.device_name,
+            })
+        })
+    }
+
+    /// Cross-platform restore engine accepting a worker factory closure (used directly
+    /// on Linux via `restore_from_snapshot_dir` and in unit tests with mock workers).
+    pub(crate) fn restore_from_snapshot_dir_with_factory<F>(
+        self: &Arc<Self>,
+        dir: &Path,
+        mut make_worker: F,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(
+            &str,
+            u64,
+            &mut dyn FnMut(&ShmBacking) -> Result<(), String>,
+        ) -> Result<RestoredWorker, String>,
+    {
+        let kmst_path = dir.join(KMST_FILE_NAME);
+        if !kmst_path.exists() {
+            return Ok(false);
+        }
+        if !self.is_dormant() {
+            return Err("cannot restore GPU checkpoint into non-dormant VirtioMetal".to_string());
+        }
+
+        let kmst_bytes = read_file_bounded(&kmst_path, KMST_MAX_BLOB_BYTES)?;
+        let (hdr, secs) = parse_kmst_sections(&kmst_bytes)?;
+        let bar4_path = dir.join(KMST_BAR4_FILE_NAME);
+        let bar4_file = open_regular_readonly(&bar4_path)?;
+        let bar4_file_len = bar4_file
+            .metadata()
+            .map_err(|e| format!("stat '{}': {e}", bar4_path.display()))?
+            .len();
+
+        let mut slot_recs: Vec<KmstSlotRec> = Vec::new();
+        let mut client_recs: Vec<KmstClientRec> = Vec::new();
+        let mut buf_recs: Vec<(u32, u32, u64, u64)> = Vec::new();
+        for &(sec_type, count, data) in &secs {
+            match sec_type {
+                KMST_SEC_SLOTS => {
+                    let expected = (count as usize)
+                        .checked_mul(KMST_SLOT_REC_LEN)
+                        .ok_or_else(|| "KMST slots section size overflow".to_string())?;
+                    if data.len() != expected {
+                        return Err(format!(
+                            "KMST slots section length {} != expected {expected}",
+                            data.len()
+                        ));
+                    }
+                    for i in 0..(count as usize) {
+                        let off = i * KMST_SLOT_REC_LEN;
+                        slot_recs.push(KmstSlotRec::decode(&data[off..off + KMST_SLOT_REC_LEN])?);
+                    }
+                }
+                KMST_SEC_CLIENTS => {
+                    parse_kmst_clients(data, count, &mut client_recs)?;
+                }
+                KMST_SEC_BUFFERS => {
+                    parse_kmst_buffers(data, count, &mut buf_recs)?;
+                }
+                _ => {}
+            }
+        }
+
+        if slot_recs.is_empty() {
+            return Ok(false);
+        }
+        if slot_recs.len() as u32 > self.policy.max_slots {
+            return Err(format!(
+                "GPU checkpoint has {} slots, exceeding max_slots {}",
+                slot_recs.len(),
+                self.policy.max_slots
+            ));
+        }
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.topology_epoch = hdr.topology_epoch;
+            st.next_generation = hdr.hotplug_next_gen.max(1);
+        }
+
+        let res: Result<(), String> = (|| {
+            for rec in &slot_recs {
+                if rec.state != KMTL_SLOT_STATE_ONLINE
+                    && rec.state != KMTL_SLOT_STATE_REMOVAL_REQUESTED
+                {
+                    continue;
+                }
+                let slice_id = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.slots.contains_key(&rec.slot_id) {
+                        return Err(format!(
+                            "duplicate GPU slot {} in KMST checkpoint",
+                            rec.slot_id
+                        ));
+                    }
+                    if !st.bar4.reserve(rec.bar4_offset, rec.bar4_size) {
+                        return Err(format!(
+                            "cannot reserve BAR4 slice [{:#x}, +{:#x}) for restored GPU slot {}",
+                            rec.bar4_offset, rec.bar4_size, rec.slot_id
+                        ));
+                    }
+                    st.next_generation = st.next_generation.max(rec.generation.wrapping_add(1)).max(1);
+                    st.allocate_slice_id()
+                };
+
+                let mut load_bar4 = |shm: &ShmBacking| -> Result<(), String> {
+                    load_bar4_sparse(&bar4_file, bar4_file_len, rec.bar4_offset, shm)
+                };
+                let mut rw = match make_worker(&rec.spec, rec.bar4_size, &mut load_bar4) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let mut st = self.state.lock().unwrap();
+                        st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                        return Err(e);
+                    }
+                };
+
+                let mut rst_req = [0u8; KMTL_REQ_HDR_LEN];
+                rst_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+                rst_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+                rst_req[24..32].copy_from_slice(&(rec.slot_id as u64).to_le_bytes());
+                let _ = rw.sock.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = rw.sock.set_write_timeout(Some(Duration::from_secs(30)));
+                let restore_res = exchange_blob_frame(
+                    &mut rw.sock,
+                    KMTL_FRAME_RESTORE,
+                    &rst_req,
+                    &kmst_bytes,
+                    1024,
+                );
+                let _ = rw.sock.set_read_timeout(None);
+                let _ = rw.sock.set_write_timeout(None);
+                let (resp_hdr, extra) = match restore_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        rw.terminate();
+                        let mut st = self.state.lock().unwrap();
+                        st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                        return Err(format!(
+                            "GPU slot {} restore RPC I/O error: {e}",
+                            rec.slot_id
+                        ));
+                    }
+                };
+                let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+                if status != 0 {
+                    rw.terminate();
+                    let mut st = self.state.lock().unwrap();
+                    st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                    let msg = String::from_utf8_lossy(&extra);
+                    return Err(format!(
+                        "GPU slot {} worker restore failed (status={status}): {msg}",
+                        rec.slot_id
+                    ));
+                }
+
+                let live_dma_coherent =
+                    (read_u32_le(&rw.raw_dev_info, INFO_OFF_FLAGS) & KMTL_FEAT_DMA_COHERENT) != 0;
+                let dirty_sync = match self.slice_mapper {
+                    Some(ref mapper) => match mapper.map_slice(
+                        slice_id,
+                        rec.bar4_offset,
+                        Arc::clone(&rw.shm),
+                        live_dma_coherent,
+                    ) {
+                        Ok(ds) => ds,
+                        Err(e) => {
+                            rw.terminate();
+                            let mut st = self.state.lock().unwrap();
+                            st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                            return Err(e);
+                        }
+                    },
+                    None => None,
+                };
+
+                let sock_shutdown = rw.sock.try_clone().ok();
+                let tracer = self
+                    .trace_path
+                    .as_ref()
+                    .and_then(|p| MetalTracer::open(p, &rw.device_name).ok());
+                let (tx, rx) = mpsc::sync_channel::<SlotJob>(MAX_QUEUED_JOBS);
+
+                let mut tracked_buffers = HashMap::new();
+                for &(sid, cid, handle, alloc_size) in &buf_recs {
+                    if sid == rec.slot_id {
+                        tracked_buffers.insert((cid, handle), alloc_size);
+                    }
+                }
+                let mut tracked_comp_pages = HashMap::new();
+                let mut live_client_count = 0usize;
+                for c in &client_recs {
+                    if !c.removed && c.slot_id == rec.slot_id {
+                        live_client_count += 1;
+                        if let Some((comp_off, comp_cnt)) = c.comp_page {
+                            tracked_comp_pages.insert(c.client_id, (comp_off, comp_cnt));
+                        }
+                    }
+                }
+
+                let slot = Arc::new(SlotRuntime {
+                    slot_id: rec.slot_id,
+                    generation: rec.generation,
+                    slice_id,
+                    spec: rec.spec.clone(),
+                    device_name: rw.device_name.clone(),
+                    raw_dev_info: rw.raw_dev_info,
+                    dev_info: rec.info,
+                    effective_features: rec.effective_features,
+                    effective_family_mask: rec.effective_family_mask,
+                    bar4_offset: rec.bar4_offset,
+                    bar4_size: rec.bar4_size,
+                    private_vram_bytes: rec.private_vram_bytes,
+                    flags: rec.flags,
+                    dma_coherent: live_dma_coherent,
+                    attached_at: Instant::now(),
+                    lease_min: Duration::from_nanos(rec.lease_min_ns).max(self.policy.min_lease_floor),
+                    state: AtomicU32::new(rec.state),
+                    shutdown_flag: Arc::new(AtomicBool::new(false)),
+                    desired_reset_gen: Arc::new(AtomicU64::new(0)),
+                    inflight_rpcs: AtomicUsize::new(0),
+                    active_clients: AtomicUsize::new(live_client_count),
+                    shm: rw.shm,
+                    sock_shutdown: Mutex::new(sock_shutdown),
+                    returned_sock: Mutex::new(None),
+                    #[cfg(target_os = "linux")]
+                    child: Mutex::new(rw.child),
+                    tx: Mutex::new(Some(tx)),
+                    worker: Mutex::new(None),
+                    pending_list: Mutex::new(Vec::new()),
+                    tracked_buffers: Mutex::new(tracked_buffers),
+                    tracked_comp_pages: Mutex::new(tracked_comp_pages),
+                    prewarm_key: None,
+                });
+
+                let metal_weak = Arc::downgrade(self);
+                let slot_for_thread = Arc::clone(&slot);
+                let sock = rw.sock;
+                let handle = thread::Builder::new()
+                    .name(format!("kido-metal-s{}", rec.slot_id))
+                    .spawn(move || {
+                        slot_worker_loop(metal_weak, slot_for_thread, sock, rx, dirty_sync, tracer)
+                    })
+                    .map_err(|e| format!("spawn restored GPU slot {} worker thread: {e}", rec.slot_id))?;
+                *slot.worker.lock().unwrap() = Some(handle);
+
+                let mut st = self.state.lock().unwrap();
+                st.slots.insert(rec.slot_id, slot);
+                for c in &client_recs {
+                    if !c.removed && c.slot_id == rec.slot_id {
+                        st.clients.insert(
+                            c.client_id,
+                            ClientBinding {
+                                slot_id: rec.slot_id,
+                                generation: rec.generation,
+                                removed: false,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let mut st = self.state.lock().unwrap();
+            for c in &client_recs {
+                if c.removed {
+                    st.clients.entry(c.client_id).or_insert(ClientBinding {
+                        slot_id: c.slot_id,
+                        generation: c.generation,
+                        removed: true,
+                    });
+                }
+            }
+            st.rebuild_dev_config(self.policy.max_slots);
+            Ok(())
+        })();
+
+        if let Err(e) = res {
+            self.shutdown();
+            return Err(e);
+        }
+        Ok(true)
+    }
+
     pub fn shutdown(&self) {
         self.drain_prewarmed_pool();
         let slots: Vec<Arc<SlotRuntime>> = {
@@ -3515,6 +4107,519 @@ impl Drop for VirtioMetal {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+pub(crate) struct RestoredWorker {
+    pub(crate) sock: UnixStream,
+    pub(crate) shm: Arc<ShmBacking>,
+    #[cfg(target_os = "linux")]
+    pub(crate) child: Option<std::process::Child>,
+    pub(crate) raw_dev_info: [u8; KMTL_DEV_INFO_LEN],
+    pub(crate) device_name: String,
+}
+
+impl RestoredWorker {
+    fn terminate(&mut self) {
+        let _ = self.sock.shutdown(Shutdown::Both);
+        #[cfg(target_os = "linux")]
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KmstHeader {
+    flags: u32,
+    host_page_size: u32,
+    shm_limit_bytes: u64,
+    next_handle: u64,
+    next_session_tok: u64,
+    topology_epoch: u64,
+    hotplug_next_gen: u32,
+    hotplug_max_slots: u32,
+    section_count: u32,
+}
+
+impl KmstHeader {
+    fn encode(&self) -> [u8; KMST_HDR_LEN] {
+        let mut out = [0u8; KMST_HDR_LEN];
+        out[0..4].copy_from_slice(&KMST_MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&KMST_VERSION.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..16].copy_from_slice(&self.host_page_size.to_le_bytes());
+        out[16..24].copy_from_slice(&self.shm_limit_bytes.to_le_bytes());
+        out[24..32].copy_from_slice(&self.next_handle.to_le_bytes());
+        out[32..40].copy_from_slice(&self.next_session_tok.to_le_bytes());
+        out[40..48].copy_from_slice(&self.topology_epoch.to_le_bytes());
+        out[48..52].copy_from_slice(&self.hotplug_next_gen.to_le_bytes());
+        out[52..56].copy_from_slice(&self.hotplug_max_slots.to_le_bytes());
+        out[56..60].copy_from_slice(&self.section_count.to_le_bytes());
+        out
+    }
+
+    fn decode(buf: &[u8]) -> Result<Self, String> {
+        if buf.len() < KMST_HDR_LEN {
+            return Err(format!("truncated KMST header ({} bytes)", buf.len()));
+        }
+        let magic = read_u32_le(buf, 0);
+        if magic != KMST_MAGIC {
+            return Err(format!("invalid KMST magic {magic:#x}"));
+        }
+        let version = read_u32_le(buf, 4);
+        if version != KMST_VERSION {
+            return Err(format!("unsupported KMST version {version}"));
+        }
+        let section_count = read_u32_le(buf, 56);
+        if (section_count as usize) > KMST_MAX_SECTIONS {
+            return Err(format!("KMST section count {section_count} exceeds limit"));
+        }
+        Ok(Self {
+            flags: read_u32_le(buf, 8),
+            host_page_size: read_u32_le(buf, 12),
+            shm_limit_bytes: read_u64_le(buf, 16),
+            next_handle: read_u64_le(buf, 24),
+            next_session_tok: read_u64_le(buf, 32),
+            topology_epoch: read_u64_le(buf, 40),
+            hotplug_next_gen: read_u32_le(buf, 48),
+            hotplug_max_slots: read_u32_le(buf, 52),
+            section_count,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KmstSlotRec {
+    slot_id: u32,
+    generation: u32,
+    state: u32,
+    flags: u32,
+    bar4_offset: u64,
+    bar4_size: u64,
+    private_vram_bytes: u64,
+    lease_min_ns: u64,
+    effective_features: u64,
+    effective_family_mask: u64,
+    spec: String,
+    info: [u8; KMTL_DEV_INFO_LEN],
+}
+
+impl KmstSlotRec {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut rec = [0u8; KMST_SLOT_REC_LEN];
+        rec[0..4].copy_from_slice(&self.slot_id.to_le_bytes());
+        rec[4..8].copy_from_slice(&self.generation.to_le_bytes());
+        rec[8..12].copy_from_slice(&self.state.to_le_bytes());
+        rec[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        rec[16..24].copy_from_slice(&self.bar4_offset.to_le_bytes());
+        rec[24..32].copy_from_slice(&self.bar4_size.to_le_bytes());
+        rec[32..40].copy_from_slice(&self.private_vram_bytes.to_le_bytes());
+        rec[40..48].copy_from_slice(&self.lease_min_ns.to_le_bytes());
+        rec[48..56].copy_from_slice(&self.effective_features.to_le_bytes());
+        rec[56..64].copy_from_slice(&self.effective_family_mask.to_le_bytes());
+        let sb = self.spec.as_bytes();
+        let copy_len = sb.len().min(127);
+        rec[64..64 + copy_len].copy_from_slice(&sb[..copy_len]);
+        rec[192..192 + KMTL_DEV_INFO_LEN].copy_from_slice(&self.info);
+        out.extend_from_slice(&rec);
+    }
+
+    fn decode(rec: &[u8]) -> Result<Self, String> {
+        if rec.len() != KMST_SLOT_REC_LEN {
+            return Err("invalid KMST slot record length".to_string());
+        }
+        let spec_raw = &rec[64..192];
+        let spec_end = spec_raw.iter().position(|&b| b == 0).unwrap_or(spec_raw.len());
+        let spec = String::from_utf8_lossy(&spec_raw[..spec_end]).into_owned();
+        let mut info = [0u8; KMTL_DEV_INFO_LEN];
+        info.copy_from_slice(&rec[192..192 + KMTL_DEV_INFO_LEN]);
+        Ok(Self {
+            slot_id: read_u32_le(rec, 0),
+            generation: read_u32_le(rec, 4),
+            state: read_u32_le(rec, 8),
+            flags: read_u32_le(rec, 12),
+            bar4_offset: read_u64_le(rec, 16),
+            bar4_size: read_u64_le(rec, 24),
+            private_vram_bytes: read_u64_le(rec, 32),
+            lease_min_ns: read_u64_le(rec, 40),
+            effective_features: read_u64_le(rec, 48),
+            effective_family_mask: read_u64_le(rec, 56),
+            spec,
+            info,
+        })
+    }
+}
+
+struct KmstClientRec {
+    client_id: u32,
+    slot_id: u32,
+    generation: u32,
+    removed: bool,
+    comp_page: Option<(u64, u32)>,
+}
+
+fn append_kmst_section(
+    out: &mut Vec<u8>,
+    sec_type: u32,
+    count: u32,
+    payload: &[u8],
+    sec_count: &mut u32,
+) {
+    out.extend_from_slice(&sec_type.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+    *sec_count += 1;
+}
+
+type KmstSec<'a> = (u32, u32, &'a [u8]);
+
+fn parse_kmst_sections(blob: &[u8]) -> Result<(KmstHeader, Vec<KmstSec<'_>>), String> {
+    let hdr = KmstHeader::decode(blob)?;
+    let mut pos = KMST_HDR_LEN;
+    let mut secs = Vec::with_capacity(hdr.section_count as usize);
+    for _ in 0..hdr.section_count {
+        if pos + KMST_SEC_HDR_LEN > blob.len() {
+            return Err("truncated KMST section header".to_string());
+        }
+        let sec_type = read_u32_le(blob, pos);
+        let count = read_u32_le(blob, pos + 4);
+        let payload_len = read_u64_le(blob, pos + 8) as usize;
+        pos += KMST_SEC_HDR_LEN;
+        if payload_len > blob.len() - pos {
+            return Err(format!("truncated KMST section type {sec_type}"));
+        }
+        secs.push((sec_type, count, &blob[pos..pos + payload_len]));
+        pos += payload_len;
+    }
+    Ok((hdr, secs))
+}
+
+fn parse_kmst_clients(
+    data: &[u8],
+    count: u32,
+    out: &mut Vec<KmstClientRec>,
+) -> Result<(), String> {
+    let mut pos = 0usize;
+    let gen_bytes = (KMTL_MAX_COMP_SLOTS as usize) * 4;
+    for _ in 0..count {
+        if pos + 24 > data.len() {
+            return Err("truncated KMST clients section".to_string());
+        }
+        let client_id = read_u32_le(data, pos);
+        let slot_id = read_u32_le(data, pos + 4);
+        let generation = read_u32_le(data, pos + 8);
+        let cflags = read_u32_le(data, pos + 12);
+        pos += 24; // includes 8B session token
+        let mut comp_page = None;
+        if (cflags & 8u32) != 0 {
+            let need = 8 + 8 + 4 + 8 + gen_bytes;
+            if pos + need > data.len() {
+                return Err("truncated KMST client completion page".to_string());
+            }
+            let comp_off = read_u64_le(data, pos);
+            let comp_cnt = read_u32_le(data, pos + 16);
+            pos += need;
+            comp_page = Some((comp_off, comp_cnt));
+        }
+        out.push(KmstClientRec {
+            client_id,
+            slot_id,
+            generation,
+            removed: (cflags & 1u32) != 0,
+            comp_page,
+        });
+    }
+    Ok(())
+}
+
+fn parse_kmst_buffers(
+    data: &[u8],
+    count: u32,
+    out: &mut Vec<(u32, u32, u64, u64)>,
+) -> Result<(), String> {
+    let mut pos = 0usize;
+    for _ in 0..count {
+        // h(8) + cid(4) + sid(4) + is_priv(4) + ropts(8) + soff(8) + alen(8) + rlen(8) + dkind(1) + dlen(8) = 61B
+        if pos + 61 > data.len() {
+            return Err("truncated KMST buffers section".to_string());
+        }
+        let handle = read_u64_le(data, pos);
+        let cid = read_u32_le(data, pos + 8);
+        let sid = read_u32_le(data, pos + 12);
+        let alen = read_u64_le(data, pos + 36);
+        let rlen = read_u64_le(data, pos + 44);
+        let dlen = read_u64_le(data, pos + 53) as usize;
+        pos += 61;
+        if dlen > data.len() - pos {
+            return Err("truncated KMST buffer raw payload".to_string());
+        }
+        pos += dlen;
+        out.push((sid, cid, handle, alen.max(rlen)));
+    }
+    Ok(())
+}
+
+/// Peeks `metal-state.kmst` in `dir` to recover the checkpointed BAR4 aperture size.
+#[allow(dead_code)]
+pub fn peek_kmst_bar_size(dir: &Path) -> Option<u64> {
+    let path = dir.join(KMST_FILE_NAME);
+    let mut f = open_regular_readonly(&path).ok()?;
+    let mut buf = [0u8; KMST_HDR_LEN];
+    f.read_exact(&mut buf).ok()?;
+    let hdr = KmstHeader::decode(&buf).ok()?;
+    let sz = hdr.shm_limit_bytes;
+    if (MIN_GPU_BAR_BYTES..=MAX_GPU_BAR_BYTES).contains(&sz) && sz.is_power_of_two() {
+        Some(sz)
+    } else {
+        None
+    }
+}
+
+fn open_regular_readonly(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    Ok(file)
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut file = open_regular_readonly(path)?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat '{}': {e}", path.display()))?
+        .len();
+    if len as usize > max_bytes {
+        return Err(format!(
+            "'{}' size ({len} bytes) exceeds limit ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("read '{}': {e}", path.display()))?;
+    Ok(buf)
+}
+
+fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("create '{}': {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write '{}': {e}", tmp.display()));
+    }
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename '{}' -> '{}': {e}", tmp.display(), path.display())
+    })
+}
+
+fn is_slice_all_zero(buf: &[u8]) -> bool {
+    let chunks = buf.chunks_exact(16);
+    let rem = chunks.remainder();
+    for c in chunks {
+        if u128::from_ne_bytes(c.try_into().unwrap()) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
+}
+
+fn write_bar4_sparse(path: &Path, slices: &[(u64, Arc<ShmBacking>)]) -> Result<u64, String> {
+    const MAX_BATCH: usize = 2 * 1024 * 1024;
+    let page = SHM_PAGE_SIZE as usize;
+
+    let mut total_len = 0u64;
+    for &(off, ref shm) in slices {
+        let end = off
+            .checked_add(shm.size())
+            .ok_or_else(|| "BAR4 snapshot size overflow".to_string())?;
+        total_len = total_len.max(end);
+    }
+
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("create '{}': {e}", tmp.display()))?;
+
+    let cleanup = |err: String| -> String {
+        let _ = std::fs::remove_file(&tmp);
+        err
+    };
+
+    if let Err(e) = file.set_len(total_len) {
+        return Err(cleanup(format!("truncate '{}' to {total_len}: {e}", tmp.display())));
+    }
+
+    for &(bar4_off, ref shm) in slices {
+        let base = shm.host_ptr();
+        let len = shm.size() as usize;
+        if base.is_null() || len == 0 {
+            continue;
+        }
+        let total_pages = len / page;
+        let mut run_start: Option<usize> = None;
+        let flush_run = |start_pg: usize, end_pg: usize| -> Result<(), String> {
+            let mut rel = start_pg * page;
+            let rel_end = end_pg * page;
+            while rel < rel_end {
+                let chunk = (rel_end - rel).min(MAX_BATCH);
+                let slice = unsafe { std::slice::from_raw_parts(base.add(rel), chunk) };
+                let mut written = 0usize;
+                while written < slice.len() {
+                    match file.write_at(&slice[written..], bar4_off + (rel + written) as u64) {
+                        Ok(0) => {
+                            return Err(format!(
+                                "short write to BAR4 snapshot at {:#x}",
+                                bar4_off + (rel + written) as u64
+                            ));
+                        }
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "write BAR4 snapshot at {:#x}: {e}",
+                                bar4_off + (rel + written) as u64
+                            ));
+                        }
+                    }
+                }
+                rel += chunk;
+            }
+            Ok(())
+        };
+
+        for pg in 0..total_pages {
+            let pslice = unsafe { std::slice::from_raw_parts(base.add(pg * page), page) };
+            if !is_slice_all_zero(pslice) {
+                if run_start.is_none() {
+                    run_start = Some(pg);
+                }
+            } else if let Some(s) = run_start.take() {
+                if let Err(e) = flush_run(s, pg) {
+                    return Err(cleanup(e));
+                }
+            }
+        }
+        if let Some(s) = run_start.take() {
+            if let Err(e) = flush_run(s, total_pages) {
+                return Err(cleanup(e));
+            }
+        }
+    }
+
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        cleanup(format!(
+            "rename '{}' -> '{}': {e}",
+            tmp.display(),
+            path.display()
+        ))
+    })?;
+    Ok(total_len)
+}
+
+fn load_bar4_sparse(
+    file: &File,
+    file_len: u64,
+    bar4_off: u64,
+    shm: &ShmBacking,
+) -> Result<(), String> {
+    let base = shm.host_ptr();
+    let shm_len = shm.size();
+    if base.is_null() || shm_len == 0 || bar4_off >= file_len {
+        return Ok(());
+    }
+    let end = bar4_off.saturating_add(shm_len).min(file_len);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let copy_range = |start: u64, stop: u64| -> Result<(), String> {
+            let mut off = start;
+            while off < stop {
+                let chunk = ((stop - off) as usize).min(256 * 1024);
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(base.add((off - bar4_off) as usize), chunk)
+                };
+                file.read_exact_at(dst, off)
+                    .map_err(|e| format!("read BAR4 snapshot at {off:#x}: {e}"))?;
+                off += chunk as u64;
+            }
+            Ok(())
+        };
+        let fd = file.as_raw_fd();
+        let mut pos = bar4_off;
+        let mut seek_fallback = false;
+        while pos < end {
+            let d = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_DATA) };
+            if d < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENXIO) {
+                    return Ok(());
+                }
+                seek_fallback = true;
+                break;
+            }
+            let data_start = (d as u64).max(pos);
+            if data_start >= end {
+                return Ok(());
+            }
+            let h = unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+            let data_end = if h < 0 { end } else { (h as u64).min(end) };
+            if data_end > data_start {
+                copy_range(data_start, data_end)?;
+            }
+            pos = data_end.max(data_start + 1);
+        }
+        if !seek_fallback {
+            return Ok(());
+        }
+    }
+
+    // Portable fallback (macOS tests or filesystems without SEEK_DATA): skip zero pages.
+    let page = SHM_PAGE_SIZE as usize;
+    let mut tmp = vec![0u8; page];
+    let mut off = bar4_off;
+    while off < end {
+        let chunk = ((end - off) as usize).min(page);
+        file.read_exact_at(&mut tmp[..chunk], off)
+            .map_err(|e| format!("read BAR4 snapshot at {off:#x}: {e}"))?;
+        if !is_slice_all_zero(&tmp[..chunk]) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tmp.as_ptr(),
+                    base.add((off - bar4_off) as usize),
+                    chunk,
+                );
+            }
+        }
+        off += chunk as u64;
+    }
+    Ok(())
 }
 
 fn handshake_worker_stream(
@@ -3689,6 +4794,56 @@ fn slot_worker_loop(
         sync_reset(&mut sock, &mut sock_dead, &mut applied_reset_gen, &mut tracer);
         match job {
             SlotJob::WakeReset => {}
+            SlotJob::Quiesce { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+            SlotJob::Checkpoint {
+                slot_id,
+                slot_gen,
+                allow_graphics,
+                reply,
+            } => {
+                if sock_dead {
+                    let _ = reply.send(Err(format!(
+                        "GPU slot {slot_id} worker socket disconnected before checkpoint"
+                    )));
+                    continue;
+                }
+                let mut req_hdr = [0u8; KMTL_REQ_HDR_LEN];
+                req_hdr[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+                req_hdr[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+                req_hdr[24..32].copy_from_slice(&(slot_id as u64).to_le_bytes());
+                let arg1 = ((slot_gen as u64) << 32) | if allow_graphics { 2u64 } else { 0u64 };
+                req_hdr[32..40].copy_from_slice(&arg1.to_le_bytes());
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+                let res = exchange_blob_frame(
+                    &mut sock,
+                    KMTL_FRAME_CHECKPOINT,
+                    &req_hdr,
+                    &[],
+                    KMST_MAX_BLOB_BYTES as u32,
+                );
+                let _ = sock.set_read_timeout(None);
+                match res {
+                    Ok((resp_hdr, extra)) => {
+                        let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+                        if status != 0 {
+                            let msg = String::from_utf8_lossy(&extra);
+                            let _ = reply.send(Err(format!(
+                                "GPU slot {slot_id} checkpoint failed (status={status}): {msg}"
+                            )));
+                        } else {
+                            let _ = reply.send(Ok(extra));
+                        }
+                    }
+                    Err(e) => {
+                        sock_dead = true;
+                        let _ = reply.send(Err(format!(
+                            "GPU slot {slot_id} checkpoint RPC I/O error: {e}"
+                        )));
+                    }
+                }
+            }
             SlotJob::Rpc {
                 pending,
                 req_hdr,
@@ -6385,5 +7540,287 @@ mod tests {
             .unwrap();
         worker_thread.join().unwrap();
         s0_w.join().unwrap();
+    }
+
+    #[test]
+    fn bar4_aperture_reserve_splits_and_rejects_overlap() {
+        let mut ap = Bar4Aperture::new(64 << 20).unwrap();
+        assert!(ap.reserve(16 << 20, 8 << 20));
+        assert!(!ap.reserve(16 << 20, 4 << 20)); // overlap start
+        assert!(!ap.reserve(20 << 20, 8 << 20)); // overlap end
+        assert!(ap.reserve(0, 16 << 20));
+        assert!(ap.reserve(24 << 20, 40 << 20));
+        assert!(ap.alloc(SHM_PAGE_SIZE).is_none());
+        assert!(ap.free(16 << 20, 8 << 20));
+        assert_eq!(ap.alloc(4 << 20), Some(16 << 20));
+    }
+
+    #[test]
+    fn kmst_header_and_slot_roundtrip() {
+        let hdr = KmstHeader {
+            flags: 0,
+            host_page_size: 16384,
+            shm_limit_bytes: 256 << 20,
+            next_handle: 42,
+            next_session_tok: 7,
+            topology_epoch: 3,
+            hotplug_next_gen: 5,
+            hotplug_max_slots: 16,
+            section_count: 2,
+        };
+        let raw = hdr.encode();
+        assert_eq!(raw.len(), KMST_HDR_LEN);
+        assert_eq!(KmstHeader::decode(&raw).unwrap(), hdr);
+        let mut bad = raw;
+        bad[0] ^= 0xff;
+        assert!(KmstHeader::decode(&bad).is_err());
+
+        let mut info = [0u8; KMTL_DEV_INFO_LEN];
+        info[0..4].copy_from_slice(b"V3D7");
+        let rec = KmstSlotRec {
+            slot_id: 2,
+            generation: 9,
+            state: KMTL_SLOT_STATE_ONLINE,
+            flags: KMTL_SLOT_FLAG_REMOVABLE,
+            bar4_offset: 64 << 20,
+            bar4_size: 32 << 20,
+            private_vram_bytes: 128 << 20,
+            lease_min_ns: 5_000_000,
+            effective_features: (KMTL_FEAT_MULTI_DEVICE | KMTL_FEAT_GRAPHICS) as u64,
+            effective_family_mask: KMTL_FAM_COMMON3 | KMTL_FAM_METAL3,
+            spec: "auto".to_string(),
+            info,
+        };
+        let mut enc = Vec::new();
+        rec.encode(&mut enc);
+        assert_eq!(enc.len(), KMST_SLOT_REC_LEN);
+        let dec = KmstSlotRec::decode(&enc).unwrap();
+        assert_eq!(dec.slot_id, 2);
+        assert_eq!(dec.generation, 9);
+        assert_eq!(dec.bar4_offset, 64 << 20);
+        assert_eq!(dec.bar4_size, 32 << 20);
+        assert_eq!(dec.spec, "auto");
+        assert_eq!(&dec.info[0..4], b"V3D7");
+    }
+
+    #[test]
+    fn virtio_metal_live_checkpoint_and_restore_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kido-metal-ckpt-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let policy = HotplugPolicy {
+            max_slots: 8,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 100.0,
+            rate_burst: 16.0,
+            prewarm_pool_cap: 0,
+        };
+
+        // Dormant VirtioMetal writes no GPU checkpoint files.
+        let dormant = VirtioMetal::new_dormant(64 << 20, policy.clone(), None, None, None).unwrap();
+        assert!(!dormant.checkpoint_to_dir(&tmp_dir).unwrap());
+        assert!(!tmp_dir.join(KMST_FILE_NAME).exists());
+
+        // Spawn a checkpoint-capable mock worker for slot 0.
+        let spawn_ckpt_worker = |expect_restore: bool| -> (UnixStream, JoinHandle<()>, Arc<AtomicU32>) {
+            let (vmm_sock, mut ws) = UnixStream::pair().unwrap();
+            let restored_hits = Arc::new(AtomicU32::new(0));
+            let hits_c = Arc::clone(&restored_hits);
+            let h = thread::spawn(move || {
+                loop {
+                    let mut fhdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+                    if ws.read_exact(&mut fhdr).is_err() {
+                        break;
+                    }
+                    let kind = fhdr[0];
+                    let req = &fhdr[1..1 + KMTL_REQ_HDR_LEN];
+                    let in_len = u32::from_le_bytes(fhdr[41..45].try_into().unwrap()) as usize;
+                    let mut in_buf = vec![0u8; in_len];
+                    if in_len > 0 && ws.read_exact(&mut in_buf).is_err() {
+                        break;
+                    }
+                    let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                    let mut extra = Vec::new();
+                    if kind == KMTL_FRAME_CHECKPOINT {
+                        let sid = read_u64_le(req, 24) as u32;
+                        let sgen = (read_u64_le(req, 32) >> 32) as u32;
+                        let mut secs = Vec::new();
+                        let mut sc = 0u32;
+                        // KMST_SEC_CLIENTS: client 7 with completion page at offset 0, 64 slots
+                        let mut csec = Vec::new();
+                        csec.extend_from_slice(&7u32.to_le_bytes());
+                        csec.extend_from_slice(&sid.to_le_bytes());
+                        csec.extend_from_slice(&sgen.to_le_bytes());
+                        csec.extend_from_slice(&(2u32 | 8u32).to_le_bytes());
+                        csec.extend_from_slice(&0u64.to_le_bytes());
+                        csec.extend_from_slice(&0u64.to_le_bytes()); // comp_off
+                        csec.extend_from_slice(&16384u64.to_le_bytes()); // comp_len
+                        csec.extend_from_slice(&64u32.to_le_bytes()); // comp_cnt
+                        csec.extend_from_slice(&1u64.to_le_bytes()); // mask
+                        csec.extend_from_slice(&[0u8; (KMTL_MAX_COMP_SLOTS as usize) * 4]);
+                        append_kmst_section(&mut secs, KMST_SEC_CLIENTS, 1, &csec, &mut sc);
+                        // KMST_SEC_BUFFERS: handle 101 at offset 65536, len 65536
+                        let mut bsec = Vec::new();
+                        bsec.extend_from_slice(&101u64.to_le_bytes());
+                        bsec.extend_from_slice(&7u32.to_le_bytes());
+                        bsec.extend_from_slice(&sid.to_le_bytes());
+                        bsec.extend_from_slice(&0u32.to_le_bytes());
+                        bsec.extend_from_slice(&0u64.to_le_bytes());
+                        bsec.extend_from_slice(&65536u64.to_le_bytes());
+                        bsec.extend_from_slice(&65536u64.to_le_bytes());
+                        bsec.extend_from_slice(&65536u64.to_le_bytes());
+                        bsec.push(0u8);
+                        bsec.extend_from_slice(&0u64.to_le_bytes());
+                        append_kmst_section(&mut secs, KMST_SEC_BUFFERS, 1, &bsec, &mut sc);
+
+                        let whdr = KmstHeader {
+                            flags: 0,
+                            host_page_size: 16384,
+                            shm_limit_bytes: 8 << 20,
+                            next_handle: 200,
+                            next_session_tok: 0,
+                            topology_epoch: 0,
+                            hotplug_next_gen: 0,
+                            hotplug_max_slots: 0,
+                            section_count: sc,
+                        };
+                        extra.extend_from_slice(&whdr.encode());
+                        extra.extend_from_slice(&secs);
+                        resp[4..8].copy_from_slice(&(extra.len() as u32).to_le_bytes());
+                    } else if kind == KMTL_FRAME_RESTORE {
+                        assert!(expect_restore);
+                        let (hdr, secs) = parse_kmst_sections(&in_buf).unwrap();
+                        assert_eq!(hdr.next_handle, 200);
+                        assert!(secs.iter().any(|&(t, _, _)| t == KMST_SEC_SLOTS));
+                        assert!(secs.iter().any(|&(t, _, _)| t == KMST_SEC_BUFFERS));
+                        hits_c.fetch_add(1, Ordering::AcqRel);
+                        resp[16..24].copy_from_slice(&2u64.to_le_bytes());
+                    } else if kind == KMTL_FRAME_VMM_RESET {
+                        // ok
+                    } else {
+                        let opcode = read_u32_le(req, 8);
+                        if opcode == KMTL_OP_GET_DEVICE_INFO {
+                            let mut info = [0u8; KMTL_DEV_INFO_LEN];
+                            info[0..7].copy_from_slice(b"MockGPU");
+                            info[128..136].copy_from_slice(&0xCAFEu64.to_le_bytes());
+                            info[136..144].copy_from_slice(&(8u64 << 20).to_le_bytes());
+                            info[144..152].copy_from_slice(&(8u64 << 20).to_le_bytes());
+                            info[160..168].copy_from_slice(&(KMTL_FAM_COMMON3 | KMTL_FAM_METAL3).to_le_bytes());
+                            info[168..172].copy_from_slice(&1024u32.to_le_bytes());
+                            info[172..176].copy_from_slice(&1024u32.to_le_bytes());
+                            info[176..180].copy_from_slice(&64u32.to_le_bytes());
+                            info[180..184].copy_from_slice(&16384u32.to_le_bytes());
+                            info[184..188].copy_from_slice(&16384u32.to_le_bytes());
+                            let feats = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE;
+                            info[188..192].copy_from_slice(&feats.to_le_bytes());
+                            resp[4..8].copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                            extra.extend_from_slice(&info);
+                        }
+                    }
+                    if ws.write_all(&resp).is_err() {
+                        break;
+                    }
+                    if !extra.is_empty() && ws.write_all(&extra).is_err() {
+                        break;
+                    }
+                }
+            });
+            (vmm_sock, h, restored_hits)
+        };
+
+        let metal1 = VirtioMetal::new_dormant(64 << 20, policy.clone(), None, None, None).unwrap();
+        let (sock1, w1, _) = spawn_ckpt_worker(false);
+        let shm1 = ShmBacking::new_anonymous(8 << 20).unwrap();
+        // Write recognizable BAR4 data at offset 65536 (rest stays zero holes).
+        unsafe {
+            let p = shm1.host_ptr().add(65536);
+            std::ptr::copy_nonoverlapping(b"LIVE-GPU-FORK-OK".as_ptr(), p, 16);
+        }
+        let s0 = metal1
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "auto".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 8 << 20,
+                    ..Default::default()
+                },
+                sock1,
+                Arc::clone(&shm1),
+                false,
+            )
+            .unwrap();
+        assert_eq!(s0.slot_id, 0);
+
+        metal1.quiesce_for_snapshot().unwrap();
+        assert!(metal1.checkpoint_to_dir(&tmp_dir).unwrap());
+        assert_eq!(peek_kmst_bar_size(&tmp_dir), Some(64 << 20));
+        assert!(tmp_dir.join(KMST_BAR4_FILE_NAME).exists());
+
+        // Restore into a brand-new VirtioMetal and verify BAR4 bytes + slot metadata!
+        let metal2 = VirtioMetal::new_dormant(64 << 20, policy, None, None, None).unwrap();
+        let mut child_threads = Vec::new();
+        let mut child_hits = Vec::new();
+        let restored = metal2
+            .restore_from_snapshot_dir_with_factory(&tmp_dir, |_spec, bar4_size, load_fn| {
+                let shm = ShmBacking::new_anonymous(bar4_size)?;
+                load_fn(&shm)?;
+                let (mut sock, th, hits) = spawn_ckpt_worker(true);
+                let (raw_dev_info, device_name) =
+                    handshake_worker_stream(&mut sock, Duration::from_secs(5))?;
+                child_threads.push(th);
+                child_hits.push(hits);
+                Ok(RestoredWorker {
+                    sock,
+                    shm,
+                    #[cfg(target_os = "linux")]
+                    child: None,
+                    raw_dev_info,
+                    device_name,
+                })
+            })
+            .unwrap();
+        assert!(restored);
+        assert_eq!(child_hits.len(), 1);
+        assert_eq!(child_hits[0].load(Ordering::Acquire), 1);
+
+        let slots2 = metal2.list_slots();
+        assert_eq!(slots2.len(), 1);
+        assert_eq!(slots2[0].slot_id, s0.slot_id);
+        assert_eq!(slots2[0].generation, s0.generation);
+        assert_eq!(slots2[0].bar4_offset, s0.bar4_offset);
+        assert_eq!(slots2[0].bar4_size, s0.bar4_size);
+        assert_eq!(slots2[0].active_clients, 1);
+
+        {
+            let st2 = metal2.state.lock().unwrap();
+            assert!(st2.clients.contains_key(&7));
+            let rt2 = st2.slots.get(&0).unwrap();
+            assert_eq!(
+                rt2.tracked_buffers.lock().unwrap().get(&(7, 101)),
+                Some(&65536)
+            );
+            assert_eq!(
+                rt2.tracked_comp_pages.lock().unwrap().get(&7),
+                Some(&(0, 64))
+            );
+            let mut got = [0u8; 16];
+            unsafe {
+                std::ptr::copy_nonoverlapping(rt2.shm.host_ptr().add(65536), got.as_mut_ptr(), 16);
+            }
+            assert_eq!(&got, b"LIVE-GPU-FORK-OK");
+        }
+
+        metal1.shutdown();
+        metal2.shutdown();
+        w1.join().unwrap();
+        for th in child_threads {
+            th.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

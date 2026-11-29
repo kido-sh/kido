@@ -127,7 +127,7 @@ $(OUT)/kido-probe: vmm-linux/kido-probe/kido-probe.c vmm-linux/kido-probe/Makefi
 	@mkdir -p $(OUT)
 	$(MAKE) -C vmm-linux/kido-probe OUT="$(abspath $@)"
 ifeq ($(BUILD_VK_WORKER),yes)
-$(OUT)/kido-vk-worker: vmm-linux/vk-worker/kido-vk-worker.c vmm-linux/vk-worker/msl2glsl.c vmm-linux/vk-worker/msl2glsl.h vmm-linux/vk-worker/air2_bridge.c vmm-linux/vk-worker/air2_bridge.h vmm-linux/vk-worker/Makefile vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h
+$(OUT)/kido-vk-worker: vmm-linux/vk-worker/kido-vk-worker.c vmm-linux/vk-worker/air2_bridge.c vmm-linux/vk-worker/air2_bridge.h vmm-linux/vk-worker/vk_gfx_util.c vmm-linux/vk-worker/vk_gfx_util.h vmm-linux/vk-worker/vk_kmst.c vmm-linux/vk-worker/vk_kmst.h vmm-linux/vk-worker/vk_checkpoint_impl.h vmm-linux/vk-worker/Makefile vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h
 	@mkdir -p $(OUT)
 	$(MAKE) -C vmm-linux/vk-worker OUT="$(abspath $@)"
 endif
