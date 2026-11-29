@@ -40,6 +40,10 @@
 #define KMTL_MAX_RENDER_PSOS_PER_CLIENT 4096u
 #define KMTL_MAX_SURFACES_PER_CLIENT 16u
 #define KMTL_MAX_SWAPCHAIN_DRAWABLES 4u
+#define KMTL_IOSURFACE_TOKEN_LEN 16u
+#define KMTL_MAX_IOSURF_CLIENT 1024u
+#define KMTL_MAX_IOSURF_GLOBAL 4096u
+#define KMTL_MAX_INPUT_BATCH 256u
 
 #define KMTL_FEAT_UNIFIED_MEMORY (1u << 0)
 #define KMTL_FEAT_NATIVE_METALLIB (1u << 1)
@@ -50,6 +54,8 @@
 #define KMTL_FEAT_GRAPHICS (1u << 6)
 #define KMTL_FEAT_COMPLETION_PAGE (1u << 7)
 #define KMTL_FEAT_DISPLAY (1u << 8)
+#define KMTL_FEAT_IOSURFACE (1u << 9)
+#define KMTL_FEAT_INPUT (1u << 10)
 
 /* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
 #define KMTL_SHM_OFFSET_NONE UINT64_MAX
@@ -136,7 +142,16 @@ enum kmtl_opcode {
   KMTL_OP_CONFIGURE_SURFACE = 62,
   KMTL_OP_ACQUIRE_DRAWABLE = 63,
   KMTL_OP_PRESENT_DRAWABLE = 64,
+
+  /* Cross-process IOSurface and raw input opcodes (append-only). */
+  KMTL_OP_EXPORT_IOSURFACE = 81,
+  KMTL_OP_IMPORT_IOSURFACE = 82,
+  KMTL_OP_POLL_INPUT = 83,
 };
+
+#define KMTL_CMD_EXPORT_IOSURFACE KMTL_OP_EXPORT_IOSURFACE
+#define KMTL_CMD_IMPORT_IOSURFACE KMTL_OP_IMPORT_IOSURFACE
+#define KMTL_CMD_POLL_INPUT KMTL_OP_POLL_INPUT
 
 enum kmtl_status {
   KMTL_OK = 0,
@@ -150,6 +165,7 @@ enum kmtl_status {
   KMTL_ERR_COMPILE = -100,
   KMTL_ERR_GPU = -101,
   KMTL_ERR_DEV_REMOVED = -102,
+  KMTL_ERR_INVALID_HANDLE = -103,
   KMTL_ERR_UNSUPP = -95,
 };
 
@@ -872,3 +888,99 @@ struct kmtl_uc_call {
   uint32_t out_cap;
   uint64_t out_ptr;
 };
+
+/* --- Cross-Process IOSurface Sharing Structs (8-byte aligned) --- */
+
+/* Returned by KMTL_OP_EXPORT_IOSURFACE and KMTL_OP_IMPORT_IOSURFACE (48 bytes). */
+struct kmtl_iosurface_info {
+  uint8_t token[KMTL_IOSURFACE_TOKEN_LEN];
+  uint32_t width;
+  uint32_t height;
+  uint32_t pixel_format;
+  uint32_t bytes_per_row;
+  uint32_t texture_type;
+  uint32_t storage_mode;
+  uint32_t usage;
+  uint32_t flags;
+};
+
+/* Payload for KMTL_OP_IMPORT_IOSURFACE (24 bytes). */
+struct kmtl_iosurface_import_req {
+  uint8_t token[KMTL_IOSURFACE_TOKEN_LEN];
+  uint32_t usage_override;
+  uint32_t flags;
+};
+
+/* --- Host->Guest Event-Driven Raw Input Structs (8-byte aligned) --- */
+
+/* Explicit input source fidelity tiers (never hardcode Hz on wire). */
+enum kmtl_input_tier {
+  KMTL_INPUT_TIER_RAW_HID = 0,       /* Uncapped evdev / IOHIDManager */
+  KMTL_INPUT_TIER_OS_SUBFRAME = 1,   /* OS subframe NSView / CGEventTap / Wayland */
+  KMTL_INPUT_TIER_WEB_COALESCED = 2, /* Browser pointerrawupdate / getCoalescedEvents */
+  KMTL_INPUT_TIER_FRAME_SYNC = 3,    /* Display-synced / Safari / headless fallback */
+};
+
+enum kmtl_input_ev_type {
+  KMTL_IN_EV_NONE = 0,
+  KMTL_IN_EV_KEY_DOWN = 1,
+  KMTL_IN_EV_KEY_UP = 2,
+  KMTL_IN_EV_MODIFIERS = 3,
+  KMTL_IN_EV_PTR_MOVE = 4,
+  KMTL_IN_EV_BTN_DOWN = 5,
+  KMTL_IN_EV_BTN_UP = 6,
+  KMTL_IN_EV_SCROLL = 7,
+  KMTL_IN_EV_MAGNIFY = 8,
+  KMTL_IN_EV_TOUCH_DOWN = 9,
+  KMTL_IN_EV_TOUCH_MOVE = 10,
+  KMTL_IN_EV_TOUCH_UP = 11,
+  KMTL_IN_EV_FOCUS = 12,
+};
+
+#define KMTL_INPUT_FLAG_RAW (1u << 0)
+#define KMTL_INPUT_FLAG_COALESCED (1u << 1)
+#define KMTL_INPUT_FLAG_SYNTHETIC (1u << 2)
+#define KMTL_INPUT_FLAG_REPEAT (1u << 3)
+#define KMTL_INPUT_FLAG_PRECISE (1u << 4)
+
+#define KMTL_INPUT_MOD_SHIFT (1u << 16)
+#define KMTL_INPUT_MOD_CTRL (1u << 17)
+#define KMTL_INPUT_MOD_ALT (1u << 18)
+#define KMTL_INPUT_MOD_META (1u << 19)
+#define KMTL_INPUT_MOD_CAPS (1u << 20)
+
+#define KMTL_INPUT_CAP_REL_PTR (1u << 0)
+#define KMTL_INPUT_CAP_ABS_PTR (1u << 1)
+#define KMTL_INPUT_CAP_SCROLL (1u << 2)
+#define KMTL_INPUT_CAP_GESTURE (1u << 3)
+#define KMTL_INPUT_CAP_TOUCH (1u << 4)
+
+/* Compact fixed-size event record (32 bytes, monotonic nanosecond timestamp). */
+typedef struct kmtl_input_event {
+  uint64_t timestamp_ns;
+  uint16_t type;
+  uint16_t code;
+  uint32_t flags;
+  int32_t x_q16;
+  int32_t y_q16;
+  int32_t dx_q16;
+  int32_t dy_q16;
+} kmtl_input_event_t;
+
+/* Explicit input source capability metadata (24 bytes). */
+typedef struct kmtl_input_caps {
+  uint32_t tier;          /* enum kmtl_input_tier (0..3) */
+  uint32_t source_max_hz; /* 0 = event-driven / uncapped */
+  uint32_t ring_capacity;
+  uint32_t cap_flags;     /* KMTL_INPUT_CAP_* */
+  uint32_t reserved[2];
+} kmtl_input_caps_t;
+
+/* Header returned by KMTL_OP_POLL_INPUT followed by count events (48 bytes). */
+typedef struct kmtl_input_poll_resp {
+  kmtl_input_caps_t caps;
+  uint32_t count;
+  uint32_t pending;
+  uint64_t coalesced_count;
+  uint64_t dropped_count;
+} kmtl_input_poll_resp_t;

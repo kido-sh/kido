@@ -149,10 +149,23 @@ static BOOL writeBGRA8TextureToPNG(id<MTLTexture> tex, NSString *path) {
 
 /* --- Layer-hosting NSView backed by a real host CAMetalLayer --- */
 
+static uint32_t kmtl_mods_from_nsevent(NSEventModifierFlags mf) {
+  uint32_t f = 0;
+  if (mf & NSEventModifierFlagShift) f |= KMTL_INPUT_MOD_SHIFT;
+  if (mf & NSEventModifierFlagControl) f |= KMTL_INPUT_MOD_CTRL;
+  if (mf & NSEventModifierFlagOption) f |= KMTL_INPUT_MOD_ALT;
+  if (mf & NSEventModifierFlagCommand) f |= KMTL_INPUT_MOD_META;
+  if (mf & NSEventModifierFlagCapsLock) f |= KMTL_INPUT_MOD_CAPS;
+  return f;
+}
+
 API_AVAILABLE(macos(27.0))
-@interface KidoMetalDisplayView : NSView
+@interface KidoMetalDisplayView : NSView {
+  NSTrackingArea *_trackingArea;
+}
 @property (nonatomic, readonly, strong) CAMetalLayer *metalLayer;
 @property (nonatomic, copy, nullable) void (^onGeometryChange)(CGSize pointsSize, CGFloat scale);
+@property (nonatomic, copy, nullable) void (^onInputEvent)(kmtl_input_event_t ev);
 @end
 
 @implementation KidoMetalDisplayView
@@ -162,6 +175,7 @@ API_AVAILABLE(macos(27.0))
   if (self) {
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    self.allowedTouchTypes = NSTouchTypeMaskIndirect;
     CAMetalLayer *ml = (CAMetalLayer *)self.layer;
     ml.device = device;
     ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -176,6 +190,156 @@ API_AVAILABLE(macos(27.0))
     ml.drawableSize = CGSizeMake(round(frameRect.size.width * scale), round(frameRect.size.height * scale));
   }
   return self;
+}
+
+- (BOOL)acceptsFirstResponder {
+  return YES;
+}
+
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (_trackingArea) {
+    [self removeTrackingArea:_trackingArea];
+    _trackingArea = nil;
+  }
+  NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveInKeyWindow |
+                               NSTrackingInVisibleRect;
+  _trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
+  [self addTrackingArea:_trackingArea];
+}
+
+- (void)emitInputType:(uint16_t)type
+                 code:(uint16_t)code
+                flags:(uint32_t)flags
+            fromEvent:(NSEvent *)event
+                   dx:(double)dx
+                   dy:(double)dy {
+  if (!self.onInputEvent) return;
+  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+  double topY = (double)self.bounds.size.height - (double)pt.y;
+  kmtl_input_event_t ev = {
+    .timestamp_ns = kmtl_display_uptime_ns(),
+    .type = type,
+    .code = code,
+    .flags = flags | kmtl_mods_from_nsevent(event.modifierFlags),
+    .x_q16 = kmtl_double_to_q16((double)pt.x),
+    .y_q16 = kmtl_double_to_q16(topY),
+    .dx_q16 = kmtl_double_to_q16(dx),
+    .dy_q16 = kmtl_double_to_q16(dy),
+  };
+  self.onInputEvent(ev);
+}
+
+- (void)keyDown:(NSEvent *)event {
+  uint32_t fl = event.isARepeat ? KMTL_INPUT_FLAG_REPEAT : 0u;
+  [self emitInputType:KMTL_IN_EV_KEY_DOWN code:event.keyCode flags:fl fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)keyUp:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_KEY_UP code:event.keyCode flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)flagsChanged:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_MODIFIERS code:event.keyCode flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_PTR_MOVE code:0u flags:0u fromEvent:event dx:event.deltaX dy:event.deltaY];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_PTR_MOVE code:0u flags:0u fromEvent:event dx:event.deltaX dy:event.deltaY];
+}
+
+- (void)rightMouseDragged:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_PTR_MOVE code:0u flags:0u fromEvent:event dx:event.deltaX dy:event.deltaY];
+}
+
+- (void)otherMouseDragged:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_PTR_MOVE code:0u flags:0u fromEvent:event dx:event.deltaX dy:event.deltaY];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_BTN_DOWN code:(uint16_t)event.buttonNumber flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_BTN_UP code:(uint16_t)event.buttonNumber flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_BTN_DOWN code:(uint16_t)event.buttonNumber flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)rightMouseUp:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_BTN_UP code:(uint16_t)event.buttonNumber flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)otherMouseDown:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_BTN_DOWN code:(uint16_t)event.buttonNumber flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)otherMouseUp:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_BTN_UP code:(uint16_t)event.buttonNumber flags:0u fromEvent:event dx:0.0 dy:0.0];
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+  uint32_t fl = event.hasPreciseScrollingDeltas ? KMTL_INPUT_FLAG_PRECISE : 0u;
+  [self emitInputType:KMTL_IN_EV_SCROLL
+                 code:0u
+                flags:fl
+            fromEvent:event
+                   dx:event.scrollingDeltaX
+                   dy:event.scrollingDeltaY];
+}
+
+- (void)magnifyWithEvent:(NSEvent *)event {
+  [self emitInputType:KMTL_IN_EV_MAGNIFY code:0u flags:0u fromEvent:event dx:event.magnification dy:0.0];
+}
+
+- (void)emitTouches:(NSSet<NSTouch *> *)touches phaseType:(uint16_t)type event:(NSEvent *)event {
+  if (!self.onInputEvent) return;
+  uint64_t ts = kmtl_display_uptime_ns();
+  uint32_t mods = kmtl_mods_from_nsevent(event.modifierFlags);
+  uint16_t idx = 0;
+  for (NSTouch *t in touches) {
+    NSPoint np = t.normalizedPosition;
+    kmtl_input_event_t ev = {
+      .timestamp_ns = ts,
+      .type = type,
+      .code = idx++,
+      .flags = mods,
+      .x_q16 = kmtl_double_to_q16((double)np.x),
+      .y_q16 = kmtl_double_to_q16(1.0 - (double)np.y),
+      .dx_q16 = 0,
+      .dy_q16 = 0,
+    };
+    self.onInputEvent(ev);
+  }
+}
+
+- (void)touchesBeganWithEvent:(NSEvent *)event {
+  [self emitTouches:[event touchesMatchingPhase:NSTouchPhaseBegan inView:self]
+          phaseType:KMTL_IN_EV_TOUCH_DOWN
+              event:event];
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+  [self emitTouches:[event touchesMatchingPhase:NSTouchPhaseMoved inView:self]
+          phaseType:KMTL_IN_EV_TOUCH_MOVE
+              event:event];
+}
+
+- (void)touchesEndedWithEvent:(NSEvent *)event {
+  [self emitTouches:[event touchesMatchingPhase:NSTouchPhaseEnded inView:self]
+          phaseType:KMTL_IN_EV_TOUCH_UP
+              event:event];
+}
+
+- (void)touchesCancelledWithEvent:(NSEvent *)event {
+  [self emitTouches:[event touchesMatchingPhase:NSTouchPhaseCancelled inView:self]
+          phaseType:KMTL_IN_EV_TOUCH_UP
+              event:event];
 }
 
 - (CALayer *)makeBackingLayer {
@@ -243,6 +407,8 @@ API_AVAILABLE(macos(27.0))
   uint64_t _presentedFrames;
   uint64_t _fpsWindowStartNs;
   uint64_t _fpsWindowFrames;
+  kmtl_input_ring_t _inputRing;
+  BOOL _inputRingInit;
 }
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> presentQueue;
@@ -295,6 +461,14 @@ API_AVAILABLE(macos(27.0))
   _capturePath = (capturePath.length > 0) ? [capturePath copy] : nil;
   _captureEvery = parseCaptureEveryEnv();
   _lastDisplaySync = YES;
+  /*
+   * Plain AppKit NSEvent is coalesced by macOS WindowServer to display refresh (60-120 Hz),
+   * so report KMTL_INPUT_TIER_FRAME_SYNC until a raw HID source attaches.
+   */
+  uint32_t inCaps = KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR |
+                    KMTL_INPUT_CAP_SCROLL | KMTL_INPUT_CAP_GESTURE | KMTL_INPUT_CAP_TOUCH;
+  _inputRingInit = kmtl_input_ring_init(&_inputRing, KMTL_IN_RING_DEF_CAP,
+                                        KMTL_INPUT_TIER_FRAME_SYNC, 0u, inCaps);
   atomic_init(&_presentSeq, 0);
   atomic_init(&_shuttingDown, false);
   atomic_init(&_captureBusy, false);
@@ -375,8 +549,15 @@ API_AVAILABLE(macos(27.0))
     if (!strongSelf) return;
     [strongSelf updateGeometryWithPoints:pointsSize scale:newScale markResized:YES];
   };
+  view.onInputEvent = ^(kmtl_input_event_t ev) {
+    KidoMetalDisplay *strongSelf = weakSelf;
+    if (!strongSelf) return;
+    [strongSelf pushInputEvent:ev];
+  };
 
   win.contentView = view;
+  win.acceptsMouseMovedEvents = YES;
+  [win makeFirstResponder:view];
   win.title = _baseTitle;
   win.releasedWhenClosed = NO;
   win.delegate = self;
@@ -428,6 +609,10 @@ API_AVAILABLE(macos(27.0))
   _captureEvery = parseCaptureEveryEnv();
   _lastDisplaySync = NO;
   _headless = YES;
+  uint32_t inCaps = KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR |
+                    KMTL_INPUT_CAP_SCROLL | KMTL_INPUT_CAP_GESTURE | KMTL_INPUT_CAP_TOUCH;
+  _inputRingInit = kmtl_input_ring_init(&_inputRing, KMTL_IN_RING_DEF_CAP,
+                                        KMTL_INPUT_TIER_FRAME_SYNC, 0u, inCaps);
   atomic_init(&_presentSeq, 0);
   atomic_init(&_shuttingDown, false);
   atomic_init(&_captureBusy, false);
@@ -484,6 +669,33 @@ API_AVAILABLE(macos(27.0))
 
 - (BOOL)isHeadless {
   return _headless;
+}
+
+- (void)dealloc {
+  if (_inputRingInit) {
+    kmtl_input_ring_destroy(&_inputRing);
+    _inputRingInit = NO;
+  }
+}
+
+- (BOOL)pushInputEvent:(kmtl_input_event_t)ev {
+  if (!_inputRingInit) return NO;
+  return kmtl_input_ring_push(&_inputRing, &ev) ? YES : NO;
+}
+
+- (uint32_t)pollInputEvents:(kmtl_input_event_t *_Nullable)outEvents
+                   maxCount:(uint32_t)maxCount
+                    outResp:(kmtl_input_poll_resp_t *_Nullable)outResp {
+  if (!_inputRingInit) {
+    if (outResp) memset(outResp, 0, sizeof(*outResp));
+    return 0;
+  }
+  return kmtl_input_ring_poll(&_inputRing, outEvents, maxCount, outResp);
+}
+
+- (void)setInputCapsTier:(uint32_t)tier sourceMaxHz:(uint32_t)maxHz capFlags:(uint32_t)capFlags {
+  if (!_inputRingInit) return;
+  kmtl_input_ring_set_caps(&_inputRing, tier, maxHz, capFlags);
 }
 
 - (void)quiesce {
@@ -888,7 +1100,8 @@ static void kmtl_drop_swapchain_tex_cb(uint64_t tex_handle, void *ctx) {
 }
 
 static bool kmtl_is_display_opcode(uint32_t op) {
-  return op >= KMTL_OP_CREATE_SURFACE && op <= KMTL_OP_PRESENT_DRAWABLE;
+  return (op >= KMTL_OP_CREATE_SURFACE && op <= KMTL_OP_PRESENT_DRAWABLE) ||
+         op == KMTL_OP_POLL_INPUT;
 }
 
 API_AVAILABLE(macos(27.0))
@@ -1042,8 +1255,66 @@ fail:
   }
 }
 
+- (int32_t)pollInputForClient:(uint32_t)clientId
+                    maxEvents:(uint32_t)maxEvents
+                    outEvents:(kmtl_input_event_t *_Nullable)outEvents
+                      outResp:(kmtl_input_poll_resp_t *)outResp {
+  if (outResp) memset(outResp, 0, sizeof(*outResp));
+  KidoMetalClientState *cs = self.clients[@(clientId)];
+  if (!cs) return KMTL_ERR_PERM;
+  if (cs.removed) return KMTL_ERR_DEV_REMOVED;
+  const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&self->_hotplug, cs.slotId);
+  if (!hs || !(hs->effective_features & KMTL_FEAT_INPUT) || !self.display) {
+    return KMTL_ERR_UNSUPP;
+  }
+  uint32_t capped = maxEvents > KMTL_MAX_INPUT_BATCH ? KMTL_MAX_INPUT_BATCH : maxEvents;
+  (void)[self.display pollInputEvents:outEvents maxCount:capped outResp:outResp];
+  return KMTL_OK;
+}
+
+- (void)handlePollInput:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  uint32_t maxExtra = kmtl_max_extra_bytes(elem);
+  if (maxExtra < sizeof(kmtl_input_poll_resp_t)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"output buffer too small for POLL_INPUT");
+    return;
+  }
+  uint32_t reqMax = req.arg0 > KMTL_MAX_INPUT_BATCH ? KMTL_MAX_INPUT_BATCH : (uint32_t)req.arg0;
+  uint32_t fitMax = (uint32_t)((maxExtra - sizeof(kmtl_input_poll_resp_t)) / sizeof(kmtl_input_event_t));
+  if (reqMax > fitMax) reqMax = fitMax;
+
+  kmtl_input_event_t evBuf[KMTL_MAX_INPUT_BATCH];
+  kmtl_input_poll_resp_t presp;
+  memset(&presp, 0, sizeof(presp));
+  int32_t st = [self pollInputForClient:req.client_id
+                              maxEvents:reqMax
+                              outEvents:reqMax > 0 ? evBuf : NULL
+                                outResp:&presp];
+  if (st != KMTL_OK) {
+    kmtl_reply_error_now(elem, st, @"input poll failed");
+    return;
+  }
+
+  size_t totalBytes = sizeof(presp) + (size_t)presp.count * sizeof(kmtl_input_event_t);
+  uint8_t outBuf[sizeof(kmtl_input_poll_resp_t) + KMTL_MAX_INPUT_BATCH * sizeof(kmtl_input_event_t)];
+  memcpy(outBuf, &presp, sizeof(presp));
+  if (presp.count > 0) {
+    memcpy(outBuf + sizeof(presp), evBuf, (size_t)presp.count * sizeof(kmtl_input_event_t));
+  }
+
+  struct kmtl_resp_hdr resp = {0};
+  resp.status = KMTL_OK;
+  resp.arg0 = presp.count;
+  resp.arg1 = presp.pending;
+  kmtl_reply_elem_now(elem, resp, outBuf, (uint32_t)totalBytes);
+}
+
 - (BOOL)handleDisplayOpcode:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
   if (!kmtl_is_display_opcode(req.opcode)) return NO;
+
+  if (req.opcode == KMTL_OP_POLL_INPUT) {
+    [self handlePollInput:req element:elem];
+    return YES;
+  }
 
   KidoMetalClientState *cs = self.clients[@(req.client_id)];
   if (!cs) {

@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 #define KMTL_TEX_ENTRY_FLAG_SWAPCHAIN (1u << 16)
 
+@class KidoIOSurfaceRegistry;
+
 enum {
   KMTL_MAX_CLIENTS = 256,
   KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE = 256,
@@ -234,6 +236,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *depthStencilJournals;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalRenderPSOJournal *> *renderPSOJournals;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalEventEntry *> *events;
+@property (nonatomic, strong) KidoIOSurfaceRegistry *iosurfaceRegistry;
 
 - (KidoMetalPendingElem *)trackPendingElem:(VZVirtioQueueElement *)elem
                                   clientId:(uint32_t)clientId

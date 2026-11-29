@@ -8,6 +8,7 @@
 
 #import "metal_display.h"
 #import "metal_graphics.h"
+#import "metal_iosurface.h"
 
 #include <errno.h>
 #include <math.h>
@@ -195,7 +196,7 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
 static uint32_t featureFlagsForGPU(id<MTLDevice> _Nullable gpu) {
   uint32_t f = KMTL_FEAT_MULTI_DEVICE;
   if (!gpu) return f;
-  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE;
+  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE | KMTL_FEAT_IOSURFACE;
   if (gpu.hasUnifiedMemory) f |= KMTL_FEAT_UNIFIED_MEMORY;
   if ([gpu supportsFamily:MTLGPUFamilyApple7]) f |= KMTL_FEAT_SIMDGROUP_MATRIX;
   if ([gpu supportsFamily:MTLGPUFamilyApple9] || [gpu supportsFamily:MTLGPUFamilyMetal3]) f |= KMTL_FEAT_BFLOAT16;
@@ -365,7 +366,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     uint64_t effFeat = 0, effFam = 0;
     kmtl_profile_apply(&profile, (uint64_t)info.flags, info.gpu_family_mask, &effFeat, &effFam);
     if (display && (effFeat & KMTL_FEAT_GRAPHICS) != 0) {
-      effFeat |= KMTL_FEAT_DISPLAY;
+      effFeat |= KMTL_FEAT_DISPLAY | KMTL_FEAT_INPUT;
     }
     info.flags = (uint32_t)effFeat;
     info.gpu_family_mask = effFam;
@@ -429,6 +430,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   _depthStencilJournals = [NSMutableDictionary dictionary];
   _renderPSOJournals = [NSMutableDictionary dictionary];
   _events = [NSMutableDictionary dictionary];
+  _iosurfaceRegistry = [KidoIOSurfaceRegistry new];
   return self;
 }
 
@@ -1298,6 +1300,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     }
   }
   [self.buffers removeObjectsForKeys:dropBufs];
+  [self.iosurfaceRegistry releaseClient:clientId];
   [self purgeJournalsForClientLocked:clientId];
   kmtl_gfx_close_client(&self->_gfx, clientId);
 }
@@ -1340,6 +1343,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.depthStencilJournals removeAllObjects];
   [self.renderPSOJournals removeAllObjects];
   [self.events removeAllObjects];
+  [self.iosurfaceRegistry removeAll];
   [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
   for (NSNumber *k in self.buffers) {
@@ -1402,6 +1406,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       [self signalBufferReleaseGroups:slot];
     }
     [self.drainingBuffers removeAllObjects];
+    [self.iosurfaceRegistry removeAll];
     if (self->_tracer) {
       kmtl_tracer_close(self->_tracer);
       self->_tracer = NULL;
@@ -1443,6 +1448,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.depthStencilJournals removeAllObjects];
   [self.renderPSOJournals removeAllObjects];
   [self.events removeAllObjects];
+  [self.iosurfaceRegistry removeAll];
   [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
   NSArray<NSNumber *> *remBufs = [self.buffers allKeys];
@@ -1867,6 +1873,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   default:
     if ([self handleGraphicsOpcode:req element:elem]) return;
     if ([self handleDisplayOpcode:req element:elem]) return;
+    if ([self handleIOSurfaceOpcode:req element:elem]) return;
     replyErrorNow(elem, KMTL_ERR_UNSUPP, @"unsupported opcode");
     return;
   }

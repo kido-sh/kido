@@ -8,6 +8,7 @@
 
 #import "metal_display.h"
 #import "metal_graphics.h"
+#import "metal_iosurface.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -1267,6 +1268,8 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
   NSMutableDictionary<NSNumber *, id<MTLTexture>> *allDumpTex = [NSMutableDictionary dictionary];
   NSMutableArray<KidoMetalTexJournal *> *detachedParents = [NSMutableArray array];
   NSMutableDictionary<NSValue *, NSNumber *> *detachedParentIds = [NSMutableDictionary dictionary];
+  NSMutableDictionary<NSValue *, NSNumber *> *canonTexByPtr = [NSMutableDictionary dictionary];
+  NSMutableDictionary<NSNumber *, NSNumber *> *aliasToCanon = [NSMutableDictionary dictionary];
   uint64_t nextSynthTexId = 1ULL << 62;
 
   for (uint32_t i = 0; i < self->_gfx.textures.cap; i++) {
@@ -1308,6 +1311,13 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
       }
       continue;
     }
+    NSValue *ptrKey = [NSValue valueWithPointer:(__bridge const void *)tex];
+    NSNumber *existingCanon = canonTexByPtr[ptrKey];
+    if (existingCanon) {
+      aliasToCanon[@(e->handle)] = existingCanon;
+      continue;
+    }
+    canonTexByPtr[ptrKey] = @(e->handle);
     if (texNeedsPixelDump(tex)) {
       allDumpTex[@(e->handle)] = tex;
     }
@@ -1719,8 +1729,8 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
       cnt++;
     }
 
-    /* Pass A: root textures, Pass B: views */
-    for (int pass = 0; pass < 2; pass++) {
+    /* Pass A: canonical root textures, Pass B: IOSurface aliases, Pass C: views */
+    for (int pass = 0; pass < 3; pass++) {
       for (uint32_t i = 0; i < self->_gfx.textures.cap; i++) {
         kmtl_handle_entry_t *e = &self->_gfx.textures.slots[i];
         if (e->handle == 0 || !e->obj) continue;
@@ -1728,19 +1738,27 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
         KidoMetalTexJournal *tj = self.textureJournals[@(e->handle)];
         if (!tj) continue;
         BOOL isView = (tj.desc.flags & KMTL_TEX_DESC_FLAG_VIEW) != 0;
-        if ((pass == 0 && isView) || (pass == 1 && !isView)) continue;
+        NSNumber *canonH = (!isView) ? aliasToCanon[@(e->handle)] : nil;
+        BOOL isAlias = (canonH != nil);
+        if (pass == 0 && (isView || isAlias)) continue;
+        if (pass == 1 && !isAlias) continue;
+        if (pass == 2 && !isView) continue;
 
         struct kmtl_texture_desc td = tj.desc;
-        if (isView && !kmtl_ht_find(&self->_gfx.textures, td.parent_handle) && tj.parentJournal) {
+        uint32_t tflags = 0u;
+        if (isAlias) {
+          tflags = KMST_TEX_FLAG_ALIAS;
+          td.parent_handle = canonH.unsignedLongLongValue;
+        } else if (isView && !kmtl_ht_find(&self->_gfx.textures, td.parent_handle) && tj.parentJournal) {
           NSNumber *synId = detachedParentIds[[NSValue valueWithNonretainedObject:tj.parentJournal]];
           if (synId) td.parent_handle = synId.unsignedLongLongValue;
         }
         kw_u64(sec, e->handle);
         kw_u32(sec, e->client_id);
-        kw_u32(sec, 0u);
+        kw_u32(sec, tflags);
         kw_bytes(sec, &td, sizeof(td));
-        if (isView) {
-          kw_u32(sec, 0u); /* views alias parent pixels */
+        if (isView || isAlias) {
+          kw_u32(sec, 0u); /* views and IOSurface aliases share canonical texture pixels */
         } else {
           emitTexPixels(sec, @(e->handle), (__bridge id<MTLTexture>)e->obj);
         }
@@ -1879,6 +1897,38 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     kw_u32(sec, sm);
     kw_u64(sec, presentVal);
     appendSection(out, KMST_SEC_DISPLAY, 1u, sec, &secCount);
+  }
+
+  /* Section 17: Cross-Process Exported IOSurface Capability Registry */
+  if (self.iosurfaceRegistry && self.iosurfaceRegistry.count > 0) {
+    NSMutableData *sec = [NSMutableData data];
+    uint32_t cnt = 0;
+    for (KidoIOSurfaceEntry *ent in [self.iosurfaceRegistry allEntries]) {
+      if (!ent.texture || ent.tokenData.length != KMTL_IOSURFACE_TOKEN_LEN) continue;
+      NSValue *ptrKey = [NSValue valueWithPointer:(__bridge const void *)ent.texture];
+      uint64_t canonH = canonTexByPtr[ptrKey].unsignedLongLongValue;
+      NSMutableArray<NSNumber *> *liveHandles = [NSMutableArray array];
+      for (NSNumber *hk in ent.holders) {
+        if (kmtl_ht_find(&self->_gfx.textures, hk.unsignedLongLongValue)) {
+          [liveHandles addObject:hk];
+          if (canonH == 0) canonH = hk.unsignedLongLongValue;
+        }
+      }
+      if (canonH == 0 || liveHandles.count == 0) continue;
+      kw_bytes(sec, ent.tokenData.bytes, KMTL_IOSURFACE_TOKEN_LEN);
+      kw_u64(sec, canonH);
+      kw_u32(sec, ent.bytesPerRow);
+      kw_u32(sec, ent.flags);
+      kw_u32(sec, (uint32_t)liveHandles.count);
+      for (NSNumber *hk in liveHandles) {
+        kw_u64(sec, hk.unsignedLongLongValue);
+        kw_u32(sec, ent.holders[hk].unsignedIntValue);
+      }
+      cnt++;
+    }
+    if (cnt > 0) {
+      appendSection(out, KMST_SEC_IOSURFACES, cnt, sec, &secCount);
+    }
   }
 
   /* Patch section_count in header and write atomically. */
@@ -2046,6 +2096,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
   [self.depthStencilJournals removeAllObjects];
   [self.renderPSOJournals removeAllObjects];
   [self.events removeAllObjects];
+  [self.iosurfaceRegistry removeAll];
   [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
 
@@ -2623,7 +2674,15 @@ static bool restoreTexPixels(kmst_reader_t *r,
         id<MTLTexture> tex = nil;
         KidoMetalTexJournal *parentJ = nil;
         id<MTLTexture> parentTex = nil;
-        if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) {
+        if ((tflags & KMST_TEX_FLAG_ALIAS) != 0) {
+          kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.textures, td.parent_handle);
+          if (!ce || !ce->obj) {
+            completion(kmst_err(EINVAL, @"missing canonical texture for IOSurface alias restore"));
+            return;
+          }
+          tex = (__bridge id<MTLTexture>)ce->obj;
+          td.parent_handle = 0;
+        } else if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) {
           kmtl_handle_entry_t *pe = kmtl_ht_find(&self->_gfx.textures, td.parent_handle);
           if (pe && pe->obj) {
             parentTex = (__bridge id<MTLTexture>)pe->obj;
@@ -2678,14 +2737,16 @@ static bool restoreTexPixels(kmst_reader_t *r,
         tj.parentJournal = parentJ;
         tj.parentTex = (td.flags & KMTL_TEX_DESC_FLAG_VIEW) ? parentTex : nil;
 
-        if (tflags & 1u) {
+        if (tflags & KMST_TEX_FLAG_DETACH) {
           detachedTexMap[@(h)] = tex;
           detachedJournalMap[@(h)] = tj;
         } else {
+          uint32_t entryFlags = (uint32_t)tex.storageMode;
+          if ((tflags & KMST_TEX_FLAG_ALIAS) != 0) entryFlags |= KMTL_TEX_FLAG_IOSURF;
           kmtl_handle_entry_t entry = {
             .handle = h,
             .client_id = cid,
-            .flags = (uint32_t)tex.storageMode,
+            .flags = entryFlags,
             .obj = (__bridge_retained void *)tex,
             .aux0 = ((uint64_t)tex.width & 0xFFFFFFFFULL) | (((uint64_t)tex.height & 0xFFFFFFFFULL) << 32),
             .aux1 = (uint64_t)tex.allocatedSize,
@@ -2914,6 +2975,47 @@ static bool restoreTexPixels(kmst_reader_t *r,
         }
         if (self.display && presentVal > 0) {
           [self.display restorePresentEventValue:presentVal];
+        }
+      }
+      break;
+    }
+
+    case KMST_SEC_IOSURFACES: {
+      for (uint32_t i = 0; i < sh.count; i++) {
+        uint8_t tok[KMTL_IOSURFACE_TOKEN_LEN];
+        uint64_t canonH = 0;
+        uint32_t bpr = 0, iflags = 0, hcnt = 0;
+        if (!kr_bytes(&sr, tok, sizeof(tok)) || !kr_u64(&sr, &canonH) ||
+            !kr_u32(&sr, &bpr) || !kr_u32(&sr, &iflags) || !kr_u32(&sr, &hcnt) ||
+            hcnt == 0 || hcnt > KMTL_MAX_IOSURF_GLOBAL) {
+          completion(kmst_err(EINVAL, @"truncated iosurfaces section"));
+          return;
+        }
+        NSMutableDictionary<NSNumber *, NSNumber *> *holders = [NSMutableDictionary dictionaryWithCapacity:hcnt];
+        for (uint32_t hi = 0; hi < hcnt; hi++) {
+          uint64_t hh = 0;
+          uint32_t hcid = 0;
+          if (!kr_u64(&sr, &hh) || !kr_u32(&sr, &hcid)) {
+            completion(kmst_err(EINVAL, @"truncated iosurface holder entry"));
+            return;
+          }
+          holders[@(hh)] = @(hcid);
+          kmtl_handle_entry_t *he = kmtl_ht_find(&self->_gfx.textures, hh);
+          if (he) he->flags |= KMTL_TEX_FLAG_IOSURF;
+        }
+        kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.textures, canonH);
+        if (!ce || !ce->obj) {
+          completion(kmst_err(EINVAL, @"missing canonical texture for iosurface restore"));
+          return;
+        }
+        id<MTLTexture> tex = (__bridge id<MTLTexture>)ce->obj;
+        if (![self.iosurfaceRegistry restoreEntryWithToken:tok
+                                                   texture:tex
+                                               bytesPerRow:bpr
+                                                     flags:iflags
+                                                   holders:holders]) {
+          completion(kmst_err(ENOMEM, @"iosurface registry restore failed"));
+          return;
         }
       }
       break;

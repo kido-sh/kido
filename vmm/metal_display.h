@@ -9,6 +9,7 @@
 
 #if defined(__MAC_27_0)
 
+#import "kmtl_input.h"
 #import "kmtl_proto.h"
 #import "kmtl_surface.h"
 #import "metal_graphics.h"
@@ -54,6 +55,13 @@ API_AVAILABLE(macos(27.0))
 - (void)clearResizedFlag;
 - (void)setDisplaySyncEnabled:(BOOL)enabled;
 
+/* Event-driven raw input ring (host AppKit / HID / synthetic -> guest). */
+- (BOOL)pushInputEvent:(kmtl_input_event_t)ev;
+- (uint32_t)pollInputEvents:(kmtl_input_event_t *_Nullable)outEvents
+                   maxCount:(uint32_t)maxCount
+                    outResp:(kmtl_input_poll_resp_t *_Nullable)outResp;
+- (void)setInputCapsTier:(uint32_t)tier sourceMaxHz:(uint32_t)maxHz capFlags:(uint32_t)capFlags;
+
 /*
  * Encodes an MTLSharedEvent signal on guestCB (if non-nil) and schedules zero-CPU-copyback
  * GPU blit/scale + present onto the host CAMetalLayer on a dedicated display queue.
@@ -87,6 +95,10 @@ API_AVAILABLE(macos(27.0))
 @interface KidoMetalDevice (Display)
 
 - (BOOL)handleDisplayOpcode:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem;
+- (int32_t)pollInputForClient:(uint32_t)clientId
+                    maxEvents:(uint32_t)maxEvents
+                    outEvents:(kmtl_input_event_t *_Nullable)outEvents
+                      outResp:(kmtl_input_poll_resp_t *)outResp;
 
 - (BOOL)validatePresentCommand:(struct kmtl_cmd_present_drawable)cmd
                       clientId:(uint32_t)clientId

@@ -54,6 +54,12 @@ enum {
   KMST_SEC_SURFACES     = 14u,
   KMST_SEC_EVENTS       = 15u,
   KMST_SEC_DISPLAY      = 16u,
+  KMST_SEC_IOSURFACES   = 17u,
+};
+
+enum {
+  KMST_TEX_FLAG_DETACH  = 1u,
+  KMST_TEX_FLAG_ALIAS   = 2u,
 };
 
 typedef struct {

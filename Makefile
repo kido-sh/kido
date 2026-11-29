@@ -113,10 +113,10 @@ endif
 
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.
-$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
+$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
 	@mkdir -p $(OUT)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 \
-	  -framework AppKit -framework CoreServices -framework Foundation -framework Metal -framework QuartzCore -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/kmtl_surface.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
+	  -framework AppKit -framework CoreServices -framework Foundation -framework Metal -framework QuartzCore -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
@@ -256,9 +256,15 @@ test-vmm:
 	$(OUT)/kmtl_gfx_table_test
 	xcrun clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $(OUT)/kmtl_surface_test vmm/kmtl_surface_test.c vmm/kmtl_surface.c
 	$(OUT)/kmtl_surface_test
+	xcrun clang -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $(OUT)/kmtl_input_test vmm/kmtl_input_test.c vmm/kmtl_input.c
+	$(OUT)/kmtl_input_test
 	xcrun clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $(OUT)/nat_proxy_test vmm/nat_proxy_test.c vmm/nat_proxy.c
 	$(OUT)/nat_proxy_test
 	xcrun clang -fobjc-arc -O1 -g -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 -fsanitize=address,undefined \
 	  -framework AppKit -framework Foundation -framework Metal -framework QuartzCore -framework Virtualization \
-	  -o $(OUT)/metal_checkpoint_test vmm/metal_checkpoint_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/kmtl_surface.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
+	  -o $(OUT)/metal_checkpoint_test vmm/metal_checkpoint_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
 	$(OUT)/metal_checkpoint_test
+	xcrun clang -fobjc-arc -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -mmacosx-version-min=13.0 -fsanitize=address,undefined \
+	  -framework AppKit -framework Foundation -framework Metal -framework QuartzCore -framework Virtualization \
+	  -o $(OUT)/metal_iosurface_test vmm/metal_iosurface_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
+	$(OUT)/metal_iosurface_test

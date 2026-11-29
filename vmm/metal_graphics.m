@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "metal_graphics.h"
+#import "metal_iosurface.h"
 #import "kmtl_surface.h"
 
 #if defined(__MAC_27_0)
@@ -818,6 +819,7 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown texture handle");
     return;
   }
+  [self.iosurfaceRegistry releaseHandle:req.handle];
   [self.textureJournals removeObjectForKey:@(req.handle)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
