@@ -6,6 +6,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -18,6 +19,8 @@ const (
 	KMTLFeatDMACoherent     uint64 = 1 << 4
 	KMTLFeatMultiDevice     uint64 = 1 << 5
 	KMTLFeatGraphics        uint64 = 1 << 6
+	KMTLFeatCompletionPage  uint64 = 1 << 7
+	KMTLFeatDisplay         uint64 = 1 << 8
 
 	KMTLFamApple1  uint64 = 1 << 0
 	KMTLFamApple2  uint64 = 1 << 1
@@ -295,7 +298,7 @@ func (p GPUProfile) Apply(hwFeatures, hwFamilyMask uint64) (effFeatures, effFami
 	effFamilyMask = hwFamilyMask
 
 	if strings.ToLower(strings.TrimSpace(p.Mode)) == GPUModeCompute {
-		effFeatures &^= KMTLFeatGraphics
+		effFeatures &^= KMTLFeatGraphics | KMTLFeatDisplay
 	}
 
 	switch p.MaxMetal {
@@ -372,4 +375,28 @@ func FormatEffectiveFamily(effFamilyMask uint64) string {
 		}
 	}
 	return "unknown"
+}
+
+const (
+	DisplayMinDim = 64
+	DisplayMaxDim = 7680
+)
+
+// ParseDisplaySize validates and normalizes a WxH display size string (e.g. "1280x720").
+func ParseDisplaySize(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	low := strings.ToLower(s)
+	parts := strings.Split(low, "x")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", fmt.Errorf("--display-size %q: expected WxH (e.g. 1280x720)", raw)
+	}
+	w, errW := strconv.Atoi(parts[0])
+	h, errH := strconv.Atoi(parts[1])
+	if errW != nil || errH != nil || w < DisplayMinDim || w > DisplayMaxDim || h < DisplayMinDim || h > DisplayMaxDim {
+		return "", fmt.Errorf("--display-size %q: width and height must be between %d and %d", raw, DisplayMinDim, DisplayMaxDim)
+	}
+	return fmt.Sprintf("%dx%d", w, h), nil
 }

@@ -4558,6 +4558,13 @@ static bool handle_rpc(worker_t *w,
   case KMTL_OP_DESTROY_RENDER_PIPELINE:
     return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "graphics not supported on compute-only worker", out_cap);
 
+  case KMTL_OP_CREATE_SURFACE:
+  case KMTL_OP_DESTROY_SURFACE:
+  case KMTL_OP_CONFIGURE_SURFACE:
+  case KMTL_OP_ACQUIRE_DRAWABLE:
+  case KMTL_OP_PRESENT_DRAWABLE:
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "display presentation not supported on worker", out_cap);
+
   default:
     return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "unsupported opcode", out_cap);
   }

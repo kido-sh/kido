@@ -132,6 +132,10 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuMaxMetal := fs.String("gpu-max-metal", "", "maximum Metal API level cap: 2, 3, or 4 (requires --gpu)")
 	gpuMinFamily := fs.String("gpu-min-family", "", "minimum GPU family: apple1..apple10, common1..common3, mac2 (requires --gpu)")
 	gpuMaxFamily := fs.String("gpu-max-family", "", "maximum GPU family cap: apple1..apple10, common1..common3, mac2 (requires --gpu)")
+	display := fs.Bool("display", false, "open a live native macOS Metal display window (requires --gpu)")
+	displaySize := fs.String("display-size", "", "initial display window size as WxH, e.g. 1280x720 (requires --display)")
+	displayTitle := fs.String("display-title", "", "display window title (requires --display)")
+	displayCapture := fs.String("display-capture", "", "save a PNG screenshot of presented frame to PATH (requires --display)")
 	pull := fs.String("pull", "missing", `pull the image before running ("missing" or "never")`)
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
@@ -140,7 +144,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -203,14 +207,44 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 		if *gpuMaxFamily != "" {
 			return ctrFail(errors.New("--gpu-max-family requires --gpu"))
 		}
+		if *display {
+			return ctrFail(errors.New("--display requires --gpu"))
+		}
 	} else {
-		if _, err := runtime.ParseGPUProfile(*gpuMode, *gpuMinMetal, *gpuMaxMetal, *gpuMinFamily, *gpuMaxFamily); err != nil {
+		prof, err := runtime.ParseGPUProfile(*gpuMode, *gpuMinMetal, *gpuMaxMetal, *gpuMinFamily, *gpuMaxFamily)
+		if err != nil {
+			return ctrFail(err)
+		}
+		if *display && prof.Mode == runtime.GPUModeCompute {
+			return ctrFail(errors.New("--display requires graphics capability (cannot be combined with --gpu-mode compute)"))
+		}
+	}
+	if !*display {
+		if *displaySize != "" {
+			return ctrFail(errors.New("--display-size requires --display"))
+		}
+		if *displayTitle != "" {
+			return ctrFail(errors.New("--display-title requires --display"))
+		}
+		if *displayCapture != "" {
+			return ctrFail(errors.New("--display-capture requires --display"))
+		}
+	}
+	normDisplaySize, err := runtime.ParseDisplaySize(*displaySize)
+	if err != nil {
+		return ctrFail(err)
+	}
+	capturePath := *displayCapture
+	if capturePath != "" {
+		capturePath, err = filepath.Abs(capturePath)
+		if err != nil {
 			return ctrFail(err)
 		}
 	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
 		GPUWorker: workerPath, GPUTrace: tracePath, GPUMode: *gpuMode, GPUMinMetal: *gpuMinMetal, GPUMaxMetal: *gpuMaxMetal,
-		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, Network: *network, CopyMounts: mounts.copyDirs,
+		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, Display: *display, DisplaySize: normDisplaySize,
+		DisplayTitle: *displayTitle, DisplayCapture: capturePath, Network: *network, CopyMounts: mounts.copyDirs,
 		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota,
 		Hugepages: *hugepages, Isolation: *isolation}
 	for _, s := range ports {

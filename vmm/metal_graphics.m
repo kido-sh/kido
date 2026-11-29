@@ -572,6 +572,15 @@ API_AVAILABLE(macos(27.0))
 }
 
 - (void)handleDestroyTexture:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  kmtl_handle_entry_t *e = kmtl_ht_find(&self->_gfx.textures, req.handle);
+  if (!e || e->client_id != req.client_id) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown texture handle");
+    return;
+  }
+  if ((e->flags & KMTL_TEX_ENTRY_FLAG_SWAPCHAIN) != 0) {
+    kmtl_reply_error_now(elem, KMTL_ERR_PERM, @"cannot manually destroy swapchain-owned texture");
+    return;
+  }
   if (!kmtl_ht_remove(&self->_gfx.textures, req.handle, req.client_id)) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown texture handle");
     return;

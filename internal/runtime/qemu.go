@@ -99,10 +99,53 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.GPUMaxFamily != "" && !opts.GPU {
 		return nil, errors.New("--gpu-max-family requires --gpu")
 	}
+	if opts.Display && !opts.GPU {
+		return nil, errors.New("--display requires --gpu")
+	}
+	if opts.DisplaySize != "" && !opts.Display {
+		return nil, errors.New("--display-size requires --display")
+	}
+	if opts.DisplayTitle != "" && !opts.Display {
+		return nil, errors.New("--display-title requires --display")
+	}
+	if opts.DisplayCapture != "" && !opts.Display {
+		return nil, errors.New("--display-capture requires --display")
+	}
 	if opts.GPU {
 		prof, err := ParseGPUProfile(opts.GPUMode, opts.GPUMinMetal, opts.GPUMaxMetal, opts.GPUMinFamily, opts.GPUMaxFamily)
 		if err != nil {
 			return nil, err
+		}
+		if opts.Display {
+			if r.Backend != backendVZ {
+				return nil, errors.New("--display is currently supported only on macOS with the vz backend (Linux display support is planned for Stage G3)")
+			}
+			if prof.Mode == GPUModeCompute {
+				return nil, errors.New("--display requires graphics capability (cannot be combined with --gpu-mode compute)")
+			}
+			if prof.Mode == "" || prof.Mode == GPUModeAuto {
+				prof.Mode = GPUModeGraphics
+			}
+			normSize, err := ParseDisplaySize(opts.DisplaySize)
+			if err != nil {
+				return nil, err
+			}
+			opts.DisplaySize = normSize
+			if opts.DisplayCapture != "" {
+				absCap, err := filepath.Abs(opts.DisplayCapture)
+				if err != nil {
+					return nil, fmt.Errorf("--display-capture %q: %w", opts.DisplayCapture, err)
+				}
+				if st, err := os.Stat(absCap); err == nil && st.IsDir() {
+					return nil, fmt.Errorf("--display-capture %q is a directory", opts.DisplayCapture)
+				}
+				parent := filepath.Dir(absCap)
+				pst, err := os.Stat(parent)
+				if err != nil || !pst.IsDir() {
+					return nil, fmt.Errorf("--display-capture parent directory %q does not exist", parent)
+				}
+				opts.DisplayCapture = absCap
+			}
 		}
 		opts.GPUMode = prof.Mode
 		opts.GPUMinMetal = FormatMetalAPI(prof.MinMetal)
@@ -197,6 +240,10 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.GPUMaxMetal = opts.GPUMaxMetal
 		info.GPUMinFamily = opts.GPUMinFamily
 		info.GPUMaxFamily = opts.GPUMaxFamily
+		info.Display = opts.Display
+		info.DisplaySize = opts.DisplaySize
+		info.DisplayTitle = opts.DisplayTitle
+		info.DisplayCapture = opts.DisplayCapture
 		info.Labels = opts.Labels
 		info.Backend = r.Backend
 		info.AutoRemove = opts.AutoRemove

@@ -114,6 +114,7 @@ _kido() {
     --mode|--gpu-mode) COMPREPLY=($(compgen -W 'auto compute graphics' -- "$cur")) ;;
     --min-metal|--max-metal|--gpu-min-metal|--gpu-max-metal) COMPREPLY=($(compgen -W '2 3 4 metal2 metal3 metal4' -- "$cur")) ;;
     --min-family|--max-family|--gpu-min-family|--gpu-max-family) COMPREPLY=($(compgen -W 'apple1 apple2 apple3 apple4 apple5 apple6 apple7 apple8 apple9 apple10 common1 common2 common3 mac2' -- "$cur")) ;;
+    --display-size) COMPREPLY=($(compgen -W '800x600 960x640 1280x720 1920x1080' -- "$cur")) ;;
     esac
     return
   fi

@@ -1,0 +1,1419 @@
+/*
+ * Copyright (c) 2026 The kido authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#import "metal_display.h"
+
+#if defined(__MAC_27_0)
+
+#import <AppKit/AppKit.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <math.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t kmtl_display_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t kmtl_display_uptime_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_UPTIME_RAW, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static NSString *const kKidoPresentShaderMSL =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct KidoPresentOut {\n"
+     "  float4 position [[position]];\n"
+     "  float2 uv;\n"
+     "};\n"
+     "struct KidoPresentUniforms {\n"
+     "  float2 scale;\n"
+     "  float2 offset;\n"
+     "};\n"
+     "vertex KidoPresentOut kido_present_vs(uint vid [[vertex_id]],\n"
+     "                                      constant KidoPresentUniforms &u [[buffer(0)]]) {\n"
+     "  float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+     "  float2 p = pos[vid];\n"
+     "  KidoPresentOut out;\n"
+     "  out.position = float4(p, 0.0, 1.0);\n"
+     "  float2 uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);\n"
+     "  out.uv = (uv - u.offset) / u.scale;\n"
+     "  return out;\n"
+     "}\n"
+     "fragment float4 kido_present_fs(KidoPresentOut in [[stage_in]],\n"
+     "                                texture2d<float> tex [[texture(0)]],\n"
+     "                                sampler samp [[sampler(0)]]) {\n"
+     "  if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {\n"
+     "    return float4(0.0, 0.0, 0.0, 1.0);\n"
+     "  }\n"
+     "  return tex.sample(samp, in.uv);\n"
+     "}\n";
+
+typedef struct {
+  float scale[2];
+  float offset[2];
+} kido_present_uniforms_t;
+
+static kido_present_uniforms_t computeAspectFitUniforms(NSUInteger srcW,
+                                                        NSUInteger srcH,
+                                                        NSUInteger dstW,
+                                                        NSUInteger dstH) {
+  kido_present_uniforms_t u = {{1.0f, 1.0f}, {0.0f, 0.0f}};
+  if (srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) return u;
+  float srcAspect = (float)srcW / (float)srcH;
+  float dstAspect = (float)dstW / (float)dstH;
+  if (fabsf(srcAspect - dstAspect) < 1e-4f) return u;
+  if (srcAspect > dstAspect) {
+    float sy = dstAspect / srcAspect;
+    u.scale[0] = 1.0f;
+    u.scale[1] = sy;
+    u.offset[0] = 0.0f;
+    u.offset[1] = (1.0f - sy) * 0.5f;
+  } else {
+    float sx = srcAspect / dstAspect;
+    u.scale[0] = sx;
+    u.scale[1] = 1.0f;
+    u.offset[0] = (1.0f - sx) * 0.5f;
+    u.offset[1] = 0.0f;
+  }
+  return u;
+}
+
+static BOOL writeBGRA8TextureToPNG(id<MTLTexture> tex, NSString *path) {
+  NSUInteger w = tex.width;
+  NSUInteger h = tex.height;
+  if (w == 0 || h == 0 || w > 16384 || h > 16384) return NO;
+  size_t bpr = (size_t)w * 4u;
+  size_t total = bpr * (size_t)h;
+  uint8_t *buf = (uint8_t *)malloc(total);
+  if (!buf) return NO;
+  [tex getBytes:buf bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+  /* Convert BGRA8 -> RGBA8 in place for NSBitmapImageRep. */
+  for (size_t i = 0; i < total; i += 4) {
+    uint8_t b = buf[i];
+    buf[i] = buf[i + 2];
+    buf[i + 2] = b;
+  }
+  unsigned char *planes[1] = {buf};
+  NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes
+                                                                  pixelsWide:(NSInteger)w
+                                                                  pixelsHigh:(NSInteger)h
+                                                               bitsPerSample:8
+                                                             samplesPerPixel:4
+                                                                    hasAlpha:YES
+                                                                    isPlanar:NO
+                                                              colorSpaceName:NSCalibratedRGBColorSpace
+                                                                 bytesPerRow:(NSInteger)bpr
+                                                                bitsPerPixel:32];
+  NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+  free(buf);
+  if (!png || png.length == 0) return NO;
+  NSString *tmp = [path stringByAppendingString:@".tmp"];
+  NSError *err = nil;
+  if (![png writeToFile:tmp options:0 error:&err]) {
+    kido_vmm_logf("virtio-metal display: capture write failed (%s): %s",
+                  path.UTF8String, err.localizedDescription.UTF8String);
+    return NO;
+  }
+  if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+    unlink(tmp.fileSystemRepresentation);
+    return NO;
+  }
+  return YES;
+}
+
+/* --- Layer-hosting NSView backed by a real host CAMetalLayer --- */
+
+API_AVAILABLE(macos(27.0))
+@interface KidoMetalDisplayView : NSView
+@property (nonatomic, readonly, strong) CAMetalLayer *metalLayer;
+@property (nonatomic, copy, nullable) void (^onGeometryChange)(CGSize pointsSize, CGFloat scale);
+@end
+
+@implementation KidoMetalDisplayView
+
+- (instancetype)initWithFrame:(NSRect)frameRect device:(id<MTLDevice>)device scale:(CGFloat)scale {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    self.wantsLayer = YES;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
+    ml.device = device;
+    ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    ml.framebufferOnly = YES;
+    ml.displaySyncEnabled = YES;
+    ml.maximumDrawableCount = 3;
+    ml.allowsNextDrawableTimeout = YES;
+    ml.opaque = YES;
+    if (scale < 1.0) scale = 1.0;
+    if (scale > 4.0) scale = 4.0;
+    ml.contentsScale = scale;
+    ml.drawableSize = CGSizeMake(round(frameRect.size.width * scale), round(frameRect.size.height * scale));
+  }
+  return self;
+}
+
+- (CALayer *)makeBackingLayer {
+  return [CAMetalLayer layer];
+}
+
+- (BOOL)wantsUpdateLayer {
+  return YES;
+}
+
+- (BOOL)isOpaque {
+  return YES;
+}
+
+- (CAMetalLayer *)metalLayer {
+  return (CAMetalLayer *)self.layer;
+}
+
+- (void)syncLayerGeometry {
+  CGSize sz = self.bounds.size;
+  CGFloat scale = self.window ? self.window.backingScaleFactor : self.metalLayer.contentsScale;
+  if (scale < 1.0) scale = 1.0;
+  if (scale > 4.0) scale = 4.0;
+  CGFloat pw = round(MAX(1.0, sz.width) * scale);
+  CGFloat ph = round(MAX(1.0, sz.height) * scale);
+  CAMetalLayer *ml = self.metalLayer;
+  ml.contentsScale = scale;
+  ml.drawableSize = CGSizeMake(pw, ph);
+  if (self.onGeometryChange) {
+    self.onGeometryChange(sz, scale);
+  }
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+  [super setFrameSize:newSize];
+  [self syncLayerGeometry];
+}
+
+- (void)viewDidChangeBackingProperties {
+  [super viewDidChangeBackingProperties];
+  [self syncLayerGeometry];
+}
+
+@end
+
+/* --- KidoMetalDisplay --- */
+
+API_AVAILABLE(macos(27.0))
+@interface KidoMetalDisplay () <NSWindowDelegate> {
+  os_unfair_lock _geomLock;
+  uint32_t _windowWidth;
+  uint32_t _windowHeight;
+  uint32_t _backingWidth;
+  uint32_t _backingHeight;
+  uint32_t _scaleMilli;
+  BOOL _windowClosed;
+  BOOL _windowResized;
+  BOOL _lastDisplaySync;
+
+  atomic_ullong _presentSeq;
+  atomic_bool _shuttingDown;
+  atomic_bool _captureBusy;
+  uint64_t _presentedFrames;
+  uint64_t _fpsWindowStartNs;
+  uint64_t _fpsWindowFrames;
+}
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLCommandQueue> presentQueue;
+@property (nonatomic, strong) id<MTLSharedEvent> presentEvent;
+@property (nonatomic, strong, nullable) id<MTLRenderPipelineState> scalePSO;
+@property (nonatomic, strong, nullable) id<MTLSamplerState> linearSampler;
+@property (nonatomic, strong, nullable) id<MTLTexture> captureTex;
+@property (nonatomic, strong) dispatch_queue_t displayQueue;
+@property (nonatomic, strong) dispatch_queue_t captureQueue;
+@property (nonatomic, strong) dispatch_group_t presentGroup;
+@property (nonatomic, strong) dispatch_group_t captureGroup;
+@property (nonatomic, strong, nullable) NSWindow *window;
+@property (nonatomic, strong, nullable) KidoMetalDisplayView *displayView;
+@property (nonatomic, strong, nullable) CAMetalLayer *metalLayer;
+@property (nonatomic, copy) NSString *baseTitle;
+@property (nonatomic, copy, nullable) NSString *capturePath;
+@end
+
+@implementation KidoMetalDisplay
+
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                                  width:(uint32_t)width
+                                 height:(uint32_t)height
+                                  title:(nullable NSString *)title
+                            capturePath:(nullable NSString *)capturePath
+                                  error:(NSError **)errorOut {
+  self = [super init];
+  if (!self) return nil;
+
+  if (!device) {
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal.display"
+                                      code:1
+                                  userInfo:@{NSLocalizedDescriptionKey : @"no Metal GPU device for display"}];
+    }
+    return nil;
+  }
+
+  if (width < KMTL_DISPLAY_MIN_DIM || width > KMTL_DISPLAY_MAX_DIM ||
+      height < KMTL_DISPLAY_MIN_DIM || height > KMTL_DISPLAY_MAX_DIM) {
+    width = 1280;
+    height = 720;
+  }
+
+  _geomLock = OS_UNFAIR_LOCK_INIT;
+  _device = device;
+  _initialWidth = width;
+  _initialHeight = height;
+  _baseTitle = (title.length > 0) ? [title copy] : @"Kido Metal Display";
+  _capturePath = (capturePath.length > 0) ? [capturePath copy] : nil;
+  _lastDisplaySync = YES;
+  atomic_init(&_presentSeq, 0);
+  atomic_init(&_shuttingDown, false);
+  atomic_init(&_captureBusy, false);
+
+  _presentQueue = [device newCommandQueue];
+  _presentEvent = [device newSharedEvent];
+  if (!_presentQueue || !_presentEvent) {
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal.display"
+                                      code:2
+                                  userInfo:@{NSLocalizedDescriptionKey : @"failed to create host presentation queue"}];
+    }
+    return nil;
+  }
+
+  /* Compile fullscreen-triangle scaling pipeline once for resize / format-convert blits. */
+  NSError *compileErr = nil;
+  id<MTLLibrary> lib = [device newLibraryWithSource:kKidoPresentShaderMSL options:nil error:&compileErr];
+  if (lib) {
+    id<MTLFunction> vfn = [lib newFunctionWithName:@"kido_present_vs"];
+    id<MTLFunction> ffn = [lib newFunctionWithName:@"kido_present_fs"];
+    if (vfn && ffn) {
+      MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+      rpd.vertexFunction = vfn;
+      rpd.fragmentFunction = ffn;
+      rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+      _scalePSO = [device newRenderPipelineStateWithDescriptor:rpd error:&compileErr];
+    }
+  }
+  if (!_scalePSO) {
+    kido_vmm_logf("virtio-metal display: scale pipeline compile warning: %s",
+                  compileErr.localizedDescription.UTF8String ?: "unknown");
+  }
+
+  MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+  sd.minFilter = MTLSamplerMinMagFilterLinear;
+  sd.magFilter = MTLSamplerMinMagFilterLinear;
+  sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+  sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+  sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+  _linearSampler = [device newSamplerStateWithDescriptor:sd];
+
+  dispatch_queue_attr_t dqAttr =
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  _displayQueue = dispatch_queue_create("sh.kido.vmm.metal.display", dqAttr);
+  dispatch_queue_attr_t cqAttr =
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+  _captureQueue = dispatch_queue_create("sh.kido.vmm.metal.capture", cqAttr);
+  _presentGroup = dispatch_group_create();
+  _captureGroup = dispatch_group_create();
+
+  /* Create native macOS NSWindow + CAMetalLayer-backed NSView on main thread. */
+  NSRect rect = NSMakeRect(0, 0, (CGFloat)width, (CGFloat)height);
+  NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                            NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+  NSWindow *win = [[NSWindow alloc] initWithContentRect:rect
+                                              styleMask:style
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+  if (!win) {
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal.display"
+                                      code:3
+                                  userInfo:@{NSLocalizedDescriptionKey : @"failed to create macOS display window"}];
+    }
+    return nil;
+  }
+
+  CGFloat scale = win.backingScaleFactor;
+  if (scale < 1.0) scale = NSScreen.mainScreen ? NSScreen.mainScreen.backingScaleFactor : 1.0;
+  if (scale < 1.0) scale = 1.0;
+  if (scale > 4.0) scale = 4.0;
+
+  KidoMetalDisplayView *view = [[KidoMetalDisplayView alloc] initWithFrame:rect device:device scale:scale];
+  __weak KidoMetalDisplay *weakSelf = self;
+  view.onGeometryChange = ^(CGSize pointsSize, CGFloat newScale) {
+    KidoMetalDisplay *strongSelf = weakSelf;
+    if (!strongSelf) return;
+    [strongSelf updateGeometryWithPoints:pointsSize scale:newScale markResized:YES];
+  };
+
+  win.contentView = view;
+  win.title = _baseTitle;
+  win.releasedWhenClosed = NO;
+  win.delegate = self;
+  win.minSize = NSMakeSize(KMTL_DISPLAY_MIN_DIM, KMTL_DISPLAY_MIN_DIM);
+  [win center];
+
+  _window = win;
+  _displayView = view;
+  _metalLayer = view.metalLayer;
+
+  [self updateGeometryWithPoints:rect.size scale:scale markResized:NO];
+
+  kido_vmm_logf("virtio-metal display ready: %ux%u pt (%ux%u px @ %.2fx) title=\"%s\"%s%s",
+                _windowWidth, _windowHeight, _backingWidth, _backingHeight,
+                (double)_scaleMilli / 1000.0, _baseTitle.UTF8String,
+                _capturePath ? " capture=" : "", _capturePath ? _capturePath.UTF8String : "");
+  return self;
+}
+
+- (void)updateGeometryWithPoints:(CGSize)pts scale:(CGFloat)scale markResized:(BOOL)markResized {
+  if (scale < 1.0) scale = 1.0;
+  if (scale > 4.0) scale = 4.0;
+  uint32_t ww = (uint32_t)lround(MAX(1.0, pts.width));
+  uint32_t wh = (uint32_t)lround(MAX(1.0, pts.height));
+  uint32_t bw = (uint32_t)lround(MAX(1.0, pts.width * scale));
+  uint32_t bh = (uint32_t)lround(MAX(1.0, pts.height * scale));
+  if (bw > KMTL_SURFACE_MAX_DIM) bw = KMTL_SURFACE_MAX_DIM;
+  if (bh > KMTL_SURFACE_MAX_DIM) bh = KMTL_SURFACE_MAX_DIM;
+  uint32_t sm = (uint32_t)lround(scale * 1000.0);
+
+  os_unfair_lock_lock(&_geomLock);
+  BOOL changed = (bw != _backingWidth || bh != _backingHeight || sm != _scaleMilli);
+  _windowWidth = ww;
+  _windowHeight = wh;
+  _backingWidth = bw;
+  _backingHeight = bh;
+  _scaleMilli = sm;
+  if (markResized && changed) {
+    _windowResized = YES;
+  }
+  os_unfair_lock_unlock(&_geomLock);
+}
+
+- (void)showWindow {
+  NSWindow *win = _window;
+  if (!win) return;
+  [win makeKeyAndOrderFront:nil];
+  if (@available(macOS 14.0, *)) {
+    [NSApp activate];
+  }
+}
+
+- (BOOL)isClosed {
+  os_unfair_lock_lock(&_geomLock);
+  BOOL c = _windowClosed;
+  os_unfair_lock_unlock(&_geomLock);
+  return c;
+}
+
+- (void)getGeometryOutWidth:(uint32_t *_Nullable)backingW
+                     height:(uint32_t *_Nullable)backingH
+                windowWidth:(uint32_t *_Nullable)winW
+               windowHeight:(uint32_t *_Nullable)winH
+                 scaleMilli:(uint32_t *_Nullable)scaleMilli
+                 stateFlags:(uint32_t *_Nullable)stateFlags {
+  os_unfair_lock_lock(&_geomLock);
+  if (backingW) *backingW = _backingWidth;
+  if (backingH) *backingH = _backingHeight;
+  if (winW) *winW = _windowWidth;
+  if (winH) *winH = _windowHeight;
+  if (scaleMilli) *scaleMilli = _scaleMilli;
+  if (stateFlags) {
+    uint32_t sf = 0;
+    if (_windowClosed) sf |= KMTL_SURFACE_STATE_CLOSED;
+    if (_windowResized) sf |= KMTL_SURFACE_STATE_RESIZED;
+    *stateFlags = sf;
+  }
+  os_unfair_lock_unlock(&_geomLock);
+}
+
+- (void)clearResizedFlag {
+  os_unfair_lock_lock(&_geomLock);
+  _windowResized = NO;
+  os_unfair_lock_unlock(&_geomLock);
+}
+
+- (void)setDisplaySyncEnabled:(BOOL)enabled {
+  os_unfair_lock_lock(&_geomLock);
+  BOOL changed = (_lastDisplaySync != enabled);
+  _lastDisplaySync = enabled;
+  os_unfair_lock_unlock(&_geomLock);
+  if (!changed) return;
+
+  CAMetalLayer *ml = _metalLayer;
+  if (!ml) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    ml.displaySyncEnabled = enabled;
+  });
+}
+
+#pragma mark - NSWindowDelegate
+
+- (void)windowDidResize:(NSNotification *)notification {
+  (void)notification;
+  [_displayView syncLayerGeometry];
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+  (void)notification;
+  [_displayView syncLayerGeometry];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+  (void)notification;
+  os_unfair_lock_lock(&_geomLock);
+  _windowClosed = YES;
+  os_unfair_lock_unlock(&_geomLock);
+  kido_vmm_logf("virtio-metal display: window closed by user");
+}
+
+#pragma mark - Presentation Pipeline
+
+- (void)encodeBlitOrScaleFrom:(id<MTLTexture>)srcTex
+                           to:(id<MTLTexture>)dstTex
+                commandBuffer:(id<MTLCommandBuffer>)cb
+                    aspectFit:(BOOL)aspectFit {
+  if (srcTex.width == dstTex.width &&
+      srcTex.height == dstTex.height &&
+      srcTex.pixelFormat == dstTex.pixelFormat) {
+    id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
+    [benc copyFromTexture:srcTex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(srcTex.width, srcTex.height, 1)
+                toTexture:dstTex
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [benc endEncoding];
+    return;
+  }
+
+  if (!_scalePSO || !_linearSampler) return;
+  MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+  rpd.colorAttachments[0].texture = dstTex;
+  rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+
+  id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
+  [renc setRenderPipelineState:_scalePSO];
+  kido_present_uniforms_t u = aspectFit
+                                  ? computeAspectFitUniforms(srcTex.width, srcTex.height, dstTex.width, dstTex.height)
+                                  : (kido_present_uniforms_t){{1.0f, 1.0f}, {0.0f, 0.0f}};
+  [renc setVertexBytes:&u length:sizeof(u) atIndex:0];
+  [renc setFragmentTexture:srcTex atIndex:0];
+  [renc setFragmentSamplerState:_linearSampler atIndex:0];
+  [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [renc endEncoding];
+}
+
+- (void)presentTexture:(id<MTLTexture>)srcTex
+          afterGuestCB:(nullable id<MTLCommandBuffer>)guestCB
+           displaySync:(BOOL)displaySync
+                 flags:(uint32_t)presentFlags
+          targetTimeNs:(uint64_t)targetTimeNs
+         minDurationNs:(uint64_t)minDurationNs
+            completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion {
+  if (!srcTex || atomic_load(&_shuttingDown)) {
+    uint32_t sf = 0;
+    [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL scaleMilli:NULL stateFlags:&sf];
+    if (completion) completion(kmtl_display_uptime_ns(), sf);
+    return;
+  }
+
+  [self setDisplaySyncEnabled:displaySync];
+
+  uint64_t waitSeq = 0;
+  if (guestCB) {
+    waitSeq = atomic_fetch_add(&_presentSeq, 1ULL) + 1ULL;
+    [guestCB encodeSignalEvent:_presentEvent value:waitSeq];
+  }
+
+  dispatch_group_enter(_presentGroup);
+  dispatch_async(_displayQueue, ^{
+    @autoreleasepool {
+      uint32_t sf = 0;
+      [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL scaleMilli:NULL stateFlags:&sf];
+      BOOL closed = ((sf & KMTL_SURFACE_STATE_CLOSED) != 0) || atomic_load(&self->_shuttingDown);
+
+      self->_presentedFrames++;
+      uint64_t frameIdx = self->_presentedFrames;
+
+      BOOL wantCapture = (self->_capturePath.length > 0) &&
+                         (frameIdx == 1 || frameIdx == 30 || (frameIdx % 120 == 0)) &&
+                         !atomic_exchange(&self->_captureBusy, true);
+
+      id<CAMetalDrawable> hostDrawable = nil;
+      if (!closed && self->_metalLayer) {
+        hostDrawable = [self->_metalLayer nextDrawable];
+      }
+
+      if (!hostDrawable && !wantCapture) {
+        if (waitSeq > 0) {
+          /* Wait on GPU event so srcTex is not recycled while guestCB still renders to it. */
+          id<MTLCommandBuffer> syncCB = [self->_presentQueue commandBuffer];
+          [syncCB encodeWaitForEvent:self->_presentEvent value:waitSeq];
+          [syncCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            uint32_t doneFlags = 0;
+            [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
+                           scaleMilli:NULL stateFlags:&doneFlags];
+            if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+            dispatch_group_leave(self->_presentGroup);
+          }];
+          [syncCB commit];
+        } else {
+          if (completion) completion(kmtl_display_uptime_ns(), sf);
+          dispatch_group_leave(self->_presentGroup);
+        }
+        return;
+      }
+
+      id<MTLCommandBuffer> pcb = [self->_presentQueue commandBuffer];
+      if (waitSeq > 0) {
+        [pcb encodeWaitForEvent:self->_presentEvent value:waitSeq];
+      }
+
+      if (hostDrawable) {
+        [self encodeBlitOrScaleFrom:srcTex to:hostDrawable.texture commandBuffer:pcb aspectFit:YES];
+      }
+
+      id<MTLTexture> capTex = nil;
+      if (wantCapture) {
+        if (!self->_captureTex || self->_captureTex.width != srcTex.width ||
+            self->_captureTex.height != srcTex.height) {
+          MTLTextureDescriptor *td =
+              [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                 width:srcTex.width
+                                                                height:srcTex.height
+                                                             mipmapped:NO];
+          td.storageMode = MTLStorageModeShared;
+          td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+          self->_captureTex = [self->_device newTextureWithDescriptor:td];
+        }
+        capTex = self->_captureTex;
+        if (capTex) {
+          [self encodeBlitOrScaleFrom:srcTex to:capTex commandBuffer:pcb aspectFit:NO];
+        } else {
+          atomic_store(&self->_captureBusy, false);
+          wantCapture = NO;
+        }
+      }
+
+      if (hostDrawable) {
+        if ((presentFlags & KMTL_PRESENT_FLAG_AT_TIME) && targetTimeNs > 0) {
+          [pcb presentDrawable:hostDrawable atTime:(CFTimeInterval)targetTimeNs * 1e-9];
+        } else if ((presentFlags & KMTL_PRESENT_FLAG_AFTER_MIN_DUR) && minDurationNs > 0) {
+          [pcb presentDrawable:hostDrawable afterMinimumDuration:(CFTimeInterval)minDurationNs * 1e-9];
+        } else {
+          [pcb presentDrawable:hostDrawable];
+        }
+      }
+
+      /* Track live FPS and update window title smoothly every ~0.5s. */
+      uint64_t nowNs = kmtl_display_now_ns();
+      if (self->_fpsWindowStartNs == 0) {
+        self->_fpsWindowStartNs = nowNs;
+        self->_fpsWindowFrames = 1;
+      } else {
+        self->_fpsWindowFrames++;
+        uint64_t elapsedNs = nowNs - self->_fpsWindowStartNs;
+        if (elapsedNs >= 500000000ULL && !closed) {
+          double fps = (double)self->_fpsWindowFrames * 1e9 / (double)elapsedNs;
+          NSUInteger sw = srcTex.width;
+          NSUInteger sh = srcTex.height;
+          NSString *newTitle = [NSString stringWithFormat:@"%@ - %.1f FPS (%lux%lu)",
+                                                          self->_baseTitle, fps,
+                                                          (unsigned long)sw, (unsigned long)sh];
+          NSWindow *win = self->_window;
+          dispatch_async(dispatch_get_main_queue(), ^{
+            if (win && win.visible) win.title = newTitle;
+          });
+          self->_fpsWindowStartNs = nowNs;
+          self->_fpsWindowFrames = 0;
+        }
+      }
+
+      NSString *capPath = wantCapture ? [self->_capturePath copy] : nil;
+      NSUInteger capFrame = (NSUInteger)frameIdx;
+      [pcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        if (wantCapture && capTex && capPath) {
+          dispatch_group_enter(self->_captureGroup);
+          dispatch_async(self->_captureQueue, ^{
+            @autoreleasepool {
+              BOOL saved = writeBGRA8TextureToPNG(capTex, capPath);
+              if (saved && (capFrame == 1 || capFrame == 30)) {
+                kido_vmm_logf("virtio-metal display: captured frame %lu (%lux%lu) -> %s",
+                              (unsigned long)capFrame,
+                              (unsigned long)capTex.width,
+                              (unsigned long)capTex.height,
+                              capPath.UTF8String);
+              }
+              atomic_store(&self->_captureBusy, false);
+              uint32_t doneFlags = 0;
+              [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
+                             scaleMilli:NULL stateFlags:&doneFlags];
+              if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+              dispatch_group_leave(self->_presentGroup);
+              dispatch_group_leave(self->_captureGroup);
+            }
+          });
+          return;
+        }
+        uint32_t doneFlags = 0;
+        [self getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
+                       scaleMilli:NULL stateFlags:&doneFlags];
+        if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+        dispatch_group_leave(self->_presentGroup);
+      }];
+      [pcb commit];
+    }
+  });
+}
+
+- (void)shutdown {
+  atomic_store(&_shuttingDown, true);
+  if (_presentGroup) {
+    dispatch_group_wait(_presentGroup, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  }
+  if (_captureGroup) {
+    dispatch_group_wait(_captureGroup, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  }
+  if (_window) {
+    NSWindow *win = _window;
+    _window = nil;
+    _displayView = nil;
+    _metalLayer = nil;
+    if ([NSThread isMainThread]) {
+      win.delegate = nil;
+      [win orderOut:nil];
+      [win close];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        win.delegate = nil;
+        [win orderOut:nil];
+        [win close];
+      });
+    }
+  }
+}
+
+@end
+
+/* --- Surface Acquire Waiter Tracking (lives exclusively on KidoMetalDevice.deviceQueue) --- */
+
+API_AVAILABLE(macos(27.0))
+@interface KidoSurfaceWaiter : NSObject
+@property (nonatomic, strong) KidoMetalPendingElem *pending;
+@property (nonatomic) BOOL timedOut;
+@end
+
+@implementation KidoSurfaceWaiter
+@end
+
+API_AVAILABLE(macos(27.0))
+@interface KidoSurfaceAux : NSObject
+@property (nonatomic, strong) NSMutableArray<KidoSurfaceWaiter *> *waiters;
+@end
+
+@implementation KidoSurfaceAux
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _waiters = [NSMutableArray array];
+  }
+  return self;
+}
+@end
+
+static void kmtl_surface_release_aux(kmtl_surface_t *s) {
+  if (s && s->user_data) {
+    CFRelease(s->user_data);
+    s->user_data = NULL;
+  }
+}
+
+static void kmtl_drop_swapchain_tex_cb(uint64_t tex_handle, void *ctx) {
+  kmtl_gfx_state_t *gfx = (kmtl_gfx_state_t *)ctx;
+  if (gfx && tex_handle != 0) {
+    (void)kmtl_ht_remove(&gfx->textures, tex_handle, 0);
+  }
+}
+
+static bool kmtl_is_display_opcode(uint32_t op) {
+  return op >= KMTL_OP_CREATE_SURFACE && op <= KMTL_OP_PRESENT_DRAWABLE;
+}
+
+API_AVAILABLE(macos(27.0))
+@implementation KidoMetalDevice (Display)
+
+- (void)ensureSurfaceTableInit {
+  if (!self->_surfacesInitialized) {
+    if (kmtl_surface_table_init(&self->_surfaces, kmtl_surface_release_aux)) {
+      self->_surfacesInitialized = YES;
+    }
+  }
+}
+
+- (void)fillSurfaceInfo:(struct kmtl_surface_info *)outInfo
+             forSurface:(const kmtl_surface_t *)s {
+  memset(outInfo, 0, sizeof(*outInfo));
+  uint32_t bw = 1280, bh = 720, ww = 1280, wh = 720, sm = 1000, sf = 0;
+  if (self.display) {
+    [self.display getGeometryOutWidth:&bw height:&bh windowWidth:&ww windowHeight:&wh
+                           scaleMilli:&sm stateFlags:&sf];
+  }
+  outInfo->width = s ? s->width : bw;
+  outInfo->height = s ? s->height : bh;
+  outInfo->window_width = ww;
+  outInfo->window_height = wh;
+  outInfo->scale_milli = sm;
+  outInfo->pixel_format = s ? s->pixel_format : (uint32_t)MTLPixelFormatBGRA8Unorm;
+  outInfo->drawable_count = s ? s->drawable_count : KMTL_SURFACE_DEFAULT_DRAWABLES;
+  outInfo->state_flags = sf;
+}
+
+- (BOOL)allocateSwapchainTexturesForDevice:(id<MTLDevice>)dev
+                                  clientId:(uint32_t)clientId
+                                     width:(uint32_t)width
+                                    height:(uint32_t)height
+                               pixelFormat:(MTLPixelFormat)pf
+                             drawableCount:(uint32_t)count
+                           framebufferOnly:(BOOL)framebufferOnly
+                                handlesOut:(uint64_t *)handlesOut {
+  MTLTextureDescriptor *td =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:width height:height mipmapped:NO];
+  /* Always keep ShaderRead so host scaling shader can sample even when guest requests framebufferOnly. */
+  MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  if (!framebufferOnly) {
+    usage |= MTLTextureUsageShaderWrite;
+  }
+  td.usage = usage;
+  td.storageMode = framebufferOnly ? MTLStorageModePrivate : MTLStorageModeShared;
+
+  uint32_t created = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    id<MTLTexture> tex = nil;
+    @try {
+      tex = [dev newTextureWithDescriptor:td];
+    } @catch (NSException *_) {
+      tex = nil;
+    }
+    if (!tex) goto fail;
+
+    uint64_t h = self.nextHandle++;
+    kmtl_handle_entry_t entry = {
+      .handle = h,
+      .client_id = clientId,
+      .flags = (uint32_t)tex.storageMode | KMTL_TEX_ENTRY_FLAG_SWAPCHAIN,
+      .obj = (__bridge_retained void *)tex,
+      .aux0 = ((uint64_t)tex.width & 0xFFFFFFFFULL) | (((uint64_t)tex.height & 0xFFFFFFFFULL) << 32),
+      .aux1 = (uint64_t)tex.allocatedSize,
+    };
+    if (!kmtl_ht_insert(&self->_gfx.textures, entry)) {
+      CFRelease(entry.obj);
+      goto fail;
+    }
+    handlesOut[created++] = h;
+  }
+  return YES;
+
+fail:
+  for (uint32_t i = 0; i < created; i++) {
+    (void)kmtl_ht_remove(&self->_gfx.textures, handlesOut[i], 0);
+    handlesOut[i] = 0;
+  }
+  return NO;
+}
+
+- (void)failWaitersForSurface:(kmtl_surface_t *)s status:(int32_t)status message:(NSString *)msg {
+  if (!s || !s->user_data) return;
+  KidoSurfaceAux *aux = (__bridge KidoSurfaceAux *)s->user_data;
+  NSArray<KidoSurfaceWaiter *> *list = [aux.waiters copy];
+  [aux.waiters removeAllObjects];
+  for (KidoSurfaceWaiter *w in list) {
+    if (w.timedOut) continue;
+    w.timedOut = YES;
+    [self failPendingElem:w.pending status:status message:msg];
+  }
+}
+
+- (void)wakeNextWaiterForSurface:(kmtl_surface_t *)s {
+  if (!s || !s->user_data) return;
+  KidoSurfaceAux *aux = (__bridge KidoSurfaceAux *)s->user_data;
+  while (aux.waiters.count > 0) {
+    KidoSurfaceWaiter *w = aux.waiters.firstObject;
+    [aux.waiters removeObjectAtIndex:0];
+    if (w.timedOut || w.pending.done) continue;
+
+    uint32_t slotIdx = 0;
+    uint64_t did = 0;
+    uint64_t texHandle = 0;
+    if (!kmtl_surface_acquire(s, &slotIdx, &did, &texHandle)) {
+      /* Put waiter back at head if no slot is free. */
+      [aux.waiters insertObject:w atIndex:0];
+      return;
+    }
+    w.timedOut = YES;
+    uint32_t sf = 0;
+    if (self.display) {
+      [self.display getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
+                             scaleMilli:NULL stateFlags:&sf];
+    }
+    struct kmtl_drawable_info dinfo = {
+      .drawable_id = did,
+      .texture_handle = texHandle,
+      .width = s->width,
+      .height = s->height,
+      .pixel_format = s->pixel_format,
+      .state_flags = sf,
+    };
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = did;
+    resp.arg0 = texHandle;
+    resp.arg1 = ((uint64_t)s->width & 0xFFFFFFFFULL) | (((uint64_t)s->height & 0xFFFFFFFFULL) << 32);
+    [self completePendingElem:w.pending resp:resp extra:&dinfo extraLen:(uint32_t)sizeof(dinfo)];
+    return;
+  }
+}
+
+- (BOOL)handleDisplayOpcode:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  if (!kmtl_is_display_opcode(req.opcode)) return NO;
+
+  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  if (!cs) {
+    kmtl_reply_error_now(elem, KMTL_ERR_PERM, @"unknown client");
+    return YES;
+  }
+  if (cs.removed) {
+    kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device removed");
+    return YES;
+  }
+  if (!cs.allowDisplay || !self.display) {
+    kmtl_reply_error_now(elem, KMTL_ERR_UNSUPP, @"display presentation disabled on GPU slot");
+    return YES;
+  }
+
+  [self ensureSurfaceTableInit];
+  if (!self->_surfacesInitialized) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"surface table unavailable");
+    return YES;
+  }
+
+  switch (req.opcode) {
+  case KMTL_OP_CREATE_SURFACE:
+    [self handleCreateSurface:req clientState:cs element:elem];
+    return YES;
+  case KMTL_OP_DESTROY_SURFACE:
+    [self handleDestroySurface:req element:elem];
+    return YES;
+  case KMTL_OP_CONFIGURE_SURFACE:
+    [self handleConfigureSurface:req clientState:cs element:elem];
+    return YES;
+  case KMTL_OP_ACQUIRE_DRAWABLE:
+    [self handleAcquireDrawable:req clientState:cs element:elem];
+    return YES;
+  case KMTL_OP_PRESENT_DRAWABLE:
+    [self handlePresentDrawableStandalone:req clientState:cs element:elem];
+    return YES;
+  default:
+    return NO;
+  }
+}
+
+- (void)handleCreateSurface:(struct kmtl_req_hdr)req
+                clientState:(KidoMetalClientState *)cs
+                    element:(VZVirtioQueueElement *)elem {
+  if (elem.readBuffersAvailableByteCount < sizeof(struct kmtl_surface_desc)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"truncated surface descriptor");
+    return;
+  }
+  NSError *err = nil;
+  NSData *data = [elem readBytesWithExactLength:sizeof(struct kmtl_surface_desc) error:&err];
+  if (!data) {
+    kmtl_reply_error_now(elem, KMTL_ERR_IO, err.localizedDescription);
+    return;
+  }
+  struct kmtl_surface_desc sd;
+  memcpy(&sd, data.bytes, sizeof(sd));
+
+  uint32_t bw = 1280, bh = 720, ww = 1280, wh = 720, sm = 1000, sf = 0;
+  [self.display getGeometryOutWidth:&bw height:&bh windowWidth:&ww windowHeight:&wh
+                         scaleMilli:&sm stateFlags:&sf];
+
+  uint32_t w = sd.width > 0 ? sd.width : bw;
+  uint32_t h = sd.height > 0 ? sd.height : bh;
+  if (w == 0 || h == 0 || w > KMTL_SURFACE_MAX_DIM || h > KMTL_SURFACE_MAX_DIM) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid surface dimensions");
+    return;
+  }
+  uint32_t pf = sd.pixel_format ? sd.pixel_format : (uint32_t)MTLPixelFormatBGRA8Unorm;
+  if (!kmtl_surface_valid_pixel_format(pf)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"unsupported display surface pixel format");
+    return;
+  }
+  uint32_t dcount = kmtl_surface_clamp_drawable_count(sd.drawable_count);
+  BOOL fbOnly = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+  BOOL dispSync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
+
+  if (kmtl_surface_count_client(&self->_surfaces, req.client_id) >= KMTL_MAX_SURFACES_PER_CLIENT) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"surface limit reached");
+    return;
+  }
+
+  id<MTLDevice> dev = cs.slotGpu ?: self.gpu;
+  if (!dev) {
+    kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
+    return;
+  }
+
+  uint64_t texHandles[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+  if (![self allocateSwapchainTexturesForDevice:dev
+                                       clientId:req.client_id
+                                          width:w
+                                         height:h
+                                    pixelFormat:(MTLPixelFormat)pf
+                                  drawableCount:dcount
+                                framebufferOnly:fbOnly
+                                     handlesOut:texHandles]) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"swapchain texture allocation failed");
+    return;
+  }
+
+  uint64_t shandle = self.nextHandle++;
+  kmtl_surface_t *s = kmtl_surface_create(&self->_surfaces, shandle, req.client_id,
+                                          w, h, pf, dcount, fbOnly, dispSync, texHandles);
+  if (!s) {
+    for (uint32_t i = 0; i < dcount; i++) {
+      (void)kmtl_ht_remove(&self->_gfx.textures, texHandles[i], 0);
+    }
+    kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"surface table insert failed");
+    return;
+  }
+  KidoSurfaceAux *aux = [KidoSurfaceAux new];
+  s->user_data = (__bridge_retained void *)aux;
+
+  [self.display clearResizedFlag];
+  [self.display setDisplaySyncEnabled:dispSync];
+
+  struct kmtl_surface_info sinfo;
+  [self fillSurfaceInfo:&sinfo forSurface:s];
+
+  struct kmtl_resp_hdr resp = {0};
+  resp.status = KMTL_OK;
+  resp.handle = shandle;
+  resp.arg0 = ((uint64_t)sinfo.width & 0xFFFFFFFFULL) | (((uint64_t)sinfo.height & 0xFFFFFFFFULL) << 32);
+  resp.arg1 = ((uint64_t)sinfo.scale_milli & 0xFFFFFFFFULL) | (((uint64_t)sinfo.state_flags & 0xFFFFFFFFULL) << 32);
+  uint32_t maxExtra = kmtl_max_extra_bytes(elem);
+  if (maxExtra >= sizeof(sinfo)) {
+    kmtl_reply_elem_now(elem, resp, &sinfo, (uint32_t)sizeof(sinfo));
+  } else {
+    kmtl_reply_elem_now(elem, resp, NULL, 0);
+  }
+}
+
+- (void)handleDestroySurface:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  kmtl_surface_t *s = kmtl_surface_find(&self->_surfaces, req.handle, req.client_id);
+  if (!s) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown surface handle");
+    return;
+  }
+  [self failWaitersForSurface:s status:KMTL_ERR_NOENT message:@"surface destroyed"];
+
+  uint64_t oldTex[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+  uint32_t oldN = 0;
+  if (!kmtl_surface_destroy(&self->_surfaces, req.handle, req.client_id, oldTex, &oldN)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown surface handle");
+    return;
+  }
+  for (uint32_t i = 0; i < oldN; i++) {
+    if (oldTex[i] != 0) (void)kmtl_ht_remove(&self->_gfx.textures, oldTex[i], 0);
+  }
+  struct kmtl_resp_hdr resp = {0};
+  resp.status = KMTL_OK;
+  kmtl_reply_elem_now(elem, resp, NULL, 0);
+}
+
+- (void)handleConfigureSurface:(struct kmtl_req_hdr)req
+                   clientState:(KidoMetalClientState *)cs
+                       element:(VZVirtioQueueElement *)elem {
+  kmtl_surface_t *s = kmtl_surface_find(&self->_surfaces, req.handle, req.client_id);
+  if (!s) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown surface handle");
+    return;
+  }
+  if (elem.readBuffersAvailableByteCount < sizeof(struct kmtl_surface_desc)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"truncated surface configure descriptor");
+    return;
+  }
+  NSError *err = nil;
+  NSData *data = [elem readBytesWithExactLength:sizeof(struct kmtl_surface_desc) error:&err];
+  if (!data) {
+    kmtl_reply_error_now(elem, KMTL_ERR_IO, err.localizedDescription);
+    return;
+  }
+  struct kmtl_surface_desc sd;
+  memcpy(&sd, data.bytes, sizeof(sd));
+
+  if ((sd.flags & KMTL_SURFACE_FLAG_QUERY_ONLY) == 0) {
+    uint32_t bw = s->width, bh = s->height;
+    [self.display getGeometryOutWidth:&bw height:&bh windowWidth:NULL windowHeight:NULL
+                           scaleMilli:NULL stateFlags:NULL];
+    uint32_t w = sd.width > 0 ? sd.width : bw;
+    uint32_t h = sd.height > 0 ? sd.height : bh;
+    if (w == 0 || h == 0 || w > KMTL_SURFACE_MAX_DIM || h > KMTL_SURFACE_MAX_DIM) {
+      kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid surface dimensions");
+      return;
+    }
+    uint32_t pf = sd.pixel_format ? sd.pixel_format : s->pixel_format;
+    if (!kmtl_surface_valid_pixel_format(pf)) {
+      kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"unsupported display surface pixel format");
+      return;
+    }
+    uint32_t dcount = sd.drawable_count ? kmtl_surface_clamp_drawable_count(sd.drawable_count) : s->drawable_count;
+    BOOL fbOnly = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+    BOOL dispSync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
+
+    BOOL needRebuild = (w != s->width || h != s->height || pf != s->pixel_format ||
+                        dcount != s->drawable_count || fbOnly != s->framebuffer_only);
+    if (needRebuild) {
+      id<MTLDevice> dev = cs.slotGpu ?: self.gpu;
+      if (!dev) {
+        kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
+        return;
+      }
+      uint64_t newTex[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+      if (![self allocateSwapchainTexturesForDevice:dev
+                                           clientId:req.client_id
+                                              width:w
+                                             height:h
+                                        pixelFormat:(MTLPixelFormat)pf
+                                      drawableCount:dcount
+                                    framebufferOnly:fbOnly
+                                         handlesOut:newTex]) {
+        kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"swapchain resize allocation failed");
+        return;
+      }
+      uint64_t oldTex[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+      uint32_t oldN = 0;
+      kmtl_surface_reconfigure(s, w, h, pf, dcount, fbOnly, dispSync, newTex, oldTex, &oldN);
+      for (uint32_t i = 0; i < oldN; i++) {
+        if (oldTex[i] != 0) (void)kmtl_ht_remove(&self->_gfx.textures, oldTex[i], 0);
+      }
+      [self.display clearResizedFlag];
+      [self wakeNextWaiterForSurface:s];
+    } else {
+      kmtl_surface_reconfigure(s, w, h, pf, dcount, fbOnly, dispSync, NULL, NULL, NULL);
+    }
+    [self.display setDisplaySyncEnabled:dispSync];
+  }
+
+  struct kmtl_surface_info sinfo;
+  [self fillSurfaceInfo:&sinfo forSurface:s];
+
+  struct kmtl_resp_hdr resp = {0};
+  resp.status = KMTL_OK;
+  resp.handle = s->handle;
+  resp.arg0 = ((uint64_t)sinfo.width & 0xFFFFFFFFULL) | (((uint64_t)sinfo.height & 0xFFFFFFFFULL) << 32);
+  resp.arg1 = ((uint64_t)sinfo.scale_milli & 0xFFFFFFFFULL) | (((uint64_t)sinfo.state_flags & 0xFFFFFFFFULL) << 32);
+  uint32_t maxExtra = kmtl_max_extra_bytes(elem);
+  if (maxExtra >= sizeof(sinfo)) {
+    kmtl_reply_elem_now(elem, resp, &sinfo, (uint32_t)sizeof(sinfo));
+  } else {
+    kmtl_reply_elem_now(elem, resp, NULL, 0);
+  }
+}
+
+- (void)handleAcquireDrawable:(struct kmtl_req_hdr)req
+                  clientState:(KidoMetalClientState *)cs
+                      element:(VZVirtioQueueElement *)elem {
+  kmtl_surface_t *s = kmtl_surface_find(&self->_surfaces, req.handle, req.client_id);
+  if (!s) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown surface handle");
+    return;
+  }
+
+  uint32_t slotIdx = 0;
+  uint64_t did = 0;
+  uint64_t texHandle = 0;
+  if (kmtl_surface_acquire(s, &slotIdx, &did, &texHandle)) {
+    uint32_t sf = 0;
+    [self.display getGeometryOutWidth:NULL height:NULL windowWidth:NULL windowHeight:NULL
+                           scaleMilli:NULL stateFlags:&sf];
+    struct kmtl_drawable_info dinfo = {
+      .drawable_id = did,
+      .texture_handle = texHandle,
+      .width = s->width,
+      .height = s->height,
+      .pixel_format = s->pixel_format,
+      .state_flags = sf,
+    };
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = did;
+    resp.arg0 = texHandle;
+    resp.arg1 = ((uint64_t)s->width & 0xFFFFFFFFULL) | (((uint64_t)s->height & 0xFFFFFFFFULL) << 32);
+    uint32_t maxExtra = kmtl_max_extra_bytes(elem);
+    if (maxExtra >= sizeof(dinfo)) {
+      kmtl_reply_elem_now(elem, resp, &dinfo, (uint32_t)sizeof(dinfo));
+    } else {
+      kmtl_reply_elem_now(elem, resp, NULL, 0);
+    }
+    return;
+  }
+
+  /* If all slots are held ACQUIRED (none PRESENTING), guest exhausted ring without presenting. */
+  if (!kmtl_surface_has_presenting(s)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_BUSY, @"all swapchain drawables are currently acquired");
+    return;
+  }
+
+  /* At least one slot is PRESENTING: queue async waiter (non-blocking on deviceQueue). */
+  KidoSurfaceAux *aux = s->user_data ? (__bridge KidoSurfaceAux *)s->user_data : nil;
+  if (!aux || aux.waiters.count >= 32) {
+    kmtl_reply_error_now(elem, KMTL_ERR_BUSY, @"too many pending drawable waiters");
+    return;
+  }
+
+  KidoSurfaceWaiter *waiter = [KidoSurfaceWaiter new];
+  waiter.pending = [self trackPendingElem:elem clientId:req.client_id sessionToken:cs.sessionToken];
+  [aux.waiters addObject:waiter];
+
+  BOOL allowTimeout = (req.arg0 & KMTL_SURFACE_FLAG_ALLOW_TIMEOUT) != 0;
+  if (allowTimeout) {
+    uint64_t shandle = s->handle;
+    uint32_t cid = req.client_id;
+    uint64_t token = cs.sessionToken;
+    uint64_t devGen = self.deviceGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), self.deviceQueue, ^{
+      if (waiter.timedOut || waiter.pending.done) return;
+      waiter.timedOut = YES;
+      if ([self isSessionValid:cid token:token generation:devGen]) {
+        kmtl_surface_t *cur = kmtl_surface_find(&self->_surfaces, shandle, cid);
+        if (cur && cur->user_data) {
+          KidoSurfaceAux *caux = (__bridge KidoSurfaceAux *)cur->user_data;
+          [caux.waiters removeObject:waiter];
+        }
+      }
+      [self failPendingElem:waiter.pending status:KMTL_ERR_BUSY message:@"nextDrawable timed out"];
+    });
+  }
+}
+
+- (void)handlePresentDrawableStandalone:(struct kmtl_req_hdr)req
+                            clientState:(KidoMetalClientState *)cs
+                                element:(VZVirtioQueueElement *)elem {
+  kmtl_surface_t *s = kmtl_surface_find(&self->_surfaces, req.handle, req.client_id);
+  if (!s) {
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown surface handle");
+    return;
+  }
+  if (elem.readBuffersAvailableByteCount < sizeof(struct kmtl_present_req)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"truncated present request");
+    return;
+  }
+  NSError *err = nil;
+  NSData *data = [elem readBytesWithExactLength:sizeof(struct kmtl_present_req) error:&err];
+  if (!data) {
+    kmtl_reply_error_now(elem, KMTL_ERR_IO, err.localizedDescription);
+    return;
+  }
+  struct kmtl_present_req pr;
+  memcpy(&pr, data.bytes, sizeof(pr));
+
+  if ((pr.flags & KMTL_PRESENT_FLAG_DISCARD) != 0) {
+    if (!kmtl_surface_discard(s, pr.drawable_id)) {
+      kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid drawable handle for discard");
+      return;
+    }
+    [self wakeNextWaiterForSurface:s];
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    kmtl_reply_elem_now(elem, resp, NULL, 0);
+    return;
+  }
+
+  uint32_t slotIdx = 0;
+  uint64_t texHandle = 0;
+  uint32_t slotGen = 0;
+  if (!kmtl_surface_begin_present(s, pr.drawable_id, &slotIdx, &texHandle, &slotGen)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid or already presented drawable");
+    return;
+  }
+  kmtl_handle_entry_t *te = kmtl_ht_find(&self->_gfx.textures, texHandle);
+  id<MTLTexture> tex = (te && te->client_id == req.client_id && te->obj)
+                           ? (__bridge id<MTLTexture>)te->obj
+                           : nil;
+  if (!tex) {
+    (void)kmtl_surface_finish_present(s, slotIdx, slotGen);
+    kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"drawable texture missing");
+    return;
+  }
+
+  uint64_t shandle = s->handle;
+  uint32_t cid = req.client_id;
+  uint64_t token = cs.sessionToken;
+  uint64_t devGen = self.deviceGeneration;
+  BOOL dispSync = s->display_sync;
+  dispatch_group_t presentsGrp = cs.pendingPresentsGroup;
+  KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:cid sessionToken:token];
+
+  dispatch_group_enter(self.inFlightGroup);
+  if (presentsGrp) dispatch_group_enter(presentsGrp);
+
+  [self.display presentTexture:tex
+                  afterGuestCB:nil
+                   displaySync:dispSync
+                         flags:pr.flags
+                  targetTimeNs:pr.target_time_ns
+                 minDurationNs:pr.min_duration_ns
+                    completion:^(uint64_t presentedTimeNs, uint32_t stateFlags) {
+                      dispatch_async(self.deviceQueue, ^{
+                        if ([self isSessionValid:cid token:token generation:devGen]) {
+                          kmtl_surface_t *cur = kmtl_surface_find(&self->_surfaces, shandle, cid);
+                          if (cur && kmtl_surface_finish_present(cur, slotIdx, slotGen)) {
+                            [self wakeNextWaiterForSurface:cur];
+                          }
+                        }
+                        struct kmtl_resp_hdr resp = {0};
+                        resp.status = KMTL_OK;
+                        resp.arg0 = presentedTimeNs;
+                        resp.arg1 = stateFlags;
+                        [self completePendingElem:pe resp:resp extra:NULL extraLen:0];
+                        if (presentsGrp) dispatch_group_leave(presentsGrp);
+                        dispatch_group_leave(self.inFlightGroup);
+                      });
+                    }];
+}
+
+- (BOOL)validatePresentCommand:(struct kmtl_cmd_present_drawable)cmd
+                      clientId:(uint32_t)clientId
+                     badStatus:(int32_t *)badStatusOut
+                     badReason:(NSString *_Nonnull *_Nonnull)badReasonOut {
+  if (!self.display) {
+    if (badStatusOut) *badStatusOut = KMTL_ERR_UNSUPP;
+    *badReasonOut = @"display presentation disabled on GPU slot";
+    return NO;
+  }
+  [self ensureSurfaceTableInit];
+  kmtl_surface_t *s = kmtl_surface_find(&self->_surfaces, cmd.surface_handle, clientId);
+  if (!s) {
+    if (badStatusOut) *badStatusOut = KMTL_ERR_NOENT;
+    *badReasonOut = @"unknown surface handle in presentDrawable";
+    return NO;
+  }
+  uint32_t slotIdx = 0;
+  uint64_t texHandle = 0;
+  if (!kmtl_surface_validate_present(s, cmd.drawable_id, &slotIdx, &texHandle)) {
+    if (badStatusOut) *badStatusOut = KMTL_ERR_INVAL;
+    *badReasonOut = @"invalid or already presented drawable in presentDrawable";
+    return NO;
+  }
+  kmtl_handle_entry_t *te = kmtl_ht_find(&self->_gfx.textures, texHandle);
+  if (!te || te->client_id != clientId || !te->obj) {
+    if (badStatusOut) *badStatusOut = KMTL_ERR_NOENT;
+    *badReasonOut = @"swapchain texture missing in presentDrawable";
+    return NO;
+  }
+  return YES;
+}
+
+- (void)dispatchPendingPresents:(const kmtl_pending_present_t *)presents
+                          count:(size_t)count
+                       clientId:(uint32_t)clientId
+                    clientState:(KidoMetalClientState *)cs
+                  commandBuffer:(id<MTLCommandBuffer>)cb {
+  if (!presents || count == 0 || !self.display || !cs) return;
+
+  uint64_t token = cs.sessionToken;
+  uint64_t devGen = self.deviceGeneration;
+  dispatch_group_t presentsGrp = cs.pendingPresentsGroup;
+
+  for (size_t i = 0; i < count; i++) {
+    const kmtl_pending_present_t *p = &presents[i];
+    kmtl_surface_t *s = kmtl_surface_find(&self->_surfaces, p->surface_handle, clientId);
+    if (!s) continue;
+    uint32_t slotIdx = 0;
+    uint64_t texHandle = 0;
+    uint32_t slotGen = 0;
+    if (!kmtl_surface_begin_present(s, p->drawable_id, &slotIdx, &texHandle, &slotGen)) {
+      continue;
+    }
+    kmtl_handle_entry_t *te = kmtl_ht_find(&self->_gfx.textures, texHandle);
+    id<MTLTexture> tex = (te && te->client_id == clientId && te->obj)
+                             ? (__bridge id<MTLTexture>)te->obj
+                             : nil;
+    if (!tex) {
+      (void)kmtl_surface_finish_present(s, slotIdx, slotGen);
+      continue;
+    }
+
+    uint64_t shandle = s->handle;
+    BOOL dispSync = s->display_sync;
+    dispatch_group_enter(self.inFlightGroup);
+    if (presentsGrp) dispatch_group_enter(presentsGrp);
+
+    [self.display presentTexture:tex
+                    afterGuestCB:cb
+                     displaySync:dispSync
+                           flags:p->flags
+                    targetTimeNs:p->target_time_ns
+                   minDurationNs:p->min_duration_ns
+                      completion:^(uint64_t presentedTimeNs, uint32_t stateFlags) {
+                        (void)presentedTimeNs;
+                        (void)stateFlags;
+                        dispatch_async(self.deviceQueue, ^{
+                          if ([self isSessionValid:clientId token:token generation:devGen]) {
+                            kmtl_surface_t *cur = kmtl_surface_find(&self->_surfaces, shandle, clientId);
+                            if (cur && kmtl_surface_finish_present(cur, slotIdx, slotGen)) {
+                              [self wakeNextWaiterForSurface:cur];
+                            }
+                          }
+                          if (presentsGrp) dispatch_group_leave(presentsGrp);
+                          dispatch_group_leave(self.inFlightGroup);
+                        });
+                      }];
+  }
+}
+
+- (void)cleanupDisplayForClient:(uint32_t)clientId {
+  if (!self->_surfacesInitialized) return;
+  for (uint32_t i = 0; i < self->_surfaces.count; i++) {
+    if (self->_surfaces.items[i].client_id == clientId) {
+      [self failWaitersForSurface:&self->_surfaces.items[i]
+                           status:KMTL_ERR_NOENT
+                          message:@"client closed"];
+    }
+  }
+  kmtl_surface_close_client(&self->_surfaces, clientId, kmtl_drop_swapchain_tex_cb, &self->_gfx);
+}
+
+- (void)cleanupAllDisplaySurfaces {
+  if (!self->_surfacesInitialized) return;
+  for (uint32_t i = 0; i < self->_surfaces.count; i++) {
+    [self failWaitersForSurface:&self->_surfaces.items[i]
+                         status:KMTL_ERR_IO
+                        message:@"device stopped"];
+  }
+  kmtl_surface_table_clear(&self->_surfaces);
+}
+
+@end
+
+#endif

@@ -151,6 +151,18 @@ func TestGPUCommandRegistrationAndCompletion(t *testing.T) {
 	if code := ctrRun(context.Background(), []string{"--gpu", "--gpu-min-metal", "4", "--gpu-max-metal", "3", "darwin"}); code != 125 {
 		t.Errorf("run with contradictory gpu-min/max-metal = %d, want 125", code)
 	}
+	if code := ctrRun(context.Background(), []string{"--display", "darwin"}); code != 125 {
+		t.Errorf("run --display without --gpu = %d, want 125", code)
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu", "--display", "--gpu-mode", "compute", "darwin"}); code != 125 {
+		t.Errorf("run --display with --gpu-mode compute = %d, want 125", code)
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu", "--display-size", "960x640", "darwin"}); code != 125 {
+		t.Errorf("run --display-size without --display = %d, want 125", code)
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu", "--display", "--display-size", "10x10", "darwin"}); code != 125 {
+		t.Errorf("run --display-size out of range = %d, want 125", code)
+	}
 
 	// Format helper handles PB-scale 64-bit byte counts cleanly.
 	if got := formatBytesIEC(2 << 50); !strings.HasSuffix(got, "PiB") {

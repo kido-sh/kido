@@ -38,6 +38,8 @@
 #define KMTL_MAX_SAMPLERS_PER_CLIENT 1024u
 #define KMTL_MAX_DEPTH_STENCILS_PER_CLIENT 1024u
 #define KMTL_MAX_RENDER_PSOS_PER_CLIENT 4096u
+#define KMTL_MAX_SURFACES_PER_CLIENT 16u
+#define KMTL_MAX_SWAPCHAIN_DRAWABLES 4u
 
 #define KMTL_FEAT_UNIFIED_MEMORY (1u << 0)
 #define KMTL_FEAT_NATIVE_METALLIB (1u << 1)
@@ -47,6 +49,7 @@
 #define KMTL_FEAT_MULTI_DEVICE (1u << 5)
 #define KMTL_FEAT_GRAPHICS (1u << 6)
 #define KMTL_FEAT_COMPLETION_PAGE (1u << 7)
+#define KMTL_FEAT_DISPLAY (1u << 8)
 
 /* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
 #define KMTL_SHM_OFFSET_NONE UINT64_MAX
@@ -126,6 +129,13 @@ enum kmtl_opcode {
   KMTL_OP_DESTROY_DEPTH_STENCIL = 57,
   KMTL_OP_CREATE_RENDER_PIPELINE = 58,
   KMTL_OP_DESTROY_RENDER_PIPELINE = 59,
+
+  /* Stage G2 display presentation opcodes (append-only, gated by KMTL_FEAT_DISPLAY). */
+  KMTL_OP_CREATE_SURFACE = 60,
+  KMTL_OP_DESTROY_SURFACE = 61,
+  KMTL_OP_CONFIGURE_SURFACE = 62,
+  KMTL_OP_ACQUIRE_DRAWABLE = 63,
+  KMTL_OP_PRESENT_DRAWABLE = 64,
 };
 
 enum kmtl_status {
@@ -204,6 +214,9 @@ enum kmtl_cmd_op {
   KMTL_CMD_DRAW_INDEXED_PRIMITIVES = 71,
   KMTL_CMD_DRAW_PRIMITIVES_INDIRECT = 72,
   KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 73,
+
+  /* Stage G2 display presentation command (gated by KMTL_FEAT_DISPLAY). */
+  KMTL_CMD_PRESENT_DRAWABLE = 80,
 };
 
 /* VirtIO device-specific PCI configuration space (80 bytes; first 64 bytes v1 compatible). */
@@ -751,6 +764,73 @@ struct kmtl_cmd_blit_tex_tex {
 struct kmtl_cmd_blit_gen_mipmaps {
   struct kmtl_cmd_hdr hdr;
   uint64_t tex_handle;
+};
+
+/* --- Stage G2 Display Surface & Present Structs (all 8-byte aligned) --- */
+
+#define KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY (1u << 0)
+#define KMTL_SURFACE_FLAG_DISPLAY_SYNC     (1u << 1)
+#define KMTL_SURFACE_FLAG_QUERY_ONLY       (1u << 2)
+#define KMTL_SURFACE_FLAG_ALLOW_TIMEOUT    (1u << 3)
+
+#define KMTL_SURFACE_STATE_CLOSED          (1u << 0)
+#define KMTL_SURFACE_STATE_RESIZED         (1u << 1)
+#define KMTL_SURFACE_STATE_HIDDEN          (1u << 2)
+
+#define KMTL_PRESENT_FLAG_AT_TIME          (1u << 0)
+#define KMTL_PRESENT_FLAG_AFTER_MIN_DUR    (1u << 1)
+#define KMTL_PRESENT_FLAG_DISCARD          (1u << 2)
+
+/* Payload for KMTL_OP_CREATE_SURFACE and KMTL_OP_CONFIGURE_SURFACE (32 bytes). */
+struct kmtl_surface_desc {
+  uint32_t width;
+  uint32_t height;
+  uint32_t pixel_format;
+  uint32_t drawable_count;
+  uint32_t flags;
+  uint32_t reserved[3];
+};
+
+/* Returned as extra payload for KMTL_OP_CREATE_SURFACE and KMTL_OP_CONFIGURE_SURFACE (32 bytes). */
+struct kmtl_surface_info {
+  uint32_t width;
+  uint32_t height;
+  uint32_t window_width;
+  uint32_t window_height;
+  uint32_t scale_milli;
+  uint32_t pixel_format;
+  uint32_t drawable_count;
+  uint32_t state_flags;
+};
+
+/* Returned as extra payload for KMTL_OP_ACQUIRE_DRAWABLE (32 bytes). */
+struct kmtl_drawable_info {
+  uint64_t drawable_id;
+  uint64_t texture_handle;
+  uint32_t width;
+  uint32_t height;
+  uint32_t pixel_format;
+  uint32_t state_flags;
+};
+
+/* Payload for standalone KMTL_OP_PRESENT_DRAWABLE (32 bytes). */
+struct kmtl_present_req {
+  uint64_t drawable_id;
+  uint32_t flags;
+  uint32_t reserved;
+  uint64_t target_time_ns;
+  uint64_t min_duration_ns;
+};
+
+/* Command inside KMTL_OP_COMMIT_COMMAND_BUFFER for presentDrawable (48 bytes). */
+struct kmtl_cmd_present_drawable {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t surface_handle;
+  uint64_t drawable_id;
+  uint32_t flags;
+  uint32_t reserved;
+  uint64_t target_time_ns;
+  uint64_t min_duration_ns;
 };
 
 /*

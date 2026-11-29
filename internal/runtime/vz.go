@@ -374,6 +374,24 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		if info.GPUMaxFamily != "" {
 			args = append(args, "--gpu-max-family", info.GPUMaxFamily)
 		}
+		if info.Display {
+			args = append(args, "--display")
+			if info.DisplaySize != "" {
+				args = append(args, "--display-size", info.DisplaySize)
+			}
+			title := info.DisplayTitle
+			if title == "" {
+				title = fmt.Sprintf("Kido Metal Display (%s)", info.Name)
+			}
+			args = append(args, "--display-title", title)
+			if info.DisplayCapture != "" {
+				capPath := info.DisplayCapture
+				if abs, err := filepath.Abs(capPath); err == nil {
+					capPath = abs
+				}
+				args = append(args, "--display-capture", capPath)
+			}
+		}
 	}
 	args = append(args, margs...)
 	vmm := VMMPath()

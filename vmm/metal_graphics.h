@@ -12,12 +12,15 @@
 #import "kmtl_hotplug.h"
 #import "kmtl_proto.h"
 #import "kmtl_shm.h"
+#import "kmtl_surface.h"
 #import "kmtl_trace.h"
 #import <Metal/Metal.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
+#define KMTL_TEX_ENTRY_FLAG_SWAPCHAIN (1u << 16)
 
 enum {
   KMTL_MAX_CLIENTS = 256,
@@ -68,6 +71,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) uint32_t slotGeneration;
 @property (nonatomic) BOOL removed;
 @property (nonatomic) BOOL allowGraphics;
+@property (nonatomic) BOOL allowDisplay;
 @property (nonatomic, strong, nullable) id<MTLDevice> slotGpu;
 @property (nonatomic) uint64_t sessionToken;
 @property (nonatomic) NSUInteger pendingBuffers;
@@ -76,6 +80,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) NSUInteger pendingPipelines;
 @property (nonatomic) NSUInteger pendingRenderPipelines;
 @property (nonatomic, strong) dispatch_group_t pendingMapsGroup;
+@property (nonatomic, strong) dispatch_group_t pendingPresentsGroup;
 @property (nonatomic, strong, nullable) KidoMetalCompletionPage *compPage;
 @property (nonatomic) BOOL compPageMapping;
 @property (nonatomic, strong, nullable) NSMutableArray<KidoMetalPendingElem *> *pendingCompElems;
@@ -186,10 +191,13 @@ API_AVAILABLE(macos(27.0))
   kmtl_hotplug_mgr_t _hotplug;
   kmtl_tracer_t *_tracer;
   kmtl_gfx_state_t _gfx;
+  kmtl_surface_table_t _surfaces;
+  BOOL _surfacesInitialized;
   BOOL _loggedDriverReady;
   atomic_uint _activeDeviceCount;
 }
 @property (nonatomic, strong, nullable) id<MTLDevice> gpu;
+@property (nonatomic, strong, nullable) KidoMetalDisplay *display;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLDevice>> *slotGPUs;
 @property (nonatomic, strong) dispatch_queue_t deviceQueue;
 @property (nonatomic, strong) dispatch_group_t inFlightGroup;

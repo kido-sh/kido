@@ -58,10 +58,22 @@ pub const KMTL_OP_DESTROY_DEPTH_STENCIL: u32 = 57;
 pub const KMTL_OP_CREATE_RENDER_PIPELINE: u32 = 58;
 #[allow(dead_code)]
 pub const KMTL_OP_DESTROY_RENDER_PIPELINE: u32 = 59;
+#[allow(dead_code)]
+pub const KMTL_OP_CREATE_SURFACE: u32 = 60;
+#[allow(dead_code)]
+pub const KMTL_OP_DESTROY_SURFACE: u32 = 61;
+#[allow(dead_code)]
+pub const KMTL_OP_CONFIGURE_SURFACE: u32 = 62;
+#[allow(dead_code)]
+pub const KMTL_OP_ACQUIRE_DRAWABLE: u32 = 63;
+#[allow(dead_code)]
+pub const KMTL_OP_PRESENT_DRAWABLE: u32 = 64;
 
 pub const KMTL_CMD_END_ENCODER: u16 = 2;
 pub const KMTL_CMD_BEGIN_BLIT: u16 = 20;
 pub const KMTL_CMD_BLIT_FILL_BUFFER: u16 = 22;
+#[allow(dead_code)]
+pub const KMTL_CMD_PRESENT_DRAWABLE: u16 = 80;
 
 pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 
@@ -74,6 +86,10 @@ pub const KMTL_FEAT_SIMDGROUP_MATRIX: u32 = 1 << 3;
 pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
 pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
+#[allow(dead_code)]
+pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
+#[allow(dead_code)]
+pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
 
 pub const KMTL_FAM_APPLE1: u64 = 1 << 0;
 pub const KMTL_FAM_APPLE2: u64 = 1 << 1;
@@ -107,16 +123,20 @@ fn is_graphics_opcode(opcode: u32) -> bool {
     (KMTL_OP_CREATE_TEXTURE..=KMTL_OP_DESTROY_RENDER_PIPELINE).contains(&opcode)
 }
 
+fn is_display_opcode(opcode: u32) -> bool {
+    (KMTL_OP_CREATE_SURFACE..=KMTL_OP_PRESENT_DRAWABLE).contains(&opcode)
+}
+
 fn is_graphics_cmd_op(op: u16) -> bool {
     matches!(op, 12..=13 | 23..=26 | 40..=53 | 60..=69 | 70..=73)
 }
 
-fn cmd_stream_has_graphics_cmd(payload: &[u8]) -> bool {
+fn cmd_stream_has_cmd<F: Fn(u16) -> bool>(payload: &[u8], pred: F) -> bool {
     let mut off = 0usize;
     while off + 8 <= payload.len() {
         let op = u16::from_le_bytes(payload[off..off + 2].try_into().unwrap());
         let sz = u32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap()) as usize;
-        if is_graphics_cmd_op(op) {
+        if pred(op) {
             return true;
         }
         if sz < 8 || (sz & 7) != 0 || sz > payload.len() - off {
@@ -125,6 +145,14 @@ fn cmd_stream_has_graphics_cmd(payload: &[u8]) -> bool {
         off += sz;
     }
     false
+}
+
+fn cmd_stream_has_graphics_cmd(payload: &[u8]) -> bool {
+    cmd_stream_has_cmd(payload, is_graphics_cmd_op)
+}
+
+fn cmd_stream_has_display_cmd(payload: &[u8]) -> bool {
+    cmd_stream_has_cmd(payload, |op| op == KMTL_CMD_PRESENT_DRAWABLE)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -364,7 +392,7 @@ impl GpuProfile {
         let mut eff_fam = hw_family_mask;
 
         if self.mode == GpuMode::Compute {
-            eff_feat &= !(KMTL_FEAT_GRAPHICS as u64);
+            eff_feat &= !((KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY) as u64);
         }
 
         match self.max_metal {
@@ -3633,10 +3661,15 @@ fn slot_worker_loop(
                 let opcode = read_u32_le(&req_hdr, 8);
                 let client_id = read_u32_le(&req_hdr, 12);
                 let has_graphics = (slot.effective_features & KMTL_FEAT_GRAPHICS as u64) != 0;
-                if !has_graphics
+                let has_display = (slot.effective_features & KMTL_FEAT_DISPLAY as u64) != 0;
+                if (!has_graphics
                     && (is_graphics_opcode(opcode)
                         || (opcode == KMTL_OP_COMMIT_COMMAND_BUFFER
-                            && cmd_stream_has_graphics_cmd(&in_payload)))
+                            && cmd_stream_has_graphics_cmd(&in_payload))))
+                    || (!has_display
+                        && (is_display_opcode(opcode)
+                            || (opcode == KMTL_OP_COMMIT_COMMAND_BUFFER
+                                && cmd_stream_has_display_cmd(&in_payload))))
                 {
                     if let Some(ref vpci) = vpci_opt {
                         let err_resp = make_error_resp(KMTL_ERR_UNSUPP);

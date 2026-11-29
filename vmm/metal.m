@@ -6,6 +6,7 @@
 
 #if defined(__MAC_27_0)
 
+#import "metal_display.h"
 #import "metal_graphics.h"
 
 #include <errno.h>
@@ -35,6 +36,7 @@
   self = [super init];
   if (self) {
     _pendingMapsGroup = dispatch_group_create();
+    _pendingPresentsGroup = dispatch_group_create();
   }
   return self;
 }
@@ -266,8 +268,23 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                                           profile:(kmtl_gpu_profile_t)profile
                                         tracePath:(nullable NSString *)tracePath
                                             error:(NSError **)errorOut {
+  return [self initWithMemoryLimitBytes:limitBytes
+                                dormant:dormant
+                                profile:profile
+                                display:nil
+                              tracePath:tracePath
+                                  error:errorOut];
+}
+
+- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
+                                          dormant:(BOOL)dormant
+                                          profile:(kmtl_gpu_profile_t)profile
+                                          display:(nullable KidoMetalDisplay *)display
+                                        tracePath:(nullable NSString *)tracePath
+                                            error:(NSError **)errorOut {
   self = [super init];
   if (!self) return nil;
+  _display = display;
 
   char profErr[256] = {0};
   if (!kmtl_profile_validate_config(&profile, profErr, sizeof(profErr))) {
@@ -341,6 +358,9 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     }
     uint64_t effFeat = 0, effFam = 0;
     kmtl_profile_apply(&profile, (uint64_t)info.flags, info.gpu_family_mask, &effFeat, &effFam);
+    if (display && (effFeat & KMTL_FEAT_GRAPHICS) != 0) {
+      effFeat |= KMTL_FEAT_DISPLAY;
+    }
     info.flags = (uint32_t)effFeat;
     info.gpu_family_mask = effFam;
     uint64_t privVram = (uint64_t)gpu.recommendedMaxWorkingSetSize;
@@ -404,6 +424,10 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   if (_tracer) {
     kmtl_tracer_close(_tracer);
     _tracer = NULL;
+  }
+  if (_surfacesInitialized) {
+    kmtl_surface_table_destroy(&_surfaces);
+    _surfacesInitialized = NO;
   }
   kmtl_hotplug_destroy(&_hotplug);
   kmtl_gfx_destroy(&_gfx);
@@ -1154,6 +1178,14 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       dispatch_group_leave(group);
     });
   }
+  if (cs && group && cs.pendingPresentsGroup &&
+      dispatch_group_wait(cs.pendingPresentsGroup, DISPATCH_TIME_NOW) != 0) {
+    dispatch_group_enter(group);
+    dispatch_group_notify(cs.pendingPresentsGroup, self.deviceQueue, ^{
+      dispatch_group_leave(group);
+    });
+  }
+  [self cleanupDisplayForClient:clientId];
 
   NSMutableArray<NSNumber *> *dropQueues = [NSMutableArray array];
   for (NSNumber *k in self.queues) {
@@ -1247,6 +1279,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
+  [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
   for (NSNumber *k in self.buffers) {
     KidoMetalBufferSlot *slot = self.buffers[k];
@@ -1313,6 +1346,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       self->_tracer = NULL;
     }
   });
+  [self.display shutdown];
+  self.display = nil;
 }
 
 #pragma mark - VZCustomVirtioDeviceDelegate
@@ -1342,6 +1377,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
+  [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
   NSArray<NSNumber *> *remBufs = [self.buffers allKeys];
   for (NSNumber *k in remBufs) {
@@ -1480,6 +1516,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     cs.slotId = hs->slot_id;
     cs.slotGeneration = hs->generation;
     cs.allowGraphics = ((hs->effective_features & KMTL_FEAT_GRAPHICS) != 0);
+    cs.allowDisplay = ((hs->effective_features & KMTL_FEAT_DISPLAY) != 0);
     cs.slotGpu = self.slotGPUs[@(hs->slot_id)] ?: _gpu;
     cs.sessionToken = self.nextSessionToken++;
     self.clients[@(req.client_id)] = cs;
@@ -1714,6 +1751,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 
   default:
     if ([self handleGraphicsOpcode:req element:elem]) return;
+    if ([self handleDisplayOpcode:req element:elem]) return;
     replyErrorNow(elem, KMTL_ERR_UNSUPP, @"unsupported opcode");
     return;
   }
@@ -2623,6 +2661,9 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   uint64_t currentPSOHandle = 0;
 
   BOOL allowGraphics = cs.allowGraphics;
+  BOOL allowDisplay = cs.allowDisplay;
+  kmtl_pending_present_t pendingPresents[KMTL_MAX_PRESENTS_PER_CB];
+  size_t pendingPresentCount = 0;
 
   size_t pos = 0;
   BOOL bad = NO;
@@ -3020,6 +3061,51 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
           break;
         }
 
+        case KMTL_CMD_PRESENT_DRAWABLE: {
+          if (!allowDisplay) {
+            bad = YES;
+            badStatus = KMTL_ERR_UNSUPP;
+            badReason = @"display presentation disabled on GPU slot";
+            break;
+          }
+          if (hdr.size < sizeof(struct kmtl_cmd_present_drawable) ||
+              pendingPresentCount >= KMTL_MAX_PRESENTS_PER_CB) {
+            bad = YES;
+            badReason = @"invalid or excessive presentDrawable command";
+            break;
+          }
+          struct kmtl_cmd_present_drawable c;
+          memcpy(&c, rec, sizeof(c));
+          BOOL dup = NO;
+          for (size_t pi = 0; pi < pendingPresentCount; pi++) {
+            if (pendingPresents[pi].surface_handle == c.surface_handle &&
+                pendingPresents[pi].drawable_id == c.drawable_id) {
+              dup = YES;
+              break;
+            }
+          }
+          if (dup) {
+            bad = YES;
+            badReason = @"duplicate presentDrawable in same command buffer";
+            break;
+          }
+          if (![self validatePresentCommand:c
+                                   clientId:req.client_id
+                                  badStatus:&badStatus
+                                  badReason:&badReason]) {
+            bad = YES;
+            break;
+          }
+          pendingPresents[pendingPresentCount++] = (kmtl_pending_present_t){
+            .surface_handle = c.surface_handle,
+            .drawable_id = c.drawable_id,
+            .flags = c.flags,
+            .target_time_ns = c.target_time_ns,
+            .min_duration_ns = c.min_duration_ns,
+          };
+          break;
+        }
+
         default:
           if (!allowGraphics && kmtl_is_graphics_cmd_op(hdr.op)) {
             bad = YES;
@@ -3061,6 +3147,14 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     free(traceCB);
     replyErrorNow(elem, badStatus, badReason);
     return;
+  }
+
+  if (pendingPresentCount > 0) {
+    [self dispatchPendingPresents:pendingPresents
+                            count:pendingPresentCount
+                         clientId:req.client_id
+                      clientState:cs
+                    commandBuffer:cb];
   }
 
   // Pin every unique referenced buffer across GPU execution to prevent use-after-unmap.

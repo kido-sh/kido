@@ -169,3 +169,86 @@ func TestInfoGPUJSONRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", out)
 	}
 }
+
+func TestDisplayValidationAndJSONRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	seedTestImage(t, home)
+	ctx := context.Background()
+
+	// ParseDisplaySize checks.
+	if got, err := ParseDisplaySize("960X640"); err != nil || got != "960x640" {
+		t.Fatalf("ParseDisplaySize(960X640) = (%q, %v), want (960x640, nil)", got, err)
+	}
+	for _, bad := range []string{"63x64", "7681x720", "1280", "1280x", "x720", "axb"} {
+		if _, err := ParseDisplaySize(bad); err == nil {
+			t.Errorf("ParseDisplaySize(%q) succeeded, want error", bad)
+		}
+	}
+
+	rVZ := &Runtime{Home: home, Backend: backendVZ}
+	rKVM := &Runtime{Home: home, Backend: backendKVM}
+
+	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", Display: true}); err == nil || !strings.Contains(err.Error(), "--display requires --gpu") {
+		t.Fatalf("expected --display requires --gpu, got %v", err)
+	}
+	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, DisplaySize: "960x640"}); err == nil || !strings.Contains(err.Error(), "--display-size requires --display") {
+		t.Fatalf("expected --display-size requires --display, got %v", err)
+	}
+	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, DisplayTitle: "Hi"}); err == nil || !strings.Contains(err.Error(), "--display-title requires --display") {
+		t.Fatalf("expected --display-title requires --display, got %v", err)
+	}
+	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, DisplayCapture: filepath.Join(home, "out.png")}); err == nil || !strings.Contains(err.Error(), "--display-capture requires --display") {
+		t.Fatalf("expected --display-capture requires --display, got %v", err)
+	}
+	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, Display: true}); err == nil || !strings.Contains(err.Error(), "macOS with the vz backend") {
+		t.Fatalf("expected macOS vz backend error on kvm, got %v", err)
+	}
+	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMode: "compute", Display: true}); err == nil || !strings.Contains(err.Error(), "cannot be combined with --gpu-mode compute") {
+		t.Fatalf("expected compute conflict error, got %v", err)
+	}
+
+	if goruntime.GOOS == "darwin" && gpuSupported(backendVZ, "") == nil {
+		capPath := filepath.Join(home, "frame.png")
+		info, err := rVZ.prepare(ctx, engine.CreateOptions{
+			Image:          "darwin",
+			GPU:            true,
+			Display:        true,
+			DisplaySize:    "960X640",
+			DisplayTitle:   "Stage G2 Demo",
+			DisplayCapture: capPath,
+		})
+		if err != nil {
+			t.Fatalf("prepare valid --gpu --display failed: %v", err)
+		}
+		if !info.Display || info.DisplaySize != "960x640" || info.DisplayTitle != "Stage G2 Demo" ||
+			info.DisplayCapture != capPath || info.GPUMode != GPUModeGraphics {
+			t.Fatalf("unexpected info display fields: %+v", info)
+		}
+		c := info.container()
+		if !c.Display || c.DisplaySize != "960x640" || c.DisplayTitle != "Stage G2 Demo" || c.DisplayCapture != capPath {
+			t.Fatalf("container() omitted display fields: %+v", c)
+		}
+	}
+
+	// JSON round-trip.
+	in := Info{
+		ID:             "disp1",
+		Image:          "darwin:latest",
+		GPU:            true,
+		Display:        true,
+		DisplaySize:    "1280x720",
+		DisplayTitle:   "Demo",
+		DisplayCapture: "/tmp/out.png",
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Info
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Display || out.DisplaySize != "1280x720" || out.DisplayTitle != "Demo" || out.DisplayCapture != "/tmp/out.png" {
+		t.Fatalf("display JSON round-trip mismatch: %+v", out)
+	}
+}

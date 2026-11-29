@@ -186,7 +186,7 @@ void kmtl_profile_apply(const kmtl_gpu_profile_t *prof,
 
   if (prof) {
     if (prof->mode == KMTL_GPU_MODE_COMPUTE) {
-      eff_feat &= ~(uint64_t)KMTL_FEAT_GRAPHICS;
+      eff_feat &= ~(uint64_t)(KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY);
     }
 
     if (prof->max_metal == 2) {

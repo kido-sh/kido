@@ -15,6 +15,8 @@ void kido_vmm_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #if defined(__MAC_27_0)
 
+@class KidoMetalDisplay;
+
 // Configures and owns one VirtIO-Metal custom device (macOS 27+) attached to a VM.
 // Supports dormant 0-device boot and runtime 0..N multi-GPU hot-attach / hot-detach.
 API_AVAILABLE(macos(27.0))
@@ -30,6 +32,12 @@ API_AVAILABLE(macos(27.0))
 - (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
                                           dormant:(BOOL)dormant
                                           profile:(kmtl_gpu_profile_t)profile
+                                        tracePath:(nullable NSString *)tracePath
+                                            error:(NSError **)errorOut;
+- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
+                                          dormant:(BOOL)dormant
+                                          profile:(kmtl_gpu_profile_t)profile
+                                          display:(nullable KidoMetalDisplay *)display
                                         tracePath:(nullable NSString *)tracePath
                                             error:(NSError **)errorOut;
 - (VZCustomVirtioDeviceConfiguration *)makeConfiguration;

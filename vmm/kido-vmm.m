@@ -7,6 +7,7 @@
 // --network FILE attaches the VM to a vmnet network (macOS 26+) that `kido-vmm hold-network` owns.
 // --notify-fd N with --watch DIR ... writes a record for each FSEvents event under the DIRs to the
 // pipe at descriptor N, for kido's notify relay (notify.h).
+#import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
 #import <Virtualization/Virtualization.h>
@@ -30,7 +31,9 @@
 #include <unistd.h>
 #include <xpc/xpc.h>
 
+#include "kmtl_surface.h"
 #include "metal.h"
+#include "metal_display.h"
 #include "nat_proxy.h"
 #include "notify.h"
 
@@ -38,6 +41,8 @@
 @class KidoVirtioNet;
 API_AVAILABLE(macos(27.0))
 static KidoMetalDevice *gMetalDevice;
+API_AVAILABLE(macos(27.0))
+static KidoMetalDisplay *gMetalDisplay;
 API_AVAILABLE(macos(27.0))
 static KidoVirtioNet *gVirtioNet;
 #endif
@@ -49,6 +54,7 @@ static void shutdownMetal(void) {
   if (@available(macOS 27.0, *)) {
     [gMetalDevice shutdown];
     gMetalDevice = nil;
+    gMetalDisplay = nil;
   }
 #endif
 }
@@ -1721,6 +1727,7 @@ static void usage(void) {
                   "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE]\n"
                   "               [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4]\n"
                   "               [--gpu-min-family FAMILY] [--gpu-max-family FAMILY]\n"
+                  "               [--display [--display-size WxH] [--display-title TEXT] [--display-capture PATH]]\n"
                   "       kido-vmm hold-network --subnet A.B.C.D/N [--host-only] --network FILE --users FILE\n");
   exit(2);
 }
@@ -1738,6 +1745,33 @@ static void hardStop(VZVirtualMachine *vm, const char *why) {
     exit(err ? 4 : 0);
   }];
 }
+
+#if defined(__MAC_27_0)
+API_AVAILABLE(macos(27.0))
+@interface KidoDisplayAppDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic, strong) VZVirtualMachine *vm;
+@property (nonatomic, strong) KidoMetalDisplay *display;
+@end
+
+@implementation KidoDisplayAppDelegate
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  (void)notification;
+  [self.display showWindow];
+}
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+  (void)sender;
+  return NO;
+}
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  (void)sender;
+  if (self.vm) {
+    hardStop(self.vm, "app terminate");
+    return NSTerminateCancel;
+  }
+  return NSTerminateNow;
+}
+@end
+#endif
 
 static dispatch_source_t onSignal(int sig, void (^handler)(void)) {
   signal(sig, SIG_IGN);
@@ -1758,12 +1792,17 @@ int main(int argc, const char **argv) {
     if (argc > 1 && !strcmp(argv[1], "hold-network")) return holdNetworkMain(argc - 2, argv + 2);
     NSString *kernel, *initrd, *disk, *cmdlineFile, *mac, *console, *network, *sync = @"full";
     NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil, *gpuTrace = nil;
+    NSString *displayTitle = nil, *displayCapture = nil;
     NSInteger cpus = 2, memoryMB = 1024;
     long long consoleMax = 2 << 20;
     BOOL useGPU = NO;
     BOOL gpuDormant = NO;
     BOOL hasGPUMemory = NO;
     BOOL hasGPUProfile = NO;
+    BOOL useDisplay = NO;
+    BOOL hasDisplaySize = NO;
+    uint32_t displayWidth = 1280;
+    uint32_t displayHeight = 720;
     kmtl_gpu_profile_t gpuProfile = {0};
     long long gpuMemoryMB = 0;
     NSMutableArray<NSValue *> *forwards = [NSMutableArray array];
@@ -1780,6 +1819,10 @@ int main(int argc, const char **argv) {
       }
       if (!strcmp(a, "--gpu-dormant")) {
         gpuDormant = YES;
+        continue;
+      }
+      if (!strcmp(a, "--display")) {
+        useDisplay = YES;
         continue;
       }
       if (i + 1 >= argc) usage();
@@ -1836,6 +1879,16 @@ int main(int argc, const char **argv) {
           return 2;
         }
         hasGPUProfile = YES;
+      } else if (!strcmp(a, "--display-size")) {
+        if (!kmtl_display_parse_size(v.UTF8String, &displayWidth, &displayHeight)) {
+          fprintf(stderr, "kido-vmm: bad --display-size %s (expected WxH with dimensions 64..7680)\n", v.UTF8String);
+          return 2;
+        }
+        hasDisplaySize = YES;
+      } else if (!strcmp(a, "--display-title")) {
+        displayTitle = v;
+      } else if (!strcmp(a, "--display-capture")) {
+        displayCapture = v;
       }
       else if (!strcmp(a, "--mac")) mac = v;
       else if (!strcmp(a, "--console")) console = v;
@@ -2067,6 +2120,22 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "kido-vmm: --gpu-mode/--gpu-min-metal/--gpu-max-metal/--gpu-min-family/--gpu-max-family require --gpu\n");
       return 2;
     }
+    if (useDisplay && !useGPU) {
+      fprintf(stderr, "kido-vmm: --display requires --gpu\n");
+      return 2;
+    }
+    if ((hasDisplaySize || displayTitle || displayCapture) && !useDisplay) {
+      fprintf(stderr, "kido-vmm: --display-size/--display-title/--display-capture require --display\n");
+      return 2;
+    }
+    if (useDisplay && gpuProfile.mode == KMTL_GPU_MODE_COMPUTE) {
+      fprintf(stderr, "kido-vmm: --display requires graphics capability (cannot be combined with --gpu-mode compute)\n");
+      return 2;
+    }
+    if (useDisplay && gpuProfile.mode == KMTL_GPU_MODE_AUTO) {
+      gpuProfile.mode = KMTL_GPU_MODE_GRAPHICS;
+      hasGPUProfile = YES;
+    }
     if (hasGPUProfile) {
       char profErr[256] = {0};
       if (!kmtl_profile_validate_config(&gpuProfile, profErr, sizeof(profErr))) {
@@ -2077,13 +2146,32 @@ int main(int argc, const char **argv) {
     if (useGPU || gpuDormant) {
 #if defined(__MAC_27_0)
       if (@available(macOS 27.0, *)) {
+        if (useDisplay) {
+          NSApplication *app = [NSApplication sharedApplication];
+          [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+          id<MTLDevice> dispGPU = MTLCreateSystemDefaultDevice();
+          gMetalDisplay = [[KidoMetalDisplay alloc] initWithDevice:dispGPU
+                                                             width:displayWidth
+                                                            height:displayHeight
+                                                             title:displayTitle
+                                                       capturePath:displayCapture
+                                                             error:&error];
+          if (!gMetalDisplay) {
+            fprintf(stderr, "kido-vmm: --display: %s\n",
+                    error.localizedDescription.UTF8String ?: "failed to initialize display");
+            return 1;
+          }
+        }
         uint64_t limitBytes = hasGPUMemory ? ((uint64_t)gpuMemoryMB << 20) : 0;
         gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes
                                                                  dormant:(!useGPU && gpuDormant)
                                                                  profile:gpuProfile
+                                                                 display:gMetalDisplay
                                                                tracePath:gpuTrace
                                                                    error:&error];
         if (!gMetalDevice) {
+          [gMetalDisplay shutdown];
+          gMetalDisplay = nil;
           fprintf(stderr, "kido-vmm: --gpu: %s\n", error.localizedDescription.UTF8String);
           return 1;
         }
@@ -2095,6 +2183,10 @@ int main(int argc, const char **argv) {
 #else
       (void)gpuMemoryMB;
       (void)gpuTrace;
+      (void)displayWidth;
+      (void)displayHeight;
+      (void)displayTitle;
+      (void)displayCapture;
       if (useGPU) {
         fprintf(stderr, "kido-vmm: --gpu requires building with macOS 27 SDK or later\n");
         return 2;
@@ -2202,6 +2294,19 @@ int main(int argc, const char **argv) {
         logf_("started");
       }];
     }
+#if defined(__MAC_27_0)
+    if (@available(macOS 27.0, *)) {
+      if (useDisplay && gMetalDisplay) {
+        KidoDisplayAppDelegate *appDelegate = [KidoDisplayAppDelegate new];
+        appDelegate.vm = vm;
+        appDelegate.display = gMetalDisplay;
+        [NSApp setDelegate:appDelegate];
+        [gMetalDisplay showWindow];
+        [NSApp run];
+        return 0;
+      }
+    }
+#endif
     dispatch_main();
   }
 }

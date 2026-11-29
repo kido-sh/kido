@@ -1,0 +1,98 @@
+/*
+ * Copyright (c) 2026 The kido authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#if defined(__MAC_27_0)
+
+#import "kmtl_proto.h"
+#import "kmtl_surface.h"
+#import "metal_graphics.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+API_AVAILABLE(macos(27.0))
+@interface KidoMetalDisplay : NSObject
+
+@property (nonatomic, readonly) uint32_t initialWidth;
+@property (nonatomic, readonly) uint32_t initialHeight;
+@property (nonatomic, readonly) BOOL isClosed;
+
+/* Must be called on the main thread after NSApplication is initialized. */
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                                  width:(uint32_t)width
+                                 height:(uint32_t)height
+                                  title:(nullable NSString *)title
+                            capturePath:(nullable NSString *)capturePath
+                                  error:(NSError **)errorOut;
+
+- (void)showWindow;
+
+/* Lock-protected instant geometry query safe to call from any queue. */
+- (void)getGeometryOutWidth:(uint32_t *_Nullable)backingW
+                     height:(uint32_t *_Nullable)backingH
+                windowWidth:(uint32_t *_Nullable)winW
+               windowHeight:(uint32_t *_Nullable)winH
+                 scaleMilli:(uint32_t *_Nullable)scaleMilli
+                 stateFlags:(uint32_t *_Nullable)stateFlags;
+
+- (void)clearResizedFlag;
+- (void)setDisplaySyncEnabled:(BOOL)enabled;
+
+/*
+ * Encodes an MTLSharedEvent signal on guestCB (if non-nil) and schedules zero-CPU-copyback
+ * GPU blit/scale + present onto the host CAMetalLayer on a dedicated display queue.
+ * Completion is always invoked once the host present CB finishes reading srcTex.
+ */
+- (void)presentTexture:(id<MTLTexture>)srcTex
+       afterGuestCB:(nullable id<MTLCommandBuffer>)guestCB
+        displaySync:(BOOL)displaySync
+              flags:(uint32_t)presentFlags
+       targetTimeNs:(uint64_t)targetTimeNs
+      minDurationNs:(uint64_t)minDurationNs
+         completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion;
+
+- (void)shutdown;
+
+@end
+
+typedef struct {
+  uint64_t surface_handle;
+  uint64_t drawable_id;
+  uint32_t flags;
+  uint64_t target_time_ns;
+  uint64_t min_duration_ns;
+} kmtl_pending_present_t;
+
+enum {
+  KMTL_MAX_PRESENTS_PER_CB = 8,
+};
+
+API_AVAILABLE(macos(27.0))
+@interface KidoMetalDevice (Display)
+
+- (BOOL)handleDisplayOpcode:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem;
+
+- (BOOL)validatePresentCommand:(struct kmtl_cmd_present_drawable)cmd
+                      clientId:(uint32_t)clientId
+                     badStatus:(int32_t *)badStatusOut
+                     badReason:(NSString *_Nonnull *_Nonnull)badReasonOut;
+
+- (void)dispatchPendingPresents:(const kmtl_pending_present_t *)presents
+                          count:(size_t)count
+                       clientId:(uint32_t)clientId
+                    clientState:(KidoMetalClientState *)cs
+                  commandBuffer:(id<MTLCommandBuffer>)cb;
+
+- (void)cleanupDisplayForClient:(uint32_t)clientId;
+- (void)cleanupAllDisplaySurfaces;
+
+@end
+
+NS_ASSUME_NONNULL_END
+
+#endif
