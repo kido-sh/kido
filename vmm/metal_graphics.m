@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "metal_graphics.h"
+#import "kmtl_surface.h"
 
 #if defined(__MAC_27_0)
 
@@ -11,6 +12,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+enum {
+  KMTL_TEX_MAX_DEPTH = 2048,
+  KMTL_TEX_MAX_ARRAY = 2048,
+  KMTL_TEX_MAX_MIPS = 16,
+  KMTL_TEX_MAX_SAMPLES = 16,
+};
 
 static void kmtl_release_cf_entry(kmtl_handle_entry_t *e) {
   if (e->obj) {
@@ -484,12 +492,12 @@ API_AVAILABLE(macos(27.0))
   } else {
     if (td.texture_type > (uint32_t)MTLTextureTypeTextureBuffer ||
         td.pixel_format == 0 ||
-        td.width == 0 || td.width > 16384u ||
-        td.height == 0 || td.height > 16384u ||
-        td.depth == 0 || td.depth > 2048u ||
-        td.array_length == 0 || td.array_length > 2048u ||
-        td.mipmap_level_count == 0 || td.mipmap_level_count > 16u ||
-        td.sample_count == 0 || td.sample_count > 16u) {
+        td.width == 0 || td.width > KMTL_SURFACE_MAX_DIM ||
+        td.height == 0 || td.height > KMTL_SURFACE_MAX_DIM ||
+        td.depth == 0 || td.depth > KMTL_TEX_MAX_DEPTH ||
+        td.array_length == 0 || td.array_length > KMTL_TEX_MAX_ARRAY ||
+        td.mipmap_level_count == 0 || td.mipmap_level_count > KMTL_TEX_MAX_MIPS ||
+        td.sample_count == 0 || td.sample_count > KMTL_TEX_MAX_SAMPLES) {
       kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid texture dimensions or format");
       return;
     }

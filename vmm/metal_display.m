@@ -17,6 +17,21 @@
 #include <string.h>
 #include <time.h>
 
+enum {
+  KMTL_CAP_FIRST_FRAME = 1,
+  KMTL_CAP_WARMUP_FRAME = 30,
+  KMTL_CAP_DEF_EVERY = 120,
+};
+
+static uint64_t parseCaptureEveryEnv(void) {
+  const char *raw = getenv("KIDO_DISPLAY_CAPTURE_EVERY");
+  if (!raw || !raw[0]) return KMTL_CAP_DEF_EVERY;
+  char *end = NULL;
+  unsigned long long v = strtoull(raw, &end, 10);
+  if (!end || *end != '\0' || v == 0) return KMTL_CAP_DEF_EVERY;
+  return (uint64_t)v;
+}
+
 static uint64_t kmtl_display_now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -92,7 +107,7 @@ static kido_present_uniforms_t computeAspectFitUniforms(NSUInteger srcW,
 static BOOL writeBGRA8TextureToPNG(id<MTLTexture> tex, NSString *path) {
   NSUInteger w = tex.width;
   NSUInteger h = tex.height;
-  if (w == 0 || h == 0 || w > 16384 || h > 16384) return NO;
+  if (w == 0 || h == 0 || w > KMTL_SURFACE_MAX_DIM || h > KMTL_SURFACE_MAX_DIM) return NO;
   size_t bpr = (size_t)w * 4u;
   size_t total = bpr * (size_t)h;
   uint8_t *buf = (uint8_t *)malloc(total);
@@ -223,6 +238,7 @@ API_AVAILABLE(macos(27.0))
   atomic_ullong _presentSeq;
   atomic_bool _shuttingDown;
   atomic_bool _captureBusy;
+  uint64_t _captureEvery;
   uint64_t _presentedFrames;
   uint64_t _fpsWindowStartNs;
   uint64_t _fpsWindowFrames;
@@ -266,8 +282,8 @@ API_AVAILABLE(macos(27.0))
 
   if (width < KMTL_DISPLAY_MIN_DIM || width > KMTL_DISPLAY_MAX_DIM ||
       height < KMTL_DISPLAY_MIN_DIM || height > KMTL_DISPLAY_MAX_DIM) {
-    width = 1280;
-    height = 720;
+    width = KMTL_DISP_DEF_W;
+    height = KMTL_DISP_DEF_H;
   }
 
   _geomLock = OS_UNFAIR_LOCK_INIT;
@@ -276,6 +292,7 @@ API_AVAILABLE(macos(27.0))
   _initialHeight = height;
   _baseTitle = (title.length > 0) ? [title copy] : @"Kido Metal Display";
   _capturePath = (capturePath.length > 0) ? [capturePath copy] : nil;
+  _captureEvery = parseCaptureEveryEnv();
   _lastDisplaySync = YES;
   atomic_init(&_presentSeq, 0);
   atomic_init(&_shuttingDown, false);
@@ -554,7 +571,8 @@ API_AVAILABLE(macos(27.0))
       uint64_t frameIdx = self->_presentedFrames;
 
       BOOL wantCapture = (self->_capturePath.length > 0) &&
-                         (frameIdx == 1 || frameIdx == 30 || (frameIdx % 120 == 0)) &&
+                         (frameIdx == KMTL_CAP_FIRST_FRAME || frameIdx == KMTL_CAP_WARMUP_FRAME ||
+                          (frameIdx % self->_captureEvery == 0)) &&
                          !atomic_exchange(&self->_captureBusy, true);
 
       id<CAMetalDrawable> hostDrawable = nil;
@@ -773,7 +791,8 @@ API_AVAILABLE(macos(27.0))
 - (void)fillSurfaceInfo:(struct kmtl_surface_info *)outInfo
              forSurface:(const kmtl_surface_t *)s {
   memset(outInfo, 0, sizeof(*outInfo));
-  uint32_t bw = 1280, bh = 720, ww = 1280, wh = 720, sm = 1000, sf = 0;
+  uint32_t bw = KMTL_DISP_DEF_W, bh = KMTL_DISP_DEF_H, ww = KMTL_DISP_DEF_W, wh = KMTL_DISP_DEF_H,
+           sm = 1000, sf = 0;
   if (self.display) {
     [self.display getGeometryOutWidth:&bw height:&bh windowWidth:&ww windowHeight:&wh
                            scaleMilli:&sm stateFlags:&sf];
@@ -953,7 +972,8 @@ fail:
   struct kmtl_surface_desc sd;
   memcpy(&sd, data.bytes, sizeof(sd));
 
-  uint32_t bw = 1280, bh = 720, ww = 1280, wh = 720, sm = 1000, sf = 0;
+  uint32_t bw = KMTL_DISP_DEF_W, bh = KMTL_DISP_DEF_H, ww = KMTL_DISP_DEF_W, wh = KMTL_DISP_DEF_H,
+           sm = 1000, sf = 0;
   [self.display getGeometryOutWidth:&bw height:&bh windowWidth:&ww windowHeight:&wh
                          scaleMilli:&sm stateFlags:&sf];
 

@@ -1801,8 +1801,8 @@ int main(int argc, const char **argv) {
     BOOL hasGPUProfile = NO;
     BOOL useDisplay = NO;
     BOOL hasDisplaySize = NO;
-    uint32_t displayWidth = 1280;
-    uint32_t displayHeight = 720;
+    uint32_t displayWidth = KMTL_DISP_DEF_W;
+    uint32_t displayHeight = KMTL_DISP_DEF_H;
     kmtl_gpu_profile_t gpuProfile = {0};
     long long gpuMemoryMB = 0;
     NSMutableArray<NSValue *> *forwards = [NSMutableArray array];
