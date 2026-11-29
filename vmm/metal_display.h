@@ -75,6 +75,7 @@ API_AVAILABLE(macos(27.0))
       minDurationNs:(uint64_t)minDurationNs
          completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion;
 
+- (void)beginShutdown;
 - (void)shutdown;
 
 @end

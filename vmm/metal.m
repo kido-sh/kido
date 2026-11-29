@@ -1375,6 +1375,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 }
 
 - (void)shutdown {
+  [self.display beginShutdown];
   dispatch_sync(_deviceQueue, ^{
     [self beginStopOnDeviceQueue];
   });

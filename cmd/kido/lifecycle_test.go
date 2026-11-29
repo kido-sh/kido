@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"flag"
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -181,5 +184,167 @@ func TestImageIDSharedByTags(t *testing.T) {
 	b.Config.Cmd = []string{"/bin/sh"}
 	if ctrImageID(a) == ctrImageID(&b) {
 		t.Error("a different config kept the same ID")
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestInteractDoubleCtrlCForceAbort(t *testing.T) {
+	sigs := make(chan os.Signal, 4)
+	var stderr syncBuffer
+	gotSig := make(chan int, 4)
+	startedCh := make(chan struct{})
+
+	execFn := func(ctx context.Context, stdio engine.Stdio, started func(int)) (int, error) {
+		started(42)
+		close(startedCh)
+		for {
+			select {
+			case s := <-stdio.Signal:
+				gotSig <- s
+			case <-ctx.Done():
+				return 125, ctx.Err()
+			}
+		}
+	}
+
+	type res struct {
+		status int
+		forced syscall.Signal
+		err    error
+	}
+	done := make(chan res, 1)
+	go func() {
+		st, fs, err := ctrRunInteract(context.Background(), execFn, engine.ProcessSpec{Args: []string{"sleep", "60"}}, false, ctrInteractOpts{
+			hintMsg:   "^C received, stopping... (press Ctrl-C again to force kill)\n",
+			hintDelay: 25 * time.Millisecond,
+			stderr:    &stderr,
+			sigs:      sigs,
+		}, nil)
+		done <- res{st, fs, err}
+	}()
+
+	<-startedCh
+	// 1st Ctrl-C: forwarded to guest, prints hint after hintDelay, does NOT cancel yet.
+	sigs <- syscall.SIGINT
+	select {
+	case s := <-gotSig:
+		if s != int(syscall.SIGINT) {
+			t.Fatalf("forwarded signal = %d, want SIGINT (%d)", s, syscall.SIGINT)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for forwarded SIGINT")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for !strings.Contains(stderr.String(), "press Ctrl-C again to force kill") {
+		if time.Now().After(deadline) {
+			t.Fatalf("hint not printed; stderr=%q", stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case r := <-done:
+		t.Fatalf("exited early after 1st SIGINT: %+v", r)
+	default:
+	}
+
+	// 2nd Ctrl-C: immediately cancels execCtx and returns forcedSig == SIGINT (exit 130).
+	sigs <- syscall.SIGINT
+	select {
+	case r := <-done:
+		if r.forced != syscall.SIGINT {
+			t.Fatalf("forced = %v, want SIGINT", r.forced)
+		}
+		if 128+int(r.forced) != 130 {
+			t.Fatalf("exit code = %d, want 130", 128+int(r.forced))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for force-abort after 2nd SIGINT")
+	}
+}
+
+func TestInteractFirstCtrlCResponsiveExitNoHint(t *testing.T) {
+	sigs := make(chan os.Signal, 4)
+	var stderr syncBuffer
+	startedCh := make(chan struct{})
+
+	execFn := func(ctx context.Context, stdio engine.Stdio, started func(int)) (int, error) {
+		started(7)
+		close(startedCh)
+		select {
+		case s := <-stdio.Signal:
+			return 128 + s, nil
+		case <-ctx.Done():
+			return 125, ctx.Err()
+		}
+	}
+
+	go func() {
+		<-startedCh
+		sigs <- syscall.SIGINT
+	}()
+
+	st, fs, err := ctrRunInteract(context.Background(), execFn, engine.ProcessSpec{Args: []string{"app"}}, false, ctrInteractOpts{
+		hintMsg:   "^C received, stopping... (press Ctrl-C again to force kill)\n",
+		hintDelay: 500 * time.Millisecond,
+		stderr:    &stderr,
+		sigs:      sigs,
+	}, nil)
+	if err != nil || st != 130 || fs != 0 {
+		t.Fatalf("got status=%d forced=%v err=%v, want 130/0/nil", st, fs, err)
+	}
+	if stderr.String() != "" {
+		t.Fatalf("unexpected hint on clean 1st Ctrl-C exit: %q", stderr.String())
+	}
+}
+
+func TestInteractSigtermAndUnresponsiveAgentImmediateCancel(t *testing.T) {
+	// Case 1: SIGTERM cancels immediately even after start.
+	sigs := make(chan os.Signal, 4)
+	startedCh := make(chan struct{})
+	go func() {
+		<-startedCh
+		sigs <- syscall.SIGTERM
+	}()
+	_, fs, err := ctrRunInteract(context.Background(), func(ctx context.Context, stdio engine.Stdio, started func(int)) (int, error) {
+		started(99)
+		close(startedCh)
+		<-ctx.Done()
+		return 125, ctx.Err()
+	}, engine.ProcessSpec{Args: []string{"hung"}}, false, ctrInteractOpts{sigs: sigs}, nil)
+	if fs != syscall.SIGTERM || err == nil {
+		t.Fatalf("SIGTERM: forced=%v err=%v, want SIGTERM + err", fs, err)
+	}
+
+	// Case 2: 1st SIGINT before guest agent starts the process cancels immediately.
+	sigs2 := make(chan os.Signal, 4)
+	entered := make(chan struct{})
+	go func() {
+		<-entered
+		sigs2 <- syscall.SIGINT
+	}()
+	_, fs2, err2 := ctrRunInteract(context.Background(), func(ctx context.Context, stdio engine.Stdio, started func(int)) (int, error) {
+		close(entered)
+		<-ctx.Done()
+		return 125, ctx.Err()
+	}, engine.ProcessSpec{Args: []string{"stuck-handshake"}}, false, ctrInteractOpts{sigs: sigs2}, nil)
+	if fs2 != syscall.SIGINT || err2 == nil {
+		t.Fatalf("pre-start SIGINT: forced=%v err=%v, want SIGINT + err", fs2, err2)
 	}
 }

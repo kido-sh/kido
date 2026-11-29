@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -96,9 +97,34 @@ func ctrEnv(in []string) []string {
 	return out
 }
 
+type ctrInteractOpts struct {
+	hintMsg   string
+	hintDelay time.Duration
+	stderr    io.Writer
+	sigs      <-chan os.Signal // nil subscribes via os/signal.Notify
+}
+
+type ctrExecFunc func(ctx context.Context, stdio engine.Stdio, started func(int)) (int, error)
+
 // ctrInteract runs p with this terminal's stdio: raw mode and resize frames for a TTY, and
-// SIGINT/SIGTERM/SIGHUP forwarded to the process. started, when set, gets the guest pid.
-func ctrInteract(ctx context.Context, rt *runtime.Runtime, ref string, p engine.ProcessSpec, interactive bool, started func(int)) (int, error) {
+// SIGINT/SIGTERM/SIGHUP handling. 1st SIGINT forwards to the guest and prints opts.hintMsg if
+// still waiting after opts.hintDelay; 2nd SIGINT, SIGTERM/SIGHUP, or SIGINT before start
+// cancels the exec context immediately and returns the forcing signal.
+func ctrInteract(ctx context.Context, rt *runtime.Runtime, ref string, p engine.ProcessSpec, interactive bool, opts ctrInteractOpts, started func(int)) (int, syscall.Signal, error) {
+	return ctrRunInteract(ctx, func(execCtx context.Context, stdio engine.Stdio, onStart func(int)) (int, error) {
+		return rt.ExecNotify(execCtx, ref, p, stdio, onStart)
+	}, p, interactive, opts, started)
+}
+
+func ctrRunInteract(ctx context.Context, execFn ctrExecFunc, p engine.ProcessSpec, interactive bool, opts ctrInteractOpts, started func(int)) (int, syscall.Signal, error) {
+	stderr := opts.stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	hintDelay := opts.hintDelay
+	if hintDelay <= 0 {
+		hintDelay = time.Second
+	}
 	stdio := engine.Stdio{Stdout: os.Stdout, Stderr: os.Stderr}
 	if interactive {
 		stdio.Stdin = os.Stdin
@@ -123,36 +149,101 @@ func ctrInteract(ctx context.Context, rt *runtime.Runtime, ref string, p engine.
 		if fd := int(os.Stdin.Fd()); interactive && term.IsTerminal(fd) {
 			state, err := term.MakeRaw(fd)
 			if err != nil {
-				return 125, err
+				return 125, 0, err
 			}
 			defer term.Restore(fd, state)
 		}
 	}
-	sigs := make(chan os.Signal, 8)
-	signal.Notify(sigs, notify...)
-	defer signal.Stop(sigs)
+	sigs := opts.sigs
+	if sigs == nil {
+		c := make(chan os.Signal, 8)
+		signal.Notify(c, notify...)
+		defer signal.Stop(c)
+		sigs = c
+	}
 	fwd := make(chan int, 8)
 	stdio.Signal = fwd
+	execCtx, cancelExec := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelExec()
+
+	var procStarted atomic.Bool
+	var forced atomic.Int32
+	onStart := func(pid int) {
+		procStarted.Store(true)
+		if started != nil {
+			started(pid)
+		}
+	}
+
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
+		var intCount int
+		var hintTimer *time.Timer
+		var hintC <-chan time.Time
+		defer func() {
+			if hintTimer != nil {
+				hintTimer.Stop()
+			}
+		}()
 		for {
 			select {
 			case <-done:
 				return
-			case s := <-sigs:
+			case <-ctx.Done():
+				if forced.CompareAndSwap(0, int32(syscall.SIGTERM)) {
+					cancelExec()
+				}
+				return
+			case <-hintC:
+				if opts.hintMsg != "" {
+					fmt.Fprint(stderr, opts.hintMsg)
+				}
+				hintC = nil
+			case s, ok := <-sigs:
+				if !ok {
+					sigs = nil
+					continue
+				}
 				if s == syscall.SIGWINCH {
 					sendSize()
 					continue
 				}
+				sig, ok := s.(syscall.Signal)
+				if !ok {
+					sig = syscall.SIGINT
+				}
+				if sig == syscall.SIGINT {
+					intCount++
+					if intCount == 1 && procStarted.Load() {
+						select {
+						case fwd <- int(sig):
+						default:
+						}
+						if opts.hintMsg != "" && hintTimer == nil {
+							hintTimer = time.NewTimer(hintDelay)
+							hintC = hintTimer.C
+						}
+						continue
+					}
+					if forced.CompareAndSwap(0, int32(syscall.SIGINT)) {
+						cancelExec()
+					}
+					return
+				}
 				select {
-				case fwd <- int(s.(syscall.Signal)):
+				case fwd <- int(sig):
 				default:
 				}
+				if forced.CompareAndSwap(0, int32(sig)) {
+					cancelExec()
+				}
+				return
 			}
 		}
 	}()
-	return rt.ExecNotify(context.WithoutCancel(ctx), ref, p, stdio, started)
+	status, err := execFn(execCtx, stdio, onStart)
+	return status, syscall.Signal(forced.Load()), err
 }
 
 func ctrExec(ctx context.Context, args []string) int {
@@ -212,7 +303,13 @@ func ctrExec(ctx context.Context, args []string) int {
 		}
 		return 0
 	}
-	status, err := ctrInteract(ctx, rt, info.ID, p, *interactive, nil)
+	status, forcedSig, err := ctrInteract(ctx, rt, info.ID, p, *interactive, ctrInteractOpts{
+		hintMsg:   "^C received, waiting for process to exit... (press Ctrl-C again to detach)\n",
+		hintDelay: time.Second,
+	}, nil)
+	if forcedSig != 0 {
+		return 128 + int(forcedSig)
+	}
 	if err != nil {
 		return ctrFail(err)
 	}

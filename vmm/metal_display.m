@@ -1030,6 +1030,10 @@ API_AVAILABLE(macos(27.0))
   });
 }
 
+- (void)beginShutdown {
+  atomic_store(&_shuttingDown, true);
+}
+
 - (void)shutdown {
   atomic_store(&_shuttingDown, true);
   if (_presentGroup) {

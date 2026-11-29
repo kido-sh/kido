@@ -298,7 +298,14 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	}
 	if err != nil {
 		if c != nil && *autoRemove {
+			rt.Kill(context.Background(), c.ID)
 			rt.Remove(context.Background(), c.ID, true)
+		}
+		if bootCtx.Err() != nil && errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
+				return 128 + int(syscall.SIGTERM)
+			}
+			return 128 + int(syscall.SIGINT)
 		}
 		return ctrFail(err)
 	}

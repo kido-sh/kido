@@ -36,15 +36,39 @@ func ctrGuard() func() {
 }
 
 // ctrForeground runs the container's main process attached to this terminal and winds the
-// container down after it (see ctrFinish).
+// container down after it (see ctrFinish). A 2nd Ctrl-C, SIGTERM/SIGHUP, or Ctrl-C while the
+// guest agent is unresponsive immediately force-stops the VM and cleans up.
 func ctrForeground(ctx context.Context, rt *runtime.Runtime, id string, m *runtime.Process, interactive, autoRemove bool) int {
 	vmPID := rt.VMPID(id)
 	p := engine.ProcessSpec{Args: m.Args, Env: m.Env, Dir: m.Dir, User: m.User, TTY: m.TTY}
-	status, execErr := ctrInteract(ctx, rt, id, p, interactive, func(pid int) { rt.SetOwner(id, pid) })
+	status, forcedSig, execErr := ctrInteract(ctx, rt, id, p, interactive, ctrInteractOpts{
+		hintMsg:   "^C received, stopping... (press Ctrl-C again to force kill)\n",
+		hintDelay: time.Second,
+	}, func(pid int) { rt.SetOwner(id, pid) })
+	if forcedSig != 0 {
+		return ctrForceFinish(rt, id, vmPID, forcedSig, autoRemove)
+	}
 	if execErr != nil && !rt.StoppedByOthers(id, vmPID, 2*time.Second) {
 		status = ctrFail(execErr)
 	}
 	return ctrFinish(rt, id, vmPID, status, execErr, autoRemove)
+}
+
+// ctrForceFinish immediately kills the VM and removes the container (if autoRemove) after a
+// forced signal abort, bypassing slow guest shutdown / mount sync timeouts.
+func ctrForceFinish(rt *runtime.Runtime, id string, vmPID int, sig syscall.Signal, autoRemove bool) int {
+	status := 128 + int(sig)
+	ctrMarkStopped(rt, id)
+	if err := rt.Kill(context.Background(), id); err != nil && !errors.Is(err, runtime.ErrNotFound) {
+		fmt.Fprintln(os.Stderr, "kido: kill:", err)
+	}
+	rt.RecordExit(id, vmPID, status, nil)
+	if autoRemove {
+		if err := rt.Remove(context.Background(), id, true); err != nil && !errors.Is(err, runtime.ErrNotFound) {
+			fmt.Fprintln(os.Stderr, "kido: remove:", err)
+		}
+	}
+	return status
 }
 
 // ctrFinish records how the main process of container id (VM vmPID) ended and winds the container
