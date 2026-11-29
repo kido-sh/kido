@@ -42,6 +42,7 @@ API_AVAILABLE(macos(27.0))
                                             error:(NSError **)errorOut;
 - (VZCustomVirtioDeviceConfiguration *)makeConfiguration;
 - (BOOL)isDormant;
+- (void)setCacheDirectory:(nullable NSString *)dirPath;
 - (NSString *)listDevicesJSON;
 - (void)attachDeviceWithSpec:(NSString *)spec
                     memoryMB:(uint64_t)memoryMB

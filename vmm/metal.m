@@ -222,7 +222,8 @@ static struct kmtl_device_info buildDeviceInfoForGPU(id<MTLDevice> gpu, uint64_t
   return info;
 }
 
-static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
+API_AVAILABLE(macos(27.0))
+id<MTLDevice> _Nullable kmtl_resolve_host_gpu_for_spec(NSString *spec) {
   NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
   if (spec.length == 0 || [spec isEqualToString:@"auto"] || [spec isEqualToString:@"local"] ||
       [spec isEqualToString:@"default"]) {
@@ -244,6 +245,11 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     if ([d.name caseInsensitiveCompare:spec] == NSOrderedSame) return d;
   }
   return nil;
+}
+
+API_AVAILABLE(macos(27.0))
+static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
+  return kmtl_resolve_host_gpu_for_spec(spec);
 }
 
 @implementation KidoMetalDevice
@@ -408,6 +414,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   _nextHandle = 1;
   _nextSessionToken = 1;
   _deviceGeneration = 1;
+  _shmBackingFD = -1;
   _clients = [NSMutableDictionary dictionary];
   _pendingElems = [NSMutableSet set];
   _buffers = [NSMutableDictionary dictionary];
@@ -417,10 +424,19 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   _functions = [NSMutableDictionary dictionary];
   _pipelines = [NSMutableDictionary dictionary];
   _queues = [NSMutableDictionary dictionary];
+  _textureJournals = [NSMutableDictionary dictionary];
+  _samplerJournals = [NSMutableDictionary dictionary];
+  _depthStencilJournals = [NSMutableDictionary dictionary];
+  _renderPSOJournals = [NSMutableDictionary dictionary];
+  _events = [NSMutableDictionary dictionary];
   return self;
 }
 
 - (void)dealloc {
+  if (_shmBackingFD >= 0) {
+    close(_shmBackingFD);
+    _shmBackingFD = -1;
+  }
   if (_tracer) {
     kmtl_tracer_close(_tracer);
     _tracer = NULL;
@@ -436,6 +452,11 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 
 - (BOOL)isDormant {
   return atomic_load(&_activeDeviceCount) == 0;
+}
+
+- (void)setCacheDirectory:(nullable NSString *)dirPath {
+  self.cacheDir = [dirPath copy];
+  [[KidoMetalPipelineCache sharedCache] setCacheDirectory:dirPath];
 }
 
 #pragma mark - Pending Element Tracking
@@ -578,6 +599,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   VZVirtioSharedMemoryRegionConfiguration *shm =
       [[VZVirtioSharedMemoryRegionConfiguration alloc] initWithRegionID:KMTL_SHM_REGION_ID size:_memoryLimitBytes];
   cfg.sharedMemoryRegions = @[ shm ];
+  cfg.supportsSaveRestore = YES;
   cfg.provider = [[VZCustomVirtioDeviceDelegateProvider alloc] initWithDeviceQueue:_deviceQueue delegate:self];
   return cfg;
 }
@@ -801,6 +823,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   }
 
   for (NSNumber *cid in affectedClients) {
+    [self purgeJournalsForClientLocked:cid.unsignedIntValue];
     kmtl_gfx_close_client(&self->_gfx, cid.unsignedIntValue);
   }
 
@@ -1160,6 +1183,38 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self completePendingElem:pe resp:resp extra:NULL extraLen:0];
 }
 
+- (void)purgeJournalsForClientLocked:(uint32_t)clientId {
+  for (uint32_t i = 0; i < self->_gfx.textures.cap; i++) {
+    kmtl_handle_entry_t *e = &self->_gfx.textures.slots[i];
+    if (e->handle != 0 && e->client_id == clientId) {
+      [self.textureJournals removeObjectForKey:@(e->handle)];
+    }
+  }
+  for (uint32_t i = 0; i < self->_gfx.samplers.cap; i++) {
+    kmtl_handle_entry_t *e = &self->_gfx.samplers.slots[i];
+    if (e->handle != 0 && e->client_id == clientId) {
+      [self.samplerJournals removeObjectForKey:@(e->handle)];
+    }
+  }
+  for (uint32_t i = 0; i < self->_gfx.depth_stencils.cap; i++) {
+    kmtl_handle_entry_t *e = &self->_gfx.depth_stencils.slots[i];
+    if (e->handle != 0 && e->client_id == clientId) {
+      [self.depthStencilJournals removeObjectForKey:@(e->handle)];
+    }
+  }
+  for (uint32_t i = 0; i < self->_gfx.render_pipelines.cap; i++) {
+    kmtl_handle_entry_t *e = &self->_gfx.render_pipelines.slots[i];
+    if (e->handle != 0 && e->client_id == clientId) {
+      [self.renderPSOJournals removeObjectForKey:@(e->handle)];
+    }
+  }
+  NSMutableArray<NSNumber *> *dropEvents = [NSMutableArray array];
+  for (NSNumber *ek in self.events) {
+    if (self.events[ek].clientId == clientId) [dropEvents addObject:ek];
+  }
+  [self.events removeObjectsForKeys:dropEvents];
+}
+
 - (void)closeClient:(uint32_t)clientId group:(dispatch_group_t _Nullable)group {
   KidoMetalClientState *cs = self.clients[@(clientId)];
   [self.clients removeObjectForKey:@(clientId)];
@@ -1243,6 +1298,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     }
   }
   [self.buffers removeObjectsForKeys:dropBufs];
+  [self purgeJournalsForClientLocked:clientId];
   kmtl_gfx_close_client(&self->_gfx, clientId);
 }
 
@@ -1279,6 +1335,11 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
+  [self.textureJournals removeAllObjects];
+  [self.samplerJournals removeAllObjects];
+  [self.depthStencilJournals removeAllObjects];
+  [self.renderPSOJournals removeAllObjects];
+  [self.events removeAllObjects];
   [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
   for (NSNumber *k in self.buffers) {
@@ -1377,6 +1438,11 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
+  [self.textureJournals removeAllObjects];
+  [self.samplerJournals removeAllObjects];
+  [self.depthStencilJournals removeAllObjects];
+  [self.renderPSOJournals removeAllObjects];
+  [self.events removeAllObjects];
   [self cleanupAllDisplaySurfaces];
   kmtl_gfx_clear_all(&self->_gfx);
   NSArray<NSNumber *> *remBufs = [self.buffers allKeys];
@@ -1391,6 +1457,55 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 
 - (void)customVirtioDeviceWillStop:(VZCustomVirtioDevice *)device {
   [self beginStopOnDeviceQueue];
+}
+
+- (void)customVirtioDeviceWillPause:(VZCustomVirtioDevice *)device {
+  (void)device;
+  self.paused = YES;
+}
+
+- (void)customVirtioDeviceWillResume:(VZCustomVirtioDevice *)device {
+  self.paused = NO;
+  if (!self.vmStopped) self.stopped = NO;
+  _loggedDriverReady = YES;
+  if (device.sharedMemoryRegions.count > 0 && !self.shmRegion) {
+    self.shmRegion = device.sharedMemoryRegions[0];
+  }
+  VZVirtioQueue *vq0 = [device queueAtIndex:0];
+  if (vq0) {
+    VZVirtioQueueElement *elem;
+    while ((elem = [vq0 nextElement]) != nil) {
+      [self handleElement:elem];
+    }
+  }
+}
+
+- (nullable NSData *)customVirtioDeviceSaveStateForRestore:(VZCustomVirtioDevice *)device {
+  (void)device;
+  kmst_vz_state_t st = {
+    .magic = KMST_VZ_MAGIC,
+    .version = KMST_VZ_VERSION,
+    .host_page_size = self.hostPageSize,
+    .active_devices = kmtl_hotplug_active_count(&self->_hotplug),
+    .shm_limit_bytes = self.memoryLimitBytes,
+    .device_gen = self.deviceGeneration,
+  };
+  return [NSData dataWithBytes:&st length:sizeof(st)];
+}
+
+- (BOOL)customVirtioDeviceShouldRestore:(VZCustomVirtioDevice *)device saveState:(NSData *)saveState {
+  if (saveState.length != sizeof(kmst_vz_state_t)) return NO;
+  kmst_vz_state_t st = {0};
+  [saveState getBytes:&st length:sizeof(st)];
+  if (st.magic != KMST_VZ_MAGIC || st.version != KMST_VZ_VERSION) return NO;
+  if (st.shm_limit_bytes != self.memoryLimitBytes) return NO;
+  self.virtioDevice = device;
+  if (device.sharedMemoryRegions.count > 0) {
+    self.shmRegion = device.sharedMemoryRegions[0];
+  }
+  self.deviceGeneration = st.device_gen > 0 ? st.device_gen : 1;
+  _loggedDriverReady = YES;
+  return YES;
 }
 
 - (void)customVirtioDevice:(VZCustomVirtioDevice *)device didReceiveNotificationForQueue:(VZVirtioQueue *)queue {
@@ -1931,6 +2046,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     slot.shmOffset = KMTL_SHM_OFFSET_NONE;
     slot.alignedLen = alignedLen;
     slot.requestedLen = reqLen;
+    slot.resourceOptions = req.arg1;
     slot.hostPtr = NULL;
     slot.mtlBuffer = pmb;
     self.buffers[@(handle)] = slot;
@@ -2040,9 +2156,11 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
             KidoMetalBufferSlot *slot = [KidoMetalBufferSlot new];
             slot.handle = handle;
             slot.clientId = req.client_id;
+            slot.slotId = cs.slotId;
             slot.shmOffset = shmOffset;
             slot.alignedLen = alignedLen;
             slot.requestedLen = reqLen;
+            slot.resourceOptions = req.arg1;
             slot.hostPtr = ptr;
             slot.mtlBuffer = mbBlock;
             mbBlock = nil;
@@ -2166,6 +2284,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     [self failPendingElem:pe status:KMTL_ERR_DEV_REMOVED message:@"GPU device unavailable"];
     return;
   }
+  KidoMetalLibJournal *libJournal = [[KidoMetalLibJournal alloc] initWithKind:KMST_LIB_SOURCE payload:payload];
   @try {
     [dev newLibraryWithSource:src
                        options:opts
@@ -2193,7 +2312,9 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                  entry.handle = h;
                  entry.clientId = cid;
                  entry.obj = lib;
+                 entry.journal = libJournal;
                  self.libraries[@(h)] = entry;
+                 [[KidoMetalPipelineCache sharedCache] storeLibrary:lib forDevice:dev journal:libJournal];
                  if (self->_tracer) {
                    kmtl_tracer_record_compile(self->_tracer, "CREATE_LIBRARY_SOURCE",
                                               "compile_library_source", NULL, cid, h, 0,
@@ -2272,11 +2393,14 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     return;
   }
   uint64_t h = self.nextHandle++;
+  KidoMetalLibJournal *libJournal = [[KidoMetalLibJournal alloc] initWithKind:KMST_LIB_DATA payload:payload];
   KidoMetalObjEntry *entry = [KidoMetalObjEntry new];
   entry.handle = h;
   entry.clientId = req.client_id;
   entry.obj = lib;
+  entry.journal = libJournal;
   self.libraries[@(h)] = entry;
+  [[KidoMetalPipelineCache sharedCache] storeLibrary:lib forDevice:dev journal:libJournal];
   if (_tracer) {
     kmtl_tracer_record_compile(_tracer, "CREATE_LIBRARY_DATA", "load_library_metallib",
                                NULL, req.client_id, h, 0, (uint64_t)payload.length, 0,
@@ -2337,6 +2461,12 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   pos = (size_t)alignedPos;
 
   id<MTLLibrary> lib = (id<MTLLibrary>)libEntry.obj;
+  KidoMetalLibJournal *parentLibJournal =
+      [libEntry.journal isKindOfClass:[KidoMetalLibJournal class]] ? (KidoMetalLibJournal *)libEntry.journal : nil;
+  KidoMetalFnJournal *fnJournal =
+      parentLibJournal ? [[KidoMetalFnJournal alloc] initWithLibJournal:parentLibJournal payload:payload name:fnName]
+                       : nil;
+  id<MTLDevice> dev = self.slotGPUs[@(cs.slotId)] ?: _gpu;
   if (fr.num_constants == 0) {
     id<MTLFunction> fn = nil;
     @try {
@@ -2354,8 +2484,12 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     entry.handle = h;
     entry.clientId = req.client_id;
     entry.obj = fn;
+    entry.journal = fnJournal;
     if (_tracer) entry.debugName = fnName;
     self.functions[@(h)] = entry;
+    if (dev && fnJournal) {
+      [[KidoMetalPipelineCache sharedCache] storeFunction:fn forDevice:dev journal:fnJournal];
+    }
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.handle = h;
@@ -2429,8 +2563,12 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                entry.handle = h;
                entry.clientId = cid;
                entry.obj = fn;
+               entry.journal = fnJournal;
                if (self->_tracer) entry.debugName = fnName;
                self.functions[@(h)] = entry;
+               if (dev && fnJournal) {
+                 [[KidoMetalPipelineCache sharedCache] storeFunction:fn forDevice:dev journal:fnJournal];
+               }
                struct kmtl_resp_hdr resp = {0};
                resp.status = KMTL_OK;
                resp.handle = h;
@@ -2485,8 +2623,21 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   uint64_t sessionToken = cs.sessionToken;
   uint64_t gen = self.deviceGeneration;
   uint64_t fnHandle = req.handle;
+  KidoMetalFnJournal *parentFnJournal =
+      [fnEntry.journal isKindOfClass:[KidoMetalFnJournal class]] ? (KidoMetalFnJournal *)fnEntry.journal : nil;
+  KidoMetalComputePSOJournal *psoJournal =
+      parentFnJournal ? [[KidoMetalComputePSOJournal alloc] initWithFnJournal:parentFnJournal
+                                                                        maxTG:req.arg0
+                                                                        flags:req.arg1]
+                      : nil;
   NSString *fnName = _tracer ? (fnEntry.debugName ?: fn.name) : nil;
   uint64_t compileStartNs = _tracer ? kmtl_trace_now_ns() : 0;
+  id<MTLBinaryArchive> binArch = [[KidoMetalPipelineCache sharedCache] binaryArchiveForDevice:dev];
+  if (binArch) {
+    desc.binaryArchives = @[ binArch ];
+  }
+  MTLComputePipelineDescriptor *archiveDesc = binArch ? [desc copy] : nil;
+
   cs.pendingPipelines++;
   self.activeCompiles++;
   KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:cid sessionToken:sessionToken];
@@ -2527,6 +2678,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                                   entry.handle = h;
                                   entry.clientId = cid;
                                   entry.obj = pso;
+                                  entry.journal = psoJournal;
                                   if (self->_tracer) {
                                     entry.debugName = fnName;
                                     char evName[160];
@@ -2542,6 +2694,12 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                                   }
                                   self.pipelines[@(h)] = entry;
                                   kmtl_gfx_register_pipeline(&self->_gfx, h, cid, entry, pso);
+                                  if (psoJournal) {
+                                    [[KidoMetalPipelineCache sharedCache] storeComputePSO:pso forDevice:dev journal:psoJournal];
+                                  }
+                                  if (archiveDesc) {
+                                    [[KidoMetalPipelineCache sharedCache] recordComputeDescriptor:archiveDesc forDevice:dev];
+                                  }
 
                                   struct kmtl_resp_hdr resp = {0};
                                   resp.status = KMTL_OK;

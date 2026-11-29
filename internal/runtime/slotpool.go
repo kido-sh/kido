@@ -58,17 +58,20 @@ func DefaultSlotPoolShapes() []int {
 
 // ForkRPCRequest carries the parameters for a direct kido-d FORK RPC.
 type ForkRPCRequest struct {
-	Source        string               `json:"source"`
-	Name          string               `json:"name,omitempty"`
-	Ports         []engine.PortMapping `json:"ports,omitempty"`
-	Network       string               `json:"network,omitempty"`
-	AutoRemove    bool                 `json:"autoRemove,omitempty"`
-	NoDaemon      bool                 `json:"noDaemon,omitempty"`
-	DiskMode      string               `json:"diskMode,omitempty"`
-	DiskRAMBudget string               `json:"diskRamBudget,omitempty"`
-	DiskQuota     string               `json:"diskQuota,omitempty"`
-	Hugepages     bool                 `json:"hugepages,omitempty"`
-	Isolation     string               `json:"isolation,omitempty"`
+	Source         string               `json:"source"`
+	Name           string               `json:"name,omitempty"`
+	Ports          []engine.PortMapping `json:"ports,omitempty"`
+	Network        string               `json:"network,omitempty"`
+	AutoRemove     bool                 `json:"autoRemove,omitempty"`
+	NoDaemon       bool                 `json:"noDaemon,omitempty"`
+	DiskMode       string               `json:"diskMode,omitempty"`
+	DiskRAMBudget  string               `json:"diskRamBudget,omitempty"`
+	DiskQuota      string               `json:"diskQuota,omitempty"`
+	Hugepages      bool                 `json:"hugepages,omitempty"`
+	Isolation      string               `json:"isolation,omitempty"`
+	Headless       bool                 `json:"headless,omitempty"`
+	Display        bool                 `json:"display,omitempty"`
+	DisplayCapture string               `json:"displayCapture,omitempty"`
 }
 
 // ForkRPCResult describes the running forked container returned by a direct kido-d FORK RPC.
@@ -1242,16 +1245,19 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
 	}
 	forkOpts := ForkOptions{
-		Name:          fReq.Name,
-		Ports:         fReq.Ports,
-		Network:       fReq.Network,
-		AutoRemove:    fReq.AutoRemove,
-		NoDaemon:      fReq.NoDaemon,
-		DiskMode:      fReq.DiskMode,
-		DiskRAMBudget: fReq.DiskRAMBudget,
-		DiskQuota:     fReq.DiskQuota,
-		Hugepages:     fReq.Hugepages,
-		Isolation:     fReq.Isolation,
+		Name:           fReq.Name,
+		Ports:          fReq.Ports,
+		Network:        fReq.Network,
+		AutoRemove:     fReq.AutoRemove,
+		NoDaemon:       fReq.NoDaemon,
+		DiskMode:       fReq.DiskMode,
+		DiskRAMBudget:  fReq.DiskRAMBudget,
+		DiskQuota:      fReq.DiskQuota,
+		Hugepages:      fReq.Hugepages,
+		Isolation:      fReq.Isolation,
+		Headless:       fReq.Headless,
+		Display:        fReq.Display,
+		DisplayCapture: fReq.DisplayCapture,
 	}
 	ctr, err := rt.Fork(ctx, fReq.Source, forkOpts)
 	if err != nil {

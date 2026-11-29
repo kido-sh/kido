@@ -21,6 +21,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, readonly) uint32_t initialWidth;
 @property (nonatomic, readonly) uint32_t initialHeight;
 @property (nonatomic, readonly) BOOL isClosed;
+@property (nonatomic, readonly) BOOL isHeadless;
 
 /* Must be called on the main thread after NSApplication is initialized. */
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
@@ -30,7 +31,17 @@ API_AVAILABLE(macos(27.0))
                             capturePath:(nullable NSString *)capturePath
                                   error:(NSError **)errorOut;
 
+/* Headless Black-Hole offscreen display (no NSApplication, no NSWindow, no CAMetalLayer). */
+- (nullable instancetype)initHeadlessWithDevice:(id<MTLDevice>)device
+                                          width:(uint32_t)width
+                                         height:(uint32_t)height
+                                    capturePath:(nullable NSString *)capturePath
+                                          error:(NSError **)errorOut;
+
 - (void)showWindow;
+- (void)quiesce;
+- (uint64_t)presentEventValue;
+- (void)restorePresentEventValue:(uint64_t)value;
 
 /* Lock-protected instant geometry query safe to call from any queue. */
 - (void)getGeometryOutWidth:(uint32_t *_Nullable)backingW
@@ -90,6 +101,13 @@ API_AVAILABLE(macos(27.0))
 
 - (void)cleanupDisplayForClient:(uint32_t)clientId;
 - (void)cleanupAllDisplaySurfaces;
+- (void)ensureSurfaceTableInit;
+- (nullable id<MTLTexture>)allocateSwapchainTextureForDevice:(id<MTLDevice>)dev
+                                                       width:(uint32_t)width
+                                                      height:(uint32_t)height
+                                                 pixelFormat:(MTLPixelFormat)pf
+                                             framebufferOnly:(BOOL)framebufferOnly;
+- (void)attachAuxToSurface:(kmtl_surface_t *)surface;
 
 @end
 

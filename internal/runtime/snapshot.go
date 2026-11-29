@@ -44,24 +44,35 @@ type SnapshotDisk struct {
 
 // Snapshot is snapshots/<name>/snapshot.json: metadata for a saved VM memory snapshot.
 type Snapshot struct {
-	Name       string            `json:"name"`
-	SourceID   string            `json:"sourceID"`
-	SourceName string            `json:"sourceName"`
-	Image      string            `json:"image"`
-	RootUUID   string            `json:"rootUUID"`
-	Backend    string            `json:"backend"`
-	DiskFormat string            `json:"diskFormat"` // "cow" or "raw"
-	CPUs       int               `json:"cpus"`
-	MemoryMB   int               `json:"memoryMB"`
-	Network    string            `json:"network,omitempty"`
-	GuestIP    string            `json:"guestIP,omitempty"`
-	GuestGW    string            `json:"guestGW,omitempty"`
-	GuestMask  string            `json:"guestMask,omitempty"`
-	GuestMAC   string            `json:"guestMAC,omitempty"`
-	ExtraDisks []SnapshotDisk    `json:"extraDisks,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
-	Created    time.Time         `json:"created"`
-	SizeBytes  int64             `json:"sizeBytes"`
+	Name           string            `json:"name"`
+	SourceID       string            `json:"sourceID"`
+	SourceName     string            `json:"sourceName"`
+	Image          string            `json:"image"`
+	RootUUID       string            `json:"rootUUID"`
+	Backend        string            `json:"backend"`
+	DiskFormat     string            `json:"diskFormat"` // "cow" or "raw"
+	CPUs           int               `json:"cpus"`
+	MemoryMB       int               `json:"memoryMB"`
+	GPU            bool              `json:"gpu,omitempty"`
+	GPUMemoryMB    int               `json:"gpuMemoryMB,omitempty"`
+	GPUMode        string            `json:"gpuMode,omitempty"`
+	GPUMinMetal    string            `json:"gpuMinMetal,omitempty"`
+	GPUMaxMetal    string            `json:"gpuMaxMetal,omitempty"`
+	GPUMinFamily   string            `json:"gpuMinFamily,omitempty"`
+	GPUMaxFamily   string            `json:"gpuMaxFamily,omitempty"`
+	Display        bool              `json:"display,omitempty"`
+	DisplaySize    string            `json:"displaySize,omitempty"`
+	DisplayTitle   string            `json:"displayTitle,omitempty"`
+	DisplayCapture string            `json:"displayCapture,omitempty"`
+	Network        string            `json:"network,omitempty"`
+	GuestIP        string            `json:"guestIP,omitempty"`
+	GuestGW        string            `json:"guestGW,omitempty"`
+	GuestMask      string            `json:"guestMask,omitempty"`
+	GuestMAC       string            `json:"guestMAC,omitempty"`
+	ExtraDisks     []SnapshotDisk    `json:"extraDisks,omitempty"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Created        time.Time         `json:"created"`
+	SizeBytes      int64             `json:"sizeBytes"`
 }
 
 // SnapshotOptions controls CreateSnapshot.
@@ -71,16 +82,19 @@ type SnapshotOptions struct {
 
 // ForkOptions controls Fork.
 type ForkOptions struct {
-	Name          string
-	Ports         []engine.PortMapping
-	Network       string
-	AutoRemove    bool   // --rm: routes --disk-mode=auto deterministically to ephemeral
-	NoDaemon      bool   // --no-daemon: Mode A cold-process kido-vmm --restore
-	DiskMode      string // auto, ephemeral, or persistent
-	DiskRAMBudget string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota     string // hard write quota for ephemeral MemCowDisk (default 2G)
-	Hugepages     bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
-	Isolation     string // standard or strict
+	Name           string
+	Ports          []engine.PortMapping
+	Network        string
+	AutoRemove     bool   // --rm: routes --disk-mode=auto deterministically to ephemeral
+	NoDaemon       bool   // --no-daemon: Mode A cold-process kido-vmm --restore
+	DiskMode       string // auto, ephemeral, or persistent
+	DiskRAMBudget  string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota      string // hard write quota for ephemeral MemCowDisk (default 2G)
+	Hugepages      bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
+	Isolation      string // standard or strict
+	Headless       bool   // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
+	Display        bool   // --display: open a fresh host window when forking a display-enabled GPU VM
+	DisplayCapture string // --display-capture: optional PNG capture path for a forked display GPU VM
 }
 
 func (r *Runtime) snapshotsDir() string           { return filepath.Join(r.Home, "snapshots") }
@@ -227,11 +241,15 @@ func (r *Runtime) checkForkable(info *Info) error {
 	sockSt, sockErr := os.Lstat(sockPath)
 	if info.GPU {
 		if sockErr != nil || sockSt.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("container %s uses --gpu; containers with GPU passthrough cannot be snapshotted or forked", info.Name)
+			return fmt.Errorf("container %s uses --gpu and has no VMM control socket; stop and start it again with a snapshot-capable kido", info.Name)
 		}
-		devs, err := r.gpuListDir(context.Background(), r.dir(info.ID))
-		if err != nil || len(devs) > 0 {
-			return fmt.Errorf("container %s uses --gpu with %d active GPU(s); run 'kido gpu detach' before snapshotting or forking", info.Name, len(devs))
+		// macOS VZ supports live VirtioMetal GPU checkpoint and CoW fork without detaching.
+		// Linux KVM requires detaching active GPUs until Vulkan checkpointing is wired.
+		if info.Backend != backendVZ {
+			devs, err := r.gpuListDir(context.Background(), r.dir(info.ID))
+			if err != nil || len(devs) > 0 {
+				return fmt.Errorf("container %s uses --gpu with %d active GPU(s); run 'kido gpu detach' before snapshotting or forking on %s", info.Name, len(devs), info.Backend)
+			}
 		}
 	}
 	mounts, err := r.Mounts(info.ID)
@@ -388,6 +406,13 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		if _, err := vmmControl(srcDir, "SNAPSHOT "+filepath.Join(tmpDir, "vm.vzsave"), snapshotSaveTimeout); err != nil {
 			return nil, fmt.Errorf("save VM state for %s: %w", info.Name, err)
 		}
+		if info.GPU {
+			for _, gf := range []string{"metal-state.kmst", "metal-bar4.shm"} {
+				if err := requireRegularFile(filepath.Join(tmpDir, gf)); err != nil {
+					return nil, fmt.Errorf("save GPU state (%s) for %s: %w", gf, info.Name, err)
+				}
+			}
+		}
 		if err := copyRegularFile0600(filepath.Join(srcDir, "machine.id"), filepath.Join(tmpDir, "machine.id"), 0); err != nil {
 			return nil, fmt.Errorf("copy machine.id: %w", err)
 		}
@@ -516,23 +541,34 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	}
 
 	snap := &Snapshot{
-		Name:       snapName,
-		SourceID:   info.ID,
-		SourceName: info.Name,
-		Image:      info.Image,
-		RootUUID:   info.RootUUID,
-		Backend:    info.Backend,
-		DiskFormat: diskFormat,
-		CPUs:       info.CPUs,
-		MemoryMB:   info.MemoryMB,
-		Network:    info.Network,
-		GuestIP:    guestIP,
-		GuestGW:    guestGW,
-		GuestMask:  guestMask,
-		GuestMAC:   guestMAC,
-		ExtraDisks: snapExtras,
-		Labels:     labels,
-		Created:    time.Now().UTC(),
+		Name:           snapName,
+		SourceID:       info.ID,
+		SourceName:     info.Name,
+		Image:          info.Image,
+		RootUUID:       info.RootUUID,
+		Backend:        info.Backend,
+		DiskFormat:     diskFormat,
+		CPUs:           info.CPUs,
+		MemoryMB:       info.MemoryMB,
+		GPU:            info.GPU,
+		GPUMemoryMB:    info.GPUMemoryMB,
+		GPUMode:        info.GPUMode,
+		GPUMinMetal:    info.GPUMinMetal,
+		GPUMaxMetal:    info.GPUMaxMetal,
+		GPUMinFamily:   info.GPUMinFamily,
+		GPUMaxFamily:   info.GPUMaxFamily,
+		Display:        info.Display,
+		DisplaySize:    info.DisplaySize,
+		DisplayTitle:   info.DisplayTitle,
+		DisplayCapture: info.DisplayCapture,
+		Network:        info.Network,
+		GuestIP:        guestIP,
+		GuestGW:        guestGW,
+		GuestMask:      guestMask,
+		GuestMAC:       guestMAC,
+		ExtraDisks:     snapExtras,
+		Labels:         labels,
+		Created:        time.Now().UTC(),
 	}
 	snap.SizeBytes = dirAllocatedBytes(tmpDir)
 	if err := writeJSON(filepath.Join(tmpDir, "snapshot.json"), snap); err != nil {
@@ -828,6 +864,18 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 		info.Network = targetNet
 		info.CPUs = snap.CPUs
 		info.MemoryMB = snap.MemoryMB
+		info.GPU = snap.GPU
+		info.GPUMemoryMB = snap.GPUMemoryMB
+		info.GPUMode = snap.GPUMode
+		info.GPUMinMetal = snap.GPUMinMetal
+		info.GPUMaxMetal = snap.GPUMaxMetal
+		info.GPUMinFamily = snap.GPUMinFamily
+		info.GPUMaxFamily = snap.GPUMaxFamily
+		if snap.Display {
+			info.Display = opts.Display && !opts.Headless
+			info.DisplaySize = snap.DisplaySize
+			info.DisplayCapture = opts.DisplayCapture
+		}
 		info.Labels = labels
 		info.Backend = snap.Backend
 		info.Detached = true
@@ -958,7 +1006,7 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 
 	switch snap.Backend {
 	case backendVZ:
-		err = r.vzRestore(ctx, info, snap, snapDir)
+		err = r.vzRestore(ctx, info, snap, snapDir, opts)
 	case backendKVM:
 		err = r.kvmRestore(ctx, info, snap, snapDir, opts)
 	}
@@ -988,7 +1036,7 @@ func extraDiskVMMArgs(disks []SnapshotDisk) []string {
 
 // vzRestore launches a restored macOS Virtualization.framework VM with a stateless 1:1 NAT proxy
 // so N simultaneous forks keep the frozen guest IP/MAC inside the VM without colliding on vmnet.
-func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string) error {
+func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
 	if snap.GuestIP == "" || snap.GuestGW == "" || snap.GuestMAC == "" {
 		return errors.New("snapshot is missing guest network parameters (guestIP/guestGW/guestMAC)")
 	}
@@ -1011,6 +1059,36 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 	}
 	if err := cloneFile(srcSave, filepath.Join(dir, "vm.vzsave")); err != nil {
 		return fmt.Errorf("clone vm.vzsave: %w", err)
+	}
+
+	hasGPUCheckpoint := false
+	srcMetalState := filepath.Join(snapDir, "metal-state.kmst")
+	srcMetalShm := filepath.Join(snapDir, "metal-bar4.shm")
+	if snap.GPU {
+		if err := requireRegularFile(srcMetalState); err != nil {
+			return fmt.Errorf("clone metal-state.kmst: %w", err)
+		}
+		if err := requireRegularFile(srcMetalShm); err != nil {
+			return fmt.Errorf("clone metal-bar4.shm: %w", err)
+		}
+		if err := cloneFile(srcMetalState, filepath.Join(dir, "metal-state.kmst")); err != nil {
+			return fmt.Errorf("clone metal-state.kmst: %w", err)
+		}
+		if err := cloneFile(srcMetalShm, filepath.Join(dir, "metal-bar4.shm")); err != nil {
+			return fmt.Errorf("clone metal-bar4.shm: %w", err)
+		}
+		hasGPUCheckpoint = true
+	} else if err := requireRegularFile(srcMetalState); err == nil {
+		if err := requireRegularFile(srcMetalShm); err != nil {
+			return fmt.Errorf("clone metal-bar4.shm: %w", err)
+		}
+		if err := cloneFile(srcMetalState, filepath.Join(dir, "metal-state.kmst")); err != nil {
+			return fmt.Errorf("clone metal-state.kmst: %w", err)
+		}
+		if err := cloneFile(srcMetalShm, filepath.Join(dir, "metal-bar4.shm")); err != nil {
+			return fmt.Errorf("clone metal-bar4.shm: %w", err)
+		}
+		hasGPUCheckpoint = true
 	}
 
 	kernelPath := filepath.Join(dir, "kernel")
@@ -1090,6 +1168,54 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
 	}
+	if hasGPUCheckpoint {
+		args = append(args,
+			"--gpu",
+			"--gpu-checkpoint", "metal-state.kmst",
+			"--gpu-shm", "metal-bar4.shm",
+			"--gpu-cache-dir", filepath.Join(r.Home, "cache", "metal"),
+		)
+		if snap.GPUMemoryMB > 0 {
+			args = append(args, "--gpu-memory", strconv.Itoa(snap.GPUMemoryMB))
+		}
+		if snap.GPUMode != "" {
+			args = append(args, "--gpu-mode", snap.GPUMode)
+		}
+		if snap.GPUMinMetal != "" {
+			args = append(args, "--gpu-min-metal", snap.GPUMinMetal)
+		}
+		if snap.GPUMaxMetal != "" {
+			args = append(args, "--gpu-max-metal", snap.GPUMaxMetal)
+		}
+		if snap.GPUMinFamily != "" {
+			args = append(args, "--gpu-min-family", snap.GPUMinFamily)
+		}
+		if snap.GPUMaxFamily != "" {
+			args = append(args, "--gpu-max-family", snap.GPUMaxFamily)
+		}
+		if snap.Display || opts.Headless || opts.Display {
+			if opts.Display && !opts.Headless {
+				args = append(args, "--display")
+				title := snap.DisplayTitle
+				if title == "" {
+					title = fmt.Sprintf("Kido Metal Display (%s)", info.Name)
+				}
+				args = append(args, "--display-title", title)
+			} else {
+				args = append(args, "--display-headless")
+			}
+			if snap.DisplaySize != "" {
+				args = append(args, "--display-size", snap.DisplaySize)
+			}
+			if opts.DisplayCapture != "" {
+				capPath := opts.DisplayCapture
+				if abs, err := filepath.Abs(capPath); err == nil {
+					capPath = abs
+				}
+				args = append(args, "--display-capture", capPath)
+			}
+		}
+	}
 	args = append(args, extraDiskVMMArgs(info.ExtraDisks)...)
 	var extra []*os.File
 	if users != nil {
@@ -1145,6 +1271,9 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 	err = r.waitAgentPinned(ctx, info.ID, agentPort, exited, forkReadyTimeout)
 	if err == nil {
 		os.Remove(filepath.Join(dir, "vm.vzsave"))
+		if hasGPUCheckpoint {
+			os.Remove(filepath.Join(dir, "metal-state.kmst"))
+		}
 		return nil
 	}
 	killChild()

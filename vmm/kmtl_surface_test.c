@@ -133,8 +133,34 @@ int main(void) {
   uint64_t extra[2] = {9001, 9002};
   assert(kmtl_surface_create(&tbl, 999, 9, 256, 256, 80, 2, true, true, extra) == NULL);
 
+  /* 7. Exact surface restore preserving generation, cursor, and acquired drawables. */
+  kmtl_surface_t snapSurf = {0};
+  snapSurf.handle = 777;
+  snapSurf.client_id = 11;
+  snapSurf.width = 800;
+  snapSurf.height = 600;
+  snapSurf.pixel_format = 80;
+  snapSurf.drawable_count = 3;
+  snapSurf.framebuffer_only = true;
+  snapSurf.display_sync = false;
+  snapSurf.generation = 5;
+  snapSurf.next_drawable_id = 42;
+  snapSurf.cursor = 2;
+  snapSurf.slots[0] = (kmtl_swap_slot_t){.tex_handle = 7001, .drawable_id = 41, .state = KMTL_SWAP_SLOT_ACQUIRED, .generation = 5};
+  snapSurf.slots[1] = (kmtl_swap_slot_t){.tex_handle = 7002, .drawable_id = 42, .state = KMTL_SWAP_SLOT_PRESENTING, .generation = 5};
+  snapSurf.slots[2] = (kmtl_swap_slot_t){.tex_handle = 7003, .drawable_id = 0, .state = KMTL_SWAP_SLOT_FREE, .generation = 5};
+  kmtl_surface_t *restored = kmtl_surface_restore(&tbl, &snapSurf);
+  assert(restored != NULL);
+  assert(restored->generation == 5 && restored->next_drawable_id == 42 && restored->cursor == 2);
+  assert(restored->slots[0].state == KMTL_SWAP_SLOT_ACQUIRED && restored->slots[0].drawable_id == 41);
+  assert(restored->slots[1].state == KMTL_SWAP_SLOT_FREE && restored->slots[1].drawable_id == 0);
+  assert(restored->slots[2].state == KMTL_SWAP_SLOT_FREE);
+  uint32_t rSlot = 0;
+  uint64_t rTex = 0;
+  assert(kmtl_surface_validate_present(restored, 41, &rSlot, &rTex) && rSlot == 0 && rTex == 7001);
+
   kmtl_surface_table_destroy(&tbl);
-  assert(gReleaseCount == 2 + KMTL_MAX_SURFACES_PER_CLIENT);
+  assert(gReleaseCount == 2 + KMTL_MAX_SURFACES_PER_CLIENT + 1);
 
   printf("kmtl_surface_test: PASS\n");
   return 0;

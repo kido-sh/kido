@@ -182,6 +182,31 @@ kmtl_surface_t *kmtl_surface_create(kmtl_surface_table_t *t,
   return s;
 }
 
+kmtl_surface_t *kmtl_surface_restore(kmtl_surface_table_t *t, const kmtl_surface_t *src) {
+  if (!t || !src || src->drawable_count < 2u || src->drawable_count > KMTL_MAX_SWAPCHAIN_DRAWABLES) {
+    return NULL;
+  }
+  uint64_t tex_handles[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+  for (uint32_t i = 0; i < src->drawable_count; i++) {
+    tex_handles[i] = src->slots[i].tex_handle;
+  }
+  kmtl_surface_t *s = kmtl_surface_create(t, src->handle, src->client_id, src->width, src->height,
+                                          src->pixel_format, src->drawable_count,
+                                          src->framebuffer_only, src->display_sync, tex_handles);
+  if (!s) return NULL;
+  s->generation = src->generation ? src->generation : 1u;
+  s->next_drawable_id = src->next_drawable_id;
+  s->cursor = src->cursor % src->drawable_count;
+  for (uint32_t i = 0; i < src->drawable_count; i++) {
+    uint32_t st = src->slots[i].state;
+    if (st == KMTL_SWAP_SLOT_PRESENTING) st = KMTL_SWAP_SLOT_FREE;
+    s->slots[i].state = (st == KMTL_SWAP_SLOT_ACQUIRED) ? KMTL_SWAP_SLOT_ACQUIRED : KMTL_SWAP_SLOT_FREE;
+    s->slots[i].drawable_id = (s->slots[i].state == KMTL_SWAP_SLOT_ACQUIRED) ? src->slots[i].drawable_id : 0;
+    s->slots[i].generation = src->slots[i].generation ? src->slots[i].generation : s->generation;
+  }
+  return s;
+}
+
 bool kmtl_surface_reconfigure(kmtl_surface_t *s,
                               uint32_t width,
                               uint32_t height,

@@ -81,6 +81,8 @@ kmtl_surface_t *kmtl_surface_create(kmtl_surface_table_t *t,
                                     bool display_sync,
                                     const uint64_t *tex_handles);
 
+kmtl_surface_t *kmtl_surface_restore(kmtl_surface_table_t *t, const kmtl_surface_t *src);
+
 bool kmtl_surface_reconfigure(kmtl_surface_t *s,
                               uint32_t width,
                               uint32_t height,

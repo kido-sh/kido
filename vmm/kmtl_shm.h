@@ -23,6 +23,7 @@ typedef struct {
 bool kmtl_shm_init(kmtl_shm_alloc_t *a, uint64_t total_size);
 void kmtl_shm_destroy(kmtl_shm_alloc_t *a);
 bool kmtl_shm_alloc(kmtl_shm_alloc_t *a, uint64_t len, uint64_t *out_offset);
+bool kmtl_shm_reserve(kmtl_shm_alloc_t *a, uint64_t offset, uint64_t len);
 bool kmtl_shm_free(kmtl_shm_alloc_t *a, uint64_t offset, uint64_t len);
 
 /* Returns exact byte size expected by MTLFunctionConstantValues, or 0 if unsupported. */

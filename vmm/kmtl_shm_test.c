@@ -50,6 +50,22 @@ int main(void) {
     assert(kmtl_shm_free(&a, offs[i], 4096));
   }
   assert(a.count == 1 && a.spans[0].offset == 0 && a.spans[0].length == 1024 * 1024);
+
+  /* Reserve arbitrary ranges (middle split, prefix, suffix, exact, overlap reject) */
+  assert(!kmtl_shm_reserve(&a, 0, 0));
+  assert(!kmtl_shm_reserve(&a, 1024 * 1024, 4096));
+  assert(kmtl_shm_reserve(&a, 256 * 1024, 128 * 1024));
+  assert(a.count == 2);
+  assert(!kmtl_shm_reserve(&a, 256 * 1024, 4096));
+  assert(!kmtl_shm_reserve(&a, 240 * 1024, 32 * 1024));
+  assert(kmtl_shm_reserve(&a, 0, 256 * 1024));
+  assert(kmtl_shm_reserve(&a, 384 * 1024, 640 * 1024));
+  assert(a.count == 0);
+  assert(kmtl_shm_free(&a, 0, 256 * 1024));
+  assert(kmtl_shm_free(&a, 256 * 1024, 128 * 1024));
+  assert(kmtl_shm_free(&a, 384 * 1024, 640 * 1024));
+  assert(a.count == 1 && a.spans[0].offset == 0 && a.spans[0].length == 1024 * 1024);
+
   kmtl_shm_destroy(&a);
 
   /* PB-scale 64-bit addressing (> 4 TiB / 4 PiB) without 32-bit truncation */

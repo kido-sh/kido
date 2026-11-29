@@ -14,6 +14,7 @@
 #import "kmtl_shm.h"
 #import "kmtl_surface.h"
 #import "kmtl_trace.h"
+#import "metal_checkpoint.h"
 #import <Metal/Metal.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -94,6 +95,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) uint64_t shmOffset;
 @property (nonatomic) uint64_t alignedLen;
 @property (nonatomic) uint64_t requestedLen;
+@property (nonatomic) uint64_t resourceOptions;
 @property (nonatomic, nullable) void *hostPtr;
 @property (nonatomic, strong, nullable) id<MTLBuffer> mtlBuffer;
 @property (nonatomic) uint64_t inFlightRefs;
@@ -141,6 +143,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) uint32_t clientId;
 @property (nonatomic, strong) id obj;
 @property (nonatomic, copy, nullable) NSString *debugName;
+@property (nonatomic, strong, nullable) id journal;
 @end
 
 typedef struct {
@@ -213,6 +216,10 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) NSUInteger activeCompiles;
 @property (nonatomic) BOOL stopped;
 @property (nonatomic) BOOL vmStopped;
+@property (nonatomic) BOOL paused;
+@property (nonatomic) int shmBackingFD;
+@property (nonatomic, copy, nullable) NSString *shmBackingPath;
+@property (nonatomic, copy, nullable) NSString *cacheDir;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalClientState *> *clients;
 @property (nonatomic, strong) NSMutableSet<KidoMetalPendingElem *> *pendingElems;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalBufferSlot *> *buffers;
@@ -222,6 +229,11 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *functions;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *pipelines;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *queues;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalTexJournal *> *textureJournals;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *samplerJournals;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *depthStencilJournals;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalRenderPSOJournal *> *renderPSOJournals;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalEventEntry *> *events;
 
 - (KidoMetalPendingElem *)trackPendingElem:(VZVirtioQueueElement *)elem
                                   clientId:(uint32_t)clientId
@@ -234,7 +246,7 @@ API_AVAILABLE(macos(27.0))
 - (BOOL)isSessionValid:(uint32_t)clientId token:(uint64_t)token generation:(uint64_t)gen;
 @end
 
-/* Shared reply helpers implemented in metal.m. */
+/* Shared reply and host-GPU helpers implemented in metal.m. */
 API_AVAILABLE(macos(27.0))
 uint32_t kmtl_max_extra_bytes(VZVirtioQueueElement *elem);
 API_AVAILABLE(macos(27.0))
@@ -244,6 +256,29 @@ void kmtl_reply_elem_now(VZVirtioQueueElement *elem,
                          uint32_t extraLen);
 API_AVAILABLE(macos(27.0))
 void kmtl_reply_error_now(VZVirtioQueueElement *elem, int32_t status, NSString *_Nullable msg);
+API_AVAILABLE(macos(27.0))
+id<MTLDevice> _Nullable kmtl_resolve_host_gpu_for_spec(NSString *spec);
+
+typedef struct {
+  uint32_t block_w;
+  uint32_t block_h;
+  uint32_t block_bytes;
+} kmtl_pixfmt_info_t;
+
+bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out);
+API_AVAILABLE(macos(27.0))
+MTLTextureDescriptor *_Nullable kmtl_build_mtl_texture_desc(id<MTLDevice> dev,
+                                                            const struct kmtl_texture_desc *td);
+API_AVAILABLE(macos(27.0))
+MTLSamplerDescriptor *_Nullable kmtl_build_mtl_sampler_desc(const struct kmtl_sampler_desc *sd);
+API_AVAILABLE(macos(27.0))
+MTLDepthStencilDescriptor *_Nullable kmtl_build_mtl_depth_stencil_desc(const struct kmtl_depth_stencil_desc *dsd);
+API_AVAILABLE(macos(27.0))
+MTLRenderPipelineDescriptor *_Nullable kmtl_build_mtl_render_pso_desc(id<MTLDevice> dev,
+                                                                      id<MTLFunction> vtxFn,
+                                                                      id<MTLFunction> _Nullable fragFn,
+                                                                      NSData *payload,
+                                                                      NSString *_Nullable *_Nullable errOut);
 
 /* Graphics state lifecycle (implemented in metal_graphics.m). */
 bool kmtl_gfx_init(kmtl_gfx_state_t *g);

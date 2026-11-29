@@ -234,6 +234,7 @@ API_AVAILABLE(macos(27.0))
   BOOL _windowClosed;
   BOOL _windowResized;
   BOOL _lastDisplaySync;
+  BOOL _headless;
 
   atomic_ullong _presentSeq;
   atomic_bool _shuttingDown;
@@ -395,6 +396,118 @@ API_AVAILABLE(macos(27.0))
   return self;
 }
 
+- (nullable instancetype)initHeadlessWithDevice:(id<MTLDevice>)device
+                                          width:(uint32_t)width
+                                         height:(uint32_t)height
+                                    capturePath:(nullable NSString *)capturePath
+                                          error:(NSError **)errorOut {
+  self = [super init];
+  if (!self) return nil;
+
+  if (!device) {
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal.display"
+                                      code:1
+                                  userInfo:@{NSLocalizedDescriptionKey : @"no Metal GPU device for headless display"}];
+    }
+    return nil;
+  }
+
+  if (width < KMTL_DISPLAY_MIN_DIM || width > KMTL_DISPLAY_MAX_DIM ||
+      height < KMTL_DISPLAY_MIN_DIM || height > KMTL_DISPLAY_MAX_DIM) {
+    width = KMTL_DISP_DEF_W;
+    height = KMTL_DISP_DEF_H;
+  }
+
+  _geomLock = OS_UNFAIR_LOCK_INIT;
+  _device = device;
+  _initialWidth = width;
+  _initialHeight = height;
+  _baseTitle = @"Kido Headless Display";
+  _capturePath = (capturePath.length > 0) ? [capturePath copy] : nil;
+  _captureEvery = parseCaptureEveryEnv();
+  _lastDisplaySync = NO;
+  _headless = YES;
+  atomic_init(&_presentSeq, 0);
+  atomic_init(&_shuttingDown, false);
+  atomic_init(&_captureBusy, false);
+
+  _presentQueue = [device newCommandQueue];
+  _presentEvent = [device newSharedEvent];
+  if (!_presentQueue || !_presentEvent) {
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal.display"
+                                      code:2
+                                  userInfo:@{NSLocalizedDescriptionKey : @"failed to create headless presentation queue"}];
+    }
+    return nil;
+  }
+
+  if (_capturePath.length > 0) {
+    NSError *compileErr = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:kKidoPresentShaderMSL options:nil error:&compileErr];
+    if (lib) {
+      id<MTLFunction> vfn = [lib newFunctionWithName:@"kido_present_vs"];
+      id<MTLFunction> ffn = [lib newFunctionWithName:@"kido_present_fs"];
+      if (vfn && ffn) {
+        MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+        rpd.vertexFunction = vfn;
+        rpd.fragmentFunction = ffn;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        _scalePSO = [device newRenderPipelineStateWithDescriptor:rpd error:&compileErr];
+      }
+    }
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    _linearSampler = [device newSamplerStateWithDescriptor:sd];
+  }
+
+  dispatch_queue_attr_t dqAttr =
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  _displayQueue = dispatch_queue_create("sh.kido.vmm.metal.display.headless", dqAttr);
+  dispatch_queue_attr_t cqAttr =
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+  _captureQueue = dispatch_queue_create("sh.kido.vmm.metal.capture.headless", cqAttr);
+  _presentGroup = dispatch_group_create();
+  _captureGroup = dispatch_group_create();
+
+  [self updateGeometryWithPoints:CGSizeMake(width, height) scale:1.0 markResized:NO];
+  kido_vmm_logf("virtio-metal headless Black-Hole display ready: %ux%u px%s%s",
+                _backingWidth, _backingHeight,
+                _capturePath ? " capture=" : "", _capturePath ? _capturePath.UTF8String : "");
+  return self;
+}
+
+- (BOOL)isHeadless {
+  return _headless;
+}
+
+- (void)quiesce {
+  if (_presentGroup) {
+    dispatch_group_wait(_presentGroup, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+  }
+  if (_captureGroup) {
+    dispatch_group_wait(_captureGroup, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+  }
+}
+
+- (uint64_t)presentEventValue {
+  uint64_t seq = (uint64_t)atomic_load(&_presentSeq);
+  uint64_t evVal = _presentEvent ? _presentEvent.signaledValue : 0;
+  return evVal > seq ? evVal : seq;
+}
+
+- (void)restorePresentEventValue:(uint64_t)value {
+  if (value > 0) {
+    atomic_store(&_presentSeq, value);
+    if (_presentEvent) _presentEvent.signaledValue = value;
+  }
+}
+
 - (void)updateGeometryWithPoints:(CGSize)pts scale:(CGFloat)scale markResized:(BOOL)markResized {
   if (scale < 1.0) scale = 1.0;
   if (scale > 4.0) scale = 4.0;
@@ -451,6 +564,7 @@ API_AVAILABLE(macos(27.0))
     uint32_t sf = 0;
     if (_windowClosed) sf |= KMTL_SURFACE_STATE_CLOSED;
     if (_windowResized) sf |= KMTL_SURFACE_STATE_RESIZED;
+    if (_headless) sf |= KMTL_SURFACE_STATE_HIDDEN;
     *stateFlags = sf;
   }
   os_unfair_lock_unlock(&_geomLock);
@@ -807,14 +921,11 @@ API_AVAILABLE(macos(27.0))
   outInfo->state_flags = sf;
 }
 
-- (BOOL)allocateSwapchainTexturesForDevice:(id<MTLDevice>)dev
-                                  clientId:(uint32_t)clientId
-                                     width:(uint32_t)width
-                                    height:(uint32_t)height
-                               pixelFormat:(MTLPixelFormat)pf
-                             drawableCount:(uint32_t)count
-                           framebufferOnly:(BOOL)framebufferOnly
-                                handlesOut:(uint64_t *)handlesOut {
+- (nullable id<MTLTexture>)allocateSwapchainTextureForDevice:(id<MTLDevice>)dev
+                                                       width:(uint32_t)width
+                                                      height:(uint32_t)height
+                                                 pixelFormat:(MTLPixelFormat)pf
+                                             framebufferOnly:(BOOL)framebufferOnly {
   MTLTextureDescriptor *td =
       [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:width height:height mipmapped:NO];
   /* Always keep ShaderRead so host scaling shader can sample even when guest requests framebufferOnly. */
@@ -824,15 +935,34 @@ API_AVAILABLE(macos(27.0))
   }
   td.usage = usage;
   td.storageMode = framebufferOnly ? MTLStorageModePrivate : MTLStorageModeShared;
+  @try {
+    return [dev newTextureWithDescriptor:td];
+  } @catch (NSException *_) {
+    return nil;
+  }
+}
 
+- (void)attachAuxToSurface:(kmtl_surface_t *)surface {
+  if (!surface || surface->user_data) return;
+  KidoSurfaceAux *aux = [KidoSurfaceAux new];
+  surface->user_data = (__bridge_retained void *)aux;
+}
+
+- (BOOL)allocateSwapchainTexturesForDevice:(id<MTLDevice>)dev
+                                  clientId:(uint32_t)clientId
+                                     width:(uint32_t)width
+                                    height:(uint32_t)height
+                               pixelFormat:(MTLPixelFormat)pf
+                             drawableCount:(uint32_t)count
+                           framebufferOnly:(BOOL)framebufferOnly
+                                handlesOut:(uint64_t *)handlesOut {
   uint32_t created = 0;
   for (uint32_t i = 0; i < count; i++) {
-    id<MTLTexture> tex = nil;
-    @try {
-      tex = [dev newTextureWithDescriptor:td];
-    } @catch (NSException *_) {
-      tex = nil;
-    }
+    id<MTLTexture> tex = [self allocateSwapchainTextureForDevice:dev
+                                                           width:width
+                                                          height:height
+                                                     pixelFormat:pf
+                                                 framebufferOnly:framebufferOnly];
     if (!tex) goto fail;
 
     uint64_t h = self.nextHandle++;

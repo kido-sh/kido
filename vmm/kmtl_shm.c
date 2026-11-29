@@ -46,6 +46,49 @@ bool kmtl_shm_alloc(kmtl_shm_alloc_t *a, uint64_t len, uint64_t *out_offset) {
   return false;
 }
 
+bool kmtl_shm_reserve(kmtl_shm_alloc_t *a, uint64_t offset, uint64_t len) {
+  if (!a || !a->spans || len == 0) return false;
+  if (offset > a->total_size || len > a->total_size - offset) return false;
+  uint64_t end = offset + len;
+
+  for (size_t i = 0; i < a->count; i++) {
+    uint64_t s_off = a->spans[i].offset;
+    uint64_t s_end = s_off + a->spans[i].length;
+    if (offset >= s_off && end <= s_end) {
+      if (offset == s_off && end == s_end) {
+        memmove(&a->spans[i], &a->spans[i + 1], (a->count - i - 1) * sizeof(kmtl_free_span_t));
+        a->count--;
+        return true;
+      }
+      if (offset == s_off) {
+        a->spans[i].offset = end;
+        a->spans[i].length = s_end - end;
+        return true;
+      }
+      if (end == s_end) {
+        a->spans[i].length = offset - s_off;
+        return true;
+      }
+      if (a->count == a->cap) {
+        if (a->cap > SIZE_MAX / 2 / sizeof(kmtl_free_span_t)) return false;
+        size_t new_cap = a->cap * 2;
+        kmtl_free_span_t *grown = realloc(a->spans, new_cap * sizeof(kmtl_free_span_t));
+        if (!grown) return false;
+        a->spans = grown;
+        a->cap = new_cap;
+      }
+      memmove(&a->spans[i + 2], &a->spans[i + 1], (a->count - i - 1) * sizeof(kmtl_free_span_t));
+      a->spans[i].length = offset - s_off;
+      a->spans[i + 1].offset = end;
+      a->spans[i + 1].length = s_end - end;
+      a->count++;
+      return true;
+    }
+    if (s_off > offset) break;
+  }
+  return false;
+}
+
 bool kmtl_shm_free(kmtl_shm_alloc_t *a, uint64_t offset, uint64_t len) {
   if (!a || !a->spans || len == 0) return false;
   if (offset > a->total_size || len > a->total_size - offset) return false;

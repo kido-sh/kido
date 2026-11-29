@@ -132,11 +132,43 @@ func TestCheckForkableInvariants(t *testing.T) {
 		t.Fatalf("stopped container: got err=%v, want not running", err)
 	}
 
-	// 2. GPU container -> rejected.
-	gpuCtr := makeFakeContainer(t, rt, "000000000002", "gpu-c", backendVZ, true, true)
-	gpuCtr, _ = rt.load(gpuCtr.ID)
-	if err := rt.checkForkable(gpuCtr); err == nil || !strings.Contains(err.Error(), "--gpu") {
-		t.Fatalf("gpu container: got err=%v, want --gpu error", err)
+	// 2a. VZ GPU container without control.sock -> rejected.
+	gpuCtrNoSock := makeFakeContainer(t, rt, "000000000002", "gpu-nosock-c", backendVZ, true, true)
+	gpuCtrNoSock, _ = rt.load(gpuCtrNoSock.ID)
+	if err := rt.checkForkable(gpuCtrNoSock); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("vz gpu container without sock: got err=%v, want control socket error", err)
+	}
+
+	// 2b. VZ GPU container WITH live control.sock -> ALLOWED (live VirtioMetal GPU fork)!
+	vzGpuSockDir, err := os.MkdirTemp("/tmp", "kido-vz-gpu-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(vzGpuSockDir) })
+	vzRt, err := New(vzGpuSockDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vzGpuCtr := makeFakeContainer(t, vzRt, "000000000012", "vz-gpu-c", backendVZ, true, true)
+	stopVZGpu := startMockControlSock(t, vzRt.dir(vzGpuCtr.ID), func(cmd string) string { return "OK" })
+	defer stopVZGpu()
+	vzGpuCtr, _ = vzRt.load(vzGpuCtr.ID)
+	if err := vzRt.checkForkable(vzGpuCtr); err != nil {
+		t.Fatalf("vz gpu container with control.sock should be forkable, got err=%v", err)
+	}
+
+	// 2c. KVM GPU container with active GPU -> still requires detach.
+	kvmGpuCtr := makeFakeContainer(t, vzRt, "000000000013", "kvm-gpu-c", backendKVM, true, true)
+	stopKvmGpu := startMockControlSock(t, vzRt.dir(kvmGpuCtr.ID), func(cmd string) string {
+		if cmd == "GPU_LS" {
+			return `OK [{"slot_id":0,"state":"online"}]`
+		}
+		return "OK"
+	})
+	defer stopKvmGpu()
+	kvmGpuCtr, _ = vzRt.load(kvmGpuCtr.ID)
+	if err := vzRt.checkForkable(kvmGpuCtr); err == nil || !strings.Contains(err.Error(), "--gpu") {
+		t.Fatalf("kvm active gpu container: got err=%v, want --gpu detach error", err)
 	}
 
 	// 3. QEMU backend -> rejected.
@@ -454,5 +486,88 @@ func TestSnapshotRejectsTraversalExtraDiskAndPreservesSourceOnDuplicateStop(t *t
 	}
 	if after.State != engine.StateRunning {
 		t.Fatalf("source container should still be running after duplicate snapshot failure, got %s", after.State)
+	}
+}
+
+func TestVZLiveGPUSnapshotPersistsMetadataAndArtifacts(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "kido-vz-snap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	rt, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctr := makeFakeContainer(t, rt, "0000000000cc", "gpu-box", backendVZ, true, true)
+	ctrDir := rt.dir(ctr.ID)
+	loaded, err := rt.load(ctr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.GPUMemoryMB = 256
+	loaded.GPUMode = "graphics"
+	loaded.Display = true
+	loaded.DisplaySize = "960x640"
+	if err := rt.save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"disk.img", "machine.id", "kernel", "initrd.cpio"} {
+		if err := os.WriteFile(filepath.Join(ctrDir, f), []byte("stub-"+f), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "key"), priv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "agent.pub"), pub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeGPUFiles := true
+	stop := startMockControlSock(t, ctrDir, func(cmd string) string {
+		switch {
+		case cmd == "PAUSE", cmd == "RESUME":
+			return "OK"
+		case strings.HasPrefix(cmd, "SNAPSHOT "):
+			target := strings.TrimPrefix(cmd, "SNAPSHOT ")
+			_ = os.WriteFile(target, []byte("vzsave"), 0o600)
+			if writeGPUFiles {
+				dir := filepath.Dir(target)
+				_ = os.WriteFile(filepath.Join(dir, "metal-state.kmst"), []byte("KMST"), 0o600)
+				_ = os.WriteFile(filepath.Join(dir, "metal-bar4.shm"), []byte("BAR4"), 0o600)
+			}
+			return "OK"
+		default:
+			return "ERR unknown"
+		}
+	})
+	defer stop()
+
+	// 1. Missing GPU checkpoint artifacts must fail snapshot cleanly (and resume source VM).
+	writeGPUFiles = false
+	if _, err := rt.CreateSnapshot(context.Background(), "gpu-box", "gpu-missing", SnapshotOptions{}); err == nil || !strings.Contains(err.Error(), "metal-state.kmst") {
+		t.Fatalf("expected missing metal-state.kmst error, got %v", err)
+	}
+
+	// 2. Full live GPU snapshot succeeds and records GPU + Display metadata + artifacts.
+	writeGPUFiles = true
+	snap, err := rt.CreateSnapshot(context.Background(), "gpu-box", "gpu-live", SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("CreateSnapshot(live GPU): %v", err)
+	}
+	if !snap.GPU || snap.GPUMemoryMB != 256 || snap.GPUMode != "graphics" || !snap.Display || snap.DisplaySize != "960x640" {
+		t.Fatalf("unexpected GPU snapshot metadata: %+v", snap)
+	}
+	snapDir := rt.snapshotDir("gpu-live")
+	for _, f := range []string{"vm.vzsave", "metal-state.kmst", "metal-bar4.shm", "machine.id", "disk.img"} {
+		if err := requireRegularFile(filepath.Join(snapDir, f)); err != nil {
+			t.Fatalf("expected snapshot artifact %s: %v", f, err)
+		}
 	}
 }

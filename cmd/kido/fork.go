@@ -29,6 +29,10 @@ func ctrFork(ctx context.Context, args []string) int {
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 2G)")
 	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages for forked VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
+	headless := fs.Bool("headless", false, "rebind forked GPU display surfaces to headless Black-Hole offscreen mode")
+	horizon := fs.Bool("horizon", false, "alias for --headless (Black-Hole offscreen GPU surface rebind)")
+	display := fs.Bool("display", false, "open a host display window when forking a display-enabled GPU container")
+	displayCapture := fs.String("display-capture", "", "write PNG snapshots of forked display output to PATH")
 	if err := fs.Parse(ctrInterspersed(fs, args)); err != nil {
 		return 125
 	}
@@ -37,15 +41,18 @@ func ctrFork(ctx context.Context, args []string) int {
 		return 125
 	}
 	opts := runtime.ForkOptions{
-		Name:          *name,
-		Network:       *network,
-		AutoRemove:    *autoRemove,
-		NoDaemon:      *noDaemon,
-		DiskMode:      *diskMode,
-		DiskRAMBudget: *diskRAMBudget,
-		DiskQuota:     *diskQuota,
-		Hugepages:     *hugepages,
-		Isolation:     *isolation,
+		Name:           *name,
+		Network:        *network,
+		AutoRemove:     *autoRemove,
+		NoDaemon:       *noDaemon,
+		DiskMode:       *diskMode,
+		DiskRAMBudget:  *diskRAMBudget,
+		DiskQuota:      *diskQuota,
+		Hugepages:      *hugepages,
+		Isolation:      *isolation,
+		Headless:       *headless || *horizon,
+		Display:        *display,
+		DisplayCapture: *displayCapture,
 	}
 	for _, s := range ports {
 		p, err := ctrPort(s)

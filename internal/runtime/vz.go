@@ -284,7 +284,7 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 	dir := r.dir(info.ID)
-	for _, f := range []string{"agent.port", "vmm.state", "boot-args", "control.sock", "vm.vzsave"} {
+	for _, f := range []string{"agent.port", "vmm.state", "boot-args", "control.sock", "vm.vzsave", "metal-state.kmst", "metal-bar4.shm"} {
 		os.Remove(filepath.Join(dir, f))
 	}
 	margs, shares, err := mount.VZArgs(dir)
@@ -339,16 +339,16 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		"--console", "console.log", "--state-file", "vmm.state",
 		"--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, nw.Guest, proto.DefaultPort),
 	}
-	// Use the save/restore-capable VirtIO-Net proxy on forkable VMs so source and forked clones
-	// expose the exact same PCI device topology across Virtualization.framework save/restore.
-	if !info.GPU && len(shares) == 0 && len(dev) == 0 {
+	// Use the save/restore-capable VirtIO-Net proxy on forkable VMs (including live-GPU VMs)
+	// so source and forked clones expose the exact same PCI device topology across VZ save/restore.
+	if len(shares) == 0 && len(dev) == 0 {
 		args = append(args, "--net-proxy", fmt.Sprintf("%s:%s:%s:%s:%s", nw.Guest, nw.Gateway, guestMask, nw.Guest, nw.Gateway))
 	}
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
 	}
 	if info.GPU {
-		args = append(args, "--gpu")
+		args = append(args, "--gpu", "--gpu-cache-dir", filepath.Join(r.Home, "cache", "metal"))
 		if info.GPUMemoryMB > 0 {
 			args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
 		}

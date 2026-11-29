@@ -179,13 +179,7 @@ static inline void kmtl_pin_buf_safe(kmtl_pin_list_t *pl,
   [*overflowOut addObject:slot];
 }
 
-typedef struct {
-  uint32_t block_w;
-  uint32_t block_h;
-  uint32_t block_bytes;
-} kmtl_pixfmt_info_t;
-
-static bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
+bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
   out->block_w = 1;
   out->block_h = 1;
   switch ((MTLPixelFormat)fmt) {
@@ -229,6 +223,7 @@ static bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
   case MTLPixelFormatRGB10A2Unorm:
   case MTLPixelFormatRGB10A2Uint:
   case MTLPixelFormatRG11B10Float:
+  case MTLPixelFormatRGB9E5Float:
   case MTLPixelFormatBGR10A2Unorm:
   case MTLPixelFormatDepth32Float:
     out->block_bytes = 4;
@@ -362,6 +357,227 @@ static bool kmtl_valid_primitive_type(uint32_t pt) {
 }
 
 API_AVAILABLE(macos(27.0))
+MTLTextureDescriptor *_Nullable kmtl_build_mtl_texture_desc(id<MTLDevice> dev,
+                                                            const struct kmtl_texture_desc *td) {
+  if (!dev || !td) return nil;
+  if (td->texture_type > (uint32_t)MTLTextureTypeTextureBuffer ||
+      td->pixel_format == 0 ||
+      td->width == 0 || td->width > KMTL_SURFACE_MAX_DIM ||
+      td->height == 0 || td->height > KMTL_SURFACE_MAX_DIM ||
+      td->depth == 0 || td->depth > KMTL_TEX_MAX_DEPTH ||
+      td->array_length == 0 || td->array_length > KMTL_TEX_MAX_ARRAY ||
+      td->mipmap_level_count == 0 || td->mipmap_level_count > KMTL_TEX_MAX_MIPS ||
+      td->sample_count == 0 || td->sample_count > KMTL_TEX_MAX_SAMPLES ||
+      td->storage_mode > KMTL_STORAGE_MODE_MEMORYLESS) {
+    return nil;
+  }
+  if (td->sample_count > 1 && ![dev supportsTextureSampleCount:td->sample_count]) return nil;
+
+  MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+  desc.textureType = (MTLTextureType)td->texture_type;
+  desc.pixelFormat = (MTLPixelFormat)td->pixel_format;
+  desc.width = td->width;
+  desc.height = td->height;
+  desc.depth = td->depth;
+  desc.mipmapLevelCount = td->mipmap_level_count;
+  desc.sampleCount = td->sample_count;
+  desc.arrayLength = td->array_length;
+  if (td->storage_mode == KMTL_STORAGE_MODE_PRIVATE) {
+    desc.storageMode = MTLStorageModePrivate;
+  } else if (td->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS) {
+    desc.storageMode = MTLStorageModeMemoryless;
+  } else if (td->storage_mode == KMTL_STORAGE_MODE_MANAGED && !dev.hasUnifiedMemory) {
+    desc.storageMode = MTLStorageModeManaged;
+  } else {
+    desc.storageMode = MTLStorageModeShared;
+  }
+  MTLTextureUsage usage = (MTLTextureUsage)td->usage;
+  if (usage == MTLTextureUsageUnknown) {
+    usage = (desc.storageMode == MTLStorageModeMemoryless)
+                ? MTLTextureUsageRenderTarget
+                : MTLTextureUsageShaderRead;
+  }
+  desc.usage = usage;
+  desc.allowGPUOptimizedContents = (td->allow_gpu_optimized != 0);
+  if (td->flags & KMTL_TEX_DESC_FLAG_SWIZZLE) {
+    desc.swizzle = MTLTextureSwizzleChannelsMake(
+        (MTLTextureSwizzle)td->swizzle[0], (MTLTextureSwizzle)td->swizzle[1],
+        (MTLTextureSwizzle)td->swizzle[2], (MTLTextureSwizzle)td->swizzle[3]);
+  }
+  return desc;
+}
+
+API_AVAILABLE(macos(27.0))
+MTLSamplerDescriptor *_Nullable kmtl_build_mtl_sampler_desc(const struct kmtl_sampler_desc *sd) {
+  if (!sd) return nil;
+  if (sd->min_filter > (uint32_t)MTLSamplerMinMagFilterLinear ||
+      sd->mag_filter > (uint32_t)MTLSamplerMinMagFilterLinear ||
+      sd->mip_filter > (uint32_t)MTLSamplerMipFilterLinear ||
+      sd->s_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
+      sd->t_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
+      sd->r_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
+      sd->border_color > (uint32_t)MTLSamplerBorderColorOpaqueWhite ||
+      !kmtl_valid_compare(sd->compare_function) ||
+      sd->max_anisotropy == 0 || sd->max_anisotropy > 16u) {
+    return nil;
+  }
+  MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
+  desc.minFilter = (MTLSamplerMinMagFilter)sd->min_filter;
+  desc.magFilter = (MTLSamplerMinMagFilter)sd->mag_filter;
+  desc.mipFilter = (MTLSamplerMipFilter)sd->mip_filter;
+  desc.maxAnisotropy = sd->max_anisotropy;
+  desc.sAddressMode = (MTLSamplerAddressMode)sd->s_address_mode;
+  desc.tAddressMode = (MTLSamplerAddressMode)sd->t_address_mode;
+  desc.rAddressMode = (MTLSamplerAddressMode)sd->r_address_mode;
+  desc.borderColor = (MTLSamplerBorderColor)sd->border_color;
+  desc.normalizedCoordinates = (sd->normalized_coordinates != 0);
+  desc.compareFunction = (MTLCompareFunction)sd->compare_function;
+  desc.lodMinClamp = isnan(sd->lod_min_clamp) ? 0.0f : sd->lod_min_clamp;
+  desc.lodMaxClamp = isnan(sd->lod_max_clamp) ? FLT_MAX : sd->lod_max_clamp;
+  desc.lodAverage = (sd->lod_average != 0);
+  desc.supportArgumentBuffers = (sd->support_argument_buffers != 0);
+  return desc;
+}
+
+static MTLStencilDescriptor *kmtl_build_stencil_desc(const struct kmtl_stencil_desc *s) {
+  MTLStencilDescriptor *d = [[MTLStencilDescriptor alloc] init];
+  d.stencilCompareFunction = (MTLCompareFunction)s->stencil_compare_function;
+  d.stencilFailureOperation = (MTLStencilOperation)s->stencil_failure_operation;
+  d.depthFailureOperation = (MTLStencilOperation)s->depth_failure_operation;
+  d.depthStencilPassOperation = (MTLStencilOperation)s->depth_stencil_pass_operation;
+  d.readMask = s->read_mask;
+  d.writeMask = s->write_mask;
+  return d;
+}
+
+static bool kmtl_validate_stencil_desc(const struct kmtl_stencil_desc *s) {
+  return kmtl_valid_compare(s->stencil_compare_function) &&
+         kmtl_valid_stencil_op(s->stencil_failure_operation) &&
+         kmtl_valid_stencil_op(s->depth_failure_operation) &&
+         kmtl_valid_stencil_op(s->depth_stencil_pass_operation);
+}
+
+API_AVAILABLE(macos(27.0))
+MTLDepthStencilDescriptor *_Nullable kmtl_build_mtl_depth_stencil_desc(const struct kmtl_depth_stencil_desc *dsd) {
+  if (!dsd) return nil;
+  if (!kmtl_valid_compare(dsd->depth_compare_function) ||
+      (dsd->has_front_stencil && !kmtl_validate_stencil_desc(&dsd->front_stencil)) ||
+      (dsd->has_back_stencil && !kmtl_validate_stencil_desc(&dsd->back_stencil))) {
+    return nil;
+  }
+  MTLDepthStencilDescriptor *desc = [[MTLDepthStencilDescriptor alloc] init];
+  desc.depthCompareFunction = (MTLCompareFunction)dsd->depth_compare_function;
+  desc.depthWriteEnabled = (dsd->depth_write_enabled != 0);
+  if (dsd->has_front_stencil) desc.frontFaceStencil = kmtl_build_stencil_desc(&dsd->front_stencil);
+  if (dsd->has_back_stencil) desc.backFaceStencil = kmtl_build_stencil_desc(&dsd->back_stencil);
+  return desc;
+}
+
+API_AVAILABLE(macos(27.0))
+MTLRenderPipelineDescriptor *_Nullable kmtl_build_mtl_render_pso_desc(id<MTLDevice> dev,
+                                                                      id<MTLFunction> vtxFn,
+                                                                      id<MTLFunction> _Nullable fragFn,
+                                                                      NSData *payload,
+                                                                      NSString *_Nullable *_Nullable errOut) {
+  if (!dev || !vtxFn || payload.length < sizeof(struct kmtl_render_pipeline_desc)) {
+    if (errOut) *errOut = @"invalid render pipeline descriptor size";
+    return nil;
+  }
+  const uint8_t *bytes = (const uint8_t *)payload.bytes;
+  struct kmtl_render_pipeline_desc rpd;
+  memcpy(&rpd, bytes, sizeof(rpd));
+  if (rpd.num_vertex_attrs > KMTL_MAX_VERTEX_ATTRS ||
+      rpd.num_vertex_layouts > KMTL_MAX_VERTEX_LAYOUTS ||
+      rpd.label_len > 1024u ||
+      rpd.input_primitive_topology > (uint32_t)MTLPrimitiveTopologyClassTriangle) {
+    if (errOut) *errOut = @"invalid render pipeline descriptor counts";
+    return nil;
+  }
+  size_t need = sizeof(rpd) +
+                (size_t)rpd.num_vertex_attrs * sizeof(struct kmtl_vertex_attr_desc) +
+                (size_t)rpd.num_vertex_layouts * sizeof(struct kmtl_vertex_layout_desc) +
+                (size_t)rpd.label_len;
+  if (need > payload.length) {
+    if (errOut) *errOut = @"truncated render pipeline descriptor";
+    return nil;
+  }
+  NSUInteger samples = rpd.raster_sample_count > 0 ? rpd.raster_sample_count : 1;
+  if (samples > 1 && ![dev supportsTextureSampleCount:samples]) {
+    if (errOut) *errOut = @"unsupported rasterSampleCount";
+    return nil;
+  }
+  MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+  desc.vertexFunction = vtxFn;
+  desc.fragmentFunction = fragFn;
+  desc.rasterSampleCount = samples;
+  desc.alphaToCoverageEnabled = (rpd.flags & KMTL_RPSO_FLAG_ALPHA_TO_COVERAGE) != 0;
+  desc.alphaToOneEnabled = (rpd.flags & KMTL_RPSO_FLAG_ALPHA_TO_ONE) != 0;
+  desc.rasterizationEnabled = (rpd.flags & KMTL_RPSO_FLAG_RASTER_ENABLED) != 0;
+  desc.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)rpd.input_primitive_topology;
+  desc.depthAttachmentPixelFormat = (MTLPixelFormat)rpd.depth_pixel_format;
+  desc.stencilAttachmentPixelFormat = (MTLPixelFormat)rpd.stencil_pixel_format;
+
+  for (uint32_t i = 0; i < KMTL_MAX_COLOR_ATTACHMENTS; i++) {
+    const struct kmtl_render_color_attach_desc *ca = &rpd.color_attachments[i];
+    if (ca->pixel_format == 0 && !ca->blending_enabled && ca->write_mask == 0) continue;
+    if (!kmtl_valid_blend_op(ca->rgb_blend_op) || !kmtl_valid_blend_op(ca->alpha_blend_op) ||
+        !kmtl_valid_blend_factor(ca->src_rgb_blend) || !kmtl_valid_blend_factor(ca->dst_rgb_blend) ||
+        !kmtl_valid_blend_factor(ca->src_alpha_blend) || !kmtl_valid_blend_factor(ca->dst_alpha_blend)) {
+      if (errOut) *errOut = @"invalid color attachment blend settings";
+      return nil;
+    }
+    MTLRenderPipelineColorAttachmentDescriptor *outCa = desc.colorAttachments[i];
+    outCa.pixelFormat = (MTLPixelFormat)ca->pixel_format;
+    outCa.writeMask = (MTLColorWriteMask)(ca->write_mask & 0xfu);
+    outCa.blendingEnabled = (ca->blending_enabled != 0);
+    outCa.rgbBlendOperation = (MTLBlendOperation)ca->rgb_blend_op;
+    outCa.alphaBlendOperation = (MTLBlendOperation)ca->alpha_blend_op;
+    outCa.sourceRGBBlendFactor = (MTLBlendFactor)ca->src_rgb_blend;
+    outCa.destinationRGBBlendFactor = (MTLBlendFactor)ca->dst_rgb_blend;
+    outCa.sourceAlphaBlendFactor = (MTLBlendFactor)ca->src_alpha_blend;
+    outCa.destinationAlphaBlendFactor = (MTLBlendFactor)ca->dst_alpha_blend;
+  }
+
+  size_t pos = sizeof(rpd);
+  if (rpd.num_vertex_attrs > 0 || rpd.num_vertex_layouts > 0) {
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    for (uint32_t i = 0; i < rpd.num_vertex_attrs; i++) {
+      struct kmtl_vertex_attr_desc va;
+      memcpy(&va, bytes + pos, sizeof(va));
+      pos += sizeof(va);
+      if (va.attr_index >= KMTL_MAX_VERTEX_ATTRS || va.buffer_index >= KMTL_MAX_BUFFER_SLOTS) {
+        if (errOut) *errOut = @"vertex attribute index out of range";
+        return nil;
+      }
+      vd.attributes[va.attr_index].format = (MTLVertexFormat)va.format;
+      vd.attributes[va.attr_index].offset = va.offset;
+      vd.attributes[va.attr_index].bufferIndex = va.buffer_index;
+    }
+    for (uint32_t i = 0; i < rpd.num_vertex_layouts; i++) {
+      struct kmtl_vertex_layout_desc vl;
+      memcpy(&vl, bytes + pos, sizeof(vl));
+      pos += sizeof(vl);
+      if (vl.layout_index >= KMTL_MAX_VERTEX_LAYOUTS ||
+          vl.step_function > (uint32_t)MTLVertexStepFunctionPerPatchControlPoint) {
+        if (errOut) *errOut = @"vertex layout index or stepFunction invalid";
+        return nil;
+      }
+      vd.layouts[vl.layout_index].stride =
+          (vl.stride == KMTL_VERTEX_STRIDE_DYNAMIC) ? MTLBufferLayoutStrideDynamic : vl.stride;
+      vd.layouts[vl.layout_index].stepFunction = (MTLVertexStepFunction)vl.step_function;
+      vd.layouts[vl.layout_index].stepRate = vl.step_rate;
+    }
+    desc.vertexDescriptor = vd;
+  }
+
+  if (rpd.label_len > 0) {
+    NSString *labelStr = [[NSString alloc] initWithBytes:bytes + pos length:rpd.label_len encoding:NSUTF8StringEncoding];
+    if (labelStr) desc.label = labelStr;
+  }
+  return desc;
+}
+
+API_AVAILABLE(macos(27.0))
 @implementation KidoMetalDevice (Graphics)
 
 - (BOOL)handleGraphicsOpcode:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
@@ -451,6 +667,8 @@ API_AVAILABLE(macos(27.0))
   }
 
   id<MTLTexture> tex = nil;
+  id<MTLTexture> viewParentTex = nil;
+  KidoMetalTexJournal *viewParentJournal = nil;
   if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) {
     kmtl_handle_entry_t *pe = kmtl_ht_find(&self->_gfx.textures, td.parent_handle);
     if (!pe || pe->client_id != req.client_id || !pe->obj) {
@@ -458,6 +676,8 @@ API_AVAILABLE(macos(27.0))
       return;
     }
     id<MTLTexture> parent = (__bridge id<MTLTexture>)pe->obj;
+    viewParentTex = parent;
+    viewParentJournal = self.textureJournals[@(td.parent_handle)];
     uint64_t parentSlices = (uint64_t)parent.arrayLength;
     if (parent.textureType == MTLTextureTypeCube || parent.textureType == MTLTextureTypeCubeArray) {
       parentSlices *= 6ULL;
@@ -569,6 +789,11 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"texture table insert failed");
     return;
   }
+  KidoMetalTexJournal *tj = [KidoMetalTexJournal new];
+  tj.desc = td;
+  tj.parentTex = viewParentTex;
+  tj.parentJournal = viewParentJournal;
+  self.textureJournals[@(h)] = tj;
 
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
@@ -593,6 +818,7 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown texture handle");
     return;
   }
+  [self.textureJournals removeObjectForKey:@(req.handle)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   kmtl_reply_elem_now(elem, resp, NULL, 0);
@@ -781,6 +1007,7 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"sampler table insert failed");
     return;
   }
+  self.samplerJournals[@(h)] = [NSData dataWithBytes:&sd length:sizeof(sd)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   resp.handle = h;
@@ -792,6 +1019,7 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown sampler handle");
     return;
   }
+  [self.samplerJournals removeObjectForKey:@(req.handle)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   kmtl_reply_elem_now(elem, resp, NULL, 0);
@@ -883,6 +1111,7 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"depth-stencil table insert failed");
     return;
   }
+  self.depthStencilJournals[@(h)] = [NSData dataWithBytes:&dsd length:sizeof(dsd)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   resp.handle = h;
@@ -894,6 +1123,7 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown depth-stencil handle");
     return;
   }
+  [self.depthStencilJournals removeObjectForKey:@(req.handle)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   kmtl_reply_elem_now(elem, resp, NULL, 0);
@@ -967,8 +1197,9 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
   }
 
   id<MTLFunction> fragFn = nil;
+  KidoMetalObjEntry *fragEntry = nil;
   if (rpd.fragment_fn_handle != 0) {
-    KidoMetalObjEntry *fragEntry = self.functions[@(rpd.fragment_fn_handle)];
+    fragEntry = self.functions[@(rpd.fragment_fn_handle)];
     if (!fragEntry || fragEntry.clientId != req.client_id) {
       kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown fragment function handle");
       return;
@@ -1060,8 +1291,23 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
   uint64_t sessionToken = cs.sessionToken;
   uint64_t gen = self.deviceGeneration;
   uint64_t vtxHandle = rpd.vertex_fn_handle;
+  KidoMetalFnJournal *vtxFnJournal =
+      [vtxEntry.journal isKindOfClass:[KidoMetalFnJournal class]] ? (KidoMetalFnJournal *)vtxEntry.journal : nil;
+  KidoMetalFnJournal *fragFnJournal =
+      [fragEntry.journal isKindOfClass:[KidoMetalFnJournal class]] ? (KidoMetalFnJournal *)fragEntry.journal : nil;
+  KidoMetalRenderPSOJournal *rpsoJournal =
+      vtxFnJournal ? [[KidoMetalRenderPSOJournal alloc] initWithVtxFn:vtxFnJournal
+                                                               fragFn:fragFnJournal
+                                                              payload:payload]
+                   : nil;
   NSString *traceLabel = self->_tracer ? (labelStr ?: vtxEntry.debugName ?: vtxFn.name) : nil;
   uint64_t compileStartNs = self->_tracer ? kmtl_trace_now_ns() : 0;
+  id<MTLBinaryArchive> binArch = [[KidoMetalPipelineCache sharedCache] binaryArchiveForDevice:dev];
+  if (binArch) {
+    desc.binaryArchives = @[ binArch ];
+  }
+  MTLRenderPipelineDescriptor *archiveDesc = binArch ? [desc copy] : nil;
+
   cs.pendingRenderPipelines++;
   self.activeCompiles++;
   KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:cid sessionToken:sessionToken];
@@ -1101,6 +1347,13 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
                                   [self failPendingElem:pe status:KMTL_ERR_NOMEM message:@"render pipeline table full"];
                                   return;
                                 }
+                                if (rpsoJournal) {
+                                  self.renderPSOJournals[@(h)] = rpsoJournal;
+                                  [[KidoMetalPipelineCache sharedCache] storeRenderPSO:pso forDevice:dev journal:rpsoJournal];
+                                }
+                                if (archiveDesc) {
+                                  [[KidoMetalPipelineCache sharedCache] recordRenderDescriptor:archiveDesc forDevice:dev];
+                                }
                                 if (self->_tracer) {
                                   kmtl_tracer_record_compile(self->_tracer, "CREATE_RENDER_PIPELINE",
                                                              "compile_render_pipeline", traceLabel.UTF8String,
@@ -1125,6 +1378,7 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"unknown render pipeline handle");
     return;
   }
+  [self.renderPSOJournals removeObjectForKey:@(req.handle)];
   struct kmtl_resp_hdr resp = {0};
   resp.status = KMTL_OK;
   kmtl_reply_elem_now(elem, resp, NULL, 0);

@@ -33,6 +33,7 @@
 
 #include "kmtl_surface.h"
 #include "metal.h"
+#include "metal_checkpoint.h"
 #include "metal_display.h"
 #include "nat_proxy.h"
 #include "notify.h"
@@ -1363,14 +1364,6 @@ static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowS
               sendControlReply(cfd, "ERR cannot snapshot VM with live virtio-fs shares\n");
               return;
             }
-#if defined(__MAC_27_0)
-            if (@available(macOS 27.0, *)) {
-              if (gMetalDevice && ![gMetalDevice isDormant]) {
-                sendControlReply(cfd, "ERR cannot snapshot VM with active GPU devices; detach GPUs first\n");
-                return;
-              }
-            }
-#endif
             if (vm.state != VZVirtualMachineStatePaused) {
               sendControlReply(cfd, "ERR VM must be paused before snapshot\n");
               return;
@@ -1385,22 +1378,87 @@ static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowS
               sendControlReply(cfd, "ERR snapshot target already exists\n");
               return;
             }
+            struct timeval snapTV = {.tv_sec = 60, .tv_usec = 0};
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snapTV, sizeof(snapTV));
             if (@available(macOS 14.0, *)) {
               NSURL *url = [NSURL fileURLWithPath:target];
-              [vm saveMachineStateToURL:url completionHandler:^(NSError *err) {
-                if (err) {
-                  char msg[512];
-                  snprintf(msg, sizeof(msg), "ERR save state: %s\n", err.localizedDescription.UTF8String);
-                  sendControlReply(cfd, msg);
-                } else {
-                  int tfd = open(target.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                  if (tfd >= 0) {
-                    fchmod(tfd, 0600);
-                    close(tfd);
-                  }
-                  sendControlReply(cfd, "OK\n");
+              void (^saveVMState)(NSString *_Nullable, NSString *_Nullable, void *_Nullable) =
+                  ^(NSString *_Nullable metalStatePath, NSString *_Nullable metalShmPath, void *_Nullable rawStats) {
+                    [vm saveMachineStateToURL:url completionHandler:^(NSError *err) {
+                      void (^finishReply)(NSError *_Nullable) = ^(NSError *_Nullable remapErr) {
+#if defined(__MAC_27_0)
+                        if (rawStats) {
+                          kmst_stats_t *st = (kmst_stats_t *)rawStats;
+                          logf_("metal snapshot: quiesce=%.2fms shm=%.2fms blit=%.2fms ser=%.2fms unmap=%.2fms remap=%.2fms state=%lluB shm_written=%lluB",
+                                (double)st->quiesce_ns / 1e6, (double)st->shm_write_ns / 1e6,
+                                (double)st->blit_ns / 1e6, (double)st->serialize_ns / 1e6,
+                                (double)st->unmap_ns / 1e6, (double)st->remap_ns / 1e6,
+                                (unsigned long long)st->state_bytes,
+                                (unsigned long long)st->shm_copied_bytes);
+                          free(st);
+                        }
+#endif
+                        if (err) {
+                          if (metalStatePath) unlink(metalStatePath.fileSystemRepresentation);
+                          if (metalShmPath) unlink(metalShmPath.fileSystemRepresentation);
+                          char msg[512];
+                          snprintf(msg, sizeof(msg), "ERR save state: %s\n", err.localizedDescription.UTF8String);
+                          sendControlReply(cfd, msg);
+                        } else if (remapErr) {
+                          char msg[512];
+                          snprintf(msg, sizeof(msg), "ERR metal remap: %s\n", remapErr.localizedDescription.UTF8String);
+                          sendControlReply(cfd, msg);
+                        } else {
+                          int tfd = open(target.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                          if (tfd >= 0) {
+                            fchmod(tfd, 0600);
+                            close(tfd);
+                          }
+                          sendControlReply(cfd, "OK\n");
+                        }
+                      };
+#if defined(__MAC_27_0)
+                      if (@available(macOS 27.0, *)) {
+                        if (gMetalDevice) {
+                          [gMetalDevice finishSnapshotRemapWithStats:(kmst_stats_t *)rawStats
+                                                          completion:^(NSError *_Nullable remapErr) {
+                                                            finishReply(remapErr);
+                                                          }];
+                          return;
+                        }
+                      }
+#endif
+                      finishReply(nil);
+                    }];
+                  };
+#if defined(__MAC_27_0)
+              if (@available(macOS 27.0, *)) {
+                if (gMetalDevice) {
+                  NSString *snapDir = [target stringByDeletingLastPathComponent];
+                  NSString *metalStatePath = [snapDir stringByAppendingPathComponent:@"metal-state.kmst"];
+                  NSString *metalShmPath = [snapDir stringByAppendingPathComponent:@"metal-bar4.shm"];
+                  kmst_stats_t *st = (kmst_stats_t *)calloc(1, sizeof(*st));
+                  [gMetalDevice prepareSnapshotToStatePath:metalStatePath
+                                                   shmPath:metalShmPath
+                                                     stats:st
+                                                completion:^(NSError *_Nullable mErr) {
+                                                  if (mErr) {
+                                                    free(st);
+                                                    unlink(metalStatePath.fileSystemRepresentation);
+                                                    unlink(metalShmPath.fileSystemRepresentation);
+                                                    char msg[512];
+                                                    snprintf(msg, sizeof(msg), "ERR metal snapshot: %s\n",
+                                                             mErr.localizedDescription.UTF8String);
+                                                    sendControlReply(cfd, msg);
+                                                    return;
+                                                  }
+                                                  saveVMState(metalStatePath, metalShmPath, st);
+                                                }];
+                  return;
                 }
-              }];
+              }
+#endif
+              saveVMState(nil, nil, NULL);
             } else {
               sendControlReply(cfd, "ERR VM state snapshot requires macOS 14 or later\n");
             }
@@ -1725,9 +1783,10 @@ static void usage(void) {
                   "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
                   "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
                   "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE]\n"
+                  "               [--gpu-checkpoint FILE] [--gpu-shm FILE] [--gpu-cache-dir DIR]\n"
                   "               [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4]\n"
                   "               [--gpu-min-family FAMILY] [--gpu-max-family FAMILY]\n"
-                  "               [--display [--display-size WxH] [--display-title TEXT] [--display-capture PATH]]\n"
+                  "               [--display|--display-headless [--display-size WxH] [--display-title TEXT] [--display-capture PATH]]\n"
                   "       kido-vmm hold-network --subnet A.B.C.D/N [--host-only] --network FILE --users FILE\n");
   exit(2);
 }
@@ -1792,6 +1851,7 @@ int main(int argc, const char **argv) {
     if (argc > 1 && !strcmp(argv[1], "hold-network")) return holdNetworkMain(argc - 2, argv + 2);
     NSString *kernel, *initrd, *disk, *cmdlineFile, *mac, *console, *network, *sync = @"full";
     NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil, *gpuTrace = nil;
+    NSString *gpuCheckpoint = nil, *gpuShm = nil, *gpuCacheDir = nil;
     NSString *displayTitle = nil, *displayCapture = nil;
     NSInteger cpus = 2, memoryMB = 1024;
     long long consoleMax = 2 << 20;
@@ -1800,6 +1860,7 @@ int main(int argc, const char **argv) {
     BOOL hasGPUMemory = NO;
     BOOL hasGPUProfile = NO;
     BOOL useDisplay = NO;
+    BOOL useDisplayHeadless = NO;
     BOOL hasDisplaySize = NO;
     uint32_t displayWidth = KMTL_DISP_DEF_W;
     uint32_t displayHeight = KMTL_DISP_DEF_H;
@@ -1823,6 +1884,10 @@ int main(int argc, const char **argv) {
       }
       if (!strcmp(a, "--display")) {
         useDisplay = YES;
+        continue;
+      }
+      if (!strcmp(a, "--display-headless")) {
+        useDisplayHeadless = YES;
         continue;
       }
       if (i + 1 >= argc) usage();
@@ -1849,6 +1914,9 @@ int main(int argc, const char **argv) {
         gpuMemoryMB = parsed;
       }
       else if (!strcmp(a, "--gpu-trace")) gpuTrace = v;
+      else if (!strcmp(a, "--gpu-checkpoint")) gpuCheckpoint = v;
+      else if (!strcmp(a, "--gpu-shm")) gpuShm = v;
+      else if (!strcmp(a, "--gpu-cache-dir")) gpuCacheDir = v;
       else if (!strcmp(a, "--gpu-mode")) {
         if (!kmtl_profile_parse_mode(v.UTF8String, &gpuProfile.mode)) {
           fprintf(stderr, "kido-vmm: bad --gpu-mode %s (expected auto, compute, or graphics)\n", v.UTF8String);
@@ -1940,9 +2008,16 @@ int main(int argc, const char **argv) {
       } else usage();
     }
     if (!kernel || !initrd || !disk || (!cmdlineFile && !restoreState)) usage();
-    if (restoreState && (useGPU || shares.count > 0)) {
-      fprintf(stderr, "kido-vmm: --restore-state cannot be combined with --gpu or --share\n");
+    if (restoreState && shares.count > 0) {
+      fprintf(stderr, "kido-vmm: --restore-state cannot be combined with --share\n");
       return 2;
+    }
+    if ((gpuCheckpoint || gpuShm) && !restoreState) {
+      fprintf(stderr, "kido-vmm: --gpu-checkpoint/--gpu-shm require --restore-state\n");
+      return 2;
+    }
+    if (gpuCheckpoint && !useGPU && !gpuDormant) {
+      useGPU = YES;
     }
     if (notifyFD >= 0 && !watch.count) close(notifyFD);
     else if (notifyFD >= 0 && !notifyStart(notifyFD, watch)) logf_("notifications off");
@@ -2120,19 +2195,19 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "kido-vmm: --gpu-mode/--gpu-min-metal/--gpu-max-metal/--gpu-min-family/--gpu-max-family require --gpu\n");
       return 2;
     }
-    if (useDisplay && !useGPU) {
-      fprintf(stderr, "kido-vmm: --display requires --gpu\n");
+    if ((useDisplay || useDisplayHeadless) && !useGPU && !gpuDormant) {
+      fprintf(stderr, "kido-vmm: --display/--display-headless require --gpu\n");
       return 2;
     }
-    if ((hasDisplaySize || displayTitle || displayCapture) && !useDisplay) {
-      fprintf(stderr, "kido-vmm: --display-size/--display-title/--display-capture require --display\n");
+    if ((hasDisplaySize || displayTitle || displayCapture) && !useDisplay && !useDisplayHeadless) {
+      fprintf(stderr, "kido-vmm: --display-size/--display-title/--display-capture require --display or --display-headless\n");
       return 2;
     }
-    if (useDisplay && gpuProfile.mode == KMTL_GPU_MODE_COMPUTE) {
+    if ((useDisplay || useDisplayHeadless) && gpuProfile.mode == KMTL_GPU_MODE_COMPUTE) {
       fprintf(stderr, "kido-vmm: --display requires graphics capability (cannot be combined with --gpu-mode compute)\n");
       return 2;
     }
-    if (useDisplay && gpuProfile.mode == KMTL_GPU_MODE_AUTO) {
+    if ((useDisplay || useDisplayHeadless) && gpuProfile.mode == KMTL_GPU_MODE_AUTO) {
       gpuProfile.mode = KMTL_GPU_MODE_GRAPHICS;
       hasGPUProfile = YES;
     }
@@ -2146,7 +2221,25 @@ int main(int argc, const char **argv) {
     if (useGPU || gpuDormant) {
 #if defined(__MAC_27_0)
       if (@available(macOS 27.0, *)) {
-        if (useDisplay) {
+        uint64_t limitBytes = hasGPUMemory ? ((uint64_t)gpuMemoryMB << 20) : 0;
+        BOOL effectiveDormant = (!useGPU && gpuDormant);
+        if (gpuCheckpoint) {
+          kmst_header_t ckptHdr = {0};
+          if (!kmst_peek_header(gpuCheckpoint.fileSystemRepresentation, &ckptHdr)) {
+            fprintf(stderr, "kido-vmm: invalid --gpu-checkpoint %s\n", gpuCheckpoint.UTF8String);
+            return 1;
+          }
+          if (ckptHdr.shm_limit_bytes > 0) {
+            limitBytes = ckptHdr.shm_limit_bytes;
+          }
+          if ((ckptHdr.flags & KMST_HDR_DORMANT) != 0) {
+            effectiveDormant = YES;
+          }
+          if ((ckptHdr.flags & KMST_HDR_HAS_DISPLAY) != 0 && !useDisplay) {
+            useDisplayHeadless = YES;
+          }
+        }
+        if (useDisplay && !useDisplayHeadless) {
           NSApplication *app = [NSApplication sharedApplication];
           [app setActivationPolicy:NSApplicationActivationPolicyRegular];
           id<MTLDevice> dispGPU = MTLCreateSystemDefaultDevice();
@@ -2161,10 +2254,21 @@ int main(int argc, const char **argv) {
                     error.localizedDescription.UTF8String ?: "failed to initialize display");
             return 1;
           }
+        } else if (useDisplayHeadless) {
+          id<MTLDevice> dispGPU = MTLCreateSystemDefaultDevice();
+          gMetalDisplay = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dispGPU
+                                                                     width:displayWidth
+                                                                    height:displayHeight
+                                                               capturePath:displayCapture
+                                                                     error:&error];
+          if (!gMetalDisplay) {
+            fprintf(stderr, "kido-vmm: --display-headless: %s\n",
+                    error.localizedDescription.UTF8String ?: "failed to initialize headless display");
+            return 1;
+          }
         }
-        uint64_t limitBytes = hasGPUMemory ? ((uint64_t)gpuMemoryMB << 20) : 0;
         gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes
-                                                                 dormant:(!useGPU && gpuDormant)
+                                                                 dormant:effectiveDormant
                                                                  profile:gpuProfile
                                                                  display:gMetalDisplay
                                                                tracePath:gpuTrace
@@ -2174,6 +2278,9 @@ int main(int argc, const char **argv) {
           gMetalDisplay = nil;
           fprintf(stderr, "kido-vmm: --gpu: %s\n", error.localizedDescription.UTF8String);
           return 1;
+        }
+        if (gpuCacheDir.length > 0) {
+          [gMetalDevice setCacheDirectory:gpuCacheDir];
         }
         [customDevices addObject:[gMetalDevice makeConfiguration]];
       } else if (useGPU) {
@@ -2269,15 +2376,48 @@ int main(int argc, const char **argv) {
             exit(1);
           }
           logf_("restored, resuming");
-          [vm resumeWithCompletionHandler:^(NSError *rerr) {
-            if (rerr) {
-              logf_("resume after restore failed: %s", rerr.localizedDescription.UTF8String);
-              cleanupRuntime();
-              writeState(VZVirtualMachineStateError);
-              exit(1);
+          void (^resumeRestoredVM)(void) = ^{
+            [vm resumeWithCompletionHandler:^(NSError *rerr) {
+              if (rerr) {
+                logf_("resume after restore failed: %s", rerr.localizedDescription.UTF8String);
+                cleanupRuntime();
+                writeState(VZVirtualMachineStateError);
+                exit(1);
+              }
+              logf_("resumed");
+            }];
+          };
+#if defined(__MAC_27_0)
+          if (@available(macOS 27.0, *)) {
+            if (gMetalDevice && gpuCheckpoint) {
+              NSString *shmPath = gpuShm ?: [[gpuCheckpoint stringByDeletingLastPathComponent]
+                  stringByAppendingPathComponent:@"metal-bar4.shm"];
+              kmst_stats_t *rStats = (kmst_stats_t *)calloc(1, sizeof(*rStats));
+              [gMetalDevice restoreFromStatePath:gpuCheckpoint
+                                         shmPath:shmPath
+                                           stats:rStats
+                                      completion:^(NSError *_Nullable mErr) {
+                                        if (rStats) {
+                                          logf_("metal restore: total=%.2fms state=%lluB lib_hits=%llu pso_hits=%llu",
+                                                (double)rStats->restore_ns / 1e6,
+                                                (unsigned long long)rStats->state_bytes,
+                                                (unsigned long long)rStats->lib_cache_hits,
+                                                (unsigned long long)rStats->pso_cache_hits);
+                                          free(rStats);
+                                        }
+                                        if (mErr) {
+                                          logf_("metal restore failed: %s", mErr.localizedDescription.UTF8String);
+                                          cleanupRuntime();
+                                          writeState(VZVirtualMachineStateError);
+                                          exit(1);
+                                        }
+                                        resumeRestoredVM();
+                                      }];
+              return;
             }
-            logf_("resumed");
-          }];
+          }
+#endif
+          resumeRestoredVM();
         }];
       } else {
         cleanupRuntime();
@@ -2296,7 +2436,7 @@ int main(int argc, const char **argv) {
     }
 #if defined(__MAC_27_0)
     if (@available(macOS 27.0, *)) {
-      if (useDisplay && gMetalDisplay) {
+      if (useDisplay && !useDisplayHeadless && gMetalDisplay) {
         KidoDisplayAppDelegate *appDelegate = [KidoDisplayAppDelegate new];
         appDelegate.vm = vm;
         appDelegate.display = gMetalDisplay;
