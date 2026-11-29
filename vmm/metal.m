@@ -21,6 +21,15 @@
 @implementation KidoMetalPendingElem
 @end
 
+@implementation KidoMetalCompletionPage
+- (void)dealloc {
+  if (_hostPtr && !_quarantined) {
+    munmap(_hostPtr, (size_t)_len);
+    _hostPtr = NULL;
+  }
+}
+@end
+
 @implementation KidoMetalClientState
 - (instancetype)init {
   self = [super init];
@@ -42,11 +51,13 @@
   self = [super init];
   if (self) {
     _queue = queue;
-    _pendingSeqs = [NSMutableSet set];
+    _completionLock = OS_UNFAIR_LOCK_INIT;
     _errors = [NSMutableDictionary dictionary];
     _waiters = [NSMutableArray array];
     _commitWaiters = [NSMutableSet set];
     memset(timings, 0, sizeof(timings));
+    memset(_fastDoneBits, 0, sizeof(_fastDoneBits));
+    memset(_devDoneBits, 0, sizeof(_devDoneBits));
   }
   return self;
 }
@@ -182,7 +193,7 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
 static uint32_t featureFlagsForGPU(id<MTLDevice> _Nullable gpu) {
   uint32_t f = KMTL_FEAT_MULTI_DEVICE;
   if (!gpu) return f;
-  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS;
+  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE;
   if (gpu.hasUnifiedMemory) f |= KMTL_FEAT_UNIFIED_MEMORY;
   if ([gpu supportsFamily:MTLGPUFamilyApple7]) f |= KMTL_FEAT_SIMDGROUP_MATRIX;
   if ([gpu supportsFamily:MTLGPUFamilyApple9] || [gpu supportsFamily:MTLGPUFamilyMetal3]) f |= KMTL_FEAT_BFLOAT16;
@@ -381,6 +392,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   _pendingElems = [NSMutableSet set];
   _buffers = [NSMutableDictionary dictionary];
   _drainingBuffers = [NSMutableSet set];
+  _drainingCompPages = [NSMutableSet set];
   _libraries = [NSMutableDictionary dictionary];
   _functions = [NSMutableDictionary dictionary];
   _pipelines = [NSMutableDictionary dictionary];
@@ -729,6 +741,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     KidoMetalClientState *cs = self.clients[cid];
     if (cs.slotId == slotId && cs.slotGeneration == gen) {
       cs.removed = YES;
+      cs.slotGpu = nil;
       [affectedClients addObject:cid];
     }
   }
@@ -739,9 +752,9 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   for (NSNumber *qk in self.queues) {
     KidoMetalObjEntry *qe = self.queues[qk];
     if ([cidSet containsObject:@(qe.clientId)]) {
-      [self failQueueWaiters:(KidoMetalQueueState *)qe.obj
-                      status:KMTL_ERR_DEV_REMOVED
-                     message:@"GPU device removed"];
+      KidoMetalQueueState *qs = (KidoMetalQueueState *)qe.obj;
+      [self releaseQueueCompletionSlot:qs errorStatus:KMTL_ERR_DEV_REMOVED];
+      [self failQueueWaiters:qs status:KMTL_ERR_DEV_REMOVED message:@"GPU device removed"];
       [dropQueues addObject:qk];
     }
   }
@@ -981,6 +994,90 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   }
 }
 
+- (void)signalCompPageReleaseGroups:(KidoMetalCompletionPage *)page {
+  if (page.releaseGroups.count == 0) return;
+  NSArray<dispatch_group_t> *groups = [page.releaseGroups copy];
+  [page.releaseGroups removeAllObjects];
+  for (dispatch_group_t g in groups) {
+    dispatch_group_leave(g);
+  }
+}
+
+- (void)attachReleaseGroup:(dispatch_group_t _Nullable)group toCompletionPage:(KidoMetalCompletionPage *)page {
+  if (!group || !page || page.quarantined) return;
+  if (!page.releaseGroups) page.releaseGroups = [NSMutableArray array];
+  dispatch_group_enter(group);
+  [page.releaseGroups addObject:group];
+}
+
+- (void)maybeReleaseCompletionPage:(KidoMetalCompletionPage *)page {
+  if (!page || !page.destroyed) return;
+  if (page.quarantined) {
+    [self.drainingCompPages removeObject:page];
+    [self signalCompPageReleaseGroups:page];
+    return;
+  }
+  if (page.unmapping) {
+    [self.drainingCompPages addObject:page];
+    return;
+  }
+  page.unmapping = YES;
+  [self.drainingCompPages addObject:page];
+  uint64_t off = page->_shmOffset;
+  uint64_t len = page->_len;
+  VZVirtioSharedMemoryRegion *shm = self.shmRegion;
+  if (shm && !self.vmStopped) {
+    /* Strong ARC capture of page ensures munmap in dealloc runs strictly AFTER VZ unmap finishes. */
+    [shm unmapMemoryAtOffset:off
+                        size:len
+           completionHandler:^(NSError *_Nullable err) {
+             [self.drainingCompPages removeObject:page];
+             if (err) {
+               page.quarantined = YES;
+               kido_vmm_logf("virtio-metal: completion page unmap failed at 0x%llx (%llu B): %s",
+                             (unsigned long long)off, (unsigned long long)len,
+                             err.localizedDescription.UTF8String);
+               [self signalCompPageReleaseGroups:page];
+               return;
+             }
+             if (self.usedBytes >= len) self.usedBytes -= len;
+             else self.usedBytes = 0;
+             kmtl_shm_free(&self->_shmAlloc, off, len);
+             [self signalCompPageReleaseGroups:page];
+           }];
+  } else {
+    [self.drainingCompPages removeObject:page];
+    if (self.usedBytes >= len) self.usedBytes -= len;
+    else self.usedBytes = 0;
+    kmtl_shm_free(&self->_shmAlloc, off, len);
+    [self signalCompPageReleaseGroups:page];
+  }
+}
+
+- (void)releaseQueueCompletionSlot:(KidoMetalQueueState *)qs errorStatus:(int32_t)errStatus {
+  if (!qs) return;
+  os_unfair_lock_lock(&qs->_completionLock);
+  struct kmtl_queue_completion *cslot = qs->_compSlot;
+  if (cslot) {
+    if (errStatus != KMTL_OK) {
+      __atomic_store_n(&cslot->last_error, errStatus, __ATOMIC_RELAXED);
+    }
+    uint32_t nextGen = qs.compGeneration + 1u;
+    if (nextGen == 0) nextGen = 1u;
+    __atomic_store_n(&cslot->generation, nextGen, __ATOMIC_RELEASE);
+    qs->_compSlot = NULL;
+  }
+  os_unfair_lock_unlock(&qs->_completionLock);
+
+  KidoMetalCompletionPage *page = qs.compPage;
+  uint32_t slotIdx = qs.compSlotIndex;
+  if (page && slotIdx >= 1u && slotIdx <= KMTL_MAX_COMPLETION_SLOTS) {
+    page->_usedMask &= ~(1ULL << (slotIdx - 1u));
+  }
+  qs.compSlotIndex = 0;
+  qs.compPage = nil;
+}
+
 - (void)failQueueWaiters:(KidoMetalQueueState *)qs status:(int32_t)status message:(NSString *)msg {
   if (!qs) return;
   if (qs.waiters.count > 0) {
@@ -1042,6 +1139,14 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 - (void)closeClient:(uint32_t)clientId group:(dispatch_group_t _Nullable)group {
   KidoMetalClientState *cs = self.clients[@(clientId)];
   [self.clients removeObjectForKey:@(clientId)];
+  kmtl_gfx_unregister_client(&self->_gfx, clientId);
+  if (cs && cs.pendingCompElems.count > 0) {
+    NSArray<KidoMetalPendingElem *> *pendingComp = [cs.pendingCompElems copy];
+    [cs.pendingCompElems removeAllObjects];
+    for (KidoMetalPendingElem *pe in pendingComp) {
+      [self failPendingElem:pe status:KMTL_ERR_IO message:@"client closed"];
+    }
+  }
   if (cs && group && cs.pendingMapsGroup &&
       dispatch_group_wait(cs.pendingMapsGroup, DISPATCH_TIME_NOW) != 0) {
     dispatch_group_enter(group);
@@ -1054,11 +1159,28 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   for (NSNumber *k in self.queues) {
     KidoMetalObjEntry *e = self.queues[k];
     if (e.clientId == clientId) {
-      [self failQueueWaiters:(KidoMetalQueueState *)e.obj status:KMTL_ERR_IO message:@"client closed"];
+      KidoMetalQueueState *qs = (KidoMetalQueueState *)e.obj;
+      [self releaseQueueCompletionSlot:qs errorStatus:KMTL_ERR_IO];
+      [self failQueueWaiters:qs status:KMTL_ERR_IO message:@"client closed"];
       [dropQueues addObject:k];
     }
   }
   [self.queues removeObjectsForKeys:dropQueues];
+
+  if (group) {
+    for (KidoMetalCompletionPage *dp in [self.drainingCompPages allObjects]) {
+      if (dp.clientId == clientId) {
+        [self attachReleaseGroup:group toCompletionPage:dp];
+      }
+    }
+  }
+  if (cs && cs.compPage) {
+    KidoMetalCompletionPage *cp = cs.compPage;
+    cs.compPage = nil;
+    cp.destroyed = YES;
+    [self attachReleaseGroup:group toCompletionPage:cp];
+    [self maybeReleaseCompletionPage:cp];
+  }
 
   NSArray<NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *> *tables =
       @[ self.pipelines, self.functions, self.libraries ];
@@ -1101,13 +1223,27 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   self.vmStopped = YES;
   self.deviceGeneration++;
   [self failAllPendingElemsWithStatus:KMTL_ERR_IO message:@"device stopped" returnToQueue:NO];
-  [self.clients removeAllObjects];
   for (NSNumber *k in self.queues) {
     KidoMetalQueueState *qs = (KidoMetalQueueState *)self.queues[k].obj;
+    [self releaseQueueCompletionSlot:qs errorStatus:KMTL_ERR_IO];
     [qs.waiters removeAllObjects];
     [qs.commitWaiters removeAllObjects];
   }
   [self.queues removeAllObjects];
+  for (NSNumber *cid in self.clients) {
+    KidoMetalClientState *cs = self.clients[cid];
+    if (cs.compPage) {
+      cs.compPage.destroyed = YES;
+      [self signalCompPageReleaseGroups:cs.compPage];
+      cs.compPage = nil;
+    }
+  }
+  for (KidoMetalCompletionPage *dp in [self.drainingCompPages allObjects]) {
+    dp.destroyed = YES;
+    [self signalCompPageReleaseGroups:dp];
+  }
+  [self.drainingCompPages removeAllObjects];
+  [self.clients removeAllObjects];
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
@@ -1198,7 +1334,9 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     [self closeClient:cid.unsignedIntValue];
   }
   for (NSNumber *k in self.queues) {
-    [self failQueueWaiters:(KidoMetalQueueState *)self.queues[k].obj status:KMTL_ERR_IO message:@"device reset"];
+    KidoMetalQueueState *qs = (KidoMetalQueueState *)self.queues[k].obj;
+    [self releaseQueueCompletionSlot:qs errorStatus:KMTL_ERR_IO];
+    [self failQueueWaiters:qs status:KMTL_ERR_IO message:@"device reset"];
   }
   [self.queues removeAllObjects];
   [self.pipelines removeAllObjects];
@@ -1341,13 +1479,21 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     cs.clientId = req.client_id;
     cs.slotId = hs->slot_id;
     cs.slotGeneration = hs->generation;
+    cs.allowGraphics = ((hs->effective_features & KMTL_FEAT_GRAPHICS) != 0);
+    cs.slotGpu = self.slotGPUs[@(hs->slot_id)] ?: _gpu;
     cs.sessionToken = self.nextSessionToken++;
     self.clients[@(req.client_id)] = cs;
+    kmtl_gfx_register_client(&self->_gfx, req.client_id, cs);
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.arg0 = hs->slot_id;
     resp.arg1 = hs->generation;
     replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+
+  case KMTL_OP_GET_COMPLETION_PAGE: {
+    [self handleGetCompletionPage:req element:elem];
     return;
   }
 
@@ -1373,7 +1519,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   }
 
   default: {
-    KidoMetalClientState *cs = self.clients[@(req.client_id)];
+    kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.fast_clients, req.client_id);
+    KidoMetalClientState *cs = (ce && ce->obj) ? (__bridge KidoMetalClientState *)ce->obj : nil;
     if (cs && cs.removed) {
       replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device removed");
       return;
@@ -1458,6 +1605,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       return;
     }
     [self.pipelines removeObjectForKey:@(req.handle)];
+    kmtl_gfx_unregister_pipeline(&self->_gfx, req.handle);
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     replyElemNow(elem, resp, NULL, 0);
@@ -1474,7 +1622,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device removed");
       return;
     }
-    id<MTLDevice> dev = self.slotGPUs[@(cs.slotId)] ?: _gpu;
+    id<MTLDevice> dev = cs.slotGpu ?: self.slotGPUs[@(cs.slotId)] ?: _gpu;
     if (!dev) {
       replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
       return;
@@ -1489,17 +1637,50 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       return;
     }
     uint64_t h = self.nextHandle++;
+    KidoMetalQueueState *qs = [[KidoMetalQueueState alloc] initWithQueue:q];
+    uint32_t compSlotIdx = 0;
+    uint32_t compGen = 0;
+    KidoMetalCompletionPage *cp = cs.compPage;
+    if (cp && !cp.destroyed && cp->_hostPtr && cp->_slotCount > 0) {
+      uint64_t freeMask = ~cp->_usedMask;
+      if (freeMask != 0) {
+        uint32_t idx = (uint32_t)__builtin_ctzll(freeMask);
+        if (idx < cp->_slotCount && idx < KMTL_MAX_COMPLETION_SLOTS) {
+          cp->_usedMask |= (1ULL << idx);
+          uint32_t gen = ++cp->_slotGen[idx];
+          if (gen == 0) gen = ++cp->_slotGen[idx];
+          struct kmtl_queue_completion *cslot = (struct kmtl_queue_completion *)cp->_hostPtr + idx;
+          __atomic_store_n(&cslot->generation, 0u, __ATOMIC_RELEASE);
+          __atomic_store_n(&cslot->completed_seq, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->scheduled_seq, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->last_error, KMTL_OK, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->gpu_start_ns, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->gpu_end_ns, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->error_seq, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->generation, gen, __ATOMIC_RELEASE);
+          qs.compPage = cp;
+          qs.compSlotIndex = idx + 1u;
+          qs.compGeneration = gen;
+          qs->_compSlot = cslot;
+          compSlotIdx = idx + 1u;
+          compGen = gen;
+        }
+      }
+    }
     KidoMetalObjEntry *entry = [KidoMetalObjEntry new];
     entry.handle = h;
     entry.clientId = req.client_id;
-    entry.obj = [[KidoMetalQueueState alloc] initWithQueue:q];
+    entry.obj = qs;
     self.queues[@(h)] = entry;
+    kmtl_gfx_register_queue(&self->_gfx, h, req.client_id, qs);
     if (_tracer) {
       kmtl_tracer_register_queue(_tracer, h);
     }
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.handle = h;
+    resp.arg0 = (uint64_t)compSlotIdx;
+    resp.arg1 = (uint64_t)compGen;
     replyElemNow(elem, resp, NULL, 0);
     return;
   }
@@ -1510,8 +1691,11 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown queue handle");
       return;
     }
-    [self failQueueWaiters:(KidoMetalQueueState *)e.obj status:KMTL_ERR_IO message:@"queue destroyed"];
+    KidoMetalQueueState *qs = (KidoMetalQueueState *)e.obj;
+    [self releaseQueueCompletionSlot:qs errorStatus:KMTL_ERR_IO];
+    [self failQueueWaiters:qs status:KMTL_ERR_IO message:@"queue destroyed"];
     [self.queues removeObjectForKey:@(req.handle)];
+    kmtl_gfx_unregister_queue(&self->_gfx, req.handle);
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     replyElemNow(elem, resp, NULL, 0);
@@ -1533,6 +1717,135 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     replyErrorNow(elem, KMTL_ERR_UNSUPP, @"unsupported opcode");
     return;
   }
+}
+
+#pragma mark - Per-Client Read-Only BAR4 Completion Page
+
+- (void)handleGetCompletionPage:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  if (!cs) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"unknown client");
+    return;
+  }
+  if (cs.removed) {
+    replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device removed");
+    return;
+  }
+  if (!self.shmRegion) {
+    replyErrorNow(elem, KMTL_ERR_UNSUPP, @"shared memory region unavailable");
+    return;
+  }
+  if (cs.compPage && !cs.compPage.destroyed) {
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = cs.compPage->_slotCount;
+    resp.arg0 = cs.compPage->_shmOffset;
+    resp.arg1 = cs.compPage->_len;
+    replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+
+  uint64_t sessionToken = cs.sessionToken;
+  KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:req.client_id sessionToken:sessionToken];
+  if (!cs.pendingCompElems) cs.pendingCompElems = [NSMutableArray array];
+  [cs.pendingCompElems addObject:pe];
+  if (cs.compPageMapping) {
+    return;
+  }
+
+  uint64_t len = (uint64_t)_hostPageSize;
+  uint32_t maxByLen = (uint32_t)(len / sizeof(struct kmtl_queue_completion));
+  uint32_t slotCount = maxByLen < KMTL_MAX_COMPLETION_SLOTS ? maxByLen : KMTL_MAX_COMPLETION_SLOTS;
+  if (len == 0 || slotCount == 0 || self.usedBytes > _memoryLimitBytes - len) {
+    NSArray<KidoMetalPendingElem *> *waiters = [cs.pendingCompElems copy];
+    [cs.pendingCompElems removeAllObjects];
+    for (KidoMetalPendingElem *w in waiters) {
+      [self failPendingElem:w status:KMTL_ERR_NOMEM message:@"GPU memory quota exhausted"];
+    }
+    return;
+  }
+
+  uint64_t shmOffset = 0;
+  if (!kmtl_shm_alloc(&_shmAlloc, len, &shmOffset)) {
+    NSArray<KidoMetalPendingElem *> *waiters = [cs.pendingCompElems copy];
+    [cs.pendingCompElems removeAllObjects];
+    for (KidoMetalPendingElem *w in waiters) {
+      [self failPendingElem:w status:KMTL_ERR_NOSPC message:@"GPU shared memory aperture full"];
+    }
+    return;
+  }
+
+  void *ptr = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (ptr == MAP_FAILED) {
+    kmtl_shm_free(&_shmAlloc, shmOffset, len);
+    NSArray<KidoMetalPendingElem *> *waiters = [cs.pendingCompElems copy];
+    [cs.pendingCompElems removeAllObjects];
+    for (KidoMetalPendingElem *w in waiters) {
+      [self failPendingElem:w status:KMTL_ERR_NOMEM message:@"completion page mmap failed"];
+    }
+    return;
+  }
+
+  self.usedBytes += len;
+  cs.compPageMapping = YES;
+  dispatch_group_t mapsGroup = cs.pendingMapsGroup;
+  dispatch_group_enter(mapsGroup);
+  uint64_t gen = self.deviceGeneration;
+  uint32_t cid = req.client_id;
+
+  [self.shmRegion mapMemory:ptr
+                   atOffset:shmOffset
+                       size:len
+          completionHandler:^(NSError *_Nullable mapErr) {
+            cs.compPageMapping = NO;
+            NSArray<KidoMetalPendingElem *> *waiters = [cs.pendingCompElems copy];
+            [cs.pendingCompElems removeAllObjects];
+            BOOL sessionOk = [self isSessionValid:cid token:sessionToken generation:gen] && !cs.removed;
+            if (mapErr || !sessionOk) {
+              if (!mapErr && self.shmRegion && !self.vmStopped) {
+                [self.shmRegion unmapMemoryAtOffset:shmOffset
+                                               size:len
+                                  completionHandler:^(NSError *_Nullable uerr) {
+                                    if (!uerr) {
+                                      munmap(ptr, (size_t)len);
+                                      if (self.usedBytes >= len) self.usedBytes -= len;
+                                      else self.usedBytes = 0;
+                                      kmtl_shm_free(&self->_shmAlloc, shmOffset, len);
+                                    }
+                                    dispatch_group_leave(mapsGroup);
+                                  }];
+              } else {
+                munmap(ptr, (size_t)len);
+                if (self.usedBytes >= len) self.usedBytes -= len;
+                else self.usedBytes = 0;
+                kmtl_shm_free(&self->_shmAlloc, shmOffset, len);
+                dispatch_group_leave(mapsGroup);
+              }
+              NSString *msg = mapErr ? mapErr.localizedDescription : @"client closed during completion map";
+              for (KidoMetalPendingElem *w in waiters) {
+                [self failPendingElem:w status:KMTL_ERR_IO message:msg];
+              }
+              return;
+            }
+
+            KidoMetalCompletionPage *page = [KidoMetalCompletionPage new];
+            page.clientId = cid;
+            page->_hostPtr = ptr;
+            page->_shmOffset = shmOffset;
+            page->_len = len;
+            page->_slotCount = slotCount;
+            cs.compPage = page;
+            dispatch_group_leave(mapsGroup);
+
+            struct kmtl_resp_hdr resp = {0};
+            resp.status = KMTL_OK;
+            resp.handle = slotCount;
+            resp.arg0 = shmOffset;
+            resp.arg1 = len;
+            for (KidoMetalPendingElem *w in waiters) {
+              [self completePendingElem:w resp:resp extra:NULL extraLen:0];
+            }
+          }];
 }
 
 #pragma mark - Buffer Allocation (Zero-Copy Unified Memory)
@@ -2190,6 +2503,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                                                                true, NULL);
                                   }
                                   self.pipelines[@(h)] = entry;
+                                  kmtl_gfx_register_pipeline(&self->_gfx, h, cid, entry, pso);
 
                                   struct kmtl_resp_hdr resp = {0};
                                   resp.status = KMTL_OK;
@@ -2237,9 +2551,12 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 }
 
 - (void)handleCommitCommandBuffer:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
-  KidoMetalClientState *cs = self.clients[@(req.client_id)];
-  KidoMetalObjEntry *qEntry = self.queues[@(req.handle)];
-  if (!cs || !qEntry || qEntry.clientId != req.client_id) {
+  kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.fast_clients, req.client_id);
+  kmtl_handle_entry_t *qe = kmtl_ht_find(&self->_gfx.fast_queues, req.handle);
+  KidoMetalClientState *cs = (ce && ce->obj) ? (__bridge KidoMetalClientState *)ce->obj : nil;
+  KidoMetalQueueState *qs =
+      (qe && qe->client_id == req.client_id && qe->obj) ? (__bridge KidoMetalQueueState *)qe->obj : nil;
+  if (!cs || !qs) {
     replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown queue handle");
     return;
   }
@@ -2247,8 +2564,8 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     replyErrorNow(elem, KMTL_ERR_INVAL, @"unsupported commit flags");
     return;
   }
-  KidoMetalQueueState *qs = (KidoMetalQueueState *)qEntry.obj;
-  if (qs.pendingSeqs.count >= KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE ||
+  if (qs->_inFlightCount >= KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE ||
+      (qs.submittedSeq - qs.completedSeq) >= KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE ||
       self.globalInFlightCmds >= KMTL_MAX_GLOBAL_INFLIGHT_CMDS) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many in-flight command buffers");
     return;
@@ -2259,13 +2576,28 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     return;
   }
   NSError *err = nil;
-  NSData *stream = avail > 0 ? [elem readBytesWithExactLength:avail error:&err] : [NSData data];
-  if (!stream) {
-    replyErrorNow(elem, KMTL_ERR_IO, err.localizedDescription);
-    return;
+  uint8_t stackStream[4096];
+  NSData *heapStream = nil;
+  const uint8_t *bytes = NULL;
+  size_t len = (size_t)avail;
+  if (avail > 0) {
+    if (avail <= sizeof(stackStream)) {
+      if (![elem readBytesIntoBuffer:stackStream exactLength:avail error:&err]) {
+        replyErrorNow(elem, KMTL_ERR_IO, err.localizedDescription);
+        return;
+      }
+      bytes = stackStream;
+    } else {
+      heapStream = [elem readBytesWithExactLength:avail error:&err];
+      if (!heapStream) {
+        replyErrorNow(elem, KMTL_ERR_IO, err.localizedDescription);
+        return;
+      }
+      bytes = (const uint8_t *)heapStream.bytes;
+    }
   }
 
-  id<MTLDevice> dev = self.slotGPUs[@(cs.slotId)] ?: _gpu;
+  id<MTLDevice> dev = cs.slotGpu ?: _gpu;
   if (!dev) {
     replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
     return;
@@ -2290,11 +2622,8 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   NSString *currentPSOName = nil;
   uint64_t currentPSOHandle = 0;
 
-  const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&_hotplug, cs.slotId);
-  BOOL allowGraphics = (hs != NULL && (hs->effective_features & KMTL_FEAT_GRAPHICS) != 0);
+  BOOL allowGraphics = cs.allowGraphics;
 
-  const uint8_t *bytes = stream.bytes;
-  size_t len = stream.length;
   size_t pos = 0;
   BOOL bad = NO;
   int32_t badStatus = KMTL_ERR_INVAL;
@@ -2385,14 +2714,15 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
           }
           struct kmtl_cmd_set_pipeline c;
           memcpy(&c, rec, sizeof(c));
-          KidoMetalObjEntry *pe = self.pipelines[@(c.pso_handle)];
-          if (!pe || pe.clientId != req.client_id) {
+          kmtl_handle_entry_t *pe = kmtl_ht_find(&self->_gfx.fast_pipelines, c.pso_handle);
+          if (!pe || pe->client_id != req.client_id || !pe->aux1) {
             bad = YES;
             break;
           }
-          currentPSO = (id<MTLComputePipelineState>)pe.obj;
-          if (traceCB) {
-            currentPSOName = pe.debugName;
+          currentPSO = (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)pe->aux1;
+          if (traceCB && pe->obj) {
+            KidoMetalObjEntry *oe = (__bridge KidoMetalObjEntry *)pe->obj;
+            currentPSOName = oe.debugName;
             currentPSOHandle = c.pso_handle;
           }
           [compEnc setComputePipelineState:currentPSO];
@@ -2734,31 +3064,53 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   }
 
   // Pin every unique referenced buffer across GPU execution to prevent use-after-unmap.
+  // Fast inline capture for <= 4 buffers avoids NSMutableArray allocation on every commit.
+  KidoMetalBufferSlot *pin0 = nil;
+  KidoMetalBufferSlot *pin1 = nil;
+  KidoMetalBufferSlot *pin2 = nil;
+  KidoMetalBufferSlot *pin3 = nil;
   NSMutableArray<KidoMetalBufferSlot *> *pinnedBuffers = nil;
   size_t totalPinned = pinList.stack_count + pinnedOverflow.count;
   if (totalPinned > 0) {
-    pinnedBuffers = [NSMutableArray arrayWithCapacity:totalPinned];
-    for (size_t i = 0; i < pinList.stack_count; i++) {
-      KidoMetalBufferSlot *slot = pinList.stack[i];
-      slot.inFlightRefs++;
-      [pinnedBuffers addObject:slot];
-    }
-    for (KidoMetalBufferSlot *slot in pinnedOverflow) {
-      slot.inFlightRefs++;
-      [pinnedBuffers addObject:slot];
+    if (pinList.stack_count <= 4 && !pinnedOverflow) {
+      for (size_t i = 0; i < pinList.stack_count; i++) {
+        KidoMetalBufferSlot *slot = pinList.stack[i];
+        slot.inFlightRefs++;
+        switch (i) {
+        case 0: pin0 = slot; break;
+        case 1: pin1 = slot; break;
+        case 2: pin2 = slot; break;
+        case 3: pin3 = slot; break;
+        }
+      }
+    } else {
+      pinnedBuffers = [NSMutableArray arrayWithCapacity:totalPinned];
+      for (size_t i = 0; i < pinList.stack_count; i++) {
+        KidoMetalBufferSlot *slot = pinList.stack[i];
+        slot.inFlightRefs++;
+        [pinnedBuffers addObject:slot];
+      }
+      for (KidoMetalBufferSlot *slot in pinnedOverflow) {
+        slot.inFlightRefs++;
+        [pinnedBuffers addObject:slot];
+      }
     }
   }
   self.globalInFlightCmds++;
   dispatch_group_enter(_inFlightGroup);
 
   uint64_t seq = ++qs.submittedSeq;
+  qs->_inFlightCount++;
+  os_unfair_lock_lock(&qs->_completionLock);
+  qs->_fastSubmittedSeq = seq;
+  os_unfair_lock_unlock(&qs->_completionLock);
+
   if (traceCB) {
     traceCB->cb_seq = seq;
     traceCB->queue_id = req.handle;
     traceCB->client_id = req.client_id;
     traceCB->host_submit_ns = kmtl_trace_now_ns();
   }
-  [qs.pendingSeqs addObject:@(seq)];
   BOOL syncCompleted = (req.arg0 & KMTL_COMMIT_WAIT_COMPLETED) != 0;
   BOOL syncScheduled = !syncCompleted && ((req.arg0 & KMTL_COMMIT_WAIT_SCHEDULED) != 0);
   KidoMetalPendingElem *syncPE = nil;
@@ -2767,9 +3119,22 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     [qs.commitWaiters addObject:syncPE];
   }
 
+  /* Strong ARC capture keeps completion page backing mapped until Metal handlers finish. */
+  KidoMetalCompletionPage *compPage = qs.compPage;
+
   if (syncScheduled && syncPE) {
     [cb addScheduledHandler:^(id<MTLCommandBuffer> sched) {
       (void)sched;
+      os_unfair_lock_lock(&qs->_completionLock);
+      struct kmtl_queue_completion *cslot = qs->_compSlot;
+      if (cslot) {
+        uint64_t cur = __atomic_load_n(&cslot->scheduled_seq, __ATOMIC_RELAXED);
+        if (seq > cur) {
+          __atomic_store_n(&cslot->scheduled_seq, seq, __ATOMIC_RELEASE);
+        }
+      }
+      os_unfair_lock_unlock(&qs->_completionLock);
+      (void)compPage;
       dispatch_async(self.deviceQueue, ^{
         [qs.commitWaiters removeObject:syncPE];
         struct kmtl_resp_hdr resp = {0};
@@ -2782,22 +3147,76 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 
   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
     uint64_t hostDoneNs = traceCB ? kmtl_trace_now_ns() : 0;
+    uint64_t startNs = secondsToNsSafe(done.GPUStartTime);
+    uint64_t endNs = secondsToNsSafe(done.GPUEndTime);
+    BOOL ok = (done.status == MTLCommandBufferStatusCompleted);
+
+    /*
+     * Immediately advance the lockless BAR4 completion slot directly on Metal's callback
+     * thread BEFORE dispatching onto self.deviceQueue so spinning guests wake up in ~100-300 ns.
+     */
+    os_unfair_lock_lock(&qs->_completionLock);
+    qs->_fastDoneBits[(seq >> 6) & 3u] |= (1ULL << (seq & 63u));
+    if (!ok) {
+      if (qs->_fastErrorSeq == 0 || seq < qs->_fastErrorSeq) {
+        qs->_fastErrorSeq = seq;
+      }
+    }
+    while (qs->_fastCompletedSeq < qs->_fastSubmittedSeq) {
+      uint64_t nextSeq = qs->_fastCompletedSeq + 1ULL;
+      uint64_t bit = 1ULL << (nextSeq & 63u);
+      if ((qs->_fastDoneBits[(nextSeq >> 6) & 3u] & bit) == 0) break;
+      qs->_fastDoneBits[(nextSeq >> 6) & 3u] &= ~bit;
+      qs->_fastCompletedSeq = nextSeq;
+    }
+    struct kmtl_queue_completion *cslot = qs->_compSlot;
+    if (cslot) {
+      if (!ok) {
+        __atomic_store_n(&cslot->error_seq, qs->_fastErrorSeq, __ATOMIC_RELAXED);
+        __atomic_store_n(&cslot->last_error, KMTL_ERR_GPU, __ATOMIC_RELAXED);
+      }
+      __atomic_store_n(&cslot->gpu_start_ns, startNs, __ATOMIC_RELAXED);
+      __atomic_store_n(&cslot->gpu_end_ns, endNs, __ATOMIC_RELAXED);
+      uint64_t curSched = __atomic_load_n(&cslot->scheduled_seq, __ATOMIC_RELAXED);
+      if (qs->_fastCompletedSeq > curSched) {
+        __atomic_store_n(&cslot->scheduled_seq, qs->_fastCompletedSeq, __ATOMIC_RELAXED);
+      }
+      __atomic_store_n(&cslot->completed_seq, qs->_fastCompletedSeq, __ATOMIC_RELEASE);
+    }
+    os_unfair_lock_unlock(&qs->_completionLock);
+    (void)compPage;
+
     dispatch_async(self.deviceQueue, ^{
-      for (KidoMetalBufferSlot *slot in pinnedBuffers) {
-        if (slot.inFlightRefs > 0) slot.inFlightRefs--;
-        [self maybeReleaseBufferSlot:slot];
+      if (pin0) {
+        if (pin0.inFlightRefs > 0) pin0.inFlightRefs--;
+        [self maybeReleaseBufferSlot:pin0];
+      }
+      if (pin1) {
+        if (pin1.inFlightRefs > 0) pin1.inFlightRefs--;
+        [self maybeReleaseBufferSlot:pin1];
+      }
+      if (pin2) {
+        if (pin2.inFlightRefs > 0) pin2.inFlightRefs--;
+        [self maybeReleaseBufferSlot:pin2];
+      }
+      if (pin3) {
+        if (pin3.inFlightRefs > 0) pin3.inFlightRefs--;
+        [self maybeReleaseBufferSlot:pin3];
+      }
+      if (pinnedBuffers) {
+        for (KidoMetalBufferSlot *slot in pinnedBuffers) {
+          if (slot.inFlightRefs > 0) slot.inFlightRefs--;
+          [self maybeReleaseBufferSlot:slot];
+        }
       }
       if (self.globalInFlightCmds > 0) self.globalInFlightCmds--;
 
-      uint64_t startNs = secondsToNsSafe(done.GPUStartTime);
-      uint64_t endNs = secondsToNsSafe(done.GPUEndTime);
       qs->timings[seq & 63u].seq = seq;
       qs->timings[seq & 63u].gpuStartNs = startNs;
       qs->timings[seq & 63u].gpuEndNs = endNs;
       qs.lastGpuStartNs = startNs;
       qs.lastGpuEndNs = endNs;
 
-      BOOL ok = (done.status == MTLCommandBufferStatusCompleted);
       NSString *errMsg = ok ? nil : (done.error.localizedDescription ?: @"GPU command buffer failed");
       if (traceCB) {
         traceCB->host_complete_ns = hostDoneNs;
@@ -2818,9 +3237,14 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         [self recordQueueError:qs seq:seq message:errMsg];
       }
 
-      [qs.pendingSeqs removeObject:@(seq)];
-      while (qs.completedSeq < qs.submittedSeq && ![qs.pendingSeqs containsObject:@(qs.completedSeq + 1)]) {
-        qs.completedSeq++;
+      if (qs->_inFlightCount > 0) qs->_inFlightCount--;
+      qs->_devDoneBits[(seq >> 6) & 3u] |= (1ULL << (seq & 63u));
+      while (qs.completedSeq < qs.submittedSeq) {
+        uint64_t nextSeq = qs.completedSeq + 1ULL;
+        uint64_t bit = 1ULL << (nextSeq & 63u);
+        if ((qs->_devDoneBits[(nextSeq >> 6) & 3u] & bit) == 0) break;
+        qs->_devDoneBits[(nextSeq >> 6) & 3u] &= ~bit;
+        qs.completedSeq = nextSeq;
       }
 
       if (syncCompleted && syncPE) {
@@ -2856,24 +3280,31 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
       dispatch_group_leave(self.inFlightGroup);
     });
   }];
-  [cb commit];
 
+  /*
+   * For async commits, reply immediately before [cb commit] so the spinning guest overlaps
+   * its kext return with the host Metal IOKit submission. self.deviceQueue is serial, so no
+   * subsequent guest RPC can run on this device until [cb commit] finishes and returns.
+   */
   if (!syncCompleted && !syncScheduled) {
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.arg0 = seq;
     replyElemNow(elem, resp, NULL, 0);
   }
+  [cb commit];
 }
 
 - (void)handleWaitQueue:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
-  KidoMetalClientState *cs = self.clients[@(req.client_id)];
-  KidoMetalObjEntry *qEntry = self.queues[@(req.handle)];
-  if (!cs || !qEntry || qEntry.clientId != req.client_id) {
+  kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.fast_clients, req.client_id);
+  kmtl_handle_entry_t *qe = kmtl_ht_find(&self->_gfx.fast_queues, req.handle);
+  KidoMetalClientState *cs = (ce && ce->obj) ? (__bridge KidoMetalClientState *)ce->obj : nil;
+  KidoMetalQueueState *qs =
+      (qe && qe->client_id == req.client_id && qe->obj) ? (__bridge KidoMetalQueueState *)qe->obj : nil;
+  if (!cs || !qs) {
     replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown queue handle");
     return;
   }
-  KidoMetalQueueState *qs = (KidoMetalQueueState *)qEntry.obj;
   uint64_t targetSeq = req.arg0 == 0 ? qs.submittedSeq : req.arg0;
   if (targetSeq == 0) {
     struct kmtl_resp_hdr resp = {0};
@@ -2886,9 +3317,41 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     return;
   }
   if (targetSeq <= qs.completedSeq) {
+    if (qs.errors.count == 0) {
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      kmtl_seq_timing_t t = qs->timings[targetSeq & 63u];
+      if (t.seq == targetSeq) {
+        resp.arg0 = t.gpuStartNs;
+        resp.arg1 = t.gpuEndNs;
+      } else {
+        resp.arg0 = qs.lastGpuStartNs;
+        resp.arg1 = qs.lastGpuEndNs;
+      }
+      replyElemNow(elem, resp, NULL, 0);
+      return;
+    }
     KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:req.client_id sessionToken:cs.sessionToken];
     [self replyQueueWaiterPending:pe queue:qs targetSeq:targetSeq];
     return;
+  }
+  /* Also check lockless completion state in case Metal finished before deviceQueue drained. */
+  if (qs.errors.count == 0) {
+    os_unfair_lock_lock(&qs->_completionLock);
+    uint64_t fastComp = qs->_fastCompletedSeq;
+    uint64_t fastErr = qs->_fastErrorSeq;
+    struct kmtl_queue_completion *cslot = qs->_compSlot;
+    uint64_t g0 = cslot ? __atomic_load_n(&cslot->gpu_start_ns, __ATOMIC_RELAXED) : qs.lastGpuStartNs;
+    uint64_t g1 = cslot ? __atomic_load_n(&cslot->gpu_end_ns, __ATOMIC_RELAXED) : qs.lastGpuEndNs;
+    os_unfair_lock_unlock(&qs->_completionLock);
+    if (fastErr == 0 && targetSeq <= fastComp) {
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      resp.arg0 = g0;
+      resp.arg1 = g1;
+      replyElemNow(elem, resp, NULL, 0);
+      return;
+    }
   }
   if (qs.waiters.count >= KMTL_MAX_QUEUE_WAITERS) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many concurrent queue waiters");

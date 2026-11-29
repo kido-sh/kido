@@ -14,6 +14,7 @@
 #import "kmtl_shm.h"
 #import "kmtl_trace.h"
 #import <Metal/Metal.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -44,11 +45,30 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) BOOL done;
 @end
 
+@interface KidoMetalCompletionPage : NSObject {
+@public
+  void *_Nullable _hostPtr;
+  uint64_t _shmOffset;
+  uint64_t _len;
+  uint32_t _slotCount;
+  uint64_t _usedMask;
+  uint32_t _slotGen[KMTL_MAX_COMPLETION_SLOTS];
+}
+@property (nonatomic) uint32_t clientId;
+@property (nonatomic) BOOL destroyed;
+@property (nonatomic) BOOL unmapping;
+@property (nonatomic) BOOL quarantined;
+@property (nonatomic, strong, nullable) NSMutableArray<dispatch_group_t> *releaseGroups;
+@end
+
+API_AVAILABLE(macos(27.0))
 @interface KidoMetalClientState : NSObject
 @property (nonatomic) uint32_t clientId;
 @property (nonatomic) uint32_t slotId;
 @property (nonatomic) uint32_t slotGeneration;
 @property (nonatomic) BOOL removed;
+@property (nonatomic) BOOL allowGraphics;
+@property (nonatomic, strong, nullable) id<MTLDevice> slotGpu;
 @property (nonatomic) uint64_t sessionToken;
 @property (nonatomic) NSUInteger pendingBuffers;
 @property (nonatomic) NSUInteger pendingLibraries;
@@ -56,6 +76,9 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) NSUInteger pendingPipelines;
 @property (nonatomic) NSUInteger pendingRenderPipelines;
 @property (nonatomic, strong) dispatch_group_t pendingMapsGroup;
+@property (nonatomic, strong, nullable) KidoMetalCompletionPage *compPage;
+@property (nonatomic) BOOL compPageMapping;
+@property (nonatomic, strong, nullable) NSMutableArray<KidoMetalPendingElem *> *pendingCompElems;
 @end
 
 @interface KidoMetalBufferSlot : NSObject
@@ -85,13 +108,23 @@ API_AVAILABLE(macos(27.0))
 @interface KidoMetalQueueState : NSObject {
 @public
   kmtl_seq_timing_t timings[64];
+  os_unfair_lock _completionLock;
+  uint64_t _fastSubmittedSeq;
+  uint64_t _fastCompletedSeq;
+  uint64_t _fastErrorSeq;
+  uint64_t _fastDoneBits[4];
+  uint64_t _devDoneBits[4];
+  uint32_t _inFlightCount;
+  struct kmtl_queue_completion *_Nullable _compSlot;
 }
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
+@property (nonatomic, strong, nullable) KidoMetalCompletionPage *compPage;
+@property (nonatomic) uint32_t compSlotIndex;
+@property (nonatomic) uint32_t compGeneration;
 @property (nonatomic) uint64_t submittedSeq;
 @property (nonatomic) uint64_t completedSeq;
 @property (nonatomic) uint64_t lastGpuStartNs;
 @property (nonatomic) uint64_t lastGpuEndNs;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *pendingSeqs;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *errors;
 @property (nonatomic, strong) NSMutableArray<KidoMetalQueueWaiter *> *waiters;
 @property (nonatomic, strong) NSMutableSet<KidoMetalPendingElem *> *commitWaiters;
@@ -111,6 +144,9 @@ typedef struct {
   kmtl_handle_table_t depth_stencils;
   kmtl_handle_table_t render_pipelines;
   kmtl_handle_table_t fast_buffers;
+  kmtl_handle_table_t fast_clients;
+  kmtl_handle_table_t fast_queues;
+  kmtl_handle_table_t fast_pipelines;
 } kmtl_gfx_state_t;
 
 typedef struct {
@@ -173,6 +209,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong) NSMutableSet<KidoMetalPendingElem *> *pendingElems;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalBufferSlot *> *buffers;
 @property (nonatomic, strong) NSMutableSet<KidoMetalBufferSlot *> *drainingBuffers;
+@property (nonatomic, strong) NSMutableSet<KidoMetalCompletionPage *> *drainingCompPages;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *libraries;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *functions;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *pipelines;
@@ -210,6 +247,21 @@ void kmtl_gfx_register_buffer(kmtl_gfx_state_t *g,
                               uint32_t client_id,
                               KidoMetalBufferSlot *slot);
 void kmtl_gfx_unregister_buffer(kmtl_gfx_state_t *g, uint64_t handle);
+API_AVAILABLE(macos(27.0))
+void kmtl_gfx_register_client(kmtl_gfx_state_t *g, uint32_t client_id, KidoMetalClientState *cs);
+void kmtl_gfx_unregister_client(kmtl_gfx_state_t *g, uint32_t client_id);
+API_AVAILABLE(macos(27.0))
+void kmtl_gfx_register_queue(kmtl_gfx_state_t *g,
+                             uint64_t handle,
+                             uint32_t client_id,
+                             KidoMetalQueueState *qs);
+void kmtl_gfx_unregister_queue(kmtl_gfx_state_t *g, uint64_t handle);
+void kmtl_gfx_register_pipeline(kmtl_gfx_state_t *g,
+                                uint64_t handle,
+                                uint32_t client_id,
+                                KidoMetalObjEntry *entry,
+                                id<MTLComputePipelineState> pso);
+void kmtl_gfx_unregister_pipeline(kmtl_gfx_state_t *g, uint64_t handle);
 
 API_AVAILABLE(macos(27.0))
 @interface KidoMetalDevice (Graphics)

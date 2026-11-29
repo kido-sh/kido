@@ -46,6 +46,7 @@
 #define KMTL_FEAT_DMA_COHERENT (1u << 4)
 #define KMTL_FEAT_MULTI_DEVICE (1u << 5)
 #define KMTL_FEAT_GRAPHICS (1u << 6)
+#define KMTL_FEAT_COMPLETION_PAGE (1u << 7)
 
 /* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
 #define KMTL_SHM_OFFSET_NONE UINT64_MAX
@@ -95,6 +96,7 @@ enum kmtl_opcode {
   KMTL_OP_CLIENT_OPEN = 2,
   KMTL_OP_CLIENT_CLOSE = 3,
   KMTL_OP_LIST_DEVICES = 4,
+  KMTL_OP_GET_COMPLETION_PAGE = 5,
 
   KMTL_OP_CREATE_BUFFER = 10,
   KMTL_OP_DESTROY_BUFFER = 11,
@@ -751,6 +753,26 @@ struct kmtl_cmd_blit_gen_mipmaps {
   uint64_t tex_handle;
 };
 
+/*
+ * Per-queue lockless completion slot in a client's read-only BAR4 completion page (64 bytes).
+ * Host writes timing and error fields before release-storing completed_seq directly on the
+ * Metal completion callback thread. Guest reads completed_seq with acquire semantics for
+ * zero-VM-exit status queries and completion waits.
+ */
+#define KMTL_COMPLETION_SLOT_SIZE 64u
+#define KMTL_MAX_COMPLETION_SLOTS KMTL_MAX_QUEUES_PER_CLIENT
+
+struct kmtl_queue_completion {
+  uint64_t completed_seq;
+  uint64_t scheduled_seq;
+  int32_t last_error;
+  uint32_t generation;
+  uint64_t gpu_start_ns;
+  uint64_t gpu_end_ns;
+  uint64_t error_seq;
+  uint64_t reserved[2];
+};
+
 /* IOUserClient open types and externalMethod selectors. */
 #define KMTL_UC_TYPE_DEFAULT 0u
 #define KMTL_UC_TYPE_SLOT_DEFERRED 1u
@@ -761,6 +783,7 @@ struct kmtl_cmd_blit_gen_mipmaps {
 #define KMTL_UC_SELECTOR_UNMAP_BUFFER 2u
 #define KMTL_UC_SELECTOR_OPEN_SLOT 3u
 #define KMTL_UC_SELECTOR_WAIT_TOPOLOGY 4u
+#define KMTL_UC_SELECTOR_MAP_COMPLETION 5u
 
 struct kmtl_uc_call {
   struct kmtl_req_hdr req;

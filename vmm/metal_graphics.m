@@ -26,6 +26,9 @@ bool kmtl_gfx_init(kmtl_gfx_state_t *g) {
   if (!kmtl_ht_init(&g->depth_stencils, 64, kmtl_release_cf_entry)) goto fail;
   if (!kmtl_ht_init(&g->render_pipelines, 64, kmtl_release_cf_entry)) goto fail;
   if (!kmtl_ht_init(&g->fast_buffers, 256, NULL)) goto fail;
+  if (!kmtl_ht_init(&g->fast_clients, 64, NULL)) goto fail;
+  if (!kmtl_ht_init(&g->fast_queues, 64, NULL)) goto fail;
+  if (!kmtl_ht_init(&g->fast_pipelines, 256, NULL)) goto fail;
   return true;
 fail:
   kmtl_gfx_destroy(g);
@@ -39,6 +42,9 @@ void kmtl_gfx_destroy(kmtl_gfx_state_t *g) {
   kmtl_ht_destroy(&g->depth_stencils);
   kmtl_ht_destroy(&g->render_pipelines);
   kmtl_ht_destroy(&g->fast_buffers);
+  kmtl_ht_destroy(&g->fast_clients);
+  kmtl_ht_destroy(&g->fast_queues);
+  kmtl_ht_destroy(&g->fast_pipelines);
 }
 
 void kmtl_gfx_clear_all(kmtl_gfx_state_t *g) {
@@ -48,6 +54,9 @@ void kmtl_gfx_clear_all(kmtl_gfx_state_t *g) {
   kmtl_ht_clear(&g->depth_stencils);
   kmtl_ht_clear(&g->render_pipelines);
   kmtl_ht_clear(&g->fast_buffers);
+  kmtl_ht_clear(&g->fast_clients);
+  kmtl_ht_clear(&g->fast_queues);
+  kmtl_ht_clear(&g->fast_pipelines);
 }
 
 void kmtl_gfx_close_client(kmtl_gfx_state_t *g, uint32_t client_id) {
@@ -57,6 +66,8 @@ void kmtl_gfx_close_client(kmtl_gfx_state_t *g, uint32_t client_id) {
   kmtl_ht_remove_client(&g->depth_stencils, client_id);
   kmtl_ht_remove_client(&g->render_pipelines, client_id);
   kmtl_ht_remove_client(&g->fast_buffers, client_id);
+  kmtl_ht_remove_client(&g->fast_queues, client_id);
+  kmtl_ht_remove_client(&g->fast_pipelines, client_id);
 }
 
 void kmtl_gfx_register_buffer(kmtl_gfx_state_t *g,
@@ -78,6 +89,69 @@ void kmtl_gfx_register_buffer(kmtl_gfx_state_t *g,
 void kmtl_gfx_unregister_buffer(kmtl_gfx_state_t *g, uint64_t handle) {
   if (!g || handle == 0) return;
   (void)kmtl_ht_remove(&g->fast_buffers, handle, 0);
+}
+
+API_AVAILABLE(macos(27.0))
+void kmtl_gfx_register_client(kmtl_gfx_state_t *g, uint32_t client_id, KidoMetalClientState *cs) {
+  if (!g || !cs || client_id == 0) return;
+  kmtl_handle_entry_t e = {
+    .handle = (uint64_t)client_id,
+    .client_id = client_id,
+    .flags = 0,
+    .obj = (__bridge void *)cs,
+    .aux0 = 0,
+    .aux1 = 0,
+  };
+  (void)kmtl_ht_insert(&g->fast_clients, e);
+}
+
+void kmtl_gfx_unregister_client(kmtl_gfx_state_t *g, uint32_t client_id) {
+  if (!g || client_id == 0) return;
+  (void)kmtl_ht_remove(&g->fast_clients, (uint64_t)client_id, 0);
+}
+
+API_AVAILABLE(macos(27.0))
+void kmtl_gfx_register_queue(kmtl_gfx_state_t *g,
+                             uint64_t handle,
+                             uint32_t client_id,
+                             KidoMetalQueueState *qs) {
+  if (!g || !qs || handle == 0) return;
+  kmtl_handle_entry_t e = {
+    .handle = handle,
+    .client_id = client_id,
+    .flags = 0,
+    .obj = (__bridge void *)qs,
+    .aux0 = 0,
+    .aux1 = 0,
+  };
+  (void)kmtl_ht_insert(&g->fast_queues, e);
+}
+
+void kmtl_gfx_unregister_queue(kmtl_gfx_state_t *g, uint64_t handle) {
+  if (!g || handle == 0) return;
+  (void)kmtl_ht_remove(&g->fast_queues, handle, 0);
+}
+
+void kmtl_gfx_register_pipeline(kmtl_gfx_state_t *g,
+                                uint64_t handle,
+                                uint32_t client_id,
+                                KidoMetalObjEntry *entry,
+                                id<MTLComputePipelineState> pso) {
+  if (!g || !entry || !pso || handle == 0) return;
+  kmtl_handle_entry_t e = {
+    .handle = handle,
+    .client_id = client_id,
+    .flags = 0,
+    .obj = (__bridge void *)entry,
+    .aux0 = 0,
+    .aux1 = (uint64_t)(uintptr_t)(__bridge void *)pso,
+  };
+  (void)kmtl_ht_insert(&g->fast_pipelines, e);
+}
+
+void kmtl_gfx_unregister_pipeline(kmtl_gfx_state_t *g, uint64_t handle) {
+  if (!g || handle == 0) return;
+  (void)kmtl_ht_remove(&g->fast_pipelines, handle, 0);
 }
 
 static inline void kmtl_pin_buf_safe(kmtl_pin_list_t *pl,
