@@ -8,6 +8,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Default and ceiling threadgroup shared-memory budgets for GLSL emission. */
+#define MSL_DEF_TG_MEM_BYTES 16384u
+#define MSL_MAX_TG_MEM_BYTES 65536u
+
+/* Compute workgroup specialization constant IDs and graphics descriptor bases. */
+#define MSL_LOCAL_SIZE_ID_X 65536u
+#define MSL_LOCAL_SIZE_ID_Y 65537u
+#define MSL_LOCAL_SIZE_ID_Z 65538u
+#define MSL_TEX_BIND_BASE 32u
+#define MSL_SAMP_BIND_BASE 48u
+
 /* Matches Apple MTLFunctionType numeric values (MTLLibrary.h). */
 typedef enum {
   MSL_STAGE_UNKNOWN = 0,
@@ -82,3 +93,18 @@ bool msl_translate_function(const char *src,
                             msl_translate_result_t *out,
                             char *err_buf,
                             size_t err_cap);
+
+/*
+ * Extended variant of msl_translate_function accepting the target device's
+ * maxComputeSharedMemorySize budget (0 defaults to MSL_DEF_TG_MEM_BYTES).
+ */
+bool msl_translate_function_ex(const char *src,
+                               size_t src_len,
+                               const msl_macro_t *macros,
+                               size_t num_macros,
+                               const char *fn_name,
+                               bool allow_graphics,
+                               uint32_t max_tg_mem_bytes,
+                               msl_translate_result_t *out,
+                               char *err_buf,
+                               size_t err_cap);

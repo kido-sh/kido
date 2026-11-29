@@ -356,6 +356,72 @@ int main(void) {
   assert(strstr(res.glsl, "texelFetch(_kmtl_tex0, ivec2(gid), 0)") != NULL);
   free(res.glsl);
 
+  /* Dynamic [[threadgroup(N)]] array sizing fits device shared-memory budget (V3DV 16 KiB safe). */
+  const char *tg_msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void tg_vec4(\n"
+      "    device float4 *out [[buffer(0)]],\n"
+      "    threadgroup float4 *smem [[threadgroup(0)]],\n"
+      "    uint tid [[thread_index_in_threadgroup]]) {\n"
+      "  smem[tid] = float4(float(tid));\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[tid] = smem[tid];\n"
+      "}\n"
+      "kernel void tg_dual(\n"
+      "    device float4 *out [[buffer(0)]],\n"
+      "    threadgroup float4 *a [[threadgroup(0)]],\n"
+      "    threadgroup float4 *b [[threadgroup(1)]],\n"
+      "    uint tid [[thread_index_in_threadgroup]]) {\n"
+      "  a[tid] = float4(1.0f);\n"
+      "  b[tid] = float4(2.0f);\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[tid] = a[tid] + b[tid];\n"
+      "}\n"
+      "kernel void tg_mixed(\n"
+      "    device float4 *out [[buffer(0)]],\n"
+      "    threadgroup float4 *dyn [[threadgroup(0)]],\n"
+      "    uint tid [[thread_index_in_threadgroup]]) {\n"
+      "  threadgroup float scratch[256];\n"
+      "  scratch[tid] = float(tid);\n"
+      "  dyn[tid] = float4(scratch[tid]);\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[tid] = dyn[tid];\n"
+      "}\n"
+      "kernel void tg_half(\n"
+      "    device half *out [[buffer(0)]],\n"
+      "    threadgroup half *hmem [[threadgroup(0)]],\n"
+      "    uint tid [[thread_index_in_threadgroup]]) {\n"
+      "  hmem[tid] = half(tid);\n"
+      "  out[tid] = hmem[tid];\n"
+      "}\n";
+
+  /* Default 16 KiB budget: vec4 (16B) -> 1024 elements (16 KiB, never 64 KiB!). */
+  assert(msl_translate_kernel(tg_msl, strlen(tg_msl), NULL, 0, "tg_vec4", &res, err, sizeof(err)));
+  assert(strstr(res.glsl, "shared vec4 _kmtl_tg0[1024];") != NULL);
+  free(res.glsl);
+
+  /* Explicit 32 KiB budget: vec4 (16B) -> 2048 elements. */
+  assert(msl_translate_function_ex(tg_msl, strlen(tg_msl), NULL, 0, "tg_vec4", false, 32768u, &res, err, sizeof(err)));
+  assert(strstr(res.glsl, "shared vec4 _kmtl_tg0[2048];") != NULL);
+  free(res.glsl);
+
+  /* Two threadgroup params on 16 KiB GPU split evenly: 8 KiB / 16B = 512 each. */
+  assert(msl_translate_function_ex(tg_msl, strlen(tg_msl), NULL, 0, "tg_dual", false, 16384u, &res, err, sizeof(err)));
+  assert(strstr(res.glsl, "shared vec4 _kmtl_tg0[512];") != NULL);
+  assert(strstr(res.glsl, "shared vec4 _kmtl_tg1[512];") != NULL);
+  free(res.glsl);
+
+  /* Mixed body threadgroup float[256] (1 KiB) + param vec4 on 16 KiB GPU -> 15 KiB / 16B = 960. */
+  assert(msl_translate_function_ex(tg_msl, strlen(tg_msl), NULL, 0, "tg_mixed", false, 16384u, &res, err, sizeof(err)));
+  assert(strstr(res.glsl, "shared vec4 _kmtl_tg0[960];") != NULL);
+  free(res.glsl);
+
+  /* Half (2B) on 16 KiB GPU -> 8192 elements. */
+  assert(msl_translate_function_ex(tg_msl, strlen(tg_msl), NULL, 0, "tg_half", false, 16384u, &res, err, sizeof(err)));
+  assert(strstr(res.glsl, "shared float16_t _kmtl_tg0[8192];") != NULL);
+  free(res.glsl);
+
   printf("msl2glsl_test: all checks passed\n");
   return 0;
 }

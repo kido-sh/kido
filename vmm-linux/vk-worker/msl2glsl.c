@@ -1451,15 +1451,118 @@ static bool translate_top_level(const char *s,
   return true;
 }
 
+static size_t glsl_type_byte_size(const char *t,
+                                  const msl_struct_t *structs,
+                                  size_t n_structs,
+                                  int depth) {
+  if (!t || !t[0]) return 16;
+  if (strcmp(t, "int8_t") == 0 || strcmp(t, "uint8_t") == 0) return 1;
+  if (strcmp(t, "float16_t") == 0 || strcmp(t, "int16_t") == 0 || strcmp(t, "uint16_t") == 0) return 2;
+  if (strcmp(t, "float") == 0 || strcmp(t, "int") == 0 || strcmp(t, "uint") == 0 || strcmp(t, "bool") == 0) {
+    return 4;
+  }
+  if (strcmp(t, "double") == 0 || strcmp(t, "int64_t") == 0 || strcmp(t, "uint64_t") == 0) return 8;
+  if (strcmp(t, "i8vec2") == 0 || strcmp(t, "u8vec2") == 0) return 2;
+  if (strcmp(t, "i8vec3") == 0 || strcmp(t, "u8vec3") == 0 ||
+      strcmp(t, "i8vec4") == 0 || strcmp(t, "u8vec4") == 0) {
+    return 4;
+  }
+  if (strcmp(t, "f16vec2") == 0 || strcmp(t, "i16vec2") == 0 || strcmp(t, "u16vec2") == 0) return 4;
+  if (strcmp(t, "f16vec3") == 0 || strcmp(t, "f16vec4") == 0 ||
+      strcmp(t, "i16vec3") == 0 || strcmp(t, "i16vec4") == 0 ||
+      strcmp(t, "u16vec3") == 0 || strcmp(t, "u16vec4") == 0) {
+    return 8;
+  }
+  if (strcmp(t, "vec2") == 0 || strcmp(t, "ivec2") == 0 ||
+      strcmp(t, "uvec2") == 0 || strcmp(t, "bvec2") == 0) {
+    return 8;
+  }
+  if (strcmp(t, "vec3") == 0 || strcmp(t, "vec4") == 0 ||
+      strcmp(t, "ivec3") == 0 || strcmp(t, "ivec4") == 0 ||
+      strcmp(t, "uvec3") == 0 || strcmp(t, "uvec4") == 0 ||
+      strcmp(t, "bvec3") == 0 || strcmp(t, "bvec4") == 0) {
+    return 16;
+  }
+  if (strcmp(t, "dvec2") == 0) return 16;
+  if (strcmp(t, "dvec3") == 0 || strcmp(t, "dvec4") == 0) return 32;
+  if (strcmp(t, "mat2") == 0 || strcmp(t, "mat2x2") == 0) return 16;
+  if (strcmp(t, "mat2x3") == 0 || strcmp(t, "mat3x2") == 0 ||
+      strcmp(t, "mat2x4") == 0 || strcmp(t, "mat4x2") == 0) {
+    return 32;
+  }
+  if (strcmp(t, "mat3") == 0 || strcmp(t, "mat3x3") == 0) return 48;
+  if (strcmp(t, "mat3x4") == 0 || strcmp(t, "mat4x3") == 0 ||
+      strcmp(t, "mat4") == 0 || strcmp(t, "mat4x4") == 0) {
+    return 64;
+  }
+  if (depth < 4 && structs && n_structs > 0) {
+    for (size_t i = 0; i < n_structs; i++) {
+      if (strcmp(structs[i].name, t) == 0 && structs[i].num_fields > 0) {
+        size_t total = 0;
+        for (size_t f = 0; f < structs[i].num_fields; f++) {
+          size_t fsz = glsl_type_byte_size(structs[i].fields[f].glsl_type, structs, n_structs, depth + 1);
+          if (total > SIZE_MAX - fsz) return 16;
+          total += fsz;
+        }
+        return total ? ((total + 3u) & ~(size_t)3u) : 16;
+      }
+    }
+  }
+  return 16;
+}
+
+/* Estimate byte size of a hoisted GLSL shared declaration like `float partial[256]`. */
+static size_t estimate_shared_decl_bytes(const char *decl,
+                                         size_t len,
+                                         const msl_struct_t *structs,
+                                         size_t n_structs) {
+  size_t i = 0;
+  while (i < len && isspace((unsigned char)decl[i])) i++;
+  if (i >= len || !is_ident_start(decl[i])) return 0;
+  size_t ts = i;
+  while (i < len && is_ident_char(decl[i])) i++;
+  char tname[128] = {0};
+  size_t tlen = i - ts;
+  if (tlen >= sizeof(tname)) tlen = sizeof(tname) - 1;
+  memcpy(tname, decl + ts, tlen);
+  size_t elem_bytes = glsl_type_byte_size(tname, structs, n_structs, 0);
+
+  size_t total_elems = 1;
+  while (i < len) {
+    if (decl[i] == '[') {
+      i++;
+      while (i < len && isspace((unsigned char)decl[i])) i++;
+      unsigned long dim = 0;
+      bool has_digit = false;
+      while (i < len && isdigit((unsigned char)decl[i])) {
+        has_digit = true;
+        if (dim < 1000000ul) dim = dim * 10ul + (unsigned long)(decl[i] - '0');
+        i++;
+      }
+      if (has_digit && dim > 0) {
+        if (total_elems > SIZE_MAX / dim) return SIZE_MAX;
+        total_elems *= (size_t)dim;
+      }
+      while (i < len && decl[i] != ']') i++;
+    }
+    if (i < len) i++;
+  }
+  if (elem_bytes > SIZE_MAX / total_elems) return SIZE_MAX;
+  return elem_bytes * total_elems;
+}
+
 /* Linear-time hoisting of `threadgroup <T> <decl>;` statements out of kernel body. */
 static void hoist_threadgroup_vars(const char *body,
                                    size_t len,
+                                   const msl_struct_t *structs,
+                                   size_t n_structs,
                                    const ident_remap_t *remaps,
                                    size_t num_remaps,
                                    const tex_binding_t *texs,
                                    size_t num_texs,
                                    ext_flags_t *ext,
                                    strbuf_t *shared_out,
+                                   size_t *hoisted_bytes_out,
                                    strbuf_t *body_out) {
   size_t i = 0;
   size_t seg_start = 0;
@@ -1472,7 +1575,16 @@ static void hoist_threadgroup_vars(const char *body,
         rewrite_code_tokens(body + seg_start, i - seg_start, remaps, num_remaps, texs, num_texs, ext, body_out);
       }
       sb_append(shared_out, "shared ");
+      size_t decl_start = shared_out->len;
       rewrite_code_tokens(body + i + 11, semi - (i + 11), remaps, num_remaps, texs, num_texs, ext, shared_out);
+      if (hoisted_bytes_out && shared_out->data && shared_out->len > decl_start) {
+        size_t est = estimate_shared_decl_bytes(shared_out->data + decl_start,
+                                                shared_out->len - decl_start,
+                                                structs,
+                                                n_structs);
+        if (est > SIZE_MAX - *hoisted_bytes_out) *hoisted_bytes_out = SIZE_MAX;
+        else *hoisted_bytes_out += est;
+      }
       sb_append(shared_out, ";\n");
       i = semi + 1;
       seg_start = i;
@@ -1571,6 +1683,11 @@ static bool parse_texture_type_decl(const char *decl,
   return true;
 }
 
+typedef struct {
+  unsigned long idx;
+  char glsl_type[128];
+} tg_param_t;
+
 static bool parse_fn_params(msl_stage_t stage,
                             const char *params,
                             size_t len,
@@ -1584,8 +1701,10 @@ static bool parse_fn_params(msl_stage_t stage,
                             uint32_t *sampler_mask,
                             strbuf_t *bindings_out,
                             strbuf_t *io_out,
-                            strbuf_t *shared_out,
                             strbuf_t *prologue_out,
+                            tg_param_t *tg_params,
+                            size_t *num_tg_params,
+                            size_t max_tg_params,
                             ident_remap_t *remaps,
                             size_t *num_remaps,
                             size_t max_remaps,
@@ -1736,11 +1855,12 @@ static bool parse_fn_params(msl_stage_t stage,
         }
         sb_printf(bindings_out,
                   "layout(set = %u, binding = %lu, %s) uniform %s%s _kmtl_tex%lu;\n",
-                  desc_set, 32ul + slot, fmt_part, is_writeonly ? "writeonly " : "", img_part, slot);
+                  desc_set, (unsigned long)MSL_TEX_BIND_BASE + slot, fmt_part,
+                  is_writeonly ? "writeonly " : "", img_part, slot);
       } else {
         sb_printf(bindings_out,
                   "layout(set = %u, binding = %lu) uniform %s _kmtl_tex%lu;\n",
-                  desc_set, 32ul + slot, glsl_tex_type, slot);
+                  desc_set, (unsigned long)MSL_TEX_BIND_BASE + slot, glsl_tex_type, slot);
       }
       if (*num_texs < max_texs) {
         tex_binding_t *tb = &texs[*num_texs];
@@ -1763,7 +1883,7 @@ static bool parse_fn_params(msl_stage_t stage,
       *sampler_mask |= (1u << slot);
       sb_printf(bindings_out,
                 "layout(set = %u, binding = %lu) uniform sampler _kmtl_samp%lu;\n",
-                desc_set, 48ul + slot, slot);
+                desc_set, (unsigned long)MSL_SAMP_BIND_BASE + slot, slot);
       if (*num_remaps < max_remaps) {
         snprintf(remaps[*num_remaps].from, sizeof(remaps[*num_remaps].from), "%s", pname);
         snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_samp%lu", slot);
@@ -1827,7 +1947,14 @@ static bool parse_fn_params(msl_stage_t stage,
         snprintf(err_buf, err_cap, "invalid threadgroup attribute [[%s]]", attr);
         return false;
       }
-      sb_printf(shared_out, "shared %s _kmtl_tg%lu[4096];\n", tbuf, idx);
+      if (*num_tg_params < max_tg_params) {
+        tg_params[*num_tg_params].idx = idx;
+        snprintf(tg_params[*num_tg_params].glsl_type,
+                 sizeof(tg_params[*num_tg_params].glsl_type),
+                 "%s",
+                 tbuf);
+        (*num_tg_params)++;
+      }
       if (*num_remaps < max_remaps) {
         snprintf(remaps[*num_remaps].from, sizeof(remaps[*num_remaps].from), "%s", pname);
         snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_tg%lu", idx);
@@ -1962,15 +2089,16 @@ static bool emit_graphics_entry_wrapper(const fn_span_t *fn,
   return false;
 }
 
-bool msl_translate_function(const char *src,
-                            size_t src_len,
-                            const msl_macro_t *macros,
-                            size_t num_macros,
-                            const char *fn_name,
-                            bool allow_graphics,
-                            msl_translate_result_t *out,
-                            char *err_buf,
-                            size_t err_cap) {
+bool msl_translate_function_ex(const char *src,
+                               size_t src_len,
+                               const msl_macro_t *macros,
+                               size_t num_macros,
+                               const char *fn_name,
+                               bool allow_graphics,
+                               uint32_t max_tg_mem_bytes,
+                               msl_translate_result_t *out,
+                               char *err_buf,
+                               size_t err_cap) {
   memset(out, 0, sizeof(*out));
   if (!src || src_len == 0 || !fn_name || !fn_name[0]) {
     snprintf(err_buf, err_cap, "empty MSL source or function name");
@@ -2054,6 +2182,8 @@ bool msl_translate_function(const char *src,
   }
 
   fn_span_t *fn = &spans[target_idx];
+  tg_param_t tg_params[31];
+  size_t num_tg_params = 0;
   ident_remap_t remaps[64];
   size_t num_remaps = 0;
   tex_binding_t texs[16];
@@ -2078,8 +2208,10 @@ bool msl_translate_function(const char *src,
                          &sampler_mask,
                          &bindings,
                          &io_decls,
-                         &shared_decls,
                          &prologue,
+                         tg_params,
+                         &num_tg_params,
+                         31,
                          remaps,
                          &num_remaps,
                          64,
@@ -2096,16 +2228,20 @@ bool msl_translate_function(const char *src,
                                      ret_glsl_type, sizeof(ret_glsl_type), err_buf, err_cap);
   }
 
+  size_t hoisted_tg_bytes = 0;
   if (ok) {
     if (fn->stage == MSL_STAGE_COMPUTE) {
       hoist_threadgroup_vars(clean.data + fn->body_open + 1,
                              fn->body_close - fn->body_open - 1,
+                             structs,
+                             n_structs,
                              remaps,
                              num_remaps,
                              texs,
                              num_texs,
                              &ext,
                              &shared_decls,
+                             &hoisted_tg_bytes,
                              &body_glsl);
     } else {
       rewrite_code_tokens(clean.data + fn->body_open + 1,
@@ -2116,6 +2252,22 @@ bool msl_translate_function(const char *src,
                           num_texs,
                           &ext,
                           &body_glsl);
+    }
+  }
+
+  if (ok && num_tg_params > 0) {
+    uint32_t tg_budget = max_tg_mem_bytes ? max_tg_mem_bytes : MSL_DEF_TG_MEM_BYTES;
+    if (tg_budget > MSL_MAX_TG_MEM_BYTES) tg_budget = MSL_MAX_TG_MEM_BYTES;
+    size_t avail_bytes = (hoisted_tg_bytes < (size_t)tg_budget)
+                             ? ((size_t)tg_budget - hoisted_tg_bytes)
+                             : 0;
+    size_t per_param_bytes = avail_bytes / num_tg_params;
+    for (size_t k = 0; k < num_tg_params; k++) {
+      size_t elem_bytes = glsl_type_byte_size(tg_params[k].glsl_type, structs, n_structs, 0);
+      size_t elem_count = per_param_bytes / elem_bytes;
+      if (elem_count == 0) elem_count = 1;
+      sb_printf(&shared_decls, "shared %s _kmtl_tg%lu[%zu];\n",
+                tg_params[k].glsl_type, tg_params[k].idx, elem_count);
     }
   }
 
@@ -2149,7 +2301,9 @@ bool msl_translate_function(const char *src,
       sb_append(&final_src, "#extension GL_EXT_samplerless_texture_functions : enable\n");
     }
     if (fn->stage == MSL_STAGE_COMPUTE) {
-      sb_append(&final_src, "layout(local_size_x_id = 65536, local_size_y_id = 65537, local_size_z_id = 65538) in;\n");
+      sb_printf(&final_src,
+                "layout(local_size_x_id = %u, local_size_y_id = %u, local_size_z_id = %u) in;\n",
+                MSL_LOCAL_SIZE_ID_X, MSL_LOCAL_SIZE_ID_Y, MSL_LOCAL_SIZE_ID_Z);
     }
     size_t preamble_end = final_src.len;
     for (size_t m = 0; m < num_macros; m++) {
@@ -2216,6 +2370,19 @@ bool msl_translate_function(const char *src,
   return true;
 }
 
+bool msl_translate_function(const char *src,
+                            size_t src_len,
+                            const msl_macro_t *macros,
+                            size_t num_macros,
+                            const char *fn_name,
+                            bool allow_graphics,
+                            msl_translate_result_t *out,
+                            char *err_buf,
+                            size_t err_cap) {
+  return msl_translate_function_ex(src, src_len, macros, num_macros, fn_name, allow_graphics,
+                                   MSL_DEF_TG_MEM_BYTES, out, err_buf, err_cap);
+}
+
 bool msl_translate_kernel(const char *src,
                           size_t src_len,
                           const msl_macro_t *macros,
@@ -2224,5 +2391,6 @@ bool msl_translate_kernel(const char *src,
                           msl_translate_result_t *out,
                           char *err_buf,
                           size_t err_cap) {
-  return msl_translate_function(src, src_len, macros, num_macros, kernel_name, false, out, err_buf, err_cap);
+  return msl_translate_function_ex(src, src_len, macros, num_macros, kernel_name, false,
+                                   MSL_DEF_TG_MEM_BYTES, out, err_buf, err_cap);
 }

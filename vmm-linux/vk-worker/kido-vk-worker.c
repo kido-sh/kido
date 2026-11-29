@@ -2540,6 +2540,21 @@ static int run_air_sandbox(int fd) {
 }
 #endif
 
+static bool make_vk_temp_dir(char *out, size_t out_cap) {
+  const char *base = getenv("TMPDIR");
+  if (!base || base[0] != '/') base = "/tmp";
+  size_t blen = strlen(base);
+  while (blen > 1 && base[blen - 1] == '/') blen--;
+  int n = (blen == 1 && base[0] == '/')
+              ? snprintf(out, out_cap, "/kido-vk-XXXXXX")
+              : snprintf(out, out_cap, "%.*s/kido-vk-XXXXXX", (int)blen, base);
+  if (n <= 0 || (size_t)n >= out_cap) {
+    errno = ENAMETOOLONG;
+    return false;
+  }
+  return mkdtemp(out) != NULL;
+}
+
 static bool compile_glsl_to_spirv(const char *glslang_path,
                                   const char *glsl,
                                   size_t glsl_len,
@@ -2561,16 +2576,21 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     stage_flag = "frag";
     ext = "frag";
   }
-  char tmp_dir[] = "/tmp/kido-vk-XXXXXX";
-  if (!mkdtemp(tmp_dir)) {
+  char tmp_dir[PATH_MAX];
+  if (!make_vk_temp_dir(tmp_dir, sizeof(tmp_dir))) {
     snprintf(err_buf, err_cap, "mkdtemp failed: %s", strerror(errno));
     return false;
   }
 
-  char comp_path[128];
-  char spv_path[128];
-  snprintf(comp_path, sizeof(comp_path), "%s/in.%s", tmp_dir, ext);
-  snprintf(spv_path, sizeof(spv_path), "%s/out.spv", tmp_dir);
+  char comp_path[PATH_MAX];
+  char spv_path[PATH_MAX];
+  int cn = snprintf(comp_path, sizeof(comp_path), "%s/in.%s", tmp_dir, ext);
+  int sn = snprintf(spv_path, sizeof(spv_path), "%s/out.spv", tmp_dir);
+  if (cn <= 0 || (size_t)cn >= sizeof(comp_path) || sn <= 0 || (size_t)sn >= sizeof(spv_path)) {
+    rmdir(tmp_dir);
+    snprintf(err_buf, err_cap, "temp shader path exceeds PATH_MAX");
+    return false;
+  }
 
   int cfd = open(comp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (cfd < 0) {
@@ -8375,8 +8395,9 @@ static bool handle_rpc(worker_t *w,
 #endif
     } else {
       msl_translate_result_t tr;
-      if (!msl_translate_function(lib->source, lib->source_len, lib->macros, lib->num_macros, fn_name,
-                                  w->has_graphics, &tr, err, sizeof(err))) {
+      if (!msl_translate_function_ex(lib->source, lib->source_len, lib->macros, lib->num_macros, fn_name,
+                                     w->has_graphics, w->props.limits.maxComputeSharedMemorySize, &tr, err,
+                                     sizeof(err))) {
         free(consts);
         return send_err(w->sock_fd, KMTL_ERR_COMPILE, err, out_cap);
       }
