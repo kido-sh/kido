@@ -36,7 +36,8 @@ use crate::virtio::cow::{
 };
 use crate::virtio::fs::{parse_share_spec, ShareConfig};
 use crate::virtio::metal::{
-    parse_gpu_bar_size, DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
+    parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile,
+    DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
 };
 
 const PCI_SLOT_VIRTIO_RNG: u8 = 31;
@@ -89,6 +90,7 @@ struct CliConfig {
     gpu_max_slots: u32,
     gpu_worker: Option<(&'static str, PathBuf)>,
     gpu_trace: Option<PathBuf>,
+    gpu_profile: GpuProfile,
 }
 
 fn default_linux_gpu_mib(memory_mib: usize) -> usize {
@@ -112,7 +114,9 @@ fn usage() -> ! {
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
          [--restrict] [--hugepages] [--isolation standard|strict] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
-         [--gpu-worker PATH] [--gpu-trace PATH] [--version]"
+         [--gpu-worker PATH] [--gpu-trace PATH] \
+         [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
+         [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] [--version]"
     );
     std::process::exit(2);
 }
@@ -169,6 +173,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut gpu_worker_flag: Option<PathBuf> = None;
     let mut vk_worker_flag: Option<PathBuf> = None;
     let mut gpu_trace: Option<PathBuf> = None;
+    let mut gpu_profile = GpuProfile::default();
+    let mut has_gpu_profile_flag = false;
 
     while let Some(flag) = iter.next() {
         if flag == "--restrict" {
@@ -316,6 +322,34 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             "--gpu-worker" => gpu_worker_flag = Some(PathBuf::from(val)),
             "--vk-worker" => vk_worker_flag = Some(PathBuf::from(val)),
             "--gpu-trace" => gpu_trace = Some(PathBuf::from(val)),
+            "--gpu-mode" => {
+                gpu_profile.mode = GpuMode::parse(&val)?;
+                has_gpu_profile_flag = true;
+            }
+            "--gpu-min-metal" => {
+                let level = parse_metal_api_level(&val)?
+                    .ok_or_else(|| "empty value for --gpu-min-metal".to_string())?;
+                gpu_profile.min_metal = Some(level);
+                has_gpu_profile_flag = true;
+            }
+            "--gpu-max-metal" => {
+                let level = parse_metal_api_level(&val)?
+                    .ok_or_else(|| "empty value for --gpu-max-metal".to_string())?;
+                gpu_profile.max_metal = Some(level);
+                has_gpu_profile_flag = true;
+            }
+            "--gpu-min-family" => {
+                let fam = GpuFamily::parse(&val)?
+                    .ok_or_else(|| "empty value for --gpu-min-family".to_string())?;
+                gpu_profile.min_family = Some(fam);
+                has_gpu_profile_flag = true;
+            }
+            "--gpu-max-family" => {
+                let fam = GpuFamily::parse(&val)?
+                    .ok_or_else(|| "empty value for --gpu-max-family".to_string())?;
+                gpu_profile.max_family = Some(fam);
+                has_gpu_profile_flag = true;
+            }
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -378,6 +412,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     if gpu_trace.is_some() && !gpu {
         return Err("--gpu-trace requires --gpu".to_string());
     }
+    if has_gpu_profile_flag && !gpu {
+        return Err(
+            "--gpu-mode/--gpu-min-metal/--gpu-max-metal/--gpu-min-family/--gpu-max-family require --gpu"
+                .to_string(),
+        );
+    }
+    gpu_profile.validate_config()?;
     if gpu {
         if gpu_memory_mib == 0 {
             gpu_memory_mib = default_linux_gpu_mib(memory_mib);
@@ -454,6 +495,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         gpu_max_slots,
         gpu_worker,
         gpu_trace,
+        gpu_profile,
     })
 }
 
@@ -1093,6 +1135,7 @@ fn run_prepared_vm(
                 spec: "auto".to_string(),
                 slot_id: Some(0),
                 memory_bytes: shm_bytes,
+                profile: cfg.gpu_profile.clone(),
                 ..Default::default()
             })?;
         }
@@ -1797,5 +1840,91 @@ mod tests {
             .map(String::from),
         )
         .is_err());
+    }
+
+    #[test]
+    fn gpu_profile_flags_require_gpu_and_validate() {
+        let missing = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu-mode",
+                "compute",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert!(missing.is_err());
+        assert!(missing.unwrap_err().contains("require --gpu"));
+
+        let contradictory = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--gpu-min-metal",
+                "4",
+                "--gpu-max-metal",
+                "3",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert!(contradictory.is_err());
+        assert!(contradictory.unwrap_err().contains("exceeds"));
+
+        let bad_fam = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--gpu-min-family",
+                "apple9",
+                "--gpu-max-family",
+                "apple7",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert!(bad_fam.is_err());
+        assert!(bad_fam.unwrap_err().contains("exceeds"));
+
+        let ok = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/k",
+                "--initrd",
+                "/i",
+                "--gpu",
+                "--gpu-mode",
+                "compute",
+                "--gpu-min-metal",
+                "2",
+                "--gpu-max-metal",
+                "metal3",
+                "--gpu-min-family",
+                "common3",
+                "--gpu-max-family",
+                "apple7",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(ok.gpu_profile.mode, GpuMode::Compute);
+        assert_eq!(ok.gpu_profile.min_metal, Some(2));
+        assert_eq!(ok.gpu_profile.max_metal, Some(3));
+        assert_eq!(ok.gpu_profile.min_family, Some(GpuFamily::Common(3)));
+        assert_eq!(ok.gpu_profile.max_family, Some(GpuFamily::Apple(7)));
     }
 }

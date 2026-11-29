@@ -65,12 +65,385 @@ pub const KMTL_CMD_BLIT_FILL_BUFFER: u16 = 22;
 
 pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 
+#[allow(dead_code)]
+pub const KMTL_FEAT_UNIFIED_MEMORY: u32 = 1 << 0;
+#[allow(dead_code)]
+pub const KMTL_FEAT_NATIVE_METALLIB: u32 = 1 << 1;
+pub const KMTL_FEAT_BFLOAT16: u32 = 1 << 2;
+pub const KMTL_FEAT_SIMDGROUP_MATRIX: u32 = 1 << 3;
 pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
 pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 
+pub const KMTL_FAM_APPLE1: u64 = 1 << 0;
+pub const KMTL_FAM_APPLE2: u64 = 1 << 1;
+pub const KMTL_FAM_APPLE3: u64 = 1 << 2;
+pub const KMTL_FAM_APPLE4: u64 = 1 << 3;
+pub const KMTL_FAM_APPLE5: u64 = 1 << 4;
+pub const KMTL_FAM_APPLE6: u64 = 1 << 5;
+pub const KMTL_FAM_APPLE7: u64 = 1 << 6;
+pub const KMTL_FAM_APPLE8: u64 = 1 << 7;
+pub const KMTL_FAM_APPLE9: u64 = 1 << 8;
+pub const KMTL_FAM_APPLE10: u64 = 1 << 9;
+pub const KMTL_FAM_COMMON1: u64 = 1 << 16;
+pub const KMTL_FAM_COMMON2: u64 = 1 << 17;
+pub const KMTL_FAM_COMMON3: u64 = 1 << 18;
+pub const KMTL_FAM_MAC2: u64 = 1 << 20;
+pub const KMTL_FAM_METAL3: u64 = 1 << 24;
+pub const KMTL_FAM_METAL4: u64 = 1 << 25;
+
+const KMTL_ALL_APPLE_FAMILY_MASK: u64 = KMTL_FAM_APPLE1
+    | KMTL_FAM_APPLE2
+    | KMTL_FAM_APPLE3
+    | KMTL_FAM_APPLE4
+    | KMTL_FAM_APPLE5
+    | KMTL_FAM_APPLE6
+    | KMTL_FAM_APPLE7
+    | KMTL_FAM_APPLE8
+    | KMTL_FAM_APPLE9
+    | KMTL_FAM_APPLE10;
+
 fn is_graphics_opcode(opcode: u32) -> bool {
     (KMTL_OP_CREATE_TEXTURE..=KMTL_OP_DESTROY_RENDER_PIPELINE).contains(&opcode)
+}
+
+fn is_graphics_cmd_op(op: u16) -> bool {
+    matches!(op, 12..=13 | 23..=26 | 40..=53 | 60..=69 | 70..=73)
+}
+
+fn cmd_stream_has_graphics_cmd(payload: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 8 <= payload.len() {
+        let op = u16::from_le_bytes(payload[off..off + 2].try_into().unwrap());
+        let sz = u32::from_le_bytes(payload[off + 4..off + 8].try_into().unwrap()) as usize;
+        if is_graphics_cmd_op(op) {
+            return true;
+        }
+        if sz < 8 || (sz & 7) != 0 || sz > payload.len() - off {
+            break;
+        }
+        off += sz;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuMode {
+    #[default]
+    Auto,
+    Compute,
+    Graphics,
+}
+
+impl GpuMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "compute" => Ok(Self::Compute),
+            "graphics" => Ok(Self::Graphics),
+            _ => Err(format!(
+                "invalid GPU mode '{raw}' (expected auto, compute, or graphics)"
+            )),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Compute => "compute",
+            Self::Graphics => "graphics",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuFamily {
+    Apple(u8),  // 1..=10
+    Common(u8), // 1..=3
+    Mac2,
+}
+
+impl GpuFamily {
+    pub fn parse(raw: &str) -> Result<Option<Self>, String> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return Ok(None);
+        }
+        match s.as_str() {
+            "apple1" => Ok(Some(Self::Apple(1))),
+            "apple2" => Ok(Some(Self::Apple(2))),
+            "apple3" => Ok(Some(Self::Apple(3))),
+            "apple4" => Ok(Some(Self::Apple(4))),
+            "apple5" => Ok(Some(Self::Apple(5))),
+            "apple6" => Ok(Some(Self::Apple(6))),
+            "apple7" => Ok(Some(Self::Apple(7))),
+            "apple8" => Ok(Some(Self::Apple(8))),
+            "apple9" => Ok(Some(Self::Apple(9))),
+            "apple10" => Ok(Some(Self::Apple(10))),
+            "common1" => Ok(Some(Self::Common(1))),
+            "common2" => Ok(Some(Self::Common(2))),
+            "common3" => Ok(Some(Self::Common(3))),
+            "mac2" => Ok(Some(Self::Mac2)),
+            _ => Err(format!(
+                "invalid GPU family '{raw}' (expected apple1..apple10, common1..common3, or mac2)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apple(1) => "apple1",
+            Self::Apple(2) => "apple2",
+            Self::Apple(3) => "apple3",
+            Self::Apple(4) => "apple4",
+            Self::Apple(5) => "apple5",
+            Self::Apple(6) => "apple6",
+            Self::Apple(7) => "apple7",
+            Self::Apple(8) => "apple8",
+            Self::Apple(9) => "apple9",
+            Self::Apple(10) => "apple10",
+            Self::Common(1) => "common1",
+            Self::Common(2) => "common2",
+            Self::Common(3) => "common3",
+            Self::Mac2 => "mac2",
+            _ => "unknown",
+        }
+    }
+
+    pub fn bit(self) -> u64 {
+        match self {
+            Self::Apple(n) if (1..=10).contains(&n) => 1u64 << (n - 1),
+            Self::Common(n) if (1..=3).contains(&n) => 1u64 << (16 + (n - 1)),
+            Self::Mac2 => KMTL_FAM_MAC2,
+            _ => 0,
+        }
+    }
+}
+
+pub fn parse_metal_api_level(raw: &str) -> Result<Option<u8>, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" => Ok(None),
+        "2" | "metal2" => Ok(Some(2)),
+        "3" | "metal3" => Ok(Some(3)),
+        "4" | "metal4" => Ok(Some(4)),
+        _ => Err(format!(
+            "invalid Metal API level '{raw}' (expected 2, 3, 4, metal2, metal3, or metal4)"
+        )),
+    }
+}
+
+pub fn format_metal_api_level(level: u8) -> &'static str {
+    match level {
+        2 => "metal2",
+        3 => "metal3",
+        4 => "metal4",
+        _ => "",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GpuProfile {
+    pub mode: GpuMode,
+    pub min_metal: Option<u8>,
+    pub max_metal: Option<u8>,
+    pub min_family: Option<GpuFamily>,
+    pub max_family: Option<GpuFamily>,
+}
+
+impl GpuProfile {
+    pub fn validate_config(&self) -> Result<(), String> {
+        if let Some(min_m) = self.min_metal {
+            if !matches!(min_m, 2 | 3 | 4) {
+                return Err(format!("invalid min_metal {min_m} (expected 2, 3, or 4)"));
+            }
+        }
+        if let Some(max_m) = self.max_metal {
+            if !matches!(max_m, 2 | 3 | 4) {
+                return Err(format!("invalid max_metal {max_m} (expected 2, 3, or 4)"));
+            }
+        }
+        if let (Some(min_m), Some(max_m)) = (self.min_metal, self.max_metal) {
+            if min_m > max_m {
+                return Err(format!(
+                    "min_metal {} exceeds max_metal {}",
+                    format_metal_api_level(min_m),
+                    format_metal_api_level(max_m)
+                ));
+            }
+        }
+
+        let all_fam = KMTL_ALL_APPLE_FAMILY_MASK
+            | KMTL_FAM_COMMON1
+            | KMTL_FAM_COMMON2
+            | KMTL_FAM_COMMON3
+            | KMTL_FAM_MAC2
+            | KMTL_FAM_METAL3
+            | KMTL_FAM_METAL4;
+        let all_feat =
+            (KMTL_FEAT_GRAPHICS | KMTL_FEAT_BFLOAT16 | KMTL_FEAT_SIMDGROUP_MATRIX) as u64;
+
+        if let (Some(min_f), Some(max_f)) = (self.min_family, self.max_family) {
+            match (min_f, max_f) {
+                (GpuFamily::Apple(a), GpuFamily::Apple(b)) if a > b => {
+                    return Err(format!(
+                        "min_family {} exceeds max_family {}",
+                        min_f.as_str(),
+                        max_f.as_str()
+                    ));
+                }
+                (GpuFamily::Common(a), GpuFamily::Common(b)) if a > b => {
+                    return Err(format!(
+                        "min_family {} exceeds max_family {}",
+                        min_f.as_str(),
+                        max_f.as_str()
+                    ));
+                }
+                _ => {}
+            }
+            let (_, capped_fam) = self.apply(all_feat, all_fam);
+            if (capped_fam & min_f.bit()) == 0 {
+                return Err(format!(
+                    "min_family {} is incompatible with max_family {}",
+                    min_f.as_str(),
+                    max_f.as_str()
+                ));
+            }
+        }
+
+        if let (Some(min_m), Some(max_f)) = (self.min_metal, self.max_family) {
+            let (_, capped_fam) = self.apply(all_feat, all_fam);
+            if min_m == 3 && (capped_fam & KMTL_FAM_METAL3) == 0 {
+                return Err(format!(
+                    "min_metal metal3 is incompatible with max_family {}",
+                    max_f.as_str()
+                ));
+            }
+            if min_m == 4 && (capped_fam & KMTL_FAM_METAL4) == 0 {
+                return Err(format!(
+                    "min_metal metal4 is incompatible with max_family {}",
+                    max_f.as_str()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn validate_hardware(&self, hw_features: u64, hw_family_mask: u64) -> Result<(), String> {
+        self.validate_config()?;
+        if self.mode == GpuMode::Graphics && (hw_features & KMTL_FEAT_GRAPHICS as u64) == 0 {
+            return Err(
+                "GPU does not support required mode 'graphics' (KMTL_FEAT_GRAPHICS unavailable)"
+                    .to_string(),
+            );
+        }
+        match self.min_metal {
+            Some(3) if (hw_family_mask & KMTL_FAM_METAL3) == 0 => {
+                return Err("GPU does not support required Metal API level 'metal3'".to_string());
+            }
+            Some(4) if (hw_family_mask & KMTL_FAM_METAL4) == 0 => {
+                return Err("GPU does not support required Metal API level 'metal4'".to_string());
+            }
+            _ => {}
+        }
+        if let Some(min_f) = self.min_family {
+            if (hw_family_mask & min_f.bit()) == 0 {
+                return Err(format!(
+                    "GPU does not support required family '{}'",
+                    min_f.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, hw_features: u64, hw_family_mask: u64) -> (u64, u64) {
+        let mut eff_feat = hw_features;
+        let mut eff_fam = hw_family_mask;
+
+        if self.mode == GpuMode::Compute {
+            eff_feat &= !(KMTL_FEAT_GRAPHICS as u64);
+        }
+
+        match self.max_metal {
+            Some(2) => eff_fam &= !(KMTL_FAM_METAL3 | KMTL_FAM_METAL4),
+            Some(3) => eff_fam &= !KMTL_FAM_METAL4,
+            _ => {}
+        }
+
+        if let Some(max_f) = self.max_family {
+            match max_f {
+                GpuFamily::Apple(n) => {
+                    for k in (n + 1)..=10 {
+                        eff_fam &= !(1u64 << (k - 1));
+                    }
+                    if n < 7 {
+                        eff_feat &= !((KMTL_FEAT_SIMDGROUP_MATRIX | KMTL_FEAT_BFLOAT16) as u64);
+                        eff_fam &= !(KMTL_FAM_METAL3 | KMTL_FAM_METAL4);
+                    } else if n < 9 {
+                        eff_feat &= !(KMTL_FEAT_BFLOAT16 as u64);
+                        eff_fam &= !KMTL_FAM_METAL4;
+                    }
+                }
+                GpuFamily::Common(n) => {
+                    eff_fam &= !(KMTL_ALL_APPLE_FAMILY_MASK | KMTL_FAM_MAC2 | KMTL_FAM_METAL4);
+                    for k in (n + 1)..=3 {
+                        eff_fam &= !(1u64 << (16 + (k - 1)));
+                    }
+                    if n < 3 {
+                        eff_feat &= !((KMTL_FEAT_SIMDGROUP_MATRIX | KMTL_FEAT_BFLOAT16) as u64);
+                        eff_fam &= !KMTL_FAM_METAL3;
+                    }
+                }
+                GpuFamily::Mac2 => {
+                    eff_fam &= !(KMTL_ALL_APPLE_FAMILY_MASK | KMTL_FAM_METAL4);
+                }
+            }
+        }
+
+        (eff_feat, eff_fam)
+    }
+}
+
+pub fn format_effective_mode(eff_features: u64) -> &'static str {
+    if (eff_features & KMTL_FEAT_GRAPHICS as u64) != 0 {
+        "graphics"
+    } else {
+        "compute"
+    }
+}
+
+pub fn format_effective_api(eff_family_mask: u64) -> &'static str {
+    if (eff_family_mask & KMTL_FAM_METAL4) != 0 {
+        "metal4"
+    } else if (eff_family_mask & KMTL_FAM_METAL3) != 0 {
+        "metal3"
+    } else {
+        "metal2"
+    }
+}
+
+pub fn format_effective_family(eff_family_mask: u64) -> &'static str {
+    for k in (1u8..=10).rev() {
+        if (eff_family_mask & (1u64 << (k - 1))) != 0 {
+            return GpuFamily::Apple(k).as_str();
+        }
+    }
+    if (eff_family_mask & KMTL_FAM_MAC2) != 0 {
+        return "mac2";
+    }
+    if (eff_family_mask & KMTL_FAM_COMMON3) != 0 {
+        return "common3";
+    }
+    if (eff_family_mask & KMTL_FAM_COMMON2) != 0 {
+        return "common2";
+    }
+    if (eff_family_mask & KMTL_FAM_COMMON1) != 0 {
+        return "common1";
+    }
+    "unknown"
 }
 
 pub const KMTL_SHM_OFFSET_NONE: u64 = u64::MAX;
@@ -1610,6 +1983,7 @@ pub struct AttachRequest {
     pub timeout: Duration,
     pub private_vram_bytes: Option<u64>,
     pub flags: u32,
+    pub profile: GpuProfile,
 }
 
 impl Default for AttachRequest {
@@ -1622,6 +1996,7 @@ impl Default for AttachRequest {
             timeout: Duration::from_secs(10),
             private_vram_bytes: None,
             flags: KMTL_SLOT_FLAG_REMOVABLE,
+            profile: GpuProfile::default(),
         }
     }
 }
@@ -1653,6 +2028,11 @@ pub struct SlotSummary {
     pub flags: u32,
     pub spec: String,
     pub name: String,
+    pub mode: String,
+    pub metal_api: String,
+    pub family: String,
+    pub features: u64,
+    pub gpu_family_mask: u64,
     pub registry_id: u64,
     pub bar4_offset: u64,
     pub bar4_size: u64,
@@ -1749,6 +2129,68 @@ pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
                     req.flags =
                         u32::try_from(f).map_err(|_| format!("flags {f} out of u32 range"))?;
                 }
+                "mode" => {
+                    if parser.peek() == Some(b'n') {
+                        parser.skip_literal(b"null")?;
+                    } else {
+                        let s = parser.parse_string()?;
+                        req.profile.mode = GpuMode::parse(&s)?;
+                    }
+                }
+                "min_metal" => {
+                    if parser.peek() == Some(b'n') {
+                        parser.skip_literal(b"null")?;
+                    } else if parser.peek() == Some(b'"') {
+                        let s = parser.parse_string()?;
+                        req.profile.min_metal = parse_metal_api_level(&s)?;
+                    } else {
+                        let v = parser.parse_u64()?;
+                        req.profile.min_metal = match v {
+                            0 => None,
+                            2 | 3 | 4 => Some(v as u8),
+                            _ => {
+                                return Err(format!(
+                                    "invalid min_metal {v} (expected 2, 3, or 4)"
+                                ))
+                            }
+                        };
+                    }
+                }
+                "max_metal" => {
+                    if parser.peek() == Some(b'n') {
+                        parser.skip_literal(b"null")?;
+                    } else if parser.peek() == Some(b'"') {
+                        let s = parser.parse_string()?;
+                        req.profile.max_metal = parse_metal_api_level(&s)?;
+                    } else {
+                        let v = parser.parse_u64()?;
+                        req.profile.max_metal = match v {
+                            0 => None,
+                            2 | 3 | 4 => Some(v as u8),
+                            _ => {
+                                return Err(format!(
+                                    "invalid max_metal {v} (expected 2, 3, or 4)"
+                                ))
+                            }
+                        };
+                    }
+                }
+                "min_family" => {
+                    if parser.peek() == Some(b'n') {
+                        parser.skip_literal(b"null")?;
+                    } else {
+                        let s = parser.parse_string()?;
+                        req.profile.min_family = GpuFamily::parse(&s)?;
+                    }
+                }
+                "max_family" => {
+                    if parser.peek() == Some(b'n') {
+                        parser.skip_literal(b"null")?;
+                    } else {
+                        let s = parser.parse_string()?;
+                        req.profile.max_family = GpuFamily::parse(&s)?;
+                    }
+                }
                 _ => parser.skip_value(1)?,
             }
             parser.skip_ws();
@@ -1771,6 +2213,7 @@ pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
         req.flags |= KMTL_SLOT_FLAG_REMOTE;
     }
     req.flags |= KMTL_SLOT_FLAG_REMOVABLE;
+    req.profile.validate_config()?;
     Ok(req)
 }
 
@@ -1865,7 +2308,10 @@ struct SlotRuntime {
     slice_id: u32,
     spec: String,
     device_name: String,
+    raw_dev_info: [u8; KMTL_DEV_INFO_LEN],
     dev_info: [u8; KMTL_DEV_INFO_LEN],
+    effective_features: u64,
+    effective_family_mask: u64,
     bar4_offset: u64,
     bar4_size: u64,
     private_vram_bytes: u64,
@@ -1899,6 +2345,11 @@ impl SlotRuntime {
             flags: self.flags,
             spec: self.spec.clone(),
             name: self.device_name.clone(),
+            mode: format_effective_mode(self.effective_features).to_string(),
+            metal_api: format_effective_api(self.effective_family_mask).to_string(),
+            family: format_effective_family(self.effective_family_mask).to_string(),
+            features: self.effective_features,
+            gpu_family_mask: self.effective_family_mask,
             registry_id: read_u64_le(&self.dev_info, 128),
             bar4_offset: self.bar4_offset,
             bar4_size: self.bar4_size,
@@ -1928,13 +2379,18 @@ impl SlotRuntime {
     fn summary_json(&self) -> String {
         let s = self.summary();
         format!(
-            "{{\"slot_id\":{},\"generation\":{},\"state\":{},\"flags\":{},\"spec\":{},\"name\":{},\"registry_id\":{},\"bar4_offset\":{},\"bar4_size\":{},\"private_vram_bytes\":{},\"lease_min_ns\":{},\"active_clients\":{},\"inflight_rpcs\":{},\"dma_coherent\":{}}}",
+            "{{\"slot_id\":{},\"generation\":{},\"state\":{},\"flags\":{},\"spec\":{},\"name\":{},\"mode\":{},\"metal_api\":{},\"family\":{},\"features\":{},\"gpu_family_mask\":{},\"registry_id\":{},\"bar4_offset\":{},\"bar4_size\":{},\"private_vram_bytes\":{},\"lease_min_ns\":{},\"active_clients\":{},\"inflight_rpcs\":{},\"dma_coherent\":{}}}",
             s.slot_id,
             s.generation,
             json_escape(slot_state_name(s.state)),
             s.flags,
             json_escape(&s.spec),
             json_escape(&s.name),
+            json_escape(&s.mode),
+            json_escape(&s.metal_api),
+            json_escape(&s.family),
+            s.features,
+            s.gpu_family_mask,
             s.registry_id,
             s.bar4_offset,
             s.bar4_size,
@@ -2334,6 +2790,9 @@ impl VirtioMetal {
 
     #[cfg(target_os = "linux")]
     pub fn attach_slot(self: &Arc<Self>, req: AttachRequest) -> Result<SlotSummary, String> {
+        req.profile
+            .validate_config()
+            .map_err(|e| format!("EINVAL: {e}"))?;
         let explicit = self
             .worker_override
             .as_ref()
@@ -2425,6 +2884,9 @@ impl VirtioMetal {
     /// Boot-time attach used for `--gpu` that does not consume a hotplug rate-limit token.
     #[cfg(target_os = "linux")]
     pub fn attach_initial_slot(self: &Arc<Self>, req: AttachRequest) -> Result<SlotSummary, String> {
+        req.profile
+            .validate_config()
+            .map_err(|e| format!("EINVAL: {e}"))?;
         let explicit = self
             .worker_override
             .as_ref()
@@ -2459,6 +2921,14 @@ impl VirtioMetal {
         prewarm_key: Option<String>,
         consume_rate_token: bool,
     ) -> Result<SlotSummary, String> {
+        if let Err(e) = req.profile.validate_config() {
+            #[cfg(target_os = "linux")]
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(format!("EINVAL: {e}"));
+        }
         let shm_size = shm.size();
         if shm_size == 0 || (shm_size & 0x3fff) != 0 {
             #[cfg(target_os = "linux")]
@@ -2526,11 +2996,27 @@ impl VirtioMetal {
             },
         };
 
-        // Ensure multi-device flag is advertised in per-slot device info.
-        let mut flags_word = read_u32_le(&dev_info, 188);
-        flags_word |= KMTL_FEAT_MULTI_DEVICE;
-        dev_info[188..192].copy_from_slice(&flags_word.to_le_bytes());
-        let dma_coherent = (flags_word & KMTL_FEAT_DMA_COHERENT) != 0;
+        // Ensure multi-device flag is advertised in per-slot device info, then validate and apply GPU profile.
+        let mut raw_dev_info = dev_info;
+        let raw_flags = (read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) as u64;
+        raw_dev_info[188..192].copy_from_slice(&(raw_flags as u32).to_le_bytes());
+        let raw_family_mask = read_u64_le(&raw_dev_info, 160);
+        if let Err(e) = req.profile.validate_hardware(raw_flags, raw_family_mask) {
+            let mut st = self.state.lock().unwrap();
+            st.bar4.free(bar4_offset, shm_size);
+            #[cfg(target_os = "linux")]
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(e);
+        }
+        let (effective_features, effective_family_mask) =
+            req.profile.apply(raw_flags, raw_family_mask);
+        dev_info = raw_dev_info;
+        dev_info[160..168].copy_from_slice(&effective_family_mask.to_le_bytes());
+        dev_info[188..192].copy_from_slice(&(effective_features as u32).to_le_bytes());
+        let dma_coherent = (effective_features as u32 & KMTL_FEAT_DMA_COHERENT) != 0;
         let private_vram_bytes = req
             .private_vram_bytes
             .unwrap_or_else(|| read_u64_le(&dev_info, 144).max(shm_size));
@@ -2575,7 +3061,10 @@ impl VirtioMetal {
             slice_id,
             spec: req.spec,
             device_name: device_name.clone(),
+            raw_dev_info,
             dev_info,
+            effective_features,
+            effective_family_mask,
             bar4_offset,
             bar4_size: shm_size,
             private_vram_bytes,
@@ -2764,7 +3253,7 @@ impl VirtioMetal {
                         key,
                         sock,
                         shm: Arc::clone(&slot.shm),
-                        dev_info: slot.dev_info,
+                        dev_info: slot.raw_dev_info,
                         device_name: slot.device_name.clone(),
                         #[cfg(target_os = "linux")]
                         child,
@@ -2839,12 +3328,17 @@ impl VirtioMetal {
             {
                 let summary = self.attach_slot(req)?;
                 return Ok(format!(
-                    "{{\"slot_id\":{},\"generation\":{},\"state\":{},\"spec\":{},\"name\":{},\"bar4_offset\":{},\"bar4_size\":{},\"private_vram_bytes\":{},\"topology_epoch\":{}}}",
+                    "{{\"slot_id\":{},\"generation\":{},\"state\":{},\"spec\":{},\"name\":{},\"mode\":{},\"metal_api\":{},\"family\":{},\"features\":{},\"gpu_family_mask\":{},\"bar4_offset\":{},\"bar4_size\":{},\"private_vram_bytes\":{},\"topology_epoch\":{}}}",
                     summary.slot_id,
                     summary.generation,
                     json_escape(slot_state_name(summary.state)),
                     json_escape(&summary.spec),
                     json_escape(&summary.name),
+                    json_escape(&summary.mode),
+                    json_escape(&summary.metal_api),
+                    json_escape(&summary.family),
+                    summary.features,
+                    summary.gpu_family_mask,
                     summary.bar4_offset,
                     summary.bar4_size,
                     summary.private_vram_bytes,
@@ -3138,8 +3632,11 @@ fn slot_worker_loop(
 
                 let opcode = read_u32_le(&req_hdr, 8);
                 let client_id = read_u32_le(&req_hdr, 12);
-                if is_graphics_opcode(opcode)
-                    && (read_u32_le(&slot.dev_info, 188) & KMTL_FEAT_GRAPHICS) == 0
+                let has_graphics = (slot.effective_features & KMTL_FEAT_GRAPHICS as u64) != 0;
+                if !has_graphics
+                    && (is_graphics_opcode(opcode)
+                        || (opcode == KMTL_OP_COMMIT_COMMAND_BUFFER
+                            && cmd_stream_has_graphics_cmd(&in_payload)))
                 {
                     if let Some(ref vpci) = vpci_opt {
                         let err_resp = make_error_resp(KMTL_ERR_UNSUPP);
@@ -4394,6 +4891,8 @@ mod tests {
         registry_id: u64,
         max_buffer_length: u64,
         rec_working_set: u64,
+        features: u32,
+        gpu_family_mask: u64,
         commit_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
         commit_entered: Option<Arc<(Mutex<bool>, Condvar)>>,
         blit_fills: Arc<Mutex<Vec<(u64, u64, u8)>>>,
@@ -4407,11 +4906,34 @@ mod tests {
                 registry_id,
                 max_buffer_length: 64u64 << 30,
                 rec_working_set: 2u64 << 50, // 2 PiB to test full 64-bit PB-scale metadata
+                features: KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_DMA_COHERENT,
+                gpu_family_mask: KMTL_FAM_COMMON1
+                    | KMTL_FAM_COMMON2
+                    | KMTL_FAM_COMMON3
+                    | KMTL_FAM_METAL3,
                 commit_gate: None,
                 commit_entered: None,
                 blit_fills: Arc::new(Mutex::new(Vec::new())),
                 reset_count: Arc::new(AtomicUsize::new(0)),
             }
+        }
+
+        fn apple_m5_graphics(name: &str, registry_id: u64) -> Self {
+            let mut b = Self::fast(name, registry_id);
+            b.features = KMTL_FEAT_UNIFIED_MEMORY
+                | KMTL_FEAT_NATIVE_METALLIB
+                | KMTL_FEAT_BFLOAT16
+                | KMTL_FEAT_SIMDGROUP_MATRIX
+                | KMTL_FEAT_DMA_COHERENT
+                | KMTL_FEAT_GRAPHICS;
+            b.gpu_family_mask = KMTL_ALL_APPLE_FAMILY_MASK
+                | KMTL_FAM_COMMON1
+                | KMTL_FAM_COMMON2
+                | KMTL_FAM_COMMON3
+                | KMTL_FAM_MAC2
+                | KMTL_FAM_METAL3
+                | KMTL_FAM_METAL4;
+            b
         }
     }
 
@@ -4453,14 +4975,24 @@ mod tests {
                         info[136..144].copy_from_slice(&behavior.max_buffer_length.to_le_bytes());
                         info[144..152].copy_from_slice(&behavior.rec_working_set.to_le_bytes());
                         info[152..160].copy_from_slice(&(64u64 << 20).to_le_bytes());
+                        info[160..168].copy_from_slice(&behavior.gpu_family_mask.to_le_bytes());
                         info[168..172].copy_from_slice(&1024u32.to_le_bytes());
                         info[172..176].copy_from_slice(&1024u32.to_le_bytes());
                         info[176..180].copy_from_slice(&64u32.to_le_bytes());
                         info[180..184].copy_from_slice(&32768u32.to_le_bytes());
                         info[184..188].copy_from_slice(&16384u32.to_le_bytes());
-                        info[188..192].copy_from_slice(&(1u32 | KMTL_FEAT_DMA_COHERENT).to_le_bytes());
+                        info[188..192].copy_from_slice(&behavior.features.to_le_bytes());
                         resp[4..8].copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
                         extra.extend_from_slice(&info);
+                    }
+                    KMTL_OP_CREATE_TEXTURE => {
+                        if (behavior.features & KMTL_FEAT_GRAPHICS) != 0 {
+                            let h = next_handle;
+                            next_handle += 1;
+                            resp[8..16].copy_from_slice(&h.to_le_bytes());
+                        } else {
+                            resp = make_error_resp(KMTL_ERR_UNSUPP);
+                        }
                     }
                     KMTL_OP_CLIENT_OPEN | KMTL_OP_CLIENT_CLOSE | KMTL_OP_DESTROY_BUFFER
                     | KMTL_OP_DESTROY_QUEUE => {}
@@ -5316,5 +5848,250 @@ mod tests {
         assert_eq!(metal.prewarmed_count(), 0);
         assert!(metal.is_dormant());
         w.join().unwrap();
+    }
+
+    #[test]
+    fn gpu_capability_profile_validation_capping_and_rpc_gating() {
+        // 1. Contradiction validation and JSON parsing.
+        assert!(GpuProfile {
+            mode: GpuMode::Auto,
+            min_metal: Some(4),
+            max_metal: Some(3),
+            min_family: None,
+            max_family: None,
+        }
+        .validate_config()
+        .is_err());
+
+        assert!(GpuProfile {
+            mode: GpuMode::Auto,
+            min_metal: None,
+            max_metal: None,
+            min_family: Some(GpuFamily::Apple(9)),
+            max_family: Some(GpuFamily::Apple(7)),
+        }
+        .validate_config()
+        .is_err());
+
+        assert!(GpuProfile {
+            mode: GpuMode::Auto,
+            min_metal: Some(4),
+            max_metal: None,
+            min_family: None,
+            max_family: Some(GpuFamily::Apple(7)),
+        }
+        .validate_config()
+        .is_err());
+
+        let parsed = parse_attach_request_json(
+            r#"{"spec":"local","mode":"compute","min_metal":2,"max_metal":"metal3","min_family":"apple7","max_family":"apple7"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.profile.mode, GpuMode::Compute);
+        assert_eq!(parsed.profile.min_metal, Some(2));
+        assert_eq!(parsed.profile.max_metal, Some(3));
+        assert_eq!(parsed.profile.min_family, Some(GpuFamily::Apple(7)));
+        assert_eq!(parsed.profile.max_family, Some(GpuFamily::Apple(7)));
+
+        assert!(parse_attach_request_json(r#"{"mode":"render"}"#).is_err());
+        assert!(parse_attach_request_json(r#"{"min_metal":4,"max_metal":3}"#).is_err());
+        assert!(parse_attach_request_json(r#"{"min_family":"apple9","max_family":"apple7"}"#).is_err());
+
+        let policy = HotplugPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::from_millis(5),
+            rate_per_sec: 100.0,
+            rate_burst: 32.0,
+            prewarm_pool_cap: 2,
+        };
+        let metal = VirtioMetal::new_dormant(256u64 << 20, policy, None, None, None).unwrap();
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        // 2. Compute-only Linux worker MUST reject mode=graphics cleanly.
+        let (comp_sock, comp_w) = spawn_mock_worker(MockWorkerBehavior::fast("H100-Compute", 0x100));
+        let err = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "vk".to_string(),
+                    memory_bytes: 8 << 20,
+                    profile: GpuProfile {
+                        mode: GpuMode::Graphics,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                comp_sock,
+                ShmBacking::new_anonymous(8 << 20).unwrap(),
+                false,
+            )
+            .unwrap_err();
+        assert!(err.contains("KMTL_FEAT_GRAPHICS"), "unexpected error: {err}");
+        assert!(metal.is_dormant());
+        comp_w.join().unwrap();
+
+        // 3. Graphics-capable Apple M5 Max mock worker capped to compute + metal3 + apple7.
+        let (gfx_sock, gfx_w) =
+            spawn_mock_worker(MockWorkerBehavior::apple_m5_graphics("Apple M5 Max", 0x505));
+        let summary = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "local".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 8 << 20,
+                    profile: GpuProfile {
+                        mode: GpuMode::Compute,
+                        min_metal: Some(2),
+                        max_metal: Some(3),
+                        min_family: Some(GpuFamily::Apple(7)),
+                        max_family: Some(GpuFamily::Apple(7)),
+                    },
+                    ..Default::default()
+                },
+                gfx_sock,
+                ShmBacking::new_anonymous(8 << 20).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(summary.mode, "compute");
+        assert_eq!(summary.metal_api, "metal3");
+        assert_eq!(summary.family, "apple7");
+        assert_eq!(summary.features & KMTL_FEAT_GRAPHICS as u64, 0);
+        assert_eq!(summary.features & KMTL_FEAT_BFLOAT16 as u64, 0);
+        assert_ne!(summary.features & KMTL_FEAT_SIMDGROUP_MATRIX as u64, 0);
+        assert_ne!(summary.gpu_family_mask & KMTL_FAM_APPLE7, 0);
+        assert_eq!(
+            summary.gpu_family_mask & (KMTL_FAM_APPLE8 | KMTL_FAM_APPLE9 | KMTL_FAM_APPLE10),
+            0
+        );
+        assert_ne!(summary.gpu_family_mask & KMTL_FAM_METAL3, 0);
+        assert_eq!(summary.gpu_family_mask & KMTL_FAM_METAL4, 0);
+
+        // Verify PCI config flags mask off KMTL_FEAT_GRAPHICS.
+        let mut cfg_flags = [0u8; 4];
+        VirtioMetalAdapter(Arc::clone(&metal)).read_config(12, &mut cfg_flags);
+        assert_eq!(u32::from_le_bytes(cfg_flags) & KMTL_FEAT_GRAPHICS, 0);
+
+        // Verify GET_DEVICE_INFO returns the masked capabilities.
+        let (info_r, info_extra) = harness.rpc(KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, &[], 256);
+        assert_eq!(i32::from_le_bytes(info_r[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u64_le(&info_extra, 160), summary.gpu_family_mask);
+        assert_eq!(read_u32_le(&info_extra, 188) as u64, summary.features);
+
+        // Verify GPU_LS JSON exposes mode, metal_api, family, features, gpu_family_mask.
+        let ls = metal.handle_control_command("GPU_LS").unwrap();
+        assert!(ls.contains("\"mode\":\"compute\""), "ls={ls}");
+        assert!(ls.contains("\"metal_api\":\"metal3\""), "ls={ls}");
+        assert!(ls.contains("\"family\":\"apple7\""), "ls={ls}");
+        assert!(ls.contains("\"features\":"), "ls={ls}");
+        assert!(ls.contains("\"gpu_family_mask\":"), "ls={ls}");
+
+        // Open client on compute-only capped slot: graphics opcodes and render commands must fail with KMTL_ERR_UNSUPP.
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 7, 0, 0, summary.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_r[0..4].try_into().unwrap()), 0);
+        let (tex_r, _) = harness.rpc(KMTL_OP_CREATE_TEXTURE, 7, 0, 0, 0, &[0u8; 80], 0);
+        assert_eq!(i32::from_le_bytes(tex_r[0..4].try_into().unwrap()), KMTL_ERR_UNSUPP);
+
+        let (q_r, _) = harness.rpc(KMTL_OP_CREATE_QUEUE, 7, 0, 0, 0, &[], 0);
+        assert_eq!(i32::from_le_bytes(q_r[0..4].try_into().unwrap()), 0);
+        let q_handle = read_u64_le(&q_r, 8);
+
+        // Build a command stream containing KMTL_CMD_BEGIN_RENDER_PASS (op=40) and confirm rejection.
+        let mut render_cmd = vec![0u8; 16];
+        render_cmd[0..2].copy_from_slice(&40u16.to_le_bytes());
+        render_cmd[4..8].copy_from_slice(&16u32.to_le_bytes());
+        let (cb_render_r, _) = harness.rpc(
+            KMTL_OP_COMMIT_COMMAND_BUFFER,
+            7,
+            q_handle,
+            0,
+            0,
+            &render_cmd,
+            0,
+        );
+        assert_eq!(
+            i32::from_le_bytes(cb_render_r[0..4].try_into().unwrap()),
+            KMTL_ERR_UNSUPP
+        );
+
+        // Compute/blit command stream still succeeds on the same compute-only slot.
+        let mut blit_cmd = vec![0u8; 16];
+        blit_cmd[0..2].copy_from_slice(&KMTL_CMD_BEGIN_BLIT.to_le_bytes());
+        blit_cmd[4..8].copy_from_slice(&8u32.to_le_bytes());
+        blit_cmd[8..10].copy_from_slice(&KMTL_CMD_END_ENCODER.to_le_bytes());
+        blit_cmd[12..16].copy_from_slice(&8u32.to_le_bytes());
+        let (cb_blit_r, _) = harness.rpc(
+            KMTL_OP_COMMIT_COMMAND_BUFFER,
+            7,
+            q_handle,
+            0,
+            0,
+            &blit_cmd,
+            0,
+        );
+        assert_eq!(i32::from_le_bytes(cb_blit_r[0..4].try_into().unwrap()), 0);
+        let _ = harness.rpc(KMTL_OP_CLIENT_CLOSE, 7, 0, 0, 0, &[], 0);
+
+        // 4. Graphics-enabled slot on another graphics-capable worker allows CREATE_TEXTURE.
+        let (gfx2_sock, gfx2_w) =
+            spawn_mock_worker(MockWorkerBehavior::apple_m5_graphics("Apple M5 Max", 0x506));
+        let s1 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "local".to_string(),
+                    slot_id: Some(1),
+                    memory_bytes: 8 << 20,
+                    profile: GpuProfile {
+                        mode: GpuMode::Graphics,
+                        min_metal: Some(4),
+                        max_metal: None,
+                        min_family: Some(GpuFamily::Apple(10)),
+                        max_family: None,
+                    },
+                    ..Default::default()
+                },
+                gfx2_sock,
+                ShmBacking::new_anonymous(8 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(s1.mode, "graphics");
+        assert_eq!(s1.metal_api, "metal4");
+        assert_eq!(s1.family, "apple10");
+        let (o1, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 8, 0, 1, s1.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(o1[0..4].try_into().unwrap()), 0);
+        let (tex1, _) = harness.rpc(KMTL_OP_CREATE_TEXTURE, 8, 0, 0, 0, &[0u8; 80], 0);
+        assert_eq!(i32::from_le_bytes(tex1[0..4].try_into().unwrap()), 0);
+        let _ = harness.rpc(KMTL_OP_CLIENT_CLOSE, 8, 0, 0, 0, &[], 0);
+
+        // Detach slot 0 and slot 1 cleanly; verify prewarmed slot 0 preserved raw hardware caps.
+        thread::sleep(Duration::from_millis(8));
+        metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        {
+            let st = metal.state.lock().unwrap();
+            assert_eq!(st.prewarmed.len(), 1);
+            let raw_flags = read_u32_le(&st.prewarmed[0].dev_info, 188);
+            let raw_fam = read_u64_le(&st.prewarmed[0].dev_info, 160);
+            assert_ne!(raw_flags & KMTL_FEAT_GRAPHICS, 0);
+            assert_ne!(raw_fam & KMTL_FAM_APPLE10, 0);
+            assert_ne!(raw_fam & KMTL_FAM_METAL4, 0);
+        }
+        metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(1),
+                target: None,
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        metal.drain_prewarmed_pool();
+        gfx_w.join().unwrap();
+        gfx2_w.join().unwrap();
     }
 }
