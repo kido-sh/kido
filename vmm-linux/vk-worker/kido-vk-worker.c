@@ -71,6 +71,15 @@ extern char **environ;
 #define KMTL_MAX_FN_NAME_LEN 512u
 #define KMTL_MAX_SHM_BYTES (128ULL << 30)
 #define KMTL_COMPILE_TIMEOUT_MS 15000
+#define KMTL_PTR_TAG_BYTES 0x80000000u
+#define PCI_VID_BROADCOM 0x14e4u
+#define VK_POOL_SSBO_CAP 8192u
+#define VK_POOL_UBO_CAP 1024u
+#define VK_POOL_TEX_CAP 4096u
+#define VK_POOL_IMG_CAP 1024u
+#define VK_POOL_SAMP_CAP 4096u
+#define VK_POOL_COMB_CAP 1024u
+#define VK_POOL_MAX_SETS 2048u
 
 typedef enum {
   KMTL_BUF_TIER_STAGING = 0,
@@ -1165,16 +1174,16 @@ static bool vk_init(worker_t *w) {
 
   VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   VkDescriptorPoolSize pool_szs[6] = {
-      {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 8192},
-      {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1024},
-      {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 4096},
-      {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1024},
-      {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 4096},
-      {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1024},
+      {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = VK_POOL_SSBO_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = VK_POOL_UBO_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = VK_POOL_TEX_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_POOL_IMG_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = VK_POOL_SAMP_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_POOL_COMB_CAP},
   };
   VkDescriptorPoolCreateInfo dpci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 2048,
+      .maxSets = VK_POOL_MAX_SETS,
       .poolSizeCount = 6,
       .pPoolSizes = pool_szs,
   };
@@ -1287,7 +1296,7 @@ static bool vk_init(worker_t *w) {
 
   /* Broadcom V3DV (vendorID 0x14e4) and small-workgroup GPUs hit per-CB memory or
      DRM job-timeout limits earlier than desktop/mid-range GPUs; split chunks more tightly. */
-  bool small_gpu = (w->props.vendorID == 0x14e4u) ||
+  bool small_gpu = (w->props.vendorID == PCI_VID_BROADCOM) ||
                    (w->props.limits.maxComputeWorkGroupInvocations <= 256u);
   w->max_chunk_dispatches = small_gpu ? KMTL_CHUNK_MAX_DISPATCHES_SMALL : KMTL_CHUNK_MAX_DISPATCHES;
   w->max_chunk_workgroups = small_gpu ? KMTL_CHUNK_MAX_WORKGROUPS_SMALL : KMTL_CHUNK_MAX_WORKGROUPS;
@@ -2764,7 +2773,7 @@ static VkPipeline get_or_create_vk_pipeline(worker_t *w,
   uint32_t off = 0;
   uint32_t dims[3] = {tx, ty, tz};
   for (uint32_t d = 0; d < 3; d++) {
-    entries[d].constantID = 65536u + d;
+    entries[d].constantID = MSL_LOCAL_SIZE_ID_X + d;
     entries[d].offset = off;
     entries[d].size = 4;
     memcpy(sdata + off, &dims[d], 4);
@@ -3829,16 +3838,6 @@ static uint64_t gfx_bytes_align(const worker_t *w) {
   return a ? a : 16u;
 }
 
-static bool is_mtl_uint_format(uint32_t fmt) {
-  return fmt == 13u || fmt == 23u || fmt == 33u || fmt == 53u || fmt == 63u ||
-         fmt == 73u || fmt == 93u || fmt == 103u || fmt == 113u || fmt == 123u;
-}
-
-static bool is_mtl_sint_format(uint32_t fmt) {
-  return fmt == 14u || fmt == 24u || fmt == 34u || fmt == 54u || fmt == 64u ||
-         fmt == 74u || fmt == 94u || fmt == 104u || fmt == 114u || fmt == 124u;
-}
-
 static bool validate_blit_buf_tex_cmd(const vk_buffer_t *buf,
                                       const vk_texture_t *tex,
                                       const struct kmtl_cmd_blit_buf_tex *c,
@@ -4304,7 +4303,7 @@ static bool prepare_draw_call(worker_t *w,
     uint32_t ptr_pc[32] = {0};
     for (uint32_t s = 0; s < 16u; s++) {
       if (rs->is_bytes[0][s]) {
-        ptr_pc[s] = 0x80000000u | s;
+        ptr_pc[s] = KMTL_PTR_TAG_BYTES | s;
         ptr_pc[16u + s] = 0u;
       } else if (rs->buf_idx[0][s] >= 0) {
         ptr_pc[s] = (uint32_t)w->buffers[rs->buf_idx[0][s]].handle;
@@ -5749,7 +5748,7 @@ static bool handle_commit(worker_t *w,
         uint32_t ptr_pc[32] = {0};
         for (uint32_t s = 0; s < 16u; s++) {
           if (bound_is_bytes[s]) {
-            ptr_pc[s] = 0x80000000u | s;
+            ptr_pc[s] = KMTL_PTR_TAG_BYTES | s;
             ptr_pc[16u + s] = 0u;
           } else if (bound_buf_idx[s] >= 0) {
             ptr_pc[s] = (uint32_t)w->buffers[bound_buf_idx[s]].handle;
@@ -5819,7 +5818,7 @@ static bool handle_commit(worker_t *w,
         uint32_t ptr_pc[32] = {0};
         for (uint32_t s = 0; s < 16u; s++) {
           if (bound_is_bytes[s]) {
-            ptr_pc[s] = 0x80000000u | s;
+            ptr_pc[s] = KMTL_PTR_TAG_BYTES | s;
             ptr_pc[16u + s] = 0u;
           } else if (bound_buf_idx[s] >= 0) {
             ptr_pc[s] = (uint32_t)w->buffers[bound_buf_idx[s]].handle;
@@ -6201,12 +6200,12 @@ static bool handle_commit(worker_t *w,
         color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         color_atts[i].loadOp = lop;
         color_atts[i].storeOp = sop;
-        if (is_mtl_uint_format(t->mtl_pixel_format)) {
+        if (t->pixfmt.is_uint) {
           color_atts[i].clearValue.color.uint32[0] = (uint32_t)cas[i].clear_r;
           color_atts[i].clearValue.color.uint32[1] = (uint32_t)cas[i].clear_g;
           color_atts[i].clearValue.color.uint32[2] = (uint32_t)cas[i].clear_b;
           color_atts[i].clearValue.color.uint32[3] = (uint32_t)cas[i].clear_a;
-        } else if (is_mtl_sint_format(t->mtl_pixel_format)) {
+        } else if (t->pixfmt.is_sint) {
           color_atts[i].clearValue.color.int32[0] = (int32_t)cas[i].clear_r;
           color_atts[i].clearValue.color.int32[1] = (int32_t)cas[i].clear_g;
           color_atts[i].clearValue.color.int32[2] = (int32_t)cas[i].clear_b;

@@ -27,6 +27,32 @@
 #define KMTL_VK_MAX_GFX_SAMPLERS 16u
 #define KMTL_VK_MAX_SPV_BINDINGS 64u
 
+#define MTL_FMT_R8_UINT 13u
+#define MTL_FMT_R8_SINT 14u
+#define MTL_FMT_R16_UINT 23u
+#define MTL_FMT_R16_SINT 24u
+#define MTL_FMT_RG8_UINT 33u
+#define MTL_FMT_RG8_SINT 34u
+#define MTL_FMT_R32_UINT 53u
+#define MTL_FMT_R32_SINT 54u
+#define MTL_FMT_RG16_UINT 63u
+#define MTL_FMT_RG16_SINT 64u
+#define MTL_FMT_RGBA8_UNORM 70u
+#define MTL_FMT_RGBA8_SRGB 71u
+#define MTL_FMT_RGBA8_UINT 73u
+#define MTL_FMT_RGBA8_SINT 74u
+#define MTL_FMT_BGRA8_UNORM 80u
+#define MTL_FMT_RGB10A2_UINT 91u
+#define MTL_FMT_RGB9E5_FLOAT 93u
+#define MTL_FMT_BGR10A2_UNORM 94u
+#define MTL_FMT_RG32_UINT 103u
+#define MTL_FMT_RG32_SINT 104u
+#define MTL_FMT_RGBA16_UINT 113u
+#define MTL_FMT_RGBA16_SINT 114u
+#define MTL_FMT_RGBA16_FLOAT 115u
+#define MTL_FMT_RGBA32_UINT 123u
+#define MTL_FMT_RGBA32_SINT 124u
+
 typedef struct {
   uint32_t mtl_format;
   VkFormat vk_format;
@@ -39,6 +65,8 @@ typedef struct {
   bool is_compressed;
   bool is_srgb;
   bool is_a8_swizzle;
+  bool is_uint;
+  bool is_sint;
 } kido_vk_pixfmt_t;
 
 typedef struct {

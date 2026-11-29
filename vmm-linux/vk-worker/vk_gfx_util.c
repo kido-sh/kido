@@ -60,13 +60,15 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_R8_SNORM;
     out->block_bytes = 1;
     return true;
-  case 13u: /* R8Uint */
+  case MTL_FMT_R8_UINT:
     out->vk_format = VK_FORMAT_R8_UINT;
     out->block_bytes = 1;
+    out->is_uint = true;
     return true;
-  case 14u: /* R8Sint */
+  case MTL_FMT_R8_SINT:
     out->vk_format = VK_FORMAT_R8_SINT;
     out->block_bytes = 1;
+    out->is_sint = true;
     return true;
 
   /* 16-bit formats */
@@ -78,13 +80,15 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_R16_SNORM;
     out->block_bytes = 2;
     return true;
-  case 23u: /* R16Uint */
+  case MTL_FMT_R16_UINT:
     out->vk_format = VK_FORMAT_R16_UINT;
     out->block_bytes = 2;
+    out->is_uint = true;
     return true;
-  case 24u: /* R16Sint */
+  case MTL_FMT_R16_SINT:
     out->vk_format = VK_FORMAT_R16_SINT;
     out->block_bytes = 2;
+    out->is_sint = true;
     return true;
   case 25u: /* R16Float */
     out->vk_format = VK_FORMAT_R16_SFLOAT;
@@ -103,13 +107,15 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_R8G8_SNORM;
     out->block_bytes = 2;
     return true;
-  case 33u: /* RG8Uint */
+  case MTL_FMT_RG8_UINT:
     out->vk_format = VK_FORMAT_R8G8_UINT;
     out->block_bytes = 2;
+    out->is_uint = true;
     return true;
-  case 34u: /* RG8Sint */
+  case MTL_FMT_RG8_SINT:
     out->vk_format = VK_FORMAT_R8G8_SINT;
     out->block_bytes = 2;
+    out->is_sint = true;
     return true;
   case 40u: /* B5G6R5Unorm */
     out->vk_format = VK_FORMAT_R5G6B5_UNORM_PACK16;
@@ -121,13 +127,15 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     return true;
 
   /* 32-bit formats */
-  case 53u: /* R32Uint */
+  case MTL_FMT_R32_UINT:
     out->vk_format = VK_FORMAT_R32_UINT;
     out->block_bytes = 4;
+    out->is_uint = true;
     return true;
-  case 54u: /* R32Sint */
+  case MTL_FMT_R32_SINT:
     out->vk_format = VK_FORMAT_R32_SINT;
     out->block_bytes = 4;
+    out->is_sint = true;
     return true;
   case 55u: /* R32Float */
     out->vk_format = VK_FORMAT_R32_SFLOAT;
@@ -141,23 +149,25 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_R16G16_SNORM;
     out->block_bytes = 4;
     return true;
-  case 63u: /* RG16Uint */
+  case MTL_FMT_RG16_UINT:
     out->vk_format = VK_FORMAT_R16G16_UINT;
     out->block_bytes = 4;
+    out->is_uint = true;
     return true;
-  case 64u: /* RG16Sint */
+  case MTL_FMT_RG16_SINT:
     out->vk_format = VK_FORMAT_R16G16_SINT;
     out->block_bytes = 4;
+    out->is_sint = true;
     return true;
   case 65u: /* RG16Float */
     out->vk_format = VK_FORMAT_R16G16_SFLOAT;
     out->block_bytes = 4;
     return true;
-  case 70u: /* RGBA8Unorm */
+  case MTL_FMT_RGBA8_UNORM:
     out->vk_format = VK_FORMAT_R8G8B8A8_UNORM;
     out->block_bytes = 4;
     return true;
-  case 71u: /* RGBA8Unorm_sRGB */
+  case MTL_FMT_RGBA8_SRGB:
     out->vk_format = VK_FORMAT_R8G8B8A8_SRGB;
     out->block_bytes = 4;
     out->is_srgb = true;
@@ -166,15 +176,17 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_R8G8B8A8_SNORM;
     out->block_bytes = 4;
     return true;
-  case 73u: /* RGBA8Uint */
+  case MTL_FMT_RGBA8_UINT:
     out->vk_format = VK_FORMAT_R8G8B8A8_UINT;
     out->block_bytes = 4;
+    out->is_uint = true;
     return true;
-  case 74u: /* RGBA8Sint */
+  case MTL_FMT_RGBA8_SINT:
     out->vk_format = VK_FORMAT_R8G8B8A8_SINT;
     out->block_bytes = 4;
+    out->is_sint = true;
     return true;
-  case 80u: /* BGRA8Unorm */
+  case MTL_FMT_BGRA8_UNORM:
     out->vk_format = VK_FORMAT_B8G8R8A8_UNORM;
     out->block_bytes = 4;
     return true;
@@ -187,31 +199,34 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     out->block_bytes = 4;
     return true;
-  case 91u: /* RGB10A2Uint */
+  case MTL_FMT_RGB10A2_UINT:
     out->vk_format = VK_FORMAT_A2B10G10R10_UINT_PACK32;
     out->block_bytes = 4;
+    out->is_uint = true;
     return true;
   case 92u: /* RG11B10Float */
     out->vk_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     out->block_bytes = 4;
     return true;
-  case 93u: /* RGB9E5Float */
+  case MTL_FMT_RGB9E5_FLOAT:
     out->vk_format = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
     out->block_bytes = 4;
     return true;
-  case 94u: /* BGR10A2Unorm */
+  case MTL_FMT_BGR10A2_UNORM:
     out->vk_format = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     out->block_bytes = 4;
     return true;
 
   /* 64-bit formats */
-  case 103u: /* RG32Uint */
+  case MTL_FMT_RG32_UINT:
     out->vk_format = VK_FORMAT_R32G32_UINT;
     out->block_bytes = 8;
+    out->is_uint = true;
     return true;
-  case 104u: /* RG32Sint */
+  case MTL_FMT_RG32_SINT:
     out->vk_format = VK_FORMAT_R32G32_SINT;
     out->block_bytes = 8;
+    out->is_sint = true;
     return true;
   case 105u: /* RG32Float */
     out->vk_format = VK_FORMAT_R32G32_SFLOAT;
@@ -225,27 +240,31 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->vk_format = VK_FORMAT_R16G16B16A16_SNORM;
     out->block_bytes = 8;
     return true;
-  case 113u: /* RGBA16Uint */
+  case MTL_FMT_RGBA16_UINT:
     out->vk_format = VK_FORMAT_R16G16B16A16_UINT;
     out->block_bytes = 8;
+    out->is_uint = true;
     return true;
-  case 114u: /* RGBA16Sint */
+  case MTL_FMT_RGBA16_SINT:
     out->vk_format = VK_FORMAT_R16G16B16A16_SINT;
     out->block_bytes = 8;
+    out->is_sint = true;
     return true;
-  case 115u: /* RGBA16Float */
+  case MTL_FMT_RGBA16_FLOAT:
     out->vk_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     out->block_bytes = 8;
     return true;
 
   /* 128-bit formats */
-  case 123u: /* RGBA32Uint */
+  case MTL_FMT_RGBA32_UINT:
     out->vk_format = VK_FORMAT_R32G32B32A32_UINT;
     out->block_bytes = 16;
+    out->is_uint = true;
     return true;
-  case 124u: /* RGBA32Sint */
+  case MTL_FMT_RGBA32_SINT:
     out->vk_format = VK_FORMAT_R32G32B32A32_SINT;
     out->block_bytes = 16;
+    out->is_sint = true;
     return true;
   case 125u: /* RGBA32Float */
     out->vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;

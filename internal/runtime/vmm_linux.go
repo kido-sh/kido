@@ -24,11 +24,15 @@ import (
 )
 
 const (
-	kvmGuestIP   = "10.0.2.15"
-	kvmGatewayIP = "10.0.2.2"
-	kvmDNSIP     = "10.0.2.3"
-	kvmMaxCPUs   = 32
-	vkWorkerComm = "kido-vk-worker"
+	kvmGuestIP           = "10.0.2.15"
+	kvmGatewayIP         = "10.0.2.2"
+	kvmDNSIP             = "10.0.2.3"
+	kvmMaxCPUs           = 32
+	vkWorkerComm         = "kido-vk-worker"
+	workerManifestSubdir = "metal-workers.d"
+	workerDirEtc         = "/etc/kido/" + workerManifestSubdir
+	workerDirLocal       = "/usr/local/share/kido/" + workerManifestSubdir
+	workerDirUsr         = "/usr/share/kido/" + workerManifestSubdir
 )
 
 func isExecutableRegularFile(p string) bool {
@@ -39,14 +43,14 @@ func isExecutableRegularFile(p string) bool {
 func metalWorkerManifestDirs() []string {
 	var dirs []string
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" && filepath.IsAbs(xdg) {
-		dirs = append(dirs, filepath.Join(xdg, "kido", "metal-workers.d"))
+		dirs = append(dirs, filepath.Join(xdg, "kido", workerManifestSubdir))
 	} else if home := os.Getenv("HOME"); home != "" && filepath.IsAbs(home) {
-		dirs = append(dirs, filepath.Join(home, ".config", "kido", "metal-workers.d"))
+		dirs = append(dirs, filepath.Join(home, ".config", "kido", workerManifestSubdir))
 	}
 	return append(dirs,
-		"/etc/kido/metal-workers.d",
-		"/usr/local/share/kido/metal-workers.d",
-		"/usr/share/kido/metal-workers.d",
+		workerDirEtc,
+		workerDirLocal,
+		workerDirUsr,
 	)
 }
 

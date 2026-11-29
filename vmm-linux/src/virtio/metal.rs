@@ -70,10 +70,39 @@ pub const KMTL_OP_ACQUIRE_DRAWABLE: u32 = 63;
 pub const KMTL_OP_PRESENT_DRAWABLE: u32 = 64;
 
 pub const KMTL_CMD_END_ENCODER: u16 = 2;
+pub const KMTL_CMD_COMP_TEX: u16 = 12;
+pub const KMTL_CMD_COMP_SAMP: u16 = 13;
 pub const KMTL_CMD_BEGIN_BLIT: u16 = 20;
 pub const KMTL_CMD_BLIT_FILL_BUFFER: u16 = 22;
+pub const KMTL_CMD_BLIT_BUF2TEX: u16 = 23;
+pub const KMTL_CMD_BLIT_GEN_MIPS: u16 = 26;
+pub const KMTL_CMD_BEGIN_RENDER: u16 = 40;
+pub const KMTL_CMD_BLEND_COLOR: u16 = 53;
+pub const KMTL_CMD_VTX_BUF: u16 = 60;
+pub const KMTL_CMD_FRAG_SAMP: u16 = 69;
+pub const KMTL_CMD_DRAW: u16 = 70;
+pub const KMTL_CMD_DRAW_IDX_IND: u16 = 73;
 #[allow(dead_code)]
 pub const KMTL_CMD_PRESENT_DRAWABLE: u16 = 80;
+
+const SHM_PAGE_SIZE: u64 = 16384;
+const SHM_PAGE_MASK: u64 = SHM_PAGE_SIZE - 1;
+const DARWIN_PAGE_SIZE: u32 = 16384;
+
+const INFO_OFF_REGID: usize = 128;
+const INFO_OFF_MAXBUF: usize = 136;
+const INFO_OFF_REC_WS: usize = 144;
+const INFO_OFF_TG_X: usize = 168;
+const INFO_OFF_TG_Y: usize = 172;
+const INFO_OFF_TG_Z: usize = 176;
+const INFO_OFF_TG: usize = 180;
+const INFO_OFF_PAGE: usize = 184;
+const INFO_OFF_FLAGS: usize = 188;
+
+const WORKER_MANIFEST_SUBDIR: &str = "metal-workers.d";
+const WORKER_DIR_ETC: &str = "/etc/kido/metal-workers.d";
+const WORKER_DIR_LOCAL: &str = "/usr/local/share/kido/metal-workers.d";
+const WORKER_DIR_USR: &str = "/usr/share/kido/metal-workers.d";
 
 pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 
@@ -130,7 +159,14 @@ fn is_display_opcode(opcode: u32) -> bool {
 }
 
 fn is_graphics_cmd_op(op: u16) -> bool {
-    matches!(op, 12..=13 | 23..=26 | 40..=53 | 60..=69 | 70..=73)
+    matches!(
+        op,
+        KMTL_CMD_COMP_TEX..=KMTL_CMD_COMP_SAMP
+            | KMTL_CMD_BLIT_BUF2TEX..=KMTL_CMD_BLIT_GEN_MIPS
+            | KMTL_CMD_BEGIN_RENDER..=KMTL_CMD_BLEND_COLOR
+            | KMTL_CMD_VTX_BUF..=KMTL_CMD_FRAG_SAMP
+            | KMTL_CMD_DRAW..=KMTL_CMD_DRAW_IDX_IND
+    )
 }
 
 fn cmd_stream_has_cmd<F: Fn(u16) -> bool>(payload: &[u8], pred: F) -> bool {
@@ -587,7 +623,7 @@ pub struct ShmBacking {
 impl ShmBacking {
     #[cfg(target_os = "linux")]
     pub fn new_memfd(shm_bytes: u64) -> Result<Arc<Self>, String> {
-        if shm_bytes == 0 || (shm_bytes & 0x3fff) != 0 {
+        if shm_bytes == 0 || (shm_bytes & SHM_PAGE_MASK) != 0 {
             return Err(format!("invalid GPU SHM size {shm_bytes:#x}"));
         }
         let shm_fd = unsafe {
@@ -634,7 +670,7 @@ impl ShmBacking {
 
     #[allow(dead_code)]
     pub fn new_anonymous(shm_bytes: u64) -> Result<Arc<Self>, String> {
-        if shm_bytes == 0 || (shm_bytes & 0x3fff) != 0 {
+        if shm_bytes == 0 || (shm_bytes & SHM_PAGE_MASK) != 0 {
             return Err(format!("invalid GPU SHM size {shm_bytes:#x}"));
         }
         let mapped = unsafe {
@@ -782,7 +818,7 @@ impl Bar4Aperture {
     }
 
     pub fn alloc(&mut self, len: u64) -> Option<u64> {
-        if len == 0 || (len & 0x3fff) != 0 {
+        if len == 0 || (len & SHM_PAGE_MASK) != 0 {
             return None;
         }
         for i in 0..self.free_spans.len() {
@@ -1029,15 +1065,15 @@ pub fn make_device_config_from_info(info: &[u8], shm_size: u64) -> Result<[u8; K
             info.len()
         ));
     }
-    let registry_id = read_u64_le(info, 128);
-    let max_buffer_length = read_u64_le(info, 136).min(shm_size);
-    let rec_ws = read_u64_le(info, 144).min(shm_size);
-    let max_tg_x = read_u32_le(info, 168);
-    let max_tg_y = read_u32_le(info, 172);
-    let max_tg_z = read_u32_le(info, 176);
-    let max_tg_mem = read_u32_le(info, 180);
-    let host_page_size = read_u32_le(info, 184).max(16384);
-    let flags = read_u32_le(info, 188);
+    let registry_id = read_u64_le(info, INFO_OFF_REGID);
+    let max_buffer_length = read_u64_le(info, INFO_OFF_MAXBUF).min(shm_size);
+    let rec_ws = read_u64_le(info, INFO_OFF_REC_WS).min(shm_size);
+    let max_tg_x = read_u32_le(info, INFO_OFF_TG_X);
+    let max_tg_y = read_u32_le(info, INFO_OFF_TG_Y);
+    let max_tg_z = read_u32_le(info, INFO_OFF_TG_Z);
+    let max_tg_mem = read_u32_le(info, INFO_OFF_TG);
+    let host_page_size = read_u32_le(info, INFO_OFF_PAGE).max(DARWIN_PAGE_SIZE);
+    let flags = read_u32_le(info, INFO_OFF_FLAGS);
 
     let mut cfg = [0u8; KMTL_DEV_CFG_V1_LEN];
     cfg[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
@@ -1064,7 +1100,7 @@ pub fn make_dormant_device_config(
     let mut cfg = [0u8; KMTL_DEV_CFG_LEN];
     cfg[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
     cfg[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
-    cfg[8..12].copy_from_slice(&16384u32.to_le_bytes());
+    cfg[8..12].copy_from_slice(&DARWIN_PAGE_SIZE.to_le_bytes());
     cfg[12..16].copy_from_slice(&KMTL_FEAT_MULTI_DEVICE.to_le_bytes());
     cfg[16..24].copy_from_slice(&0u64.to_le_bytes());
     cfg[24..32].copy_from_slice(&0u64.to_le_bytes());
@@ -1090,15 +1126,15 @@ pub fn make_multi_device_config(
     let mut cfg = make_dormant_device_config(bar_size, topology_epoch, active_devices, max_slots);
     if let Some(info) = primary_info {
         if info.len() >= KMTL_DEV_INFO_LEN {
-            let registry_id = read_u64_le(info, 128);
-            let max_buffer_length = read_u64_le(info, 136);
-            let rec_ws = read_u64_le(info, 144);
-            let max_tg_x = read_u32_le(info, 168);
-            let max_tg_y = read_u32_le(info, 172);
-            let max_tg_z = read_u32_le(info, 176);
-            let max_tg_mem = read_u32_le(info, 180);
-            let host_page_size = read_u32_le(info, 184).max(16384);
-            let flags = read_u32_le(info, 188) | KMTL_FEAT_MULTI_DEVICE;
+            let registry_id = read_u64_le(info, INFO_OFF_REGID);
+            let max_buffer_length = read_u64_le(info, INFO_OFF_MAXBUF);
+            let rec_ws = read_u64_le(info, INFO_OFF_REC_WS);
+            let max_tg_x = read_u32_le(info, INFO_OFF_TG_X);
+            let max_tg_y = read_u32_le(info, INFO_OFF_TG_Y);
+            let max_tg_z = read_u32_le(info, INFO_OFF_TG_Z);
+            let max_tg_mem = read_u32_le(info, INFO_OFF_TG);
+            let host_page_size = read_u32_le(info, INFO_OFF_PAGE).max(DARWIN_PAGE_SIZE);
+            let flags = read_u32_le(info, INFO_OFF_FLAGS) | KMTL_FEAT_MULTI_DEVICE;
             cfg[8..12].copy_from_slice(&host_page_size.to_le_bytes());
             cfg[12..16].copy_from_slice(&flags.to_le_bytes());
             cfg[16..24].copy_from_slice(&max_buffer_length.to_le_bytes());
@@ -1669,18 +1705,18 @@ pub fn parse_manifest_json(input: &str) -> Result<MetalWorkerManifest, String> {
 fn default_manifest_dirs_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(4);
     if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
-        dirs.push(PathBuf::from(xdg).join("kido").join("metal-workers.d"));
+        dirs.push(PathBuf::from(xdg).join("kido").join(WORKER_MANIFEST_SUBDIR));
     } else if let Some(h) = home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
         dirs.push(
             PathBuf::from(h)
                 .join(".config")
                 .join("kido")
-                .join("metal-workers.d"),
+                .join(WORKER_MANIFEST_SUBDIR),
         );
     }
-    dirs.push(PathBuf::from("/etc/kido/metal-workers.d"));
-    dirs.push(PathBuf::from("/usr/local/share/kido/metal-workers.d"));
-    dirs.push(PathBuf::from("/usr/share/kido/metal-workers.d"));
+    dirs.push(PathBuf::from(WORKER_DIR_ETC));
+    dirs.push(PathBuf::from(WORKER_DIR_LOCAL));
+    dirs.push(PathBuf::from(WORKER_DIR_USR));
     dirs
 }
 
@@ -2960,7 +2996,7 @@ impl VirtioMetal {
             return Err(format!("EINVAL: {e}"));
         }
         let shm_size = shm.size();
-        if shm_size == 0 || (shm_size & 0x3fff) != 0 {
+        if shm_size == 0 || (shm_size & SHM_PAGE_MASK) != 0 {
             #[cfg(target_os = "linux")]
             if let Some(mut c) = child.take() {
                 let _ = c.kill();

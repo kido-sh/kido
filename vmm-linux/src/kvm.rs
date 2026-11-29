@@ -2216,6 +2216,57 @@ fn gic_has_attr(gic: &DeviceFd, group: u32, attr: u64) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+const GICD_CTLR: u32 = 0x0000;
+#[cfg(target_os = "linux")]
+const GICD_STATUSR: u32 = 0x0010;
+#[cfg(target_os = "linux")]
+const GICD_IGROUPR: u32 = 0x0080;
+#[cfg(target_os = "linux")]
+const GICD_ISENABLER: u32 = 0x0100;
+#[cfg(target_os = "linux")]
+const GICD_ISPENDR: u32 = 0x0200;
+#[cfg(target_os = "linux")]
+const GICD_ISACTIVER: u32 = 0x0300;
+#[cfg(target_os = "linux")]
+const GICD_IPRIORITYR: u32 = 0x0400;
+#[cfg(target_os = "linux")]
+const GICD_ITARGETSR: u32 = 0x0800;
+#[cfg(target_os = "linux")]
+const GICD_ICFGR: u32 = 0x0c00;
+#[cfg(target_os = "linux")]
+const GICD_ICFGR_END: u32 = 0x0d00;
+#[cfg(target_os = "linux")]
+const GICD_SPENDSGIR: u32 = 0x0f20;
+#[cfg(target_os = "linux")]
+const GICD_SPENDSGIR_END: u32 = 0x0f30;
+#[cfg(target_os = "linux")]
+const GICD_IROUTER: u32 = 0x6100;
+
+#[cfg(target_os = "linux")]
+const GICR_CTLR: u32 = 0x0000;
+#[cfg(target_os = "linux")]
+const GICR_STATUSR: u32 = 0x0010;
+#[cfg(target_os = "linux")]
+const GICR_WAKER: u32 = 0x0014;
+#[cfg(target_os = "linux")]
+const GICR_PROPBASER: u32 = 0x0070;
+#[cfg(target_os = "linux")]
+const GICR_PENDBASER: u32 = 0x0078;
+#[cfg(target_os = "linux")]
+const GICR_SGI_BASE: u32 = 0x10000;
+
+#[cfg(target_os = "linux")]
+const GICC_CTLR: u32 = 0x0000;
+#[cfg(target_os = "linux")]
+const GICC_PMR: u32 = 0x0004;
+#[cfg(target_os = "linux")]
+const GICC_BPR: u32 = 0x0008;
+#[cfg(target_os = "linux")]
+const GICC_ABPR: u32 = 0x001c;
+#[cfg(target_os = "linux")]
+const GICC_APR0: u32 = 0x00d0;
+
+#[cfg(target_os = "linux")]
 fn capture_vgic_state(
     gic: &DeviceFd,
     gic_version: GicVersion,
@@ -2247,14 +2298,14 @@ fn capture_vgic_state(
             });
 
             // Shared Distributor registers
-            for off in [0x0000u32, 0x0010] {
+            for off in [GICD_CTLR, GICD_STATUSR] {
                 snap.dist_u32.push((
                     off,
                     gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
                 ));
             }
             for i in 1..(nr_irqs / 32) {
-                for base in [0x0080u32, 0x0100, 0x0200, 0x0300] {
+                for base in [GICD_IGROUPR, GICD_ISENABLER, GICD_ISPENDR, GICD_ISACTIVER] {
                     let off = base + i * 4;
                     snap.dist_u32.push((
                         off,
@@ -2263,21 +2314,21 @@ fn capture_vgic_state(
                 }
             }
             for i in 8..(nr_irqs / 4) {
-                let off = 0x0400 + i * 4;
+                let off = GICD_IPRIORITYR + i * 4;
                 snap.dist_u32.push((
                     off,
                     gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
                 ));
             }
             for i in 2..(nr_irqs / 16) {
-                let off = 0x0c00 + i * 4;
+                let off = GICD_ICFGR + i * 4;
                 snap.dist_u32.push((
                     off,
                     gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
                 ));
             }
             for irq in 32..nr_irqs {
-                let off = 0x6100 + (irq - 32) * 8;
+                let off = GICD_IROUTER + (irq - 32) * 8;
                 snap.dist_u64.push((
                     off,
                     gic_get_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
@@ -2289,8 +2340,23 @@ fn capture_vgic_state(
                 let mpidr_attr = mpidr_to_vgic_v3_attr(mpidr);
                 let cpu_u32 = cpu_idx as u32;
                 let redist_u32_offs: &[u32] = &[
-                    0x0000, 0x0010, 0x0014, 0x10080, 0x10100, 0x10200, 0x10300, 0x10400, 0x10404,
-                    0x10408, 0x1040c, 0x10410, 0x10414, 0x10418, 0x1041c, 0x10c00, 0x10c04,
+                    GICR_CTLR,
+                    GICR_STATUSR,
+                    GICR_WAKER,
+                    GICR_SGI_BASE + GICD_IGROUPR,
+                    GICR_SGI_BASE + GICD_ISENABLER,
+                    GICR_SGI_BASE + GICD_ISPENDR,
+                    GICR_SGI_BASE + GICD_ISACTIVER,
+                    GICR_SGI_BASE + GICD_IPRIORITYR,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x04,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x08,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x0c,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x10,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x14,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x18,
+                    GICR_SGI_BASE + GICD_IPRIORITYR + 0x1c,
+                    GICR_SGI_BASE + GICD_ICFGR,
+                    GICR_SGI_BASE + GICD_ICFGR + 0x04,
                 ];
                 for &off in redist_u32_offs {
                     let val = gic_get_u32(
@@ -2300,7 +2366,7 @@ fn capture_vgic_state(
                     )?;
                     snap.redist_u32.push((cpu_u32, off, val));
                 }
-                for &off in &[0x0070u32, 0x0078] {
+                for &off in &[GICR_PROPBASER, GICR_PENDBASER] {
                     let val = gic_get_u64(
                         gic,
                         KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
@@ -2331,11 +2397,11 @@ fn capture_vgic_state(
         GicVersion::V2 => {
             // Shared Distributor registers
             snap.dist_u32.push((
-                0x0000,
-                gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000)?,
+                GICD_CTLR,
+                gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR as u64)?,
             ));
             for i in 1..(nr_irqs / 32) {
-                for base in [0x0080u32, 0x0100, 0x0200, 0x0300] {
+                for base in [GICD_IGROUPR, GICD_ISENABLER, GICD_ISPENDR, GICD_ISACTIVER] {
                     let off = base + i * 4;
                     snap.dist_u32.push((
                         off,
@@ -2344,7 +2410,7 @@ fn capture_vgic_state(
                 }
             }
             for i in 8..(nr_irqs / 4) {
-                for base in [0x0400u32, 0x0800] {
+                for base in [GICD_IPRIORITYR, GICD_ITARGETSR] {
                     let off = base + i * 4;
                     snap.dist_u32.push((
                         off,
@@ -2353,7 +2419,7 @@ fn capture_vgic_state(
                 }
             }
             for i in 2..(nr_irqs / 16) {
-                let off = 0x0c00 + i * 4;
+                let off = GICD_ICFGR + i * 4;
                 snap.dist_u32.push((
                     off,
                     gic_get_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64)?,
@@ -2362,10 +2428,35 @@ fn capture_vgic_state(
 
             // Per-vCPU banked Distributor regs, CPU interface regs, and PPI levels
             let banked_offs: &[u32] = &[
-                0x0080, 0x0100, 0x0200, 0x0300, 0x0400, 0x0404, 0x0408, 0x040c, 0x0410, 0x0414,
-                0x0418, 0x041c, 0x0c00, 0x0c04, 0x0f20, 0x0f24, 0x0f28, 0x0f2c,
+                GICD_IGROUPR,
+                GICD_ISENABLER,
+                GICD_ISPENDR,
+                GICD_ISACTIVER,
+                GICD_IPRIORITYR,
+                GICD_IPRIORITYR + 0x04,
+                GICD_IPRIORITYR + 0x08,
+                GICD_IPRIORITYR + 0x0c,
+                GICD_IPRIORITYR + 0x10,
+                GICD_IPRIORITYR + 0x14,
+                GICD_IPRIORITYR + 0x18,
+                GICD_IPRIORITYR + 0x1c,
+                GICD_ICFGR,
+                GICD_ICFGR + 0x04,
+                GICD_SPENDSGIR,
+                GICD_SPENDSGIR + 0x04,
+                GICD_SPENDSGIR + 0x08,
+                GICD_SPENDSGIR + 0x0c,
             ];
-            let cpu_offs: &[u32] = &[0x0000, 0x0004, 0x0008, 0x001c, 0x00d0, 0x00d4, 0x00d8, 0x00dc];
+            let cpu_offs: &[u32] = &[
+                GICC_CTLR,
+                GICC_PMR,
+                GICC_BPR,
+                GICC_ABPR,
+                GICC_APR0,
+                GICC_APR0 + 0x04,
+                GICC_APR0 + 0x08,
+                GICC_APR0 + 0x0c,
+            ];
             for cpu_idx in 0..mpidrs.len() {
                 let cpu_u32 = cpu_idx as u32;
                 let cpu_attr = (cpu_idx as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT;
@@ -2409,14 +2500,15 @@ fn capture_vgic_state(
 
 #[cfg(target_os = "linux")]
 fn is_gic_icfgr(off: u32) -> bool {
-    (0x0c00..0x0d00).contains(&off) || (0x10c00..0x10d00).contains(&off)
+    (GICD_ICFGR..GICD_ICFGR_END).contains(&off)
+        || (GICR_SGI_BASE + GICD_ICFGR..GICR_SGI_BASE + GICD_ICFGR_END).contains(&off)
 }
 
 #[cfg(target_os = "linux")]
 fn is_gic_pend_or_active(off: u32) -> bool {
-    (0x0200..0x0400).contains(&off)
-        || (0x10200..0x10400).contains(&off)
-        || (0x0f20..0x0f30).contains(&off)
+    (GICD_ISPENDR..GICD_IPRIORITYR).contains(&off)
+        || (GICR_SGI_BASE + GICD_ISPENDR..GICR_SGI_BASE + GICD_IPRIORITYR).contains(&off)
+        || (GICD_SPENDSGIR..GICD_SPENDSGIR_END).contains(&off)
 }
 
 #[cfg(target_os = "linux")]
@@ -2457,7 +2549,7 @@ fn restore_vgic_state(
 
             // 2. General Distributor & Redistributor config (excluding GICD_CTLR and pend/active).
             for &(off, val) in &snap.dist_u32 {
-                if off != 0x0000 && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                if off != GICD_CTLR && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
@@ -2499,8 +2591,8 @@ fn restore_vgic_state(
 
             // 5. GICD_CTLR last to enable distributor with full state in place.
             for &(off, val) in &snap.dist_u32 {
-                if off == 0x0000 {
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000, val)?;
+                if off == GICD_CTLR {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR as u64, val)?;
                 }
             }
 
@@ -2526,7 +2618,7 @@ fn restore_vgic_state(
 
             // 2. General Distributor registers (excluding GICD_CTLR and pend/active/SGIR).
             for &(off, val) in &snap.dist_u32 {
-                if off != 0x0000 && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                if off != GICD_CTLR && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
@@ -2561,8 +2653,8 @@ fn restore_vgic_state(
 
             // 5. GICD_CTLR.
             for &(off, val) in &snap.dist_u32 {
-                if off == 0x0000 {
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, 0x0000, val)?;
+                if off == GICD_CTLR {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR as u64, val)?;
                 }
             }
 
