@@ -7,6 +7,8 @@
 #import <Foundation/Foundation.h>
 #import <Virtualization/Virtualization.h>
 
+#include "kmtl_hotplug.h"
+
 NS_ASSUME_NONNULL_BEGIN
 
 void kido_vmm_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -25,6 +27,11 @@ API_AVAILABLE(macos(27.0))
                                           dormant:(BOOL)dormant
                                         tracePath:(nullable NSString *)tracePath
                                             error:(NSError **)errorOut;
+- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
+                                          dormant:(BOOL)dormant
+                                          profile:(kmtl_gpu_profile_t)profile
+                                        tracePath:(nullable NSString *)tracePath
+                                            error:(NSError **)errorOut;
 - (VZCustomVirtioDeviceConfiguration *)makeConfiguration;
 - (BOOL)isDormant;
 - (NSString *)listDevicesJSON;
@@ -33,6 +40,7 @@ API_AVAILABLE(macos(27.0))
                   leaseMinMs:(uint64_t)leaseMinMs
              hasExplicitSlot:(BOOL)hasExplicitSlot
                 explicitSlot:(uint32_t)explicitSlot
+                     profile:(kmtl_gpu_profile_t)profile
                   completion:(void (^)(NSString *_Nullable okJSON, NSString *_Nullable errMsg))completion;
 - (void)detachDeviceWithSelector:(NSString *)selector
                        timeoutMs:(uint64_t)timeoutMs

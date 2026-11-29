@@ -238,15 +238,35 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 - (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
                                         tracePath:(nullable NSString *)tracePath
                                             error:(NSError **)errorOut {
-  return [self initWithMemoryLimitBytes:limitBytes dormant:NO tracePath:tracePath error:errorOut];
+  kmtl_gpu_profile_t zero = {0};
+  return [self initWithMemoryLimitBytes:limitBytes dormant:NO profile:zero tracePath:tracePath error:errorOut];
 }
 
 - (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
                                           dormant:(BOOL)dormant
                                         tracePath:(nullable NSString *)tracePath
                                             error:(NSError **)errorOut {
+  kmtl_gpu_profile_t zero = {0};
+  return [self initWithMemoryLimitBytes:limitBytes dormant:dormant profile:zero tracePath:tracePath error:errorOut];
+}
+
+- (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
+                                          dormant:(BOOL)dormant
+                                          profile:(kmtl_gpu_profile_t)profile
+                                        tracePath:(nullable NSString *)tracePath
+                                            error:(NSError **)errorOut {
   self = [super init];
   if (!self) return nil;
+
+  char profErr[256] = {0};
+  if (!kmtl_profile_validate_config(&profile, profErr, sizeof(profErr))) {
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal"
+                                      code:5
+                                  userInfo:@{NSLocalizedDescriptionKey : @(profErr[0] ? profErr : "invalid GPU profile")}];
+    }
+    return nil;
+  }
 
   id<MTLDevice> gpu = dormant ? nil : MTLCreateSystemDefaultDevice();
   if (!dormant && !gpu) {
@@ -297,12 +317,33 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   kmtl_hotplug_init(&_hotplug, KMTL_HOTPLUG_DEFAULT_MAX_SLOTS);
   if (!dormant && gpu) {
     struct kmtl_device_info info = buildDeviceInfoForGPU(gpu, _memoryLimitBytes, _hostPageSize);
+    if (!kmtl_profile_validate(&profile, (uint64_t)info.flags, info.gpu_family_mask, profErr, sizeof(profErr))) {
+      kmtl_hotplug_destroy(&_hotplug);
+      kmtl_gfx_destroy(&_gfx);
+      kmtl_shm_destroy(&_shmAlloc);
+      if (errorOut) {
+        *errorOut = [NSError errorWithDomain:@"sh.kido.metal"
+                                        code:6
+                                    userInfo:@{NSLocalizedDescriptionKey : @(profErr[0] ? profErr : "GPU does not satisfy requested profile")}];
+      }
+      return nil;
+    }
+    uint64_t effFeat = 0, effFam = 0;
+    kmtl_profile_apply(&profile, (uint64_t)info.flags, info.gpu_family_mask, &effFeat, &effFam);
+    info.flags = (uint32_t)effFeat;
+    info.gpu_family_mask = effFam;
     uint64_t privVram = (uint64_t)gpu.recommendedMaxWorkingSetSize;
     uint32_t slotId = 0, gen = 0;
     kmtl_hotplug_attach(&_hotplug, monotonicNowNs(), true, 0, KMTL_MIN_LEASE_NS,
                         0, _memoryLimitBytes, privVram, 0, "local", &info, &slotId, &gen);
     _slotGPUs[@(slotId)] = gpu;
     atomic_store(&_activeDeviceCount, 1u);
+    kido_vmm_logf("virtio-metal slot 0 profile: mode=%s api=%s family=%s features=0x%llx family_mask=0x%llx",
+                  kmtl_profile_format_mode(effFeat),
+                  kmtl_profile_format_api(effFam),
+                  kmtl_profile_format_family(effFam),
+                  (unsigned long long)effFeat,
+                  (unsigned long long)effFam);
   } else {
     atomic_store(&_activeDeviceCount, 0u);
   }
@@ -434,27 +475,35 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   devCfg.active_devices = kmtl_hotplug_active_count(&_hotplug);
   devCfg.max_slots = _hotplug.max_slots;
 
-  id<MTLDevice> primary = _gpu;
-  if (!primary) {
+  const kmtl_hotplug_slot_t *primarySlot = NULL;
+  for (size_t i = 0; i < _hotplug.count; i++) {
+    if (_hotplug.slots[i].in_use && _hotplug.slots[i].state == KMTL_SLOT_STATE_ONLINE) {
+      primarySlot = &_hotplug.slots[i];
+      break;
+    }
+  }
+  if (!primarySlot) {
     for (size_t i = 0; i < _hotplug.count; i++) {
-      if (_hotplug.slots[i].in_use && _hotplug.slots[i].state == KMTL_SLOT_STATE_ONLINE) {
-        primary = self.slotGPUs[@(_hotplug.slots[i].slot_id)];
-        if (primary) break;
+      if (_hotplug.slots[i].in_use && _hotplug.slots[i].state == KMTL_SLOT_STATE_REMOVAL_REQUESTED) {
+        primarySlot = &_hotplug.slots[i];
+        break;
       }
     }
   }
-  devCfg.flags = featureFlagsForGPU(primary);
-  if (primary) {
-    devCfg.max_buffer_length = (uint64_t)primary.maxBufferLength ?: _memoryLimitBytes;
-    uint64_t recMax = (uint64_t)primary.recommendedMaxWorkingSetSize;
-    devCfg.recommended_max_working_set_size = recMax > _memoryLimitBytes ? recMax : _memoryLimitBytes;
-    MTLSize mt = primary.maxThreadsPerThreadgroup;
-    devCfg.max_threads_per_threadgroup[0] = (uint32_t)mt.width;
-    devCfg.max_threads_per_threadgroup[1] = (uint32_t)mt.height;
-    devCfg.max_threads_per_threadgroup[2] = (uint32_t)mt.depth;
-    devCfg.max_threadgroup_memory_length = (uint32_t)primary.maxThreadgroupMemoryLength;
-    devCfg.registry_id = primary.registryID;
+  if (primarySlot) {
+    devCfg.flags = (uint32_t)primarySlot->effective_features | KMTL_FEAT_MULTI_DEVICE;
+    devCfg.max_buffer_length = primarySlot->info.max_buffer_length ?: _memoryLimitBytes;
+    devCfg.recommended_max_working_set_size =
+        primarySlot->info.recommended_max_working_set_size > _memoryLimitBytes
+            ? primarySlot->info.recommended_max_working_set_size
+            : _memoryLimitBytes;
+    devCfg.max_threads_per_threadgroup[0] = primarySlot->info.max_threads_per_threadgroup[0];
+    devCfg.max_threads_per_threadgroup[1] = primarySlot->info.max_threads_per_threadgroup[1];
+    devCfg.max_threads_per_threadgroup[2] = primarySlot->info.max_threads_per_threadgroup[2];
+    devCfg.max_threadgroup_memory_length = primarySlot->info.max_threadgroup_memory_length;
+    devCfg.registry_id = primarySlot->info.registry_id;
   } else {
+    devCfg.flags = KMTL_FEAT_MULTI_DEVICE;
     devCfg.max_threads_per_threadgroup[0] = 1024;
     devCfg.max_threads_per_threadgroup[1] = 1024;
     devCfg.max_threads_per_threadgroup[2] = 64;
@@ -537,9 +586,15 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
         @"spec" : @(s->spec[0] ? s->spec : "local"),
         @"worker" : @"apple-metal",
         @"state" : @(stStr),
+        @"mode" : @(kmtl_profile_format_mode(s->effective_features)),
+        @"metal_api" : @(kmtl_profile_format_api(s->effective_family_mask)),
+        @"family" : @(kmtl_profile_format_family(s->effective_family_mask)),
+        @"features" : @(s->effective_features),
+        @"gpu_family_mask" : @(s->effective_family_mask),
         @"bar4_offset" : @(s->bar4_offset),
         @"bar4_size" : @(s->bar4_size),
         @"private_vram_bytes" : @(s->private_vram_bytes),
+        @"lease_min_ns" : @(s->lease_min_ns),
         @"lease_min_ms" : @(s->lease_min_ns / 1000000ULL),
         @"active_clients" : @(activeClients),
         @"topology_epoch" : @(self->_hotplug.topology_epoch),
@@ -558,10 +613,16 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                   leaseMinMs:(uint64_t)leaseMinMs
              hasExplicitSlot:(BOOL)hasExplicitSlot
                 explicitSlot:(uint32_t)explicitSlot
+                     profile:(kmtl_gpu_profile_t)profile
                   completion:(void (^)(NSString *_Nullable okJSON, NSString *_Nullable errMsg))completion {
   dispatch_async(_deviceQueue, ^{
     if (self.stopped || self.vmStopped) {
       completion(nil, @"VM metal device is stopped");
+      return;
+    }
+    char profErr[256] = {0};
+    if (!kmtl_profile_validate_config(&profile, profErr, sizeof(profErr))) {
+      completion(nil, [NSString stringWithFormat:@"EINVAL: %s", profErr[0] ? profErr : "invalid GPU profile"]);
       return;
     }
     id<MTLDevice> dev = resolveHostMetalGPUForSpec(spec);
@@ -573,6 +634,14 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     if (sliceBytes > self.memoryLimitBytes) sliceBytes = self.memoryLimitBytes;
     uint64_t leaseNs = leaseMinMs > 0 ? (leaseMinMs * 1000000ULL) : KMTL_MIN_LEASE_NS;
     struct kmtl_device_info info = buildDeviceInfoForGPU(dev, sliceBytes, self.hostPageSize);
+    if (!kmtl_profile_validate(&profile, (uint64_t)info.flags, info.gpu_family_mask, profErr, sizeof(profErr))) {
+      completion(nil, @(profErr[0] ? profErr : "GPU does not satisfy requested profile"));
+      return;
+    }
+    uint64_t effFeat = 0, effFam = 0;
+    kmtl_profile_apply(&profile, (uint64_t)info.flags, info.gpu_family_mask, &effFeat, &effFam);
+    info.flags = (uint32_t)effFeat;
+    info.gpu_family_mask = effFam;
     uint64_t privVram = (uint64_t)dev.recommendedMaxWorkingSetSize;
     uint32_t outSlot = 0, outGen = 0;
     int32_t rc = kmtl_hotplug_attach(&self->_hotplug,
@@ -607,16 +676,27 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     self.slotGPUs[@(outSlot)] = dev;
     if (!self.gpu) self.gpu = dev;
     [self pushDeviceConfigUpdateLocked];
-    kido_vmm_logf("virtio-metal: attached slot %u gen=%u (%s, epoch=%llu)",
-                  outSlot, outGen, dev.name.UTF8String, (unsigned long long)self->_hotplug.topology_epoch);
+    const char *effModeStr = kmtl_profile_format_mode(effFeat);
+    const char *effApiStr = kmtl_profile_format_api(effFam);
+    const char *effFamStr = kmtl_profile_format_family(effFam);
+    kido_vmm_logf("virtio-metal: attached slot %u gen=%u (%s, mode=%s api=%s family=%s, epoch=%llu)",
+                  outSlot, outGen, dev.name.UTF8String, effModeStr, effApiStr, effFamStr,
+                  (unsigned long long)self->_hotplug.topology_epoch);
     NSDictionary *reply = @{
       @"slot_id" : @(outSlot),
       @"generation" : @(outGen),
+      @"spec" : spec.length > 0 ? spec : @"local",
       @"name" : dev.name ?: @"Apple Silicon GPU",
       @"state" : @"online",
+      @"mode" : @(effModeStr),
+      @"metal_api" : @(effApiStr),
+      @"family" : @(effFamStr),
+      @"features" : @(effFeat),
+      @"gpu_family_mask" : @(effFam),
       @"bar4_offset" : @(0),
       @"bar4_size" : @(sliceBytes),
       @"private_vram_bytes" : @(privVram),
+      @"lease_min_ns" : @(leaseNs),
       @"lease_min_ms" : @(leaseNs / 1000000ULL),
       @"topology_epoch" : @(self->_hotplug.topology_epoch),
     };
@@ -765,6 +845,10 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   dispatch_async(_deviceQueue, ^{
     NSString *sel = selector;
     if ([sel hasPrefix:@"slot:"]) sel = [sel substringFromIndex:5];
+    else if ([sel hasPrefix:@"gpu:"]) sel = [sel substringFromIndex:4];
+    else if ([sel hasPrefix:@"gpu"]) sel = [sel substringFromIndex:3];
+    else if ([sel hasPrefix:@"slot"]) sel = [sel substringFromIndex:4];
+    else if ([sel hasPrefix:@"metal"]) sel = [sel substringFromIndex:5];
     uint32_t targetSlot = 0;
     BOOL found = NO;
     char *end = NULL;
@@ -2206,10 +2290,14 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   NSString *currentPSOName = nil;
   uint64_t currentPSOHandle = 0;
 
+  const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&_hotplug, cs.slotId);
+  BOOL allowGraphics = (hs != NULL && (hs->effective_features & KMTL_FEAT_GRAPHICS) != 0);
+
   const uint8_t *bytes = stream.bytes;
   size_t len = stream.length;
   size_t pos = 0;
   BOOL bad = NO;
+  int32_t badStatus = KMTL_ERR_INVAL;
   NSString *badReason = @"invalid command record or buffer bounds";
 
   @autoreleasepool {
@@ -2603,6 +2691,12 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         }
 
         default:
+          if (!allowGraphics && kmtl_is_graphics_cmd_op(hdr.op)) {
+            bad = YES;
+            badStatus = KMTL_ERR_UNSUPP;
+            badReason = @"graphics commands disabled on compute-only GPU slot";
+            break;
+          }
           if (![self execGraphicsCommand:hdr
                                   record:rec
                                 clientId:req.client_id
@@ -2635,7 +2729,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 
   if (bad) {
     free(traceCB);
-    replyErrorNow(elem, KMTL_ERR_INVAL, badReason);
+    replyErrorNow(elem, badStatus, badReason);
     return;
   }
 

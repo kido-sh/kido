@@ -4,8 +4,353 @@
  */
 #include "kmtl_hotplug.h"
 
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void set_profile_err(char *err_buf, size_t err_cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void set_profile_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
+  if (!err_buf || err_cap == 0) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(err_buf, err_cap, fmt, ap);
+  va_end(ap);
+}
+
+static bool ascii_ieq_trimmed(const char *raw, const char *lit) {
+  if (!raw || !lit) return false;
+  while (*raw && isspace((unsigned char)*raw)) raw++;
+  size_t len = strlen(raw);
+  while (len > 0 && isspace((unsigned char)raw[len - 1])) len--;
+  size_t lit_len = strlen(lit);
+  if (len != lit_len) return false;
+  for (size_t i = 0; i < len; i++) {
+    if (tolower((unsigned char)raw[i]) != tolower((unsigned char)lit[i])) return false;
+  }
+  return true;
+}
+
+static bool is_empty_trimmed(const char *raw) {
+  if (!raw) return true;
+  while (*raw && isspace((unsigned char)*raw)) raw++;
+  return *raw == '\0';
+}
+
+bool kmtl_is_graphics_opcode(uint32_t opcode) {
+  return opcode >= KMTL_OP_CREATE_TEXTURE && opcode <= KMTL_OP_DESTROY_RENDER_PIPELINE;
+}
+
+bool kmtl_is_graphics_cmd_op(uint16_t op) {
+  if (op == KMTL_CMD_SET_COMPUTE_TEXTURE || op == KMTL_CMD_SET_COMPUTE_SAMPLER) return true;
+  if (op >= KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE && op <= KMTL_CMD_BLIT_GENERATE_MIPMAPS) return true;
+  if (op >= KMTL_CMD_BEGIN_RENDER_PASS && op <= KMTL_CMD_SET_BLEND_COLOR) return true;
+  if (op >= KMTL_CMD_SET_VERTEX_BUFFER && op <= KMTL_CMD_SET_FRAGMENT_SAMPLER) return true;
+  if (op >= KMTL_CMD_DRAW_PRIMITIVES && op <= KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) return true;
+  return false;
+}
+
+bool kmtl_profile_parse_mode(const char *s, uint32_t *out_mode) {
+  if (!out_mode) return false;
+  if (is_empty_trimmed(s) || ascii_ieq_trimmed(s, "auto")) {
+    *out_mode = KMTL_GPU_MODE_AUTO;
+    return true;
+  }
+  if (ascii_ieq_trimmed(s, "compute")) {
+    *out_mode = KMTL_GPU_MODE_COMPUTE;
+    return true;
+  }
+  if (ascii_ieq_trimmed(s, "graphics")) {
+    *out_mode = KMTL_GPU_MODE_GRAPHICS;
+    return true;
+  }
+  return false;
+}
+
+bool kmtl_profile_parse_metal(const char *s, uint32_t *out_metal) {
+  if (!out_metal) return false;
+  if (is_empty_trimmed(s)) {
+    *out_metal = 0;
+    return true;
+  }
+  if (ascii_ieq_trimmed(s, "2") || ascii_ieq_trimmed(s, "metal2")) {
+    *out_metal = 2;
+    return true;
+  }
+  if (ascii_ieq_trimmed(s, "3") || ascii_ieq_trimmed(s, "metal3")) {
+    *out_metal = 3;
+    return true;
+  }
+  if (ascii_ieq_trimmed(s, "4") || ascii_ieq_trimmed(s, "metal4")) {
+    *out_metal = 4;
+    return true;
+  }
+  return false;
+}
+
+static const struct {
+  uint32_t id;
+  const char *name;
+  uint64_t bit;
+} kmtl_family_entries[] = {
+  {KMTL_GPU_FAMILY_APPLE1, "apple1", KMTL_FAM_APPLE1},
+  {KMTL_GPU_FAMILY_APPLE2, "apple2", KMTL_FAM_APPLE2},
+  {KMTL_GPU_FAMILY_APPLE3, "apple3", KMTL_FAM_APPLE3},
+  {KMTL_GPU_FAMILY_APPLE4, "apple4", KMTL_FAM_APPLE4},
+  {KMTL_GPU_FAMILY_APPLE5, "apple5", KMTL_FAM_APPLE5},
+  {KMTL_GPU_FAMILY_APPLE6, "apple6", KMTL_FAM_APPLE6},
+  {KMTL_GPU_FAMILY_APPLE7, "apple7", KMTL_FAM_APPLE7},
+  {KMTL_GPU_FAMILY_APPLE8, "apple8", KMTL_FAM_APPLE8},
+  {KMTL_GPU_FAMILY_APPLE9, "apple9", KMTL_FAM_APPLE9},
+  {KMTL_GPU_FAMILY_APPLE10, "apple10", KMTL_FAM_APPLE10},
+  {KMTL_GPU_FAMILY_COMMON1, "common1", KMTL_FAM_COMMON1},
+  {KMTL_GPU_FAMILY_COMMON2, "common2", KMTL_FAM_COMMON2},
+  {KMTL_GPU_FAMILY_COMMON3, "common3", KMTL_FAM_COMMON3},
+  {KMTL_GPU_FAMILY_MAC2, "mac2", KMTL_FAM_MAC2},
+};
+
+bool kmtl_profile_parse_family(const char *s, uint32_t *out_family) {
+  if (!out_family) return false;
+  if (is_empty_trimmed(s)) {
+    *out_family = KMTL_GPU_FAMILY_NONE;
+    return true;
+  }
+  for (size_t i = 0; i < sizeof(kmtl_family_entries) / sizeof(kmtl_family_entries[0]); i++) {
+    if (ascii_ieq_trimmed(s, kmtl_family_entries[i].name)) {
+      *out_family = kmtl_family_entries[i].id;
+      return true;
+    }
+  }
+  return false;
+}
+
+const char *kmtl_profile_mode_name(uint32_t mode) {
+  switch (mode) {
+  case KMTL_GPU_MODE_AUTO: return "auto";
+  case KMTL_GPU_MODE_COMPUTE: return "compute";
+  case KMTL_GPU_MODE_GRAPHICS: return "graphics";
+  default: return "unknown";
+  }
+}
+
+const char *kmtl_profile_metal_name(uint32_t metal) {
+  switch (metal) {
+  case 2: return "metal2";
+  case 3: return "metal3";
+  case 4: return "metal4";
+  default: return "";
+  }
+}
+
+const char *kmtl_profile_family_name(uint32_t family) {
+  for (size_t i = 0; i < sizeof(kmtl_family_entries) / sizeof(kmtl_family_entries[0]); i++) {
+    if (kmtl_family_entries[i].id == family) return kmtl_family_entries[i].name;
+  }
+  return "";
+}
+
+uint64_t kmtl_profile_family_bit(uint32_t family) {
+  for (size_t i = 0; i < sizeof(kmtl_family_entries) / sizeof(kmtl_family_entries[0]); i++) {
+    if (kmtl_family_entries[i].id == family) return kmtl_family_entries[i].bit;
+  }
+  return 0;
+}
+
+static bool family_is_apple(uint32_t f) {
+  return f >= KMTL_GPU_FAMILY_APPLE1 && f <= KMTL_GPU_FAMILY_APPLE10;
+}
+
+static bool family_is_common(uint32_t f) {
+  return f >= KMTL_GPU_FAMILY_COMMON1 && f <= KMTL_GPU_FAMILY_COMMON3;
+}
+
+static bool family_is_valid(uint32_t f) {
+  return f <= KMTL_GPU_FAMILY_MAC2;
+}
+
+static bool metal_level_is_valid(uint32_t m) {
+  return m == 0 || m == 2 || m == 3 || m == 4;
+}
+
+void kmtl_profile_apply(const kmtl_gpu_profile_t *prof,
+                        uint64_t hw_features,
+                        uint64_t hw_family_mask,
+                        uint64_t *out_features,
+                        uint64_t *out_family_mask) {
+  uint64_t eff_feat = hw_features;
+  uint64_t eff_fam = hw_family_mask;
+  const uint64_t all_apple = KMTL_FAM_APPLE1 | KMTL_FAM_APPLE2 | KMTL_FAM_APPLE3 | KMTL_FAM_APPLE4 |
+                             KMTL_FAM_APPLE5 | KMTL_FAM_APPLE6 | KMTL_FAM_APPLE7 | KMTL_FAM_APPLE8 |
+                             KMTL_FAM_APPLE9 | KMTL_FAM_APPLE10;
+
+  if (prof) {
+    if (prof->mode == KMTL_GPU_MODE_COMPUTE) {
+      eff_feat &= ~(uint64_t)KMTL_FEAT_GRAPHICS;
+    }
+
+    if (prof->max_metal == 2) {
+      eff_fam &= ~(KMTL_FAM_METAL3 | KMTL_FAM_METAL4);
+    } else if (prof->max_metal == 3) {
+      eff_fam &= ~KMTL_FAM_METAL4;
+    }
+
+    if (family_is_apple(prof->max_family)) {
+      uint32_t n = prof->max_family; /* 1..10 */
+      for (uint32_t k = n + 1; k <= 10; k++) {
+        eff_fam &= ~(1ULL << (k - 1));
+      }
+      if (n < 7) {
+        eff_feat &= ~((uint64_t)KMTL_FEAT_SIMDGROUP_MATRIX | (uint64_t)KMTL_FEAT_BFLOAT16);
+        eff_fam &= ~(KMTL_FAM_METAL3 | KMTL_FAM_METAL4);
+      } else if (n < 9) {
+        eff_feat &= ~(uint64_t)KMTL_FEAT_BFLOAT16;
+        eff_fam &= ~KMTL_FAM_METAL4;
+      }
+    } else if (family_is_common(prof->max_family)) {
+      uint32_t n = prof->max_family - KMTL_GPU_FAMILY_COMMON1 + 1; /* 1..3 */
+      eff_fam &= ~(all_apple | KMTL_FAM_MAC2 | KMTL_FAM_METAL4);
+      for (uint32_t k = n + 1; k <= 3; k++) {
+        eff_fam &= ~(1ULL << (16 + (k - 1)));
+      }
+      if (n < 3) {
+        eff_feat &= ~((uint64_t)KMTL_FEAT_SIMDGROUP_MATRIX | (uint64_t)KMTL_FEAT_BFLOAT16);
+        eff_fam &= ~KMTL_FAM_METAL3;
+      }
+    } else if (prof->max_family == KMTL_GPU_FAMILY_MAC2) {
+      eff_fam &= ~(all_apple | KMTL_FAM_METAL4);
+    }
+  }
+
+  if (out_features) *out_features = eff_feat;
+  if (out_family_mask) *out_family_mask = eff_fam;
+}
+
+bool kmtl_profile_validate_config(const kmtl_gpu_profile_t *prof, char *err_buf, size_t err_cap) {
+  if (!prof) return true;
+  if (prof->mode > KMTL_GPU_MODE_GRAPHICS) {
+    set_profile_err(err_buf, err_cap, "invalid GPU mode %u", prof->mode);
+    return false;
+  }
+  if (!metal_level_is_valid(prof->min_metal)) {
+    set_profile_err(err_buf, err_cap, "invalid min_metal %u (expected 2, 3, or 4)", prof->min_metal);
+    return false;
+  }
+  if (!metal_level_is_valid(prof->max_metal)) {
+    set_profile_err(err_buf, err_cap, "invalid max_metal %u (expected 2, 3, or 4)", prof->max_metal);
+    return false;
+  }
+  if (prof->min_metal != 0 && prof->max_metal != 0 && prof->min_metal > prof->max_metal) {
+    set_profile_err(err_buf, err_cap, "min_metal %s exceeds max_metal %s",
+                    kmtl_profile_metal_name(prof->min_metal), kmtl_profile_metal_name(prof->max_metal));
+    return false;
+  }
+  if (!family_is_valid(prof->min_family)) {
+    set_profile_err(err_buf, err_cap, "invalid min_family %u", prof->min_family);
+    return false;
+  }
+  if (!family_is_valid(prof->max_family)) {
+    set_profile_err(err_buf, err_cap, "invalid max_family %u", prof->max_family);
+    return false;
+  }
+
+  const uint64_t all_fam = KMTL_FAM_APPLE1 | KMTL_FAM_APPLE2 | KMTL_FAM_APPLE3 | KMTL_FAM_APPLE4 |
+                           KMTL_FAM_APPLE5 | KMTL_FAM_APPLE6 | KMTL_FAM_APPLE7 | KMTL_FAM_APPLE8 |
+                           KMTL_FAM_APPLE9 | KMTL_FAM_APPLE10 | KMTL_FAM_COMMON1 | KMTL_FAM_COMMON2 |
+                           KMTL_FAM_COMMON3 | KMTL_FAM_MAC2 | KMTL_FAM_METAL3 | KMTL_FAM_METAL4;
+  const uint64_t all_feat = (uint64_t)KMTL_FEAT_GRAPHICS | (uint64_t)KMTL_FEAT_BFLOAT16 |
+                            (uint64_t)KMTL_FEAT_SIMDGROUP_MATRIX;
+
+  if (prof->min_family != KMTL_GPU_FAMILY_NONE && prof->max_family != KMTL_GPU_FAMILY_NONE) {
+    if ((family_is_apple(prof->min_family) && family_is_apple(prof->max_family) &&
+         prof->min_family > prof->max_family) ||
+        (family_is_common(prof->min_family) && family_is_common(prof->max_family) &&
+         prof->min_family > prof->max_family)) {
+      set_profile_err(err_buf, err_cap, "min_family %s exceeds max_family %s",
+                      kmtl_profile_family_name(prof->min_family), kmtl_profile_family_name(prof->max_family));
+      return false;
+    }
+    uint64_t capped_fam = 0;
+    kmtl_profile_apply(prof, all_feat, all_fam, NULL, &capped_fam);
+    if ((capped_fam & kmtl_profile_family_bit(prof->min_family)) == 0) {
+      set_profile_err(err_buf, err_cap, "min_family %s is incompatible with max_family %s",
+                      kmtl_profile_family_name(prof->min_family), kmtl_profile_family_name(prof->max_family));
+      return false;
+    }
+  }
+
+  if (prof->min_metal != 0 && prof->max_family != KMTL_GPU_FAMILY_NONE) {
+    uint64_t capped_fam = 0;
+    kmtl_profile_apply(prof, all_feat, all_fam, NULL, &capped_fam);
+    if (prof->min_metal == 3 && (capped_fam & KMTL_FAM_METAL3) == 0) {
+      set_profile_err(err_buf, err_cap, "min_metal metal3 is incompatible with max_family %s",
+                      kmtl_profile_family_name(prof->max_family));
+      return false;
+    }
+    if (prof->min_metal == 4 && (capped_fam & KMTL_FAM_METAL4) == 0) {
+      set_profile_err(err_buf, err_cap, "min_metal metal4 is incompatible with max_family %s",
+                      kmtl_profile_family_name(prof->max_family));
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool kmtl_profile_validate(const kmtl_gpu_profile_t *prof,
+                           uint64_t hw_features,
+                           uint64_t hw_family_mask,
+                           char *err_buf,
+                           size_t err_cap) {
+  if (!kmtl_profile_validate_config(prof, err_buf, err_cap)) return false;
+  if (!prof) return true;
+
+  if (prof->mode == KMTL_GPU_MODE_GRAPHICS && (hw_features & KMTL_FEAT_GRAPHICS) == 0) {
+    set_profile_err(err_buf, err_cap,
+                    "GPU does not support required mode 'graphics' (KMTL_FEAT_GRAPHICS unavailable)");
+    return false;
+  }
+  if (prof->min_metal == 3 && (hw_family_mask & KMTL_FAM_METAL3) == 0) {
+    set_profile_err(err_buf, err_cap, "GPU does not support required Metal API level 'metal3'");
+    return false;
+  }
+  if (prof->min_metal == 4 && (hw_family_mask & KMTL_FAM_METAL4) == 0) {
+    set_profile_err(err_buf, err_cap, "GPU does not support required Metal API level 'metal4'");
+    return false;
+  }
+  if (prof->min_family != KMTL_GPU_FAMILY_NONE) {
+    uint64_t bit = kmtl_profile_family_bit(prof->min_family);
+    if ((hw_family_mask & bit) == 0) {
+      set_profile_err(err_buf, err_cap, "GPU does not support required family '%s'",
+                      kmtl_profile_family_name(prof->min_family));
+      return false;
+    }
+  }
+  return true;
+}
+
+const char *kmtl_profile_format_mode(uint64_t effective_features) {
+  return (effective_features & KMTL_FEAT_GRAPHICS) ? "graphics" : "compute";
+}
+
+const char *kmtl_profile_format_api(uint64_t effective_family_mask) {
+  if (effective_family_mask & KMTL_FAM_METAL4) return "metal4";
+  if (effective_family_mask & KMTL_FAM_METAL3) return "metal3";
+  return "metal2";
+}
+
+const char *kmtl_profile_format_family(uint64_t effective_family_mask) {
+  for (uint32_t k = 10; k >= 1; k--) {
+    if (effective_family_mask & (1ULL << (k - 1))) {
+      return kmtl_profile_family_name(k);
+    }
+  }
+  if (effective_family_mask & KMTL_FAM_MAC2) return "mac2";
+  if (effective_family_mask & KMTL_FAM_COMMON3) return "common3";
+  if (effective_family_mask & KMTL_FAM_COMMON2) return "common2";
+  if (effective_family_mask & KMTL_FAM_COMMON1) return "common1";
+  return "unknown";
+}
 
 static bool rate_limiter_take(kmtl_rate_limiter_t *rl, uint64_t now_ns) {
   if (!rl->initialized) {
@@ -177,6 +522,8 @@ int32_t kmtl_hotplug_attach(kmtl_hotplug_mgr_t *mgr,
     target->spec[slen] = '\0';
   }
   target->info = *info;
+  target->effective_features = (uint64_t)info->flags;
+  target->effective_family_mask = info->gpu_family_mask;
 
   mgr->topology_epoch++;
   if (out_slot_id) *out_slot_id = slot_id;

@@ -283,6 +283,22 @@ API_AVAILABLE(macos(27.0))
 @implementation KidoMetalDevice (Graphics)
 
 - (BOOL)handleGraphicsOpcode:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  if (!kmtl_is_graphics_opcode(req.opcode)) return NO;
+  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  if (!cs) {
+    kmtl_reply_error_now(elem, KMTL_ERR_PERM, @"unknown client");
+    return YES;
+  }
+  if (cs.removed) {
+    kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device removed");
+    return YES;
+  }
+  const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&self->_hotplug, cs.slotId);
+  if (!hs || !(hs->effective_features & KMTL_FEAT_GRAPHICS)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_UNSUPP, @"graphics opcodes disabled on compute-only GPU slot");
+    return YES;
+  }
+
   switch (req.opcode) {
   case KMTL_OP_CREATE_TEXTURE:
     [self handleCreateTexture:req element:elem];

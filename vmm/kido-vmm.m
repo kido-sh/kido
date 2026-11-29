@@ -1255,6 +1255,10 @@ static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowS
         break;
       }
       fcntl(cfd, F_SETFD, FD_CLOEXEC);
+      int cflags = fcntl(cfd, F_GETFL);
+      if (cflags >= 0 && (cflags & O_NONBLOCK)) {
+        fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK);
+      }
       uid_t euid = 0;
       gid_t egid = 0;
       if (getpeereid(cfd, &euid, &egid) != 0 || euid != geteuid()) {
@@ -1427,11 +1431,80 @@ static bool startControlSocket(NSString *path, VZVirtualMachine *vm, BOOL allowS
               uint64_t leaseMs = [obj[@"lease_min_ms"] isKindOfClass:[NSNumber class]] ? [obj[@"lease_min_ms"] unsignedLongLongValue] : 5;
               BOOL hasSlot = [obj[@"slot_id"] isKindOfClass:[NSNumber class]];
               uint32_t slotId = hasSlot ? [obj[@"slot_id"] unsignedIntValue] : 0;
+              kmtl_gpu_profile_t prof = {0};
+              id rawMode = obj[@"mode"];
+              if (rawMode && rawMode != [NSNull null]) {
+                if (![rawMode isKindOfClass:[NSString class]] ||
+                    !kmtl_profile_parse_mode(((NSString *)rawMode).UTF8String, &prof.mode)) {
+                  sendControlReply(cfd, "ERR EINVAL: invalid GPU mode (expected auto, compute, or graphics)\n");
+                  return;
+                }
+              }
+              id rawMinMetal = obj[@"min_metal"];
+              if (rawMinMetal && rawMinMetal != [NSNull null]) {
+                BOOL ok = NO;
+                if ([rawMinMetal isKindOfClass:[NSString class]]) {
+                  ok = kmtl_profile_parse_metal(((NSString *)rawMinMetal).UTF8String, &prof.min_metal);
+                } else if ([rawMinMetal isKindOfClass:[NSNumber class]] &&
+                           CFGetTypeID((__bridge CFTypeRef)rawMinMetal) != CFBooleanGetTypeID()) {
+                  long long n = [rawMinMetal longLongValue];
+                  double d = [rawMinMetal doubleValue];
+                  if (d == (double)n && (n == 0 || n == 2 || n == 3 || n == 4)) {
+                    prof.min_metal = (uint32_t)n;
+                    ok = YES;
+                  }
+                }
+                if (!ok) {
+                  sendControlReply(cfd, "ERR EINVAL: invalid min_metal (expected 2, 3, 4, metal2, metal3, or metal4)\n");
+                  return;
+                }
+              }
+              id rawMaxMetal = obj[@"max_metal"];
+              if (rawMaxMetal && rawMaxMetal != [NSNull null]) {
+                BOOL ok = NO;
+                if ([rawMaxMetal isKindOfClass:[NSString class]]) {
+                  ok = kmtl_profile_parse_metal(((NSString *)rawMaxMetal).UTF8String, &prof.max_metal);
+                } else if ([rawMaxMetal isKindOfClass:[NSNumber class]] &&
+                           CFGetTypeID((__bridge CFTypeRef)rawMaxMetal) != CFBooleanGetTypeID()) {
+                  long long n = [rawMaxMetal longLongValue];
+                  double d = [rawMaxMetal doubleValue];
+                  if (d == (double)n && (n == 0 || n == 2 || n == 3 || n == 4)) {
+                    prof.max_metal = (uint32_t)n;
+                    ok = YES;
+                  }
+                }
+                if (!ok) {
+                  sendControlReply(cfd, "ERR EINVAL: invalid max_metal (expected 2, 3, 4, metal2, metal3, or metal4)\n");
+                  return;
+                }
+              }
+              id rawMinFam = obj[@"min_family"];
+              if (rawMinFam && rawMinFam != [NSNull null]) {
+                if (![rawMinFam isKindOfClass:[NSString class]] ||
+                    !kmtl_profile_parse_family(((NSString *)rawMinFam).UTF8String, &prof.min_family)) {
+                  sendControlReply(cfd, "ERR EINVAL: invalid min_family (expected apple1..apple10, common1..common3, or mac2)\n");
+                  return;
+                }
+              }
+              id rawMaxFam = obj[@"max_family"];
+              if (rawMaxFam && rawMaxFam != [NSNull null]) {
+                if (![rawMaxFam isKindOfClass:[NSString class]] ||
+                    !kmtl_profile_parse_family(((NSString *)rawMaxFam).UTF8String, &prof.max_family)) {
+                  sendControlReply(cfd, "ERR EINVAL: invalid max_family (expected apple1..apple10, common1..common3, or mac2)\n");
+                  return;
+                }
+              }
+              char profErr[256] = {0};
+              if (!kmtl_profile_validate_config(&prof, profErr, sizeof(profErr))) {
+                sendControlReply(cfd, [NSString stringWithFormat:@"ERR EINVAL: %s\n", profErr].UTF8String);
+                return;
+              }
               [gMetalDevice attachDeviceWithSpec:spec
                                         memoryMB:memMB
                                       leaseMinMs:leaseMs
                                  hasExplicitSlot:hasSlot
                                     explicitSlot:slotId
+                                         profile:prof
                                       completion:^(NSString *okJSON, NSString *errMsg) {
                                         if (errMsg) {
                                           NSString *clean = [errMsg stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
@@ -1646,6 +1719,8 @@ static void usage(void) {
                   "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
                   "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
                   "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE]\n"
+                  "               [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4]\n"
+                  "               [--gpu-min-family FAMILY] [--gpu-max-family FAMILY]\n"
                   "       kido-vmm hold-network --subnet A.B.C.D/N [--host-only] --network FILE --users FILE\n");
   exit(2);
 }
@@ -1688,6 +1763,8 @@ int main(int argc, const char **argv) {
     BOOL useGPU = NO;
     BOOL gpuDormant = NO;
     BOOL hasGPUMemory = NO;
+    BOOL hasGPUProfile = NO;
+    kmtl_gpu_profile_t gpuProfile = {0};
     long long gpuMemoryMB = 0;
     NSMutableArray<NSValue *> *forwards = [NSMutableArray array];
     NSMutableArray<NSString *> *extraDisks = [NSMutableArray array];
@@ -1729,6 +1806,37 @@ int main(int argc, const char **argv) {
         gpuMemoryMB = parsed;
       }
       else if (!strcmp(a, "--gpu-trace")) gpuTrace = v;
+      else if (!strcmp(a, "--gpu-mode")) {
+        if (!kmtl_profile_parse_mode(v.UTF8String, &gpuProfile.mode)) {
+          fprintf(stderr, "kido-vmm: bad --gpu-mode %s (expected auto, compute, or graphics)\n", v.UTF8String);
+          return 2;
+        }
+        hasGPUProfile = YES;
+      } else if (!strcmp(a, "--gpu-min-metal")) {
+        if (!kmtl_profile_parse_metal(v.UTF8String, &gpuProfile.min_metal) || gpuProfile.min_metal == 0) {
+          fprintf(stderr, "kido-vmm: bad --gpu-min-metal %s (expected 2, 3, 4, metal2, metal3, or metal4)\n", v.UTF8String);
+          return 2;
+        }
+        hasGPUProfile = YES;
+      } else if (!strcmp(a, "--gpu-max-metal")) {
+        if (!kmtl_profile_parse_metal(v.UTF8String, &gpuProfile.max_metal) || gpuProfile.max_metal == 0) {
+          fprintf(stderr, "kido-vmm: bad --gpu-max-metal %s (expected 2, 3, 4, metal2, metal3, or metal4)\n", v.UTF8String);
+          return 2;
+        }
+        hasGPUProfile = YES;
+      } else if (!strcmp(a, "--gpu-min-family")) {
+        if (!kmtl_profile_parse_family(v.UTF8String, &gpuProfile.min_family) || gpuProfile.min_family == KMTL_GPU_FAMILY_NONE) {
+          fprintf(stderr, "kido-vmm: bad --gpu-min-family %s (expected apple1..apple10, common1..common3, or mac2)\n", v.UTF8String);
+          return 2;
+        }
+        hasGPUProfile = YES;
+      } else if (!strcmp(a, "--gpu-max-family")) {
+        if (!kmtl_profile_parse_family(v.UTF8String, &gpuProfile.max_family) || gpuProfile.max_family == KMTL_GPU_FAMILY_NONE) {
+          fprintf(stderr, "kido-vmm: bad --gpu-max-family %s (expected apple1..apple10, common1..common3, or mac2)\n", v.UTF8String);
+          return 2;
+        }
+        hasGPUProfile = YES;
+      }
       else if (!strcmp(a, "--mac")) mac = v;
       else if (!strcmp(a, "--console")) console = v;
       else if (!strcmp(a, "--console-max")) consoleMax = v.longLongValue;
@@ -1955,12 +2063,24 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "kido-vmm: --gpu-trace requires --gpu\n");
       return 2;
     }
+    if (hasGPUProfile && !useGPU) {
+      fprintf(stderr, "kido-vmm: --gpu-mode/--gpu-min-metal/--gpu-max-metal/--gpu-min-family/--gpu-max-family require --gpu\n");
+      return 2;
+    }
+    if (hasGPUProfile) {
+      char profErr[256] = {0};
+      if (!kmtl_profile_validate_config(&gpuProfile, profErr, sizeof(profErr))) {
+        fprintf(stderr, "kido-vmm: invalid GPU profile: %s\n", profErr);
+        return 2;
+      }
+    }
     if (useGPU || gpuDormant) {
 #if defined(__MAC_27_0)
       if (@available(macOS 27.0, *)) {
         uint64_t limitBytes = hasGPUMemory ? ((uint64_t)gpuMemoryMB << 20) : 0;
         gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes
                                                                  dormant:(!useGPU && gpuDormant)
+                                                                 profile:gpuProfile
                                                                tracePath:gpuTrace
                                                                    error:&error];
         if (!gMetalDevice) {

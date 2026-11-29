@@ -14,6 +14,64 @@
 #define KMTL_HOTPLUG_DEFAULT_RATE_PER_SEC 2.0
 #define KMTL_HOTPLUG_DEFAULT_BURST 4.0
 
+enum kmtl_gpu_mode {
+  KMTL_GPU_MODE_AUTO = 0,
+  KMTL_GPU_MODE_COMPUTE = 1,
+  KMTL_GPU_MODE_GRAPHICS = 2,
+};
+
+enum kmtl_gpu_family {
+  KMTL_GPU_FAMILY_NONE = 0,
+  KMTL_GPU_FAMILY_APPLE1 = 1,
+  KMTL_GPU_FAMILY_APPLE2 = 2,
+  KMTL_GPU_FAMILY_APPLE3 = 3,
+  KMTL_GPU_FAMILY_APPLE4 = 4,
+  KMTL_GPU_FAMILY_APPLE5 = 5,
+  KMTL_GPU_FAMILY_APPLE6 = 6,
+  KMTL_GPU_FAMILY_APPLE7 = 7,
+  KMTL_GPU_FAMILY_APPLE8 = 8,
+  KMTL_GPU_FAMILY_APPLE9 = 9,
+  KMTL_GPU_FAMILY_APPLE10 = 10,
+  KMTL_GPU_FAMILY_COMMON1 = 11,
+  KMTL_GPU_FAMILY_COMMON2 = 12,
+  KMTL_GPU_FAMILY_COMMON3 = 13,
+  KMTL_GPU_FAMILY_MAC2 = 14,
+};
+
+typedef struct {
+  uint32_t mode;       /* enum kmtl_gpu_mode */
+  uint32_t min_metal;  /* 0 (unset), 2, 3, or 4 */
+  uint32_t max_metal;  /* 0 (unset), 2, 3, or 4 */
+  uint32_t min_family; /* enum kmtl_gpu_family */
+  uint32_t max_family; /* enum kmtl_gpu_family */
+} kmtl_gpu_profile_t;
+
+bool kmtl_is_graphics_opcode(uint32_t opcode);
+bool kmtl_is_graphics_cmd_op(uint16_t op);
+
+bool kmtl_profile_parse_mode(const char *s, uint32_t *out_mode);
+bool kmtl_profile_parse_metal(const char *s, uint32_t *out_metal);
+bool kmtl_profile_parse_family(const char *s, uint32_t *out_family);
+const char *kmtl_profile_mode_name(uint32_t mode);
+const char *kmtl_profile_metal_name(uint32_t metal);
+const char *kmtl_profile_family_name(uint32_t family);
+uint64_t kmtl_profile_family_bit(uint32_t family);
+
+bool kmtl_profile_validate_config(const kmtl_gpu_profile_t *prof, char *err_buf, size_t err_cap);
+bool kmtl_profile_validate(const kmtl_gpu_profile_t *prof,
+                           uint64_t hw_features,
+                           uint64_t hw_family_mask,
+                           char *err_buf,
+                           size_t err_cap);
+void kmtl_profile_apply(const kmtl_gpu_profile_t *prof,
+                        uint64_t hw_features,
+                        uint64_t hw_family_mask,
+                        uint64_t *out_features,
+                        uint64_t *out_family_mask);
+const char *kmtl_profile_format_mode(uint64_t effective_features);
+const char *kmtl_profile_format_api(uint64_t effective_family_mask);
+const char *kmtl_profile_format_family(uint64_t effective_family_mask);
+
 typedef struct {
   double rate_per_sec;
   double burst;
@@ -35,6 +93,8 @@ typedef struct {
   uint64_t attached_at_ns;
   uint64_t zeroized_bytes;
   uint64_t zeroize_passes;
+  uint64_t effective_features;
+  uint64_t effective_family_mask;
   char spec[128];
   struct kmtl_device_info info;
 } kmtl_hotplug_slot_t;

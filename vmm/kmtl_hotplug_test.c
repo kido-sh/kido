@@ -103,6 +103,157 @@ int main(void) {
   assert(s0 == 0 && g0 == 3);
 
   kmtl_hotplug_destroy(&mgr);
+
+  /* 7. GPU capability profile parsing, contradiction validation, hardware matching, and monotonic capping. */
+  {
+    uint32_t mode = 0, metal = 0, fam = 0;
+    assert(kmtl_profile_parse_mode("", &mode) && mode == KMTL_GPU_MODE_AUTO);
+    assert(kmtl_profile_parse_mode("AUTO", &mode) && mode == KMTL_GPU_MODE_AUTO);
+    assert(kmtl_profile_parse_mode(" compute ", &mode) && mode == KMTL_GPU_MODE_COMPUTE);
+    assert(kmtl_profile_parse_mode("graphics", &mode) && mode == KMTL_GPU_MODE_GRAPHICS);
+    assert(!kmtl_profile_parse_mode("invalid", &mode));
+
+    assert(kmtl_profile_parse_metal("", &metal) && metal == 0);
+    assert(kmtl_profile_parse_metal("2", &metal) && metal == 2);
+    assert(kmtl_profile_parse_metal("metal2", &metal) && metal == 2);
+    assert(kmtl_profile_parse_metal("3", &metal) && metal == 3);
+    assert(kmtl_profile_parse_metal("METAL3", &metal) && metal == 3);
+    assert(kmtl_profile_parse_metal("4", &metal) && metal == 4);
+    assert(kmtl_profile_parse_metal("metal4", &metal) && metal == 4);
+    assert(!kmtl_profile_parse_metal("0", &metal));
+    assert(!kmtl_profile_parse_metal("1", &metal));
+    assert(!kmtl_profile_parse_metal("5", &metal));
+
+    assert(kmtl_profile_parse_family("", &fam) && fam == KMTL_GPU_FAMILY_NONE);
+    assert(kmtl_profile_parse_family("apple1", &fam) && fam == KMTL_GPU_FAMILY_APPLE1);
+    assert(kmtl_profile_parse_family("Apple7", &fam) && fam == KMTL_GPU_FAMILY_APPLE7);
+    assert(kmtl_profile_parse_family("APPLE10", &fam) && fam == KMTL_GPU_FAMILY_APPLE10);
+    assert(kmtl_profile_parse_family("common3", &fam) && fam == KMTL_GPU_FAMILY_COMMON3);
+    assert(kmtl_profile_parse_family("mac2", &fam) && fam == KMTL_GPU_FAMILY_MAC2);
+    assert(!kmtl_profile_parse_family("apple11", &fam));
+    assert(!kmtl_profile_parse_family("mac1", &fam));
+
+    char err[256] = {0};
+    kmtl_gpu_profile_t bad1 = {.min_metal = 4, .max_metal = 3};
+    assert(!kmtl_profile_validate_config(&bad1, err, sizeof(err)));
+    assert(strstr(err, "exceeds") != NULL);
+
+    kmtl_gpu_profile_t bad2 = {.min_family = KMTL_GPU_FAMILY_APPLE9, .max_family = KMTL_GPU_FAMILY_APPLE7};
+    assert(!kmtl_profile_validate_config(&bad2, err, sizeof(err)));
+    assert(strstr(err, "exceeds") != NULL);
+
+    kmtl_gpu_profile_t bad3 = {.min_metal = 4, .max_family = KMTL_GPU_FAMILY_APPLE7};
+    assert(!kmtl_profile_validate_config(&bad3, err, sizeof(err)));
+    assert(strstr(err, "incompatible") != NULL);
+
+    kmtl_gpu_profile_t bad4 = {.min_metal = 3, .max_family = KMTL_GPU_FAMILY_APPLE6};
+    assert(!kmtl_profile_validate_config(&bad4, err, sizeof(err)));
+    assert(strstr(err, "incompatible") != NULL);
+
+    kmtl_gpu_profile_t bad5 = {.min_family = KMTL_GPU_FAMILY_APPLE7, .max_family = KMTL_GPU_FAMILY_COMMON3};
+    assert(!kmtl_profile_validate_config(&bad5, err, sizeof(err)));
+    assert(strstr(err, "incompatible") != NULL);
+
+    /* Simulate Apple M5 Max hardware capabilities. */
+    uint64_t m5_feat = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_BFLOAT16 |
+                       KMTL_FEAT_SIMDGROUP_MATRIX | KMTL_FEAT_MULTI_DEVICE | KMTL_FEAT_GRAPHICS;
+    uint64_t m5_fam = KMTL_FAM_APPLE1 | KMTL_FAM_APPLE2 | KMTL_FAM_APPLE3 | KMTL_FAM_APPLE4 |
+                      KMTL_FAM_APPLE5 | KMTL_FAM_APPLE6 | KMTL_FAM_APPLE7 | KMTL_FAM_APPLE8 |
+                      KMTL_FAM_APPLE9 | KMTL_FAM_APPLE10 | KMTL_FAM_COMMON1 | KMTL_FAM_COMMON2 |
+                      KMTL_FAM_COMMON3 | KMTL_FAM_MAC2 | KMTL_FAM_METAL3 | KMTL_FAM_METAL4;
+
+    /* Compute-only + Metal 3 + Apple 7 cap (M1 simulation) on M5 Max. */
+    kmtl_gpu_profile_t m1_compute = {
+        .mode = KMTL_GPU_MODE_COMPUTE,
+        .max_metal = 3,
+        .max_family = KMTL_GPU_FAMILY_APPLE7,
+    };
+    assert(kmtl_profile_validate(&m1_compute, m5_feat, m5_fam, err, sizeof(err)));
+    uint64_t eff_feat = 0, eff_fam = 0;
+    kmtl_profile_apply(&m1_compute, m5_feat, m5_fam, &eff_feat, &eff_fam);
+    assert((eff_feat & KMTL_FEAT_GRAPHICS) == 0);
+    assert((eff_feat & KMTL_FEAT_BFLOAT16) == 0);
+    assert((eff_feat & KMTL_FEAT_SIMDGROUP_MATRIX) != 0);
+    assert((eff_fam & KMTL_FAM_APPLE7) != 0);
+    assert((eff_fam & (KMTL_FAM_APPLE8 | KMTL_FAM_APPLE9 | KMTL_FAM_APPLE10)) == 0);
+    assert((eff_fam & KMTL_FAM_METAL3) != 0);
+    assert((eff_fam & KMTL_FAM_METAL4) == 0);
+    assert(strcmp(kmtl_profile_format_mode(eff_feat), "compute") == 0);
+    assert(strcmp(kmtl_profile_format_api(eff_fam), "metal3") == 0);
+    assert(strcmp(kmtl_profile_format_family(eff_fam), "apple7") == 0);
+
+    /* Cap below Apple7 clears SIMDGROUP_MATRIX, BFLOAT16, METAL3, METAL4. */
+    kmtl_gpu_profile_t a6_cap = {.max_family = KMTL_GPU_FAMILY_APPLE6};
+    kmtl_profile_apply(&a6_cap, m5_feat, m5_fam, &eff_feat, &eff_fam);
+    assert((eff_feat & (KMTL_FEAT_SIMDGROUP_MATRIX | KMTL_FEAT_BFLOAT16)) == 0);
+    assert((eff_fam & (KMTL_FAM_METAL3 | KMTL_FAM_METAL4 | KMTL_FAM_APPLE7 | KMTL_FAM_APPLE10)) == 0);
+    assert(strcmp(kmtl_profile_format_api(eff_fam), "metal2") == 0);
+    assert(strcmp(kmtl_profile_format_family(eff_fam), "apple6") == 0);
+
+    /* Cap at Apple9 clears Apple10 while keeping BF16 and allowing Metal 4 unless max_metal caps it. */
+    kmtl_gpu_profile_t a9_cap = {.max_family = KMTL_GPU_FAMILY_APPLE9};
+    kmtl_profile_apply(&a9_cap, m5_feat, m5_fam, &eff_feat, &eff_fam);
+    assert((eff_fam & KMTL_FAM_APPLE10) == 0 && (eff_fam & KMTL_FAM_APPLE9) != 0);
+    assert((eff_fam & KMTL_FAM_METAL4) != 0 && (eff_feat & KMTL_FEAT_BFLOAT16) != 0);
+    assert(strcmp(kmtl_profile_format_family(eff_fam), "apple9") == 0);
+
+    /* Cap at max_metal=2 clears Metal 3 and Metal 4. */
+    kmtl_gpu_profile_t m2_cap = {.max_metal = 2};
+    kmtl_profile_apply(&m2_cap, m5_feat, m5_fam, &eff_feat, &eff_fam);
+    assert((eff_fam & (KMTL_FAM_METAL3 | KMTL_FAM_METAL4)) == 0);
+    assert(strcmp(kmtl_profile_format_api(eff_fam), "metal2") == 0);
+
+    /* Compute-only GPU rejects mode=graphics cleanly. */
+    uint64_t comp_feat = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE;
+    uint64_t comp_fam = KMTL_FAM_COMMON1 | KMTL_FAM_COMMON2 | KMTL_FAM_COMMON3 | KMTL_FAM_METAL3;
+    kmtl_gpu_profile_t req_gfx = {.mode = KMTL_GPU_MODE_GRAPHICS};
+    assert(!kmtl_profile_validate(&req_gfx, comp_feat, comp_fam, err, sizeof(err)));
+    assert(strstr(err, "KMTL_FEAT_GRAPHICS") != NULL);
+
+    kmtl_gpu_profile_t req_a7 = {.min_family = KMTL_GPU_FAMILY_APPLE7};
+    assert(!kmtl_profile_validate(&req_a7, comp_feat, comp_fam, err, sizeof(err)));
+    assert(strstr(err, "apple7") != NULL);
+
+    kmtl_gpu_profile_t req_m4 = {.min_metal = 4};
+    assert(!kmtl_profile_validate(&req_m4, comp_feat, comp_fam, err, sizeof(err)));
+    assert(strstr(err, "metal4") != NULL);
+
+    /* Verify graphics opcode and command stream gating helpers. */
+    assert(kmtl_is_graphics_opcode(KMTL_OP_CREATE_TEXTURE));
+    assert(kmtl_is_graphics_opcode(KMTL_OP_DESTROY_RENDER_PIPELINE));
+    assert(!kmtl_is_graphics_opcode(KMTL_OP_CREATE_BUFFER));
+    assert(!kmtl_is_graphics_opcode(KMTL_OP_COMMIT_COMMAND_BUFFER));
+    assert(kmtl_is_graphics_cmd_op(KMTL_CMD_BEGIN_RENDER_PASS));
+    assert(kmtl_is_graphics_cmd_op(KMTL_CMD_DRAW_PRIMITIVES));
+    assert(kmtl_is_graphics_cmd_op(KMTL_CMD_SET_COMPUTE_TEXTURE));
+    assert(!kmtl_is_graphics_cmd_op(KMTL_CMD_BEGIN_COMPUTE));
+    assert(!kmtl_is_graphics_cmd_op(KMTL_CMD_DISPATCH_THREADGROUPS));
+    assert(!kmtl_is_graphics_cmd_op(KMTL_CMD_BLIT_FILL_BUFFER));
+
+    /* Verify effective_features and effective_family_mask persist on attached slot and encode into LIST_DEVICES. */
+    kmtl_hotplug_mgr_t pmgr;
+    assert(kmtl_hotplug_init(&pmgr, 8));
+    struct kmtl_device_info masked = dev0;
+    kmtl_profile_apply(&m1_compute, m5_feat, m5_fam, &eff_feat, &eff_fam);
+    masked.flags = (uint32_t)eff_feat;
+    masked.gpu_family_mask = eff_fam;
+    uint32_t ps = 0, pg = 0;
+    assert(kmtl_hotplug_attach(&pmgr, 1000000000ULL, true, 0, KMTL_MIN_LEASE_NS, 0, 256ULL << 20, 64ULL << 30, 0,
+                               "local", &masked, &ps, &pg) == KMTL_OK);
+    const kmtl_hotplug_slot_t *slot0 = kmtl_hotplug_find_slot_const(&pmgr, 0);
+    assert(slot0 != NULL);
+    assert(slot0->effective_features == eff_feat);
+    assert(slot0->effective_family_mask == eff_fam);
+    uint8_t pbuf[512];
+    size_t pn = kmtl_hotplug_encode_list(&pmgr, 0, pbuf, sizeof(pbuf));
+    assert(pn == sizeof(struct kmtl_list_devices_hdr) + sizeof(struct kmtl_device_slot_info));
+    struct kmtl_device_slot_info pe;
+    memcpy(&pe, pbuf + sizeof(struct kmtl_list_devices_hdr), sizeof(pe));
+    assert(pe.info.flags == (uint32_t)eff_feat);
+    assert(pe.info.gpu_family_mask == eff_fam);
+    kmtl_hotplug_destroy(&pmgr);
+  }
+
   printf("kmtl_hotplug_test: ok\n");
   return 0;
 }
