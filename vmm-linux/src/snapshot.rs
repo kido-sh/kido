@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::boot::GicVersion;
 use crate::irq::MAX_SPIS;
-use crate::memory::{MAX_RAM_SIZE, MIN_RAM_SIZE, RAM_BASE};
+use crate::memory::{
+    MAX_HOST_PAGE_SIZE, MAX_RAM_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE, RAM_BASE,
+};
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
 use crate::pl011::Pl011Snapshot;
 use crate::pl031::Pl031Snapshot;
@@ -42,6 +44,7 @@ const MAX_PCI_SLOTS: usize = 32;
 const MAX_QUEUES_PER_DEV: usize = 8;
 const MAX_DISKS: usize = 32;
 const MAX_PL011_RX_FIFO: usize = 256;
+const HOTSET_PAGE_MASK: u64 = (MIN_HOST_PAGE_SIZE as u64) - 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotMeta {
@@ -118,11 +121,38 @@ pub fn crc32c(data: &[u8]) -> u32 {
 
 pub fn current_host_page_size() -> u32 {
     let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if ps > 0 && ps <= u32::MAX as libc::c_long {
+    if ps >= MIN_HOST_PAGE_SIZE as libc::c_long
+        && ps <= u32::MAX as libc::c_long
+        && (ps as u32).is_power_of_two()
+    {
         ps as u32
     } else {
-        4096
+        MIN_HOST_PAGE_SIZE as u32
     }
+}
+
+pub fn validate_snapshot_ram_pages(
+    ram_size: u64,
+    ram_nonzero_pages: u64,
+    host_page_size: u32,
+) -> Result<(), String> {
+    if !(MIN_HOST_PAGE_SIZE as u32..=MAX_HOST_PAGE_SIZE as u32).contains(&host_page_size)
+        || !host_page_size.is_power_of_two()
+    {
+        return Err(format!("invalid snapshot host_page_size {host_page_size}"));
+    }
+    let ram_usize = usize::try_from(ram_size)
+        .map_err(|_| format!("snapshot RAM size {ram_size} overflows usize"))?;
+    let page = host_page_size as usize;
+    if !(MIN_RAM_SIZE..=MAX_RAM_SIZE).contains(&ram_usize) || (ram_usize & (page - 1)) != 0 {
+        return Err(format!(
+            "invalid snapshot RAM size {ram_size:#x} (must be {page}-byte aligned in {MIN_RAM_SIZE:#x}..={MAX_RAM_SIZE:#x})"
+        ));
+    }
+    if ram_nonzero_pages > ram_size / u64::from(host_page_size) {
+        return Err("snapshot ram_nonzero_pages exceeds total RAM pages".to_string());
+    }
+    Ok(())
 }
 
 fn valid_reg_byte_len(len: usize) -> bool {
@@ -499,7 +529,9 @@ impl VmSnapshot {
         }
         let gic_version = decode_gic_version(r.read_u8()?)?;
         let host_page_size = r.read_u32()?;
-        if host_page_size == 0 || !host_page_size.is_power_of_two() || host_page_size > 65536 {
+        if !(MIN_HOST_PAGE_SIZE as u32..=MAX_HOST_PAGE_SIZE as u32).contains(&host_page_size)
+            || !host_page_size.is_power_of_two()
+        {
             return Err(format!("invalid snapshot host_page_size {host_page_size}"));
         }
         let ipa_bits = r.read_u32()?;
@@ -522,16 +554,7 @@ impl VmSnapshot {
                 "unsupported snapshot RAM base {ram_base:#x} (expected {RAM_BASE:#x})"
             ));
         }
-        let ram_usize = usize::try_from(ram_size)
-            .map_err(|_| format!("snapshot RAM size {ram_size} overflows usize"))?;
-        if !(MIN_RAM_SIZE..=MAX_RAM_SIZE).contains(&ram_usize) || (ram_usize & 0xfff) != 0 {
-            return Err(format!(
-                "invalid snapshot RAM size {ram_size:#x} (must be 4 KiB aligned in {MIN_RAM_SIZE:#x}..={MAX_RAM_SIZE:#x})"
-            ));
-        }
-        if ram_nonzero_pages > ram_size / 4096 {
-            return Err("snapshot ram_nonzero_pages exceeds total RAM pages".to_string());
-        }
+        validate_snapshot_ram_pages(ram_size, ram_nonzero_pages, host_page_size)?;
         if num_cpus == 0 || num_cpus as usize > MAX_VCPUS {
             return Err(format!("invalid snapshot vCPU count {num_cpus}"));
         }
@@ -921,7 +944,7 @@ impl HotSet {
         for i in 0..count {
             let off = u64::from_le_bytes(payload[i * 16..i * 16 + 8].try_into().unwrap());
             let len = u64::from_le_bytes(payload[i * 16 + 8..i * 16 + 16].try_into().unwrap());
-            if len == 0 || (off & 0xfff) != 0 || (len & 0xfff) != 0 {
+            if len == 0 || (off & HOTSET_PAGE_MASK) != 0 || (len & HOTSET_PAGE_MASK) != 0 {
                 return Err(format!(
                     "hotset extent {i} ({off:#x}+{len:#x}) must be non-empty and 4 KiB aligned"
                 ));
@@ -1815,5 +1838,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_ram_validation_supports_4k_16k_and_64k_host_pages() {
+        let base_ram = MIN_RAM_SIZE as u64;
+        for page in [4096u32, 16384, 65536] {
+            let p64 = u64::from(page);
+            let max_pages = base_ram / p64;
+            assert!(validate_snapshot_ram_pages(base_ram, max_pages, page).is_ok());
+            assert!(validate_snapshot_ram_pages(base_ram, max_pages + 1, page).is_err());
+            assert!(validate_snapshot_ram_pages(base_ram + p64, max_pages + 1, page).is_ok());
+
+            let mut snap = sample_snapshot();
+            snap.meta.host_page_size = page;
+            snap.meta.ram_size = base_ram;
+            snap.meta.ram_nonzero_pages = max_pages;
+            let raw = snap.encode().unwrap();
+            let dec = VmSnapshot::decode(&raw).unwrap();
+            assert_eq!(dec.meta.host_page_size, page);
+            assert_eq!(dec.meta.ram_nonzero_pages, max_pages);
+
+            // Exceeding host page count must be rejected during decode.
+            snap.meta.ram_nonzero_pages = max_pages + 1;
+            let raw_bad_nz = snap.encode().unwrap();
+            assert!(VmSnapshot::decode(&raw_bad_nz).is_err());
+        }
+
+        // 4 KiB-only RAM alignment is rejected for 16 KiB and 64 KiB snapshots.
+        assert!(validate_snapshot_ram_pages(base_ram + 4096, 1, 16384).is_err());
+        assert!(validate_snapshot_ram_pages(base_ram + 16384, 1, 65536).is_err());
+        // Unsupported page sizes are rejected.
+        assert!(validate_snapshot_ram_pages(base_ram, 1, 0).is_err());
+        assert!(validate_snapshot_ram_pages(base_ram, 1, 2048).is_err());
+        assert!(validate_snapshot_ram_pages(base_ram, 1, 12288).is_err());
+        assert!(validate_snapshot_ram_pages(base_ram, 1, 131072).is_err());
     }
 }

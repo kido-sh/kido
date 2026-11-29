@@ -1161,8 +1161,7 @@ impl KvmVm {
         backing: Arc<ShmBacking>,
         dma_coherent: bool,
     ) -> Arc<KvmShmMapper> {
-        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let host_page_size = if ps > 0 { ps as usize } else { 4096 };
+        let host_page_size = current_host_page_size() as usize;
         let allow_dirty_log =
             !dma_coherent && std::env::var_os("KIDO_VMM_NO_DIRTY_LOG").is_none();
         Arc::new(KvmShmMapper {
@@ -1182,8 +1181,7 @@ impl KvmVm {
     }
 
     pub fn bar4_mapper(&self) -> Arc<KvmBar4Mapper> {
-        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let host_page_size = if ps > 0 { ps as usize } else { 4096 };
+        let host_page_size = current_host_page_size() as usize;
         Arc::new(KvmBar4Mapper {
             vm: Arc::clone(&self.vm),
             host_page_size,

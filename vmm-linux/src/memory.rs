@@ -16,6 +16,37 @@ pub const RAM_BASE: u64 = 0x4000_0000;
 pub const MIN_RAM_SIZE: usize = 256 * 1024 * 1024;
 pub const MAX_RAM_SIZE: usize = (crate::boot::PCIE_ECAM_HIGH_BASE - RAM_BASE) as usize;
 pub const DEFAULT_SLOT_MAX_RAM_MIB: usize = 8192;
+pub const MIN_HOST_PAGE_SIZE: usize = 4096;
+pub const MAX_HOST_PAGE_SIZE: usize = 65536;
+
+/// Returns the active host OS page size (`sysconf(_SC_PAGESIZE)`), falling back
+/// to 4 KiB if the query fails or returns an invalid value.
+#[inline]
+pub fn host_page_size() -> usize {
+    crate::snapshot::current_host_page_size() as usize
+}
+
+/// Validates that a guest RAM `(base, size)` region is aligned to `page_size`
+/// and does not overflow `u64`.
+pub fn validate_ram_region(base: u64, size: usize, page_size: usize) -> Result<(), MemError> {
+    if page_size < MIN_HOST_PAGE_SIZE || !page_size.is_power_of_two() {
+        return Err(MemError::Misaligned {
+            gpa: base,
+            align: MIN_HOST_PAGE_SIZE,
+        });
+    }
+    let mask = (page_size - 1) as u64;
+    if (base & mask) != 0 {
+        return Err(MemError::Misaligned {
+            gpa: base,
+            align: page_size,
+        });
+    }
+    if size == 0 || (size & (page_size - 1)) != 0 || base.checked_add(size as u64).is_none() {
+        return Err(MemError::OutOfBounds { gpa: base, len: size });
+    }
+    Ok(())
+}
 
 #[cfg(target_os = "linux")]
 const LINUX_MADV_POPULATE_READ: libc::c_int = 22;
@@ -73,15 +104,7 @@ unsafe impl Sync for ReservedMemory {}
 
 impl ReservedMemory {
     pub fn reserve(base: u64, size: usize) -> Result<Self, MemError> {
-        if (base & 0xfff) != 0 {
-            return Err(MemError::Misaligned {
-                gpa: base,
-                align: 4096,
-            });
-        }
-        if size == 0 || (size & 0xfff) != 0 || base.checked_add(size as u64).is_none() {
-            return Err(MemError::OutOfBounds { gpa: base, len: size });
-        }
+        validate_ram_region(base, size, host_page_size())?;
         #[cfg(target_os = "linux")]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         #[cfg(not(target_os = "linux"))]
@@ -116,8 +139,11 @@ impl ReservedMemory {
         ram_size: usize,
         opts: MemoryMappingOptions,
     ) -> Result<GuestMemory, String> {
-        if ram_size == 0 || (ram_size & 0xfff) != 0 {
-            return Err(format!("invalid snapshot RAM size {ram_size:#x}"));
+        let page = host_page_size();
+        if ram_size == 0 || (ram_size & (page - 1)) != 0 {
+            return Err(format!(
+                "invalid snapshot RAM size {ram_size:#x} (must be {page}-byte aligned)"
+            ));
         }
         if ram_size > self.len {
             return Err(format!(
@@ -226,15 +252,7 @@ impl GuestMemory {
         size: usize,
         opts: MemoryMappingOptions,
     ) -> Result<Self, MemError> {
-        if (base & 0xfff) != 0 {
-            return Err(MemError::Misaligned {
-                gpa: base,
-                align: 4096,
-            });
-        }
-        if size == 0 || (size & 0xfff) != 0 || base.checked_add(size as u64).is_none() {
-            return Err(MemError::OutOfBounds { gpa: base, len: size });
-        }
+        validate_ram_region(base, size, host_page_size())?;
 
         #[cfg(target_os = "linux")]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
@@ -301,16 +319,14 @@ impl GuestMemory {
         expected_size: usize,
         opts: MemoryMappingOptions,
     ) -> Result<Self, String> {
-        if (base & 0xfff) != 0 {
-            return Err(format!("guest memory base {base:#x} is not 4 KiB aligned"));
-        }
-        if expected_size == 0
-            || (expected_size & 0xfff) != 0
-            || base.checked_add(expected_size as u64).is_none()
-        {
-            return Err(format!(
-                "guest memory size {expected_size:#x} at {base:#x} is invalid"
-            ));
+        let page = host_page_size();
+        if let Err(err) = validate_ram_region(base, expected_size, page) {
+            return Err(match err {
+                MemError::Misaligned { gpa, align } => {
+                    format!("guest memory base {gpa:#x} is not {align}-byte aligned")
+                }
+                _ => format!("guest memory size {expected_size:#x} at {base:#x} is invalid"),
+            });
         }
         let meta = file
             .metadata()
@@ -354,6 +370,7 @@ impl GuestMemory {
     pub fn prefetch_hot_extents(&self, extents: &[HotPageExtent]) {
         #[cfg(target_os = "linux")]
         {
+            let host_ps = host_page_size();
             for ext in extents {
                 let Ok(off) = usize::try_from(ext.offset) else {
                     continue;
@@ -361,11 +378,16 @@ impl GuestMemory {
                 let Ok(len) = usize::try_from(ext.len) else {
                     continue;
                 };
-                if off.checked_add(len).is_some_and(|end| end <= self.len) {
+                if let Some(end) = off.checked_add(len).filter(|&e| e <= self.len) {
+                    let aligned_off = off & !(host_ps - 1);
+                    let aligned_len = end - aligned_off;
+                    if aligned_len == 0 {
+                        continue;
+                    }
                     unsafe {
                         let rc = libc::madvise(
-                            self.ptr.as_ptr().add(off).cast::<libc::c_void>(),
-                            len,
+                            self.ptr.as_ptr().add(aligned_off).cast::<libc::c_void>(),
+                            aligned_len,
                             LINUX_MADV_POPULATE_READ,
                         );
                         if rc != 0 {
@@ -388,41 +410,33 @@ impl GuestMemory {
     /// Collects resident / active working-set extents up to `max_bytes` (e.g. 16 MiB)
     /// for writing `hotset.bin` during snapshot creation.
     pub fn collect_hot_extents(&self, max_bytes: usize, max_extents: usize) -> Vec<HotPageExtent> {
-        const PAGE: usize = 4096;
-        if self.len < PAGE || max_bytes < PAGE || max_extents == 0 {
+        let host_ps = host_page_size();
+        if self.len < host_ps || max_bytes < host_ps || max_extents == 0 {
             return Vec::new();
         }
-        let total_pages = self.len / PAGE;
-        let max_pages = max_bytes / PAGE;
+        let total_pages = self.len / host_ps;
+        let max_pages = max_bytes / host_ps;
         let mut extents: Vec<HotPageExtent> = Vec::new();
         let mut budget_pages = 0usize;
 
         #[cfg(target_os = "linux")]
         {
-            let host_ps = crate::snapshot::current_host_page_size() as usize;
-            let host_ps = host_ps.max(PAGE);
-            let host_pages = self.len / host_ps;
-            let mut vec = vec![0u8; host_pages];
+            let mut vec = vec![0u8; total_pages];
             let rc = unsafe {
                 libc::mincore(
                     self.ptr.as_ptr().cast::<libc::c_void>(),
-                    host_pages * host_ps,
+                    total_pages * host_ps,
                     vec.as_mut_ptr(),
                 )
             };
             if rc == 0 {
                 let mut run_start: Option<usize> = None;
                 for (i, &resident) in vec.iter().enumerate() {
-                    if (resident & 1) != 0 && budget_pages * PAGE < max_bytes {
-                        let pages_here = host_ps / PAGE;
-                        let take = pages_here.min(max_pages.saturating_sub(budget_pages));
-                        if take == 0 {
-                            break;
-                        }
+                    if (resident & 1) != 0 && budget_pages < max_pages {
                         if run_start.is_none() {
                             run_start = Some(i * host_ps);
                         }
-                        budget_pages += take;
+                        budget_pages += 1;
                     } else if let Some(s) = run_start.take() {
                         let end = (i * host_ps).min(self.len);
                         if end > s {
@@ -430,7 +444,7 @@ impl GuestMemory {
                                 offset: s as u64,
                                 len: (end - s) as u64,
                             });
-                            if extents.len() >= max_extents {
+                            if extents.len() >= max_extents || budget_pages >= max_pages {
                                 return extents;
                             }
                         }
@@ -438,7 +452,7 @@ impl GuestMemory {
                 }
                 if let Some(s) = run_start {
                     let max_end = s.saturating_add(max_bytes);
-                    let end = (host_pages * host_ps).min(self.len).min(max_end);
+                    let end = (total_pages * host_ps).min(self.len).min(max_end);
                     if end > s && extents.len() < max_extents {
                         extents.push(HotPageExtent {
                             offset: s as u64,
@@ -450,13 +464,13 @@ impl GuestMemory {
             }
         }
 
-        // Portable fallback: scan non-zero 4 KiB pages.
+        // Portable fallback: scan non-zero host pages.
         let base_ptr = self.ptr.as_ptr();
         let mut run_start: Option<usize> = None;
         for page_idx in 0..total_pages {
-            let off = page_idx * PAGE;
+            let off = page_idx * host_ps;
             let words = unsafe {
-                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), PAGE / 8)
+                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), host_ps / 8)
             };
             let is_nonzero = words.iter().any(|&w| w != 0);
             if is_nonzero && budget_pages < max_pages {
@@ -475,7 +489,7 @@ impl GuestMemory {
             }
         }
         if let Some(s) = run_start {
-            let end = total_pages * PAGE;
+            let end = total_pages * host_ps;
             if end > s && extents.len() < max_extents {
                 extents.push(HotPageExtent {
                     offset: s as u64,
@@ -486,11 +500,11 @@ impl GuestMemory {
         extents
     }
 
-    /// Saves guest RAM as a sparse file, skipping all-zero 4 KiB pages.
+    /// Saves guest RAM as a sparse file, skipping all-zero host pages.
     /// Caller must ensure all vCPUs and DMA writers are paused.
-    /// Returns the number of non-zero 4 KiB pages written.
+    /// Returns the number of non-zero host pages written.
     pub fn save_sparse(&self, path: &Path) -> Result<u64, String> {
-        const PAGE: usize = 4096;
+        let page = host_page_size();
         const MAX_BATCH: usize = 2 * 1024 * 1024;
 
         let file = OpenOptions::new()
@@ -515,15 +529,15 @@ impl GuestMemory {
             )));
         }
 
-        let total_pages = self.len / PAGE;
+        let total_pages = self.len / page;
         let base_ptr = self.ptr.as_ptr();
         let mut nonzero_pages = 0u64;
         let mut run_start: Option<usize> = None;
         let mut page_idx = 0usize;
 
         let write_run = |start_page: usize, end_page: usize| -> Result<(), String> {
-            let mut off = start_page * PAGE;
-            let end = end_page * PAGE;
+            let mut off = start_page * page;
+            let end = end_page * page;
             while off < end {
                 let chunk = (end - off).min(MAX_BATCH);
                 let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), chunk) };
@@ -554,9 +568,9 @@ impl GuestMemory {
         };
 
         while page_idx < total_pages {
-            let off = page_idx * PAGE;
+            let off = page_idx * page;
             let words = unsafe {
-                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), PAGE / 8)
+                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), page / 8)
             };
             let is_zero = words.iter().all(|&w| w == 0);
             if !is_zero {
@@ -564,7 +578,7 @@ impl GuestMemory {
                 if run_start.is_none() {
                     run_start = Some(page_idx);
                 } else if let Some(s) = run_start {
-                    if (page_idx - s) * PAGE >= MAX_BATCH {
+                    if (page_idx - s) * page >= MAX_BATCH {
                         if let Err(e) = write_run(s, page_idx) {
                             return Err(cleanup(e));
                         }
@@ -594,7 +608,8 @@ impl GuestMemory {
 
     #[cfg(test)]
     pub fn from_vec(base: u64, buf: Vec<u8>) -> Self {
-        let alloc_len = buf.len().max(4096).next_multiple_of(4096);
+        let page = host_page_size();
+        let alloc_len = buf.len().max(page).next_multiple_of(page);
         let mem = Self::allocate(base, alloc_len).expect("allocate test GuestMemory");
         mem.write_slice(base, &buf).unwrap();
         mem
@@ -900,14 +915,62 @@ mod tests {
 
     #[test]
     fn bounds_and_overflow_rejected() {
-        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 4096]);
-        assert!(mem.validate_range(RAM_BASE, 4096).is_ok());
+        let page = host_page_size();
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; page]);
+        assert!(mem.validate_range(RAM_BASE, page).is_ok());
         assert!(mem.validate_range(RAM_BASE - 1, 1).is_err());
-        assert!(mem.validate_range(RAM_BASE + 4096, 1).is_err());
-        assert!(mem.validate_range(RAM_BASE + 4000, 100).is_err());
+        assert!(mem.validate_range(RAM_BASE + page as u64, 1).is_err());
+        assert!(mem.validate_range(RAM_BASE + page as u64 - 96, 100).is_err());
         assert!(mem.validate_range(u64::MAX, 16).is_err());
-        assert!(GuestMemory::allocate(RAM_BASE + 1, 4096).is_err());
+        assert!(GuestMemory::allocate(RAM_BASE + 1, page).is_err());
         assert!(RAM_BASE + MAX_RAM_SIZE as u64 <= crate::boot::PCIE_ECAM_HIGH_BASE);
+    }
+
+    #[test]
+    fn page_size_alignment_math_for_4k_16k_and_64k_hosts() {
+        for page in [4096usize, 16384, 65536] {
+            let p64 = page as u64;
+            assert!(validate_ram_region(RAM_BASE, page, page).is_ok());
+            assert!(validate_ram_region(RAM_BASE + p64, page * 2, page).is_ok());
+            assert_eq!(
+                validate_ram_region(RAM_BASE + (p64 / 2), page, page),
+                Err(MemError::Misaligned {
+                    gpa: RAM_BASE + (p64 / 2),
+                    align: page,
+                })
+            );
+            assert_eq!(
+                validate_ram_region(RAM_BASE, page / 2, page),
+                Err(MemError::OutOfBounds {
+                    gpa: RAM_BASE,
+                    len: page / 2,
+                })
+            );
+            assert!(validate_ram_region(RAM_BASE, 0, page).is_err());
+            assert!(validate_ram_region(u64::MAX - p64 + 1, page * 2, page).is_err());
+        }
+
+        // 4 KiB-only alignment must be rejected on 16 KiB and 64 KiB hosts.
+        assert_eq!(
+            validate_ram_region(RAM_BASE + 4096, 16384, 16384),
+            Err(MemError::Misaligned {
+                gpa: RAM_BASE + 4096,
+                align: 16384,
+            })
+        );
+        assert!(validate_ram_region(RAM_BASE, 4096, 16384).is_err());
+        assert_eq!(
+            validate_ram_region(RAM_BASE + 16384, 65536, 65536),
+            Err(MemError::Misaligned {
+                gpa: RAM_BASE + 16384,
+                align: 65536,
+            })
+        );
+        assert!(validate_ram_region(RAM_BASE, 16384, 65536).is_err());
+
+        // Host runtime page size itself must be a valid power of two >= 4 KiB.
+        let cur = host_page_size();
+        assert!(cur >= MIN_HOST_PAGE_SIZE && cur.is_power_of_two());
     }
 
     #[test]
@@ -963,7 +1026,7 @@ mod tests {
         .unwrap();
         src.write_slice(RAM_BASE + 0x1000, b"PAGE_ONE_DATA").unwrap();
         src.write_slice(RAM_BASE + 0x4000, b"PAGE_FOUR_DATA").unwrap();
-        let hot = src.collect_hot_extents(4096, 16 * 1024 * 1024);
+        let hot = src.collect_hot_extents(16 * 1024 * 1024, 4096);
         assert!(!hot.is_empty(), "expected non-empty hot extents");
         src.save_sparse(&ram_path).unwrap();
 
