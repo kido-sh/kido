@@ -7,7 +7,9 @@ HOST_OS     := $(shell $(GO) env GOHOSTOS)
 HOST_ARCH   := $(shell $(GO) env GOHOSTARCH)
 TARGET_OS   ?= $(if $(GOOS),$(GOOS),$(HOST_OS))
 TARGET_ARCH ?= $(if $(GOARCH),$(GOARCH),arm64)
-HAVE_VULKAN_HDR := $(shell test -f /usr/include/vulkan/vulkan.h && echo yes || echo no)
+HAVE_VULKAN_HDR   := $(shell test -f /usr/include/vulkan/vulkan.h && echo yes || echo no)
+BUILD_VK_WORKER   ?= yes
+REQUIRE_VK_WORKER ?= 0
 PREFIX      ?= /usr/local
 DESTDIR     ?=
 # Where builds and release archives go.
@@ -43,6 +45,10 @@ BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
 ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 BINARIES      += kido-probe
 BUILD_TARGETS += $(OUT)/kido-probe
+ifeq ($(BUILD_VK_WORKER),yes)
+BINARIES      += kido-vk-worker
+BUILD_TARGETS += $(OUT)/kido-vk-worker
+endif
 endif
 SIGN_DEP      := build
 KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
@@ -120,6 +126,11 @@ ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 $(OUT)/kido-probe: vmm-linux/kido-probe/kido-probe.c vmm-linux/kido-probe/Makefile
 	@mkdir -p $(OUT)
 	$(MAKE) -C vmm-linux/kido-probe OUT="$(abspath $@)"
+ifeq ($(BUILD_VK_WORKER),yes)
+$(OUT)/kido-vk-worker: vmm-linux/vk-worker/kido-vk-worker.c vmm-linux/vk-worker/msl2glsl.c vmm-linux/vk-worker/msl2glsl.h vmm-linux/vk-worker/air2_bridge.c vmm-linux/vk-worker/air2_bridge.h vmm-linux/vk-worker/Makefile vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h
+	@mkdir -p $(OUT)
+	$(MAKE) -C vmm-linux/vk-worker OUT="$(abspath $@)"
+endif
 endif
 endif
 
@@ -153,6 +164,12 @@ ifeq ($(HAVE_VMM),yes)
 endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
+	@if [ "$(REQUIRE_VK_WORKER)" = "1" ] && [ ! -f "$(OUT)/kido-vk-worker" ]; then \
+	  echo "error: $(OUT)/kido-vk-worker is missing (install libvulkan-dev and rebuild on linux/arm64)" >&2; exit 1; \
+	fi
+	@if [ ! -f "$(OUT)/kido-vk-worker" ]; then \
+	  echo "warning: $(OUT)/kido-vk-worker not built; Linux tarball omits built-in Vulkan GPU worker" >&2; \
+	fi
 	@for h in kido-vk-worker kido-probe; do \
 	  if [ -f "$(OUT)/$$h" ]; then install -m 0755 "$(OUT)/$$h" "$(DIST_ROOT)/libexec/kido/$$h"; fi; \
 	done
