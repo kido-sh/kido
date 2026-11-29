@@ -4546,6 +4546,18 @@ static bool handle_rpc(worker_t *w,
     return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
   }
 
+  case KMTL_OP_CREATE_TEXTURE:
+  case KMTL_OP_DESTROY_TEXTURE:
+  case KMTL_OP_TEXTURE_REPLACE_REGION:
+  case KMTL_OP_TEXTURE_GET_BYTES:
+  case KMTL_OP_CREATE_SAMPLER:
+  case KMTL_OP_DESTROY_SAMPLER:
+  case KMTL_OP_CREATE_DEPTH_STENCIL:
+  case KMTL_OP_DESTROY_DEPTH_STENCIL:
+  case KMTL_OP_CREATE_RENDER_PIPELINE:
+  case KMTL_OP_DESTROY_RENDER_PIPELINE:
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "graphics not supported on compute-only worker", out_cap);
+
   default:
     return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "unsupported opcode", out_cap);
   }

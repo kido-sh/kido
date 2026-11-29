@@ -113,10 +113,10 @@ endif
 
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.
-$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
+$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/kmtl_gfx_table.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
 	@mkdir -p $(OUT)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 \
-	  -framework CoreServices -framework Foundation -framework Metal -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
+	  -framework CoreServices -framework Foundation -framework Metal -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_graphics.m vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
@@ -252,5 +252,7 @@ test-vmm:
 	$(OUT)/kmtl_hotplug_test
 	xcrun clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $(OUT)/kmtl_trace_test vmm/kmtl_trace_test.c vmm/kmtl_trace.c
 	$(OUT)/kmtl_trace_test
+	xcrun clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $(OUT)/kmtl_gfx_table_test vmm/kmtl_gfx_table_test.c
+	$(OUT)/kmtl_gfx_table_test
 	xcrun clang -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $(OUT)/nat_proxy_test vmm/nat_proxy_test.c vmm/nat_proxy.c
 	$(OUT)/nat_proxy_test

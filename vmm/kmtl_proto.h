@@ -21,12 +21,23 @@
 #define KMTL_MAX_OUT_PAYLOAD (8u * 1024u * 1024u)
 #define KMTL_MAX_SET_BYTES 4096u
 #define KMTL_MAX_BUFFER_SLOTS 31u
+#define KMTL_MAX_TEXTURE_SLOTS 128u
+#define KMTL_MAX_SAMPLER_SLOTS 16u
+#define KMTL_MAX_COLOR_ATTACHMENTS 8u
+#define KMTL_MAX_VERTEX_ATTRS 31u
+#define KMTL_MAX_VERTEX_LAYOUTS 31u
+#define KMTL_MAX_VIEWPORTS 16u
+#define KMTL_MAX_SCISSORS 16u
 
 #define KMTL_MAX_BUFFERS_PER_CLIENT 32768u
 #define KMTL_MAX_LIBS_PER_CLIENT 256u
 #define KMTL_MAX_FNS_PER_CLIENT 16384u
 #define KMTL_MAX_PSOS_PER_CLIENT 16384u
 #define KMTL_MAX_QUEUES_PER_CLIENT 64u
+#define KMTL_MAX_TEXTURES_PER_CLIENT 16384u
+#define KMTL_MAX_SAMPLERS_PER_CLIENT 1024u
+#define KMTL_MAX_DEPTH_STENCILS_PER_CLIENT 1024u
+#define KMTL_MAX_RENDER_PSOS_PER_CLIENT 4096u
 
 #define KMTL_FEAT_UNIFIED_MEMORY (1u << 0)
 #define KMTL_FEAT_NATIVE_METALLIB (1u << 1)
@@ -34,6 +45,7 @@
 #define KMTL_FEAT_SIMDGROUP_MATRIX (1u << 3)
 #define KMTL_FEAT_DMA_COHERENT (1u << 4)
 #define KMTL_FEAT_MULTI_DEVICE (1u << 5)
+#define KMTL_FEAT_GRAPHICS (1u << 6)
 
 /* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
 #define KMTL_SHM_OFFSET_NONE UINT64_MAX
@@ -100,6 +112,18 @@ enum kmtl_opcode {
 
   KMTL_OP_COMMIT_COMMAND_BUFFER = 40,
   KMTL_OP_WAIT_QUEUE = 41,
+
+  /* Stage G1 graphics opcodes (append-only, gated by KMTL_FEAT_GRAPHICS). */
+  KMTL_OP_CREATE_TEXTURE = 50,
+  KMTL_OP_DESTROY_TEXTURE = 51,
+  KMTL_OP_TEXTURE_REPLACE_REGION = 52,
+  KMTL_OP_TEXTURE_GET_BYTES = 53,
+  KMTL_OP_CREATE_SAMPLER = 54,
+  KMTL_OP_DESTROY_SAMPLER = 55,
+  KMTL_OP_CREATE_DEPTH_STENCIL = 56,
+  KMTL_OP_DESTROY_DEPTH_STENCIL = 57,
+  KMTL_OP_CREATE_RENDER_PIPELINE = 58,
+  KMTL_OP_DESTROY_RENDER_PIPELINE = 59,
 };
 
 enum kmtl_status {
@@ -136,10 +160,48 @@ enum kmtl_cmd_op {
   KMTL_CMD_DISPATCH_THREADS = 9,
   KMTL_CMD_DISPATCH_INDIRECT = 10,
   KMTL_CMD_MEMORY_BARRIER = 11,
+  KMTL_CMD_SET_COMPUTE_TEXTURE = 12,
+  KMTL_CMD_SET_COMPUTE_SAMPLER = 13,
 
   KMTL_CMD_BEGIN_BLIT = 20,
   KMTL_CMD_BLIT_COPY_BUFFER = 21,
   KMTL_CMD_BLIT_FILL_BUFFER = 22,
+  KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE = 23,
+  KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER = 24,
+  KMTL_CMD_BLIT_COPY_TEXTURE_TO_TEXTURE = 25,
+  KMTL_CMD_BLIT_GENERATE_MIPMAPS = 26,
+
+  /* Stage G1 render pass, state, resource binding, and draw commands. */
+  KMTL_CMD_BEGIN_RENDER_PASS = 40,
+  KMTL_CMD_SET_RENDER_PIPELINE = 41,
+  KMTL_CMD_SET_VIEWPORT = 42,
+  KMTL_CMD_SET_VIEWPORTS = 43,
+  KMTL_CMD_SET_SCISSOR_RECT = 44,
+  KMTL_CMD_SET_SCISSOR_RECTS = 45,
+  KMTL_CMD_SET_CULL_MODE = 46,
+  KMTL_CMD_SET_FRONT_FACING_WINDING = 47,
+  KMTL_CMD_SET_TRIANGLE_FILL_MODE = 48,
+  KMTL_CMD_SET_DEPTH_STENCIL_STATE = 49,
+  KMTL_CMD_SET_DEPTH_BIAS = 50,
+  KMTL_CMD_SET_DEPTH_CLIP_MODE = 51,
+  KMTL_CMD_SET_STENCIL_REF = 52,
+  KMTL_CMD_SET_BLEND_COLOR = 53,
+
+  KMTL_CMD_SET_VERTEX_BUFFER = 60,
+  KMTL_CMD_SET_VERTEX_BUFFER_OFFSET = 61,
+  KMTL_CMD_SET_VERTEX_BYTES = 62,
+  KMTL_CMD_SET_VERTEX_TEXTURE = 63,
+  KMTL_CMD_SET_VERTEX_SAMPLER = 64,
+  KMTL_CMD_SET_FRAGMENT_BUFFER = 65,
+  KMTL_CMD_SET_FRAGMENT_BUFFER_OFFSET = 66,
+  KMTL_CMD_SET_FRAGMENT_BYTES = 67,
+  KMTL_CMD_SET_FRAGMENT_TEXTURE = 68,
+  KMTL_CMD_SET_FRAGMENT_SAMPLER = 69,
+
+  KMTL_CMD_DRAW_PRIMITIVES = 70,
+  KMTL_CMD_DRAW_INDEXED_PRIMITIVES = 71,
+  KMTL_CMD_DRAW_PRIMITIVES_INDIRECT = 72,
+  KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 73,
 };
 
 /* VirtIO device-specific PCI configuration space (80 bytes; first 64 bytes v1 compatible). */
@@ -319,6 +381,374 @@ struct kmtl_cmd_blit_fill {
   uint64_t size;
   uint8_t value;
   uint8_t pad[7];
+};
+
+/* --- Stage G1 Graphics Descriptor & Command Stream Structs (all 8-byte aligned) --- */
+
+#define KMTL_TEX_DESC_FLAG_SWIZZLE (1u << 0)
+#define KMTL_TEX_DESC_FLAG_VIEW (1u << 1)
+
+/* Payload for KMTL_OP_CREATE_TEXTURE (80 bytes). */
+struct kmtl_texture_desc {
+  uint32_t texture_type;
+  uint32_t pixel_format;
+  uint32_t width;
+  uint32_t height;
+  uint32_t depth;
+  uint32_t mipmap_level_count;
+  uint32_t sample_count;
+  uint32_t array_length;
+  uint32_t resource_options;
+  uint32_t storage_mode;
+  uint32_t usage;
+  uint32_t allow_gpu_optimized;
+  uint64_t parent_handle;
+  uint32_t base_level;
+  uint32_t level_count;
+  uint32_t base_slice;
+  uint32_t slice_count;
+  uint8_t swizzle[4];
+  uint32_t flags;
+};
+
+/* Header for KMTL_OP_TEXTURE_REPLACE_REGION and KMTL_OP_TEXTURE_GET_BYTES (64 bytes). */
+struct kmtl_tex_region_req {
+  uint32_t x;
+  uint32_t y;
+  uint32_t z;
+  uint32_t width;
+  uint32_t height;
+  uint32_t depth;
+  uint32_t mipmap_level;
+  uint32_t slice;
+  uint64_t bytes_per_row;
+  uint64_t bytes_per_image;
+  uint64_t data_len;
+  uint32_t flags;
+  uint32_t reserved;
+};
+
+/* Payload for KMTL_OP_CREATE_SAMPLER (64 bytes). */
+struct kmtl_sampler_desc {
+  uint32_t min_filter;
+  uint32_t mag_filter;
+  uint32_t mip_filter;
+  uint32_t max_anisotropy;
+  uint32_t s_address_mode;
+  uint32_t t_address_mode;
+  uint32_t r_address_mode;
+  uint32_t border_color;
+  uint32_t normalized_coordinates;
+  uint32_t compare_function;
+  float lod_min_clamp;
+  float lod_max_clamp;
+  uint32_t lod_average;
+  uint32_t support_argument_buffers;
+  uint32_t reserved[2];
+};
+
+/* Stencil descriptor embedded in kmtl_depth_stencil_desc (24 bytes). */
+struct kmtl_stencil_desc {
+  uint32_t stencil_compare_function;
+  uint32_t stencil_failure_operation;
+  uint32_t depth_failure_operation;
+  uint32_t depth_stencil_pass_operation;
+  uint32_t read_mask;
+  uint32_t write_mask;
+};
+
+/* Payload for KMTL_OP_CREATE_DEPTH_STENCIL (64 bytes). */
+struct kmtl_depth_stencil_desc {
+  uint32_t depth_compare_function;
+  uint32_t depth_write_enabled;
+  uint32_t has_front_stencil;
+  uint32_t has_back_stencil;
+  struct kmtl_stencil_desc front_stencil;
+  struct kmtl_stencil_desc back_stencil;
+};
+
+#define KMTL_RPSO_FLAG_ALPHA_TO_COVERAGE (1u << 0)
+#define KMTL_RPSO_FLAG_ALPHA_TO_ONE (1u << 1)
+#define KMTL_RPSO_FLAG_RASTER_ENABLED (1u << 2)
+#define KMTL_VERTEX_STRIDE_DYNAMIC UINT32_MAX
+
+/* Per-color-attachment descriptor inside kmtl_render_pipeline_desc (16 bytes). */
+struct kmtl_render_color_attach_desc {
+  uint32_t pixel_format;
+  uint32_t write_mask;
+  uint8_t blending_enabled;
+  uint8_t rgb_blend_op;
+  uint8_t alpha_blend_op;
+  uint8_t src_rgb_blend;
+  uint8_t dst_rgb_blend;
+  uint8_t src_alpha_blend;
+  uint8_t dst_alpha_blend;
+  uint8_t pad;
+};
+
+/* Vertex attribute descriptor trailing kmtl_render_pipeline_desc (16 bytes). */
+struct kmtl_vertex_attr_desc {
+  uint32_t attr_index;
+  uint32_t format;
+  uint32_t offset;
+  uint32_t buffer_index;
+};
+
+/* Vertex buffer layout descriptor trailing kmtl_render_pipeline_desc (16 bytes). */
+struct kmtl_vertex_layout_desc {
+  uint32_t layout_index;
+  uint32_t stride;
+  uint32_t step_function;
+  uint32_t step_rate;
+};
+
+/* Header for KMTL_OP_CREATE_RENDER_PIPELINE (192 bytes + attrs + layouts + optional label). */
+struct kmtl_render_pipeline_desc {
+  uint64_t vertex_fn_handle;
+  uint64_t fragment_fn_handle;
+  uint32_t raster_sample_count;
+  uint32_t depth_pixel_format;
+  uint32_t stencil_pixel_format;
+  uint32_t input_primitive_topology;
+  uint32_t flags;
+  uint32_t num_vertex_attrs;
+  uint32_t num_vertex_layouts;
+  uint32_t label_len;
+  uint32_t reserved[4];
+  struct kmtl_render_color_attach_desc color_attachments[KMTL_MAX_COLOR_ATTACHMENTS];
+};
+
+#define KMTL_CMD_SAMPLER_FLAG_LOD_CLAMP (1u << 0)
+
+struct kmtl_cmd_set_texture {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t index;
+  uint32_t reserved;
+  uint64_t tex_handle;
+};
+
+struct kmtl_cmd_set_sampler {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t index;
+  uint32_t flags;
+  uint64_t sampler_handle;
+  float lod_min;
+  float lod_max;
+};
+
+struct kmtl_cmd_set_state {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t state_handle;
+};
+
+struct kmtl_viewport_data {
+  double origin_x;
+  double origin_y;
+  double width;
+  double height;
+  double znear;
+  double zfar;
+};
+
+struct kmtl_scissor_data {
+  uint64_t x;
+  uint64_t y;
+  uint64_t width;
+  uint64_t height;
+};
+
+struct kmtl_cmd_set_viewport {
+  struct kmtl_cmd_hdr hdr;
+  struct kmtl_viewport_data vp;
+};
+
+struct kmtl_cmd_set_viewports {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t count;
+  uint32_t reserved;
+};
+
+struct kmtl_cmd_set_scissor {
+  struct kmtl_cmd_hdr hdr;
+  struct kmtl_scissor_data rect;
+};
+
+struct kmtl_cmd_set_scissors {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t count;
+  uint32_t reserved;
+};
+
+struct kmtl_cmd_set_u32 {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t value;
+  uint32_t aux;
+};
+
+struct kmtl_cmd_set_depth_bias {
+  struct kmtl_cmd_hdr hdr;
+  float depth_bias;
+  float slope_scale;
+  float clamp;
+  uint32_t reserved;
+};
+
+struct kmtl_cmd_set_blend_color {
+  struct kmtl_cmd_hdr hdr;
+  float r;
+  float g;
+  float b;
+  float a;
+};
+
+struct kmtl_cmd_draw_primitives {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t primitive_type;
+  uint32_t reserved;
+  uint64_t vertex_start;
+  uint64_t vertex_count;
+  uint64_t instance_count;
+  uint64_t base_instance;
+};
+
+struct kmtl_cmd_draw_indexed {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t primitive_type;
+  uint32_t index_type;
+  uint64_t index_count;
+  uint64_t index_buf_handle;
+  uint64_t index_buf_offset;
+  uint64_t instance_count;
+  int64_t base_vertex;
+  uint64_t base_instance;
+};
+
+struct kmtl_cmd_draw_indirect {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t primitive_type;
+  uint32_t reserved;
+  uint64_t buf_handle;
+  uint64_t buf_offset;
+};
+
+struct kmtl_cmd_draw_indexed_indirect {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t primitive_type;
+  uint32_t index_type;
+  uint64_t index_buf_handle;
+  uint64_t index_buf_offset;
+  uint64_t indirect_buf_handle;
+  uint64_t indirect_buf_offset;
+};
+
+/* Render pass attachment structs (80B color, 56B depth, 56B stencil). */
+struct kmtl_rp_color_attach {
+  uint64_t tex_handle;
+  uint64_t resolve_tex_handle;
+  uint32_t level;
+  uint32_t slice;
+  uint32_t depth_plane;
+  uint32_t resolve_level;
+  uint32_t resolve_slice;
+  uint32_t resolve_depth_plane;
+  uint16_t load_action;
+  uint16_t store_action;
+  uint32_t store_action_options;
+  double clear_r;
+  double clear_g;
+  double clear_b;
+  double clear_a;
+};
+
+struct kmtl_rp_depth_attach {
+  uint64_t tex_handle;
+  uint64_t resolve_tex_handle;
+  uint32_t level;
+  uint32_t slice;
+  uint32_t depth_plane;
+  uint32_t resolve_level;
+  uint32_t resolve_slice;
+  uint32_t resolve_depth_plane;
+  uint16_t load_action;
+  uint16_t store_action;
+  uint32_t resolve_filter;
+  double clear_depth;
+};
+
+struct kmtl_rp_stencil_attach {
+  uint64_t tex_handle;
+  uint64_t resolve_tex_handle;
+  uint32_t level;
+  uint32_t slice;
+  uint32_t depth_plane;
+  uint32_t resolve_level;
+  uint32_t resolve_slice;
+  uint32_t resolve_depth_plane;
+  uint16_t load_action;
+  uint16_t store_action;
+  uint32_t resolve_filter;
+  uint32_t clear_stencil;
+  uint32_t reserved;
+};
+
+/* Followed by color_count (0..8) entries of struct kmtl_rp_color_attach (144B header). */
+struct kmtl_cmd_begin_render_pass {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t color_count;
+  uint32_t flags;
+  uint32_t rt_width;
+  uint32_t rt_height;
+  uint32_t rt_array_length;
+  uint32_t default_sample_count;
+  struct kmtl_rp_depth_attach depth;
+  struct kmtl_rp_stencil_attach stencil;
+};
+
+/* Blit buffer<->texture command (88 bytes). */
+struct kmtl_cmd_blit_buf_tex {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t buf_handle;
+  uint64_t buf_offset;
+  uint64_t bytes_per_row;
+  uint64_t bytes_per_image;
+  uint64_t tex_handle;
+  uint32_t slice;
+  uint32_t level;
+  uint32_t ox;
+  uint32_t oy;
+  uint32_t oz;
+  uint32_t w;
+  uint32_t h;
+  uint32_t d;
+  uint32_t options;
+  uint32_t reserved;
+};
+
+/* Blit texture->texture command (80 bytes). */
+struct kmtl_cmd_blit_tex_tex {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t src_handle;
+  uint64_t dst_handle;
+  uint32_t src_slice;
+  uint32_t src_level;
+  uint32_t src_x;
+  uint32_t src_y;
+  uint32_t src_z;
+  uint32_t w;
+  uint32_t h;
+  uint32_t d;
+  uint32_t dst_slice;
+  uint32_t dst_level;
+  uint32_t dst_x;
+  uint32_t dst_y;
+  uint32_t dst_z;
+  uint32_t reserved;
+};
+
+/* Blit generate mipmaps command (16 bytes). */
+struct kmtl_cmd_blit_gen_mipmaps {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t tex_handle;
 };
 
 /* IOUserClient open types and externalMethod selectors. */

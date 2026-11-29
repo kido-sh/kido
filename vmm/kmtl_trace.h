@@ -40,6 +40,8 @@ typedef struct {
   uint64_t kernel_end_ns;
   uint32_t dispatch_count;
   uint32_t blit_count;
+  uint32_t render_pass_count;
+  uint32_t draw_count;
   uint32_t recorded_dispatches;
   kmtl_trace_dispatch_t dispatches[KMTL_TRACE_MAX_DISPATCHES];
   bool ok;

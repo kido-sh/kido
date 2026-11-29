@@ -6,15 +6,10 @@
 
 #if defined(__MAC_27_0)
 
-#import "kmtl_hotplug.h"
-#import "kmtl_proto.h"
-#import "kmtl_shm.h"
-#import "kmtl_trace.h"
+#import "metal_graphics.h"
 
-#import <Metal/Metal.h>
 #include <errno.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,45 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum {
-  KMTL_MAX_CLIENTS = 256,
-  KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE = 256,
-  KMTL_MAX_GLOBAL_INFLIGHT_CMDS = 1024,
-  KMTL_MAX_ACTIVE_COMPILES = 64,
-  KMTL_MAX_QUEUE_WAITERS = 64,
-  KMTL_MAX_QUEUE_ERRORS = 64,
-  KMTL_MAX_FUNC_CONST_INDEX = 65535,
-};
-
-typedef struct {
-  uint64_t seq;
-  uint64_t gpuStartNs;
-  uint64_t gpuEndNs;
-} kmtl_seq_timing_t;
-
-API_AVAILABLE(macos(27.0))
-@interface KidoMetalPendingElem : NSObject
-@property (nonatomic, strong, nullable) VZVirtioQueueElement *elem;
-@property (nonatomic) uint64_t generation;
-@property (nonatomic) uint32_t clientId;
-@property (nonatomic) uint64_t sessionToken;
-@property (nonatomic) BOOL done;
-@end
-
 @implementation KidoMetalPendingElem
-@end
-
-@interface KidoMetalClientState : NSObject
-@property (nonatomic) uint32_t clientId;
-@property (nonatomic) uint32_t slotId;
-@property (nonatomic) uint32_t slotGeneration;
-@property (nonatomic) BOOL removed;
-@property (nonatomic) uint64_t sessionToken;
-@property (nonatomic) NSUInteger pendingBuffers;
-@property (nonatomic) NSUInteger pendingLibraries;
-@property (nonatomic) NSUInteger pendingFunctions;
-@property (nonatomic) NSUInteger pendingPipelines;
-@property (nonatomic, strong) dispatch_group_t pendingMapsGroup;
 @end
 
 @implementation KidoMetalClientState
@@ -74,49 +31,10 @@ API_AVAILABLE(macos(27.0))
 }
 @end
 
-@interface KidoMetalBufferSlot : NSObject
-@property (nonatomic) uint64_t handle;
-@property (nonatomic) uint32_t clientId;
-@property (nonatomic) uint32_t slotId;
-@property (nonatomic) BOOL isPrivate;
-@property (nonatomic) uint64_t shmOffset;
-@property (nonatomic) uint64_t alignedLen;
-@property (nonatomic) uint64_t requestedLen;
-@property (nonatomic) void *hostPtr;
-@property (nonatomic, strong, nullable) id<MTLBuffer> mtlBuffer;
-@property (nonatomic) uint64_t inFlightRefs;
-@property (nonatomic) BOOL destroyed;
-@property (nonatomic) BOOL unmapping;
-@property (nonatomic) BOOL quarantined;
-@property (nonatomic, strong, nullable) NSMutableArray<dispatch_group_t> *releaseGroups;
-@end
-
 @implementation KidoMetalBufferSlot
 @end
 
-API_AVAILABLE(macos(27.0))
-@interface KidoMetalQueueWaiter : NSObject
-@property (nonatomic) uint64_t targetSeq;
-@property (nonatomic, strong) KidoMetalPendingElem *pending;
-@end
-
 @implementation KidoMetalQueueWaiter
-@end
-
-API_AVAILABLE(macos(27.0))
-@interface KidoMetalQueueState : NSObject {
-@public
-  kmtl_seq_timing_t timings[64];
-}
-@property (nonatomic, strong) id<MTLCommandQueue> queue;
-@property (nonatomic) uint64_t submittedSeq;
-@property (nonatomic) uint64_t completedSeq;
-@property (nonatomic) uint64_t lastGpuStartNs;
-@property (nonatomic) uint64_t lastGpuEndNs;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *pendingSeqs;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *errors;
-@property (nonatomic, strong) NSMutableArray<KidoMetalQueueWaiter *> *waiters;
-@property (nonatomic, strong) NSMutableSet<KidoMetalPendingElem *> *commitWaiters;
 @end
 
 @implementation KidoMetalQueueState
@@ -134,47 +52,7 @@ API_AVAILABLE(macos(27.0))
 }
 @end
 
-@interface KidoMetalObjEntry : NSObject
-@property (nonatomic) uint64_t handle;
-@property (nonatomic) uint32_t clientId;
-@property (nonatomic, strong) id obj;
-@property (nonatomic, copy, nullable) NSString *debugName;
-@end
-
 @implementation KidoMetalObjEntry
-@end
-
-@interface KidoMetalDevice () {
-  kmtl_shm_alloc_t _shmAlloc;
-  kmtl_hotplug_mgr_t _hotplug;
-  kmtl_tracer_t *_tracer;
-  BOOL _loggedDriverReady;
-  atomic_uint _activeDeviceCount;
-}
-@property (nonatomic, strong, nullable) id<MTLDevice> gpu;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLDevice>> *slotGPUs;
-@property (nonatomic, strong) dispatch_queue_t deviceQueue;
-@property (nonatomic, strong) dispatch_group_t inFlightGroup;
-@property (nonatomic, strong, nullable) VZCustomVirtioDevice *virtioDevice;
-@property (nonatomic, strong, nullable) VZVirtioSharedMemoryRegion *shmRegion;
-@property (nonatomic) uint32_t hostPageSize;
-@property (nonatomic) uint64_t memoryLimitBytes;
-@property (nonatomic) uint64_t usedBytes;
-@property (nonatomic) uint64_t nextHandle;
-@property (nonatomic) uint64_t nextSessionToken;
-@property (nonatomic) uint64_t deviceGeneration;
-@property (nonatomic) NSUInteger globalInFlightCmds;
-@property (nonatomic) NSUInteger activeCompiles;
-@property (nonatomic) BOOL stopped;
-@property (nonatomic) BOOL vmStopped;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalClientState *> *clients;
-@property (nonatomic, strong) NSMutableSet<KidoMetalPendingElem *> *pendingElems;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalBufferSlot *> *buffers;
-@property (nonatomic, strong) NSMutableSet<KidoMetalBufferSlot *> *drainingBuffers;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *libraries;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *functions;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *pipelines;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalObjEntry *> *queues;
 @end
 
 static uint64_t monotonicNowNs(void) {
@@ -228,7 +106,7 @@ static uint64_t probeGPUFamilyMask(id<MTLDevice> gpu) {
 }
 
 API_AVAILABLE(macos(27.0))
-static uint32_t maxExtraBytesForElem(VZVirtioQueueElement *elem) {
+uint32_t kmtl_max_extra_bytes(VZVirtioQueueElement *elem) {
   NSUInteger avail = elem.writeBuffersAvailableByteCount;
   if (avail <= sizeof(struct kmtl_resp_hdr)) return 0;
   NSUInteger maxExtra = avail - sizeof(struct kmtl_resp_hdr);
@@ -237,13 +115,16 @@ static uint32_t maxExtraBytesForElem(VZVirtioQueueElement *elem) {
 }
 
 API_AVAILABLE(macos(27.0))
-static void replyElemNow(VZVirtioQueueElement *elem, struct kmtl_resp_hdr resp, const void *extra, uint32_t extraLen) {
+void kmtl_reply_elem_now(VZVirtioQueueElement *elem,
+                         struct kmtl_resp_hdr resp,
+                         const void *_Nullable extra,
+                         uint32_t extraLen) {
   NSUInteger avail = elem.writeBuffersAvailableByteCount;
   if (avail < sizeof(resp)) {
     [elem returnToQueue];
     return;
   }
-  uint32_t maxExtra = maxExtraBytesForElem(elem);
+  uint32_t maxExtra = kmtl_max_extra_bytes(elem);
   if (extraLen > maxExtra) extraLen = maxExtra;
   resp.extra_len = extraLen;
   NSError *err = nil;
@@ -255,16 +136,31 @@ static void replyElemNow(VZVirtioQueueElement *elem, struct kmtl_resp_hdr resp, 
 }
 
 API_AVAILABLE(macos(27.0))
-static void replyErrorNow(VZVirtioQueueElement *elem, int32_t status, NSString *_Nullable msg) {
+void kmtl_reply_error_now(VZVirtioQueueElement *elem, int32_t status, NSString *_Nullable msg) {
   struct kmtl_resp_hdr resp = {0};
   resp.status = status;
   if (msg.length > 0) {
     NSData *d = [msg dataUsingEncoding:NSUTF8StringEncoding];
     uint32_t len = (uint32_t)MIN(d.length, (NSUInteger)65536);
-    replyElemNow(elem, resp, d.bytes, len);
+    kmtl_reply_elem_now(elem, resp, d.bytes, len);
   } else {
-    replyElemNow(elem, resp, NULL, 0);
+    kmtl_reply_elem_now(elem, resp, NULL, 0);
   }
+}
+
+API_AVAILABLE(macos(27.0))
+static inline uint32_t maxExtraBytesForElem(VZVirtioQueueElement *elem) {
+  return kmtl_max_extra_bytes(elem);
+}
+
+API_AVAILABLE(macos(27.0))
+static inline void replyElemNow(VZVirtioQueueElement *elem, struct kmtl_resp_hdr resp, const void *extra, uint32_t extraLen) {
+  kmtl_reply_elem_now(elem, resp, extra, extraLen);
+}
+
+API_AVAILABLE(macos(27.0))
+static inline void replyErrorNow(VZVirtioQueueElement *elem, int32_t status, NSString *_Nullable msg) {
+  kmtl_reply_error_now(elem, status, msg);
 }
 
 static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxBytes) {
@@ -286,7 +182,7 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
 static uint32_t featureFlagsForGPU(id<MTLDevice> _Nullable gpu) {
   uint32_t f = KMTL_FEAT_MULTI_DEVICE;
   if (!gpu) return f;
-  f |= KMTL_FEAT_NATIVE_METALLIB;
+  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS;
   if (gpu.hasUnifiedMemory) f |= KMTL_FEAT_UNIFIED_MEMORY;
   if ([gpu supportsFamily:MTLGPUFamilyApple7]) f |= KMTL_FEAT_SIMDGROUP_MATRIX;
   if ([gpu supportsFamily:MTLGPUFamilyApple9] || [gpu supportsFamily:MTLGPUFamilyMetal3]) f |= KMTL_FEAT_BFLOAT16;
@@ -388,6 +284,16 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     return nil;
   }
 
+  if (!kmtl_gfx_init(&_gfx)) {
+    kmtl_shm_destroy(&_shmAlloc);
+    if (errorOut) {
+      *errorOut = [NSError errorWithDomain:@"sh.kido.metal"
+                                      code:4
+                                  userInfo:@{NSLocalizedDescriptionKey : @"failed to initialize graphics resource tables"}];
+    }
+    return nil;
+  }
+
   kmtl_hotplug_init(&_hotplug, KMTL_HOTPLUG_DEFAULT_MAX_SLOTS);
   if (!dormant && gpu) {
     struct kmtl_device_info info = buildDeviceInfoForGPU(gpu, _memoryLimitBytes, _hostPageSize);
@@ -409,6 +315,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                                sizeof(errBuf));
     if (!_tracer) {
       kmtl_hotplug_destroy(&_hotplug);
+      kmtl_gfx_destroy(&_gfx);
       kmtl_shm_destroy(&_shmAlloc);
       if (errorOut) {
         NSString *msg = [NSString stringWithFormat:@"failed to open --gpu-trace %@: %s",
@@ -446,6 +353,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     _tracer = NULL;
   }
   kmtl_hotplug_destroy(&_hotplug);
+  kmtl_gfx_destroy(&_gfx);
   kmtl_shm_destroy(&_shmAlloc);
 }
 
@@ -775,6 +683,10 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     [t removeObjectsForKeys:drop];
   }
 
+  for (NSNumber *cid in affectedClients) {
+    kmtl_gfx_close_client(&self->_gfx, cid.unsignedIntValue);
+  }
+
   uint64_t zeroBytes = 0;
   NSMutableArray<NSNumber *> *dropBufs = [NSMutableArray array];
   for (NSNumber *bk in self.buffers) {
@@ -1093,6 +1005,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     }
   }
   [self.buffers removeObjectsForKeys:dropBufs];
+  kmtl_gfx_close_client(&self->_gfx, clientId);
 }
 
 - (void)closeClient:(uint32_t)clientId {
@@ -1114,6 +1027,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
+  kmtl_gfx_clear_all(&self->_gfx);
   for (NSNumber *k in self.buffers) {
     KidoMetalBufferSlot *slot = self.buffers[k];
     slot.destroyed = YES;
@@ -1206,6 +1120,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [self.pipelines removeAllObjects];
   [self.functions removeAllObjects];
   [self.libraries removeAllObjects];
+  kmtl_gfx_clear_all(&self->_gfx);
   NSArray<NSNumber *> *remBufs = [self.buffers allKeys];
   for (NSNumber *k in remBufs) {
     KidoMetalBufferSlot *slot = self.buffers[k];
@@ -1397,6 +1312,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       return;
     }
     [self.buffers removeObjectForKey:@(req.handle)];
+    kmtl_gfx_unregister_buffer(&self->_gfx, req.handle);
     slot.destroyed = YES;
     [self maybeReleaseBufferSlot:slot];
     struct kmtl_resp_hdr resp = {0};
@@ -1529,6 +1445,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   }
 
   default:
+    if ([self handleGraphicsOpcode:req element:elem]) return;
     replyErrorNow(elem, KMTL_ERR_UNSUPP, @"unsupported opcode");
     return;
   }
@@ -1582,6 +1499,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     slot.hostPtr = NULL;
     slot.mtlBuffer = pmb;
     self.buffers[@(handle)] = slot;
+    kmtl_gfx_register_buffer(&self->_gfx, handle, req.client_id, slot);
 
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
@@ -1694,6 +1612,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
             slot.mtlBuffer = mbBlock;
             mbBlock = nil;
             self.buffers[@(handle)] = slot;
+            kmtl_gfx_register_buffer(&self->_gfx, handle, req.client_id, slot);
             dispatch_group_leave(mapsGroup);
 
             struct kmtl_resp_hdr resp = {0};
@@ -2005,6 +1924,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.handle = h;
+    resp.arg0 = (uint64_t)fn.functionType;
     replyElemNow(elem, resp, NULL, 0);
     return;
   }
@@ -2079,6 +1999,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
                struct kmtl_resp_hdr resp = {0};
                resp.status = KMTL_OK;
                resp.handle = h;
+               resp.arg0 = (uint64_t)fn.functionType;
                [self completePendingElem:pe resp:resp extra:NULL extraLen:0];
              });
            }];
@@ -2272,11 +2193,14 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     return;
   }
 
-  NSMutableSet<KidoMetalBufferSlot *> *pinnedBuffers = [NSMutableSet set];
+  kmtl_pin_list_t pinList = {0};
+  NSMutableSet<KidoMetalBufferSlot *> *pinnedOverflow = nil;
   KidoMetalBufferSlot *boundBuffers[KMTL_MAX_BUFFER_SLOTS] = {nil};
   uint32_t tgMemLengths[KMTL_MAX_BUFFER_SLOTS] = {0};
   id<MTLComputeCommandEncoder> compEnc = nil;
   id<MTLBlitCommandEncoder> blitEnc = nil;
+  id<MTLRenderCommandEncoder> renderEnc = nil;
+  kmtl_gfx_enc_state_t gfxEncState = {0};
   id<MTLComputePipelineState> currentPSO = nil;
   kmtl_trace_cb_t *traceCB = _tracer ? calloc(1, sizeof(*traceCB)) : NULL;
   NSString *currentPSOName = nil;
@@ -2288,65 +2212,33 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   BOOL bad = NO;
   NSString *badReason = @"invalid command record or buffer bounds";
 
-  @try {
-    while (pos < len && !bad) {
-      if (len - pos < sizeof(struct kmtl_cmd_hdr)) {
-        bad = YES;
-        break;
-      }
-      struct kmtl_cmd_hdr hdr;
-      memcpy(&hdr, bytes + pos, sizeof(hdr));
-      if (hdr.size < sizeof(hdr) || (hdr.size & 7u) != 0 || hdr.size > len - pos) {
-        bad = YES;
-        break;
-      }
-
-      const uint8_t *rec = bytes + pos;
-      pos += hdr.size;
-
-      switch (hdr.op) {
-      case KMTL_CMD_BEGIN_COMPUTE: {
-        if (compEnc || blitEnc) {
+  @autoreleasepool {
+    @try {
+      while (pos < len && !bad) {
+        if (len - pos < sizeof(struct kmtl_cmd_hdr)) {
           bad = YES;
           break;
         }
-        MTLDispatchType dtype = (hdr.flags == (uint16_t)MTLDispatchTypeConcurrent)
-                                    ? MTLDispatchTypeConcurrent
-                                    : MTLDispatchTypeSerial;
-        compEnc = [cb computeCommandEncoderWithDispatchType:dtype];
-        currentPSO = nil;
-        currentPSOName = nil;
-        currentPSOHandle = 0;
-        for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
-          boundBuffers[i] = nil;
-          tgMemLengths[i] = 0;
-        }
-        if (!compEnc) {
+        struct kmtl_cmd_hdr hdr;
+        memcpy(&hdr, bytes + pos, sizeof(hdr));
+        if (hdr.size < sizeof(hdr) || (hdr.size & 7u) != 0 || hdr.size > len - pos) {
           bad = YES;
-          badReason = @"computeCommandEncoder failed";
           break;
         }
-        break;
-      }
 
-      case KMTL_CMD_BEGIN_BLIT: {
-        if (compEnc || blitEnc) {
-          bad = YES;
-          break;
-        }
-        blitEnc = [cb blitCommandEncoder];
-        if (!blitEnc) {
-          bad = YES;
-          badReason = @"blitCommandEncoder failed";
-          break;
-        }
-        break;
-      }
+        const uint8_t *rec = bytes + pos;
+        pos += hdr.size;
 
-      case KMTL_CMD_END_ENCODER: {
-        if (compEnc) {
-          [compEnc endEncoding];
-          compEnc = nil;
+        switch (hdr.op) {
+        case KMTL_CMD_BEGIN_COMPUTE: {
+          if (compEnc || blitEnc || renderEnc) {
+            bad = YES;
+            break;
+          }
+          MTLDispatchType dtype = (hdr.flags == (uint16_t)MTLDispatchTypeConcurrent)
+                                      ? MTLDispatchTypeConcurrent
+                                      : MTLDispatchTypeSerial;
+          compEnc = [cb computeCommandEncoderWithDispatchType:dtype];
           currentPSO = nil;
           currentPSOName = nil;
           currentPSOHandle = 0;
@@ -2354,321 +2246,391 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
             boundBuffers[i] = nil;
             tgMemLengths[i] = 0;
           }
-        } else if (blitEnc) {
-          [blitEnc endEncoding];
-          blitEnc = nil;
+          if (!compEnc) {
+            bad = YES;
+            badReason = @"computeCommandEncoder failed";
+            break;
+          }
+          break;
         }
-        break;
-      }
 
-      case KMTL_CMD_SET_PIPELINE: {
-        if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_pipeline)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_set_pipeline c;
-        memcpy(&c, rec, sizeof(c));
-        KidoMetalObjEntry *pe = self.pipelines[@(c.pso_handle)];
-        if (!pe || pe.clientId != req.client_id) {
-          bad = YES;
-          break;
-        }
-        currentPSO = (id<MTLComputePipelineState>)pe.obj;
-        if (traceCB) {
-          currentPSOName = pe.debugName;
-          currentPSOHandle = c.pso_handle;
-        }
-        [compEnc setComputePipelineState:currentPSO];
-        break;
-      }
-
-      case KMTL_CMD_SET_BUFFER: {
-        if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_buffer)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_set_buffer c;
-        memcpy(&c, rec, sizeof(c));
-        if (c.index >= KMTL_MAX_BUFFER_SLOTS) {
-          bad = YES;
-          break;
-        }
-        if (c.buf_handle == 0) {
-          boundBuffers[c.index] = nil;
-          [compEnc setBuffer:nil offset:0 atIndex:c.index];
-        } else {
-          KidoMetalBufferSlot *slot = self.buffers[@(c.buf_handle)];
-          if (!slot || slot.clientId != req.client_id || slot.destroyed || c.offset > slot.alignedLen) {
+        case KMTL_CMD_BEGIN_BLIT: {
+          if (compEnc || blitEnc || renderEnc) {
             bad = YES;
             break;
           }
-          boundBuffers[c.index] = slot;
-          [compEnc setBuffer:slot.mtlBuffer offset:(NSUInteger)c.offset atIndex:c.index];
-          [pinnedBuffers addObject:slot];
-        }
-        break;
-      }
-
-      case KMTL_CMD_SET_BUFFER_OFFSET: {
-        if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_buffer_offset)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_set_buffer_offset c;
-        memcpy(&c, rec, sizeof(c));
-        if (c.index >= KMTL_MAX_BUFFER_SLOTS) {
-          bad = YES;
-          break;
-        }
-        KidoMetalBufferSlot *bound = boundBuffers[c.index];
-        if (!bound || bound.destroyed || c.offset > bound.alignedLen) {
-          bad = YES;
-          break;
-        }
-        [compEnc setBufferOffset:(NSUInteger)c.offset atIndex:c.index];
-        break;
-      }
-
-      case KMTL_CMD_SET_BYTES: {
-        if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_bytes)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_set_bytes c;
-        memcpy(&c, rec, sizeof(c));
-        if (c.index >= KMTL_MAX_BUFFER_SLOTS || c.length == 0 || c.length > KMTL_MAX_SET_BYTES ||
-            sizeof(c) + c.length > hdr.size) {
-          bad = YES;
-          break;
-        }
-        boundBuffers[c.index] = nil;
-        [compEnc setBytes:rec + sizeof(c) length:c.length atIndex:c.index];
-        break;
-      }
-
-      case KMTL_CMD_SET_TG_MEM: {
-        if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_tg_mem)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_set_tg_mem c;
-        memcpy(&c, rec, sizeof(c));
-        if (c.index >= KMTL_MAX_BUFFER_SLOTS || (c.length & 15u) != 0 ||
-            c.length > dev.maxThreadgroupMemoryLength) {
-          bad = YES;
-          break;
-        }
-        uint64_t totalTg = 0;
-        for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
-          totalTg += (i == c.index) ? c.length : tgMemLengths[i];
-        }
-        if (totalTg > dev.maxThreadgroupMemoryLength) {
-          bad = YES;
-          break;
-        }
-        tgMemLengths[c.index] = c.length;
-        [compEnc setThreadgroupMemoryLength:c.length atIndex:c.index];
-        break;
-      }
-
-      case KMTL_CMD_DISPATCH_THREADGROUPS: {
-        if (!compEnc || !currentPSO || hdr.size < sizeof(struct kmtl_cmd_dispatch)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_dispatch c;
-        memcpy(&c, rec, sizeof(c));
-        if (c.gx == 0 || c.gy == 0 || c.gz == 0 ||
-            c.gx > UINT32_MAX || c.gy > UINT32_MAX || c.gz > UINT32_MAX ||
-            !validateThreadgroupDims(dev, currentPSO, c.tx, c.ty, c.tz)) {
-          bad = YES;
-          break;
-        }
-        [compEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)c.gx, (NSUInteger)c.gy, (NSUInteger)c.gz)
-                threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
-        if (traceCB) {
-          if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
-            kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
-            if (currentPSOName.length > 0) {
-              strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
-            } else {
-              snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
-            }
-            d->mode = KMTL_DISPATCH_THREADGROUPS;
-            d->gx = c.gx;
-            d->gy = c.gy;
-            d->gz = c.gz;
-            d->tx = c.tx;
-            d->ty = c.ty;
-            d->tz = c.tz;
-            uint64_t tgTotal = 0;
-            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
-            d->tg_mem_bytes = tgTotal;
+          blitEnc = [cb blitCommandEncoder];
+          if (!blitEnc) {
+            bad = YES;
+            badReason = @"blitCommandEncoder failed";
+            break;
           }
-          traceCB->dispatch_count++;
+          break;
         }
-        break;
-      }
 
-      case KMTL_CMD_DISPATCH_THREADS: {
-        if (!compEnc || !currentPSO || hdr.size < sizeof(struct kmtl_cmd_dispatch)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_dispatch c;
-        memcpy(&c, rec, sizeof(c));
-        if (c.gx == 0 || c.gy == 0 || c.gz == 0 ||
-            c.gx > UINT32_MAX || c.gy > UINT32_MAX || c.gz > UINT32_MAX ||
-            !validateThreadgroupDims(dev, currentPSO, c.tx, c.ty, c.tz)) {
-          bad = YES;
-          break;
-        }
-        [compEnc dispatchThreads:MTLSizeMake((NSUInteger)c.gx, (NSUInteger)c.gy, (NSUInteger)c.gz)
-           threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
-        if (traceCB) {
-          if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
-            kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
-            if (currentPSOName.length > 0) {
-              strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
-            } else {
-              snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+        case KMTL_CMD_END_ENCODER: {
+          if (compEnc) {
+            [compEnc endEncoding];
+            compEnc = nil;
+            currentPSO = nil;
+            currentPSOName = nil;
+            currentPSOHandle = 0;
+            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
+              boundBuffers[i] = nil;
+              tgMemLengths[i] = 0;
             }
-            d->mode = KMTL_DISPATCH_THREADS;
-            d->gx = c.gx;
-            d->gy = c.gy;
-            d->gz = c.gz;
-            d->tx = c.tx;
-            d->ty = c.ty;
-            d->tz = c.tz;
-            uint64_t tgTotal = 0;
-            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
-            d->tg_mem_bytes = tgTotal;
+          } else if (blitEnc) {
+            [blitEnc endEncoding];
+            blitEnc = nil;
+          } else if (renderEnc) {
+            [renderEnc endEncoding];
+            renderEnc = nil;
+            memset(&gfxEncState, 0, sizeof(gfxEncState));
           }
-          traceCB->dispatch_count++;
+          break;
         }
-        break;
-      }
 
-      case KMTL_CMD_DISPATCH_INDIRECT: {
-        if (!compEnc || !currentPSO || hdr.size < sizeof(struct kmtl_cmd_dispatch_indirect)) {
-          bad = YES;
+        case KMTL_CMD_SET_PIPELINE: {
+          if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_pipeline)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_set_pipeline c;
+          memcpy(&c, rec, sizeof(c));
+          KidoMetalObjEntry *pe = self.pipelines[@(c.pso_handle)];
+          if (!pe || pe.clientId != req.client_id) {
+            bad = YES;
+            break;
+          }
+          currentPSO = (id<MTLComputePipelineState>)pe.obj;
+          if (traceCB) {
+            currentPSOName = pe.debugName;
+            currentPSOHandle = c.pso_handle;
+          }
+          [compEnc setComputePipelineState:currentPSO];
           break;
         }
-        struct kmtl_cmd_dispatch_indirect c;
-        memcpy(&c, rec, sizeof(c));
-        KidoMetalBufferSlot *slot = self.buffers[@(c.buf_handle)];
-        if (!slot || slot.clientId != req.client_id || slot.destroyed || (c.offset & 3ULL) != 0 ||
-            c.offset > slot.alignedLen || slot.alignedLen - c.offset < 12 ||
-            !validateThreadgroupDims(dev, currentPSO, c.tx, c.ty, c.tz)) {
-          bad = YES;
-          break;
-        }
-        [compEnc dispatchThreadgroupsWithIndirectBuffer:slot.mtlBuffer
-                                   indirectBufferOffset:(NSUInteger)c.offset
-                                  threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
-        [pinnedBuffers addObject:slot];
-        if (traceCB) {
-          if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
-            kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
-            if (currentPSOName.length > 0) {
-              strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
-            } else {
-              snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+
+        case KMTL_CMD_SET_BUFFER: {
+          if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_buffer)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_set_buffer c;
+          memcpy(&c, rec, sizeof(c));
+          if (c.index >= KMTL_MAX_BUFFER_SLOTS) {
+            bad = YES;
+            break;
+          }
+          if (c.buf_handle == 0) {
+            boundBuffers[c.index] = nil;
+            [compEnc setBuffer:nil offset:0 atIndex:c.index];
+          } else {
+            kmtl_handle_entry_t *be = kmtl_ht_find(&self->_gfx.fast_buffers, c.buf_handle);
+            KidoMetalBufferSlot *slot = (be && be->client_id == req.client_id && be->obj)
+                                            ? (__bridge KidoMetalBufferSlot *)be->obj
+                                            : nil;
+            if (!slot || slot.destroyed || c.offset > be->aux0) {
+              bad = YES;
+              break;
             }
-            d->mode = KMTL_DISPATCH_INDIRECT;
-            d->gx = 0;
-            d->gy = 0;
-            d->gz = 0;
-            d->tx = c.tx;
-            d->ty = c.ty;
-            d->tz = c.tz;
-            uint64_t tgTotal = 0;
-            for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
-            d->tg_mem_bytes = tgTotal;
+            boundBuffers[c.index] = slot;
+            [compEnc setBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)be->aux1
+                        offset:(NSUInteger)c.offset
+                       atIndex:c.index];
+            kmtl_pin_buffer(&pinList, &pinnedOverflow, slot);
           }
-          traceCB->dispatch_count++;
+          break;
         }
-        break;
+
+        case KMTL_CMD_SET_BUFFER_OFFSET: {
+          if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_buffer_offset)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_set_buffer_offset c;
+          memcpy(&c, rec, sizeof(c));
+          if (c.index >= KMTL_MAX_BUFFER_SLOTS) {
+            bad = YES;
+            break;
+          }
+          KidoMetalBufferSlot *bound = boundBuffers[c.index];
+          if (!bound || bound.destroyed || c.offset > bound.alignedLen) {
+            bad = YES;
+            break;
+          }
+          [compEnc setBufferOffset:(NSUInteger)c.offset atIndex:c.index];
+          break;
+        }
+
+        case KMTL_CMD_SET_BYTES: {
+          if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_bytes)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_set_bytes c;
+          memcpy(&c, rec, sizeof(c));
+          if (c.index >= KMTL_MAX_BUFFER_SLOTS || c.length == 0 || c.length > KMTL_MAX_SET_BYTES ||
+              sizeof(c) + c.length > hdr.size) {
+            bad = YES;
+            break;
+          }
+          boundBuffers[c.index] = nil;
+          [compEnc setBytes:rec + sizeof(c) length:c.length atIndex:c.index];
+          break;
+        }
+
+        case KMTL_CMD_SET_TG_MEM: {
+          if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_set_tg_mem)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_set_tg_mem c;
+          memcpy(&c, rec, sizeof(c));
+          if (c.index >= KMTL_MAX_BUFFER_SLOTS || (c.length & 15u) != 0 ||
+              c.length > dev.maxThreadgroupMemoryLength) {
+            bad = YES;
+            break;
+          }
+          uint64_t totalTg = 0;
+          for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
+            totalTg += (i == c.index) ? c.length : tgMemLengths[i];
+          }
+          if (totalTg > dev.maxThreadgroupMemoryLength) {
+            bad = YES;
+            break;
+          }
+          tgMemLengths[c.index] = c.length;
+          [compEnc setThreadgroupMemoryLength:c.length atIndex:c.index];
+          break;
+        }
+
+        case KMTL_CMD_DISPATCH_THREADGROUPS: {
+          if (!compEnc || !currentPSO || hdr.size < sizeof(struct kmtl_cmd_dispatch)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_dispatch c;
+          memcpy(&c, rec, sizeof(c));
+          if (c.gx == 0 || c.gy == 0 || c.gz == 0 ||
+              c.gx > UINT32_MAX || c.gy > UINT32_MAX || c.gz > UINT32_MAX ||
+              !validateThreadgroupDims(dev, currentPSO, c.tx, c.ty, c.tz)) {
+            bad = YES;
+            break;
+          }
+          [compEnc dispatchThreadgroups:MTLSizeMake((NSUInteger)c.gx, (NSUInteger)c.gy, (NSUInteger)c.gz)
+                  threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
+          if (traceCB) {
+            if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
+              kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
+              if (currentPSOName.length > 0) {
+                strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
+              } else {
+                snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+              }
+              d->mode = KMTL_DISPATCH_THREADGROUPS;
+              d->gx = c.gx;
+              d->gy = c.gy;
+              d->gz = c.gz;
+              d->tx = c.tx;
+              d->ty = c.ty;
+              d->tz = c.tz;
+              uint64_t tgTotal = 0;
+              for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
+              d->tg_mem_bytes = tgTotal;
+            }
+            traceCB->dispatch_count++;
+          }
+          break;
+        }
+
+        case KMTL_CMD_DISPATCH_THREADS: {
+          if (!compEnc || !currentPSO || hdr.size < sizeof(struct kmtl_cmd_dispatch)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_dispatch c;
+          memcpy(&c, rec, sizeof(c));
+          if (c.gx == 0 || c.gy == 0 || c.gz == 0 ||
+              c.gx > UINT32_MAX || c.gy > UINT32_MAX || c.gz > UINT32_MAX ||
+              !validateThreadgroupDims(dev, currentPSO, c.tx, c.ty, c.tz)) {
+            bad = YES;
+            break;
+          }
+          [compEnc dispatchThreads:MTLSizeMake((NSUInteger)c.gx, (NSUInteger)c.gy, (NSUInteger)c.gz)
+             threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
+          if (traceCB) {
+            if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
+              kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
+              if (currentPSOName.length > 0) {
+                strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
+              } else {
+                snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+              }
+              d->mode = KMTL_DISPATCH_THREADS;
+              d->gx = c.gx;
+              d->gy = c.gy;
+              d->gz = c.gz;
+              d->tx = c.tx;
+              d->ty = c.ty;
+              d->tz = c.tz;
+              uint64_t tgTotal = 0;
+              for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
+              d->tg_mem_bytes = tgTotal;
+            }
+            traceCB->dispatch_count++;
+          }
+          break;
+        }
+
+        case KMTL_CMD_DISPATCH_INDIRECT: {
+          if (!compEnc || !currentPSO || hdr.size < sizeof(struct kmtl_cmd_dispatch_indirect)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_dispatch_indirect c;
+          memcpy(&c, rec, sizeof(c));
+          kmtl_handle_entry_t *be = kmtl_ht_find(&self->_gfx.fast_buffers, c.buf_handle);
+          KidoMetalBufferSlot *slot = (be && be->client_id == req.client_id && be->obj)
+                                          ? (__bridge KidoMetalBufferSlot *)be->obj
+                                          : nil;
+          if (!slot || slot.destroyed || (c.offset & 3ULL) != 0 ||
+              c.offset > be->aux0 || be->aux0 - c.offset < 12 ||
+              !validateThreadgroupDims(dev, currentPSO, c.tx, c.ty, c.tz)) {
+            bad = YES;
+            break;
+          }
+          [compEnc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)be->aux1
+                                     indirectBufferOffset:(NSUInteger)c.offset
+                                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
+          kmtl_pin_buffer(&pinList, &pinnedOverflow, slot);
+          if (traceCB) {
+            if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
+              kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
+              if (currentPSOName.length > 0) {
+                strlcpy(d->kernel, currentPSOName.UTF8String, sizeof(d->kernel));
+              } else {
+                snprintf(d->kernel, sizeof(d->kernel), "pipeline_%llu", (unsigned long long)currentPSOHandle);
+              }
+              d->mode = KMTL_DISPATCH_INDIRECT;
+              d->gx = 0;
+              d->gy = 0;
+              d->gz = 0;
+              d->tx = c.tx;
+              d->ty = c.ty;
+              d->tz = c.tz;
+              uint64_t tgTotal = 0;
+              for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) tgTotal += tgMemLengths[i];
+              d->tg_mem_bytes = tgTotal;
+            }
+            traceCB->dispatch_count++;
+          }
+          break;
+        }
+
+        case KMTL_CMD_MEMORY_BARRIER: {
+          if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_barrier)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_barrier c;
+          memcpy(&c, rec, sizeof(c));
+          uint32_t allowed = (uint32_t)(MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
+          if (c.scope == 0 || (c.scope & ~allowed) != 0) {
+            bad = YES;
+            break;
+          }
+          [compEnc memoryBarrierWithScope:(MTLBarrierScope)c.scope];
+          break;
+        }
+
+        case KMTL_CMD_BLIT_COPY_BUFFER: {
+          if (!blitEnc || hdr.size < sizeof(struct kmtl_cmd_blit_copy)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_blit_copy c;
+          memcpy(&c, rec, sizeof(c));
+          kmtl_handle_entry_t *se = kmtl_ht_find(&self->_gfx.fast_buffers, c.src_handle);
+          kmtl_handle_entry_t *de = kmtl_ht_find(&self->_gfx.fast_buffers, c.dst_handle);
+          KidoMetalBufferSlot *src = (se && se->client_id == req.client_id && se->obj)
+                                         ? (__bridge KidoMetalBufferSlot *)se->obj
+                                         : nil;
+          KidoMetalBufferSlot *dst = (de && de->client_id == req.client_id && de->obj)
+                                         ? (__bridge KidoMetalBufferSlot *)de->obj
+                                         : nil;
+          if (!src || !dst || src.destroyed || dst.destroyed || c.src_offset > se->aux0 || c.dst_offset > de->aux0 ||
+              c.size > se->aux0 - c.src_offset || c.size > de->aux0 - c.dst_offset) {
+            bad = YES;
+            break;
+          }
+          if (c.size > 0) {
+            [blitEnc copyFromBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)se->aux1
+                       sourceOffset:(NSUInteger)c.src_offset
+                           toBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)de->aux1
+                  destinationOffset:(NSUInteger)c.dst_offset
+                               size:(NSUInteger)c.size];
+            kmtl_pin_buffer(&pinList, &pinnedOverflow, src);
+            kmtl_pin_buffer(&pinList, &pinnedOverflow, dst);
+            if (traceCB) traceCB->blit_count++;
+          }
+          break;
+        }
+
+        case KMTL_CMD_BLIT_FILL_BUFFER: {
+          if (!blitEnc || hdr.size < sizeof(struct kmtl_cmd_blit_fill)) {
+            bad = YES;
+            break;
+          }
+          struct kmtl_cmd_blit_fill c;
+          memcpy(&c, rec, sizeof(c));
+          kmtl_handle_entry_t *de = kmtl_ht_find(&self->_gfx.fast_buffers, c.dst_handle);
+          KidoMetalBufferSlot *dst = (de && de->client_id == req.client_id && de->obj)
+                                         ? (__bridge KidoMetalBufferSlot *)de->obj
+                                         : nil;
+          if (!dst || dst.destroyed || c.offset > de->aux0 || c.size > de->aux0 - c.offset) {
+            bad = YES;
+            break;
+          }
+          if (c.size > 0) {
+            [blitEnc fillBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)de->aux1
+                          range:NSMakeRange((NSUInteger)c.offset, (NSUInteger)c.size)
+                          value:c.value];
+            kmtl_pin_buffer(&pinList, &pinnedOverflow, dst);
+            if (traceCB) traceCB->blit_count++;
+          }
+          break;
+        }
+
+        default:
+          if (![self execGraphicsCommand:hdr
+                                  record:rec
+                                clientId:req.client_id
+                           commandBuffer:cb
+                          computeEncoder:compEnc
+                             blitEncoder:blitEnc
+                           renderEncoder:&renderEnc
+                                encState:&gfxEncState
+                                    pins:&pinList
+                                overflow:&pinnedOverflow
+                                 traceCB:traceCB
+                               badReason:&badReason]) {
+            bad = YES;
+          }
+          break;
+        }
       }
 
-      case KMTL_CMD_MEMORY_BARRIER: {
-        if (!compEnc || hdr.size < sizeof(struct kmtl_cmd_barrier)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_barrier c;
-        memcpy(&c, rec, sizeof(c));
-        uint32_t allowed = (uint32_t)(MTLBarrierScopeBuffers | MTLBarrierScopeTextures);
-        if (c.scope == 0 || (c.scope & ~allowed) != 0) {
-          bad = YES;
-          break;
-        }
-        [compEnc memoryBarrierWithScope:(MTLBarrierScope)c.scope];
-        break;
-      }
-
-      case KMTL_CMD_BLIT_COPY_BUFFER: {
-        if (!blitEnc || hdr.size < sizeof(struct kmtl_cmd_blit_copy)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_blit_copy c;
-        memcpy(&c, rec, sizeof(c));
-        KidoMetalBufferSlot *src = self.buffers[@(c.src_handle)];
-        KidoMetalBufferSlot *dst = self.buffers[@(c.dst_handle)];
-        if (!src || !dst || src.clientId != req.client_id || dst.clientId != req.client_id ||
-            src.destroyed || dst.destroyed || c.src_offset > src.alignedLen || c.dst_offset > dst.alignedLen ||
-            c.size > src.alignedLen - c.src_offset || c.size > dst.alignedLen - c.dst_offset) {
-          bad = YES;
-          break;
-        }
-        if (c.size > 0) {
-          [blitEnc copyFromBuffer:src.mtlBuffer
-                     sourceOffset:(NSUInteger)c.src_offset
-                         toBuffer:dst.mtlBuffer
-                destinationOffset:(NSUInteger)c.dst_offset
-                             size:(NSUInteger)c.size];
-          [pinnedBuffers addObject:src];
-          [pinnedBuffers addObject:dst];
-          if (traceCB) traceCB->blit_count++;
-        }
-        break;
-      }
-
-      case KMTL_CMD_BLIT_FILL_BUFFER: {
-        if (!blitEnc || hdr.size < sizeof(struct kmtl_cmd_blit_fill)) {
-          bad = YES;
-          break;
-        }
-        struct kmtl_cmd_blit_fill c;
-        memcpy(&c, rec, sizeof(c));
-        KidoMetalBufferSlot *dst = self.buffers[@(c.dst_handle)];
-        if (!dst || dst.clientId != req.client_id || dst.destroyed || c.offset > dst.alignedLen ||
-            c.size > dst.alignedLen - c.offset) {
-          bad = YES;
-          break;
-        }
-        if (c.size > 0) {
-          [blitEnc fillBuffer:dst.mtlBuffer range:NSMakeRange((NSUInteger)c.offset, (NSUInteger)c.size) value:c.value];
-          [pinnedBuffers addObject:dst];
-          if (traceCB) traceCB->blit_count++;
-        }
-        break;
-      }
-
-      default:
-        bad = YES;
-        break;
-      }
+      if (compEnc) [compEnc endEncoding];
+      if (blitEnc) [blitEnc endEncoding];
+      if (renderEnc) [renderEnc endEncoding];
+    } @catch (NSException *ex) {
+      if (compEnc) @try { [compEnc endEncoding]; } @catch (NSException *_) {}
+      if (blitEnc) @try { [blitEnc endEncoding]; } @catch (NSException *_) {}
+      if (renderEnc) @try { [renderEnc endEncoding]; } @catch (NSException *_) {}
+      bad = YES;
+      badReason = ex.reason ?: @"Metal encoder rejected command stream";
     }
-
-    if (compEnc) [compEnc endEncoding];
-    if (blitEnc) [blitEnc endEncoding];
-  } @catch (NSException *ex) {
-    if (compEnc) @try { [compEnc endEncoding]; } @catch (NSException *_) {}
-    if (blitEnc) @try { [blitEnc endEncoding]; } @catch (NSException *_) {}
-    bad = YES;
-    badReason = ex.reason ?: @"Metal encoder rejected command stream";
   }
 
   if (bad) {
@@ -2678,7 +2640,20 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   }
 
   // Pin every unique referenced buffer across GPU execution to prevent use-after-unmap.
-  for (KidoMetalBufferSlot *slot in pinnedBuffers) slot.inFlightRefs++;
+  NSMutableArray<KidoMetalBufferSlot *> *pinnedBuffers = nil;
+  size_t totalPinned = pinList.stack_count + pinnedOverflow.count;
+  if (totalPinned > 0) {
+    pinnedBuffers = [NSMutableArray arrayWithCapacity:totalPinned];
+    for (size_t i = 0; i < pinList.stack_count; i++) {
+      KidoMetalBufferSlot *slot = pinList.stack[i];
+      slot.inFlightRefs++;
+      [pinnedBuffers addObject:slot];
+    }
+    for (KidoMetalBufferSlot *slot in pinnedOverflow) {
+      slot.inFlightRefs++;
+      [pinnedBuffers addObject:slot];
+    }
+  }
   self.globalInFlightCmds++;
   dispatch_group_enter(_inFlightGroup);
 

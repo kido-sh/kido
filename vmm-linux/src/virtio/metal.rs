@@ -38,6 +38,26 @@ pub const KMTL_OP_DESTROY_QUEUE: u32 = 31;
 pub const KMTL_OP_COMMIT_COMMAND_BUFFER: u32 = 40;
 #[allow(dead_code)]
 pub const KMTL_OP_WAIT_QUEUE: u32 = 41;
+#[allow(dead_code)]
+pub const KMTL_OP_CREATE_TEXTURE: u32 = 50;
+#[allow(dead_code)]
+pub const KMTL_OP_DESTROY_TEXTURE: u32 = 51;
+#[allow(dead_code)]
+pub const KMTL_OP_TEXTURE_REPLACE_REGION: u32 = 52;
+#[allow(dead_code)]
+pub const KMTL_OP_TEXTURE_GET_BYTES: u32 = 53;
+#[allow(dead_code)]
+pub const KMTL_OP_CREATE_SAMPLER: u32 = 54;
+#[allow(dead_code)]
+pub const KMTL_OP_DESTROY_SAMPLER: u32 = 55;
+#[allow(dead_code)]
+pub const KMTL_OP_CREATE_DEPTH_STENCIL: u32 = 56;
+#[allow(dead_code)]
+pub const KMTL_OP_DESTROY_DEPTH_STENCIL: u32 = 57;
+#[allow(dead_code)]
+pub const KMTL_OP_CREATE_RENDER_PIPELINE: u32 = 58;
+#[allow(dead_code)]
+pub const KMTL_OP_DESTROY_RENDER_PIPELINE: u32 = 59;
 
 pub const KMTL_CMD_END_ENCODER: u16 = 2;
 pub const KMTL_CMD_BEGIN_BLIT: u16 = 20;
@@ -47,6 +67,11 @@ pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 
 pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
 pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
+pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
+
+fn is_graphics_opcode(opcode: u32) -> bool {
+    (KMTL_OP_CREATE_TEXTURE..=KMTL_OP_DESTROY_RENDER_PIPELINE).contains(&opcode)
+}
 
 pub const KMTL_SHM_OFFSET_NONE: u64 = u64::MAX;
 pub const KMTL_RESOURCE_STORAGE_MODE_SHIFT: u32 = 4;
@@ -3113,6 +3138,15 @@ fn slot_worker_loop(
 
                 let opcode = read_u32_le(&req_hdr, 8);
                 let client_id = read_u32_le(&req_hdr, 12);
+                if is_graphics_opcode(opcode)
+                    && (read_u32_le(&slot.dev_info, 188) & KMTL_FEAT_GRAPHICS) == 0
+                {
+                    if let Some(ref vpci) = vpci_opt {
+                        let err_resp = make_error_resp(KMTL_ERR_UNSUPP);
+                        pending.complete_once(vpci, &err_resp);
+                    }
+                    continue;
+                }
                 let mut forward_hdr = req_hdr;
                 if opcode == KMTL_OP_CLIENT_OPEN {
                     // Preserve v1 compatibility with single-GPU external workers.
@@ -5223,6 +5257,14 @@ mod tests {
         let (o, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 42, 0, 1000, s.generation as u64, &[], 0);
         assert_eq!(i32::from_le_bytes(o[0..4].try_into().unwrap()), 0);
         assert_eq!(read_u64_le(&o, 16), 1000);
+
+        // Compute-only Linux slots must not advertise KMTL_FEAT_GRAPHICS and must reject graphics opcodes.
+        let slot_flags = read_u32_le(entry, 48 + 188);
+        assert_eq!(slot_flags & KMTL_FEAT_GRAPHICS, 0);
+        let (gfx_r, _) = harness.rpc(KMTL_OP_CREATE_TEXTURE, 42, 0, 0, 0, &[0u8; 80], 0);
+        assert_eq!(i32::from_le_bytes(gfx_r[0..4].try_into().unwrap()), KMTL_ERR_UNSUPP);
+        let (rpso_r, _) = harness.rpc(KMTL_OP_CREATE_RENDER_PIPELINE, 42, 0, 0, 0, &[0u8; 192], 0);
+        assert_eq!(i32::from_le_bytes(rpso_r[0..4].try_into().unwrap()), KMTL_ERR_UNSUPP);
 
         let (priv_buf, _) = harness.rpc(
             KMTL_OP_CREATE_BUFFER,

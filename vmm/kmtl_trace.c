@@ -176,6 +176,14 @@ static const char *dispatch_mode_name(kmtl_dispatch_mode_t m) {
 
 static void format_cb_name(const kmtl_trace_cb_t *cb, char *out, size_t out_len) {
   if (cb->dispatch_count == 0) {
+    if (cb->draw_count > 0 || cb->render_pass_count > 0) {
+      if (cb->draw_count == 1) {
+        snprintf(out, out_len, "render (1 draw)");
+      } else {
+        snprintf(out, out_len, "render (%u draws)", cb->draw_count);
+      }
+      return;
+    }
     snprintf(out, out_len, "%s", cb->blit_count > 0 ? "blit" : "empty_command_buffer");
     return;
   }
@@ -440,10 +448,16 @@ void kmtl_tracer_record_cb(kmtl_tracer_t *t, const kmtl_trace_cb_t *cb) {
   fprintf(t->fp,
           ",\"ts\":%.3f,\"dur\":%.3f,\"args\":{\"cb_seq\":%" PRIu64
           ",\"queue_id\":%" PRIu64 ",\"client_id\":%" PRIu32
-          ",\"dispatch_count\":%" PRIu32 ",\"blit_count\":%" PRIu32
-          ",\"status\":\"%s\",\"timing_source\":\"%s\",\"gpu_dur_us\":%.3f,\"host_dur_us\":%.3f",
+          ",\"dispatch_count\":%" PRIu32 ",\"blit_count\":%" PRIu32,
           host_ts, host_dur, cb->cb_seq, cb->queue_id, cb->client_id,
-          cb->dispatch_count, cb->blit_count, status_str, timing_src, gpu_dur, host_dur);
+          cb->dispatch_count, cb->blit_count);
+  if (cb->render_pass_count > 0 || cb->draw_count > 0) {
+    fprintf(t->fp, ",\"render_pass_count\":%" PRIu32 ",\"draw_count\":%" PRIu32,
+            cb->render_pass_count, cb->draw_count);
+  }
+  fprintf(t->fp,
+          ",\"status\":\"%s\",\"timing_source\":\"%s\",\"gpu_dur_us\":%.3f,\"host_dur_us\":%.3f",
+          status_str, timing_src, gpu_dur, host_dur);
   if (!cb->ok && cb->error_msg[0] != '\0') {
     fputs(",\"error\":", t->fp);
     write_json_str(t->fp, cb->error_msg);
@@ -459,14 +473,22 @@ void kmtl_tracer_record_cb(kmtl_tracer_t *t, const kmtl_trace_cb_t *cb) {
 
   /* 3. GPU execution span on pid 1. */
   begin_event(t);
-  fprintf(t->fp, "{\"ph\":\"X\",\"cat\":\"gpu.compute\",\"pid\":1,\"tid\":%" PRIu64 ",\"name\":", cb->queue_id);
+  const char *gpu_cat = (cb->dispatch_count == 0 && (cb->render_pass_count > 0 || cb->draw_count > 0))
+                            ? "gpu.render"
+                            : "gpu.compute";
+  fprintf(t->fp, "{\"ph\":\"X\",\"cat\":\"%s\",\"pid\":1,\"tid\":%" PRIu64 ",\"name\":", gpu_cat, cb->queue_id);
   write_json_str(t->fp, cb_name);
   fprintf(t->fp,
           ",\"ts\":%.3f,\"dur\":%.3f,\"args\":{\"cb_seq\":%" PRIu64
           ",\"queue_id\":%" PRIu64 ",\"client_id\":%" PRIu32
-          ",\"dispatch_count\":%" PRIu32 ",\"blit_count\":%" PRIu32 ",\"dispatches\":[",
+          ",\"dispatch_count\":%" PRIu32 ",\"blit_count\":%" PRIu32,
           gpu_ts, gpu_dur, cb->cb_seq, cb->queue_id, cb->client_id,
           cb->dispatch_count, cb->blit_count);
+  if (cb->render_pass_count > 0 || cb->draw_count > 0) {
+    fprintf(t->fp, ",\"render_pass_count\":%" PRIu32 ",\"draw_count\":%" PRIu32,
+            cb->render_pass_count, cb->draw_count);
+  }
+  fputs(",\"dispatches\":[", t->fp);
 
   uint32_t rec_n = cb->recorded_dispatches;
   if (rec_n > KMTL_TRACE_MAX_DISPATCHES) rec_n = KMTL_TRACE_MAX_DISPATCHES;

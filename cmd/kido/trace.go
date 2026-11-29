@@ -283,11 +283,13 @@ type traceEvent struct {
 }
 
 type traceEventArgs struct {
-	Name          string `json:"name"`
-	DispatchCount int    `json:"dispatch_count"`
-	BlitCount     int    `json:"blit_count"`
-	Status        string `json:"status"`
-	TimingSource  string `json:"timing_source"`
+	Name            string `json:"name"`
+	DispatchCount   int    `json:"dispatch_count"`
+	BlitCount       int    `json:"blit_count"`
+	RenderPassCount int    `json:"render_pass_count"`
+	DrawCount       int    `json:"draw_count"`
+	Status          string `json:"status"`
+	TimingSource    string `json:"timing_source"`
 }
 
 type traceKernelStats struct {
@@ -310,6 +312,8 @@ type traceSummary struct {
 	Errors            int                `json:"errors"`
 	Dispatches        int                `json:"dispatches"`
 	Blits             int                `json:"blits"`
+	RenderPasses      int                `json:"render_passes,omitempty"`
+	Draws             int                `json:"draws,omitempty"`
 	GPUActiveUs       float64            `json:"gpu_active_us"`
 	HostWallUs        float64            `json:"host_wall_us"`
 	GPUUtilizationPct float64            `json:"gpu_utilization_pct"`
@@ -477,11 +481,13 @@ func analyzeTraceData(source string, data []byte) (*traceSummary, error) {
 		}
 
 		switch ev.Cat {
-		case "gpu.compute":
+		case "gpu.compute", "gpu.render":
 			sum.CommandBuffers++
 			sum.GPUActiveUs += dur
 			sum.Dispatches += a.DispatchCount
 			sum.Blits += a.BlitCount
+			sum.RenderPasses += a.RenderPassCount
+			sum.Draws += a.DrawCount
 			switch a.TimingSource {
 			case "hardware":
 				sum.HardwareTimed++
@@ -580,6 +586,9 @@ func writeTraceSummaryText(w io.Writer, s *traceSummary, top int) {
 	cbDetail := fmt.Sprintf("%d hardware-timed, %d host-fallback", s.HardwareTimed, s.HostFallback)
 	if s.Dispatches > 0 || s.Blits > 0 {
 		cbDetail += fmt.Sprintf(", %d dispatches, %d blits", s.Dispatches, s.Blits)
+	}
+	if s.RenderPasses > 0 || s.Draws > 0 {
+		cbDetail += fmt.Sprintf(", %d render passes, %d draws", s.RenderPasses, s.Draws)
 	}
 	if s.Errors > 0 {
 		cbDetail += fmt.Sprintf(", %d errors", s.Errors)
