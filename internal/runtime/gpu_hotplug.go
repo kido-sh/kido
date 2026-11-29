@@ -35,6 +35,11 @@ type GPUDeviceInfo struct {
 	Flags            uint32 `json:"flags"`
 	Spec             string `json:"spec"`
 	Name             string `json:"name"`
+	Mode             string `json:"mode,omitempty"`
+	MetalAPI         string `json:"metal_api,omitempty"`
+	Family           string `json:"family,omitempty"`
+	Features         uint64 `json:"features,omitempty"`
+	GPUFamilyMask    uint64 `json:"gpu_family_mask,omitempty"`
 	RegistryID       uint64 `json:"registry_id"`
 	BAR4Offset       uint64 `json:"bar4_offset"`
 	BAR4Size         uint64 `json:"bar4_size"`
@@ -47,10 +52,15 @@ type GPUDeviceInfo struct {
 
 // GPUAttachOptions configures Runtime.GPUAttach.
 type GPUAttachOptions struct {
-	SlotID   *uint32
-	MemoryMB uint64
-	LeaseMin time.Duration
-	Timeout  time.Duration
+	SlotID    *uint32
+	MemoryMB  uint64
+	LeaseMin  time.Duration
+	Timeout   time.Duration
+	Mode      string
+	MinMetal  string
+	MaxMetal  string
+	MinFamily string
+	MaxFamily string
 }
 
 // GPUAttachResult is returned by VMM GPU_ATTACH on success.
@@ -60,6 +70,11 @@ type GPUAttachResult struct {
 	State            string `json:"state"`
 	Spec             string `json:"spec"`
 	Name             string `json:"name"`
+	Mode             string `json:"mode,omitempty"`
+	MetalAPI         string `json:"metal_api,omitempty"`
+	Family           string `json:"family,omitempty"`
+	Features         uint64 `json:"features,omitempty"`
+	GPUFamilyMask    uint64 `json:"gpu_family_mask,omitempty"`
 	BAR4Offset       uint64 `json:"bar4_offset"`
 	BAR4Size         uint64 `json:"bar4_size"`
 	PrivateVRAMBytes uint64 `json:"private_vram_bytes"`
@@ -205,6 +220,10 @@ func (r *Runtime) GPUAttach(ctx context.Context, containerRef, spec string, opts
 	} else if leaseMin < MinGPULeaseFloor {
 		return nil, fmt.Errorf("--lease-min %s is below the minimum anti-DoS floor of %s", leaseMin, MinGPULeaseFloor)
 	}
+	prof, err := ParseGPUProfile(opts.Mode, opts.MinMetal, opts.MaxMetal, opts.MinFamily, opts.MaxFamily)
+	if err != nil {
+		return nil, err
+	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultGPUAttachTimeout
@@ -220,6 +239,21 @@ func (r *Runtime) GPUAttach(ctx context.Context, containerRef, spec string, opts
 	}
 	if opts.MemoryMB > 0 {
 		payload["memory_mb"] = opts.MemoryMB
+	}
+	if prof.Mode != "" && prof.Mode != GPUModeAuto {
+		payload["mode"] = prof.Mode
+	}
+	if prof.MinMetal != 0 {
+		payload["min_metal"] = prof.MinMetal
+	}
+	if prof.MaxMetal != 0 {
+		payload["max_metal"] = prof.MaxMetal
+	}
+	if prof.MinFamily != "" {
+		payload["min_family"] = prof.MinFamily
+	}
+	if prof.MaxFamily != "" {
+		payload["max_family"] = prof.MaxFamily
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

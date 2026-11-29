@@ -113,6 +113,11 @@ type Info struct {
 	GPUMemoryMB   int                  `json:"gpuMemoryMB,omitempty"`
 	GPUWorker     string               `json:"gpuWorker,omitempty"`
 	GPUTrace      string               `json:"gpuTrace,omitempty"`
+	GPUMode       string               `json:"gpuMode,omitempty"`
+	GPUMinMetal   string               `json:"gpuMinMetal,omitempty"`
+	GPUMaxMetal   string               `json:"gpuMaxMetal,omitempty"`
+	GPUMinFamily  string               `json:"gpuMinFamily,omitempty"`
+	GPUMaxFamily  string               `json:"gpuMaxFamily,omitempty"`
 	Labels        map[string]string    `json:"labels,omitempty"`
 	RootUUID      string               `json:"rootUUID"`
 	Main          *Process             `json:"main,omitempty"`
@@ -150,7 +155,8 @@ func (i *Info) container() *engine.Container {
 	return &engine.Container{
 		ID: i.ID, Name: i.Name, Image: i.Image, State: i.State, Created: i.Created,
 		Ports: i.Ports, CPUs: i.CPUs, MemoryMB: i.MemoryMB, GPU: i.GPU, GPUMemoryMB: i.GPUMemoryMB,
-		GPUWorker: i.GPUWorker, GPUTrace: i.GPUTrace, Labels: i.Labels,
+		GPUWorker: i.GPUWorker, GPUTrace: i.GPUTrace, GPUMode: i.GPUMode, GPUMinMetal: i.GPUMinMetal,
+		GPUMaxMetal: i.GPUMaxMetal, GPUMinFamily: i.GPUMinFamily, GPUMaxFamily: i.GPUMaxFamily, Labels: i.Labels,
 	}
 }
 

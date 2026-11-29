@@ -53,6 +53,30 @@ func TestPrepareGPUValidation(t *testing.T) {
 		t.Fatalf("expected --gpu-trace requires --gpu error, got %v", err)
 	}
 
+	// Capability profile flags without --gpu must fail on any backend.
+	for _, tc := range []struct {
+		opts engine.CreateOptions
+		want string
+	}{
+		{engine.CreateOptions{Image: "darwin", GPUMode: "compute"}, "--gpu-mode requires --gpu"},
+		{engine.CreateOptions{Image: "darwin", GPUMinMetal: "3"}, "--gpu-min-metal requires --gpu"},
+		{engine.CreateOptions{Image: "darwin", GPUMaxMetal: "3"}, "--gpu-max-metal requires --gpu"},
+		{engine.CreateOptions{Image: "darwin", GPUMinFamily: "apple7"}, "--gpu-min-family requires --gpu"},
+		{engine.CreateOptions{Image: "darwin", GPUMaxFamily: "apple7"}, "--gpu-max-family requires --gpu"},
+	} {
+		if _, err := rQEMU.prepare(ctx, tc.opts); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %q error, got %v", tc.want, err)
+		}
+	}
+
+	// Contradictory GPU profile flags must fail up front.
+	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMinMetal: "4", GPUMaxMetal: "3"}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected min_metal > max_metal error, got %v", err)
+	}
+	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMinFamily: "apple9", GPUMaxFamily: "apple7"}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected min_family > max_family error, got %v", err)
+	}
+
 	// --gpu on QEMU must fail cleanly.
 	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true}); err == nil || !strings.Contains(err.Error(), "vz backend") {
 		t.Fatalf("expected backend error on qemu, got %v", err)
@@ -89,22 +113,48 @@ func TestPrepareGPUValidation(t *testing.T) {
 			t.Fatalf("expected missing parent dir error for GPUTrace, got %v", err)
 		}
 		traceOut := filepath.Join(home, "gpu-trace.json")
-		info, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: 2048, GPUTrace: traceOut})
+		info, err := rNative.prepare(ctx, engine.CreateOptions{
+			Image:        "darwin",
+			GPU:          true,
+			GPUMemoryMB:  2048,
+			GPUTrace:     traceOut,
+			GPUMode:      "compute",
+			GPUMinMetal:  "2",
+			GPUMaxMetal:  "3",
+			GPUMinFamily: "apple7",
+			GPUMaxFamily: "apple7",
+		})
 		if err != nil {
 			t.Fatalf("prepare valid --gpu failed: %v", err)
 		}
-		if !info.GPU || info.GPUMemoryMB != 2048 || info.GPUTrace != traceOut {
+		if !info.GPU || info.GPUMemoryMB != 2048 || info.GPUTrace != traceOut ||
+			info.GPUMode != "compute" || info.GPUMinMetal != "metal2" || info.GPUMaxMetal != "metal3" ||
+			info.GPUMinFamily != "apple7" || info.GPUMaxFamily != "apple7" {
 			t.Fatalf("unexpected info GPU fields: %+v", info)
 		}
 		c := info.container()
-		if !c.GPU || c.GPUMemoryMB != 2048 || c.GPUTrace != traceOut {
+		if !c.GPU || c.GPUMemoryMB != 2048 || c.GPUTrace != traceOut ||
+			c.GPUMode != "compute" || c.GPUMinMetal != "metal2" || c.GPUMaxMetal != "metal3" ||
+			c.GPUMinFamily != "apple7" || c.GPUMaxFamily != "apple7" {
 			t.Fatalf("container() omitted GPU fields: %+v", c)
 		}
 	}
 }
 
 func TestInfoGPUJSONRoundTrip(t *testing.T) {
-	in := Info{ID: "abc", Image: "darwin:latest", GPU: true, GPUMemoryMB: 4096, GPUWorker: "/usr/libexec/example/metal-worker", GPUTrace: "/tmp/trace.json"}
+	in := Info{
+		ID:           "abc",
+		Image:        "darwin:latest",
+		GPU:          true,
+		GPUMemoryMB:  4096,
+		GPUWorker:    "/usr/libexec/example/metal-worker",
+		GPUTrace:     "/tmp/trace.json",
+		GPUMode:      "compute",
+		GPUMinMetal:  "metal2",
+		GPUMaxMetal:  "metal3",
+		GPUMinFamily: "apple7",
+		GPUMaxFamily: "apple8",
+	}
 	b, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +163,9 @@ func TestInfoGPUJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !out.GPU || out.GPUMemoryMB != 4096 || out.GPUWorker != "/usr/libexec/example/metal-worker" || out.GPUTrace != "/tmp/trace.json" {
+	if !out.GPU || out.GPUMemoryMB != 4096 || out.GPUWorker != "/usr/libexec/example/metal-worker" || out.GPUTrace != "/tmp/trace.json" ||
+		out.GPUMode != "compute" || out.GPUMinMetal != "metal2" || out.GPUMaxMetal != "metal3" ||
+		out.GPUMinFamily != "apple7" || out.GPUMaxFamily != "apple8" {
 		t.Fatalf("round-trip mismatch: %+v", out)
 	}
 }

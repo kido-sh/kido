@@ -127,6 +127,11 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuMemory := fs.String("gpu-memory", "", "GPU shared memory limit in MB, or with an m/g suffix (requires --gpu)")
 	gpuWorker := fs.String("gpu-worker", "", "path to a Metal GPU worker binary (Linux kvm backend, requires --gpu)")
 	gpuTrace := fs.String("gpu-trace", "", "write a Perfetto/Chrome Trace JSON of GPU execution to PATH (requires --gpu)")
+	gpuMode := fs.String("gpu-mode", "", "GPU capability mode: auto, compute, or graphics (requires --gpu)")
+	gpuMinMetal := fs.String("gpu-min-metal", "", "minimum Metal API level: 2, 3, or 4 (requires --gpu)")
+	gpuMaxMetal := fs.String("gpu-max-metal", "", "maximum Metal API level cap: 2, 3, or 4 (requires --gpu)")
+	gpuMinFamily := fs.String("gpu-min-family", "", "minimum GPU family: apple1..apple10, common1..common3, mac2 (requires --gpu)")
+	gpuMaxFamily := fs.String("gpu-max-family", "", "maximum GPU family cap: apple1..apple10, common1..common3, mac2 (requires --gpu)")
 	pull := fs.String("pull", "missing", `pull the image before running ("missing" or "never")`)
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
@@ -135,7 +140,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -182,8 +187,30 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 			return ctrFail(err)
 		}
 	}
+	if !*gpu {
+		if *gpuMode != "" {
+			return ctrFail(errors.New("--gpu-mode requires --gpu"))
+		}
+		if *gpuMinMetal != "" {
+			return ctrFail(errors.New("--gpu-min-metal requires --gpu"))
+		}
+		if *gpuMaxMetal != "" {
+			return ctrFail(errors.New("--gpu-max-metal requires --gpu"))
+		}
+		if *gpuMinFamily != "" {
+			return ctrFail(errors.New("--gpu-min-family requires --gpu"))
+		}
+		if *gpuMaxFamily != "" {
+			return ctrFail(errors.New("--gpu-max-family requires --gpu"))
+		}
+	} else {
+		if _, err := runtime.ParseGPUProfile(*gpuMode, *gpuMinMetal, *gpuMaxMetal, *gpuMinFamily, *gpuMaxFamily); err != nil {
+			return ctrFail(err)
+		}
+	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
-		GPUWorker: workerPath, GPUTrace: tracePath, Network: *network, CopyMounts: mounts.copyDirs,
+		GPUWorker: workerPath, GPUTrace: tracePath, GPUMode: *gpuMode, GPUMinMetal: *gpuMinMetal, GPUMaxMetal: *gpuMaxMetal,
+		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, Network: *network, CopyMounts: mounts.copyDirs,
 		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota,
 		Hugepages: *hugepages, Isolation: *isolation}
 	for _, s := range ports {

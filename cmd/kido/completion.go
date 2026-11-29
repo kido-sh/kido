@@ -111,6 +111,9 @@ _kido() {
     case "$prev" in
     -s|--signal) [ "$cmd$sub" = kill ] || [ "$cmd$sub" = containerkill ] && COMPREPLY=($(compgen -W 'KILL TERM INT HUP QUIT USR1 USR2' -- "$cur")) ;;
     --type) COMPREPLY=($(compgen -W 'container image' -- "$cur")) ;;
+    --mode|--gpu-mode) COMPREPLY=($(compgen -W 'auto compute graphics' -- "$cur")) ;;
+    --min-metal|--max-metal|--gpu-min-metal|--gpu-max-metal) COMPREPLY=($(compgen -W '2 3 4 metal2 metal3 metal4' -- "$cur")) ;;
+    --min-family|--max-family|--gpu-min-family|--gpu-max-family) COMPREPLY=($(compgen -W 'apple1 apple2 apple3 apple4 apple5 apple6 apple7 apple8 apple9 apple10 common1 common2 common3 mac2' -- "$cur")) ;;
     esac
     return
   fi

@@ -107,21 +107,49 @@ func TestGPUCommandRegistrationAndCompletion(t *testing.T) {
 			if sc.Args != "container" {
 				t.Errorf("gpu %s completion Args = %q, want container", sc.Name, sc.Args)
 			}
+			if sc.Name == "attach" {
+				foundOpts := map[string]bool{}
+				for _, o := range sc.Options {
+					for _, n := range o.Names() {
+						foundOpts[n] = true
+					}
+				}
+				for _, want := range []string{"--mode", "--min-metal", "--max-metal", "--min-family", "--max-family"} {
+					if !foundOpts[want] {
+						t.Errorf("gpu attach completion missing %s", want)
+					}
+				}
+			}
 		}
 	}
 	if !found {
 		t.Fatal("gpu group missing from completion specs")
 	}
 
-	// Missing required args returns exit 125 without crashing.
+	// Missing required args or contradictory profile flags return exit 125 without crashing.
 	if code := ctrGPUAttach(context.Background(), nil); code != 125 {
 		t.Errorf("gpu attach with no args = %d, want 125", code)
+	}
+	if code := ctrGPUAttach(context.Background(), []string{"--mode", "invalid", "c1"}); code != 125 {
+		t.Errorf("gpu attach with invalid --mode = %d, want 125", code)
+	}
+	if code := ctrGPUAttach(context.Background(), []string{"--min-metal", "4", "--max-metal", "3", "c1"}); code != 125 {
+		t.Errorf("gpu attach with contradictory metal levels = %d, want 125", code)
+	}
+	if code := ctrGPUAttach(context.Background(), []string{"--min-family", "apple9", "--max-family", "apple7", "c1"}); code != 125 {
+		t.Errorf("gpu attach with contradictory families = %d, want 125", code)
 	}
 	if code := ctrGPUDetach(context.Background(), nil); code != 125 {
 		t.Errorf("gpu detach with no args = %d, want 125", code)
 	}
 	if code := ctrGPULs(context.Background(), nil); code != 125 {
 		t.Errorf("gpu ls with no args = %d, want 125", code)
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu-mode", "compute", "darwin"}); code != 125 {
+		t.Errorf("run --gpu-mode without --gpu = %d, want 125", code)
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu", "--gpu-min-metal", "4", "--gpu-max-metal", "3", "darwin"}); code != 125 {
+		t.Errorf("run with contradictory gpu-min/max-metal = %d, want 125", code)
 	}
 
 	// Format helper handles PB-scale 64-bit byte counts cleanly.

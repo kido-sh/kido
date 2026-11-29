@@ -84,7 +84,31 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.GPUTrace != "" && !opts.GPU {
 		return nil, errors.New("--gpu-trace requires --gpu")
 	}
+	if opts.GPUMode != "" && !opts.GPU {
+		return nil, errors.New("--gpu-mode requires --gpu")
+	}
+	if opts.GPUMinMetal != "" && !opts.GPU {
+		return nil, errors.New("--gpu-min-metal requires --gpu")
+	}
+	if opts.GPUMaxMetal != "" && !opts.GPU {
+		return nil, errors.New("--gpu-max-metal requires --gpu")
+	}
+	if opts.GPUMinFamily != "" && !opts.GPU {
+		return nil, errors.New("--gpu-min-family requires --gpu")
+	}
+	if opts.GPUMaxFamily != "" && !opts.GPU {
+		return nil, errors.New("--gpu-max-family requires --gpu")
+	}
 	if opts.GPU {
+		prof, err := ParseGPUProfile(opts.GPUMode, opts.GPUMinMetal, opts.GPUMaxMetal, opts.GPUMinFamily, opts.GPUMaxFamily)
+		if err != nil {
+			return nil, err
+		}
+		opts.GPUMode = prof.Mode
+		opts.GPUMinMetal = FormatMetalAPI(prof.MinMetal)
+		opts.GPUMaxMetal = FormatMetalAPI(prof.MaxMetal)
+		opts.GPUMinFamily = prof.MinFamily
+		opts.GPUMaxFamily = prof.MaxFamily
 		if r.Backend != backendVZ && r.Backend != backendKVM {
 			return nil, errors.New("--gpu requires the vz backend on macOS 27+ or the kvm backend on Linux")
 		}
@@ -168,6 +192,11 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.GPUMemoryMB = opts.GPUMemoryMB
 		info.GPUWorker = opts.GPUWorker
 		info.GPUTrace = opts.GPUTrace
+		info.GPUMode = opts.GPUMode
+		info.GPUMinMetal = opts.GPUMinMetal
+		info.GPUMaxMetal = opts.GPUMaxMetal
+		info.GPUMinFamily = opts.GPUMinFamily
+		info.GPUMaxFamily = opts.GPUMaxFamily
 		info.Labels = opts.Labels
 		info.Backend = r.Backend
 		info.AutoRemove = opts.AutoRemove

@@ -32,6 +32,11 @@ type CreateOptions struct {
 	GPUMemoryMB   int
 	GPUWorker     string
 	GPUTrace      string
+	GPUMode       string
+	GPUMinMetal   string
+	GPUMaxMetal   string
+	GPUMinFamily  string
+	GPUMaxFamily  string
 	Labels        map[string]string
 	Mounts        []Mount
 	CopyMounts    bool   // copy directories in and back even where they could be mounted live
@@ -71,19 +76,24 @@ const (
 )
 
 type Container struct {
-	ID          string
-	Name        string
-	Image       string
-	State       State
-	Created     time.Time
-	Ports       []PortMapping
-	CPUs        int
-	MemoryMB    int
-	GPU         bool
-	GPUMemoryMB int
-	GPUWorker   string
-	GPUTrace    string
-	Labels      map[string]string
+	ID           string
+	Name         string
+	Image        string
+	State        State
+	Created      time.Time
+	Ports        []PortMapping
+	CPUs         int
+	MemoryMB     int
+	GPU          bool
+	GPUMemoryMB  int
+	GPUWorker    string
+	GPUTrace     string
+	GPUMode      string
+	GPUMinMetal  string
+	GPUMaxMetal  string
+	GPUMinFamily string
+	GPUMaxFamily string
+	Labels       map[string]string
 }
 
 type ImageConfig struct {

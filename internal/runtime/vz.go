@@ -359,6 +359,21 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 			}
 			args = append(args, "--gpu-trace", tracePath)
 		}
+		if info.GPUMode != "" {
+			args = append(args, "--gpu-mode", info.GPUMode)
+		}
+		if info.GPUMinMetal != "" {
+			args = append(args, "--gpu-min-metal", info.GPUMinMetal)
+		}
+		if info.GPUMaxMetal != "" {
+			args = append(args, "--gpu-max-metal", info.GPUMaxMetal)
+		}
+		if info.GPUMinFamily != "" {
+			args = append(args, "--gpu-min-family", info.GPUMinFamily)
+		}
+		if info.GPUMaxFamily != "" {
+			args = append(args, "--gpu-max-family", info.GPUMaxFamily)
+		}
 	}
 	args = append(args, margs...)
 	vmm := VMMPath()

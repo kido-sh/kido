@@ -69,6 +69,18 @@ func TestGPUHotplugAttachListDetachAndDormantForkability(t *testing.T) {
 				slotID = uint32(v)
 			}
 			spec, _ := req["spec"].(string)
+			mode, _ := req["mode"].(string)
+			if mode == "" {
+				mode = "graphics"
+			}
+			maxFam, _ := req["max_family"].(string)
+			if maxFam == "" {
+				maxFam = "apple10"
+			}
+			maxMetal := "metal4"
+			if mm, ok := req["max_metal"].(float64); ok && int(mm) == 3 {
+				maxMetal = "metal3"
+			}
 			epoch++
 			dev := GPUDeviceInfo{
 				SlotID:           slotID,
@@ -76,6 +88,11 @@ func TestGPUHotplugAttachListDetachAndDormantForkability(t *testing.T) {
 				State:            "online",
 				Spec:             spec,
 				Name:             "PB-Cluster-GPU",
+				Mode:             mode,
+				MetalAPI:         maxMetal,
+				Family:           maxFam,
+				Features:         KMTLFeatUnifiedMemory | KMTLFeatMultiDevice,
+				GPUFamilyMask:    KMTLFamApple7 | KMTLFamMetal3,
 				BAR4Offset:       512 << 20,
 				BAR4Size:         1 << 30,
 				PrivateVRAMBytes: 2 << 50, // 2 PiB
@@ -88,6 +105,11 @@ func TestGPUHotplugAttachListDetachAndDormantForkability(t *testing.T) {
 				State:            dev.State,
 				Spec:             dev.Spec,
 				Name:             dev.Name,
+				Mode:             dev.Mode,
+				MetalAPI:         dev.MetalAPI,
+				Family:           dev.Family,
+				Features:         dev.Features,
+				GPUFamilyMask:    dev.GPUFamilyMask,
 				BAR4Offset:       dev.BAR4Offset,
 				BAR4Size:         dev.BAR4Size,
 				PrivateVRAMBytes: dev.PrivateVRAMBytes,
@@ -149,18 +171,29 @@ func TestGPUHotplugAttachListDetachAndDormantForkability(t *testing.T) {
 		t.Fatalf("expected 5ms lease floor error, got %v", err)
 	}
 
-	// 3. Hot-attach 2nd GPU at arbitrary slot_id = 32 with 2 PiB private VRAM.
+	// 2b. Rejects contradictory capability profile client-side.
+	if _, err := rt.GPUAttach(ctx, ctr.Name, "remote:pb0", GPUAttachOptions{
+		MinMetal: "4",
+		MaxMetal: "3",
+	}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected min_metal > max_metal error, got %v", err)
+	}
+
+	// 3. Hot-attach 2nd GPU at arbitrary slot_id = 32 with 2 PiB private VRAM and capability profile.
 	slot32 := uint32(32)
 	att, err := rt.GPUAttach(ctx, ctr.Name, "remote:pb0", GPUAttachOptions{
-		SlotID:   &slot32,
-		MemoryMB: 1024,
-		LeaseMin: 10 * time.Millisecond,
-		Timeout:  5 * time.Second,
+		SlotID:    &slot32,
+		MemoryMB:  1024,
+		LeaseMin:  10 * time.Millisecond,
+		Timeout:   5 * time.Second,
+		Mode:      "compute",
+		MaxMetal:  "metal3",
+		MaxFamily: "apple7",
 	})
 	if err != nil {
 		t.Fatalf("GPUAttach: %v", err)
 	}
-	if att.SlotID != 32 || att.PrivateVRAMBytes != (2<<50) {
+	if att.SlotID != 32 || att.PrivateVRAMBytes != (2<<50) || att.Mode != "compute" || att.MetalAPI != "metal3" || att.Family != "apple7" {
 		t.Fatalf("unexpected attach result: %+v", att)
 	}
 

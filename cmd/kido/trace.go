@@ -40,23 +40,28 @@ type traceRunConfig struct {
 	top        int
 	jsonOutput bool
 
-	interactive bool
-	tty         bool
-	autoRemove  bool
-	name        string
-	entrypoint  ctrOptString
-	env         ctrList
-	envFiles    ctrList
-	ports       ctrList
-	workdir     string
-	user        string
-	cpus        int
-	network     string
-	memory      string
-	gpuMemory   string
-	gpuWorker   string
-	pull        string
-	mounts      *ctrMounts
+	interactive  bool
+	tty          bool
+	autoRemove   bool
+	name         string
+	entrypoint   ctrOptString
+	env          ctrList
+	envFiles     ctrList
+	ports        ctrList
+	workdir      string
+	user         string
+	cpus         int
+	network      string
+	memory       string
+	gpuMemory    string
+	gpuWorker    string
+	gpuMode      string
+	gpuMinMetal  string
+	gpuMaxMetal  string
+	gpuMinFamily string
+	gpuMaxFamily string
+	pull         string
+	mounts       *ctrMounts
 }
 
 func buildTraceRunArgs(cfg *traceRunConfig, tracePath string, posArgs []string) []string {
@@ -106,6 +111,21 @@ func buildTraceRunArgs(cfg *traceRunConfig, tracePath string, posArgs []string) 
 	}
 	if cfg.gpuWorker != "" {
 		out = append(out, "--gpu-worker", cfg.gpuWorker)
+	}
+	if cfg.gpuMode != "" {
+		out = append(out, "--gpu-mode", cfg.gpuMode)
+	}
+	if cfg.gpuMinMetal != "" {
+		out = append(out, "--gpu-min-metal", cfg.gpuMinMetal)
+	}
+	if cfg.gpuMaxMetal != "" {
+		out = append(out, "--gpu-max-metal", cfg.gpuMaxMetal)
+	}
+	if cfg.gpuMinFamily != "" {
+		out = append(out, "--gpu-min-family", cfg.gpuMinFamily)
+	}
+	if cfg.gpuMaxFamily != "" {
+		out = append(out, "--gpu-max-family", cfg.gpuMaxFamily)
 	}
 	if cfg.pull != "" && cfg.pull != "missing" {
 		out = append(out, "--pull", cfg.pull)
@@ -160,13 +180,19 @@ func ctrTraceRun(ctx context.Context, args []string) int {
 	fs.StringVar(&cfg.memory, "m", "", "memory (same as --memory)")
 	fs.StringVar(&cfg.gpuMemory, "gpu-memory", "", "GPU shared memory limit in MB, or with an m/g suffix")
 	fs.StringVar(&cfg.gpuWorker, "gpu-worker", "", "path to a Metal GPU worker binary (Linux kvm backend)")
+	fs.StringVar(&cfg.gpuMode, "gpu-mode", "", "GPU capability mode: auto, compute, or graphics")
+	fs.StringVar(&cfg.gpuMinMetal, "gpu-min-metal", "", "minimum Metal API level: 2, 3, or 4")
+	fs.StringVar(&cfg.gpuMaxMetal, "gpu-max-metal", "", "maximum Metal API level cap: 2, 3, or 4")
+	fs.StringVar(&cfg.gpuMinFamily, "gpu-min-family", "", "minimum GPU family: apple1..apple10, common1..common3, mac2")
+	fs.StringVar(&cfg.gpuMaxFamily, "gpu-max-family", "", "maximum GPU family cap: apple1..apple10, common1..common3, mac2")
 	fs.StringVar(&cfg.pull, "pull", "missing", `pull the image before running ("missing" or "never")`)
 	cfg.mounts = ctrMountFlags(fs)
 
 	valued := []string{
 		"o", "output", "top", "name", "entrypoint", "e", "env", "env-file",
 		"p", "publish", "w", "workdir", "u", "user", "cpus", "network",
-		"memory", "m", "gpu-memory", "gpu-worker", "pull", "v", "volume", "mount",
+		"memory", "m", "gpu-memory", "gpu-worker", "gpu-mode", "gpu-min-metal", "gpu-max-metal",
+		"gpu-min-family", "gpu-max-family", "pull", "v", "volume", "mount",
 	}
 	if err := fs.Parse(ctrExpand(args, "it", valued...)); err != nil {
 		return 125

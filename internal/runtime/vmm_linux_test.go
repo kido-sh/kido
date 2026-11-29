@@ -105,8 +105,22 @@ func TestKVMBootArgs(t *testing.T) {
 	// Explicit --gpu-worker on container Info overrides both env vars.
 	infoGPU.GPUWorker = tmpFlagWorker
 	infoGPU.GPUTrace = filepath.Join(tmpDir, "trace.json")
+	infoGPU.GPUMode = "compute"
+	infoGPU.GPUMinMetal = "metal2"
+	infoGPU.GPUMaxMetal = "metal3"
+	infoGPU.GPUMinFamily = "common3"
+	infoGPU.GPUMaxFamily = "apple7"
 	flagArgs := kvmBootArgs(&infoGPU, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
-	for _, want := range []string{"--gpu", "--gpu-memory", "512", "--gpu-worker", tmpFlagWorker, "--gpu-trace", infoGPU.GPUTrace} {
+	for _, want := range []string{
+		"--gpu", "--gpu-memory", "512",
+		"--gpu-worker", tmpFlagWorker,
+		"--gpu-trace", infoGPU.GPUTrace,
+		"--gpu-mode", "compute",
+		"--gpu-min-metal", "metal2",
+		"--gpu-max-metal", "metal3",
+		"--gpu-min-family", "common3",
+		"--gpu-max-family", "apple7",
+	} {
 		if !slices.Contains(flagArgs, want) {
 			t.Errorf("kvmBootArgs(gpu flag) missing %q in %v", want, flagArgs)
 		}
