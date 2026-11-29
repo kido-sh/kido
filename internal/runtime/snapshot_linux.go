@@ -69,7 +69,7 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
 		st, serr := os.Lstat(basePath)
 		if serr == nil && st.Mode().IsRegular() && st.Size() >= cowSectorSize {
 			diskSize := (st.Size() / cowSectorSize) * cowSectorSize
-			if baseSHA, herr := sha256FileNoFollow(basePath); herr == nil {
+			if baseSHA, herr := sha256FileCached(basePath); herr == nil {
 				if cerr := createCow2Overlay(filepath.Join(dstDir, "disk.cow"), diskSize, baseSHA); cerr == nil {
 					return nil
 				}

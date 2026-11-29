@@ -249,6 +249,90 @@ impl Sha256 {
     }
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha2") {
+                unsafe { Self::compress_arm64_sha2(state, block) };
+                return;
+            }
+        }
+        Self::compress_scalar(state, block);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "sha2")]
+    unsafe fn compress_arm64_sha2(state: &mut [u32; 8], block: &[u8; 64]) {
+        use std::arch::aarch64::{
+            vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+            vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        };
+
+        let abcd0 = vld1q_u32(state.as_ptr());
+        let efgh0 = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd = abcd0;
+        let mut efgh = efgh0;
+
+        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+        macro_rules! sha2_round4 {
+            ($k_off:expr, $msg:expr) => {{
+                let k = vld1q_u32(SHA256_K.as_ptr().add($k_off));
+                let t = vaddq_u32($msg, k);
+                let prev = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, t);
+                efgh = vsha256h2q_u32(efgh, prev, t);
+            }};
+        }
+
+        macro_rules! sha2_sched {
+            ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+                $a = vsha256su0q_u32($a, $b);
+                $a = vsha256su1q_u32($a, $c, $d);
+            }};
+        }
+
+        sha2_round4!(0, m0);
+        sha2_sched!(m0, m1, m2, m3);
+        sha2_round4!(4, m1);
+        sha2_sched!(m1, m2, m3, m0);
+        sha2_round4!(8, m2);
+        sha2_sched!(m2, m3, m0, m1);
+        sha2_round4!(12, m3);
+        sha2_sched!(m3, m0, m1, m2);
+
+        sha2_round4!(16, m0);
+        sha2_sched!(m0, m1, m2, m3);
+        sha2_round4!(20, m1);
+        sha2_sched!(m1, m2, m3, m0);
+        sha2_round4!(24, m2);
+        sha2_sched!(m2, m3, m0, m1);
+        sha2_round4!(28, m3);
+        sha2_sched!(m3, m0, m1, m2);
+
+        sha2_round4!(32, m0);
+        sha2_sched!(m0, m1, m2, m3);
+        sha2_round4!(36, m1);
+        sha2_sched!(m1, m2, m3, m0);
+        sha2_round4!(40, m2);
+        sha2_sched!(m2, m3, m0, m1);
+        sha2_round4!(44, m3);
+        sha2_sched!(m3, m0, m1, m2);
+
+        sha2_round4!(48, m0);
+        sha2_round4!(52, m1);
+        sha2_round4!(56, m2);
+        sha2_round4!(60, m3);
+
+        abcd = vaddq_u32(abcd, abcd0);
+        efgh = vaddq_u32(efgh, efgh0);
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+
+    fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
@@ -301,12 +385,24 @@ impl Sha256 {
     }
 }
 
-pub fn sha256_file(file: &File) -> Result<[u8; 32], String> {
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut off = 0u64;
+const SHA256_IO_CHUNK: usize = 256 * 1024;
+
+fn sha256_feed_zeros(h: &mut Sha256, mut remain: u64, zeros: &[u8]) {
+    while remain > 0 {
+        let chunk = (remain as usize).min(zeros.len());
+        h.update(&zeros[..chunk]);
+        remain -= chunk as u64;
+    }
+}
+
+fn sha256_file_seq(
+    file: &File,
+    mut h: Sha256,
+    mut off: u64,
+    buf: &mut [u8],
+) -> Result<[u8; 32], String> {
     loop {
-        match file.read_at(&mut buf, off) {
+        match file.read_at(buf, off) {
             Ok(0) => break,
             Ok(n) => {
                 h.update(&buf[..n]);
@@ -317,6 +413,223 @@ pub fn sha256_file(file: &File) -> Result<[u8; 32], String> {
         }
     }
     Ok(h.finalize())
+}
+
+pub fn sha256_file(file: &File) -> Result<[u8; 32], String> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat file for hash: {e}"))?
+        .len();
+    if file_len == 0 {
+        return Ok(Sha256::new().finalize());
+    }
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; SHA256_IO_CHUNK];
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let zeros = vec![0u8; SHA256_IO_CHUNK];
+        let fd = file.as_raw_fd();
+        let mut off = 0u64;
+        while off < file_len {
+            let data_off = unsafe { libc::lseek(fd, off as libc::off_t, libc::SEEK_DATA) };
+            if data_off < 0 {
+                let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::ENXIO {
+                    sha256_feed_zeros(&mut h, file_len - off, &zeros);
+                    return Ok(h.finalize());
+                }
+                return sha256_file_seq(file, h, off, &mut buf);
+            }
+            let data_off = (data_off as u64).min(file_len);
+            if data_off > off {
+                sha256_feed_zeros(&mut h, data_off - off, &zeros);
+            }
+            if data_off >= file_len {
+                break;
+            }
+            let hole_off = unsafe { libc::lseek(fd, data_off as libc::off_t, libc::SEEK_HOLE) };
+            let seg_end = if hole_off < 0 {
+                file_len
+            } else {
+                (hole_off as u64).min(file_len)
+            };
+            let mut cur = data_off;
+            let mut hit_eof = false;
+            while cur < seg_end {
+                let want = ((seg_end - cur) as usize).min(buf.len());
+                match file.read_at(&mut buf[..want], cur) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        h.update(&buf[..n]);
+                        cur += n as u64;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("hash file at offset {cur}: {e}")),
+                }
+            }
+            if hit_eof {
+                break;
+            }
+            off = cur.max(seg_end);
+        }
+        Ok(h.finalize())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        sha256_file_seq(file, h, 0, &mut buf)
+    }
+}
+
+fn sha256_cache_dir() -> Option<PathBuf> {
+    if let Some(kh) = std::env::var_os("KIDO_HOME") {
+        if !kh.is_empty() {
+            return Some(PathBuf::from(kh).join("cache").join("sha256"));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("kido").join("sha256"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".cache").join("kido").join("sha256"));
+        }
+    }
+    Some(
+        std::env::temp_dir().join(format!("kido-sha256-{}", unsafe { libc::geteuid() })),
+    )
+}
+
+fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_val(b[i * 2])?;
+        let lo = hex_val(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy)]
+struct Sha256CacheKey {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_ns: i64,
+}
+
+fn sha256_cache_read(dir: &Path, key: Sha256CacheKey) -> Option<[u8; 32]> {
+    let path = dir.join(format!("v1-{:016x}-{:016x}.sha256", key.dev, key.ino));
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let mut raw = [0u8; 256];
+    let n = f.read_at(&mut raw, 0).ok()?;
+    let text = std::str::from_utf8(&raw[..n]).ok()?.trim();
+    let mut parts = text.split_ascii_whitespace();
+    if parts.next()? != "v1" {
+        return None;
+    }
+    if parts.next()?.parse::<u64>().ok()? != key.size {
+        return None;
+    }
+    if parts.next()?.parse::<i64>().ok()? != key.mtime {
+        return None;
+    }
+    if parts.next()?.parse::<i64>().ok()? != key.mtime_ns {
+        return None;
+    }
+    let digest = parse_sha256_hex(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(digest)
+}
+
+fn sha256_cache_write(dir: &Path, key: Sha256CacheKey, digest: &[u8; 32]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let final_path = dir.join(format!("v1-{:016x}-{:016x}.sha256", key.dev, key.ino));
+    let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".tmp-{:016x}-{:016x}-{}-{seq}",
+        key.dev,
+        key.ino,
+        std::process::id()
+    ));
+    let Ok(f) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&tmp_path)
+    else {
+        return;
+    };
+    let line = format!(
+        "v1 {} {} {} {}\n",
+        key.size,
+        key.mtime,
+        key.mtime_ns,
+        sha256_hex(digest)
+    );
+    if write_all_at_retry(&f, line.as_bytes(), 0).is_ok() {
+        drop(f);
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], String> {
+    if !use_cache {
+        return sha256_file(file);
+    }
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat file for hash cache: {e}"))?;
+    let key = Sha256CacheKey {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime: meta.mtime(),
+        mtime_ns: meta.mtime_nsec(),
+    };
+    let cache_dir = sha256_cache_dir();
+    if let Some(ref dir) = cache_dir {
+        if let Some(hit) = sha256_cache_read(dir, key) {
+            return Ok(hit);
+        }
+    }
+    let digest = sha256_file(file)?;
+    if let Some(ref dir) = cache_dir {
+        sha256_cache_write(dir, key, &digest);
+    }
+    Ok(digest)
 }
 
 pub fn sha256_hex(digest: &[u8; 32]) -> String {
@@ -598,11 +911,11 @@ impl Aes256Xts {
     pub fn encrypt_unit(&self, unit_num: u64, buf: &mut [u8]) {
         assert_eq!(buf.len() % 16, 0, "XTS unit must be a multiple of 16 bytes");
         let mut tweak = self.init_tweak(unit_num);
-        for chunk in buf.as_chunks_mut::<16>().0 {
+        for blk in buf.as_chunks_mut::<16>().0 {
             for i in 0..16 {
                 chunk[i] ^= tweak[i];
             }
-            self.key_data.encrypt_block(chunk);
+            self.key_data.encrypt_block(blk);
             for i in 0..16 {
                 chunk[i] ^= tweak[i];
             }
@@ -614,11 +927,11 @@ impl Aes256Xts {
     pub fn decrypt_unit(&self, unit_num: u64, buf: &mut [u8]) {
         assert_eq!(buf.len() % 16, 0, "XTS unit must be a multiple of 16 bytes");
         let mut tweak = self.init_tweak(unit_num);
-        for chunk in buf.as_chunks_mut::<16>().0 {
+        for blk in buf.as_chunks_mut::<16>().0 {
             for i in 0..16 {
                 chunk[i] ^= tweak[i];
             }
-            self.key_data.decrypt_block(chunk);
+            self.key_data.decrypt_block(blk);
             for i in 0..16 {
                 chunk[i] ^= tweak[i];
             }
@@ -818,9 +1131,10 @@ impl Drop for AlignedBlock {
 
 /// Read-only raw base disk reader with optional `--isolation=strict` O_DIRECT + small per-VM userspace LRU cache.
 pub struct BaseDiskReader {
+    path: PathBuf,
     file: File,
     len: u64,
-    sha256: [u8; 32],
+    sha256: Option<[u8; 32]>,
     isolation: IsolationProfile,
     cache: HashMap<u64, Box<[u8; COW_BLOCK_SIZE_USIZE]>>,
     cache_order: VecDeque<u64>,
@@ -828,36 +1142,61 @@ pub struct BaseDiskReader {
 }
 
 impl BaseDiskReader {
-    pub fn open(path: &Path, isolation: IsolationProfile) -> Result<Self, String> {
+    fn open_inner(
+        path: &Path,
+        isolation: IsolationProfile,
+        eager_hash: bool,
+    ) -> Result<Self, String> {
         let direct = isolation == IsolationProfile::Strict;
         let (file, len) = open_regular_nofollow(path, false, direct, "disk base")?;
         if len < SECTOR_SIZE {
             return Err(format!("disk base '{}' too small ({len} bytes)", path.display()));
         }
-        // Compute SHA-256 via a regular buffered read (or aligned read on O_DIRECT).
-        let sha256 = if direct {
-            let (hash_file, _) = open_regular_nofollow(path, false, false, "disk base")?;
-            sha256_file(&hash_file)?
-        } else {
-            sha256_file(&file)?
-        };
-        Ok(Self {
+        let mut reader = Self {
+            path: path.to_path_buf(),
             file,
             len,
-            sha256,
+            sha256: None,
             isolation,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             aligned_scratch: AlignedBlock::new_zeroed(),
-        })
+        };
+        if eager_hash {
+            let _ = reader.sha256()?;
+        }
+        Ok(reader)
+    }
+
+    pub fn open(path: &Path, isolation: IsolationProfile) -> Result<Self, String> {
+        Self::open_inner(path, isolation, true)
+    }
+
+    /// Opens a base disk without eagerly hashing its full contents. The digest
+    /// is computed lazily on demand if `sha256()` is later requested (e.g. when
+    /// promoting an ephemeral overlay into a persistent `KIDOCOW2` layer).
+    pub fn open_lazy(path: &Path, isolation: IsolationProfile) -> Result<Self, String> {
+        Self::open_inner(path, isolation, false)
     }
 
     pub fn len(&self) -> u64 {
         self.len
     }
 
-    pub fn sha256(&self) -> [u8; 32] {
-        self.sha256
+    pub fn sha256(&mut self) -> Result<[u8; 32], String> {
+        if let Some(cached) = self.sha256 {
+            return Ok(cached);
+        }
+        let direct = self.isolation == IsolationProfile::Strict;
+        let use_cache = self.isolation != IsolationProfile::Strict;
+        let digest = if direct {
+            let (hash_file, _) = open_regular_nofollow(&self.path, false, false, "disk base")?;
+            sha256_file_cached(&hash_file, use_cache)?
+        } else {
+            sha256_file_cached(&self.file, use_cache)?
+        };
+        self.sha256 = Some(digest);
+        Ok(digest)
     }
 
     pub fn read_block(&mut self, block: u64, dst: &mut [u8]) -> Result<(), CowError> {
@@ -1192,7 +1531,7 @@ impl RoCow2Layer {
             .map_err(|e| format!("read KIDOCOW2 state table '{}': {e}", path.display()))?;
         validate_state_table(&state_table, num_blocks)?;
 
-        let self_sha256 = sha256_file(&file)?;
+        let self_sha256 = sha256_file_cached(&file, true)?;
         Ok((
             Self {
                 file,
@@ -1227,18 +1566,18 @@ pub struct BackingChain {
     base: BaseDiskReader,
     ro_layers: Vec<RoCow2Layer>,
     disk_bytes: u64,
-    top_sha256: [u8; 32],
+    top_sha256: Option<[u8; 32]>,
 }
 
 impl BackingChain {
     #[cfg(test)]
     pub fn open_raw(base_path: &Path, isolation: IsolationProfile) -> Result<Self, String> {
-        let base = BaseDiskReader::open(base_path, isolation)?;
+        let mut base = BaseDiskReader::open(base_path, isolation)?;
         let disk_bytes = (base.len() / SECTOR_SIZE) * SECTOR_SIZE;
         if disk_bytes == 0 {
             return Err(format!("base disk '{}' too small", base_path.display()));
         }
-        let top_sha256 = base.sha256();
+        let top_sha256 = Some(base.sha256()?);
         Ok(Self {
             base,
             ro_layers: Vec::new(),
@@ -1262,7 +1601,24 @@ impl BackingChain {
                 ro_layer_paths.len() + reserved_active_depth
             ));
         }
-        let base = BaseDiskReader::open(base_path, isolation)?;
+        // Ephemeral boot directly on a raw base disk (no RO layers and no active KIDOCOW2 header
+        // to verify) skips eager full-disk hashing and computes the digest lazily only if promoted.
+        if ro_layer_paths.is_empty() && reserved_active_depth == 0 {
+            let base = BaseDiskReader::open_lazy(base_path, isolation)?;
+            let disk_bytes = (base.len() / SECTOR_SIZE) * SECTOR_SIZE;
+            if disk_bytes == 0 {
+                return Err(format!("base disk '{}' too small", base_path.display()));
+            }
+            return Ok(Self {
+                base,
+                ro_layers: Vec::new(),
+                disk_bytes,
+                top_sha256: None,
+            });
+        }
+
+        let mut base = BaseDiskReader::open(base_path, isolation)?;
+        let base_sha = base.sha256()?;
         let base_meta = base
             .file
             .metadata()
@@ -1270,9 +1626,9 @@ impl BackingChain {
         let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
         let mut seen_hashes: HashSet<[u8; 32]> = HashSet::new();
         seen_inodes.insert((base_meta.dev(), base_meta.ino()));
-        seen_hashes.insert(base.sha256());
+        seen_hashes.insert(base_sha);
 
-        let mut expected_parent_sha = base.sha256();
+        let mut expected_parent_sha = base_sha;
         let mut disk_bytes = (base.len() / SECTOR_SIZE) * SECTOR_SIZE;
         let mut layers_oldest_first = Vec::with_capacity(ro_layer_paths.len());
 
@@ -1319,7 +1675,7 @@ impl BackingChain {
             base,
             ro_layers: layers_oldest_first,
             disk_bytes,
-            top_sha256: expected_parent_sha,
+            top_sha256: Some(expected_parent_sha),
         })
     }
 
@@ -1399,7 +1755,8 @@ impl BackingChain {
             }
 
             if std::fs::symlink_metadata(&img_cand).is_ok() {
-                let base = BaseDiskReader::open(&img_cand, isolation)?;
+                let mut base = BaseDiskReader::open(&img_cand, isolation)?;
+                let base_sha = base.sha256()?;
                 let base_meta = base
                     .file
                     .metadata()
@@ -1410,11 +1767,11 @@ impl BackingChain {
                         img_cand.display()
                     ));
                 }
-                if base.sha256() != parent_sha256 {
+                if base_sha != parent_sha256 {
                     return Err(format!(
                         "base disk '{}' digest {} does not match parent {hex}",
                         img_cand.display(),
-                        sha256_hex(&base.sha256())
+                        sha256_hex(&base_sha)
                     ));
                 }
                 if base.len() < expected_disk_bytes {
@@ -1428,7 +1785,7 @@ impl BackingChain {
                     base,
                     ro_layers: ro_layers_newest_first,
                     disk_bytes: expected_disk_bytes,
-                    top_sha256,
+                    top_sha256: Some(top_sha256),
                 });
             }
 
@@ -1443,8 +1800,13 @@ impl BackingChain {
         self.disk_bytes
     }
 
-    pub fn top_sha256(&self) -> [u8; 32] {
-        self.top_sha256
+    pub fn top_sha256(&mut self) -> Result<[u8; 32], String> {
+        if let Some(sha) = self.top_sha256 {
+            return Ok(sha);
+        }
+        let sha = self.base.sha256()?;
+        self.top_sha256 = Some(sha);
+        Ok(sha)
     }
 
     pub fn depth(&self) -> usize {
@@ -1485,7 +1847,7 @@ pub struct Cow2Disk {
 impl Cow2Disk {
     pub fn open_with_chain(
         overlay_path: &Path,
-        chain: BackingChain,
+        mut chain: BackingChain,
         read_only: bool,
     ) -> Result<Self, String> {
         if chain.depth() + 1 > MAX_COW_CHAIN_DEPTH {
@@ -1528,12 +1890,13 @@ impl Cow2Disk {
         read_exact_at_retry(&overlay, 0, &mut raw_hdr)
             .map_err(|e| format!("read KIDOCOW2 header '{}': {e}", overlay_path.display()))?;
         let hdr = Cow2Header::decode(&raw_hdr)?;
-        if hdr.parent_sha256 != chain.top_sha256() {
+        let expected_top_sha = chain.top_sha256()?;
+        if hdr.parent_sha256 != expected_top_sha {
             return Err(format!(
                 "KIDOCOW2 '{}' parent SHA-256 mismatch (header {}, parent {})",
                 overlay_path.display(),
                 sha256_hex(&hdr.parent_sha256),
-                sha256_hex(&chain.top_sha256()),
+                sha256_hex(&expected_top_sha),
             ));
         }
         if hdr.disk_bytes > chain.disk_bytes() {
@@ -2328,7 +2691,7 @@ impl MemCowDisk {
     /// and tombstones into a new immutable `KIDOCOW2` file referencing `self.chain.top_sha256()`.
     /// Enforces write-data-before-bitmap ordering and `sync_all`.
     pub fn promote_to_cow2(&mut self, dst_path: &Path) -> Result<u64, String> {
-        let parent_sha256 = self.chain.top_sha256();
+        let parent_sha256 = self.chain.top_sha256()?;
         let (_, state_bytes, data_offset) = Cow2Header::layout(self.disk_bytes)?;
         let state_len = usize::try_from(state_bytes)
             .map_err(|_| "KIDOCOW2 state table size overflow".to_string())?;
@@ -2806,5 +3169,89 @@ mod tests {
 
         let _ = std::fs::remove_file(&base_path);
         let _ = std::fs::remove_file(&promo_path);
+    }
+
+    #[test]
+    fn sha256_hw_sparse_cache_and_lazy_ephemeral() {
+        // 1. Verify FIPS 180-4 vectors and scalar parity across empty, short, and multi-block inputs.
+        assert_eq!(
+            sha256_hex(&Sha256::digest(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(&Sha256::digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let mut big = vec![0u8; 300 * 1024 + 37];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xff) as u8;
+        }
+        let hw = Sha256::digest(&big);
+        let mut scalar_state = [
+            0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut padded = big.clone();
+        padded.push(0x80);
+        while (padded.len() % 64) != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&((big.len() as u64) * 8).to_be_bytes());
+        for blk in padded.as_chunks::<64>().0 {
+            Sha256::compress_scalar(&mut scalar_state, blk);
+        }
+        let mut scalar = [0u8; 32];
+        for (i, &w) in scalar_state.iter().enumerate() {
+            scalar[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        assert_eq!(hw, scalar);
+
+        // 2. Verify SEEK_DATA/SEEK_HOLE sparse hashing matches full sequential byte digest.
+        let pid = std::process::id();
+        let sparse_path = std::env::temp_dir().join(format!("kido-sha256-sparse-{pid}.img"));
+        let _ = std::fs::remove_file(&sparse_path);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&sparse_path)
+            .unwrap();
+        let total = 2 * 1024 * 1024usize;
+        f.set_len(total as u64).unwrap();
+        let seg_a = vec![0x5Au8; 8192];
+        let seg_b = vec![0xC3u8; 12288];
+        let seg_c = vec![0x3Cu8; 4096];
+        write_all_at_retry(&f, &seg_a, 0).unwrap();
+        write_all_at_retry(&f, &seg_b, 512 * 1024).unwrap();
+        write_all_at_retry(&f, &seg_c, 1536 * 1024).unwrap();
+
+        let mut dense = vec![0u8; total];
+        dense[0..8192].copy_from_slice(&seg_a);
+        dense[512 * 1024..512 * 1024 + 12288].copy_from_slice(&seg_b);
+        dense[1536 * 1024..1536 * 1024 + 4096].copy_from_slice(&seg_c);
+        let want = Sha256::digest(&dense);
+        assert_eq!(sha256_file(&f).unwrap(), want);
+
+        // 3. Verify metadata cache hit and invalidation on modification.
+        let cached1 = sha256_file_cached(&f, true).unwrap();
+        let cached2 = sha256_file_cached(&f, true).unwrap();
+        assert_eq!(cached1, want);
+        assert_eq!(cached2, want);
+
+        // 4. Verify ephemeral BackingChain skips eager hashing and computes lazily on demand.
+        let mut chain =
+            BackingChain::open_explicit(&sparse_path, &[], IsolationProfile::Standard, 0).unwrap();
+        assert!(chain.top_sha256.is_none());
+        assert_eq!(chain.top_sha256().unwrap(), want);
+
+        // Modify file size and confirm cache invalidates.
+        f.set_len((total + 4096) as u64).unwrap();
+        dense.resize(total + 4096, 0);
+        let want2 = Sha256::digest(&dense);
+        assert_eq!(sha256_file_cached(&f, true).unwrap(), want2);
+
+        let _ = std::fs::remove_file(&sparse_path);
     }
 }

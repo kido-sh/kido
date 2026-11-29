@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -31,6 +31,9 @@ pub const KMTL_OP_GET_DEVICE_INFO: u32 = 1;
 pub const KMTL_OP_CLIENT_OPEN: u32 = 2;
 pub const KMTL_OP_CLIENT_CLOSE: u32 = 3;
 pub const KMTL_OP_LIST_DEVICES: u32 = 4;
+pub const KMTL_OP_GET_COMPLETION_PAGE: u32 = 5;
+pub const KMTL_COMP_SLOT_BYTES: u64 = 64;
+pub const KMTL_MAX_COMP_SLOTS: u32 = 64;
 pub const KMTL_OP_CREATE_BUFFER: u32 = 10;
 pub const KMTL_OP_DESTROY_BUFFER: u32 = 11;
 pub const KMTL_OP_CREATE_QUEUE: u32 = 30;
@@ -2399,6 +2402,7 @@ struct SlotRuntime {
     worker: Mutex<Option<JoinHandle<()>>>,
     pending_list: Mutex<Vec<Arc<PendingCompletion>>>,
     tracked_buffers: Mutex<HashMap<(u32, u64), u64>>,
+    tracked_comp_pages: Mutex<HashMap<u32, (u64, u32)>>,
     prewarm_key: Option<String>,
 }
 
@@ -2491,6 +2495,36 @@ impl SlotRuntime {
             }
         }
         count
+    }
+
+    /// Marks every mapped client completion page in this slot as removed so guest
+    /// userspace threads polling BAR4 wake up immediately with `KMTL_ERR_DEV_REMOVED`.
+    fn mark_comp_pages_removed(&self) {
+        let pages: Vec<(u64, u32)> = {
+            let mut map = self.tracked_comp_pages.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        let shm_size = self.shm.size();
+        let base = self.shm.host_ptr();
+        if base.is_null() {
+            return;
+        }
+        for (worker_off, slot_count) in pages {
+            let n = slot_count.min(KMTL_MAX_COMP_SLOTS) as u64;
+            let span = n.saturating_mul(KMTL_COMP_SLOT_BYTES);
+            if worker_off > shm_size || span > shm_size - worker_off {
+                continue;
+            }
+            for i in 0..n {
+                let off = (worker_off + i * KMTL_COMP_SLOT_BYTES) as usize;
+                unsafe {
+                    let err_ptr = base.add(off + 16).cast::<i32>();
+                    let gen_ptr = base.add(off + 20).cast::<u32>();
+                    AtomicI32::from_ptr(err_ptr).store(KMTL_ERR_DEV_REMOVED, Ordering::Relaxed);
+                    AtomicU32::from_ptr(gen_ptr).fetch_add(1, Ordering::Release);
+                }
+            }
+        }
     }
 }
 
@@ -3154,6 +3188,7 @@ impl VirtioMetal {
             worker: Mutex::new(None),
             pending_list: Mutex::new(Vec::new()),
             tracked_buffers: Mutex::new(HashMap::new()),
+            tracked_comp_pages: Mutex::new(HashMap::new()),
             prewarm_key,
         });
 
@@ -3249,6 +3284,7 @@ impl VirtioMetal {
 
         // Phase 2: Unconditional removal + tombstone clients + fail in-flight CBs with DEV_REMOVED.
         slot.state.store(KMTL_SLOT_STATE_REMOVED, Ordering::Release);
+        slot.mark_comp_pages_removed();
         let (topology_epoch, active_devices) = {
             let mut st = self.state.lock().unwrap();
             for binding in st.clients.values_mut() {
@@ -3450,6 +3486,7 @@ impl VirtioMetal {
         let vpci_opt = self.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
         for slot in slots {
             slot.state.store(KMTL_SLOT_STATE_REMOVED, Ordering::Release);
+            slot.mark_comp_pages_removed();
             slot.shutdown_flag.store(true, Ordering::Release);
             let _ = slot.fail_all_pending(vpci_opt.as_deref(), KMTL_ERR_DEV_REMOVED);
             drop(slot.tx.lock().unwrap().take());
@@ -3784,6 +3821,7 @@ fn slot_worker_loop(
                                 let mut bufs = slot.tracked_buffers.lock().unwrap();
                                 bufs.retain(|&(cid, _), _| cid != client_id);
                             }
+                            slot.tracked_comp_pages.lock().unwrap().remove(&client_id);
                             let mut st = metal.state.lock().unwrap();
                             if let Some(binding) = st.clients.remove(&client_id) {
                                 if binding.slot_id == slot.slot_id
@@ -3792,6 +3830,27 @@ fn slot_worker_loop(
                                     slot.active_clients.fetch_sub(1, Ordering::AcqRel);
                                     metal.state_cv.notify_all();
                                 }
+                            }
+                        }
+                        KMTL_OP_GET_COMPLETION_PAGE => {
+                            let slot_count = read_u64_le(&resp_hdr, 8) as u32;
+                            let worker_off = read_u64_le(&resp_hdr, 16);
+                            let comp_len = read_u64_le(&resp_hdr, 24);
+                            let valid_range = comp_len > 0
+                                && worker_off <= slot.bar4_size
+                                && comp_len <= slot.bar4_size - worker_off;
+                            if valid_range {
+                                if let Some(abs_off) = slot.bar4_offset.checked_add(worker_off) {
+                                    resp_hdr[16..24].copy_from_slice(&abs_off.to_le_bytes());
+                                    slot.tracked_comp_pages
+                                        .lock()
+                                        .unwrap()
+                                        .insert(client_id, (worker_off, slot_count));
+                                } else {
+                                    resp_hdr = make_error_resp(KMTL_ERR_NOMEM);
+                                }
+                            } else {
+                                resp_hdr = make_error_resp(KMTL_ERR_INVAL);
                             }
                         }
                         KMTL_OP_CREATE_BUFFER => {
@@ -4319,6 +4378,7 @@ impl VirtioDevice for VirtioMetalAdapter {
         for slot in slots {
             slot.active_clients.store(0, Ordering::Release);
             slot.tracked_buffers.lock().unwrap().clear();
+            slot.tracked_comp_pages.lock().unwrap().clear();
             slot.desired_reset_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(tx) = slot.tx.lock().unwrap().as_ref() {
                 let _ = tx.try_send(SlotJob::WakeReset);
@@ -6178,5 +6238,152 @@ mod tests {
         metal.drain_prewarmed_pool();
         gfx_w.join().unwrap();
         gfx2_w.join().unwrap();
+    }
+
+    #[test]
+    fn completion_page_bar4_translation_and_detach_signal() {
+        let policy = HotplugPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::from_millis(1),
+            rate_per_sec: 100.0,
+            rate_burst: 32.0,
+            prewarm_pool_cap: 0,
+        };
+        let metal = VirtioMetal::new_dormant(256u64 << 20, policy, None, None, None).unwrap();
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        // Slot 0 occupies BAR4 offset 0..8 MiB so slot 1 gets a non-zero BAR4 offset (8 MiB).
+        let (s0_sock, s0_w) = spawn_mock_worker(MockWorkerBehavior::fast("Dummy0", 0x10));
+        let _s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "vk0".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 8 << 20,
+                    ..Default::default()
+                },
+                s0_sock,
+                ShmBacking::new_anonymous(8 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        // Custom worker for slot 1 that advertises KMTL_FEAT_COMPLETION_PAGE and handles OP 5.
+        let (host_s, mut worker_s) = UnixStream::pair().unwrap();
+        let comp_off: u64 = 0x4000;
+        let comp_len: u64 = 0x4000;
+        let worker_thread = thread::spawn(move || {
+            loop {
+                let mut hdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+                if worker_s.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let kind = hdr[0];
+                let req = &hdr[1..1 + KMTL_REQ_HDR_LEN];
+                let in_len = u32::from_le_bytes(hdr[41..45].try_into().unwrap()) as usize;
+                let mut payload = vec![0u8; in_len];
+                if in_len > 0 && worker_s.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                let mut extra = Vec::new();
+                if kind != KMTL_FRAME_VMM_RESET {
+                    let op = read_u32_le(req, 8);
+                    match op {
+                        KMTL_OP_GET_DEVICE_INFO => {
+                            let mut info = [0u8; KMTL_DEV_INFO_LEN];
+                            info[0..4].copy_from_slice(b"V3D7");
+                            info[128..136].copy_from_slice(&0x7110u64.to_le_bytes());
+                            info[136..144].copy_from_slice(&(8u64 << 20).to_le_bytes());
+                            info[144..152].copy_from_slice(&(8u64 << 20).to_le_bytes());
+                            info[184..188].copy_from_slice(&16384u32.to_le_bytes());
+                            info[188..192].copy_from_slice(
+                                &(KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_COMPLETION_PAGE)
+                                    .to_le_bytes(),
+                            );
+                            resp[4..8]
+                                .copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                            extra = info.to_vec();
+                        }
+                        KMTL_OP_GET_COMPLETION_PAGE => {
+                            resp[8..16].copy_from_slice(&64u64.to_le_bytes());
+                            resp[16..24].copy_from_slice(&comp_off.to_le_bytes());
+                            resp[24..32].copy_from_slice(&comp_len.to_le_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+                if worker_s.write_all(&resp).is_err() || worker_s.write_all(&extra).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let shm1 = ShmBacking::new_anonymous(8 << 20).unwrap();
+        let s1 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "vk1".to_string(),
+                    slot_id: Some(1),
+                    memory_bytes: 8 << 20,
+                    ..Default::default()
+                },
+                host_s,
+                Arc::clone(&shm1),
+                false,
+            )
+            .unwrap();
+        assert_ne!(s1.features & KMTL_FEAT_COMPLETION_PAGE as u64, 0);
+        assert_eq!(s1.bar4_offset, 8 << 20);
+
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 42, 0, 1, s1.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_r[0..4].try_into().unwrap()), 0);
+
+        let (cp_r, _) = harness.rpc(KMTL_OP_GET_COMPLETION_PAGE, 42, 0, 0, 0, &[], 0);
+        assert_eq!(i32::from_le_bytes(cp_r[0..4].try_into().unwrap()), 0);
+        assert_eq!(read_u64_le(&cp_r, 8), 64);
+        assert_eq!(read_u64_le(&cp_r, 16), s1.bar4_offset + comp_off);
+        assert_eq!(read_u64_le(&cp_r, 24), comp_len);
+
+        // Seed slot 0 generation = 1, then verify mark_comp_pages_removed signals DEV_REMOVED.
+        unsafe {
+            let gen_ptr = shm1.host_ptr().add(comp_off as usize + 20).cast::<u32>();
+            AtomicU32::from_ptr(gen_ptr).store(1, Ordering::Release);
+        }
+        {
+            let st = metal.state.lock().unwrap();
+            let slot1 = st.slots.get(&1).unwrap();
+            slot1.mark_comp_pages_removed();
+        }
+        unsafe {
+            let err_ptr = shm1.host_ptr().add(comp_off as usize + 16).cast::<i32>();
+            let gen_ptr = shm1.host_ptr().add(comp_off as usize + 20).cast::<u32>();
+            assert_eq!(
+                AtomicI32::from_ptr(err_ptr).load(Ordering::Acquire),
+                KMTL_ERR_DEV_REMOVED
+            );
+            assert_eq!(AtomicU32::from_ptr(gen_ptr).load(Ordering::Acquire), 2);
+        }
+
+        let _ = harness.rpc(KMTL_OP_CLIENT_CLOSE, 42, 0, 0, 0, &[], 0);
+        thread::sleep(Duration::from_millis(8));
+        metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(1),
+                target: None,
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                timeout: Duration::from_millis(200),
+                force: false,
+            })
+            .unwrap();
+        worker_thread.join().unwrap();
+        s0_w.join().unwrap();
     }
 }

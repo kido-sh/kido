@@ -4,15 +4,19 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +42,157 @@ const (
 func isExecutableRegularFile(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0
+}
+
+var shaCacheSeq atomic.Uint64
+
+func sha256CacheDir() string {
+	if kh := os.Getenv("KIDO_HOME"); kh != "" {
+		return filepath.Join(kh, "cache", "sha256")
+	}
+	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+		return filepath.Join(xdg, "kido", "sha256")
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		return filepath.Join(home, ".cache", "kido", "sha256")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("kido-sha256-%d", os.Getuid()))
+}
+
+func sha256HashZeroes(h hash.Hash, n int64) {
+	var zeros [1024 * 1024]byte
+	for n > 0 {
+		chunk := min(int64(len(zeros)), n)
+		_, _ = h.Write(zeros[:chunk])
+		n -= chunk
+	}
+}
+
+func sha256FileSparse(f *os.File, size int64) ([32]byte, error) {
+	var zero [32]byte
+	h := sha256.New()
+	buf := make([]byte, 1024*1024)
+	pos := int64(0)
+	for pos < size {
+		dataOff, err := unix.Seek(int(f.Fd()), pos, unix.SEEK_DATA)
+		if err != nil {
+			if errors.Is(err, unix.ENXIO) {
+				sha256HashZeroes(h, size-pos)
+				break
+			}
+			// Filesystem lacks SEEK_DATA/SEEK_HOLE: fall back to sequential read.
+			if _, serr := f.Seek(pos, io.SeekStart); serr != nil {
+				return zero, serr
+			}
+			if _, cerr := io.CopyBuffer(h, io.LimitReader(f, size-pos), buf); cerr != nil {
+				return zero, cerr
+			}
+			break
+		}
+		if dataOff > pos {
+			sha256HashZeroes(h, min(dataOff, size)-pos)
+			pos = min(dataOff, size)
+			if pos >= size {
+				break
+			}
+		}
+		holeOff, herr := unix.Seek(int(f.Fd()), pos, unix.SEEK_HOLE)
+		if herr != nil || holeOff <= pos {
+			holeOff = size
+		}
+		end := min(holeOff, size)
+		for pos < end {
+			want := min(int64(len(buf)), end-pos)
+			n, rerr := f.ReadAt(buf[:want], pos)
+			if n > 0 {
+				_, _ = h.Write(buf[:n])
+				pos += int64(n)
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				return zero, rerr
+			}
+		}
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+// sha256FileCached shares the (dev, ino, size, mtime_sec, mtime_nsec) sidecar
+// cache in $KIDO_HOME/cache/sha256 with kido-vmm so persistent CoW boots and
+// forks do not repeatedly hash multi-GiB sparse base disks.
+func sha256FileCached(path string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := openNoFollowReadOnly(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return zero, err
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return zero, fmt.Errorf("%s is not a regular file", path)
+	}
+	dev := uint64(st.Dev)
+	ino := uint64(st.Ino)
+	size := st.Size
+	mtimeSec := int64(st.Mtim.Sec)
+	mtimeNsec := int64(st.Mtim.Nsec)
+
+	cacheDir := sha256CacheDir()
+	cachePath := filepath.Join(cacheDir, fmt.Sprintf("v1-%016x-%016x.sha256", dev, ino))
+	if raw, rerr := readNoFollowSmall(cachePath); rerr == nil {
+		fields := strings.Fields(strings.TrimSpace(string(raw)))
+		if len(fields) == 5 && fields[0] == "v1" &&
+			fields[1] == strconv.FormatInt(size, 10) &&
+			fields[2] == strconv.FormatInt(mtimeSec, 10) &&
+			fields[3] == strconv.FormatInt(mtimeNsec, 10) &&
+			len(fields[4]) == 64 {
+			if dec, derr := hex.DecodeString(fields[4]); derr == nil && len(dec) == 32 {
+				var out [32]byte
+				copy(out[:], dec)
+				return out, nil
+			}
+		}
+	}
+
+	out, err := sha256FileSparse(f, size)
+	if err != nil {
+		return zero, err
+	}
+	if os.MkdirAll(cacheDir, 0o700) == nil {
+		seq := shaCacheSeq.Add(1)
+		tmp := filepath.Join(cacheDir, fmt.Sprintf(".tmp-%016x-%016x-%d-%d", dev, ino, os.Getpid(), seq))
+		if fd, oerr := unix.Open(tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600); oerr == nil {
+			tf := os.NewFile(uintptr(fd), tmp)
+			line := fmt.Sprintf("v1 %d %d %d %s\n", size, mtimeSec, mtimeNsec, hex.EncodeToString(out[:]))
+			_, werr := tf.WriteString(line)
+			cerr := tf.Close()
+			if werr == nil && cerr == nil {
+				if os.Rename(tmp, cachePath) != nil {
+					_ = os.Remove(tmp)
+				}
+			} else {
+				_ = os.Remove(tmp)
+			}
+		}
+	}
+	return out, nil
+}
+
+func readNoFollowSmall(path string) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 512))
 }
 
 func metalWorkerManifestDirs() []string {
@@ -205,7 +360,7 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 			return r.vzPrepareDisk(info, backing)
 		}
 		diskSize := (bst.Size() / cowSectorSize) * cowSectorSize
-		baseSHA, herr := sha256FileNoFollow(basePath)
+		baseSHA, herr := sha256FileCached(basePath)
 		if herr != nil {
 			cleanup()
 			return nil, herr

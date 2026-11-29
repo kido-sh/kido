@@ -82,17 +82,24 @@ pub fn decode_pa_bits(id_aa64mmfr0_el1: u64) -> u32 {
     PA_BITS.get(idx).copied().unwrap_or(52)
 }
 
+pub const GPU_BAR_40B: u64 = 2u64 << 30;
+pub const GPU_BAR_42B: u64 = 1u64 << 40;
+pub const GPU_BAR_44B: u64 = 2u64 << 40;
+pub const GPU_BAR_48B: u64 = 4u64 << 40;
+
 pub fn default_gpu_bar_size_for_pa_bits(pa_bits: u32) -> u64 {
     if pa_bits < 40 {
         0
     } else if pa_bits < 42 {
-        256u64 << 30 // 256 GiB on 40-bit IPA (1 TiB total)
+        // Cap 40-bit IPA (e.g. BCM2712) to 2 GiB so Darwin IOPCIFamily
+        // assigns BAR4 cleanly inside the 40-bit 64-bit PCIe MMIO window.
+        GPU_BAR_40B
     } else if pa_bits < 44 {
-        1u64 << 40 // 1 TiB on 42-bit IPA (4 TiB total)
+        GPU_BAR_42B
     } else if pa_bits < 48 {
-        2u64 << 40 // 2 TiB on 44-bit IPA (16 TiB total)
+        GPU_BAR_44B
     } else {
-        4u64 << 40 // 4 TiB on 48-bit+ IPA (256 TiB total)
+        GPU_BAR_48B
     }
 }
 
@@ -833,10 +840,11 @@ mod tests {
     #[test]
     fn ipa_adaptive_bar4_and_mmio64_sizing() {
         assert_eq!(default_gpu_bar_size_for_pa_bits(36), 0);
-        assert_eq!(default_gpu_bar_size_for_pa_bits(40), 256u64 << 30);
-        assert_eq!(default_gpu_bar_size_for_pa_bits(42), 1u64 << 40);
-        assert_eq!(default_gpu_bar_size_for_pa_bits(44), 2u64 << 40);
-        assert_eq!(default_gpu_bar_size_for_pa_bits(48), 4u64 << 40);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(40), GPU_BAR_40B);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(40), 2u64 << 30);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(42), GPU_BAR_42B);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(44), GPU_BAR_44B);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(48), GPU_BAR_48B);
 
         let e40 = ecam_layout_for_pa_bits(40);
         assert_eq!(e40.mmio64_base, 0x80_0000_0000);

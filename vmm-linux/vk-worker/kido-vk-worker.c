@@ -90,6 +90,11 @@ typedef enum {
 typedef struct {
   bool active;
   uint32_t client_id;
+  uint64_t comp_shm_off;
+  uint64_t comp_len;
+  uint32_t comp_slot_count;
+  uint64_t comp_used_mask;
+  uint32_t comp_slot_gen[KMTL_MAX_COMPLETION_SLOTS];
 } vk_client_t;
 
 typedef struct {
@@ -342,8 +347,12 @@ typedef struct {
   uint32_t client_id;
   uint64_t submitted_seq;
   uint64_t completed_seq;
+  uint64_t published_seq;
   uint64_t last_start_ns;
   uint64_t last_end_ns;
+  uint32_t comp_slot_idx;
+  uint32_t comp_gen;
+  int32_t last_error;
   vk_seq_timing_t timings[64];
 } vk_queue_t;
 
@@ -401,6 +410,7 @@ typedef struct {
   uint32_t slots_in_flight;
   uint32_t deferred_flush_count;
   uint32_t gpu_dirty_count;
+  uint64_t last_submit_ns;
 
   VkBuffer staging_buf;
   VkDeviceMemory staging_mem;
@@ -573,7 +583,8 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
                                        uint64_t shm_len,
                                        VkBuffer *out_buf,
                                        VkDeviceMemory *out_mem,
-                                       int *out_dmabuf_fd);
+                                       int *out_dmabuf_fd,
+                                       uint64_t *out_need_shm_len);
 static bool try_alloc_host_ptr_vk_buffer(worker_t *w,
                                          uint64_t shm_offset,
                                          uint64_t buf_len,
@@ -1261,30 +1272,35 @@ static bool vk_init(worker_t *w) {
     size_t n_probe_types = 0;
     if (w->has_dmabuf_ext) probe_types[n_probe_types++] = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     if (w->has_host_ptr_ext) probe_types[n_probe_types++] = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    const uint64_t probe_sizes[3] = {w->host_page_size, 65536u, 1048576u};
     for (size_t pt = 0; pt < n_probe_types; pt++) {
-      VkExternalMemoryBufferCreateInfo probe_ext = {
-          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-          .handleTypes = probe_types[pt],
-      };
-      VkBufferCreateInfo probe_bci = {
-          .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-          .pNext = &probe_ext,
-          .size = w->host_page_size,
-          .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-      };
-      VkBuffer probe_buf = VK_NULL_HANDLE;
-      if (vkCreateBuffer(w->device, &probe_bci, NULL, &probe_buf) == VK_SUCCESS) {
-        VkMemoryRequirements mr;
-        vkGetBufferMemoryRequirements(w->device, probe_buf, &mr);
-        if (mr.size > w->host_page_size) {
-          uint64_t pad = mr.size - w->host_page_size;
-          if (pad > w->buf_extra_pad) w->buf_extra_pad = pad;
+      for (size_t ps = 0; ps < 3; ps++) {
+        uint64_t psz = probe_sizes[ps];
+        if (psz < w->host_page_size) psz = w->host_page_size;
+        VkExternalMemoryBufferCreateInfo probe_ext = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes = probe_types[pt],
+        };
+        VkBufferCreateInfo probe_bci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = &probe_ext,
+            .size = psz,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        VkBuffer probe_buf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(w->device, &probe_bci, NULL, &probe_buf) == VK_SUCCESS) {
+          VkMemoryRequirements mr;
+          vkGetBufferMemoryRequirements(w->device, probe_buf, &mr);
+          if (mr.size > psz) {
+            uint64_t pad = mr.size - psz;
+            if (pad > w->buf_extra_pad) w->buf_extra_pad = pad;
+          }
+          vkDestroyBuffer(w->device, probe_buf, NULL);
         }
-        vkDestroyBuffer(w->device, probe_buf, NULL);
       }
     }
   }
@@ -1339,12 +1355,110 @@ static void vk_destroy_device_objects(worker_t *w) {
   }
 }
 
-static bool has_client(worker_t *w, uint32_t cid) {
-  if (cid == 0) return false;
+static vk_client_t *find_client(worker_t *w, uint32_t cid) {
+  if (cid == 0) return NULL;
   for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
-    if (w->clients[i].active && w->clients[i].client_id == cid) return true;
+    if (w->clients[i].active && w->clients[i].client_id == cid) return &w->clients[i];
   }
-  return false;
+  return NULL;
+}
+
+static bool has_client(worker_t *w, uint32_t cid) {
+  return find_client(w, cid) != NULL;
+}
+
+static struct kmtl_queue_completion *queue_comp_slot(worker_t *w, const vk_queue_t *q) {
+  if (!w->shm_base || !q || q->comp_slot_idx == 0) return NULL;
+  vk_client_t *c = find_client(w, q->client_id);
+  if (!c || c->comp_len == 0 || q->comp_slot_idx > c->comp_slot_count) return NULL;
+  return ((struct kmtl_queue_completion *)(w->shm_base + c->comp_shm_off)) + (q->comp_slot_idx - 1u);
+}
+
+static void release_queue_comp_slot(worker_t *w, vk_queue_t *q, int32_t err_status) {
+  if (!q || q->comp_slot_idx == 0) return;
+  vk_client_t *c = find_client(w, q->client_id);
+  if (c && c->comp_len > 0 && w->shm_base && q->comp_slot_idx <= c->comp_slot_count) {
+    uint32_t idx = q->comp_slot_idx - 1u;
+    struct kmtl_queue_completion *cslot =
+        ((struct kmtl_queue_completion *)(w->shm_base + c->comp_shm_off)) + idx;
+    if (err_status != KMTL_OK) {
+      __atomic_store_n(&cslot->last_error, err_status, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&cslot->generation, 0u, __ATOMIC_RELEASE);
+    if (idx < KMTL_MAX_COMPLETION_SLOTS) {
+      c->comp_used_mask &= ~(1ULL << idx);
+    }
+  }
+  q->comp_slot_idx = 0;
+  q->comp_gen = 0;
+  q->published_seq = 0;
+}
+
+static void release_client_comp_page(worker_t *w, vk_client_t *c) {
+  if (!c || c->comp_len == 0) return;
+  if (w->shm_base && c->comp_shm_off <= w->shm_size && c->comp_len <= w->shm_size - c->comp_shm_off) {
+    struct kmtl_queue_completion *slots = (struct kmtl_queue_completion *)(w->shm_base + c->comp_shm_off);
+    for (uint32_t i = 0; i < c->comp_slot_count; i++) {
+      __atomic_store_n(&slots[i].last_error, KMTL_ERR_IO, __ATOMIC_RELAXED);
+      __atomic_store_n(&slots[i].generation, 0u, __ATOMIC_RELEASE);
+    }
+  }
+  kmtl_shm_free(&w->shm_alloc, c->comp_shm_off, c->comp_len);
+  if (w->used_bytes >= c->comp_len) w->used_bytes -= c->comp_len;
+  else w->used_bytes = 0;
+  c->comp_shm_off = 0;
+  c->comp_len = 0;
+  c->comp_slot_count = 0;
+  c->comp_used_mask = 0;
+  memset(c->comp_slot_gen, 0, sizeof(c->comp_slot_gen));
+}
+
+static void publish_queue_scheduled(worker_t *w, vk_queue_t *q, uint64_t seq) {
+  struct kmtl_queue_completion *cslot = queue_comp_slot(w, q);
+  if (!cslot || seq == 0) return;
+  uint64_t prev = __atomic_load_n(&cslot->scheduled_seq, __ATOMIC_RELAXED);
+  if (seq > prev) {
+    __atomic_store_n(&cslot->scheduled_seq, seq, __ATOMIC_RELEASE);
+  }
+}
+
+static void publish_queue_completed(worker_t *w, vk_queue_t *q) {
+  struct kmtl_queue_completion *cslot = queue_comp_slot(w, q);
+  if (!cslot || q->completed_seq <= q->published_seq) return;
+  __atomic_store_n(&cslot->gpu_start_ns, q->last_start_ns, __ATOMIC_RELAXED);
+  __atomic_store_n(&cslot->gpu_end_ns, q->last_end_ns, __ATOMIC_RELAXED);
+  uint64_t prev_sched = __atomic_load_n(&cslot->scheduled_seq, __ATOMIC_RELAXED);
+  if (q->completed_seq > prev_sched) {
+    __atomic_store_n(&cslot->scheduled_seq, q->completed_seq, __ATOMIC_RELAXED);
+  }
+  __atomic_store_n(&cslot->completed_seq, q->completed_seq, __ATOMIC_RELEASE);
+  q->published_seq = q->completed_seq;
+}
+
+static void publish_queue_error(worker_t *w, vk_queue_t *q, uint64_t seq, int32_t err_status) {
+  struct kmtl_queue_completion *cslot = queue_comp_slot(w, q);
+  if (!cslot) return;
+  __atomic_store_n(&cslot->last_error, err_status, __ATOMIC_RELAXED);
+  uint64_t prev_err_seq = __atomic_load_n(&cslot->error_seq, __ATOMIC_RELAXED);
+  if (seq > 0 && (prev_err_seq == 0 || seq < prev_err_seq)) {
+    __atomic_store_n(&cslot->error_seq, seq, __ATOMIC_RELAXED);
+  }
+  uint64_t prev_comp = __atomic_load_n(&cslot->completed_seq, __ATOMIC_RELAXED);
+  if (seq > prev_comp) {
+    __atomic_store_n(&cslot->completed_seq, seq, __ATOMIC_RELEASE);
+  } else {
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+  }
+}
+
+static void publish_all_pending_completions(worker_t *w) {
+  if (w->deferred_flush_count > 0) return;
+  for (size_t i = 0; i < w->queues_cap; i++) {
+    vk_queue_t *q = &w->queues[i];
+    if (q->active && q->comp_slot_idx > 0 && q->completed_seq > q->published_seq) {
+      publish_queue_completed(w, q);
+    }
+  }
 }
 
 static void destroy_buffer_slot_now(worker_t *w, vk_buffer_t *b) {
@@ -1520,14 +1634,17 @@ static bool close_client(worker_t *w, uint32_t cid, bool already_drained) {
   if (!already_drained) {
     if (!drain_client_inflight(w, cid)) return false;
   }
-  for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
-    if (w->clients[i].active && w->clients[i].client_id == cid) {
-      w->clients[i].active = false;
-      w->clients[i].client_id = 0;
+  for (size_t i = 0; i < w->queues_cap; i++) {
+    if (w->queues[i].active && w->queues[i].client_id == cid) {
+      release_queue_comp_slot(w, &w->queues[i], KMTL_ERR_IO);
+      memset(&w->queues[i], 0, sizeof(w->queues[i]));
     }
   }
-  for (size_t i = 0; i < w->queues_cap; i++) {
-    if (w->queues[i].active && w->queues[i].client_id == cid) memset(&w->queues[i], 0, sizeof(w->queues[i]));
+  for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
+    if (w->clients[i].active && w->clients[i].client_id == cid) {
+      release_client_comp_page(w, &w->clients[i]);
+      memset(&w->clients[i], 0, sizeof(w->clients[i]));
+    }
   }
   for (size_t i = 0; i < w->render_pipelines_cap; i++) {
     if (w->render_pipelines[i].active && w->render_pipelines[i].client_id == cid) {
@@ -1763,33 +1880,66 @@ static void dmabuf_sync(int fd, uint64_t flags) {
 }
 #endif
 
+static int create_udmabuf_with_guard(int udmabuf_fd,
+                                     int shm_fd,
+                                     uint64_t shm_offset,
+                                     uint64_t shm_len,
+                                     uint64_t guard_len) {
+  if (guard_len == 0) {
+    struct udmabuf_create uc = {
+        .memfd = (uint32_t)shm_fd,
+        .flags = UDMABUF_FLAGS_CLOEXEC,
+        .offset = shm_offset,
+        .size = shm_len,
+    };
+    return ioctl(udmabuf_fd, UDMABUF_CREATE, &uc);
+  }
+
+  /* Append an isolated zero guard page (never mapped into guest BAR4) so drivers
+     with TMU tail padding (e.g. Broadcom v3dv +256B) stay 100% zero-copy even for
+     exact page-multiple buffers without over-allocating guest SHM aperture. */
+  int guard_fd = memfd_create("kido-vk-guard", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  if (guard_fd < 0) return -1;
+  if (ftruncate(guard_fd, (off_t)guard_len) != 0) {
+    close(guard_fd);
+    return -1;
+  }
+  if (fcntl(guard_fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+    close(guard_fd);
+    return -1;
+  }
+
+  struct {
+    struct udmabuf_create_list hdr;
+    struct udmabuf_create_item items[2];
+  } req;
+  memset(&req, 0, sizeof(req));
+  req.hdr.flags = UDMABUF_FLAGS_CLOEXEC;
+  req.hdr.count = 2;
+  req.items[0].memfd = (uint32_t)shm_fd;
+  req.items[0].offset = shm_offset;
+  req.items[0].size = shm_len;
+  req.items[1].memfd = (uint32_t)guard_fd;
+  req.items[1].offset = 0;
+  req.items[1].size = guard_len;
+
+  int dfd = ioctl(udmabuf_fd, UDMABUF_CREATE_LIST, &req);
+  close(guard_fd);
+  return dfd;
+}
+
 static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
                                        uint64_t shm_offset,
                                        uint64_t buf_len,
                                        uint64_t shm_len,
                                        VkBuffer *out_buf,
                                        VkDeviceMemory *out_mem,
-                                       int *out_dmabuf_fd) {
+                                       int *out_dmabuf_fd,
+                                       uint64_t *out_need_shm_len) {
+  if (out_need_shm_len) *out_need_shm_len = 0;
   if (getenv("KIDO_VK_NO_DMABUF") != NULL) return false;
   if (w->udmabuf_fd < 0 || !w->has_dmabuf_ext || w->shm_fd < 0) return false;
   if (shm_len < buf_len) return false;
-  struct udmabuf_create uc = {
-      .memfd = (uint32_t)w->shm_fd,
-      .flags = UDMABUF_FLAGS_CLOEXEC,
-      .offset = shm_offset,
-      .size = shm_len,
-  };
-  int dfd = ioctl(w->udmabuf_fd, UDMABUF_CREATE, &uc);
-  if (dfd < 0) {
-    if (!w->logged_dmabuf_fallback) {
-      w->logged_dmabuf_fallback = true;
-      fprintf(stderr,
-              "kido-vk-worker: WARNING: UDMABUF_CREATE failed for %llu MiB buffer (%s); "
-              "falling back to staging copies (check /sys/module/udmabuf/parameters/size_limit_mb)\n",
-              (unsigned long long)(shm_len >> 20), strerror(errno));
-    }
-    return false;
-  }
 
   VkExternalMemoryBufferCreateInfo ext_bci = {
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
@@ -1807,12 +1957,47 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
   };
   VkBuffer buf = VK_NULL_HANDLE;
   if (vkCreateBuffer(w->device, &bci, NULL, &buf) != VK_SUCCESS) {
-    close(dfd);
     return false;
   }
 
   VkMemoryRequirements mr;
   vkGetBufferMemoryRequirements(w->device, buf, &mr);
+  if (mr.size > buf_len) {
+    uint64_t pad = mr.size - buf_len;
+    if (pad > w->buf_extra_pad) w->buf_extra_pad = pad;
+  }
+
+  uint64_t need_len = align_up(mr.size > buf_len ? mr.size : buf_len, w->host_page_size);
+  if (need_len == 0) {
+    vkDestroyBuffer(w->device, buf, NULL);
+    return false;
+  }
+
+  uint64_t alloc_size = shm_len;
+  uint64_t guard_len = 0;
+  if (need_len > shm_len) {
+    if (out_need_shm_len != NULL) {
+      *out_need_shm_len = need_len;
+      vkDestroyBuffer(w->device, buf, NULL);
+      return false;
+    }
+    guard_len = need_len - shm_len;
+    alloc_size = need_len;
+  }
+
+  int dfd = create_udmabuf_with_guard(w->udmabuf_fd, w->shm_fd, shm_offset, shm_len, guard_len);
+  if (dfd < 0) {
+    if (!w->logged_dmabuf_fallback) {
+      w->logged_dmabuf_fallback = true;
+      fprintf(stderr,
+              "kido-vk-worker: WARNING: UDMABUF_CREATE failed for %llu MiB buffer (%s); "
+              "falling back to staging copies (check /sys/module/udmabuf/parameters/size_limit_mb)\n",
+              (unsigned long long)(alloc_size >> 20), strerror(errno));
+    }
+    vkDestroyBuffer(w->device, buf, NULL);
+    return false;
+  }
+
   VkMemoryFdPropertiesKHR fd_props = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
   if (w->pfn_get_mem_fd_props(w->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dfd, &fd_props) !=
       VK_SUCCESS) {
@@ -1824,7 +2009,7 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
   uint32_t valid_bits = mr.memoryTypeBits & fd_props.memoryTypeBits;
   int mtype = find_memory_type(&w->mem_props, valid_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   if (mtype < 0) mtype = find_memory_type(&w->mem_props, valid_bits, 0);
-  if (mtype < 0 || mr.size > shm_len) {
+  if (mtype < 0 || mr.size > alloc_size) {
     vkDestroyBuffer(w->device, buf, NULL);
     close(dfd);
     return false;
@@ -1850,7 +2035,7 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
   VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &imp,
-      .allocationSize = shm_len,
+      .allocationSize = alloc_size,
       .memoryTypeIndex = (uint32_t)mtype,
   };
   VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -2063,7 +2248,7 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
   int dfd = -1;
-  if (try_alloc_dmabuf_vk_buffer(w, 0, probe_bytes, probe_shm_dmabuf, &buf, &mem, &dfd)) {
+  if (try_alloc_dmabuf_vk_buffer(w, 0, probe_bytes, probe_shm_dmabuf, &buf, &mem, &dfd, NULL)) {
     w->buf_tier = KMTL_BUF_TIER_DMABUF;
     probe_shm = probe_shm_dmabuf;
     w->vmm_dma_coherent = false;
@@ -3566,6 +3751,8 @@ static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
     VkResult vr = vkWaitForFences(w->device, 1, &s->fence, VK_TRUE, 30000000000ULL);
     if (vr != VK_SUCCESS) {
       /* Never reuse or destroy Vulkan objects while GPU execution may still be in flight. */
+      vk_queue_t *eq = find_queue(w, s->queue_handle, s->client_id);
+      if (eq) publish_queue_error(w, eq, s->queue_seq, KMTL_ERR_GPU);
       return false;
     }
   }
@@ -3648,6 +3835,8 @@ static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
   s->n_used_texs = 0;
 
   /* Post-submit GPU->CPU coherency sync and deferred buffer teardown. */
+  vk_client_t *slot_client = find_client(w, s->client_id);
+  bool client_has_comp = (slot_client != NULL && slot_client->comp_len > 0);
   for (size_t i = 0; i < s->n_touched; i++) {
     size_t bidx = s->touched_idx[i];
     if (bidx >= w->buffers_cap) continue;
@@ -3672,10 +3861,20 @@ static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
         if (b->is_dmabuf || b->is_host_ptr) {
           if (!w->dma_coherent) {
 #if defined(__aarch64__)
-            /* Defer GPU->CPU PoC invalidation until client sync point (WAIT_COMPLETED / WAIT_QUEUE). */
-            if (!b->gpu_dirty) {
-              b->gpu_dirty = true;
-              w->gpu_dirty_count++;
+            if (client_has_comp && w->shm_base) {
+              /* Guest may observe completion locklessly via BAR4 completion page without WAIT_QUEUE,
+                 so PoC-invalidate GPU-written pages BEFORE advancing completed_seq. */
+              arm64_flush_poc_parallel(w, w->shm_base + b->shm_offset, (size_t)b->aligned_len, true);
+              if (b->gpu_dirty) {
+                b->gpu_dirty = false;
+                if (w->gpu_dirty_count > 0) w->gpu_dirty_count--;
+              }
+            } else {
+              /* Defer GPU->CPU PoC invalidation until client sync point (WAIT_COMPLETED / WAIT_QUEUE). */
+              if (!b->gpu_dirty) {
+                b->gpu_dirty = true;
+                w->gpu_dirty_count++;
+              }
             }
 #endif
           }
@@ -3713,6 +3912,7 @@ static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
   w->slot_head = (w->slot_head + 1u) % KMTL_MAX_INFLIGHT_CMDS;
   w->slots_in_flight--;
   if (w->slots_in_flight == 0) w->deferred_flush_count = 0;
+  publish_all_pending_completions(w);
   return true;
 }
 
@@ -5490,6 +5690,30 @@ static bool handle_commit(worker_t *w,
     }
   }
 
+  /*
+   * Fast async commit reply: once Pass 1 stream validation and Pass 2
+   * CPU->GPU coherency sync have succeeded, an async commit only returns the
+   * assigned sequence number. Replying before vkBeginCommandBuffer +
+   * vkQueueSubmit cuts the virtio RPC latency from ~120-260 us down to ~25 us
+   * so guest VirtioMetalDevice stays inside its 60 us spin window even when
+   * KVM GICv2 SPIs are delayed, while keeping strict FIFO ordering on sock_fd
+   * because the next RPC is not read until Pass 3 submits to Vulkan.
+   */
+  bool early_replied = false;
+  uint64_t seq = 0;
+  if ((req->arg0 & (KMTL_COMMIT_WAIT_COMPLETED | KMTL_COMMIT_WAIT_SCHEDULED)) == 0 &&
+      q->comp_slot_idx > 0 && q->last_error == 0) {
+    seq = ++q->submitted_seq;
+    struct kmtl_resp_hdr resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.status = KMTL_OK;
+    resp.arg0 = seq;
+    if (!send_resp(w->sock_fd, resp, NULL, 0, out_cap)) {
+      return false;
+    }
+    early_replied = true;
+  }
+
   /* Phase 3: Record Vulkan command buffer(s), transparently splitting oversized CBs into chunks. */
   vk_cmd_slot_t *slot = &w->slots[w->slot_tail];
   VkCommandBuffer cmd_buf = slot->cmd_buf;
@@ -5503,6 +5727,12 @@ static bool handle_commit(worker_t *w,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
   if (vkBeginCommandBuffer(cmd_buf, &cbbi) != VK_SUCCESS) {
+    if (early_replied) {
+      q->last_error = KMTL_ERR_GPU;
+      q->completed_seq = seq;
+      publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+      return false;
+    }
     return send_err(w->sock_fd, KMTL_ERR_GPU, "vkBeginCommandBuffer failed", out_cap);
   }
 
@@ -6636,13 +6866,25 @@ static bool handle_commit(worker_t *w,
   if (bad) {
     if (submitted_pending) {
       /* Never reset a pending VkCommandBuffer or destroy objects while GPU execution may be active. */
-      send_err(w->sock_fd, KMTL_ERR_GPU, bad_reason, out_cap);
+      if (early_replied) {
+        q->last_error = KMTL_ERR_GPU;
+        q->completed_seq = seq;
+        publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+      } else {
+        send_err(w->sock_fd, KMTL_ERR_GPU, bad_reason, out_cap);
+      }
       return false;
     }
     vkResetCommandBuffer(cmd_buf, 0);
     if ((n_deferred_pipes > 0 || n_deferred_views > 0) && w->slots_in_flight > 0) {
       if (!drain_all_inflight(w)) {
-        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        if (early_replied) {
+          q->last_error = KMTL_ERR_GPU;
+          q->completed_seq = seq;
+          publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+        } else {
+          send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        }
         return false;
       }
     }
@@ -6651,6 +6893,13 @@ static bool handle_commit(worker_t *w,
     }
     for (size_t i = 0; i < n_deferred_views; i++) {
       vkDestroyImageView(w->device, deferred_views[i], NULL);
+    }
+    if (early_replied) {
+      int32_t err_code = gpu_fatal ? KMTL_ERR_GPU : bad_status;
+      q->last_error = err_code;
+      q->completed_seq = seq;
+      publish_queue_error(w, q, seq, err_code);
+      return !gpu_fatal;
     }
     if (gpu_fatal) {
       send_err(w->sock_fd, KMTL_ERR_GPU, bad_reason, out_cap);
@@ -6679,12 +6928,21 @@ static bool handle_commit(worker_t *w,
           vkDestroyImageView(w->device, deferred_views[i], NULL);
         }
       }
-      send_err(w->sock_fd, KMTL_ERR_GPU, "vkQueueSubmit failed", out_cap);
+      if (early_replied) {
+        q->last_error = KMTL_ERR_GPU;
+        q->completed_seq = seq;
+        publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+      } else {
+        send_err(w->sock_fd, KMTL_ERR_GPU, "vkQueueSubmit failed", out_cap);
+      }
       return false;
     }
   }
 
-  uint64_t seq = ++q->submitted_seq;
+  if (!early_replied) {
+    seq = ++q->submitted_seq;
+  }
+  w->last_submit_ns = submit_ns;
   if (!any_gpu_cmd && !did_intermediate_flush && w->slots_in_flight == 0) {
     for (size_t i = 0; i < n_deferred_pipes; i++) {
       vkDestroyPipeline(w->device, deferred_pipes[i], NULL);
@@ -6696,7 +6954,9 @@ static bool handle_commit(worker_t *w,
     q->last_start_ns = submit_ns;
     q->last_end_ns = submit_ns;
     q->timings[seq & 63u] = (vk_seq_timing_t){seq, submit_ns, submit_ns};
+    publish_queue_completed(w, q);
   } else {
+    publish_queue_scheduled(w, q, seq);
     /* Pin all referenced resources until slot retires. */
     slot->in_flight = true;
     slot->has_gpu_cmd = any_gpu_cmd;
@@ -6759,6 +7019,9 @@ static bool handle_commit(worker_t *w,
   }
 
   /* Pipelined async commit: return sequence immediately while GPU executes in parallel! */
+  if (early_replied) {
+    return true;
+  }
   struct kmtl_resp_hdr resp;
   memset(&resp, 0, sizeof(resp));
   resp.status = KMTL_OK;
@@ -7898,9 +8161,65 @@ static bool handle_rpc(worker_t *w,
 #endif
                  | (w->has_bf16 ? KMTL_FEAT_BFLOAT16 : 0u)
                  | (w->vmm_dma_coherent ? KMTL_FEAT_DMA_COHERENT : 0u)
-                 | (w->has_graphics ? KMTL_FEAT_GRAPHICS : 0u);
+                 | (w->has_graphics ? KMTL_FEAT_GRAPHICS : 0u)
+                 | ((w->shm_base && w->shm_size >= KMTL_DARWIN_PAGE_SIZE)
+                        ? KMTL_FEAT_COMPLETION_PAGE
+                        : 0u);
     struct kmtl_resp_hdr resp = {0};
     return send_resp(w->sock_fd, resp, &info, (uint32_t)sizeof(info), out_cap);
+  }
+
+  case KMTL_OP_GET_COMPLETION_PAGE: {
+    vk_client_t *c = find_client(w, req->client_id);
+    if (!c) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+    if (!w->shm_base) return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "shared memory unavailable", out_cap);
+    if (c->comp_len > 0) {
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      resp.handle = c->comp_slot_count;
+      resp.arg0 = c->comp_shm_off;
+      resp.arg1 = c->comp_len;
+      return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
+    }
+    uint64_t page_len = align_up(w->host_page_size, KMTL_DARWIN_PAGE_SIZE);
+    uint32_t max_by_len = (uint32_t)(page_len / sizeof(struct kmtl_queue_completion));
+    uint32_t slot_count = max_by_len < KMTL_MAX_COMPLETION_SLOTS ? max_by_len : KMTL_MAX_COMPLETION_SLOTS;
+    if (page_len == 0 || slot_count == 0 || page_len > w->shm_size) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "invalid completion page size", out_cap);
+    }
+    if (w->used_bytes > w->shm_size - page_len && w->slots_in_flight > 0) {
+      if (!drain_all_inflight(w)) {
+        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        return false;
+      }
+    }
+    if (w->used_bytes > w->shm_size - page_len) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "GPU memory quota exhausted", out_cap);
+    }
+    uint64_t comp_off = 0;
+    if (!kmtl_shm_alloc(&w->shm_alloc, page_len, &comp_off)) {
+      if (w->slots_in_flight > 0 && !drain_all_inflight(w)) {
+        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        return false;
+      }
+      if (!kmtl_shm_alloc(&w->shm_alloc, page_len, &comp_off)) {
+        return send_err(w->sock_fd, KMTL_ERR_NOSPC, "GPU SHM aperture full", out_cap);
+      }
+    }
+    memset(w->shm_base + comp_off, 0, (size_t)page_len);
+    w->used_bytes += page_len;
+    c->comp_shm_off = comp_off;
+    c->comp_len = page_len;
+    c->comp_slot_count = slot_count;
+    c->comp_used_mask = 0;
+    memset(c->comp_slot_gen, 0, sizeof(c->comp_slot_gen));
+
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = slot_count;
+    resp.arg0 = comp_off;
+    resp.arg1 = page_len;
+    return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
   }
 
   case KMTL_OP_CLIENT_OPEN: {
@@ -8011,7 +8330,30 @@ static bool handle_rpc(worker_t *w,
     bool is_dmabuf = false;
     bool is_host_ptr = false;
     if (w->buf_tier == KMTL_BUF_TIER_DMABUF) {
-      is_dmabuf = try_alloc_dmabuf_vk_buffer(w, shm_off, aligned_len, shm_len, &buf, &mem, &dmabuf_fd);
+      uint64_t need_shm_len = 0;
+      is_dmabuf = try_alloc_dmabuf_vk_buffer(w, shm_off, aligned_len, shm_len, &buf, &mem,
+                                             &dmabuf_fd, &need_shm_len);
+      if (!is_dmabuf && need_shm_len > shm_len) {
+        /* Driver required more tail padding than pre-probed (e.g. Broadcom v3dv +256B TMU pad).
+           First try re-allocating a contiguous padded SHM range; if SHM is tight, fall back to
+           UDMABUF_CREATE_LIST with an isolated zero guard memfd so exact page multiples stay zero-copy. */
+        if (need_shm_len <= w->shm_size && w->used_bytes <= w->shm_size - need_shm_len) {
+          kmtl_shm_free(&w->shm_alloc, shm_off, shm_len);
+          uint64_t retry_off = 0;
+          if (kmtl_shm_alloc(&w->shm_alloc, need_shm_len, &retry_off)) {
+            shm_off = retry_off;
+            shm_len = need_shm_len;
+            if (w->shm_base) memset(w->shm_base + shm_off, 0, (size_t)shm_len);
+          } else {
+            /* Reclaim original slice if padded re-alloc fragmented. */
+            if (!kmtl_shm_alloc(&w->shm_alloc, shm_len, &shm_off)) {
+              return send_err(w->sock_fd, KMTL_ERR_NOSPC, "GPU SHM aperture fragmented", out_cap);
+            }
+          }
+        }
+        is_dmabuf = try_alloc_dmabuf_vk_buffer(w, shm_off, aligned_len, shm_len, &buf, &mem,
+                                               &dmabuf_fd, NULL);
+      }
     } else if (w->buf_tier == KMTL_BUF_TIER_HOST_PTR) {
       is_host_ptr = try_alloc_host_ptr_vk_buffer(w, shm_off, aligned_len, shm_len, &buf, &mem);
     }
@@ -8644,7 +8986,8 @@ static bool handle_rpc(worker_t *w,
   }
 
   case KMTL_OP_CREATE_QUEUE: {
-    if (!has_client(w, req->client_id)) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+    vk_client_t *c = find_client(w, req->client_id);
+    if (!c) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
     if (count_client_queues(w, req->client_id) >= KMTL_MAX_QUEUES_PER_CLIENT) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "queue limit reached", out_cap);
     }
@@ -8667,9 +9010,39 @@ static bool handle_rpc(worker_t *w,
     q->handle = handle;
     q->client_id = req->client_id;
 
+    uint32_t comp_slot_idx = 0;
+    uint32_t comp_gen = 0;
+    if (c->comp_len > 0 && c->comp_slot_count > 0 && w->shm_base) {
+      uint64_t free_mask = ~c->comp_used_mask;
+      if (free_mask != 0) {
+        uint32_t sidx = (uint32_t)__builtin_ctzll(free_mask);
+        if (sidx < c->comp_slot_count && sidx < KMTL_MAX_COMPLETION_SLOTS) {
+          c->comp_used_mask |= (1ULL << sidx);
+          uint32_t gen = ++c->comp_slot_gen[sidx];
+          if (gen == 0) gen = ++c->comp_slot_gen[sidx];
+          struct kmtl_queue_completion *cslot =
+              ((struct kmtl_queue_completion *)(w->shm_base + c->comp_shm_off)) + sidx;
+          __atomic_store_n(&cslot->generation, 0u, __ATOMIC_RELEASE);
+          __atomic_store_n(&cslot->completed_seq, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->scheduled_seq, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->last_error, KMTL_OK, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->gpu_start_ns, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->gpu_end_ns, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->error_seq, 0ULL, __ATOMIC_RELAXED);
+          __atomic_store_n(&cslot->generation, gen, __ATOMIC_RELEASE);
+          comp_slot_idx = sidx + 1u;
+          comp_gen = gen;
+          q->comp_slot_idx = comp_slot_idx;
+          q->comp_gen = comp_gen;
+        }
+      }
+    }
+
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.handle = handle;
+    resp.arg0 = comp_slot_idx;
+    resp.arg1 = comp_gen;
     return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
   }
 
@@ -8682,6 +9055,7 @@ static bool handle_rpc(worker_t *w,
         return false;
       }
     }
+    release_queue_comp_slot(w, q, KMTL_ERR_IO);
     memset(q, 0, sizeof(*q));
     struct kmtl_resp_hdr resp = {0};
     return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
@@ -8708,6 +9082,12 @@ static bool handle_rpc(worker_t *w,
     if (!flush_gpu_dirty_buffers(w, req->client_id)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "vkWaitForFences failed or timed out", out_cap);
       return false;
+    }
+    publish_all_pending_completions(w);
+    if (q->last_error != 0) {
+      int32_t err = q->last_error;
+      q->last_error = 0;
+      return send_err(w->sock_fd, err, "asynchronous command buffer execution failed", out_cap);
     }
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
@@ -8819,11 +9199,32 @@ static int run_selftest(void) {
   const char *zc_str = (w.buf_tier == KMTL_BUF_TIER_DMABUF)     ? "YES (dmabuf)"
                        : (w.buf_tier == KMTL_BUF_TIER_HOST_PTR) ? "YES (host_ptr)"
                                                                 : "NO (staging)";
-  printf("selftest: GPU=%s zero_copy=%s dma_coherent=%s timestamps=%s inflight_slots=%u\n",
+  printf("selftest: GPU=%s zero_copy=%s dma_coherent=%s timestamps=%s inflight_slots=%u pad=%llu\n",
          w.props.deviceName, zc_str,
          w.dma_coherent ? "YES" : "NO",
          w.has_timestamps ? "YES" : "NO",
-         KMTL_MAX_INFLIGHT_CMDS);
+         KMTL_MAX_INFLIGHT_CMDS,
+         (unsigned long long)w.buf_extra_pad);
+
+  if (w.buf_tier == KMTL_BUF_TIER_DMABUF) {
+    /* Verify exact page-multiple buffers (64 KiB and 1 MiB) stay 100% zero-copy udmabuf
+       even when shm_len == buf_len (exercises UDMABUF_CREATE_LIST guard tail on v3dv). */
+    const uint64_t test_lens[2] = {65536u, 1048576u};
+    for (size_t i = 0; i < 2; i++) {
+      VkBuffer tb = VK_NULL_HANDLE;
+      VkDeviceMemory tm = VK_NULL_HANDLE;
+      int tfd = -1;
+      if (!try_alloc_dmabuf_vk_buffer(&w, 0, test_lens[i], test_lens[i], &tb, &tm, &tfd, NULL)) {
+        fprintf(stderr, "selftest: exact-page zero-copy udmabuf failed for %llu B\n",
+                (unsigned long long)test_lens[i]);
+        return 1;
+      }
+      vkDestroyBuffer(w.device, tb, NULL);
+      vkFreeMemory(w.device, tm, NULL);
+      close(tfd);
+    }
+    printf("selftest: exact-page udmabuf zero-copy PASS (64 KiB, 1 MiB)\n");
+  }
 
   const char *msl =
       "#include <metal_stdlib>\n"
@@ -8911,6 +9312,35 @@ static int run_probe(void) {
   return found_compute ? 0 : 1;
 }
 
+static bool wait_for_rpc_or_retire(worker_t *w) {
+  while (w->slots_in_flight > 0) {
+    if (!poll_retire_completed(w)) return false;
+    if (w->slots_in_flight == 0) break;
+
+    struct pollfd pfd = {.fd = w->sock_fd, .events = POLLIN, .revents = 0};
+    uint64_t now = monotonic_ns();
+    uint64_t age_ns = (now >= w->last_submit_ns) ? (now - w->last_submit_ns) : 0;
+    struct timespec ts;
+    if (age_ns < 500000ULL) {
+      ts.tv_sec = 0;
+      ts.tv_nsec = 5000L; /* 5 us tight poll for lockless completion-page wakeup */
+    } else if (age_ns < 5000000ULL) {
+      ts.tv_sec = 0;
+      ts.tv_nsec = 25000L; /* 25 us */
+    } else if (age_ns < 25000000ULL) {
+      ts.tv_sec = 0;
+      ts.tv_nsec = 100000L; /* 100 us */
+    } else {
+      ts.tv_sec = 0;
+      ts.tv_nsec = 1000000L; /* 1 ms */
+    }
+    int pr = ppoll(&pfd, 1, &ts, NULL);
+    if (pr > 0) break;
+    if (pr < 0 && errno != EINTR) break;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
 #ifdef KIDO_HAVE_AIR2
@@ -8944,6 +9374,8 @@ int main(int argc, char **argv) {
   /* Ensure sock_fd and shm_fd are never inherited by glslangValidator or AIR sandbox children. */
   fcntl(sock_fd, F_SETFD, FD_CLOEXEC);
   fcntl(shm_fd, F_SETFD, FD_CLOEXEC);
+  /* Tighten timer slack so adaptive ppoll retires fences within microseconds. */
+  prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
 
   struct stat shm_st;
   if (fstat(shm_fd, &shm_st) != 0 || shm_st.st_size < 0 || (uint64_t)shm_st.st_size < shm_bytes) {
@@ -8983,6 +9415,7 @@ int main(int argc, char **argv) {
   }
 
   for (;;) {
+    if (w.slots_in_flight > 0 && !wait_for_rpc_or_retire(&w)) break;
     uint8_t frame_hdr[1 + sizeof(struct kmtl_req_hdr) + 8];
     if (!read_full(sock_fd, frame_hdr, sizeof(frame_hdr))) break;
     uint8_t frame_kind = frame_hdr[0];

@@ -49,7 +49,8 @@ use kvm_ioctls::{DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 use crate::affinity::pin_current_thread;
 #[cfg(target_os = "linux")]
 use crate::boot::{
-    read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICD_BASE, GICR_BASE, KERNEL_GPA,
+    read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE,
+    GICR_BASE, GICR_SIZE, KERNEL_GPA,
 };
 #[cfg(target_os = "linux")]
 use crate::irq::{SpiBackend, SpiMux};
@@ -89,7 +90,11 @@ const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 #[cfg(target_os = "linux")]
 const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: libc::c_ulong = 168;
 #[cfg(target_os = "linux")]
+const KVM_CAP_ARM_NISV_TO_USER: libc::c_ulong = 177;
+#[cfg(target_os = "linux")]
 const KVM_CAP_PRE_FAULT_MEMORY: libc::c_ulong = 236;
+#[cfg(target_os = "linux")]
+const KVM_EXIT_ARM_NISV: u32 = 28;
 #[cfg(target_os = "linux")]
 const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1 << 0;
 #[cfg(target_os = "linux")]
@@ -176,16 +181,20 @@ const fn arm64_sys_reg(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 
 }
 
 #[cfg(target_os = "linux")]
-const REG_X0: u64 = arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, regs));
+const fn arm64_x_reg(n: u8) -> u64 {
+    arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, regs) + (n as usize) * 8)
+}
+
 #[cfg(target_os = "linux")]
-const REG_X1: u64 =
-    arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, regs) + 8);
+const REG_X0: u64 = arm64_x_reg(0);
 #[cfg(target_os = "linux")]
-const REG_X2: u64 =
-    arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, regs) + 16);
+const REG_X1: u64 = arm64_x_reg(1);
 #[cfg(target_os = "linux")]
-const REG_X3: u64 =
-    arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, regs) + 24);
+const REG_X2: u64 = arm64_x_reg(2);
+#[cfg(target_os = "linux")]
+const REG_X3: u64 = arm64_x_reg(3);
+#[cfg(target_os = "linux")]
+const REG_SP: u64 = arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, sp));
 #[cfg(target_os = "linux")]
 const REG_PC: u64 = arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, pc));
 #[cfg(target_os = "linux")]
@@ -196,6 +205,14 @@ const REG_PSTATE: u64 =
 const SYSREG_MPIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 5);
 #[cfg(target_os = "linux")]
 const SYSREG_ID_AA64MMFR0_EL1: u64 = arm64_sys_reg(3, 0, 0, 7, 0);
+#[cfg(target_os = "linux")]
+const SYSREG_SCTLR_EL1: u64 = arm64_sys_reg(3, 0, 1, 0, 0);
+#[cfg(target_os = "linux")]
+const SYSREG_TTBR0_EL1: u64 = arm64_sys_reg(3, 0, 2, 0, 0);
+#[cfg(target_os = "linux")]
+const SYSREG_TTBR1_EL1: u64 = arm64_sys_reg(3, 0, 2, 0, 1);
+#[cfg(target_os = "linux")]
+const SYSREG_TCR_EL1: u64 = arm64_sys_reg(3, 0, 2, 0, 2);
 #[cfg(target_os = "linux")]
 const REG_TIMER_CNTVCT_EL0: u64 = arm64_sys_reg(3, 3, 14, 3, 2);
 #[cfg(target_os = "linux")]
@@ -742,6 +759,7 @@ pub struct SnapshotContext {
 #[cfg(target_os = "linux")]
 struct PauseState {
     paused: bool,
+    nisv_active: bool,
     parked: usize,
     capture_epoch: u64,
     captured: usize,
@@ -959,6 +977,24 @@ impl KvmVm {
             if unsafe { libc::ioctl(vm.as_raw_fd(), KVM_ENABLE_CAP, &enable) } == 0 {
                 manual_dirty_clear = true;
             }
+        }
+
+        // Route ARM64 ISV=0 (NISV) MMIO data aborts (e.g. -O2 post-index GIC stores) to userspace.
+        let nisv_cap = unsafe {
+            libc::ioctl(
+                vm.as_raw_fd(),
+                KVM_CHECK_EXTENSION,
+                KVM_CAP_ARM_NISV_TO_USER,
+            )
+        };
+        if nisv_cap > 0 {
+            let enable = KvmEnableCap {
+                cap: KVM_CAP_ARM_NISV_TO_USER as u32,
+                flags: 0,
+                args: [0; 4],
+                pad: [0u8; 64],
+            };
+            let _ = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_ENABLE_CAP, &enable) };
         }
 
         if let Some(ref m) = mem {
@@ -1282,15 +1318,16 @@ impl KvmVm {
         let _sock_cleanup = SockCleanup(snap_ctx.control_sock.clone());
 
         let num_vcpus = self.vcpus.len();
-        let gic = self.gic;
+        let gic = Arc::new(self.gic);
         let gic_version = self.gic_version;
-        let mpidrs = self.mpidrs;
+        let mpidrs: Arc<[u64]> = Arc::from(self.mpidrs);
         let ipa_bits = self.ipa_bits;
         let shutdown = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let pause_sync = Arc::new((
             Mutex::new(PauseState {
                 paused: false,
+                nisv_active: false,
                 parked: 0,
                 capture_epoch: 0,
                 captured: 0,
@@ -1321,6 +1358,9 @@ impl KvmVm {
         let mut handles = Vec::with_capacity(num_vcpus);
         for (cpu_idx, mut vcpu) in self.vcpus.into_iter().enumerate() {
             let t_mmio = Arc::clone(&mmio);
+            let t_mem = Arc::clone(&snap_ctx.mem);
+            let t_gic = Arc::clone(&gic);
+            let t_mpidrs = Arc::clone(&mpidrs);
             let t_shutdown = Arc::clone(&shutdown);
             let t_paused = Arc::clone(&paused);
             let t_pause_sync = Arc::clone(&pause_sync);
@@ -1423,6 +1463,36 @@ impl KvmVm {
                             Ok(VcpuExit::Intr) => {
                                 drain_pending_kick_sig();
                             }
+                            Ok(VcpuExit::Unsupported(KVM_EXIT_ARM_NISV)) => {
+                                let ctx = NisvRuntimeCtx {
+                                    cpu_idx,
+                                    my_tid,
+                                    gic: &t_gic,
+                                    gic_version,
+                                    mpidrs: &t_mpidrs,
+                                    mem: &t_mem,
+                                    mmio: &t_mmio,
+                                    shutdown: &t_shutdown,
+                                    paused: &t_paused,
+                                    pause_sync: &t_pause_sync,
+                                    tids: &t_tids,
+                                    alive: &t_alive,
+                                    last_capture_epoch: &mut last_capture_epoch,
+                                };
+                                if let Err(msg) = handle_arm_nisv_exit(&mut vcpu, ctx) {
+                                    let mut slot = t_first_err.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(format!("vcpu{cpu_idx} ARM NISV: {msg}"));
+                                    }
+                                    signal_shutdown(
+                                        &t_shutdown,
+                                        &t_tids,
+                                        wake_fd_thread.as_raw_fd(),
+                                        my_tid,
+                                    );
+                                    break;
+                                }
+                            }
                             Ok(other) => {
                                 let msg = format!("vcpu{cpu_idx} unexpected KVM exit: {other:?}");
                                 let mut slot = t_first_err.lock().unwrap();
@@ -1500,9 +1570,16 @@ impl KvmVm {
             if *is_paused {
                 return;
             }
-            paused.store(true, Ordering::Release);
             let (mu, cv) = &*pause_sync;
             let mut st = mu.lock().unwrap();
+            while st.nisv_active && !shutdown.load(Ordering::Acquire) {
+                let (g, _) = cv.wait_timeout(st, Duration::from_millis(5)).unwrap();
+                st = g;
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            paused.store(true, Ordering::Release);
             st.paused = true;
             while st.parked < *alive.0.lock().unwrap() && !shutdown.load(Ordering::Acquire) {
                 kick_all_vcpus(&tids, None);
@@ -2832,5 +2909,732 @@ fn signal_shutdown(
             (&val as *const u64).cast::<libc::c_void>(),
             std::mem::size_of::<u64>(),
         );
+    }
+}
+
+// ============================================================================
+// ARM64 NISV (ISV=0) MMIO Instruction Decoder & Stage-1 Page-Table Walker
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NisvKind {
+    Load { sign_extend_bits: Option<u8> },
+    Store,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NisvInsn {
+    pub kind: NisvKind,
+    pub width: u8,
+    pub rt: u8,
+    pub rt2: Option<u8>,
+    pub rn: u8,
+    pub writeback: Option<i64>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn decode_arm64_nisv_insn(insn: u32) -> Option<NisvInsn> {
+    let op29_27 = (insn >> 27) & 0x7;
+    let v_bit = (insn >> 26) & 0x1;
+    if v_bit != 0 {
+        return None;
+    }
+
+    // Class 1: Load/Store single register (post-index, pre-index, unscaled, unpriv, reg, unsigned)
+    if op29_27 == 0b111 {
+        let size = ((insn >> 30) & 0x3) as u8;
+        let width = 1u8 << size;
+        let op25_24 = (insn >> 24) & 0x3;
+        let opc = ((insn >> 22) & 0x3) as u8;
+        let kind = match (size, opc) {
+            (_, 0) => NisvKind::Store,
+            (_, 1) => NisvKind::Load {
+                sign_extend_bits: None,
+            },
+            (0..=2, 2) => NisvKind::Load {
+                sign_extend_bits: Some(64),
+            },
+            (0..=1, 3) => NisvKind::Load {
+                sign_extend_bits: Some(32),
+            },
+            _ => return None,
+        };
+        let rn = ((insn >> 5) & 0x1f) as u8;
+        let rt = (insn & 0x1f) as u8;
+        let writeback = match op25_24 {
+            0b00 => {
+                if ((insn >> 21) & 1) == 0 {
+                    let imm9_raw = ((insn >> 12) & 0x1ff) as i16;
+                    let imm9 = ((imm9_raw << 7) >> 7) as i64;
+                    match (insn >> 10) & 0x3 {
+                        0b01 | 0b11 => Some(imm9),
+                        0b00 | 0b10 => None,
+                        _ => unreachable!(),
+                    }
+                } else if ((insn >> 10) & 0x3) == 0b10 {
+                    None
+                } else {
+                    return None;
+                }
+            }
+            0b01 => None,
+            _ => return None,
+        };
+        return Some(NisvInsn {
+            kind,
+            width,
+            rt,
+            rt2: None,
+            rn,
+            writeback,
+        });
+    }
+
+    // Class 2: Load/Store register pair (LDP/STP/LDNP/STNP/LDPSW)
+    if op29_27 == 0b101 {
+        let opc = ((insn >> 30) & 0x3) as u8;
+        let l_bit = (insn >> 22) & 0x1;
+        let (width, kind) = match (opc, l_bit) {
+            (0b00, 0) => (4u8, NisvKind::Store),
+            (0b00, 1) => (
+                4u8,
+                NisvKind::Load {
+                    sign_extend_bits: None,
+                },
+            ),
+            (0b01, 1) => (
+                4u8,
+                NisvKind::Load {
+                    sign_extend_bits: Some(64),
+                },
+            ),
+            (0b10, 0) => (8u8, NisvKind::Store),
+            (0b10, 1) => (
+                8u8,
+                NisvKind::Load {
+                    sign_extend_bits: None,
+                },
+            ),
+            _ => return None,
+        };
+        let mode = (insn >> 23) & 0x7;
+        let writeback = match mode {
+            0b000 | 0b010 => None,
+            0b001 | 0b011 => {
+                let imm7_raw = ((insn >> 15) & 0x7f) as i8;
+                let imm7 = ((imm7_raw << 1) >> 1) as i64;
+                Some(imm7 * (width as i64))
+            }
+            _ => return None,
+        };
+        let rt2 = ((insn >> 10) & 0x1f) as u8;
+        let rn = ((insn >> 5) & 0x1f) as u8;
+        let rt = (insn & 0x1f) as u8;
+        return Some(NisvInsn {
+            kind,
+            width,
+            rt,
+            rt2: Some(rt2),
+            rn,
+            writeback,
+        });
+    }
+
+    None
+}
+
+#[allow(dead_code)]
+pub(crate) fn sign_extend_nisv(val: u64, width: u8, sign_extend_bits: Option<u8>) -> u64 {
+    let bits = (width as u32) * 8;
+    let masked = if bits >= 64 {
+        val
+    } else {
+        val & ((1u64 << bits) - 1)
+    };
+    match sign_extend_bits {
+        None => masked,
+        Some(64) => {
+            if bits >= 64 {
+                masked
+            } else {
+                let shift = 64 - bits;
+                ((masked << shift) as i64 >> shift) as u64
+            }
+        }
+        Some(32) => {
+            let shift = 32 - bits.min(32);
+            let s32 = ((masked as u32) << shift) as i32 >> shift;
+            (s32 as u32) as u64
+        }
+        _ => masked,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn translate_arm64_va<F>(
+    va: u64,
+    sctlr_el1: u64,
+    tcr_el1: u64,
+    ttbr0_el1: u64,
+    ttbr1_el1: u64,
+    mut read_u64: F,
+) -> Option<u64>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    if (sctlr_el1 & 1) == 0 {
+        return Some(va);
+    }
+
+    let is_upper = ((va >> 55) & 1) != 0;
+    let (ttbr, txsz, granule_shift) = if is_upper {
+        let t1sz = ((tcr_el1 >> 16) & 0x3f) as u32;
+        let tg1 = (tcr_el1 >> 30) & 0x3;
+        let gs = match tg1 {
+            1 => 14u32, // 16 KiB
+            2 => 12u32, // 4 KiB
+            3 => 16u32, // 64 KiB
+            _ => return None,
+        };
+        (ttbr1_el1, t1sz, gs)
+    } else {
+        let t0sz = (tcr_el1 & 0x3f) as u32;
+        let tg0 = (tcr_el1 >> 14) & 0x3;
+        let gs = match tg0 {
+            0 => 12u32, // 4 KiB
+            1 => 16u32, // 64 KiB
+            2 => 14u32, // 16 KiB
+            _ => return None,
+        };
+        (ttbr0_el1, t0sz, gs)
+    };
+
+    if !(16..=48).contains(&txsz) {
+        return None;
+    }
+    let ia_bits = 64 - txsz;
+    if ia_bits <= granule_shift {
+        return None;
+    }
+    let bits_per_level = granule_shift - 3;
+    let levels_needed = (ia_bits - granule_shift).div_ceil(bits_per_level);
+    if levels_needed == 0 || levels_needed > 4 {
+        return None;
+    }
+    let start_level = 4 - levels_needed;
+
+    const PA_MASK: u64 = 0x0000_ffff_ffff_ffff;
+    let page_mask = (1u64 << granule_shift) - 1;
+    let first_shift = granule_shift + (3 - start_level) * bits_per_level;
+    let top_bits = ia_bits.saturating_sub(first_shift);
+    let top_align = ((1u64 << top_bits) * 8).max(64);
+    let mut table_pa = (ttbr & PA_MASK) & !(top_align - 1);
+
+    for lvl in start_level..=3 {
+        let shift = granule_shift + (3 - lvl) * bits_per_level;
+        let idx_bits = if lvl == start_level {
+            top_bits
+        } else {
+            bits_per_level
+        };
+        let idx = (va >> shift) & ((1u64 << idx_bits) - 1);
+        let desc = read_u64(table_pa.checked_add(idx * 8)?)?;
+        let desc_type = desc & 0x3;
+        if lvl < 3 {
+            match desc_type {
+                0b01 => {
+                    let block_mask = (1u64 << shift) - 1;
+                    let out_pa = (desc & PA_MASK) & !block_mask;
+                    return Some(out_pa | (va & block_mask));
+                }
+                0b11 => {
+                    table_pa = (desc & PA_MASK) & !page_mask;
+                }
+                _ => return None,
+            }
+        } else {
+            if desc_type != 0b11 {
+                return None;
+            }
+            let out_pa = (desc & PA_MASK) & !page_mask;
+            return Some(out_pa | (va & page_mask));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+struct NisvRuntimeCtx<'a> {
+    cpu_idx: usize,
+    my_tid: usize,
+    gic: &'a DeviceFd,
+    gic_version: GicVersion,
+    mpidrs: &'a [u64],
+    mem: &'a GuestMemory,
+    mmio: &'a MmioBus,
+    shutdown: &'a AtomicBool,
+    paused: &'a AtomicBool,
+    pause_sync: &'a (Mutex<PauseState>, Condvar),
+    tids: &'a Mutex<Vec<usize>>,
+    alive: &'a (Mutex<usize>, Condvar),
+    last_capture_epoch: &'a mut u64,
+}
+
+#[cfg(target_os = "linux")]
+const GICR_FRAME_SIZE: u64 = 0x20000;
+#[cfg(target_os = "linux")]
+const GICD_IGROUPR_END: u32 = 0x0100;
+#[cfg(target_os = "linux")]
+const GICD_IROUTER_END: u32 = 0x8000;
+#[cfg(target_os = "linux")]
+const GICR_TYPER_OFF: u32 = 0x0008;
+
+#[cfg(target_os = "linux")]
+fn vgic_attr_with_quiesce<F>(
+    vcpu: &VcpuFd,
+    ctx: &mut NisvRuntimeCtx<'_>,
+    mut op: F,
+) -> Result<(), kvm_ioctls::Error>
+where
+    F: FnMut() -> Result<(), kvm_ioctls::Error>,
+{
+    match op() {
+        Err(e) if e.errno() == libc::EBUSY => {}
+        other => return other,
+    }
+
+    let (mu, cv) = ctx.pause_sync;
+    loop {
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return Err(kvm_ioctls::Error::new(libc::ECANCELED));
+        }
+        let mut st = mu.lock().unwrap();
+        if st.paused {
+            st.parked += 1;
+            cv.notify_all();
+            while st.paused && !ctx.shutdown.load(Ordering::Acquire) {
+                if st.capture_epoch != *ctx.last_capture_epoch {
+                    *ctx.last_capture_epoch = st.capture_epoch;
+                    drop(st);
+                    let cap = capture_vcpu_state(vcpu);
+                    st = mu.lock().unwrap();
+                    st.vcpu_snaps[ctx.cpu_idx] = Some(cap);
+                    st.captured += 1;
+                    cv.notify_all();
+                    continue;
+                }
+                st = cv.wait(st).unwrap();
+            }
+            st.parked = st.parked.saturating_sub(1);
+            cv.notify_all();
+            drop(st);
+            drain_pending_kick_sig();
+            match op() {
+                Err(e) if e.errno() == libc::EBUSY => continue,
+                other => return other,
+            }
+        }
+
+        st.paused = true;
+        st.nisv_active = true;
+        ctx.paused.store(true, Ordering::Release);
+        while !ctx.shutdown.load(Ordering::Acquire) {
+            let need_parked = (*ctx.alive.0.lock().unwrap()).saturating_sub(1);
+            if st.parked >= need_parked {
+                break;
+            }
+            kick_all_vcpus(ctx.tids, Some(ctx.my_tid));
+            let (g, _) = cv.wait_timeout(st, Duration::from_millis(2)).unwrap();
+            st = g;
+        }
+        drop(st);
+
+        let res = op();
+
+        let mut st = mu.lock().unwrap();
+        st.nisv_active = false;
+        st.paused = false;
+        ctx.paused.store(false, Ordering::Release);
+        cv.notify_all();
+        return res;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn vgic_nisv_mmio(
+    vcpu: &VcpuFd,
+    ctx: &mut NisvRuntimeCtx<'_>,
+    ipa: u64,
+    is_write: bool,
+    buf: &mut [u8],
+) -> Result<bool, String> {
+    let width = buf.len();
+    let (group, attr, is_64bit, reg_off) = if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&ipa) {
+        let off = (ipa - GICD_BASE) as u32;
+        let is_64 = ctx.gic_version == GicVersion::V3
+            && (GICD_IROUTER..GICD_IROUTER_END).contains(&off);
+        let aligned = if is_64 { off & !7 } else { off & !3 };
+        let attr = match ctx.gic_version {
+            GicVersion::V2 => {
+                ((ctx.cpu_idx as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (aligned as u64)
+            }
+            GicVersion::V3 => aligned as u64,
+        };
+        (KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, is_64, off)
+    } else if ctx.gic_version == GicVersion::V2
+        && (GICC_BASE..GICC_BASE + GICC_SIZE).contains(&ipa)
+    {
+        let off = (ipa - GICC_BASE) as u32;
+        let aligned = off & !3;
+        let attr = ((ctx.cpu_idx as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (aligned as u64);
+        (KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr, false, off)
+    } else if ctx.gic_version == GicVersion::V3
+        && (GICR_BASE..GICR_BASE + GICR_SIZE).contains(&ipa)
+    {
+        let rel = ipa - GICR_BASE;
+        let frame_idx = (rel / GICR_FRAME_SIZE) as usize;
+        let off = (rel % GICR_FRAME_SIZE) as u32;
+        let Some(&mpidr) = ctx.mpidrs.get(frame_idx) else {
+            return Ok(false);
+        };
+        let is_64 = matches!(off & !7, GICR_TYPER_OFF | GICR_PROPBASER | GICR_PENDBASER);
+        let aligned = if is_64 { off & !7 } else { off & !3 };
+        let attr = mpidr_to_vgic_v3_attr(mpidr) | (aligned as u64);
+        (KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, is_64, off)
+    } else {
+        return Ok(false);
+    };
+
+    let gic = ctx.gic;
+    if is_64bit {
+        let shift = ((reg_off & 7) as usize) * 8;
+        if is_write {
+            let mut val64 = if width == 8 && (reg_off & 7) == 0 {
+                u64::from_le_bytes(buf.try_into().unwrap())
+            } else {
+                let mut cur = 0u64;
+                vgic_attr_with_quiesce(vcpu, ctx, || {
+                    let mut da = kvm_device_attr {
+                        flags: 0,
+                        group,
+                        attr,
+                        addr: (&mut cur as *mut u64) as u64,
+                    };
+                    unsafe { gic.get_device_attr(&mut da) }
+                })
+                .map_err(|e| format!("vgic nisv read64 {ipa:#x}: {e}"))?;
+                let mask = if width >= 8 {
+                    u64::MAX
+                } else {
+                    ((1u64 << (width * 8)) - 1) << shift
+                };
+                let mut raw = [0u8; 8];
+                raw[..width].copy_from_slice(buf);
+                (cur & !mask) | ((u64::from_le_bytes(raw) << shift) & mask)
+            };
+            vgic_attr_with_quiesce(vcpu, ctx, || {
+                gic.set_device_attr(&kvm_device_attr {
+                    flags: 0,
+                    group,
+                    attr,
+                    addr: (&mut val64 as *mut u64) as u64,
+                })
+            })
+            .map_err(|e| format!("vgic nisv write64 {ipa:#x}: {e}"))?;
+        } else {
+            let mut val64 = 0u64;
+            vgic_attr_with_quiesce(vcpu, ctx, || {
+                let mut da = kvm_device_attr {
+                    flags: 0,
+                    group,
+                    attr,
+                    addr: (&mut val64 as *mut u64) as u64,
+                };
+                unsafe { gic.get_device_attr(&mut da) }
+            })
+            .map_err(|e| format!("vgic nisv read64 {ipa:#x}: {e}"))?;
+            let bytes = (val64 >> shift).to_le_bytes();
+            buf.copy_from_slice(&bytes[..width]);
+        }
+        return Ok(true);
+    }
+
+    let shift = ((reg_off & 3) as usize) * 8;
+    let is_v2_igroupr = ctx.gic_version == GicVersion::V2
+        && group == KVM_DEV_ARM_VGIC_GRP_DIST_REGS
+        && (GICD_IGROUPR..GICD_IGROUPR_END).contains(&reg_off);
+
+    if is_write {
+        let val32 = if width == 4 && (reg_off & 3) == 0 {
+            u32::from_le_bytes(buf.try_into().unwrap())
+        } else {
+            let mut cur = 0u32;
+            let r = vgic_attr_with_quiesce(vcpu, ctx, || {
+                let mut da = kvm_device_attr {
+                    flags: 0,
+                    group,
+                    attr,
+                    addr: (&mut cur as *mut u32) as u64,
+                };
+                unsafe { gic.get_device_attr(&mut da) }
+            });
+            if let Err(e) = r {
+                if is_v2_igroupr && matches!(e.errno(), libc::EINVAL | libc::ENXIO) {
+                    return Ok(true);
+                }
+                return Err(format!("vgic nisv rmw read32 {ipa:#x}: {e}"));
+            }
+            let mask = if width >= 4 {
+                u32::MAX
+            } else {
+                ((1u32 << (width * 8)) - 1) << shift
+            };
+            let mut raw = [0u8; 4];
+            raw[..width].copy_from_slice(buf);
+            (cur & !mask) | ((u32::from_le_bytes(raw) << shift) & mask)
+        };
+        let w = vgic_attr_with_quiesce(vcpu, ctx, || {
+            gic.set_device_attr(&kvm_device_attr {
+                flags: 0,
+                group,
+                attr,
+                addr: (&val32 as *const u32) as u64,
+            })
+        });
+        if let Err(e) = w {
+            if is_v2_igroupr && matches!(e.errno(), libc::EINVAL | libc::ENXIO) {
+                return Ok(true);
+            }
+            return Err(format!("vgic nisv write32 {ipa:#x}: {e}"));
+        }
+    } else {
+        let mut val32 = 0u32;
+        let r = vgic_attr_with_quiesce(vcpu, ctx, || {
+            let mut da = kvm_device_attr {
+                flags: 0,
+                group,
+                attr,
+                addr: (&mut val32 as *mut u32) as u64,
+            };
+            unsafe { gic.get_device_attr(&mut da) }
+        });
+        if let Err(e) = r {
+            if is_v2_igroupr && matches!(e.errno(), libc::EINVAL | libc::ENXIO) {
+                buf.fill(0);
+                return Ok(true);
+            }
+            return Err(format!("vgic nisv read32 {ipa:#x}: {e}"));
+        }
+        let bytes = (val32 >> shift).to_le_bytes();
+        buf.copy_from_slice(&bytes[..width]);
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn handle_arm_nisv_exit(vcpu: &mut VcpuFd, mut ctx: NisvRuntimeCtx<'_>) -> Result<(), String> {
+    let (esr_iss, fault_ipa) = unsafe {
+        let nisv = vcpu.get_kvm_run().__bindgen_anon_1.arm_nisv;
+        (nisv.esr_iss, nisv.fault_ipa)
+    };
+    let pc = get_reg_u64(vcpu, REG_PC).map_err(|e| format!("read PC: {e}"))?;
+    let sctlr = get_reg_u64(vcpu, SYSREG_SCTLR_EL1).map_err(|e| format!("read SCTLR_EL1: {e}"))?;
+    let tcr = get_reg_u64(vcpu, SYSREG_TCR_EL1).map_err(|e| format!("read TCR_EL1: {e}"))?;
+    let ttbr0 = get_reg_u64(vcpu, SYSREG_TTBR0_EL1).map_err(|e| format!("read TTBR0_EL1: {e}"))?;
+    let ttbr1 = get_reg_u64(vcpu, SYSREG_TTBR1_EL1).map_err(|e| format!("read TTBR1_EL1: {e}"))?;
+
+    let mem = ctx.mem;
+    let pc_gpa = translate_arm64_va(pc, sctlr, tcr, ttbr0, ttbr1, |pa| {
+        let mut b = [0u8; 8];
+        mem.read_slice(pa, &mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    })
+    .ok_or_else(|| {
+        format!("cannot translate faulting PC {pc:#x} (ipa={fault_ipa:#x}, esr_iss={esr_iss:#x})")
+    })?;
+
+    let mut insn_bytes = [0u8; 4];
+    mem.read_slice(pc_gpa, &mut insn_bytes)
+        .map_err(|e| format!("read insn at pc_gpa={pc_gpa:#x}: {e}"))?;
+    let insn = u32::from_le_bytes(insn_bytes);
+    let dec = decode_arm64_nisv_insn(insn).ok_or_else(|| {
+        format!(
+            "unsupported insn {insn:#010x} at PC={pc:#x} (ipa={fault_ipa:#x}, esr_iss={esr_iss:#x})"
+        )
+    })?;
+
+    let width = dec.width as usize;
+    let mut regs_to_op = [dec.rt, 0u8];
+    let n_ops = if let Some(rt2) = dec.rt2 {
+        regs_to_op[1] = rt2;
+        2usize
+    } else {
+        1usize
+    };
+
+    for (idx, &rt) in regs_to_op.iter().enumerate().take(n_ops) {
+        let ipa = fault_ipa
+            .checked_add((idx * width) as u64)
+            .ok_or_else(|| format!("NISV IPA overflow at {fault_ipa:#x}"))?;
+        let mut data = [0u8; 8];
+        match dec.kind {
+            NisvKind::Store => {
+                let val = if rt == 31 {
+                    0u64
+                } else {
+                    get_reg_u64(vcpu, arm64_x_reg(rt))
+                        .map_err(|e| format!("read x{rt}: {e}"))?
+                };
+                data.copy_from_slice(&val.to_le_bytes());
+                if !vgic_nisv_mmio(vcpu, &mut ctx, ipa, true, &mut data[..width])? {
+                    ctx.mmio.write(ipa, &data[..width]);
+                }
+            }
+            NisvKind::Load { sign_extend_bits } => {
+                if !vgic_nisv_mmio(vcpu, &mut ctx, ipa, false, &mut data[..width])? {
+                    ctx.mmio.read(ipa, &mut data[..width]);
+                }
+                if rt != 31 {
+                    let raw = u64::from_le_bytes(data);
+                    let extended = sign_extend_nisv(raw, dec.width, sign_extend_bits);
+                    set_reg_u64(vcpu, arm64_x_reg(rt), extended)
+                        .map_err(|e| format!("write x{rt}: {e}"))?;
+                }
+            }
+        }
+    }
+
+    if let Some(delta) = dec.writeback {
+        let rn_reg = if dec.rn == 31 {
+            REG_SP
+        } else {
+            arm64_x_reg(dec.rn)
+        };
+        let rn_val = get_reg_u64(vcpu, rn_reg).map_err(|e| format!("read rn x{}: {e}", dec.rn))?;
+        let next_rn = rn_val.wrapping_add(delta as u64);
+        set_reg_u64(vcpu, rn_reg, next_rn).map_err(|e| format!("write rn x{}: {e}", dec.rn))?;
+    }
+
+    set_reg_u64(vcpu, REG_PC, pc.wrapping_add(4)).map_err(|e| format!("advance PC: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod nisv_tests {
+    use super::*;
+
+    #[test]
+    fn decode_darwin_o2_gic_post_index_store() {
+        // Real hardware crash instruction from Darwin -O2 PDArmGICController::initGIC:
+        // str w10, [x8], #4  -> 0xb800450a
+        let dec = decode_arm64_nisv_insn(0xb800_450a).expect("decode str w10, [x8], #4");
+        assert_eq!(
+            dec,
+            NisvInsn {
+                kind: NisvKind::Store,
+                width: 4,
+                rt: 10,
+                rt2: None,
+                rn: 8,
+                writeback: Some(4),
+            }
+        );
+
+        // Pre-index negative store: str x3, [x9, #-8]! -> 0xf81f8d23
+        let pre = decode_arm64_nisv_insn(0xf81f_8d23).expect("decode str x3, [x9, #-8]!");
+        assert_eq!(pre.kind, NisvKind::Store);
+        assert_eq!(pre.width, 8);
+        assert_eq!(pre.rt, 3);
+        assert_eq!(pre.rn, 9);
+        assert_eq!(pre.writeback, Some(-8));
+
+        // Post-index byte load: ldrb w1, [x2], #1 -> 0x38401441
+        let ldrb = decode_arm64_nisv_insn(0x3840_1441).expect("decode ldrb w1, [x2], #1");
+        assert_eq!(
+            ldrb,
+            NisvInsn {
+                kind: NisvKind::Load {
+                    sign_extend_bits: None
+                },
+                width: 1,
+                rt: 1,
+                rt2: None,
+                rn: 2,
+                writeback: Some(1),
+            }
+        );
+
+        // Post-index signed halfword load into 64-bit reg: ldrsh x4, [x5], #2 -> 0x788024a4
+        let ldrsh = decode_arm64_nisv_insn(0x7880_24a4).expect("decode ldrsh x4, [x5], #2");
+        assert_eq!(
+            ldrsh.kind,
+            NisvKind::Load {
+                sign_extend_bits: Some(64)
+            }
+        );
+        assert_eq!(ldrsh.width, 2);
+        assert_eq!(ldrsh.writeback, Some(2));
+        assert_eq!(sign_extend_nisv(0xfffe, 2, Some(64)), (-2i64) as u64);
+        assert_eq!(sign_extend_nisv(0xfffe, 2, Some(32)), 0xffff_fffe);
+
+        // Post-index store pair: stp w0, w1, [x2], #8 -> 0x28810440
+        let stp = decode_arm64_nisv_insn(0x2881_0440).expect("decode stp w0, w1, [x2], #8");
+        assert_eq!(stp.kind, NisvKind::Store);
+        assert_eq!(stp.width, 4);
+        assert_eq!(stp.rt, 0);
+        assert_eq!(stp.rt2, Some(1));
+        assert_eq!(stp.rn, 2);
+        assert_eq!(stp.writeback, Some(8));
+    }
+
+    #[test]
+    fn translate_va_16k_darwin_ttbr1_and_4k_ttbr0() {
+        // MMU disabled returns identity VA
+        assert_eq!(translate_arm64_va(0x4020_0000, 0, 0, 0, 0, |_| None), Some(0x4020_0000));
+
+        // 16 KiB granule, T1SZ=17 (47-bit VA, Darwin kernel TTBR1_EL1):
+        // start_level=1 (bits 46..36), L2 (bits 35..25), L3 (bits 24..14), off (bits 13..0)
+        let va: u64 = 0xffff_fe00_060f_4c78;
+        let t1sz: u64 = 17;
+        let tg1_16k: u64 = 1;
+        let tcr = (t1sz << 16) | (tg1_16k << 30);
+        let l1_pa: u64 = 0x4100_0000;
+        let l2_pa: u64 = 0x4100_4000;
+        let l3_pa: u64 = 0x4100_8000;
+        let page_pa: u64 = 0x4200_4000;
+
+        let l1_idx = (va >> 36) & 0x7ff;
+        let l2_idx = (va >> 25) & 0x7ff;
+        let l3_idx = (va >> 14) & 0x7ff;
+
+        let pa = translate_arm64_va(va, 1, tcr, 0, l1_pa, |addr| {
+            if addr == l1_pa + l1_idx * 8 {
+                Some(l2_pa | 0x3)
+            } else if addr == l2_pa + l2_idx * 8 {
+                Some(l3_pa | 0x3)
+            } else if addr == l3_pa + l3_idx * 8 {
+                Some(page_pa | 0x3)
+            } else {
+                None
+            }
+        });
+        assert_eq!(pa, Some(page_pa | (va & 0x3fff)));
+
+        // 4 KiB granule, T0SZ=25 (39-bit VA), 2 MiB L2 block descriptor
+        let va4k: u64 = 0x0000_0000_4030_1234;
+        let tcr4k = 25u64; // TG0=0 (4K), T0SZ=25 -> L1(38..30), L2(29..21)
+        let l1_4k: u64 = 0x5000_0000;
+        let l2_4k: u64 = 0x5000_1000;
+        let blk_pa: u64 = 0x6020_0000;
+        let pa4k = translate_arm64_va(va4k, 1, tcr4k, l1_4k, 0, |addr| {
+            if addr == l1_4k + ((va4k >> 30) & 0x1ff) * 8 {
+                Some(l2_4k | 0x3)
+            } else if addr == l2_4k + ((va4k >> 21) & 0x1ff) * 8 {
+                Some(blk_pa | 0x1)
+            } else {
+                None
+            }
+        });
+        assert_eq!(pa4k, Some(blk_pa | (va4k & ((1u64 << 21) - 1))));
     }
 }
