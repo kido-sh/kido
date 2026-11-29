@@ -20,11 +20,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
-
 	"github.com/kido-sh/kido/internal/engine"
 	"github.com/kido-sh/kido/internal/imageref"
 	"github.com/kido-sh/kido/internal/registry"
+	"github.com/kido-sh/kido/internal/zstd"
 )
 
 // An image archive (kido save, kido load) is an OCI image layout in a tar stream. Each image is

@@ -40,6 +40,8 @@ pub const PCIE_MMIO32_SIZE: u64 = 0x2eff_0000;
 
 pub const PCIE_MMIO64_BASE: u64 = 0x80_0000_0000;
 pub const PCIE_MMIO64_SIZE: u64 = 0x40_0000_0000;
+pub const PCIE_MMIO64_FULL: u64 = 0x80_0000_0000;
+pub const PCIE_MMIO64_COMPAT_END: u64 = 0x100_0000_0000;
 
 pub const PCIE_ECAM_HIGH_BASE: u64 = 0x40_1000_0000;
 pub const PCIE_ECAM_HIGH_SIZE: u64 = 0x1000_0000;
@@ -82,10 +84,16 @@ pub fn decode_pa_bits(id_aa64mmfr0_el1: u64) -> u32 {
     PA_BITS.get(idx).copied().unwrap_or(52)
 }
 
+// Apple IOPCIFamily caps single PCI BARs at MAX_BAR_SIZE (64 GiB) and older
+// Darwin kernels fall back to a 512 GiB prefetchable window at
+// 0x80_0000_0000..0x100_0000_0000 when FDT ranges are not forwarded.
+// Keep default BAR4 sizes <= 64 GiB and inside [0x80_0000_0000, 0x100_0000_0000)
+// so both existing and updated Darwin kernels assign BAR4 cleanly.
+pub const GPU_BAR_MAX_DARWIN: u64 = 64u64 << 30;
 pub const GPU_BAR_40B: u64 = 2u64 << 30;
-pub const GPU_BAR_42B: u64 = 1u64 << 40;
-pub const GPU_BAR_44B: u64 = 2u64 << 40;
-pub const GPU_BAR_48B: u64 = 4u64 << 40;
+pub const GPU_BAR_42B: u64 = 16u64 << 30;
+pub const GPU_BAR_44B: u64 = 32u64 << 30;
+pub const GPU_BAR_48B: u64 = 64u64 << 30;
 
 pub fn default_gpu_bar_size_for_pa_bits(pa_bits: u32) -> u64 {
     if pa_bits < 40 {
@@ -120,29 +128,17 @@ pub fn ecam_layout_for_pa_bits(pa_bits: u32) -> EcamLayout {
             mmio64_base: PCIE_MMIO64_BASE,
             mmio64_size: PCIE_MMIO64_SIZE,
         }
-    } else if pa_bits < 44 {
-        EcamLayout {
-            base: PCIE_ECAM_HIGH_BASE,
-            size: PCIE_ECAM_HIGH_SIZE,
-            max_bus: 255,
-            mmio64_base: 1u64 << 40, // 1 TiB..3 TiB (within 4 TiB 42-bit IPA)
-            mmio64_size: 2u64 << 40,
-        }
-    } else if pa_bits < 48 {
-        EcamLayout {
-            base: PCIE_ECAM_HIGH_BASE,
-            size: PCIE_ECAM_HIGH_SIZE,
-            max_bus: 255,
-            mmio64_base: 2u64 << 40, // 2 TiB..6 TiB (within 16 TiB 44-bit IPA)
-            mmio64_size: 4u64 << 40,
-        }
     } else {
+        // 42/44/48-bit IPA: place the 64-bit prefetchable window at
+        // 0x80_0000_0000..0x100_0000_0000 (512 GiB) so both legacy Darwin
+        // kernels (PDArmPCI fallback window) and FDT-ranges-aware kernels
+        // map VirtioMetal BAR4 with zero bar4=0x0 overflow.
         EcamLayout {
             base: PCIE_ECAM_HIGH_BASE,
             size: PCIE_ECAM_HIGH_SIZE,
             max_bus: 255,
-            mmio64_base: 4u64 << 40, // 4 TiB..12 TiB (within 256 TiB 48-bit IPA)
-            mmio64_size: 8u64 << 40,
+            mmio64_base: PCIE_MMIO64_BASE,
+            mmio64_size: PCIE_MMIO64_FULL,
         }
     }
 }
@@ -843,42 +839,93 @@ mod tests {
         assert_eq!(default_gpu_bar_size_for_pa_bits(40), GPU_BAR_40B);
         assert_eq!(default_gpu_bar_size_for_pa_bits(40), 2u64 << 30);
         assert_eq!(default_gpu_bar_size_for_pa_bits(42), GPU_BAR_42B);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(42), 16u64 << 30);
         assert_eq!(default_gpu_bar_size_for_pa_bits(44), GPU_BAR_44B);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(44), 32u64 << 30);
         assert_eq!(default_gpu_bar_size_for_pa_bits(48), GPU_BAR_48B);
+        assert_eq!(default_gpu_bar_size_for_pa_bits(48), 64u64 << 30);
+
+        for pa_bits in [40u32, 42, 44, 48] {
+            let e = ecam_layout_for_pa_bits(pa_bits);
+            let bar = default_gpu_bar_size_for_pa_bits(pa_bits);
+            let ipa_limit = 1u64 << pa_bits;
+
+            assert!(bar.is_power_of_two(), "{pa_bits}-bit BAR4 must be power of two");
+            assert!(
+                bar <= GPU_BAR_MAX_DARWIN,
+                "{pa_bits}-bit BAR4 {bar:#x} exceeds Darwin IOPCIFamily 64 GiB cap"
+            );
+            assert!(bar <= e.mmio64_size, "{pa_bits}-bit BAR4 exceeds mmio64 window");
+            assert_eq!(e.mmio64_base, PCIE_MMIO64_BASE);
+            assert_eq!(
+                e.mmio64_base % bar,
+                0,
+                "{pa_bits}-bit mmio64_base must be aligned to BAR4 size"
+            );
+            let win_end = e.mmio64_base.checked_add(e.mmio64_size).unwrap();
+            let bar_end = e.mmio64_base.checked_add(bar).unwrap();
+            assert!(
+                win_end <= PCIE_MMIO64_COMPAT_END,
+                "{pa_bits}-bit mmio64 window end {win_end:#x} exceeds 0x100_0000_0000 compat ceiling"
+            );
+            assert!(
+                bar_end <= PCIE_MMIO64_COMPAT_END,
+                "{pa_bits}-bit BAR4 end {bar_end:#x} exceeds 0x100_0000_0000 compat ceiling"
+            );
+            assert!(
+                win_end <= ipa_limit,
+                "{pa_bits}-bit mmio64 window end {win_end:#x} exceeds IPA limit {ipa_limit:#x}"
+            );
+
+            let dtb = build_fdt(&FdtConfig {
+                ram_base: RAM_BASE,
+                ram_size: 512 * 1024 * 1024,
+                cpu_mpidrs: &[0x8000_0000],
+                gic_version: GicVersion::V3,
+                ecam: e,
+                boot_args: "serial=3",
+                initrd_start: 0x4040_0000,
+                initrd_end: 0x4050_0000,
+                rng_seed: [0x22; 32],
+            })
+            .unwrap();
+            let props = collect_fdt_paths_and_props(&dtb);
+            let ranges = props
+                .iter()
+                .find(|(p, n, _)| p == "/pcie@10000000" && n == "ranges")
+                .unwrap()
+                .2
+                .clone();
+            assert_eq!(ranges.len(), 56);
+            assert_eq!(be32(&ranges, 28), 0x4300_0000);
+            assert_eq!(
+                u64::from_be_bytes(ranges[32..40].try_into().unwrap()),
+                e.mmio64_base
+            );
+            assert_eq!(
+                u64::from_be_bytes(ranges[40..48].try_into().unwrap()),
+                e.mmio64_base
+            );
+            assert_eq!(
+                u64::from_be_bytes(ranges[48..56].try_into().unwrap()),
+                e.mmio64_size
+            );
+        }
 
         let e40 = ecam_layout_for_pa_bits(40);
         assert_eq!(e40.mmio64_base, 0x80_0000_0000);
         assert_eq!(e40.mmio64_size, 256u64 << 30);
 
         let e42 = ecam_layout_for_pa_bits(42);
-        assert_eq!(e42.mmio64_base, 1u64 << 40);
-        assert_eq!(e42.mmio64_size, 2u64 << 40);
+        assert_eq!(e42.mmio64_base, 0x80_0000_0000);
+        assert_eq!(e42.mmio64_size, 512u64 << 30);
+
+        let e44 = ecam_layout_for_pa_bits(44);
+        assert_eq!(e44.mmio64_base, 0x80_0000_0000);
+        assert_eq!(e44.mmio64_size, 512u64 << 30);
 
         let e48 = ecam_layout_for_pa_bits(48);
-        assert_eq!(e48.mmio64_base, 4u64 << 40);
-        assert_eq!(e48.mmio64_size, 8u64 << 40);
-
-        let dtb48 = build_fdt(&FdtConfig {
-            ram_base: RAM_BASE,
-            ram_size: 512 * 1024 * 1024,
-            cpu_mpidrs: &[0x8000_0000],
-            gic_version: GicVersion::V3,
-            ecam: e48,
-            boot_args: "serial=3",
-            initrd_start: 0x4040_0000,
-            initrd_end: 0x4050_0000,
-            rng_seed: [0x22; 32],
-        })
-        .unwrap();
-        let props = collect_fdt_paths_and_props(&dtb48);
-        let ranges = props
-            .iter()
-            .find(|(p, n, _)| p == "/pcie@10000000" && n == "ranges")
-            .unwrap()
-            .2
-            .clone();
-        assert_eq!(ranges.len(), 56);
-        assert_eq!(u64::from_be_bytes(ranges[32..40].try_into().unwrap()), 4u64 << 40);
-        assert_eq!(u64::from_be_bytes(ranges[48..56].try_into().unwrap()), 8u64 << 40);
+        assert_eq!(e48.mmio64_base, 0x80_0000_0000);
+        assert_eq!(e48.mmio64_size, 512u64 << 30);
     }
 }

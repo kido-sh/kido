@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
 
 	"github.com/kido-sh/kido/internal/imageref"
+	"github.com/kido-sh/kido/internal/zstd"
 )
 
 func allocated(t *testing.T, path string) int64 {

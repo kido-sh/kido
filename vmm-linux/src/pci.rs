@@ -871,6 +871,78 @@ mod tests {
     }
 
     #[test]
+    fn ipa_40_42_44_48_bar4_maps_cleanly_within_compat_window() {
+        use crate::boot::{
+            default_gpu_bar_size_for_pa_bits, ecam_layout_for_pa_bits, GPU_BAR_MAX_DARWIN,
+            PCIE_MMIO64_BASE, PCIE_MMIO64_COMPAT_END,
+        };
+
+        struct RecordingMapper(Mutex<Option<u64>>);
+        impl ShmRegionMapper for RecordingMapper {
+            fn map(&self, gpa: u64) -> Result<(), String> {
+                *self.0.lock().unwrap() = Some(gpa);
+                Ok(())
+            }
+            fn unmap(&self) {
+                *self.0.lock().unwrap() = None;
+            }
+        }
+
+        for pa_bits in [40u32, 42, 44, 48] {
+            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            let bar_size = default_gpu_bar_size_for_pa_bits(pa_bits);
+            assert!(bar_size > 0 && bar_size <= GPU_BAR_MAX_DARWIN);
+
+            let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+            let mux = SpiMux::new(MockSpiBackend::new());
+            let vpci = Arc::new(VirtioPciDevice::new(Box::new(DummyVirtio), mem, mux.line(7, 3)));
+            let mapper = Arc::new(RecordingMapper(Mutex::new(None)));
+            let shm_cfg = ShmBarConfig::new_in_window(
+                bar_size,
+                ecam.mmio64_base,
+                ecam.mmio64_size,
+                mapper.clone(),
+            )
+            .unwrap();
+
+            let mut bus = PciBus::new();
+            bus.add_virtio_device_with_shm(3, vpci, Some(shm_cfg)).unwrap();
+
+            // Probe 64-bit BAR4 size mask (matches Darwin IOPCIFamily BAR sizing)
+            bus.ecam_write(ecam_off(3, 0x20), &0xffff_ffffu32.to_le_bytes());
+            bus.ecam_write(ecam_off(3, 0x24), &0xffff_ffffu32.to_le_bytes());
+            let mut lo = [0u8; 4];
+            let mut hi = [0u8; 4];
+            bus.ecam_read(ecam_off(3, 0x20), &mut lo);
+            bus.ecam_read(ecam_off(3, 0x24), &mut hi);
+            let raw_lo = u32::from_le_bytes(lo);
+            let raw_hi = u32::from_le_bytes(hi);
+            assert_eq!(raw_lo & 0x0f, PCI_BAR_MEM64_PREFETCH);
+            let mask64 = ((raw_hi as u64) << 32) | ((raw_lo & !0x0f) as u64);
+            let probed_size = mask64.wrapping_neg();
+            assert_eq!(probed_size, bar_size);
+
+            // Program BAR4 at PCIE_MMIO64_BASE and verify it never overflows 0x100_0000_0000
+            let gpa = ecam.mmio64_base;
+            assert_eq!(gpa, PCIE_MMIO64_BASE);
+            assert_eq!(gpa % bar_size, 0);
+            assert!(gpa + bar_size <= PCIE_MMIO64_COMPAT_END);
+            bus.ecam_write(ecam_off(3, 0x20), &(gpa as u32).to_le_bytes());
+            bus.ecam_write(ecam_off(3, 0x24), &((gpa >> 32) as u32).to_le_bytes());
+            bus.ecam_write(ecam_off(3, 0x04), &PCI_COMMAND_MEMORY.to_le_bytes());
+            assert_eq!(*mapper.0.lock().unwrap(), Some(gpa));
+
+            // Writing an address >= 0x100_0000_0000 (outside compat window) must not map
+            let oob = PCIE_MMIO64_COMPAT_END;
+            bus.ecam_write(ecam_off(3, 0x04), &0u16.to_le_bytes());
+            bus.ecam_write(ecam_off(3, 0x20), &(oob as u32).to_le_bytes());
+            bus.ecam_write(ecam_off(3, 0x24), &((oob >> 32) as u32).to_le_bytes());
+            bus.ecam_write(ecam_off(3, 0x04), &PCI_COMMAND_MEMORY.to_le_bytes());
+            assert_eq!(*mapper.0.lock().unwrap(), None);
+        }
+    }
+
+    #[test]
     fn metal_shm_slot_allows_active_snapshot_while_unknown_active_shm_rejects() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use crate::virtio::queue::VirtQueue;

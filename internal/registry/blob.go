@@ -13,8 +13,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/term"
+
+	"github.com/kido-sh/kido/internal/zstd"
 )
 
 const (

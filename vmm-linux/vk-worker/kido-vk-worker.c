@@ -73,6 +73,8 @@ extern char **environ;
 #define KMTL_COMPILE_TIMEOUT_MS 15000
 #define KMTL_PTR_TAG_BYTES 0x80000000u
 #define PCI_VID_BROADCOM 0x14e4u
+#define PCI_VID_APPLE 0x106bu
+#define KMTL_DESKTOP_VRAM_BYTES (4ULL << 30)
 #define VK_POOL_SSBO_CAP 8192u
 #define VK_POOL_UBO_CAP 1024u
 #define VK_POOL_TEX_CAP 4096u
@@ -477,6 +479,7 @@ typedef struct {
   double timestamp_period_ns;
   uint64_t timestamp_mask;
   kmtl_buf_tier_t buf_tier;
+  VkMemoryPropertyFlags last_import_mem_flags;
   bool dma_coherent;
   bool vmm_dma_coherent;
   bool has_fp16;
@@ -719,6 +722,54 @@ static int find_memory_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t
     }
   }
   return -1;
+}
+
+static uint64_t vk_device_local_bytes(const VkPhysicalDeviceMemoryProperties *mp) {
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < mp->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
+    if (mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+      if (mp->memoryHeaps[i].size > UINT64_MAX - total) return UINT64_MAX;
+      total += mp->memoryHeaps[i].size;
+    }
+  }
+  return total;
+}
+
+static bool vk_is_small_gpu(const VkPhysicalDeviceProperties *p,
+                            const VkPhysicalDeviceMemoryProperties *mp) {
+  if (p->vendorID == PCI_VID_BROADCOM) return true;
+  if (p->limits.maxComputeWorkGroupInvocations > 256u) return false;
+  if (p->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return false;
+  if (p->vendorID == PCI_VID_APPLE) return false;
+  if (p->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+      vk_device_local_bytes(mp) >= KMTL_DESKTOP_VRAM_BYTES) {
+    return false;
+  }
+  return true;
+}
+
+typedef enum {
+  FW_DMA_COH_UNKNOWN = 0,
+  FW_DMA_COH_NO = 1,
+  FW_DMA_COH_YES = 2,
+} fw_dma_coh_t;
+
+static bool vk_should_probe_dma_coherency(fw_dma_coh_t fw_coh,
+                                          VkMemoryPropertyFlags import_flags,
+                                          const char *env_override,
+                                          bool is_arm64) {
+  if (env_override && strcmp(env_override, "0") == 0) return false;
+  if (env_override && strcmp(env_override, "1") == 0) return true;
+  if (!is_arm64) return true;
+  if (fw_coh == FW_DMA_COH_NO) return false;
+  if (fw_coh == FW_DMA_COH_YES) return true;
+  /* DT omitted both dma-coherent and dma-noncoherent (e.g. Apple Silicon UMA):
+     allow empirical L1-hot hardware coherency verification when Vulkan reports
+     cache-coherent UMA memory (HOST_COHERENT | HOST_CACHED). Non-coherent GPUs
+     like Broadcom V3D (0x7, no HOST_CACHED) stay safely on PoC cache sync. */
+  const VkMemoryPropertyFlags uma_coh_bits =
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  return (import_flags & uma_coh_bits) == uma_coh_bits;
 }
 
 static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
@@ -1454,10 +1505,9 @@ static bool vk_init(worker_t *w) {
     return false;
   }
 
-  /* Broadcom V3DV (vendorID 0x14e4) and small-workgroup GPUs hit per-CB memory or
-     DRM job-timeout limits earlier than desktop/mid-range GPUs; split chunks more tightly. */
-  bool small_gpu = (w->props.vendorID == PCI_VID_BROADCOM) ||
-                   (w->props.limits.maxComputeWorkGroupInvocations <= 256u);
+  /* Broadcom V3DV (vendorID 0x14e4) and tiny mobile/SBC GPUs hit per-CB memory or
+     DRM job-timeout limits earlier than desktop/integrated-class GPUs; split chunks tightly. */
+  bool small_gpu = vk_is_small_gpu(&w->props, &w->mem_props);
   w->max_chunk_dispatches = small_gpu ? KMTL_CHUNK_MAX_DISPATCHES_SMALL : KMTL_CHUNK_MAX_DISPATCHES;
   w->max_chunk_workgroups = small_gpu ? KMTL_CHUNK_MAX_WORKGROUPS_SMALL : KMTL_CHUNK_MAX_WORKGROUPS;
 
@@ -1465,12 +1515,12 @@ static bool vk_init(worker_t *w) {
                           : (w->buf_tier == KMTL_BUF_TIER_HOST_PTR) ? "host_ptr"
                                                                     : "staging";
   fprintf(stderr,
-          "kido-vk-worker: GPU=%s (graphics=%d subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d tier=%s dma_coherent=%d vmm_coherent=%d timestamps=%d slots=%u pad=%llu)\n",
+          "kido-vk-worker: GPU=%s (graphics=%d subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d tier=%s dma_coherent=%d vmm_coherent=%d small_gpu=%d timestamps=%d slots=%u pad=%llu)\n",
           w->props.deviceName, w->has_graphics ? 1 : 0, w->subgroup_size, w->has_fp16 ? 1 : 0,
           w->has_bf16 ? 1 : 0, w->has_coop_matrix_fp16_8x8 ? 1 : 0,
           w->has_coop_matrix_fp32_8x8 ? 1 : 0, tier_name, w->dma_coherent ? 1 : 0,
-          w->vmm_dma_coherent ? 1 : 0, w->has_timestamps ? 1 : 0, KMTL_MAX_INFLIGHT_CMDS,
-          (unsigned long long)w->buf_extra_pad);
+          w->vmm_dma_coherent ? 1 : 0, small_gpu ? 1 : 0, w->has_timestamps ? 1 : 0,
+          KMTL_MAX_INFLIGHT_CMDS, (unsigned long long)w->buf_extra_pad);
   return true;
 }
 
@@ -2204,6 +2254,7 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
 #if !defined(__aarch64__)
   dmabuf_sync(dfd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
 #endif
+  w->last_import_mem_flags = w->mem_props.memoryTypes[mtype].propertyFlags;
   *out_buf = buf;
   *out_mem = mem;
   *out_dmabuf_fd = dfd;
@@ -2303,6 +2354,7 @@ static bool try_alloc_host_ptr_vk_buffer(worker_t *w,
     vkDestroyBuffer(w->device, buf, NULL);
     return false;
   }
+  w->last_import_mem_flags = w->mem_props.memoryTypes[mtype].propertyFlags;
   *out_buf = buf;
   *out_mem = mem;
   return true;
@@ -2314,12 +2366,12 @@ static bool path_exists(const char *p) {
   return stat(p, &st) == 0;
 }
 
-static bool check_of_node_dma_coherent(const char *dev_path, bool *out_found_of_node) {
+static fw_dma_coh_t check_of_node_dma_coherent(const char *dev_path, bool *out_found_of_node) {
   *out_found_of_node = false;
   char sys_cur[PATH_MAX];
   char of_link[PATH_MAX];
   char cur[PATH_MAX];
-  if (!realpath(dev_path, sys_cur)) return false;
+  if (!realpath(dev_path, sys_cur)) return FW_DMA_COH_UNKNOWN;
 
   /* Check device of_node directly, then walk up parent sysfs devices (e.g. PCIe host bridge). */
   bool resolved_of = false;
@@ -2334,26 +2386,26 @@ static bool check_of_node_dma_coherent(const char *dev_path, bool *out_found_of_
     if (!slash || slash == sys_cur) break;
     *slash = '\0';
   }
-  if (!resolved_of) return false;
+  if (!resolved_of) return FW_DMA_COH_UNKNOWN;
 
   *out_found_of_node = true;
   for (int depth = 0; depth < 16; depth++) {
     char prop[PATH_MAX];
     if (snprintf(prop, sizeof(prop), "%s/dma-noncoherent", cur) < (int)sizeof(prop) && path_exists(prop)) {
-      return false;
+      return FW_DMA_COH_NO;
     }
     if (snprintf(prop, sizeof(prop), "%s/dma-coherent", cur) < (int)sizeof(prop) && path_exists(prop)) {
-      return true;
+      return FW_DMA_COH_YES;
     }
     if (strcmp(cur, "/sys/firmware/devicetree/base") == 0 || strcmp(cur, "/") == 0) break;
     char *slash = strrchr(cur, '/');
     if (!slash || slash == cur) break;
     *slash = '\0';
   }
-  return false;
+  return FW_DMA_COH_UNKNOWN;
 }
 
-static bool detect_fw_dma_coherent(const worker_t *w) {
+static fw_dma_coh_t detect_fw_dma_coherent(const worker_t *w) {
   char dev_path[PATH_MAX];
   dev_path[0] = '\0';
   if (w->has_pci_bus_info) {
@@ -2368,15 +2420,15 @@ static bool detect_fw_dma_coherent(const worker_t *w) {
   }
   if (dev_path[0] != '\0') {
     bool found_of = false;
-    bool dt_coh = check_of_node_dma_coherent(dev_path, &found_of);
+    fw_dma_coh_t dt_coh = check_of_node_dma_coherent(dev_path, &found_of);
     if (found_of) return dt_coh;
   }
   /* ARM64 ACPI server/workstation without DT (e.g. Grace Blackwell/Hopper, Graviton, Ampere):
      candidate for empirical L1-hot hardware coherency verification below. */
   if (!path_exists("/sys/firmware/devicetree/base") && path_exists("/sys/firmware/acpi")) {
-    return true;
+    return FW_DMA_COH_YES;
   }
-  return false;
+  return FW_DMA_COH_UNKNOWN;
 }
 #endif
 
@@ -2384,6 +2436,7 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   w->buf_tier = KMTL_BUF_TIER_STAGING;
   w->dma_coherent = false;
   w->vmm_dma_coherent = true;
+  w->last_import_mem_flags = 0;
   if (!w->shm_base || w->shm_size < 65536u) return true;
 
   const uint64_t probe_bytes = 65536u;
@@ -2419,17 +2472,13 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   }
 
   const char *env = getenv("KIDO_VK_DMA_COHERENT");
-  if (env && strcmp(env, "0") == 0) {
-    goto cleanup;
-  }
-
-  bool fw_coh = false;
+  fw_dma_coh_t fw_coh = FW_DMA_COH_YES;
+  bool is_arm64 = false;
 #if defined(__aarch64__)
   fw_coh = detect_fw_dma_coherent(w);
-#else
-  fw_coh = true;
+  is_arm64 = true;
 #endif
-  if (!fw_coh && !(env && strcmp(env, "1") == 0)) {
+  if (!vk_should_probe_dma_coherency(fw_coh, w->last_import_mem_flags, env, is_arm64)) {
     goto cleanup;
   }
 
@@ -9380,7 +9429,63 @@ static uint8_t *mmap_aligned_shm(int fd, uint64_t bytes, uint64_t align) {
   return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
 }
 
+static bool selftest_gpu_heuristics(void) {
+  VkPhysicalDeviceProperties p;
+  VkPhysicalDeviceMemoryProperties mp;
+
+  /* Integrated Apple Silicon UMA GPU (15 GiB UMA, 256 max inv) */
+  memset(&p, 0, sizeof(p));
+  memset(&mp, 0, sizeof(mp));
+  p.vendorID = PCI_VID_APPLE;
+  p.deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+  p.limits.maxComputeWorkGroupInvocations = 256u;
+  mp.memoryHeapCount = 1;
+  mp.memoryHeaps[0].size = 15ULL << 30;
+  mp.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+  if (vk_is_small_gpu(&p, &mp)) return false;
+
+  /* Desktop-class integrated GPU (non-Apple, 8 GiB VRAM, 256 max inv) */
+  p.vendorID = 0x1002u;
+  mp.memoryHeaps[0].size = 8ULL << 30;
+  if (vk_is_small_gpu(&p, &mp)) return false;
+
+  /* Broadcom V3D 7.1.10.2 (embedded UMA): must remain small_gpu=true */
+  p.vendorID = PCI_VID_BROADCOM;
+  p.limits.maxComputeWorkGroupInvocations = 256u;
+  mp.memoryHeaps[0].size = 4ULL << 30;
+  if (!vk_is_small_gpu(&p, &mp)) return false;
+
+  /* Tiny embedded SBC GPU (< 4 GiB VRAM, 256 max inv): must remain small_gpu=true */
+  p.vendorID = 0x13b5u;
+  mp.memoryHeaps[0].size = 1ULL << 30;
+  if (!vk_is_small_gpu(&p, &mp)) return false;
+
+  /* Discrete GPU with 256 max inv: small_gpu=false */
+  p.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  if (vk_is_small_gpu(&p, &mp)) return false;
+
+  /* UMA DMA coherency probe gating */
+  const VkMemoryPropertyFlags uma_coh =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  const VkMemoryPropertyFlags v3d_wc =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  if (!vk_should_probe_dma_coherency(FW_DMA_COH_UNKNOWN, uma_coh, NULL, true)) return false;
+  if (vk_should_probe_dma_coherency(FW_DMA_COH_UNKNOWN, v3d_wc, NULL, true)) return false;
+  if (vk_should_probe_dma_coherency(FW_DMA_COH_NO, uma_coh, NULL, true)) return false;
+  if (!vk_should_probe_dma_coherency(FW_DMA_COH_YES, v3d_wc, NULL, true)) return false;
+  if (vk_should_probe_dma_coherency(FW_DMA_COH_YES, uma_coh, "0", true)) return false;
+  if (!vk_should_probe_dma_coherency(FW_DMA_COH_NO, v3d_wc, "1", true)) return false;
+  return true;
+}
+
 static int run_selftest(void) {
+  if (!selftest_gpu_heuristics()) {
+    fprintf(stderr, "selftest: UMA coherency / small_gpu heuristics failed\n");
+    return 1;
+  }
+  printf("selftest: UMA coherency + small_gpu heuristics PASS\n");
   worker_t w;
   memset(&w, 0, sizeof(w));
   w.sock_fd = -1;
