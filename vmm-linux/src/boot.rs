@@ -48,6 +48,7 @@ pub const PCIE_MMIO32_SIZE: u64 = 0x2eff_0000;
 pub const PCIE_MMIO64_BASE: u64 = 0x80_0000_0000;
 pub const PCIE_MMIO64_SIZE: u64 = 0x40_0000_0000;
 pub const PCIE_MMIO64_FULL: u64 = 0x80_0000_0000;
+#[cfg(test)]
 pub const PCIE_MMIO64_COMPAT_END: u64 = 0x100_0000_0000;
 
 pub const PCIE_ECAM_HIGH_BASE: u64 = 0x40_1000_0000;
@@ -97,6 +98,7 @@ pub fn decode_pa_bits(id_aa64mmfr0_el1: u64) -> u32 {
 // 0x80_0000_0000..0x100_0000_0000 when FDT ranges are not forwarded.
 // Keep default BAR4 sizes <= 64 GiB and inside [0x80_0000_0000, 0x100_0000_0000)
 // so both existing and updated Darwin kernels assign BAR4 cleanly.
+#[cfg(test)]
 pub const GPU_BAR_MAX_DARWIN: u64 = 64u64 << 30;
 pub const GPU_BAR_40B: u64 = 2u64 << 30;
 pub const GPU_BAR_42B: u64 = 16u64 << 30;

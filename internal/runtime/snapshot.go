@@ -270,7 +270,7 @@ func (r *Runtime) checkForkable(info *Info) error {
 		if backend == "" {
 			backend = backendQEMU
 		}
-		return fmt.Errorf("container %s uses backend %q; memory snapshots and forks require the vz/hvf (macOS) or kvm (ARM64 Linux) backend", info.Name, backend)
+		return fmt.Errorf("container %s uses backend %q; memory snapshots and forks require the vz/hvf (macOS) or kvm (Linux) backend", info.Name, backend)
 	}
 	sockPath := r.file(info.ID, "control.sock")
 	sockSt, sockErr := os.Lstat(sockPath)
@@ -814,6 +814,12 @@ func checkSnapshotPlatformForHost(backend, guestArch, hostOS, hostArch string) e
 		}
 		return nil
 	case backendHVF:
+		if hostOS != "darwin" {
+			return errors.New("hvf snapshots can only be forked on Apple Silicon macOS")
+		}
+		if normArch != GuestArchARM64 || normArch != hostArch {
+			return fmt.Errorf("hvf snapshot arch %q does not match host arch %q", normArch, hostArch)
+		}
 		return hvfSupportedCheck()
 	case backendKVM:
 		if hostOS != "linux" {

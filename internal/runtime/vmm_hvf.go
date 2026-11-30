@@ -62,6 +62,9 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 	if err := hvfSupportedCheck(); err != nil {
 		return err
 	}
+	if err := checkGuestPlatform(backendHVF, info.OS, info.Arch); err != nil {
+		return fmt.Errorf("image %s: %w", info.Image, err)
+	}
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {
 		return err
@@ -204,6 +207,9 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 
 func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
 	if err := hvfSupportedCheck(); err != nil {
+		return err
+	}
+	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return err
 	}
 	vmm := r.vmmPath

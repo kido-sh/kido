@@ -112,6 +112,14 @@ func checkGuestPlatformForHost(backend, guestOS, guestArch, hostArch string) err
 			return fmt.Errorf("%s backend only supports arm64 guests (got %q)", backend, normArch)
 		}
 		return nil
+	case backendHVF:
+		if normArch != GuestArchARM64 {
+			return fmt.Errorf("hvf backend only supports arm64 guests (got %q)", normArch)
+		}
+		if !IsLinuxGuest(normOS) {
+			return fmt.Errorf("hvf backend only supports linux guests (got OS %q)", normOS)
+		}
+		return nil
 	case backendKVM:
 		if normArch != hostArch {
 			return fmt.Errorf("guest arch %q does not match host arch %q", normArch, hostArch)

@@ -194,6 +194,21 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 	if err := checkSnapshotPlatformForHost(backendVZ, GuestArchAMD64, "darwin", GuestArchARM64); err == nil {
 		t.Fatal("expected amd64 snapshot on vz darwin/arm64 to fail")
 	}
+	if err := checkSnapshotPlatformForHost(backendHVF, GuestArchAMD64, "darwin", GuestArchARM64); err == nil {
+		t.Fatal("expected amd64 snapshot on hvf darwin/arm64 to fail")
+	}
+	if err := checkSnapshotPlatformForHost(backendHVF, GuestArchARM64, "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected hvf snapshot on linux/arm64 to fail")
+	}
+	if err := checkGuestPlatformForHost(backendHVF, GuestOSLinux, GuestArchARM64, GuestArchARM64); err != nil {
+		t.Fatalf("checkGuestPlatformForHost(hvf, linux/arm64): %v", err)
+	}
+	if err := checkGuestPlatformForHost(backendHVF, GuestOSLinux, GuestArchAMD64, GuestArchARM64); err == nil {
+		t.Fatal("expected linux/amd64 guest on hvf to fail")
+	}
+	if err := checkGuestPlatformForHost(backendHVF, GuestOSDarwin, GuestArchARM64, GuestArchARM64); err == nil {
+		t.Fatal("expected darwin/arm64 guest on hvf to fail")
+	}
 
 	cache := NewSnapshotPoolCache(4)
 	defer cache.Close()
