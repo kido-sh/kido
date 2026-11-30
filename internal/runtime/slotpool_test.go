@@ -109,7 +109,7 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 		t.Fatalf("validate arm64 state: %v", err)
 	}
 
-	// Verify x86_64 KIDOSNP1 header validation (arch=2, irqchip=4 apic, ram_base=0).
+	// Verify x86_64 KIDOSNP1 header validation (arch=3, irqchip=4 apic, ram_base=0).
 	x86Payload := make([]byte, 64)
 	binary.LittleEndian.PutUint32(x86Payload[0:4], snapshotArchX86_64)
 	x86Payload[4] = snapshotIrqChipAPIC

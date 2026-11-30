@@ -15,7 +15,7 @@ use crate::virtio::queue::VirtQueueSnapshot;
 use crate::x86_64::boot::X86_RAM_BASE;
 use crate::x86_64::serial::Serial16550Snapshot;
 
-pub const ARCH_X86_64: u32 = 2;
+pub const ARCH_X86_64: u32 = 3;
 pub const IRQCHIP_X86_APIC: u8 = 4;
 
 const HEADER_BYTES: usize = 20;
