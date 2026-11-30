@@ -126,13 +126,19 @@ defmodule KidoSandbox do
   defp eval_item({lang, code}, opts), do: eval_isolated(code, Keyword.put(opts, :lang, lang))
 
   defp eval_item(%{code: code} = item, opts) do
+    outer_pool = Keyword.get(opts, :pool)
+
     merged =
       opts
       |> Keyword.put(:lang, Map.get(item, :lang, Keyword.get(opts, :lang, :elixir)))
       |> Keyword.merge(Map.get(item, :opts, []))
+      |> maybe_pin_pool(outer_pool)
 
     eval_isolated(code, merged)
   end
+
+  defp maybe_pin_pool(opts, nil), do: opts
+  defp maybe_pin_pool(opts, pool), do: Keyword.put(opts, :pool, pool)
 
   defp build_runner_argv(:elixir, code) do
     b64 = Base.encode64(code)

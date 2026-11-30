@@ -491,6 +491,19 @@ func (s *Server) commitOwned(id, name string) bool {
 	return true
 }
 
+func (s *Server) untrackExact(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.owned[id]; ok {
+		delete(s.owned, id)
+		return true
+	}
+	return false
+}
+
 func (s *Server) untrackOwned(ref string) {
 	if ref == "" {
 		return
@@ -507,7 +520,7 @@ func (s *Server) untrackOwned(ref string) {
 			return
 		}
 	}
-	// Unique ID prefix fallback when canonical ID was not matched directly.
+	// Unique ID prefix fallback when canonical ID was not provided by backend.
 	var match string
 	for id := range s.owned {
 		if strings.HasPrefix(id, ref) {
@@ -533,16 +546,7 @@ func (s *Server) isOwnedRef(ref string) bool {
 			return true
 		}
 	}
-	var match string
-	for id := range s.owned {
-		if strings.HasPrefix(id, ref) {
-			if match != "" {
-				return false
-			}
-			match = id
-		}
-	}
-	return match != ""
+	return false
 }
 
 func (s *Server) destroyOrphan(id string) {
@@ -1005,12 +1009,16 @@ func (s *Server) callRollback(ctx context.Context, raw json.RawMessage) (any, *R
 	s.mu.Lock()
 	if res.PreviousID != "" {
 		delete(s.owned, res.PreviousID)
-	}
-	delete(s.owned, a.ID)
-	for cid, name := range s.owned {
-		if name == a.ID {
-			delete(s.owned, cid)
-			break
+	} else {
+		if _, ok := s.owned[a.ID]; ok {
+			delete(s.owned, a.ID)
+		} else {
+			for cid, name := range s.owned {
+				if name == a.ID {
+					delete(s.owned, cid)
+					break
+				}
+			}
 		}
 	}
 	if pending > 0 {
@@ -1090,9 +1098,12 @@ func (s *Server) callDestroy(ctx context.Context, raw json.RawMessage) (any, *RP
 	if err != nil {
 		return nil, nil, err
 	}
-	s.untrackOwned(destroyedID)
-	s.untrackOwned(a.ID)
-	if destroyedID == "" {
+	if destroyedID != "" {
+		if !s.untrackExact(destroyedID) && destroyedID == a.ID {
+			s.untrackOwned(a.ID)
+		}
+	} else {
+		s.untrackOwned(a.ID)
 		destroyedID = a.ID
 	}
 	return destroyRes{ID: destroyedID, Destroyed: true}, nil, nil

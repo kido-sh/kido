@@ -608,6 +608,84 @@ func TestAllToolsLifecycle(t *testing.T) {
 	}
 }
 
+func TestDestroyAndRollbackDoNotFalseUntrackPrefixSibling(t *testing.T) {
+	// VM1 ID="133700000001", VM2 name="1337"; destroying "1337" must
+	// untrack only VM2 and leave VM1 owned and cleaned up on exit.
+	fb := newFakeBackend()
+	srv := NewServer(fb, Config{MaxSandboxes: 4, CleanupOnExit: true})
+
+	r1 := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_create", "arguments": map[string]any{"image": "linux-alpine:latest", "name": "vm-one"}},
+	})
+	vm1 := decodeToolPayload[SandboxInfo](t, r1)
+	if vm1.ID != "133700000001" {
+		t.Fatalf("expected vm1 ID 133700000001, got %q", vm1.ID)
+	}
+
+	r2 := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_create", "arguments": map[string]any{"image": "linux-alpine:latest", "name": "1337"}},
+	})
+	vm2 := decodeToolPayload[SandboxInfo](t, r2)
+	if srv.OwnedCount() != 2 {
+		t.Fatalf("expected OwnedCount=2, got %d", srv.OwnedCount())
+	}
+
+	rDel := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_destroy", "arguments": map[string]any{"id": "1337", "force": true}},
+	})
+	del := decodeToolPayload[destroyRes](t, rDel)
+	if del.ID != vm2.ID {
+		t.Fatalf("expected destroyed ID=%q, got %q", vm2.ID, del.ID)
+	}
+	if srv.OwnedCount() != 1 {
+		t.Fatalf("expected OwnedCount=1 (vm1 still owned), got %d", srv.OwnedCount())
+	}
+
+	// External unowned sandbox named "1337" must NOT be treated as owned via
+	// prefix match against vm1 ("133700000001") during rollback.
+	fb.mu.Lock()
+	fb.snapshots["s1"] = &SnapshotInfo{Name: "s1", Image: "linux-alpine:latest", Backend: "kvm"}
+	fb.sandboxes["aaaa00000099"] = &SandboxInfo{ID: "aaaa00000099", Name: "1337", Image: "linux-alpine:latest", State: "running"}
+	fb.mu.Unlock()
+
+	srvTight := NewServer(fb, Config{MaxSandboxes: 1})
+	srvTight.mu.Lock()
+	srvTight.owned[vm1.ID] = vm1.Name
+	srvTight.mu.Unlock()
+	rTightRoll := mustCall(t, srvTight, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_rollback", "arguments": map[string]any{"id": "1337", "snapshot": "s1"}},
+	})
+	if rTightRoll.Error == nil || rTightRoll.Error.Code != ErrInvalidParam {
+		t.Fatalf("expected quota rejection for unowned external rollback, got %+v", rTightRoll)
+	}
+
+	// With spare quota, rolling back external "1337" must keep vm1 owned too.
+	rExtRoll := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_rollback", "arguments": map[string]any{"id": "1337", "snapshot": "s1"}},
+	})
+	extRoll := decodeToolPayload[RollbackRes](t, rExtRoll)
+	if extRoll.PreviousID != "aaaa00000099" || srv.OwnedCount() != 2 {
+		t.Fatalf("unexpected external rollback tracking: %+v owned=%d", extRoll, srv.OwnedCount())
+	}
+
+	// Cleanup must destroy vm1 (still tracked) and the rolled-back replacement.
+	srv.Cleanup(context.Background())
+	if srv.OwnedCount() != 0 {
+		t.Fatalf("expected OwnedCount=0 after Cleanup, got %d", srv.OwnedCount())
+	}
+	fb.mu.Lock()
+	_, vm1StillExists := fb.sandboxes[vm1.ID]
+	fb.mu.Unlock()
+	if vm1StillExists {
+		t.Fatalf("vm1 %s was falsely untracked and survived Cleanup", vm1.ID)
+	}
+}
+
 func TestForkManyGoroutinePanicRecoveryAndAtomicRollback(t *testing.T) {
 	fb := newFakeBackend()
 	srv := NewServer(fb, Config{MaxSandboxes: 10})

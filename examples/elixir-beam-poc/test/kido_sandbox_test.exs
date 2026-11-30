@@ -215,11 +215,33 @@ defmodule KidoSandboxTest do
                  kido_bin: "/nonexistent/evil"
                )
 
+      # Untrusted item map in fork_eval_many cannot clear outer :pool via opts: [pool: nil].
+      assert [{:ok, _}] =
+               KidoSandbox.fork_eval_many(
+                 [
+                   %{
+                     code: "sneaky",
+                     opts: [
+                       pool: nil,
+                       snapshot: "other-snap",
+                       network: "default",
+                       isolation: "standard",
+                       kido_bin: "/nonexistent/evil"
+                     ]
+                   }
+                 ],
+                 pool: pool
+               )
+
       fork_reqs = Agent.get(req_agent, fn reqs -> Enum.filter(reqs, &(&1["op"] == "fork")) end)
-      assert [%{"fork" => f}] = fork_reqs
-      assert f["network"] == "none"
-      assert f["isolation"] == "strict"
-      assert f["diskQuota"] == "128M"
+      assert [%{"fork" => f1}, %{"fork" => f2}] = fork_reqs
+
+      for f <- [f1, f2] do
+        assert f["source"] == "warm-elixir"
+        assert f["network"] == "none"
+        assert f["isolation"] == "strict"
+        assert f["diskQuota"] == "128M"
+      end
 
       # Checkout timeout cancels queued waiter without leaking slot.
       {:ok, lease1, _cfg} = Pool.checkout(pool)
