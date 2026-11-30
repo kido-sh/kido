@@ -19,6 +19,9 @@ pub const COW_BLOCK_SIZE: u64 = 4096;
 pub const COW_BLOCK_SIZE_USIZE: usize = 4096;
 pub const SECTOR_SIZE: u64 = 512;
 pub const COW2_HEADER_SIZE: u64 = 72;
+pub const COW2_FLAG_SPARSE_HASH: u32 = 1 << 0;
+const COW2_FLAGS_MASK: u32 = COW2_FLAG_SPARSE_HASH;
+const COW2_SPARSE_DOMAIN: &[u8; 16] = b"KIDOCOW2-SPARSE1";
 pub const MAX_COW_DISK_BYTES: u64 = 1u64 << 40;
 pub const MAX_COW_CHAIN_DEPTH: usize = 8;
 pub const DEFAULT_DISK_RAM_BUDGET: u64 = 128 * 1024 * 1024;
@@ -536,8 +539,8 @@ struct Sha256CacheKey {
     mtime_ns: i64,
 }
 
-fn sha256_cache_read(dir: &Path, key: Sha256CacheKey) -> Option<[u8; 32]> {
-    let path = dir.join(format!("v1-{:016x}-{:016x}.sha256", key.dev, key.ino));
+fn sha256_cache_read_tag(dir: &Path, tag: &str, key: Sha256CacheKey) -> Option<[u8; 32]> {
+    let path = dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino));
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -547,7 +550,7 @@ fn sha256_cache_read(dir: &Path, key: Sha256CacheKey) -> Option<[u8; 32]> {
     let n = f.read_at(&mut raw, 0).ok()?;
     let text = std::str::from_utf8(&raw[..n]).ok()?.trim();
     let mut parts = text.split_ascii_whitespace();
-    if parts.next()? != "v1" {
+    if parts.next()? != tag {
         return None;
     }
     if parts.next()?.parse::<u64>().ok()? != key.size {
@@ -566,14 +569,14 @@ fn sha256_cache_read(dir: &Path, key: Sha256CacheKey) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-fn sha256_cache_write(dir: &Path, key: Sha256CacheKey, digest: &[u8; 32]) {
+fn sha256_cache_write_tag(dir: &Path, tag: &str, key: Sha256CacheKey, digest: &[u8; 32]) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let final_path = dir.join(format!("v1-{:016x}-{:016x}.sha256", key.dev, key.ino));
+    let final_path = dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino));
     let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(
-        ".tmp-{:016x}-{:016x}-{}-{seq}",
+        ".tmp-{tag}-{:016x}-{:016x}-{}-{seq}",
         key.dev,
         key.ino,
         std::process::id()
@@ -588,7 +591,7 @@ fn sha256_cache_write(dir: &Path, key: Sha256CacheKey, digest: &[u8; 32]) {
         return;
     };
     let line = format!(
-        "v1 {} {} {} {}\n",
+        "{tag} {} {} {} {}\n",
         key.size,
         key.mtime,
         key.mtime_ns,
@@ -605,29 +608,104 @@ fn sha256_cache_write(dir: &Path, key: Sha256CacheKey, digest: &[u8; 32]) {
     }
 }
 
-pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], String> {
-    if !use_cache {
-        return sha256_file(file);
-    }
+fn sha256_cache_key(file: &File) -> Result<Sha256CacheKey, String> {
     let meta = file
         .metadata()
         .map_err(|e| format!("stat file for hash cache: {e}"))?;
-    let key = Sha256CacheKey {
+    Ok(Sha256CacheKey {
         dev: meta.dev(),
         ino: meta.ino(),
         size: meta.len(),
         mtime: meta.mtime(),
         mtime_ns: meta.mtime_nsec(),
-    };
+    })
+}
+
+pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], String> {
+    if !use_cache {
+        return sha256_file(file);
+    }
+    let key = sha256_cache_key(file)?;
     let cache_dir = sha256_cache_dir();
     if let Some(ref dir) = cache_dir {
-        if let Some(hit) = sha256_cache_read(dir, key) {
+        if let Some(hit) = sha256_cache_read_tag(dir, "v1", key) {
             return Ok(hit);
         }
     }
     let digest = sha256_file(file)?;
     if let Some(ref dir) = cache_dir {
-        sha256_cache_write(dir, key, &digest);
+        sha256_cache_write_tag(dir, "v1", key, &digest);
+    }
+    Ok(digest)
+}
+
+fn cow2_sparse_digest(
+    file: &File,
+    raw_hdr: &[u8; COW2_HEADER_SIZE as usize],
+    disk_bytes: u64,
+    data_offset: u64,
+    state_table: &[u8],
+) -> Result<[u8; 32], String> {
+    let num_blocks = disk_bytes.div_ceil(COW_BLOCK_SIZE);
+    let mut h = Sha256::new();
+    h.update(COW2_SPARSE_DOMAIN);
+    h.update(raw_hdr);
+    h.update(state_table);
+
+    let mut blk_buf = [0u8; COW_BLOCK_SIZE_USIZE];
+    for (byte_idx, &byte) in state_table.iter().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        let base_blk = (byte_idx as u64) * 4;
+        for lane in 0u64..4 {
+            let bits = (byte >> (lane * 2)) & 0b11;
+            if bits != 0b01 {
+                continue;
+            }
+            let blk = base_blk + lane;
+            if blk >= num_blocks {
+                break;
+            }
+            let off = blk
+                .checked_mul(COW_BLOCK_SIZE)
+                .ok_or_else(|| "KIDOCOW2 block offset overflow".to_string())?;
+            let blen = (disk_bytes - off).min(COW_BLOCK_SIZE) as usize;
+            let file_off = data_offset
+                .checked_add(off)
+                .ok_or_else(|| "KIDOCOW2 data offset overflow".to_string())?;
+            read_exact_at_retry(file, file_off, &mut blk_buf[..blen])
+                .map_err(|e| format!("read KIDOCOW2 allocated block {blk} for digest: {e}"))?;
+            h.update(&blk.to_le_bytes());
+            h.update(&blk_buf[..blen]);
+        }
+    }
+    Ok(h.finalize())
+}
+
+fn cow2_layer_digest(
+    file: &File,
+    raw_hdr: &[u8; COW2_HEADER_SIZE as usize],
+    hdr: &Cow2Header,
+    state_table: &[u8],
+    use_cache: bool,
+) -> Result<[u8; 32], String> {
+    if (hdr.flags & COW2_FLAG_SPARSE_HASH) == 0 {
+        return sha256_file_cached(file, use_cache);
+    }
+    if !use_cache {
+        return cow2_sparse_digest(file, raw_hdr, hdr.disk_bytes, hdr.data_offset, state_table);
+    }
+    let key = sha256_cache_key(file)?;
+    let cache_dir = sha256_cache_dir();
+    if let Some(ref dir) = cache_dir {
+        if let Some(hit) = sha256_cache_read_tag(dir, "v2", key) {
+            return Ok(hit);
+        }
+    }
+    let digest = cow2_sparse_digest(file, raw_hdr, hdr.disk_bytes, hdr.data_offset, state_table)?;
+    if let Some(ref dir) = cache_dir {
+        sha256_cache_write_tag(dir, "v2", key, &digest);
     }
     Ok(digest)
 }
@@ -1347,7 +1425,7 @@ impl Cow2Header {
                 "KIDOCOW2 header CRC mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
             ));
         }
-        if flags != 0 {
+        if (flags & !COW2_FLAGS_MASK) != 0 {
             return Err(format!("unsupported KIDOCOW2 flags {flags:#x}"));
         }
         if parent_sha256 == [0u8; 32] {
@@ -1375,6 +1453,16 @@ pub fn create_cow2_overlay(
     disk_bytes: u64,
     parent_sha256: [u8; 32],
 ) -> Result<(), String> {
+    create_cow2_overlay_with_flags(path, disk_bytes, parent_sha256, COW2_FLAG_SPARSE_HASH)
+}
+
+#[cfg(test)]
+fn create_cow2_overlay_with_flags(
+    path: &Path,
+    disk_bytes: u64,
+    parent_sha256: [u8; 32],
+    flags: u32,
+) -> Result<(), String> {
     if parent_sha256 == [0u8; 32] {
         return Err("KIDOCOW2 parent_sha256 must be non-zero".to_string());
     }
@@ -1384,7 +1472,7 @@ pub fn create_cow2_overlay(
         disk_bytes,
         data_offset,
         parent_sha256,
-        flags: 0,
+        flags,
     };
     let file = OpenOptions::new()
         .read(true)
@@ -1476,17 +1564,22 @@ fn set_block_state_raw(table: &mut [u8], block: u64, state: BlockState) -> bool 
 /// One immutable read-only KIDOCOW2 layer inside a backing chain.
 struct RoCow2Layer {
     file: File,
+    raw_hdr: [u8; COW2_HEADER_SIZE as usize],
+    hdr: Cow2Header,
     data_offset: u64,
     disk_bytes: u64,
     state_table: Vec<u8>,
+    cached_sha256: Option<[u8; 32]>,
 }
 
-type OpenedRoLayer = (RoCow2Layer, Cow2Header, (u64, u64), [u8; 32]);
+type OpenedRoLayer = (RoCow2Layer, Cow2Header, (u64, u64), Option<[u8; 32]>);
 
 impl RoCow2Layer {
     fn open_checked(
         path: &Path,
         expected_disk_bytes: Option<u64>,
+        compute_digest: bool,
+        use_cache: bool,
     ) -> Result<OpenedRoLayer, String> {
         let (file, file_len) = open_regular_nofollow(path, false, false, "KIDOCOW2 layer")?;
         let meta = file
@@ -1531,18 +1624,46 @@ impl RoCow2Layer {
             .map_err(|e| format!("read KIDOCOW2 state table '{}': {e}", path.display()))?;
         validate_state_table(&state_table, num_blocks)?;
 
-        let self_sha256 = sha256_file_cached(&file, true)?;
+        let self_sha256 = if compute_digest {
+            Some(cow2_layer_digest(
+                &file,
+                &raw_hdr,
+                &hdr,
+                &state_table,
+                use_cache,
+            )?)
+        } else {
+            None
+        };
         Ok((
             Self {
                 file,
+                raw_hdr,
+                hdr: hdr.clone(),
                 data_offset: hdr.data_offset,
                 disk_bytes: hdr.disk_bytes,
                 state_table,
+                cached_sha256: self_sha256,
             },
             hdr,
             dev_ino,
             self_sha256,
         ))
+    }
+
+    fn digest(&mut self, use_cache: bool) -> Result<[u8; 32], String> {
+        if let Some(sha) = self.cached_sha256 {
+            return Ok(sha);
+        }
+        let sha = cow2_layer_digest(
+            &self.file,
+            &self.raw_hdr,
+            &self.hdr,
+            &self.state_table,
+            use_cache,
+        )?;
+        self.cached_sha256 = Some(sha);
+        Ok(sha)
     }
 
     fn state_of(&self, block: u64) -> Result<BlockState, CowError> {
@@ -1567,6 +1688,7 @@ pub struct BackingChain {
     ro_layers: Vec<RoCow2Layer>,
     disk_bytes: u64,
     top_sha256: Option<[u8; 32]>,
+    use_cache: bool,
 }
 
 impl BackingChain {
@@ -1583,18 +1705,23 @@ impl BackingChain {
             ro_layers: Vec::new(),
             disk_bytes,
             top_sha256,
+            use_cache: isolation != IsolationProfile::Strict,
         })
     }
 
     /// Opens an explicit chain `[base_path, ro_layer_1, ..., ro_layer_k]` (oldest to newest),
     /// verifying every layer's content-addressed `parent_sha256`, enforcing `MAX_COW_CHAIN_DEPTH`,
     /// and rejecting cycles (by `(dev, ino)` and content SHA-256).
+    /// When `reserved_active_depth == 0` (ephemeral RAM overlay on top), the newest RO layer's own
+    /// digest is computed lazily on demand (e.g. if later promoted to a nested snapshot) after its
+    /// `parent_sha256`, inode uniqueness, header CRC, and state table have been verified.
     pub fn open_explicit(
         base_path: &Path,
         ro_layer_paths: &[PathBuf],
         isolation: IsolationProfile,
         reserved_active_depth: usize,
     ) -> Result<Self, String> {
+        let use_cache = isolation != IsolationProfile::Strict;
         if ro_layer_paths.len() + reserved_active_depth > MAX_COW_CHAIN_DEPTH {
             return Err(format!(
                 "KIDOCOW2 backing chain depth {} exceeds maximum {MAX_COW_CHAIN_DEPTH}",
@@ -1614,6 +1741,7 @@ impl BackingChain {
                 ro_layers: Vec::new(),
                 disk_bytes,
                 top_sha256: None,
+                use_cache,
             });
         }
 
@@ -1631,20 +1759,20 @@ impl BackingChain {
         let mut expected_parent_sha = base_sha;
         let mut disk_bytes = (base.len() / SECTOR_SIZE) * SECTOR_SIZE;
         let mut layers_oldest_first = Vec::with_capacity(ro_layer_paths.len());
+        let mut top_sha256 = Some(base_sha);
 
         for (i, layer_path) in ro_layer_paths.iter().enumerate() {
             let expected_sz = if i == 0 { None } else { Some(disk_bytes) };
-            let (layer, hdr, dev_ino, self_sha) =
-                RoCow2Layer::open_checked(layer_path, expected_sz)?;
-            if !seen_inodes.insert(dev_ino) || !seen_hashes.insert(self_sha) {
+            let is_lazy_top = reserved_active_depth == 0 && i + 1 == ro_layer_paths.len();
+            let (layer, hdr, dev_ino, opt_sha) = RoCow2Layer::open_checked(
+                layer_path,
+                expected_sz,
+                !is_lazy_top,
+                use_cache,
+            )?;
+            if !seen_inodes.insert(dev_ino) {
                 return Err(format!(
                     "circular KIDOCOW2 backing chain detected at '{}'",
-                    layer_path.display()
-                ));
-            }
-            if hdr.parent_sha256 == self_sha {
-                return Err(format!(
-                    "circular KIDOCOW2 self-reference in '{}'",
                     layer_path.display()
                 ));
             }
@@ -1664,8 +1792,19 @@ impl BackingChain {
                     base.len()
                 ));
             }
+            if let Some(self_sha) = opt_sha {
+                if !seen_hashes.insert(self_sha) || hdr.parent_sha256 == self_sha {
+                    return Err(format!(
+                        "circular KIDOCOW2 backing chain detected at '{}'",
+                        layer_path.display()
+                    ));
+                }
+                expected_parent_sha = self_sha;
+                top_sha256 = Some(self_sha);
+            } else {
+                top_sha256 = None;
+            }
             disk_bytes = hdr.disk_bytes;
-            expected_parent_sha = self_sha;
             layers_oldest_first.push(layer);
         }
 
@@ -1675,7 +1814,8 @@ impl BackingChain {
             base,
             ro_layers: layers_oldest_first,
             disk_bytes,
-            top_sha256: Some(expected_parent_sha),
+            top_sha256,
+            use_cache,
         })
     }
 
@@ -1728,8 +1868,14 @@ impl BackingChain {
                         "circular KIDOCOW2 backing chain detected at layer {hex}"
                     ));
                 }
-                let (layer, hdr, dev_ino, actual_sha) =
-                    RoCow2Layer::open_checked(&cow_cand, Some(expected_disk_bytes))?;
+                let use_cache = isolation != IsolationProfile::Strict;
+                let (layer, hdr, dev_ino, actual_sha_opt) = RoCow2Layer::open_checked(
+                    &cow_cand,
+                    Some(expected_disk_bytes),
+                    true,
+                    use_cache,
+                )?;
+                let actual_sha = actual_sha_opt.expect("compute_digest=true returns digest");
                 if !seen_inodes.insert(dev_ino) {
                     return Err(format!(
                         "circular KIDOCOW2 backing chain (duplicate inode) at '{}'",
@@ -1786,6 +1932,7 @@ impl BackingChain {
                     ro_layers: ro_layers_newest_first,
                     disk_bytes: expected_disk_bytes,
                     top_sha256: Some(top_sha256),
+                    use_cache: isolation != IsolationProfile::Strict,
                 });
             }
 
@@ -1804,7 +1951,15 @@ impl BackingChain {
         if let Some(sha) = self.top_sha256 {
             return Ok(sha);
         }
-        let sha = self.base.sha256()?;
+        let sha = if let Some(top) = self.ro_layers.first_mut() {
+            let d = top.digest(self.use_cache)?;
+            if d == top.hdr.parent_sha256 {
+                return Err("circular KIDOCOW2 self-reference in top layer".to_string());
+            }
+            d
+        } else {
+            self.base.sha256()?
+        };
         self.top_sha256 = Some(sha);
         Ok(sha)
     }
@@ -1961,13 +2116,6 @@ impl Cow2Disk {
         read_exact_at_retry(&overlay, 0, &mut raw_hdr)
             .map_err(|e| format!("read KIDOCOW2 header '{}': {e}", overlay_path.display()))?;
         let hdr = Cow2Header::decode(&raw_hdr)?;
-        let self_sha = sha256_file(&overlay)?;
-        if hdr.parent_sha256 == self_sha {
-            return Err(format!(
-                "circular KIDOCOW2 self-reference in '{}'",
-                overlay_path.display()
-            ));
-        }
         let (num_blocks, state_bytes, _) = Cow2Header::layout(hdr.disk_bytes)?;
         let min_len = hdr
             .data_offset
@@ -1985,6 +2133,14 @@ impl Cow2Disk {
         read_exact_at_retry(&overlay, COW2_HEADER_SIZE, &mut state_table)
             .map_err(|e| format!("read KIDOCOW2 state table '{}': {e}", overlay_path.display()))?;
         validate_state_table(&state_table, num_blocks)?;
+
+        let self_sha = cow2_layer_digest(&overlay, &raw_hdr, &hdr, &state_table, false)?;
+        if hdr.parent_sha256 == self_sha {
+            return Err(format!(
+                "circular KIDOCOW2 self-reference in '{}'",
+                overlay_path.display()
+            ));
+        }
 
         let chain = BackingChain::open_from_store(
             store_dir,
@@ -2716,7 +2872,7 @@ impl MemCowDisk {
             disk_bytes: self.disk_bytes,
             data_offset,
             parent_sha256,
-            flags: 0,
+            flags: COW2_FLAG_SPARSE_HASH,
         };
         if let Err(e) = write_all_at_retry(&file, &hdr.encode(), 0) {
             return Err(cleanup(format!(
@@ -3019,8 +3175,9 @@ mod tests {
         for i in 0..=MAX_COW_CHAIN_DEPTH {
             let tmp = unique_tmp(&format!("layer-{i}.cow"));
             create_cow2_overlay(&tmp, disk_size, prev_sha).unwrap();
-            let f = File::open(&tmp).unwrap();
-            let sha = sha256_file(&f).unwrap();
+            let (_, _, _, sha_opt) =
+                RoCow2Layer::open_checked(&tmp, Some(disk_size), true, false).unwrap();
+            let sha = sha_opt.unwrap();
             let dst = store.join(format!("{}.cow", sha256_hex(&sha)));
             std::fs::rename(&tmp, &dst).unwrap();
             layer_paths.push(dst);
@@ -3253,5 +3410,145 @@ mod tests {
         assert_eq!(sha256_file_cached(&f, true).unwrap(), want2);
 
         let _ = std::fs::remove_file(&sparse_path);
+    }
+
+    #[test]
+    fn cow2_sparse_hash_golden_lazy_top_legacy_compat_and_2gib_speed() {
+        // 1. Exact cross-language golden vector (non-4K tail block + tombstone + unallocated garbage).
+        let golden_path = unique_tmp("golden-sparse.cow");
+        let golden_disk = 5 * COW_BLOCK_SIZE + 512; // 20992 bytes -> 6 blocks
+        let parent_sha = [0x42u8; 32];
+        create_cow2_overlay(&golden_path, golden_disk, parent_sha).unwrap();
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&golden_path).unwrap();
+            let (_, _, data_off) = Cow2Header::layout(golden_disk).unwrap();
+            write_all_at_retry(&f, &[0xA5u8; 4096], data_off).unwrap();
+            write_all_at_retry(&f, &[0xEEu8; 4096], data_off + 3 * COW_BLOCK_SIZE).unwrap();
+            write_all_at_retry(&f, &[0x5Au8; 512], data_off + 5 * COW_BLOCK_SIZE).unwrap();
+            // blk0=Allocated(1), blk2=Tombstone(2), blk5=Allocated(1) -> [0x21, 0x04]
+            write_all_at_retry(&f, &[0x21u8, 0x04u8], COW2_HEADER_SIZE).unwrap();
+        }
+        let (_, _, _, d_opt) =
+            RoCow2Layer::open_checked(&golden_path, Some(golden_disk), true, false).unwrap();
+        let golden_hex = sha256_hex(&d_opt.unwrap());
+        assert_eq!(
+            golden_hex,
+            "e9365415630d8303158c75e132a952d0c460cbd4fb0407f966ea75592e449996"
+        );
+
+        // Mutating unallocated slot (blk 3) must NOT change sparse digest.
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&golden_path).unwrap();
+            let (_, _, data_off) = Cow2Header::layout(golden_disk).unwrap();
+            write_all_at_retry(&f, &[0x11u8; 4096], data_off + 3 * COW_BLOCK_SIZE).unwrap();
+        }
+        let (_, _, _, d2_opt) =
+            RoCow2Layer::open_checked(&golden_path, Some(golden_disk), true, false).unwrap();
+        assert_eq!(sha256_hex(&d2_opt.unwrap()), golden_hex);
+
+        // Mutating tombstone state (blk 2 -> Unallocated) MUST change sparse digest.
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&golden_path).unwrap();
+            write_all_at_retry(&f, &[0x01u8, 0x04u8], COW2_HEADER_SIZE).unwrap();
+        }
+        let (_, _, _, d3_opt) =
+            RoCow2Layer::open_checked(&golden_path, Some(golden_disk), true, false).unwrap();
+        assert_ne!(sha256_hex(&d3_opt.unwrap()), golden_hex);
+
+        // Unknown header flag bit (0x2) must be rejected.
+        let bad_flag_path = unique_tmp("bad-flag.cow");
+        create_cow2_overlay_with_flags(&bad_flag_path, 8192, parent_sha, 0x2).unwrap();
+        assert!(RoCow2Layer::open_checked(&bad_flag_path, Some(8192), true, false).is_err());
+
+        // 2. Mixed chain: base -> legacy (flags=0) -> sparse (flags=1) -> lazy top ephemeral -> nested promote!
+        let base_path = unique_tmp("mix-base.img");
+        let legacy_path = unique_tmp("mix-legacy.cow");
+        let sparse_path = unique_tmp("mix-sparse.cow");
+        let nested_path = unique_tmp("mix-nested.cow");
+        let disk_size = 32 * 1024u64;
+        let base_data = vec![0x22u8; disk_size as usize];
+        std::fs::write(&base_path, &base_data).unwrap();
+        let base_sha = Sha256::digest(&base_data);
+
+        create_cow2_overlay_with_flags(&legacy_path, disk_size, base_sha, 0).unwrap();
+        let legacy_sha = sha256_file(&File::open(&legacy_path).unwrap()).unwrap();
+
+        create_cow2_overlay(&sparse_path, disk_size, legacy_sha).unwrap();
+        let (_, _, _, sparse_sha_opt) =
+            RoCow2Layer::open_checked(&sparse_path, Some(disk_size), true, false).unwrap();
+        let sparse_sha = sparse_sha_opt.unwrap();
+
+        // Ephemeral open (reserved_active_depth=0) validates parent_sha256 and skips top digest!
+        let mut chain = BackingChain::open_explicit(
+            &base_path,
+            &[legacy_path.clone(), sparse_path.clone()],
+            IsolationProfile::Strict,
+            0,
+        )
+        .unwrap();
+        assert!(chain.top_sha256.is_none());
+        assert!(chain.ro_layers[0].cached_sha256.is_none());
+        assert_eq!(chain.top_sha256().unwrap(), sparse_sha);
+
+        // Nested promotion writes a new sparse-hashed layer pointing to sparse_sha.
+        let mut mem_disk = MemCowDisk::new(
+            chain,
+            false,
+            MemCowConfig {
+                ram_budget: 64 * 1024,
+                disk_quota: 64 * 1024,
+                isolation: IsolationProfile::Strict,
+                spill_dir: std::env::temp_dir(),
+            },
+        );
+        mem_disk.promote_to_cow2(&nested_path).unwrap();
+        let (_, nested_hdr, _, _) =
+            RoCow2Layer::open_checked(&nested_path, Some(disk_size), true, false).unwrap();
+        assert_eq!(nested_hdr.flags, COW2_FLAG_SPARSE_HASH);
+        assert_eq!(nested_hdr.parent_sha256, sparse_sha);
+
+        // Duplicate-inode cycle is still rejected even when top layer is lazy.
+        assert!(BackingChain::open_explicit(
+            &base_path,
+            &[legacy_path.clone(), legacy_path.clone()],
+            IsolationProfile::Standard,
+            0,
+        )
+        .is_err());
+
+        // 3. Performance invariant: 2 GiB sparse KIDOCOW2 cold-hashes under Strict in < 50 ms.
+        let big_path = unique_tmp("sparse-2gib.cow");
+        let two_gib = 2u64 << 30;
+        create_cow2_overlay(&big_path, two_gib, base_sha).unwrap();
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&big_path).unwrap();
+            let (_, _, data_off) = Cow2Header::layout(two_gib).unwrap();
+            for blk in 0..16u64 {
+                write_all_at_retry(&f, &[0x77u8; 4096], data_off + blk * COW_BLOCK_SIZE).unwrap();
+            }
+            // 16 Allocated blocks = 4 bytes of 0x55 (0b01_01_01_01).
+            write_all_at_retry(&f, &[0x55u8; 4], COW2_HEADER_SIZE).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        let (_, _, _, big_sha) =
+            RoCow2Layer::open_checked(&big_path, Some(two_gib), true, false).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(big_sha.is_some());
+        assert!(
+            elapsed_ms < 50.0,
+            "2 GiB sparse KIDOCOW2 cold hash took {elapsed_ms:.2} ms (want < 50 ms)"
+        );
+
+        for p in [
+            golden_path,
+            bad_flag_path,
+            base_path,
+            legacy_path,
+            sparse_path,
+            nested_path,
+            big_path,
+        ] {
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }

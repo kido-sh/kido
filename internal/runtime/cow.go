@@ -18,16 +18,19 @@ import (
 )
 
 const (
-	cowMagic         = "KIDOCOW1"
-	cowVersion       = 1
-	cow2Magic        = "KIDOCOW2"
-	cow2Version      = 2
-	cowBlockSize     = 4096
-	cowSectorSize    = 512
-	cowHeaderSize    = 32
-	cow2HeaderSize   = 72
-	cowChunkBlks     = 64
-	cowMaxChainDepth = 8
+	cowMagic           = "KIDOCOW1"
+	cowVersion         = 1
+	cow2Magic          = "KIDOCOW2"
+	cow2Version        = 2
+	cow2FlagSparseHash = 1 << 0
+	cow2FlagsMask      = cow2FlagSparseHash
+	cow2SparseDomain   = "KIDOCOW2-SPARSE1"
+	cowBlockSize       = 4096
+	cowSectorSize      = 512
+	cowHeaderSize      = 32
+	cow2HeaderSize     = 72
+	cowChunkBlks       = 64
+	cowMaxChainDepth   = 8
 
 	cow2StateUnallocated = 0
 	cow2StateAllocated   = 1
@@ -146,6 +149,17 @@ func cow2Layout(diskSize int64) (numBlocks, stateBytes, dataOffset int64, err er
 	return numBlocks, stateBytes, dataOffset, nil
 }
 
+func sha256RegularFile(f *os.File, fileSize int64) ([32]byte, error) {
+	var zero [32]byte
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, fileSize)); err != nil {
+		return zero, err
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
 func sha256FileNoFollow(path string) ([32]byte, error) {
 	var zero [32]byte
 	f, err := openNoFollowReadOnly(path)
@@ -160,13 +174,7 @@ func sha256FileNoFollow(path string) ([32]byte, error) {
 	if !st.Mode().IsRegular() {
 		return zero, fmt.Errorf("%s is not a regular file", path)
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return zero, err
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out, nil
+	return sha256RegularFile(f, st.Size())
 }
 
 func writeZeroRegion(f *os.File, off, length int64) error {
@@ -222,9 +230,16 @@ func createCowOverlay(path string, diskSize int64) error {
 // createCow2Overlay creates a KIDOCOW2 persistent overlay containing a 2-bit block state table
 // and a content-addressed SHA-256 parent reference (zero host filesystem paths in the header).
 func createCow2Overlay(path string, diskSize int64, parentSHA256 [32]byte) error {
+	return createCow2OverlayWithFlags(path, diskSize, parentSHA256, cow2FlagSparseHash)
+}
+
+func createCow2OverlayWithFlags(path string, diskSize int64, parentSHA256 [32]byte, flags uint32) error {
 	var zero [32]byte
 	if parentSHA256 == zero {
 		return errors.New("KIDOCOW2 requires non-zero parent SHA-256")
+	}
+	if (flags &^ uint32(cow2FlagsMask)) != 0 {
+		return fmt.Errorf("unsupported KIDOCOW2 flags %#x", flags)
 	}
 	_, stateBytes, dataOffset, err := cow2Layout(diskSize)
 	if err != nil {
@@ -237,7 +252,7 @@ func createCow2Overlay(path string, diskSize int64, parentSHA256 [32]byte) error
 	binary.LittleEndian.PutUint64(hdr[16:24], uint64(diskSize))
 	binary.LittleEndian.PutUint64(hdr[24:32], uint64(dataOffset))
 	copy(hdr[32:64], parentSHA256[:])
-	binary.LittleEndian.PutUint32(hdr[64:68], 0)
+	binary.LittleEndian.PutUint32(hdr[64:68], flags)
 	binary.LittleEndian.PutUint32(hdr[68:72], crc32.Checksum(hdr[0:68], castagnoliTable))
 
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -310,6 +325,8 @@ type cow2Meta struct {
 	diskSize     int64
 	numBlocks    int64
 	dataOffset   int64
+	flags        uint32
+	rawHdr       [cow2HeaderSize]byte
 	parentSHA256 [32]byte
 	stateTable   []byte
 }
@@ -338,7 +355,8 @@ func readCow2Meta(f *os.File, parentSize int64) (*cow2Meta, error) {
 	if bs := binary.LittleEndian.Uint32(hdr[12:16]); bs != cowBlockSize {
 		return nil, fmt.Errorf("unsupported KIDOCOW2 block size %d", bs)
 	}
-	if flags := binary.LittleEndian.Uint32(hdr[64:68]); flags != 0 {
+	flags := binary.LittleEndian.Uint32(hdr[64:68])
+	if (flags &^ uint32(cow2FlagsMask)) != 0 {
 		return nil, fmt.Errorf("unsupported KIDOCOW2 flags %#x", flags)
 	}
 	wantCRC := binary.LittleEndian.Uint32(hdr[68:72])
@@ -383,9 +401,74 @@ func readCow2Meta(f *os.File, parentSize int64) (*cow2Meta, error) {
 		diskSize:     diskSize,
 		numBlocks:    numBlocks,
 		dataOffset:   dataOffset,
+		flags:        flags,
+		rawHdr:       hdr,
 		parentSHA256: parentSHA,
 		stateTable:   stateTable,
 	}, nil
+}
+
+func cow2SparseDigest(f *os.File, meta *cow2Meta) ([32]byte, error) {
+	var zero [32]byte
+	h := sha256.New()
+	h.Write([]byte(cow2SparseDomain))
+	h.Write(meta.rawHdr[:])
+	h.Write(meta.stateTable)
+
+	var idxBuf [8]byte
+	var blkBuf [cowBlockSize]byte
+	for byteIdx, b := range meta.stateTable {
+		if b == 0 {
+			continue
+		}
+		baseBlk := int64(byteIdx) * 4
+		for lane := int64(0); lane < 4; lane++ {
+			bits := (b >> uint(lane*2)) & 0b11
+			if bits != cow2StateAllocated {
+				continue
+			}
+			blk := baseBlk + lane
+			if blk >= meta.numBlocks {
+				break
+			}
+			off := blk * cowBlockSize
+			blen := min(int64(cowBlockSize), meta.diskSize-off)
+			if _, err := io.ReadFull(io.NewSectionReader(f, meta.dataOffset+off, blen), blkBuf[:blen]); err != nil {
+				return zero, fmt.Errorf("read KIDOCOW2 allocated block %d for digest: %w", blk, err)
+			}
+			binary.LittleEndian.PutUint64(idxBuf[:], uint64(blk))
+			h.Write(idxBuf[:])
+			h.Write(blkBuf[:blen])
+		}
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func cow2LayerDigest(f *os.File, meta *cow2Meta, fileSize int64) ([32]byte, error) {
+	if (meta.flags & cow2FlagSparseHash) != 0 {
+		return cow2SparseDigest(f, meta)
+	}
+	return sha256RegularFile(f, fileSize)
+}
+
+func cow2LayerDigestFile(path string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := openNoFollowReadOnly(path)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return zero, err
+	}
+	meta, err := readCow2Meta(f, 0)
+	if err != nil {
+		return zero, err
+	}
+	return cow2LayerDigest(f, meta, st.Size())
 }
 
 func readCowMeta(f *os.File, baseSize int64) (diskSize, numBlocks, dataOffset int64, bitmap []byte, err error) {
@@ -580,7 +663,7 @@ func flattenCow2Chain(basePath string, layerPaths []string, dstPath string) erro
 	if !baseSt.Mode().IsRegular() {
 		return errors.New("KIDOCOW2 base disk is not a regular file")
 	}
-	baseSHA, err := sha256FileNoFollow(basePath)
+	baseSHA, err := sha256RegularFile(base, baseSt.Size())
 	if err != nil {
 		return err
 	}
@@ -631,7 +714,7 @@ func flattenCow2Chain(basePath string, layerPaths []string, dstPath string) erro
 			return fmt.Errorf("KIDOCOW2 layer %s parent SHA-256 mismatch (got %s, want %s)",
 				lp, hex.EncodeToString(meta.parentSHA256[:]), hex.EncodeToString(expectedParentSHA[:]))
 		}
-		layerSHA, err := sha256FileNoFollow(lp)
+		layerSHA, err := cow2LayerDigest(f, meta, st.Size())
 		if err != nil {
 			f.Close()
 			return err

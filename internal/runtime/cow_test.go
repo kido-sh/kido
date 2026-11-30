@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -220,7 +221,7 @@ func TestCow2CreateTombstoneAndMultiLayerFlatten(t *testing.T) {
 			setStateAndData(lp, 2, cow2StateTombstone, nil)
 			setStateAndData(lp, 10, cow2StateTombstone, nil)
 		}
-		parentSHA, err = sha256FileNoFollow(lp)
+		parentSHA, err = cow2LayerDigestFile(lp)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -314,7 +315,7 @@ func TestCow2AdversarialRejections(t *testing.T) {
 		if err := createCow2Overlay(lp, diskSize, pSHA); err != nil {
 			t.Fatal(err)
 		}
-		pSHA, err = sha256FileNoFollow(lp)
+		pSHA, err = cow2LayerDigestFile(lp)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -336,6 +337,93 @@ func TestCow2AdversarialRejections(t *testing.T) {
 	}
 	if err := flattenCowOverlay(basePath, sym, out); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("symlink cow2 err = %v, want ELOOP", err)
+	}
+}
+
+func TestCow2SparseHashGoldenParityAndLegacyMixedChain(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Cross-language golden vector matching Rust vmm-linux/src/virtio/cow.rs byte-for-byte.
+	const goldenDisk = 5*cowBlockSize + 512
+	var parentSHA [32]byte
+	for i := range parentSHA {
+		parentSHA[i] = 0x42
+	}
+	goldenPath := filepath.Join(dir, "golden.cow")
+	if err := createCow2Overlay(goldenPath, goldenDisk, parentSHA); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(goldenPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, dataOff, err := cow2Layout(goldenDisk)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0xA5}, cowBlockSize), dataOff); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0xEE}, cowBlockSize), dataOff+3*cowBlockSize); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0x5A}, 512), dataOff+5*cowBlockSize); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{0x21, 0x04}, cow2HeaderSize); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	gotDigest, err := cow2LayerDigestFile(goldenPath)
+	if err != nil {
+		t.Fatalf("cow2LayerDigestFile(golden): %v", err)
+	}
+	const wantGoldenHex = "e9365415630d8303158c75e132a952d0c460cbd4fb0407f966ea75592e449996"
+	if gotHex := fmt.Sprintf("%x", gotDigest); gotHex != wantGoldenHex {
+		t.Fatalf("golden sparse digest = %s, want %s", gotHex, wantGoldenHex)
+	}
+
+	// Unknown flag bit rejected.
+	badFlag := filepath.Join(dir, "badflag.cow")
+	if err := createCow2OverlayWithFlags(badFlag, 8192, parentSHA, 0x2); err == nil {
+		t.Fatal("expected createCow2OverlayWithFlags(0x2) to fail")
+	}
+
+	// 2. Mixed chain: raw base -> legacy flags=0 layer -> sparse flags=1 layer flattens cleanly.
+	const diskSize = 4 * cowBlockSize
+	basePath := filepath.Join(dir, "base.img")
+	if err := os.WriteFile(basePath, bytes.Repeat([]byte{0x11}, diskSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err := sha256FileNoFollow(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(dir, "legacy.cow")
+	if err := createCow2OverlayWithFlags(legacyPath, diskSize, baseSHA, 0); err != nil {
+		t.Fatal(err)
+	}
+	legacySHA, err := cow2LayerDigestFile(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullLegacySHA, err := sha256FileNoFollow(legacyPath)
+	if err != nil || legacySHA != fullLegacySHA {
+		t.Fatalf("legacy layer digest mismatch: got %x, want full-file %x (err=%v)", legacySHA, fullLegacySHA, err)
+	}
+	sparsePath := filepath.Join(dir, "sparse.cow")
+	if err := createCow2Overlay(sparsePath, diskSize, legacySHA); err != nil {
+		t.Fatal(err)
+	}
+	flatOut := filepath.Join(dir, "mixed-flat.img")
+	if err := flattenCow2Chain(basePath, []string{legacyPath, sparsePath}, flatOut); err != nil {
+		t.Fatalf("flattenCow2Chain(mixed legacy -> sparse): %v", err)
 	}
 }
 
