@@ -13,35 +13,38 @@ import (
 func TestBackendFromEnv(t *testing.T) {
 	cases := []struct {
 		goos     string
+		goarch   string
 		env      string
 		linuxKVM bool
 		want     string
 		wantErr  string
 	}{
-		{"darwin", "", false, backendVZ, ""},
-		{"darwin", "vz", false, backendVZ, ""},
-		{"darwin", "hvf", false, backendHVF, ""},
-		{"darwin", "qemu", false, backendQEMU, ""},
-		{"darwin", "kvm", false, "", "requires Linux"},
-		{"darwin", "invalid", false, "", "must be vz, hvf, or qemu"},
-		{"linux", "", false, backendQEMU, ""},
-		{"linux", "", true, backendKVM, ""},
-		{"linux", "kvm", false, backendKVM, ""},
-		{"linux", "qemu", true, backendQEMU, ""},
-		{"linux", "vz", true, "", "requires macOS"},
-		{"linux", "hvf", true, "", "requires macOS"},
-		{"linux", "invalid", true, "", "must be kvm or qemu on linux"},
+		{"darwin", "arm64", "", false, backendVZ, ""},
+		{"darwin", "arm64", "vz", false, backendVZ, ""},
+		{"darwin", "arm64", "hvf", false, backendHVF, ""},
+		{"darwin", "arm64", "qemu", false, backendQEMU, ""},
+		{"darwin", "arm64", "kvm", false, "", "requires Linux"},
+		{"darwin", "arm64", "invalid", false, "", "must be vz, hvf, or qemu"},
+		{"darwin", "amd64", "hvf", false, "", "not supported on darwin/amd64"},
+		{"darwin", "amd64", "invalid", false, "", "must be vz or qemu on darwin/amd64"},
+		{"linux", "arm64", "", false, backendQEMU, ""},
+		{"linux", "arm64", "", true, backendKVM, ""},
+		{"linux", "arm64", "kvm", false, backendKVM, ""},
+		{"linux", "arm64", "qemu", true, backendQEMU, ""},
+		{"linux", "arm64", "vz", true, "", "requires macOS"},
+		{"linux", "arm64", "hvf", true, "", "requires macOS"},
+		{"linux", "arm64", "invalid", true, "", "must be kvm or qemu on linux"},
 	}
 	for _, tc := range cases {
-		got, err := backendFromEnv(tc.goos, tc.env, tc.linuxKVM)
+		got, err := backendFromEnv(tc.goos, tc.goarch, tc.env, tc.linuxKVM)
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("backendFromEnv(%q, %q, %v) = %q, %v; want error containing %q", tc.goos, tc.env, tc.linuxKVM, got, err, tc.wantErr)
+				t.Errorf("backendFromEnv(%q, %q, %q, %v) = %q, %v; want error containing %q", tc.goos, tc.goarch, tc.env, tc.linuxKVM, got, err, tc.wantErr)
 			}
 			continue
 		}
 		if err != nil || got != tc.want {
-			t.Errorf("backendFromEnv(%q, %q, %v) = %q, %v; want %q, nil", tc.goos, tc.env, tc.linuxKVM, got, err, tc.want)
+			t.Errorf("backendFromEnv(%q, %q, %q, %v) = %q, %v; want %q, nil", tc.goos, tc.goarch, tc.env, tc.linuxKVM, got, err, tc.want)
 		}
 	}
 }

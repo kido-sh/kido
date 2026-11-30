@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,9 +25,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func makeValidSnapshotStateBytes(ramSize uint64, numCPUs uint32) []byte {
+func makeSnapshotStateBytesWithArch(archID uint32, ramSize uint64, numCPUs uint32) []byte {
 	payload := make([]byte, 64)
-	binary.LittleEndian.PutUint32(payload[0:4], snapshotArchAArch64)
+	binary.LittleEndian.PutUint32(payload[0:4], archID)
 	payload[4] = 3 // GICv3
 	binary.LittleEndian.PutUint32(payload[5:9], 4096)
 	binary.LittleEndian.PutUint32(payload[9:13], 40)
@@ -45,6 +46,14 @@ func makeValidSnapshotStateBytes(ramSize uint64, numCPUs uint32) []byte {
 	binary.LittleEndian.PutUint32(out[16:20], crc)
 	copy(out[snapshotStateHeaderSize:], payload)
 	return out
+}
+
+func makeValidSnapshotStateBytes(ramSize uint64, numCPUs uint32) []byte {
+	archID, err := expectedHostSnapshotArch(goruntime.GOOS)
+	if err != nil {
+		archID = snapshotArchAArch64
+	}
+	return makeSnapshotStateBytesWithArch(archID, ramSize, numCPUs)
 }
 
 func makeHotSetBytes(extents [][2]uint64) []byte {
@@ -175,6 +184,19 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 	ovlHotDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{0x2000, 0x4000}, {0x4000, 0x2000}})
 	if _, _, err := cache.GetOrLoad(ovlHotDir); err == nil {
 		t.Fatal("expected overlapping hotset.bin to be rejected")
+	}
+
+	// Cross-OS snapshot arch_id rejected by cache loader.
+	otherArch := uint32(snapshotArchHVFAArch64)
+	if goruntime.GOOS == "darwin" {
+		otherArch = snapshotArchAArch64
+	}
+	wrongArchDir := createTestSnapDir(t, ramSize, 2, nil)
+	if err := os.WriteFile(filepath.Join(wrongArchDir, "state.bin"), makeSnapshotStateBytesWithArch(otherArch, ramSize, 2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.GetOrLoad(wrongArchDir); err == nil {
+		t.Fatalf("expected cross-OS snapshot arch %d to be rejected on %s", otherArch, goruntime.GOOS)
 	}
 }
 

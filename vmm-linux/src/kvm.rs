@@ -1261,6 +1261,12 @@ impl KvmVm {
     }
 
     pub fn restore_state(&self, snap: &VmSnapshot) -> Result<(), String> {
+        if snap.meta.arch_id != ARCH_AARCH64 {
+            return Err(format!(
+                "snapshot arch_id {} is not Linux KVM ARM64 ({ARCH_AARCH64})",
+                snap.meta.arch_id
+            ));
+        }
         if snap.vcpus.len() != self.vcpus.len() {
             return Err(format!(
                 "snapshot has {} vCPUs, VM has {}",

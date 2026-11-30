@@ -7,7 +7,14 @@ import (
 )
 
 func resolveQEMUCPUs(requested int, backend string) (int, error) {
-	maxCPUs := goruntime.NumCPU()
+	return resolveDarwinCPUs(requested, backend, goruntime.NumCPU())
+}
+
+func resolveDarwinCPUs(requested int, backend string, hostCPUs int) (int, error) {
+	maxCPUs := hostCPUs
+	if backend == backendHVF && maxCPUs > kvmMaxCPUs {
+		maxCPUs = kvmMaxCPUs
+	}
 	if requested == 0 {
 		requested = min(defaultCPUs, maxCPUs)
 	}

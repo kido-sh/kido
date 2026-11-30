@@ -4,26 +4,39 @@ import (
 	"fmt"
 	"os"
 	goruntime "runtime"
+	"strconv"
+	"strings"
 
 	"github.com/kido-sh/kido/internal/engine"
 )
 
 const (
-	backendQEMU = "qemu"
-	backendVZ   = "vz"
-	backendHVF  = "hvf"
-	backendKVM  = "kvm"
+	backendQEMU      = "qemu"
+	backendVZ        = "vz"
+	backendHVF       = "hvf"
+	backendKVM       = "kvm"
+	hvfMinMacOSMajor = 15
 )
+
+var hvfSupportedCheck = hvfSupported
+
+func checkHVFMacOSVersion(v string) error {
+	major, _, _ := strings.Cut(v, ".")
+	if n, err := strconv.Atoi(major); err != nil || n < hvfMinMacOSMajor {
+		return fmt.Errorf("the hvf backend requires macOS 15 or later on Apple Silicon (this is %s); use KIDO_BACKEND=vz", v)
+	}
+	return nil
+}
 
 func isRustVMMBackend(b string) bool {
 	return b == backendKVM || b == backendHVF
 }
 
 func BackendFromEnv() (string, error) {
-	return backendFromEnv(goruntime.GOOS, os.Getenv("KIDO_BACKEND"), linuxKVMAvailable())
+	return backendFromEnv(goruntime.GOOS, goruntime.GOARCH, os.Getenv("KIDO_BACKEND"), linuxKVMAvailable())
 }
 
-func backendFromEnv(goos, b string, linuxKVM bool) (string, error) {
+func backendFromEnv(goos, goarch, b string, linuxKVM bool) (string, error) {
 	switch b {
 	case "":
 		if goos == "darwin" {
@@ -39,7 +52,10 @@ func backendFromEnv(goos, b string, linuxKVM bool) (string, error) {
 		}
 		return backendVZ, nil
 	case backendHVF:
-		if goos != "darwin" {
+		if goos != "darwin" || goarch != "arm64" {
+			if goos == "darwin" {
+				return "", fmt.Errorf("KIDO_BACKEND=%s requires macOS on Apple Silicon (not supported on %s/%s); use %s or %s", backendHVF, goos, goarch, backendVZ, backendQEMU)
+			}
 			return "", fmt.Errorf("KIDO_BACKEND=%s requires macOS on Apple Silicon (Hypervisor.framework is not available on %s); use %s or %s", backendHVF, goos, backendKVM, backendQEMU)
 		}
 		return backendHVF, nil
@@ -57,22 +73,24 @@ func backendFromEnv(goos, b string, linuxKVM bool) (string, error) {
 		if goos != "darwin" {
 			return "", fmt.Errorf("KIDO_BACKEND=%q: must be %s on %s", b, backendQEMU, goos)
 		}
+		if goarch != "arm64" {
+			return "", fmt.Errorf("KIDO_BACKEND=%q: must be %s or %s on %s/%s", b, backendVZ, backendQEMU, goos, goarch)
+		}
 		return "", fmt.Errorf("KIDO_BACKEND=%q: must be %s, %s, or %s", b, backendVZ, backendHVF, backendQEMU)
 	}
 }
 
 // resolveContainerBackend picks the effective backend for a newly created container.
-// On macOS arm64 with no explicit KIDO_BACKEND, Linux guests without --gpu/--display/custom
+// On macOS 15+ arm64 with no explicit KIDO_BACKEND, Linux guests without --gpu/--display/custom
 // vmnet networks auto-select native Hypervisor.framework (hvf) when kido-vmm-hvf is present.
 func (r *Runtime) resolveContainerBackend(imgOS string, opts engine.CreateOptions) string {
 	netName := opts.Network
 	if netName == "default" || netName == "bridge" {
 		netName = ""
 	}
-	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" &&
-		!r.BackendExplicit && r.Backend == backendVZ &&
+	if !r.BackendExplicit && r.Backend == backendVZ &&
 		!opts.GPU && !opts.Display && (netName == "" || netName == NetworkNone) &&
-		IsLinuxGuest(imgOS) && (r.vmmPath != "" || HVFVMMPath() != "") {
+		IsLinuxGuest(imgOS) && hvfSupportedCheck() == nil && HVFVMMPath() != "" {
 		return backendHVF
 	}
 	return r.Backend

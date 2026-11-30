@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,7 +15,7 @@ use crate::arm64_decode::{
 };
 use crate::boot::{
     mpidr_to_dt_affinity, read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICD_BASE, GICD_SIZE,
-    HVF_GICR_BASE, HVF_GICR_SIZE,
+    HVF_GICR_BASE, HVF_GICR_SIZE, PCIE_MMIO32_BASE,
 };
 use crate::hvf_sys::{
     hv_check, hv_gic_config_create, hv_gic_config_set_distributor_base,
@@ -57,7 +57,8 @@ use crate::slot::signal_ready_fd;
 use crate::snapshot::{
     compute_fork_cntvct, current_host_page_size, validate_snapshot_dir, DevicesSnapshot, HotSet,
     SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot, VmSnapshot, ARCH_HVF_AARCH64,
-    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME, STATE_FILE_NAME,
+    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, MAX_HVF_GIC_BLOB,
+    RAM_FILE_NAME, STATE_FILE_NAME,
 };
 use crate::virtio::blk::VirtioBlk;
 
@@ -74,12 +75,20 @@ const REG_TAG_TIMER: u64 = 5;
 const TIMER_KEY_CNTVCT: u64 = 0;
 const TIMER_KEY_MASKED: u64 = 1;
 
-// ARM64 Exception Classes (ESR_EL2.EC).
+// ARM64 Exception Classes (ESR_EL2.EC) and Data Abort ISS bits.
 const EC_WF_TRAP: u64 = 0x01;
 const EC_HVC64: u64 = 0x16;
 const EC_SMC64: u64 = 0x17;
 const EC_SYSREG: u64 = 0x18;
 const EC_DABT_LOW: u64 = 0x24;
+const DABT_ISS_S1PTW: u64 = 1 << 7;
+const DABT_ISS_CM: u64 = 1 << 8;
+
+// Byte-accessible GICv3 IPRIORITYR register windows (ARM IHI 0069).
+const GICD_IPRIORITYR_START: u16 = 0x0400;
+const GICD_IPRIORITYR_END: u16 = 0x0800;
+const GICR_IPRIORITYR_START: u32 = 0x10400;
+const GICR_IPRIORITYR_END: u32 = 0x10420;
 
 // PSCI 1.0 / SMCCC 1.1 function IDs.
 const SMCCC_VERSION: u32 = 0x8000_0000;
@@ -103,6 +112,9 @@ const PSCI_RET_SUCCESS: u64 = 0;
 const PSCI_RET_NOT_SUPP: u64 = (-1i64) as u64;
 const PSCI_RET_INVALID: u64 = (-2i64) as u64;
 const PSCI_RET_ALREADY_ON: u64 = (-4i64) as u64;
+const PSCI_RET_INVALID_ADDR: u64 = (-9i64) as u64;
+const PSCI_AFF64_MASK: u64 = 0x0000_00ff_00ff_ffff;
+const PSCI_AFF32_MASK: u64 = 0x00ff_ffff;
 
 const HVF_SYSREGS_SAVE: &[u16] = &[
     HV_SYS_SCTLR,
@@ -265,6 +277,57 @@ pub fn setup_control_signal_pipe() -> Result<SignalPipe, String> {
     Ok(SignalPipe { read_fd, write_fd })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotWaitEvent {
+    CtrlReady,
+    Shutdown,
+}
+
+/// Polls `ctrl_fd` alongside `sig_pipe` so `SIGTERM`/`SIGINT` cleanly wakes an idle
+/// warm slot instead of letting `SA_RESTART` restart blocking `recvmsg` forever.
+pub fn wait_hvf_slot_ctrl_or_signal(
+    ctrl_fd: libc::c_int,
+    sig_pipe: &SignalPipe,
+) -> Result<SlotWaitEvent, String> {
+    let err_mask = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    loop {
+        let mut pfds = [
+            libc::pollfd {
+                fd: ctrl_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sig_pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll idle HVF slot fds: {err}"));
+        }
+        if (pfds[1].revents & (libc::POLLIN | err_mask)) != 0 {
+            let mut should_stop = (pfds[1].revents & err_mask) != 0;
+            while let Some(sig) = sig_pipe.read_sig() {
+                if sig == libc::SIGTERM || sig == libc::SIGINT {
+                    should_stop = true;
+                }
+            }
+            if should_stop {
+                return Ok(SlotWaitEvent::Shutdown);
+            }
+        }
+        if (pfds[0].revents & (libc::POLLIN | err_mask)) != 0 {
+            return Ok(SlotWaitEvent::CtrlReady);
+        }
+    }
+}
+
 pub struct HvfSpiBackend;
 
 impl SpiBackend for HvfSpiBackend {
@@ -274,7 +337,7 @@ impl SpiBackend for HvfSpiBackend {
 }
 
 pub struct HvfSnapshotContext {
-    pub control_sock: Option<PathBuf>,
+    pub control_listener: Option<UnixListener>,
     pub allow_snapshot: bool,
     pub mem: Arc<GuestMemory>,
     pub ecam: EcamLayout,
@@ -285,7 +348,6 @@ pub struct HvfSnapshotContext {
     pub pl011: Arc<Pl011>,
     pub pl031: Arc<Pl031>,
     pub pci_bus: Arc<PciBus>,
-    pub ready_fd: Option<OwnedFd>,
     pub ready_msg: &'static str,
 }
 
@@ -361,14 +423,11 @@ impl HvfVm {
         Ok(vm)
     }
 
-    pub fn create_for_restore(
-        mem: Arc<GuestMemory>,
+    pub fn create_empty_for_restore(
         num_cpus: usize,
         expected_ipa_bits: u32,
     ) -> Result<Self, String> {
-        let mut vm = Self::create_empty(num_cpus, Some(expected_ipa_bits))?;
-        vm.attach_memory(mem)?;
-        Ok(vm)
+        Self::create_empty(num_cpus, Some(expected_ipa_bits))
     }
 
     pub fn create_empty_slot(num_cpus: usize) -> Result<Self, String> {
@@ -420,6 +479,19 @@ impl HvfVm {
         unsafe { os_release(vm_cfg) };
         hv_check(create_rc, "hv_vm_create")?;
 
+        // RAII guard ensures hv_vm_destroy() runs on ANY error path after hv_vm_create().
+        struct VmCreateGuard(bool);
+        impl Drop for VmCreateGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        let _ = hv_vm_destroy();
+                    }
+                }
+            }
+        }
+        let mut vm_guard = VmCreateGuard(true);
+
         // Validate and configure hardware GICv3 BEFORE creating vCPUs.
         let mut dist_size = 0usize;
         let mut redist_region_size = 0usize;
@@ -432,22 +504,21 @@ impl HvfVm {
             unsafe { hv_gic_get_redistributor_region_size(&mut redist_region_size) },
             "hv_gic_get_redistributor_region_size",
         )?;
-        let _ = unsafe { hv_gic_get_redistributor_size(&mut redist_each) };
+        hv_check(
+            unsafe { hv_gic_get_redistributor_size(&mut redist_each) },
+            "hv_gic_get_redistributor_size",
+        )?;
         let gicr_size = (redist_region_size as u64).max(HVF_GICR_SIZE);
+        let redist_each_u64 = redist_each as u64;
         if (dist_size as u64) > GICD_SIZE {
-            unsafe {
-                let _ = hv_vm_destroy();
-            }
             return Err(format!(
                 "HVF GIC distributor size {dist_size:#x} exceeds {GICD_SIZE:#x}"
             ));
         }
+        validate_hvf_gic_layout(gicr_size, redist_each_u64, num_cpus)?;
 
         let gic_cfg = unsafe { hv_gic_config_create() };
         if gic_cfg.is_null() {
-            unsafe {
-                let _ = hv_vm_destroy();
-            }
             return Err("hv_gic_config_create returned null".to_string());
         }
         let gic_res = (|| -> Result<(), String> {
@@ -462,12 +533,7 @@ impl HvfVm {
             hv_check(unsafe { hv_gic_create(gic_cfg) }, "hv_gic_create")
         })();
         unsafe { os_release(gic_cfg) };
-        if let Err(e) = gic_res {
-            unsafe {
-                let _ = hv_vm_destroy();
-            }
-            return Err(e);
-        }
+        gic_res?;
 
         let mpidrs: Vec<u64> = (0..num_cpus).map(|i| 0x8000_0000u64 | (i as u64)).collect();
         let psci_init: Vec<PsciCpuState> = (0..num_cpus)
@@ -505,7 +571,7 @@ impl HvfVm {
         let shutdown = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
 
-        let mut handles = Vec::with_capacity(num_cpus);
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(num_cpus);
         for (cpu_idx, &mpidr) in mpidrs.iter().enumerate() {
             let t_shared = Arc::clone(&shared);
             let t_shutdown = Arc::clone(&shutdown);
@@ -513,8 +579,8 @@ impl HvfVm {
             let t_mpidrs = mpidrs.clone();
             let t_gicr_base = HVF_GICR_BASE;
             let t_gicr_size = gicr_size;
-            let t_redist_each = (redist_each as u64).max(0x20000);
-            let h = thread::Builder::new()
+            let t_redist_each = redist_each_u64;
+            let h = match thread::Builder::new()
                 .name(format!("hvf-vcpu-{cpu_idx}"))
                 .spawn(move || {
                     vcpu_thread_main(
@@ -528,8 +594,22 @@ impl HvfVm {
                         t_shutdown,
                         t_paused,
                     );
-                })
-                .map_err(|e| format!("spawn hvf-vcpu-{cpu_idx}: {e}"))?;
+                }) {
+                Ok(h) => h,
+                Err(e) => {
+                    {
+                        let (mu, cv) = &*shared;
+                        let mut st = mu.lock().unwrap();
+                        st.stage = VcpuStage::Shutdown;
+                        shutdown.store(true, Ordering::Release);
+                        cv.notify_all();
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(format!("spawn hvf-vcpu-{cpu_idx}: {e}"));
+                }
+            };
             handles.push(h);
         }
 
@@ -548,13 +628,11 @@ impl HvfVm {
                 for h in handles {
                     let _ = h.join();
                 }
-                unsafe {
-                    let _ = hv_vm_destroy();
-                }
                 return Err(err);
             }
         }
 
+        vm_guard.0 = false;
         Ok(Self {
             num_cpus,
             ipa_bits: desired_ipa,
@@ -644,6 +722,9 @@ impl HvfVm {
         if snap.vgic.hvf_gic_state.is_empty() {
             return Err("snapshot is missing HVF GICv3 state blob".to_string());
         }
+        for (idx, v) in snap.vcpus.iter().enumerate() {
+            validate_hvf_vcpu_snapshot(v).map_err(|e| format!("vcpu{idx}: {e}"))?;
+        }
 
         // Restore GICv3 distributor/redistributor state BEFORE vCPUs run (hv_gic.h:256).
         hv_check(
@@ -709,6 +790,7 @@ impl HvfVm {
         mmio: Arc<MmioBus>,
         sig_pipe: &SignalPipe,
         snap_ctx: HvfSnapshotContext,
+        ready_fd: &mut Option<OwnedFd>,
         on_pause: FP,
         on_resume: FR,
     ) -> Result<(), String>
@@ -717,20 +799,7 @@ impl HvfVm {
         FR: Fn(),
     {
         let (wake_r, wake_w) = create_nonblock_pipe()?;
-        let mut ready_fd = snap_ctx.ready_fd;
-        let ctrl_listener = match snap_ctx.control_sock {
-            Some(ref p) => Some(bind_control_socket(p)?),
-            None => None,
-        };
-        struct SockCleanup(Option<PathBuf>);
-        impl Drop for SockCleanup {
-            fn drop(&mut self) {
-                if let Some(ref p) = self.0 {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-        let _sock_cleanup = SockCleanup(snap_ctx.control_sock.clone());
+        let ctrl_listener = snap_ctx.control_listener;
 
         // Publish MMIO/RAM/wake fd and release vCPU threads into hv_vcpu_run().
         {
@@ -1127,7 +1196,10 @@ fn vcpu_thread_main(
         let mut default_sctlr = 0u64;
         let _ = unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_SCTLR, &mut default_sctlr) };
         let mut redist_base = 0u64;
-        let _ = unsafe { hv_gic_get_redistributor_base(vcpu, &mut redist_base) };
+        hv_check(
+            unsafe { hv_gic_get_redistributor_base(vcpu, &mut redist_base) },
+            "hv_gic_get_redistributor_base",
+        )?;
         Ok((mmfr0, default_sctlr, redist_base))
     })();
 
@@ -1252,8 +1324,15 @@ fn vcpu_thread_main(
                     last_capture_epoch = st.capture_epoch;
                     let capture_now = st.capture_now;
                     let is_online = st.psci[cpu_idx].online;
+                    let pending = st.psci[cpu_idx].pending_on.take();
                     drop(st);
-                    let cap = capture_vcpu_state(vcpu, mpidr, is_online, capture_now);
+                    let cap = match pending {
+                        Some((entry_pc, ctx_id)) => {
+                            configure_vcpu_psci_on(vcpu, entry_pc, ctx_id, default_sctlr)
+                                .and_then(|()| capture_vcpu_state(vcpu, mpidr, is_online, capture_now))
+                        }
+                        None => capture_vcpu_state(vcpu, mpidr, is_online, capture_now),
+                    };
                     st = mu.lock().unwrap();
                     st.vcpu_snaps[cpu_idx] = Some(cap);
                     st.captured += 1;
@@ -1319,7 +1398,9 @@ fn vcpu_thread_main(
                         &mem,
                         gicr_base,
                         gicr_size,
+                        redist_base,
                         redist_each,
+                        mpidrs.len(),
                     ),
                     EC_HVC64 | EC_SMC64 => {
                         let advance_pc = ec == EC_SMC64;
@@ -1327,6 +1408,7 @@ fn vcpu_thread_main(
                             vcpu,
                             cpu_idx,
                             &mpidrs,
+                            &mem,
                             advance_pc,
                             &shared,
                             &shutdown,
@@ -1499,6 +1581,43 @@ fn configure_vcpu_psci_on(
     Ok(())
 }
 
+fn validate_hvf_gic_layout(gicr_size: u64, redist_each: u64, num_cpus: usize) -> Result<(), String> {
+    if HVF_GICR_BASE
+        .checked_add(gicr_size)
+        .is_none_or(|e| e > PCIE_MMIO32_BASE)
+    {
+        return Err(format!(
+            "HVF GIC redistributor region {HVF_GICR_BASE:#x}+{gicr_size:#x} overlaps PCIe MMIO32 ({PCIE_MMIO32_BASE:#x})"
+        ));
+    }
+    if redist_each == 0 {
+        return Err("hv_gic_get_redistributor_size returned 0".to_string());
+    }
+    let needed = (num_cpus as u64)
+        .checked_mul(redist_each)
+        .ok_or_else(|| "HVF GIC redistributor total size overflow".to_string())?;
+    if needed > gicr_size {
+        return Err(format!(
+            "HVF GIC redistributor frames ({num_cpus} * {redist_each:#x} = {needed:#x}) exceed region {gicr_size:#x}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_data_abort_iss(iss: u64, ipa: u64) -> Result<(), String> {
+    if (iss & DABT_ISS_S1PTW) != 0 {
+        return Err(format!(
+            "unhandled S1PTW data abort at ipa={ipa:#x} (iss={iss:#x})"
+        ));
+    }
+    if (iss & DABT_ISS_CM) != 0 {
+        return Err(format!(
+            "unhandled cache-maintenance data abort at ipa={ipa:#x} (iss={iss:#x})"
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_data_abort(
     vcpu: HvVcpu,
@@ -1508,8 +1627,11 @@ fn handle_data_abort(
     mem: &GuestMemory,
     gicr_base: u64,
     gicr_size: u64,
+    redist_base: u64,
     redist_each: u64,
+    num_cpus: usize,
 ) -> Result<(), String> {
+    check_data_abort_iss(iss, ipa)?;
     let isv = ((iss >> 24) & 1) != 0;
     if isv {
         let sas = ((iss >> 22) & 0x3) as usize;
@@ -1588,12 +1710,32 @@ fn handle_data_abort(
                     get_reg(vcpu, HV_REG_X0 + (rt as u32))?
                 };
                 data.copy_from_slice(&val.to_le_bytes());
-                if !hvf_gic_nisv_mmio(vcpu, op_ipa, true, &mut data[..width], gicr_base, gicr_size, redist_each)? {
+                if !hvf_gic_nisv_mmio(
+                    vcpu,
+                    op_ipa,
+                    true,
+                    &mut data[..width],
+                    gicr_base,
+                    gicr_size,
+                    redist_base,
+                    redist_each,
+                    num_cpus,
+                )? {
                     mmio.write(op_ipa, &data[..width]);
                 }
             }
             NisvKind::Load { sign_extend_bits } => {
-                if !hvf_gic_nisv_mmio(vcpu, op_ipa, false, &mut data[..width], gicr_base, gicr_size, redist_each)? {
+                if !hvf_gic_nisv_mmio(
+                    vcpu,
+                    op_ipa,
+                    false,
+                    &mut data[..width],
+                    gicr_base,
+                    gicr_size,
+                    redist_base,
+                    redist_each,
+                    num_cpus,
+                )? {
                     mmio.read(op_ipa, &mut data[..width]);
                 }
                 if rt != 31 {
@@ -1625,6 +1767,133 @@ fn handle_data_abort(
     set_reg(vcpu, HV_REG_PC, pc.wrapping_add(4))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GicNisvTarget {
+    NotGic,
+    Dist(u16),
+    OwnRedist(u32),
+    UnpopulatedRedist,
+}
+
+fn classify_gic_nisv_access(
+    ipa: u64,
+    width: usize,
+    gicr_base: u64,
+    gicr_size: u64,
+    redist_base: u64,
+    redist_each: u64,
+    num_cpus: usize,
+) -> Result<GicNisvTarget, String> {
+    let end = ipa
+        .checked_add(width as u64)
+        .ok_or_else(|| format!("GIC NISV IPA overflow at {ipa:#x}"))?;
+    let gicd_end = GICD_BASE + GICD_SIZE;
+    if ipa < gicd_end && end > GICD_BASE {
+        if ipa < GICD_BASE || end > gicd_end {
+            return Err(format!(
+                "GICD NISV access {ipa:#x}..{end:#x} straddles distributor boundary"
+            ));
+        }
+        return Ok(GicNisvTarget::Dist((ipa - GICD_BASE) as u16));
+    }
+
+    let gicr_end = gicr_base
+        .checked_add(gicr_size)
+        .ok_or_else(|| "GICR range overflow".to_string())?;
+    if ipa < gicr_end && end > gicr_base {
+        if ipa < gicr_base || end > gicr_end {
+            return Err(format!(
+                "GICR NISV access {ipa:#x}..{end:#x} straddles redistributor region boundary"
+            ));
+        }
+        if redist_each == 0 {
+            return Err("GICR NISV access with zero redistributor stride".to_string());
+        }
+        if redist_base >= gicr_base
+            && redist_base
+                .checked_add(redist_each)
+                .is_some_and(|own_end| ipa >= redist_base && end <= own_end)
+        {
+            return Ok(GicNisvTarget::OwnRedist((ipa - redist_base) as u32));
+        }
+        let populated_end = (num_cpus as u64)
+            .checked_mul(redist_each)
+            .and_then(|bytes| gicr_base.checked_add(bytes))
+            .unwrap_or(gicr_end)
+            .min(gicr_end);
+        if ipa >= populated_end {
+            return Ok(GicNisvTarget::UnpopulatedRedist);
+        }
+        return Err(format!(
+            "cross-vCPU GICR NISV MMIO unsupported: ipa={ipa:#x} width={width} own_redist_base={redist_base:#x}"
+        ));
+    }
+
+    Ok(GicNisvTarget::NotGic)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GicNisvOp {
+    Direct,
+    Sub32 { aligned_off: u32, lane: usize },
+}
+
+fn plan_gic_nisv_op(
+    is_dist: bool,
+    off: u32,
+    width: usize,
+    is_write: bool,
+    ipa: u64,
+) -> Result<GicNisvOp, String> {
+    match width {
+        4 => {
+            if (off & 3) != 0 {
+                return Err(format!(
+                    "unaligned 32-bit GIC NISV access at ipa={ipa:#x} off={off:#x}"
+                ));
+            }
+            Ok(GicNisvOp::Direct)
+        }
+        8 => {
+            if (off & 7) != 0 {
+                return Err(format!(
+                    "unaligned 64-bit GIC NISV access at ipa={ipa:#x} off={off:#x}"
+                ));
+            }
+            Ok(GicNisvOp::Direct)
+        }
+        1 | 2 => {
+            let lane = (off & 3) as usize;
+            if (width == 2 && (off & 1) != 0) || lane + width > 4 {
+                return Err(format!(
+                    "unaligned sub-32-bit GIC NISV access at ipa={ipa:#x} off={off:#x} width={width}"
+                ));
+            }
+            if is_write {
+                let byte_writable = if is_dist {
+                    u16::try_from(off)
+                        .is_ok_and(|o| (GICD_IPRIORITYR_START..GICD_IPRIORITYR_END).contains(&o))
+                } else {
+                    (GICR_IPRIORITYR_START..GICR_IPRIORITYR_END).contains(&off)
+                };
+                if !byte_writable {
+                    return Err(format!(
+                        "unsupported sub-32-bit GIC NISV write at ipa={ipa:#x} width={width}"
+                    ));
+                }
+            }
+            Ok(GicNisvOp::Sub32 {
+                aligned_off: off & !3,
+                lane,
+            })
+        }
+        _ => Err(format!(
+            "unsupported GIC NISV access width {width} at ipa={ipa:#x}"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hvf_gic_nisv_mmio(
     vcpu: HvVcpu,
     ipa: u64,
@@ -1632,40 +1901,113 @@ fn hvf_gic_nisv_mmio(
     buf: &mut [u8],
     gicr_base: u64,
     gicr_size: u64,
+    redist_base: u64,
     redist_each: u64,
+    num_cpus: usize,
 ) -> Result<bool, String> {
     let width = buf.len();
-    if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&ipa) {
-        let off = (ipa - GICD_BASE) as u16;
-        if is_write {
-            let mut raw = [0u8; 8];
-            raw[..width].copy_from_slice(buf);
-            let val = u64::from_le_bytes(raw);
-            let _ = unsafe { hv_gic_set_distributor_reg(off, val) };
-        } else {
-            let mut val = 0u64;
-            let _ = unsafe { hv_gic_get_distributor_reg(off, &mut val) };
-            let bytes = val.to_le_bytes();
-            buf.copy_from_slice(&bytes[..width]);
+    match classify_gic_nisv_access(
+        ipa,
+        width,
+        gicr_base,
+        gicr_size,
+        redist_base,
+        redist_each,
+        num_cpus,
+    )? {
+        GicNisvTarget::NotGic => Ok(false),
+        GicNisvTarget::UnpopulatedRedist => {
+            if !is_write {
+                buf.fill(0);
+            }
+            Ok(true)
         }
-        return Ok(true);
-    }
-    if (gicr_base..gicr_base + gicr_size).contains(&ipa) && redist_each > 0 {
-        let off = ((ipa - gicr_base) % redist_each) as u32;
-        if is_write {
-            let mut raw = [0u8; 8];
-            raw[..width].copy_from_slice(buf);
-            let val = u64::from_le_bytes(raw);
-            let _ = unsafe { hv_gic_set_redistributor_reg(vcpu, off, val) };
-        } else {
-            let mut val = 0u64;
-            let _ = unsafe { hv_gic_get_redistributor_reg(vcpu, off, &mut val) };
-            let bytes = val.to_le_bytes();
-            buf.copy_from_slice(&bytes[..width]);
+        GicNisvTarget::Dist(off) => {
+            match plan_gic_nisv_op(true, u32::from(off), width, is_write, ipa)? {
+                GicNisvOp::Direct => {
+                    if is_write {
+                        let mut raw = [0u8; 8];
+                        raw[..width].copy_from_slice(buf);
+                        let val = u64::from_le_bytes(raw);
+                        hv_check(
+                            unsafe { hv_gic_set_distributor_reg(off, val) },
+                            "hv_gic_set_distributor_reg",
+                        )?;
+                    } else {
+                        let mut val = 0u64;
+                        hv_check(
+                            unsafe { hv_gic_get_distributor_reg(off, &mut val) },
+                            "hv_gic_get_distributor_reg",
+                        )?;
+                        let bytes = val.to_le_bytes();
+                        buf.copy_from_slice(&bytes[..width]);
+                    }
+                }
+                GicNisvOp::Sub32 { aligned_off, lane } => {
+                    let reg = aligned_off as u16;
+                    let mut val = 0u64;
+                    hv_check(
+                        unsafe { hv_gic_get_distributor_reg(reg, &mut val) },
+                        "hv_gic_get_distributor_reg",
+                    )?;
+                    let mut bytes = val.to_le_bytes();
+                    if is_write {
+                        bytes[lane..lane + width].copy_from_slice(buf);
+                        let merged = u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+                        hv_check(
+                            unsafe { hv_gic_set_distributor_reg(reg, merged) },
+                            "hv_gic_set_distributor_reg",
+                        )?;
+                    } else {
+                        buf.copy_from_slice(&bytes[lane..lane + width]);
+                    }
+                }
+            }
+            Ok(true)
         }
-        return Ok(true);
+        GicNisvTarget::OwnRedist(off) => {
+            match plan_gic_nisv_op(false, off, width, is_write, ipa)? {
+                GicNisvOp::Direct => {
+                    if is_write {
+                        let mut raw = [0u8; 8];
+                        raw[..width].copy_from_slice(buf);
+                        let val = u64::from_le_bytes(raw);
+                        hv_check(
+                            unsafe { hv_gic_set_redistributor_reg(vcpu, off, val) },
+                            "hv_gic_set_redistributor_reg",
+                        )?;
+                    } else {
+                        let mut val = 0u64;
+                        hv_check(
+                            unsafe { hv_gic_get_redistributor_reg(vcpu, off, &mut val) },
+                            "hv_gic_get_redistributor_reg",
+                        )?;
+                        let bytes = val.to_le_bytes();
+                        buf.copy_from_slice(&bytes[..width]);
+                    }
+                }
+                GicNisvOp::Sub32 { aligned_off, lane } => {
+                    let mut val = 0u64;
+                    hv_check(
+                        unsafe { hv_gic_get_redistributor_reg(vcpu, aligned_off, &mut val) },
+                        "hv_gic_get_redistributor_reg",
+                    )?;
+                    let mut bytes = val.to_le_bytes();
+                    if is_write {
+                        bytes[lane..lane + width].copy_from_slice(buf);
+                        let merged = u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+                        hv_check(
+                            unsafe { hv_gic_set_redistributor_reg(vcpu, aligned_off, merged) },
+                            "hv_gic_set_redistributor_reg",
+                        )?;
+                    } else {
+                        buf.copy_from_slice(&bytes[lane..lane + width]);
+                    }
+                }
+            }
+            Ok(true)
+        }
     }
-    Ok(false)
 }
 
 fn handle_trapped_sysreg(vcpu: HvVcpu, iss: u64) -> Result<(), String> {
@@ -1679,10 +2021,65 @@ fn handle_trapped_sysreg(vcpu: HvVcpu, iss: u64) -> Result<(), String> {
     advance_vcpu_pc(vcpu)
 }
 
+fn validate_psci_target_mpidr(is_32: bool, raw: u64, mpidrs: &[u64]) -> Result<usize, u64> {
+    let target = if is_32 {
+        let v = u64::from(raw as u32);
+        if (v & !PSCI_AFF32_MASK) != 0 {
+            return Err(PSCI_RET_INVALID);
+        }
+        v
+    } else {
+        if (raw & !PSCI_AFF64_MASK) != 0 {
+            return Err(PSCI_RET_INVALID);
+        }
+        raw
+    };
+    mpidrs
+        .iter()
+        .position(|&m| mpidr_to_dt_affinity(m) == target)
+        .ok_or(PSCI_RET_INVALID)
+}
+
+fn validate_psci_cpu_on(
+    is_32: bool,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    mpidrs: &[u64],
+    ram_base: u64,
+    ram_end: u64,
+) -> Result<(usize, u64, u64), u64> {
+    let idx = validate_psci_target_mpidr(is_32, x1, mpidrs)?;
+    let entry_pc = if is_32 { u64::from(x2 as u32) } else { x2 };
+    let ctx_id = if is_32 { u64::from(x3 as u32) } else { x3 };
+    if (entry_pc & 3) != 0
+        || entry_pc < ram_base
+        || entry_pc.checked_add(4).is_none_or(|e| e > ram_end)
+    {
+        return Err(PSCI_RET_INVALID_ADDR);
+    }
+    Ok((idx, entry_pc, ctx_id))
+}
+
+fn validate_psci_affinity_info(
+    is_32: bool,
+    x1: u64,
+    x2: u64,
+    mpidrs: &[u64],
+) -> Result<usize, u64> {
+    let idx = validate_psci_target_mpidr(is_32, x1, mpidrs)?;
+    let level = if is_32 { u64::from(x2 as u32) } else { x2 };
+    if level > 3 {
+        return Err(PSCI_RET_INVALID);
+    }
+    Ok(idx)
+}
+
 fn handle_psci_smccc(
     vcpu: HvVcpu,
     cpu_idx: usize,
     mpidrs: &[u64],
+    mem: &GuestMemory,
     advance_pc: bool,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     shutdown: &Arc<AtomicBool>,
@@ -1712,33 +2109,27 @@ fn handle_psci_smccc(
             return Ok(());
         }
         PSCI_CPU_ON32 | PSCI_CPU_ON64 => {
-            let target_aff = mpidr_to_dt_affinity(x1);
-            let target_idx = mpidrs
-                .iter()
-                .position(|&m| mpidr_to_dt_affinity(m) == target_aff);
-            match target_idx {
-                Some(idx) => {
+            let is_32 = fn_id == PSCI_CPU_ON32;
+            match validate_psci_cpu_on(is_32, x1, x2, x3, mpidrs, mem.base(), mem.end()) {
+                Ok((idx, entry_pc, ctx_id)) => {
                     let (mu, cv) = &**shared;
                     let mut st = mu.lock().unwrap();
                     if st.psci[idx].online {
                         PSCI_RET_ALREADY_ON
                     } else {
                         st.psci[idx].online = true;
-                        st.psci[idx].pending_on = Some((x2, x3));
+                        st.psci[idx].pending_on = Some((entry_pc, ctx_id));
                         cv.notify_all();
                         PSCI_RET_SUCCESS
                     }
                 }
-                None => PSCI_RET_INVALID,
+                Err(code) => code,
             }
         }
         PSCI_AFFINITY32 | PSCI_AFFINITY64 => {
-            let target_aff = mpidr_to_dt_affinity(x1);
-            match mpidrs
-                .iter()
-                .position(|&m| mpidr_to_dt_affinity(m) == target_aff)
-            {
-                Some(idx) => {
+            let is_32 = fn_id == PSCI_AFFINITY32;
+            match validate_psci_affinity_info(is_32, x1, x2, mpidrs) {
+                Ok(idx) => {
                     let st = shared.0.lock().unwrap();
                     if st.psci[idx].online {
                         0
@@ -1746,7 +2137,7 @@ fn handle_psci_smccc(
                         1
                     }
                 }
-                None => PSCI_RET_INVALID,
+                Err(code) => code,
             }
         }
         PSCI_FEATURES => {
@@ -1911,11 +2302,75 @@ fn capture_vcpu_state(
     })
 }
 
+fn validate_hvf_vcpu_snapshot(snap: &VcpuSnapshot) -> Result<(), String> {
+    if snap.mp_state > 1 {
+        return Err(format!("invalid HVF vCPU mp_state {}", snap.mp_state));
+    }
+    for reg in &snap.regs {
+        let tag = reg.id >> REG_TAG_SHIFT;
+        let sub = (reg.id & 0xffff_ffff) as u32;
+        match tag {
+            REG_TAG_CORE => {
+                if reg.data.len() != 8 {
+                    return Err(format!("invalid core reg {sub} len {}", reg.data.len()));
+                }
+            }
+            REG_TAG_SIMD => {
+                if reg.data.len() != 16 {
+                    return Err(format!("invalid SIMD reg {sub} len {}", reg.data.len()));
+                }
+            }
+            REG_TAG_SYS => {
+                if reg.data.len() != 8 {
+                    return Err(format!("invalid sysreg {sub:#x} len {}", reg.data.len()));
+                }
+                let sr = u16::try_from(sub)
+                    .map_err(|_| format!("invalid HVF sysreg id {sub:#x} exceeds u16"))?;
+                if sr == HV_SYS_MPIDR {
+                    return Err("snapshot must not modify read-only MPIDR_EL1".to_string());
+                }
+            }
+            REG_TAG_ICC => {
+                if reg.data.len() != 8 {
+                    return Err(format!("invalid ICC reg {sub:#x} len {}", reg.data.len()));
+                }
+                let _ = u16::try_from(sub)
+                    .map_err(|_| format!("invalid HVF ICC reg id {sub:#x} exceeds u16"))?;
+            }
+            REG_TAG_TIMER => match u64::from(sub) {
+                TIMER_KEY_CNTVCT => {
+                    if reg.data.len() != 8 {
+                        return Err(format!("invalid timer CNTVCT len {}", reg.data.len()));
+                    }
+                }
+                TIMER_KEY_MASKED => {
+                    if reg.data.len() != 1 || reg.data[0] > 1 {
+                        return Err(format!(
+                            "invalid timer mask entry (len={}, val={:?})",
+                            reg.data.len(),
+                            reg.data
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!("unknown HVF timer subkey {other}"));
+                }
+            },
+            other => {
+                return Err(format!("unknown HVF register tag {other} for {:#x}", reg.id));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn restore_vcpu_state(
     vcpu: HvVcpu,
     snap: &VcpuSnapshot,
     vtimer_offset: u64,
 ) -> Result<(), String> {
+    validate_hvf_vcpu_snapshot(snap)?;
+
     hv_check(
         unsafe { hv_vcpu_set_vtimer_offset(vcpu, vtimer_offset) },
         "hv_vcpu_set_vtimer_offset",
@@ -1926,16 +2381,10 @@ fn restore_vcpu_state(
         let sub = (reg.id & 0xffff_ffff) as u32;
         match tag {
             REG_TAG_CORE => {
-                if reg.data.len() != 8 {
-                    return Err(format!("invalid core reg {sub} len {}", reg.data.len()));
-                }
                 let val = u64::from_le_bytes(reg.data[..8].try_into().unwrap());
                 set_reg(vcpu, sub, val)?;
             }
             REG_TAG_SIMD => {
-                if reg.data.len() != 16 {
-                    return Err(format!("invalid SIMD reg {sub} len {}", reg.data.len()));
-                }
                 let bytes: [u8; 16] = reg.data[..16].try_into().unwrap();
                 hv_check(
                     unsafe { hv_vcpu_set_simd_fp_reg(vcpu, sub, &bytes) },
@@ -1943,11 +2392,9 @@ fn restore_vcpu_state(
                 )?;
             }
             REG_TAG_SYS => {
-                if reg.data.len() != 8 {
-                    return Err(format!("invalid sysreg {sub:#x} len {}", reg.data.len()));
-                }
                 let val = u64::from_le_bytes(reg.data[..8].try_into().unwrap());
-                let sr = sub as u16;
+                let sr = u16::try_from(sub)
+                    .map_err(|_| format!("invalid HVF sysreg id {sub:#x} exceeds u16"))?;
                 let rc = unsafe { hv_vcpu_set_sys_reg(vcpu, sr, val) };
                 if rc != HV_SUCCESS && rc != HV_UNSUPPORTED {
                     let mut cur = 0u64;
@@ -1959,11 +2406,9 @@ fn restore_vcpu_state(
                 }
             }
             REG_TAG_ICC => {
-                if reg.data.len() != 8 {
-                    return Err(format!("invalid ICC reg {sub:#x} len {}", reg.data.len()));
-                }
                 let val = u64::from_le_bytes(reg.data[..8].try_into().unwrap());
-                let icc = sub as u16;
+                let icc = u16::try_from(sub)
+                    .map_err(|_| format!("invalid HVF ICC reg id {sub:#x} exceeds u16"))?;
                 let rc = unsafe { hv_gic_set_icc_reg(vcpu, icc, val) };
                 if rc != HV_SUCCESS && rc != HV_UNSUPPORTED {
                     let mut cur = 0u64;
@@ -1975,8 +2420,11 @@ fn restore_vcpu_state(
                 }
             }
             REG_TAG_TIMER => {
-                if sub as u64 == TIMER_KEY_MASKED && reg.data.len() == 1 {
-                    let _ = unsafe { hv_vcpu_set_vtimer_mask(vcpu, reg.data[0] != 0) };
+                if u64::from(sub) == TIMER_KEY_MASKED {
+                    let rc = unsafe { hv_vcpu_set_vtimer_mask(vcpu, reg.data[0] != 0) };
+                    if rc != HV_SUCCESS && rc != HV_UNSUPPORTED {
+                        hv_check(rc, "hv_vcpu_set_vtimer_mask")?;
+                    }
                 }
             }
             other => {
@@ -2001,6 +2449,11 @@ fn capture_hvf_gic_state() -> Result<Vec<u8>, String> {
         if size == 0 {
             return Err("hv_gic_state_get_size returned 0".to_string());
         }
+        if size > MAX_HVF_GIC_BLOB {
+            return Err(format!(
+                "hv_gic_state_get_size returned {size} bytes, exceeding limit {MAX_HVF_GIC_BLOB}"
+            ));
+        }
         let mut buf = vec![0u8; size];
         hv_check(
             unsafe { hv_gic_state_get_data(state, buf.as_mut_ptr().cast()) },
@@ -2012,7 +2465,7 @@ fn capture_hvf_gic_state() -> Result<Vec<u8>, String> {
     res
 }
 
-fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
+pub fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_socket() {
             let _ = std::fs::remove_file(path);
@@ -2274,5 +2727,342 @@ mod tests {
 
         assert_eq!(unsafe { hv_vcpu_destroy(vcpu2) }, HV_SUCCESS);
         assert_eq!(unsafe { hv_vm_destroy() }, HV_SUCCESS);
+    }
+
+    #[test]
+    fn hvf_gic_layout_and_nisv_routing_validation() {
+        // Layout validation.
+        assert!(validate_hvf_gic_layout(HVF_GICR_SIZE, 0x20000, 2).is_ok());
+        assert!(validate_hvf_gic_layout(PCIE_MMIO32_BASE - HVF_GICR_BASE, 0x20000, 2).is_ok());
+        assert!(validate_hvf_gic_layout(PCIE_MMIO32_BASE - HVF_GICR_BASE + 0x1000, 0x20000, 2).is_err());
+        assert!(validate_hvf_gic_layout(HVF_GICR_SIZE, 0, 2).is_err());
+        assert!(validate_hvf_gic_layout(0x20000, 0x20000, 2).is_err());
+
+        // NISV GIC routing.
+        let stride = 0x20000u64;
+        let cpu0_base = HVF_GICR_BASE;
+        let cpu1_base = HVF_GICR_BASE + stride;
+        let unpop_base = HVF_GICR_BASE + 2 * stride;
+
+        assert_eq!(
+            classify_gic_nisv_access(GICD_BASE + 0x80, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2),
+            Ok(GicNisvTarget::Dist(0x80))
+        );
+        assert!(classify_gic_nisv_access(GICD_BASE + GICD_SIZE - 2, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2).is_err());
+        assert_eq!(
+            classify_gic_nisv_access(cpu0_base + 0x10080, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2),
+            Ok(GicNisvTarget::OwnRedist(0x10080))
+        );
+        // Cross-vCPU NISV trap must fail explicitly instead of silently targeting calling vCPU.
+        assert!(classify_gic_nisv_access(cpu1_base + 0x10080, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2).is_err());
+        assert!(classify_gic_nisv_access(cpu0_base + 0x10080, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu1_base, stride, 2).is_err());
+        // Straddling own redistributor boundary must fail.
+        assert!(classify_gic_nisv_access(cpu0_base + stride - 2, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2).is_err());
+        // Unpopulated frame beyond num_cpus is RAZ/WI.
+        assert_eq!(
+            classify_gic_nisv_access(unpop_base + 0x8, 8, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2),
+            Ok(GicNisvTarget::UnpopulatedRedist)
+        );
+        // Non-GIC MMIO passes through.
+        assert_eq!(
+            classify_gic_nisv_access(0x0900_0000, 4, HVF_GICR_BASE, HVF_GICR_SIZE, cpu0_base, stride, 2),
+            Ok(GicNisvTarget::NotGic)
+        );
+
+        // Width & alignment planning.
+        assert_eq!(plan_gic_nisv_op(true, 0x80, 4, true, GICD_BASE + 0x80), Ok(GicNisvOp::Direct));
+        assert_eq!(plan_gic_nisv_op(true, 0x6100, 8, true, GICD_BASE + 0x6100), Ok(GicNisvOp::Direct));
+        assert!(plan_gic_nisv_op(true, 0x82, 4, true, GICD_BASE + 0x82).is_err());
+        assert!(plan_gic_nisv_op(true, 0x6104, 8, true, GICD_BASE + 0x6104).is_err());
+        // Sub-32-bit writes allowed only on IPRIORITYR, rejected on side-effecting registers.
+        assert_eq!(
+            plan_gic_nisv_op(true, 0x0401, 1, true, GICD_BASE + 0x0401),
+            Ok(GicNisvOp::Sub32 { aligned_off: 0x0400, lane: 1 })
+        );
+        assert_eq!(
+            plan_gic_nisv_op(false, 0x10402, 2, true, cpu0_base + 0x10402),
+            Ok(GicNisvOp::Sub32 { aligned_off: 0x10400, lane: 2 })
+        );
+        assert!(plan_gic_nisv_op(true, 0x0000, 1, true, GICD_BASE).is_err());
+        assert!(plan_gic_nisv_op(true, 0x0100, 2, true, GICD_BASE + 0x0100).is_err());
+        assert!(plan_gic_nisv_op(false, 0x10080, 1, true, cpu0_base + 0x10080).is_err());
+        assert!(plan_gic_nisv_op(true, 0x0403, 2, true, GICD_BASE + 0x0403).is_err());
+        // Sub-32-bit reads on aligned 4-byte word are supported.
+        assert_eq!(
+            plan_gic_nisv_op(true, 0xffe9, 1, false, GICD_BASE + 0xffe9),
+            Ok(GicNisvOp::Sub32 { aligned_off: 0xffe8, lane: 1 })
+        );
+    }
+
+    #[test]
+    fn hvf_data_abort_rejects_s1ptw_and_cm_bits() {
+        assert!(check_data_abort_iss(0, 0x0900_0000).is_ok());
+        assert!(check_data_abort_iss(1 << 24, 0x0900_0000).is_ok());
+        assert!(check_data_abort_iss(DABT_ISS_S1PTW, 0x0900_0000).is_err());
+        assert!(check_data_abort_iss(DABT_ISS_CM, 0x0900_0000).is_err());
+        assert!(check_data_abort_iss(DABT_ISS_S1PTW | DABT_ISS_CM, 0x0900_0000).is_err());
+    }
+
+    #[test]
+    fn hvf_psci_validation_reserved_bits_32bit_zext_and_entry_bounds() {
+        let mpidrs = [0x8000_0000u64, 0x8000_0001u64];
+        let ram_base = RAM_BASE;
+        let ram_end = RAM_BASE + (64 << 20);
+
+        // Valid 64-bit CPU_ON.
+        assert_eq!(
+            validate_psci_cpu_on(false, 1, ram_base + 0x1000, 0x1234, &mpidrs, ram_base, ram_end),
+            Ok((1, ram_base + 0x1000, 0x1234))
+        );
+        // Non-zero reserved MPIDR bits rejected (bit 31 or bit 40).
+        assert_eq!(
+            validate_psci_cpu_on(false, 0x8000_0001, ram_base + 0x1000, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID)
+        );
+        assert_eq!(
+            validate_psci_cpu_on(false, (1u64 << 40) | 1, ram_base + 0x1000, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID)
+        );
+        // 32-bit CPU_ON zero-extends upper 32 bits of x1/x2/x3.
+        assert_eq!(
+            validate_psci_cpu_on(
+                true,
+                0xdead_beef_0000_0001,
+                0xffff_ffff_4000_1000,
+                0xaaaa_bbbb_0000_0042,
+                &mpidrs,
+                ram_base,
+                ram_end
+            ),
+            Ok((1, 0x4000_1000, 0x42))
+        );
+        // 32-bit CPU_ON rejects reserved bits [31:24].
+        assert_eq!(
+            validate_psci_cpu_on(true, 0x0100_0001, ram_base + 0x1000, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID)
+        );
+        // Unaligned or out-of-RAM entry_pc returns PSCI_RET_INVALID_ADDR (-9).
+        assert_eq!(
+            validate_psci_cpu_on(false, 1, ram_base + 2, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID_ADDR)
+        );
+        assert_eq!(
+            validate_psci_cpu_on(false, 1, 0x1000, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID_ADDR)
+        );
+        assert_eq!(
+            validate_psci_cpu_on(false, 1, ram_end, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID_ADDR)
+        );
+        assert_eq!(
+            validate_psci_cpu_on(false, 1, ram_end - 2, 0, &mpidrs, ram_base, ram_end),
+            Err(PSCI_RET_INVALID_ADDR)
+        );
+
+        // PSCI_AFFINITY_INFO reserved bits & affinity level checks.
+        assert_eq!(validate_psci_affinity_info(false, 1, 0, &mpidrs), Ok(1));
+        assert_eq!(validate_psci_affinity_info(false, 0x8000_0001, 0, &mpidrs), Err(PSCI_RET_INVALID));
+        assert_eq!(validate_psci_affinity_info(false, 1, 4, &mpidrs), Err(PSCI_RET_INVALID));
+        assert_eq!(
+            validate_psci_affinity_info(true, 0xdead_0000_0001, 0xbeef_0000_0000, &mpidrs),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn hvf_vcpu_snapshot_validation_rejects_malformed_entries() {
+        let base_snap = || VcpuSnapshot {
+            mp_state: 0,
+            mpidr: 0x8000_0000,
+            regs: vec![
+                VcpuReg {
+                    id: tag_reg(REG_TAG_CORE, HV_REG_PC as u64),
+                    data: RAM_BASE.to_le_bytes().to_vec(),
+                },
+                VcpuReg {
+                    id: tag_reg(REG_TAG_SYS, HV_SYS_SCTLR as u64),
+                    data: 0u64.to_le_bytes().to_vec(),
+                },
+                VcpuReg {
+                    id: tag_reg(REG_TAG_ICC, HV_GIC_ICC_SRE as u64),
+                    data: 1u64.to_le_bytes().to_vec(),
+                },
+                VcpuReg {
+                    id: tag_reg(REG_TAG_TIMER, TIMER_KEY_CNTVCT),
+                    data: 100u64.to_le_bytes().to_vec(),
+                },
+                VcpuReg {
+                    id: tag_reg(REG_TAG_TIMER, TIMER_KEY_MASKED),
+                    data: vec![0],
+                },
+            ],
+        };
+
+        assert!(validate_hvf_vcpu_snapshot(&base_snap()).is_ok());
+
+        // mp_state > 1 rejected.
+        let mut s = base_snap();
+        s.mp_state = 1;
+        assert!(validate_hvf_vcpu_snapshot(&s).is_ok());
+        s.mp_state = 2;
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        // REG_TAG_SYS u16 overflow rejected.
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_SYS, 0x1_0000 | (HV_SYS_SCTLR as u64)),
+            data: 0u64.to_le_bytes().to_vec(),
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        // REG_TAG_SYS HV_SYS_MPIDR rejected.
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_SYS, HV_SYS_MPIDR as u64),
+            data: 0x8000_0001u64.to_le_bytes().to_vec(),
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        // REG_TAG_ICC u16 overflow rejected.
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_ICC, 0x2_0000 | (HV_GIC_ICC_SRE as u64)),
+            data: 1u64.to_le_bytes().to_vec(),
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        // REG_TAG_TIMER invalid lengths / values / subkeys rejected.
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_TIMER, TIMER_KEY_CNTVCT),
+            data: vec![0; 4],
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_TIMER, TIMER_KEY_MASKED),
+            data: vec![2],
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_TIMER, TIMER_KEY_MASKED),
+            data: vec![0, 1],
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+
+        let mut s = base_snap();
+        s.regs.push(VcpuReg {
+            id: tag_reg(REG_TAG_TIMER, 99),
+            data: vec![0; 8],
+        });
+        assert!(validate_hvf_vcpu_snapshot(&s).is_err());
+    }
+
+    #[test]
+    fn hvf_slot_wait_wakes_on_sigterm_and_ctrl_data() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (r_fd, w_fd) = create_nonblock_pipe().unwrap();
+        let sig_pipe = SignalPipe {
+            read_fd: r_fd,
+            write_fd: w_fd,
+        };
+
+        // SIGUSR1 alone is ignored; SIGTERM wakes and returns Shutdown.
+        let sigs = [libc::SIGUSR1 as u8, libc::SIGTERM as u8];
+        unsafe {
+            assert_eq!(
+                libc::write(
+                    sig_pipe.write_fd.as_raw_fd(),
+                    sigs.as_ptr().cast::<libc::c_void>(),
+                    sigs.len(),
+                ),
+                2
+            );
+        }
+        assert_eq!(
+            wait_hvf_slot_ctrl_or_signal(b.as_raw_fd(), &sig_pipe),
+            Ok(SlotWaitEvent::Shutdown)
+        );
+
+        // Readable ctrl_fd wakes and returns CtrlReady.
+        let mut peer = a;
+        peer.write_all(b"CLAIM\n").unwrap();
+        assert_eq!(
+            wait_hvf_slot_ctrl_or_signal(b.as_raw_fd(), &sig_pipe),
+            Ok(SlotWaitEvent::CtrlReady)
+        );
+    }
+
+    #[test]
+    fn hvf_psci_pending_on_captured_before_snapshot() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+
+        let mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let vm = HvfVm::create(Arc::clone(&mem), 2).expect("HvfVm::create(2)");
+        let pl011 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(vm.spi_backend()).line(1, 0),
+        ));
+        let pl031 = Arc::new(Pl031::new());
+        let pci_bus = Arc::new(PciBus::new());
+        let ecam = crate::boot::ecam_layout_for_pa_bits(vm.ipa_bits());
+        let mmio = Arc::new(MmioBus::new(pl011, pl031, pci_bus, ecam));
+
+        // Pause both vCPUs BEFORE entering Running, and stage PSCI_CPU_ON pending_on for vCPU 1
+        // (simulating vCPU 0 issuing PSCI_CPU_ON right before PAUSE+SNAPSHOT).
+        let want_pc = RAM_BASE + 0x1000;
+        let want_ctx = 0xdead_beef_cafe_1234u64;
+        vm.paused_flag.store(true, Ordering::Release);
+        {
+            let (mu, cv) = &*vm.shared;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            st.psci[1].online = true;
+            st.psci[1].pending_on = Some((want_pc, want_ctx));
+            st.runtime_mmio = Some(mmio);
+            st.runtime_mem = Some(Arc::clone(&mem));
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+            while st.parked < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            st.capture_now = unsafe { mach_absolute_time() };
+            st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
+            st.captured = 0;
+            st.vcpu_snaps.fill(None);
+            cv.notify_all();
+            while st.captured < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            assert!(st.psci[1].pending_on.is_none());
+            let snap1 = st.vcpu_snaps[1]
+                .take()
+                .expect("vcpu1 snap missing")
+                .expect("vcpu1 snap error");
+            assert_eq!(snap1.mp_state, 0, "vcpu1 should be marked online");
+            let pc_id = tag_reg(REG_TAG_CORE, HV_REG_PC as u64);
+            let x0_id = tag_reg(REG_TAG_CORE, HV_REG_X0 as u64);
+            let got_pc = snap1
+                .regs
+                .iter()
+                .find(|r| r.id == pc_id)
+                .map(|r| u64::from_le_bytes(r.data[..8].try_into().unwrap()));
+            let got_x0 = snap1
+                .regs
+                .iter()
+                .find(|r| r.id == x0_id)
+                .map(|r| u64::from_le_bytes(r.data[..8].try_into().unwrap()));
+            assert_eq!(got_pc, Some(want_pc), "vcpu1 PC must reflect PSCI_CPU_ON entry_pc");
+            assert_eq!(got_x0, Some(want_ctx), "vcpu1 X0 must reflect PSCI_CPU_ON ctx_id");
+        }
+        drop(vm);
     }
 }

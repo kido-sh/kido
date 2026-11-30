@@ -1,22 +1,30 @@
 package runtime
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/kido-sh/kido/internal/engine"
+	"golang.org/x/sys/unix"
 )
 
 func TestBackendHVFEnvAndAutoSelection(t *testing.T) {
-	if got, err := backendFromEnv("darwin", "hvf", false); err != nil || got != backendHVF {
-		t.Fatalf("backendFromEnv(darwin, hvf) = (%q, %v), want (%q, nil)", got, err, backendHVF)
+	if got, err := backendFromEnv("darwin", "arm64", "hvf", false); err != nil || got != backendHVF {
+		t.Fatalf("backendFromEnv(darwin/arm64, hvf) = (%q, %v), want (%q, nil)", got, err, backendHVF)
 	}
-	if _, err := backendFromEnv("linux", "hvf", true); err == nil {
+	if _, err := backendFromEnv("darwin", "amd64", "hvf", false); err == nil {
+		t.Fatal("backendFromEnv(darwin/amd64, hvf) unexpectedly succeeded")
+	}
+	if _, err := backendFromEnv("linux", "arm64", "hvf", true); err == nil {
 		t.Fatal("backendFromEnv(linux, hvf) unexpectedly succeeded")
 	}
 
@@ -68,6 +76,108 @@ func TestBackendHVFEnvAndAutoSelection(t *testing.T) {
 	}
 }
 
+func TestHVFVersionGatingAndVMMPathIsolation(t *testing.T) {
+	// Version parser checks macOS 15+ requirement with actionable message.
+	for _, bad := range []string{"14.7.1", "13.6", "14", "not-a-version", ""} {
+		err := checkHVFMacOSVersion(bad)
+		if err == nil || !strings.Contains(err.Error(), "macOS 15 or later") || !strings.Contains(err.Error(), "KIDO_BACKEND=vz") {
+			t.Fatalf("checkHVFMacOSVersion(%q) = %v, want actionable macOS 15+ error", bad, err)
+		}
+	}
+	for _, good := range []string{"15.0", "15.4.1", "26.0", "27.2"} {
+		if err := checkHVFMacOSVersion(good); err != nil {
+			t.Fatalf("checkHVFMacOSVersion(%q) = %v, want nil", good, err)
+		}
+	}
+
+	// r.vmmPath alone must NOT enable HVF auto-selection when HVFVMMPath() is empty.
+	t.Setenv("KIDO_VMM_HVF", filepath.Join(t.TempDir(), "nonexistent-kido-vmm-hvf"))
+	rtWithVMMPath := &Runtime{Backend: backendVZ, BackendExplicit: false, vmmPath: "/some/other/vmm"}
+	if got := rtWithVMMPath.resolveContainerBackend(GuestOSLinux, engine.CreateOptions{}); got != backendVZ {
+		t.Fatalf("resolveContainerBackend with only r.vmmPath = %q, want %q", got, backendVZ)
+	}
+
+	// Simulated macOS 14 must fail closed across resolveContainerBackend, snapshot platform,
+	// hvfBoot, hvfRestore, and spawnEmptyKVMSlot.
+	fakeVMM := filepath.Join(t.TempDir(), "kido-vmm-hvf")
+	if err := os.WriteFile(fakeVMM, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KIDO_VMM_HVF", fakeVMM)
+
+	origCheck := hvfSupportedCheck
+	hvfSupportedCheck = func() error { return checkHVFMacOSVersion("14.7") }
+	t.Cleanup(func() { hvfSupportedCheck = origCheck })
+
+	rtAuto := &Runtime{Backend: backendVZ, BackendExplicit: false}
+	if got := rtAuto.resolveContainerBackend(GuestOSLinux, engine.CreateOptions{}); got != backendVZ {
+		t.Fatalf("resolveContainerBackend on macOS 14 = %q, want %q", got, backendVZ)
+	}
+	if err := checkSnapshotBackendPlatform(backendHVF); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
+		t.Fatalf("checkSnapshotBackendPlatform(hvf) on macOS 14 = %v, want macOS 15+ error", err)
+	}
+	if err := rtAuto.hvfBoot(context.Background(), &Info{Image: "linux-alpine:latest"}); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
+		t.Fatalf("hvfBoot on macOS 14 = %v, want macOS 15+ error", err)
+	}
+	if err := rtAuto.hvfRestore(context.Background(), &Info{CPUs: 2}, &Snapshot{}, t.TempDir(), ForkOptions{}); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
+		t.Fatalf("hvfRestore on macOS 14 = %v, want macOS 15+ error", err)
+	}
+	if goruntime.GOOS == "darwin" {
+		if _, err := spawnEmptyKVMSlot(context.Background(), SlotPoolConfig{VMMPath: fakeVMM}, 2); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
+			t.Fatalf("spawnEmptyKVMSlot on macOS 14 = %v, want macOS 15+ error", err)
+		}
+	}
+}
+
+func TestSocketpairUnixSetsCloseOnExecBothEndsAndReadLineCancels(t *testing.T) {
+	if goruntime.GOOS != "darwin" && goruntime.GOOS != "linux" {
+		t.Skip("unix socketpair test requires darwin or linux")
+	}
+	pFD, cFD, err := socketpairUnix()
+	if err != nil {
+		t.Fatalf("socketpairUnix: %v", err)
+	}
+	defer unix.Close(pFD)
+	defer unix.Close(cFD)
+
+	for name, fd := range map[string]int{"parentFD": pFD, "childFD": cFD} {
+		flags, ferr := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if ferr != nil {
+			t.Fatalf("fcntl(%s, F_GETFD): %v", name, ferr)
+		}
+		if flags&unix.FD_CLOEXEC == 0 {
+			t.Fatalf("%s missing FD_CLOEXEC (flags=%#x)", name, flags)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, rerr := readLineFromFD(ctx, pFD, 10*time.Second)
+	elapsed := time.Since(start)
+	if !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("readLineFromFD canceled err = %v, want context.Canceled", rerr)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("readLineFromFD took %s to observe cancellation (want < 1s)", elapsed)
+	}
+}
+
+func TestExpectedHostSnapshotArch(t *testing.T) {
+	if got, err := expectedHostSnapshotArch("linux"); err != nil || got != snapshotArchAArch64 {
+		t.Fatalf("expectedHostSnapshotArch(linux) = (%d, %v), want (%d, nil)", got, err, snapshotArchAArch64)
+	}
+	if got, err := expectedHostSnapshotArch("darwin"); err != nil || got != snapshotArchHVFAArch64 {
+		t.Fatalf("expectedHostSnapshotArch(darwin) = (%d, %v), want (%d, nil)", got, err, snapshotArchHVFAArch64)
+	}
+	if _, err := expectedHostSnapshotArch("windows"); err == nil {
+		t.Fatal("expectedHostSnapshotArch(windows) unexpectedly succeeded")
+	}
+}
+
 func TestValidateSnapshotStateHeaderAcceptsHVFArch(t *testing.T) {
 	payload := make([]byte, 57)
 	binary.LittleEndian.PutUint32(payload[0:4], snapshotArchHVFAArch64)
@@ -93,7 +203,7 @@ func TestValidateSnapshotStateHeaderAcceptsHVFArch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validateSnapshotStateHeaderAndMeta(HVF): %v", err)
 	}
-	if meta.gicVersion != "v3" || meta.pageSize != 16384 || meta.ipaBits != 40 || meta.numCPUs != 2 || meta.ramSize != 512<<20 {
+	if meta.archID != snapshotArchHVFAArch64 || meta.gicVersion != "v3" || meta.pageSize != 16384 || meta.ipaBits != 40 || meta.numCPUs != 2 || meta.ramSize != 512<<20 {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
 }

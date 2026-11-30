@@ -794,10 +794,7 @@ func checkSnapshotBackendPlatform(backend string) error {
 		}
 		return nil
 	case backendHVF:
-		if stdruntime.GOOS != "darwin" || stdruntime.GOARCH != "arm64" {
-			return errors.New("hvf snapshots can only be forked on Apple Silicon macOS")
-		}
-		return nil
+		return hvfSupportedCheck()
 	case backendKVM:
 		if stdruntime.GOOS != "linux" {
 			return errors.New("kvm snapshots can only be forked on ARM64 Linux")

@@ -78,11 +78,16 @@ func checkPeerUID(conn *net.UnixConn) error {
 }
 
 func socketpairUnix() (parentFD, childFD int, err error) {
+	syscall.ForkLock.RLock()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err == nil {
+		unix.CloseOnExec(fds[0])
+		unix.CloseOnExec(fds[1])
+	}
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		return -1, -1, err
 	}
-	unix.CloseOnExec(fds[0])
 	return fds[0], fds[1], nil
 }
 
@@ -109,11 +114,14 @@ func sendSlotClaimFDs(sockFD int, payload []byte, fds []int) error {
 	return nil
 }
 
-func readLineFromFD(fd int, timeout time.Duration) (string, error) {
+func readLineFromFD(ctx context.Context, fd int, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	var line []byte
 	var one [1]byte
 	for len(line) < 4096 {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			return "", errors.New("timed out waiting for slot response")
@@ -121,6 +129,9 @@ func readLineFromFD(fd int, timeout time.Duration) (string, error) {
 		ms := int(rem.Milliseconds())
 		if ms < 1 {
 			ms = 1
+		}
+		if ms > slotPollSliceMS {
+			ms = slotPollSliceMS
 		}
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		n, err := unix.Poll(pfd, ms)
@@ -155,6 +166,9 @@ func readLineFromFD(fd int, timeout time.Duration) (string, error) {
 }
 
 func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+	if err := hvfSupportedCheck(); err != nil {
+		return nil, err
+	}
 	vmm := cfg.VMMPath
 	if vmm == "" {
 		vmm = HVFVMMPath()
@@ -201,7 +215,7 @@ func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*Warm
 			readyTimeout = rem
 		}
 	}
-	line, err := readLineFromFD(parentFD, readyTimeout)
+	line, err := readLineFromFD(ctx, parentFD, readyTimeout)
 	if err != nil {
 		_ = unix.Close(parentFD)
 		_ = cmd.Process.Kill()

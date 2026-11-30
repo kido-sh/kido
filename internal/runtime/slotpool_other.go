@@ -37,7 +37,7 @@ func sendSlotClaimFDs(_ int, _ []byte, _ []int) error {
 	return errors.New("slot pool unsupported on this platform")
 }
 
-func readLineFromFD(_ int, _ time.Duration) (string, error) {
+func readLineFromFD(_ context.Context, _ int, _ time.Duration) (string, error) {
 	return "", errors.New("slot pool unsupported on this platform")
 }
 

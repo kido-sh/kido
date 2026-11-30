@@ -16,7 +16,16 @@ import (
 	"github.com/kido-sh/kido/internal/imageref"
 	"github.com/kido-sh/kido/internal/mount"
 	"github.com/kido-sh/kido/internal/proto"
+	"golang.org/x/sys/unix"
 )
+
+func hvfSupported() error {
+	v, err := unix.Sysctl("kern.osproductversion")
+	if err != nil {
+		return fmt.Errorf("check macOS version for hvf backend: %w", err)
+	}
+	return checkHVFMacOSVersion(v)
+}
 
 func (r *Runtime) hvfPrepareDisk(info *Info, backing string) (*Info, error) {
 	cleanup := func() {
@@ -50,6 +59,9 @@ func (r *Runtime) hvfPrepareDisk(info *Info, backing string) (*Info, error) {
 }
 
 func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
+	if err := hvfSupportedCheck(); err != nil {
+		return err
+	}
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {
 		return err
@@ -191,6 +203,9 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 }
 
 func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
+	if err := hvfSupportedCheck(); err != nil {
+		return err
+	}
 	vmm := r.vmmPath
 	if vmm == "" {
 		vmm = HVFVMMPath()
@@ -288,7 +303,9 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 			readyCh <- nil
 			exited = make(chan struct{})
 			killFn = func() {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
+				if processAlive(pid, pidStart) {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
 				info.PID = 0
 			}
 		} else if ctx.Err() != nil || errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {

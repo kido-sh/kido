@@ -645,7 +645,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{MemoryMappingOptions, ReservedMemory, RAM_BASE};
     use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
-    use crate::snapshot::{current_host_page_size, ParsedSnapshot};
+    use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_AARCH64};
 
     raise_nofile_limit();
     unsafe {
@@ -709,6 +709,14 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         }
     };
 
+    if parsed.state.meta.arch_id != ARCH_AARCH64 {
+        let msg = format!(
+            "snapshot arch {} is not Linux KVM ARM64 ({ARCH_AARCH64})",
+            parsed.state.meta.arch_id
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
     if parsed.state.meta.host_page_size != page_size {
         let msg = format!(
             "snapshot host page size {} does not match current host page size {page_size}",
@@ -839,7 +847,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
-        current_host_page_size, ParsedSnapshot, SnapshotDir, RAM_FILE_NAME,
+        current_host_page_size, ParsedSnapshot, SnapshotDir, ARCH_AARCH64, RAM_FILE_NAME,
     };
 
     if let Some(ctrl_fd) = cfg.slot_wait_fd {
@@ -863,6 +871,12 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         // Mandatory baseline: open snapshot directory strictly read-only with O_NOFOLLOW | O_CLOEXEC.
         let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
         let parsed = ParsedSnapshot::load_from_dir(&snap_dir)?;
+        if parsed.state.meta.arch_id != ARCH_AARCH64 {
+            return Err(format!(
+                "snapshot arch {} is not Linux KVM ARM64 ({ARCH_AARCH64})",
+                parsed.state.meta.arch_id
+            ));
+        }
         let cur_page = current_host_page_size();
         if parsed.state.meta.host_page_size != cur_page {
             return Err(format!(
@@ -1347,7 +1361,9 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits};
-    use crate::hvf::{setup_control_signal_pipe, HvfVm};
+    use crate::hvf::{
+        setup_control_signal_pipe, wait_hvf_slot_ctrl_or_signal, HvfVm, SlotWaitEvent,
+    };
     use crate::memory::{MemoryMappingOptions, ReservedMemory, RAM_BASE};
     use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
     use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_HVF_AARCH64};
@@ -1366,6 +1382,12 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     let page_size = current_host_page_size();
     let ready_line = format_slot_ready(cfg.cpus, "v3", vm.ipa_bits(), page_size, cfg.max_ram_mib);
     write_fd_line(ctrl_fd.as_raw_fd(), &ready_line)?;
+
+    // Poll ctrl_fd alongside sig_pipe so SIGTERM/SIGINT cleanly wakes idle warm slots.
+    match wait_hvf_slot_ctrl_or_signal(ctrl_fd.as_raw_fd(), &sig_pipe)? {
+        SlotWaitEvent::Shutdown => return Ok(()),
+        SlotWaitEvent::CtrlReady => {}
+    }
 
     // Wait for exactly ONE Claim over ctrl_fd; on EOF (daemon shutdown) exit cleanly.
     let received = match recv_slot_claim(ctrl_fd.as_raw_fd(), cfg.console_max) {
@@ -1433,13 +1455,32 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
         return Err(msg);
     }
+    if parsed.state.meta.ipa_bits > vm.ipa_bits() {
+        let msg = format!(
+            "snapshot requires {}-bit IPA, slot has {}-bit IPA",
+            parsed.state.meta.ipa_bits,
+            vm.ipa_bits()
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
 
-    let ram_size = usize::try_from(parsed.state.meta.ram_size)
-        .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
-    let ram_meta = received
-        .ram_file
-        .metadata()
-        .map_err(|e| format!("stat claimed ram_fd: {e}"))?;
+    let ram_size = match usize::try_from(parsed.state.meta.ram_size) {
+        Ok(sz) => sz,
+        Err(_) => {
+            let msg = "snapshot RAM size overflows usize".to_string();
+            let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+            return Err(msg);
+        }
+    };
+    let ram_meta = match received.ram_file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = format!("stat claimed ram_fd: {e}");
+            let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+            return Err(msg);
+        }
+    };
     if !ram_meta.is_file() || ram_meta.len() != ram_size as u64 {
         let msg = format!(
             "claimed ram_fd invalid length {} (expected {ram_size})",
@@ -1462,14 +1503,6 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     };
     drop(received.ram_file);
 
-    if let Err(e) = vm.attach_memory(Arc::clone(&mem)) {
-        let _ = write_fd_line(
-            ctrl_fd.as_raw_fd(),
-            &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        );
-        return Err(e);
-    }
-
     let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
     let ecam = ecam_layout_for_pa_bits(pa_bits);
     if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
@@ -1479,6 +1512,33 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         );
         let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
         return Err(msg);
+    }
+    let ecam_end = match ecam.base.checked_add(ecam.size) {
+        Some(end) => end,
+        None => {
+            let msg = "ECAM address overflow".to_string();
+            let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+            return Err(msg);
+        }
+    };
+    if mem.base() < ecam_end && mem.end() > ecam.base {
+        let msg = format!(
+            "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
+            mem.base(),
+            mem.end(),
+            ecam.base,
+            ecam_end
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+
+    if let Err(e) = vm.attach_memory(Arc::clone(&mem)) {
+        let _ = write_fd_line(
+            ctrl_fd.as_raw_fd(),
+            &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        );
+        return Err(e);
     }
 
     cfg.disk_mode = claim.disk_mode;
@@ -1511,21 +1571,31 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     cfg.hugepages = claim.hugepages;
     cfg.isolation = claim.isolation;
 
-    run_prepared_hvf_vm(
+    let mut ready_slot = Some(ctrl_fd);
+    let res = run_prepared_hvf_vm(
         cfg,
         sig_pipe,
         mem,
         vm,
         ecam,
         Some(parsed),
-        Some(ctrl_fd),
+        &mut ready_slot,
         "CLAIMED ok\n",
-    )
+    );
+    if let Err(ref e) = res {
+        if let Some(fd) = ready_slot.take() {
+            let _ = write_fd_line(
+                fd.as_raw_fd(),
+                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            );
+        }
+    }
+    res
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_vm(cfg: CliConfig) -> Result<(), String> {
-    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::Arc;
 
     use crate::boot::{
@@ -1534,6 +1604,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     };
     use crate::hvf::{setup_control_signal_pipe, HvfVm};
     use crate::memory::{GuestMemory, MemoryMappingOptions, RAM_BASE};
+    use crate::slot::write_fd_line;
     use crate::snapshot::{
         current_host_page_size, ParsedSnapshot, SnapshotDir, ARCH_HVF_AARCH64, RAM_FILE_NAME,
     };
@@ -1550,126 +1621,150 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
-    let ready_fd = cfg
+    let mut ready_fd = cfg
         .ready_fd
         .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
 
     write_state(cfg.state_file.as_deref(), "starting");
-    let sig_pipe = setup_control_signal_pipe()?;
+    let res = (|| -> Result<(), String> {
+        let sig_pipe = setup_control_signal_pipe()?;
 
-    let (mem, vm, ecam, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
-        let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
-        let parsed = ParsedSnapshot::load_from_dir(&snap_dir)?;
-        if parsed.state.meta.arch_id != ARCH_HVF_AARCH64 {
-            return Err(format!(
-                "snapshot arch {} is not macOS HVF ARM64 ({ARCH_HVF_AARCH64})",
-                parsed.state.meta.arch_id
-            ));
-        }
-        let cur_page = current_host_page_size();
-        if parsed.state.meta.host_page_size != cur_page {
-            return Err(format!(
-                "snapshot host page size {} does not match current host page size {cur_page}",
-                parsed.state.meta.host_page_size
-            ));
-        }
-        let ram_size = usize::try_from(parsed.state.meta.ram_size)
-            .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
-        let ram_file = snap_dir
-            .open_file_ro(RAM_FILE_NAME)
-            .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
-        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
-        let mem = Arc::new(GuestMemory::map_private_opened_file(
-            parsed.state.meta.ram_base,
-            &ram_file,
-            ram_size,
-            map_opts,
-        )?);
-        drop(ram_file);
-        drop(snap_dir);
+        let (mem, vm, ecam, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
+            let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
+            let parsed = ParsedSnapshot::load_from_dir(&snap_dir)?;
+            if parsed.state.meta.arch_id != ARCH_HVF_AARCH64 {
+                return Err(format!(
+                    "snapshot arch {} is not macOS HVF ARM64 ({ARCH_HVF_AARCH64})",
+                    parsed.state.meta.arch_id
+                ));
+            }
+            let cur_page = current_host_page_size();
+            if parsed.state.meta.host_page_size != cur_page {
+                return Err(format!(
+                    "snapshot host page size {} does not match current host page size {cur_page}",
+                    parsed.state.meta.host_page_size
+                ));
+            }
+            let ram_size = usize::try_from(parsed.state.meta.ram_size)
+                .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
+            let ram_file = snap_dir
+                .open_file_ro(RAM_FILE_NAME)
+                .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
+            let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
+            let mem = Arc::new(GuestMemory::map_private_opened_file(
+                parsed.state.meta.ram_base,
+                &ram_file,
+                ram_size,
+                map_opts,
+            )?);
+            drop(ram_file);
+            drop(snap_dir);
 
-        let vm = HvfVm::create_for_restore(
-            Arc::clone(&mem),
-            parsed.state.meta.num_cpus as usize,
-            parsed.state.meta.ipa_bits,
-        )?;
-        let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-        let ecam = ecam_layout_for_pa_bits(pa_bits);
-        if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
-            return Err(format!(
-                "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
-                parsed.state.meta.ecam_base, parsed.state.meta.ecam_size, ecam.base, ecam.size
-            ));
-        }
-        (mem, vm, ecam, Some(parsed))
-    } else {
-        let mut boot_args = resolve_boot_args(&cfg)?;
-        let ram_size = cfg.memory_mib * 1024 * 1024;
-        let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation);
-        let mem = Arc::new(
-            GuestMemory::allocate_with_options(RAM_BASE, ram_size, map_opts)
-                .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
-        );
-        let kernel = cfg
-            .kernel
-            .as_ref()
-            .ok_or_else(|| "--kernel is required".to_string())?;
-        let loaded = load_kernel_and_initrd(&mem, kernel, cfg.initrd.as_deref())?;
+            let mut vm = HvfVm::create_empty_for_restore(
+                parsed.state.meta.num_cpus as usize,
+                parsed.state.meta.ipa_bits,
+            )?;
+            let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
+                return Err(format!(
+                    "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
+                    parsed.state.meta.ecam_base, parsed.state.meta.ecam_size, ecam.base, ecam.size
+                ));
+            }
+            let ecam_end = ecam
+                .base
+                .checked_add(ecam.size)
+                .ok_or_else(|| "ECAM address overflow".to_string())?;
+            if mem.base() < ecam_end && mem.end() > ecam.base {
+                return Err(format!(
+                    "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
+                    mem.base(),
+                    mem.end(),
+                    ecam.base,
+                    ecam_end
+                ));
+            }
+            vm.attach_memory(Arc::clone(&mem))?;
+            (mem, vm, ecam, Some(parsed))
+        } else {
+            let mut boot_args = resolve_boot_args(&cfg)?;
+            let ram_size = cfg.memory_mib * 1024 * 1024;
+            let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation);
+            let mem = Arc::new(
+                GuestMemory::allocate_with_options(RAM_BASE, ram_size, map_opts)
+                    .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
+            );
+            let kernel = cfg
+                .kernel
+                .as_ref()
+                .ok_or_else(|| "--kernel is required".to_string())?;
+            let loaded = load_kernel_and_initrd(&mem, kernel, cfg.initrd.as_deref())?;
 
-        let vm = HvfVm::create(Arc::clone(&mem), cfg.cpus)?;
-        let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-        let ecam = ecam_layout_for_pa_bits(pa_bits);
-        let ecam_end = ecam
-            .base
-            .checked_add(ecam.size)
-            .ok_or_else(|| "ECAM address overflow".to_string())?;
-        if mem.base() < ecam_end && mem.end() > ecam.base {
-            return Err(format!(
-                "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
-                mem.base(),
-                mem.end(),
-                ecam.base,
-                ecam_end
-            ));
-        }
+            let vm = HvfVm::create(Arc::clone(&mem), cfg.cpus)?;
+            let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            let ecam_end = ecam
+                .base
+                .checked_add(ecam.size)
+                .ok_or_else(|| "ECAM address overflow".to_string())?;
+            if mem.base() < ecam_end && mem.end() > ecam.base {
+                return Err(format!(
+                    "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
+                    mem.base(),
+                    mem.end(),
+                    ecam.base,
+                    ecam_end
+                ));
+            }
 
-        let rng_seed = read_urandom_seed()?;
-        let mut dtb = build_fdt(&FdtConfig {
-            ram_base: RAM_BASE,
-            ram_size: ram_size as u64,
-            cpu_mpidrs: vm.mpidrs(),
-            gic_version: vm.gic_version(),
-            gicr_base: vm.gicr_base(),
-            gicr_size: vm.gicr_size(),
+            let rng_seed = read_urandom_seed()?;
+            let mut dtb = build_fdt(&FdtConfig {
+                ram_base: RAM_BASE,
+                ram_size: ram_size as u64,
+                cpu_mpidrs: vm.mpidrs(),
+                gic_version: vm.gic_version(),
+                gicr_base: vm.gicr_base(),
+                gicr_size: vm.gicr_size(),
+                ecam,
+                boot_args: &boot_args,
+                initrd_start: loaded.initrd_gpa,
+                initrd_end: loaded.initrd_end,
+                rng_seed,
+            })?;
+            let fdt_res = write_fdt_to_ram(&mem, &dtb);
+            unsafe {
+                zeroize_bytes(boot_args.as_bytes_mut());
+            }
+            drop(boot_args);
+            zeroize_bytes(&mut dtb);
+            drop(dtb);
+            fdt_res?;
+
+            vm.configure_vcpu0_boot(loaded.kernel_gpa)?;
+            (mem, vm, ecam, None)
+        };
+
+        run_prepared_hvf_vm(
+            cfg,
+            sig_pipe,
+            mem,
+            vm,
             ecam,
-            boot_args: &boot_args,
-            initrd_start: loaded.initrd_gpa,
-            initrd_end: loaded.initrd_end,
-            rng_seed,
-        })?;
-        let fdt_res = write_fdt_to_ram(&mem, &dtb);
-        unsafe {
-            zeroize_bytes(boot_args.as_bytes_mut());
+            parsed_snap,
+            &mut ready_fd,
+            "READY\n",
+        )
+    })();
+    if let Err(ref e) = res {
+        if let Some(fd) = ready_fd.take() {
+            let _ = write_fd_line(
+                fd.as_raw_fd(),
+                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            );
         }
-        drop(boot_args);
-        zeroize_bytes(&mut dtb);
-        drop(dtb);
-        fdt_res?;
-
-        vm.configure_vcpu0_boot(loaded.kernel_gpa)?;
-        (mem, vm, ecam, None)
-    };
-
-    run_prepared_hvf_vm(
-        cfg,
-        sig_pipe,
-        mem,
-        vm,
-        ecam,
-        parsed_snap,
-        ready_fd,
-        "READY\n",
-    )
+    }
+    res
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1681,14 +1776,14 @@ fn run_prepared_hvf_vm(
     vm: crate::hvf::HvfVm,
     ecam: crate::boot::EcamLayout,
     parsed_snap: Option<crate::snapshot::ParsedSnapshot>,
-    ready_fd: Option<std::os::unix::io::OwnedFd>,
+    ready_fd: &mut Option<std::os::unix::io::OwnedFd>,
     ready_msg: &'static str,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use crate::boot::PL011_SPI;
-    use crate::hvf::HvfSnapshotContext;
+    use crate::hvf::{bind_control_socket, HvfSnapshotContext};
     use crate::irq::SpiMux;
     use crate::mmio::MmioBus;
     use crate::net::NetEngine;
@@ -1705,6 +1800,22 @@ fn run_prepared_hvf_vm(
     if let Some(fd) = cfg.notify_fd {
         close_raw_fd(fd);
     }
+
+    // Bind control.sock BEFORE spawning multi-threaded VirtioFs/NetEngine workers
+    // so process-global umask(0o177) never races with concurrent file creation.
+    let control_listener = match cfg.control_sock {
+        Some(ref p) => Some(bind_control_socket(p)?),
+        None => None,
+    };
+    struct SockCleanup(Option<PathBuf>);
+    impl Drop for SockCleanup {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _sock_cleanup = SockCleanup(cfg.control_sock.clone());
 
     let net_mac = parsed_snap
         .as_ref()
@@ -1860,7 +1971,7 @@ fn run_prepared_hvf_vm(
     let net_on_resume = Arc::clone(&net_pause);
 
     let snap_ctx = HvfSnapshotContext {
-        control_sock: cfg.control_sock.clone(),
+        control_listener,
         allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
         ecam,
@@ -1871,7 +1982,6 @@ fn run_prepared_hvf_vm(
         pl011: Arc::clone(&pl011),
         pl031: Arc::clone(&pl031),
         pci_bus: Arc::clone(&pci_bus),
-        ready_fd,
         ready_msg,
     };
 
@@ -1879,6 +1989,7 @@ fn run_prepared_hvf_vm(
         mmio,
         &sig_pipe,
         snap_ctx,
+        ready_fd,
         move || {
             net_on_pause.pause();
             pci_pause.flush_all();
