@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 
 	"github.com/kido-sh/kido/internal/upgrade"
@@ -22,6 +23,9 @@ func vmnetSupported() error {
 func gpuSupported(backend, gpuWorker string) error {
 	if backend != backendKVM {
 		return errors.New("--gpu on Linux requires the kvm backend")
+	}
+	if goruntime.GOARCH == GuestArchAMD64 {
+		return errors.New("--gpu (VirtioMetal) is not yet supported on x86_64 Linux KVM")
 	}
 	if gpuWorker != "" {
 		if !isExecutableRegularFile(gpuWorker) {

@@ -167,14 +167,20 @@ func TestSocketpairUnixSetsCloseOnExecBothEndsAndReadLineCancels(t *testing.T) {
 }
 
 func TestExpectedHostSnapshotArch(t *testing.T) {
-	if got, err := expectedHostSnapshotArch("linux"); err != nil || got != snapshotArchAArch64 {
-		t.Fatalf("expectedHostSnapshotArch(linux) = (%d, %v), want (%d, nil)", got, err, snapshotArchAArch64)
+	if got, err := expectedHostSnapshotArch("linux", GuestArchARM64); err != nil || got != snapshotArchAArch64 {
+		t.Fatalf("expectedHostSnapshotArch(linux/arm64) = (%d, %v), want (%d, nil)", got, err, snapshotArchAArch64)
 	}
-	if got, err := expectedHostSnapshotArch("darwin"); err != nil || got != snapshotArchHVFAArch64 {
-		t.Fatalf("expectedHostSnapshotArch(darwin) = (%d, %v), want (%d, nil)", got, err, snapshotArchHVFAArch64)
+	if got, err := expectedHostSnapshotArch("linux", GuestArchAMD64); err != nil || got != snapshotArchX86_64 {
+		t.Fatalf("expectedHostSnapshotArch(linux/amd64) = (%d, %v), want (%d, nil)", got, err, snapshotArchX86_64)
 	}
-	if _, err := expectedHostSnapshotArch("windows"); err == nil {
-		t.Fatal("expectedHostSnapshotArch(windows) unexpectedly succeeded")
+	if got, err := expectedHostSnapshotArch("darwin", GuestArchARM64); err != nil || got != snapshotArchHVFAArch64 {
+		t.Fatalf("expectedHostSnapshotArch(darwin/arm64) = (%d, %v), want (%d, nil)", got, err, snapshotArchHVFAArch64)
+	}
+	if _, err := expectedHostSnapshotArch("darwin", GuestArchAMD64); err == nil {
+		t.Fatal("expectedHostSnapshotArch(darwin/amd64) unexpectedly succeeded")
+	}
+	if _, err := expectedHostSnapshotArch("windows", GuestArchARM64); err == nil {
+		t.Fatal("expectedHostSnapshotArch(windows/arm64) unexpectedly succeeded")
 	}
 }
 
@@ -199,9 +205,9 @@ func TestValidateSnapshotStateHeaderAcceptsHVFArch(t *testing.T) {
 	binary.LittleEndian.PutUint32(raw[16:20], crc)
 	copy(raw[20:], payload)
 
-	meta, err := validateSnapshotStateHeaderAndMeta(raw)
+	meta, err := validateSnapshotStateHeaderAndMetaForHost(raw, "darwin", GuestArchARM64)
 	if err != nil {
-		t.Fatalf("validateSnapshotStateHeaderAndMeta(HVF): %v", err)
+		t.Fatalf("validateSnapshotStateHeaderAndMetaForHost(HVF on darwin/arm64): %v", err)
 	}
 	if meta.archID != snapshotArchHVFAArch64 || meta.gicVersion != "v3" || meta.pageSize != 16384 || meta.ipaBits != 40 || meta.numCPUs != 2 || meta.ramSize != 512<<20 {
 		t.Fatalf("unexpected meta: %+v", meta)

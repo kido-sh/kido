@@ -792,17 +792,38 @@ func (r *Runtime) RemoveSnapshot(name string) error {
 }
 
 func checkSnapshotBackendPlatform(backend string) error {
+	return checkSnapshotPlatform(backend, "")
+}
+
+func checkSnapshotPlatform(backend, guestArch string) error {
+	return checkSnapshotPlatformForHost(backend, guestArch, stdruntime.GOOS, stdruntime.GOARCH)
+}
+
+func checkSnapshotPlatformForHost(backend, guestArch, hostOS, hostArch string) error {
+	normArch, err := NormalizeGuestArch(guestArch)
+	if err != nil {
+		return err
+	}
 	switch backend {
 	case backendVZ:
-		if stdruntime.GOOS != "darwin" {
+		if hostOS != "darwin" {
 			return errors.New("vz snapshots can only be forked on macOS")
+		}
+		if normArch != GuestArchARM64 || normArch != hostArch {
+			return fmt.Errorf("vz snapshot arch %q does not match host arch %q", normArch, hostArch)
 		}
 		return nil
 	case backendHVF:
 		return hvfSupportedCheck()
 	case backendKVM:
-		if stdruntime.GOOS != "linux" {
-			return errors.New("kvm snapshots can only be forked on ARM64 Linux")
+		if hostOS != "linux" {
+			return errors.New("kvm snapshots can only be forked on arm64 or amd64 Linux")
+		}
+		if hostArch != GuestArchARM64 && hostArch != GuestArchAMD64 {
+			return fmt.Errorf("kvm snapshots are not supported on %s Linux", hostArch)
+		}
+		if normArch != hostArch {
+			return fmt.Errorf("kvm snapshot arch %q does not match host arch %q", normArch, hostArch)
 		}
 		return nil
 	default:
@@ -956,7 +977,7 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if ephemDir != "" {
 		defer os.RemoveAll(ephemDir)
 	}
-	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
+	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return nil, err
 	}
 
@@ -1047,7 +1068,7 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 	if err != nil {
 		return nil, err
 	}
-	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
+	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return nil, err
 	}
 	if oldInfo.Backend != "" && snap.Backend != "" && oldInfo.Backend != snap.Backend {
@@ -1284,7 +1305,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	}
 
 	// Verify backend matches the current platform.
-	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
+	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return nil, err
 	}
 
@@ -1505,6 +1526,9 @@ func extraDiskVMMArgs(disks []SnapshotDisk) []string {
 // vzRestore launches a restored macOS Virtualization.framework VM with a stateless 1:1 NAT proxy
 // so N simultaneous forks keep the frozen guest IP/MAC inside the VM without colliding on vmnet.
 func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
+	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
+		return err
+	}
 	if snap.GuestIP == "" || snap.GuestGW == "" || snap.GuestMAC == "" {
 		return errors.New("snapshot is missing guest network parameters (guestIP/guestGW/guestMAC)")
 	}

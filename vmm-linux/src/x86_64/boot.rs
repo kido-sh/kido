@@ -1,3 +1,6 @@
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::memory::GuestMemory;
@@ -45,6 +48,7 @@ pub const X86_EFER_LONG: u64 = 0x0000_0500;
 const BZ_BOOT_FLAG: u16 = 0xaa55;
 const BZ_HDR_MAGIC: [u8; 4] = *b"HdrS";
 const BZ_MIN_PROTO: u16 = 0x0206;
+const BZ_XLF_KERNEL_64: u16 = 0x0001;
 const BZ_LOAD_HIGH: u8 = 0x01;
 const BZ_LOADER_CUSTOM: u8 = 0xff;
 const BZ_STARTUP64_OFF: u64 = 0x200;
@@ -59,6 +63,21 @@ const PTE_PS_2M: u64 = 1 << 7;
 
 pub fn pci_intx_gsi(dev: u8, pin: u8) -> u32 {
     X86_PCI_GSI_BASE + (((dev as u32) + (pin as u32).saturating_sub(1)) % 4)
+}
+
+pub fn pci_cf8_ecam_offset(cfg_addr: u32, port: u16, len: usize) -> Option<u64> {
+    if (cfg_addr & 0x8000_0000) == 0 || !(0x0cfc..=0x0cff).contains(&port) {
+        return None;
+    }
+    let sub = (port - 0x0cfc) as usize;
+    if !matches!(len, 1 | 2 | 4) || sub + len > 4 {
+        return None;
+    }
+    let bus = ((cfg_addr >> 16) & 0xff) as u64;
+    let dev = ((cfg_addr >> 11) & 0x1f) as u64;
+    let func = ((cfg_addr >> 8) & 0x07) as u64;
+    let reg = ((cfg_addr & 0xfc) | (sub as u32)) as u64;
+    Some((bus << 20) | (dev << 15) | (func << 12) | reg)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +145,9 @@ pub fn parse_bzimage_header(bytes: &[u8]) -> Result<BzImageHeader, String> {
         raw_sects as usize
     };
     let setup_bytes = (setup_sects + 1) * 512;
-    if setup_bytes >= bytes.len() {
+    if setup_bytes >= bytes.len() || bytes.len() - setup_bytes <= BZ_STARTUP64_OFF as usize {
         return Err(format!(
-            "x86_64 bzImage setup_bytes {setup_bytes:#x} >= file len {:#x}",
+            "x86_64 bzImage payload too small for startup_64 (setup={setup_bytes:#x}, len={:#x})",
             bytes.len()
         ));
     }
@@ -144,7 +163,11 @@ pub fn parse_bzimage_header(bytes: &[u8]) -> Result<BzImageHeader, String> {
     let relocatable = protocol >= 0x0205 && bytes[0x234] != 0;
     let min_alignment = if protocol >= 0x020a { bytes[0x235] } else { 21 };
     let xloadflags = if protocol >= 0x020c {
-        read_u16_le(bytes, 0x236)
+        let flags = read_u16_le(bytes, 0x236);
+        if (flags & BZ_XLF_KERNEL_64) == 0 {
+            return Err("bzImage does not advertise XLF_KERNEL_64 (64-bit entry)".to_string());
+        }
+        flags
     } else {
         0
     };
@@ -265,6 +288,11 @@ pub fn load_x86_boot_state_bytes(
 
     let ram_len = mem.len() as u64;
     let low_ram_end = ram_len.min(X86_HOLE_START);
+    if low_ram_end <= X86_HIGH_MEM {
+        return Err(format!(
+            "x86_64 guest low RAM {low_ram_end:#x} must exceed {X86_HIGH_MEM:#x}"
+        ));
+    }
     let payload = &kernel_bytes[hdr.setup_bytes..];
     let payload_len = payload.len() as u64;
     let span = payload_len.max(hdr.init_size as u64);
@@ -276,7 +304,10 @@ pub fn load_x86_boot_state_bytes(
         } else {
             1u64 << hdr.min_alignment.clamp(12, 24)
         };
-        if pref >= X86_HIGH_MEM && pref + span <= low_ram_end {
+        if pref >= X86_HIGH_MEM
+            && (pref & (align - 1)) == 0
+            && pref.checked_add(span).is_some_and(|end| end <= low_ram_end)
+        {
             pref
         } else {
             align_up(X86_HIGH_MEM, align)?
@@ -388,6 +419,39 @@ pub fn load_x86_boot_state_bytes(
     })
 }
 
+fn read_regular_bounded(path: &Path, label: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {label} '{}': {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("stat {label} '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{label} '{}' is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} '{}' size {} exceeds limit {max_bytes}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = f.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {label} '{}': {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} '{}' grew past limit {max_bytes}",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
 pub fn load_x86_boot_state(
     mem: &GuestMemory,
     kernel_path: &Path,
@@ -395,11 +459,9 @@ pub fn load_x86_boot_state(
     boot_args: &str,
     num_cpus: usize,
 ) -> Result<X86LoadedKernel, String> {
-    let kernel_bytes = std::fs::read(kernel_path)
-        .map_err(|e| format!("read kernel '{}': {e}", kernel_path.display()))?;
+    let kernel_bytes = read_regular_bounded(kernel_path, "kernel", X86_HOLE_START)?;
     let initrd_bytes = match initrd_path {
-        Some(p) => std::fs::read(p)
-            .map_err(|e| format!("read initrd '{}': {e}", p.display()))?,
+        Some(p) => read_regular_bounded(p, "initrd", X86_HOLE_START)?,
         None => Vec::new(),
     };
     load_x86_boot_state_bytes(mem, &kernel_bytes, &initrd_bytes, boot_args, num_cpus)
@@ -481,5 +543,48 @@ mod tests {
         assert_eq!(pci_intx_gsi(3, 1), 19);
         assert_eq!(pci_intx_gsi(4, 1), 16);
         assert_eq!(pci_intx_gsi(31, 1), 19);
+    }
+
+    #[test]
+    fn rejects_overflow_pref_address_truncated_payload_and_32bit_xloadflags() {
+        // 1. Truncated payload (< startup_64 +0x200) must fail.
+        let trunc = make_fake_bzimage(31, 0x200, X86_DEFAULT_KERN, 0x0020_0000);
+        assert!(parse_bzimage_header(&trunc)
+            .unwrap_err()
+            .contains("startup_64"));
+
+        // 2. Protocol >= 0x020c with xloadflags == 0 (32-bit only) must fail.
+        let mut x32 = make_fake_bzimage(31, 8192, X86_DEFAULT_KERN, 0x0020_0000);
+        x32[0x236..0x238].copy_from_slice(&0u16.to_le_bytes());
+        assert!(parse_bzimage_header(&x32)
+            .unwrap_err()
+            .contains("XLF_KERNEL_64"));
+
+        // 3. Overflowing pref_address (u64::MAX - 0x100) and unaligned pref_address must safely
+        //    fall back to aligned X86_HIGH_MEM without arithmetic overflow.
+        let mem = GuestMemory::allocate(0, 64 * 1024 * 1024)
+            .unwrap()
+            .with_hole(X86_HOLE_START, X86_HOLE_SIZE);
+        let ovf = make_fake_bzimage(31, 8192, u64::MAX - 0x100, 0x0020_0000);
+        let loaded = load_x86_boot_state_bytes(&mem, &ovf, &[], "console=ttyS0,115200", 2).unwrap();
+        assert_eq!(loaded.load_gpa, 0x0100_0000);
+        assert_eq!(loaded.entry_rip, 0x0100_0200);
+
+        let unaligned = make_fake_bzimage(31, 8192, 0x0100_1000, 0x0020_0000);
+        let loaded2 =
+            load_x86_boot_state_bytes(&mem, &unaligned, &[], "console=ttyS0,115200", 2).unwrap();
+        assert_eq!(loaded2.load_gpa, 0x0100_0000);
+
+        // 4. PCI Config Mechanism #1 bounds (0x0cfc..=0x0cff).
+        assert_eq!(pci_cf8_ecam_offset(0x8000_0800, 0x0cfc, 4), Some(0x0000_8000));
+        assert_eq!(pci_cf8_ecam_offset(0x8000_0800, 0x0cfe, 2), Some(0x0000_8002));
+        assert_eq!(pci_cf8_ecam_offset(0x8000_0800, 0x0cff, 1), Some(0x0000_8003));
+        assert_eq!(pci_cf8_ecam_offset(0x8000_0800, 0x0cfe, 4), None);
+        assert_eq!(pci_cf8_ecam_offset(0x8000_0800, 0x0cfd, 4), None);
+        assert_eq!(pci_cf8_ecam_offset(0x8000_0800, 0x0cfc, 3), None);
+        assert_eq!(pci_cf8_ecam_offset(0x0000_0800, 0x0cfc, 4), None);
+
+        // 5. Bounded regular-file loader rejects non-regular files (directories).
+        assert!(read_regular_bounded(Path::new("/"), "kernel", 1024).is_err());
     }
 }

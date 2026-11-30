@@ -17,7 +17,7 @@ import (
 const doctorSummary = "Check that this Linux host can run kido containers"
 
 func doctorUsage() string {
-	return "\n\nChecks the Linux arm64 host, KVM, kido-vmm or QEMU, KIDO_HOME, disk space, the local images\n" +
+	return "\n\nChecks the Linux arm64/amd64 host, KVM, kido-vmm or QEMU, KIDO_HOME, disk space, the local images\n" +
 		"and the registry credentials, and prints a fix for each problem. Exit status 1 when a check fails."
 }
 

@@ -133,6 +133,9 @@ func parseImageConfig(b []byte) (*imageConfig, error) {
 	default:
 		return nil, fmt.Errorf("image.json: unsupported arch %q", printable(c.Arch))
 	}
+	if c.OS == "" && c.Arch == "amd64" {
+		return nil, fmt.Errorf("image.json: darwin/amd64 images are not supported")
+	}
 	if c.Size < 0 {
 		return nil, fmt.Errorf("image.json: negative size")
 	}

@@ -242,6 +242,9 @@ func (r *Runtime) vzAddress(id string) (*vzNetwork, error) {
 // vzBoot is boot for the vz backend: it starts kido-vmm in its own session so the VM outlives the
 // CLI, then waits for the agent through the helper's forward.
 func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
+	if err := checkGuestPlatform(backendVZ, info.OS, info.Arch); err != nil {
+		return fmt.Errorf("image %s: %w", info.Image, err)
+	}
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {
 		return err

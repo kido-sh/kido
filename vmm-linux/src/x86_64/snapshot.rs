@@ -12,7 +12,7 @@ use crate::snapshot::{
 };
 use crate::virtio::pci::VirtioPciSnapshot;
 use crate::virtio::queue::VirtQueueSnapshot;
-use crate::x86_64::boot::X86_RAM_BASE;
+use crate::x86_64::boot::{X86_ECAM_BASE, X86_ECAM_SIZE, X86_PCI_GSI_BASE, X86_RAM_BASE};
 use crate::x86_64::serial::Serial16550Snapshot;
 
 pub const ARCH_X86_64: u32 = 3;
@@ -368,6 +368,11 @@ impl X86VmSnapshot {
         }
         let ecam_base = r.read_u64()?;
         let ecam_size = r.read_u64()?;
+        if ecam_base != X86_ECAM_BASE || ecam_size != X86_ECAM_SIZE {
+            return Err(format!(
+                "invalid x86_64 snapshot ECAM {ecam_base:#x}+{ecam_size:#x} (expected {X86_ECAM_BASE:#x}+{X86_ECAM_SIZE:#x})"
+            ));
+        }
         let ram_base = r.read_u64()?;
         if ram_base != X86_RAM_BASE {
             return Err(format!("invalid x86_64 snapshot ram_base {ram_base:#x}"));
@@ -391,6 +396,9 @@ impl X86VmSnapshot {
 
         let mut guest_mac = [0u8; 6];
         guest_mac.copy_from_slice(r.read_exact(6)?);
+        if guest_mac == [0u8; 6] || (guest_mac[0] & 1) != 0 {
+            return Err("invalid snapshot guest_mac (zero or multicast)".to_string());
+        }
         let disk_count = r.read_len(MAX_DISKS, "disk_sizes")?;
         let mut disk_sizes = Vec::with_capacity(disk_count);
         for _ in 0..disk_count {
@@ -454,9 +462,17 @@ impl X86VmSnapshot {
             });
         }
 
+        let pci_gsi_start = X86_PCI_GSI_BASE as usize;
+        let pci_gsi_end = pci_gsi_start + 4;
         let mut irq_sources = [0u64; MAX_SPIS];
-        for slot in &mut irq_sources {
-            *slot = r.read_u64()?;
+        for (idx, slot) in irq_sources.iter_mut().enumerate() {
+            let mask = r.read_u64()?;
+            if mask != 0 && !(pci_gsi_start..pci_gsi_end).contains(&idx) {
+                return Err(format!(
+                    "invalid x86_64 snapshot irq_sources[{idx}]={mask:#x} outside PCI GSI range {pci_gsi_start}..{pci_gsi_end}"
+                ));
+            }
+            *slot = mask;
         }
         let serial = Serial16550Snapshot {
             rx_fifo: r.read_blob(MAX_SERIAL_RX, "serial_rx_fifo")?,
@@ -602,7 +618,6 @@ impl ParsedX86Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x86_64::boot::{X86_ECAM_BASE, X86_ECAM_SIZE};
 
     #[test]
     fn x86_snapshot_roundtrip_and_crc_check() {
@@ -693,5 +708,35 @@ mod tests {
         let last = encoded.len() - 1;
         encoded[last] ^= 0x01;
         assert!(X86VmSnapshot::decode(&encoded).is_err());
+
+        // Reject invalid ECAM layout.
+        let mut bad_ecam = snap.clone();
+        bad_ecam.meta.ecam_base = 0x1000_0000;
+        assert!(X86VmSnapshot::decode(&bad_ecam.encode().unwrap())
+            .unwrap_err()
+            .contains("ECAM"));
+
+        // Reject zero or multicast guest_mac.
+        let mut zero_mac = snap.clone();
+        zero_mac.meta.guest_mac = [0; 6];
+        assert!(X86VmSnapshot::decode(&zero_mac.encode().unwrap())
+            .unwrap_err()
+            .contains("guest_mac"));
+        let mut mcast_mac = snap.clone();
+        mcast_mac.meta.guest_mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
+        assert!(X86VmSnapshot::decode(&mcast_mac.encode().unwrap())
+            .unwrap_err()
+            .contains("guest_mac"));
+
+        // Reject non-PCI GSI irq_sources entry (outside 16..20), accept PCI GSI 17.
+        let mut ok_irq = snap.clone();
+        ok_irq.devices.irq_sources[17] = 1 << 1;
+        assert!(X86VmSnapshot::decode(&ok_irq.encode().unwrap()).is_ok());
+
+        let mut bad_irq = snap;
+        bad_irq.devices.irq_sources[4] = 1;
+        assert!(X86VmSnapshot::decode(&bad_irq.encode().unwrap())
+            .unwrap_err()
+            .contains("irq_sources"));
     }
 }

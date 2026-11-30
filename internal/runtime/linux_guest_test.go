@@ -781,9 +781,11 @@ func TestImportLinuxAutoDetectUUIDAndRejectInvalidImageOS(t *testing.T) {
 func makeFakeX86BzImage(t *testing.T, dir string) string {
 	t.Helper()
 	buf := make([]byte, 4096)
-	buf[0x1f1] = 4
+	buf[x86SetupSectsOff] = 4
 	binary.LittleEndian.PutUint16(buf[x86BootFlagOff:x86BootFlagOff+2], x86BootFlag)
 	copy(buf[x86HdrMagicOff:x86HdrMagicOff+4], "HdrS")
+	binary.LittleEndian.PutUint16(buf[x86ProtocolOff:x86ProtocolOff+2], 0x020f)
+	binary.LittleEndian.PutUint16(buf[x86XloadFlagsOff:x86XloadFlagsOff+2], x86XlfKernel64)
 	p := filepath.Join(dir, "vmlinuz")
 	if err := os.WriteFile(p, buf, 0o600); err != nil {
 		t.Fatal(err)
@@ -810,6 +812,87 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 		t.Fatal("expected ValidateLinuxKernel(bad) to fail")
 	}
 
+	armBE := filepath.Join(src, "Image-be")
+	beBuf := make([]byte, 128)
+	binary.LittleEndian.PutUint64(beBuf[arm64FlagsOffset:arm64FlagsOffset+8], 1)
+	binary.LittleEndian.PutUint32(beBuf[arm64MagicOffset:arm64MagicOffset+4], arm64Magic)
+	if err := os.WriteFile(armBE, beBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectLinuxKernelArch(armBE); err == nil {
+		t.Fatal("expected DetectLinuxKernelArch to reject big-endian ARM64 Image")
+	}
+	if err := ValidateARM64Kernel(armBE); err == nil {
+		t.Fatal("expected ValidateARM64Kernel to reject big-endian ARM64 Image")
+	}
+
+	x86Old := filepath.Join(src, "vmlinuz-old")
+	oldBuf := make([]byte, 4096)
+	oldBuf[x86SetupSectsOff] = 4
+	binary.LittleEndian.PutUint16(oldBuf[x86BootFlagOff:x86BootFlagOff+2], x86BootFlag)
+	copy(oldBuf[x86HdrMagicOff:x86HdrMagicOff+4], "HdrS")
+	binary.LittleEndian.PutUint16(oldBuf[x86ProtocolOff:x86ProtocolOff+2], 0x0204)
+	if err := os.WriteFile(x86Old, oldBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectLinuxKernelArch(x86Old); err == nil {
+		t.Fatal("expected DetectLinuxKernelArch to reject protocol < 0x0206 bzImage")
+	}
+
+	x86Trunc := filepath.Join(src, "vmlinuz-trunc")
+	truncBuf := make([]byte, 5*512+x86Startup64Off)
+	truncBuf[x86SetupSectsOff] = 4
+	binary.LittleEndian.PutUint16(truncBuf[x86BootFlagOff:x86BootFlagOff+2], x86BootFlag)
+	copy(truncBuf[x86HdrMagicOff:x86HdrMagicOff+4], "HdrS")
+	binary.LittleEndian.PutUint16(truncBuf[x86ProtocolOff:x86ProtocolOff+2], 0x020f)
+	binary.LittleEndian.PutUint16(truncBuf[x86XloadFlagsOff:x86XloadFlagsOff+2], x86XlfKernel64)
+	if err := os.WriteFile(x86Trunc, truncBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectLinuxKernelArch(x86Trunc); err == nil {
+		t.Fatal("expected DetectLinuxKernelArch to reject truncated bzImage payload")
+	}
+
+	x8632 := filepath.Join(src, "vmlinuz-32")
+	x32Buf := make([]byte, 4096)
+	x32Buf[x86SetupSectsOff] = 4
+	binary.LittleEndian.PutUint16(x32Buf[x86BootFlagOff:x86BootFlagOff+2], x86BootFlag)
+	copy(x32Buf[x86HdrMagicOff:x86HdrMagicOff+4], "HdrS")
+	binary.LittleEndian.PutUint16(x32Buf[x86ProtocolOff:x86ProtocolOff+2], 0x020f)
+	if err := os.WriteFile(x8632, x32Buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectLinuxKernelArch(x8632); err == nil {
+		t.Fatal("expected DetectLinuxKernelArch to reject 32-bit xloadflags=0 bzImage")
+	}
+
+	if err := checkGuestPlatformForHost(backendVZ, GuestOSLinux, GuestArchAMD64, GuestArchARM64); err == nil {
+		t.Fatal("expected vz backend to reject amd64 guest")
+	}
+	if err := checkGuestPlatformForHost(backendQEMU, GuestOSLinux, GuestArchAMD64, GuestArchARM64); err == nil {
+		t.Fatal("expected qemu backend to reject amd64 guest")
+	}
+	if err := checkGuestPlatformForHost(backendKVM, GuestOSDarwin, GuestArchAMD64, GuestArchAMD64); err == nil {
+		t.Fatal("expected kvm on amd64 to reject darwin guest")
+	}
+	if err := checkGuestPlatformForHost(backendKVM, GuestOSLinux, GuestArchAMD64, GuestArchARM64); err == nil {
+		t.Fatal("expected kvm on arm64 to reject amd64 guest")
+	}
+	if err := checkGuestPlatformForHost(backendKVM, GuestOSLinux, GuestArchAMD64, GuestArchAMD64); err != nil {
+		t.Fatalf("expected kvm on amd64 to accept linux/amd64: %v", err)
+	}
+
+	if _, err := ociParseConfig([]byte(`{"rootUUID":"aabbccdd-1122-4344-8566-778899001234","arch":"amd64"}`)); err == nil {
+		t.Fatal("expected ociParseConfig to reject darwin/amd64")
+	}
+	if raw, err := ociConfig(&imageJSON{
+		RootUUID: "aabbccdd-1122-4344-8566-778899001234",
+		OS:       GuestOSLinux,
+		Arch:     "x86_64",
+	}); err != nil || !bytes.Contains(raw, []byte(`"arch":"amd64"`)) {
+		t.Fatalf("ociConfig(x86_64) = (%s, %v), want normalized amd64", raw, err)
+	}
+
 	rt1, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -821,6 +904,14 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 	}
 	if img.OS != GuestOSLinux || img.Arch != GuestArchAMD64 {
 		t.Fatalf("imported image = %+v, want OS=%q Arch=%q", img, GuestOSLinux, GuestArchAMD64)
+	}
+
+	rt1.Backend = backendVZ
+	if _, err := rt1.prepare(context.Background(), engine.CreateOptions{Image: "linux-x86:v1", Name: "x86-on-vz"}); err == nil {
+		t.Fatal("expected prepare() to reject amd64 image on vz backend before allocating container")
+	}
+	if entries, _ := os.ReadDir(rt1.containersDir()); len(entries) != 0 {
+		t.Fatalf("expected zero containers allocated on failed prepare(), found %d", len(entries))
 	}
 
 	var tarBuf bytes.Buffer

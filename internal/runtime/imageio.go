@@ -239,13 +239,22 @@ func (r *Runtime) ociPrepare(ctx context.Context, ref imageref.Ref, work string)
 // ociConfig is the config blob registry.Push uploads for the image, byte for byte: image.json
 // without name, tag and size, so one image keeps one digest whatever it is called.
 func ociConfig(j *imageJSON) ([]byte, error) {
-	osName := j.OS
+	osName, err := NormalizeGuestOS(j.OS)
+	if err != nil {
+		return nil, err
+	}
 	if osName == GuestOSDarwin {
 		osName = ""
 	}
-	archName := j.Arch
+	archName, err := NormalizeGuestArch(j.Arch)
+	if err != nil {
+		return nil, err
+	}
 	if archName == GuestArchARM64 {
 		archName = ""
+	}
+	if osName == "" && archName == GuestArchAMD64 {
+		return nil, errors.New("darwin/amd64 images are not supported")
 	}
 	return json.Marshal(struct {
 		Created  time.Time          `json:"created"`
@@ -776,6 +785,9 @@ func ociParseConfig(b []byte) (*imageJSON, error) {
 		} else {
 			c.Arch = normArch
 		}
+	}
+	if c.OS == "" && c.Arch == GuestArchAMD64 {
+		return nil, errors.New("image config: darwin/amd64 images are not supported")
 	}
 	if c.Size < 0 {
 		return nil, errors.New("image config: negative size")

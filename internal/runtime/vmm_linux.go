@@ -421,23 +421,12 @@ func kvmConsoleDev(goarch string) string {
 }
 
 func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
+	if err := checkGuestPlatform(backendKVM, info.OS, info.Arch); err != nil {
+		return fmt.Errorf("image %s: %w", info.Image, err)
+	}
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {
 		return err
-	}
-	guestArch, err := NormalizeGuestArch(info.Arch)
-	if err != nil {
-		return fmt.Errorf("image %s: %w", info.Image, err)
-	}
-	if goruntime.GOARCH == GuestArchAMD64 {
-		if !IsLinuxGuest(info.OS) {
-			return fmt.Errorf("image %s: x86_64 Linux KVM currently runs Linux x86_64 guests (got OS %q)", info.Image, info.OS)
-		}
-		if guestArch != GuestArchAMD64 {
-			return fmt.Errorf("image %s: guest arch %q does not match host arch %q", info.Image, guestArch, goruntime.GOARCH)
-		}
-	} else if guestArch != goruntime.GOARCH {
-		return fmt.Errorf("image %s: guest arch %q does not match host arch %q", info.Image, guestArch, goruntime.GOARCH)
 	}
 	if !uuidRE.MatchString(info.RootUUID) {
 		return fmt.Errorf("image %s: invalid root UUID %q", info.Image, info.RootUUID)

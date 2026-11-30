@@ -61,6 +61,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err != nil {
 		return nil, err
 	}
+	if err := checkGuestPlatform(r.Backend, img.OS, img.Arch); err != nil {
+		return nil, fmt.Errorf("image %s: %w", opts.Image, err)
+	}
 	if opts.Name != "" && !ValidName(opts.Name) {
 		return nil, fmt.Errorf("invalid container name %q: must match %s", opts.Name, nameRE)
 	}
@@ -428,6 +431,9 @@ func (r *Runtime) boot(ctx context.Context, info *Info) error {
 	}
 	if info.Backend == backendKVM {
 		return r.kvmBoot(ctx, info)
+	}
+	if err := checkGuestPlatform(backendQEMU, info.OS, info.Arch); err != nil {
+		return fmt.Errorf("image %s: %w", info.Image, err)
 	}
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {

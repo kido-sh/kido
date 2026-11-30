@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"syscall"
 
 	"github.com/kido-sh/kido/internal/imageref"
@@ -57,7 +58,7 @@ func Pull(ctx context.Context, o PullOptions) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %w", r, err)
 	}
-	m, digest, err := c.resolve(ctx, r.ref.Tag)
+	m, digest, plat, err := c.resolve(ctx, r.ref.Tag)
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %w", r, err)
 	}
@@ -86,6 +87,17 @@ func Pull(ctx context.Context, o PullOptions) (string, string, error) {
 	ic, err := parseImageConfig(cfg.Bytes())
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %w", r.ref, err)
+	}
+	if plat != nil {
+		if ic.OS == "" && plat.OS == "linux" {
+			ic.OS = "linux"
+		}
+		if ic.Arch == "" && plat.Architecture == "amd64" {
+			ic.Arch = "amd64"
+		}
+		if ic.OS == "" && ic.Arch == "amd64" {
+			return "", "", fmt.Errorf("%s: darwin/amd64 images are not supported", r.ref)
+		}
 	}
 	for i, l := range m.Layers {
 		pt, _ := partByMediaType(l.MediaType)
@@ -130,58 +142,70 @@ func Pull(ctx context.Context, o PullOptions) (string, string, error) {
 	return local.String(), digest, nil
 }
 
-// resolve fetches the manifest for ref, following an index to its darwin/arm64 entry, and
-// returns it with the digest ref resolved to.
-func (c *client) resolve(ctx context.Context, ref string) (*manifest, string, error) {
+func selectIndexDescriptor(manifests []descriptor, hostArch string) *descriptor {
+	var fallback *descriptor
+	for i := range manifests {
+		e := &manifests[i]
+		if e.MediaType != mediaTypeManifest || e.Platform == nil ||
+			(e.ArtifactType != "" && e.ArtifactType != ArtifactType) {
+			continue
+		}
+		validDarwin := e.Platform.OS == "darwin" && e.Platform.Architecture == "arm64"
+		validLinux := e.Platform.OS == "linux" && (e.Platform.Architecture == "arm64" || e.Platform.Architecture == "amd64")
+		if !validDarwin && !validLinux {
+			continue
+		}
+		if e.Platform.Architecture == hostArch {
+			return e
+		}
+		if fallback == nil {
+			fallback = e
+		}
+	}
+	return fallback
+}
+
+// resolve fetches the manifest for ref, preferring a host-matching entry in an OCI index, and
+// returns it with the resolved digest and any index descriptor platform metadata.
+func (c *client) resolve(ctx context.Context, ref string) (*manifest, string, *platform, error) {
 	body, mt, err := c.getManifest(ctx, ref)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	top := digestOf(body)
+	var plat *platform
 	switch mt {
 	case mediaTypeManifest:
 	case mediaTypeIndex:
 		var idx index
 		if err := json.Unmarshal(body, &idx); err != nil {
-			return nil, "", fmt.Errorf("index %s: %w", ref, err)
+			return nil, "", nil, fmt.Errorf("index %s: %w", ref, err)
 		}
-		var d *descriptor
-		for i := range idx.Manifests {
-			e := &idx.Manifests[i]
-			if e.MediaType != mediaTypeManifest || e.Platform == nil ||
-				(e.ArtifactType != "" && e.ArtifactType != ArtifactType) {
-				continue
-			}
-			validDarwin := e.Platform.OS == "darwin" && e.Platform.Architecture == "arm64"
-			validLinux := e.Platform.OS == "linux" && (e.Platform.Architecture == "arm64" || e.Platform.Architecture == "amd64")
-			if validDarwin || validLinux {
-				d = e
-				break
-			}
-		}
+		d := selectIndexDescriptor(idx.Manifests, goruntime.GOARCH)
 		if d == nil {
-			return nil, "", fmt.Errorf("%s: no darwin/arm64, linux/arm64, or linux/amd64 kido image in the index", c.r.ref)
+			return nil, "", nil, fmt.Errorf("%s: no darwin/arm64, linux/arm64, or linux/amd64 kido image in the index", c.r.ref)
 		}
 		if !digestRE.MatchString(d.Digest) || d.Size <= 0 || d.Size > maxManifestSize {
-			return nil, "", fmt.Errorf("%s: invalid manifest descriptor in the index", c.r.ref)
+			return nil, "", nil, fmt.Errorf("%s: invalid manifest descriptor in the index", c.r.ref)
 		}
 		if body, mt, err = c.getManifest(ctx, d.Digest); err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 		if digestOf(body) != d.Digest || int64(len(body)) != d.Size {
-			return nil, "", fmt.Errorf("%s: manifest does not match its digest %s", c.r.ref, d.Digest)
+			return nil, "", nil, fmt.Errorf("%s: manifest does not match its digest %s", c.r.ref, d.Digest)
 		}
 		if mt != mediaTypeManifest {
-			return nil, "", fmt.Errorf("%s: index entry has media type %q", c.r.ref, printable(mt))
+			return nil, "", nil, fmt.Errorf("%s: index entry has media type %q", c.r.ref, printable(mt))
 		}
+		plat = d.Platform
 	default:
-		return nil, "", fmt.Errorf("%s is not a kido image (media type %q)", c.r.ref, printable(mt))
+		return nil, "", nil, fmt.Errorf("%s is not a kido image (media type %q)", c.r.ref, printable(mt))
 	}
 	var m manifest
 	if err := json.Unmarshal(body, &m); err != nil {
-		return nil, "", fmt.Errorf("manifest %s: %w", ref, err)
+		return nil, "", nil, fmt.Errorf("manifest %s: %w", ref, err)
 	}
-	return &m, top, nil
+	return &m, top, plat, nil
 }
 
 func downloadBlob(ctx context.Context, c *client, d descriptor, path, name string, w io.Writer) error {

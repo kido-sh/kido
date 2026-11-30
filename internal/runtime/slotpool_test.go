@@ -28,12 +28,21 @@ import (
 func makeSnapshotStateBytesWithArch(archID uint32, ramSize uint64, numCPUs uint32) []byte {
 	payload := make([]byte, 64)
 	binary.LittleEndian.PutUint32(payload[0:4], archID)
-	payload[4] = 3 // GICv3
-	binary.LittleEndian.PutUint32(payload[5:9], 4096)
-	binary.LittleEndian.PutUint32(payload[9:13], 40)
-	binary.LittleEndian.PutUint64(payload[13:21], 0x40_1000_0000)
-	binary.LittleEndian.PutUint64(payload[21:29], 0x1000_0000)
-	binary.LittleEndian.PutUint64(payload[29:37], snapshotRAMBase)
+	if archID == snapshotArchX86_64 {
+		payload[4] = snapshotIrqChipAPIC
+		binary.LittleEndian.PutUint32(payload[5:9], 4096)
+		binary.LittleEndian.PutUint32(payload[9:13], 46)
+		binary.LittleEndian.PutUint64(payload[13:21], 0xe000_0000)
+		binary.LittleEndian.PutUint64(payload[21:29], 0x0100_0000)
+		binary.LittleEndian.PutUint64(payload[29:37], snapshotX86RAMBase)
+	} else {
+		payload[4] = 3 // GICv3
+		binary.LittleEndian.PutUint32(payload[5:9], 4096)
+		binary.LittleEndian.PutUint32(payload[9:13], 40)
+		binary.LittleEndian.PutUint64(payload[13:21], 0x40_1000_0000)
+		binary.LittleEndian.PutUint64(payload[21:29], 0x1000_0000)
+		binary.LittleEndian.PutUint64(payload[29:37], snapshotRAMBase)
+	}
 	binary.LittleEndian.PutUint64(payload[37:45], ramSize)
 	binary.LittleEndian.PutUint64(payload[45:53], 4)
 	binary.LittleEndian.PutUint32(payload[53:57], numCPUs)
@@ -49,7 +58,7 @@ func makeSnapshotStateBytesWithArch(archID uint32, ramSize uint64, numCPUs uint3
 }
 
 func makeValidSnapshotStateBytes(ramSize uint64, numCPUs uint32) []byte {
-	archID, err := expectedHostSnapshotArch(goruntime.GOOS)
+	archID, err := expectedHostSnapshotArch(goruntime.GOOS, goruntime.GOARCH)
 	if err != nil {
 		archID = snapshotArchAArch64
 	}
@@ -105,11 +114,31 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 	const ramSize = 64 << 20
 	snapDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{0x1000, 0x4000}, {0x10000, 0x2000}})
 
-	if _, err := validateSnapshotStateHeaderAndMeta(makeValidSnapshotStateBytes(ramSize, 2)); err != nil {
-		t.Fatalf("validate arm64 state: %v", err)
+	armState := makeSnapshotStateBytesWithArch(snapshotArchAArch64, ramSize, 2)
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(armState, "linux", GuestArchARM64); err != nil {
+		t.Fatalf("validate arm64 state on linux/arm64: %v", err)
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(armState, "linux", GuestArchAMD64); err == nil {
+		t.Fatal("expected arm64 state (arch=1) to fail on linux/amd64 host")
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(armState, "darwin", GuestArchARM64); err == nil {
+		t.Fatal("expected arm64 KVM state (arch=1) to fail on darwin/arm64 host")
 	}
 
-	// Verify x86_64 KIDOSNP1 header validation (arch=3, irqchip=4 apic, ram_base=0).
+	hvfState := makeSnapshotStateBytesWithArch(snapshotArchHVFAArch64, ramSize, 2)
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(hvfState, "darwin", GuestArchARM64); err != nil {
+		t.Fatalf("validate HVF state on darwin/arm64: %v", err)
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(hvfState, "linux", GuestArchAMD64); err == nil {
+		t.Fatal("expected HVF state (arch=2) to fail on linux/amd64 host")
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(hvfState, "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected HVF state (arch=2) to fail on linux/arm64 host")
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(hvfState, "darwin", GuestArchAMD64); err == nil {
+		t.Fatal("expected HVF state (arch=2) to fail on darwin/amd64 host")
+	}
+
 	x86Payload := make([]byte, 64)
 	binary.LittleEndian.PutUint32(x86Payload[0:4], snapshotArchX86_64)
 	x86Payload[4] = snapshotIrqChipAPIC
@@ -130,18 +159,40 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 		copy(out[snapshotStateHeaderSize:], p)
 		return out
 	}
-	meta, err := validateSnapshotStateHeaderAndMeta(buildState(x86Payload))
+	x86State := buildState(x86Payload)
+	meta, err := validateSnapshotStateHeaderAndMetaForHost(x86State, "linux", GuestArchAMD64)
 	if err != nil {
-		t.Fatalf("validate x86_64 state: %v", err)
+		t.Fatalf("validate x86_64 state on linux/amd64: %v", err)
 	}
 	if meta.gicVersion != "apic" || meta.ipaBits != 46 || meta.numCPUs != 2 {
 		t.Fatalf("unexpected x86_64 meta: %+v", meta)
 	}
-	// Reject x86_64 state with non-zero ARM64 ram_base.
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(x86State, "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected x86_64 state (arch=3) to fail on linux/arm64 host")
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(x86State, "darwin", GuestArchARM64); err == nil {
+		t.Fatal("expected x86_64 state (arch=3) to fail on darwin/arm64 host")
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(x86State, "linux", "riscv64"); err == nil {
+		t.Fatal("expected unsupported host arch to fail closed")
+	}
 	badBase := append([]byte(nil), x86Payload...)
 	binary.LittleEndian.PutUint64(badBase[29:37], snapshotRAMBase)
-	if _, err := validateSnapshotStateHeaderAndMeta(buildState(badBase)); err == nil {
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(buildState(badBase), "linux", GuestArchAMD64); err == nil {
 		t.Fatal("expected x86_64 state with non-zero ram_base to fail")
+	}
+
+	if err := checkSnapshotPlatformForHost(backendKVM, GuestArchAMD64, "linux", GuestArchAMD64); err != nil {
+		t.Fatalf("checkSnapshotPlatformForHost(kvm, amd64 on linux/amd64): %v", err)
+	}
+	if err := checkSnapshotPlatformForHost(backendKVM, GuestArchAMD64, "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected cross-arch amd64 snapshot on linux/arm64 to fail")
+	}
+	if err := checkSnapshotPlatformForHost(backendKVM, GuestArchARM64, "linux", GuestArchAMD64); err == nil {
+		t.Fatal("expected cross-arch arm64 snapshot on linux/amd64 to fail")
+	}
+	if err := checkSnapshotPlatformForHost(backendVZ, GuestArchAMD64, "darwin", GuestArchARM64); err == nil {
+		t.Fatal("expected amd64 snapshot on vz darwin/arm64 to fail")
 	}
 
 	cache := NewSnapshotPoolCache(4)
@@ -914,5 +965,52 @@ func TestDaemonClientPersistentForkPrewarmAndReconnect(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("daemon hung on shutdown with open persistent client connection")
+	}
+}
+
+func TestSlotPoolHandleClaimRejectsGICMismatch(t *testing.T) {
+	const ramSize = 64 << 20
+	snapDir := createTestSnapDir(t, ramSize, 2, nil)
+	workDir := t.TempDir()
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+
+	discarded := false
+	d, err := NewSlotPoolDaemon(SlotPoolConfig{
+		Home:       t.TempDir(),
+		SocketPath: filepath.Join(t.TempDir(), "d.sock"),
+		PoolSize:   1,
+		Shapes:     []int{2},
+		Spawner: func(ctx context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+			return &WarmSlot{
+				PID:       12345,
+				CPUs:      cpus,
+				GIC:       "mismatch-irqchip",
+				MaxRAMMiB: 1024,
+				CtrlFD:    fds[0],
+				CloseFn:   func() { discarded = true },
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.cache.Close()
+
+	resp := d.handleClaim(context.Background(), SlotClaimRPC{
+		Op:      "claim",
+		SnapDir: snapDir,
+		WorkDir: workDir,
+		CPUs:    2,
+	})
+	if resp.OK || !strings.Contains(resp.Error, "irqchip") {
+		t.Fatalf("handleClaim with mismatched slot irqchip = %+v, want irqchip mismatch error", resp)
+	}
+	if !discarded {
+		t.Fatal("expected mismatched slot to be closed and discarded")
 	}
 }

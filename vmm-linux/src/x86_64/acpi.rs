@@ -14,7 +14,7 @@ const ACPI_TABLE_LIMIT: u64 = X86_RSDP_GPA + 0x10000;
 
 const ACPI_OEM_ID: &[u8; 6] = b"KIDO  ";
 const ACPI_CREATOR_ID: &[u8; 4] = b"KIDO";
-const ACPI_RESET_VALUE: u8 = 0x06;
+pub(crate) const ACPI_RESET_VALUE: u8 = 0x06;
 const FADT_LEN: usize = 276;
 
 const FADT_PWR_BTN: u32 = 1 << 4;

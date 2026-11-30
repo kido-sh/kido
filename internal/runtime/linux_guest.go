@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,11 +24,20 @@ const (
 	ext4MagicOffset  = 0x38
 	ext4UUIDOffset   = 0x68
 	ext4Magic        = 0xef53
+	arm64FlagsOffset = 0x10
 	arm64MagicOffset = 0x38
 	arm64Magic       = 0x644d5241
+	x86SetupSectsOff = 0x1f1
 	x86BootFlagOff   = 0x1fe
 	x86BootFlag      = 0xaa55
 	x86HdrMagicOff   = 0x202
+	x86ProtocolOff   = 0x206
+	x86XloadFlagsOff = 0x236
+	x86HeaderMinLen  = 0x268
+	x86MinProtocol   = 0x0206
+	x86ProtoXload    = 0x020c
+	x86XlfKernel64   = 0x0001
+	x86Startup64Off  = 0x200
 	gptHeaderOffset  = 512
 	gptMaxEntries    = 128
 	cpioBlockSize    = 512
@@ -82,15 +92,48 @@ func NormalizeGuestArch(s string) (string, error) {
 	}
 }
 
-// DetectLinuxKernelArch inspects kernelPath and returns "arm64" for an uncompressed ARM64 Image
-// or "amd64" for an x86_64 bzImage.
+// checkGuestPlatform validates that guestOS/guestArch can run on backend and host arch.
+func checkGuestPlatform(backend, guestOS, guestArch string) error {
+	return checkGuestPlatformForHost(backend, guestOS, guestArch, goruntime.GOARCH)
+}
+
+func checkGuestPlatformForHost(backend, guestOS, guestArch, hostArch string) error {
+	normOS, err := NormalizeGuestOS(guestOS)
+	if err != nil {
+		return err
+	}
+	normArch, err := NormalizeGuestArch(guestArch)
+	if err != nil {
+		return err
+	}
+	switch backend {
+	case backendVZ, backendQEMU:
+		if normArch != GuestArchARM64 {
+			return fmt.Errorf("%s backend only supports arm64 guests (got %q)", backend, normArch)
+		}
+		return nil
+	case backendKVM:
+		if normArch != hostArch {
+			return fmt.Errorf("guest arch %q does not match host arch %q", normArch, hostArch)
+		}
+		if hostArch == GuestArchAMD64 && !IsLinuxGuest(normOS) {
+			return fmt.Errorf("x86_64 Linux KVM currently runs Linux x86_64 guests (got OS %q)", normOS)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+// DetectLinuxKernelArch inspects kernelPath and returns "arm64" for a little-endian ARM64 Image
+// or "amd64" for a 64-bit x86_64 bzImage.
 func DetectLinuxKernelArch(kernelPath string) (string, error) {
-	f, _, err := openRegularNoBlock(kernelPath)
+	f, st, err := openRegularNoBlock(kernelPath)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	var hdr [x86HdrMagicOff + 4]byte
+	var hdr [x86HeaderMinLen]byte
 	n, err := io.ReadFull(f, hdr[:])
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return "", fmt.Errorf("read kernel %s: %w", kernelPath, err)
@@ -98,12 +141,33 @@ func DetectLinuxKernelArch(kernelPath string) (string, error) {
 	if n >= 64 {
 		magic := binary.LittleEndian.Uint32(hdr[arm64MagicOffset : arm64MagicOffset+4])
 		if magic == arm64Magic {
+			flags := binary.LittleEndian.Uint64(hdr[arm64FlagsOffset : arm64FlagsOffset+8])
+			if flags&1 != 0 {
+				return "", fmt.Errorf("%s is a big-endian ARM64 Linux Image (only little-endian is supported)", kernelPath)
+			}
 			return GuestArchARM64, nil
 		}
 	}
-	if n >= x86HdrMagicOff+4 {
+	if n >= x86HeaderMinLen {
 		bootFlag := binary.LittleEndian.Uint16(hdr[x86BootFlagOff : x86BootFlagOff+2])
 		if bootFlag == x86BootFlag && string(hdr[x86HdrMagicOff:x86HdrMagicOff+4]) == "HdrS" {
+			proto := binary.LittleEndian.Uint16(hdr[x86ProtocolOff : x86ProtocolOff+2])
+			if proto < x86MinProtocol {
+				return "", fmt.Errorf("%s x86_64 bzImage boot protocol %#04x too old (need >= %#04x)", kernelPath, proto, x86MinProtocol)
+			}
+			setupSects := int64(hdr[x86SetupSectsOff])
+			if setupSects == 0 {
+				setupSects = 4
+			}
+			if (setupSects+1)*512+x86Startup64Off >= st.Size() {
+				return "", fmt.Errorf("%s x86_64 bzImage payload is truncated before 64-bit entry", kernelPath)
+			}
+			if proto >= x86ProtoXload {
+				xload := binary.LittleEndian.Uint16(hdr[x86XloadFlagsOff : x86XloadFlagsOff+2])
+				if xload&x86XlfKernel64 == 0 {
+					return "", fmt.Errorf("%s x86_64 bzImage does not advertise XLF_KERNEL_64 (64-bit entry)", kernelPath)
+				}
+			}
 			return GuestArchAMD64, nil
 		}
 	}
@@ -116,7 +180,7 @@ func ValidateLinuxKernel(kernelPath string) error {
 	return err
 }
 
-// ValidateARM64Kernel verifies that kernelPath is a regular file carrying the ARM64 Image magic.
+// ValidateARM64Kernel verifies that kernelPath is a regular little-endian ARM64 Linux Image.
 func ValidateARM64Kernel(kernelPath string) error {
 	f, _, err := openRegularNoBlock(kernelPath)
 	if err != nil {
@@ -130,6 +194,10 @@ func ValidateARM64Kernel(kernelPath string) error {
 	magic := binary.LittleEndian.Uint32(hdr[arm64MagicOffset : arm64MagicOffset+4])
 	if magic != arm64Magic {
 		return fmt.Errorf("%s is not an uncompressed ARM64 Linux Image (magic %#08x, want %#08x)", kernelPath, magic, arm64Magic)
+	}
+	flags := binary.LittleEndian.Uint64(hdr[arm64FlagsOffset : arm64FlagsOffset+8])
+	if flags&1 != 0 {
+		return fmt.Errorf("%s is a big-endian ARM64 Linux Image (only little-endian is supported)", kernelPath)
 	}
 	return nil
 }

@@ -57,15 +57,21 @@ const (
 	slotPollSliceMS    = 50
 )
 
-func expectedHostSnapshotArch(goos string) (uint32, error) {
+func expectedHostSnapshotArch(goos, goarch string) (uint32, error) {
 	switch goos {
 	case "linux":
-		return snapshotArchAArch64, nil
+		switch goarch {
+		case GuestArchARM64:
+			return snapshotArchAArch64, nil
+		case GuestArchAMD64:
+			return snapshotArchX86_64, nil
+		}
 	case "darwin":
-		return snapshotArchHVFAArch64, nil
-	default:
-		return 0, fmt.Errorf("snapshot slot pool is not supported on %s", goos)
+		if goarch == GuestArchARM64 {
+			return snapshotArchHVFAArch64, nil
+		}
 	}
+	return 0, fmt.Errorf("snapshot slot pool is not supported on %s/%s", goos, goarch)
 }
 
 // DefaultSlotPoolShapes returns the default vCPU shapes pre-warmed by kido-d.
@@ -599,12 +605,12 @@ func loadAndValidateSnapshotDir(clean string, dirFD int, dirSt unix.Stat_t) (*Ca
 	if err != nil {
 		return nil, fmt.Errorf("validate snapshot state.bin: %w", err)
 	}
-	wantArch, err := expectedHostSnapshotArch(goruntime.GOOS)
+	wantArch, err := expectedHostSnapshotArch(goruntime.GOOS, goruntime.GOARCH)
 	if err != nil {
 		return nil, err
 	}
 	if meta.archID != wantArch {
-		return nil, fmt.Errorf("snapshot arch %d does not match host %s (expected %d)", meta.archID, goruntime.GOOS, wantArch)
+		return nil, fmt.Errorf("snapshot arch %d does not match host %s/%s (expected %d)", meta.archID, goruntime.GOOS, goruntime.GOARCH, wantArch)
 	}
 
 	ramFD, ramSt, err := openAtNoFollowRO(dirFD, "ram.bin")
@@ -662,8 +668,13 @@ type parsedSnapMeta struct {
 	numCPUs    int
 }
 
-// validateSnapshotStateHeaderAndMeta validates KIDOSNP1 header, CRC32C, and SnapshotMeta bounds.
+// validateSnapshotStateHeaderAndMeta validates KIDOSNP1 header, CRC32C, and SnapshotMeta bounds
+// for the current host OS and architecture.
 func validateSnapshotStateHeaderAndMeta(raw []byte) (parsedSnapMeta, error) {
+	return validateSnapshotStateHeaderAndMetaForHost(raw, goruntime.GOOS, goruntime.GOARCH)
+}
+
+func validateSnapshotStateHeaderAndMetaForHost(raw []byte, hostOS, hostArch string) (parsedSnapMeta, error) {
 	if len(raw) < snapshotStateHeaderSize {
 		return parsedSnapMeta{}, fmt.Errorf("state.bin too small (%d bytes)", len(raw))
 	}
@@ -695,11 +706,18 @@ func validateSnapshotStateHeaderAndMeta(raw []byte) (parsedSnapMeta, error) {
 	if len(payload) < metaPrefixBytes {
 		return parsedSnapMeta{}, errors.New("snapshot payload truncated in metadata")
 	}
+	wantArch, err := expectedHostSnapshotArch(hostOS, hostArch)
+	if err != nil {
+		return parsedSnapMeta{}, err
+	}
 	archID := binary.LittleEndian.Uint32(payload[0:4])
+	if archID != wantArch {
+		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot arch %d for %s/%s host (expected %d)", archID, hostOS, hostArch, wantArch)
+	}
 	var gic string
 	var wantRAMBase uint64
 	switch archID {
-	case snapshotArchAArch64, snapshotArchHVFAArch64:
+	case snapshotArchAArch64:
 		wantRAMBase = snapshotRAMBase
 		switch payload[4] {
 		case 2:
@@ -709,14 +727,18 @@ func validateSnapshotStateHeaderAndMeta(raw []byte) (parsedSnapMeta, error) {
 		default:
 			return parsedSnapMeta{}, fmt.Errorf("invalid snapshot gic version %d", payload[4])
 		}
+	case snapshotArchHVFAArch64:
+		wantRAMBase = snapshotRAMBase
+		if payload[4] != 3 {
+			return parsedSnapMeta{}, fmt.Errorf("invalid HVF snapshot gic version %d", payload[4])
+		}
+		gic = "v3"
 	case snapshotArchX86_64:
 		wantRAMBase = snapshotX86RAMBase
 		if payload[4] != snapshotIrqChipAPIC {
 			return parsedSnapMeta{}, fmt.Errorf("invalid x86_64 snapshot irqchip version %d", payload[4])
 		}
 		gic = "apic"
-	default:
-		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot arch %d", archID)
 	}
 	pageSize := binary.LittleEndian.Uint32(payload[5:9])
 	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize > 65536 {
@@ -1592,14 +1614,14 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 			_ = unix.Close(hotsetFD)
 		}
 	}()
-	wantArch, aerr := expectedHostSnapshotArch(goruntime.GOOS)
+	wantArch, aerr := expectedHostSnapshotArch(goruntime.GOOS, goruntime.GOARCH)
 	if aerr != nil {
 		return SlotClaimResponse{OK: false, Error: aerr.Error()}
 	}
 	if cached.ArchID != wantArch {
 		return SlotClaimResponse{
 			OK:    false,
-			Error: fmt.Sprintf("snapshot arch %d does not match host %s (expected %d)", cached.ArchID, goruntime.GOOS, wantArch),
+			Error: fmt.Sprintf("snapshot arch %d does not match host %s/%s (expected %d)", cached.ArchID, goruntime.GOOS, goruntime.GOARCH, wantArch),
 		}
 	}
 	cpus := req.CPUs
@@ -1631,6 +1653,14 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 		slot, err = d.spawner(ctx, spawnCfg, cpus)
 		if err != nil {
 			return SlotClaimResponse{OK: false, Error: "spawn slot: " + err.Error()}
+		}
+	}
+
+	if slot.GIC != "" && slot.GIC != cached.GICVersion {
+		slot.CloseAndDiscard()
+		return SlotClaimResponse{
+			OK:    false,
+			Error: fmt.Sprintf("slot irqchip %q does not match snapshot irqchip %q", slot.GIC, cached.GICVersion),
 		}
 	}
 

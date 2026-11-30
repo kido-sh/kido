@@ -90,6 +90,9 @@ func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []in
 }
 
 func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
+	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
+		return err
+	}
 	mode, err := KVMModeFromEnv()
 	if err != nil {
 		return err

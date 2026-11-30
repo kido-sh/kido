@@ -702,4 +702,18 @@ func TestPushPullLinuxImagePreservesOSAndDarwinDigestStable(t *testing.T) {
 	if ic.OS != "linux" {
 		t.Fatalf("pulled image OS = %q, want linux (raw: %s)", ic.OS, b)
 	}
+
+	if _, err := parseImageConfig([]byte(`{"rootUUID":"0b5c5a59-3d0e-4c8a-9a51-6a3e3f0f3d11","arch":"amd64"}`)); err == nil {
+		t.Fatal("expected parseImageConfig to reject darwin/amd64")
+	}
+	multiIdx := []descriptor{
+		{MediaType: mediaTypeManifest, Digest: "sha256:" + strings.Repeat("a", 64), Size: 100, Platform: &platform{OS: "linux", Architecture: "arm64"}},
+		{MediaType: mediaTypeManifest, Digest: "sha256:" + strings.Repeat("b", 64), Size: 100, Platform: &platform{OS: "linux", Architecture: "amd64"}},
+	}
+	if got := selectIndexDescriptor(multiIdx, "amd64"); got == nil || got.Platform.Architecture != "amd64" {
+		t.Fatalf("selectIndexDescriptor(amd64) = %+v, want amd64", got)
+	}
+	if got := selectIndexDescriptor(multiIdx, "arm64"); got == nil || got.Platform.Architecture != "arm64" {
+		t.Fatalf("selectIndexDescriptor(arm64) = %+v, want arm64", got)
+	}
 }

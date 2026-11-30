@@ -36,12 +36,13 @@ use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
 use crate::virtio::net::{NetChannel, VirtioNet};
 use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::rng::VirtioRng;
+use crate::x86_64::acpi::ACPI_RESET_VALUE;
 use crate::x86_64::boot::{
-    load_x86_boot_state, pci_intx_gsi, X86LoadedKernel, X86_ACPI_RESET_PORT, X86_ACPI_SLEEP_PORT,
-    X86_ACPI_STAT_PORT, X86_BOOT_STACK, X86_COM1_IRQ, X86_CR0_LONG, X86_CR4_PAE, X86_ECAM_BASE,
-    X86_ECAM_SIZE, X86_EFER_LONG, X86_GDT_GPA, X86_HOLE_SIZE, X86_HOLE_START, X86_IDMAP_ADDR,
-    X86_IDT_GPA, X86_MMIO32_BASE, X86_MMIO32_SIZE, X86_PML4_GPA, X86_RAM_BASE, X86_TSS_ADDR,
-    X86_ZERO_PAGE,
+    load_x86_boot_state, pci_cf8_ecam_offset, pci_intx_gsi, X86LoadedKernel, X86_ACPI_RESET_PORT,
+    X86_ACPI_SLEEP_PORT, X86_ACPI_STAT_PORT, X86_BOOT_STACK, X86_COM1_IRQ, X86_CR0_LONG,
+    X86_CR4_PAE, X86_ECAM_BASE, X86_ECAM_SIZE, X86_EFER_LONG, X86_GDT_GPA, X86_HOLE_SIZE,
+    X86_HOLE_START, X86_IDMAP_ADDR, X86_IDT_GPA, X86_MMIO32_BASE, X86_MMIO32_SIZE,
+    X86_PCI_GSI_BASE, X86_PML4_GPA, X86_RAM_BASE, X86_TSS_ADDR, X86_ZERO_PAGE,
 };
 use crate::x86_64::serial::{Serial16550, COM1_BASE, COM1_END};
 use crate::x86_64::snapshot::{
@@ -281,18 +282,15 @@ impl X86Bus {
                     *b = 0;
                 }
             }
+            0x0cf9 => {
+                data.fill(0);
+            }
             0x0cfc..=0x0cff => {
                 let addr = self.pci_cfg_addr.load(Ordering::Relaxed);
-                if (addr & 0x8000_0000) == 0 {
-                    data.fill(0xff);
-                    return;
+                match pci_cf8_ecam_offset(addr, port, data.len()) {
+                    Some(off) => self.pci.ecam_read(off, data),
+                    None => data.fill(0xff),
                 }
-                let bus = ((addr >> 16) & 0xff) as u64;
-                let dev = ((addr >> 11) & 0x1f) as u64;
-                let func = ((addr >> 8) & 0x07) as u64;
-                let reg = ((addr & 0xfc) | ((port - 0x0cfc) as u32)) as u64;
-                let off = (bus << 20) | (dev << 15) | (func << 12) | reg;
-                self.pci.ecam_read(off, data);
             }
             X86_ACPI_SLEEP_PORT | X86_ACPI_RESET_PORT | X86_ACPI_STAT_PORT => {
                 data.fill(0);
@@ -341,12 +339,7 @@ impl X86Bus {
             }
             0x0cfc..=0x0cff => {
                 let addr = self.pci_cfg_addr.load(Ordering::Relaxed);
-                if (addr & 0x8000_0000) != 0 {
-                    let bus = ((addr >> 16) & 0xff) as u64;
-                    let dev = ((addr >> 11) & 0x1f) as u64;
-                    let func = ((addr >> 8) & 0x07) as u64;
-                    let reg = ((addr & 0xfc) | ((port - 0x0cfc) as u32)) as u64;
-                    let off = (bus << 20) | (dev << 15) | (func << 12) | reg;
+                if let Some(off) = pci_cf8_ecam_offset(addr, port, data.len()) {
                     self.pci.ecam_write(off, data);
                 }
                 false
@@ -355,7 +348,7 @@ impl X86Bus {
                 // SLP_EN is bit 5 (0x20) in ACPI HW_REDUCED SLEEP_CONTROL_REG.
                 !data.is_empty() && (data[0] & 0x20) != 0
             }
-            X86_ACPI_RESET_PORT => true,
+            X86_ACPI_RESET_PORT => data == [ACPI_RESET_VALUE],
             0x0064 => {
                 // i8042 pulse reset line command (0xFE)
                 !data.is_empty() && data[0] == 0xfe
@@ -627,12 +620,19 @@ fn restore_msrs(vcpu: &VcpuFd, msrs_list: &[(u32, u64)], cpu_idx: usize) -> Resu
     }
 
     if let Some(val) = deadline {
-        if let Ok(m) = Msrs::from_entries(&[kvm_msr_entry {
+        let entry = kvm_msr_entry {
             index: MSR_TSC_DEADLINE,
             data: val,
             ..Default::default()
-        }]) {
-            let _ = vcpu.set_msrs(&m);
+        };
+        let ok = Msrs::from_entries(&[entry])
+            .ok()
+            .and_then(|m| vcpu.set_msrs(&m).ok())
+            .is_some_and(|n| n == 1);
+        if !ok && val != 0 {
+            return Err(format!(
+                "vcpu{cpu_idx}: KVM_SET_MSRS failed for MSR_IA32_TSC_DEADLINE"
+            ));
         }
     }
     Ok(())
@@ -794,6 +794,14 @@ impl X86KvmVm {
     }
 
     fn attach_memory(&mut self, mem: Arc<GuestMemory>) -> Result<(), String> {
+        let max_gpa = 1u64.checked_shl(self.phys_bits).unwrap_or(u64::MAX);
+        if mem.end() > max_gpa {
+            return Err(format!(
+                "guest RAM end {:#x} exceeds host physical address limit {max_gpa:#x} ({}-bit)",
+                mem.end(),
+                self.phys_bits
+            ));
+        }
         for (slot_idx, (gpa, host_off, byte_len)) in mem.regions().into_iter().enumerate() {
             let region = kvm_userspace_memory_region {
                 slot: slot_idx as u32,
@@ -926,7 +934,10 @@ impl X86KvmVm {
                     break;
                 };
                 // Keep each prefault request within one contiguous GPA segment.
-                let chunk = if off < X86_HOLE_START && off + rem > X86_HOLE_START {
+                let Some(off_end) = off.checked_add(rem) else {
+                    break;
+                };
+                let chunk = if off < X86_HOLE_START && off_end > X86_HOLE_START {
                     X86_HOLE_START - off
                 } else {
                     rem
@@ -950,6 +961,9 @@ impl X86KvmVm {
                     } else {
                         let errno = std::io::Error::last_os_error().raw_os_error();
                         if errno == Some(libc::EINTR) || errno == Some(libc::EAGAIN) {
+                            let done = inner_rem.saturating_sub(req.size);
+                            prefaulted += done as usize;
+                            inner_rem = req.size;
                             continue;
                         }
                         return prefaulted;
@@ -984,6 +998,24 @@ impl X86KvmVm {
         let pic_master: kvm_irqchip = pod_from_bytes(&snap.vm.pic_master, "pic_master")?;
         let pic_slave: kvm_irqchip = pod_from_bytes(&snap.vm.pic_slave, "pic_slave")?;
         let ioapic: kvm_irqchip = pod_from_bytes(&snap.vm.ioapic, "ioapic")?;
+        if pic_master.chip_id != KVM_IRQCHIP_PIC_MASTER {
+            return Err(format!(
+                "invalid snapshot pic_master chip_id {} (expected {KVM_IRQCHIP_PIC_MASTER})",
+                pic_master.chip_id
+            ));
+        }
+        if pic_slave.chip_id != KVM_IRQCHIP_PIC_SLAVE {
+            return Err(format!(
+                "invalid snapshot pic_slave chip_id {} (expected {KVM_IRQCHIP_PIC_SLAVE})",
+                pic_slave.chip_id
+            ));
+        }
+        if ioapic.chip_id != KVM_IRQCHIP_IOAPIC {
+            return Err(format!(
+                "invalid snapshot ioapic chip_id {} (expected {KVM_IRQCHIP_IOAPIC})",
+                ioapic.chip_id
+            ));
+        }
         self.vm
             .set_irqchip(&pic_master)
             .map_err(|e| format!("KVM_SET_IRQCHIP(PIC_MASTER): {e}"))?;
@@ -1857,113 +1889,41 @@ impl X86KvmVm {
     }
 }
 
+fn report_startup_err(ready_fd: &mut Option<OwnedFd>, state_file: Option<&Path>, msg: String) -> String {
+    let sanitized = msg.replace(['\r', '\n'], " ");
+    if let Some(fd) = ready_fd.take() {
+        signal_ready_fd(Some(fd), &format!("ERR {sanitized}\n"));
+    }
+    write_state(state_file, "error");
+    msg
+}
+
 fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     raise_nofile_limit();
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
-    let ctrl_fd = unsafe { OwnedFd::from_raw_fd(ctrl_raw_fd) };
+    let mut ctrl_fd = Some(unsafe { OwnedFd::from_raw_fd(ctrl_raw_fd) });
 
     let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
     let reserved = ReservedMemory::reserve(X86_RAM_BASE, max_ram_bytes)
-        .map_err(|e| format!("reserve slot VA hole ({} MiB): {e}", cfg.max_ram_mib))?;
-    let mut vm = X86KvmVm::create_empty(cfg.cpus)?;
+        .map_err(|e| report_startup_err(&mut ctrl_fd, None, format!("reserve slot VA hole ({} MiB): {e}", cfg.max_ram_mib)))?;
+    let mut vm = X86KvmVm::create_empty(cfg.cpus)
+        .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
     let page_size = current_host_page_size();
     let ready_line = format_slot_ready(cfg.cpus, "apic", vm.phys_bits, page_size, cfg.max_ram_mib);
-    write_fd_line(ctrl_fd.as_raw_fd(), &ready_line)?;
+    write_fd_line(ctrl_fd.as_ref().unwrap().as_raw_fd(), &ready_line)?;
 
     // Leave SIGTERM/SIGINT unblocked while idle so an external signal terminates an
     // unclaimed slot immediately instead of queuing a stale shutdown into signalfd.
-    let received = match recv_slot_claim(ctrl_fd.as_raw_fd(), cfg.console_max) {
+    let received = match recv_slot_claim(ctrl_fd.as_ref().unwrap().as_raw_fd(), cfg.console_max) {
         Ok(Some(c)) => c,
         Ok(None) => return Ok(()),
-        Err(e) => {
-            let _ = write_fd_line(
-                ctrl_fd.as_raw_fd(),
-                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            );
-            return Err(e);
-        }
+        Err(e) => return Err(report_startup_err(&mut ctrl_fd, None, e)),
     };
-    let sig_fd = setup_control_signalfd()?;
 
     let claim = received.claim;
-    if let Some(ref work_dir) = claim.work_dir {
-        if let Err(e) = std::env::set_current_dir(work_dir) {
-            let msg = format!("chdir '{}': {e}", work_dir.display());
-            let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
-            return Err(msg);
-        }
-    }
-    unsafe {
-        libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
-    }
-
-    let parsed = match ParsedX86Snapshot::load_from_fds(received.state_file, received.hotset_file) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = write_fd_line(
-                ctrl_fd.as_raw_fd(),
-                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            );
-            return Err(e);
-        }
-    };
-
-    if parsed.state.meta.host_page_size != page_size {
-        let msg = format!(
-            "snapshot host page size {} does not match current host page size {page_size}",
-            parsed.state.meta.host_page_size
-        );
-        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
-        return Err(msg);
-    }
-    if parsed.state.meta.num_cpus as usize != cfg.cpus {
-        let msg = format!(
-            "slot has {} vCPUs, snapshot requires {}",
-            cfg.cpus, parsed.state.meta.num_cpus
-        );
-        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
-        return Err(msg);
-    }
-
-    let ram_size = usize::try_from(parsed.state.meta.ram_size)
-        .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
-    let ram_meta = received
-        .ram_file
-        .metadata()
-        .map_err(|e| format!("stat claimed ram_fd: {e}"))?;
-    if !ram_meta.is_file() || ram_meta.len() != ram_size as u64 {
-        let msg = format!(
-            "claimed ram_fd invalid length {} (expected {ram_size})",
-            ram_meta.len()
-        );
-        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
-        return Err(msg);
-    }
-
-    let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, claim.isolation);
-    let mem = match reserved.map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts) {
-        Ok(m) => Arc::new(m.with_hole(X86_HOLE_START, X86_HOLE_SIZE)),
-        Err(e) => {
-            let _ = write_fd_line(
-                ctrl_fd.as_raw_fd(),
-                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            );
-            return Err(e);
-        }
-    };
-    drop(received.ram_file);
-
-    if let Err(e) = vm.attach_memory(Arc::clone(&mem)) {
-        let _ = write_fd_line(
-            ctrl_fd.as_raw_fd(),
-            &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        );
-        return Err(e);
-    }
-
     cfg.disk_mode = claim.disk_mode;
     cfg.root_disk = claim.root_disk;
     cfg.root_disk_base = claim.root_disk_base;
@@ -1994,20 +1954,79 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     cfg.hugepages = claim.hugepages;
     cfg.isolation = claim.isolation;
 
+    let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, ParsedX86Snapshot), String> {
+        let sig_fd = setup_control_signalfd()?;
+        if let Some(ref work_dir) = claim.work_dir {
+            std::env::set_current_dir(work_dir)
+                .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
+        }
+        unsafe {
+            libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
+        }
+
+        let parsed = ParsedX86Snapshot::load_from_fds(received.state_file, received.hotset_file)?;
+        if parsed.state.meta.host_page_size != page_size {
+            return Err(format!(
+                "snapshot host page size {} does not match current host page size {page_size}",
+                parsed.state.meta.host_page_size
+            ));
+        }
+        if parsed.state.meta.num_cpus as usize != cfg.cpus {
+            return Err(format!(
+                "slot has {} vCPUs, snapshot requires {}",
+                cfg.cpus, parsed.state.meta.num_cpus
+            ));
+        }
+
+        let ram_size = usize::try_from(parsed.state.meta.ram_size)
+            .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
+        let ram_meta = received
+            .ram_file
+            .metadata()
+            .map_err(|e| format!("stat claimed ram_fd: {e}"))?;
+        if !ram_meta.is_file() || ram_meta.len() != ram_size as u64 {
+            return Err(format!(
+                "claimed ram_fd invalid length {} (expected {ram_size})",
+                ram_meta.len()
+            ));
+        }
+
+        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, claim.isolation);
+        let mem = Arc::new(
+            reserved
+                .map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts)?
+                .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
+        );
+        drop(received.ram_file);
+
+        vm.attach_memory(Arc::clone(&mem))?;
+        Ok((sig_fd, mem, parsed))
+    })();
+
+    let (sig_fd, mem, parsed) = match setup {
+        Ok(v) => v,
+        Err(e) => return Err(report_startup_err(&mut ctrl_fd, cfg.state_file.as_deref(), e)),
+    };
+
     run_prepared_vm(
         cfg,
         sig_fd,
         mem,
         vm,
         Some(parsed),
-        Some(ctrl_fd),
+        ctrl_fd,
         "CLAIMED ok\n",
     )
 }
 
 pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
     if cfg.gpu {
-        return Err("--gpu (VirtioMetal) is not yet supported on x86_64 Linux KVM".to_string());
+        let mut ready_fd = cfg.ready_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--gpu (VirtioMetal) is not yet supported on x86_64 Linux KVM".to_string(),
+        ));
     }
     if let Some(ctrl_fd) = cfg.slot_wait_fd {
         return run_slot_wait(cfg, ctrl_fd);
@@ -2019,64 +2038,71 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
     }
 
-    let ready_fd = cfg
+    let mut ready_fd = cfg
         .ready_fd
         .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
 
     write_state(cfg.state_file.as_deref(), "starting");
-    let sig_fd = setup_control_signalfd()?;
+    let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, X86KvmVm, Option<ParsedX86Snapshot>), String> {
+        let sig_fd = setup_control_signalfd()?;
+        let (mem, vm, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
+            let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
+            let parsed = ParsedX86Snapshot::load_from_dir(&snap_dir)?;
+            let cur_page = current_host_page_size();
+            if parsed.state.meta.host_page_size != cur_page {
+                return Err(format!(
+                    "snapshot host page size {} does not match current host page size {cur_page}",
+                    parsed.state.meta.host_page_size
+                ));
+            }
+            let ram_size = usize::try_from(parsed.state.meta.ram_size)
+                .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
+            let ram_file = snap_dir
+                .open_file_ro(RAM_FILE_NAME)
+                .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
+            let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
+            let mem = Arc::new(
+                GuestMemory::map_private_opened_file(X86_RAM_BASE, &ram_file, ram_size, map_opts)?
+                    .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
+            );
+            drop(ram_file);
+            drop(snap_dir);
 
-    let (mem, vm, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
-        let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
-        let parsed = ParsedX86Snapshot::load_from_dir(&snap_dir)?;
-        let cur_page = current_host_page_size();
-        if parsed.state.meta.host_page_size != cur_page {
-            return Err(format!(
-                "snapshot host page size {} does not match current host page size {cur_page}",
-                parsed.state.meta.host_page_size
-            ));
-        }
-        let ram_size = usize::try_from(parsed.state.meta.ram_size)
-            .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
-        let ram_file = snap_dir
-            .open_file_ro(RAM_FILE_NAME)
-            .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
-        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
-        let mem = Arc::new(
-            GuestMemory::map_private_opened_file(X86_RAM_BASE, &ram_file, ram_size, map_opts)?
-                .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
-        );
-        drop(ram_file);
-        drop(snap_dir);
+            let mut vm = X86KvmVm::create_empty(parsed.state.meta.num_cpus as usize)?;
+            vm.attach_memory(Arc::clone(&mem))?;
+            (mem, vm, Some(parsed))
+        } else {
+            let mut boot_args = resolve_boot_args(&cfg)?;
+            let ram_size = cfg.memory_mib * 1024 * 1024;
+            let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation);
+            let mem = Arc::new(
+                GuestMemory::allocate_with_options(X86_RAM_BASE, ram_size, map_opts)
+                    .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?
+                    .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
+            );
+            let kernel = cfg
+                .kernel
+                .as_ref()
+                .ok_or_else(|| "--kernel is required".to_string())?;
+            let loaded =
+                load_x86_boot_state(&mem, kernel, cfg.initrd.as_deref(), &boot_args, cfg.cpus);
+            unsafe {
+                zeroize_bytes(boot_args.as_bytes_mut());
+            }
+            drop(boot_args);
+            let loaded = loaded?;
 
-        let mut vm = X86KvmVm::create_empty(parsed.state.meta.num_cpus as usize)?;
-        vm.attach_memory(Arc::clone(&mem))?;
-        (mem, vm, Some(parsed))
-    } else {
-        let mut boot_args = resolve_boot_args(&cfg)?;
-        let ram_size = cfg.memory_mib * 1024 * 1024;
-        let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation);
-        let mem = Arc::new(
-            GuestMemory::allocate_with_options(X86_RAM_BASE, ram_size, map_opts)
-                .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?
-                .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
-        );
-        let kernel = cfg
-            .kernel
-            .as_ref()
-            .ok_or_else(|| "--kernel is required".to_string())?;
-        let loaded =
-            load_x86_boot_state(&mem, kernel, cfg.initrd.as_deref(), &boot_args, cfg.cpus);
-        unsafe {
-            zeroize_bytes(boot_args.as_bytes_mut());
-        }
-        drop(boot_args);
-        let loaded = loaded?;
+            let mut vm = X86KvmVm::create_empty(cfg.cpus)?;
+            vm.attach_memory(Arc::clone(&mem))?;
+            vm.configure_vcpu0_boot(loaded)?;
+            (mem, vm, None)
+        };
+        Ok((sig_fd, mem, vm, parsed_snap))
+    })();
 
-        let mut vm = X86KvmVm::create_empty(cfg.cpus)?;
-        vm.attach_memory(Arc::clone(&mem))?;
-        vm.configure_vcpu0_boot(loaded)?;
-        (mem, vm, None)
+    let (sig_fd, mem, vm, parsed_snap) = match setup {
+        Ok(v) => v,
+        Err(e) => return Err(report_startup_err(&mut ready_fd, cfg.state_file.as_deref(), e)),
     };
 
     run_prepared_vm(cfg, sig_fd, mem, vm, parsed_snap, ready_fd, "READY\n")
@@ -2088,7 +2114,7 @@ fn run_prepared_vm(
     mem: Arc<GuestMemory>,
     vm: X86KvmVm,
     parsed_snap: Option<ParsedX86Snapshot>,
-    ready_fd: Option<OwnedFd>,
+    mut ready_fd: Option<OwnedFd>,
     ready_msg: &'static str,
 ) -> Result<(), String> {
     let mut notify_handle: Option<NotifyHandle> = match cfg.notify_fd {
@@ -2106,153 +2132,210 @@ fn run_prepared_vm(
         None => None,
     };
 
-    let pin_cpus = resolve_and_pin_process(cfg.pin_cpus.as_deref())?;
-
-    if let Some(ref parsed) = parsed_snap {
-        if let Some(ref hotset) = parsed.hotset {
-            mem.prefetch_hot_extents(&hotset.extents);
-            let _ = vm.prefault_hotset(&mem, hotset);
-        }
-    }
-
-    let net_mac = parsed_snap
-        .as_ref()
-        .map(|p| p.state.meta.guest_mac)
-        .unwrap_or(cfg.mac);
-    let device_mac = if cfg.mac_explicit { cfg.mac } else { net_mac };
-
-    let net_channel = NetChannel::new();
-    let net_engine = NetEngine::bind(
-        Arc::clone(&net_channel),
-        net_mac,
-        &cfg.forwards,
-        cfg.restrict,
-    )?;
-
-    let irq_mux = SpiMux::new(vm.irq_backend());
-
-    let sink = match cfg.console_log {
-        Some(ref path) => ConsoleSink::rotating_file(path.clone(), cfg.console_max)
-            .map_err(|e| format!("open console log '{}': {e}", path.display()))?,
-        None => ConsoleSink::stdout(),
-    };
-    let serial = Arc::new(Serial16550::new(sink, vm.irq_pulse_fn(X86_COM1_IRQ)));
-
-    let mut pci_bus = PciBus::new_with_mmio32(X86_MMIO32_BASE, X86_MMIO32_SIZE);
-    let mut disk_sizes: Vec<u64> = Vec::new();
-    let mut root_blk_arc: Option<Arc<VirtioBlk>> = None;
-
-    let mut disk_idx = 0usize;
-    if let Some(blk) = open_root_disk(&cfg, disk_idx)? {
-        disk_sizes.push(blk.disk_bytes());
-        root_blk_arc = Some(Arc::clone(&blk));
-        disk_idx += 1;
-        let gsi = pci_intx_gsi(1, 1);
-        let vpci = Arc::new(VirtioPciDevice::new(
-            Box::new(VirtioBlkAdapter(blk)),
-            Arc::clone(&mem),
-            irq_mux.line(gsi, 1),
-        ));
-        pci_bus.add_virtio_device(1, vpci)?;
-    }
-
-    let vnet = VirtioNet::new(device_mac, Arc::clone(&net_channel));
-    let net_gsi = pci_intx_gsi(2, 1);
-    let net_vpci = Arc::new(VirtioPciDevice::new(
-        Box::new(vnet),
-        Arc::clone(&mem),
-        irq_mux.line(net_gsi, 2),
-    ));
-    let net_vpci_rx = Arc::clone(&net_vpci);
-    net_channel.set_wake_guest_rx(Arc::new(move || {
-        net_vpci_rx.inject_queue(0);
-    }));
-    pci_bus.add_virtio_device(2, net_vpci)?;
-
     let mut fs_dev = FsShutdownGuard(None);
-    let mut next_slot = 3usize;
-    if !cfg.shares.is_empty() {
-        let fs = VirtioFs::new(DEFAULT_FS_TAG, &cfg.shares)?;
-        let fs_slot = next_slot as u8;
-        let fs_gsi = pci_intx_gsi(fs_slot, 1);
-        let fs_vpci = Arc::new(VirtioPciDevice::new(
-            Box::new(VirtioFsAdapter(Arc::clone(&fs))),
-            Arc::clone(&mem),
-            irq_mux.line(fs_gsi, fs_slot as u32),
-        ));
-        fs.start_workers(Arc::clone(&fs_vpci), Arc::clone(&mem))?;
-        fs_dev.0 = Some(fs);
-        pci_bus.add_virtio_device(fs_slot, fs_vpci)?;
-        next_slot += 1;
-    }
+    let pre_run = (|| -> Result<_, String> {
+        let pin_cpus = resolve_and_pin_process(cfg.pin_cpus.as_deref())?;
 
-    for (i, spec) in cfg.extra_disks.iter().enumerate() {
-        let dev_num = (next_slot + i) as u8;
-        let blk = VirtioBlk::open(&spec.path, spec.read_only, cfg.disk_sync, disk_idx)?;
-        disk_sizes.push(blk.disk_bytes());
-        disk_idx += 1;
-        let gsi = pci_intx_gsi(dev_num, 1);
-        let vpci = Arc::new(VirtioPciDevice::new(
-            Box::new(blk),
-            Arc::clone(&mem),
-            irq_mux.line(gsi, dev_num as u32),
-        ));
-        pci_bus.add_virtio_device(dev_num, vpci)?;
-    }
-
-    let attach_rng = match parsed_snap {
-        None => true,
-        Some(ref p) => p
-            .state
-            .devices
-            .pci
-            .slots
-            .iter()
-            .any(|s| s.dev_num == PCI_SLOT_VIRTIO_RNG && s.pci_device_id == PCI_DEVICE_VIRTIO_RNG),
-    };
-    let rng_vpci = if attach_rng {
-        let rng = VirtioRng::new()?;
-        if parsed_snap.is_some() {
-            rng.reseed_for_fork()?;
+        if let Some(ref parsed) = parsed_snap {
+            if let Some(ref hotset) = parsed.hotset {
+                mem.prefetch_hot_extents(&hotset.extents);
+                let _ = vm.prefault_hotset(&mem, hotset);
+            }
         }
-        let rng_gsi = pci_intx_gsi(PCI_SLOT_VIRTIO_RNG, 1);
-        let vpci = Arc::new(VirtioPciDevice::new(
-            Box::new(rng),
-            Arc::clone(&mem),
-            irq_mux.line(rng_gsi, PCI_SLOT_VIRTIO_RNG as u32),
-        ));
-        pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_RNG, Arc::clone(&vpci))?;
-        Some(vpci)
-    } else {
-        None
-    };
 
-    let pci_bus = Arc::new(pci_bus);
-    let bus = Arc::new(X86Bus::new(Arc::clone(&serial), Arc::clone(&pci_bus)));
+        let net_mac = parsed_snap
+            .as_ref()
+            .map(|p| p.state.meta.guest_mac)
+            .unwrap_or(cfg.mac);
+        let device_mac = if cfg.mac_explicit { cfg.mac } else { net_mac };
 
-    if let Some(ref parsed) = parsed_snap {
-        let snap = &parsed.state;
-        if disk_sizes != snap.meta.disk_sizes {
-            return Err(format!(
-                "restored disk layout mismatch: snapshot {:?}, attached {:?}",
-                snap.meta.disk_sizes, disk_sizes
+        let net_channel = NetChannel::new();
+        let net_engine = NetEngine::bind(
+            Arc::clone(&net_channel),
+            net_mac,
+            &cfg.forwards,
+            cfg.restrict,
+        )?;
+
+        let irq_mux = SpiMux::new(vm.irq_backend());
+
+        let sink = match cfg.console_log {
+            Some(ref path) => ConsoleSink::rotating_file(path.clone(), cfg.console_max)
+                .map_err(|e| format!("open console log '{}': {e}", path.display()))?,
+            None => ConsoleSink::stdout(),
+        };
+        let serial = Arc::new(Serial16550::new(sink, vm.irq_pulse_fn(X86_COM1_IRQ)));
+
+        let mut pci_bus = PciBus::new_with_mmio32(X86_MMIO32_BASE, X86_MMIO32_SIZE);
+        let mut disk_sizes: Vec<u64> = Vec::new();
+        let mut root_blk_arc: Option<Arc<VirtioBlk>> = None;
+
+        let mut disk_idx = 0usize;
+        if let Some(blk) = open_root_disk(&cfg, disk_idx)? {
+            disk_sizes.push(blk.disk_bytes());
+            root_blk_arc = Some(Arc::clone(&blk));
+            disk_idx += 1;
+            let gsi = pci_intx_gsi(1, 1);
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioBlkAdapter(blk)),
+                Arc::clone(&mem),
+                irq_mux.line(gsi, 1),
             ));
+            pci_bus.add_virtio_device(1, vpci)?;
         }
-        irq_mux.restore(snap.devices.irq_sources);
-        serial.restore(&snap.devices.serial)?;
-        bus.pci_cfg_addr
-            .store(snap.devices.pci_cfg_addr, Ordering::Relaxed);
-        pci_bus.restore(&snap.devices.pci)?;
-        vm.restore_state(snap)?;
-        irq_mux.sync_active_levels();
-        if let Some(ref vpci) = rng_vpci {
-            vpci.inject_queue(0);
+
+        let vnet = VirtioNet::new(device_mac, Arc::clone(&net_channel));
+        let net_gsi = pci_intx_gsi(2, 1);
+        let net_vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(vnet),
+            Arc::clone(&mem),
+            irq_mux.line(net_gsi, 2),
+        ));
+        let net_vpci_rx = Arc::clone(&net_vpci);
+        net_channel.set_wake_guest_rx(Arc::new(move || {
+            net_vpci_rx.inject_queue(0);
+        }));
+        pci_bus.add_virtio_device(2, net_vpci)?;
+
+        let mut next_slot = 3usize;
+        if !cfg.shares.is_empty() {
+            let fs = VirtioFs::new(DEFAULT_FS_TAG, &cfg.shares)?;
+            let fs_slot = next_slot as u8;
+            let fs_gsi = pci_intx_gsi(fs_slot, 1);
+            let fs_vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioFsAdapter(Arc::clone(&fs))),
+                Arc::clone(&mem),
+                irq_mux.line(fs_gsi, fs_slot as u32),
+            ));
+            fs.start_workers(Arc::clone(&fs_vpci), Arc::clone(&mem))?;
+            fs_dev.0 = Some(fs);
+            pci_bus.add_virtio_device(fs_slot, fs_vpci)?;
+            next_slot += 1;
         }
-    }
+
+        for (i, spec) in cfg.extra_disks.iter().enumerate() {
+            let dev_num = (next_slot + i) as u8;
+            let blk = VirtioBlk::open(&spec.path, spec.read_only, cfg.disk_sync, disk_idx)?;
+            disk_sizes.push(blk.disk_bytes());
+            disk_idx += 1;
+            let gsi = pci_intx_gsi(dev_num, 1);
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(blk),
+                Arc::clone(&mem),
+                irq_mux.line(gsi, dev_num as u32),
+            ));
+            pci_bus.add_virtio_device(dev_num, vpci)?;
+        }
+
+        let attach_rng = match parsed_snap {
+            None => true,
+            Some(ref p) => p
+                .state
+                .devices
+                .pci
+                .slots
+                .iter()
+                .any(|s| s.dev_num == PCI_SLOT_VIRTIO_RNG && s.pci_device_id == PCI_DEVICE_VIRTIO_RNG),
+        };
+        let rng_vpci = if attach_rng {
+            let rng = VirtioRng::new()?;
+            if parsed_snap.is_some() {
+                rng.reseed_for_fork()?;
+            }
+            let rng_gsi = pci_intx_gsi(PCI_SLOT_VIRTIO_RNG, 1);
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(rng),
+                Arc::clone(&mem),
+                irq_mux.line(rng_gsi, PCI_SLOT_VIRTIO_RNG as u32),
+            ));
+            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_RNG, Arc::clone(&vpci))?;
+            Some(vpci)
+        } else {
+            None
+        };
+
+        let pci_bus = Arc::new(pci_bus);
+        let bus = Arc::new(X86Bus::new(Arc::clone(&serial), Arc::clone(&pci_bus)));
+
+        if let Some(ref parsed) = parsed_snap {
+            let snap = &parsed.state;
+            if disk_sizes != snap.meta.disk_sizes {
+                return Err(format!(
+                    "restored disk layout mismatch: snapshot {:?}, attached {:?}",
+                    snap.meta.disk_sizes, disk_sizes
+                ));
+            }
+            let pci_gsi_start = X86_PCI_GSI_BASE as usize;
+            let pci_gsi_end = pci_gsi_start + 4;
+            let mut filtered_irqs = snap.devices.irq_sources;
+            for (idx, mask) in filtered_irqs.iter_mut().enumerate() {
+                if *mask != 0 && !(pci_gsi_start..pci_gsi_end).contains(&idx) {
+                    return Err(format!(
+                        "snapshot irq_sources[{idx}]={:#x} outside PCI GSI range",
+                        *mask
+                    ));
+                }
+            }
+            irq_mux.restore(filtered_irqs);
+            serial.restore(&snap.devices.serial)?;
+            bus.pci_cfg_addr
+                .store(snap.devices.pci_cfg_addr, Ordering::Relaxed);
+            pci_bus.restore(&snap.devices.pci)?;
+            vm.restore_state(snap)?;
+            irq_mux.sync_active_levels();
+            if let Some(ref vpci) = rng_vpci {
+                vpci.inject_queue(0);
+            }
+        }
+
+        let net_shutdown = Arc::new(AtomicBool::new(false));
+        let (net_pause, net_handle) = net_engine.spawn(Arc::clone(&net_shutdown))?;
+
+        Ok((
+            pin_cpus,
+            device_mac,
+            disk_sizes,
+            root_blk_arc,
+            irq_mux,
+            serial,
+            pci_bus,
+            bus,
+            net_shutdown,
+            net_pause,
+            net_handle,
+        ))
+    })();
     drop(parsed_snap);
 
-    let net_shutdown = Arc::new(AtomicBool::new(false));
-    let (net_pause, net_handle) = net_engine.spawn(Arc::clone(&net_shutdown))?;
+    let (
+        pin_cpus,
+        device_mac,
+        disk_sizes,
+        root_blk_arc,
+        irq_mux,
+        serial,
+        pci_bus,
+        bus,
+        net_shutdown,
+        net_pause,
+        net_handle,
+    ) = match pre_run {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(fs) = fs_dev.0.take() {
+                fs.shutdown();
+            }
+            if let Some(nh) = notify_handle.take() {
+                nh.shutdown();
+            }
+            drop(sig_fd);
+            return Err(report_startup_err(
+                &mut ready_fd,
+                cfg.state_file.as_deref(),
+                e,
+            ));
+        }
+    };
 
     write_state(cfg.state_file.as_deref(), "running");
     let state_pause = cfg.state_file.clone();
