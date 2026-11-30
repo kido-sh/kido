@@ -44,16 +44,16 @@ func diskMountLabel(dir string, _ *unix.Statfs_t) string {
 
 func evaluateArchitecture(goarch string, kvm runtime.KVMDiag, mode string, modeErr error) checkResult {
 	const name = "Architecture"
-	if goarch != "arm64" {
-		return fail(name, goarch+": kido runs arm64 guests with KVM and needs an arm64 Linux host",
-			"run kido on an arm64 (aarch64) Linux host")
+	if goarch != "arm64" && goarch != "amd64" {
+		return fail(name, goarch+": kido runs arm64 and amd64 guests with KVM and needs an arm64 or amd64 Linux host",
+			"run kido on an arm64 (aarch64) or amd64 (x86_64) Linux host")
 	}
 	tcg := modeErr == nil && mode == runtime.KVMModeTCG
 	summary := kvm.Plan.Summary()
 	if kvm.PlanErr != nil {
-		detail := fmt.Sprintf("arm64 (%v)", kvm.PlanErr)
+		detail := fmt.Sprintf("%s (%v)", goarch, kvm.PlanErr)
 		if summary != "" {
-			detail = fmt.Sprintf("arm64 (%s, %v)", summary, kvm.PlanErr)
+			detail = fmt.Sprintf("%s (%s, %v)", goarch, summary, kvm.PlanErr)
 		}
 		fix := "check process CPU affinity and KIDO_KVM_CPUS"
 		if len(kvm.Plan.Clusters) > 0 {
@@ -66,17 +66,17 @@ func evaluateArchitecture(goarch string, kvm runtime.KVMDiag, mode string, modeE
 	}
 	if kvm.Plan.Manual {
 		if tcg {
-			return pass(name, fmt.Sprintf("arm64 (%s, KIDO_KVM_CPUS=%s ignored under TCG)", summary, runtime.FormatCPUList(kvm.Plan.PinCPUs)))
+			return pass(name, fmt.Sprintf("%s (%s, KIDO_KVM_CPUS=%s ignored under TCG)", goarch, summary, runtime.FormatCPUList(kvm.Plan.PinCPUs)))
 		}
-		return pass(name, fmt.Sprintf("arm64 (%s, KVM pins to CPUs %s via KIDO_KVM_CPUS)", summary, runtime.FormatCPUList(kvm.Plan.PinCPUs)))
+		return pass(name, fmt.Sprintf("%s (%s, KVM pins to CPUs %s via KIDO_KVM_CPUS)", goarch, summary, runtime.FormatCPUList(kvm.Plan.PinCPUs)))
 	}
 	if kvm.Plan.Heterogeneous {
 		if tcg {
-			return pass(name, fmt.Sprintf("arm64 (%s, no KVM pinning under TCG)", summary))
+			return pass(name, fmt.Sprintf("%s (%s, no KVM pinning under TCG)", goarch, summary))
 		}
-		return pass(name, fmt.Sprintf("arm64 (%s, KVM pins to CPUs %s)", summary, runtime.FormatCPUList(kvm.Plan.PinCPUs)))
+		return pass(name, fmt.Sprintf("%s (%s, KVM pins to CPUs %s)", goarch, summary, runtime.FormatCPUList(kvm.Plan.PinCPUs)))
 	}
-	return pass(name, fmt.Sprintf("arm64 (%s)", summary))
+	return pass(name, fmt.Sprintf("%s (%s)", goarch, summary))
 }
 
 func checkLinux() checkResult {

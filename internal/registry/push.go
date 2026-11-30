@@ -125,6 +125,10 @@ func Push(ctx context.Context, o PushOptions) (string, string, error) {
 	if ic.OS == "linux" {
 		platOS = "linux"
 	}
+	platArch := "arm64"
+	if ic.Arch == "amd64" {
+		platArch = "amd64"
+	}
 	ib, err := json.Marshal(index{
 		SchemaVersion: 2,
 		MediaType:     mediaTypeIndex,
@@ -133,7 +137,7 @@ func Push(ctx context.Context, o PushOptions) (string, string, error) {
 			ArtifactType: ArtifactType,
 			Digest:       digestOf(mb),
 			Size:         int64(len(mb)),
-			Platform:     &platform{Architecture: "arm64", OS: platOS},
+			Platform:     &platform{Architecture: platArch, OS: platOS},
 		}},
 	})
 	if err != nil {

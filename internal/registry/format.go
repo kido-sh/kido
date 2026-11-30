@@ -99,6 +99,7 @@ type imageConfig struct {
 	Name     string             `json:"name"`
 	Tag      string             `json:"tag"`
 	OS       string             `json:"os,omitempty"`
+	Arch     string             `json:"arch,omitempty"`
 	Created  time.Time          `json:"created"`
 	RootUUID string             `json:"rootUUID"`
 	Size     int64              `json:"size"`
@@ -124,6 +125,14 @@ func parseImageConfig(b []byte) (*imageConfig, error) {
 	default:
 		return nil, fmt.Errorf("image.json: unsupported os %q", printable(c.OS))
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Arch)) {
+	case "", "arm64", "aarch64":
+		c.Arch = ""
+	case "amd64", "x86_64":
+		c.Arch = "amd64"
+	default:
+		return nil, fmt.Errorf("image.json: unsupported arch %q", printable(c.Arch))
+	}
 	if c.Size < 0 {
 		return nil, fmt.Errorf("image.json: negative size")
 	}
@@ -143,13 +152,18 @@ func registryConfig(c *imageConfig) ([]byte, error) {
 	if osName == "darwin" {
 		osName = ""
 	}
+	archName := c.Arch
+	if archName == "arm64" {
+		archName = ""
+	}
 	return json.Marshal(struct {
 		Created  time.Time          `json:"created"`
 		RootUUID string             `json:"rootUUID"`
 		OS       string             `json:"os,omitempty"`
+		Arch     string             `json:"arch,omitempty"`
 		Parent   string             `json:"parent,omitempty"`
 		Config   engine.ImageConfig `json:"config"`
-	}{c.Created.UTC(), c.RootUUID, osName, c.Parent, c.Config})
+	}{c.Created.UTC(), c.RootUUID, osName, archName, c.Parent, c.Config})
 }
 
 // localImageConfig is image.json for the local copy: the validated fields encoded again, with the

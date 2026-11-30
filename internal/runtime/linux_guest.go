@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	GuestOSDarwin = "darwin"
-	GuestOSLinux  = "linux"
+	GuestOSDarwin  = "darwin"
+	GuestOSLinux   = "linux"
+	GuestArchARM64 = "arm64"
+	GuestArchAMD64 = "amd64"
 
 	ext4SuperOffset  = 0x400
 	ext4MagicOffset  = 0x38
@@ -23,6 +25,9 @@ const (
 	ext4Magic        = 0xef53
 	arm64MagicOffset = 0x38
 	arm64Magic       = 0x644d5241
+	x86BootFlagOff   = 0x1fe
+	x86BootFlag      = 0xaa55
+	x86HdrMagicOff   = 0x202
 	gptHeaderOffset  = 512
 	gptMaxEntries    = 128
 	cpioBlockSize    = 512
@@ -62,6 +67,53 @@ func NormalizeGuestOS(s string) (string, error) {
 // IsLinuxGuest reports whether an OS string selects Linux guest boot behavior.
 func IsLinuxGuest(s string) bool {
 	return strings.EqualFold(strings.TrimSpace(s), GuestOSLinux)
+}
+
+// NormalizeGuestArch validates and normalizes an image or container architecture string.
+// Empty defaults to "arm64" for backward compatibility with existing images.
+func NormalizeGuestArch(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", GuestArchARM64, "aarch64":
+		return GuestArchARM64, nil
+	case GuestArchAMD64, "x86_64":
+		return GuestArchAMD64, nil
+	default:
+		return "", fmt.Errorf("unsupported guest arch %q (want arm64 or amd64)", s)
+	}
+}
+
+// DetectLinuxKernelArch inspects kernelPath and returns "arm64" for an uncompressed ARM64 Image
+// or "amd64" for an x86_64 bzImage.
+func DetectLinuxKernelArch(kernelPath string) (string, error) {
+	f, _, err := openRegularNoBlock(kernelPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var hdr [x86HdrMagicOff + 4]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read kernel %s: %w", kernelPath, err)
+	}
+	if n >= 64 {
+		magic := binary.LittleEndian.Uint32(hdr[arm64MagicOffset : arm64MagicOffset+4])
+		if magic == arm64Magic {
+			return GuestArchARM64, nil
+		}
+	}
+	if n >= x86HdrMagicOff+4 {
+		bootFlag := binary.LittleEndian.Uint16(hdr[x86BootFlagOff : x86BootFlagOff+2])
+		if bootFlag == x86BootFlag && string(hdr[x86HdrMagicOff:x86HdrMagicOff+4]) == "HdrS" {
+			return GuestArchAMD64, nil
+		}
+	}
+	return "", fmt.Errorf("%s is neither an uncompressed ARM64 Linux Image nor an x86_64 bzImage", kernelPath)
+}
+
+// ValidateLinuxKernel verifies that kernelPath is a regular ARM64 Image or x86_64 bzImage.
+func ValidateLinuxKernel(kernelPath string) error {
+	_, err := DetectLinuxKernelArch(kernelPath)
+	return err
 }
 
 // ValidateARM64Kernel verifies that kernelPath is a regular file carrying the ARM64 Image magic.

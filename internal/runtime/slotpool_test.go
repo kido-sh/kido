@@ -105,6 +105,45 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 	const ramSize = 64 << 20
 	snapDir := createTestSnapDir(t, ramSize, 2, [][2]uint64{{0x1000, 0x4000}, {0x10000, 0x2000}})
 
+	if _, err := validateSnapshotStateHeaderAndMeta(makeValidSnapshotStateBytes(ramSize, 2)); err != nil {
+		t.Fatalf("validate arm64 state: %v", err)
+	}
+
+	// Verify x86_64 KIDOSNP1 header validation (arch=2, irqchip=4 apic, ram_base=0).
+	x86Payload := make([]byte, 64)
+	binary.LittleEndian.PutUint32(x86Payload[0:4], snapshotArchX86_64)
+	x86Payload[4] = snapshotIrqChipAPIC
+	binary.LittleEndian.PutUint32(x86Payload[5:9], 4096)
+	binary.LittleEndian.PutUint32(x86Payload[9:13], 46)
+	binary.LittleEndian.PutUint64(x86Payload[13:21], 0xe000_0000)
+	binary.LittleEndian.PutUint64(x86Payload[21:29], 0x0100_0000)
+	binary.LittleEndian.PutUint64(x86Payload[29:37], snapshotX86RAMBase)
+	binary.LittleEndian.PutUint64(x86Payload[37:45], ramSize)
+	binary.LittleEndian.PutUint64(x86Payload[45:53], 4)
+	binary.LittleEndian.PutUint32(x86Payload[53:57], 2)
+	buildState := func(p []byte) []byte {
+		out := make([]byte, snapshotStateHeaderSize+len(p))
+		copy(out[0:8], snapshotStateMagic)
+		binary.LittleEndian.PutUint32(out[8:12], snapshotStateVersion)
+		binary.LittleEndian.PutUint32(out[12:16], uint32(len(p)))
+		binary.LittleEndian.PutUint32(out[16:20], crc32.Checksum(p, castagnoliTable))
+		copy(out[snapshotStateHeaderSize:], p)
+		return out
+	}
+	meta, err := validateSnapshotStateHeaderAndMeta(buildState(x86Payload))
+	if err != nil {
+		t.Fatalf("validate x86_64 state: %v", err)
+	}
+	if meta.gicVersion != "apic" || meta.ipaBits != 46 || meta.numCPUs != 2 {
+		t.Fatalf("unexpected x86_64 meta: %+v", meta)
+	}
+	// Reject x86_64 state with non-zero ARM64 ram_base.
+	badBase := append([]byte(nil), x86Payload...)
+	binary.LittleEndian.PutUint64(badBase[29:37], snapshotRAMBase)
+	if _, err := validateSnapshotStateHeaderAndMeta(buildState(badBase)); err == nil {
+		t.Fatal("expected x86_64 state with non-zero ram_base to fail")
+	}
+
 	cache := NewSnapshotPoolCache(4)
 	defer cache.Close()
 

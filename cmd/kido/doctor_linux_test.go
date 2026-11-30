@@ -68,9 +68,14 @@ func TestEvaluateArchitectureRK3588(t *testing.T) {
 		t.Fatalf("mixed override under TCG: got %+v, want WARN", rMixedTCG)
 	}
 
-	rNonARM := evaluateArchitecture("amd64", diagFor(testRK3588CPUs(), ""), runtime.KVMModeKVM, nil)
-	if rNonARM.status != checkFail {
-		t.Fatalf("non-arm64: got %+v, want FAIL", rNonARM)
+	rAMD64 := evaluateArchitecture("amd64", diagFor([]runtime.CPUInfo{{ID: 0}, {ID: 1}}, ""), runtime.KVMModeKVM, nil)
+	if rAMD64.status != checkPass || rAMD64.detail != "amd64 (2 CPUs)" {
+		t.Fatalf("amd64: got %+v, want PASS amd64 (2 CPUs)", rAMD64)
+	}
+
+	rUnsupported := evaluateArchitecture("riscv64", diagFor(testRK3588CPUs(), ""), runtime.KVMModeKVM, nil)
+	if rUnsupported.status != checkFail {
+		t.Fatalf("riscv64: got %+v, want FAIL", rUnsupported)
 	}
 }
 

@@ -10,12 +10,12 @@ import (
 )
 
 func init() {
-	register("import-linux", "Import an ARM64 Linux kernel and ext4 root disk as a kido image", ctrImportLinux)
+	register("import-linux", "Import a Linux kernel (ARM64 Image or x86_64 bzImage) and ext4 root disk as a kido image", ctrImportLinux)
 }
 
 func ctrImportLinux(ctx context.Context, args []string) int {
 	fs := ctrFlags("import-linux", "--kernel PATH --disk PATH [--initrd PATH] [--root-uuid UUID] NAME[:TAG]")
-	kernel := fs.String("kernel", "", "path to uncompressed ARM64 Linux Image file (required)")
+	kernel := fs.String("kernel", "", "path to Linux kernel file (uncompressed ARM64 Image or x86_64 bzImage, required)")
 	disk := fs.String("disk", "", "path to raw ext4 root filesystem disk image (required)")
 	initrd := fs.String("initrd", "", "optional path to initramfs cpio archive")
 	rootUUID := fs.String("root-uuid", "", "root ext4 UUID (auto-detected from disk superblock if omitted)")

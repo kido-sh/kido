@@ -119,6 +119,7 @@ type ociBlob struct {
 type ociSaved struct {
 	ref      imageref.Ref
 	os       string
+	arch     string
 	manifest []byte
 	config   []byte
 	layers   []ociBlob
@@ -185,6 +186,10 @@ func (r *Runtime) ociPrepare(ctx context.Context, ref imageref.Ref, work string)
 	if err != nil {
 		return nil, fmt.Errorf("image %s: %w", ref, err)
 	}
+	normArch, err := NormalizeGuestArch(j.Arch)
+	if err != nil {
+		return nil, fmt.Errorf("image %s: %w", ref, err)
+	}
 	config, err := ociConfig(&j)
 	if err != nil {
 		return nil, err
@@ -200,7 +205,7 @@ func (r *Runtime) ociPrepare(ctx context.Context, ref imageref.Ref, work string)
 		Config:        ociDescriptor{MediaType: registry.MediaTypeConfig, Digest: ociDigest(config), Size: int64(len(config))},
 		Annotations:   map[string]string{ociAnnotationCreated: created.UTC().Format(time.RFC3339)},
 	}
-	s := &ociSaved{ref: ref, os: normOS, config: config}
+	s := &ociSaved{ref: ref, os: normOS, arch: normArch, config: config}
 	for i, p := range ociParts {
 		st, err := files[i].Stat()
 		if err != nil {
@@ -238,13 +243,18 @@ func ociConfig(j *imageJSON) ([]byte, error) {
 	if osName == GuestOSDarwin {
 		osName = ""
 	}
+	archName := j.Arch
+	if archName == GuestArchARM64 {
+		archName = ""
+	}
 	return json.Marshal(struct {
 		Created  time.Time          `json:"created"`
 		RootUUID string             `json:"rootUUID"`
 		OS       string             `json:"os,omitempty"`
+		Arch     string             `json:"arch,omitempty"`
 		Parent   string             `json:"parent,omitempty"`
 		Config   engine.ImageConfig `json:"config"`
-	}{j.Created.UTC(), j.RootUUID, osName, j.Parent, j.Config})
+	}{j.Created.UTC(), j.RootUUID, osName, archName, j.Parent, j.Config})
 }
 
 // ociOpen reads image.json and opens the image's files under the image lock, so a concurrent
@@ -319,12 +329,16 @@ func ociWrite(ctx context.Context, w io.Writer, imgs []*ociSaved) error {
 		if platOS == "" {
 			platOS = GuestOSDarwin
 		}
+		platArch := s.arch
+		if platArch == "" {
+			platArch = GuestArchARM64
+		}
 		idx.Manifests = append(idx.Manifests, ociDescriptor{
 			MediaType:    ociMediaTypeManifest,
 			ArtifactType: registry.ArtifactType,
 			Digest:       ociDigest(s.manifest),
 			Size:         int64(len(s.manifest)),
-			Platform:     &ociPlatform{Architecture: "arm64", OS: platOS},
+			Platform:     &ociPlatform{Architecture: platArch, OS: platOS},
 			Annotations:  map[string]string{ociAnnotationImageName: s.ref.String(), ociAnnotationRefName: s.ref.Tag},
 		})
 	}
@@ -433,7 +447,7 @@ func (r *Runtime) LoadImages(ctx context.Context, rd io.Reader) ([]string, error
 	var refs []string
 	for i, l := range loads {
 		dir := ociImageDir(work, i)
-		img, err := r.storeImage(l.ref, &imageJSON{OS: l.cfg.OS, RootUUID: l.cfg.RootUUID, Parent: l.cfg.Parent, Config: l.cfg.Config}, func(tmp string) error {
+		img, err := r.storeImage(l.ref, &imageJSON{OS: l.cfg.OS, Arch: l.cfg.Arch, RootUUID: l.cfg.RootUUID, Parent: l.cfg.Parent, Config: l.cfg.Config}, func(tmp string) error {
 			for _, p := range ociParts {
 				if err := os.Rename(filepath.Join(dir, p.file), filepath.Join(tmp, p.file)); err != nil {
 					return err
@@ -600,8 +614,12 @@ func (a *ociArchive) image(d ociDescriptor) (ociLoad, error) {
 	if d.MediaType != ociMediaTypeManifest || (d.ArtifactType != "" && d.ArtifactType != registry.ArtifactType) {
 		return l, fmt.Errorf("not a kido image (media type %s, artifact type %s)", ociQuote(d.MediaType), ociQuote(d.ArtifactType))
 	}
-	if p := d.Platform; p != nil && ((p.OS != GuestOSDarwin && p.OS != GuestOSLinux) || p.Architecture != "arm64") {
-		return l, fmt.Errorf("platform %s/%s, want darwin/arm64 or linux/arm64", ociQuote(p.OS), ociQuote(p.Architecture))
+	if p := d.Platform; p != nil {
+		validDarwin := p.OS == GuestOSDarwin && p.Architecture == GuestArchARM64
+		validLinux := p.OS == GuestOSLinux && (p.Architecture == GuestArchARM64 || p.Architecture == GuestArchAMD64)
+		if !validDarwin && !validLinux {
+			return l, fmt.Errorf("platform %s/%s, want darwin/arm64, linux/arm64, or linux/amd64", ociQuote(p.OS), ociQuote(p.Architecture))
+		}
 	}
 	name := d.Annotations[ociAnnotationImageName]
 	if name == "" || len(name) > 400 {
@@ -632,6 +650,9 @@ func (a *ociArchive) image(d ociDescriptor) (ociLoad, error) {
 	}
 	if l.cfg.OS == "" && d.Platform != nil && d.Platform.OS == GuestOSLinux {
 		l.cfg.OS = GuestOSLinux
+	}
+	if l.cfg.Arch == "" && d.Platform != nil && d.Platform.Architecture == GuestArchAMD64 {
+		l.cfg.Arch = GuestArchAMD64
 	}
 	l.layers = make([]ociDescriptor, len(ociParts))
 	for _, ld := range m.Layers {
@@ -743,6 +764,17 @@ func ociParseConfig(b []byte) (*imageJSON, error) {
 			c.OS = ""
 		} else {
 			c.OS = normOS
+		}
+	}
+	if c.Arch != "" {
+		normArch, err := NormalizeGuestArch(c.Arch)
+		if err != nil {
+			return nil, fmt.Errorf("image config: %w", err)
+		}
+		if normArch == GuestArchARM64 {
+			c.Arch = ""
+		} else {
+			c.Arch = normArch
 		}
 	}
 	if c.Size < 0 {

@@ -53,6 +53,7 @@ type Snapshot struct {
 	SourceName     string            `json:"sourceName"`
 	Image          string            `json:"image"`
 	OS             string            `json:"os,omitempty"`
+	Arch           string            `json:"arch,omitempty"`
 	RootUUID       string            `json:"rootUUID"`
 	Backend        string            `json:"backend"`
 	DiskFormat     string            `json:"diskFormat"` // "cow" or "raw"
@@ -584,6 +585,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		SourceName:     info.Name,
 		Image:          info.Image,
 		OS:             info.OS,
+		Arch:           info.Arch,
 		RootUUID:       info.RootUUID,
 		Backend:        info.Backend,
 		DiskFormat:     diskFormat,
@@ -716,6 +718,9 @@ func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
 		return nil, fmt.Errorf("snapshot %s: invalid name %q", expectName, snap.Name)
 	}
 	if _, err := NormalizeGuestOS(snap.OS); err != nil {
+		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
+	}
+	if _, err := NormalizeGuestArch(snap.Arch); err != nil {
 		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
 	}
 	return &snap, nil
@@ -1059,6 +1064,17 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 	if oldOS != snapOS {
 		return nil, fmt.Errorf("rollback %s: container OS %q does not match snapshot OS %q", oldInfo.Name, oldOS, snapOS)
 	}
+	oldArch, err := NormalizeGuestArch(oldInfo.Arch)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	snapArch, err := NormalizeGuestArch(snap.Arch)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	if oldArch != snapArch {
+		return nil, fmt.Errorf("rollback %s: container arch %q does not match snapshot arch %q", oldInfo.Name, oldArch, snapArch)
+	}
 
 	var rollbackPorts []engine.PortMapping
 	for _, p := range oldInfo.Ports {
@@ -1307,6 +1323,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	info, err := r.allocate(opts.Name, func(info *Info) error {
 		info.Image = snap.Image
 		info.OS = snap.OS
+		info.Arch = snap.Arch
 		info.RootUUID = snap.RootUUID
 		info.Ports = ports
 		info.Network = targetNet

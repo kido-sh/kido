@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -412,10 +413,31 @@ func appendKVMGPUArgs(args []string, info *Info) []string {
 	return args
 }
 
+func kvmConsoleDev(goarch string) string {
+	if goarch == GuestArchAMD64 {
+		return "ttyS0,115200"
+	}
+	return "ttyAMA0,115200"
+}
+
 func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {
 		return err
+	}
+	guestArch, err := NormalizeGuestArch(info.Arch)
+	if err != nil {
+		return fmt.Errorf("image %s: %w", info.Image, err)
+	}
+	if goruntime.GOARCH == GuestArchAMD64 {
+		if !IsLinuxGuest(info.OS) {
+			return fmt.Errorf("image %s: x86_64 Linux KVM currently runs Linux x86_64 guests (got OS %q)", info.Image, info.OS)
+		}
+		if guestArch != GuestArchAMD64 {
+			return fmt.Errorf("image %s: guest arch %q does not match host arch %q", info.Image, guestArch, goruntime.GOARCH)
+		}
+	} else if guestArch != goruntime.GOARCH {
+		return fmt.Errorf("image %s: guest arch %q does not match host arch %q", info.Image, guestArch, goruntime.GOARCH)
 	}
 	if !uuidRE.MatchString(info.RootUUID) {
 		return fmt.Errorf("image %s: invalid root UUID %q", info.Image, info.RootUUID)
@@ -492,7 +514,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 	}
 	defer nb.close()
 
-	bootArgs := guestBootArgs(info.OS, "ttyAMA0,115200", info.RootUUID, kvmGuestIP, kvmGatewayIP, kvmDNSIP, "", time.Now().Unix(), authArgs)
+	bootArgs := guestBootArgs(info.OS, kvmConsoleDev(goruntime.GOARCH), info.RootUUID, kvmGuestIP, kvmGatewayIP, kvmDNSIP, "", time.Now().Unix(), authArgs)
 	if err := os.WriteFile(filepath.Join(dir, "boot-args"), []byte(bootArgs), 0o600); err != nil {
 		return err
 	}

@@ -230,6 +230,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	info, err := r.allocate(opts.Name, func(info *Info) error {
 		info.Image = ref.String()
 		info.OS = img.OS
+		info.Arch = img.Arch
 		info.RootUUID = img.RootUUID
 		info.Ports = ports
 		info.Network = opts.Network

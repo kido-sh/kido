@@ -1,35 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a bootable ARM64 Linux kido image from any ARM64 Docker/OCI image.
-# Compiles static aarch64-unknown-linux-musl kido-agent, extracts Alpine linux-virt
-# ARM64 Image + minimal virtio/ext4 initramfs, injects /sbin/kido-init into a sparse
-# ext4 disk.img using userspace mke2fs -d (zero host root/sudo needed), and imports
-# into kido via `kido import-linux`.
+# Build a bootable ARM64 or x86_64 Linux kido image from any Docker/OCI image.
+# Compiles static musl kido-agent, extracts Alpine linux-virt kernel + minimal
+# virtio/ext4 initramfs, injects /sbin/kido-init into a sparse ext4 disk.img
+# using userspace mke2fs -d (zero host root/sudo needed), and imports into kido
+# via `kido import-linux`.
 
 usage() {
   cat <<'EOF'
 Usage: scripts/build-linux-image.sh [OPTIONS] DOCKER_IMAGE KIDO_IMAGE[:TAG]
 
-Build an ARM64 Linux guest image for kido (works on both macOS VZ and Linux KVM).
+Build an ARM64 or x86_64 Linux guest image for kido.
 
 Options:
+  --arch ARCH        Guest architecture: arm64 (default) or amd64
   --size SIZE        Sparse ext4 disk size (default: 2G)
   --apk "PKGS..."    Extra Alpine apk packages to install in the rootfs
   --kido PATH        Path to kido CLI binary (default: bin/kido or PATH)
-  --agent PATH       Prebuilt static aarch64-unknown-linux-musl kido-agent binary
+  --agent PATH       Prebuilt static musl kido-agent binary for target arch
   --out-dir DIR      Keep built artifacts (kernel, initrd.cpio, disk.img, root.uuid) in DIR
   --no-import        Build artifacts only without running kido import-linux
   -h, --help         Show this help message
 
 Examples:
   scripts/build-linux-image.sh alpine:3.21 linux-alpine:latest
-  scripts/build-linux-image.sh --apk "python3" alpine:3.21 linux-alpine:latest
+  scripts/build-linux-image.sh --arch amd64 --apk "python3" alpine:3.21 linux-alpine:amd64
   scripts/build-linux-image.sh python:3.12-alpine linux-python:3.12
   scripts/build-linux-image.sh elixir:1.18-alpine linux-elixir:1.18
 EOF
 }
 
+ARCH="arm64"
 DISK_SIZE="2G"
 EXTRA_APK=""
 KIDO_BIN=""
@@ -39,6 +41,10 @@ NO_IMPORT=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --arch)
+      ARCH="${2:?--arch requires an argument}"
+      shift 2
+      ;;
     --size)
       DISK_SIZE="${2:?--size requires an argument}"
       shift 2
@@ -86,6 +92,23 @@ if [ $# -ne 2 ]; then
   usage >&2
   exit 2
 fi
+
+case "$ARCH" in
+  arm64|aarch64)
+    ARCH="arm64"
+    RUST_TARGET="aarch64-unknown-linux-musl"
+    DOCKER_PLATFORM="linux/arm64"
+    ;;
+  amd64|x86_64)
+    ARCH="amd64"
+    RUST_TARGET="x86_64-unknown-linux-musl"
+    DOCKER_PLATFORM="linux/amd64"
+    ;;
+  *)
+    echo "error: unsupported --arch '$ARCH' (want arm64 or amd64)" >&2
+    exit 2
+    ;;
+esac
 
 if ! printf '%s' "$DISK_SIZE" | grep -Eq '^[0-9]+[KMGTP]?$'; then
   echo "error: invalid --size '$DISK_SIZE' (expected digits with optional K/M/G/T/P suffix)" >&2
@@ -150,7 +173,7 @@ else
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/kido-build-linux.XXXXXX")"
 fi
 
-echo "==> [1/4] Preparing static aarch64-unknown-linux-musl kido-agent..."
+echo "==> [1/4] Preparing static $RUST_TARGET kido-agent..."
 if [ -n "$AGENT_BIN" ]; then
   if [ ! -f "$AGENT_BIN" ]; then
     echo "error: --agent file not found: $AGENT_BIN" >&2
@@ -159,56 +182,68 @@ if [ -n "$AGENT_BIN" ]; then
   cp "$AGENT_BIN" "$WORK/kido-agent"
   chmod 0755 "$WORK/kido-agent"
 elif command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1 && \
-     rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-musl'; then
-  (cd "$REPO_ROOT/agent-rs" && cargo build --release --locked --target aarch64-unknown-linux-musl)
-  cp "$REPO_ROOT/agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent" "$WORK/kido-agent"
+     rustup target list --installed 2>/dev/null | grep -qx "$RUST_TARGET"; then
+  (cd "$REPO_ROOT/agent-rs" && cargo build --release --locked --target "$RUST_TARGET")
+  cp "$REPO_ROOT/agent-rs/target/$RUST_TARGET/release/kido-agent" "$WORK/kido-agent"
   chmod 0755 "$WORK/kido-agent"
 else
   echo "    (local musl target unavailable; compiling inside rust:alpine container)"
-  docker run --rm --platform linux/arm64 \
+  docker run --rm --platform "$DOCKER_PLATFORM" \
+    -e "RUST_TARGET=$RUST_TARGET" \
     -v "$REPO_ROOT/agent-rs:/src:ro" \
     -v "$WORK:/out" \
     rust:alpine sh -eu -c '
       apk add --no-cache musl-dev >/dev/null
       cp -a /src /tmp/agent-rs
       cd /tmp/agent-rs
-      cargo build --release --locked --target aarch64-unknown-linux-musl
-      cp target/aarch64-unknown-linux-musl/release/kido-agent /out/kido-agent
+      cargo build --release --locked --target "$RUST_TARGET"
+      cp "target/$RUST_TARGET/release/kido-agent" /out/kido-agent
       chmod 0755 /out/kido-agent
     '
 fi
 
-echo "==> [2/4] Extracting Alpine linux-virt ARM64 kernel Image and minimal virtio+ext4 initrd..."
-docker run --rm --platform linux/arm64 \
+echo "==> [2/4] Extracting Alpine linux-virt ($ARCH) kernel and minimal virtio+ext4 initrd..."
+docker run --rm --platform "$DOCKER_PLATFORM" \
+  -e "TARGET_ARCH=$ARCH" \
   -v "$WORK:/out" \
   alpine:3.21 sh -eu -c '
     apk add --no-cache linux-virt busybox-static >/dev/null
 
-    # Extract uncompressed ARM64 Image from EFI zboot vmlinuz-virt (or copy directly if raw Image).
-    magic_zimg="$(dd if=/boot/vmlinuz-virt bs=1 skip=4 count=4 2>/dev/null || true)"
-    magic_arm64="$(dd if=/boot/vmlinuz-virt bs=1 skip=56 count=4 2>/dev/null || true)"
-    if [ "$magic_zimg" = "zimg" ]; then
-      off="$(od -An -tu4 -j8 -N4 /boot/vmlinuz-virt | tr -d " \n")"
-      sz="$(od -An -tu4 -j12 -N4 /boot/vmlinuz-virt | tr -d " \n")"
-      comp="$(dd if=/boot/vmlinuz-virt bs=1 skip=24 count=4 2>/dev/null | tr -d "\0")"
-      case "$comp" in
-        gzip)
-          dd if=/boot/vmlinuz-virt bs=1 skip="$off" count="$sz" 2>/dev/null | gzip -dc > /out/kernel
-          ;;
-        *)
-          echo "error: unsupported EFI zboot compression tag: $comp" >&2
-          exit 1
-          ;;
-      esac
-    elif [ "$magic_arm64" = "ARMd" ]; then
+    if [ "$TARGET_ARCH" = "amd64" ]; then
       cp /boot/vmlinuz-virt /out/kernel
+      check_hdr="$(dd if=/out/kernel bs=1 skip=514 count=4 2>/dev/null || true)"
+      check_sig="$(od -An -tx2 -j510 -N2 /out/kernel | tr -d " \n")"
+      if [ "$check_hdr" != "HdrS" ] || [ "$check_sig" != "aa55" ]; then
+        echo "error: extracted x86_64 kernel does not carry bzImage HdrS/0xaa55 header (got $check_hdr/$check_sig)" >&2
+        exit 1
+      fi
     else
-      gzip -dc /boot/vmlinuz-virt > /out/kernel
-    fi
-    check_magic="$(dd if=/out/kernel bs=1 skip=56 count=4 2>/dev/null || true)"
-    if [ "$check_magic" != "ARMd" ]; then
-      echo "error: extracted kernel does not carry ARM64 Image magic (got $check_magic)" >&2
-      exit 1
+      # Extract uncompressed ARM64 Image from EFI zboot vmlinuz-virt (or copy directly if raw Image).
+      magic_zimg="$(dd if=/boot/vmlinuz-virt bs=1 skip=4 count=4 2>/dev/null || true)"
+      magic_arm64="$(dd if=/boot/vmlinuz-virt bs=1 skip=56 count=4 2>/dev/null || true)"
+      if [ "$magic_zimg" = "zimg" ]; then
+        off="$(od -An -tu4 -j8 -N4 /boot/vmlinuz-virt | tr -d " \n")"
+        sz="$(od -An -tu4 -j12 -N4 /boot/vmlinuz-virt | tr -d " \n")"
+        comp="$(dd if=/boot/vmlinuz-virt bs=1 skip=24 count=4 2>/dev/null | tr -d "\0")"
+        case "$comp" in
+          gzip)
+            dd if=/boot/vmlinuz-virt bs=1 skip="$off" count="$sz" 2>/dev/null | gzip -dc > /out/kernel
+            ;;
+          *)
+            echo "error: unsupported EFI zboot compression tag: $comp" >&2
+            exit 1
+            ;;
+        esac
+      elif [ "$magic_arm64" = "ARMd" ]; then
+        cp /boot/vmlinuz-virt /out/kernel
+      else
+        gzip -dc /boot/vmlinuz-virt > /out/kernel
+      fi
+      check_magic="$(dd if=/out/kernel bs=1 skip=56 count=4 2>/dev/null || true)"
+      if [ "$check_magic" != "ARMd" ]; then
+        echo "error: extracted kernel does not carry ARM64 Image magic (got $check_magic)" >&2
+        exit 1
+      fi
     fi
 
     # Build minimal fast-boot initramfs with static busybox + virtio & ext4 modules.
@@ -245,6 +280,7 @@ docker run --rm --platform linux/arm64 \
     add_mod 08 kernel/fs/fuse/virtiofs.ko.gz
     add_mod 09 kernel/lib/crc16.ko.gz
     add_mod 10 kernel/crypto/crc32c_generic.ko.gz
+    add_mod 10a kernel/arch/x86/crypto/crc32c-intel.ko.gz
     add_mod 11 kernel/lib/libcrc32c.ko.gz
     add_mod 12 kernel/fs/mbcache.ko.gz
     add_mod 13 kernel/fs/jbd2/jbd2.ko.gz
@@ -311,11 +347,11 @@ INITEOF
     (cd /tmp/initrd && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet | gzip -1 > /out/initrd.cpio)
   '
 
-echo "==> [3/4] Exporting $DOCKER_IMAGE (linux/arm64) and building sparse ext4 disk.img ($DISK_SIZE)..."
-docker pull --platform linux/arm64 "$DOCKER_IMAGE" >/dev/null
-CID="$(docker create --platform linux/arm64 "$DOCKER_IMAGE" /bin/sh)"
+echo "==> [3/4] Exporting $DOCKER_IMAGE ($DOCKER_PLATFORM) and building sparse ext4 disk.img ($DISK_SIZE)..."
+docker pull --platform "$DOCKER_PLATFORM" "$DOCKER_IMAGE" >/dev/null
+CID="$(docker create --platform "$DOCKER_PLATFORM" "$DOCKER_IMAGE" /bin/sh)"
 
-docker export "$CID" | docker run -i --rm --platform linux/arm64 \
+docker export "$CID" | docker run -i --rm --platform "$DOCKER_PLATFORM" \
   -e "DISK_SIZE=$DISK_SIZE" \
   -e "EXTRA_APK=$EXTRA_APK" \
   -v "$WORK:/out" \

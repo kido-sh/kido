@@ -777,3 +777,72 @@ func TestImportLinuxAutoDetectUUIDAndRejectInvalidImageOS(t *testing.T) {
 		t.Fatal("expected rt.Image to reject invalid OS in image.json")
 	}
 }
+
+func makeFakeX86BzImage(t *testing.T, dir string) string {
+	t.Helper()
+	buf := make([]byte, 4096)
+	buf[0x1f1] = 4
+	binary.LittleEndian.PutUint16(buf[x86BootFlagOff:x86BootFlagOff+2], x86BootFlag)
+	copy(buf[x86HdrMagicOff:x86HdrMagicOff+4], "HdrS")
+	p := filepath.Join(dir, "vmlinuz")
+	if err := os.WriteFile(p, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
+	src := t.TempDir()
+	armK := makeFakeARM64Kernel(t, src)
+	x86K := makeFakeX86BzImage(t, src)
+	badK := filepath.Join(src, "bad-kernel")
+	if err := os.WriteFile(badK, make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if arch, err := DetectLinuxKernelArch(armK); err != nil || arch != GuestArchARM64 {
+		t.Fatalf("DetectLinuxKernelArch(arm64) = (%q, %v), want (%q, nil)", arch, err, GuestArchARM64)
+	}
+	if arch, err := DetectLinuxKernelArch(x86K); err != nil || arch != GuestArchAMD64 {
+		t.Fatalf("DetectLinuxKernelArch(amd64) = (%q, %v), want (%q, nil)", arch, err, GuestArchAMD64)
+	}
+	if err := ValidateLinuxKernel(badK); err == nil {
+		t.Fatal("expected ValidateLinuxKernel(bad) to fail")
+	}
+
+	rt1, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := makeFakeExt4Disk(t, src, [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x02})
+	img, err := rt1.ImportImageWithOS(context.Background(), "linux-x86:v1", disk, x86K, "", "", GuestOSLinux)
+	if err != nil {
+		t.Fatalf("ImportImageWithOS(amd64): %v", err)
+	}
+	if img.OS != GuestOSLinux || img.Arch != GuestArchAMD64 {
+		t.Fatalf("imported image = %+v, want OS=%q Arch=%q", img, GuestOSLinux, GuestArchAMD64)
+	}
+
+	var tarBuf bytes.Buffer
+	if err := rt1.SaveImages(context.Background(), &tarBuf, []string{"linux-x86:v1"}); err != nil {
+		t.Fatalf("SaveImages(amd64): %v", err)
+	}
+	rt2, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := rt2.LoadImages(context.Background(), &tarBuf)
+	if err != nil {
+		t.Fatalf("LoadImages(amd64): %v", err)
+	}
+	if len(loaded) != 1 {
+		t.Fatalf("loaded = %v, want 1 image", loaded)
+	}
+	gotImg, err := rt2.Image(context.Background(), loaded[0])
+	if err != nil {
+		t.Fatalf("rt2.Image(%q): %v", loaded[0], err)
+	}
+	if gotImg.OS != GuestOSLinux || gotImg.Arch != GuestArchAMD64 {
+		t.Fatalf("loaded amd64 image = %+v, want OS=linux Arch=amd64", gotImg)
+	}
+}

@@ -84,6 +84,7 @@ type Container struct {
 	Name           string
 	Image          string
 	OS             string `json:"os,omitempty"`
+	Arch           string `json:"arch,omitempty"`
 	State          State
 	Created        time.Time
 	Ports          []PortMapping
@@ -117,7 +118,8 @@ type ImageConfig struct {
 type Image struct {
 	Name     string // repository, e.g. "darwin" or "ghcr.io/x/darwin"
 	Tag      string // "latest" when not given
-	OS       string `json:"os,omitempty"` // "" or "darwin", or "linux"
+	OS       string `json:"os,omitempty"`   // "" or "darwin", or "linux"
+	Arch     string `json:"arch,omitempty"` // "" or "arm64", or "amd64"
 	Created  time.Time
 	Size     int64 // bytes the disk image takes on disk
 	RootUUID string

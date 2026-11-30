@@ -38,7 +38,10 @@ const (
 	snapshotMaxStatePayload = 16 << 20
 	snapshotArchAArch64     = 1
 	snapshotArchHVFAArch64  = 2
+	snapshotArchX86_64      = 3
+	snapshotIrqChipAPIC     = 4
 	snapshotRAMBase         = 0x4000_0000
+	snapshotX86RAMBase      = 0
 	snapshotMinRAMBytes     = 64 << 20
 	snapshotMaxRAMBytes     = 64 << 30
 	snapshotMaxCPUs         = 32
@@ -693,17 +696,27 @@ func validateSnapshotStateHeaderAndMeta(raw []byte) (parsedSnapMeta, error) {
 		return parsedSnapMeta{}, errors.New("snapshot payload truncated in metadata")
 	}
 	archID := binary.LittleEndian.Uint32(payload[0:4])
-	if archID != snapshotArchAArch64 && archID != snapshotArchHVFAArch64 {
-		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot arch %d", archID)
-	}
 	var gic string
-	switch payload[4] {
-	case 2:
-		gic = "v2"
-	case 3:
-		gic = "v3"
+	var wantRAMBase uint64
+	switch archID {
+	case snapshotArchAArch64, snapshotArchHVFAArch64:
+		wantRAMBase = snapshotRAMBase
+		switch payload[4] {
+		case 2:
+			gic = "v2"
+		case 3:
+			gic = "v3"
+		default:
+			return parsedSnapMeta{}, fmt.Errorf("invalid snapshot gic version %d", payload[4])
+		}
+	case snapshotArchX86_64:
+		wantRAMBase = snapshotX86RAMBase
+		if payload[4] != snapshotIrqChipAPIC {
+			return parsedSnapMeta{}, fmt.Errorf("invalid x86_64 snapshot irqchip version %d", payload[4])
+		}
+		gic = "apic"
 	default:
-		return parsedSnapMeta{}, fmt.Errorf("invalid snapshot gic version %d", payload[4])
+		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot arch %d", archID)
 	}
 	pageSize := binary.LittleEndian.Uint32(payload[5:9])
 	if pageSize == 0 || pageSize&(pageSize-1) != 0 || pageSize > 65536 {
@@ -721,7 +734,7 @@ func validateSnapshotStateHeaderAndMeta(raw []byte) (parsedSnapMeta, error) {
 	ramBase := binary.LittleEndian.Uint64(payload[29:37])
 	ramSize := binary.LittleEndian.Uint64(payload[37:45])
 	numCPUs := binary.LittleEndian.Uint32(payload[53:57])
-	if ramBase != snapshotRAMBase {
+	if ramBase != wantRAMBase {
 		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot ram_base %#x", ramBase)
 	}
 	if ramSize < snapshotMinRAMBytes || ramSize > snapshotMaxRAMBytes || ramSize&0xfff != 0 {

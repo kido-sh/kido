@@ -22,6 +22,7 @@ type imageJSON struct {
 	Name     string             `json:"name"`
 	Tag      string             `json:"tag"`
 	OS       string             `json:"os,omitempty"`
+	Arch     string             `json:"arch,omitempty"`
 	Created  time.Time          `json:"created"`
 	RootUUID string             `json:"rootUUID"`
 	Size     int64              `json:"size"`
@@ -30,7 +31,7 @@ type imageJSON struct {
 }
 
 func (j *imageJSON) image() *engine.Image {
-	return &engine.Image{Name: j.Name, Tag: j.Tag, OS: j.OS, Created: j.Created, Size: j.Size, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config}
+	return &engine.Image{Name: j.Name, Tag: j.Tag, OS: j.OS, Arch: j.Arch, Created: j.Created, Size: j.Size, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config}
 }
 
 var ErrNoImage = errors.New("no such image")
@@ -50,6 +51,9 @@ func (r *Runtime) loadImage(ref imageref.Ref) (*imageJSON, error) {
 		return nil, fmt.Errorf("image %s: %w", ref, err)
 	}
 	if _, err := NormalizeGuestOS(j.OS); err != nil {
+		return nil, fmt.Errorf("image %s: %w", ref, err)
+	}
+	if _, err := NormalizeGuestArch(j.Arch); err != nil {
 		return nil, fmt.Errorf("image %s: %w", ref, err)
 	}
 	j.Name, j.Tag = ref.Name, ref.Tag
@@ -185,8 +189,12 @@ func (r *Runtime) ImportImageWithOS(ctx context.Context, name string, disk, kern
 			return err
 		}
 		if normOS == GuestOSLinux {
-			if err := ValidateARM64Kernel(stagedKernel); err != nil {
+			detectedArch, err := DetectLinuxKernelArch(stagedKernel)
+			if err != nil {
 				return err
+			}
+			if detectedArch == GuestArchAMD64 {
+				meta.Arch = GuestArchAMD64
 			}
 			if meta.RootUUID == "" {
 				detected, err := DetectExt4UUID(stagedDisk)
@@ -331,7 +339,7 @@ func (r *Runtime) Commit(ctx context.Context, ref string, image string, cfg engi
 		}
 		defer r.monitor(info.ID, "cont")
 	}
-	return r.storeImage(target, &imageJSON{OS: info.OS, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
+	return r.storeImage(target, &imageJSON{OS: info.OS, Arch: info.Arch, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
 		if r.QEMUErr != nil {
 			return r.QEMUErr
 		}

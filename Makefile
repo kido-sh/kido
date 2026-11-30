@@ -68,6 +68,12 @@ endif
 SIGN_DEP      := build
 KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
+else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
+BINARIES      := kido kido-d kido-agent kido-vmm
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
+SIGN_DEP      := build
+KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
+HAVE_VMM      := yes
 else
 BINARIES      := kido kido-agent
 BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-agent
@@ -102,7 +108,7 @@ DIST_NAME    := kido-$(VERSION)-$(TARGET_OS)-$(TARGET_ARCH)
 DIST_ROOT    := $(DISTDIR)/$(DIST_NAME)
 DIST_TAR     := $(DISTDIR)/$(DIST_NAME).tar.gz
 
-.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm vet clean help kido-agent-linux FORCE
+.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm vet clean help kido-agent-linux kido-agent-linux-amd64 FORCE
 
 all: build
 
@@ -134,6 +140,13 @@ $(OUT)/kido-agent-linux: $(AGENT_RS_SOURCES)
 	cd agent-rs && $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
 	cp agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent $@
 
+kido-agent-linux-amd64: $(OUT)/kido-agent-linux-amd64
+
+$(OUT)/kido-agent-linux-amd64: $(AGENT_RS_SOURCES)
+	@mkdir -p $(OUT)
+	cd agent-rs && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
+	cp agent-rs/target/x86_64-unknown-linux-musl/release/kido-agent $@
+
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.
 $(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
@@ -161,6 +174,11 @@ $(OUT)/kido-vk-worker: vmm-linux/vk-worker/kido-vk-worker.c vmm-linux/vk-worker/
 	$(MAKE) -C vmm-linux/vk-worker OUT="$(abspath $@)"
 endif
 endif
+else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
+$(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
+	@mkdir -p $(OUT)
+	cd vmm-linux && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
+	cp vmm-linux/target/x86_64-unknown-linux-musl/release/kido-vmm $@
 endif
 
 ifeq ($(TARGET_OS),darwin)
@@ -259,6 +277,8 @@ ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	else \
 	  echo "warning: $(OUT)/kido-vk-worker not built; standalone kido-vk-worker asset omitted" >&2; \
 	fi
+else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
+	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
 endif
 	install -m 0644 README.md $(DIST_ROOT)/share/doc/kido/README.md
 	install -m 0644 LICENSE $(DIST_ROOT)/share/doc/kido/LICENSE
@@ -299,6 +319,8 @@ ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	  if [ -f "$(OUT)/$$h" ]; then echo "install -m 0755 $(OUT)/$$h $(LIBEXECDIR)/$$h"; \
 	    install -m 0755 "$(OUT)/$$h" "$(LIBEXECDIR)/$$h"; fi; \
 	done
+else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
+	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
 endif
 	install -m 0644 README.md $(DOCDIR)/README.md
 	install -m 0644 LICENSE $(DOCDIR)/LICENSE

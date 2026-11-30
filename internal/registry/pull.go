@@ -148,15 +148,19 @@ func (c *client) resolve(ctx context.Context, ref string) (*manifest, string, er
 		var d *descriptor
 		for i := range idx.Manifests {
 			e := &idx.Manifests[i]
-			if e.MediaType == mediaTypeManifest && e.Platform != nil &&
-				(e.Platform.OS == "darwin" || e.Platform.OS == "linux") && e.Platform.Architecture == "arm64" &&
-				(e.ArtifactType == "" || e.ArtifactType == ArtifactType) {
+			if e.MediaType != mediaTypeManifest || e.Platform == nil ||
+				(e.ArtifactType != "" && e.ArtifactType != ArtifactType) {
+				continue
+			}
+			validDarwin := e.Platform.OS == "darwin" && e.Platform.Architecture == "arm64"
+			validLinux := e.Platform.OS == "linux" && (e.Platform.Architecture == "arm64" || e.Platform.Architecture == "amd64")
+			if validDarwin || validLinux {
 				d = e
 				break
 			}
 		}
 		if d == nil {
-			return nil, "", fmt.Errorf("%s: no darwin/arm64 or linux/arm64 kido image in the index", c.r.ref)
+			return nil, "", fmt.Errorf("%s: no darwin/arm64, linux/arm64, or linux/amd64 kido image in the index", c.r.ref)
 		}
 		if !digestRE.MatchString(d.Digest) || d.Size <= 0 || d.Size > maxManifestSize {
 			return nil, "", fmt.Errorf("%s: invalid manifest descriptor in the index", c.r.ref)
