@@ -44,9 +44,13 @@ sha256_of() {
 sum_for() { awk -v n="$2" '$2 == n || $2 == "*" n { print $1; exit }' "$1"; }
 
 verify_sums() {
+	command -v ssh-keygen >/dev/null 2>&1 ||
+		die "need ssh-keygen (openssh-client) to verify release signatures"
 	printf 'kido namespaces="release@kido.sh" %s\n' "$release_key" >"$tmp/allowed_signers"
-	ssh-keygen -Y verify -f "$tmp/allowed_signers" -I kido -n release@kido.sh -s "$1.sig" <"$1" >/dev/null 2>&1 ||
+	if ! err=$(ssh-keygen -Y verify -f "$tmp/allowed_signers" -I kido -n release@kido.sh -s "$1.sig" <"$1" 2>&1); then
+		[ -z "$err" ] || say "install.sh: ssh-keygen: $err"
 		die "$1 does not carry a valid kido release signature"
+	fi
 }
 
 download() {
