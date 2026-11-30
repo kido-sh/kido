@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kido-fork"
+version = "0.8.0"
+description = "Zero-dependency Python SDK for sub-10ms Kido microVM snapshots, CoW forks, and instant rollback"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Kido Authors"},
+]
+keywords = ["kido", "microvm", "sandbox", "kvm", "virtualization", "ai-agents", "cow-fork"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Emulators",
+]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["kido_fork*"]
