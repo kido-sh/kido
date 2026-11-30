@@ -23,6 +23,7 @@ from .client import (
     RollbackResult,
     _is_strict_int,
     decode_b64_strict,
+    parse_rollback_json,
     validate_argv,
     validate_byte_size,
     validate_disk_mode,
@@ -39,9 +40,11 @@ from .daemon import (
     MAX_RPC_BYTES,
     PREWARM_TIMEOUT_SEC,
     STATUS_TIMEOUT_SEC,
+    DaemonRollbackResult,
     DaemonStatus,
     ForkResult,
     build_fork_rpc,
+    build_rollback_rpc,
     daemon_socket_path,
     default_home,
 )
@@ -188,6 +191,41 @@ class AsyncDaemonClient:
         if not isinstance(fork_data, dict) or not fork_data.get("id"):
             raise KidoError("kido-d fork response missing container result")
         return ForkResult.from_wire(fork_data)
+
+    async def rollback(
+        self,
+        container: str,
+        snapshot: str,
+        *,
+        no_daemon: bool = False,
+        disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
+        isolation: str | None = None,
+        headless: bool = False,
+        display: bool = False,
+        display_capture: str | None = None,
+        timeout: float = DEF_TIMEOUT_SEC,
+    ) -> DaemonRollbackResult:
+        req = build_rollback_rpc(
+            container,
+            snapshot,
+            no_daemon=no_daemon,
+            disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
+            isolation=isolation,
+            headless=headless,
+            display=display,
+            display_capture=display_capture,
+        )
+        resp = await self._rpc(req, timeout=timeout)
+        rb_data = resp.get("rollback")
+        if not isinstance(rb_data, dict) or not rb_data.get("id"):
+            raise KidoError("kido-d rollback response missing result")
+        return DaemonRollbackResult.from_wire(rb_data)
 
 
 class AsyncKidoClient:
@@ -594,38 +632,76 @@ class AsyncKidoClient:
         snapshot: AsyncSnapshot | str,
         *,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
+        headless: bool = False,
         rm: bool = False,
         timeout: float | None = None,
     ) -> RollbackResult:
+        del rm  # atomic rollback inherits the container's existing auto-remove policy
         validate_ref("sandbox_id", sandbox_id)
         snap_name = snapshot.name if isinstance(snapshot, AsyncSnapshot) else snapshot
         validate_ref("snapshot", snap_name)
+        validate_disk_mode(disk_mode)
+        validate_byte_size("disk_ram_budget", disk_ram_budget)
+        validate_byte_size("disk_quota", disk_quota)
+        validate_isolation(isolation)
+
         t0 = time.monotonic()
-        replacement = await self.fork(
-            snap_name,
-            rm=rm,
-            disk_mode=disk_mode,
-            isolation=isolation,
-            timeout=timeout,
-        )
-        try:
-            await self.destroy(sandbox_id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
-        except BaseException:
+        if self.use_daemon:
             try:
-                await asyncio.shield(
-                    self.destroy(replacement.id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
+                rres = await self.daemon.rollback(
+                    sandbox_id,
+                    snap_name,
+                    disk_mode=disk_mode,
+                    disk_ram_budget=disk_ram_budget,
+                    disk_quota=disk_quota,
+                    hugepages=hugepages,
+                    isolation=isolation,
+                    headless=headless,
+                    timeout=self.default_timeout if timeout is None else timeout,
                 )
-            except KidoError:
+                validate_ref("sandbox_id", rres.id)
+                dur_ms = (
+                    rres.duration_ns / 1_000_000.0
+                    if rres.duration_ns > 0
+                    else (time.monotonic() - t0) * 1000.0
+                )
+                return RollbackResult(
+                    id=rres.id,
+                    previous_id=rres.previous_id or sandbox_id,
+                    name=rres.name or rres.id,
+                    snapshot=rres.snapshot or snap_name,
+                    duration_ms=dur_ms,
+                )
+            except DaemonUnavailableError:
                 pass
-            raise
-        dur_ms = (time.monotonic() - t0) * 1000.0
-        return RollbackResult(
-            id=replacement.id,
-            previous_id=sandbox_id,
-            name=replacement.name,
-            snapshot=snap_name,
-            duration_ms=dur_ms,
+
+        args = ["rollback", "--json"]
+        if not self.use_daemon:
+            args.append("--no-daemon")
+        if disk_mode:
+            args.extend(["--disk-mode", disk_mode])
+        if disk_ram_budget:
+            args.extend(["--disk-ram-budget", disk_ram_budget])
+        if disk_quota:
+            args.extend(["--disk-quota", disk_quota])
+        if hugepages:
+            args.append("--hugepages")
+        if isolation:
+            args.extend(["--isolation", isolation])
+        if headless:
+            args.append("--headless")
+        args.extend(["--", sandbox_id, snap_name])
+
+        _, stdout, _, dur_ms = await self._run_cli(args, timeout=timeout)
+        return parse_rollback_json(
+            stdout,
+            sandbox_id=sandbox_id,
+            snap_name=snap_name,
+            fallback_ms=dur_ms,
         )
 
     async def destroy(
@@ -840,7 +916,11 @@ class AsyncSandbox:
         snapshot: AsyncSnapshot | str,
         *,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
+        headless: bool = False,
         rm: bool = False,
         timeout: float | None = None,
     ) -> RollbackResult:
@@ -848,7 +928,11 @@ class AsyncSandbox:
             self.id,
             snapshot,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
+            headless=headless,
             rm=rm,
             timeout=timeout,
         )

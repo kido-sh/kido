@@ -10,6 +10,7 @@ import binascii
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import dataclasses
+import json
 import os
 import queue
 import re
@@ -202,6 +203,42 @@ class RollbackResult:
     name: str
     snapshot: str
     duration_ms: float
+
+
+def parse_rollback_json(
+    stdout: str,
+    *,
+    sandbox_id: str,
+    snap_name: str,
+    fallback_ms: float,
+) -> RollbackResult:
+    """Parse `kido rollback --json` stdout into a validated RollbackResult."""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise KidoError(f"invalid kido rollback JSON output: {exc}") from exc
+    if not isinstance(data, dict):
+        raise KidoError("invalid kido rollback JSON output: expected object")
+    new_id = str(data.get("id") or "")
+    if not new_id:
+        raise KidoError("kido rollback returned empty container ID")
+    validate_ref("sandbox_id", new_id)
+    prev_id = str(data.get("previous_id") or sandbox_id)
+    name = str(data.get("name") or new_id)
+    snapshot = str(data.get("snapshot") or snap_name)
+    raw_ms = data.get("duration_ms")
+    dur_ms = (
+        float(raw_ms)
+        if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms > 0
+        else fallback_ms
+    )
+    return RollbackResult(
+        id=new_id,
+        previous_id=prev_id,
+        name=name,
+        snapshot=snapshot,
+        duration_ms=dur_ms,
+    )
 
 
 class KidoClient:
@@ -654,37 +691,78 @@ class KidoClient:
         snapshot: Snapshot | str,
         *,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
+        headless: bool = False,
         rm: bool = False,
         timeout: float | None = None,
     ) -> RollbackResult:
-        """Rewind sandbox_id to snapshot by forking fresh state before removing old VM."""
+        """Atomically rewind sandbox_id to snapshot via kido-d RPC or kido rollback --json."""
+        del rm  # atomic rollback inherits the container's existing auto-remove policy
         validate_ref("sandbox_id", sandbox_id)
         snap_name = snapshot.name if isinstance(snapshot, Snapshot) else snapshot
         validate_ref("snapshot", snap_name)
+        validate_disk_mode(disk_mode)
+        validate_byte_size("disk_ram_budget", disk_ram_budget)
+        validate_byte_size("disk_quota", disk_quota)
+        validate_isolation(isolation)
+
         t0 = time.monotonic()
-        replacement = self.fork(
-            snap_name,
-            rm=rm,
-            disk_mode=disk_mode,
-            isolation=isolation,
-            timeout=timeout,
-        )
-        try:
-            self.destroy(sandbox_id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
-        except BaseException:
+        if self.use_daemon:
             try:
-                self.destroy(replacement.id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
-            except KidoError:
+                with self._borrow_daemon() as dc:
+                    rres = dc.rollback(
+                        sandbox_id,
+                        snap_name,
+                        disk_mode=disk_mode,
+                        disk_ram_budget=disk_ram_budget,
+                        disk_quota=disk_quota,
+                        hugepages=hugepages,
+                        isolation=isolation,
+                        headless=headless,
+                        timeout=self.default_timeout if timeout is None else timeout,
+                    )
+                validate_ref("sandbox_id", rres.id)
+                dur_ms = (
+                    rres.duration_ns / 1_000_000.0
+                    if rres.duration_ns > 0
+                    else (time.monotonic() - t0) * 1000.0
+                )
+                return RollbackResult(
+                    id=rres.id,
+                    previous_id=rres.previous_id or sandbox_id,
+                    name=rres.name or rres.id,
+                    snapshot=rres.snapshot or snap_name,
+                    duration_ms=dur_ms,
+                )
+            except DaemonUnavailableError:
                 pass
-            raise
-        dur_ms = (time.monotonic() - t0) * 1000.0
-        return RollbackResult(
-            id=replacement.id,
-            previous_id=sandbox_id,
-            name=replacement.name,
-            snapshot=snap_name,
-            duration_ms=dur_ms,
+
+        args = ["rollback", "--json"]
+        if not self.use_daemon:
+            args.append("--no-daemon")
+        if disk_mode:
+            args.extend(["--disk-mode", disk_mode])
+        if disk_ram_budget:
+            args.extend(["--disk-ram-budget", disk_ram_budget])
+        if disk_quota:
+            args.extend(["--disk-quota", disk_quota])
+        if hugepages:
+            args.append("--hugepages")
+        if isolation:
+            args.extend(["--isolation", isolation])
+        if headless:
+            args.append("--headless")
+        args.extend(["--", sandbox_id, snap_name])
+
+        _, stdout, _, dur_ms = self._run_cli(args, timeout=timeout)
+        return parse_rollback_json(
+            stdout,
+            sandbox_id=sandbox_id,
+            snap_name=snap_name,
+            fallback_ms=dur_ms,
         )
 
     def destroy(self, sandbox_id: str, *, force: bool = True, timeout: float | None = None) -> None:
@@ -892,16 +970,24 @@ class Sandbox:
         snapshot: Snapshot | str,
         *,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
+        headless: bool = False,
         rm: bool = False,
         timeout: float | None = None,
     ) -> RollbackResult:
-        """Rewind this sandbox in place to snapshot and update self.id."""
+        """Atomically rewind this sandbox in place to snapshot and update self.id."""
         res = self.client.rollback(
             self.id,
             snapshot,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
+            headless=headless,
             rm=rm,
             timeout=timeout,
         )

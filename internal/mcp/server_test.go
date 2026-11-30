@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -964,6 +965,95 @@ func TestRuntimeBackendUsesDirectDaemonFork(t *testing.T) {
 		t.Fatalf("unexpected ForkRPCRequest sent to kido-d: %+v", gotReq)
 	}
 
+	// Verify RuntimeBackend.Rollback routes via kido-d direct ROLLBACK RPC when daemon is live
+	// and falls back cleanly to rt.Rollback when NoDaemon is set or daemon is stopped.
+	_, rbErr := backend.Rollback(ctx, RollbackReq{
+		ID:       "missing-ctr",
+		Snapshot: "warm-snap",
+	})
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "missing-ctr") {
+		t.Fatalf("expected daemon rollback validation error for missing-ctr, got %v", rbErr)
+	}
+
 	daemon.Stop()
 	<-done
+
+	_, fbErr := backend.Rollback(ctx, RollbackReq{
+		ID:       "missing-ctr",
+		Snapshot: "warm-snap",
+	})
+	if fbErr == nil || !strings.Contains(fbErr.Error(), "missing-ctr") {
+		t.Fatalf("expected fallback rt.Rollback validation error for missing-ctr, got %v", fbErr)
+	}
+}
+
+func TestRuntimeBackendUsesDirectDaemonRollbackResult(t *testing.T) {
+	home := t.TempDir()
+	rt, err := runtime.New(home)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+
+	sockPath := runtime.SlotDaemonSocketPath(home)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var gotReq runtime.SlotClaimRPC
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		line, rerr := bufio.NewReader(conn).ReadBytes('\n')
+		if rerr != nil {
+			return
+		}
+		_ = json.Unmarshal(line, &gotReq)
+		resp := runtime.SlotClaimResponse{
+			OK:  true,
+			PID: 4242,
+			Rollback: &runtime.RollbackRPCResult{
+				ID:         "f00d12345678",
+				PreviousID: "dead12345678",
+				Name:       "agent-box",
+				Snapshot:   "warm-snap",
+				State:      "running",
+				Backend:    "kvm",
+				PID:        4242,
+				DurationNs: int64(29 * time.Millisecond),
+			},
+		}
+		b, _ := json.Marshal(resp)
+		_, _ = conn.Write(append(b, '\n'))
+	}()
+
+	backend := NewRuntimeBackend(rt)
+	res, err := backend.Rollback(context.Background(), RollbackReq{
+		ID:        "dead12345678",
+		Snapshot:  "warm-snap",
+		DiskMode:  "ephemeral",
+		Isolation: "strict",
+	})
+	if err != nil {
+		t.Fatalf("RuntimeBackend.Rollback via kido-d: %v", err)
+	}
+	<-done
+
+	if gotReq.Op != "rollback" || gotReq.Rollback == nil {
+		t.Fatalf("unexpected RPC request: %+v", gotReq)
+	}
+	if gotReq.Rollback.Container != "dead12345678" || gotReq.Rollback.Snapshot != "warm-snap" ||
+		gotReq.Rollback.DiskMode != "ephemeral" || gotReq.Rollback.Isolation != "strict" {
+		t.Fatalf("unexpected RollbackRPCRequest: %+v", gotReq.Rollback)
+	}
+	if res.ID != "f00d12345678" || res.PreviousID != "dead12345678" || res.Name != "agent-box" ||
+		res.Snapshot != "warm-snap" || res.State != "running" || res.DurationMS != 29 {
+		t.Fatalf("unexpected RollbackRes: %+v", res)
+	}
 }

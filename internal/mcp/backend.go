@@ -68,6 +68,7 @@ type ForkReq struct {
 type RollbackReq struct {
 	ID        string
 	Snapshot  string
+	NoDaemon  bool
 	DiskMode  string
 	Isolation string
 }
@@ -352,55 +353,52 @@ func (b *RuntimeBackend) Fork(ctx context.Context, req ForkReq) (*SandboxInfo, e
 	return info, nil
 }
 
-// Rollback rewinds an existing sandbox to a named snapshot by forking a fresh VM
-// first, and only stopping/removing the old sandbox after the replacement is live.
+// Rollback atomically rewinds an existing sandbox to a named snapshot via kido-d's
+// direct ROLLBACK RPC fast path, falling back to rt.Rollback under canonical locking.
 func (b *RuntimeBackend) Rollback(ctx context.Context, req RollbackReq) (*RollbackRes, error) {
 	start := time.Now()
-	oldInfo, err := b.rt.Get(req.ID)
-	if err != nil {
-		return nil, err
+	opts := runtime.RollbackOptions{
+		NoDaemon:  req.NoDaemon,
+		DiskMode:  req.DiskMode,
+		Isolation: req.Isolation,
 	}
-	if _, err := b.rt.GetSnapshot(req.Snapshot); err != nil {
-		return nil, err
-	}
-	diskMode := req.DiskMode
-	if diskMode == "" {
-		diskMode = oldInfo.DiskMode
-	}
-	isolation := req.Isolation
-	if isolation == "" {
-		isolation = oldInfo.Isolation
-	}
-
-	forked, err := b.Fork(ctx, ForkReq{
-		Source:    req.Snapshot,
-		RM:        oldInfo.AutoRemove,
-		DiskMode:  diskMode,
-		Isolation: isolation,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("rollback fork from %s: %w", req.Snapshot, err)
-	}
-
-	if err := b.rt.Remove(ctx, oldInfo.ID, true); err != nil {
-		_ = b.rt.Remove(context.Background(), forked.ID, true)
-		return nil, fmt.Errorf("rollback remove old sandbox %s: %w", oldInfo.ID, err)
-	}
-
-	finalName := forked.Name
-	if oldInfo.Name != "" && oldInfo.Name != oldInfo.ID && oldInfo.Name != forked.Name {
-		if rerr := b.rt.Rename(forked.ID, oldInfo.Name); rerr == nil {
-			finalName = oldInfo.Name
+	if !opts.NoDaemon {
+		if res, derr := runtime.TryDirectDaemonRollback(ctx, b.home, req.ID, req.Snapshot, opts); derr == nil {
+			durMS := time.Duration(res.DurationNs).Milliseconds()
+			if durMS <= 0 {
+				durMS = time.Since(start).Milliseconds()
+			}
+			return &RollbackRes{
+				ID:         res.ID,
+				PreviousID: res.PreviousID,
+				Name:       res.Name,
+				Snapshot:   res.Snapshot,
+				State:      res.State,
+				DurationMS: durMS,
+			}, nil
+		} else if !errors.Is(derr, runtime.ErrDaemonUnreachable) {
+			return nil, derr
 		}
 	}
 
+	out, err := b.rt.Rollback(ctx, req.ID, req.Snapshot, opts)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil || out.Container == nil {
+		return nil, errors.New("runtime rollback returned nil container")
+	}
+	durMS := out.Duration.Milliseconds()
+	if durMS <= 0 {
+		durMS = time.Since(start).Milliseconds()
+	}
 	return &RollbackRes{
-		ID:         forked.ID,
-		PreviousID: oldInfo.ID,
-		Name:       finalName,
-		Snapshot:   req.Snapshot,
-		State:      forked.State,
-		DurationMS: time.Since(start).Milliseconds(),
+		ID:         out.Container.ID,
+		PreviousID: out.PreviousID,
+		Name:       out.Container.Name,
+		Snapshot:   out.Snapshot,
+		State:      string(out.Container.State),
+		DurationMS: durMS,
 	}, nil
 }
 

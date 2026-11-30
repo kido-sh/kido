@@ -194,6 +194,27 @@ class MockKidoDaemon:
                     "forkDurationNs": 4_200_000,
                 },
             }
+        if op == "rollback":
+            rb = req.get("rollback") or {}
+            with self._lock:
+                self._fork_seq += 1
+                seq = self._fork_seq
+            cid = f"drb{seq:09d}"
+            return {
+                "ok": True,
+                "pid": 11000 + seq,
+                "rollback": {
+                    "id": cid,
+                    "previousId": rb.get("container") or "",
+                    "name": "preserved-name",
+                    "snapshot": rb.get("snapshot") or "",
+                    "state": "running",
+                    "backend": "kvm",
+                    "pid": 11000 + seq,
+                    "agentPort": 21000 + seq,
+                    "durationNs": 28_500_000,
+                },
+            }
         return {"ok": False, "error": f"unknown op {op!r}"}
 
     def close(self) -> None:
@@ -238,6 +259,28 @@ if cmd == "snapshot":
 
 if cmd == "fork":
     print(next_id("cfk"))
+    sys.exit(0)
+
+if cmd == "rollback":
+    idx = args.index("--")
+    prev_id = args[idx + 1]
+    snap_name = args[idx + 2]
+    new_id = next_id("crb")
+    if "--json" in args:
+        print(
+            json.dumps(
+                {
+                    "id": new_id,
+                    "previous_id": prev_id,
+                    "name": "cli-preserved",
+                    "snapshot": snap_name,
+                    "state": "running",
+                    "duration_ms": 34.5,
+                }
+            )
+        )
+    else:
+        print(new_id)
     sys.exit(0)
 
 if cmd == "rm":
@@ -331,6 +374,22 @@ class TestDaemonProtocolParity(unittest.TestCase):
             self.assertEqual(fres.id, "dfk000000001")
             self.assertEqual(fres.name, "branch-a")
 
+            rb = dc.rollback(
+                "run000000001",
+                "warm-state",
+                disk_mode="ephemeral",
+                disk_ram_budget="64M",
+                disk_quota="512M",
+                hugepages=True,
+                isolation="strict",
+                headless=True,
+            )
+            self.assertEqual(rb.id, "drb000000002")
+            self.assertEqual(rb.previous_id, "run000000001")
+            self.assertEqual(rb.name, "preserved-name")
+            self.assertEqual(rb.snapshot, "warm-state")
+            self.assertEqual(rb.duration_ns, 28_500_000)
+
         self.assertEqual(daemon.connections, 1)
         fork_wire = daemon.requests[2]
         self.assertEqual(fork_wire["op"], "fork")
@@ -341,6 +400,21 @@ class TestDaemonProtocolParity(unittest.TestCase):
                 "name": "branch-a",
                 "network": "none",
                 "autoRemove": True,
+                "diskMode": "ephemeral",
+                "diskRamBudget": "64M",
+                "diskQuota": "512M",
+                "hugepages": True,
+                "isolation": "strict",
+                "headless": True,
+            },
+        )
+        rb_wire = daemon.requests[3]
+        self.assertEqual(rb_wire["op"], "rollback")
+        self.assertEqual(
+            rb_wire["rollback"],
+            {
+                "container": "run000000001",
+                "snapshot": "warm-state",
                 "diskMode": "ephemeral",
                 "diskRamBudget": "64M",
                 "diskQuota": "512M",
@@ -428,16 +502,21 @@ class TestSyncSDK(unittest.TestCase):
                     self.assertTrue(all(b.id.startswith("dfk") for b in branches))
             self.assertLessEqual(len(client._live_daemons), 4)
 
-            rb = base.rollback(snap)
+            rb = base.rollback(snap, disk_mode="ephemeral", isolation="strict")
             self.assertEqual(rb.previous_id, orig_id)
+            self.assertEqual(rb.name, "preserved-name")
+            self.assertTrue(rb.id.startswith("drb"))
+            self.assertAlmostEqual(rb.duration_ms, 28.5, places=1)
             self.assertEqual(base.id, rb.id)
+            self.assertEqual(base.name, "preserved-name")
             rewound_id = base.id
 
         calls = read_cli_calls(self.home)
-        self.assertFalse(any(c[0] == "fork" for c in calls))
+        self.assertFalse(any(c[0] in ("fork", "rollback") for c in calls))
         rm_targets = [c[-1] for c in calls if c[0] == "rm"]
-        self.assertIn(orig_id, rm_targets)
+        self.assertNotIn(orig_id, rm_targets)
         self.assertIn(rewound_id, rm_targets)
+        self.assertTrue(any(r.get("op") == "rollback" for r in daemon.requests))
 
     def test_partial_fork_error_exposes_batch_without_leaks(self) -> None:
         # atomic=False raises PartialForkError with usable ForkBatch.
@@ -475,7 +554,18 @@ class TestSyncSDK(unittest.TestCase):
             # Corrupt base64 wraps into KidoError instead of raw binascii.Error.
             with self.assertRaises(KidoError):
                 child.read_file("/tmp/corrupt-b64")
+            rb = sb.rollback("warm-snap", disk_mode="ephemeral", disk_quota="256M")
+            self.assertTrue(rb.id.startswith("crb"))
+            self.assertEqual(rb.name, "cli-preserved")
+            self.assertAlmostEqual(rb.duration_ms, 34.5, places=1)
             child.destroy()
+
+        calls = read_cli_calls(self.home)
+        rb_calls = [c for c in calls if c[0] == "rollback"]
+        self.assertEqual(len(rb_calls), 1)
+        self.assertIn("--json", rb_calls[0])
+        self.assertIn("--disk-mode", rb_calls[0])
+        self.assertIn("--disk-quota", rb_calls[0])
 
     def test_validation_rejects_trailing_newlines_bools_and_bad_sizes(self) -> None:
         client = KidoClient(kido_bin=self.fake_bin, home=self.home, use_daemon=False)
@@ -525,8 +615,20 @@ class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(r.ok for r in results))
             rb = await base.rollback(snap)
             self.assertEqual(rb.previous_id, orig_id)
+            self.assertEqual(rb.name, "preserved-name")
+            self.assertTrue(rb.id.startswith("drb"))
             self.assertEqual(base.id, rb.id)
             await snap.remove()
+
+        # Verify async CLI rollback fallback when daemon socket is absent.
+        cli_only = AsyncKidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=os.path.join(self.tmp, "missing-async.sock"),
+        )
+        rb_cli = await cli_only.rollback("run000000001", "warm-async", disk_mode="ephemeral")
+        self.assertTrue(rb_cli.id.startswith("crb"))
+        self.assertEqual(rb_cli.name, "cli-preserved")
 
     async def test_async_cancel_kills_subprocess_and_reaps_atomic_forks(self) -> None:
         # Cancelling an async CLI subprocess kills and reaps the OS child process.

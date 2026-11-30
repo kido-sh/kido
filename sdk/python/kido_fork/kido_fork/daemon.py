@@ -142,6 +142,35 @@ class ForkResult:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class DaemonRollbackResult:
+    """Restored sandbox metadata returned by a direct kido-d ROLLBACK RPC."""
+
+    id: str
+    previous_id: str
+    name: str
+    snapshot: str
+    state: str
+    backend: str = ""
+    pid: int = 0
+    agent_port: int = 0
+    duration_ns: int = 0
+
+    @classmethod
+    def from_wire(cls, data: dict[str, Any]) -> DaemonRollbackResult:
+        return cls(
+            id=str(data["id"]),
+            previous_id=str(data.get("previousId", "")),
+            name=str(data.get("name", "")),
+            snapshot=str(data.get("snapshot", "")),
+            state=str(data.get("state", "running")),
+            backend=str(data.get("backend", "")),
+            pid=int(data.get("pid", 0)),
+            agent_port=int(data.get("agentPort", 0)),
+            duration_ns=int(data.get("durationNs", 0)),
+        )
+
+
 def build_fork_rpc(
     source: str,
     *,
@@ -185,6 +214,43 @@ def build_fork_rpc(
     if display_capture:
         fork_obj["displayCapture"] = display_capture
     return {"op": "fork", "fork": fork_obj}
+
+
+def build_rollback_rpc(
+    container: str,
+    snapshot: str,
+    *,
+    no_daemon: bool = False,
+    disk_mode: str | None = None,
+    disk_ram_budget: str | None = None,
+    disk_quota: str | None = None,
+    hugepages: bool = False,
+    isolation: str | None = None,
+    headless: bool = False,
+    display: bool = False,
+    display_capture: str | None = None,
+) -> dict[str, Any]:
+    """Build a SlotClaimRPC rollback JSON object matching internal/runtime/slotpool.go."""
+    rb_obj: dict[str, Any] = {"container": container, "snapshot": snapshot}
+    if no_daemon:
+        rb_obj["noDaemon"] = True
+    if disk_mode:
+        rb_obj["diskMode"] = disk_mode
+    if disk_ram_budget:
+        rb_obj["diskRamBudget"] = disk_ram_budget
+    if disk_quota:
+        rb_obj["diskQuota"] = disk_quota
+    if hugepages:
+        rb_obj["hugepages"] = True
+    if isolation:
+        rb_obj["isolation"] = isolation
+    if headless:
+        rb_obj["headless"] = True
+    if display:
+        rb_obj["display"] = True
+    if display_capture:
+        rb_obj["displayCapture"] = display_capture
+    return {"op": "rollback", "rollback": rb_obj}
 
 
 class DaemonClient:
@@ -415,3 +481,39 @@ class DaemonClient:
         if not isinstance(fork_data, dict) or not fork_data.get("id"):
             raise KidoError("kido-d fork response missing container result")
         return ForkResult.from_wire(fork_data)
+
+    def rollback(
+        self,
+        container: str,
+        snapshot: str,
+        *,
+        no_daemon: bool = False,
+        disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
+        isolation: str | None = None,
+        headless: bool = False,
+        display: bool = False,
+        display_capture: str | None = None,
+        timeout: float = DEF_TIMEOUT_SEC,
+    ) -> DaemonRollbackResult:
+        """Issue an atomic direct ROLLBACK RPC over the persistent kido-d socket."""
+        req = build_rollback_rpc(
+            container,
+            snapshot,
+            no_daemon=no_daemon,
+            disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
+            isolation=isolation,
+            headless=headless,
+            display=display,
+            display_capture=display_capture,
+        )
+        resp = self._round_trip(req, timeout=timeout, idempotent=False)
+        rb_data = resp.get("rollback")
+        if not isinstance(rb_data, dict) or not rb_data.get("id"):
+            raise KidoError("kido-d rollback response missing result")
+        return DaemonRollbackResult.from_wire(rb_data)
