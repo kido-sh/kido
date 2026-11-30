@@ -29,6 +29,7 @@ const (
 	cowSectorSize      = 512
 	cowHeaderSize      = 32
 	cow2HeaderSize     = 72
+	cow2MaxDiskBytes   = 1 << 40
 	cowChunkBlks       = 64
 	cowMaxChainDepth   = 8
 
@@ -133,7 +134,7 @@ func cowLayout(diskSize int64) (numBlocks, bitmapBytes, dataOffset int64, err er
 }
 
 func cow2Layout(diskSize int64) (numBlocks, stateBytes, dataOffset int64, err error) {
-	if diskSize < cowSectorSize || diskSize%cowSectorSize != 0 {
+	if diskSize < cowSectorSize || diskSize%cowSectorSize != 0 || diskSize > cow2MaxDiskBytes {
 		return 0, 0, 0, fmt.Errorf("invalid KIDOCOW2 disk size %d", diskSize)
 	}
 	numBlocks = (diskSize-1)/cowBlockSize + 1
@@ -151,9 +152,16 @@ func cow2Layout(diskSize int64) (numBlocks, stateBytes, dataOffset int64, err er
 
 func sha256RegularFile(f *os.File, fileSize int64) ([32]byte, error) {
 	var zero [32]byte
+	if fileSize < 0 {
+		return zero, fmt.Errorf("invalid file size %d", fileSize)
+	}
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(f, 0, fileSize)); err != nil {
+	n, err := io.Copy(h, io.NewSectionReader(f, 0, fileSize))
+	if err != nil {
 		return zero, err
+	}
+	if n != fileSize {
+		return zero, io.ErrUnexpectedEOF
 	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
@@ -322,6 +330,9 @@ func cow2BlockState(table []byte, block int64) byte {
 }
 
 type cow2Meta struct {
+	fileSize     int64
+	inode        inodeKey
+	hasInode     bool
 	diskSize     int64
 	numBlocks    int64
 	dataOffset   int64
@@ -355,14 +366,14 @@ func readCow2Meta(f *os.File, parentSize int64) (*cow2Meta, error) {
 	if bs := binary.LittleEndian.Uint32(hdr[12:16]); bs != cowBlockSize {
 		return nil, fmt.Errorf("unsupported KIDOCOW2 block size %d", bs)
 	}
-	flags := binary.LittleEndian.Uint32(hdr[64:68])
-	if (flags &^ uint32(cow2FlagsMask)) != 0 {
-		return nil, fmt.Errorf("unsupported KIDOCOW2 flags %#x", flags)
-	}
 	wantCRC := binary.LittleEndian.Uint32(hdr[68:72])
 	gotCRC := crc32.Checksum(hdr[0:68], castagnoliTable)
 	if gotCRC != wantCRC {
 		return nil, fmt.Errorf("KIDOCOW2 header CRC mismatch (got %#08x, want %#08x)", gotCRC, wantCRC)
+	}
+	flags := binary.LittleEndian.Uint32(hdr[64:68])
+	if (flags &^ uint32(cow2FlagsMask)) != 0 {
+		return nil, fmt.Errorf("unsupported KIDOCOW2 flags %#x", flags)
 	}
 	rawSize := binary.LittleEndian.Uint64(hdr[16:24])
 	rawOff := binary.LittleEndian.Uint64(hdr[24:32])
@@ -397,7 +408,11 @@ func readCow2Meta(f *os.File, parentSize int64) (*cow2Meta, error) {
 	if err := validateCow2StateTable(stateTable, numBlocks); err != nil {
 		return nil, err
 	}
+	ino, hasIno := statInodeKey(st)
 	return &cow2Meta{
+		fileSize:     st.Size(),
+		inode:        ino,
+		hasInode:     hasIno,
 		diskSize:     diskSize,
 		numBlocks:    numBlocks,
 		dataOffset:   dataOffset,
@@ -446,11 +461,11 @@ func cow2SparseDigest(f *os.File, meta *cow2Meta) ([32]byte, error) {
 	return out, nil
 }
 
-func cow2LayerDigest(f *os.File, meta *cow2Meta, fileSize int64) ([32]byte, error) {
+func cow2LayerDigest(f *os.File, meta *cow2Meta) ([32]byte, error) {
 	if (meta.flags & cow2FlagSparseHash) != 0 {
 		return cow2SparseDigest(f, meta)
 	}
-	return sha256RegularFile(f, fileSize)
+	return sha256RegularFile(f, meta.fileSize)
 }
 
 func cow2LayerDigestFile(path string) ([32]byte, error) {
@@ -460,15 +475,11 @@ func cow2LayerDigestFile(path string) ([32]byte, error) {
 		return zero, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return zero, err
-	}
 	meta, err := readCow2Meta(f, 0)
 	if err != nil {
 		return zero, err
 	}
-	return cow2LayerDigest(f, meta, st.Size())
+	return cow2LayerDigest(f, meta)
 }
 
 func readCowMeta(f *os.File, baseSize int64) (diskSize, numBlocks, dataOffset int64, bitmap []byte, err error) {
@@ -692,29 +703,24 @@ func flattenCow2Chain(basePath string, layerPaths []string, dstPath string) erro
 		if err != nil {
 			return err
 		}
-		st, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return err
-		}
-		if k, ok := statInodeKey(st); ok {
-			if seenInodes[k] {
-				f.Close()
-				return fmt.Errorf("circular KIDOCOW2 backing chain at %s", lp)
-			}
-			seenInodes[k] = true
-		}
 		meta, err := readCow2Meta(f, parentSize)
 		if err != nil {
 			f.Close()
 			return err
+		}
+		if meta.hasInode {
+			if seenInodes[meta.inode] {
+				f.Close()
+				return fmt.Errorf("circular KIDOCOW2 backing chain at %s", lp)
+			}
+			seenInodes[meta.inode] = true
 		}
 		if meta.parentSHA256 != expectedParentSHA {
 			f.Close()
 			return fmt.Errorf("KIDOCOW2 layer %s parent SHA-256 mismatch (got %s, want %s)",
 				lp, hex.EncodeToString(meta.parentSHA256[:]), hex.EncodeToString(expectedParentSHA[:]))
 		}
-		layerSHA, err := cow2LayerDigest(f, meta, st.Size())
+		layerSHA, err := cow2LayerDigest(f, meta)
 		if err != nil {
 			f.Close()
 			return err

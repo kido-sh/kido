@@ -1453,7 +1453,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 			}
 		}
 	} else {
-		if err := forkDiskFromSnapshot(snap, snapDir, dstDir); err != nil {
+		if err := forkDiskFromSnapshot(snap, snapDir, dstDir, info.Isolation); err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("clone root disk: %w", err)
 		}

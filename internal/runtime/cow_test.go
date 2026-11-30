@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -389,11 +391,60 @@ func TestCow2SparseHashGoldenParityAndLegacyMixedChain(t *testing.T) {
 		t.Fatalf("golden sparse digest = %s, want %s", gotHex, wantGoldenHex)
 	}
 
-	// Unknown flag bit rejected.
 	badFlag := filepath.Join(dir, "badflag.cow")
 	if err := createCow2OverlayWithFlags(badFlag, 8192, parentSHA, 0x2); err == nil {
 		t.Fatal("expected createCow2OverlayWithFlags(0x2) to fail")
 	}
+
+	// Crafted on-disk flags=0x2 with valid CRC32C must be rejected by readCow2Meta.
+	craftedFlag := filepath.Join(dir, "crafted-flag.cow")
+	if err := createCow2Overlay(craftedFlag, 8192, parentSHA); err != nil {
+		t.Fatal(err)
+	}
+	cf, err := os.OpenFile(craftedFlag, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chdr [cow2HeaderSize]byte
+	if _, err := cf.ReadAt(chdr[:], 0); err != nil {
+		cf.Close()
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint32(chdr[64:68], 0x2)
+	binary.LittleEndian.PutUint32(chdr[68:72], crc32.Checksum(chdr[0:68], castagnoliTable))
+	if _, err := cf.WriteAt(chdr[:], 0); err != nil {
+		cf.Close()
+		t.Fatal(err)
+	}
+	if _, err := readCow2Meta(cf, 8192); err == nil {
+		cf.Close()
+		t.Fatal("expected readCow2Meta to reject unknown flags 0x2 with valid CRC")
+	}
+	cf.Close()
+
+	// cow2Layout rejects diskSize > 1 TiB parity cap with Rust MAX_COW_DISK_BYTES.
+	if _, _, _, err := cow2Layout(cow2MaxDiskBytes + cowSectorSize); err == nil {
+		t.Fatal("expected cow2Layout to reject disk size > 1 TiB")
+	}
+
+	// sha256RegularFile fails closed on negative size or concurrent truncation (short read).
+	shortFile := filepath.Join(dir, "short.bin")
+	if err := os.WriteFile(shortFile, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := os.Open(shortFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sha256RegularFile(sf, -1); err == nil {
+		sf.Close()
+		t.Fatal("expected sha256RegularFile(-1) to fail")
+	}
+	if _, err := sha256RegularFile(sf, 100); !errors.Is(err, io.ErrUnexpectedEOF) {
+		sf.Close()
+		t.Fatalf("sha256RegularFile(short) err = %v, want io.ErrUnexpectedEOF", err)
+	}
+	sf.Close()
 
 	// 2. Mixed chain: raw base -> legacy flags=0 layer -> sparse flags=1 layer flattens cleanly.
 	const diskSize = 4 * cowBlockSize

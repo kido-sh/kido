@@ -118,8 +118,9 @@ func sha256FileSparse(f *os.File, size int64) ([32]byte, error) {
 
 // sha256FileCached shares the (dev, ino, size, mtime_sec, mtime_nsec) sidecar
 // cache in $KIDO_HOME/cache/sha256 with kido-vmm so persistent CoW boots and
-// forks do not repeatedly hash multi-GiB sparse base disks.
-func sha256FileCached(path string) ([32]byte, error) {
+// forks do not repeatedly hash multi-GiB sparse base disks. When useCache is
+// false (--isolation=strict), it never reads or writes the shared host cache.
+func sha256FileCached(path string, useCache bool) ([32]byte, error) {
 	var zero [32]byte
 	f, err := openNoFollowReadOnly(path)
 	if err != nil {
@@ -132,6 +133,9 @@ func sha256FileCached(path string) ([32]byte, error) {
 	}
 	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 		return zero, fmt.Errorf("%s is not a regular file", path)
+	}
+	if !useCache {
+		return sha256FileSparse(f, st.Size)
 	}
 	dev := uint64(st.Dev)
 	ino := uint64(st.Ino)
@@ -160,7 +164,12 @@ func sha256FileCached(path string) ([32]byte, error) {
 	if err != nil {
 		return zero, err
 	}
-	if os.MkdirAll(cacheDir, 0o700) == nil {
+	var stAfter unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &stAfter) == nil &&
+		stAfter.Size == size &&
+		int64(stAfter.Mtim.Sec) == mtimeSec &&
+		int64(stAfter.Mtim.Nsec) == mtimeNsec &&
+		os.MkdirAll(cacheDir, 0o700) == nil {
 		seq := shaCacheSeq.Add(1)
 		tmp := filepath.Join(cacheDir, fmt.Sprintf(".tmp-%016x-%016x-%d-%d", dev, ino, os.Getpid(), seq))
 		if fd, oerr := unix.Open(tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600); oerr == nil {
@@ -347,7 +356,7 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 			return r.vzPrepareDisk(info, backing)
 		}
 		diskSize := (bst.Size() / cowSectorSize) * cowSectorSize
-		baseSHA, herr := sha256FileCached(basePath)
+		baseSHA, herr := sha256FileCached(basePath, info.Isolation != IsolationStrict)
 		if herr != nil {
 			cleanup()
 			return nil, herr

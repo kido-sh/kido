@@ -36,7 +36,7 @@ func hardlinkOrClone(src, dst string) error {
 	return err
 }
 
-func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
+func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, isolation string) error {
 	if snap.DiskFormat == "cow" {
 		baseSrc := filepath.Join(snapDir, "base.img")
 		cowSrc := filepath.Join(snapDir, "disk.cow")
@@ -70,7 +70,7 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
 		st, serr := os.Lstat(basePath)
 		if serr == nil && st.Mode().IsRegular() && st.Size() >= cowSectorSize {
 			diskSize := (st.Size() / cowSectorSize) * cowSectorSize
-			if baseSHA, herr := sha256FileCached(basePath); herr == nil {
+			if baseSHA, herr := sha256FileCached(basePath, isolation != IsolationStrict); herr == nil {
 				if cerr := createCow2Overlay(filepath.Join(dstDir, "disk.cow"), diskSize, baseSHA); cerr == nil {
 					return nil
 				}

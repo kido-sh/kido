@@ -24,7 +24,7 @@ func hardlinkOrClone(src, dst string) error {
 	return cloneFile(src, dst)
 }
 
-func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
+func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, _ string) error {
 	if snap.DiskFormat == "cow" {
 		baseSrc := filepath.Join(snapDir, "base.img")
 		cowSrc := filepath.Join(snapDir, "disk.cow")

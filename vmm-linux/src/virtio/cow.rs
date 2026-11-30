@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::FromRawFd;
@@ -530,7 +530,7 @@ fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Sha256CacheKey {
     dev: u64,
     ino: u64,
@@ -543,9 +543,12 @@ fn sha256_cache_read_tag(dir: &Path, tag: &str, key: Sha256CacheKey) -> Option<[
     let path = dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino));
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut raw = [0u8; 256];
     let n = f.read_at(&mut raw, 0).ok()?;
     let text = std::str::from_utf8(&raw[..n]).ok()?.trim();
@@ -570,7 +573,7 @@ fn sha256_cache_read_tag(dir: &Path, tag: &str, key: Sha256CacheKey) -> Option<[
 }
 
 fn sha256_cache_write_tag(dir: &Path, tag: &str, key: Sha256CacheKey, digest: &[u8; 32]) {
-    if std::fs::create_dir_all(dir).is_err() {
+    if DirBuilder::new().recursive(true).mode(0o700).create(dir).is_err() {
         return;
     }
     let final_path = dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino));
@@ -634,7 +637,9 @@ pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], Stri
     }
     let digest = sha256_file(file)?;
     if let Some(ref dir) = cache_dir {
-        sha256_cache_write_tag(dir, "v1", key, &digest);
+        if sha256_cache_key(file).ok() == Some(key) {
+            sha256_cache_write_tag(dir, "v1", key, &digest);
+        }
     }
     Ok(digest)
 }
@@ -705,7 +710,9 @@ fn cow2_layer_digest(
     }
     let digest = cow2_sparse_digest(file, raw_hdr, hdr.disk_bytes, hdr.data_offset, state_table)?;
     if let Some(ref dir) = cache_dir {
-        sha256_cache_write_tag(dir, "v2", key, &digest);
+        if sha256_cache_key(file).ok() == Some(key) {
+            sha256_cache_write_tag(dir, "v2", key, &digest);
+        }
     }
     Ok(digest)
 }
@@ -1564,6 +1571,7 @@ fn set_block_state_raw(table: &mut [u8], block: u64, state: BlockState) -> bool 
 /// One immutable read-only KIDOCOW2 layer inside a backing chain.
 struct RoCow2Layer {
     file: File,
+    open_key: Sha256CacheKey,
     raw_hdr: [u8; COW2_HEADER_SIZE as usize],
     hdr: Cow2Header,
     data_offset: u64,
@@ -1582,10 +1590,8 @@ impl RoCow2Layer {
         use_cache: bool,
     ) -> Result<OpenedRoLayer, String> {
         let (file, file_len) = open_regular_nofollow(path, false, false, "KIDOCOW2 layer")?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("stat KIDOCOW2 layer '{}': {e}", path.display()))?;
-        let dev_ino = (meta.dev(), meta.ino());
+        let open_key = sha256_cache_key(&file)?;
+        let dev_ino = (open_key.dev, open_key.ino);
         if file_len < COW2_HEADER_SIZE {
             return Err(format!(
                 "KIDOCOW2 layer '{}' too small ({file_len} bytes)",
@@ -1624,20 +1630,29 @@ impl RoCow2Layer {
             .map_err(|e| format!("read KIDOCOW2 state table '{}': {e}", path.display()))?;
         validate_state_table(&state_table, num_blocks)?;
 
+        if sha256_cache_key(&file)? != open_key {
+            return Err(format!(
+                "KIDOCOW2 backing layer '{}' was modified during open",
+                path.display()
+            ));
+        }
+
         let self_sha256 = if compute_digest {
-            Some(cow2_layer_digest(
-                &file,
-                &raw_hdr,
-                &hdr,
-                &state_table,
-                use_cache,
-            )?)
+            let d = cow2_layer_digest(&file, &raw_hdr, &hdr, &state_table, use_cache)?;
+            if sha256_cache_key(&file)? != open_key {
+                return Err(format!(
+                    "KIDOCOW2 backing layer '{}' was modified during open",
+                    path.display()
+                ));
+            }
+            Some(d)
         } else {
             None
         };
         Ok((
             Self {
                 file,
+                open_key,
                 raw_hdr,
                 hdr: hdr.clone(),
                 data_offset: hdr.data_offset,
@@ -1651,9 +1666,12 @@ impl RoCow2Layer {
         ))
     }
 
-    fn digest(&mut self, use_cache: bool) -> Result<[u8; 32], String> {
+    fn compute_digest(&self, use_cache: bool) -> Result<[u8; 32], String> {
         if let Some(sha) = self.cached_sha256 {
             return Ok(sha);
+        }
+        if sha256_cache_key(&self.file)? != self.open_key {
+            return Err("KIDOCOW2 backing layer was modified after open".to_string());
         }
         let sha = cow2_layer_digest(
             &self.file,
@@ -1662,7 +1680,9 @@ impl RoCow2Layer {
             &self.state_table,
             use_cache,
         )?;
-        self.cached_sha256 = Some(sha);
+        if sha256_cache_key(&self.file)? != self.open_key {
+            return Err("KIDOCOW2 backing layer was modified after open".to_string());
+        }
         Ok(sha)
     }
 
@@ -1951,11 +1971,15 @@ impl BackingChain {
         if let Some(sha) = self.top_sha256 {
             return Ok(sha);
         }
-        let sha = if let Some(top) = self.ro_layers.first_mut() {
-            let d = top.digest(self.use_cache)?;
-            if d == top.hdr.parent_sha256 {
-                return Err("circular KIDOCOW2 self-reference in top layer".to_string());
+        let sha = if let Some(top) = self.ro_layers.first() {
+            let d = top.compute_digest(self.use_cache)?;
+            if d == top.hdr.parent_sha256
+                || self.base.sha256 == Some(d)
+                || self.ro_layers[1..].iter().any(|l| l.cached_sha256 == Some(d))
+            {
+                return Err("circular KIDOCOW2 backing chain detected in top layer".to_string());
             }
+            self.ro_layers[0].cached_sha256 = Some(d);
             d
         } else {
             self.base.sha256()?
@@ -3550,5 +3574,105 @@ mod tests {
         ] {
             let _ = std::fs::remove_file(&p);
         }
+    }
+
+    #[test]
+    fn cow2_hardening_post_open_mutation_strict_cache_and_v1_v2_isolation() {
+        let base_path = unique_tmp("h-base.img");
+        let layer_path = unique_tmp("h-layer.cow");
+        let strict_path = unique_tmp("h-strict.cow");
+        let store = unique_tmp("h-store");
+        std::fs::create_dir_all(&store).unwrap();
+
+        let disk_size = 16 * 1024u64;
+        let base_data = vec![0x33u8; disk_size as usize];
+        std::fs::write(&base_path, &base_data).unwrap();
+        let base_sha = Sha256::digest(&base_data);
+
+        // 1. Lazy RoCow2Layer::compute_digest fails closed if layer is mutated after open,
+        // and does not poison v2 cache.
+        create_cow2_overlay(&layer_path, disk_size, base_sha).unwrap();
+        let mut lazy_chain = BackingChain::open_explicit(
+            &base_path,
+            std::slice::from_ref(&layer_path),
+            IsolationProfile::Standard,
+            0,
+        )
+        .unwrap();
+        let cache_dir = sha256_cache_dir().unwrap();
+        {
+            let f = OpenOptions::new().read(true).write(true).open(&layer_path).unwrap();
+            let cur_len = f.metadata().unwrap().len();
+            f.set_len(cur_len + 4096).unwrap();
+        }
+        let mutated_key = sha256_cache_key(&File::open(&layer_path).unwrap()).unwrap();
+        let mutated_v2 = cache_dir.join(format!(
+            "v2-{:016x}-{:016x}.sha256",
+            mutated_key.dev, mutated_key.ino
+        ));
+        let _ = std::fs::remove_file(&mutated_v2);
+        let err = lazy_chain
+            .top_sha256()
+            .expect_err("mutated RO layer must fail closed");
+        assert!(err.contains("modified after open"), "unexpected err: {err}");
+        assert!(
+            !mutated_v2.exists(),
+            "failed lazy digest must not write v2 cache"
+        );
+
+        // 2. Strict isolation ignores poisoned v2 cache and never writes cache entries;
+        // v1 and v2 cache entries for the same (dev, ino) never collide.
+        create_cow2_overlay(&strict_path, disk_size, base_sha).unwrap();
+        let strict_f = File::open(&strict_path).unwrap();
+        let skey = sha256_cache_key(&strict_f).unwrap();
+        let v1_path = cache_dir.join(format!("v1-{:016x}-{:016x}.sha256", skey.dev, skey.ino));
+        let v2_path = cache_dir.join(format!("v2-{:016x}-{:016x}.sha256", skey.dev, skey.ino));
+        let _ = std::fs::remove_file(&v1_path);
+        let _ = std::fs::remove_file(&v2_path);
+
+        let real_sparse = RoCow2Layer::open_checked(&strict_path, Some(disk_size), true, false)
+            .unwrap()
+            .3
+            .unwrap();
+        assert!(
+            !v2_path.exists(),
+            "use_cache=false must not create v2 cache file"
+        );
+
+        let poisoned = [0xFFu8; 32];
+        sha256_cache_write_tag(&cache_dir, "v2", skey, &poisoned);
+        let strict_got = RoCow2Layer::open_checked(&strict_path, Some(disk_size), true, false)
+            .unwrap()
+            .3
+            .unwrap();
+        assert_eq!(strict_got, real_sparse);
+
+        let full_digest = sha256_file(&strict_f).unwrap();
+        assert_ne!(full_digest, real_sparse);
+        sha256_cache_write_tag(&cache_dir, "v1", skey, &full_digest);
+        sha256_cache_write_tag(&cache_dir, "v2", skey, &real_sparse);
+        assert_eq!(sha256_cache_read_tag(&cache_dir, "v1", skey), Some(full_digest));
+        assert_eq!(sha256_cache_read_tag(&cache_dir, "v2", skey), Some(real_sparse));
+
+        // 3. Cow2Disk::open_from_store with flags=1 does not write a v2 cache file for active overlay.
+        let store_base = store.join(format!("{}.img", sha256_hex(&base_sha)));
+        std::fs::write(&store_base, &base_data).unwrap();
+        let active_path = unique_tmp("h-active.cow");
+        create_cow2_overlay(&active_path, disk_size, base_sha).unwrap();
+        let akey = sha256_cache_key(&File::open(&active_path).unwrap()).unwrap();
+        let active_v2 = cache_dir.join(format!("v2-{:016x}-{:016x}.sha256", akey.dev, akey.ino));
+        let _ = std::fs::remove_file(&active_v2);
+        let cow = Cow2Disk::open_from_store(&active_path, &store, false, IsolationProfile::Standard)
+            .unwrap();
+        drop(cow);
+        assert!(
+            !active_v2.exists(),
+            "Cow2Disk::open_from_store must not write v2 cache for active overlay"
+        );
+
+        for p in [base_path, layer_path, strict_path, active_path, v1_path, v2_path] {
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_dir_all(&store);
     }
 }
