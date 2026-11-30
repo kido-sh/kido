@@ -1,7 +1,9 @@
 pub mod blk;
 pub mod cow;
 pub mod fs;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub mod metal;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub mod metal_trace;
 pub mod net;
 pub mod pci;

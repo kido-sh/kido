@@ -100,7 +100,7 @@ impl ConsoleSink {
         })
     }
 
-    fn write_byte(&mut self, byte: u8) {
+    pub(crate) fn write_byte(&mut self, byte: u8) {
         match self {
             ConsoleSink::Stdout { buf } => {
                 buf.push(byte);
@@ -119,7 +119,7 @@ impl ConsoleSink {
         }
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         match self {
             ConsoleSink::Stdout { buf } => {
                 if !buf.is_empty() {

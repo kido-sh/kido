@@ -93,6 +93,7 @@ pub const VIRTIO_NOTIFY_OFF: u32 = 0x3000;
 pub const VIRTIO_NOTIFY_LEN: u32 = 0x1000;
 pub const VIRTIO_NOTIFY_MULT: u32 = 4;
 
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub fn pci_intx_spi(dev: u8, pin: u8) -> u32 {
     3 + (((dev as u32) + (pin as u32).saturating_sub(1)) % 4)
 }
@@ -169,12 +170,20 @@ struct PciSlot {
     active_bar0: AtomicU64,
     active_bar4: AtomicU64,
     bar4_probing: Mutex<bool>,
+    mmio32_base: u64,
+    mmio32_size: u64,
     shm: Option<ShmBarConfig>,
     virtio: Arc<VirtioPciDevice>,
 }
 
 impl PciSlot {
-    fn new(dev_num: u8, virtio: Arc<VirtioPciDevice>, shm: Option<ShmBarConfig>) -> Self {
+    fn new(
+        dev_num: u8,
+        virtio: Arc<VirtioPciDevice>,
+        shm: Option<ShmBarConfig>,
+        mmio32_base: u64,
+        mmio32_size: u64,
+    ) -> Self {
         let mut cfg = [0u8; 256];
         write_le16(&mut cfg, 0x00, PCI_VENDOR_VIRTIO);
         write_le16(&mut cfg, 0x02, virtio.pci_device_id());
@@ -264,6 +273,8 @@ impl PciSlot {
             active_bar0: AtomicU64::new(0),
             active_bar4: AtomicU64::new(0),
             bar4_probing: Mutex::new(false),
+            mmio32_base,
+            mmio32_size,
             shm,
             virtio,
         }
@@ -298,10 +309,10 @@ impl PciSlot {
         let bar0 = read_le32(cfg, 0x10);
         let bar_u64 = bar0 as u64;
         let in_window = bar0 != BAR0_SIZE_MASK
-            && bar_u64 >= PCIE_MMIO32_BASE
+            && bar_u64 >= self.mmio32_base
             && bar_u64
                 .checked_add(BAR0_SIZE)
-                .is_some_and(|end| end <= PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE);
+                .is_some_and(|end| end <= self.mmio32_base + self.mmio32_size);
         let active = if mem_enabled && in_window { bar_u64 } else { 0 };
         self.active_bar0.store(active, Ordering::Release);
     }
@@ -459,6 +470,8 @@ impl PciSlot {
 pub struct PciBus {
     host_bridge: HostBridge,
     slots: Vec<PciSlot>,
+    mmio32_base: u64,
+    mmio32_size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,10 +586,17 @@ impl PciBus {
         }
         Ok(())
     }
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub fn new() -> Self {
+        Self::new_with_mmio32(PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE)
+    }
+
+    pub fn new_with_mmio32(mmio32_base: u64, mmio32_size: u64) -> Self {
         Self {
             host_bridge: HostBridge::new(),
             slots: Vec::new(),
+            mmio32_base,
+            mmio32_size,
         }
     }
 
@@ -596,7 +616,13 @@ impl PciBus {
         if self.slots.iter().any(|s| s.dev_num == dev_num) {
             return Err(format!("PCI slot {dev_num} already occupied"));
         }
-        self.slots.push(PciSlot::new(dev_num, virtio, shm));
+        self.slots.push(PciSlot::new(
+            dev_num,
+            virtio,
+            shm,
+            self.mmio32_base,
+            self.mmio32_size,
+        ));
         Ok(())
     }
 

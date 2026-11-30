@@ -187,6 +187,7 @@ impl ReservedMemory {
             base,
             ptr,
             len: ram_size,
+            hole: None,
         })
     }
 }
@@ -232,6 +233,7 @@ pub struct GuestMemory {
     base: u64,
     ptr: NonNull<u8>,
     len: usize,
+    hole: Option<(u64, u64)>,
 }
 
 unsafe impl Send for GuestMemory {}
@@ -283,6 +285,7 @@ impl GuestMemory {
             base,
             ptr,
             len: size,
+            hole: None,
         })
     }
 
@@ -362,6 +365,7 @@ impl GuestMemory {
             base,
             ptr,
             len: expected_size,
+            hole: None,
         })
     }
 
@@ -615,6 +619,47 @@ impl GuestMemory {
         mem
     }
 
+    /// Configures a guest physical MMIO hole (e.g. x86_64 PCI hole at 3..4 GiB).
+    /// Backing RAM remains one contiguous buffer; bytes past `hole_start` map at `hole_start + hole_size`.
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub fn with_hole(mut self, hole_start: u64, hole_size: u64) -> Self {
+        if hole_size > 0 && hole_start > self.base && hole_start.checked_add(hole_size).is_some() {
+            self.hole = Some((hole_start, hole_size));
+        }
+        self
+    }
+
+    /// Returns `(gpa, host_offset, byte_len)` segments for KVM memslot registration.
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub fn regions(&self) -> Vec<(u64, usize, usize)> {
+        if let Some((hs, hsz)) = self.hole {
+            let low_cap = (hs - self.base) as usize;
+            if self.len > low_cap {
+                return vec![
+                    (self.base, 0, low_cap),
+                    (hs + hsz, low_cap, self.len - low_cap),
+                ];
+            }
+        }
+        vec![(self.base, 0, self.len)]
+    }
+
+    /// Translates a contiguous backing-file offset (e.g. from `hotset.bin`) to guest physical address.
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub fn file_offset_to_gpa(&self, offset: u64) -> Option<u64> {
+        if offset >= self.len as u64 {
+            return None;
+        }
+        if let Some((hs, hsz)) = self.hole {
+            let low_cap = hs - self.base;
+            if offset >= low_cap {
+                return (hs + hsz).checked_add(offset - low_cap);
+            }
+        }
+        self.base.checked_add(offset)
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     #[inline]
     pub fn base(&self) -> u64 {
         self.base
@@ -627,6 +672,12 @@ impl GuestMemory {
 
     #[inline]
     pub fn end(&self) -> u64 {
+        if let Some((hs, hsz)) = self.hole {
+            let low_cap = hs - self.base;
+            if (self.len as u64) > low_cap {
+                return hs + hsz + ((self.len as u64) - low_cap);
+            }
+        }
         self.base + self.len as u64
     }
 
@@ -637,6 +688,37 @@ impl GuestMemory {
 
     #[inline]
     fn offset_of(&self, gpa: u64, len: usize) -> Result<usize, MemError> {
+        let gpa_end = gpa
+            .checked_add(len as u64)
+            .ok_or(MemError::OutOfBounds { gpa, len })?;
+        if let Some((hs, hsz)) = self.hole {
+            let low_cap = (hs - self.base).min(self.len as u64);
+            let low_end = self.base + low_cap;
+            let hole_end = hs + hsz;
+            if gpa < hs {
+                if gpa < self.base || gpa_end > low_end {
+                    return Err(MemError::OutOfBounds { gpa, len });
+                }
+                return usize::try_from(gpa - self.base)
+                    .map_err(|_| MemError::OutOfBounds { gpa, len });
+            }
+            if gpa >= hole_end && (self.len as u64) > low_cap {
+                let high_off = gpa - hole_end;
+                let off_u64 = low_cap
+                    .checked_add(high_off)
+                    .ok_or(MemError::OutOfBounds { gpa, len })?;
+                let off =
+                    usize::try_from(off_u64).map_err(|_| MemError::OutOfBounds { gpa, len })?;
+                let end = off
+                    .checked_add(len)
+                    .ok_or(MemError::OutOfBounds { gpa, len })?;
+                if end > self.len {
+                    return Err(MemError::OutOfBounds { gpa, len });
+                }
+                return Ok(off);
+            }
+            return Err(MemError::OutOfBounds { gpa, len });
+        }
         let off_u64 = gpa
             .checked_sub(self.base)
             .ok_or(MemError::OutOfBounds { gpa, len })?;
@@ -1069,5 +1151,32 @@ mod tests {
             .is_err());
 
         let _ = std::fs::remove_file(&ram_path);
+    }
+
+    #[test]
+    fn guest_memory_with_hole_splits_regions_and_rejects_hole_access() {
+        let mem = GuestMemory::allocate(0, 256 * 1024)
+            .unwrap()
+            .with_hole(128 * 1024, 64 * 1024);
+        assert_eq!(
+            mem.regions(),
+            vec![(0, 0, 128 * 1024), (192 * 1024, 128 * 1024, 128 * 1024)]
+        );
+        assert_eq!(mem.end(), 320 * 1024);
+        assert_eq!(mem.file_offset_to_gpa(0), Some(0));
+        assert_eq!(mem.file_offset_to_gpa(128 * 1024), Some(192 * 1024));
+
+        mem.write_slice(0x1000, b"LOW!").unwrap();
+        mem.write_slice(192 * 1024 + 0x1000, b"HIGH").unwrap();
+        let mut out = [0u8; 4];
+        mem.read_slice(0x1000, &mut out).unwrap();
+        assert_eq!(&out, b"LOW!");
+        mem.read_slice(192 * 1024 + 0x1000, &mut out).unwrap();
+        assert_eq!(&out, b"HIGH");
+
+        // Access inside or straddling the hole must fail cleanly.
+        assert!(mem.read_slice(128 * 1024, &mut out).is_err());
+        assert!(mem.read_slice(128 * 1024 - 2, &mut out).is_err());
+        assert!(mem.read_slice(192 * 1024 - 2, &mut out).is_err());
     }
 }

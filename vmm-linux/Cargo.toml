@@ -3,7 +3,7 @@ name = "kido-vmm"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Native ARM64 Linux /dev/kvm VMM for KidoDarwin"
+description = "Native Linux /dev/kvm VMM for Kido (ARM64 and x86_64)"
 
 [[bin]]
 name = "kido-vmm"
@@ -14,7 +14,7 @@ libc = "0.2"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "auto-icmp-echo-reply"] }
 vm-fdt = "0.3"
 
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 kvm-bindings = "0.14"
 kvm-ioctls = "0.25"
 

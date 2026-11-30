@@ -1,10 +1,15 @@
 #![cfg_attr(
-    not(all(target_os = "linux", target_arch = "aarch64")),
+    not(any(
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "macos", target_arch = "aarch64"),
+    )),
     allow(dead_code)
 )]
 
 mod affinity;
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 mod arm64_decode;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod boot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
@@ -14,15 +19,21 @@ mod irq;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod kvm;
 mod memory;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod mmio;
 mod net;
 mod notify;
 mod pci;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod pl011;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod pl031;
 mod slot;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod snapshot;
 mod virtio;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+mod x86_64;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -45,57 +56,63 @@ use crate::virtio::metal::{
     DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
 };
 
-const PCI_SLOT_VIRTIO_RNG: u8 = 31;
+pub(crate) const PCI_SLOT_VIRTIO_RNG: u8 = 31;
 
 #[derive(Debug, Clone)]
-struct DiskSpec {
-    path: PathBuf,
-    read_only: bool,
+pub(crate) struct DiskSpec {
+    pub(crate) path: PathBuf,
+    pub(crate) read_only: bool,
 }
 
 #[derive(Debug, Clone)]
-struct CliConfig {
-    kernel: Option<PathBuf>,
-    initrd: Option<PathBuf>,
-    restore: Option<PathBuf>,
-    slot_wait_fd: Option<RawFd>,
-    max_ram_mib: usize,
-    ready_fd: Option<RawFd>,
-    control_sock: Option<PathBuf>,
-    root_disk: Option<PathBuf>,
-    root_disk_base: Option<PathBuf>,
-    disk_layers: Vec<PathBuf>,
-    cow_store: Option<PathBuf>,
-    disk_mode: DiskMode,
-    disk_ram_budget: u64,
-    disk_quota: u64,
-    auto_remove: bool,
-    extra_disks: Vec<DiskSpec>,
-    shares: Vec<ShareConfig>,
-    notify_fd: Option<RawFd>,
-    watch_paths: Vec<PathBuf>,
-    memory_mib: usize,
-    cpus: usize,
-    boot_args: String,
-    cmdline_file: Option<PathBuf>,
-    console_log: Option<PathBuf>,
-    console_max: u64,
-    pin_cpus: Option<String>,
-    state_file: Option<PathBuf>,
-    disk_sync: DiskSyncMode,
-    mac: [u8; 6],
-    mac_explicit: bool,
-    forwards: Vec<ForwardSpec>,
-    restrict: bool,
-    hugepages: bool,
-    isolation: IsolationProfile,
-    gpu: bool,
-    gpu_memory_mib: usize,
-    gpu_bar_size: Option<u64>,
-    gpu_max_slots: u32,
-    gpu_worker: Option<(&'static str, PathBuf)>,
-    gpu_trace: Option<PathBuf>,
-    gpu_profile: GpuProfile,
+pub(crate) struct CliConfig {
+    pub(crate) kernel: Option<PathBuf>,
+    pub(crate) initrd: Option<PathBuf>,
+    pub(crate) restore: Option<PathBuf>,
+    pub(crate) slot_wait_fd: Option<RawFd>,
+    pub(crate) max_ram_mib: usize,
+    pub(crate) ready_fd: Option<RawFd>,
+    pub(crate) control_sock: Option<PathBuf>,
+    pub(crate) root_disk: Option<PathBuf>,
+    pub(crate) root_disk_base: Option<PathBuf>,
+    pub(crate) disk_layers: Vec<PathBuf>,
+    pub(crate) cow_store: Option<PathBuf>,
+    pub(crate) disk_mode: DiskMode,
+    pub(crate) disk_ram_budget: u64,
+    pub(crate) disk_quota: u64,
+    pub(crate) auto_remove: bool,
+    pub(crate) extra_disks: Vec<DiskSpec>,
+    pub(crate) shares: Vec<ShareConfig>,
+    pub(crate) notify_fd: Option<RawFd>,
+    pub(crate) watch_paths: Vec<PathBuf>,
+    pub(crate) memory_mib: usize,
+    pub(crate) cpus: usize,
+    pub(crate) boot_args: String,
+    pub(crate) cmdline_file: Option<PathBuf>,
+    pub(crate) console_log: Option<PathBuf>,
+    pub(crate) console_max: u64,
+    pub(crate) pin_cpus: Option<String>,
+    pub(crate) state_file: Option<PathBuf>,
+    pub(crate) disk_sync: DiskSyncMode,
+    pub(crate) mac: [u8; 6],
+    pub(crate) mac_explicit: bool,
+    pub(crate) forwards: Vec<ForwardSpec>,
+    pub(crate) restrict: bool,
+    pub(crate) hugepages: bool,
+    pub(crate) isolation: IsolationProfile,
+    pub(crate) gpu: bool,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_memory_mib: usize,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_bar_size: Option<u64>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_max_slots: u32,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_worker: Option<(&'static str, PathBuf)>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_trace: Option<PathBuf>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_profile: GpuProfile,
 }
 
 fn default_linux_gpu_mib(memory_mib: usize) -> usize {
@@ -498,7 +515,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     })
 }
 
-fn write_state(path: Option<&Path>, state: &str) {
+pub(crate) fn write_state(path: Option<&Path>, state: &str) {
     let Some(path) = path else {
         return;
     };
@@ -516,7 +533,7 @@ fn write_state(path: Option<&Path>, state: &str) {
     }
 }
 
-fn resolve_boot_args(cfg: &CliConfig) -> Result<String, String> {
+pub(crate) fn resolve_boot_args(cfg: &CliConfig) -> Result<String, String> {
     if let Some(ref path) = cfg.cmdline_file {
         let mut raw = fs::read_to_string(path)
             .map_err(|e| format!("read --cmdline-file '{}': {e}", path.display()))?;
@@ -531,10 +548,10 @@ fn resolve_boot_args(cfg: &CliConfig) -> Result<String, String> {
 }
 
 #[cfg(any(
-    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
-fn raise_nofile_limit() {
+pub(crate) fn raise_nofile_limit() {
     let mut rl = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -564,13 +581,13 @@ fn raise_nofile_limit() {
 }
 
 #[cfg(any(
-    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
-struct FsShutdownGuard(Option<std::sync::Arc<crate::virtio::fs::VirtioFs>>);
+pub(crate) struct FsShutdownGuard(pub(crate) Option<std::sync::Arc<crate::virtio::fs::VirtioFs>>);
 
 #[cfg(any(
-    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
 impl Drop for FsShutdownGuard {
@@ -582,10 +599,10 @@ impl Drop for FsShutdownGuard {
 }
 
 #[cfg(any(
-    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
 ))]
-fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<std::sync::Arc<crate::virtio::blk::VirtioBlk>>, String> {
+pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<std::sync::Arc<crate::virtio::blk::VirtioBlk>>, String> {
     use crate::virtio::blk::VirtioBlk;
     use crate::virtio::cow::{DiskMode, MemCowConfig};
 
@@ -2025,12 +2042,17 @@ fn run_prepared_hvf_vm(
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_vm(cfg: CliConfig) -> Result<(), String> {
+    x86_64::kvm::run_vm(cfg)
+}
+
 #[cfg(not(any(
-    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
 )))]
 fn run_vm(_cfg: CliConfig) -> Result<(), String> {
-    Err("kido-vmm execution requires Linux aarch64 or macOS aarch64".to_string())
+    Err("kido-vmm execution requires Linux aarch64, Linux x86_64, or macOS aarch64".to_string())
 }
 
 fn main() {
