@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build a bootable ARM64 Linux kido image from any ARM64 Docker/OCI image.
+# Compiles static aarch64-unknown-linux-musl kido-agent, extracts Alpine linux-virt
+# ARM64 Image + minimal virtio/ext4 initramfs, injects /sbin/kido-init into a sparse
+# ext4 disk.img using userspace mke2fs -d (zero host root/sudo needed), and imports
+# into kido via `kido import-linux`.
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/build-linux-image.sh [OPTIONS] DOCKER_IMAGE KIDO_IMAGE[:TAG]
+
+Build an ARM64 Linux guest image for kido (works on both macOS VZ and Linux KVM).
+
+Options:
+  --size SIZE        Sparse ext4 disk size (default: 2G)
+  --apk "PKGS..."    Extra Alpine apk packages to install in the rootfs
+  --kido PATH        Path to kido CLI binary (default: bin/kido or PATH)
+  --agent PATH       Prebuilt static aarch64-unknown-linux-musl kido-agent binary
+  --out-dir DIR      Keep built artifacts (kernel, initrd.cpio, disk.img, root.uuid) in DIR
+  --no-import        Build artifacts only without running kido import-linux
+  -h, --help         Show this help message
+
+Examples:
+  scripts/build-linux-image.sh alpine:3.21 linux-alpine:latest
+  scripts/build-linux-image.sh --apk "python3" alpine:3.21 linux-alpine:latest
+  scripts/build-linux-image.sh python:3.12-alpine linux-python:3.12
+  scripts/build-linux-image.sh elixir:1.18-alpine linux-elixir:1.18
+EOF
+}
+
+DISK_SIZE="2G"
+EXTRA_APK=""
+KIDO_BIN=""
+AGENT_BIN=""
+OUT_DIR=""
+NO_IMPORT=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size)
+      DISK_SIZE="${2:?--size requires an argument}"
+      shift 2
+      ;;
+    --apk)
+      EXTRA_APK="${2:?--apk requires an argument}"
+      shift 2
+      ;;
+    --kido)
+      KIDO_BIN="${2:?--kido requires an argument}"
+      shift 2
+      ;;
+    --agent)
+      AGENT_BIN="${2:?--agent requires an argument}"
+      shift 2
+      ;;
+    --out-dir)
+      OUT_DIR="${2:?--out-dir requires an argument}"
+      shift 2
+      ;;
+    --no-import)
+      NO_IMPORT=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ $# -ne 2 ]; then
+  usage >&2
+  exit 2
+fi
+
+DOCKER_IMAGE="$1"
+KIDO_IMAGE="$2"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "error: docker is required to extract OCI rootfs and build ext4 without root" >&2
+  exit 1
+fi
+
+if [ "$NO_IMPORT" -eq 0 ] && [ -z "$KIDO_BIN" ]; then
+  if [ -x "$REPO_ROOT/bin/kido" ]; then
+    KIDO_BIN="$REPO_ROOT/bin/kido"
+  elif command -v kido >/dev/null 2>&1; then
+    KIDO_BIN="$(command -v kido)"
+  else
+    echo "error: cannot locate kido binary (run 'make build' or pass --kido PATH)" >&2
+    exit 1
+  fi
+fi
+
+WORK=""
+CID=""
+cleanup() {
+  if [ -n "$CID" ]; then
+    docker rm -f "$CID" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$WORK" ] && [ -z "$OUT_DIR" ]; then
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+
+if [ -n "$OUT_DIR" ]; then
+  mkdir -p "$OUT_DIR"
+  WORK="$(cd "$OUT_DIR" && pwd)"
+else
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/kido-build-linux.XXXXXX")"
+fi
+
+echo "==> [1/4] Preparing static aarch64-unknown-linux-musl kido-agent..."
+if [ -n "$AGENT_BIN" ]; then
+  if [ ! -f "$AGENT_BIN" ]; then
+    echo "error: --agent file not found: $AGENT_BIN" >&2
+    exit 1
+  fi
+  cp "$AGENT_BIN" "$WORK/kido-agent"
+elif command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1 && \
+     rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-musl'; then
+  (cd "$REPO_ROOT/agent-rs" && cargo build --release --locked --target aarch64-unknown-linux-musl)
+  cp "$REPO_ROOT/agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent" "$WORK/kido-agent"
+else
+  echo "    (local musl target unavailable; compiling inside rust:alpine container)"
+  docker run --rm --platform linux/arm64 \
+    -v "$REPO_ROOT/agent-rs:/src:ro" \
+    -v "$WORK:/out" \
+    rust:alpine sh -eu -c '
+      apk add --no-cache musl-dev >/dev/null
+      cp -a /src /tmp/agent-rs
+      cd /tmp/agent-rs
+      cargo build --release --locked --target aarch64-unknown-linux-musl
+      cp target/aarch64-unknown-linux-musl/release/kido-agent /out/kido-agent
+    '
+fi
+chmod 0755 "$WORK/kido-agent"
+
+echo "==> [2/4] Extracting Alpine linux-virt ARM64 kernel Image and minimal virtio+ext4 initrd..."
+docker run --rm --platform linux/arm64 \
+  -v "$WORK:/out" \
+  alpine:3.21 sh -eu -c '
+    apk add --no-cache linux-virt busybox-static >/dev/null
+
+    # Extract uncompressed ARM64 Image from EFI zboot vmlinuz-virt (or copy directly if raw Image).
+    magic_zimg="$(dd if=/boot/vmlinuz-virt bs=1 skip=4 count=4 2>/dev/null || true)"
+    magic_arm64="$(dd if=/boot/vmlinuz-virt bs=1 skip=56 count=4 2>/dev/null || true)"
+    if [ "$magic_zimg" = "zimg" ]; then
+      off="$(od -An -td4 -j8 -N4 /boot/vmlinuz-virt | tr -d " \n")"
+      sz="$(od -An -td4 -j12 -N4 /boot/vmlinuz-virt | tr -d " \n")"
+      dd if=/boot/vmlinuz-virt bs=1 skip="$off" count="$sz" 2>/dev/null | gzip -dc > /out/kernel
+    elif [ "$magic_arm64" = "ARMd" ]; then
+      cp /boot/vmlinuz-virt /out/kernel
+    else
+      gzip -dc /boot/vmlinuz-virt > /out/kernel
+    fi
+    check_magic="$(dd if=/out/kernel bs=1 skip=56 count=4 2>/dev/null || true)"
+    if [ "$check_magic" != "ARMd" ]; then
+      echo "error: extracted kernel does not carry ARM64 Image magic (got $check_magic)" >&2
+      exit 1
+    fi
+
+    # Build minimal fast-boot initramfs with static busybox + virtio & ext4 modules.
+    kver="$(ls /lib/modules | head -n 1)"
+    modroot="/lib/modules/$kver"
+    rm -rf /tmp/initrd
+    mkdir -p /tmp/initrd/bin /tmp/initrd/dev /tmp/initrd/proc /tmp/initrd/sys \
+             /tmp/initrd/newroot /tmp/initrd/lib/modules
+    cp /bin/busybox.static /tmp/initrd/bin/busybox
+    chmod 0755 /tmp/initrd/bin/busybox
+    for app in sh mount umount switch_root insmod usleep sleep findfs blkid mkdir mknod cat; do
+      ln -sf busybox "/tmp/initrd/bin/$app"
+    done
+
+    add_mod() {
+      ord="$1"
+      rel="$2"
+      base="$(basename "$rel" .gz)"
+      if [ -f "$modroot/$rel" ]; then
+        case "$rel" in
+          *.gz) gzip -dc "$modroot/$rel" > "/tmp/initrd/lib/modules/${ord}-${base}" ;;
+          *)    cp "$modroot/$rel" "/tmp/initrd/lib/modules/${ord}-${base}" ;;
+        esac
+      fi
+    }
+
+    add_mod 01 kernel/drivers/block/virtio_blk.ko.gz
+    add_mod 02 kernel/net/core/failover.ko.gz
+    add_mod 03 kernel/drivers/net/net_failover.ko.gz
+    add_mod 04 kernel/drivers/net/virtio_net.ko.gz
+    add_mod 05 kernel/drivers/char/hw_random/rng-core.ko.gz
+    add_mod 06 kernel/drivers/char/hw_random/virtio-rng.ko.gz
+    add_mod 07 kernel/fs/fuse/fuse.ko.gz
+    add_mod 08 kernel/fs/fuse/virtiofs.ko.gz
+    add_mod 09 kernel/lib/crc16.ko.gz
+    add_mod 10 kernel/crypto/crc32c_generic.ko.gz
+    add_mod 11 kernel/lib/libcrc32c.ko.gz
+    add_mod 12 kernel/fs/mbcache.ko.gz
+    add_mod 13 kernel/fs/jbd2/jbd2.ko.gz
+    add_mod 14 kernel/fs/ext4/ext4.ko.gz
+
+    cat > /tmp/initrd/init <<"INITEOF"
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || /bin/busybox mount -t tmpfs tmpfs /dev
+
+for m in /lib/modules/*.ko; do
+  [ -f "$m" ] && /bin/busybox insmod "$m" 2>/dev/null || true
+done
+
+ROOT_SPEC=""
+INIT_BIN="/sbin/kido-init"
+for tok in $(/bin/busybox cat /proc/cmdline); do
+  case "$tok" in
+    root=*) ROOT_SPEC="${tok#root=}" ;;
+    init=*) INIT_BIN="${tok#init=}" ;;
+  esac
+done
+
+ROOT_DEV=""
+i=0
+while [ "$i" -lt 250 ]; do
+  case "$ROOT_SPEC" in
+    UUID=*)
+      ROOT_DEV="$(/bin/busybox findfs "$ROOT_SPEC" 2>/dev/null || true)"
+      ;;
+    /dev/*)
+      [ -b "$ROOT_SPEC" ] && ROOT_DEV="$ROOT_SPEC"
+      ;;
+  esac
+  if [ -z "$ROOT_DEV" ] && [ -b /dev/vda ]; then
+    ROOT_DEV="/dev/vda"
+  fi
+  if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+    break
+  fi
+  /bin/busybox usleep 20000
+  i=$((i + 1))
+done
+
+if [ -z "$ROOT_DEV" ]; then
+  echo "kido-initrd: root device not found ($ROOT_SPEC)" >&2
+  exit 1
+fi
+
+/bin/busybox mount -t ext4 -o rw "$ROOT_DEV" /newroot
+/bin/busybox umount /dev 2>/dev/null || true
+/bin/busybox umount /sys 2>/dev/null || true
+/bin/busybox umount /proc 2>/dev/null || true
+exec /bin/busybox switch_root /newroot "$INIT_BIN"
+INITEOF
+    chmod 0755 /tmp/initrd/init
+    (cd /tmp/initrd && find . | cpio -o -H newc --quiet | gzip -1 > /out/initrd.cpio)
+  '
+
+echo "==> [3/4] Exporting $DOCKER_IMAGE (linux/arm64) and building sparse ext4 disk.img ($DISK_SIZE)..."
+docker pull --platform linux/arm64 "$DOCKER_IMAGE" >/dev/null
+CID="$(docker create --platform linux/arm64 "$DOCKER_IMAGE" /bin/sh)"
+
+docker export "$CID" | docker run -i --rm --platform linux/arm64 \
+  -e "DISK_SIZE=$DISK_SIZE" \
+  -e "EXTRA_APK=$EXTRA_APK" \
+  -v "$WORK:/out" \
+  alpine:3.21 sh -eu -c '
+    apk add --no-cache e2fsprogs >/dev/null
+    rm -rf /tmp/rootfs
+    mkdir -p /tmp/rootfs
+    tar -xf - -C /tmp/rootfs
+
+    if [ -n "$EXTRA_APK" ]; then
+      if [ -x /tmp/rootfs/sbin/apk ]; then
+        cp /etc/resolv.conf /tmp/rootfs/etc/resolv.conf 2>/dev/null || true
+        chroot /tmp/rootfs /sbin/apk add --no-cache $EXTRA_APK >/dev/null
+      else
+        echo "warning: --apk specified but /sbin/apk not found in rootfs" >&2
+      fi
+    fi
+
+    mkdir -p /tmp/rootfs/sbin /tmp/rootfs/usr/sbin /tmp/rootfs/proc /tmp/rootfs/sys \
+             /tmp/rootfs/dev /tmp/rootfs/dev/pts /tmp/rootfs/dev/shm \
+             /tmp/rootfs/run /tmp/rootfs/tmp /tmp/rootfs/root /tmp/rootfs/etc
+    cp /out/kido-agent /tmp/rootfs/sbin/kido-init
+    chmod 0755 /tmp/rootfs/sbin/kido-init
+    ln -sf /sbin/kido-init /tmp/rootfs/usr/sbin/kido-agent
+    chmod 1777 /tmp/rootfs/tmp
+
+    UUID="$(cat /proc/sys/kernel/random/uuid)"
+    echo "$UUID" > /out/root.uuid
+    rm -f /out/disk.img
+    truncate -s "$DISK_SIZE" /out/disk.img
+    mke2fs -t ext4 -q -F -d /tmp/rootfs -U "$UUID" -L kido-root /out/disk.img
+  '
+
+docker rm -f "$CID" >/dev/null 2>&1 || true
+CID=""
+
+UUID="$(tr -d ' \n\r' < "$WORK/root.uuid")"
+echo "    kernel:      $(ls -lh "$WORK/kernel" | awk '{print $5}')"
+echo "    initrd.cpio: $(ls -lh "$WORK/initrd.cpio" | awk '{print $5}')"
+echo "    disk.img:    $(du -h "$WORK/disk.img" | awk '{print $1}') allocated / $DISK_SIZE logical (UUID=$UUID)"
+
+if [ "$NO_IMPORT" -eq 0 ]; then
+  echo "==> [4/4] Importing into kido as $KIDO_IMAGE..."
+  "$KIDO_BIN" import-linux \
+    --kernel "$WORK/kernel" \
+    --initrd "$WORK/initrd.cpio" \
+    --disk "$WORK/disk.img" \
+    --root-uuid "$UUID" \
+    "$KIDO_IMAGE"
+else
+  echo "==> [4/4] Skipping kido import-linux (--no-import); artifacts in $WORK"
+fi

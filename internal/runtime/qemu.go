@@ -226,6 +226,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 
 	info, err := r.allocate(opts.Name, func(info *Info) error {
 		info.Image = ref.String()
+		info.OS = img.OS
 		info.RootUUID = img.RootUUID
 		info.Ports = ports
 		info.Network = opts.Network
@@ -468,12 +469,7 @@ func (r *Runtime) boot(ctx context.Context, info *Info) error {
 	for _, p := range info.Ports {
 		netdev += fmt.Sprintf(",hostfwd=%s:%s:%d-:%d", p.Protocol, p.HostIP, p.HostPort, p.GuestPort)
 	}
-	bootArgs := strings.Join(append([]string{
-		"serial=3", "kido_rtc_wait=5", "kido_rtc_delay=0", "kido_quiet_wait=0",
-		"ext4-uuid=" + info.RootUUID,
-		"kido_ip=10.0.2.15", "kido_gw=10.0.2.2", "kido_dns=10.0.2.3",
-		"kido_time=" + strconv.FormatInt(time.Now().Unix(), 10),
-	}, authArgs...), " ")
+	bootArgs := guestBootArgs(info.OS, "ttyAMA0,115200", info.RootUUID, "10.0.2.15", "10.0.2.2", "10.0.2.3", "", time.Now().Unix(), authArgs)
 	// The boot-args hold the boot secret: QEMU reads them from a 0600 file, never from its argv.
 	if len(bootArgs) > 1023 || strings.ContainsAny(bootArgs, "\"\n") {
 		return fmt.Errorf("boot-args cannot go into a QEMU config file: %d bytes", len(bootArgs))

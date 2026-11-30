@@ -1,0 +1,207 @@
+package runtime
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+const (
+	GuestOSDarwin = "darwin"
+	GuestOSLinux  = "linux"
+
+	ext4SuperOffset  = 0x400
+	ext4MagicOffset  = 0x38
+	ext4UUIDOffset   = 0x68
+	ext4Magic        = 0xef53
+	arm64MagicOffset = 0x38
+	arm64Magic       = 0x644d5241
+	gptHeaderOffset  = 512
+	gptMaxEntries    = 128
+	cpioBlockSize    = 512
+)
+
+// NormalizeGuestOS validates and normalizes an image or container OS string.
+// Empty defaults to "darwin" for backward compatibility with existing images.
+func NormalizeGuestOS(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", GuestOSDarwin:
+		return GuestOSDarwin, nil
+	case GuestOSLinux:
+		return GuestOSLinux, nil
+	default:
+		return "", fmt.Errorf("unsupported guest OS %q (want darwin or linux)", s)
+	}
+}
+
+// IsLinuxGuest reports whether an OS string selects Linux guest boot behavior.
+func IsLinuxGuest(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), GuestOSLinux)
+}
+
+// ValidateARM64Kernel verifies that kernelPath is a regular file carrying the ARM64 Image magic.
+func ValidateARM64Kernel(kernelPath string) error {
+	f, err := os.Open(kernelPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", kernelPath)
+	}
+	var hdr [64]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return fmt.Errorf("%s is too small to be an ARM64 Linux Image: %w", kernelPath, err)
+	}
+	magic := binary.LittleEndian.Uint32(hdr[arm64MagicOffset : arm64MagicOffset+4])
+	if magic != arm64Magic {
+		return fmt.Errorf("%s is not an uncompressed ARM64 Linux Image (magic %#08x, want %#08x)", kernelPath, magic, arm64Magic)
+	}
+	return nil
+}
+
+func readExt4UUIDAt(f *os.File, partOffset int64) (string, bool, error) {
+	var sb [256]byte
+	n, err := f.ReadAt(sb[:], partOffset+ext4SuperOffset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", false, err
+	}
+	if n < ext4UUIDOffset+16 {
+		return "", false, nil
+	}
+	if binary.LittleEndian.Uint16(sb[ext4MagicOffset:ext4MagicOffset+2]) != ext4Magic {
+		return "", false, nil
+	}
+	u := sb[ext4UUIDOffset : ext4UUIDOffset+16]
+	allZero := true
+	for _, b := range u {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return "", false, errors.New("ext4 superblock has an all-zero UUID")
+	}
+	uuid := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+	return uuid, true, nil
+}
+
+// DetectExt4UUID inspects a raw ext4 disk image (or GPT-partitioned disk containing an ext4
+// partition) and returns the canonical lowercase UUID from the ext4 superblock at offset 0x468.
+func DetectExt4UUID(diskPath string) (string, error) {
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", diskPath)
+	}
+	if uuid, ok, err := readExt4UUIDAt(f, 0); err != nil {
+		return "", fmt.Errorf("%s: %w", diskPath, err)
+	} else if ok {
+		return uuid, nil
+	}
+	// Fallback: check GPT partitions if the disk is GPT-partitioned.
+	var gptHdr [92]byte
+	if n, err := f.ReadAt(gptHdr[:], gptHeaderOffset); (err == nil || errors.Is(err, io.EOF)) && n == len(gptHdr) &&
+		string(gptHdr[0:8]) == "EFI PART" {
+		partLBA := binary.LittleEndian.Uint64(gptHdr[72:80])
+		numParts := binary.LittleEndian.Uint32(gptHdr[80:84])
+		entrySize := binary.LittleEndian.Uint32(gptHdr[84:88])
+		if numParts > gptMaxEntries {
+			numParts = gptMaxEntries
+		}
+		if entrySize >= 128 && entrySize <= 512 && partLBA > 0 && partLBA < (1<<40) {
+			entry := make([]byte, entrySize)
+			for i := uint32(0); i < numParts; i++ {
+				off := int64(partLBA)*512 + int64(i)*int64(entrySize)
+				if _, rerr := f.ReadAt(entry, off); rerr != nil {
+					break
+				}
+				firstLBA := binary.LittleEndian.Uint64(entry[32:40])
+				lastLBA := binary.LittleEndian.Uint64(entry[40:48])
+				if firstLBA == 0 || lastLBA < firstLBA {
+					continue
+				}
+				if uuid, ok, uerr := readExt4UUIDAt(f, int64(firstLBA)*512); uerr == nil && ok {
+					return uuid, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("%s: no valid ext4 superblock found (expected magic 0xef53 at offset 0x438)", diskPath)
+}
+
+// emptyInitrdCpio returns a valid 512-byte SVR4 newc empty cpio archive ("TRAILER!!!").
+// Both macOS Virtualization.framework (VZLinuxBootLoader) and Linux KVM accept it cleanly,
+// and kido save/load can store it as a non-empty regular initrd.cpio layer.
+func emptyInitrdCpio() []byte {
+	const header = "070701" +
+		"00000000" + // ino
+		"00000000" + // mode
+		"00000000" + // uid
+		"00000000" + // gid
+		"00000001" + // nlink
+		"00000000" + // mtime
+		"00000000" + // filesize
+		"00000000" + // devmajor
+		"00000000" + // devminor
+		"00000000" + // rdevmajor
+		"00000000" + // rdevminor
+		"0000000b" + // namesize = len("TRAILER!!!\x00")
+		"00000000" + // check
+		"TRAILER!!!\x00"
+	buf := make([]byte, cpioBlockSize)
+	copy(buf, header)
+	return buf
+}
+
+// guestBootArgs formats the kernel command line for either a Darwin or Linux guest.
+func guestBootArgs(guestOS, consoleDev, rootUUID, guestIP, guestGW, guestDNS, guestMask string, nowUnix int64, authArgs []string) string {
+	netArgs := []string{
+		"kido_ip=" + guestIP,
+		"kido_gw=" + guestGW,
+		"kido_dns=" + guestDNS,
+	}
+	if guestMask != "" {
+		netArgs = append(netArgs, "kido_mask="+guestMask)
+	}
+	if IsLinuxGuest(guestOS) {
+		head := []string{
+			"console=" + consoleDev,
+			"root=UUID=" + rootUUID,
+			"rw",
+			"rootwait",
+			"quiet",
+			"panic=-1",
+			"init=/sbin/kido-init",
+			"kido_time=" + strconv.FormatInt(nowUnix, 10),
+		}
+		return strings.Join(slices.Concat(head, netArgs, authArgs), " ")
+	}
+	head := []string{
+		"serial=3",
+		"kido_rtc_wait=5",
+		"kido_rtc_delay=0",
+		"kido_quiet_wait=0",
+		"ext4-uuid=" + rootUUID,
+		"kido_time=" + strconv.FormatInt(nowUnix, 10),
+	}
+	return strings.Join(slices.Concat(head, netArgs, authArgs), " ")
+}

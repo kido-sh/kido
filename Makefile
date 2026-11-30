@@ -83,6 +83,7 @@ ENTITLEMENTS := packaging/entitlements
 LDFLAGS      := -s -w -X main.version=$(VERSION) -X github.com/kido-sh/kido/internal/runtime.Version=$(VERSION) -X github.com/kido-sh/kido/internal/setup.DevQEMU=$(DEV_QEMU) -X github.com/kido-sh/kido/internal/runtime.DevVMM=$(DEV_VMM)
 GOBUILD       = $(GO) build -trimpath -ldflags '$(LDFLAGS)'
 GO_SOURCES   := $(shell find . -path ./.git -prune -o -name '*.go' -print) go.mod go.sum
+AGENT_RS_SOURCES  := $(shell find agent-rs/src agent-rs/crates -name '*.rs' 2>/dev/null) agent-rs/Cargo.toml agent-rs/Cargo.lock agent-rs/.cargo/config.toml
 VMM_LINUX_SOURCES := $(shell find vmm-linux/src -name '*.rs' 2>/dev/null) vmm-linux/Cargo.toml vmm-linux/Cargo.lock vmm-linux/.cargo/config.toml
 HAVE_AGENT   := $(wildcard agent/*.go)
 
@@ -97,7 +98,7 @@ DIST_NAME    := kido-$(VERSION)-$(TARGET_OS)-$(TARGET_ARCH)
 DIST_ROOT    := $(DISTDIR)/$(DIST_NAME)
 DIST_TAR     := $(DISTDIR)/$(DIST_NAME).tar.gz
 
-.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm vet clean help FORCE
+.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm vet clean help kido-agent-linux FORCE
 
 all: build
 
@@ -121,6 +122,13 @@ else
 $(OUT)/kido-agent: $(GO_SOURCES) $(OUT)/.version
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GOBUILD) -o $@ ./agent
 endif
+
+kido-agent-linux: $(OUT)/kido-agent-linux
+
+$(OUT)/kido-agent-linux: $(AGENT_RS_SOURCES)
+	@mkdir -p $(OUT)
+	cd agent-rs && $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
+	cp agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent $@
 
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.

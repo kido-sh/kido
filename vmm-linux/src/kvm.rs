@@ -50,7 +50,7 @@ use crate::affinity::pin_current_thread;
 #[cfg(target_os = "linux")]
 use crate::boot::{
     read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE,
-    GICR_BASE, GICR_SIZE, KERNEL_GPA,
+    GICR_BASE, GICR_SIZE,
 };
 #[cfg(target_os = "linux")]
 use crate::irq::{SpiBackend, SpiMux};
@@ -1241,14 +1241,14 @@ impl KvmVm {
         self.ipa_bits
     }
 
-    pub fn configure_vcpu0_boot(&self) -> Result<(), String> {
+    pub fn configure_vcpu0_boot(&self, kernel_gpa: u64) -> Result<(), String> {
         let vcpu0 = self
             .vcpus
             .first()
             .ok_or_else(|| "no vcpu0 available".to_string())?;
         set_reg_u64(vcpu0, REG_PSTATE, PSTATE_EL1H_MASKED)
             .map_err(|e| format!("set vcpu0 PSTATE: {e}"))?;
-        set_reg_u64(vcpu0, REG_PC, KERNEL_GPA).map_err(|e| format!("set vcpu0 PC: {e}"))?;
+        set_reg_u64(vcpu0, REG_PC, kernel_gpa).map_err(|e| format!("set vcpu0 PC: {e}"))?;
         set_reg_u64(vcpu0, REG_X0, FDT_GPA).map_err(|e| format!("set vcpu0 x0: {e}"))?;
         set_reg_u64(vcpu0, REG_X1, 0).map_err(|e| format!("set vcpu0 x1: {e}"))?;
         set_reg_u64(vcpu0, REG_X2, 0).map_err(|e| format!("set vcpu0 x2: {e}"))?;

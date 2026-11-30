@@ -5,3 +5,10 @@ rustflags = [
   "--cfg", "aes_armv8",
   "--cfg", "polyval_armv8",
 ]
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = [
+  "-C", "linker-flavor=ld.lld",
+  "-C", "link-self-contained=yes",
+]

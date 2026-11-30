@@ -22,7 +22,10 @@ use crate::proto::{
 use crate::user;
 
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+#[cfg(target_os = "macos")]
 pub const ROOT_HOME: &str = "/var/root";
+#[cfg(not(target_os = "macos"))]
+pub const ROOT_HOME: &str = "/root";
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const DRAIN_POLL_GRACE: Duration = Duration::from_millis(50);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -293,7 +296,7 @@ fn set_winsize(fd: RawFd, rows: u16, cols: u16) {
         ws_ypixel: 0,
     };
     unsafe {
-        libc::ioctl(fd, libc::TIOCSWINSZ as libc::c_ulong, &ws);
+        libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws);
     }
 }
 
@@ -395,7 +398,7 @@ impl Session {
         if let Some(ref ptmx) = g.ptmx {
             let mut pgrp: libc::c_int = 0;
             let rc = unsafe {
-                libc::ioctl(ptmx.as_raw_fd(), libc::TIOCGPGRP as libc::c_ulong, &mut pgrp)
+                libc::ioctl(ptmx.as_raw_fd(), libc::TIOCGPGRP as _, &mut pgrp)
             };
             if rc == 0 && pgrp > 0 && unsafe { libc::kill(-pgrp, sig) } == 0 {
                 return;
@@ -764,14 +767,14 @@ fn spawn_spec_command(
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0 as libc::c_int) < 0 {
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0 as libc::c_int) < 0 {
                     return Err(io::Error::last_os_error());
                 }
             } else if libc::setpgid(0, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             if let Some((uid, gid, ref groups)) = cred {
-                if libc::setgroups(groups.len() as libc::c_int, groups.as_ptr()) != 0 {
+                if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::setgid(gid as libc::gid_t) != 0 {
@@ -1090,9 +1093,14 @@ mod tests {
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
+        let true_bin = if Path::new("/usr/bin/true").exists() {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        };
         let req = Request {
             op: proto::OP_EXEC.into(),
-            args: vec!["/usr/bin/true".into()],
+            args: vec![true_bin.into()],
             dir: locked.to_string_lossy().into_owned(),
             ..Default::default()
         };

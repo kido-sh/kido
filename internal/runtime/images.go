@@ -21,6 +21,7 @@ import (
 type imageJSON struct {
 	Name     string             `json:"name"`
 	Tag      string             `json:"tag"`
+	OS       string             `json:"os,omitempty"`
 	Created  time.Time          `json:"created"`
 	RootUUID string             `json:"rootUUID"`
 	Size     int64              `json:"size"`
@@ -29,7 +30,7 @@ type imageJSON struct {
 }
 
 func (j *imageJSON) image() *engine.Image {
-	return &engine.Image{Name: j.Name, Tag: j.Tag, Created: j.Created, Size: j.Size, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config}
+	return &engine.Image{Name: j.Name, Tag: j.Tag, OS: j.OS, Created: j.Created, Size: j.Size, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config}
 }
 
 var ErrNoImage = errors.New("no such image")
@@ -128,14 +129,31 @@ func (r *Runtime) SetImageConfig(ctx context.Context, name string, cfg engine.Im
 }
 
 func (r *Runtime) ImportImage(ctx context.Context, name string, disk, kernel, initrd string, rootUUID string) (*engine.Image, error) {
+	return r.ImportImageWithOS(ctx, name, disk, kernel, initrd, rootUUID, "")
+}
+
+// ImportImageWithOS imports a guest disk, kernel, and initrd (optional for Linux guests) into the
+// local image store under the specified guest OS ("darwin" or "linux"; empty defaults to darwin).
+func (r *Runtime) ImportImageWithOS(ctx context.Context, name string, disk, kernel, initrd string, rootUUID string, guestOS string) (*engine.Image, error) {
 	ref, err := imageref.Parse(name)
 	if err != nil {
 		return nil, err
 	}
+	normOS, err := NormalizeGuestOS(guestOS)
+	if err != nil {
+		return nil, err
+	}
+	storedOS := ""
+	if normOS == GuestOSLinux {
+		storedOS = GuestOSLinux
+	}
 	if !uuidRE.MatchString(rootUUID) {
 		return nil, fmt.Errorf("invalid root UUID %q", rootUUID)
 	}
-	files := []*string{&disk, &kernel, &initrd}
+	files := []*string{&disk, &kernel}
+	if initrd != "" || normOS != GuestOSLinux {
+		files = append(files, &initrd)
+	}
 	for _, f := range files {
 		resolved, err := filepath.EvalSymlinks(*f)
 		if err != nil {
@@ -150,13 +168,23 @@ func (r *Runtime) ImportImage(ctx context.Context, name string, disk, kernel, in
 		}
 		*f = resolved
 	}
-	return r.storeImage(ref, &imageJSON{RootUUID: rootUUID}, func(tmp string) error {
-		for _, c := range [][2]string{{disk, "disk.img"}, {kernel, "kernel"}, {initrd, "initrd.cpio"}} {
-			if err := cloneFile(c[0], filepath.Join(tmp, c[1])); err != nil {
-				return err
-			}
+	if normOS == GuestOSLinux {
+		if err := ValidateARM64Kernel(kernel); err != nil {
+			return nil, err
 		}
-		return nil
+	}
+	return r.storeImage(ref, &imageJSON{OS: storedOS, RootUUID: rootUUID}, func(tmp string) error {
+		if err := cloneFile(disk, filepath.Join(tmp, "disk.img")); err != nil {
+			return err
+		}
+		if err := cloneFile(kernel, filepath.Join(tmp, "kernel")); err != nil {
+			return err
+		}
+		dstInitrd := filepath.Join(tmp, "initrd.cpio")
+		if initrd == "" {
+			return writeFileAtomic(dstInitrd, emptyInitrdCpio())
+		}
+		return cloneFile(initrd, dstInitrd)
 	})
 }
 
@@ -284,7 +312,7 @@ func (r *Runtime) Commit(ctx context.Context, ref string, image string, cfg engi
 		}
 		defer r.monitor(info.ID, "cont")
 	}
-	return r.storeImage(target, &imageJSON{RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
+	return r.storeImage(target, &imageJSON{OS: info.OS, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
 		if r.QEMUErr != nil {
 			return r.QEMUErr
 		}

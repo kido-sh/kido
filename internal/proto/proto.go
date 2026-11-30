@@ -48,6 +48,7 @@ type Request struct {
 	Hostname   string   `json:"hostname,omitempty"`
 	GuestIP    string   `json:"guest_ip,omitempty"`
 	GuestMAC   string   `json:"guest_mac,omitempty"`
+	UnixTime   int64    `json:"unix_time,omitempty"`
 }
 
 type Response struct {

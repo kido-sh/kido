@@ -99,6 +99,10 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
@@ -183,6 +187,8 @@ pub struct Request {
     pub guest_ip: String,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
     pub guest_mac: String,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_i64")]
+    pub unix_time: i64,
 }
 
 impl fmt::Debug for Request {

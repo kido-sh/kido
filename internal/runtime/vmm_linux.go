@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -554,12 +553,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 	}
 	defer nb.close()
 
-	bootArgs := strings.Join(slices.Concat([]string{
-		"serial=3", "kido_rtc_wait=5", "kido_rtc_delay=0", "kido_quiet_wait=0",
-		"ext4-uuid=" + info.RootUUID,
-		"kido_ip=" + kvmGuestIP, "kido_gw=" + kvmGatewayIP, "kido_dns=" + kvmDNSIP,
-		"kido_time=" + strconv.FormatInt(time.Now().Unix(), 10),
-	}, authArgs), " ")
+	bootArgs := guestBootArgs(info.OS, "ttyAMA0,115200", info.RootUUID, kvmGuestIP, kvmGatewayIP, kvmDNSIP, "", time.Now().Unix(), authArgs)
 	if err := os.WriteFile(filepath.Join(dir, "boot-args"), []byte(bootArgs), 0o600); err != nil {
 		return err
 	}

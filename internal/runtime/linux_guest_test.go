@@ -1,0 +1,443 @@
+package runtime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kido-sh/kido/internal/proto"
+)
+
+func makeFakeARM64Kernel(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "Image")
+	buf := make([]byte, 4096)
+	binary.LittleEndian.PutUint32(buf[arm64MagicOffset:arm64MagicOffset+4], arm64Magic)
+	if err := os.WriteFile(p, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func makeFakeExt4Disk(t *testing.T, dir string, uuidBytes [16]byte) string {
+	t.Helper()
+	p := filepath.Join(dir, "disk.img")
+	buf := make([]byte, 4096)
+	binary.LittleEndian.PutUint16(buf[ext4SuperOffset+ext4MagicOffset:], ext4Magic)
+	copy(buf[ext4SuperOffset+ext4UUIDOffset:], uuidBytes[:])
+	if err := os.WriteFile(p, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestDetectExt4UUIDAndValidateARM64Kernel(t *testing.T) {
+	dir := t.TempDir()
+	uuidBytes := [16]byte{
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88,
+		0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+	}
+	disk := makeFakeExt4Disk(t, dir, uuidBytes)
+	got, err := DetectExt4UUID(disk)
+	if err != nil {
+		t.Fatalf("DetectExt4UUID: %v", err)
+	}
+	want := "11223344-5566-4788-99aa-bbccddeeff01"
+	if got != want {
+		t.Fatalf("DetectExt4UUID = %q, want %q", got, want)
+	}
+
+	// All-zero UUID must be rejected.
+	zeroDisk := makeFakeExt4Disk(t, t.TempDir(), [16]byte{})
+	if _, err := DetectExt4UUID(zeroDisk); err == nil {
+		t.Fatal("expected error for all-zero ext4 UUID")
+	}
+
+	// Bad magic must be rejected.
+	badDisk := filepath.Join(dir, "bad.img")
+	if err := os.WriteFile(badDisk, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectExt4UUID(badDisk); err == nil {
+		t.Fatal("expected error for non-ext4 disk")
+	}
+
+	// GPT-partitioned disk with ext4 at LBA 2048.
+	gptDisk := filepath.Join(dir, "gpt.img")
+	gptBuf := make([]byte, (2048+16)*512)
+	copy(gptBuf[512:520], "EFI PART")
+	binary.LittleEndian.PutUint64(gptBuf[512+72:512+80], 2)   // partLBA
+	binary.LittleEndian.PutUint32(gptBuf[512+80:512+84], 4)   // numParts
+	binary.LittleEndian.PutUint32(gptBuf[512+84:512+88], 128) // entrySize
+	entryOff := 2 * 512
+	binary.LittleEndian.PutUint64(gptBuf[entryOff+32:entryOff+40], 2048)
+	binary.LittleEndian.PutUint64(gptBuf[entryOff+40:entryOff+48], 2063)
+	partBase := 2048 * 512
+	binary.LittleEndian.PutUint16(gptBuf[partBase+ext4SuperOffset+ext4MagicOffset:], ext4Magic)
+	copy(gptBuf[partBase+ext4SuperOffset+ext4UUIDOffset:], uuidBytes[:])
+	if err := os.WriteFile(gptDisk, gptBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotGPT, err := DetectExt4UUID(gptDisk)
+	if err != nil || gotGPT != want {
+		t.Fatalf("DetectExt4UUID(gpt) = (%q, %v), want (%q, nil)", gotGPT, err, want)
+	}
+
+	// Kernel validation.
+	k := makeFakeARM64Kernel(t, dir)
+	if err := ValidateARM64Kernel(k); err != nil {
+		t.Fatalf("ValidateARM64Kernel(valid): %v", err)
+	}
+	badK := filepath.Join(dir, "bad-kernel")
+	if err := os.WriteFile(badK, make([]byte, 128), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateARM64Kernel(badK); err == nil {
+		t.Fatal("expected error for invalid ARM64 kernel magic")
+	}
+}
+
+func TestGuestBootArgs(t *testing.T) {
+	auth := []string{"kido_key=K", "kido_secret=S", "kido_port=1023"}
+	linuxVZ := guestBootArgs(GuestOSLinux, "hvc0", "11223344-5566-4788-99aa-bbccddeeff01", "192.168.64.20", "192.168.64.1", "192.168.64.1", "255.255.255.0", 1760000000, auth)
+	for _, want := range []string{
+		"console=hvc0",
+		"root=UUID=11223344-5566-4788-99aa-bbccddeeff01",
+		"rw rootwait quiet panic=-1",
+		"init=/sbin/kido-init",
+		"kido_time=1760000000",
+		"kido_ip=192.168.64.20",
+		"kido_gw=192.168.64.1",
+		"kido_dns=192.168.64.1",
+		"kido_mask=255.255.255.0",
+		"kido_key=K",
+	} {
+		if !strings.Contains(linuxVZ, want) {
+			t.Errorf("linux VZ bootArgs missing %q: %s", want, linuxVZ)
+		}
+	}
+	if strings.Contains(linuxVZ, "ext4-uuid=") {
+		t.Errorf("linux bootArgs should not include Darwin ext4-uuid: %s", linuxVZ)
+	}
+
+	linuxKVM := guestBootArgs(GuestOSLinux, "ttyAMA0,115200", "11223344-5566-4788-99aa-bbccddeeff01", "10.0.2.15", "10.0.2.2", "10.0.2.3", "", 1760000000, auth)
+	if !strings.Contains(linuxKVM, "console=ttyAMA0,115200") || !strings.Contains(linuxKVM, "init=/sbin/kido-init") {
+		t.Errorf("unexpected linux KVM bootArgs: %s", linuxKVM)
+	}
+
+	darwinArgs := guestBootArgs("", "hvc0", "11223344-5566-4788-99aa-bbccddeeff01", "10.0.2.15", "10.0.2.2", "10.0.2.3", "", 1760000000, auth)
+	if !strings.Contains(darwinArgs, "serial=3") || !strings.Contains(darwinArgs, "ext4-uuid=11223344-5566-4788-99aa-bbccddeeff01") {
+		t.Errorf("unexpected darwin bootArgs: %s", darwinArgs)
+	}
+}
+
+func TestImportLinuxAndSaveLoadRoundtrip(t *testing.T) {
+	home1 := t.TempDir()
+	rt1, err := New(home1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDir := t.TempDir()
+	uuidBytes := [16]byte{0xa1, 0xb2, 0xc3, 0xd4, 0x11, 0x22, 0x43, 0x44, 0x85, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb}
+	disk := makeFakeExt4Disk(t, srcDir, uuidBytes)
+	kernel := makeFakeARM64Kernel(t, srcDir)
+	uuid, err := DetectExt4UUID(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Import without explicit initrd: should auto-generate a valid 512B TRAILER!!! cpio.
+	img, err := rt1.ImportImageWithOS(context.Background(), "linux-test:v1", disk, kernel, "", uuid, GuestOSLinux)
+	if err != nil {
+		t.Fatalf("ImportImageWithOS: %v", err)
+	}
+	if img.OS != GuestOSLinux {
+		t.Fatalf("img.OS = %q, want %q", img.OS, GuestOSLinux)
+	}
+	imgDir, err := rt1.ImageDir("linux-test:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initrdBytes, err := os.ReadFile(filepath.Join(imgDir, "initrd.cpio"))
+	if err != nil {
+		t.Fatalf("read auto-created initrd.cpio: %v", err)
+	}
+	if len(initrdBytes) != cpioBlockSize || !bytes.Contains(initrdBytes, []byte("TRAILER!!!")) {
+		t.Fatalf("unexpected empty initrd.cpio: len=%d", len(initrdBytes))
+	}
+
+	// Save and load into a fresh home: OS="linux" must round-trip cleanly.
+	var archive bytes.Buffer
+	if err := rt1.SaveImages(context.Background(), &archive, []string{"linux-test:v1"}); err != nil {
+		t.Fatalf("SaveImages: %v", err)
+	}
+	home2 := t.TempDir()
+	rt2, err := New(home2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := rt2.LoadImages(context.Background(), bytes.NewReader(archive.Bytes()))
+	if err != nil {
+		t.Fatalf("LoadImages: %v", err)
+	}
+	if len(loaded) != 1 || loaded[0] != "linux-test:v1" {
+		t.Fatalf("loaded = %v, want [linux-test:v1]", loaded)
+	}
+	gotImg, err := rt2.Image(context.Background(), "linux-test:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotImg.OS != GuestOSLinux || gotImg.RootUUID != uuid {
+		t.Fatalf("round-trip image = %+v, want OS=%q RootUUID=%q", gotImg, GuestOSLinux, uuid)
+	}
+}
+
+func TestForkManyAndRollbackValidation(t *testing.T) {
+	rt, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := rt.ForkMany(context.Background(), "snap1", 0, ForkManyOptions{}); err == nil {
+		t.Fatal("expected error for count=0")
+	}
+	if _, err := rt.ForkMany(context.Background(), "snap1", MaxForkCount+1, ForkManyOptions{}); err == nil {
+		t.Fatal("expected error for count > MaxForkCount")
+	}
+	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{
+		ForkOptions: ForkOptions{Name: "fixed"},
+	}); err == nil {
+		t.Fatal("expected error for --name with count > 1")
+	}
+	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{
+		NamePrefix: "bad/prefix",
+	}); err == nil {
+		t.Fatal("expected error for invalid --name-prefix")
+	}
+
+	// Rollback must validate container and snapshot existence cleanly.
+	if _, err := rt.Rollback(context.Background(), "no-such-ctr", "no-such-snap", RollbackOptions{}); err == nil {
+		t.Fatal("expected error for missing container in Rollback")
+	}
+
+	// Create a dummy container and verify Rollback leaves it untouched when snapshot is missing.
+	info, err := rt.allocate("rb-target", func(i *Info) error {
+		i.Image = "linux-test:v1"
+		i.OS = GuestOSLinux
+		i.RootUUID = "11223344-5566-4788-99aa-bbccddeeff01"
+		i.CPUs = 2
+		i.MemoryMB = 512
+		i.Backend = backendVZ
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Rollback(context.Background(), info.Name, "missing-snap", RollbackOptions{}); err == nil {
+		t.Fatal("expected error when snapshot does not exist")
+	}
+	stillThere, err := rt.Get(info.Name)
+	if err != nil || stillThere.ID != info.ID {
+		t.Fatalf("existing container must remain untouched on rollback failure: got (%+v, %v)", stillThere, err)
+	}
+}
+
+func TestWaitAgentForkUniqueInjectsUnixTimeAndDetectsUnsupported(t *testing.T) {
+	rt, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPub, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentPub, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(snapDir, "key"), hostPriv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "agent.pub"), agentPub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := rt.allocate("time-fork", func(i *Info) error {
+		i.Image = "linux-test:v1"
+		i.OS = GuestOSLinux
+		i.RootUUID = "11223344-5566-4788-99aa-bbccddeeff01"
+		i.CPUs = 2
+		i.MemoryMB = 512
+		i.PID = os.Getpid()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	var seenUnixTime atomic.Int64
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		var hello proto.Hello
+		if err := proto.ReadLine(br, &hello); err != nil {
+			return
+		}
+		ch, cw, err := proto.AgentChallenge(agentPriv, nil, hello, conn, br)
+		if err != nil {
+			return
+		}
+		if err := proto.WriteLine(conn, ch); err != nil {
+			return
+		}
+		req, err := cw.ReadRequest(hostPub)
+		if err != nil {
+			return
+		}
+		seenUnixTime.Store(req.UnixTime)
+		newAgentPub, _, _ := ed25519.GenerateKey(rand.Reader)
+		_ = cw.WriteMessage(proto.FrameResponse, proto.Response{
+			OK:          true,
+			Version:     proto.Version,
+			NewAgentKey: newAgentPub,
+		})
+	}()
+
+	origAlive := checkVMAlive
+	checkVMAlive = func(int, int64) bool { return true }
+	defer func() { checkVMAlive = origAlive }()
+
+	readyCh := make(chan error, 1)
+	readyCh <- nil
+	exited := make(chan struct{})
+	before := time.Now().Unix()
+	if err := rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+		Hostname: "time-fork",
+		GuestIP:  "10.0.2.15",
+		GuestMAC: "02:dc:72:00:00:01",
+	}, readyCh, exited, 5*time.Second); err != nil {
+		t.Fatalf("waitAgentForkUnique: %v", err)
+	}
+	after := time.Now().Unix()
+	gotTime := seenUnixTime.Load()
+	if gotTime < before || gotTime > after+1 {
+		t.Fatalf("fork_init UnixTime = %d, want in [%d, %d]", gotTime, before, after+1)
+	}
+
+	// Verify unsupported legacy agent fails fast with errForkInitUnsupported.
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	go func() {
+		conn, aerr := ln2.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		var hello proto.Hello
+		if proto.ReadLine(br, &hello) != nil {
+			return
+		}
+		ch, cw, err := proto.AgentChallenge(agentPriv, nil, hello, conn, br)
+		if err != nil {
+			return
+		}
+		_ = proto.WriteLine(conn, ch)
+		_, _ = cw.ReadRequest(hostPub)
+		_ = cw.WriteMessage(proto.FrameResponse, proto.Response{
+			OK:    false,
+			Error: `unknown op "fork_init"`,
+		})
+	}()
+	readyCh2 := make(chan error, 1)
+	readyCh2 <- nil
+	err = rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, ln2.Addr().(*net.TCPAddr).Port, forkUniqueParams{
+		Hostname: "legacy",
+	}, readyCh2, exited, 5*time.Second)
+	if !errors.Is(err, errForkInitUnsupported) {
+		t.Fatalf("expected errForkInitUnsupported, got %v", err)
+	}
+}
+
+func TestDaemonClientRollbackRPC(t *testing.T) {
+	home := t.TempDir()
+	sock := filepath.Join(home, "kido-d.sock")
+	d, err := NewSlotPoolDaemon(SlotPoolConfig{
+		Home:       home,
+		SocketPath: sock,
+		PoolSize:   1,
+		Shapes:     []int{2},
+		Spawner: func(ctx context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+			return nil, errors.New("disabled in test")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Serve(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var client *DaemonClient
+	for time.Now().Before(deadline) {
+		if c, derr := DialDaemonSocket(ctx, sock); derr == nil {
+			client = c
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if client == nil {
+		t.Fatal("timed out connecting to test SlotPoolDaemon")
+	}
+	defer client.Close()
+
+	// Rollback RPC against missing container should return a clean structured error (not unknown op).
+	_, rerr := client.Rollback(ctx, "missing-ctr", "missing-snap", RollbackOptions{})
+	if rerr == nil || strings.Contains(rerr.Error(), "unknown op") {
+		t.Fatalf("unexpected rollback RPC error: %v", rerr)
+	}
+
+	// Verify RollbackRPCResult JSON round-trip.
+	sample := RollbackRPCResult{ID: "abcdef123456", PreviousID: "123456abcdef", Name: "box", Snapshot: "s1", State: "running", DurationNs: 15_000_000}
+	raw, err := json.Marshal(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec RollbackRPCResult
+	if err := json.Unmarshal(raw, &dec); err != nil || dec != sample {
+		t.Fatalf("round-trip mismatch: %+v vs %+v (err=%v)", dec, sample, err)
+	}
+
+	_ = client.Stop(ctx)
+	<-done
+}

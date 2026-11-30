@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,8 @@ const (
 	snapshotControlTimeout = 15 * time.Second
 	snapshotSaveTimeout    = 120 * time.Second
 	forkReadyTimeout       = 30 * time.Second
+	MaxForkCount           = 256
+	maxForkWorkers         = 16
 )
 
 // ErrNoSnapshot is returned when a snapshot name does not exist.
@@ -48,6 +51,7 @@ type Snapshot struct {
 	SourceID       string            `json:"sourceID"`
 	SourceName     string            `json:"sourceName"`
 	Image          string            `json:"image"`
+	OS             string            `json:"os,omitempty"`
 	RootUUID       string            `json:"rootUUID"`
 	Backend        string            `json:"backend"`
 	DiskFormat     string            `json:"diskFormat"` // "cow" or "raw"
@@ -83,19 +87,47 @@ type SnapshotOptions struct {
 
 // ForkOptions controls Fork.
 type ForkOptions struct {
-	Name           string
-	Ports          []engine.PortMapping
-	Network        string
-	AutoRemove     bool   // --rm: routes --disk-mode=auto deterministically to ephemeral
-	NoDaemon       bool   // --no-daemon: Mode A cold-process kido-vmm --restore
-	DiskMode       string // auto, ephemeral, or persistent
-	DiskRAMBudget  string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota      string // hard write quota for ephemeral MemCowDisk (default 2G)
-	Hugepages      bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
-	Isolation      string // standard or strict
-	Headless       bool   // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
-	Display        bool   // --display: open a fresh host window when forking a display-enabled GPU VM
-	DisplayCapture string // --display-capture: optional PNG capture path for a forked display GPU VM
+	Name             string
+	Ports            []engine.PortMapping
+	Network          string
+	AutoRemove       bool   // --rm: routes --disk-mode=auto deterministically to ephemeral
+	NoDaemon         bool   // --no-daemon: Mode A cold-process kido-vmm --restore
+	DiskMode         string // auto, ephemeral, or persistent
+	DiskRAMBudget    string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota        string // hard write quota for ephemeral MemCowDisk (default 2G)
+	Hugepages        bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
+	Isolation        string // standard or strict
+	Headless         bool   // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
+	Display          bool   // --display: open a fresh host window when forking a display-enabled GPU VM
+	DisplayCapture   string // --display-capture: optional PNG capture path for a forked display GPU VM
+	hostnameOverride string // internal: logical hostname injected via OpForkInit during Rollback
+}
+
+// ForkManyOptions controls ForkMany.
+type ForkManyOptions struct {
+	ForkOptions
+	NamePrefix string
+}
+
+// RollbackOptions controls Rollback.
+type RollbackOptions struct {
+	NoDaemon       bool
+	DiskMode       string
+	DiskRAMBudget  string
+	DiskQuota      string
+	Hugepages      bool
+	Isolation      string
+	Headless       bool
+	Display        bool
+	DisplayCapture string
+}
+
+// RollbackResult describes the newly restored container after an atomic Rollback.
+type RollbackResult struct {
+	Container  *engine.Container
+	PreviousID string
+	Snapshot   string
+	Duration   time.Duration
 }
 
 func (r *Runtime) snapshotsDir() string           { return filepath.Join(r.Home, "snapshots") }
@@ -550,6 +582,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		SourceID:       info.ID,
 		SourceName:     info.Name,
 		Image:          info.Image,
+		OS:             info.OS,
 		RootUUID:       info.RootUUID,
 		Backend:        info.Backend,
 		DiskFormat:     diskFormat,
@@ -749,12 +782,312 @@ func (r *Runtime) RemoveSnapshot(name string) error {
 	return os.RemoveAll(tomb)
 }
 
+func checkSnapshotBackendPlatform(backend string) error {
+	switch backend {
+	case backendVZ:
+		if stdruntime.GOOS != "darwin" {
+			return errors.New("vz snapshots can only be forked on macOS")
+		}
+		return nil
+	case backendKVM:
+		if stdruntime.GOOS != "linux" {
+			return errors.New("kvm snapshots can only be forked on ARM64 Linux")
+		}
+		return nil
+	default:
+		return fmt.Errorf("snapshot backend %q cannot be forked", backend)
+	}
+}
+
+func (r *Runtime) resolveForkSource(ctx context.Context, sourceRef string) (snap *Snapshot, snapDir string, ephemDir string, err error) {
+	if s, serr := r.GetSnapshot(sourceRef); serr == nil {
+		return s, r.snapshotDir(s.Name), "", nil
+	} else if !errors.Is(serr, ErrNoSnapshot) {
+		return nil, "", "", serr
+	}
+
+	srcInfo, cerr := r.Resolve(sourceRef)
+	if cerr != nil {
+		if errors.Is(cerr, ErrNotFound) {
+			return nil, "", "", fmt.Errorf("no such snapshot or container: %s", sourceRef)
+		}
+		return nil, "", "", cerr
+	}
+	if err := r.checkForkable(srcInfo); err != nil {
+		return nil, "", "", err
+	}
+	if err := os.MkdirAll(r.snapshotsDir(), 0o700); err != nil {
+		return nil, "", "", err
+	}
+	ephemDir, err = os.MkdirTemp(r.snapshotsDir(), ".ephem-*")
+	if err != nil {
+		return nil, "", "", err
+	}
+	if err := os.Chmod(ephemDir, 0o700); err != nil {
+		os.RemoveAll(ephemDir)
+		return nil, "", "", err
+	}
+	snap, err = r.createSnapshotToDir(ctx, srcInfo.ID, "", ephemDir, false, nil)
+	if err != nil {
+		os.RemoveAll(ephemDir)
+		return nil, "", "", err
+	}
+	return snap, ephemDir, ephemDir, nil
+}
+
 // Fork creates and immediately resumes a new isolated container from either an existing snapshot
 // name or a running container reference.
 func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) (*engine.Container, error) {
 	if sourceRef == "" {
 		return nil, errors.New("fork source must not be empty")
 	}
+	if opts.Name != "" && !ValidName(opts.Name) {
+		return nil, fmt.Errorf("invalid container name %q: must match %s", opts.Name, nameRE)
+	}
+	if _, err := resolvePorts(opts.Ports); err != nil {
+		return nil, err
+	}
+	if _, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove); err != nil {
+		return nil, err
+	}
+	if _, err := NormalizeIsolation(opts.Isolation); err != nil {
+		return nil, err
+	}
+	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
+		return nil, fmt.Errorf("--disk-ram-budget: %w", err)
+	}
+	if _, err := ParseByteSize(opts.DiskQuota, DefaultDiskQuotaBytes); err != nil {
+		return nil, fmt.Errorf("--disk-quota: %w", err)
+	}
+
+	snap, snapDir, ephemDir, err := r.resolveForkSource(ctx, sourceRef)
+	if err != nil {
+		return nil, err
+	}
+	if ephemDir != "" {
+		defer os.RemoveAll(ephemDir)
+	}
+	return r.forkFromSnapshot(ctx, snap, snapDir, ephemDir != "", opts)
+}
+
+// ForkMany creates count isolated containers concurrently from a snapshot or running container.
+// When sourceRef is a running container, one ephemeral snapshot is captured once and shared across
+// all count forks. If any fork fails, partial containers are cleaned up cleanly.
+func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opts ForkManyOptions) ([]*engine.Container, error) {
+	if sourceRef == "" {
+		return nil, errors.New("fork source must not be empty")
+	}
+	if count < 1 || count > MaxForkCount {
+		return nil, fmt.Errorf("--count %d: must be between 1 and %d", count, MaxForkCount)
+	}
+	if count == 1 {
+		singleOpts := opts.ForkOptions
+		if singleOpts.Name == "" && opts.NamePrefix != "" {
+			singleOpts.Name = fmt.Sprintf("%s-1", opts.NamePrefix)
+		}
+		c, err := r.Fork(ctx, sourceRef, singleOpts)
+		if err != nil {
+			return nil, err
+		}
+		return []*engine.Container{c}, nil
+	}
+	if opts.Name != "" {
+		return nil, errors.New("--name cannot be combined with --count > 1; use --name-prefix instead")
+	}
+	if opts.NamePrefix != "" {
+		for i := 1; i <= count; i++ {
+			cand := fmt.Sprintf("%s-%d", opts.NamePrefix, i)
+			if !ValidName(cand) {
+				return nil, fmt.Errorf("invalid container name %q from --name-prefix %q", cand, opts.NamePrefix)
+			}
+		}
+	}
+	for _, p := range opts.Ports {
+		if p.HostPort > 0 {
+			return nil, fmt.Errorf("fixed host port %d cannot be combined with --count > 1; omit host port to allocate ephemeral ports", p.HostPort)
+		}
+	}
+	if _, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove); err != nil {
+		return nil, err
+	}
+	if _, err := NormalizeIsolation(opts.Isolation); err != nil {
+		return nil, err
+	}
+	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
+		return nil, fmt.Errorf("--disk-ram-budget: %w", err)
+	}
+	if _, err := ParseByteSize(opts.DiskQuota, DefaultDiskQuotaBytes); err != nil {
+		return nil, fmt.Errorf("--disk-quota: %w", err)
+	}
+
+	snap, snapDir, ephemDir, err := r.resolveForkSource(ctx, sourceRef)
+	if err != nil {
+		return nil, err
+	}
+	if ephemDir != "" {
+		defer os.RemoveAll(ephemDir)
+	}
+	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
+		return nil, err
+	}
+
+	workers := min(count, max(4, stdruntime.NumCPU()))
+	if workers > maxForkWorkers {
+		workers = maxForkWorkers
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, count)
+	for i := range count {
+		jobs <- i
+	}
+	close(jobs)
+
+	results := make([]*engine.Container, count)
+	errs := make([]error, count)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if workerCtx.Err() != nil {
+					errs[idx] = workerCtx.Err()
+					continue
+				}
+				perOpts := opts.ForkOptions
+				if opts.NamePrefix != "" {
+					perOpts.Name = fmt.Sprintf("%s-%d", opts.NamePrefix, idx+1)
+				}
+				c, ferr := r.forkFromSnapshot(workerCtx, snap, snapDir, ephemDir != "", perOpts)
+				if ferr != nil {
+					errs[idx] = ferr
+					cancel()
+					continue
+				}
+				results[idx] = c
+			}
+		}()
+	}
+	wg.Wait()
+
+	var firstErr error
+	for i, ferr := range errs {
+		if ferr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("fork %d/%d: %w", i+1, count, ferr)
+		}
+	}
+	if firstErr != nil {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanCancel()
+		for _, c := range results {
+			if c != nil {
+				_ = r.Remove(cleanCtx, c.ID, true)
+			}
+		}
+		return nil, firstErr
+	}
+	return results, nil
+}
+
+// Rollback atomically rewinds containerRef back to snapshotName. It forks a fresh isolated CoW VM
+// from snapshotName first (leaving the existing container untouched on any fork error), stops and
+// removes the old container cleanly, and rebinds the new container to the target container's name.
+func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName string, opts RollbackOptions) (*RollbackResult, error) {
+	if containerRef == "" {
+		return nil, errors.New("container reference must not be empty")
+	}
+	if snapshotName == "" {
+		return nil, errors.New("snapshot name must not be empty")
+	}
+	start := time.Now()
+
+	oldInfo, err := r.Resolve(containerRef)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := r.GetSnapshot(snapshotName)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
+		return nil, err
+	}
+
+	diskMode := opts.DiskMode
+	if diskMode == "" || (diskMode == DiskModeAuto && oldInfo.DiskMode == DiskModeEphemeral) {
+		if oldInfo.DiskMode != "" {
+			diskMode = oldInfo.DiskMode
+		} else {
+			diskMode = DiskModeAuto
+		}
+	}
+	isolation := opts.Isolation
+	if isolation == "" {
+		isolation = oldInfo.Isolation
+	}
+	ramBudget := opts.DiskRAMBudget
+	if ramBudget == "" {
+		ramBudget = oldInfo.DiskRAMBudget
+	}
+	diskQuota := opts.DiskQuota
+	if diskQuota == "" {
+		diskQuota = oldInfo.DiskQuota
+	}
+
+	// Fork a fresh isolated VM from snapshot first so any error leaves oldInfo untouched.
+	forkOpts := ForkOptions{
+		Name:             "",
+		Network:          oldInfo.Network,
+		AutoRemove:       oldInfo.AutoRemove,
+		NoDaemon:         opts.NoDaemon,
+		DiskMode:         diskMode,
+		DiskRAMBudget:    ramBudget,
+		DiskQuota:        diskQuota,
+		Hugepages:        opts.Hugepages || oldInfo.Hugepages,
+		Isolation:        isolation,
+		Headless:         opts.Headless,
+		Display:          opts.Display,
+		DisplayCapture:   opts.DisplayCapture,
+		hostnameOverride: oldInfo.Name,
+	}
+	newCtr, err := r.forkFromSnapshot(ctx, snap, r.snapshotDir(snap.Name), false, forkOpts)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s to %s: %w", oldInfo.Name, snap.Name, err)
+	}
+
+	// Stop and remove the old container cleanly; clean up newCtr if removal fails.
+	if remErr := r.Remove(ctx, oldInfo.ID, true); remErr != nil && !errors.Is(remErr, ErrNotFound) {
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: remove previous container %s: %w", oldInfo.Name, oldInfo.ID, remErr)
+	}
+
+	// Rebind the new container to the target container's logical name under lock.
+	if newCtr.Name != oldInfo.Name {
+		if renErr := r.Rename(newCtr.ID, oldInfo.Name); renErr != nil {
+			_ = r.Remove(context.Background(), newCtr.ID, true)
+			return nil, fmt.Errorf("rollback %s: rebind name to %s: %w", oldInfo.Name, newCtr.ID, renErr)
+		}
+	}
+
+	loaded, lerr := r.load(newCtr.ID)
+	ctr := newCtr
+	if lerr == nil {
+		ctr = loaded.container()
+	} else {
+		ctr.Name = oldInfo.Name
+	}
+	return &RollbackResult{
+		Container:  ctr,
+		PreviousID: oldInfo.ID,
+		Snapshot:   snap.Name,
+		Duration:   time.Since(start),
+	}, nil
+}
+
+func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir string, ephemSnap bool, opts ForkOptions) (*engine.Container, error) {
 	if opts.Name != "" && !ValidName(opts.Name) {
 		return nil, fmt.Errorf("invalid container name %q: must match %s", opts.Name, nameRE)
 	}
@@ -777,58 +1110,9 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 		return nil, fmt.Errorf("--disk-quota: %w", err)
 	}
 
-	var (
-		snap     *Snapshot
-		snapDir  string
-		ephemDir string
-	)
-	if s, serr := r.GetSnapshot(sourceRef); serr == nil {
-		snap = s
-		snapDir = r.snapshotDir(s.Name)
-	} else if errors.Is(serr, ErrNoSnapshot) {
-		srcInfo, cerr := r.Resolve(sourceRef)
-		if cerr != nil {
-			if errors.Is(cerr, ErrNotFound) {
-				return nil, fmt.Errorf("no such snapshot or container: %s", sourceRef)
-			}
-			return nil, cerr
-		}
-		if err := r.checkForkable(srcInfo); err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(r.snapshotsDir(), 0o700); err != nil {
-			return nil, err
-		}
-		ephemDir, err = os.MkdirTemp(r.snapshotsDir(), ".ephem-*")
-		if err != nil {
-			return nil, err
-		}
-		if err := os.Chmod(ephemDir, 0o700); err != nil {
-			os.RemoveAll(ephemDir)
-			return nil, err
-		}
-		defer os.RemoveAll(ephemDir)
-		snap, err = r.createSnapshotToDir(ctx, srcInfo.ID, "", ephemDir, false, nil)
-		if err != nil {
-			return nil, err
-		}
-		snapDir = ephemDir
-	} else {
-		return nil, serr
-	}
-
 	// Verify backend matches the current platform.
-	switch snap.Backend {
-	case backendVZ:
-		if stdruntime.GOOS != "darwin" {
-			return nil, errors.New("vz snapshots can only be forked on macOS")
-		}
-	case backendKVM:
-		if stdruntime.GOOS != "linux" {
-			return nil, errors.New("kvm snapshots can only be forked on ARM64 Linux")
-		}
-	default:
-		return nil, fmt.Errorf("snapshot backend %q cannot be forked", snap.Backend)
+	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
+		return nil, err
 	}
 
 	// Resolve target network: empty inherits source network; "default"/"bridge" selects default NAT.
@@ -865,6 +1149,7 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 	labels := maps.Clone(snap.Labels)
 	info, err := r.allocate(opts.Name, func(info *Info) error {
 		info.Image = snap.Image
+		info.OS = snap.OS
 		info.RootUUID = snap.RootUUID
 		info.Ports = ports
 		info.Network = targetNet
@@ -930,7 +1215,7 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 				cleanupOnErr()
 				return nil, fmt.Errorf("ephemeral fork parent overlay: %w", err)
 			}
-			if ephemDir != "" {
+			if ephemSnap {
 				// Live-container ephemeral fork: ephemDir is removed after Fork returns,
 				// so retain hardlinks inside dstDir so base/layer stay accessible for mid-run promote.
 				dstBase := filepath.Join(dstDir, "base.img")
@@ -955,7 +1240,7 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 				cleanupOnErr()
 				return nil, fmt.Errorf("ephemeral fork raw disk: %w", err)
 			}
-			if ephemDir != "" {
+			if ephemSnap {
 				dstBase := filepath.Join(dstDir, "base.img")
 				if err := hardlinkOrClone(rawSrc, dstBase); err != nil {
 					cleanupOnErr()
@@ -1275,7 +1560,19 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 		return err
 	}
 
-	err = r.waitAgentPinned(ctx, info.ID, agentPort, exited, forkReadyTimeout)
+	forkHostname := info.Name
+	if opts.hostnameOverride != "" {
+		forkHostname = opts.hostnameOverride
+	}
+	err = r.waitAgentForkUnique(ctx, info.ID, snapDir, agentPort, forkUniqueParams{
+		Hostname: forkHostname,
+		GuestIP:  info.GuestIP,
+		GuestMAC: info.GuestMAC,
+	}, nil, exited, forkReadyTimeout)
+	if errors.Is(err, errForkInitUnsupported) && !IsLinuxGuest(info.OS) {
+		// Backward compatibility for legacy Darwin snapshots whose kido-agent predates OpForkInit.
+		err = r.waitAgentPinned(ctx, info.ID, agentPort, exited, forkReadyTimeout)
+	}
 	if err == nil {
 		os.Remove(filepath.Join(dir, "vm.vzsave"))
 		if hasGPUCheckpoint {

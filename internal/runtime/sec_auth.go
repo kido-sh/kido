@@ -184,6 +184,9 @@ type forkUniqueParams struct {
 	GuestMAC string
 }
 
+// errForkInitUnsupported is returned when an older guest agent rejects OpForkInit as an unknown op.
+var errForkInitUnsupported = errors.New("guest agent does not support fork_init")
+
 // checkVMAlive can be overridden in unit tests that exercise waitAgentForkUnique without spawning kido-vmm.
 var checkVMAlive = processAlive
 
@@ -257,6 +260,7 @@ func (r *Runtime) waitAgentForkUnique(
 		Hostname:   params.Hostname,
 		GuestIP:    params.GuestIP,
 		GuestMAC:   params.GuestMAC,
+		UnixTime:   time.Now().Unix(),
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -270,6 +274,7 @@ func (r *Runtime) waitAgentForkUnique(
 			return ctx.Err()
 		default:
 		}
+		req.UnixTime = time.Now().Unix()
 		newAgentKey, ferr := forkInit(ctx, port, snapCred, req, 500*time.Millisecond)
 		if ferr == nil {
 			if len(newAgentKey) != ed25519.PublicKeySize {
@@ -288,6 +293,9 @@ func (r *Runtime) waitAgentForkUnique(
 				return fmt.Errorf("persist rotated fork agent identity: %w", err)
 			}
 			return nil
+		}
+		if strings.Contains(ferr.Error(), "unknown op") {
+			return fmt.Errorf("%w: %v", errForkInitUnsupported, ferr)
 		}
 		last = ferr
 		select {

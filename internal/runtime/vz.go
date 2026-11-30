@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -309,19 +308,6 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 	}
 	defer nb.close()
 
-	netArgs := []string{"kido_ip=" + nw.Guest.String(), "kido_gw=" + nw.Gateway.String(), "kido_dns=" + nw.Gateway.String()}
-	if nw.Mask != "" {
-		netArgs = append(netArgs, "kido_mask="+nw.Mask)
-	}
-	bootArgs := strings.Join(slices.Concat([]string{
-		"serial=3", "kido_rtc_wait=5", "kido_rtc_delay=0", "kido_quiet_wait=0",
-		"ext4-uuid=" + info.RootUUID,
-		"kido_time=" + strconv.FormatInt(time.Now().Unix(), 10),
-	}, netArgs, authArgs), " ")
-	// kido-vmm reads and deletes this file, which keeps the credential out of its argv.
-	if err := os.WriteFile(filepath.Join(dir, "boot-args"), []byte(bootArgs), 0o600); err != nil {
-		return err
-	}
 	guestMask := nw.Mask
 	if guestMask == "" {
 		if p, perr := vzSubnet(); perr == nil {
@@ -330,6 +316,15 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		} else {
 			guestMask = "255.255.255.0"
 		}
+	}
+	cmdlineMask := nw.Mask
+	if IsLinuxGuest(info.OS) {
+		cmdlineMask = guestMask
+	}
+	bootArgs := guestBootArgs(info.OS, "hvc0", info.RootUUID, nw.Guest.String(), nw.Gateway.String(), nw.Gateway.String(), cmdlineMask, time.Now().Unix(), authArgs)
+	// kido-vmm reads and deletes this file, which keeps the credential out of its argv.
+	if err := os.WriteFile(filepath.Join(dir, "boot-args"), []byte(bootArgs), 0o600); err != nil {
+		return err
 	}
 	kernel, initrd := vzBootFiles(ref.Dir(r.Home))
 	args := []string{
@@ -552,7 +547,7 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 		defer vzSetPaused(dir, info, false)
 	}
 	parentDir := parent.Dir(r.Home)
-	return r.storeImage(target, &imageJSON{RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
+	return r.storeImage(target, &imageJSON{OS: info.OS, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
 		cowPath := filepath.Join(dir, "disk.cow")
 		if info.DiskMode == DiskModeEphemeral && info.Backend == backendKVM {
 			basePath := info.DiskBase

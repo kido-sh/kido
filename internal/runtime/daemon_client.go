@@ -254,6 +254,33 @@ func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions
 	return resp.Fork, nil
 }
 
+// Rollback executes an atomic in-daemon container rollback to snapshotName using warm slots.
+func (c *DaemonClient) Rollback(ctx context.Context, containerRef, snapshotName string, opts RollbackOptions) (*RollbackRPCResult, error) {
+	resp, err := c.roundTrip(ctx, SlotClaimRPC{
+		Op: "rollback",
+		Rollback: &RollbackRPCRequest{
+			Container:      containerRef,
+			Snapshot:       snapshotName,
+			NoDaemon:       opts.NoDaemon,
+			DiskMode:       opts.DiskMode,
+			DiskRAMBudget:  opts.DiskRAMBudget,
+			DiskQuota:      opts.DiskQuota,
+			Hugepages:      opts.Hugepages,
+			Isolation:      opts.Isolation,
+			Headless:       opts.Headless,
+			Display:        opts.Display,
+			DisplayCapture: opts.DisplayCapture,
+		},
+	}, forkReadyTimeout+15*time.Second, false)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Rollback == nil {
+		return nil, errors.New("kido-d rollback response missing result")
+	}
+	return resp.Rollback, nil
+}
+
 // Claim issues a low-level slot claim RPC directly over the persistent connection.
 func (c *DaemonClient) Claim(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
 	req.Op = "claim"
@@ -285,4 +312,24 @@ func TryDirectDaemonFork(ctx context.Context, home, source string, opts ForkOpti
 	}
 	defer client.Close()
 	return client.Fork(ctx, source, opts)
+}
+
+// TryDirectDaemonRollback attempts a single-hop direct ROLLBACK RPC when kido-d is already
+// listening for home. It returns ErrDaemonUnreachable when the daemon socket is absent or unreachable.
+func TryDirectDaemonRollback(ctx context.Context, home, containerRef, snapshotName string, opts RollbackOptions) (*RollbackRPCResult, error) {
+	if home == "" {
+		home = DefaultHome()
+	}
+	sock := SlotDaemonSocketPath(home)
+	if _, err := os.Lstat(sock); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrDaemonUnreachable, err)
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	client, err := DialDaemonSocket(dialCtx, sock)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+	return client.Rollback(ctx, containerRef, snapshotName, opts)
 }

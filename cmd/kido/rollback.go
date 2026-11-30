@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/kido-sh/kido/internal/runtime"
+)
+
+func init() {
+	register("rollback", "Atomically roll back a container to a saved snapshot", ctrRollback)
+}
+
+type ctrRollbackJSON struct {
+	ID         string  `json:"id"`
+	PreviousID string  `json:"previous_id"`
+	Name       string  `json:"name"`
+	Snapshot   string  `json:"snapshot"`
+	State      string  `json:"state"`
+	DurationMs float64 `json:"duration_ms"`
+}
+
+func ctrRollback(ctx context.Context, args []string) int {
+	fs := ctrFlags("rollback", "[OPTIONS] CONTAINER SNAPSHOT")
+	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
+	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
+	isolation := fs.String("isolation", "", "host isolation profile: standard or strict (default: inherit)")
+	jsonOut := fs.Bool("json", false, "output rollback result as JSON")
+	if err := fs.Parse(ctrInterspersed(fs, args)); err != nil {
+		return 125
+	}
+	if fs.NArg() != 2 {
+		fs.Usage()
+		return 125
+	}
+	containerRef, snapName := fs.Arg(0), fs.Arg(1)
+	opts := runtime.RollbackOptions{
+		NoDaemon:  *noDaemon,
+		DiskMode:  *diskMode,
+		Isolation: *isolation,
+	}
+
+	rbCtx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP)
+	defer cancel()
+
+	if !opts.NoDaemon {
+		res, derr := runtime.TryDirectDaemonRollback(rbCtx, runtime.DefaultHome(), containerRef, snapName, opts)
+		if derr == nil {
+			if *jsonOut {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(ctrRollbackJSON{
+					ID:         res.ID,
+					PreviousID: res.PreviousID,
+					Name:       res.Name,
+					Snapshot:   res.Snapshot,
+					State:      res.State,
+					DurationMs: float64(res.DurationNs) / 1e6,
+				})
+			} else {
+				fmt.Println(res.ID)
+			}
+			return 0
+		}
+		if !errors.Is(derr, runtime.ErrDaemonUnreachable) {
+			return ctrFail(derr)
+		}
+	}
+
+	rt, err := ctrOpen()
+	if err != nil {
+		return ctrFail(err)
+	}
+	defer ctrGuard()()
+	out, err := rt.Rollback(rbCtx, containerRef, snapName, opts)
+	if err != nil {
+		return ctrFail(err)
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(ctrRollbackJSON{
+			ID:         out.Container.ID,
+			PreviousID: out.PreviousID,
+			Name:       out.Container.Name,
+			Snapshot:   out.Snapshot,
+			State:      string(out.Container.State),
+			DurationMs: float64(out.Duration.Nanoseconds()) / 1e6,
+		})
+	} else {
+		fmt.Println(out.Container.ID)
+	}
+	return 0
+}

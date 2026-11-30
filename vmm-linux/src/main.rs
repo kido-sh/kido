@@ -376,13 +376,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 "--restore cannot be combined with --share, --notify-fd, or --watch".to_string(),
             );
         }
-    } else {
-        if kernel.is_none() {
-            return Err("--kernel is required".to_string());
-        }
-        if initrd.is_none() {
-            return Err("--initrd is required".to_string());
-        }
+    } else if kernel.is_none() {
+        return Err("--kernel is required".to_string());
     }
     if cpus == 0 || cpus > 32 {
         return Err(format!("--cpus {cpus} out of range 1..=32"));
@@ -890,11 +885,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             .kernel
             .as_ref()
             .ok_or_else(|| "--kernel is required".to_string())?;
-        let initrd = cfg
-            .initrd
-            .as_ref()
-            .ok_or_else(|| "--initrd is required".to_string())?;
-        let loaded = load_kernel_and_initrd(&mem, kernel, initrd)?;
+        let loaded = load_kernel_and_initrd(&mem, kernel, cfg.initrd.as_deref())?;
 
         let vm = KvmVm::create(Arc::clone(&mem), cfg.cpus)?;
         let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
@@ -934,7 +925,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         drop(dtb);
         fdt_res?;
 
-        vm.configure_vcpu0_boot()?;
+        vm.configure_vcpu0_boot(loaded.kernel_gpa)?;
         (mem, vm, ecam, pa_bits, None)
     };
 

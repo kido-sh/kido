@@ -36,12 +36,17 @@ func ctrSize(n int64) string {
 // ctrImageID is a stable identity of an image's content: the sha256 of the config the registry
 // code pushes for it (creation time, root UUID, parent, config), so tags of one image share it.
 func ctrImageID(i *engine.Image) string {
+	osName := i.OS
+	if osName == runtime.GuestOSDarwin {
+		osName = ""
+	}
 	b, _ := json.Marshal(struct {
 		Created  time.Time          `json:"created"`
 		RootUUID string             `json:"rootUUID"`
+		OS       string             `json:"os,omitempty"`
 		Parent   string             `json:"parent,omitempty"`
 		Config   engine.ImageConfig `json:"config"`
-	}{i.Created.UTC(), i.RootUUID, i.Parent, i.Config})
+	}{i.Created.UTC(), i.RootUUID, osName, i.Parent, i.Config})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -49,6 +54,7 @@ func ctrImageID(i *engine.Image) string {
 type ctrImageRow struct {
 	Repository   string
 	Tag          string
+	OS           string
 	ID           string `header:"IMAGE ID"`
 	Digest       string
 	CreatedSince string `header:"CREATED"`
@@ -109,7 +115,7 @@ func ctrImages(ctx context.Context, args []string) int {
 		return 0
 	}
 	if *format == "" {
-		*format = "table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}"
+		*format = "table {{.Repository}}\t{{.Tag}}\t{{.OS}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}"
 	}
 	f, err := ctrNewFormatter(os.Stdout, *format, ctrHeader(ctrImageRow{}))
 	if err != nil {
@@ -121,8 +127,12 @@ func ctrImages(ctx context.Context, args []string) int {
 		if !*noTrunc {
 			id = id[:12]
 		}
+		osName := i.OS
+		if osName == "" {
+			osName = runtime.GuestOSDarwin
+		}
 		row := ctrImageRow{
-			Repository: i.Name, Tag: i.Tag, ID: id, Digest: "<none>",
+			Repository: i.Name, Tag: i.Tag, OS: osName, ID: id, Digest: "<none>",
 			CreatedSince: ctrAgo(i.Created) + " ago", CreatedAt: i.Created.Local().Format("2006-01-02 15:04:05 -0700 MST"),
 			Size: ctrSize(i.Size), Parent: i.Parent,
 		}

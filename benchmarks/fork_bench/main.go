@@ -885,9 +885,14 @@ func runCheck5StrictQuota(ctx context.Context, rt *runtime.Runtime, client *runt
 	}
 	defer func() { _ = rt.Remove(context.Background(), id, true) }()
 
-	// Attempt to write 48 MiB (> 32 MiB hard quota) and sync so dirty blocks hit virtio-blk.
-	_, stderr, code, err := execInContainer(ctx, rt, id, "/bin/sh", "-c",
-		"dd if=/dev/zero of=/var/tmp/quota-fill bs=1048576 count=48 && sync")
+	// Attempt to write 48 MiB (> 32 MiB hard quota) and flush dirty blocks to virtio-blk.
+	// On Linux ext4, POSIX sync(2) returns void (exit 0 even on writeback EIO), so use conv=fsync
+	// so block-layer ENOSPC/IOERR surfaces directly from dd.
+	quotaCmd := "dd if=/dev/zero of=/var/tmp/quota-fill bs=1048576 count=48 && sync"
+	if runtime.IsLinuxGuest(snap.OS) {
+		quotaCmd = "dd if=/dev/zero of=/var/tmp/quota-fill bs=1048576 count=48 conv=fsync"
+	}
+	_, stderr, code, err := execInContainer(ctx, rt, id, "/bin/sh", "-c", quotaCmd)
 	if err == nil && code == 0 {
 		return auditCheck{ID: 5, Name: name, Passed: false, Details: "48 MiB write unexpectedly succeeded under 32 MiB --disk-quota"}
 	}

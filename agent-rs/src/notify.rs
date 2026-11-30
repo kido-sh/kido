@@ -4,6 +4,7 @@ use std::io::{self, BufReader};
 use std::mem::size_of;
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "macos")]
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,16 +27,27 @@ const FLAG_REPLACED: u8 = 2;
 
 const NOTIFY_IDLE: Duration = Duration::from_secs(90);
 const NOTIFY_RECHECK: Duration = Duration::from_secs(1);
-const VIRTIOFS_IOC_NOTIFY: libc::c_ulong = 0x8010_5601;
 
+#[cfg(target_os = "macos")]
+const VIRTIOFS_IOC_NOTIFY: libc::c_ulong = 0x8010_5601;
+#[cfg(target_os = "macos")]
 const O_EVTONLY: libc::c_int = 0x0000_8000;
+#[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
+#[cfg(target_os = "macos")]
 const TCP_KEEPALIVE: libc::c_int = 0x10;
+#[cfg(target_os = "macos")]
 const TCP_KEEPINTVL: libc::c_int = 0x101;
+
+#[cfg(target_os = "linux")]
+const TCP_KEEPALIVE: libc::c_int = libc::TCP_KEEPIDLE;
+#[cfg(target_os = "linux")]
+const TCP_KEEPINTVL: libc::c_int = libc::TCP_KEEPINTVL;
 
 pub const ERR_UNSUPPORTED: &str = "the virtio-fs driver takes no notifications";
 pub const ERR_NO_MOUNTS: &str = "no share of the session is mounted yet";
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn ffsctl(
         fd: libc::c_int,
@@ -155,6 +167,7 @@ pub trait MountTable: Send + Sync {
 
 pub struct SysMounts;
 
+#[cfg(any(target_os = "macos", test))]
 fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
@@ -164,6 +177,64 @@ fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
 
 const _: () = assert!(size_of::<libc::fsid_t>() == size_of::<[i32; 2]>());
 
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount_field(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_mounts<F>(content: &str, mut fsid_of: F) -> Vec<MountInfo>
+where
+    F: FnMut(&str) -> [i32; 2],
+{
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(from_raw) = fields.next() else {
+            continue;
+        };
+        let Some(on_raw) = fields.next() else {
+            continue;
+        };
+        let Some(typ_raw) = fields.next() else {
+            continue;
+        };
+        let from = unescape_mount_field(from_raw);
+        let on = unescape_mount_field(on_raw);
+        let typ = unescape_mount_field(typ_raw);
+        let fsid = fsid_of(&on);
+        out.push(MountInfo {
+            from,
+            typ,
+            on,
+            fsid,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
 fn statfs_info(st: &libc::statfs) -> MountInfo {
     let fsid: [i32; 2] = unsafe { std::mem::transmute(st.f_fsid) };
     MountInfo {
@@ -174,6 +245,7 @@ fn statfs_info(st: &libc::statfs) -> MountInfo {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct VirtiofsNotifyArg {
     ptr: u64,
@@ -181,6 +253,7 @@ struct VirtiofsNotifyArg {
     flags: u32,
 }
 
+#[cfg(target_os = "macos")]
 impl MountTable for SysMounts {
     fn list(&self) -> io::Result<Vec<MountInfo>> {
         let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
@@ -246,6 +319,67 @@ impl MountTable for SysMounts {
         } else {
             Ok(())
         }
+    }
+
+    fn close(&self, fd: libc::c_int) {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn path_fsid(path: &str) -> [i32; 2] {
+    let Ok(cpath) = CString::new(path) else {
+        return [0, 0];
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+        return [0, 0];
+    }
+    unsafe { std::mem::transmute(st.f_fsid) }
+}
+
+#[cfg(target_os = "linux")]
+impl MountTable for SysMounts {
+    fn list(&self) -> io::Result<Vec<MountInfo>> {
+        let raw = std::fs::read_to_string("/proc/mounts")?;
+        Ok(parse_proc_mounts(&raw, path_fsid))
+    }
+
+    fn open(&self, path: &str) -> io::Result<libc::c_int> {
+        let cpath = CString::new(path).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags, 0) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(fd)
+        }
+    }
+
+    fn info(&self, fd: libc::c_int) -> io::Result<MountInfo> {
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fsid: [i32; 2] = unsafe { std::mem::transmute(st.f_fsid) };
+        if let Ok(entries) = self.list()
+            && let Some(m) = entries.into_iter().find(|e| e.fsid == fsid)
+        {
+            return Ok(m);
+        }
+        Ok(MountInfo {
+            from: String::new(),
+            typ: String::new(),
+            on: String::new(),
+            fsid,
+        })
+    }
+
+    fn fsctl(&self, _fd: libc::c_int, _batch: Option<&[u8]>) -> io::Result<()> {
+        // Linux kernel virtiofs handles FUSE notify natively; no custom fsctl needed.
+        Ok(())
     }
 
     fn close(&self, fd: libc::c_int) {
@@ -714,5 +848,23 @@ mod tests {
         );
         m.close_all();
         assert!(fake.state.lock().unwrap().fds.is_empty());
+    }
+
+    #[test]
+    fn proc_mounts_parsing_and_unescaping() {
+        let sample = concat!(
+            "/dev/vda / ext4 rw,relatime 0 0\n",
+            "kido:m0 /mnt/my\\040dir virtiofs rw 0 0\n",
+            "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n",
+        );
+        let parsed = parse_proc_mounts(sample, |p| match p {
+            "/mnt/my dir" => [11, 22],
+            _ => [1, 2],
+        });
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[1].from, "kido:m0");
+        assert_eq!(parsed[1].on, "/mnt/my dir");
+        assert_eq!(parsed[1].typ, "virtiofs");
+        assert_eq!(parsed[1].fsid, [11, 22]);
     }
 }

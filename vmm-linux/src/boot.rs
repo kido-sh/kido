@@ -12,6 +12,7 @@ pub const FDT_GPA: u64 = RAM_BASE;
 pub const FDT_MAX_SIZE: usize = 2 * 1024 * 1024;
 pub const KERNEL_GPA: u64 = RAM_BASE + 0x0020_0000;
 pub const KERNEL_ALIGN: u64 = 0x0020_0000;
+pub const MAX_TEXT_OFFSET: u64 = 64 * 1024 * 1024;
 pub const INITRD_ALIGN: u64 = 0x1000;
 
 pub const GICD_BASE: u64 = 0x0800_0000;
@@ -183,32 +184,40 @@ pub fn load_kernel_and_initrd_bytes(
     initrd_bytes: &[u8],
 ) -> Result<LoadedImages, String> {
     let hdr = parse_arm64_image_header(kernel_bytes)?;
-    if hdr.text_offset != 0 {
+    if hdr.text_offset > MAX_TEXT_OFFSET || (hdr.text_offset & 0xfff) != 0 {
         return Err(format!(
-            "unsupported non-zero ARM64 Image text_offset {:#x}",
+            "unsupported ARM64 Image text_offset {:#x} (must be 4 KiB aligned and <= {MAX_TEXT_OFFSET:#x})",
             hdr.text_offset
         ));
     }
+    let kernel_gpa = KERNEL_GPA
+        .checked_add(hdr.text_offset)
+        .ok_or_else(|| "kernel GPA overflow".to_string())?;
     let file_len = kernel_bytes.len() as u64;
     let effective_len = file_len.max(hdr.image_size);
-    let reserved_span = align_up(effective_len.max(KERNEL_ALIGN), KERNEL_ALIGN)?;
+    let total_span = hdr
+        .text_offset
+        .checked_add(effective_len)
+        .ok_or_else(|| "kernel image span overflow".to_string())?;
+    let reserved_span = align_up(total_span.max(KERNEL_ALIGN), KERNEL_ALIGN)?;
 
     let kernel_end = KERNEL_GPA
         .checked_add(reserved_span)
         .ok_or_else(|| "kernel GPA overflow".to_string())?;
     if kernel_end > mem.end() {
         return Err(format!(
-            "kernel image ({effective_len} bytes, span {reserved_span:#x}) exceeds guest RAM"
+            "kernel image ({effective_len} bytes, text_offset {:#x}, span {reserved_span:#x}) exceeds guest RAM",
+            hdr.text_offset
         ));
     }
 
-    mem.write_slice(KERNEL_GPA, kernel_bytes)
+    mem.write_slice(kernel_gpa, kernel_bytes)
         .map_err(|e| format!("failed to copy kernel into guest RAM: {e}"))?;
 
     if effective_len > file_len {
         let bss_len = usize::try_from(effective_len - file_len)
             .map_err(|_| "kernel .bss size overflow".to_string())?;
-        mem.zero_range(KERNEL_GPA + file_len, bss_len)
+        mem.zero_range(kernel_gpa + file_len, bss_len)
             .map_err(|e| format!("failed to zero kernel .bss: {e}"))?;
     }
 
@@ -229,7 +238,7 @@ pub fn load_kernel_and_initrd_bytes(
     }
 
     Ok(LoadedImages {
-        kernel_gpa: KERNEL_GPA,
+        kernel_gpa,
         kernel_reserved_span: reserved_span,
         initrd_gpa,
         initrd_end,
@@ -239,12 +248,15 @@ pub fn load_kernel_and_initrd_bytes(
 pub fn load_kernel_and_initrd(
     mem: &GuestMemory,
     kernel_path: &Path,
-    initrd_path: &Path,
+    initrd_path: Option<&Path>,
 ) -> Result<LoadedImages, String> {
     let kernel_bytes = std::fs::read(kernel_path)
         .map_err(|e| format!("read kernel '{}': {e}", kernel_path.display()))?;
-    let initrd_bytes = std::fs::read(initrd_path)
-        .map_err(|e| format!("read initrd '{}': {e}", initrd_path.display()))?;
+    let initrd_bytes = match initrd_path {
+        Some(p) => std::fs::read(p)
+            .map_err(|e| format!("read initrd '{}': {e}", p.display()))?,
+        None => Vec::new(),
+    };
     load_kernel_and_initrd_bytes(mem, &kernel_bytes, &initrd_bytes)
 }
 
@@ -704,15 +716,51 @@ mod tests {
     }
 
     #[test]
-    fn arm64_image_rejects_bad_magic_and_nonzero_text_offset() {
+    fn arm64_image_handles_nonzero_text_offset_and_rejects_bad_headers() {
         let bad = vec![0u8; 128];
         assert!(parse_arm64_image_header(&bad).is_err());
 
-        let mut nz = vec![0u8; 4096];
-        nz[0x08..0x10].copy_from_slice(&0x80000u64.to_le_bytes());
+        // Standard Linux ARM64 non-zero text_offset (e.g. 0x80000) loads cleanly at KERNEL_GPA + text_offset.
+        let mut nz = vec![0x5Au8; 4096];
+        nz[0x08..0x10].copy_from_slice(&0x8_0000u64.to_le_bytes());
+        nz[0x10..0x18].copy_from_slice(&8192u64.to_le_bytes());
         nz[0x38..0x3c].copy_from_slice(&ARM64_IMAGE_MAGIC.to_le_bytes());
-        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 8 * 1024 * 1024]);
-        assert!(load_kernel_and_initrd_bytes(&mem, &nz, &[]).is_err());
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0xCCu8; 8 * 1024 * 1024]);
+        let loaded = load_kernel_and_initrd_bytes(&mem, &nz, &[]).unwrap();
+        assert_eq!(loaded.kernel_gpa, KERNEL_GPA + 0x8_0000);
+        assert_eq!(loaded.initrd_gpa, loaded.initrd_end);
+        let mut head = [0u8; 4];
+        mem.read_slice(loaded.kernel_gpa, &mut head).unwrap();
+        assert_eq!(head, [0x5Au8; 4]);
+        let mut bss = [0xFFu8; 4096];
+        mem.read_slice(loaded.kernel_gpa + 4096, &mut bss).unwrap();
+        assert!(bss.iter().all(|&b| b == 0));
+
+        // Empty initrd omits linux,initrd-start/end in FDT.
+        let dtb = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: 8 * 1024 * 1024,
+            cpu_mpidrs: &[0x8000_0000],
+            gic_version: GicVersion::V2,
+            ecam: ecam_layout_for_pa_bits(40),
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: loaded.initrd_gpa,
+            initrd_end: loaded.initrd_end,
+            rng_seed: [0x11; 32],
+        })
+        .unwrap();
+        let props = collect_fdt_paths_and_props(&dtb);
+        assert!(!props.iter().any(|(p, n, _)| p == "/chosen" && n == "linux,initrd-start"));
+        assert!(!props.iter().any(|(p, n, _)| p == "/chosen" && n == "linux,initrd-end"));
+
+        // Unaligned or oversized text_offset is rejected.
+        let mut unaligned = nz.clone();
+        unaligned[0x08..0x10].copy_from_slice(&0x123u64.to_le_bytes());
+        assert!(load_kernel_and_initrd_bytes(&mem, &unaligned, &[]).is_err());
+
+        let mut huge = nz.clone();
+        huge[0x08..0x10].copy_from_slice(&(MAX_TEXT_OFFSET + 0x1000).to_le_bytes());
+        assert!(load_kernel_and_initrd_bytes(&mem, &huge, &[]).is_err());
     }
 
     #[test]

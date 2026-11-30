@@ -356,9 +356,13 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	}
 
 	// Mandatory dual-layer Fork Uniqueness before marking Ready:
-	// inject 64-byte CSPRNG entropy, fresh agent auth token, rotated host/agent keys, and hostname.
+	// inject 64-byte CSPRNG entropy, fresh agent auth token, rotated host/agent keys, UTC time, and hostname.
+	forkHostname := info.Name
+	if opts.hostnameOverride != "" {
+		forkHostname = opts.hostnameOverride
+	}
 	err = r.waitAgentForkUnique(ctx, info.ID, snapDir, agentPort, forkUniqueParams{
-		Hostname: info.Name,
+		Hostname: forkHostname,
 		GuestIP:  info.GuestIP,
 		GuestMAC: info.GuestMAC,
 	}, readyCh, exited, forkReadyTimeout)

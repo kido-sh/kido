@@ -1,14 +1,17 @@
 mod auth;
 mod exec;
+mod linux_init;
 mod notify;
 mod proto;
 mod user;
 
 use std::env;
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -29,10 +32,20 @@ use crate::proto::{
 
 const MAX_CONNS: usize = 256;
 const MAX_PRE_AUTH_WORKERS: usize = MAX_PRE_AUTH * 2;
+#[cfg(target_os = "macos")]
 const RB_HALT: libc::c_int = 0x08;
+#[cfg(target_os = "linux")]
+const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+#[cfg(target_os = "linux")]
+const RNDRESEEDCRNG: libc::c_ulong = 0x0000_5207;
+#[cfg(target_os = "linux")]
+const MAX_CMDLINE_BYTES: usize = 64 << 10;
+#[cfg(target_os = "linux")]
+const MAX_NOFILE_LINUX: libc::rlim_t = 65_536;
 
 pub static FORK_LOCK: RwLock<()> = RwLock::new(());
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn reboot(howto: libc::c_int) -> libc::c_int;
 }
@@ -56,14 +69,23 @@ fn fatal(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-struct BootConfig {
-    key: String,
-    secret: Zeroizing<String>,
-    ip: String,
-    port: u16,
+pub(crate) struct BootConfig {
+    pub key: String,
+    pub secret: Zeroizing<String>,
+    pub ip: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub gw: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub dns: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub mask: String,
+    pub port: u16,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub time: i64,
 }
 
-fn read_bootargs_sysctl() -> Option<Zeroizing<String>> {
+#[cfg(target_os = "macos")]
+fn read_bootargs_raw() -> Option<Zeroizing<String>> {
     let name = CString::new("kern.bootargs").ok()?;
     let mut len: libc::size_t = 0;
     let rc = unsafe {
@@ -99,15 +121,32 @@ fn read_bootargs_sysctl() -> Option<Zeroizing<String>> {
     Some(Zeroizing::new(s))
 }
 
-fn boot_args() -> BootConfig {
+#[cfg(target_os = "linux")]
+fn read_bootargs_raw() -> Option<Zeroizing<String>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/proc/cmdline").ok()?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(512));
+    (&mut f)
+        .take(MAX_CMDLINE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    while matches!(buf.last(), Some(0 | b'\n' | b'\r')) {
+        buf.pop();
+    }
+    let s = std::str::from_utf8(&buf).ok()?.to_string();
+    Some(Zeroizing::new(s))
+}
+
+fn parse_bootargs(args: &str) -> BootConfig {
     let mut c = BootConfig {
         key: String::new(),
         secret: Zeroizing::new(String::new()),
         ip: String::new(),
+        gw: String::new(),
+        dns: String::new(),
+        mask: String::new(),
         port: DEFAULT_PORT,
-    };
-    let Some(args) = read_bootargs_sysctl() else {
-        return c;
+        time: 0,
     };
     for field in args.split_whitespace() {
         let Some((k, v)) = field.split_once('=') else {
@@ -117,6 +156,9 @@ fn boot_args() -> BootConfig {
             "kido_key" => c.key = v.to_string(),
             "kido_secret" => *c.secret = v.to_string(),
             "kido_ip" => c.ip = v.to_string(),
+            "kido_gw" => c.gw = v.to_string(),
+            "kido_dns" => c.dns = v.to_string(),
+            "kido_mask" => c.mask = v.to_string(),
             "kido_port" => {
                 if let Ok(p) = v.parse::<u16>()
                     && p > 0
@@ -124,10 +166,24 @@ fn boot_args() -> BootConfig {
                     c.port = p;
                 }
             }
+            "kido_time" => {
+                if let Ok(t) = v.parse::<i64>()
+                    && t > 0
+                {
+                    c.time = t;
+                }
+            }
             _ => {}
         }
     }
     c
+}
+
+pub(crate) fn boot_args() -> BootConfig {
+    let Some(args) = read_bootargs_raw() else {
+        return parse_bootargs("");
+    };
+    parse_bootargs(&args)
 }
 
 fn listen_host(ip: &str) -> Result<String, String> {
@@ -189,6 +245,8 @@ struct CliFlags {
     listen: String,
     key: String,
     secret: Zeroizing<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    init: bool,
 }
 
 fn parse_flags() -> CliFlags {
@@ -196,7 +254,10 @@ fn parse_flags() -> CliFlags {
         listen: String::new(),
         key: String::new(),
         secret: Zeroizing::new(String::new()),
+        init: false,
     };
+    let argv0 = env::args().next().unwrap_or_default();
+    let tolerant = std::process::id() == 1 || linux_init::is_kido_init_argv0(&argv0);
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         let stripped = arg
@@ -206,18 +267,30 @@ fn parse_flags() -> CliFlags {
         if stripped.is_empty() {
             continue;
         }
+        if stripped == "init" {
+            flags.init = true;
+            continue;
+        }
         let (name, val) = if let Some((n, v)) = stripped.split_once('=') {
             (n, v.to_string())
         } else {
-            let v = args
-                .next()
-                .unwrap_or_else(|| fatal(&format!("flag -{stripped} needs an argument")));
-            (stripped, v)
+            match stripped {
+                "listen" | "key" | "secret" => {
+                    let v = args
+                        .next()
+                        .unwrap_or_else(|| fatal(&format!("flag -{stripped} needs an argument")));
+                    (stripped, v)
+                }
+                _ if tolerant => continue,
+                _ => fatal(&format!("unknown flag: {arg}")),
+            }
         };
         match name {
             "listen" => flags.listen = val,
             "key" => flags.key = val,
             "secret" => *flags.secret = val,
+            "init" => flags.init = matches!(val.as_str(), "1" | "true" | "yes"),
+            _ if tolerant => {}
             _ => fatal(&format!("unknown flag: {arg}")),
         }
     }
@@ -414,6 +487,9 @@ impl Server {
                 .map_err(|_| format!("fork_init requires {FORK_TOKEN_SIZE}-byte auth_token"))?;
 
             inject_guest_entropy(&req.entropy)?;
+            if linux_init::is_sane_unix_time(req.unix_time) {
+                set_guest_time(req.unix_time);
+            }
             let new_identity = SigningKey::generate(&mut OsRng);
             let new_pub = new_identity.verifying_key().to_bytes();
 
@@ -444,29 +520,135 @@ impl Server {
     }
 }
 
-fn inject_guest_entropy(entropy: &[u8]) -> Result<(), String> {
-    let path = env::var("KIDO_AGENT_ENTROPY_PATH").unwrap_or_else(|_| "/dev/random".to_string());
-    let mut f = match std::fs::OpenOptions::new().write(true).open(&path) {
-        Ok(f) => f,
-        Err(e)
-            if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
-                && e.kind() == io::ErrorKind::PermissionDenied =>
+fn set_guest_time(unix_secs: i64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = linux_init::set_realtime_clock(unix_secs)
+            && env::var_os("KIDO_AGENT_TEST_MAIN").is_none()
+            && e.kind() != io::ErrorKind::PermissionDenied
         {
-            return Ok(());
+            log_line(&format!("fork_init clock_settime({unix_secs}): {e}"));
         }
-        Err(e) => return Err(format!("open {path}: {e}")),
-    };
-    if let Err(e) = f.write_all(entropy) {
-        if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
-            && e.kind() == io::ErrorKind::PermissionDenied
-        {
-            return Ok(());
-        }
-        return Err(format!("write {path}: {e}"));
     }
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let tv = libc::timeval {
+            tv_sec: unix_secs as libc::time_t,
+            tv_usec: 0,
+        };
+        let rc = unsafe { libc::settimeofday(&tv, ptr::null()) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if env::var_os("KIDO_AGENT_TEST_MAIN").is_none()
+                && e.kind() != io::ErrorKind::PermissionDenied
+            {
+                log_line(&format!("fork_init settimeofday({unix_secs}): {e}"));
+            }
+        }
+    }
 }
 
+fn inject_guest_entropy(entropy: &[u8]) -> Result<(), String> {
+    if let Ok(path) = env::var("KIDO_AGENT_ENTROPY_PATH") {
+        let mut f = match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(f) => f,
+            Err(e)
+                if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                    && e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("open {path}: {e}")),
+        };
+        if let Err(e) = f.write_all(entropy) {
+            if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                && e.kind() == io::ErrorKind::PermissionDenied
+            {
+                return Ok(());
+            }
+            return Err(format!("write {path}: {e}"));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct RandPoolInfo {
+            entropy_count: libc::c_int,
+            buf_size: libc::c_int,
+            buf: [u8; FORK_ENTROPY_SIZE],
+        }
+        let path = "/dev/urandom";
+        let f = match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(f) => f,
+            Err(e)
+                if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                    && e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("open {path}: {e}")),
+        };
+        let mut info = RandPoolInfo {
+            entropy_count: (entropy.len() * 8) as libc::c_int,
+            buf_size: entropy.len() as libc::c_int,
+            buf: [0u8; FORK_ENTROPY_SIZE],
+        };
+        info.buf[..entropy.len()].copy_from_slice(entropy);
+        let rc = unsafe { libc::ioctl(f.as_raw_fd(), RNDADDENTROPY as _, &info) };
+        info.buf.zeroize();
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                && e.kind() == io::ErrorKind::PermissionDenied
+            {
+                return Ok(());
+            }
+            return Err(format!("ioctl RNDADDENTROPY {path}: {e}"));
+        }
+        // Linux 5.17+ / 6.x only mixes RNDADDENTROPY into input_pool without rekeying an
+        // already-initialized CRNG until CRNG_RESEED_INTERVAL (300s). RNDRESEEDCRNG forces
+        // an immediate crng_reseed() so the next getrandom() / /dev/urandom read is unique.
+        let rc = unsafe { libc::ioctl(f.as_raw_fd(), RNDRESEEDCRNG as _, 0 as libc::c_int) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                && e.kind() == io::ErrorKind::PermissionDenied
+            {
+                return Ok(());
+            }
+            return Err(format!("ioctl RNDRESEEDCRNG {path}: {e}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = "/dev/random";
+        let mut f = match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(f) => f,
+            Err(e)
+                if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                    && e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("open {path}: {e}")),
+        };
+        if let Err(e) = f.write_all(entropy) {
+            if env::var_os("KIDO_AGENT_TEST_MAIN").is_some()
+                && e.kind() == io::ErrorKind::PermissionDenied
+            {
+                return Ok(());
+            }
+            return Err(format!("write {path}: {e}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn run_with_timeout(prog: &str) {
     let spawn_res = {
         let _fork_guard = FORK_LOCK.write().unwrap_or_else(|e| e.into_inner());
@@ -509,6 +691,7 @@ fn run_with_timeout(prog: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn poweroff() {
     thread::sleep(Duration::from_millis(100));
     run_with_timeout("/bin/sync");
@@ -521,6 +704,17 @@ fn poweroff() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn poweroff() {
+    thread::sleep(Duration::from_millis(100));
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+    }
+    std::process::exit(0);
+}
+
+#[cfg(target_os = "macos")]
 fn read_u32_sysctl(key: &str) -> Option<u32> {
     let name = CString::new(key).ok()?;
     let mut val: u32 = 0;
@@ -549,10 +743,19 @@ fn raise_nofile_limit() {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
         return;
     }
-    let max_per_proc = read_u32_sysctl("kern.maxfilesperproc")
-        .map(|v| v as libc::rlim_t)
-        .unwrap_or(10240);
-    let target = rl.rlim_max.min(max_per_proc);
+    #[cfg(target_os = "macos")]
+    let target = {
+        let max_per_proc = read_u32_sysctl("kern.maxfilesperproc")
+            .map(|v| v as libc::rlim_t)
+            .unwrap_or(10240);
+        rl.rlim_max.min(max_per_proc)
+    };
+    #[cfg(target_os = "linux")]
+    let target = if rl.rlim_max == libc::RLIM_INFINITY {
+        MAX_NOFILE_LINUX
+    } else {
+        rl.rlim_max.min(MAX_NOFILE_LINUX)
+    };
     if target > rl.rlim_cur {
         rl.rlim_cur = target;
         unsafe {
@@ -562,8 +765,18 @@ fn raise_nofile_limit() {
 }
 
 fn main() {
-    raise_nofile_limit();
     let mut flags = parse_flags();
+    #[cfg(target_os = "linux")]
+    {
+        let argv0 = env::args().next().unwrap_or_default();
+        if flags.init || std::process::id() == 1 || linux_init::is_kido_init_argv0(&argv0) {
+            linux_init::bootstrap_and_supervise();
+            unsafe {
+                env::remove_var("kido_secret");
+            }
+        }
+    }
+    raise_nofile_limit();
     let mut ba = boot_args();
     if flags.key.is_empty() {
         flags.key = ba.key;
@@ -701,6 +914,22 @@ mod tests {
         assert_eq!(listen_host("").unwrap(), "0.0.0.0");
         assert!(listen_host("not-an-ip").is_err());
         assert!(listen_host("::1").is_err());
+    }
+
+    #[test]
+    fn parse_bootargs_extracts_all_linux_and_darwin_fields() {
+        let raw = "console=ttyAMA0,115200 root=UUID=1234 rw init=/sbin/kido-init \
+                   kido_key=abc kido_secret=sec123 kido_ip=10.0.2.15 kido_gw=10.0.2.2 \
+                   kido_dns=10.0.2.3 kido_mask=255.255.0.0 kido_port=999 kido_time=1760000000";
+        let ba = parse_bootargs(raw);
+        assert_eq!(ba.key, "abc");
+        assert_eq!(*ba.secret, "sec123");
+        assert_eq!(ba.ip, "10.0.2.15");
+        assert_eq!(ba.gw, "10.0.2.2");
+        assert_eq!(ba.dns, "10.0.2.3");
+        assert_eq!(ba.mask, "255.255.0.0");
+        assert_eq!(ba.port, 999);
+        assert_eq!(ba.time, 1_760_000_000);
     }
 
     #[test]

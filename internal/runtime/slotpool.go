@@ -89,41 +89,71 @@ type ForkRPCResult struct {
 	ForkDurationNs int64  `json:"forkDurationNs,omitempty"`
 }
 
+// RollbackRPCRequest carries the parameters for a direct kido-d ROLLBACK RPC.
+type RollbackRPCRequest struct {
+	Container      string `json:"container"`
+	Snapshot       string `json:"snapshot"`
+	NoDaemon       bool   `json:"noDaemon,omitempty"`
+	DiskMode       string `json:"diskMode,omitempty"`
+	DiskRAMBudget  string `json:"diskRamBudget,omitempty"`
+	DiskQuota      string `json:"diskQuota,omitempty"`
+	Hugepages      bool   `json:"hugepages,omitempty"`
+	Isolation      string `json:"isolation,omitempty"`
+	Headless       bool   `json:"headless,omitempty"`
+	Display        bool   `json:"display,omitempty"`
+	DisplayCapture string `json:"displayCapture,omitempty"`
+}
+
+// RollbackRPCResult describes the restored container returned by a direct kido-d ROLLBACK RPC.
+type RollbackRPCResult struct {
+	ID         string `json:"id"`
+	PreviousID string `json:"previousId,omitempty"`
+	Name       string `json:"name"`
+	Snapshot   string `json:"snapshot"`
+	State      string `json:"state"`
+	Backend    string `json:"backend,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	AgentPort  int    `json:"agentPort,omitempty"`
+	DurationNs int64  `json:"durationNs,omitempty"`
+}
+
 // SlotClaimRPC is the local JSON RPC request sent by kido CLI or DaemonClient to kido-d.
 type SlotClaimRPC struct {
-	Op            string          `json:"op"`
-	Source        string          `json:"source,omitempty"`
-	SnapDir       string          `json:"snapDir,omitempty"`
-	WorkDir       string          `json:"workDir,omitempty"`
-	CPUs          int             `json:"cpus,omitempty"`
-	DiskMode      string          `json:"diskMode,omitempty"`
-	DiskPath      string          `json:"diskPath,omitempty"`
-	DiskBase      string          `json:"diskBase,omitempty"`
-	DiskLayers    []string        `json:"diskLayers,omitempty"`
-	CowStore      string          `json:"cowStore,omitempty"`
-	DiskRAMBudget int64           `json:"diskRamBudget,omitempty"`
-	DiskQuota     int64           `json:"diskQuota,omitempty"`
-	MAC           string          `json:"mac,omitempty"`
-	Forwards      []string        `json:"forwards,omitempty"`
-	Restrict      bool            `json:"restrict,omitempty"`
-	ConsoleLog    string          `json:"consoleLog,omitempty"`
-	StateFile     string          `json:"stateFile,omitempty"`
-	ControlSock   string          `json:"controlSock,omitempty"`
-	PinCPUs       string          `json:"pinCPUs,omitempty"`
-	Hugepages     bool            `json:"hugepages,omitempty"`
-	Isolation     string          `json:"isolation,omitempty"`
-	ExtraDisks    []SnapshotDisk  `json:"extraDisks,omitempty"`
-	Fork          *ForkRPCRequest `json:"fork,omitempty"`
+	Op            string              `json:"op"`
+	Source        string              `json:"source,omitempty"`
+	SnapDir       string              `json:"snapDir,omitempty"`
+	WorkDir       string              `json:"workDir,omitempty"`
+	CPUs          int                 `json:"cpus,omitempty"`
+	DiskMode      string              `json:"diskMode,omitempty"`
+	DiskPath      string              `json:"diskPath,omitempty"`
+	DiskBase      string              `json:"diskBase,omitempty"`
+	DiskLayers    []string            `json:"diskLayers,omitempty"`
+	CowStore      string              `json:"cowStore,omitempty"`
+	DiskRAMBudget int64               `json:"diskRamBudget,omitempty"`
+	DiskQuota     int64               `json:"diskQuota,omitempty"`
+	MAC           string              `json:"mac,omitempty"`
+	Forwards      []string            `json:"forwards,omitempty"`
+	Restrict      bool                `json:"restrict,omitempty"`
+	ConsoleLog    string              `json:"consoleLog,omitempty"`
+	StateFile     string              `json:"stateFile,omitempty"`
+	ControlSock   string              `json:"controlSock,omitempty"`
+	PinCPUs       string              `json:"pinCPUs,omitempty"`
+	Hugepages     bool                `json:"hugepages,omitempty"`
+	Isolation     string              `json:"isolation,omitempty"`
+	ExtraDisks    []SnapshotDisk      `json:"extraDisks,omitempty"`
+	Fork          *ForkRPCRequest     `json:"fork,omitempty"`
+	Rollback      *RollbackRPCRequest `json:"rollback,omitempty"`
 }
 
 // SlotClaimResponse is the reply from kido-d to kido CLI or DaemonClient.
 type SlotClaimResponse struct {
-	OK       bool              `json:"ok"`
-	Error    string            `json:"error,omitempty"`
-	PID      int               `json:"pid,omitempty"`
-	PIDStart int64             `json:"pidStart,omitempty"`
-	Status   *SlotDaemonStatus `json:"status,omitempty"`
-	Fork     *ForkRPCResult    `json:"fork,omitempty"`
+	OK       bool               `json:"ok"`
+	Error    string             `json:"error,omitempty"`
+	PID      int                `json:"pid,omitempty"`
+	PIDStart int64              `json:"pidStart,omitempty"`
+	Status   *SlotDaemonStatus  `json:"status,omitempty"`
+	Fork     *ForkRPCResult     `json:"fork,omitempty"`
+	Rollback *RollbackRPCResult `json:"rollback,omitempty"`
 }
 
 // SlotDaemonStatus summarizes live kido-d slot pool and snapshot cache state.
@@ -1135,6 +1165,10 @@ func (d *SlotPoolDaemon) handleConn(ctx context.Context, conn *net.UnixConn) {
 			resp := d.handleFork(ctx, req)
 			_ = conn.SetWriteDeadline(time.Now().Add(forkReadyTimeout + 15*time.Second))
 			writeSlotRPCResp(conn, resp)
+		case "rollback":
+			resp := d.handleRollback(ctx, req)
+			_ = conn.SetWriteDeadline(time.Now().Add(forkReadyTimeout + 15*time.Second))
+			writeSlotRPCResp(conn, resp)
 		default:
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			writeSlotRPCResp(conn, SlotClaimResponse{OK: false, Error: fmt.Sprintf("unknown op %q", req.Op)})
@@ -1285,6 +1319,54 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		OK:   true,
 		PID:  res.PID,
 		Fork: res,
+	}
+}
+
+func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
+	if req.Rollback == nil {
+		return SlotClaimResponse{OK: false, Error: "rollback RPC requires rollback parameters"}
+	}
+	rb := req.Rollback
+	if strings.TrimSpace(rb.Container) == "" || strings.TrimSpace(rb.Snapshot) == "" {
+		return SlotClaimResponse{OK: false, Error: "rollback requires container and snapshot"}
+	}
+	rt, err := d.daemonRuntime()
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
+	}
+	out, err := rt.Rollback(ctx, rb.Container, rb.Snapshot, RollbackOptions{
+		NoDaemon:       rb.NoDaemon,
+		DiskMode:       rb.DiskMode,
+		DiskRAMBudget:  rb.DiskRAMBudget,
+		DiskQuota:      rb.DiskQuota,
+		Hugepages:      rb.Hugepages,
+		Isolation:      rb.Isolation,
+		Headless:       rb.Headless,
+		Display:        rb.Display,
+		DisplayCapture: rb.DisplayCapture,
+	})
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	res := &RollbackRPCResult{
+		ID:         out.Container.ID,
+		PreviousID: out.PreviousID,
+		Name:       out.Container.Name,
+		Snapshot:   out.Snapshot,
+		State:      string(out.Container.State),
+		DurationNs: out.Duration.Nanoseconds(),
+	}
+	if info, ierr := rt.load(out.Container.ID); ierr == nil {
+		res.Backend = info.Backend
+		res.PID = info.PID
+		res.AgentPort = info.AgentPort
+	}
+	d.forksServed.Add(1)
+	d.touchActivity()
+	return SlotClaimResponse{
+		OK:       true,
+		PID:      res.PID,
+		Rollback: res,
 	}
 }
 

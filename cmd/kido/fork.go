@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,12 +13,23 @@ import (
 )
 
 func init() {
-	register("fork", "Fork a new running container from a snapshot or running container", ctrFork)
+	register("fork", "Fork one or more running containers from a snapshot or running container", ctrFork)
+}
+
+type ctrForkJSON struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	State string `json:"state"`
+	Image string `json:"image,omitempty"`
+	OS    string `json:"os,omitempty"`
 }
 
 func ctrFork(ctx context.Context, args []string) int {
 	fs := ctrFlags("fork", "[OPTIONS] SNAPSHOT|CONTAINER")
 	name := fs.String("name", "", "name for the new forked container")
+	namePrefix := fs.String("name-prefix", "", "name prefix when using --count N (creates PREFIX-1..PREFIX-N)")
+	count := fs.Int("count", 1, "number of isolated containers to fork concurrently (1..256)")
+	jsonOut := fs.Bool("json", false, "output forked container metadata as a JSON array")
 	var ports ctrList
 	fs.Var(&ports, "p", "publish a port: [IP:]HOST:GUEST[/tcp|udp] (host IP defaults to 127.0.0.1)")
 	fs.Var(&ports, "publish", "publish a port: [IP:]HOST:GUEST[/tcp|udp]")
@@ -39,6 +51,12 @@ func ctrFork(ctx context.Context, args []string) int {
 	if fs.NArg() != 1 {
 		fs.Usage()
 		return 125
+	}
+	if *count < 1 || *count > runtime.MaxForkCount {
+		return ctrFail(fmt.Errorf("--count %d: must be between 1 and %d", *count, runtime.MaxForkCount))
+	}
+	if *count > 1 && *name != "" {
+		return ctrFail(errors.New("--name cannot be combined with --count > 1; use --name-prefix instead"))
 	}
 	opts := runtime.ForkOptions{
 		Name:           *name,
@@ -63,25 +81,76 @@ func ctrFork(ctx context.Context, args []string) int {
 	}
 	forkCtx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP)
 	defer cancel()
-	if !opts.NoDaemon {
-		res, derr := runtime.TryDirectDaemonFork(forkCtx, runtime.DefaultHome(), fs.Arg(0), opts)
-		if derr == nil {
-			fmt.Println(res.ID)
-			return 0
+
+	if *count == 1 {
+		if opts.Name == "" && *namePrefix != "" {
+			opts.Name = *namePrefix + "-1"
 		}
-		if !errors.Is(derr, runtime.ErrDaemonUnreachable) {
-			return ctrFail(derr)
+		if !opts.NoDaemon {
+			res, derr := runtime.TryDirectDaemonFork(forkCtx, runtime.DefaultHome(), fs.Arg(0), opts)
+			if derr == nil {
+				if *jsonOut {
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					_ = enc.Encode([]ctrForkJSON{{ID: res.ID, Name: res.Name, State: res.State}})
+				} else {
+					fmt.Println(res.ID)
+				}
+				return 0
+			}
+			if !errors.Is(derr, runtime.ErrDaemonUnreachable) {
+				return ctrFail(derr)
+			}
 		}
+		rt, err := ctrOpen()
+		if err != nil {
+			return ctrFail(err)
+		}
+		defer ctrGuard()()
+		c, err := rt.Fork(forkCtx, fs.Arg(0), opts)
+		if err != nil {
+			return ctrFail(err)
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode([]ctrForkJSON{{ID: c.ID, Name: c.Name, State: string(c.State), Image: c.Image, OS: c.OS}})
+		} else {
+			fmt.Println(c.ID)
+		}
+		return 0
 	}
+
 	rt, err := ctrOpen()
 	if err != nil {
 		return ctrFail(err)
 	}
 	defer ctrGuard()()
-	c, err := rt.Fork(forkCtx, fs.Arg(0), opts)
+	ctrs, err := rt.ForkMany(forkCtx, fs.Arg(0), *count, runtime.ForkManyOptions{
+		ForkOptions: opts,
+		NamePrefix:  *namePrefix,
+	})
 	if err != nil {
 		return ctrFail(err)
 	}
-	fmt.Println(c.ID)
+	if *jsonOut {
+		rows := make([]ctrForkJSON, 0, len(ctrs))
+		for _, c := range ctrs {
+			rows = append(rows, ctrForkJSON{
+				ID:    c.ID,
+				Name:  c.Name,
+				State: string(c.State),
+				Image: c.Image,
+				OS:    c.OS,
+			})
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rows)
+		return 0
+	}
+	for _, c := range ctrs {
+		fmt.Println(c.ID)
+	}
 	return 0
 }
