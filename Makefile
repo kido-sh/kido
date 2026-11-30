@@ -1,8 +1,12 @@
 # Build, sign, package and install kido. `make help` lists the targets.
 # Written for the GNU Make 3.81 that ships with macOS.
 
+# Optional untracked local overrides (e.g. SIGN_IDENTITY, DEVELOPER_ID, PREFIX).
+-include Makefile.local
+
 GO          ?= go
 CARGO       ?= cargo
+CODESIGN    ?= codesign
 HOST_OS     := $(shell $(GO) env GOHOSTOS)
 HOST_ARCH   := $(shell $(GO) env GOHOSTARCH)
 TARGET_OS   ?= $(if $(GOOS),$(GOOS),$(HOST_OS))
@@ -27,11 +31,18 @@ DEV_QEMU ?=
 # Likewise a development kido-vmm (internal/runtime.DevVMM); installs use libexec/kido/kido-vmm.
 DEV_VMM ?=
 
-# DEVELOPER_ID="Developer ID Application: NAME (TEAMID)" switches `make sign` from ad-hoc signing
-# to Developer ID with the hardened runtime and a secure timestamp.
+# macOS code signing tiers for `make sign` (highest priority first):
+#   1. DEVELOPER_ID="Developer ID Application: NAME (TEAMID)"
+#      Release signing with the hardened runtime and a secure timestamp.
+#   2. SIGN_IDENTITY="Apple Development: NAME (TEAMID)" (or 40-hex SHA-1 hash)
+#      Stable local dev signing (no hardened runtime or timestamp) so macOS
+#      Local Network privacy stays stable across rebuilds.
+#   3. Both empty: ad-hoc signing (`--sign -`), the zero-config default.
+# Set via environment variables, command-line overrides, or untracked Makefile.local.
 DEVELOPER_ID   ?=
+SIGN_IDENTITY  ?=
 SIGN_ID_PREFIX ?= sh.kido.
-export DEVELOPER_ID
+export DEVELOPER_ID SIGN_IDENTITY SIGN_ID_PREFIX
 
 ifeq ($(TARGET_OS),darwin)
 BINARIES      := kido kido-agent kido-vmm
@@ -86,7 +97,7 @@ DIST_NAME    := kido-$(VERSION)-$(TARGET_OS)-$(TARGET_ARCH)
 DIST_ROOT    := $(DISTDIR)/$(DIST_NAME)
 DIST_TAR     := $(DISTDIR)/$(DIST_NAME).tar.gz
 
-.PHONY: all build sign dist sign-dist install uninstall test test-vmm vet clean help FORCE
+.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm vet clean help FORCE
 
 all: build
 
@@ -136,20 +147,73 @@ endif
 
 ifeq ($(TARGET_OS),darwin)
 sign: build
-	@set -e; for name in $(BINARIES); do \
+	@set -e; \
+	tmp=""; \
+	cleanup() { if [ -n "$$tmp" ]; then rm -f "$$tmp"; tmp=""; fi; }; \
+	trap cleanup EXIT; \
+	trap 'cleanup; exit 129' HUP; \
+	trap 'cleanup; exit 130' INT; \
+	trap 'cleanup; exit 143' TERM; \
+	for name in $(BINARIES); do \
 	  bin="$(OUT)/$$name"; \
 	  if [ ! -f "$$bin" ]; then echo "note: $$bin was not built; not signing it" >&2; continue; fi; \
-	  set -- --force --identifier "$(SIGN_ID_PREFIX)$$name"; \
+	  set -- --force --identifier "$${SIGN_ID_PREFIX}$$name"; \
 	  if [ -f "$(ENTITLEMENTS)/$$name.entitlements" ]; then set -- "$$@" --entitlements "$(ENTITLEMENTS)/$$name.entitlements"; fi; \
-	  if [ -n "$$DEVELOPER_ID" ]; then set -- "$$@" --sign "$$DEVELOPER_ID" --options runtime --timestamp; \
-	  else set -- "$$@" --sign -; fi; \
-	  echo "codesign $$* $$bin"; \
-	  codesign "$$@" "$$bin"; \
-	  codesign --verify --strict "$$bin"; \
+	  if [ -n "$$DEVELOPER_ID" ]; then \
+	    set -- "$$@" --sign "$$DEVELOPER_ID" --options runtime --timestamp; \
+	  elif [ -n "$$SIGN_IDENTITY" ]; then \
+	    set -- "$$@" --sign "$$SIGN_IDENTITY"; \
+	  else \
+	    set -- "$$@" --sign -; \
+	  fi; \
+	  tmp="$$bin.sign.tmp.$$$$"; \
+	  rm -f "$$tmp"; \
+	  cp -p "$$bin" "$$tmp"; \
+	  echo "$(CODESIGN) $$* $$bin"; \
+	  "$(CODESIGN)" "$$@" "$$tmp"; \
+	  "$(CODESIGN)" --verify --strict "$$tmp"; \
+	  mv -f "$$tmp" "$$bin"; \
+	  tmp=""; \
 	done
+
+sign-status:
+	@set -e; \
+	if [ -n "$$DEVELOPER_ID" ]; then \
+	  echo "mode:     release (DEVELOPER_ID: hardened runtime + timestamp)"; \
+	  echo "identity: $$DEVELOPER_ID"; \
+	  if [ -n "$$SIGN_IDENTITY" ]; then echo "note:     DEVELOPER_ID takes precedence over SIGN_IDENTITY"; fi; \
+	elif [ -n "$$SIGN_IDENTITY" ]; then \
+	  echo "mode:     local-dev (SIGN_IDENTITY: stable local identity)"; \
+	  echo "identity: $$SIGN_IDENTITY"; \
+	else \
+	  echo "mode:     ad-hoc (--sign -; CDHash changes on every rebuild)"; \
+	  echo "identity: -"; \
+	fi; \
+	echo "prefix:   $${SIGN_ID_PREFIX}"; \
+	if [ -f Makefile.local ]; then echo "config:   Makefile.local (loaded)"; \
+	else echo "config:   Makefile.local (not present)"; fi; \
+	for name in $(BINARIES); do \
+	  bin="$(OUT)/$$name"; \
+	  if [ ! -f "$$bin" ]; then echo "$$bin: not built"; continue; fi; \
+	  if "$(CODESIGN)" --verify --strict "$$bin" >/dev/null 2>&1; then ver="valid"; else ver="INVALID"; fi; \
+	  info=$$("$(CODESIGN)" -dvv "$$bin" 2>&1 || true); \
+	  id=$$(printf '%s\n' "$$info" | sed -n 's/^Identifier=//p' | head -n 1); \
+	  auth=$$(printf '%s\n' "$$info" | sed -n 's/^Authority=//p' | head -n 1); \
+	  sig=$$(printf '%s\n' "$$info" | sed -n 's/^Signature=//p' | head -n 1); \
+	  team=$$(printf '%s\n' "$$info" | sed -n 's/^TeamIdentifier=//p' | head -n 1); \
+	  flags=$$(printf '%s\n' "$$info" | sed -n 's/^CodeDirectory .* flags=\([^ ]*\).*/\1/p' | head -n 1); \
+	  signer="$${auth:-$${sig:-unsigned}}"; \
+	  echo "$$bin: $$ver | id=$${id:-none} | signer=$$signer | team=$${team:-none} | flags=$${flags:-none}"; \
+	done; \
+	if [ -z "$$DEVELOPER_ID" ] && [ -z "$$SIGN_IDENTITY" ]; then \
+	  echo "hint:     set SIGN_IDENTITY in env or untracked Makefile.local (see: security find-identity -v -p codesigning)"; \
+	fi
 else
 sign: build
 	@echo "note: codesign is macOS-only; skipping sign for $(TARGET_OS)/$(TARGET_ARCH)" >&2
+
+sign-status:
+	@echo "note: codesign is macOS-only; target is $(TARGET_OS)/$(TARGET_ARCH)" >&2
 endif
 
 # The release assets: the versioned tarball, install.sh and their SHA256SUMS.
@@ -232,7 +296,8 @@ clean:
 
 help:
 	@echo "make              build $(BUILD_TARGETS) for $(TARGET_OS)/$(TARGET_ARCH) (VERSION=$(VERSION))"
-	@echo "make sign         ad-hoc sign $(OUT)/* on darwin; DEVELOPER_ID='Developer ID Application: ...' for a release"
+	@echo "make sign         sign $(OUT)/* on darwin (DEVELOPER_ID > SIGN_IDENTITY > ad-hoc)"
+	@echo "make sign-status  show active macOS signing config and verify $(OUT)/* signatures"
 	@echo "make dist         $(DIST_TAR), $(DISTDIR)/install.sh and $(DISTDIR)/SHA256SUMS"
 	@echo "make sign-dist RELEASE_KEY=FILE   sign SHA256SUMS with ssh-keygen -Y sign"
 	@echo "make install      install into PREFIX=$(PREFIX) (DESTDIR is honored); then run: kido setup"
@@ -240,6 +305,7 @@ help:
 	@echo "make test | vet   go test ./... | go vet ./..."
 	@echo "make clean        remove $(OUT)/ and $(DISTDIR)/"
 	@echo "TARGET_OS=linux TARGET_ARCH=arm64 cross-builds for Linux; OUT=DIR DISTDIR=DIR set output dirs"
+	@echo "Untracked Makefile.local (if present) is included for local overrides such as SIGN_IDENTITY"
 
 # notify.c, kmtl_shm.c, kmtl_trace.c, and nat_proxy.c tests, with the address and undefined-behaviour sanitizers.
 test-vmm:

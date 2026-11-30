@@ -25,7 +25,9 @@ Start with `kido doctor`. Every failed check prints its fix.
   VM over vmnet's network, and macOS's Local Network privacy covers that network. Terminal and SSH
   sessions are allowed. Another app that runs kido asks once. If you said no, turn that app on in
   System Settings > Privacy & Security > Local Network. A launchd agent cannot ask, so run kido
-  from a terminal instead.
+  from a terminal instead. When building from source, ad-hoc signatures (`--sign -`) change their
+  CDHash on every rebuild; set `SIGN_IDENTITY` (in your environment or an untracked `Makefile.local`)
+  to a local `Apple Development` certificate to keep the code-signing identity stable across rebuilds.
 - **KIDO_HOME too long**: `kido commit` of a running QEMU container pauses it through a unix socket
   under `$KIDO_HOME`. This limits `$KIDO_HOME` to 66 characters. Other commands work with a longer
   one.

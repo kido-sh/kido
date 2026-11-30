@@ -24,8 +24,26 @@ From source, with Go 1.26 and the Xcode command line tools:
     git clone https://github.com/kido-sh/kido.git
     cd kido
     make                          # bin/kido, bin/kido-agent and bin/kido-vmm
-    make install PREFIX=~/.local  # signs them ad hoc, installs bin/kido and libexec/kido/
+    make install PREFIX=~/.local  # signs them, installs bin/kido and libexec/kido/
     make dist                     # dist/kido-VERSION-darwin-arm64.tar.gz, install.sh and SHA256SUMS
+
+On macOS, `make sign` (and `make install` / `make dist`) selects a signing tier in priority order:
+
+1. `DEVELOPER_ID`: release signing with `--options runtime --timestamp` (for notarized releases;
+   see [packaging/notarize.md](../packaging/notarize.md)).
+2. `SIGN_IDENTITY`: stable local development signing (for example an `Apple Development`
+   certificate name or 40-hex SHA-1 hash from `security find-identity -v -p codesigning`), without
+   the hardened runtime or timestamp. Keeping a stable certificate avoids macOS Local Network
+   privacy resets across rebuilds.
+3. Fallback (both unset): ad-hoc signing (`--sign -`), requiring no Apple account.
+
+You can pass `SIGN_IDENTITY` or `DEVELOPER_ID` as environment variables, Make arguments, or in an
+untracked `Makefile.local` (ignored by git):
+
+    SIGN_IDENTITY ?= Apple Development: NAME (TEAMID)
+
+Run `make sign-status` to inspect the active signing mode and verify built binaries. `make sign`
+signs a copy and replaces each binary atomically so re-signing does not interrupt running VMs.
 
 `kido upgrade` upgrades a kido from the install script or a release tarball. It downloads the
 latest release from GitHub and checks its signature and SHA-256. Then it replaces kido and its

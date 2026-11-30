@@ -32,11 +32,17 @@ Replace `NAME (TEAMID)` with the certificate's common name and `TEAMID` with the
        make clean
        make dist DEVELOPER_ID="Developer ID Application: NAME (TEAMID)"
 
-   `make sign` (a prerequisite of `dist`) signs every binary in `BINARIES` with
-   `--options runtime --timestamp` (the timestamp needs network access) and with
+   `make sign` (a prerequisite of `dist`) supports three signing tiers (highest priority first):
+   `DEVELOPER_ID` (release signing with `--options runtime --timestamp`, where the timestamp needs
+   network access), `SIGN_IDENTITY` (local `Apple Development` signing without hardened runtime or
+   timestamp), and ad-hoc (`--sign -`) when neither is set. Every binary in `BINARIES` is signed
+   atomically with `--identifier "$(SIGN_ID_PREFIX)<binary>"` (default `sh.kido.`) and
    `packaging/entitlements/<binary>.entitlements` when that file exists. `bin/kido` and
    `bin/kido-agent` have none; `bin/kido-vmm`, the Virtualization.framework helper, gets
-   `com.apple.security.virtualization` from `kido-vmm.entitlements`.
+   `com.apple.security.virtualization` from `kido-vmm.entitlements`. For local development, keep
+   `SIGN_IDENTITY` or `DEVELOPER_ID` in environment variables or an untracked `Makefile.local`
+   (never commit personal identities, emails, or Team IDs); run `make sign-status` to inspect the
+   active configuration and binary signatures.
 
 2. Check the signatures. Notarization rejects a Mach-O without the hardened runtime
    (`flags=0x10000(runtime)`), a secure timestamp, or with `com.apple.security.get-task-allow`:
