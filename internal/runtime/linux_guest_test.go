@@ -812,10 +812,14 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 		t.Fatal("expected ValidateLinuxKernel(bad) to fail")
 	}
 
+	// Per Linux Documentation/arch/arm64/booting.rst, image_size is at 0x10..0x18
+	// and flags (bit 0 = big-endian) is at 0x18..0x20. Use literal offsets here so
+	// a constant typo cannot mask a header-offset regression.
 	armBE := filepath.Join(src, "Image-be")
 	beBuf := make([]byte, 128)
-	binary.LittleEndian.PutUint64(beBuf[arm64FlagsOffset:arm64FlagsOffset+8], 1)
-	binary.LittleEndian.PutUint32(beBuf[arm64MagicOffset:arm64MagicOffset+4], arm64Magic)
+	binary.LittleEndian.PutUint64(beBuf[0x10:0x18], 0x200000) // even image_size
+	binary.LittleEndian.PutUint64(beBuf[0x18:0x20], 1)        // flags bit 0 = BE
+	binary.LittleEndian.PutUint32(beBuf[0x38:0x3c], arm64Magic)
 	if err := os.WriteFile(armBE, beBuf, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -824,6 +828,21 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 	}
 	if err := ValidateARM64Kernel(armBE); err == nil {
 		t.Fatal("expected ValidateARM64Kernel to reject big-endian ARM64 Image")
+	}
+
+	armOddSizeLE := filepath.Join(src, "Image-le-odd-size")
+	leBuf := make([]byte, 128)
+	binary.LittleEndian.PutUint64(leBuf[0x10:0x18], 1) // odd image_size at 0x10
+	binary.LittleEndian.PutUint64(leBuf[0x18:0x20], 0) // flags bit 0 = LE at 0x18
+	binary.LittleEndian.PutUint32(leBuf[0x38:0x3c], arm64Magic)
+	if err := os.WriteFile(armOddSizeLE, leBuf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if arch, err := DetectLinuxKernelArch(armOddSizeLE); err != nil || arch != GuestArchARM64 {
+		t.Fatalf("DetectLinuxKernelArch(arm64 LE odd image_size) = (%q, %v), want (%q, nil)", arch, err, GuestArchARM64)
+	}
+	if err := ValidateARM64Kernel(armOddSizeLE); err != nil {
+		t.Fatalf("ValidateARM64Kernel(arm64 LE odd image_size) unexpected error: %v", err)
 	}
 
 	x86Old := filepath.Join(src, "vmlinuz-old")

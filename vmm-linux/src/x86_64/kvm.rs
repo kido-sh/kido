@@ -1324,10 +1324,16 @@ impl X86KvmVm {
         FR: Fn(),
     {
         install_kick_signal_handler();
-        let wake_fd = Arc::new(create_eventfd()?);
         let mut ready_fd = snap_ctx.ready_fd;
+        let wake_fd = match create_eventfd() {
+            Ok(fd) => Arc::new(fd),
+            Err(e) => return Err(report_startup_err(&mut ready_fd, None, e)),
+        };
         let ctrl_listener = match snap_ctx.control_sock {
-            Some(ref p) => Some(bind_control_socket(p)?),
+            Some(ref p) => match bind_control_socket(p) {
+                Ok(l) => Some(l),
+                Err(e) => return Err(report_startup_err(&mut ready_fd, None, e)),
+            },
             None => None,
         };
         struct SockCleanup(Option<PathBuf>);
@@ -1559,7 +1565,11 @@ impl X86KvmVm {
                     for h in handles {
                         let _ = h.join();
                     }
-                    return Err(format!("spawn vcpu-{cpu_idx}: {e}"));
+                    return Err(report_startup_err(
+                        &mut ready_fd,
+                        None,
+                        format!("spawn vcpu-{cpu_idx}: {e}"),
+                    ));
                 }
             }
         }
@@ -1954,11 +1964,13 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     cfg.hugepages = claim.hugepages;
     cfg.isolation = claim.isolation;
 
+    let mut chdir_done = claim.work_dir.is_none();
     let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, ParsedX86Snapshot), String> {
         let sig_fd = setup_control_signalfd()?;
         if let Some(ref work_dir) = claim.work_dir {
             std::env::set_current_dir(work_dir)
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
+            chdir_done = true;
         }
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
@@ -2005,7 +2017,14 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
 
     let (sig_fd, mem, parsed) = match setup {
         Ok(v) => v,
-        Err(e) => return Err(report_startup_err(&mut ctrl_fd, cfg.state_file.as_deref(), e)),
+        Err(e) => {
+            let state_path = if chdir_done {
+                cfg.state_file.as_deref()
+            } else {
+                None
+            };
+            return Err(report_startup_err(&mut ctrl_fd, state_path, e));
+        }
     };
 
     run_prepared_vm(

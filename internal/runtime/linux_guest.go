@@ -24,7 +24,7 @@ const (
 	ext4MagicOffset  = 0x38
 	ext4UUIDOffset   = 0x68
 	ext4Magic        = 0xef53
-	arm64FlagsOffset = 0x10
+	arm64FlagsOffset = 0x18 // flags at 0x18..0x20 (image_size is 0x10..0x18)
 	arm64MagicOffset = 0x38
 	arm64Magic       = 0x644d5241
 	x86SetupSectsOff = 0x1f1
