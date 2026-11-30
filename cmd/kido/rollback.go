@@ -29,7 +29,13 @@ func ctrRollback(ctx context.Context, args []string) int {
 	fs := ctrFlags("rollback", "[OPTIONS] CONTAINER SNAPSHOT")
 	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
+	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default: inherit)")
+	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default: inherit)")
+	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages")
 	isolation := fs.String("isolation", "", "host isolation profile: standard or strict (default: inherit)")
+	headless := fs.Bool("headless", false, "rebind rolled-back GPU display surfaces to headless offscreen mode")
+	display := fs.Bool("display", false, "open a host display window on a display-enabled GPU snapshot")
+	displayCapture := fs.String("display-capture", "", "write PNG snapshots of rolled-back display output to PATH")
 	jsonOut := fs.Bool("json", false, "output rollback result as JSON")
 	if err := fs.Parse(ctrInterspersed(fs, args)); err != nil {
 		return 125
@@ -40,9 +46,15 @@ func ctrRollback(ctx context.Context, args []string) int {
 	}
 	containerRef, snapName := fs.Arg(0), fs.Arg(1)
 	opts := runtime.RollbackOptions{
-		NoDaemon:  *noDaemon,
-		DiskMode:  *diskMode,
-		Isolation: *isolation,
+		NoDaemon:       *noDaemon,
+		DiskMode:       *diskMode,
+		DiskRAMBudget:  *diskRAMBudget,
+		DiskQuota:      *diskQuota,
+		Hugepages:      *hugepages,
+		Isolation:      *isolation,
+		Headless:       *headless,
+		Display:        *display,
+		DisplayCapture: *displayCapture,
 	}
 
 	rbCtx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP)

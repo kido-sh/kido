@@ -55,8 +55,14 @@ func ctrFork(ctx context.Context, args []string) int {
 	if *count < 1 || *count > runtime.MaxForkCount {
 		return ctrFail(fmt.Errorf("--count %d: must be between 1 and %d", *count, runtime.MaxForkCount))
 	}
+	if *name != "" && *namePrefix != "" {
+		return ctrFail(errors.New("--name cannot be combined with --name-prefix"))
+	}
 	if *count > 1 && *name != "" {
 		return ctrFail(errors.New("--name cannot be combined with --count > 1; use --name-prefix instead"))
+	}
+	if *count > 1 && *displayCapture != "" {
+		return ctrFail(errors.New("--display-capture cannot be combined with --count > 1"))
 	}
 	opts := runtime.ForkOptions{
 		Name:           *name,
@@ -92,7 +98,7 @@ func ctrFork(ctx context.Context, args []string) int {
 				if *jsonOut {
 					enc := json.NewEncoder(os.Stdout)
 					enc.SetIndent("", "  ")
-					_ = enc.Encode([]ctrForkJSON{{ID: res.ID, Name: res.Name, State: res.State}})
+					_ = enc.Encode([]ctrForkJSON{{ID: res.ID, Name: res.Name, State: res.State, Image: res.Image, OS: res.OS}})
 				} else {
 					fmt.Println(res.ID)
 				}

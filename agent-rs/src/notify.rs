@@ -43,6 +43,8 @@ const TCP_KEEPINTVL: libc::c_int = 0x101;
 const TCP_KEEPALIVE: libc::c_int = libc::TCP_KEEPIDLE;
 #[cfg(target_os = "linux")]
 const TCP_KEEPINTVL: libc::c_int = libc::TCP_KEEPINTVL;
+#[cfg(any(target_os = "linux", test))]
+const MAX_PROC_MOUNTS: usize = 1 << 20;
 
 pub const ERR_UNSUPPORTED: &str = "the virtio-fs driver takes no notifications";
 pub const ERR_NO_MOUNTS: &str = "no share of the session is mounted yet";
@@ -204,34 +206,85 @@ fn unescape_mount_field(s: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_mounts<F>(content: &str, mut fsid_of: F) -> Vec<MountInfo>
+fn dev_to_fsid(dev: u64) -> [i32; 2] {
+    [dev as i32, (dev >> 32) as i32]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_mountinfo<F>(content: &str, mut encode_dev: F) -> Vec<MountInfo>
 where
-    F: FnMut(&str) -> [i32; 2],
+    F: FnMut(u32, u32) -> [i32; 2],
 {
     let mut out = Vec::new();
     for line in content.lines() {
         let mut fields = line.split_ascii_whitespace();
-        let Some(from_raw) = fields.next() else {
+        let Some(_mount_id) = fields.next() else {
+            continue;
+        };
+        let Some(_parent_id) = fields.next() else {
+            continue;
+        };
+        let Some(maj_min) = fields.next() else {
+            continue;
+        };
+        let Some(_root) = fields.next() else {
             continue;
         };
         let Some(on_raw) = fields.next() else {
             continue;
         };
+        // Skip mount options and optional tagged fields until the "-" separator.
+        let mut found_sep = false;
+        for f in fields.by_ref() {
+            if f == "-" {
+                found_sep = true;
+                break;
+            }
+        }
+        if !found_sep {
+            continue;
+        }
         let Some(typ_raw) = fields.next() else {
             continue;
         };
-        let from = unescape_mount_field(from_raw);
-        let on = unescape_mount_field(on_raw);
+        let Some(from_raw) = fields.next() else {
+            continue;
+        };
         let typ = unescape_mount_field(typ_raw);
-        let fsid = fsid_of(&on);
+        if typ != "virtiofs" {
+            continue;
+        }
+        let Some((maj_s, min_s)) = maj_min.split_once(':') else {
+            continue;
+        };
+        let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+            continue;
+        };
+        let on = unescape_mount_field(on_raw);
+        let from = unescape_mount_field(from_raw);
         out.push(MountInfo {
             from,
             typ,
             on,
-            fsid,
+            fsid: encode_dev(maj, min),
         });
     }
     out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_bounded_mountinfo(path: &str) -> io::Result<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take((MAX_PROC_MOUNTS + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > MAX_PROC_MOUNTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo exceeds size limit",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -329,22 +382,12 @@ impl MountTable for SysMounts {
 }
 
 #[cfg(target_os = "linux")]
-fn path_fsid(path: &str) -> [i32; 2] {
-    let Ok(cpath) = CString::new(path) else {
-        return [0, 0];
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
-        return [0, 0];
-    }
-    unsafe { std::mem::transmute(st.f_fsid) }
-}
-
-#[cfg(target_os = "linux")]
 impl MountTable for SysMounts {
     fn list(&self) -> io::Result<Vec<MountInfo>> {
-        let raw = std::fs::read_to_string("/proc/mounts")?;
-        Ok(parse_proc_mounts(&raw, path_fsid))
+        let raw = read_bounded_mountinfo("/proc/self/mountinfo")?;
+        Ok(parse_proc_mountinfo(&raw, |maj, min| {
+            dev_to_fsid(libc::makedev(maj, min) as u64)
+        }))
     }
 
     fn open(&self, path: &str) -> io::Result<libc::c_int> {
@@ -359,11 +402,11 @@ impl MountTable for SysMounts {
     }
 
     fn info(&self, fd: libc::c_int) -> io::Result<MountInfo> {
-        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let fsid: [i32; 2] = unsafe { std::mem::transmute(st.f_fsid) };
+        let fsid = dev_to_fsid(st.st_dev);
         if let Ok(entries) = self.list()
             && let Some(m) = entries.into_iter().find(|e| e.fsid == fsid)
         {
@@ -378,8 +421,9 @@ impl MountTable for SysMounts {
     }
 
     fn fsctl(&self, _fd: libc::c_int, _batch: Option<&[u8]>) -> io::Result<()> {
-        // Linux kernel virtiofs handles FUSE notify natively; no custom fsctl needed.
-        Ok(())
+        // Linux kernel virtiofs handles FUSE notify natively; report ENOTSUP so the
+        // Darwin-only FSEvents relay disables cleanly.
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
     }
 
     fn close(&self, fd: libc::c_int) {
@@ -851,20 +895,44 @@ mod tests {
     }
 
     #[test]
-    fn proc_mounts_parsing_and_unescaping() {
+    fn proc_mountinfo_filters_virtiofs_disambiguates_dev_and_bounds_read() {
         let sample = concat!(
-            "/dev/vda / ext4 rw,relatime 0 0\n",
-            "kido:m0 /mnt/my\\040dir virtiofs rw 0 0\n",
-            "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n",
+            "20 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw\n",
+            "35 20 0:41 / /mnt/my\\040dir rw,relatime shared:2 - virtiofs kido:m0 rw\n",
+            "36 20 0:42 / /mnt/second rw,relatime - virtiofs kido:m1 rw\n",
+            "37 20 0:43 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n",
         );
-        let parsed = parse_proc_mounts(sample, |p| match p {
-            "/mnt/my dir" => [11, 22],
-            _ => [1, 2],
+        let parsed = parse_proc_mountinfo(sample, |maj, min| {
+            dev_to_fsid(((maj as u64) << 32) | (min as u64))
         });
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[1].from, "kido:m0");
-        assert_eq!(parsed[1].on, "/mnt/my dir");
-        assert_eq!(parsed[1].typ, "virtiofs");
-        assert_eq!(parsed[1].fsid, [11, 22]);
+        // Non-virtiofs mounts are filtered out before any syscalls, and two virtiofs
+        // mounts receive distinct st_dev-derived IDs.
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].from, "kido:m0");
+        assert_eq!(parsed[0].on, "/mnt/my dir");
+        assert_eq!(parsed[0].typ, "virtiofs");
+        assert_eq!(parsed[1].from, "kido:m1");
+        assert_eq!(parsed[1].on, "/mnt/second");
+        assert_ne!(parsed[0].fsid, parsed[1].fsid);
+
+        // ENOTSUP from fsctl disables the Darwin-only FSEvents relay cleanly.
+        let fake = Arc::new(FakeMounts {
+            state: Mutex::new(FakeState {
+                entries: vec![parsed[0].clone()],
+                probe_err: Some(libc::ENOTSUP),
+                ..Default::default()
+            }),
+        });
+        let mut nm = NotifyMounts::new(fake, &["m0".into()]);
+        let err = nm.probe(Instant::now()).unwrap_err();
+        assert_eq!(err, ERR_UNSUPPORTED);
+        nm.close_all();
+
+        // Oversized mountinfo is rejected cleanly by read_bounded_mountinfo.
+        let tmp = std::env::temp_dir().join(format!("kido-mountinfo-big-{}", std::process::id()));
+        std::fs::write(&tmp, vec![b'a'; MAX_PROC_MOUNTS + 16]).unwrap();
+        let res = read_bounded_mountinfo(tmp.to_str().unwrap());
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err());
     }
 }

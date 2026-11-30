@@ -121,6 +121,10 @@ func Push(ctx context.Context, o PushOptions) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	platOS := "darwin"
+	if ic.OS == "linux" {
+		platOS = "linux"
+	}
 	ib, err := json.Marshal(index{
 		SchemaVersion: 2,
 		MediaType:     mediaTypeIndex,
@@ -129,7 +133,7 @@ func Push(ctx context.Context, o PushOptions) (string, string, error) {
 			ArtifactType: ArtifactType,
 			Digest:       digestOf(mb),
 			Size:         int64(len(mb)),
-			Platform:     &platform{Architecture: "arm64", OS: "darwin"},
+			Platform:     &platform{Architecture: "arm64", OS: platOS},
 		}},
 	})
 	if err != nil {

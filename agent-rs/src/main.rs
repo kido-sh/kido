@@ -85,7 +85,7 @@ pub(crate) struct BootConfig {
 }
 
 #[cfg(target_os = "macos")]
-fn read_bootargs_raw() -> Option<Zeroizing<String>> {
+fn read_bootargs_raw() -> Option<Zeroizing<Vec<u8>>> {
     let name = CString::new("kern.bootargs").ok()?;
     let mut len: libc::size_t = 0;
     let rc = unsafe {
@@ -117,12 +117,11 @@ fn read_bootargs_raw() -> Option<Zeroizing<String>> {
     if buf.last() == Some(&0) {
         buf.pop();
     }
-    let s = std::str::from_utf8(&buf).ok()?.to_string();
-    Some(Zeroizing::new(s))
+    Some(buf)
 }
 
 #[cfg(target_os = "linux")]
-fn read_bootargs_raw() -> Option<Zeroizing<String>> {
+fn read_bootargs_raw() -> Option<Zeroizing<Vec<u8>>> {
     use std::io::Read;
     let mut f = std::fs::File::open("/proc/cmdline").ok()?;
     let mut buf = Zeroizing::new(Vec::with_capacity(512));
@@ -133,11 +132,46 @@ fn read_bootargs_raw() -> Option<Zeroizing<String>> {
     while matches!(buf.last(), Some(0 | b'\n' | b'\r')) {
         buf.pop();
     }
-    let s = std::str::from_utf8(&buf).ok()?.to_string();
-    Some(Zeroizing::new(s))
+    Some(buf)
 }
 
-fn parse_bootargs(args: &str) -> BootConfig {
+fn split_cmdline_bytes(raw: &[u8]) -> Vec<&[u8]> {
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        while i < raw.len() && raw[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else if !in_quotes && b.is_ascii_whitespace() {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        tokens.push(&raw[start..i]);
+    }
+    tokens
+}
+
+fn unquote_value(v: &str) -> &str {
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    }
+}
+
+fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
     let mut c = BootConfig {
         key: String::new(),
         secret: Zeroizing::new(String::new()),
@@ -148,13 +182,20 @@ fn parse_bootargs(args: &str) -> BootConfig {
         port: DEFAULT_PORT,
         time: 0,
     };
-    for field in args.split_whitespace() {
-        let Some((k, v)) = field.split_once('=') else {
+    for tok in split_cmdline_bytes(raw) {
+        let Ok(field) = std::str::from_utf8(tok) else {
             continue;
         };
+        let Some((k, raw_v)) = field.split_once('=') else {
+            continue;
+        };
+        let v = unquote_value(raw_v);
         match k {
             "kido_key" => c.key = v.to_string(),
-            "kido_secret" => *c.secret = v.to_string(),
+            "kido_secret" => {
+                c.secret.zeroize();
+                *c.secret = v.to_string();
+            }
             "kido_ip" => c.ip = v.to_string(),
             "kido_gw" => c.gw = v.to_string(),
             "kido_dns" => c.dns = v.to_string(),
@@ -168,7 +209,7 @@ fn parse_bootargs(args: &str) -> BootConfig {
             }
             "kido_time" => {
                 if let Ok(t) = v.parse::<i64>()
-                    && t > 0
+                    && linux_init::is_sane_unix_time(t)
                 {
                     c.time = t;
                 }
@@ -181,9 +222,9 @@ fn parse_bootargs(args: &str) -> BootConfig {
 
 pub(crate) fn boot_args() -> BootConfig {
     let Some(args) = read_bootargs_raw() else {
-        return parse_bootargs("");
+        return parse_bootargs_bytes(b"");
     };
-    parse_bootargs(&args)
+    parse_bootargs_bytes(&args)
 }
 
 fn listen_host(ip: &str) -> Result<String, String> {
@@ -288,7 +329,10 @@ fn parse_flags() -> CliFlags {
         match name {
             "listen" => flags.listen = val,
             "key" => flags.key = val,
-            "secret" => *flags.secret = val,
+            "secret" => {
+                flags.secret.zeroize();
+                *flags.secret = val;
+            }
             "init" => flags.init = matches!(val.as_str(), "1" | "true" | "yes"),
             _ if tolerant => {}
             _ => fatal(&format!("unknown flag: {arg}")),
@@ -301,10 +345,12 @@ struct AgentCreds {
     host_key: VerifyingKey,
     identity: SigningKey,
     boot: Option<Zeroizing<[u8; 32]>>,
+    generation: u64,
 }
 
 struct Server {
     creds: RwLock<AgentCreds>,
+    fork_init_mu: Mutex<()>,
     pending: Pending,
     live_pre_auth: AtomicUsize,
     active_conns: AtomicUsize,
@@ -385,12 +431,14 @@ impl Server {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "unknown".into());
-        let (identity_snap, boot_snap, host_key_snap) = {
+        let (identity_snap, boot_snap, host_key_snap, snap_gen) = {
             let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+            let id_bytes = Zeroizing::new(g.identity.to_bytes());
             (
-                SigningKey::from_bytes(&g.identity.to_bytes()),
+                SigningKey::from_bytes(&id_bytes),
                 g.boot.as_ref().map(|b| Zeroizing::new(**b)),
                 g.host_key,
+                g.generation,
             )
         };
         let auth_res = auth::authenticate(
@@ -428,7 +476,7 @@ impl Server {
                 let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version());
             }
             OP_FORK_INIT => {
-                let resp = self.handle_fork_init(&mut req);
+                let resp = self.handle_fork_init(&mut req, snap_gen);
                 let _ = cw.write_message(FRAME_RESPONSE, &resp);
             }
             OP_EXEC => {
@@ -466,8 +514,15 @@ impl Server {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
-    fn handle_fork_init(&self, req: &mut Request) -> Response {
+    fn handle_fork_init(&self, req: &mut Request, snap_gen: u64) -> Response {
+        let _fork_guard = self.fork_init_mu.lock().unwrap_or_else(|e| e.into_inner());
         let res = (|| -> Result<Response, String> {
+            {
+                let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+                if g.generation != snap_gen {
+                    return Err("stale fork_init: credentials already rotated".to_string());
+                }
+            }
             if req.entropy.len() != FORK_ENTROPY_SIZE {
                 return Err(format!(
                     "fork_init requires {FORK_ENTROPY_SIZE} bytes of entropy"
@@ -480,11 +535,12 @@ impl Server {
                 .map_err(|_| "fork_init requires 32-byte ed25519 new_host_key".to_string())?;
             let new_host_key = VerifyingKey::from_bytes(&host_arr)
                 .map_err(|_| "fork_init invalid ed25519 new_host_key".to_string())?;
-            let token_arr: [u8; FORK_TOKEN_SIZE] = req
-                .auth_token
-                .as_slice()
-                .try_into()
-                .map_err(|_| format!("fork_init requires {FORK_TOKEN_SIZE}-byte auth_token"))?;
+            let token_arr: Zeroizing<[u8; FORK_TOKEN_SIZE]> = Zeroizing::new(
+                req.auth_token
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| format!("fork_init requires {FORK_TOKEN_SIZE}-byte auth_token"))?,
+            );
 
             inject_guest_entropy(&req.entropy)?;
             if linux_init::is_sane_unix_time(req.unix_time) {
@@ -505,9 +561,13 @@ impl Server {
             }
 
             let mut g = self.creds.write().unwrap_or_else(|e| e.into_inner());
+            if g.generation != snap_gen {
+                return Err("stale fork_init: credentials already rotated".to_string());
+            }
             g.host_key = new_host_key;
             g.identity = new_identity;
-            g.boot = Some(Zeroizing::new(token_arr));
+            g.boot = Some(token_arr);
+            g.generation = g.generation.wrapping_add(1);
             Ok(Response::ok_fork_init(new_pub))
         })();
 
@@ -707,6 +767,10 @@ fn poweroff() {
 #[cfg(target_os = "linux")]
 fn poweroff() {
     thread::sleep(Duration::from_millis(100));
+    if linux_init::is_supervised_by_pid1() {
+        // Exit PID 2 cleanly so PID 1 executes SIGTERM -> reap -> SIGKILL -> sync -> POWER_OFF.
+        std::process::exit(0);
+    }
     unsafe {
         libc::sync();
         libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
@@ -828,7 +892,9 @@ fn main() {
             host_key,
             identity,
             boot,
+            generation: 0,
         }),
+        fork_init_mu: Mutex::new(()),
         pending: Pending::default(),
         live_pre_auth: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
@@ -918,10 +984,12 @@ mod tests {
 
     #[test]
     fn parse_bootargs_extracts_all_linux_and_darwin_fields() {
-        let raw = "console=ttyAMA0,115200 root=UUID=1234 rw init=/sbin/kido-init \
-                   kido_key=abc kido_secret=sec123 kido_ip=10.0.2.15 kido_gw=10.0.2.2 \
-                   kido_dns=10.0.2.3 kido_mask=255.255.0.0 kido_port=999 kido_time=1760000000";
-        let ba = parse_bootargs(raw);
+        let mut raw = b"console=ttyAMA0,115200 root=UUID=1234 rw init=/sbin/kido-init \
+                   label=\"foo bar\" bad=\xff\xfe kido_key=abc kido_secret=\"sec123\" \
+                   kido_ip=10.0.2.15 kido_gw=10.0.2.2 kido_dns=10.0.2.3 \
+                   kido_mask=255.255.0.0 kido_port=999 kido_time=1760000000"
+            .to_vec();
+        let ba = parse_bootargs_bytes(&raw);
         assert_eq!(ba.key, "abc");
         assert_eq!(*ba.secret, "sec123");
         assert_eq!(ba.ip, "10.0.2.15");
@@ -930,6 +998,13 @@ mod tests {
         assert_eq!(ba.mask, "255.255.0.0");
         assert_eq!(ba.port, 999);
         assert_eq!(ba.time, 1_760_000_000);
+
+        // Reject out-of-bounds kido_time values (> MAX_UNIX_TIME or negative).
+        raw.extend_from_slice(b" kido_time=999999999999");
+        let ba2 = parse_bootargs_bytes(&raw);
+        assert_eq!(ba2.time, 1_760_000_000);
+        let ba_neg = parse_bootargs_bytes(b"kido_time=-5");
+        assert_eq!(ba_neg.time, 0);
     }
 
     #[test]
@@ -959,7 +1034,9 @@ mod tests {
                     host_key: base_host.verifying_key(),
                     identity: SigningKey::from_bytes(&base_ident.to_bytes()),
                     boot: Some(Zeroizing::new([0x42u8; 32])),
+                    generation: 0,
                 }),
+                fork_init_mu: Mutex::new(()),
                 pending: Pending::default(),
                 live_pre_auth: AtomicUsize::new(0),
                 active_conns: AtomicUsize::new(0),
@@ -971,7 +1048,7 @@ mod tests {
                 notify_log: RateLog::default(),
             };
 
-            // Malformed entropy length must fail without mutating credentials.
+            // Malformed entropy length must fail without mutating credentials or generation.
             let mut bad_req = Request {
                 op: OP_FORK_INIT.to_string(),
                 entropy: vec![0xAA; 16],
@@ -979,8 +1056,9 @@ mod tests {
                 auth_token: vec![0u8; FORK_TOKEN_SIZE],
                 ..Default::default()
             };
-            let bad_resp = srv.handle_fork_init(&mut bad_req);
+            let bad_resp = srv.handle_fork_init(&mut bad_req, 0);
             assert!(!bad_resp.ok);
+            assert_eq!(srv.creds.read().unwrap().generation, 0);
             assert_eq!(
                 srv.creds.read().unwrap().host_key.to_bytes(),
                 base_host.verifying_key().to_bytes()
@@ -1000,19 +1078,34 @@ mod tests {
                 auth_token: tok.to_vec(),
                 ..Default::default()
             };
-            let resp = srv.handle_fork_init(&mut req);
+            let resp = srv.handle_fork_init(&mut req, 0);
             assert!(resp.ok, "fork_init failed: {:?}", resp.error);
             let new_key = resp.new_agent_key.as_ref().expect("new_agent_key present");
             assert_eq!(new_key.len(), 32);
             assert_ne!(new_key.as_slice(), &base_ident.verifying_key().to_bytes());
             assert!(seen_agent_keys.insert(new_key.clone()));
 
+            // Replayed/concurrent fork_init with stale snap_gen=0 must fail without clobbering.
+            let stale_host = SigningKey::generate(&mut OsRng);
+            let mut stale_req = Request {
+                op: OP_FORK_INIT.to_string(),
+                entropy: vec![0xBB; FORK_ENTROPY_SIZE],
+                new_host_key: stale_host.verifying_key().to_bytes().to_vec(),
+                auth_token: vec![0xCC; FORK_TOKEN_SIZE],
+                ..Default::default()
+            };
+            let stale_resp = srv.handle_fork_init(&mut stale_req, 0);
+            assert!(!stale_resp.ok);
+            assert!(stale_req.entropy.iter().all(|&b| b == 0));
+            assert!(stale_req.auth_token.iter().all(|&b| b == 0));
+
             // Request secret buffers were zeroized after handling.
             assert!(req.entropy.iter().all(|&b| b == 0));
             assert!(req.auth_token.iter().all(|&b| b == 0));
 
-            // Credentials were atomically rotated to new_host + new_identity.
+            // Credentials remain at generation 1 with new_host + new_identity intact.
             let g = srv.creds.read().unwrap();
+            assert_eq!(g.generation, 1);
             assert_eq!(g.host_key.to_bytes(), new_host.verifying_key().to_bytes());
             assert_eq!(
                 g.identity.verifying_key().to_bytes().as_slice(),
@@ -1020,7 +1113,7 @@ mod tests {
             );
             assert_eq!(g.boot.as_ref().unwrap().as_slice(), &tok);
 
-            // Entropy file received exact unique 64 bytes.
+            // Entropy file received exact unique 64 bytes (untouched by stale replay).
             let written = std::fs::read(&ent_path).unwrap();
             assert_eq!(written.as_slice(), &ent);
             assert!(seen_entropy.insert(written));

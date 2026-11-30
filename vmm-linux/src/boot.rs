@@ -53,6 +53,7 @@ pub const GIC_PHANDLE: u32 = 0x8001;
 const CLK_PHANDLE: u32 = 0x8000;
 
 const ARM64_IMAGE_MAGIC: u32 = 0x644d_5241;
+const ARM64_FLAG_BE: u64 = 1;
 const MAX_BOOTARGS_LEN: usize = 1023;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,12 @@ pub fn load_kernel_and_initrd_bytes(
     initrd_bytes: &[u8],
 ) -> Result<LoadedImages, String> {
     let hdr = parse_arm64_image_header(kernel_bytes)?;
+    if (hdr.flags & ARM64_FLAG_BE) != 0 {
+        return Err(format!(
+            "unsupported big-endian ARM64 Image (flags={:#x})",
+            hdr.flags
+        ));
+    }
     if hdr.text_offset > MAX_TEXT_OFFSET || (hdr.text_offset & 0xfff) != 0 {
         return Err(format!(
             "unsupported ARM64 Image text_offset {:#x} (must be 4 KiB aligned and <= {MAX_TEXT_OFFSET:#x})",
@@ -975,5 +982,15 @@ mod tests {
         let e48 = ecam_layout_for_pa_bits(48);
         assert_eq!(e48.mmio64_base, 0x80_0000_0000);
         assert_eq!(e48.mmio64_size, 512u64 << 30);
+    }
+
+    #[test]
+    fn rejects_big_endian_arm64_kernel() {
+        let mem = GuestMemory::allocate(RAM_BASE, 64 * 1024 * 1024).unwrap();
+        let mut kernel = vec![0u8; 4096];
+        kernel[0x18..0x20].copy_from_slice(&ARM64_FLAG_BE.to_le_bytes());
+        kernel[0x38..0x3c].copy_from_slice(&ARM64_IMAGE_MAGIC.to_le_bytes());
+        let err = load_kernel_and_initrd_bytes(&mem, &kernel, &[]).unwrap_err();
+        assert!(err.contains("big-endian"), "unexpected err: {err}");
     }
 }

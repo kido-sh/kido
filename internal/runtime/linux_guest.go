@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -25,6 +27,24 @@ const (
 	gptMaxEntries    = 128
 	cpioBlockSize    = 512
 )
+
+func openRegularNoBlock(path string) (*os.File, os.FileInfo, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, st, nil
+}
 
 // NormalizeGuestOS validates and normalizes an image or container OS string.
 // Empty defaults to "darwin" for backward compatibility with existing images.
@@ -46,18 +66,11 @@ func IsLinuxGuest(s string) bool {
 
 // ValidateARM64Kernel verifies that kernelPath is a regular file carrying the ARM64 Image magic.
 func ValidateARM64Kernel(kernelPath string) error {
-	f, err := os.Open(kernelPath)
+	f, _, err := openRegularNoBlock(kernelPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", kernelPath)
-	}
 	var hdr [64]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return fmt.Errorf("%s is too small to be an ARM64 Linux Image: %w", kernelPath, err)
@@ -70,6 +83,9 @@ func ValidateARM64Kernel(kernelPath string) error {
 }
 
 func readExt4UUIDAt(f *os.File, partOffset int64) (string, bool, error) {
+	if partOffset < 0 || partOffset > math.MaxInt64-ext4SuperOffset-ext4UUIDOffset-16 {
+		return "", false, nil
+	}
 	var sb [256]byte
 	n, err := f.ReadAt(sb[:], partOffset+ext4SuperOffset)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -100,18 +116,11 @@ func readExt4UUIDAt(f *os.File, partOffset int64) (string, bool, error) {
 // DetectExt4UUID inspects a raw ext4 disk image (or GPT-partitioned disk containing an ext4
 // partition) and returns the canonical lowercase UUID from the ext4 superblock at offset 0x468.
 func DetectExt4UUID(diskPath string) (string, error) {
-	f, err := os.Open(diskPath)
+	f, st, err := openRegularNoBlock(diskPath)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("%s is not a regular file", diskPath)
-	}
 	if uuid, ok, err := readExt4UUIDAt(f, 0); err != nil {
 		return "", fmt.Errorf("%s: %w", diskPath, err)
 	} else if ok {
@@ -127,7 +136,12 @@ func DetectExt4UUID(diskPath string) (string, error) {
 		if numParts > gptMaxEntries {
 			numParts = gptMaxEntries
 		}
-		if entrySize >= 128 && entrySize <= 512 && partLBA > 0 && partLBA < (1<<40) {
+		maxLBA := uint64(0)
+		if st.Size() > 0 {
+			maxLBA = uint64(st.Size()) / 512
+		}
+		const maxSafeLBA = uint64(math.MaxInt64-ext4SuperOffset-ext4UUIDOffset-16) / 512
+		if entrySize >= 128 && entrySize <= 512 && partLBA > 0 && partLBA < maxLBA && partLBA <= maxSafeLBA {
 			entry := make([]byte, entrySize)
 			for i := uint32(0); i < numParts; i++ {
 				off := int64(partLBA)*512 + int64(i)*int64(entrySize)
@@ -136,7 +150,7 @@ func DetectExt4UUID(diskPath string) (string, error) {
 				}
 				firstLBA := binary.LittleEndian.Uint64(entry[32:40])
 				lastLBA := binary.LittleEndian.Uint64(entry[40:48])
-				if firstLBA == 0 || lastLBA < firstLBA {
+				if firstLBA == 0 || lastLBA < firstLBA || firstLBA >= maxLBA || firstLBA > maxSafeLBA {
 					continue
 				}
 				if uuid, ok, uerr := readExt4UUIDAt(f, int64(firstLBA)*512); uerr == nil && ok {

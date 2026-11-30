@@ -652,3 +652,54 @@ func TestRoundTrip(t *testing.T) {
 		t.Errorf("tmp not empty: %v", entries)
 	}
 }
+
+func TestPushPullLinuxImagePreservesOSAndDarwinDigestStable(t *testing.T) {
+	// Darwin config must omit "os" so existing Darwin digests stay byte-identical.
+	darwinCfg, err := registryConfig(&imageConfig{
+		RootUUID: "0b5c5a59-3d0e-4c8a-9a51-6a3e3f0f3d11",
+		OS:       "darwin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(darwinCfg), `"os"`) {
+		t.Fatalf("darwin registryConfig should omit os field, got %s", darwinCfg)
+	}
+
+	// Linux push + pull round-trip preserves OS="linux" and publishes linux/arm64 platform.
+	home := t.TempDir()
+	ref, _ := imageref.Parse("linux-reg:v1")
+	srcDir := ref.Dir(home)
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(srcDir, "disk.img"), randomBytes(8192), 0o600)
+	os.WriteFile(filepath.Join(srcDir, "kernel"), randomBytes(4096), 0o600)
+	os.WriteFile(filepath.Join(srcDir, "initrd.cpio"), randomBytes(512), 0o600)
+	cfg := `{"name":"linux-reg","tag":"v1","os":"linux","created":"2026-11-30T00:00:00Z","rootUUID":"0b5c5a59-3d0e-4c8a-9a51-6a3e3f0f3d11","size":8192,"config":{}}`
+	os.WriteFile(filepath.Join(srcDir, "image.json"), []byte(cfg), 0o600)
+
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	srv := httptest.NewServer(newMemRegistry())
+	defer srv.Close()
+	remote := strings.TrimPrefix(srv.URL, "http://") + "/linux-reg:v1"
+	ctx := context.Background()
+	if _, _, err := Push(ctx, PushOptions{Home: home, Image: "linux-reg:v1", Remote: remote, Version: "test"}); err != nil {
+		t.Fatalf("Push linux image: %v", err)
+	}
+	if _, _, err := Pull(ctx, PullOptions{Home: home, Remote: remote, Image: "linux-pulled:v1"}); err != nil {
+		t.Fatalf("Pull linux image: %v", err)
+	}
+	pulledRef, _ := imageref.Parse("linux-pulled:v1")
+	b, err := os.ReadFile(filepath.Join(pulledRef.Dir(home), "image.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ic imageConfig
+	if err := json.Unmarshal(b, &ic); err != nil {
+		t.Fatal(err)
+	}
+	if ic.OS != "linux" {
+		t.Fatalf("pulled image OS = %q, want linux (raw: %s)", ic.OS, b)
+	}
+}

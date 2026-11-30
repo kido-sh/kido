@@ -79,6 +79,8 @@ type ForkRPCResult struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	State          string `json:"state"`
+	Image          string `json:"image,omitempty"`
+	OS             string `json:"os,omitempty"`
 	Backend        string `json:"backend,omitempty"`
 	PID            int    `json:"pid,omitempty"`
 	AgentPort      int    `json:"agentPort,omitempty"`
@@ -264,11 +266,23 @@ type CachedSnapshot struct {
 	HasHotset  bool
 	HotsetIno  uint64
 	HotsetSize int64
+
+	fdMu   sync.RWMutex
+	closed bool
 }
 
-// OpenClaimFDs opens fresh per-claim read-only O_NOFOLLOW fds anchored to the pinned snapshot DirFD
-// so every concurrent fork receives independent file offsets starting at 0 without re-traversing paths.
-func (c *CachedSnapshot) OpenClaimFDs() (ramFD, stateFD, hotsetFD int, err error) {
+func (c *CachedSnapshot) sameIdentity(dirSt, stateSt unix.Stat_t) bool {
+	return c.DirDev == uint64(dirSt.Dev) &&
+		c.DirIno == uint64(dirSt.Ino) &&
+		c.StateIno == uint64(stateSt.Ino) &&
+		c.StateSize == stateSt.Size &&
+		c.StateMtime == statMtimeNano(stateSt)
+}
+
+func (c *CachedSnapshot) openClaimFDsRLocked() (ramFD, stateFD, hotsetFD int, err error) {
+	if c.closed || c.DirFD < 0 {
+		return -1, -1, -1, errors.New("cached snapshot directory fd closed")
+	}
 	hotsetFD = -1
 	ramFD, ramSt, err := openAtNoFollowRO(c.DirFD, "ram.bin")
 	if err != nil {
@@ -306,11 +320,26 @@ func (c *CachedSnapshot) OpenClaimFDs() (ramFD, stateFD, hotsetFD int, err error
 	return ramFD, stateFD, hotsetFD, nil
 }
 
+// OpenClaimFDs opens fresh per-claim read-only O_NOFOLLOW fds anchored to the pinned snapshot DirFD
+// so every concurrent fork receives independent file offsets starting at 0 without re-traversing paths.
+func (c *CachedSnapshot) OpenClaimFDs() (ramFD, stateFD, hotsetFD int, err error) {
+	c.fdMu.RLock()
+	defer c.fdMu.RUnlock()
+	return c.openClaimFDsRLocked()
+}
+
 func (c *CachedSnapshot) closeFD() {
-	if c.DirFD >= 0 {
+	c.fdMu.Lock()
+	defer c.fdMu.Unlock()
+	if !c.closed && c.DirFD >= 0 {
 		_ = unix.Close(c.DirFD)
 		c.DirFD = -1
 	}
+	c.closed = true
+}
+
+func isEphemeralSnapDir(clean string) bool {
+	return strings.HasPrefix(filepath.Base(clean), ".ephem-")
 }
 
 // SnapshotPoolCache validates snapshot metadata once per unique snapshot directory and caches
@@ -335,15 +364,19 @@ func NewSnapshotPoolCache(maxEntries int) *SnapshotPoolCache {
 	}
 }
 
-// Close releases all pinned snapshot directory fds.
+// Close releases all pinned snapshot directory fds after waiting for in-flight OpenClaimFDs callers.
 func (c *SnapshotPoolCache) Close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	toClose := make([]*CachedSnapshot, 0, len(c.entries))
 	for _, e := range c.entries {
-		e.closeFD()
+		toClose = append(toClose, e)
 	}
 	c.entries = make(map[string]*CachedSnapshot)
 	c.order = nil
+	c.mu.Unlock()
+	for _, e := range toClose {
+		e.closeFD()
+	}
 }
 
 // Stats returns (count, hits, misses).
@@ -351,6 +384,114 @@ func (c *SnapshotPoolCache) Stats() (int, uint64, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.entries), c.hits, c.misses
+}
+
+func (c *SnapshotPoolCache) insertOrReuseLocked(clean string, loaded *CachedSnapshot) (chosen *CachedSnapshot, toClose []*CachedSnapshot, reused bool) {
+	if existing, ok := c.entries[clean]; ok {
+		if existing.DirDev == loaded.DirDev &&
+			existing.DirIno == loaded.DirIno &&
+			existing.StateIno == loaded.StateIno &&
+			existing.StateSize == loaded.StateSize &&
+			existing.StateMtime == loaded.StateMtime {
+			c.hits++
+			c.touchLocked(clean)
+			return existing, []*CachedSnapshot{loaded}, true
+		}
+		toClose = append(toClose, existing)
+		delete(c.entries, clean)
+		c.removeOrderLocked(clean)
+	}
+	c.misses++
+	for len(c.entries) >= c.max && len(c.order) > 0 {
+		victim := c.order[0]
+		c.order = c.order[1:]
+		if v, ok := c.entries[victim]; ok {
+			toClose = append(toClose, v)
+			delete(c.entries, victim)
+		}
+	}
+	c.entries[clean] = loaded
+	c.order = append(c.order, clean)
+	return loaded, toClose, false
+}
+
+// OpenClaimFDs atomically validates or retrieves snapDir and opens fresh per-claim fds while holding
+// a read lock on the entry's DirFD so concurrent evictions or closes never race with openat.
+// Ephemeral snapshot dirs (.ephem-*) are validated and closed immediately without polluting the LRU.
+func (c *SnapshotPoolCache) OpenClaimFDs(snapDir string) (meta *CachedSnapshot, ramFD, stateFD, hotsetFD int, err error) {
+	clean := filepath.Clean(snapDir)
+	if !filepath.IsAbs(clean) {
+		return nil, -1, -1, -1, fmt.Errorf("snapshot dir %q must be absolute", snapDir)
+	}
+
+	dirFD, dirSt, err := openDirNoFollowRO(clean)
+	if err != nil {
+		return nil, -1, -1, -1, fmt.Errorf("open read-only snapshot dir %s: %w", clean, err)
+	}
+	stateSt, err := fstatAtNoFollow(dirFD, "state.bin")
+	if err != nil {
+		_ = unix.Close(dirFD)
+		return nil, -1, -1, -1, fmt.Errorf("stat snapshot state.bin: %w", err)
+	}
+	if stateSt.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(dirFD)
+		return nil, -1, -1, -1, errors.New("snapshot state.bin is not a regular file")
+	}
+
+	if isEphemeralSnapDir(clean) {
+		loaded, lerr := loadAndValidateSnapshotDir(clean, dirFD, dirSt)
+		if lerr != nil {
+			_ = unix.Close(dirFD)
+			return nil, -1, -1, -1, lerr
+		}
+		defer loaded.closeFD()
+		c.mu.Lock()
+		c.misses++
+		c.mu.Unlock()
+		ramFD, stateFD, hotsetFD, err = loaded.OpenClaimFDs()
+		if err != nil {
+			return nil, -1, -1, -1, err
+		}
+		return loaded, ramFD, stateFD, hotsetFD, nil
+	}
+
+	c.mu.Lock()
+	if existing, ok := c.entries[clean]; ok && existing.sameIdentity(dirSt, stateSt) {
+		_ = unix.Close(dirFD)
+		c.hits++
+		c.touchLocked(clean)
+		// Acquire entry RLock before releasing cache mutex (strict lock order: c.mu -> entry.fdMu).
+		existing.fdMu.RLock()
+		c.mu.Unlock()
+		ramFD, stateFD, hotsetFD, err = existing.openClaimFDsRLocked()
+		existing.fdMu.RUnlock()
+		if err != nil {
+			return nil, -1, -1, -1, err
+		}
+		return existing, ramFD, stateFD, hotsetFD, nil
+	}
+	c.mu.Unlock()
+
+	loaded, err := loadAndValidateSnapshotDir(clean, dirFD, dirSt)
+	if err != nil {
+		_ = unix.Close(dirFD)
+		return nil, -1, -1, -1, err
+	}
+
+	c.mu.Lock()
+	chosen, toClose, _ := c.insertOrReuseLocked(clean, loaded)
+	chosen.fdMu.RLock()
+	c.mu.Unlock()
+
+	for _, old := range toClose {
+		old.closeFD()
+	}
+	ramFD, stateFD, hotsetFD, err = chosen.openClaimFDsRLocked()
+	chosen.fdMu.RUnlock()
+	if err != nil {
+		return nil, -1, -1, -1, err
+	}
+	return chosen, ramFD, stateFD, hotsetFD, nil
 }
 
 // GetOrLoad returns a validated immutable snapshot entry, validating from disk only on cache miss.
@@ -374,13 +515,21 @@ func (c *SnapshotPoolCache) GetOrLoad(snapDir string) (*CachedSnapshot, bool, er
 		return nil, false, errors.New("snapshot state.bin is not a regular file")
 	}
 
+	if isEphemeralSnapDir(clean) {
+		loaded, lerr := loadAndValidateSnapshotDir(clean, dirFD, dirSt)
+		if lerr != nil {
+			_ = unix.Close(dirFD)
+			return nil, false, lerr
+		}
+		c.mu.Lock()
+		c.misses++
+		c.mu.Unlock()
+		loaded.closeFD()
+		return loaded, false, nil
+	}
+
 	c.mu.Lock()
-	if existing, ok := c.entries[clean]; ok &&
-		existing.DirDev == uint64(dirSt.Dev) &&
-		existing.DirIno == uint64(dirSt.Ino) &&
-		existing.StateIno == uint64(stateSt.Ino) &&
-		existing.StateSize == stateSt.Size &&
-		existing.StateMtime == statMtimeNano(stateSt) {
+	if existing, ok := c.entries[clean]; ok && existing.sameIdentity(dirSt, stateSt) {
 		_ = unix.Close(dirFD)
 		c.hits++
 		c.touchLocked(clean)
@@ -396,24 +545,12 @@ func (c *SnapshotPoolCache) GetOrLoad(snapDir string) (*CachedSnapshot, bool, er
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.misses++
-	if old, ok := c.entries[clean]; ok {
+	chosen, toClose, reused := c.insertOrReuseLocked(clean, loaded)
+	c.mu.Unlock()
+	for _, old := range toClose {
 		old.closeFD()
-		delete(c.entries, clean)
-		c.removeOrderLocked(clean)
 	}
-	for len(c.entries) >= c.max && len(c.order) > 0 {
-		victim := c.order[0]
-		c.order = c.order[1:]
-		if v, ok := c.entries[victim]; ok {
-			v.closeFD()
-			delete(c.entries, victim)
-		}
-	}
-	c.entries[clean] = loaded
-	c.order = append(c.order, clean)
-	return loaded, false, nil
+	return chosen, reused, nil
 }
 
 func (c *SnapshotPoolCache) touchLocked(key string) {
@@ -1302,6 +1439,8 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		ID:             ctr.ID,
 		Name:           ctr.Name,
 		State:          string(ctr.State),
+		Image:          ctr.Image,
+		OS:             ctr.OS,
 		ForkDurationNs: elapsed.Nanoseconds(),
 	}
 	if info, ierr := rt.load(ctr.ID); ierr == nil {
@@ -1404,22 +1543,7 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	if req.WorkDir == "" || !filepath.IsAbs(req.WorkDir) {
 		return SlotClaimResponse{OK: false, Error: "workDir must be an absolute path"}
 	}
-	cached, _, err := d.cache.GetOrLoad(req.SnapDir)
-	if err != nil {
-		return SlotClaimResponse{OK: false, Error: err.Error()}
-	}
-	cpus := req.CPUs
-	if cpus == 0 {
-		cpus = cached.NumCPUs
-	}
-	if cpus != cached.NumCPUs {
-		return SlotClaimResponse{
-			OK:    false,
-			Error: fmt.Sprintf("requested cpus=%d does not match snapshot cpus=%d", cpus, cached.NumCPUs),
-		}
-	}
-
-	ramFD, stateFD, hotsetFD, err := cached.OpenClaimFDs()
+	cached, ramFD, stateFD, hotsetFD, err := d.cache.OpenClaimFDs(req.SnapDir)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: err.Error()}
 	}
@@ -1430,6 +1554,16 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 			_ = unix.Close(hotsetFD)
 		}
 	}()
+	cpus := req.CPUs
+	if cpus == 0 {
+		cpus = cached.NumCPUs
+	}
+	if cpus != cached.NumCPUs {
+		return SlotClaimResponse{
+			OK:    false,
+			Error: fmt.Sprintf("requested cpus=%d does not match snapshot cpus=%d", cpus, cached.NumCPUs),
+		}
+	}
 
 	payload, err := formatSlotClaimPayload(req, hotsetFD >= 0)
 	if err != nil {

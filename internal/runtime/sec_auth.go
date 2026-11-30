@@ -208,6 +208,7 @@ func (r *Runtime) waitAgentForkUnique(
 	if err != nil {
 		return err
 	}
+	defer clear(snapCred.key)
 	info, err := r.load(id)
 	if err != nil {
 		return err
@@ -251,6 +252,7 @@ func (r *Runtime) waitAgentForkUnique(
 	if err != nil {
 		return fmt.Errorf("generate fork host key: %w", err)
 	}
+	defer clear(newPriv)
 
 	req := proto.Request{
 		Op:         proto.OpForkInit,

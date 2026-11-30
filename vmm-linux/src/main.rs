@@ -103,7 +103,7 @@ fn default_linux_gpu_mib(memory_mib: usize) -> usize {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: kido-vmm (--kernel PATH --initrd PATH | --restore SNAPSHOT_DIR | --slot-wait FD) \
+        "usage: kido-vmm (--kernel PATH [--initrd PATH] | --restore SNAPSHOT_DIR | --slot-wait FD) \
          [--disk PATH [--disk-base PATH] [--disk-layer PATH ...] [--cow-store DIR]] \
          [--disk-mode auto|ephemeral|persistent] [--disk-ram-budget SIZE] [--disk-quota SIZE] [--rm] \
          [--extra-disk PATH] [--extra-disk-ro PATH] \

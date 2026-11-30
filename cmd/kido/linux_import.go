@@ -33,13 +33,6 @@ func ctrImportLinux(ctx context.Context, args []string) int {
 		return ctrFail(errors.New("--disk is required"))
 	}
 	uuid := strings.TrimSpace(*rootUUID)
-	if uuid == "" {
-		detected, err := runtime.DetectExt4UUID(*disk)
-		if err != nil {
-			return ctrFail(fmt.Errorf("auto-detect root UUID: %w", err))
-		}
-		uuid = detected
-	}
 	rt, err := ctrOpen()
 	if err != nil {
 		return ctrFail(err)

@@ -127,7 +127,7 @@ func ctrImages(ctx context.Context, args []string) int {
 		if !*noTrunc {
 			id = id[:12]
 		}
-		osName := i.OS
+		osName := runtime.Sanitize(i.OS)
 		if osName == "" {
 			osName = runtime.GuestOSDarwin
 		}

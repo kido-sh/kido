@@ -137,17 +137,31 @@ func (c *DaemonClient) roundTrip(ctx context.Context, req SlotClaimRPC, timeout 
 		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 			deadline = dl
 		}
-		_ = c.conn.SetDeadline(deadline)
+		conn := c.conn
+		_ = conn.SetDeadline(deadline)
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
 
-		if _, err := c.conn.Write(payload); err != nil {
+		_, writeErr := conn.Write(payload)
+		if writeErr != nil {
+			stopCancel()
 			_ = c.closeConnLocked()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if reused && attempt == 0 {
 				continue
 			}
-			return nil, err
+			return nil, writeErr
 		}
 
 		line, err := readBoundedLine(c.br, maxSlotClaimRPC)
+		stopCancel()
+		if ctx.Err() != nil && err != nil {
+			_ = c.closeConnLocked()
+			return nil, ctx.Err()
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			_ = c.closeConnLocked()
 			if reused && idempotent && attempt == 0 && ctx.Err() == nil {

@@ -87,6 +87,28 @@ if [ $# -ne 2 ]; then
   exit 2
 fi
 
+if ! printf '%s' "$DISK_SIZE" | grep -Eq '^[0-9]+[KMGTP]?$'; then
+  echo "error: invalid --size '$DISK_SIZE' (expected digits with optional K/M/G/T/P suffix)" >&2
+  exit 2
+fi
+
+if [ -n "$EXTRA_APK" ]; then
+  set -f
+  for pkg in $EXTRA_APK; do
+    case "$pkg" in
+      -*)
+        echo "error: --apk package name must not start with '-': $pkg" >&2
+        exit 2
+        ;;
+    esac
+    if ! printf '%s' "$pkg" | grep -Eq '^[A-Za-z0-9._+@~=-]+$'; then
+      echo "error: invalid --apk package token: $pkg" >&2
+      exit 2
+    fi
+  done
+  set +f
+fi
+
 DOCKER_IMAGE="$1"
 KIDO_IMAGE="$2"
 
@@ -135,10 +157,12 @@ if [ -n "$AGENT_BIN" ]; then
     exit 1
   fi
   cp "$AGENT_BIN" "$WORK/kido-agent"
+  chmod 0755 "$WORK/kido-agent"
 elif command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1 && \
      rustup target list --installed 2>/dev/null | grep -qx 'aarch64-unknown-linux-musl'; then
   (cd "$REPO_ROOT/agent-rs" && cargo build --release --locked --target aarch64-unknown-linux-musl)
   cp "$REPO_ROOT/agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent" "$WORK/kido-agent"
+  chmod 0755 "$WORK/kido-agent"
 else
   echo "    (local musl target unavailable; compiling inside rust:alpine container)"
   docker run --rm --platform linux/arm64 \
@@ -150,9 +174,9 @@ else
       cd /tmp/agent-rs
       cargo build --release --locked --target aarch64-unknown-linux-musl
       cp target/aarch64-unknown-linux-musl/release/kido-agent /out/kido-agent
+      chmod 0755 /out/kido-agent
     '
 fi
-chmod 0755 "$WORK/kido-agent"
 
 echo "==> [2/4] Extracting Alpine linux-virt ARM64 kernel Image and minimal virtio+ext4 initrd..."
 docker run --rm --platform linux/arm64 \
@@ -164,9 +188,18 @@ docker run --rm --platform linux/arm64 \
     magic_zimg="$(dd if=/boot/vmlinuz-virt bs=1 skip=4 count=4 2>/dev/null || true)"
     magic_arm64="$(dd if=/boot/vmlinuz-virt bs=1 skip=56 count=4 2>/dev/null || true)"
     if [ "$magic_zimg" = "zimg" ]; then
-      off="$(od -An -td4 -j8 -N4 /boot/vmlinuz-virt | tr -d " \n")"
-      sz="$(od -An -td4 -j12 -N4 /boot/vmlinuz-virt | tr -d " \n")"
-      dd if=/boot/vmlinuz-virt bs=1 skip="$off" count="$sz" 2>/dev/null | gzip -dc > /out/kernel
+      off="$(od -An -tu4 -j8 -N4 /boot/vmlinuz-virt | tr -d " \n")"
+      sz="$(od -An -tu4 -j12 -N4 /boot/vmlinuz-virt | tr -d " \n")"
+      comp="$(dd if=/boot/vmlinuz-virt bs=1 skip=24 count=4 2>/dev/null | tr -d "\0")"
+      case "$comp" in
+        gzip)
+          dd if=/boot/vmlinuz-virt bs=1 skip="$off" count="$sz" 2>/dev/null | gzip -dc > /out/kernel
+          ;;
+        *)
+          echo "error: unsupported EFI zboot compression tag: $comp" >&2
+          exit 1
+          ;;
+      esac
     elif [ "$magic_arm64" = "ARMd" ]; then
       cp /boot/vmlinuz-virt /out/kernel
     else
@@ -229,12 +262,14 @@ done
 
 ROOT_SPEC=""
 INIT_BIN="/sbin/kido-init"
+set -f
 for tok in $(/bin/busybox cat /proc/cmdline); do
   case "$tok" in
     root=*) ROOT_SPEC="${tok#root=}" ;;
     init=*) INIT_BIN="${tok#init=}" ;;
   esac
 done
+set +f
 
 ROOT_DEV=""
 i=0
@@ -246,16 +281,20 @@ while [ "$i" -lt 250 ]; do
     /dev/*)
       [ -b "$ROOT_SPEC" ] && ROOT_DEV="$ROOT_SPEC"
       ;;
+    "")
+      [ -b /dev/vda ] && ROOT_DEV="/dev/vda"
+      ;;
   esac
-  if [ -z "$ROOT_DEV" ] && [ -b /dev/vda ]; then
-    ROOT_DEV="/dev/vda"
-  fi
   if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
     break
   fi
   /bin/busybox usleep 20000
   i=$((i + 1))
 done
+
+if [ -z "$ROOT_DEV" ] && [ -b /dev/vda ]; then
+  ROOT_DEV="/dev/vda"
+fi
 
 if [ -z "$ROOT_DEV" ]; then
   echo "kido-initrd: root device not found ($ROOT_SPEC)" >&2
@@ -269,7 +308,7 @@ fi
 exec /bin/busybox switch_root /newroot "$INIT_BIN"
 INITEOF
     chmod 0755 /tmp/initrd/init
-    (cd /tmp/initrd && find . | cpio -o -H newc --quiet | gzip -1 > /out/initrd.cpio)
+    (cd /tmp/initrd && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet | gzip -1 > /out/initrd.cpio)
   '
 
 echo "==> [3/4] Exporting $DOCKER_IMAGE (linux/arm64) and building sparse ext4 disk.img ($DISK_SIZE)..."
@@ -287,20 +326,38 @@ docker export "$CID" | docker run -i --rm --platform linux/arm64 \
     tar -xf - -C /tmp/rootfs
 
     if [ -n "$EXTRA_APK" ]; then
-      if [ -x /tmp/rootfs/sbin/apk ]; then
+      if [ -x /tmp/rootfs/sbin/apk ] && [ ! -L /tmp/rootfs/sbin ]; then
+        mkdir -p /tmp/rootfs/etc
+        rm -f /tmp/rootfs/etc/resolv.conf
         cp /etc/resolv.conf /tmp/rootfs/etc/resolv.conf 2>/dev/null || true
-        chroot /tmp/rootfs /sbin/apk add --no-cache $EXTRA_APK >/dev/null
+        set -f
+        chroot /tmp/rootfs /sbin/apk add --no-cache -- $EXTRA_APK >/dev/null
+        set +f
+        rm -f /tmp/rootfs/etc/resolv.conf
       else
         echo "warning: --apk specified but /sbin/apk not found in rootfs" >&2
       fi
     fi
 
-    mkdir -p /tmp/rootfs/sbin /tmp/rootfs/usr/sbin /tmp/rootfs/proc /tmp/rootfs/sys \
+    mkdir -p /tmp/rootfs/proc /tmp/rootfs/sys \
              /tmp/rootfs/dev /tmp/rootfs/dev/pts /tmp/rootfs/dev/shm \
              /tmp/rootfs/run /tmp/rootfs/tmp /tmp/rootfs/root /tmp/rootfs/etc
-    cp /out/kido-agent /tmp/rootfs/sbin/kido-init
-    chmod 0755 /tmp/rootfs/sbin/kido-init
-    ln -sf /sbin/kido-init /tmp/rootfs/usr/sbin/kido-agent
+
+    # Handle merged-/usr distros where /sbin is a symlink to usr/sbin or /usr/sbin
+    # without ever following a host-absolute symlink outside /tmp/rootfs.
+    if [ -L /tmp/rootfs/sbin ]; then
+      mkdir -p /tmp/rootfs/usr/sbin
+      cp /out/kido-agent /tmp/rootfs/usr/sbin/kido-init
+      chmod 0755 /tmp/rootfs/usr/sbin/kido-init
+      ln -sf kido-init /tmp/rootfs/usr/sbin/kido-agent
+    else
+      mkdir -p /tmp/rootfs/sbin /tmp/rootfs/usr/sbin
+      cp /out/kido-agent /tmp/rootfs/sbin/kido-init
+      chmod 0755 /tmp/rootfs/sbin/kido-init
+      if [ ! -L /tmp/rootfs/usr/sbin ]; then
+        ln -sf /sbin/kido-init /tmp/rootfs/usr/sbin/kido-agent
+      fi
+    fi
     chmod 1777 /tmp/rootfs/tmp
 
     UUID="$(cat /proc/sys/kernel/random/uuid)"

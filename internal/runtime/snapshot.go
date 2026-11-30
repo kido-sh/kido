@@ -24,6 +24,7 @@ import (
 
 	"github.com/kido-sh/kido/internal/engine"
 	"github.com/kido-sh/kido/internal/imageref"
+	"github.com/kido-sh/kido/internal/mount"
 	"github.com/kido-sh/kido/internal/proto"
 )
 
@@ -714,6 +715,9 @@ func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
 	if snap.Name != "" && !ValidName(snap.Name) {
 		return nil, fmt.Errorf("snapshot %s: invalid name %q", expectName, snap.Name)
 	}
+	if _, err := NormalizeGuestOS(snap.OS); err != nil {
+		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
+	}
 	return &snap, nil
 }
 
@@ -880,6 +884,9 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if count < 1 || count > MaxForkCount {
 		return nil, fmt.Errorf("--count %d: must be between 1 and %d", count, MaxForkCount)
 	}
+	if opts.Name != "" && opts.NamePrefix != "" {
+		return nil, errors.New("--name cannot be combined with --name-prefix")
+	}
 	if count == 1 {
 		singleOpts := opts.ForkOptions
 		if singleOpts.Name == "" && opts.NamePrefix != "" {
@@ -894,11 +901,23 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if opts.Name != "" {
 		return nil, errors.New("--name cannot be combined with --count > 1; use --name-prefix instead")
 	}
+	if opts.DisplayCapture != "" {
+		return nil, errors.New("--display-capture cannot be combined with --count > 1")
+	}
 	if opts.NamePrefix != "" {
+		existing, _ := r.all()
+		used := make(map[string]string, len(existing)*2)
+		for _, info := range existing {
+			used[info.Name] = info.ID
+			used[info.ID] = info.ID
+		}
 		for i := 1; i <= count; i++ {
 			cand := fmt.Sprintf("%s-%d", opts.NamePrefix, i)
 			if !ValidName(cand) {
 				return nil, fmt.Errorf("invalid container name %q from --name-prefix %q", cand, opts.NamePrefix)
+			}
+			if ownerID, dup := used[cand]; dup {
+				return nil, fmt.Errorf("container name %q is already in use by container %s", cand, ownerID)
 			}
 		}
 	}
@@ -906,6 +925,9 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 		if p.HostPort > 0 {
 			return nil, fmt.Errorf("fixed host port %d cannot be combined with --count > 1; omit host port to allocate ephemeral ports", p.HostPort)
 		}
+	}
+	if _, err := resolvePorts(opts.Ports); err != nil {
+		return nil, err
 	}
 	if _, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove); err != nil {
 		return nil, err
@@ -982,19 +1004,25 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if firstErr != nil {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanCancel()
+		var cleanWG sync.WaitGroup
 		for _, c := range results {
 			if c != nil {
-				_ = r.Remove(cleanCtx, c.ID, true)
+				cleanWG.Add(1)
+				go func(cid string) {
+					defer cleanWG.Done()
+					_ = r.Remove(cleanCtx, cid, true)
+				}(c.ID)
 			}
 		}
+		cleanWG.Wait()
 		return nil, firstErr
 	}
 	return results, nil
 }
 
 // Rollback atomically rewinds containerRef back to snapshotName. It forks a fresh isolated CoW VM
-// from snapshotName first (leaving the existing container untouched on any fork error), stops and
-// removes the old container cleanly, and rebinds the new container to the target container's name.
+// from snapshotName first (leaving the existing container untouched on any fork error or cancel),
+// then atomically swaps out the old container and rebinds its logical name under canonical locking.
 func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName string, opts RollbackOptions) (*RollbackResult, error) {
 	if containerRef == "" {
 		return nil, errors.New("container reference must not be empty")
@@ -1015,9 +1043,31 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 	if err := checkSnapshotBackendPlatform(snap.Backend); err != nil {
 		return nil, err
 	}
+	if oldInfo.Backend != "" && snap.Backend != "" && oldInfo.Backend != snap.Backend {
+		return nil, fmt.Errorf("rollback %s: container backend %q does not match snapshot backend %q", oldInfo.Name, oldInfo.Backend, snap.Backend)
+	}
+	oldOS, err := NormalizeGuestOS(oldInfo.OS)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	snapOS, err := NormalizeGuestOS(snap.OS)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	if oldOS != snapOS {
+		return nil, fmt.Errorf("rollback %s: container OS %q does not match snapshot OS %q", oldInfo.Name, oldOS, snapOS)
+	}
+
+	var rollbackPorts []engine.PortMapping
+	for _, p := range oldInfo.Ports {
+		if p.HostPort > 0 {
+			return nil, fmt.Errorf("rollback %s: fixed host port %d cannot be preserved during live rollback; remove and recreate container or use ephemeral ports", oldInfo.Name, p.HostPort)
+		}
+		rollbackPorts = append(rollbackPorts, p)
+	}
 
 	diskMode := opts.DiskMode
-	if diskMode == "" || (diskMode == DiskModeAuto && oldInfo.DiskMode == DiskModeEphemeral) {
+	if diskMode == "" || diskMode == DiskModeAuto {
 		if oldInfo.DiskMode != "" {
 			diskMode = oldInfo.DiskMode
 		} else {
@@ -1037,10 +1087,28 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		diskQuota = oldInfo.DiskQuota
 	}
 
+	rbNetwork := oldInfo.Network
+	if rbNetwork == "" {
+		// Preserve default NAT explicitly so forkFromSnapshot does not inherit a user network from snap.
+		rbNetwork = "default"
+	}
+
+	rbDisplay := oldInfo.Display
+	if opts.Headless {
+		rbDisplay = false
+	} else if opts.Display {
+		rbDisplay = true
+	}
+	rbCapture := opts.DisplayCapture
+	if rbCapture == "" && !opts.Headless {
+		rbCapture = oldInfo.DisplayCapture
+	}
+
 	// Fork a fresh isolated VM from snapshot first so any error leaves oldInfo untouched.
 	forkOpts := ForkOptions{
 		Name:             "",
-		Network:          oldInfo.Network,
+		Ports:            rollbackPorts,
+		Network:          rbNetwork,
 		AutoRemove:       oldInfo.AutoRemove,
 		NoDaemon:         opts.NoDaemon,
 		DiskMode:         diskMode,
@@ -1049,8 +1117,8 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		Hugepages:        opts.Hugepages || oldInfo.Hugepages,
 		Isolation:        isolation,
 		Headless:         opts.Headless,
-		Display:          opts.Display,
-		DisplayCapture:   opts.DisplayCapture,
+		Display:          rbDisplay,
+		DisplayCapture:   rbCapture,
 		hostnameOverride: oldInfo.Name,
 	}
 	newCtr, err := r.forkFromSnapshot(ctx, snap, r.snapshotDir(snap.Name), false, forkOpts)
@@ -1058,26 +1126,9 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		return nil, fmt.Errorf("rollback %s to %s: %w", oldInfo.Name, snap.Name, err)
 	}
 
-	// Stop and remove the old container cleanly; clean up newCtr if removal fails.
-	if remErr := r.Remove(ctx, oldInfo.ID, true); remErr != nil && !errors.Is(remErr, ErrNotFound) {
-		_ = r.Remove(context.Background(), newCtr.ID, true)
-		return nil, fmt.Errorf("rollback %s: remove previous container %s: %w", oldInfo.Name, oldInfo.ID, remErr)
-	}
-
-	// Rebind the new container to the target container's logical name under lock.
-	if newCtr.Name != oldInfo.Name {
-		if renErr := r.Rename(newCtr.ID, oldInfo.Name); renErr != nil {
-			_ = r.Remove(context.Background(), newCtr.ID, true)
-			return nil, fmt.Errorf("rollback %s: rebind name to %s: %w", oldInfo.Name, newCtr.ID, renErr)
-		}
-	}
-
-	loaded, lerr := r.load(newCtr.ID)
-	ctr := newCtr
-	if lerr == nil {
-		ctr = loaded.container()
-	} else {
-		ctr.Name = oldInfo.Name
+	ctr, err := r.commitRollbackCutover(ctx, oldInfo, newCtr)
+	if err != nil {
+		return nil, err
 	}
 	return &RollbackResult{
 		Container:  ctr,
@@ -1085,6 +1136,110 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		Snapshot:   snap.Name,
 		Duration:   time.Since(start),
 	}, nil
+}
+
+// commitRollbackCutover atomically swaps out oldInfo and rebinds newCtr to oldInfo.Name under
+// canonical lock order (containers/.lock -> containers/<id>/lock). If ctx was canceled or oldInfo
+// disappeared or changed name concurrently, newCtr is cleaned up and oldInfo is left untouched.
+func (r *Runtime) commitRollbackCutover(ctx context.Context, oldInfo *Info, newCtr *engine.Container) (*engine.Container, error) {
+	if err := ctx.Err(); err != nil {
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s canceled before cutover: %w", oldInfo.Name, err)
+	}
+
+	unlockAll, err := lock(filepath.Join(r.containersDir(), ".lock"))
+	if err != nil {
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: lock containers: %w", oldInfo.Name, err)
+	}
+
+	oldDir := r.dir(oldInfo.ID)
+	if err := requireRealDir(oldDir); err != nil {
+		unlockAll()
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: target container %s no longer exists", oldInfo.Name, oldInfo.ID)
+	}
+
+	unlockOld, err := r.lockContainer(oldInfo.ID)
+	if err != nil {
+		unlockAll()
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: lock container %s: %w", oldInfo.Name, oldInfo.ID, err)
+	}
+
+	curOld, err := r.load(oldInfo.ID)
+	if err != nil || curOld.Name != oldInfo.Name {
+		unlockOld()
+		unlockAll()
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		if err != nil {
+			return nil, fmt.Errorf("rollback %s: target container %s vanished: %w", oldInfo.Name, oldInfo.ID, err)
+		}
+		return nil, fmt.Errorf("rollback %s: target container %s was renamed concurrently to %q", oldInfo.Name, oldInfo.ID, curOld.Name)
+	}
+
+	if curOld.State == engine.StateRunning {
+		mount.Collect(ctx, oldDir, r.mountGuest(curOld.ID), os.Stderr)
+		if kerr := killQEMU(curOld); kerr != nil {
+			unlockOld()
+			unlockAll()
+			_ = r.Remove(context.Background(), newCtr.ID, true)
+			return nil, fmt.Errorf("rollback %s: stop previous container %s: %w", oldInfo.Name, curOld.ID, kerr)
+		}
+		mount.Apply(oldDir, os.Stderr)
+	}
+
+	if filepath.Dir(oldDir) != r.containersDir() || !idRE.MatchString(curOld.ID) {
+		unlockOld()
+		unlockAll()
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: refusing to remove %s", oldInfo.Name, oldDir)
+	}
+	tomb := filepath.Join(r.containersDir(), ".rm-"+curOld.ID)
+	if err := os.RemoveAll(tomb); err != nil {
+		unlockOld()
+		unlockAll()
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: clear tombstone: %w", oldInfo.Name, err)
+	}
+	if err := os.Rename(oldDir, tomb); err != nil {
+		unlockOld()
+		unlockAll()
+		_ = r.Remove(context.Background(), newCtr.ID, true)
+		return nil, fmt.Errorf("rollback %s: tombstone previous container %s: %w", oldInfo.Name, curOld.ID, err)
+	}
+	unlockOld()
+
+	// Rebind newCtr to oldInfo.Name while still holding containers/.lock so no racing caller
+	// can claim oldInfo.Name in between. Never destroy newCtr if rebinding fails unexpectedly.
+	unlockNew, err := r.lockContainer(newCtr.ID)
+	if err != nil {
+		_ = os.Rename(tomb, oldDir)
+		unlockAll()
+		return nil, fmt.Errorf("rollback %s: lock new container %s: %w", oldInfo.Name, newCtr.ID, err)
+	}
+	newInfo, err := r.load(newCtr.ID)
+	if err != nil {
+		unlockNew()
+		_ = os.Rename(tomb, oldDir)
+		unlockAll()
+		return nil, fmt.Errorf("rollback %s: load new container %s: %w", oldInfo.Name, newCtr.ID, err)
+	}
+	if newInfo.Name != oldInfo.Name {
+		newInfo.Name = oldInfo.Name
+		if serr := r.save(newInfo); serr != nil {
+			unlockNew()
+			unlockAll()
+			_ = os.RemoveAll(tomb)
+			return nil, fmt.Errorf("rollback %s: previous container removed; new container %s is running but rebind failed: %w", oldInfo.Name, newCtr.ID, serr)
+		}
+	}
+	ctr := newInfo.container()
+	unlockNew()
+	unlockAll()
+
+	_ = os.RemoveAll(tomb)
+	return ctr, nil
 }
 
 func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir string, ephemSnap bool, opts ForkOptions) (*engine.Container, error) {

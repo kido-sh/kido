@@ -1,7 +1,20 @@
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::CString;
+#[cfg(any(target_os = "linux", test))]
+use std::fs;
+#[cfg(any(target_os = "linux", test))]
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
+#[cfg(any(target_os = "linux", test))]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MIN_UNIX_TIME: i64 = 1_700_000_000;
+pub const MAX_UNIX_TIME: i64 = 4_102_444_800;
 
 #[cfg(target_os = "linux")]
 const NIC_WAIT_MS: u64 = 3_000;
@@ -9,6 +22,8 @@ const NIC_WAIT_MS: u64 = 3_000;
 const NIC_POLL_MS: u64 = 20;
 #[cfg(target_os = "linux")]
 const REAP_GRACE_MS: u64 = 500;
+#[cfg(target_os = "linux")]
+const KILL_REAP_MS: u64 = 50;
 #[cfg(target_os = "linux")]
 const ARPHRD_ETHER: &str = "1";
 
@@ -23,6 +38,9 @@ const SIOC_SIF_NETMASK: libc::c_ulong = 0x891c;
 #[cfg(target_os = "linux")]
 const SIOC_ADDRT: libc::c_ulong = 0x890b;
 
+#[cfg(any(target_os = "linux", test))]
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn is_kido_init_argv0(argv0: &str) -> bool {
     Path::new(argv0)
         .file_name()
@@ -31,7 +49,7 @@ pub fn is_kido_init_argv0(argv0: &str) -> bool {
 }
 
 pub fn is_sane_unix_time(ts: i64) -> bool {
-    ts >= MIN_UNIX_TIME
+    (MIN_UNIX_TIME..=MAX_UNIX_TIME).contains(&ts)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -54,24 +72,76 @@ pub fn select_nic_candidate(names: &[String]) -> Option<&str> {
     cands.first().copied()
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_write_hosts(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.file_type().is_symlink() => fs::metadata(path).is_err(),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn write_file_atomic_no_follow(path: &Path, content: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path: PathBuf = dir.join(format!(".kido-init.{pid}.{seq}.tmp"));
+        let Ok(c_tmp) = CString::new(tmp_path.as_os_str().as_encoded_bytes()) else {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let raw_fd = unsafe { libc::open(c_tmp.as_ptr(), flags, 0o644 as libc::c_uint) };
+        if raw_fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        if unsafe { libc::fchmod(owned.as_raw_fd(), 0o644) } != 0 {
+            let err = io::Error::last_os_error();
+            drop(owned);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        let mut file = fs::File::from(owned);
+        if let Err(err) = file.write_all(content) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        return Ok(());
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::from_raw_os_error(libc::EEXIST)))
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
-    use std::ffi::CString;
-    use std::fs;
-    use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use zeroize::Zeroize;
 
-    static FWD_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static SUPERVISED_BY_PID1: AtomicBool = AtomicBool::new(false);
 
-    extern "C" fn pid1_sig_handler(sig: libc::c_int) {
-        FWD_SIGNAL.store(sig, Ordering::SeqCst);
+    pub fn is_supervised_by_pid1() -> bool {
+        SUPERVISED_BY_PID1.load(Ordering::Acquire)
     }
 
     fn mount_fs(source: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: Option<&str>) -> io::Result<()> {
@@ -114,12 +184,17 @@ mod imp {
         };
         let dev = libc::makedev(major, minor);
         unsafe {
-            libc::mknod(cpath.as_ptr(), libc::S_IFCHR | mode, dev);
+            if libc::mknod(cpath.as_ptr(), libc::S_IFCHR | mode, dev) == 0 {
+                libc::chmod(cpath.as_ptr(), mode);
+            }
         }
     }
 
     fn ensure_console_fds() {
-        if unsafe { libc::fcntl(2, libc::F_GETFD) } >= 0 {
+        let missing: Vec<libc::c_int> = (0..=2)
+            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0)
+            .collect();
+        if missing.is_empty() {
             return;
         }
         let c_con = c"/dev/console";
@@ -129,7 +204,7 @@ mod imp {
             fd = unsafe { libc::open(c_null.as_ptr(), libc::O_RDWR) };
         }
         if fd >= 0 {
-            for target in 0..=2 {
+            for &target in &missing {
                 if fd != target {
                     unsafe {
                         libc::dup2(fd, target);
@@ -152,8 +227,9 @@ mod imp {
         if let Err(e) = mount_fs("sysfs", "/sys", "sysfs", base_flags, None) {
             crate::log_line(&format!("init: mount /sys: {e}"));
         }
-        if mount_fs("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID, None).is_err() {
-            if let Err(e) = mount_fs("tmpfs", "/dev", "tmpfs", libc::MS_NOSUID, Some("mode=0755")) {
+        let dev_flags = libc::MS_NOSUID | libc::MS_NOEXEC;
+        if mount_fs("devtmpfs", "/dev", "devtmpfs", dev_flags, None).is_err() {
+            if let Err(e) = mount_fs("tmpfs", "/dev", "tmpfs", dev_flags, Some("mode=0755")) {
                 crate::log_line(&format!("init: mount /dev: {e}"));
             }
             ensure_char_dev("/dev/null", 0o666, 1, 3);
@@ -177,7 +253,7 @@ mod imp {
             let _ = std::os::unix::fs::symlink("/dev/pts/ptmx", "/dev/ptmx");
         }
         let _ = mount_fs("tmpfs", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777"));
-        let _ = mount_fs("tmpfs", "/run", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755"));
+        let _ = mount_fs("tmpfs", "/run", "tmpfs", base_flags, Some("mode=0755"));
         let _ = mount_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777"));
     }
 
@@ -333,12 +409,13 @@ mod imp {
 
         if let Ok(dns) = dns_str.parse::<Ipv4Addr>() {
             let content = format!("nameserver {dns}\n");
-            if let Err(e) = fs::write("/etc/resolv.conf", content) {
+            if let Err(e) = write_file_atomic_no_follow(Path::new("/etc/resolv.conf"), content.as_bytes()) {
                 crate::log_line(&format!("init: write /etc/resolv.conf: {e}"));
             }
         }
-        if !Path::new("/etc/hosts").exists() {
-            let _ = fs::write("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n");
+        let hosts = Path::new("/etc/hosts");
+        if should_write_hosts(hosts) {
+            let _ = write_file_atomic_no_follow(hosts, b"127.0.0.1 localhost\n::1 localhost\n");
         }
     }
 
@@ -362,48 +439,31 @@ mod imp {
         }
     }
 
-    fn supervise_pid1(child_pid: libc::pid_t) -> ! {
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = pid1_sig_handler as *const () as libc::sighandler_t;
-            libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = 0;
-            libc::sigaction(libc::SIGTERM, &sa, ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &sa, ptr::null_mut());
-            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        }
-
-        let mut forwarded = false;
+    fn reap_all_nonblocking(child_pid: libc::pid_t) -> bool {
+        let mut child_exited = false;
         loop {
-            let sig = FWD_SIGNAL.swap(0, Ordering::SeqCst);
-            if sig != 0 && !forwarded {
-                forwarded = true;
-                unsafe {
-                    libc::kill(child_pid, libc::SIGTERM);
-                }
-            }
             let mut status: libc::c_int = 0;
-            let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if pid == child_pid {
-                break;
-            }
-            if pid < 0 {
+                child_exited = true;
+            } else if pid < 0 {
                 let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    return true;
+                }
                 if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                if err.raw_os_error() == Some(libc::ECHILD) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
+                break;
+            } else if pid == 0 {
+                break;
             }
         }
+        child_exited
+    }
 
-        // Agent worker exited: terminate stragglers, reap briefly, sync, and power off.
-        unsafe {
-            libc::kill(-1, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+    fn reap_for_duration(limit_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(limit_ms);
         while Instant::now() < deadline {
             let mut st: libc::c_int = 0;
             let pid = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
@@ -414,12 +474,117 @@ mod imp {
                 thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    fn supervise_pid1(child_pid: libc::pid_t, mask: &libc::sigset_t) -> ! {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+        let sfd_raw = unsafe { libc::signalfd(-1, mask, libc::SFD_CLOEXEC) };
+        if sfd_raw >= 0 {
+            let sfd = unsafe { OwnedFd::from_raw_fd(sfd_raw) };
+            let mut forwarded = false;
+            loop {
+                if reap_all_nonblocking(child_pid) {
+                    break;
+                }
+                let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+                let n = unsafe {
+                    libc::read(
+                        sfd.as_raw_fd(),
+                        (&mut info as *mut libc::signalfd_siginfo).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::signalfd_siginfo>(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                if n as usize == std::mem::size_of::<libc::signalfd_siginfo>() {
+                    let sig = info.ssi_signo as libc::c_int;
+                    if (sig == libc::SIGTERM || sig == libc::SIGINT) && !forwarded {
+                        forwarded = true;
+                        unsafe {
+                            libc::kill(child_pid, sig);
+                        }
+                    } else if sig == libc::SIGCHLD && reap_all_nonblocking(child_pid) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Fallback if signalfd is unavailable: reap directly with waitpid.
+            loop {
+                let mut status: libc::c_int = 0;
+                let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+                if pid == child_pid {
+                    break;
+                }
+                if pid < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ECHILD) {
+                        break;
+                    }
+                    if err.raw_os_error() != Some(libc::EINTR) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+
+        // Agent worker exited: terminate stragglers, reap, kill remaining, sync, and power off.
+        unsafe {
+            libc::kill(-1, libc::SIGTERM);
+        }
+        reap_for_duration(REAP_GRACE_MS);
         unsafe {
             libc::kill(-1, libc::SIGKILL);
+        }
+        reap_for_duration(KILL_REAP_MS);
+        unsafe {
             libc::sync();
             libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
         }
         std::process::exit(0);
+    }
+
+    fn scrub_initial_env_secret(key: &str) {
+        unsafe extern "C" {
+            static environ: *const *mut libc::c_char;
+        }
+        let prefix = format!("{key}=");
+        let mut ptrs: Vec<(*mut libc::c_char, usize)> = Vec::new();
+        unsafe {
+            let mut cur = environ;
+            if !cur.is_null() {
+                while !(*cur).is_null() {
+                    let entry = *cur;
+                    let len = libc::strlen(entry);
+                    if len >= prefix.len() {
+                        let head = std::slice::from_raw_parts(entry.cast::<u8>(), prefix.len());
+                        if head == prefix.as_bytes() {
+                            for i in prefix.len()..len {
+                                ptr::write_volatile(entry.add(i), 0);
+                            }
+                            ptrs.push((entry, prefix.len()));
+                        }
+                    }
+                    cur = cur.add(1);
+                }
+            }
+            std::env::remove_var(key);
+            if std::process::id() == 1 {
+                for (entry, plen) in ptrs {
+                    for i in 0..plen {
+                        ptr::write_volatile(entry.add(i), 0);
+                    }
+                }
+            }
+        }
     }
 
     pub fn bootstrap_and_supervise() {
@@ -434,34 +599,54 @@ mod imp {
         configure_network(&ba.ip, &ba.mask, &ba.gw, &ba.dns);
         ba.secret.zeroize();
 
+        // Scrub kido_secret from both environ[] and kernel initial envp stack (/proc/*/environ)
+        // BEFORE fork() so neither PID 1 nor PID 2 retains any secret bytes.
+        scrub_initial_env_secret("kido_secret");
+
         // Only fork a PID 1 reaper when actually running as PID 1 so exec.rs waitpid
         // runs in PID 2 and never races with PID 1 orphan zombie reaping.
         if std::process::id() == 1 {
+            let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+            let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGTERM);
+                libc::sigaddset(&mut mask, libc::SIGINT);
+                libc::sigaddset(&mut mask, libc::SIGCHLD);
+                libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old_mask);
+            }
+
             let pid = unsafe { libc::fork() };
             if pid < 0 {
+                unsafe {
+                    libc::sigprocmask(libc::SIG_SETMASK, &old_mask, ptr::null_mut());
+                }
                 crate::log_line(&format!("init: fork failed: {}", io::Error::last_os_error()));
                 return;
             }
             if pid > 0 {
-                supervise_pid1(pid);
+                supervise_pid1(pid, &mask);
             }
-            // Child (PID 2): run kido-agent with default signal dispositions.
+            // Child (PID 2): mark supervised, restore default handlers, and unblock signals.
+            SUPERVISED_BY_PID1.store(true, Ordering::Release);
             unsafe {
                 libc::signal(libc::SIGTERM, libc::SIG_DFL);
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                libc::sigprocmask(libc::SIG_SETMASK, &old_mask, ptr::null_mut());
             }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{bootstrap_and_supervise, set_realtime_clock};
+pub use imp::{bootstrap_and_supervise, is_supervised_by_pid1, set_realtime_clock};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn argv0_detection() {
@@ -488,8 +673,38 @@ mod tests {
         assert_eq!(parse_netmask("255.255.0.0"), Ipv4Addr::new(255, 255, 0, 0));
         assert_eq!(parse_netmask(""), Ipv4Addr::new(255, 255, 255, 0));
         assert_eq!(parse_netmask("bad"), Ipv4Addr::new(255, 255, 255, 0));
+
+        assert!(!is_sane_unix_time(-1));
+        assert!(!is_sane_unix_time(i64::MIN));
         assert!(!is_sane_unix_time(0));
-        assert!(!is_sane_unix_time(1_699_999_999));
-        assert!(is_sane_unix_time(1_700_000_000));
+        assert!(!is_sane_unix_time(MIN_UNIX_TIME - 1));
+        assert!(is_sane_unix_time(MIN_UNIX_TIME));
+        assert!(is_sane_unix_time(MAX_UNIX_TIME));
+        assert!(!is_sane_unix_time(MAX_UNIX_TIME + 1));
+        assert!(!is_sane_unix_time(i64::MAX));
+    }
+
+    #[test]
+    fn atomic_write_replaces_dangling_symlink_and_sets_mode() {
+        let dir = std::env::temp_dir().join(format!("kido-init-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dangling_target = dir.join("missing-systemd-stub.conf");
+        let resolv = dir.join("resolv.conf");
+        symlink(&dangling_target, &resolv).unwrap();
+        assert!(should_write_hosts(&resolv));
+
+        write_file_atomic_no_follow(&resolv, b"nameserver 10.0.2.3\n").unwrap();
+        let meta = fs::symlink_metadata(&resolv).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_to_string(&resolv).unwrap(), "nameserver 10.0.2.3\n");
+        assert!(!dangling_target.exists());
+        assert!(!should_write_hosts(&resolv));
+
+        let missing = dir.join("hosts");
+        assert!(should_write_hosts(&missing));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

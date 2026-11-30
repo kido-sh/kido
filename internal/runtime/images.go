@@ -49,6 +49,9 @@ func (r *Runtime) loadImage(ref imageref.Ref) (*imageJSON, error) {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return nil, fmt.Errorf("image %s: %w", ref, err)
 	}
+	if _, err := NormalizeGuestOS(j.OS); err != nil {
+		return nil, fmt.Errorf("image %s: %w", ref, err)
+	}
 	j.Name, j.Tag = ref.Name, ref.Tag
 	return &j, nil
 }
@@ -147,7 +150,10 @@ func (r *Runtime) ImportImageWithOS(ctx context.Context, name string, disk, kern
 	if normOS == GuestOSLinux {
 		storedOS = GuestOSLinux
 	}
-	if !uuidRE.MatchString(rootUUID) {
+	if rootUUID != "" && !uuidRE.MatchString(rootUUID) {
+		return nil, fmt.Errorf("invalid root UUID %q", rootUUID)
+	}
+	if rootUUID == "" && normOS != GuestOSLinux {
 		return nil, fmt.Errorf("invalid root UUID %q", rootUUID)
 	}
 	files := []*string{&disk, &kernel}
@@ -168,17 +174,30 @@ func (r *Runtime) ImportImageWithOS(ctx context.Context, name string, disk, kern
 		}
 		*f = resolved
 	}
-	if normOS == GuestOSLinux {
-		if err := ValidateARM64Kernel(kernel); err != nil {
-			return nil, err
-		}
-	}
-	return r.storeImage(ref, &imageJSON{OS: storedOS, RootUUID: rootUUID}, func(tmp string) error {
-		if err := cloneFile(disk, filepath.Join(tmp, "disk.img")); err != nil {
+	meta := &imageJSON{OS: storedOS, RootUUID: rootUUID}
+	return r.storeImage(ref, meta, func(tmp string) error {
+		stagedDisk := filepath.Join(tmp, "disk.img")
+		if err := cloneFile(disk, stagedDisk); err != nil {
 			return err
 		}
-		if err := cloneFile(kernel, filepath.Join(tmp, "kernel")); err != nil {
+		stagedKernel := filepath.Join(tmp, "kernel")
+		if err := cloneFile(kernel, stagedKernel); err != nil {
 			return err
+		}
+		if normOS == GuestOSLinux {
+			if err := ValidateARM64Kernel(stagedKernel); err != nil {
+				return err
+			}
+			if meta.RootUUID == "" {
+				detected, err := DetectExt4UUID(stagedDisk)
+				if err != nil {
+					return fmt.Errorf("auto-detect root UUID: %w", err)
+				}
+				if !uuidRE.MatchString(detected) {
+					return fmt.Errorf("invalid detected root UUID %q", detected)
+				}
+				meta.RootUUID = detected
+			}
 		}
 		dstInitrd := filepath.Join(tmp, "initrd.cpio")
 		if initrd == "" {

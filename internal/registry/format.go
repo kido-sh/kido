@@ -98,6 +98,7 @@ func digestOf(b []byte) string {
 type imageConfig struct {
 	Name     string             `json:"name"`
 	Tag      string             `json:"tag"`
+	OS       string             `json:"os,omitempty"`
 	Created  time.Time          `json:"created"`
 	RootUUID string             `json:"rootUUID"`
 	Size     int64              `json:"size"`
@@ -115,6 +116,14 @@ func parseImageConfig(b []byte) (*imageConfig, error) {
 	if !uuidRE.MatchString(c.RootUUID) {
 		return nil, fmt.Errorf("image.json: invalid rootUUID %q", printable(c.RootUUID))
 	}
+	switch strings.ToLower(strings.TrimSpace(c.OS)) {
+	case "", "darwin":
+		c.OS = ""
+	case "linux":
+		c.OS = "linux"
+	default:
+		return nil, fmt.Errorf("image.json: unsupported os %q", printable(c.OS))
+	}
 	if c.Size < 0 {
 		return nil, fmt.Errorf("image.json: negative size")
 	}
@@ -130,12 +139,17 @@ func parseImageConfig(b []byte) (*imageConfig, error) {
 // tag and size, which describe only the local copy, encoded the same way every time, so one image
 // keeps one digest whatever it is called and however its image.json was written.
 func registryConfig(c *imageConfig) ([]byte, error) {
+	osName := c.OS
+	if osName == "darwin" {
+		osName = ""
+	}
 	return json.Marshal(struct {
 		Created  time.Time          `json:"created"`
 		RootUUID string             `json:"rootUUID"`
+		OS       string             `json:"os,omitempty"`
 		Parent   string             `json:"parent,omitempty"`
 		Config   engine.ImageConfig `json:"config"`
-	}{c.Created.UTC(), c.RootUUID, c.Parent, c.Config})
+	}{c.Created.UTC(), c.RootUUID, osName, c.Parent, c.Config})
 }
 
 // localImageConfig is image.json for the local copy: the validated fields encoded again, with the

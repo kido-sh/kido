@@ -9,15 +9,21 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/kido-sh/kido/internal/engine"
 	"github.com/kido-sh/kido/internal/proto"
+	"golang.org/x/sys/unix"
 )
 
 func makeFakeARM64Kernel(t *testing.T, dir string) string {
@@ -440,4 +446,334 @@ func TestDaemonClientRollbackRPC(t *testing.T) {
 
 	_ = client.Stop(ctx)
 	<-done
+}
+
+func TestSnapshotPoolCacheConcurrentOpenClaimFDs(t *testing.T) {
+	const ramSize = 64 << 20
+	snapDirs := make([]string, 6)
+	for i := range snapDirs {
+		snapDirs[i] = createTestSnapDir(t, ramSize, 2, nil)
+	}
+	// Create an ephemeral snapshot directory (.ephem-*) that must never stay cached.
+	ephemParent := t.TempDir()
+	ephemDir := filepath.Join(ephemParent, ".ephem-test-999")
+	if err := os.Mkdir(ephemDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ephemDir, "state.bin"), makeValidSnapshotStateBytes(ramSize, 2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ramFile, err := os.OpenFile(filepath.Join(ephemDir, "ram.bin"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ramFile.Truncate(ramSize); err != nil {
+		ramFile.Close()
+		t.Fatal(err)
+	}
+	ramFile.Close()
+
+	// Tiny max=2 forces continuous concurrent LRU eviction while 16 goroutines open claim FDs.
+	cache := NewSnapshotPoolCache(2)
+	defer cache.Close()
+
+	allDirs := append(append([]string{}, snapDirs...), ephemDir)
+	const workers = 16
+	const iters = 30
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for g := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				dir := allDirs[(id+i)%len(allDirs)]
+				meta, ramFD, stateFD, hotFD, err := cache.OpenClaimFDs(dir)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d (%s): %w", id, i, dir, err)
+					return
+				}
+				if meta.NumCPUs != 2 || meta.RAMSize != ramSize {
+					_ = unix.Close(ramFD)
+					_ = unix.Close(stateFD)
+					if hotFD >= 0 {
+						_ = unix.Close(hotFD)
+					}
+					errCh <- fmt.Errorf("bad meta: %+v", meta)
+					return
+				}
+				_ = unix.Close(ramFD)
+				_ = unix.Close(stateFD)
+				if hotFD >= 0 {
+					_ = unix.Close(hotFD)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	count, _, _ := cache.Stats()
+	if count > 2 {
+		t.Fatalf("cache exceeded bound: got %d, want <= 2", count)
+	}
+	cache.mu.Lock()
+	_, ephemCached := cache.entries[ephemDir]
+	cache.mu.Unlock()
+	if ephemCached {
+		t.Fatal(".ephem-* snapshot directory must not be retained in SnapshotPoolCache")
+	}
+}
+
+func TestRollbackAtomicCutoverCancellationAndRace(t *testing.T) {
+	rt, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocPair := func(oldName, newName string) (*Info, *engine.Container) {
+		oldInfo, err := rt.allocate(oldName, func(i *Info) error {
+			i.Image = "linux-test:v1"
+			i.OS = GuestOSLinux
+			i.RootUUID = "11223344-5566-4788-99aa-bbccddeeff01"
+			i.CPUs = 2
+			i.MemoryMB = 512
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newInfo, err := rt.allocate(newName, func(i *Info) error {
+			i.Image = "linux-test:v1"
+			i.OS = GuestOSLinux
+			i.RootUUID = "11223344-5566-4788-99aa-bbccddeeff01"
+			i.CPUs = 2
+			i.MemoryMB = 512
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return oldInfo, newInfo.container()
+	}
+
+	// (a) Canceled context cleans up newCtr and leaves oldInfo untouched.
+	oldA, newA := allocPair("box-cancel", "tmp-cancel")
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := rt.commitRollbackCutover(cancelCtx, oldA, newA); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, err := rt.load(oldA.ID); err != nil {
+		t.Fatalf("old container should stay intact on cancel: %v", err)
+	}
+	if _, err := rt.load(newA.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("new container should be removed on cancel, got %v", err)
+	}
+
+	// (b) Concurrently deleted target must NOT be resurrected and newCtr must be cleaned up.
+	oldB, newB := allocPair("box-deleted", "tmp-deleted")
+	if err := rt.Remove(context.Background(), oldB.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.commitRollbackCutover(context.Background(), oldB, newB); err == nil {
+		t.Fatal("expected error when target container was deleted concurrently")
+	}
+	if _, err := os.Stat(rt.dir(oldB.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted container dir must not be recreated: err=%v", err)
+	}
+	if _, err := rt.load(newB.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("new container should be cleaned up when target vanished: err=%v", err)
+	}
+
+	// (c) Concurrently renamed target fails cleanly without touching renamed target.
+	oldC, newC := allocPair("box-renamed", "tmp-renamed")
+	if err := rt.Rename(oldC.ID, "box-other-name"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.commitRollbackCutover(context.Background(), oldC, newC); err == nil {
+		t.Fatal("expected error when target container was renamed concurrently")
+	}
+	if cur, err := rt.load(oldC.ID); err != nil || cur.Name != "box-other-name" {
+		t.Fatalf("renamed container altered: cur=%+v err=%v", cur, err)
+	}
+	if _, err := rt.load(newC.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("new container should be cleaned up when target renamed: err=%v", err)
+	}
+
+	// (d) Happy path atomically replaces oldD with newD bound to oldD's logical name.
+	oldD, newD := allocPair("box-ok", "tmp-ok")
+	got, err := rt.commitRollbackCutover(context.Background(), oldD, newD)
+	if err != nil {
+		t.Fatalf("commitRollbackCutover happy path: %v", err)
+	}
+	if got.ID != newD.ID || got.Name != "box-ok" {
+		t.Fatalf("unexpected cutover result: %+v", got)
+	}
+	if _, err := rt.load(oldD.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("oldD should be removed after cutover: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rt.containersDir(), ".rm-"+oldD.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tombstone should be cleaned up: %v", err)
+	}
+}
+
+func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
+	rt, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	curBackend := backendVZ
+	otherBackend := backendKVM
+	if err := checkSnapshotBackendPlatform(backendKVM); err == nil {
+		curBackend = backendKVM
+		otherBackend = backendVZ
+	}
+
+	writeSnap := func(name, backend, guestOS string) {
+		dir := rt.snapshotDir(name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(filepath.Join(dir, "snapshot.json"), &Snapshot{
+			Name:     name,
+			Image:    "linux-test:v1",
+			OS:       guestOS,
+			RootUUID: "11223344-5566-4788-99aa-bbccddeeff01",
+			Backend:  backend,
+			CPUs:     2,
+			MemoryMB: 512,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSnap("snap-linux", curBackend, GuestOSLinux)
+	writeSnap("snap-darwin", curBackend, GuestOSDarwin)
+	writeSnap("snap-bad-os", curBackend, "plan9")
+
+	// Invalid snapshot OS rejected on load.
+	if _, err := rt.GetSnapshot("snap-bad-os"); err == nil {
+		t.Fatal("expected GetSnapshot to reject unsupported OS")
+	}
+
+	// Backend mismatch rejected.
+	cBackend, err := rt.allocate("c-backend", func(i *Info) error {
+		i.OS = GuestOSLinux
+		i.Backend = otherBackend
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Rollback(context.Background(), cBackend.Name, "snap-linux", RollbackOptions{}); err == nil || !strings.Contains(err.Error(), "backend") {
+		t.Fatalf("expected backend mismatch error, got %v", err)
+	}
+
+	// OS mismatch rejected.
+	cOS, err := rt.allocate("c-os", func(i *Info) error {
+		i.OS = GuestOSLinux
+		i.Backend = curBackend
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Rollback(context.Background(), cOS.Name, "snap-darwin", RollbackOptions{}); err == nil || !strings.Contains(err.Error(), "OS") {
+		t.Fatalf("expected OS mismatch error, got %v", err)
+	}
+
+	// Fixed host port rejected cleanly.
+	cPort, err := rt.allocate("c-port", func(i *Info) error {
+		i.OS = GuestOSLinux
+		i.Backend = curBackend
+		i.Ports = []engine.PortMapping{{HostIP: "127.0.0.1", HostPort: 18080, GuestPort: 80, Protocol: "tcp"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Rollback(context.Background(), cPort.Name, "snap-linux", RollbackOptions{}); err == nil || !strings.Contains(err.Error(), "fixed host port") {
+		t.Fatalf("expected fixed host port error, got %v", err)
+	}
+}
+
+func TestDetectExt4UUIDGPTOverflowAndFIFONonBlock(t *testing.T) {
+	dir := t.TempDir()
+	// Craft a GPT disk with firstLBA = 1<<55 (would overflow int64(firstLBA)*512).
+	disk := filepath.Join(dir, "gpt-overflow.img")
+	buf := make([]byte, 8192)
+	copy(buf[gptHeaderOffset:gptHeaderOffset+8], "EFI PART")
+	binary.LittleEndian.PutUint64(buf[gptHeaderOffset+72:gptHeaderOffset+80], 2)   // partLBA = 2 (offset 1024)
+	binary.LittleEndian.PutUint32(buf[gptHeaderOffset+80:gptHeaderOffset+84], 1)   // numParts = 1
+	binary.LittleEndian.PutUint32(buf[gptHeaderOffset+84:gptHeaderOffset+88], 128) // entrySize = 128
+	const hugeLBA uint64 = 1 << 55
+	binary.LittleEndian.PutUint64(buf[1024+32:1024+40], hugeLBA)
+	binary.LittleEndian.PutUint64(buf[1024+40:1024+48], hugeLBA+100)
+	if err := os.WriteFile(disk, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DetectExt4UUID(disk); err == nil {
+		t.Fatal("expected error for GPT with overflowing firstLBA")
+	}
+
+	f, err := os.Open(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, ok, err := readExt4UUIDAt(f, -512); err != nil || ok {
+		t.Fatalf("expected negative partOffset ignored, got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := readExt4UUIDAt(f, math.MaxInt64); err != nil || ok {
+		t.Fatalf("expected MaxInt64 partOffset ignored, got ok=%v err=%v", ok, err)
+	}
+
+	// ValidateARM64Kernel & DetectExt4UUID must never block on a FIFO.
+	fifo := filepath.Join(dir, "test.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateARM64Kernel(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular error for FIFO kernel, got %v", err)
+	}
+	if err := func() error { _, e := DetectExt4UUID(fifo); return e }(); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular error for FIFO disk, got %v", err)
+	}
+}
+
+func TestImportLinuxAutoDetectUUIDAndRejectInvalidImageOS(t *testing.T) {
+	home := t.TempDir()
+	rt, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := t.TempDir()
+	kernel := makeFakeARM64Kernel(t, src)
+	wantBytes := [16]byte{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x43, 0x44, 0x85, 0x66, 0x77, 0x88, 0x99, 0x00, 0x12, 0x34}
+	disk := makeFakeExt4Disk(t, src, wantBytes)
+
+	// Empty rootUUID auto-detects from staged disk.img inside private tmp dir.
+	img, err := rt.ImportImageWithOS(context.Background(), "linux-auto:v1", disk, kernel, "", "", GuestOSLinux)
+	if err != nil {
+		t.Fatalf("ImportImageWithOS auto-detect: %v", err)
+	}
+	if img.RootUUID != "aabbccdd-1122-4344-8566-778899001234" {
+		t.Fatalf("RootUUID = %q, want auto-detected UUID", img.RootUUID)
+	}
+
+	// Corrupted image.json OS fails closed on load.
+	imgDir, err := rt.ImageDir("linux-auto:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(imgDir, "image.json"), &imageJSON{
+		Name: "linux-auto", Tag: "v1", OS: "invalid-os", RootUUID: img.RootUUID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Image(context.Background(), "linux-auto:v1"); err == nil {
+		t.Fatal("expected rt.Image to reject invalid OS in image.json")
+	}
 }

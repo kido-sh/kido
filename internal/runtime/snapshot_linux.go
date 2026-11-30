@@ -281,6 +281,8 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 				info.PID = 0
 			}
+		} else if ctx.Err() != nil || errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
+			return derr
 		}
 	}
 
