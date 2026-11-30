@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import dataclasses
 import json
+import math
 import os
 import queue
 import re
@@ -205,6 +206,15 @@ class RollbackResult:
     duration_ms: float
 
 
+def _opt_json_str(data: dict[str, Any], key: str, fallback: str) -> str:
+    val = data.get(key)
+    if val is None or val == "":
+        return fallback
+    if not isinstance(val, str):
+        raise KidoError(f"invalid kido rollback JSON field {key!r}: expected string")
+    return val
+
+
 def parse_rollback_json(
     stdout: str,
     *,
@@ -219,21 +229,24 @@ def parse_rollback_json(
         raise KidoError(f"invalid kido rollback JSON output: {exc}") from exc
     if not isinstance(data, dict):
         raise KidoError("invalid kido rollback JSON output: expected object")
-    new_id = str(data.get("id") or "")
-    if not new_id:
-        raise KidoError("kido rollback returned empty container ID")
-    validate_ref("sandbox_id", new_id)
-    prev_id = str(data.get("previous_id") or sandbox_id)
-    name = str(data.get("name") or new_id)
-    snapshot = str(data.get("snapshot") or snap_name)
+    raw_id = data.get("id")
+    if not isinstance(raw_id, str) or not raw_id:
+        raise KidoError("kido rollback returned missing or non-string container ID")
+    validate_ref("sandbox_id", raw_id)
+    prev_id = _opt_json_str(data, "previous_id", sandbox_id)
+    name = _opt_json_str(data, "name", raw_id)
+    snapshot = _opt_json_str(data, "snapshot", snap_name)
     raw_ms = data.get("duration_ms")
     dur_ms = (
         float(raw_ms)
-        if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms > 0
+        if isinstance(raw_ms, (int, float))
+        and not isinstance(raw_ms, bool)
+        and math.isfinite(raw_ms)
+        and raw_ms > 0
         else fallback_ms
     )
     return RollbackResult(
-        id=new_id,
+        id=raw_id,
         previous_id=prev_id,
         name=name,
         snapshot=snapshot,
@@ -288,7 +301,7 @@ class KidoClient:
         dc: DaemonClient | None = None
         with self._pool_lock:
             if self._closed:
-                raise DaemonUnavailableError("client is closed")
+                raise KidoError("client is closed")
             try:
                 dc = self._pool.get_nowait()
             except queue.Empty:

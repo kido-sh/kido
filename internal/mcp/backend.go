@@ -364,6 +364,9 @@ func (b *RuntimeBackend) Rollback(ctx context.Context, req RollbackReq) (*Rollba
 	}
 	if !opts.NoDaemon {
 		if res, derr := runtime.TryDirectDaemonRollback(ctx, b.home, req.ID, req.Snapshot, opts); derr == nil {
+			if res == nil || res.ID == "" {
+				return nil, errors.New("kido-d rollback returned empty container result")
+			}
 			durMS := time.Duration(res.DurationNs).Milliseconds()
 			if durMS <= 0 {
 				durMS = time.Since(start).Milliseconds()

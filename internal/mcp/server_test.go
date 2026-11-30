@@ -1057,3 +1057,75 @@ func TestRuntimeBackendUsesDirectDaemonRollbackResult(t *testing.T) {
 		t.Fatalf("unexpected RollbackRes: %+v", res)
 	}
 }
+
+func TestRuntimeBackendRollbackFailClosedAndNoDaemon(t *testing.T) {
+	home := t.TempDir()
+	rt, err := runtime.New(home)
+	if err != nil {
+		t.Fatalf("runtime.New: %v", err)
+	}
+
+	sockPath := runtime.SlotDaemonSocketPath(home)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	responses := make(chan runtime.SlotClaimResponse, 2)
+	responses <- runtime.SlotClaimResponse{OK: false, Error: "simulated-daemon-error"}
+	responses <- runtime.SlotClaimResponse{OK: true, Rollback: &runtime.RollbackRPCResult{ID: ""}}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 2 {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			accepted.Add(1)
+			_, _ = bufio.NewReader(conn).ReadBytes('\n')
+			resp := <-responses
+			b, _ := json.Marshal(resp)
+			_, _ = conn.Write(append(b, '\n'))
+			conn.Close()
+		}
+	}()
+
+	backend := NewRuntimeBackend(rt)
+
+	// Daemon error must fail closed without falling back to rt.Rollback.
+	_, err = backend.Rollback(context.Background(), RollbackReq{
+		ID:       "missing-ctr",
+		Snapshot: "warm-snap",
+	})
+	if err == nil || !strings.Contains(err.Error(), "simulated-daemon-error") {
+		t.Fatalf("expected simulated-daemon-error, got %v", err)
+	}
+
+	// Empty rollback ID from daemon must fail closed cleanly.
+	_, err = backend.Rollback(context.Background(), RollbackReq{
+		ID:       "missing-ctr",
+		Snapshot: "warm-snap",
+	})
+	if err == nil || !strings.Contains(err.Error(), "empty container result") {
+		t.Fatalf("expected empty container result error, got %v", err)
+	}
+	<-done
+
+	// NoDaemon: true must bypass the live daemon socket completely and hit rt.Rollback.
+	before := accepted.Load()
+	_, err = backend.Rollback(context.Background(), RollbackReq{
+		ID:       "missing-ctr",
+		Snapshot: "warm-snap",
+		NoDaemon: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing-ctr") {
+		t.Fatalf("expected rt.Rollback error for missing-ctr with NoDaemon, got %v", err)
+	}
+	if accepted.Load() != before {
+		t.Fatalf("NoDaemon rollback dialed daemon socket (accepted=%d -> %d)", before, accepted.Load())
+	}
+}

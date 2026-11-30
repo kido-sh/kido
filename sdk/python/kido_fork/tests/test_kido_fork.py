@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import socket
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -28,6 +29,7 @@ from kido_fork import (  # noqa: E402
     AsyncKidoClient,
     AsyncSandbox,
     DaemonClient,
+    DaemonRollbackResult,
     DaemonUnavailableError,
     ExecTimeoutError,
     KidoClient,
@@ -37,6 +39,7 @@ from kido_fork import (  # noqa: E402
     ValidationError,
     daemon_socket_path,
 )
+from kido_fork.client import parse_rollback_json  # noqa: E402
 
 
 class MockKidoDaemon:
@@ -49,6 +52,9 @@ class MockKidoDaemon:
         delay_fork_sec: float = 0.0,
         oversized_status: bool = False,
         trickle_status: bool = False,
+        fail_rollback: bool = False,
+        reset_on_rollback: bool = False,
+        eof_on_rollback: bool = False,
     ) -> None:
         self._dir = tempfile.mkdtemp(prefix="kd-", dir="/tmp")
         self.socket_path = os.path.join(self._dir, "kido-d.sock")
@@ -58,6 +64,9 @@ class MockKidoDaemon:
         self.delay_fork_sec = delay_fork_sec
         self.oversized_status = oversized_status
         self.trickle_status = trickle_status
+        self.fail_rollback = fail_rollback
+        self.reset_on_rollback = reset_on_rollback
+        self.eof_on_rollback = eof_on_rollback
         self._fork_seq = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -120,6 +129,14 @@ class MockKidoDaemon:
                             except OSError:
                                 return
                             time.sleep(0.03)
+                        return
+                    if req.get("op") == "rollback" and self.reset_on_rollback:
+                        try:
+                            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        except OSError:
+                            pass
+                        return
+                    if req.get("op") == "rollback" and self.eof_on_rollback:
                         return
                     resp = self._dispatch(req)
                     try:
@@ -195,6 +212,8 @@ class MockKidoDaemon:
                 },
             }
         if op == "rollback":
+            if self.fail_rollback:
+                return {"ok": False, "error": "simulated rollback failure"}
             rb = req.get("rollback") or {}
             with self._lock:
                 self._fork_seq += 1
@@ -582,9 +601,93 @@ class TestSyncSDK(unittest.TestCase):
             lambda: client.fork("snap1", disk_quota="256M\n"),
             lambda: client.fork("snap1", disk_ram_budget="-128M"),
             lambda: client.fork_many("snap1", True),  # type: ignore[arg-type]
+            lambda: client.rollback("sb1\n", "snap1"),
+            lambda: client.rollback("sb..1", "snap1"),
+            lambda: client.rollback("sb1", "snap1\n"),
+            lambda: client.rollback("sb1", "snap..1"),
+            lambda: client.rollback("sb1", "snap1", disk_mode="bogus"),
+            lambda: client.rollback("sb1", "snap1", isolation="bogus"),
+            lambda: client.rollback("sb1", "snap1", disk_quota="256M\n"),
+            lambda: client.rollback("sb1", "snap1", disk_ram_budget="-64M"),
         ]:
             with self.assertRaises(ValidationError):
                 bad_call()
+
+    def test_sync_rollback_fails_closed_on_daemon_error_reset_eof_and_closed_client(self) -> None:
+        # Daemon error must not fall through to CLI double-execution.
+        d_err = MockKidoDaemon(fail_rollback=True)
+        self.addCleanup(d_err.close)
+        c_err = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=d_err.socket_path)
+        self.addCleanup(c_err.close)
+        with self.assertRaises(KidoError) as ctx:
+            c_err.rollback("run000000001", "warm-state")
+        self.assertNotIsInstance(ctx.exception, DaemonUnavailableError)
+        self.assertEqual(read_cli_calls(self.home), [])
+
+        # Peer RST (SO_LINGER) after receiving rollback must fail closed with 0 CLI calls.
+        d_rst = MockKidoDaemon(reset_on_rollback=True)
+        self.addCleanup(d_rst.close)
+        c_rst = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=d_rst.socket_path)
+        self.addCleanup(c_rst.close)
+        with self.assertRaises(KidoError) as ctx:
+            c_rst.rollback("run000000001", "warm-state")
+        self.assertNotIsInstance(ctx.exception, DaemonUnavailableError)
+        self.assertEqual(read_cli_calls(self.home), [])
+
+        # Peer EOF after receiving rollback must fail closed with 0 CLI calls.
+        d_eof = MockKidoDaemon(eof_on_rollback=True)
+        self.addCleanup(d_eof.close)
+        c_eof = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=d_eof.socket_path)
+        self.addCleanup(c_eof.close)
+        with self.assertRaises(KidoError) as ctx:
+            c_eof.rollback("run000000001", "warm-state")
+        self.assertNotIsInstance(ctx.exception, DaemonUnavailableError)
+        self.assertEqual(read_cli_calls(self.home), [])
+
+        # Closed client must fail closed without falling through to CLI subprocess.
+        c_closed = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=d_err.socket_path)
+        c_closed.close()
+        with self.assertRaises(KidoError) as ctx:
+            c_closed.rollback("run000000001", "warm-state")
+        self.assertNotIsInstance(ctx.exception, DaemonUnavailableError)
+        self.assertEqual(read_cli_calls(self.home), [])
+
+    def test_rollback_json_and_wire_type_validation(self) -> None:
+        # Malformed CLI JSON id/fields raise KidoError; non-finite duration_ms falls back cleanly.
+        for bad_json in [
+            json.dumps({"id": None}),
+            json.dumps({"id": 12345}),
+            json.dumps({"id": "crb000000001", "name": 99}),
+            json.dumps({"id": "crb000000001", "previous_id": ["x"]}),
+        ]:
+            with self.assertRaises(KidoError):
+                parse_rollback_json(bad_json, sandbox_id="sb1", snap_name="s1", fallback_ms=12.0)
+
+        rb_nan = parse_rollback_json(
+            '{"id":"crb000000001","previous_id":null,"name":null,"snapshot":null,"duration_ms":NaN}',
+            sandbox_id="sb1",
+            snap_name="s1",
+            fallback_ms=12.5,
+        )
+        self.assertEqual(rb_nan.previous_id, "sb1")
+        self.assertEqual(rb_nan.name, "crb000000001")
+        self.assertEqual(rb_nan.snapshot, "s1")
+        self.assertAlmostEqual(rb_nan.duration_ms, 12.5, places=1)
+
+        # Malformed DaemonRollbackResult wire payloads raise KidoError (never "None" or TypeError).
+        for bad_wire in [
+            {"id": None},
+            {"id": 123},
+            {"id": "drb1", "name": 42},
+            {"id": "drb1", "pid": "not-an-int"},
+            {"id": "drb1", "durationNs": True},
+        ]:
+            with self.assertRaises(KidoError):
+                DaemonRollbackResult.from_wire(bad_wire)
+        good = DaemonRollbackResult.from_wire({"id": "drb1", "previousId": None, "name": None, "pid": None})
+        self.assertEqual(good.previous_id, "")
+        self.assertEqual(good.name, "")
+        self.assertEqual(good.pid, 0)
 
 
 class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
@@ -667,6 +770,28 @@ class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
             await client.fork_many("warm", 4, max_concurrency=1, atomic=False)
         self.assertEqual(len(ctx.exception.batch), 3)
         await ctx.exception.batch.destroy_all()
+
+    async def test_async_rollback_fail_closed_and_validation(self) -> None:
+        daemon = MockKidoDaemon(fail_rollback=True)
+        self.addCleanup(daemon.close)
+        client = AsyncKidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=daemon.socket_path)
+        with self.assertRaises(KidoError) as ctx:
+            await client.rollback("run000000001", "warm-async")
+        self.assertNotIsInstance(ctx.exception, DaemonUnavailableError)
+        self.assertEqual(read_cli_calls(self.home), [])
+
+        for bad_coro in [
+            client.rollback("sb1\n", "snap1"),
+            client.rollback("sb..1", "snap1"),
+            client.rollback("sb1", "snap1\n"),
+            client.rollback("sb1", "snap..1"),
+            client.rollback("sb1", "snap1", disk_mode="bogus"),
+            client.rollback("sb1", "snap1", isolation="bogus"),
+            client.rollback("sb1", "snap1", disk_quota="256M\n"),
+            client.rollback("sb1", "snap1", disk_ram_budget="-64M"),
+        ]:
+            with self.assertRaises(ValidationError):
+                await bad_coro
 
 
 if __name__ == "__main__":

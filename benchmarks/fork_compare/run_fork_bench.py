@@ -16,7 +16,6 @@ import pathlib
 import platform
 import resource
 import shutil
-import signal
 import socket
 import statistics
 import subprocess
@@ -35,9 +34,6 @@ from kido_fork import DaemonClient, KidoClient, daemon_socket_path  # noqa: E402
 DATASET_MIB = 64
 GUEST_MEM_MIB = 512
 GUEST_CPUS = 2
-WARM_PY_SOCK = "/tmp/warm_py.sock"
-WARM_PY_PID = "/tmp/warm_py.pid"
-WARM_STATE_BIN = "/tmp/warm_state.bin"
 WARM_BEAM_PORT = 19090
 DOCKER_BENCH_IMG = "kido-bench-py:local"
 NOFILE_TARGET = 65536
@@ -378,30 +374,29 @@ def start_kido_d(
         except OSError:
             pass
     log_path = os.path.join(home, "kido-d-bench.log")
-    log_fh = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [
-            kidod_bin,
-            "--home",
-            home,
-            "--pool-size",
-            str(pool_size),
-            "--shapes",
-            shapes,
-            "--max-ram-mib",
-            str(max_ram_mib),
-            "--vmm",
-            vmm,
-        ],
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=kido_env(home, vmm),
-    )
+    with open(log_path, "w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            [
+                kidod_bin,
+                "--home",
+                home,
+                "--pool-size",
+                str(pool_size),
+                "--shapes",
+                shapes,
+                "--max-ram-mib",
+                str(max_ram_mib),
+                "--vmm",
+                vmm,
+            ],
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=kido_env(home, vmm),
+        )
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            log_fh.close()
             tail = pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace")[-1000:]
             raise RuntimeError(f"kido-d exited early (rc={proc.returncode}): {tail}")
         if os.path.exists(sock_path):
@@ -414,6 +409,11 @@ def start_kido_d(
                 pass
         time.sleep(0.05)
     proc.terminate()
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5.0)
     raise RuntimeError(f"kido-d failed to become ready at {sock_path}")
 
 
@@ -1021,52 +1021,53 @@ def run_suite_macos(args: argparse.Namespace) -> dict[str, Any]:
     os.chmod(home, 0o700)
     cleanup_all_containers(kido_bin, home, vmm_bin)
 
-    print("==> [B 1/5] Preparing local zero-network Docker benchmark image (kido-bench-py:local)...")
-    docker_ver = build_docker_bench_image()
-
-    # Warm Docker image once unmeasured
-    _, d_warm_out, _, _ = run_cmd(["docker", "run", "--rm", DOCKER_BENCH_IMG, "python3", "/bench_worker.py", "warmup"])
-    docker_ref = json.loads(d_warm_out.strip().splitlines()[-1])
-    expected_sha = docker_ref["full_sha"]
-    expected_probe = docker_ref["probe_sha"]
-
-    print(f"==> [B 2/5] Docker Desktop {docker_ver}: N={args.docker_n} single + {args.mac_fanout}-parallel 64 MiB warm-init...")
-    docker_single_ms: list[float] = []
-    for i in range(args.docker_n):
-        _, out, _, ms = run_cmd(
-            ["docker", "run", "--rm", DOCKER_BENCH_IMG, "python3", "/bench_worker.py", f"ds-{i}"],
-        )
-        row = json.loads(out.strip().splitlines()[-1])
-        if row["full_sha"] != expected_sha or not row["isolated_ok"]:
-            raise RuntimeError(f"docker single checksum mismatch: {row}")
-        docker_single_ms.append(ms)
-
-    def _docker_one(idx: int) -> dict[str, Any]:
-        _, out, _, ms = run_cmd(
-            ["docker", "run", "--rm", DOCKER_BENCH_IMG, "python3", "/bench_worker.py", f"dp-{idx:02d}"],
-        )
-        row = json.loads(out.strip().splitlines()[-1])
-        row["wall_ms"] = round(ms, 2)
-        return row
-
-    t_dp0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=args.mac_fanout) as pool:
-        docker_par_rows = list(pool.map(_docker_one, range(args.mac_fanout)))
-    docker_par_wall_ms = (time.monotonic() - t_dp0) * 1000.0
-    docker_par_ok = sum(1 for r in docker_par_rows if r["full_sha"] == expected_sha and r["isolated_ok"])
-
-    docker_single_sum = summarize(docker_single_ms)
-    print(
-        f"    Docker Desktop {docker_ver}: single p50={docker_single_sum['p50']} ms "
-        f"(min={docker_single_sum['min']}, p95={docker_single_sum['p95']}), "
-        f"{args.mac_fanout}-parallel wall={docker_par_wall_ms:.1f} ms ({docker_par_wall_ms / args.mac_fanout:.1f} ms/branch, {docker_par_ok}/{args.mac_fanout} ok)"
-    )
-
     snap_py = "bench-mac-warm-py-64m"
-    run_cmd([kido_bin, "snapshot", "rm", snap_py], env=env, check=False)
-
-    client = KidoClient(kido_bin=kido_bin, home=home, use_daemon=False, default_timeout=120.0)
+    client: KidoClient | None = None
     try:
+        print("==> [B 1/5] Preparing local zero-network Docker benchmark image (kido-bench-py:local)...")
+        docker_ver = build_docker_bench_image()
+
+        # Warm Docker image once unmeasured
+        _, d_warm_out, _, _ = run_cmd(["docker", "run", "--rm", DOCKER_BENCH_IMG, "python3", "/bench_worker.py", "warmup"])
+        docker_ref = json.loads(d_warm_out.strip().splitlines()[-1])
+        expected_sha = docker_ref["full_sha"]
+        expected_probe = docker_ref["probe_sha"]
+
+        print(f"==> [B 2/5] Docker Desktop {docker_ver}: N={args.docker_n} single + {args.mac_fanout}-parallel 64 MiB warm-init...")
+        docker_single_ms: list[float] = []
+        for i in range(args.docker_n):
+            _, out, _, ms = run_cmd(
+                ["docker", "run", "--rm", DOCKER_BENCH_IMG, "python3", "/bench_worker.py", f"ds-{i}"],
+            )
+            row = json.loads(out.strip().splitlines()[-1])
+            if row["full_sha"] != expected_sha or not row["isolated_ok"]:
+                raise RuntimeError(f"docker single checksum mismatch: {row}")
+            docker_single_ms.append(ms)
+
+        def _docker_one(idx: int) -> dict[str, Any]:
+            _, out, _, ms = run_cmd(
+                ["docker", "run", "--rm", DOCKER_BENCH_IMG, "python3", "/bench_worker.py", f"dp-{idx:02d}"],
+            )
+            row = json.loads(out.strip().splitlines()[-1])
+            row["wall_ms"] = round(ms, 2)
+            return row
+
+        t_dp0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=args.mac_fanout) as pool:
+            docker_par_rows = list(pool.map(_docker_one, range(args.mac_fanout)))
+        docker_par_wall_ms = (time.monotonic() - t_dp0) * 1000.0
+        docker_par_ok = sum(1 for r in docker_par_rows if r["full_sha"] == expected_sha and r["isolated_ok"])
+
+        docker_single_sum = summarize(docker_single_ms)
+        print(
+            f"    Docker Desktop {docker_ver}: single p50={docker_single_sum['p50']} ms "
+            f"(min={docker_single_sum['min']}, p95={docker_single_sum['p95']}), "
+            f"{args.mac_fanout}-parallel wall={docker_par_wall_ms:.1f} ms ({docker_par_wall_ms / args.mac_fanout:.1f} ms/branch, {docker_par_ok}/{args.mac_fanout} ok)"
+        )
+
+        run_cmd([kido_bin, "snapshot", "rm", snap_py], env=env, check=False)
+
+        client = KidoClient(kido_bin=kido_bin, home=home, use_daemon=False, default_timeout=120.0)
         print(f"==> [B 3/5] Kido macOS VZ cold boot + 64 MiB warm-up baseline (N={args.mac_cold_n})...")
         cold_mac_ms: list[float] = []
         for _ in range(args.mac_cold_n):
@@ -1233,7 +1234,8 @@ def run_suite_macos(args: argparse.Namespace) -> dict[str, Any]:
             },
         }
     finally:
-        client.close()
+        if client is not None:
+            client.close()
         cleanup_all_containers(kido_bin, home, vmm_bin)
         run_cmd([kido_bin, "snapshot", "rm", snap_py], env=env, check=False)
         if not args.keep_docker_image:
@@ -1254,19 +1256,19 @@ def render_markdown(data: dict[str, Any]) -> str:
                 "",
                 f"Host: `{data['host']['platform']}` ({data['host']['cpus']} vCPUs, {data['host']['mem_total_mib']} MiB RAM)",
                 "",
-                "#### A1: 1-to-64 Concurrent 512 MiB Linux MicroVM CoW Fork + Memory Density + Rollback",
+                f"#### A1: 1-to-{f['count']} Concurrent {a1['guest_memory_mib']} MiB Linux MicroVM CoW Fork + Memory Density + Rollback",
                 "",
                 "| Metric | Result |",
                 "| --- | --- |",
-                f"| Cold boot + 64 MiB Python warm-up (p50) | {a1['cold_boot_plus_warm_ms']['p50']} ms |",
-                f"| Live snapshot create (64 MiB resident) | {a1['snapshot_create_ms']} ms |",
+                f"| Cold boot + {a1['warm_dataset_mib']} MiB Python warm-up (p50) | {a1['cold_boot_plus_warm_ms']['p50']} ms |",
+                f"| Live snapshot create ({a1['warm_dataset_mib']} MiB resident) | {a1['snapshot_create_ms']} ms |",
                 f"| Single warm fork via kido-d (min / p50 / p95 / p99) | {a1['single_warm_fork_daemon_ms']['min']} / {a1['single_warm_fork_daemon_ms']['p50']} / {a1['single_warm_fork_daemon_ms']['p95']} / {a1['single_warm_fork_daemon_ms']['p99']} ms |",
                 f"| Fork speedup vs cold boot + warm-up | {a1['speedup_fork_vs_cold']}x |",
                 f"| 1-to-{f['count']} parallel fork wall-clock | {f['fork_wall_ms']} ms ({f['amortized_ms_per_vm']} ms/VM) |",
                 f"| Logical guest RAM ({f['count']} x {a1['guest_memory_mib']} MiB) | {f['logical_guest_ram_mib']} MiB ({f['logical_guest_ram_mib'] / 1024:.1f} GiB) |",
-                f"| Actual host physical RAM (sum Pss, 64 live VMs) | {sm['Pss']} MiB ({f['avg_pss_mib_per_vm']} MiB/VM) |",
+                f"| Actual host physical RAM (sum Pss, {f['count']} live VMs) | {sm['Pss']} MiB ({f['avg_pss_mib_per_vm']} MiB/VM) |",
                 f"| Host Private_Dirty across all {f['count']} VMs | {sm['Private_Dirty']} MiB ({f['avg_private_dirty_mib_per_vm']} MiB/VM) |",
-                f"| Host MemAvailable delta (before vs 64 live VMs) | {f['meminfo_avail_delta_mib']} MiB |",
+                f"| Host MemAvailable delta (before vs {f['count']} live VMs) | {f['meminfo_avail_delta_mib']} MiB |",
                 f"| CoW Memory Compression Ratio (Logical / Pss) | {f['cow_compression_ratio_pss']}x |",
                 f"| Verified warm daemon / unique urandom / isolated writes | {f['warm_daemon_verified']}/{f['count']} / {f['unique_urandom_count']}/{f['count']} / {f['isolated_writes_verified']}/{f['count']} |",
                 f"| Atomic kido rollback via kido-d (min / p50 / p95) | {a1['rollback']['daemon_ms']['min']} / {a1['rollback']['daemon_ms']['p50']} / {a1['rollback']['daemon_ms']['p95']} ms ({a1['rollback']['verified']}/{a1['rollback']['requested']} ok, {a1['rollback']['orphan_containers']} orphans) |",
@@ -1297,14 +1299,14 @@ def render_markdown(data: dict[str, Any]) -> str:
                 "",
                 f"Workload: {w['dataset_mib']} MiB non-zero Python dataset (SHA-256 verified) + isolated file write, {w['fanout']}-branch fan-out",
                 "",
-                "| Runtime | Isolation | Single (p50 ms) | 16-Parallel Wall (ms) | Per-Branch (ms) | Live RAM/GPU Fork |",
+                f"| Runtime | Isolation | Single (p50 ms) | {w['fanout']}-Parallel Wall (ms) | Per-Branch (ms) | Live RAM/GPU Fork |",
                 "| --- | --- | --- | --- | --- | --- |",
                 f"| Docker Desktop {d['version']} | Shared Linux kernel | {d['single_ms']['p50']} | {d['parallel_wall_ms']} | {d['parallel_ms_per_branch']} | Unsupported |",
                 f"| Kido Cold Boot (macOS VZ) | Hardware EL2 microVM | {k['cold_boot_plus_warm_ms']['p50']} | N/A | N/A | Baseline |",
                 f"| Kido CoW Fork (macOS VZ) | Hardware EL2 microVM | {k['single_fork_plus_query_ms']['p50']} (fork {k['single_fork_ms']['p50']}) | {k['parallel_total_wall_ms']} (fork {k['parallel_fork_wall_ms']}) | {k['parallel_ms_per_branch']} | Yes (Metal/Vulkan live GPU checkpoint) |",
                 "",
                 f"Kido VZ atomic rollback p50: **{k['rollback_ms']['p50']} ms** (min {k['rollback_ms']['min']} ms, p95 {k['rollback_ms']['p95']} ms) | "
-                f"16-branch verified: **{k['parallel_verified']}/{w['fanout']}**, unique urandom: **{k['parallel_unique_urandom']}/{w['fanout']}**",
+                f"{w['fanout']}-branch verified: **{k['parallel_verified']}/{w['fanout']}**, unique urandom: **{k['parallel_unique_urandom']}/{w['fanout']}**",
             ]
         )
     return "\n".join(lines) + "\n"
@@ -1333,6 +1335,20 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--json", dest="json_out", default="")
     ap.add_argument("--markdown", dest="md_out", default="")
     ns = ap.parse_args()
+    for flag in (
+        "single_n",
+        "fanout",
+        "rollback_n",
+        "cold_n",
+        "beam_n",
+        "docker_n",
+        "mac_fanout",
+        "mac_single_n",
+        "mac_cold_n",
+        "mac_rollback_n",
+    ):
+        if getattr(ns, flag) < 1:
+            ap.error(f"--{flag.replace('_', '-')} must be >= 1")
     ns.kido = os.path.abspath(ns.kido)
     ns.kido_d = os.path.abspath(ns.kido_d)
     ns.vmm = os.path.abspath(ns.vmm)

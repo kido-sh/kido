@@ -142,6 +142,28 @@ class ForkResult:
         )
 
 
+def _wire_str(data: dict[str, Any], key: str, default: str = "", *, required: bool = False) -> str:
+    val = data.get(key)
+    if val is None:
+        if required:
+            raise KidoError(f"kido-d response missing required field {key!r}")
+        return default
+    if not isinstance(val, str):
+        raise KidoError(f"invalid kido-d field {key!r}: expected string")
+    if required and not val:
+        raise KidoError(f"kido-d response has empty {key!r}")
+    return val
+
+
+def _wire_int(data: dict[str, Any], key: str, default: int = 0) -> int:
+    val = data.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise KidoError(f"invalid kido-d field {key!r}: expected integer")
+    return val
+
+
 @dataclasses.dataclass(frozen=True)
 class DaemonRollbackResult:
     """Restored sandbox metadata returned by a direct kido-d ROLLBACK RPC."""
@@ -158,16 +180,18 @@ class DaemonRollbackResult:
 
     @classmethod
     def from_wire(cls, data: dict[str, Any]) -> DaemonRollbackResult:
+        if not isinstance(data, dict):
+            raise KidoError("invalid kido-d rollback payload: expected JSON object")
         return cls(
-            id=str(data["id"]),
-            previous_id=str(data.get("previousId", "")),
-            name=str(data.get("name", "")),
-            snapshot=str(data.get("snapshot", "")),
-            state=str(data.get("state", "running")),
-            backend=str(data.get("backend", "")),
-            pid=int(data.get("pid", 0)),
-            agent_port=int(data.get("agentPort", 0)),
-            duration_ns=int(data.get("durationNs", 0)),
+            id=_wire_str(data, "id", required=True),
+            previous_id=_wire_str(data, "previousId", ""),
+            name=_wire_str(data, "name", ""),
+            snapshot=_wire_str(data, "snapshot", ""),
+            state=_wire_str(data, "state", "running"),
+            backend=_wire_str(data, "backend", ""),
+            pid=_wire_int(data, "pid", 0),
+            agent_port=_wire_int(data, "agentPort", 0),
+            duration_ns=_wire_int(data, "durationNs", 0),
         )
 
 
@@ -370,7 +394,7 @@ class DaemonClient:
                     self._close_locked()
                     if reused and attempt == 0:
                         continue
-                    raise DaemonUnavailableError(f"kido-d write failed: {exc}") from exc
+                    raise KidoError(f"kido-d write failed: {exc}") from exc
                 except BaseException:
                     self._close_locked()
                     raise
@@ -384,7 +408,7 @@ class DaemonClient:
                     self._close_locked()
                     if reused and idempotent and attempt == 0:
                         continue
-                    raise DaemonUnavailableError(f"kido-d read failed: {exc}") from exc
+                    raise KidoError(f"kido-d read failed: {exc}") from exc
                 except BaseException:
                     self._close_locked()
                     raise
