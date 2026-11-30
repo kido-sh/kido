@@ -4,7 +4,12 @@
 )]
 
 mod affinity;
+mod arm64_decode;
 mod boot;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hvf;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hvf_sys;
 mod irq;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod kvm;
@@ -525,30 +530,49 @@ fn resolve_boot_args(cfg: &CliConfig) -> Result<String, String> {
     Ok(cfg.boot_args.trim().to_string())
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
 fn raise_nofile_limit() {
     let mut rl = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
-        let target: libc::rlim_t = 131_072;
-        let desired = if rl.rlim_max == libc::RLIM_INFINITY {
-            target
-        } else {
-            rl.rlim_max.min(target)
-        };
-        if desired > rl.rlim_cur {
-            rl.rlim_cur = desired;
-            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+        #[cfg(target_os = "macos")]
+        let targets: &[libc::rlim_t] = &[65_536, 10_240];
+        #[cfg(not(target_os = "macos"))]
+        let targets: &[libc::rlim_t] = &[131_072];
+
+        for &target in targets {
+            let desired = if rl.rlim_max == libc::RLIM_INFINITY {
+                target
+            } else {
+                rl.rlim_max.min(target)
+            };
+            if desired <= rl.rlim_cur {
+                break;
+            }
+            let mut next = rl;
+            next.rlim_cur = desired;
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+                break;
+            }
         }
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
 struct FsShutdownGuard(Option<std::sync::Arc<crate::virtio::fs::VirtioFs>>);
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
 impl Drop for FsShutdownGuard {
     fn drop(&mut self) {
         if let Some(fs) = self.0.take() {
@@ -557,7 +581,10 @@ impl Drop for FsShutdownGuard {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
 fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<std::sync::Arc<crate::virtio::blk::VirtioBlk>>, String> {
     use crate::virtio::blk::VirtioBlk;
     use crate::virtio::cow::{DiskMode, MemCowConfig};
@@ -910,6 +937,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             ram_size: ram_size as u64,
             cpu_mpidrs: vm.mpidrs(),
             gic_version: vm.gic_version(),
+            gicr_base: crate::boot::GICR_BASE,
+            gicr_size: crate::boot::GICR_SIZE,
             ecam,
             boot_args: &boot_args,
             initrd_start: loaded.initrd_gpa,
@@ -1312,9 +1341,585 @@ fn run_prepared_vm(
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::Arc;
+
+    use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits};
+    use crate::hvf::{setup_control_signal_pipe, HvfVm};
+    use crate::memory::{MemoryMappingOptions, ReservedMemory, RAM_BASE};
+    use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
+    use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_HVF_AARCH64};
+
+    raise_nofile_limit();
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let ctrl_fd = unsafe { OwnedFd::from_raw_fd(ctrl_raw_fd) };
+    let sig_pipe = setup_control_signal_pipe()?;
+
+    let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
+    let reserved = ReservedMemory::reserve(RAM_BASE, max_ram_bytes)
+        .map_err(|e| format!("reserve slot VA hole ({} MiB): {e}", cfg.max_ram_mib))?;
+    let mut vm = HvfVm::create_empty_slot(cfg.cpus)?;
+    let page_size = current_host_page_size();
+    let ready_line = format_slot_ready(cfg.cpus, "v3", vm.ipa_bits(), page_size, cfg.max_ram_mib);
+    write_fd_line(ctrl_fd.as_raw_fd(), &ready_line)?;
+
+    // Wait for exactly ONE Claim over ctrl_fd; on EOF (daemon shutdown) exit cleanly.
+    let received = match recv_slot_claim(ctrl_fd.as_raw_fd(), cfg.console_max) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let _ = write_fd_line(
+                ctrl_fd.as_raw_fd(),
+                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            );
+            return Err(e);
+        }
+    };
+
+    let claim = received.claim;
+    if let Some(ref work_dir) = claim.work_dir {
+        if let Err(e) = std::env::set_current_dir(work_dir) {
+            let msg = format!("chdir '{}': {e}", work_dir.display());
+            let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+            return Err(msg);
+        }
+    }
+
+    let parsed = match ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = write_fd_line(
+                ctrl_fd.as_raw_fd(),
+                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            );
+            return Err(e);
+        }
+    };
+
+    if parsed.state.meta.arch_id != ARCH_HVF_AARCH64 {
+        let msg = format!(
+            "snapshot arch {} is not macOS HVF ARM64 ({ARCH_HVF_AARCH64})",
+            parsed.state.meta.arch_id
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+    if parsed.state.meta.host_page_size != page_size {
+        let msg = format!(
+            "snapshot host page size {} does not match current host page size {page_size}",
+            parsed.state.meta.host_page_size
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+    if parsed.state.meta.num_cpus as usize != cfg.cpus {
+        let msg = format!(
+            "slot has {} vCPUs, snapshot requires {}",
+            cfg.cpus, parsed.state.meta.num_cpus
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+    if parsed.state.meta.gic_version != vm.gic_version() {
+        let msg = format!(
+            "slot GIC {:?} does not match snapshot {:?}",
+            vm.gic_version(),
+            parsed.state.meta.gic_version
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+
+    let ram_size = usize::try_from(parsed.state.meta.ram_size)
+        .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
+    let ram_meta = received
+        .ram_file
+        .metadata()
+        .map_err(|e| format!("stat claimed ram_fd: {e}"))?;
+    if !ram_meta.is_file() || ram_meta.len() != ram_size as u64 {
+        let msg = format!(
+            "claimed ram_fd invalid length {} (expected {ram_size})",
+            ram_meta.len()
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+
+    let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, claim.isolation);
+    let mem = match reserved.map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts) {
+        Ok(m) => Arc::new(m),
+        Err(e) => {
+            let _ = write_fd_line(
+                ctrl_fd.as_raw_fd(),
+                &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+            );
+            return Err(e);
+        }
+    };
+    drop(received.ram_file);
+
+    if let Err(e) = vm.attach_memory(Arc::clone(&mem)) {
+        let _ = write_fd_line(
+            ctrl_fd.as_raw_fd(),
+            &format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        );
+        return Err(e);
+    }
+
+    let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+    let ecam = ecam_layout_for_pa_bits(pa_bits);
+    if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
+        let msg = format!(
+            "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
+            parsed.state.meta.ecam_base, parsed.state.meta.ecam_size, ecam.base, ecam.size
+        );
+        let _ = write_fd_line(ctrl_fd.as_raw_fd(), &format!("ERR {msg}\n"));
+        return Err(msg);
+    }
+
+    cfg.disk_mode = claim.disk_mode;
+    cfg.root_disk = claim.root_disk;
+    cfg.root_disk_base = claim.root_disk_base;
+    cfg.disk_layers = claim.disk_layers;
+    cfg.cow_store = claim.cow_store;
+    cfg.disk_ram_budget = claim.disk_ram_budget;
+    cfg.disk_quota = claim.disk_quota;
+    cfg.disk_sync = claim.disk_sync;
+    cfg.extra_disks = claim
+        .extra_disks
+        .into_iter()
+        .map(|d| DiskSpec {
+            path: d.path,
+            read_only: d.read_only,
+        })
+        .collect();
+    if let Some(m) = claim.mac {
+        cfg.mac = m;
+        cfg.mac_explicit = true;
+    }
+    cfg.forwards = claim.forwards;
+    cfg.restrict = claim.restrict;
+    cfg.console_log = claim.console_log;
+    cfg.console_max = claim.console_max;
+    cfg.state_file = claim.state_file;
+    cfg.control_sock = claim.control_sock;
+    cfg.pin_cpus = claim.pin_cpus;
+    cfg.hugepages = claim.hugepages;
+    cfg.isolation = claim.isolation;
+
+    run_prepared_hvf_vm(
+        cfg,
+        sig_pipe,
+        mem,
+        vm,
+        ecam,
+        Some(parsed),
+        Some(ctrl_fd),
+        "CLAIMED ok\n",
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_vm(cfg: CliConfig) -> Result<(), String> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::sync::Arc;
+
+    use crate::boot::{
+        build_fdt, decode_pa_bits, ecam_layout_for_pa_bits, load_kernel_and_initrd,
+        read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
+    };
+    use crate::hvf::{setup_control_signal_pipe, HvfVm};
+    use crate::memory::{GuestMemory, MemoryMappingOptions, RAM_BASE};
+    use crate::snapshot::{
+        current_host_page_size, ParsedSnapshot, SnapshotDir, ARCH_HVF_AARCH64, RAM_FILE_NAME,
+    };
+
+    if cfg.gpu {
+        return Err("--gpu on macOS uses the vz backend (KIDO_BACKEND=vz)".to_string());
+    }
+    if let Some(ctrl_fd) = cfg.slot_wait_fd {
+        return run_hvf_slot_wait(cfg, ctrl_fd);
+    }
+
+    raise_nofile_limit();
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let ready_fd = cfg
+        .ready_fd
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+
+    write_state(cfg.state_file.as_deref(), "starting");
+    let sig_pipe = setup_control_signal_pipe()?;
+
+    let (mem, vm, ecam, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
+        let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
+        let parsed = ParsedSnapshot::load_from_dir(&snap_dir)?;
+        if parsed.state.meta.arch_id != ARCH_HVF_AARCH64 {
+            return Err(format!(
+                "snapshot arch {} is not macOS HVF ARM64 ({ARCH_HVF_AARCH64})",
+                parsed.state.meta.arch_id
+            ));
+        }
+        let cur_page = current_host_page_size();
+        if parsed.state.meta.host_page_size != cur_page {
+            return Err(format!(
+                "snapshot host page size {} does not match current host page size {cur_page}",
+                parsed.state.meta.host_page_size
+            ));
+        }
+        let ram_size = usize::try_from(parsed.state.meta.ram_size)
+            .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
+        let ram_file = snap_dir
+            .open_file_ro(RAM_FILE_NAME)
+            .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
+        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
+        let mem = Arc::new(GuestMemory::map_private_opened_file(
+            parsed.state.meta.ram_base,
+            &ram_file,
+            ram_size,
+            map_opts,
+        )?);
+        drop(ram_file);
+        drop(snap_dir);
+
+        let vm = HvfVm::create_for_restore(
+            Arc::clone(&mem),
+            parsed.state.meta.num_cpus as usize,
+            parsed.state.meta.ipa_bits,
+        )?;
+        let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+        let ecam = ecam_layout_for_pa_bits(pa_bits);
+        if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
+            return Err(format!(
+                "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
+                parsed.state.meta.ecam_base, parsed.state.meta.ecam_size, ecam.base, ecam.size
+            ));
+        }
+        (mem, vm, ecam, Some(parsed))
+    } else {
+        let mut boot_args = resolve_boot_args(&cfg)?;
+        let ram_size = cfg.memory_mib * 1024 * 1024;
+        let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation);
+        let mem = Arc::new(
+            GuestMemory::allocate_with_options(RAM_BASE, ram_size, map_opts)
+                .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
+        );
+        let kernel = cfg
+            .kernel
+            .as_ref()
+            .ok_or_else(|| "--kernel is required".to_string())?;
+        let loaded = load_kernel_and_initrd(&mem, kernel, cfg.initrd.as_deref())?;
+
+        let vm = HvfVm::create(Arc::clone(&mem), cfg.cpus)?;
+        let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+        let ecam = ecam_layout_for_pa_bits(pa_bits);
+        let ecam_end = ecam
+            .base
+            .checked_add(ecam.size)
+            .ok_or_else(|| "ECAM address overflow".to_string())?;
+        if mem.base() < ecam_end && mem.end() > ecam.base {
+            return Err(format!(
+                "guest RAM {:#x}..{:#x} overlaps PCIe ECAM {:#x}..{:#x}",
+                mem.base(),
+                mem.end(),
+                ecam.base,
+                ecam_end
+            ));
+        }
+
+        let rng_seed = read_urandom_seed()?;
+        let mut dtb = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: ram_size as u64,
+            cpu_mpidrs: vm.mpidrs(),
+            gic_version: vm.gic_version(),
+            gicr_base: vm.gicr_base(),
+            gicr_size: vm.gicr_size(),
+            ecam,
+            boot_args: &boot_args,
+            initrd_start: loaded.initrd_gpa,
+            initrd_end: loaded.initrd_end,
+            rng_seed,
+        })?;
+        let fdt_res = write_fdt_to_ram(&mem, &dtb);
+        unsafe {
+            zeroize_bytes(boot_args.as_bytes_mut());
+        }
+        drop(boot_args);
+        zeroize_bytes(&mut dtb);
+        drop(dtb);
+        fdt_res?;
+
+        vm.configure_vcpu0_boot(loaded.kernel_gpa)?;
+        (mem, vm, ecam, None)
+    };
+
+    run_prepared_hvf_vm(
+        cfg,
+        sig_pipe,
+        mem,
+        vm,
+        ecam,
+        parsed_snap,
+        ready_fd,
+        "READY\n",
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn run_prepared_hvf_vm(
+    cfg: CliConfig,
+    sig_pipe: crate::hvf::SignalPipe,
+    mem: std::sync::Arc<crate::memory::GuestMemory>,
+    vm: crate::hvf::HvfVm,
+    ecam: crate::boot::EcamLayout,
+    parsed_snap: Option<crate::snapshot::ParsedSnapshot>,
+    ready_fd: Option<std::os::unix::io::OwnedFd>,
+    ready_msg: &'static str,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use crate::boot::PL011_SPI;
+    use crate::hvf::HvfSnapshotContext;
+    use crate::irq::SpiMux;
+    use crate::mmio::MmioBus;
+    use crate::net::NetEngine;
+    use crate::notify::close_raw_fd;
+    use crate::pci::{pci_intx_spi, PciBus, PCI_DEVICE_VIRTIO_RNG};
+    use crate::pl011::{ConsoleSink, Pl011};
+    use crate::pl031::Pl031;
+    use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
+    use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
+    use crate::virtio::net::{NetChannel, VirtioNet};
+    use crate::virtio::pci::VirtioPciDevice;
+    use crate::virtio::rng::VirtioRng;
+
+    if let Some(fd) = cfg.notify_fd {
+        close_raw_fd(fd);
+    }
+
+    let net_mac = parsed_snap
+        .as_ref()
+        .map(|p| p.state.meta.guest_mac)
+        .unwrap_or(cfg.mac);
+    let device_mac = if cfg.mac_explicit { cfg.mac } else { net_mac };
+
+    let net_channel = NetChannel::new();
+    let net_engine = NetEngine::bind(
+        Arc::clone(&net_channel),
+        net_mac,
+        &cfg.forwards,
+        cfg.restrict,
+    )?;
+
+    let spi_mux = SpiMux::new(vm.spi_backend());
+
+    let sink = match cfg.console_log {
+        Some(ref path) => ConsoleSink::rotating_file(path.clone(), cfg.console_max)
+            .map_err(|e| format!("open console log '{}': {e}", path.display()))?,
+        None => ConsoleSink::stdout(),
+    };
+    let pl011 = Arc::new(Pl011::new(sink, spi_mux.line(PL011_SPI, 0)));
+    let pl031 = Arc::new(Pl031::new());
+
+    let mut pci_bus = PciBus::new();
+    let mut disk_sizes: Vec<u64> = Vec::new();
+    let mut root_blk_arc: Option<Arc<VirtioBlk>> = None;
+
+    let mut disk_idx = 0usize;
+    if let Some(blk) = open_root_disk(&cfg, disk_idx)? {
+        disk_sizes.push(blk.disk_bytes());
+        root_blk_arc = Some(Arc::clone(&blk));
+        disk_idx += 1;
+        let spi = pci_intx_spi(1, 1);
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(blk)),
+            Arc::clone(&mem),
+            spi_mux.line(spi, 1),
+        ));
+        pci_bus.add_virtio_device(1, vpci)?;
+    }
+
+    let vnet = VirtioNet::new(device_mac, Arc::clone(&net_channel));
+    let net_spi = pci_intx_spi(2, 1);
+    let net_vpci = Arc::new(VirtioPciDevice::new(
+        Box::new(vnet),
+        Arc::clone(&mem),
+        spi_mux.line(net_spi, 2),
+    ));
+    let net_vpci_rx = Arc::clone(&net_vpci);
+    net_channel.set_wake_guest_rx(Arc::new(move || {
+        net_vpci_rx.inject_queue(0);
+    }));
+    pci_bus.add_virtio_device(2, net_vpci)?;
+
+    let mut fs_dev = FsShutdownGuard(None);
+    let mut next_slot = 3usize;
+    if !cfg.shares.is_empty() {
+        let fs = VirtioFs::new(DEFAULT_FS_TAG, &cfg.shares)?;
+        let fs_slot = next_slot as u8;
+        let fs_spi = pci_intx_spi(fs_slot, 1);
+        let fs_vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioFsAdapter(Arc::clone(&fs))),
+            Arc::clone(&mem),
+            spi_mux.line(fs_spi, fs_slot as u32),
+        ));
+        fs.start_workers(Arc::clone(&fs_vpci), Arc::clone(&mem))?;
+        fs_dev.0 = Some(fs);
+        pci_bus.add_virtio_device(fs_slot, fs_vpci)?;
+        next_slot += 1;
+    }
+
+    for (i, spec) in cfg.extra_disks.iter().enumerate() {
+        let dev_num = (next_slot + i) as u8;
+        let blk = VirtioBlk::open(&spec.path, spec.read_only, cfg.disk_sync, disk_idx)?;
+        disk_sizes.push(blk.disk_bytes());
+        disk_idx += 1;
+        let spi = pci_intx_spi(dev_num, 1);
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(blk),
+            Arc::clone(&mem),
+            spi_mux.line(spi, dev_num as u32),
+        ));
+        pci_bus.add_virtio_device(dev_num, vpci)?;
+    }
+
+    let attach_rng = match parsed_snap {
+        None => true,
+        Some(ref p) => p
+            .state
+            .devices
+            .pci
+            .slots
+            .iter()
+            .any(|s| s.dev_num == PCI_SLOT_VIRTIO_RNG && s.pci_device_id == PCI_DEVICE_VIRTIO_RNG),
+    };
+    let rng_vpci = if attach_rng {
+        let rng = VirtioRng::new()?;
+        if parsed_snap.is_some() {
+            rng.reseed_for_fork()?;
+        }
+        let rng_spi = pci_intx_spi(PCI_SLOT_VIRTIO_RNG, 1);
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(rng),
+            Arc::clone(&mem),
+            spi_mux.line(rng_spi, PCI_SLOT_VIRTIO_RNG as u32),
+        ));
+        pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_RNG, Arc::clone(&vpci))?;
+        Some(vpci)
+    } else {
+        None
+    };
+
+    let pci_bus = Arc::new(pci_bus);
+
+    if let Some(ref parsed) = parsed_snap {
+        let snap = &parsed.state;
+        if disk_sizes != snap.meta.disk_sizes {
+            return Err(format!(
+                "restored disk layout mismatch: snapshot {:?}, attached {:?}",
+                snap.meta.disk_sizes, disk_sizes
+            ));
+        }
+        spi_mux.restore(snap.devices.spi_sources);
+        pl011.restore(&snap.devices.pl011)?;
+        pl031.restore(&snap.devices.pl031);
+        pci_bus.restore(&snap.devices.pci)?;
+        vm.restore_state(snap)?;
+        spi_mux.sync_active_levels();
+        if let Some(ref vpci) = rng_vpci {
+            vpci.inject_queue(0);
+        }
+    }
+    drop(parsed_snap);
+
+    let mmio = Arc::new(MmioBus::new(
+        Arc::clone(&pl011),
+        Arc::clone(&pl031),
+        Arc::clone(&pci_bus),
+        ecam,
+    ));
+
+    let net_shutdown = Arc::new(AtomicBool::new(false));
+    let (net_pause, net_handle) = net_engine.spawn(Arc::clone(&net_shutdown))?;
+
+    write_state(cfg.state_file.as_deref(), "running");
+    let state_pause = cfg.state_file.clone();
+    let state_resume = cfg.state_file.clone();
+    let pci_pause = Arc::clone(&pci_bus);
+    let pl011_pause = Arc::clone(&pl011);
+    let net_on_pause = Arc::clone(&net_pause);
+    let net_on_resume = Arc::clone(&net_pause);
+
+    let snap_ctx = HvfSnapshotContext {
+        control_sock: cfg.control_sock.clone(),
+        allow_snapshot: cfg.shares.is_empty(),
+        mem: Arc::clone(&mem),
+        ecam,
+        guest_mac: device_mac,
+        disk_sizes,
+        root_blk: root_blk_arc,
+        spi_mux: Arc::clone(&spi_mux),
+        pl011: Arc::clone(&pl011),
+        pl031: Arc::clone(&pl031),
+        pci_bus: Arc::clone(&pci_bus),
+        ready_fd,
+        ready_msg,
+    };
+
+    let res = vm.run(
+        mmio,
+        &sig_pipe,
+        snap_ctx,
+        move || {
+            net_on_pause.pause();
+            pci_pause.flush_all();
+            pl011_pause.flush();
+            write_state(state_pause.as_deref(), "paused");
+        },
+        move || {
+            net_on_resume.resume();
+            write_state(state_resume.as_deref(), "running");
+        },
+    );
+
+    net_shutdown.store(true, Ordering::Release);
+    net_pause.wake_shutdown();
+    let _ = net_handle.join();
+    if let Some(fs) = fs_dev.0.take() {
+        fs.shutdown();
+    }
+    drop(sig_pipe);
+
+    pci_bus.flush_all();
+    pl011.flush();
+
+    match res {
+        Ok(()) => {
+            write_state(cfg.state_file.as_deref(), "stopped");
+            Ok(())
+        }
+        Err(e) => {
+            write_state(cfg.state_file.as_deref(), "error");
+            Err(e)
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+)))]
 fn run_vm(_cfg: CliConfig) -> Result<(), String> {
-    Err("kido-vmm Linux KVM execution requires Linux aarch64".to_string())
+    Err("kido-vmm execution requires Linux aarch64 or macOS aarch64".to_string())
 }
 
 fn main() {

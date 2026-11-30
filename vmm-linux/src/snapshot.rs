@@ -22,6 +22,7 @@ use crate::virtio::queue::VirtQueueSnapshot;
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"KIDOSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const ARCH_AARCH64: u32 = 1;
+pub const ARCH_HVF_AARCH64: u32 = 2;
 
 pub const HOTSET_MAGIC: [u8; 8] = *b"KIDOHOT1";
 pub const HOTSET_VERSION: u32 = 1;
@@ -40,6 +41,7 @@ const MAX_VCPUS: usize = 32;
 const MAX_REGS_PER_VCPU: usize = 4096;
 const MAX_REG_BYTES: usize = 256;
 const MAX_VGIC_ENTRIES: usize = 8192;
+const MAX_HVF_GIC_BLOB: usize = 4 * 1024 * 1024;
 const MAX_PCI_SLOTS: usize = 32;
 const MAX_QUEUES_PER_DEV: usize = 8;
 const MAX_DISKS: usize = 32;
@@ -88,6 +90,7 @@ pub struct VgicSnapshot {
     pub gicv2_cpu_regs: Vec<(u32, u32, u32)>,
     pub level_ppi: Vec<(u32, u32)>,
     pub level_spi: Vec<(u32, u32)>,
+    pub hvf_gic_state: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,6 +405,14 @@ impl VmSnapshot {
             w.push_u32(base);
             w.push_u32(val);
         }
+        if self.meta.arch_id == ARCH_HVF_AARCH64 {
+            w.push_len(
+                self.vgic.hvf_gic_state.len(),
+                MAX_HVF_GIC_BLOB,
+                "hvf_gic_state",
+            )?;
+            w.push_bytes(&self.vgic.hvf_gic_state);
+        }
 
         // Devices: SpiMux
         for &src in &self.devices.spi_sources {
@@ -522,9 +533,9 @@ impl VmSnapshot {
 
         // Meta
         let arch_id = r.read_u32()?;
-        if arch_id != ARCH_AARCH64 {
+        if arch_id != ARCH_AARCH64 && arch_id != ARCH_HVF_AARCH64 {
             return Err(format!(
-                "unsupported snapshot architecture {arch_id} (expected aarch64/{ARCH_AARCH64})"
+                "unsupported snapshot architecture {arch_id} (expected {ARCH_AARCH64} or {ARCH_HVF_AARCH64})"
             ));
         }
         let gic_version = decode_gic_version(r.read_u8()?)?;
@@ -678,6 +689,12 @@ impl VmSnapshot {
             }
         }
         let level_spi = read_u32_pairs(&mut r, MAX_VGIC_ENTRIES, "vgic_level_spi")?;
+        let hvf_gic_state = if arch_id == ARCH_HVF_AARCH64 {
+            let len = r.read_len(MAX_HVF_GIC_BLOB, "hvf_gic_state")?;
+            r.read_exact(len)?.to_vec()
+        } else {
+            Vec::new()
+        };
 
         let vgic = VgicSnapshot {
             gic_version: vgic_ver,
@@ -691,6 +708,7 @@ impl VmSnapshot {
             gicv2_cpu_regs,
             level_ppi,
             level_spi,
+            hvf_gic_state,
         };
 
         // Devices: SpiMux
@@ -1309,6 +1327,7 @@ mod tests {
                 gicv2_cpu_regs: vec![],
                 level_ppi: vec![(0, 1 << 27), (1, 0)],
                 level_spi: vec![(32, 1 << 4)],
+                hvf_gic_state: Vec::new(),
             },
             devices: DevicesSnapshot {
                 spi_sources,
@@ -1384,6 +1403,14 @@ mod tests {
         let bytes = snap.encode().unwrap();
         let decoded = VmSnapshot::decode(&bytes).unwrap();
         assert_eq!(decoded, snap);
+
+        let mut hvf_snap = sample_snapshot();
+        hvf_snap.meta.arch_id = ARCH_HVF_AARCH64;
+        hvf_snap.meta.host_page_size = 16384;
+        hvf_snap.vgic.hvf_gic_state = vec![0x5a; 4096];
+        let hvf_bytes = hvf_snap.encode().unwrap();
+        let hvf_decoded = VmSnapshot::decode(&hvf_bytes).unwrap();
+        assert_eq!(hvf_decoded, hvf_snap);
     }
 
     #[test]

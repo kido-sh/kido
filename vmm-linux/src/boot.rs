@@ -21,6 +21,12 @@ pub const GICC_BASE: u64 = 0x0801_0000;
 pub const GICC_SIZE: u64 = 0x0001_0000;
 pub const GICR_BASE: u64 = 0x080a_0000;
 pub const GICR_SIZE: u64 = 0x00f6_0000;
+// macOS HVF requires a 32 MiB GICR region; place at 0x0a00_0000..0x0c00_0000
+// so it never overlaps PL011 (0x0900_0000) or PL031 (0x0901_0000).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const HVF_GICR_BASE: u64 = 0x0a00_0000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const HVF_GICR_SIZE: u64 = 0x0200_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GicVersion {
@@ -272,6 +278,8 @@ pub struct FdtConfig<'a> {
     pub ram_size: u64,
     pub cpu_mpidrs: &'a [u64],
     pub gic_version: GicVersion,
+    pub gicr_base: u64,
+    pub gicr_size: u64,
     pub ecam: EcamLayout,
     pub boot_args: &'a str,
     pub initrd_start: u64,
@@ -506,7 +514,17 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("intc phandle: {e}"))?;
     match cfg.gic_version {
         GicVersion::V3 => {
-            fdt.property_array_u64("reg", &[GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE])
+            let rbase = if cfg.gicr_size > 0 {
+                cfg.gicr_base
+            } else {
+                GICR_BASE
+            };
+            let rsize = if cfg.gicr_size > 0 {
+                cfg.gicr_size
+            } else {
+                GICR_SIZE
+            };
+            fdt.property_array_u64("reg", &[GICD_BASE, GICD_SIZE, rbase, rsize])
                 .map_err(|e| format!("intc reg: {e}"))?;
         }
         GicVersion::V2 => {
@@ -749,6 +767,8 @@ mod tests {
             ram_size: 8 * 1024 * 1024,
             cpu_mpidrs: &[0x8000_0000],
             gic_version: GicVersion::V2,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
             ecam: ecam_layout_for_pa_bits(40),
             boot_args: "console=ttyAMA0,115200",
             initrd_start: loaded.initrd_gpa,
@@ -778,6 +798,8 @@ mod tests {
             ram_size: 1024 * 1024 * 1024,
             cpu_mpidrs: &mpidrs,
             gic_version: GicVersion::V3,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
             ecam: ecam_layout_for_pa_bits(40),
             boot_args: "serial=3 ext4-uuid=abc",
             initrd_start: 0x4040_0000,
@@ -840,6 +862,8 @@ mod tests {
             ram_size: 512 * 1024 * 1024,
             cpu_mpidrs: &[0x8000_0000],
             gic_version: GicVersion::V2,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
             ecam: ecam_layout_for_pa_bits(36),
             boot_args: "serial=3",
             initrd_start: 0x4040_0000,
@@ -937,6 +961,8 @@ mod tests {
                 ram_size: 512 * 1024 * 1024,
                 cpu_mpidrs: &[0x8000_0000],
                 gic_version: GicVersion::V3,
+                gicr_base: GICR_BASE,
+                gicr_size: GICR_SIZE,
                 ecam: e,
                 boot_args: "serial=3",
                 initrd_start: 0x4040_0000,
@@ -992,5 +1018,37 @@ mod tests {
         kernel[0x38..0x3c].copy_from_slice(&ARM64_IMAGE_MAGIC.to_le_bytes());
         let err = load_kernel_and_initrd_bytes(&mem, &kernel, &[]).unwrap_err();
         assert!(err.contains("big-endian"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn fdt_hvf_gicr_layout_non_overlapping() {
+        const _: () = assert!(HVF_GICR_BASE >= PL031_BASE + PL031_SIZE);
+        const _: () = assert!(HVF_GICR_BASE + HVF_GICR_SIZE <= PCIE_MMIO32_BASE);
+        let dtb = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: 512 * 1024 * 1024,
+            cpu_mpidrs: &[0x8000_0000, 0x8000_0001],
+            gic_version: GicVersion::V3,
+            gicr_base: HVF_GICR_BASE,
+            gicr_size: HVF_GICR_SIZE,
+            ecam: ecam_layout_for_pa_bits(40),
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: 0,
+            initrd_end: 0,
+            rng_seed: [0x77; 32],
+        })
+        .unwrap();
+        let props = collect_fdt_paths_and_props(&dtb);
+        let gic_reg = props
+            .iter()
+            .find(|(p, n, _)| p == "/intc@8000000" && n == "reg")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(gic_reg.len(), 32);
+        assert_eq!(u64::from_be_bytes(gic_reg[0..8].try_into().unwrap()), GICD_BASE);
+        assert_eq!(u64::from_be_bytes(gic_reg[8..16].try_into().unwrap()), GICD_SIZE);
+        assert_eq!(u64::from_be_bytes(gic_reg[16..24].try_into().unwrap()), HVF_GICR_BASE);
+        assert_eq!(u64::from_be_bytes(gic_reg[24..32].try_into().unwrap()), HVF_GICR_SIZE);
     }
 }
