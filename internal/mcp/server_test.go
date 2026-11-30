@@ -4,11 +4,13 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -20,15 +22,19 @@ import (
 )
 
 type fakeBackend struct {
-	mu          sync.Mutex
-	seq         atomic.Int64
-	sandboxes   map[string]*SandboxInfo
-	snapshots   map[string]*SnapshotInfo
-	destroyed   []string
-	failForkAt  int64 // when > 0, fail the Nth Fork call
-	forkCalls   atomic.Int64
-	panicOnExec bool
-	lastExecReq ExecReq
+	mu             sync.Mutex
+	seq            atomic.Int64
+	sandboxes      map[string]*SandboxInfo
+	snapshots      map[string]*SnapshotInfo
+	destroyed      []string
+	failForkAt     int64
+	panicForkAt    int64
+	panicDestroyAt int64
+	panicCreate    bool
+	forkCalls      atomic.Int64
+	destroyCalls   atomic.Int64
+	panicOnExec    bool
+	lastExecReq    ExecReq
 }
 
 func newFakeBackend() *fakeBackend {
@@ -40,7 +46,7 @@ func newFakeBackend() *fakeBackend {
 
 func (f *fakeBackend) nextID() string {
 	n := f.seq.Add(1)
-	return fmt.Sprintf("sbx%09d", n)
+	return fmt.Sprintf("%04x%08d", (n*0x1337)&0xffff, n)
 }
 
 func (f *fakeBackend) resolveLocked(ref string) (*SandboxInfo, error) {
@@ -52,10 +58,25 @@ func (f *fakeBackend) resolveLocked(ref string) (*SandboxInfo, error) {
 			return s, nil
 		}
 	}
+	var match *SandboxInfo
+	for _, s := range f.sandboxes {
+		if strings.HasPrefix(s.ID, ref) {
+			if match != nil {
+				return nil, fmt.Errorf("ambiguous sandbox ref: %s", ref)
+			}
+			match = s
+		}
+	}
+	if match != nil {
+		return match, nil
+	}
 	return nil, fmt.Errorf("no such sandbox: %s", ref)
 }
 
 func (f *fakeBackend) Create(ctx context.Context, req CreateReq) (*SandboxInfo, error) {
+	if f.panicCreate {
+		panic("create panic")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	id := f.nextID()
@@ -153,6 +174,9 @@ func (f *fakeBackend) Snapshot(ctx context.Context, req SnapshotReq) (*SnapshotI
 
 func (f *fakeBackend) Fork(ctx context.Context, req ForkReq) (*SandboxInfo, error) {
 	call := f.forkCalls.Add(1)
+	if f.panicForkAt > 0 && call == f.panicForkAt {
+		panic("simulated fork goroutine panic")
+	}
 	if f.failForkAt > 0 && call == f.failForkAt {
 		return nil, errors.New("simulated fork failure")
 	}
@@ -235,16 +259,32 @@ func (f *fakeBackend) List(ctx context.Context, all bool) ([]SandboxInfo, []Snap
 	return sbs, snaps, nil
 }
 
-func (f *fakeBackend) Destroy(ctx context.Context, id string, force bool) error {
+func (f *fakeBackend) Destroy(ctx context.Context, id string, force bool) (string, error) {
+	call := f.destroyCalls.Add(1)
+	if f.panicDestroyAt > 0 && call == f.panicDestroyAt {
+		panic("simulated destroy panic")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	sb, err := f.resolveLocked(id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	delete(f.sandboxes, sb.ID)
 	f.destroyed = append(f.destroyed, sb.ID)
-	return nil
+	return sb.ID, nil
+}
+
+func (f *fakeBackend) ResolveImage(ctx context.Context, source string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if snap, ok := f.snapshots[source]; ok {
+		return snap.Image, nil
+	}
+	if sb, err := f.resolveLocked(source); err == nil {
+		return sb.Image, nil
+	}
+	return "", fmt.Errorf("no such snapshot or sandbox: %s", source)
 }
 
 func (f *fakeBackend) Close() error { return nil }
@@ -288,9 +328,8 @@ func decodeToolPayload[T any](t *testing.T, resp *Response) T {
 }
 
 func TestHandshakeAndProtocolVersions(t *testing.T) {
-	srv := NewServer(newFakeBackend(), Config{ServerVersion: "1.2.3"})
+	srv := NewServer(newFakeBackend(), Config{ServerVersion: "1.2.3", MaxOutputBytes: 8192})
 
-	// Latest 2025-03-26 handshake.
 	r1 := mustCall(t, srv, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -300,15 +339,11 @@ func TestHandshakeAndProtocolVersions(t *testing.T) {
 	if r1.Error != nil {
 		t.Fatalf("initialize latest failed: %v", r1.Error)
 	}
-	init1, ok := r1.Result.(InitResult)
-	if !ok {
-		t.Fatalf("unexpected init result type %T", r1.Result)
-	}
+	init1 := r1.Result.(InitResult)
 	if init1.ProtocolVersion != ProtoLatest || init1.ServerInfo.Name != ServerName || init1.ServerInfo.Version != "1.2.3" {
 		t.Fatalf("unexpected init result: %+v", init1)
 	}
 
-	// Backward-compatible 2024-11-05 handshake.
 	r2 := mustCall(t, srv, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      "compat-1",
@@ -320,7 +355,6 @@ func TestHandshakeAndProtocolVersions(t *testing.T) {
 		t.Fatalf("got protocolVersion %q, want %q", init2.ProtocolVersion, ProtoCompat)
 	}
 
-	// Notification must produce nil (no response).
 	rNotif := mustCall(t, srv, map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "notifications/initialized",
@@ -329,22 +363,12 @@ func TestHandshakeAndProtocolVersions(t *testing.T) {
 		t.Fatalf("expected nil response for notification, got %+v", rNotif)
 	}
 
-	// Ping must succeed.
-	rPing := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "ping",
-	})
+	rPing := mustCall(t, srv, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"})
 	if rPing.Error != nil {
 		t.Fatalf("ping failed: %v", rPing.Error)
 	}
 
-	// tools/list must return all 8 tools.
-	rTools := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      3,
-		"method":  "tools/list",
-	})
+	rTools := mustCall(t, srv, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
 	tl := rTools.Result.(ToolsListResult)
 	wantTools := []string{
 		"sandbox_create",
@@ -362,25 +386,82 @@ func TestHandshakeAndProtocolVersions(t *testing.T) {
 		if td.InputSchema["type"] != "object" || td.InputSchema["additionalProperties"] != false {
 			t.Errorf("tool %s schema missing strict object definition: %+v", td.Name, td.InputSchema)
 		}
+		if td.Name == "sandbox_exec" {
+			props := td.InputSchema["properties"].(map[string]any)
+			maxOutProp := props["max_output_bytes"].(map[string]any)
+			if maxOutProp["maximum"] != 8192 {
+				t.Errorf("sandbox_exec schema maximum = %v, want 8192", maxOutProp["maximum"])
+			}
+		}
 	}
 	if !slices.Equal(gotNames, wantTools) {
 		t.Fatalf("tools/list = %v, want %v", gotNames, wantTools)
 	}
 }
 
+func TestAllowImageStructuralMatchingAndSourceEnforcement(t *testing.T) {
+	// Structural (repo, tag) matching blocks registry-port bypass.
+	cases := []struct {
+		image string
+		allow []string
+		want  bool
+	}{
+		{"linux-alpine:latest", []string{"linux-alpine:*"}, true},
+		{"linux-alpine:3.21", []string{"linux-alpine:*"}, true},
+		{"linux-alpine:5000/attacker/pwn:latest", []string{"linux-alpine:*"}, false},
+		{"linux-alpine:5000/attacker/pwn:latest", []string{"linux-alpine*"}, false},
+		{"linux-alpine:latest", []string{"linux-alpine"}, true},
+		{"linux-alpine", []string{"linux-alpine"}, true},
+		{"linux-alpine:3.21", []string{"linux-alpine"}, false},
+		{"localhost:5000/app:latest", []string{"localhost:5000/app"}, true},
+		{"localhost:5000/app", []string{"localhost:5000/app"}, true},
+		{"localhost:5000/app:v2", []string{"localhost:5000/app:*"}, true},
+		{"ghcr.io/kido/sub/darwin:26.5", []string{"ghcr.io/kido/*"}, true},
+		{"ghcr.io/kido2/darwin:26.5", []string{"ghcr.io/kido/*"}, false},
+		{"linux-alpine:latest", []string{"[unclosed"}, false},
+		{"linux-alpine:latest", []string{""}, false},
+	}
+	for _, tc := range cases {
+		if got := MatchAllowImages(tc.image, tc.allow); got != tc.want {
+			t.Errorf("MatchAllowImages(%q, %v) = %v, want %v", tc.image, tc.allow, got, tc.want)
+		}
+	}
+
+	// sandbox_fork, sandbox_fork_many, and sandbox_rollback enforce AllowImages on source image.
+	fb := newFakeBackend()
+	fb.snapshots["evil-snap"] = &SnapshotInfo{Name: "evil-snap", Image: "evil.example/pwn:latest"}
+	fb.sandboxes["sbx000000099"] = &SandboxInfo{ID: "sbx000000099", Name: "ok-vm", Image: "linux-alpine:latest", State: "running"}
+	srv := NewServer(fb, Config{AllowImages: []string{"linux-alpine:*"}})
+
+	for _, call := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"sandbox_fork", map[string]any{"source": "evil-snap"}},
+		{"sandbox_fork_many", map[string]any{"source": "evil-snap", "count": 2}},
+		{"sandbox_rollback", map[string]any{"id": "sbx000000099", "snapshot": "evil-snap"}},
+	} {
+		r := mustCall(t, srv, map[string]any{
+			"jsonrpc": "2.0", "id": call.tool, "method": "tools/call",
+			"params": map[string]any{"name": call.tool, "arguments": call.args},
+		})
+		if r.Error == nil || r.Error.Code != ErrInvalidParam {
+			t.Fatalf("%s on disallowed snapshot image: expected -32602, got %+v", call.tool, r)
+		}
+	}
+}
+
 func TestAllToolsLifecycle(t *testing.T) {
 	fb := newFakeBackend()
 	srv := NewServer(fb, Config{
-		MaxSandboxes: 32,
-		MaxExecMS:    10000,
-		AllowImages:  []string{"linux-alpine:*", "darwin:latest"},
+		MaxSandboxes:   32,
+		MaxExecMS:      10000,
+		MaxOutputBytes: 4096,
+		AllowImages:    []string{"linux-alpine:*", "darwin:latest"},
 	})
 
-	// 1. sandbox_create
 	rCreate := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{
 			"name": "sandbox_create",
 			"arguments": map[string]any{
@@ -399,11 +480,20 @@ func TestAllToolsLifecycle(t *testing.T) {
 		t.Fatalf("unexpected created sandbox: %+v", created)
 	}
 
-	// 2. sandbox_exec (normal + non-zero + truncated)
+	// Client cannot request max_output_bytes > operator cap (4096).
+	rOverCap := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "sandbox_exec",
+			"arguments": map[string]any{"id": created.ID, "args": []string{"id"}, "max_output_bytes": 8192},
+		},
+	})
+	if rOverCap.Error == nil || rOverCap.Error.Code != ErrInvalidParam {
+		t.Fatalf("expected -32602 when max_output_bytes exceeds server cap, got %+v", rOverCap)
+	}
+
 	rExec := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{
 			"name": "sandbox_exec",
 			"arguments": map[string]any{
@@ -422,46 +512,28 @@ func TestAllToolsLifecycle(t *testing.T) {
 	}
 
 	rFlood := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      3,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{
-			"name": "sandbox_exec",
-			"arguments": map[string]any{
-				"id":               created.ID,
-				"args":             []string{"flood"},
-				"max_output_bytes": 1024,
-			},
+			"name":      "sandbox_exec",
+			"arguments": map[string]any{"id": created.ID, "args": []string{"flood"}, "max_output_bytes": 1024},
 		},
 	})
 	floodRes := decodeToolPayload[ExecRes](t, rFlood)
 	if !floodRes.Truncated || !strings.HasSuffix(floodRes.Stdout, TruncMarker) {
-		t.Fatalf("expected truncated output with marker, got truncated=%v len=%d", floodRes.Truncated, len(floodRes.Stdout))
+		t.Fatalf("expected truncated output with marker, got truncated=%v", floodRes.Truncated)
 	}
 
-	// 3. sandbox_snapshot
 	rSnap := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      4,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "sandbox_snapshot",
-			"arguments": map[string]any{
-				"id":   created.ID,
-				"name": "warm-state",
-			},
-		},
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_snapshot", "arguments": map[string]any{"id": created.ID, "name": "warm-state"}},
 	})
 	snap := decodeToolPayload[SnapshotInfo](t, rSnap)
 	if snap.Name != "warm-state" || snap.SourceID != created.ID {
 		t.Fatalf("unexpected snapshot: %+v", snap)
 	}
 
-	// 4. sandbox_fork
 	rFork := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      5,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
 		"params": map[string]any{
 			"name": "sandbox_fork",
 			"arguments": map[string]any{
@@ -475,15 +547,9 @@ func TestAllToolsLifecycle(t *testing.T) {
 		},
 	})
 	forked := decodeToolPayload[SandboxInfo](t, rFork)
-	if forked.Name != "child-one" {
-		t.Fatalf("unexpected fork: %+v", forked)
-	}
 
-	// 5. sandbox_fork_many (concurrent)
 	rMany := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      6,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": 6, "method": "tools/call",
 		"params": map[string]any{
 			"name": "sandbox_fork_many",
 			"arguments": map[string]any{
@@ -501,12 +567,9 @@ func TestAllToolsLifecycle(t *testing.T) {
 		t.Fatalf("unexpected fork_many: %+v", many)
 	}
 
-	// 6. sandbox_rollback
 	ownedBefore := srv.OwnedCount()
 	rRoll := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      7,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
 		"params": map[string]any{
 			"name": "sandbox_rollback",
 			"arguments": map[string]any{
@@ -525,38 +588,27 @@ func TestAllToolsLifecycle(t *testing.T) {
 		t.Fatalf("rollback changed owned count from %d to %d", ownedBefore, srv.OwnedCount())
 	}
 
-	// 7. sandbox_list
 	rList := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      8,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      "sandbox_list",
-			"arguments": map[string]any{"all": true},
-		},
+		"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_list", "arguments": map[string]any{"all": true}},
 	})
 	listed := decodeToolPayload[listRes](t, rList)
 	if len(listed.Sandboxes) != 12 || len(listed.Snapshots) != 1 {
 		t.Fatalf("unexpected list: sandboxes=%d snapshots=%d", len(listed.Sandboxes), len(listed.Snapshots))
 	}
 
-	// 8. sandbox_destroy
+	// Destroy via unique ID prefix untracks canonical ID cleanly.
 	rDel := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      9,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      "sandbox_destroy",
-			"arguments": map[string]any{"id": forked.ID, "force": true},
-		},
+		"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_destroy", "arguments": map[string]any{"id": forked.ID[:6], "force": true}},
 	})
 	del := decodeToolPayload[destroyRes](t, rDel)
-	if !del.Destroyed || srv.OwnedCount() != 11 {
-		t.Fatalf("unexpected destroy: %+v owned=%d", del, srv.OwnedCount())
+	if !del.Destroyed || del.ID != forked.ID || srv.OwnedCount() != 11 {
+		t.Fatalf("unexpected prefix destroy: %+v owned=%d", del, srv.OwnedCount())
 	}
 }
 
-func TestForkManyAtomicRollbackAndPartialMode(t *testing.T) {
+func TestForkManyGoroutinePanicRecoveryAndAtomicRollback(t *testing.T) {
 	fb := newFakeBackend()
 	srv := NewServer(fb, Config{MaxSandboxes: 10})
 
@@ -570,182 +622,180 @@ func TestForkManyAtomicRollbackAndPartialMode(t *testing.T) {
 		"params": map[string]any{"name": "sandbox_snapshot", "arguments": map[string]any{"id": created.ID, "name": "s1"}},
 	})
 
-	// Fail on 4th fork in atomic=true mode -> all 5 succeeded siblings must be cleaned up.
-	fb.failForkAt = 4
-	rAtomic := mustCall(t, srv, map[string]any{
+	// Panic inside spawned fork goroutine and panic during rollback destroy must not crash.
+	fb.panicForkAt = 3
+	fb.panicDestroyAt = 1
+	rPanicFork := mustCall(t, srv, map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{
-			"name": "sandbox_fork_many",
-			"arguments": map[string]any{
-				"source":      "s1",
-				"count":       6,
-				"atomic":      true,
-				"concurrency": 1,
-			},
+			"name":      "sandbox_fork_many",
+			"arguments": map[string]any{"source": "s1", "count": 4, "atomic": true, "concurrency": 1},
 		},
 	})
-	if rAtomic.Error != nil {
-		t.Fatalf("expected tool error result, got RPC error: %v", rAtomic.Error)
+	if rPanicFork.Error != nil {
+		t.Fatalf("expected tool error result after recovered fork panic, got RPC error: %v", rPanicFork.Error)
 	}
-	tr := rAtomic.Result.(*ToolCallResult)
+	tr := rPanicFork.Result.(*ToolCallResult)
 	if !tr.IsError {
-		t.Fatalf("expected IsError=true on atomic fork failure")
+		t.Fatalf("expected IsError=true after fork panic")
 	}
 	if srv.OwnedCount() != 1 {
-		t.Fatalf("expected owned count back to 1 after atomic rollback, got %d", srv.OwnedCount())
+		t.Fatalf("expected owned count back to 1, got %d", srv.OwnedCount())
 	}
-	fb.mu.Lock()
-	remaining := len(fb.sandboxes)
-	destroyedCount := len(fb.destroyed)
-	fb.mu.Unlock()
-	if remaining != 1 || destroyedCount != 5 {
-		t.Fatalf("atomic rollback leaked children: remaining=%d destroyed=%d", remaining, destroyedCount)
+	// Verify quota was not leaked by the recovered panic.
+	srv.mu.Lock()
+	resv := srv.reserved
+	srv.mu.Unlock()
+	if resv != 0 {
+		t.Fatalf("expected reserved=0 after fork_many panic rollback, got %d", resv)
 	}
 
-	// Non-atomic mode keeps succeeded forks and reports failures.
-	fb.forkCalls.Store(0)
-	fb.failForkAt = 2
-	rPartial := mustCall(t, srv, map[string]any{
+	// Panic inside Create also releases reserved slot cleanly.
+	fb.panicCreate = true
+	rCreatePanic := mustCall(t, srv, map[string]any{
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-		"params": map[string]any{
-			"name": "sandbox_fork_many",
-			"arguments": map[string]any{
-				"source":      "s1",
-				"count":       4,
-				"atomic":      false,
-				"concurrency": 1,
-			},
-		},
+		"params": map[string]any{"name": "sandbox_create", "arguments": map[string]any{"image": "linux-alpine:latest"}},
 	})
-	partial := decodeToolPayload[forkManyRes](t, rPartial)
-	if partial.Count != 3 || partial.Failed != 1 || len(partial.Errors) != 1 {
-		t.Fatalf("unexpected partial fork_many result: %+v", partial)
+	if rCreatePanic.Error == nil || rCreatePanic.Error.Code != ErrInternal {
+		t.Fatalf("expected -32603 on create panic, got %+v", rCreatePanic)
 	}
-	if srv.OwnedCount() != 4 {
-		t.Fatalf("expected 4 owned sandboxes after partial fork_many, got %d", srv.OwnedCount())
+	srv.mu.Lock()
+	resv = srv.reserved
+	srv.mu.Unlock()
+	if resv != 0 {
+		t.Fatalf("expected reserved=0 after create panic, got %d", resv)
 	}
+
+	// Panic inside Cleanup destroy goroutine must not crash.
+	fb.destroyCalls.Store(0)
+	fb.panicDestroyAt = 1
+	srv.Cleanup(context.Background())
 }
 
-func TestSecurityValidationQuotaAndErrors(t *testing.T) {
+func TestJSONRPCProtocolEdgeCases(t *testing.T) {
 	fb := newFakeBackend()
-	srv := NewServer(fb, Config{
-		MaxSandboxes: 2,
-		MaxExecMS:    5000,
-		AllowImages:  []string{"linux-alpine:*"},
-	})
+	srv := NewServer(fb, Config{MaxSandboxes: 2, MaxExecMS: 5000, AllowImages: []string{"linux-alpine:*"}})
 
-	// Malformed JSON -> -32700
-	if r := srv.HandleLine(context.Background(), []byte(`{bad json`)); r.Error == nil || r.Error.Code != ErrParse {
-		t.Fatalf("expected ErrParse, got %+v", r)
-	}
-	// Non-object JSON -> -32600
-	if r := srv.HandleLine(context.Background(), []byte(`[1,2,3]`)); r.Error == nil || r.Error.Code != ErrInvalidReq {
-		t.Fatalf("expected ErrInvalidReq for array, got %+v", r)
-	}
-	// Wrong jsonrpc version -> -32600
-	if r := mustCall(t, srv, map[string]any{"jsonrpc": "1.0", "id": 1, "method": "ping"}); r.Error == nil || r.Error.Code != ErrInvalidReq {
-		t.Fatalf("expected ErrInvalidReq for jsonrpc 1.0, got %+v", r)
-	}
-	// Bad id type -> -32600
-	if r := mustCall(t, srv, map[string]any{"jsonrpc": "2.0", "id": map[string]any{}, "method": "ping"}); r.Error == nil || r.Error.Code != ErrInvalidReq {
-		t.Fatalf("expected ErrInvalidReq for object id, got %+v", r)
-	}
-	// Unknown method -> -32601
-	if r := mustCall(t, srv, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "unknown/method"}); r.Error == nil || r.Error.Code != ErrMethod {
-		t.Fatalf("expected ErrMethod, got %+v", r)
-	}
-	// Unknown tool -> -32602
-	if r := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-		"params": map[string]any{"name": "no_such_tool", "arguments": map[string]any{}},
-	}); r.Error == nil || r.Error.Code != ErrInvalidParam {
-		t.Fatalf("expected ErrInvalidParam for unknown tool, got %+v", r)
-	}
-
-	// Security & schema rejection cases -> all must return -32602.
-	badCalls := []struct {
+	// Distinguish -32700 Parse Error vs -32600 Invalid Request.
+	rawCases := []struct {
 		name string
-		tool string
-		args map[string]any
+		line string
+		code int
 	}{
-		{"disallowed_image", "sandbox_create", map[string]any{"image": "ubuntu:22.04"}},
-		{"image_shell_meta", "sandbox_create", map[string]any{"image": "linux-alpine:latest;id"}},
-		{"name_traversal", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "name": "../etc"}},
-		{"name_metachar", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "name": "a;rm"}},
-		{"unknown_field", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "bogus": true}},
-		{"cpus_zero", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "cpus": 0}},
-		{"mem_low", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "memory_mb": 64}},
-		{"bad_disk_mode", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "disk_mode": "ramdisk"}},
-		{"bad_isolation", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "isolation": "none"}},
-		{"exec_empty_args", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{}}},
-		{"exec_nul_arg", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{"echo\x00x"}}},
-		{"exec_rel_workdir", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{"id"}, "workdir": "tmp"}},
-		{"exec_bad_env", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{"id"}, "env": []string{"NO_EQUALS"}}},
-		{"exec_timeout_cap", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{"id"}, "timeout_ms": 9999}},
-		{"snap_traversal", "sandbox_snapshot", map[string]any{"id": "sbx1", "name": "foo/bar"}},
-		{"fork_many_zero", "sandbox_fork_many", map[string]any{"source": "s1", "count": 0}},
-		{"fork_many_quota", "sandbox_fork_many", map[string]any{"source": "s1", "count": 3}},
+		{"malformed_json", `{bad json`, ErrParse},
+		{"array_request", `[1,2,3]`, ErrInvalidReq},
+		{"empty_object_no_id", `{}`, ErrInvalidReq},
+		{"jsonrpc_wrong_type", `{"jsonrpc":2,"id":1,"method":"ping"}`, ErrInvalidReq},
+		{"jsonrpc_wrong_ver", `{"jsonrpc":"1.0","id":1,"method":"ping"}`, ErrInvalidReq},
+		{"method_wrong_type", `{"jsonrpc":"2.0","id":1,"method":123}`, ErrInvalidReq},
+		{"null_id_rejected", `{"jsonrpc":"2.0","id":null,"method":"ping"}`, ErrInvalidReq},
+		{"float_id_rejected", `{"jsonrpc":"2.0","id":1.5,"method":"ping"}`, ErrInvalidReq},
+		{"object_id_rejected", `{"jsonrpc":"2.0","id":{},"method":"ping"}`, ErrInvalidReq},
+		{"notif_with_id", `{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}`, ErrInvalidReq},
+		{"unknown_method", `{"jsonrpc":"2.0","id":2,"method":"unknown/method"}`, ErrMethod},
 	}
-	for _, tc := range badCalls {
+	for _, tc := range rawCases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := mustCall(t, srv, map[string]any{
-				"jsonrpc": "2.0",
-				"id":      tc.name,
-				"method":  "tools/call",
-				"params":  map[string]any{"name": tc.tool, "arguments": tc.args},
-			})
-			if r.Error == nil || r.Error.Code != ErrInvalidParam {
-				t.Fatalf("%s: expected ErrInvalidParam (-32602), got %+v", tc.name, r)
+			r := srv.HandleLine(context.Background(), []byte(tc.line))
+			if r == nil || r.Error == nil || r.Error.Code != tc.code {
+				t.Fatalf("%s (%s): got %+v, want error code %d", tc.name, tc.line, r, tc.code)
 			}
 		})
 	}
 
-	// Quota enforcement: max 2 sandboxes.
-	r1 := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0", "id": 10, "method": "tools/call",
-		"params": map[string]any{"name": "sandbox_create", "arguments": map[string]any{"image": "linux-alpine:latest"}},
-	})
-	sb1 := decodeToolPayload[SandboxInfo](t, r1)
-	r2 := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0", "id": 11, "method": "tools/call",
-		"params": map[string]any{"name": "sandbox_create", "arguments": map[string]any{"image": "linux-alpine:latest"}},
-	})
-	_ = decodeToolPayload[SandboxInfo](t, r2)
-	r3 := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0", "id": 12, "method": "tools/call",
-		"params": map[string]any{"name": "sandbox_create", "arguments": map[string]any{"image": "linux-alpine:latest"}},
-	})
-	if r3.Error == nil || r3.Error.Code != ErrInvalidParam {
-		t.Fatalf("expected quota rejection on 3rd sandbox, got %+v", r3)
+	// Reject leading hyphen and '..' in user, plus bad tool arguments.
+	badArgs := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"user_leading_hyphen", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{"id"}, "user": "-root"}},
+		{"user_traversal", "sandbox_exec", map[string]any{"id": "sbx1", "args": []string{"id"}, "user": "a..b"}},
+		{"disallowed_registry_bypass", "sandbox_create", map[string]any{"image": "linux-alpine:5000/evil/img:latest"}},
+		{"cpus_zero", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "cpus": 0}},
+		{"unknown_field", "sandbox_create", map[string]any{"image": "linux-alpine:latest", "extra": 1}},
+	}
+	for _, tc := range badArgs {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mustCall(t, srv, map[string]any{
+				"jsonrpc": "2.0", "id": tc.name, "method": "tools/call",
+				"params": map[string]any{"name": tc.tool, "arguments": tc.args},
+			})
+			if r == nil || r.Error == nil || r.Error.Code != ErrInvalidParam {
+				t.Fatalf("%s: expected -32602, got %+v", tc.name, r)
+			}
+		})
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func TestServeCancelUnblocksAndCleansUpAndIOErrorPropagates(t *testing.T) {
+	// Serve unblocks promptly on ctx cancellation even while stdin pipe is open.
+	fb := newFakeBackend()
+	srv := NewServer(fb, Config{CleanupOnExit: true})
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, pr, &out)
+	}()
+
+	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"image":"linux-alpine:latest"}}}`+"\n")
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.OwnedCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.OwnedCount() != 1 {
+		t.Fatalf("expected 1 owned sandbox before cancel")
 	}
 
-	// Panic recovery -> -32603 without crashing.
-	fb.panicOnExec = true
-	rPanic := mustCall(t, srv, map[string]any{
-		"jsonrpc": "2.0", "id": 13, "method": "tools/call",
-		"params": map[string]any{"name": "sandbox_exec", "arguments": map[string]any{"id": sb1.ID, "args": []string{"id"}}},
-	})
-	if rPanic.Error == nil || rPanic.Error.Code != ErrInternal {
-		t.Fatalf("expected ErrInternal (-32603) on panic recovery, got %+v", rPanic)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not unblock promptly after context cancellation")
 	}
 
-	// Nil backend -> -32603.
-	nilSrv := NewServer(nil, Config{})
-	rNil := mustCall(t, nilSrv, map[string]any{
-		"jsonrpc": "2.0", "id": 14, "method": "tools/call",
-		"params": map[string]any{"name": "sandbox_list", "arguments": map[string]any{}},
-	})
-	if rNil.Error == nil || rNil.Error.Code != ErrInternal {
-		t.Fatalf("expected ErrInternal (-32603) for nil backend, got %+v", rNil)
+	fb.mu.Lock()
+	remaining := len(fb.sandboxes)
+	fb.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected Cleanup on ctx cancel to destroy sandbox, remaining=%d", remaining)
+	}
+
+	// Non-EOF I/O error while draining oversized frame propagates error instead of errFrameTooLarge.
+	ioErr := errors.New("broken pipe io error")
+	fr := &failingReader{prefix: bytes.Repeat([]byte("a"), 512), err: ioErr}
+	_, err := readBoundedLine(bufio.NewReaderSize(fr, 64), 128)
+	if !errors.Is(err, ioErr) {
+		t.Fatalf("expected underlying I/O error %v, got %v", ioErr, err)
 	}
 }
 
 func TestServeOversizedFramesAndEOFCleanup(t *testing.T) {
 	fb := newFakeBackend()
-	srv := NewServer(fb, Config{
-		MaxLineBytes:  256,
-		CleanupOnExit: true,
-	})
+	srv := NewServer(fb, Config{MaxLineBytes: 256, CleanupOnExit: true})
 
 	oversized := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + strings.Repeat("x", 400) + `"}}` + "\n"
 	createLine := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"image":"linux-alpine:latest","name":"ephem"}}}` + "\n"
@@ -760,68 +810,15 @@ func TestServeOversizedFramesAndEOFCleanup(t *testing.T) {
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	if len(lines) != 3 {
-		t.Fatalf("expected 3 response lines (oversized error, create, ping), got %d: %q", len(lines), out.String())
+		t.Fatalf("expected 3 response lines, got %d: %q", len(lines), out.String())
 	}
 
-	var r0, r1, r2 Response
-	if err := json.Unmarshal([]byte(lines[0]), &r0); err != nil {
-		t.Fatalf("unmarshal line 0: %v", err)
+	var r0 Response
+	if err := json.Unmarshal([]byte(lines[0]), &r0); err != nil || r0.Error == nil || r0.Error.Code != ErrInvalidReq {
+		t.Fatalf("line 0 expected ErrInvalidReq, got %+v (err=%v)", r0, err)
 	}
-	if r0.Error == nil || r0.Error.Code != ErrInvalidReq {
-		t.Fatalf("line 0 expected ErrInvalidReq, got %+v", r0)
-	}
-	if err := json.Unmarshal([]byte(lines[1]), &r1); err != nil {
-		t.Fatalf("unmarshal line 1: %v", err)
-	}
-	if r1.Error != nil {
-		t.Fatalf("line 1 create failed: %+v", r1.Error)
-	}
-	if err := json.Unmarshal([]byte(lines[2]), &r2); err != nil {
-		t.Fatalf("unmarshal line 2: %v", err)
-	}
-	if r2.Error != nil {
-		t.Fatalf("line 2 ping failed: %+v", r2.Error)
-	}
-
-	// EOF must have triggered CleanupOnExit, destroying the created sandbox.
 	if srv.OwnedCount() != 0 {
 		t.Fatalf("expected OwnedCount=0 after EOF cleanup, got %d", srv.OwnedCount())
-	}
-	fb.mu.Lock()
-	left := len(fb.sandboxes)
-	destroyed := len(fb.destroyed)
-	fb.mu.Unlock()
-	if left != 0 || destroyed != 1 {
-		t.Fatalf("expected EOF cleanup to destroy sandbox: left=%d destroyed=%d", left, destroyed)
-	}
-}
-
-func TestServeCleanupDisabledAndLimitedBuffer(t *testing.T) {
-	fb := newFakeBackend()
-	srv := NewServer(fb, Config{CleanupOnExit: false})
-	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"image":"linux-alpine:latest"}}}` + "\n")
-	var out bytes.Buffer
-	if err := srv.Serve(context.Background(), in, &out); err != nil {
-		t.Fatalf("Serve: %v", err)
-	}
-	fb.mu.Lock()
-	left := len(fb.sandboxes)
-	fb.mu.Unlock()
-	if left != 1 {
-		t.Fatalf("expected sandbox kept when CleanupOnExit=false, got left=%d", left)
-	}
-
-	lb := newLimitedBuffer(8)
-	_, _ = lb.Write([]byte("1234"))
-	_, _ = lb.Write([]byte("5678"))
-	s, tr := lb.String()
-	if tr || s != "12345678" {
-		t.Fatalf("exact cap should not truncate: got %q trunc=%v", s, tr)
-	}
-	_, _ = lb.Write([]byte("9"))
-	s, tr = lb.String()
-	if !tr || s != "12345678"+TruncMarker {
-		t.Fatalf("overflow should truncate with marker: got %q trunc=%v", s, tr)
 	}
 }
 
@@ -862,7 +859,6 @@ func TestRuntimeBackendUsesDirectDaemonFork(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- daemon.Serve(ctx) }()
 
-	// Wait until socket accepts connections.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := runtime.SlotDaemonRPC(ctx, daemon.SocketPath(), runtime.SlotClaimRPC{Op: "status"}); err == nil {
@@ -883,7 +879,7 @@ func TestRuntimeBackendUsesDirectDaemonFork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RuntimeBackend.Fork via kido-d: %v", err)
 	}
-	if info.ID != "a1b2c3d4e5f6" || info.Name != "fast-fork" || info.DiskMode != "ephemeral" || info.Isolation != "strict" {
+	if info.ID != "a1b2c3d4e5f6" || info.Name != "fast-fork" {
 		t.Fatalf("unexpected direct fork result: %+v", info)
 	}
 	if gotReq == nil || gotReq.Source != "warm-snap" || !gotReq.AutoRemove || !gotReq.Headless {

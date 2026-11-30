@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,11 +60,14 @@ func normalizeConfig(cfg Config) Config {
 
 // Server serves MCP JSON-RPC 2.0 requests over newline-delimited stdio streams.
 type Server struct {
-	backend Backend
-	cfg     Config
+	backend      Backend
+	cfg          Config
+	allowPats    []AllowPattern
+	allowInvalid bool
 
 	mu          sync.Mutex
 	initialized bool
+	closed      bool
 	owned       map[string]string // canonical sandbox ID -> name
 	reserved    int
 
@@ -72,15 +76,32 @@ type Server struct {
 
 // NewServer constructs an MCP server backed by backend with policy cfg.
 func NewServer(backend Backend, cfg Config) *Server {
+	norm := normalizeConfig(cfg)
+	var pats []AllowPattern
+	allowInvalid := false
+	if len(norm.AllowImages) > 0 {
+		var err error
+		pats, err = ParseAllowPatterns(norm.AllowImages)
+		if err != nil {
+			allowInvalid = true
+		}
+	}
 	return &Server{
-		backend: backend,
-		cfg:     normalizeConfig(cfg),
-		owned:   make(map[string]string),
+		backend:      backend,
+		cfg:          norm,
+		allowPats:    pats,
+		allowInvalid: allowInvalid,
+		owned:        make(map[string]string),
 	}
 }
 
+type readResult struct {
+	line []byte
+	err  error
+}
+
 // Serve reads newline-delimited JSON-RPC 2.0 requests from in and writes responses to out.
-// When in reaches EOF or ctx is cancelled, CleanupOnExit destroys all session-owned sandboxes.
+// Responds promptly to ctx cancellation and destroys session-owned sandboxes when CleanupOnExit is true.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	defer func() {
 		if s.cfg.CleanupOnExit {
@@ -90,32 +111,55 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 	}()
 
-	br := bufio.NewReaderSize(in, 64<<10)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		line, err := readBoundedLine(br, s.cfg.MaxLineBytes)
-		if errors.Is(err, errFrameTooLarge) {
-			if werr := s.writeResponse(out, newErrorResp(nullID, ErrInvalidReq, err.Error())); werr != nil {
-				return werr
+	lines := make(chan readResult, 1)
+	stopRead := make(chan struct{})
+	defer close(stopRead)
+
+	go func() {
+		defer close(lines)
+		br := bufio.NewReaderSize(in, 64<<10)
+		for {
+			line, err := readBoundedLine(br, s.cfg.MaxLineBytes)
+			select {
+			case lines <- readResult{line: line, err: err}:
+			case <-stopRead:
+				return
 			}
-			continue
+			if err != nil && !errors.Is(err, errFrameTooLarge) {
+				return
+			}
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			resp := s.HandleLine(ctx, trimmed)
-			if resp != nil {
-				if werr := s.writeResponse(out, resp); werr != nil {
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case item, ok := <-lines:
+			if !ok {
+				return nil
+			}
+			if errors.Is(item.err, errFrameTooLarge) {
+				if werr := s.writeResponse(out, newErrorResp(nullID, ErrInvalidReq, item.err.Error())); werr != nil {
 					return werr
 				}
+				continue
 			}
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
+			if item.err != nil && !errors.Is(item.err, io.EOF) {
+				return item.err
+			}
+			trimmed := bytes.TrimSpace(item.line)
+			if len(trimmed) > 0 {
+				resp := s.HandleLine(ctx, trimmed)
+				if resp != nil {
+					if werr := s.writeResponse(out, resp); werr != nil {
+						return werr
+					}
+				}
+			}
+			if errors.Is(item.err, io.EOF) {
+				return nil
+			}
 		}
 	}
 }
@@ -133,12 +177,10 @@ func (s *Server) writeResponse(out io.Writer, resp *Response) error {
 	return err
 }
 
-// Cleanup destroys all sandboxes currently tracked by this MCP session.
+// Cleanup marks the session closed and destroys all sandboxes owned by this session.
 func (s *Server) Cleanup(ctx context.Context) {
-	if s.backend == nil {
-		return
-	}
 	s.mu.Lock()
+	s.closed = true
 	ids := make([]string, 0, len(s.owned))
 	for id := range s.owned {
 		ids = append(ids, id)
@@ -146,7 +188,7 @@ func (s *Server) Cleanup(ctx context.Context) {
 	clear(s.owned)
 	s.mu.Unlock()
 
-	if len(ids) == 0 {
+	if s.backend == nil || len(ids) == 0 {
 		return
 	}
 	var wg sync.WaitGroup
@@ -157,7 +199,8 @@ func (s *Server) Cleanup(ctx context.Context) {
 		go func(target string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_ = s.backend.Destroy(ctx, target, true)
+			defer func() { _ = recover() }()
+			_, _ = s.backend.Destroy(ctx, target, true)
 		}(id)
 	}
 	wg.Wait()
@@ -171,7 +214,7 @@ func (s *Server) OwnedCount() int {
 }
 
 // HandleLine parses and dispatches one JSON-RPC 2.0 message, recovering from panics.
-// Returns nil for notifications (requests without an id).
+// Returns nil for valid notifications.
 func (s *Server) HandleLine(ctx context.Context, line []byte) (resp *Response) {
 	var reqID json.RawMessage
 	defer func() {
@@ -184,45 +227,54 @@ func (s *Server) HandleLine(ctx context.Context, line []byte) (resp *Response) {
 	if len(trimmed) == 0 {
 		return nil
 	}
+	if !json.Valid(trimmed) {
+		return newErrorResp(nullID, ErrParse, "malformed JSON")
+	}
 	if trimmed[0] != '{' {
-		if !json.Valid(trimmed) {
-			return newErrorResp(nullID, ErrParse, "malformed JSON")
-		}
 		return newErrorResp(nullID, ErrInvalidReq, "JSON-RPC request must be an object")
 	}
 
-	var req Request
-	if err := json.Unmarshal(trimmed, &req); err != nil {
-		return newErrorResp(nullID, ErrParse, "parse error: "+err.Error())
-	}
-	if !validID(req.ID) {
-		return newErrorResp(nullID, ErrInvalidReq, "id must be a string, number, or null")
-	}
-	reqID = req.ID
-	isNotification := len(bytes.TrimSpace(req.ID)) == 0
-
-	if req.JSONRPC != "2.0" {
-		if isNotification {
-			return nil
-		}
-		return newErrorResp(req.ID, ErrInvalidReq, "jsonrpc must be '2.0'")
-	}
-	if req.Method == "" {
-		if isNotification {
-			return nil
-		}
-		return newErrorResp(req.ID, ErrInvalidReq, "method is required")
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return newErrorResp(nullID, ErrInvalidReq, "invalid request object")
 	}
 
-	switch req.Method {
+	rawID, hasID := fields["id"]
+	if hasID {
+		if !validRequestID(rawID) {
+			return newErrorResp(nullID, ErrInvalidReq, "id must be a string or integer")
+		}
+		reqID = bytes.TrimSpace(rawID)
+	}
+
+	rawVer, hasVer := fields["jsonrpc"]
+	var ver string
+	if !hasVer || json.Unmarshal(rawVer, &ver) != nil || ver != "2.0" {
+		return newErrorResp(reqID, ErrInvalidReq, "jsonrpc must be '2.0'")
+	}
+
+	rawMethod, hasMethod := fields["method"]
+	var method string
+	if !hasMethod || json.Unmarshal(rawMethod, &method) != nil || method == "" {
+		return newErrorResp(reqID, ErrInvalidReq, "method must be a non-empty string")
+	}
+
+	isNotifMethod := strings.HasPrefix(method, "notifications/")
+	if isNotifMethod && hasID {
+		return newErrorResp(reqID, ErrInvalidReq, "notification must not include an id")
+	}
+	isNotification := !hasID
+
+	rawParams := fields["params"]
+	switch method {
 	case "initialize":
 		if isNotification {
 			return nil
 		}
-		return s.handleInitialize(req.ID, req.Params)
+		return s.handleInitialize(reqID, rawParams)
 	case "notifications/initialized", "notifications/cancelled":
 		s.mu.Lock()
-		if req.Method == "notifications/initialized" {
+		if method == "notifications/initialized" {
 			s.initialized = true
 		}
 		s.mu.Unlock()
@@ -231,22 +283,22 @@ func (s *Server) HandleLine(ctx context.Context, line []byte) (resp *Response) {
 		if isNotification {
 			return nil
 		}
-		return newResultResp(req.ID, map[string]any{})
+		return newResultResp(reqID, map[string]any{})
 	case "tools/list":
 		if isNotification {
 			return nil
 		}
-		return newResultResp(req.ID, ToolsListResult{Tools: s.toolDefs()})
+		return newResultResp(reqID, ToolsListResult{Tools: s.toolDefs()})
 	case "tools/call":
 		if isNotification {
 			return nil
 		}
-		return s.handleToolsCall(ctx, req.ID, req.Params)
+		return s.handleToolsCall(ctx, reqID, rawParams)
 	default:
 		if isNotification {
 			return nil
 		}
-		return newErrorResp(req.ID, ErrMethod, fmt.Sprintf("method %q not found", req.Method))
+		return newErrorResp(reqID, ErrMethod, fmt.Sprintf("method %q not found", method))
 	}
 }
 
@@ -368,9 +420,42 @@ func (s *Server) handleToolsCall(ctx context.Context, id json.RawMessage, raw js
 	return newResultResp(id, tr)
 }
 
+func (s *Server) imageAllowed(image string) error {
+	if len(s.cfg.AllowImages) == 0 {
+		return nil
+	}
+	if s.allowInvalid {
+		return errors.New("server allow-image configuration is invalid")
+	}
+	if !MatchAllowImages(image, s.cfg.AllowImages) {
+		return fmt.Errorf("image %q is not permitted by allowlist", image)
+	}
+	return nil
+}
+
+func (s *Server) checkSourceImageAllowed(ctx context.Context, source string) (*RPCError, error) {
+	if len(s.cfg.AllowImages) == 0 {
+		return nil, nil
+	}
+	if s.allowInvalid {
+		return &RPCError{Code: ErrInvalidParam, Message: "server allow-image configuration is invalid"}, nil
+	}
+	img, err := s.backend.ResolveImage(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.imageAllowed(img); err != nil {
+		return &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
+	}
+	return nil, nil
+}
+
 func (s *Server) reserveSlots(n int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("mcp session is closing")
+	}
 	if len(s.owned)+s.reserved+n > s.cfg.MaxSandboxes {
 		return fmt.Errorf("session sandbox quota exceeded: active=%d reserved=%d requested=%d max=%d",
 			len(s.owned), s.reserved, n, s.cfg.MaxSandboxes)
@@ -380,6 +465,9 @@ func (s *Server) reserveSlots(n int) error {
 }
 
 func (s *Server) releaseSlots(n int) {
+	if n <= 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved -= n
@@ -388,16 +476,25 @@ func (s *Server) releaseSlots(n int) {
 	}
 }
 
-func (s *Server) commitOwned(id, name string) {
+// commitOwned promotes one reserved slot into s.owned. Returns false if the
+// session is already closed, in which case the caller must destroy id at once.
+func (s *Server) commitOwned(id, name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reserved > 0 {
 		s.reserved--
 	}
+	if s.closed {
+		return false
+	}
 	s.owned[id] = name
+	return true
 }
 
 func (s *Server) untrackOwned(ref string) {
+	if ref == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.owned[ref]; ok {
@@ -409,6 +506,19 @@ func (s *Server) untrackOwned(ref string) {
 			delete(s.owned, id)
 			return
 		}
+	}
+	// Unique ID prefix fallback when canonical ID was not matched directly.
+	var match string
+	for id := range s.owned {
+		if strings.HasPrefix(id, ref) {
+			if match != "" {
+				return
+			}
+			match = id
+		}
+	}
+	if match != "" {
+		delete(s.owned, match)
 	}
 }
 
@@ -423,7 +533,25 @@ func (s *Server) isOwnedRef(ref string) bool {
 			return true
 		}
 	}
-	return false
+	var match string
+	for id := range s.owned {
+		if strings.HasPrefix(id, ref) {
+			if match != "" {
+				return false
+			}
+			match = id
+		}
+	}
+	return match != ""
+}
+
+func (s *Server) destroyOrphan(id string) {
+	if s.backend == nil || id == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _ = s.backend.Destroy(ctx, id, true)
 }
 
 type createArgs struct {
@@ -445,8 +573,8 @@ func (s *Server) callCreate(ctx context.Context, raw json.RawMessage) (any, *RPC
 	if err := ValidateImage(a.Image); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
-	if !MatchAllowImages(a.Image, s.cfg.AllowImages) {
-		return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("image %q is not permitted by allowlist", a.Image)}, nil
+	if err := s.imageAllowed(a.Image); err != nil {
+		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
 	if err := ValidateOptRef("name", a.Name); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
@@ -477,6 +605,13 @@ func (s *Server) callCreate(ctx context.Context, raw json.RawMessage) (any, *RPC
 	if err := s.reserveSlots(1); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
+	pending := 1
+	defer func() {
+		if pending > 0 {
+			s.releaseSlots(pending)
+		}
+	}()
+
 	info, err := s.backend.Create(ctx, CreateReq{
 		Image:     a.Image,
 		Name:      a.Name,
@@ -488,10 +623,13 @@ func (s *Server) callCreate(ctx context.Context, raw json.RawMessage) (any, *RPC
 		Isolation: a.Isolation,
 	})
 	if err != nil {
-		s.releaseSlots(1)
 		return nil, nil, err
 	}
-	s.commitOwned(info.ID, info.Name)
+	pending = 0
+	if !s.commitOwned(info.ID, info.Name) {
+		s.destroyOrphan(info.ID)
+		return nil, nil, errors.New("mcp session closed during sandbox creation")
+	}
 	return info, nil, nil
 }
 
@@ -537,8 +675,8 @@ func (s *Server) callExec(ctx context.Context, raw json.RawMessage) (any, *RPCEr
 	}
 	maxOut := s.cfg.MaxOutputBytes
 	if a.MaxOutputBytes != nil {
-		if *a.MaxOutputBytes < 1024 || *a.MaxOutputBytes > MaxOutBytesCap {
-			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("max_output_bytes must be between 1024 and %d", MaxOutBytesCap)}, nil
+		if *a.MaxOutputBytes < 1024 || *a.MaxOutputBytes > s.cfg.MaxOutputBytes {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("max_output_bytes must be between 1024 and %d", s.cfg.MaxOutputBytes)}, nil
 		}
 		maxOut = *a.MaxOutputBytes
 	}
@@ -611,9 +749,19 @@ func (s *Server) callFork(ctx context.Context, raw json.RawMessage) (any, *RPCEr
 	if err := ValidateIsolation(a.Isolation); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
+	if rpcErr, runErr := s.checkSourceImageAllowed(ctx, a.Source); rpcErr != nil || runErr != nil {
+		return nil, rpcErr, runErr
+	}
 	if err := s.reserveSlots(1); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
+	pending := 1
+	defer func() {
+		if pending > 0 {
+			s.releaseSlots(pending)
+		}
+	}()
+
 	info, err := s.backend.Fork(ctx, ForkReq{
 		Source:    a.Source,
 		Name:      a.Name,
@@ -623,10 +771,13 @@ func (s *Server) callFork(ctx context.Context, raw json.RawMessage) (any, *RPCEr
 		Headless:  a.Headless,
 	})
 	if err != nil {
-		s.releaseSlots(1)
 		return nil, nil, err
 	}
-	s.commitOwned(info.ID, info.Name)
+	pending = 0
+	if !s.commitOwned(info.ID, info.Name) {
+		s.destroyOrphan(info.ID)
+		return nil, nil, errors.New("mcp session closed during fork")
+	}
 	return info, nil, nil
 }
 
@@ -690,9 +841,18 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 	if workers > a.Count {
 		workers = a.Count
 	}
+	if rpcErr, runErr := s.checkSourceImageAllowed(ctx, a.Source); rpcErr != nil || runErr != nil {
+		return nil, rpcErr, runErr
+	}
 	if err := s.reserveSlots(a.Count); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
+	pending := a.Count
+	defer func() {
+		if pending > 0 {
+			s.releaseSlots(pending)
+		}
+	}()
 
 	start := time.Now()
 	type item struct {
@@ -708,6 +868,11 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					results[idx] = item{err: fmt.Errorf("fork worker panic: %v", r)}
+				}
+			}()
 			childName := ""
 			if a.NamePrefix != "" {
 				childName = fmt.Sprintf("%s-%d", a.NamePrefix, idx+1)
@@ -737,34 +902,43 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 		}
 	}
 
-	if len(errs) > 0 && atomic {
-		// Cleanly roll back all forked children from this batch.
+	destroyChildren := func(children []*SandboxInfo) {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
 		var cwg sync.WaitGroup
 		csem := make(chan struct{}, workers)
-		for _, child := range succeeded {
+		for _, child := range children {
 			cwg.Add(1)
 			csem <- struct{}{}
 			go func(cid string) {
 				defer cwg.Done()
 				defer func() { <-csem }()
-				_ = s.backend.Destroy(cleanCtx, cid, true)
+				defer func() { _ = recover() }()
+				_, _ = s.backend.Destroy(cleanCtx, cid, true)
 			}(child.ID)
 		}
 		cwg.Wait()
-		cancel()
-		s.releaseSlots(a.Count)
+	}
+
+	if len(errs) > 0 && atomic {
+		destroyChildren(succeeded)
 		return nil, nil, fmt.Errorf("fork_many failed (%d/%d failed, rolled back %d children): %s",
 			len(errs), a.Count, len(succeeded), errs[0])
 	}
 
 	ids := make([]string, 0, len(succeeded))
+	var orphans []*SandboxInfo
 	for _, child := range succeeded {
-		s.commitOwned(child.ID, child.Name)
-		ids = append(ids, child.ID)
+		pending--
+		if s.commitOwned(child.ID, child.Name) {
+			ids = append(ids, child.ID)
+		} else {
+			orphans = append(orphans, child)
+		}
 	}
-	if len(errs) > 0 {
-		s.releaseSlots(len(errs))
+	if len(orphans) > 0 {
+		destroyChildren(orphans)
+		return nil, nil, errors.New("mcp session closed during fork_many")
 	}
 
 	return forkManyRes{
@@ -800,13 +974,23 @@ func (s *Server) callRollback(ctx context.Context, raw json.RawMessage) (any, *R
 	if err := ValidateIsolation(a.Isolation); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
+	if rpcErr, runErr := s.checkSourceImageAllowed(ctx, a.Snapshot); rpcErr != nil || runErr != nil {
+		return nil, rpcErr, runErr
+	}
 
 	alreadyOwned := s.isOwnedRef(a.ID)
+	pending := 0
 	if !alreadyOwned {
 		if err := s.reserveSlots(1); err != nil {
 			return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 		}
+		pending = 1
 	}
+	defer func() {
+		if pending > 0 {
+			s.releaseSlots(pending)
+		}
+	}()
 
 	res, err := s.backend.Rollback(ctx, RollbackReq{
 		ID:        a.ID,
@@ -815,28 +999,37 @@ func (s *Server) callRollback(ctx context.Context, raw json.RawMessage) (any, *R
 		Isolation: a.Isolation,
 	})
 	if err != nil {
-		if !alreadyOwned {
-			s.releaseSlots(1)
-		}
 		return nil, nil, err
 	}
 
 	s.mu.Lock()
-	if alreadyOwned {
+	if res.PreviousID != "" {
 		delete(s.owned, res.PreviousID)
-		delete(s.owned, a.ID)
-		for cid, name := range s.owned {
-			if name == a.ID {
-				delete(s.owned, cid)
-				break
-			}
-		}
-	} else if s.reserved > 0 {
-		s.reserved--
 	}
-	s.owned[res.ID] = res.Name
+	delete(s.owned, a.ID)
+	for cid, name := range s.owned {
+		if name == a.ID {
+			delete(s.owned, cid)
+			break
+		}
+	}
+	if pending > 0 {
+		s.reserved -= pending
+		if s.reserved < 0 {
+			s.reserved = 0
+		}
+		pending = 0
+	}
+	closed := s.closed
+	if !closed {
+		s.owned[res.ID] = res.Name
+	}
 	s.mu.Unlock()
 
+	if closed {
+		s.destroyOrphan(res.ID)
+		return nil, nil, errors.New("mcp session closed during rollback")
+	}
 	return res, nil, nil
 }
 
@@ -893,11 +1086,16 @@ func (s *Server) callDestroy(ctx context.Context, raw json.RawMessage) (any, *RP
 	if a.Force != nil {
 		force = *a.Force
 	}
-	if err := s.backend.Destroy(ctx, a.ID, force); err != nil {
+	destroyedID, err := s.backend.Destroy(ctx, a.ID, force)
+	if err != nil {
 		return nil, nil, err
 	}
+	s.untrackOwned(destroyedID)
 	s.untrackOwned(a.ID)
-	return destroyRes{ID: a.ID, Destroyed: true}, nil, nil
+	if destroyedID == "" {
+		destroyedID = a.ID
+	}
+	return destroyRes{ID: destroyedID, Destroyed: true}, nil, nil
 }
 
 func (s *Server) toolDefs() []Tool {
@@ -935,7 +1133,7 @@ func (s *Server) toolDefs() []Tool {
 					"workdir":          map[string]any{"type": "string", "description": "Absolute working directory inside the guest."},
 					"user":             map[string]any{"type": "string", "description": "Guest user name or uid[:gid]."},
 					"timeout_ms":       map[string]any{"type": "integer", "minimum": 1, "maximum": s.cfg.MaxExecMS, "description": "Wall-clock execution timeout in milliseconds."},
-					"max_output_bytes": map[string]any{"type": "integer", "minimum": 1024, "maximum": MaxOutBytesCap, "description": "Max captured bytes per stream (stdout/stderr)."},
+					"max_output_bytes": map[string]any{"type": "integer", "minimum": 1024, "maximum": s.cfg.MaxOutputBytes, "description": "Max captured bytes per stream (stdout/stderr)."},
 				},
 			},
 		},

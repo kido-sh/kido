@@ -54,6 +54,12 @@ func ctrMCP(ctx context.Context, args []string) int {
 			}
 		}
 	}
+	if len(allowImages) > 0 && len(patterns) == 0 {
+		return ctrFail(errors.New("--allow-image requires at least one non-empty pattern"))
+	}
+	if _, err := mcp.ParseAllowPatterns(patterns); err != nil {
+		return ctrFail(fmt.Errorf("--allow-image: %w", err))
+	}
 
 	rt, err := ctrOpen()
 	if err != nil {

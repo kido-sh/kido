@@ -8,8 +8,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import posixpath
 import socket
-import tempfile
 import threading
 import time
 from typing import Any
@@ -35,6 +35,24 @@ def default_home() -> str:
     return os.path.join(os.path.expanduser("~"), ".kido")
 
 
+def clean_posix_path(path: str) -> str:
+    """Clean a POSIX path matching Go filepath.Clean (no cwd or ~ expansion)."""
+    if not path:
+        return "."
+    is_abs = path.startswith("/")
+    collapsed = "/" + path.lstrip("/") if is_abs else path
+    cleaned = posixpath.normpath(collapsed)
+    if is_abs and cleaned.startswith("//"):
+        cleaned = "/" + cleaned.lstrip("/")
+    return cleaned
+
+
+def _go_temp_dir() -> str:
+    """Match Go os.TempDir() on Unix: $TMPDIR if non-empty, else /tmp."""
+    tmp = os.environ.get("TMPDIR")
+    return tmp if tmp else "/tmp"
+
+
 def _fnv1a64(data: bytes) -> int:
     h = FNV64_OFFSET
     for b in data:
@@ -44,14 +62,14 @@ def _fnv1a64(data: bytes) -> int:
 
 
 def daemon_socket_path(home: str | None = None) -> str:
-    """Compute kido-d Unix socket path, matching runtime.SlotDaemonSocketPath."""
-    base = home or default_home()
-    candidate = os.path.join(base, "kido-d.sock")
+    """Compute kido-d Unix socket path matching runtime.SlotDaemonSocketPath byte-for-byte."""
+    base = home if home else default_home()
+    cleaned_base = clean_posix_path(base)
+    candidate = clean_posix_path(f"{cleaned_base}/kido-d.sock")
     if len(candidate.encode("utf-8")) < MAX_SOCK_PATH:
         return candidate
-    cleaned = os.path.normpath(base)
-    digest = _fnv1a64(cleaned.encode("utf-8"))
-    return os.path.join(tempfile.gettempdir(), f"kido-d-{digest:x}.sock")
+    digest = _fnv1a64(cleaned_base.encode("utf-8"))
+    return clean_posix_path(f"{_go_temp_dir()}/kido-d-{digest:x}.sock")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,24 +187,6 @@ def build_fork_rpc(
     return {"op": "fork", "fork": fork_obj}
 
 
-def _read_bounded_line(sock: socket.socket, max_bytes: int = MAX_RPC_BYTES) -> bytes:
-    buf = bytearray()
-    while True:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        nl = chunk.find(b"\n")
-        if nl >= 0:
-            buf.extend(chunk[: nl + 1])
-            if len(buf) > max_bytes:
-                raise KidoError(f"kido-d response exceeds {max_bytes} bytes")
-            return bytes(buf)
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            raise KidoError(f"kido-d response exceeds {max_bytes} bytes")
-    return bytes(buf)
-
-
 class DaemonClient:
     """Thread-safe persistent Unix-domain-socket client for kido-d."""
 
@@ -201,6 +201,7 @@ class DaemonClient:
         self.connect_timeout = connect_timeout
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._rbuf = bytearray()
         self._last_used = 0.0
         self._closed = False
 
@@ -216,6 +217,7 @@ class DaemonClient:
             self._close_locked()
 
     def _close_locked(self) -> None:
+        self._rbuf.clear()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -238,7 +240,35 @@ class DaemonClient:
                 f"kido-d daemon unreachable at {self.socket_path}: {exc}"
             ) from exc
         self._sock = sock
+        self._rbuf.clear()
         self._last_used = time.monotonic()
+
+    def _read_line_locked(self, deadline: float) -> tuple[bytes, bool]:
+        """Read one bounded newline-terminated line with a monotonic wall deadline."""
+        assert self._sock is not None
+        while True:
+            nl = self._rbuf.find(b"\n")
+            if nl >= 0:
+                if nl + 1 > MAX_RPC_BYTES:
+                    self._close_locked()
+                    raise KidoError(f"kido-d response exceeds {MAX_RPC_BYTES} bytes")
+                line = bytes(self._rbuf[: nl + 1])
+                del self._rbuf[: nl + 1]
+                return line, False
+            if len(self._rbuf) > MAX_RPC_BYTES:
+                self._close_locked()
+                raise KidoError(f"kido-d response exceeds {MAX_RPC_BYTES} bytes")
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out")
+            self._sock.settimeout(rem)
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                line = bytes(self._rbuf)
+                self._rbuf.clear()
+                return line, True
+            self._rbuf.extend(chunk)
 
     def _round_trip(
         self,
@@ -259,17 +289,28 @@ class DaemonClient:
                 if not reused:
                     self._dial_locked()
                 assert self._sock is not None
-                self._sock.settimeout(timeout)
+                deadline = time.monotonic() + timeout
+
                 try:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise socket.timeout("timed out")
+                    self._sock.settimeout(rem)
                     self._sock.sendall(payload)
+                except socket.timeout as exc:
+                    self._close_locked()
+                    raise KidoError(f"kido-d RPC timed out after {timeout}s") from exc
                 except OSError as exc:
                     self._close_locked()
                     if reused and attempt == 0:
                         continue
                     raise DaemonUnavailableError(f"kido-d write failed: {exc}") from exc
+                except BaseException:
+                    self._close_locked()
+                    raise
 
                 try:
-                    raw = _read_bounded_line(self._sock, MAX_RPC_BYTES)
+                    raw, hit_eof = self._read_line_locked(deadline)
                 except socket.timeout as exc:
                     self._close_locked()
                     raise KidoError(f"kido-d RPC timed out after {timeout}s") from exc
@@ -278,14 +319,20 @@ class DaemonClient:
                     if reused and idempotent and attempt == 0:
                         continue
                     raise DaemonUnavailableError(f"kido-d read failed: {exc}") from exc
+                except BaseException:
+                    self._close_locked()
+                    raise
 
                 if not raw:
                     self._close_locked()
                     if reused and idempotent and attempt == 0:
                         continue
                     raise KidoError("kido-d closed connection without response")
+                if hit_eof:
+                    self._close_locked()
+                else:
+                    self._last_used = time.monotonic()
 
-                self._last_used = time.monotonic()
                 try:
                     resp = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:

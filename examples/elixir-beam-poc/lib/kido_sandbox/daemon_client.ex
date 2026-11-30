@@ -11,7 +11,7 @@ defmodule KidoSandbox.DaemonClient do
 
   import Bitwise
 
-  alias KidoSandbox.JSON
+  alias KidoSandbox.{CLI, JSON}
 
   @max_rpc_bytes 65_536
   @max_sock_path 100
@@ -36,20 +36,64 @@ defmodule KidoSandbox.DaemonClient do
   end
 
   @doc """
-  Computes the `kido-d` Unix socket path matching `runtime.SlotDaemonSocketPath`,
-  falling back to an FNV-1a 64-bit hashed path in temp dir when >= 100 bytes.
+  Cleans a POSIX path matching Go `filepath.Clean` (no cwd or `~` expansion).
+  """
+  @spec clean_posix_path(String.t()) :: String.t()
+  def clean_posix_path(""), do: "."
+
+  def clean_posix_path(path) when is_binary(path) do
+    abs? = String.starts_with?(path, "/")
+    parts = String.split(path, "/", trim: true)
+    cleaned = reduce_path_parts(parts, [], abs?)
+
+    case {abs?, cleaned} do
+      {true, []} -> "/"
+      {true, list} -> "/" <> Enum.join(list, "/")
+      {false, []} -> "."
+      {false, list} -> Enum.join(list, "/")
+    end
+  end
+
+  defp reduce_path_parts([], acc, _abs?), do: Enum.reverse(acc)
+  defp reduce_path_parts(["." | rest], acc, abs?), do: reduce_path_parts(rest, acc, abs?)
+
+  defp reduce_path_parts([".." | rest], acc, abs?) do
+    case acc do
+      [] when abs? -> reduce_path_parts(rest, [], true)
+      [] -> reduce_path_parts(rest, [".."], false)
+      [".." | _] -> reduce_path_parts(rest, [".." | acc], abs?)
+      [_ | tail] -> reduce_path_parts(rest, tail, abs?)
+    end
+  end
+
+  defp reduce_path_parts([seg | rest], acc, abs?) do
+    reduce_path_parts(rest, [seg | acc], abs?)
+  end
+
+  defp go_temp_dir do
+    case System.get_env("TMPDIR") do
+      nil -> "/tmp"
+      "" -> "/tmp"
+      dir -> dir
+    end
+  end
+
+  @doc """
+  Computes the `kido-d` Unix socket path matching `runtime.SlotDaemonSocketPath`
+  byte-for-byte, falling back to an FNV-1a 64-bit hashed path under `$TMPDIR`
+  (or `/tmp`) when >= 100 bytes.
   """
   @spec socket_path(String.t() | nil) :: String.t()
   def socket_path(home \\ nil) do
     base = home || default_home()
-    candidate = Path.join(base, "kido-d.sock")
+    cleaned_base = clean_posix_path(base)
+    candidate = clean_posix_path(cleaned_base <> "/kido-d.sock")
 
     if byte_size(candidate) < @max_sock_path do
       candidate
     else
-      cleaned = Path.expand(base)
-      hash_hex = cleaned |> fnv1a64() |> Integer.to_string(16) |> String.downcase()
-      Path.join(System.tmp_dir!(), "kido-d-#{hash_hex}.sock")
+      hash_hex = cleaned_base |> fnv1a64() |> Integer.to_string(16) |> String.downcase()
+      clean_posix_path(go_temp_dir() <> "/kido-d-" <> hash_hex <> ".sock")
     end
   end
 
@@ -88,17 +132,19 @@ defmodule KidoSandbox.DaemonClient do
   """
   @spec prewarm(String.t(), keyword()) :: {:ok, map() | nil} | {:error, term()}
   def prewarm(snapshot_name, opts \\ []) when is_binary(snapshot_name) do
-    sock_path = resolve_socket_path(opts)
-    timeout = Keyword.get(opts, :timeout_ms, @def_prewarm_ms)
+    with :ok <- CLI.validate_ref(snapshot_name) do
+      sock_path = resolve_socket_path(opts)
+      timeout = Keyword.get(opts, :timeout_ms, @def_prewarm_ms)
 
-    req =
-      %{"op" => "prewarm", "source" => snapshot_name}
-      |> maybe_put("snapDir", Keyword.get(opts, :snap_dir))
-      |> maybe_put_pos("cpus", Keyword.get(opts, :cpus))
+      req =
+        %{"op" => "prewarm", "source" => snapshot_name}
+        |> maybe_put("snapDir", Keyword.get(opts, :snap_dir))
+        |> maybe_put_pos("cpus", Keyword.get(opts, :cpus))
 
-    case rpc(sock_path, req, timeout, opts) do
-      {:ok, resp} -> {:ok, Map.get(resp, "status")}
-      {:error, _} = err -> err
+      case rpc(sock_path, req, timeout, opts) do
+        {:ok, resp} -> {:ok, Map.get(resp, "status")}
+        {:error, _} = err -> err
+      end
     end
   end
 
@@ -109,42 +155,56 @@ defmodule KidoSandbox.DaemonClient do
   """
   @spec fork(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def fork(source, opts \\ []) when is_binary(source) do
-    sock_path = resolve_socket_path(opts)
-    timeout = Keyword.get(opts, :timeout_ms, @def_fork_ms)
+    with :ok <- CLI.validate_ref(source),
+         :ok <- CLI.validate_opt_ref(Keyword.get(opts, :name)),
+         :ok <- CLI.validate_network(Keyword.get(opts, :network)),
+         :ok <- CLI.validate_disk_mode(Keyword.get(opts, :disk_mode)),
+         :ok <- CLI.validate_byte_size(:disk_ram_budget, Keyword.get(opts, :disk_ram_budget)),
+         :ok <- CLI.validate_byte_size(:disk_quota, Keyword.get(opts, :disk_quota)),
+         :ok <- CLI.validate_isolation(Keyword.get(opts, :isolation)) do
+      sock_path = resolve_socket_path(opts)
+      timeout = Keyword.get(opts, :timeout_ms, @def_fork_ms)
 
-    fork_req =
-      %{"source" => source}
-      |> maybe_put("name", Keyword.get(opts, :name))
-      |> maybe_put("network", Keyword.get(opts, :network))
-      |> maybe_put_true("autoRemove", Keyword.get(opts, :rm, true))
-      |> maybe_put("diskMode", Keyword.get(opts, :disk_mode))
-      |> maybe_put("diskRamBudget", Keyword.get(opts, :disk_ram_budget))
-      |> maybe_put("diskQuota", Keyword.get(opts, :disk_quota))
-      |> maybe_put_true("hugepages", Keyword.get(opts, :hugepages, false))
-      |> maybe_put("isolation", Keyword.get(opts, :isolation))
-      |> maybe_put_true("headless", Keyword.get(opts, :headless, false))
+      fork_req =
+        %{"source" => source}
+        |> maybe_put("name", Keyword.get(opts, :name))
+        |> maybe_put("network", Keyword.get(opts, :network))
+        |> maybe_put_true("autoRemove", Keyword.get(opts, :rm, true))
+        |> maybe_put("diskMode", Keyword.get(opts, :disk_mode))
+        |> maybe_put("diskRamBudget", Keyword.get(opts, :disk_ram_budget))
+        |> maybe_put("diskQuota", Keyword.get(opts, :disk_quota))
+        |> maybe_put_true("hugepages", Keyword.get(opts, :hugepages, false))
+        |> maybe_put("isolation", Keyword.get(opts, :isolation))
+        |> maybe_put_true("headless", Keyword.get(opts, :headless, false))
 
-    req = %{"op" => "fork", "fork" => fork_req}
+      req = %{"op" => "fork", "fork" => fork_req}
 
-    case rpc(sock_path, req, timeout, opts) do
-      {:ok, %{"fork" => %{"id" => id} = fork_res}} when is_binary(id) and id != "" ->
-        {:ok,
-         %{
-           id: id,
-           name: Map.get(fork_res, "name", id),
-           state: Map.get(fork_res, "state", "running"),
-           backend: Map.get(fork_res, "backend", ""),
-           pid: Map.get(fork_res, "pid", 0),
-           disk_mode: Map.get(fork_res, "diskMode", ""),
-           isolation: Map.get(fork_res, "isolation", ""),
-           fork_duration_ns: Map.get(fork_res, "forkDurationNs", 0)
-         }}
+      case rpc(sock_path, req, timeout, opts) do
+        {:ok, %{"fork" => %{"id" => id} = fork_res}} when is_binary(id) ->
+          case CLI.validate_ref(id) do
+            :ok ->
+              {:ok,
+               %{
+                 id: id,
+                 name: Map.get(fork_res, "name", id),
+                 state: Map.get(fork_res, "state", "running"),
+                 backend: Map.get(fork_res, "backend", ""),
+                 pid: Map.get(fork_res, "pid", 0),
+                 disk_mode: Map.get(fork_res, "diskMode", ""),
+                 isolation: Map.get(fork_res, "isolation", ""),
+                 fork_duration_ns: Map.get(fork_res, "forkDurationNs", 0)
+               }}
 
-      {:ok, _} ->
-        {:error, :missing_fork_payload}
+            {:error, _} ->
+              {:error, :invalid_fork_id}
+          end
 
-      {:error, _} = err ->
-        err
+        {:ok, _} ->
+          {:error, :missing_fork_payload}
+
+        {:error, _} = err ->
+          err
+      end
     end
   end
 
@@ -191,24 +251,22 @@ defmodule KidoSandbox.DaemonClient do
   end
 
   defp recv_line(sock, acc, deadline) do
-    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    if remaining == 0 do
+    if remaining <= 0 do
       {:error, :timeout}
     else
       case :gen_tcp.recv(sock, 0, remaining) do
         {:ok, chunk} ->
           next = acc <> chunk
 
-          cond do
-            byte_size(next) > @max_rpc_bytes ->
-              {:error, :response_too_large}
-
-            true ->
-              case :binary.split(next, "\n") do
-                [line, _rest] -> {:ok, line}
-                [_incomplete] -> recv_line(sock, next, deadline)
-              end
+          if byte_size(next) > @max_rpc_bytes do
+            {:error, :response_too_large}
+          else
+            case :binary.split(next, "\n") do
+              [line, _rest] -> {:ok, line}
+              [_incomplete] -> recv_line(sock, next, deadline)
+            end
           end
 
         {:error, :closed} when byte_size(acc) > 0 ->

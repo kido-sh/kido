@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Sequence
+
 
 class KidoError(Exception):
     """Base error for Kido SDK operations."""
@@ -29,3 +31,22 @@ class DaemonUnavailableError(KidoError):
 
 class ValidationError(ValueError, KidoError):
     """Raised when a caller passes an unsafe or malformed sandbox parameter."""
+
+
+class PartialForkError(KidoError):
+    """Raised by fork_many(..., atomic=False) when some forks succeed and others fail.
+
+    The `.batch` attribute holds a ForkBatch (or AsyncForkBatch) containing every
+    successfully created sandbox so callers can inspect or destroy them without leaks.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        batch: Any,
+        errors: Sequence[BaseException],
+    ) -> None:
+        super().__init__(message)
+        self.batch = batch
+        self.errors = list(errors)

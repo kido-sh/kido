@@ -4,10 +4,13 @@
 package mcp
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/kido-sh/kido/internal/imageref"
 )
 
 const (
@@ -20,11 +23,17 @@ const (
 )
 
 var (
-	refRE   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
-	imageRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,254}$`)
-	envKey  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	userRE  = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,63}(:[a-zA-Z0-9_.-]{1,63})?$`)
+	refRE  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+	envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	userRE = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62})?$`)
 )
+
+// AllowPattern is a validated, structurally parsed image allowlist glob.
+type AllowPattern struct {
+	Raw     string
+	RepoPat string
+	TagPat  string
+}
 
 // ValidateRef rejects empty names, path traversal, control chars, and shell metacharacters.
 func ValidateRef(label, val string) error {
@@ -51,7 +60,7 @@ func ValidateOptRef(label, val string) error {
 	return ValidateRef(label, val)
 }
 
-// ValidateImage validates a container image reference against traversal and metacharacters.
+// ValidateImage validates a container image reference using Kido's canonical imageref parser.
 func ValidateImage(img string) error {
 	if img == "" {
 		return fmt.Errorf("image is required")
@@ -59,47 +68,107 @@ func ValidateImage(img string) error {
 	if len(img) > MaxImageLen {
 		return fmt.Errorf("image exceeds max length %d", MaxImageLen)
 	}
-	if strings.Contains(img, "..") || strings.Contains(img, "//") {
-		return fmt.Errorf("invalid image %q", img)
-	}
-	if !imageRE.MatchString(img) {
-		return fmt.Errorf("invalid image %q", img)
+	if _, err := imageref.Parse(img); err != nil {
+		return err
 	}
 	return nil
 }
 
-// MatchAllowImages reports whether image matches at least one glob pattern in allow.
-// When allow is empty, all valid images are allowed.
+// ParseAllowPattern parses and validates a single --allow-image pattern into (repo, tag) globs.
+func ParseAllowPattern(raw string) (AllowPattern, error) {
+	pat := strings.TrimSpace(raw)
+	if pat == "" {
+		return AllowPattern{}, errors.New("allow-image pattern must not be empty")
+	}
+	if len(pat) > MaxImageLen {
+		return AllowPattern{}, fmt.Errorf("allow-image pattern exceeds max length %d", MaxImageLen)
+	}
+	if strings.Contains(pat, "@") || strings.Contains(pat, "..") || strings.Contains(pat, "//") {
+		return AllowPattern{}, fmt.Errorf("invalid allow-image pattern %q", raw)
+	}
+	for i := 0; i < len(pat); i++ {
+		if pat[i] <= 0x20 || pat[i] >= 0x7f {
+			return AllowPattern{}, fmt.Errorf("invalid allow-image pattern %q", raw)
+		}
+	}
+
+	var repoPat, tagPat string
+	if i := strings.LastIndex(pat, ":"); i > strings.LastIndex(pat, "/") {
+		repoPat, tagPat = pat[:i], pat[i+1:]
+	} else {
+		repoPat = pat
+		if pat == "*" || strings.HasSuffix(pat, "/*") {
+			tagPat = "*"
+		} else {
+			tagPat = "latest"
+		}
+	}
+	if repoPat == "" || tagPat == "" {
+		return AllowPattern{}, fmt.Errorf("invalid allow-image pattern %q", raw)
+	}
+	if _, err := path.Match(repoPat, ""); err != nil {
+		return AllowPattern{}, fmt.Errorf("invalid allow-image repo glob %q: %w", repoPat, err)
+	}
+	if _, err := path.Match(tagPat, ""); err != nil {
+		return AllowPattern{}, fmt.Errorf("invalid allow-image tag glob %q: %w", tagPat, err)
+	}
+	return AllowPattern{Raw: pat, RepoPat: repoPat, TagPat: tagPat}, nil
+}
+
+// ParseAllowPatterns parses a slice of raw allowlist patterns, failing closed on any invalid entry.
+func ParseAllowPatterns(raw []string) ([]AllowPattern, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]AllowPattern, 0, len(raw))
+	for _, r := range raw {
+		p, err := ParseAllowPattern(r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// Match reports whether parsed ref matches this pattern structurally on (Name, Tag).
+// Cross-segment '/' matching is only allowed for "*" or repo patterns explicitly ending in "/*".
+func (p AllowPattern) Match(ref imageref.Ref) bool {
+	tagOK, err := path.Match(p.TagPat, ref.Tag)
+	if err != nil || !tagOK {
+		return false
+	}
+	if p.RepoPat == "*" {
+		return true
+	}
+	if strings.HasSuffix(p.RepoPat, "/*") {
+		prefix := strings.TrimSuffix(p.RepoPat, "*")
+		if !strings.ContainsAny(prefix, "*?[") {
+			return strings.HasPrefix(ref.Name, prefix) && len(ref.Name) > len(prefix)
+		}
+	}
+	repoOK, err := path.Match(p.RepoPat, ref.Name)
+	return err == nil && repoOK
+}
+
+// MatchAllowImages reports whether image parses cleanly via imageref.Parse and
+// matches at least one structurally validated pattern in allow.
+// Fails closed if any allowlist pattern is invalid or image fails imageref.Parse.
 func MatchAllowImages(image string, allow []string) bool {
+	ref, err := imageref.Parse(image)
+	if err != nil {
+		return false
+	}
 	if len(allow) == 0 {
 		return true
 	}
-	canonical := image
-	if !strings.Contains(image, ":") && !strings.Contains(image, "@") {
-		canonical = image + ":latest"
+	patterns, err := ParseAllowPatterns(allow)
+	if err != nil || len(patterns) == 0 {
+		return false
 	}
-	for _, pat := range allow {
-		pat = strings.TrimSpace(pat)
-		if pat == "" {
-			continue
-		}
-		if pat == image || pat == canonical {
+	for _, p := range patterns {
+		if p.Match(ref) {
 			return true
-		}
-		if ok, err := path.Match(pat, image); err == nil && ok {
-			return true
-		}
-		if ok, err := path.Match(pat, canonical); err == nil && ok {
-			return true
-		}
-		// Prefix wildcard like "ghcr.io/org/*" across nested slash segments.
-		if strings.HasSuffix(pat, "*") {
-			prefix := strings.TrimSuffix(pat, "*")
-			if !strings.ContainsAny(prefix, "*?[") {
-				if strings.HasPrefix(image, prefix) || strings.HasPrefix(canonical, prefix) {
-					return true
-				}
-			}
 		}
 	}
 	return false
@@ -171,12 +240,12 @@ func ValidateWorkdir(dir string) error {
 	return nil
 }
 
-// ValidateUser validates an optional user or uid[:gid] string.
+// ValidateUser validates an optional user or uid[:gid] string, rejecting leading hyphens and '..'.
 func ValidateUser(user string) error {
 	if user == "" {
 		return nil
 	}
-	if len(user) > MaxUserLen || !userRE.MatchString(user) {
+	if len(user) > MaxUserLen || strings.Contains(user, "..") || !userRE.MatchString(user) {
 		return fmt.Errorf("invalid user %q", user)
 	}
 	return nil

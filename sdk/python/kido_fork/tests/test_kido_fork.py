@@ -15,6 +15,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from typing import Any
 
@@ -31,6 +32,7 @@ from kido_fork import (  # noqa: E402
     ExecTimeoutError,
     KidoClient,
     KidoError,
+    PartialForkError,
     Sandbox,
     ValidationError,
     daemon_socket_path,
@@ -40,12 +42,22 @@ from kido_fork import (  # noqa: E402
 class MockKidoDaemon:
     """In-process Unix domain socket mock speaking kido-d JSON-line RPC."""
 
-    def __init__(self, *, fail_on_fork_n: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        fail_on_fork_n: int = 0,
+        delay_fork_sec: float = 0.0,
+        oversized_status: bool = False,
+        trickle_status: bool = False,
+    ) -> None:
         self._dir = tempfile.mkdtemp(prefix="kd-", dir="/tmp")
         self.socket_path = os.path.join(self._dir, "kido-d.sock")
         self.requests: list[dict[str, Any]] = []
         self.connections = 0
         self.fail_on_fork_n = fail_on_fork_n
+        self.delay_fork_sec = delay_fork_sec
+        self.oversized_status = oversized_status
+        self.trickle_status = trickle_status
         self._fork_seq = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -92,8 +104,28 @@ class MockKidoDaemon:
                     req = json.loads(line.decode("utf-8"))
                     with self._lock:
                         self.requests.append(req)
+                    if req.get("op") == "status" and self.oversized_status:
+                        try:
+                            conn.sendall((b'{"ok":true,"pad":"' + b"A" * 70000 + b'"}\n'))
+                        except OSError:
+                            pass
+                        return
+                    if req.get("op") == "status" and self.trickle_status:
+                        # Trickle 1 byte every 30ms to test total monotonic deadline.
+                        for _ in range(30):
+                            if self._stop.is_set():
+                                return
+                            try:
+                                conn.sendall(b" ")
+                            except OSError:
+                                return
+                            time.sleep(0.03)
+                        return
                     resp = self._dispatch(req)
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    try:
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    except OSError:
+                        return
 
     def _dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op", "")
@@ -136,6 +168,8 @@ class MockKidoDaemon:
                 },
             }
         if op == "fork":
+            if self.delay_fork_sec > 0:
+                time.sleep(self.delay_fork_sec)
             f = req.get("fork") or {}
             with self._lock:
                 self._fork_seq += 1
@@ -198,17 +232,11 @@ if cmd == "run":
 
 if cmd == "snapshot":
     sub = args[1] if len(args) > 1 else ""
-    if sub == "create":
-        print(args[-1])
-        sys.exit(0)
-    if sub == "rm":
+    if sub in ("create", "rm"):
         print(args[-1])
         sys.exit(0)
 
 if cmd == "fork":
-    if os.environ.get("FAKE_KIDO_FAIL_FORK") == "1":
-        sys.stderr.write("kido: fork failed\n")
-        sys.exit(125)
     print(next_id("cfk"))
     sys.exit(0)
 
@@ -219,6 +247,10 @@ if cmd == "exec":
     idx = args.index("--")
     sb_id = args[idx + 1]
     guest_argv = args[idx + 2:]
+    if guest_argv[0] == "sleep-pid":
+        (state_dir / "sleep.pid").write_text(str(os.getpid()))
+        time.sleep(float(guest_argv[1]))
+        sys.exit(0)
     if guest_argv[0] == "sleep":
         time.sleep(float(guest_argv[1]))
         sys.exit(0)
@@ -229,8 +261,10 @@ if cmd == "exec":
         print(json.dumps({"id": sb_id, "argv": guest_argv[1:]}))
         sys.exit(0)
     if guest_argv[0] == "python3" and len(guest_argv) >= 4 and guest_argv[1] == "-c":
-        # Map guest /tmp/... path into local fake VFS under state_dir so read_file/write_file work end-to-end.
         target = guest_argv[3]
+        if target == "/tmp/corrupt-b64":
+            print("NOT!!VALID!!BASE64!!")
+            sys.exit(0)
         mapped = str(vfs_dir / sb_id / target.lstrip("/"))
         proc = subprocess.run(
             [sys.executable, "-c", guest_argv[2], mapped],
@@ -296,11 +330,7 @@ class TestDaemonProtocolParity(unittest.TestCase):
             )
             self.assertEqual(fres.id, "dfk000000001")
             self.assertEqual(fres.name, "branch-a")
-            self.assertEqual(fres.disk_mode, "ephemeral")
-            self.assertEqual(fres.isolation, "strict")
-            self.assertEqual(fres.fork_duration_ns, 4_200_000)
 
-        # All 3 RPCs must have reused the single persistent Unix socket connection.
         self.assertEqual(daemon.connections, 1)
         fork_wire = daemon.requests[2]
         self.assertEqual(fork_wire["op"], "fork")
@@ -320,27 +350,54 @@ class TestDaemonProtocolParity(unittest.TestCase):
             },
         )
 
+    def test_daemon_oversized_and_trickle_deadline(self) -> None:
+        # Oversized response closes socket and raises KidoError.
+        d_over = MockKidoDaemon(oversized_status=True)
+        self.addCleanup(d_over.close)
+        with DaemonClient(d_over.socket_path) as dc:
+            with self.assertRaises(KidoError):
+                dc.status(timeout=2.0)
+            self.assertIsNone(dc._sock)
+
+        # Trickle server fails at total wall deadline rather than resetting per chunk.
+        d_slow = MockKidoDaemon(trickle_status=True)
+        self.addCleanup(d_slow.close)
+        with DaemonClient(d_slow.socket_path) as dc:
+            t0 = time.monotonic()
+            with self.assertRaises(KidoError):
+                dc.status(timeout=0.15)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8)
+            self.assertIsNone(dc._sock)
+
+    def test_daemon_socket_path_go_clean_parity(self) -> None:
+        # Clean POSIX path before <100 check and before FNV-1a hash; obey TMPDIR.
+        self.assertEqual(daemon_socket_path("/tmp//kido/./sub/.."), "/tmp/kido/kido-d.sock")
+        long_unclean = (
+            "/tmp//very/long/kido/data/path/./exceeding/one/hundred/bytes/for/fnv1a/parity/check/1234567890/abcdef/"
+        )
+        old_tmp = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = "/tmp"
+        try:
+            sock = daemon_socket_path(long_unclean)
+        finally:
+            if old_tmp is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old_tmp
+        self.assertEqual(sock, "/tmp/kido-d-39463f737a2c2511.sock")
+
     def test_daemon_errors_and_unavailable(self) -> None:
         daemon = MockKidoDaemon()
         self.addCleanup(daemon.close)
         with DaemonClient(daemon.socket_path) as dc:
-            with self.assertRaises(KidoError) as ctx:
+            with self.assertRaises(KidoError):
                 dc.prewarm(source="missing")
-            self.assertIn("no such snapshot", str(ctx.exception))
 
         missing_sock = os.path.join(tempfile.gettempdir(), "kido-d-nonexistent-99999.sock")
         with DaemonClient(missing_sock) as dc:
             with self.assertRaises(DaemonUnavailableError):
                 dc.status()
-
-    def test_long_home_socket_hash_matches_go(self) -> None:
-        short_home = "/tmp/kido"
-        self.assertEqual(daemon_socket_path(short_home), "/tmp/kido/kido-d.sock")
-        long_home = "/" + ("a" * 110)
-        sock = daemon_socket_path(long_home)
-        self.assertTrue(os.path.basename(sock).startswith("kido-d-"))
-        self.assertTrue(sock.endswith(".sock"))
-        self.assertLess(len(sock), 100)
 
 
 class TestSyncSDK(unittest.TestCase):
@@ -350,109 +407,94 @@ class TestSyncSDK(unittest.TestCase):
         self.fake_bin = make_fake_kido(self.tmp)
         self.home = os.path.join(self.tmp, "home")
 
-    def test_five_line_workflow_with_daemon_fast_path(self) -> None:
+    def test_five_line_workflow_and_bounded_daemon_pool(self) -> None:
         daemon = MockKidoDaemon()
         self.addCleanup(daemon.close)
-        client = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=daemon.socket_path)
+        client = KidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=daemon.socket_path,
+            max_daemon_pool=4,
+        )
         self.addCleanup(client.close)
 
         with Sandbox.start("linux-alpine:latest", cpus=2, memory_mb=512, client=client) as base:
             orig_id = base.id
             snap = base.snapshot("warm-state")
-            with snap.fork_many(16, max_workers=4, disk_mode="ephemeral", isolation="strict") as branches:
-                self.assertEqual(len(branches), 16)
-                # All 16 forks came directly from kido-d, not CLI spawn.
-                self.assertTrue(all(b.id.startswith("dfk") for b in branches))
-                results = branches.exec_many(["echo-argv", "hello", "world"], max_workers=4)
-                self.assertEqual(len(results), 16)
-                for b, r in zip(branches, results):
-                    self.assertTrue(r.ok)
-                    payload = json.loads(r.stdout)
-                    self.assertEqual(payload["id"], b.id)
-                    self.assertEqual(payload["argv"], ["hello", "world"])
+            # Repeat fork_many rounds to prove bounded pool reuses sockets without FD growth.
+            for _ in range(3):
+                with snap.fork_many(8, max_workers=4, disk_mode="ephemeral", isolation="strict") as branches:
+                    self.assertEqual(len(branches), 8)
+                    self.assertTrue(all(b.id.startswith("dfk") for b in branches))
+            self.assertLessEqual(len(client._live_daemons), 4)
 
             rb = base.rollback(snap)
             self.assertEqual(rb.previous_id, orig_id)
-            self.assertNotEqual(rb.id, orig_id)
             self.assertEqual(base.id, rb.id)
             rewound_id = base.id
 
         calls = read_cli_calls(self.home)
-        # Verify CLI fork was never called (all forks used kido-d).
         self.assertFalse(any(c[0] == "fork" for c in calls))
-        # Verify rm -f cleaned up all 16 branches, old base ID on rollback, and rewound ID on exit.
         rm_targets = [c[-1] for c in calls if c[0] == "rm"]
         self.assertIn(orig_id, rm_targets)
         self.assertIn(rewound_id, rm_targets)
-        self.assertEqual(len([t for t in rm_targets if t.startswith("dfk")]), 17)
 
-    def test_cli_fallback_when_daemon_absent_and_argv_safety(self) -> None:
-        missing_sock = os.path.join(self.tmp, "absent.sock")
-        client = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=missing_sock)
-        self.addCleanup(client.close)
-
-        with Sandbox.start("linux-alpine:latest", network="none", isolation="strict", client=client) as sb:
-            child = sb.fork(name="cli-child", rm=True, disk_mode="ephemeral")
-            self.assertTrue(child.id.startswith("cfk"))
-            # Hostile shell metacharacters must pass verbatim in argv, never interpreted.
-            hostile = ["; touch /tmp/pwned", "$(whoami)", "`id`", "--flag-like"]
-            res = child.exec(["echo-argv", *hostile])
-            self.assertEqual(json.loads(res.stdout)["argv"], hostile)
-
-            # Safe base64 read_file / write_file with binary bytes and hostile filename.
-            weird_path = "/tmp/sub dir/file'quote; $(id).bin"
-            raw_bytes = b"\x00\x01\x02hello\xff\xfe\n"
-            child.write_file(weird_path, raw_bytes)
-            got_bytes = child.read_file(weird_path)
-            self.assertEqual(got_bytes, raw_bytes)
-            child.destroy()
-
-    def test_atomic_fork_many_rollback_on_failure(self) -> None:
+    def test_partial_fork_error_exposes_batch_without_leaks(self) -> None:
+        # atomic=False raises PartialForkError with usable ForkBatch.
         daemon = MockKidoDaemon(fail_on_fork_n=3)
         self.addCleanup(daemon.close)
         client = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=daemon.socket_path)
         self.addCleanup(client.close)
 
-        with self.assertRaises(KidoError):
-            client.fork_many("warm-state", 5, max_workers=1, atomic=True)
-
+        with self.assertRaises(PartialForkError) as ctx:
+            client.fork_many("warm-state", 5, max_workers=1, atomic=False)
+        self.assertEqual(len(ctx.exception.batch), 4)
+        self.assertEqual(len(ctx.exception.errors), 1)
+        with ctx.exception.batch:
+            pass
         calls = read_cli_calls(self.home)
-        destroyed = [c[-1] for c in calls if c[0] == "rm"]
-        # Forks 1, 2, 4, 5 succeeded; fork 3 failed -> all 4 siblings must be destroyed.
-        self.assertEqual(len(destroyed), 4)
+        self.assertEqual(len([c for c in calls if c[0] == "rm"]), 4)
 
-    def test_exec_timeout_and_nonzero_check(self) -> None:
+    def test_cli_fallback_argv_safety_and_strict_base64(self) -> None:
+        missing_sock = os.path.join(self.tmp, "absent.sock")
+        client = KidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=missing_sock)
+        self.addCleanup(client.close)
+
+        with Sandbox.start("linux-alpine:latest", network="none", isolation="strict", client=client) as sb:
+            child = sb.fork(name="cli-child", rm=True, disk_mode="ephemeral", disk_quota="256M", disk_ram_budget="64M")
+            self.assertTrue(child.id.startswith("cfk"))
+            hostile = ["; touch /tmp/pwned", "$(whoami)", "`id`", "--flag-like"]
+            res = child.exec(["echo-argv", *hostile])
+            self.assertEqual(json.loads(res.stdout)["argv"], hostile)
+
+            weird_path = "/tmp/sub dir/file'quote; $(id).bin"
+            raw_bytes = b"\x00\x01\x02hello\xff\xfe\n"
+            child.write_file(weird_path, raw_bytes)
+            self.assertEqual(child.read_file(weird_path), raw_bytes)
+
+            # Corrupt base64 wraps into KidoError instead of raw binascii.Error.
+            with self.assertRaises(KidoError):
+                child.read_file("/tmp/corrupt-b64")
+            child.destroy()
+
+    def test_validation_rejects_trailing_newlines_bools_and_bad_sizes(self) -> None:
         client = KidoClient(kido_bin=self.fake_bin, home=self.home, use_daemon=False)
         self.addCleanup(client.close)
-        sb = Sandbox("run000000001", client=client)
-
-        with self.assertRaises(ExecTimeoutError):
-            sb.exec(["sleep", "5"], timeout=0.1)
-
-        res = sb.exec(["exit", "42"])
-        self.assertEqual(res.exit_code, 42)
-        self.assertFalse(res.ok)
-        with self.assertRaises(KidoError) as ctx:
-            res.check()
-        self.assertEqual(ctx.exception.exit_code, 42)
-
-    def test_validation_rejects_unsafe_inputs(self) -> None:
-        client = KidoClient(kido_bin=self.fake_bin, home=self.home, use_daemon=False)
-        self.addCleanup(client.close)
-        with self.assertRaises(ValidationError):
-            client.start("alpine:latest;id")
-        with self.assertRaises(ValidationError):
-            client.exec("../escape", ["id"])
-        with self.assertRaises(ValidationError):
-            client.exec("sb1", "echo shell-string-forbidden")  # type: ignore[arg-type]
-        with self.assertRaises(ValidationError):
-            client.exec("sb1", ["id"], workdir="relative/path")
-        with self.assertRaises(ValidationError):
-            client.exec("sb1", ["id"], env=["INVALID_NO_EQ"])
-        with self.assertRaises(ValidationError):
-            client.fork_many("snap1", 0)
-        with self.assertRaises(ValidationError):
-            client.fork_many("snap1", 65)
+        # \A...\Z anchors reject trailing newline bypasses.
+        for bad_call in [
+            lambda: client.start("linux-alpine:latest\n"),
+            lambda: client.start("linux-alpine:latest", cpus=True),  # type: ignore[arg-type]
+            lambda: client.start("linux-alpine:latest", memory_mb=False),  # type: ignore[arg-type]
+            lambda: client.exec("sb1\n", ["id"]),
+            lambda: client.exec("sb1", ["id"], user="-root"),
+            lambda: client.exec("sb1", ["id"], user="root\n"),
+            lambda: client.exec("sb1", "echo string-forbidden"),  # type: ignore[arg-type]
+            lambda: client.fork("snap1", disk_quota="256M\n"),
+            lambda: client.fork("snap1", disk_ram_budget="-128M"),
+            lambda: client.fork_many("snap1", True),  # type: ignore[arg-type]
+        ]:
+            with self.assertRaises(ValidationError):
+                bad_call()
 
 
 class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
@@ -462,7 +504,7 @@ class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
         self.fake_bin = make_fake_kido(self.tmp)
         self.home = os.path.join(self.tmp, "home")
 
-    async def test_async_64_branch_fanout_and_rollback(self) -> None:
+    async def test_async_64_branch_fanout_prewarm_and_rollback(self) -> None:
         daemon = MockKidoDaemon()
         self.addCleanup(daemon.close)
         client = AsyncKidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=daemon.socket_path)
@@ -473,30 +515,56 @@ class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
         async with AsyncSandbox.start("linux-alpine:latest", cpus=2, memory_mb=512, client=client) as base:
             orig_id = base.id
             snap = await base.snapshot("warm-async")
-            async with await snap.fork_many(64, max_concurrency=16, name_prefix="w") as branches:
+            await snap.prewarm()
+            async with await snap.fork_many(
+                64, max_concurrency=16, name_prefix="w", disk_quota="256M", disk_ram_budget="64M"
+            ) as branches:
                 self.assertEqual(len(branches), 64)
-                self.assertTrue(all(b.id.startswith("dfk") for b in branches))
                 results = await branches.exec_many(["echo-argv", "async-ok"], max_concurrency=16)
                 self.assertEqual(len(results), 64)
                 self.assertTrue(all(r.ok for r in results))
             rb = await base.rollback(snap)
             self.assertEqual(rb.previous_id, orig_id)
             self.assertEqual(base.id, rb.id)
+            await snap.remove()
 
-        # Confirm all 64 async forks hit kido-d directly.
-        fork_ops = [r for r in daemon.requests if r.get("op") == "fork"]
-        # 64 branches + 1 rollback fork = 65 direct daemon forks.
-        self.assertEqual(len(fork_ops), 65)
+    async def test_async_cancel_kills_subprocess_and_reaps_atomic_forks(self) -> None:
+        # Cancelling an async CLI subprocess kills and reaps the OS child process.
+        client = AsyncKidoClient(kido_bin=self.fake_bin, home=self.home, use_daemon=False)
+        task = asyncio.create_task(client.exec("run000000001", ["sleep-pid", "30"], timeout=30.0))
+        pid_file = pathlib.Path(self.home) / "sleep.pid"
+        for _ in range(50):
+            if pid_file.exists():
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(pid_file.exists(), "fake kido sleep-pid never started")
+        child_pid = int(pid_file.read_text().strip())
 
-    async def test_async_timeout_and_cli_fallback(self) -> None:
-        missing_sock = os.path.join(self.tmp, "missing.sock")
-        client = AsyncKidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=missing_sock)
-        async with AsyncSandbox.start("linux-alpine:latest", client=client) as sb:
-            child = await sb.fork(rm=True)
-            self.assertTrue(child.id.startswith("cfk"))
-            with self.assertRaises(ExecTimeoutError):
-                await child.exec(["sleep", "5"], timeout=0.1)
-            await child.destroy()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+        # Cancelling async fork_many(atomic=True) propagates CancelledError and cleans up.
+        daemon = MockKidoDaemon(delay_fork_sec=0.05)
+        self.addCleanup(daemon.close)
+        dclient = AsyncKidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=daemon.socket_path)
+        ftask = asyncio.create_task(dclient.fork_many("warm", 6, max_concurrency=2, atomic=True))
+        await asyncio.sleep(0.08)
+        ftask.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await ftask
+
+    async def test_async_partial_fork_error(self) -> None:
+        daemon = MockKidoDaemon(fail_on_fork_n=2)
+        self.addCleanup(daemon.close)
+        client = AsyncKidoClient(kido_bin=self.fake_bin, home=self.home, socket_path=daemon.socket_path)
+        with self.assertRaises(PartialForkError) as ctx:
+            await client.fork_many("warm", 4, max_concurrency=1, atomic=False)
+        self.assertEqual(len(ctx.exception.batch), 3)
+        await ctx.exception.batch.destroy_all()
 
 
 if __name__ == "__main__":

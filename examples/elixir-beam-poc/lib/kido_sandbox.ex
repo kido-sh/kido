@@ -14,6 +14,7 @@ defmodule KidoSandbox do
   alias KidoSandbox.{CLI, DaemonClient, Pool}
 
   @def_timeout_ms 5_000
+  @destroy_timeout_ms 5_000
   @def_max_out 1_048_576
   @def_network "none"
   @def_isolation "strict"
@@ -22,25 +23,17 @@ defmodule KidoSandbox do
   @def_ram_budget "64M"
   @def_stream_conc 16
 
+  # Per-call options allowed when executing under a Pool; security boundary fields
+  # (network, isolation, disk_mode, disk_quota, disk_ram_budget, snapshot, kido_bin)
+  # are locked by the Pool configuration and cannot be loosened per call.
+  @pool_caller_opts [:lang, :timeout_ms, :max_output_bytes, :env, :workdir, :user, :checkout_timeout_ms, :pool]
+
   @elixir_runner "Code.eval_string(Base.decode64!(hd(System.argv())))"
   @python_runner "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<sandbox>', 'exec'), {'__name__':'__main__'})"
 
   @doc """
   Evaluates untrusted Elixir or Python code inside an isolated ephemeral CoW
   Kido microVM forked from a warm snapshot, then destroys the microVM.
-
-  ## Options
-    * `:lang` - `:elixir` (default) or `:python`
-    * `:pool` - optional `KidoSandbox.Pool` server for semaphore, telemetry, and zombie reaping
-    * `:snapshot` - warm snapshot name (required if `:pool` is not passed)
-    * `:timeout_ms` - wall-clock execution timeout (default `5_000`)
-    * `:max_output_bytes` - max captured bytes per eval (default `1_048_576`)
-    * `:network` - `"none"` (default), `"default"`, or named network
-    * `:isolation` - `"strict"` (default) or `"standard"`
-    * `:disk_mode` - `"ephemeral"` (default), `"auto"`, or `"persistent"`
-    * `:disk_quota` - hard ephemeral write cap (default `"256M"`)
-    * `:disk_ram_budget` - soft ephemeral RAM ceiling (default `"64M"`)
-    * `:env` - list of `"KEY=VALUE"` strings or map of env vars
   """
   @spec eval_isolated(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def eval_isolated(code, opts \\ []) when is_binary(code) do
@@ -57,8 +50,6 @@ defmodule KidoSandbox do
   @doc """
   Concurrently fans out a list of untrusted code snippets across hardware-isolated
   Kido microVMs using `Task.async_stream/3`.
-
-  Each item can be a raw code string, `{lang, code}`, or `%{code: code, lang: lang}`.
   """
   @spec fork_eval_many([String.t() | {atom(), String.t()} | map()], keyword()) ::
           [{:ok, map()} | {:error, term()}]
@@ -93,11 +84,12 @@ defmodule KidoSandbox do
          :ok <- CLI.validate_ref(snapshot) do
       t0 = System.monotonic_time(:microsecond)
       fork_opts = Keyword.put_new(opts, :rm, false)
+      destroy_opts = destroy_opts_from(opts)
 
       with {:ok, new_id, transport} <- fork_vm(snapshot, fork_opts) do
         fork_us = System.monotonic_time(:microsecond) - t0
 
-        case CLI.destroy(sandbox_id, Keyword.put(opts, :force, true)) do
+        case CLI.destroy(sandbox_id, destroy_opts) do
           :ok ->
             {:ok,
              %{
@@ -109,7 +101,7 @@ defmodule KidoSandbox do
              }}
 
           {:error, reason} ->
-            _ = CLI.destroy(new_id, Keyword.put(opts, :force, true))
+            _ = CLI.destroy(new_id, destroy_opts)
             {:error, {:rollback_destroy_old_failed, reason}}
         end
       end
@@ -169,8 +161,13 @@ defmodule KidoSandbox do
 
     case Pool.checkout(pool, checkout_ms) do
       {:ok, lease_ref, cfg} ->
+        # Security policy fields come strictly from Pool config; caller opts only supply
+        # safe per-invocation execution parameters.
+        safe_caller_opts = Keyword.take(opts, @pool_caller_opts)
+
         merged =
-          [
+          safe_caller_opts
+          |> Keyword.merge(
             snapshot: cfg.snapshot,
             kido_home: cfg.kido_home,
             kido_bin: cfg.kido_bin,
@@ -180,9 +177,9 @@ defmodule KidoSandbox do
             isolation: cfg.isolation,
             disk_mode: cfg.disk_mode,
             disk_quota: cfg.disk_quota,
-            disk_ram_budget: cfg.disk_ram_budget
-          ]
-          |> Keyword.merge(opts)
+            disk_ram_budget: cfg.disk_ram_budget,
+            rm: true
+          )
           |> apply_defaults()
 
         {:ok, {pool, lease_ref}, merged}
@@ -205,64 +202,81 @@ defmodule KidoSandbox do
     |> Keyword.put_new(:rm, true)
   end
 
+  defp destroy_opts_from(opts) do
+    [
+      force: true,
+      kido_bin: Keyword.get(opts, :kido_bin),
+      kido_home: Keyword.get(opts, :kido_home),
+      timeout_ms: @destroy_timeout_ms
+    ]
+  end
+
   defp do_eval_leased(cmd_argv, lease, opts, t_total_start) do
     snapshot = Keyword.fetch!(opts, :snapshot)
-    t_fork_start = System.monotonic_time(:microsecond)
+    destroy_opts = destroy_opts_from(opts)
+    metrics_key = {:kido_metrics, make_ref()}
+    Process.put(metrics_key, %{fork_us: 0, exec_us: 0, status: :error})
 
-    case fork_vm(snapshot, opts) do
-      {:error, reason} ->
-        total_us = System.monotonic_time(:microsecond) - t_total_start
-        release_lease(lease, %{fork_us: total_us, exec_us: 0, total_us: total_us, status: :error})
-        {:error, reason}
+    try do
+      t_fork_start = System.monotonic_time(:microsecond)
 
-      {:ok, sandbox_id, transport} ->
-        fork_us = System.monotonic_time(:microsecond) - t_fork_start
-        maybe_register_vm(lease, sandbox_id)
+      case fork_vm(snapshot, opts) do
+        {:error, reason} ->
+          fork_us = System.monotonic_time(:microsecond) - t_fork_start
+          Process.put(metrics_key, %{fork_us: fork_us, exec_us: 0, status: :error})
+          {:error, reason}
 
-        t_exec_start = System.monotonic_time(:microsecond)
+        {:ok, sandbox_id, transport} ->
+          fork_us = System.monotonic_time(:microsecond) - t_fork_start
+          Process.put(metrics_key, %{fork_us: fork_us, exec_us: 0, transport: transport, status: :error})
 
-        {result, status} =
           try do
+            :ok = maybe_register_vm(lease, sandbox_id)
+            t_exec_start = System.monotonic_time(:microsecond)
+
             case CLI.exec(sandbox_id, cmd_argv, opts) do
               {:ok, exec_res} ->
                 exec_us = System.monotonic_time(:microsecond) - t_exec_start
                 total_us = System.monotonic_time(:microsecond) - t_total_start
 
-                payload = %{
-                  sandbox_id: sandbox_id,
-                  exit_code: exec_res.exit_code,
-                  output: exec_res.output,
-                  truncated: exec_res.truncated,
+                Process.put(metrics_key, %{
                   fork_us: fork_us,
                   exec_us: exec_us,
                   total_us: total_us,
-                  transport: transport
-                }
+                  transport: transport,
+                  status: :ok
+                })
 
-                {{:ok, payload}, :ok}
+                {:ok,
+                 %{
+                   sandbox_id: sandbox_id,
+                   exit_code: exec_res.exit_code,
+                   output: exec_res.output,
+                   truncated: exec_res.truncated,
+                   fork_us: fork_us,
+                   exec_us: exec_us,
+                   total_us: total_us,
+                   transport: transport
+                 }}
 
               {:error, :timeout} ->
-                {{:error, :timeout}, :timeout}
+                exec_us = System.monotonic_time(:microsecond) - t_exec_start
+                Process.put(metrics_key, %{fork_us: fork_us, exec_us: exec_us, transport: transport, status: :timeout})
+                {:error, :timeout}
 
               {:error, reason} ->
-                {{:error, reason}, :error}
+                exec_us = System.monotonic_time(:microsecond) - t_exec_start
+                Process.put(metrics_key, %{fork_us: fork_us, exec_us: exec_us, transport: transport, status: :error})
+                {:error, reason}
             end
           after
-            _ = CLI.destroy(sandbox_id, Keyword.merge(opts, force: true, timeout_ms: 5_000))
+            _ = CLI.destroy(sandbox_id, destroy_opts)
           end
-
-        exec_us = System.monotonic_time(:microsecond) - t_exec_start
-        total_us = System.monotonic_time(:microsecond) - t_total_start
-
-        release_lease(lease, %{
-          fork_us: fork_us,
-          exec_us: exec_us,
-          total_us: total_us,
-          transport: transport,
-          status: status
-        })
-
-        result
+      end
+    after
+      raw = Process.delete(metrics_key) || %{}
+      total_us = Map.get(raw, :total_us, System.monotonic_time(:microsecond) - t_total_start)
+      release_lease(lease, Map.put(raw, :total_us, total_us))
     end
   end
 

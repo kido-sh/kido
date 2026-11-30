@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 )
 
 const (
@@ -42,14 +43,6 @@ const (
 )
 
 var errFrameTooLarge = errors.New("request exceeds maximum frame size")
-
-// Request is an inbound JSON-RPC 2.0 message.
-type Request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
 
 // Response is an outbound JSON-RPC 2.0 message.
 type Response struct {
@@ -120,7 +113,7 @@ type ToolCallResult struct {
 var nullID = json.RawMessage("null")
 
 func newErrorResp(id json.RawMessage, code int, msg string) *Response {
-	if len(id) == 0 {
+	if len(bytes.TrimSpace(id)) == 0 {
 		id = nullID
 	}
 	return &Response{
@@ -134,7 +127,7 @@ func newErrorResp(id json.RawMessage, code int, msg string) *Response {
 }
 
 func newResultResp(id json.RawMessage, result any) *Response {
-	if len(id) == 0 {
+	if len(bytes.TrimSpace(id)) == 0 {
 		id = nullID
 	}
 	return &Response{
@@ -144,26 +137,23 @@ func newResultResp(id json.RawMessage, result any) *Response {
 	}
 }
 
-// validID reports whether raw is a valid JSON-RPC 2.0 id (string, number, or null).
-func validID(raw json.RawMessage) bool {
+// validRequestID reports whether raw is a valid MCP JSON-RPC 2.0 request id:
+// strictly a JSON string or integer number (never null, fractional, bool, array, or object).
+func validRequestID(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return true
+		return false
 	}
 	switch trimmed[0] {
 	case '"':
 		var s string
 		return json.Unmarshal(trimmed, &s) == nil
-	case 'n':
-		return bytes.Equal(trimmed, nullID)
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		var n json.Number
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if err := dec.Decode(&n); err != nil {
+		if bytes.ContainsAny(trimmed, ".eE") {
 			return false
 		}
-		return dec.Decode(&struct{}{}) == io.EOF
+		_, err := strconv.ParseInt(string(trimmed), 10, 64)
+		return err == nil
 	default:
 		return false
 	}
@@ -171,7 +161,8 @@ func validID(raw json.RawMessage) bool {
 
 // readBoundedLine reads one newline-delimited frame up to maxBytes.
 // When a line exceeds maxBytes, the remainder of that line is drained so
-// subsequent frames remain properly aligned, and errFrameTooLarge is returned.
+// subsequent frames remain properly aligned, returning errFrameTooLarge unless
+// a non-EOF I/O error interrupts draining.
 func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxLineBytes
@@ -192,6 +183,9 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 			continue
 		}
 		if oversized {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
 			return nil, errFrameTooLarge
 		}
 		return line, err

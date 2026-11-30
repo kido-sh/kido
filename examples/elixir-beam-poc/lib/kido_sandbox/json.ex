@@ -6,8 +6,15 @@ defmodule KidoSandbox.JSON do
   Zero-dependency RFC 8259 JSON encoder and decoder.
 
   Uses Elixir 1.18+ built-in `JSON` when available, falls back to `Jason` if
-  present in a host application, and otherwise uses a pure-Elixir stdlib codec.
+  present in a host application, and otherwise uses a hardened pure-Elixir
+  RFC 8259 codec with strict validation and bounded nesting depth.
   """
+
+  @max_depth 128
+  @number_re ~r/\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z/
+
+  defguardp is_hex(c)
+            when c in ?0..?9 or c in ?a..?f or c in ?A..?F
 
   @spec encode(term()) :: {:ok, binary()} | {:error, term()}
   def encode(term) do
@@ -37,6 +44,8 @@ defmodule KidoSandbox.JSON do
       true ->
         decode_fallback(bin)
     end
+  rescue
+    e -> {:error, e}
   end
 
   @doc false
@@ -48,7 +57,7 @@ defmodule KidoSandbox.JSON do
 
   @doc false
   def decode_fallback(bin) when is_binary(bin) do
-    case parse_value(skip_ws(bin)) do
+    case parse_value(skip_ws(bin), 0) do
       {:ok, val, rest} ->
         case skip_ws(rest) do
           "" -> {:ok, val}
@@ -58,6 +67,8 @@ defmodule KidoSandbox.JSON do
       {:error, reason} ->
         {:error, reason}
     end
+  rescue
+    e -> {:error, e}
   end
 
   defp do_encode(nil), do: "null"
@@ -85,9 +96,7 @@ defmodule KidoSandbox.JSON do
     ["{", inner, "}"]
   end
 
-  defp encode_string(bin) do
-    ["\"", escape_bytes(bin), "\""]
-  end
+  defp encode_string(bin), do: ["\"", escape_bytes(bin), "\""]
 
   defp escape_bytes(<<>>), do: []
   defp escape_bytes(<<?", rest::binary>>), do: [~S(\") | escape_bytes(rest)]
@@ -103,34 +112,47 @@ defmodule KidoSandbox.JSON do
     ["\\u", hex | escape_bytes(rest)]
   end
 
-  defp escape_bytes(<<c::utf8, rest::binary>>) do
-    [<<c::utf8>> | escape_bytes(rest)]
-  end
+  defp escape_bytes(<<c::utf8, rest::binary>>), do: [<<c::utf8>> | escape_bytes(rest)]
 
   defp skip_ws(<<c, rest::binary>>) when c in [?\s, ?\t, ?\n, ?\r], do: skip_ws(rest)
   defp skip_ws(rest), do: rest
 
-  defp parse_value(<<?{, rest::binary>>), do: parse_object(skip_ws(rest), %{})
-  defp parse_value(<<?[, rest::binary>>), do: parse_array(skip_ws(rest), [])
-  defp parse_value(<<?", rest::binary>>), do: parse_string(rest, [])
-  defp parse_value(<<"true", rest::binary>>), do: {:ok, true, rest}
-  defp parse_value(<<"false", rest::binary>>), do: {:ok, false, rest}
-  defp parse_value(<<"null", rest::binary>>), do: {:ok, nil, rest}
-  defp parse_value(<<c, _::binary>> = bin) when c == ?- or c in ?0..?9, do: parse_number(bin)
-  defp parse_value(_), do: {:error, :invalid_json}
+  defp parse_value(_bin, depth) when depth > @max_depth, do: {:error, :max_depth_exceeded}
+  defp parse_value(<<?{, rest::binary>>, depth), do: parse_object_start(skip_ws(rest), depth + 1)
+  defp parse_value(<<?[, rest::binary>>, depth), do: parse_array_start(skip_ws(rest), depth + 1)
+  defp parse_value(<<?", rest::binary>>, _depth), do: parse_string(rest, [])
+  defp parse_value(<<"true", rest::binary>>, _depth), do: {:ok, true, rest}
+  defp parse_value(<<"false", rest::binary>>, _depth), do: {:ok, false, rest}
+  defp parse_value(<<"null", rest::binary>>, _depth), do: {:ok, nil, rest}
 
-  defp parse_object(<<?}, rest::binary>>, acc), do: {:ok, acc, rest}
+  defp parse_value(<<c, _::binary>> = bin, _depth) when c == ?- or c in ?0..?9 do
+    parse_number(bin)
+  end
 
-  defp parse_object(<<?", rest::binary>>, acc) do
+  defp parse_value(_, _depth), do: {:error, :invalid_json}
+
+  defp parse_object_start(_bin, depth) when depth > @max_depth, do: {:error, :max_depth_exceeded}
+  defp parse_object_start(<<?}, rest::binary>>, _depth), do: {:ok, %{}, rest}
+  defp parse_object_start(bin, depth), do: parse_object_member(bin, %{}, depth)
+
+  defp parse_object_member(<<?", rest::binary>>, acc, depth) do
     with {:ok, key, after_key} <- parse_string(rest, []),
          <<?:, after_colon::binary>> <- skip_ws(after_key),
-         {:ok, val, after_val} <- parse_value(skip_ws(after_colon)) do
+         {:ok, val, after_val} <- parse_value(skip_ws(after_colon), depth) do
       next_acc = Map.put(acc, key, val)
 
       case skip_ws(after_val) do
-        <<?,, more::binary>> -> parse_object(skip_ws(more), next_acc)
-        <<?}, more::binary>> -> {:ok, next_acc, more}
-        _ -> {:error, :invalid_object}
+        <<?,, more::binary>> ->
+          case skip_ws(more) do
+            <<?}, _::binary>> -> {:error, :trailing_comma}
+            next_bin -> parse_object_member(next_bin, next_acc, depth)
+          end
+
+        <<?}, more::binary>> ->
+          {:ok, next_acc, more}
+
+        _ ->
+          {:error, :invalid_object}
       end
     else
       {:error, reason} -> {:error, reason}
@@ -138,19 +160,29 @@ defmodule KidoSandbox.JSON do
     end
   end
 
-  defp parse_object(_, _), do: {:error, :invalid_object}
+  defp parse_object_member(_, _acc, _depth), do: {:error, :invalid_object}
 
-  defp parse_array(<<?], rest::binary>>, acc), do: {:ok, Enum.reverse(acc), rest}
+  defp parse_array_start(_bin, depth) when depth > @max_depth, do: {:error, :max_depth_exceeded}
+  defp parse_array_start(<<?], rest::binary>>, _depth), do: {:ok, [], rest}
+  defp parse_array_start(bin, depth), do: parse_array_elem(bin, [], depth)
 
-  defp parse_array(bin, acc) do
-    case parse_value(bin) do
+  defp parse_array_elem(bin, acc, depth) do
+    case parse_value(bin, depth) do
       {:ok, val, after_val} ->
         next_acc = [val | acc]
 
         case skip_ws(after_val) do
-          <<?,, more::binary>> -> parse_array(skip_ws(more), next_acc)
-          <<?], more::binary>> -> {:ok, Enum.reverse(next_acc), more}
-          _ -> {:error, :invalid_array}
+          <<?,, more::binary>> ->
+            case skip_ws(more) do
+              <<?], _::binary>> -> {:error, :trailing_comma}
+              next_bin -> parse_array_elem(next_bin, next_acc, depth)
+            end
+
+          <<?], more::binary>> ->
+            {:ok, Enum.reverse(next_acc), more}
+
+          _ ->
+            {:error, :invalid_array}
         end
 
       {:error, reason} ->
@@ -185,29 +217,33 @@ defmodule KidoSandbox.JSON do
 
   defp parse_string(_, _), do: {:error, :unterminated_string}
 
-  defp parse_unicode_escape(<<h::binary-size(4), rest::binary>>, acc) do
-    case Integer.parse(h, 16) do
-      {cp, ""} when cp in 0xD800..0xDBFF ->
-        case rest do
-          <<"\\u", l::binary-size(4), tail::binary>> ->
-            case Integer.parse(l, 16) do
-              {low, ""} when low in 0xDC00..0xDFFF ->
-                combined = 0x10000 + Bitwise.bsl(cp - 0xD800, 10) + (low - 0xDC00)
-                parse_string(tail, [<<combined::utf8>> | acc])
+  defp parse_unicode_escape(<<a, b, c, d, rest::binary>>, acc)
+       when is_hex(a) and is_hex(b) and is_hex(c) and is_hex(d) do
+    cp = String.to_integer(<<a, b, c, d>>, 16)
 
-              _ ->
-                {:error, :invalid_surrogate}
+    cond do
+      cp in 0xD800..0xDBFF ->
+        case rest do
+          <<"\\u", la, lb, lc, ld, tail::binary>>
+          when is_hex(la) and is_hex(lb) and is_hex(lc) and is_hex(ld) ->
+            low = String.to_integer(<<la, lb, lc, ld>>, 16)
+
+            if low in 0xDC00..0xDFFF do
+              combined = 0x10000 + Bitwise.bsl(cp - 0xD800, 10) + (low - 0xDC00)
+              parse_string(tail, [<<combined::utf8>> | acc])
+            else
+              {:error, :invalid_surrogate}
             end
 
           _ ->
             {:error, :invalid_surrogate}
         end
 
-      {cp, ""} ->
-        parse_string(rest, [<<cp::utf8>> | acc])
+      cp in 0xDC00..0xDFFF ->
+        {:error, :invalid_surrogate}
 
-      _ ->
-        {:error, :invalid_unicode_escape}
+      true ->
+        parse_string(rest, [<<cp::utf8>> | acc])
     end
   end
 
@@ -216,21 +252,20 @@ defmodule KidoSandbox.JSON do
   defp parse_number(bin) do
     {num_str, rest} = take_number_chars(bin, [])
 
-    cond do
-      num_str == "" or num_str == "-" ->
-        {:error, :invalid_number}
-
-      String.contains?(num_str, [".", "e", "E"]) ->
+    if not Regex.match?(@number_re, num_str) do
+      {:error, :invalid_number}
+    else
+      if String.contains?(num_str, [".", "e", "E"]) do
         case Float.parse(num_str) do
           {f, ""} -> {:ok, f, rest}
           _ -> {:error, :invalid_number}
         end
-
-      true ->
+      else
         case Integer.parse(num_str) do
           {i, ""} -> {:ok, i, rest}
           _ -> {:error, :invalid_number}
         end
+      end
     end
   end
 

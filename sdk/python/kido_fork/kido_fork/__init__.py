@@ -6,7 +6,13 @@
 from .async_client import AsyncDaemonClient, AsyncForkBatch, AsyncKidoClient, AsyncSandbox, AsyncSnapshot
 from .client import ExecResult, ForkBatch, KidoClient, RollbackResult, Sandbox, Snapshot
 from .daemon import DaemonClient, DaemonStatus, ForkResult, daemon_socket_path, default_home
-from .errors import DaemonUnavailableError, ExecTimeoutError, KidoError, ValidationError
+from .errors import (
+    DaemonUnavailableError,
+    ExecTimeoutError,
+    KidoError,
+    PartialForkError,
+    ValidationError,
+)
 
 __all__ = [
     "AsyncDaemonClient",
@@ -23,6 +29,7 @@ __all__ = [
     "ForkResult",
     "KidoClient",
     "KidoError",
+    "PartialForkError",
     "RollbackResult",
     "Sandbox",
     "Snapshot",

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import dataclasses
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -18,17 +21,30 @@ import time
 from typing import Any, Iterator, Sequence, overload
 
 from .daemon import DaemonClient, ForkResult, daemon_socket_path, default_home
-from .errors import DaemonUnavailableError, ExecTimeoutError, KidoError, ValidationError
+from .errors import (
+    DaemonUnavailableError,
+    ExecTimeoutError,
+    KidoError,
+    PartialForkError,
+    ValidationError,
+)
 
-REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
-IMAGE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,254}$")
-ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-USER_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,63}(:[a-zA-Z0-9_.-]{1,63})?$")
+REF_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
+IMAGE_RE = re.compile(
+    r"\A[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?"
+    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?\Z"
+)
+ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+USER_RE = re.compile(r"\A[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62})?\Z")
+BYTE_SIZE_RE = re.compile(r"\A[0-9]+[kKmMgGtT]?\Z")
 
 VALID_DISK_MODES = frozenset({"auto", "ephemeral", "persistent"})
 VALID_ISOLATIONS = frozenset({"standard", "strict"})
 DEF_WORKERS = 8
 MAX_FORK_BATCH = 64
+MAX_DAEMON_POOL = 32
+CLEANUP_TIMEOUT_SEC = 15.0
 
 READ_FILE_PY = (
     "import base64,pathlib,sys;"
@@ -42,6 +58,10 @@ WRITE_FILE_PY = (
 )
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def validate_ref(label: str, value: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValidationError(f"{label} must be a non-empty string")
@@ -51,9 +71,9 @@ def validate_ref(label: str, value: str) -> str:
 
 
 def validate_image(image: str) -> str:
-    if not isinstance(image, str) or not image:
-        raise ValidationError("image must be a non-empty string")
-    if ".." in image or "//" in image or not IMAGE_RE.match(image):
+    if not isinstance(image, str) or not image or len(image) > 255:
+        raise ValidationError("image must be a non-empty string (<= 255 chars)")
+    if "@" in image or ".." in image or "//" in image or not IMAGE_RE.match(image):
         raise ValidationError(f"invalid image {image!r}")
     return image
 
@@ -61,6 +81,9 @@ def validate_image(image: str) -> str:
 def validate_guest_path(path: str) -> str:
     if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
         raise ValidationError(f"guest path must be an absolute path without NUL bytes: {path!r}")
+    for ch in path:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise ValidationError(f"guest path contains control character: {path!r}")
     return path
 
 
@@ -125,9 +148,26 @@ def validate_network(network: str | None) -> str | None:
 def validate_user(user: str | None) -> str | None:
     if user is None or user == "":
         return None
-    if not USER_RE.match(user):
+    if not isinstance(user, str) or ".." in user or not USER_RE.match(user):
         raise ValidationError(f"invalid user {user!r}")
     return user
+
+
+def validate_byte_size(label: str, size: str | None) -> str | None:
+    if size is None or size == "":
+        return None
+    if not isinstance(size, str) or not BYTE_SIZE_RE.match(size):
+        raise ValidationError(f"invalid {label} {size!r}: want digits with optional K/M/G/T suffix")
+    return size
+
+
+def decode_b64_strict(text: str) -> bytes:
+    """Decode strict ASCII base64, wrapping malformed payloads in KidoError."""
+    try:
+        raw = text.strip().encode("ascii")
+        return base64.b64decode(raw, validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise KidoError(f"invalid base64 payload from guest: {exc}") from exc
 
 
 @dataclasses.dataclass(frozen=True)
@@ -165,7 +205,7 @@ class RollbackResult:
 
 
 class KidoClient:
-    """Synchronous client combining direct kido-d socket RPC with kido CLI fallback."""
+    """Synchronous client combining a bounded kido-d socket pool with kido CLI fallback."""
 
     def __init__(
         self,
@@ -175,15 +215,17 @@ class KidoClient:
         socket_path: str | None = None,
         use_daemon: bool = True,
         default_timeout: float = 60.0,
+        max_daemon_pool: int = MAX_DAEMON_POOL,
     ) -> None:
         self.kido_bin = kido_bin or os.environ.get("KIDO_BIN") or shutil.which("kido") or "kido"
         self.home = home or default_home()
         self.socket_path = socket_path or daemon_socket_path(self.home)
         self.use_daemon = use_daemon
         self.default_timeout = default_timeout
-        self._tls = threading.local()
-        self._clients_lock = threading.Lock()
-        self._daemon_clients: list[DaemonClient] = []
+        self._pool_lock = threading.Lock()
+        self._closed = False
+        self._pool: queue.LifoQueue[DaemonClient] = queue.LifoQueue(maxsize=max(1, max_daemon_pool))
+        self._live_daemons: set[DaemonClient] = set()
 
     def __enter__(self) -> KidoClient:
         return self
@@ -192,20 +234,45 @@ class KidoClient:
         self.close()
 
     def close(self) -> None:
-        with self._clients_lock:
-            clients = list(self._daemon_clients)
-            self._daemon_clients.clear()
+        with self._pool_lock:
+            self._closed = True
+            clients = list(self._live_daemons)
+            self._live_daemons.clear()
+            while True:
+                try:
+                    self._pool.get_nowait()
+                except queue.Empty:
+                    break
         for dc in clients:
             dc.close()
 
-    def _daemon(self) -> DaemonClient:
-        dc: DaemonClient | None = getattr(self._tls, "daemon", None)
-        if dc is None:
-            dc = DaemonClient(self.socket_path)
-            self._tls.daemon = dc
-            with self._clients_lock:
-                self._daemon_clients.append(dc)
-        return dc
+    @contextmanager
+    def _borrow_daemon(self) -> Iterator[DaemonClient]:
+        dc: DaemonClient | None = None
+        with self._pool_lock:
+            if self._closed:
+                raise DaemonUnavailableError("client is closed")
+            try:
+                dc = self._pool.get_nowait()
+            except queue.Empty:
+                dc = DaemonClient(self.socket_path)
+                self._live_daemons.add(dc)
+        try:
+            yield dc
+        finally:
+            should_close = False
+            with self._pool_lock:
+                if self._closed:
+                    self._live_daemons.discard(dc)
+                    should_close = True
+                else:
+                    try:
+                        self._pool.put_nowait(dc)
+                    except queue.Full:
+                        self._live_daemons.discard(dc)
+                        should_close = True
+            if should_close:
+                dc.close()
 
     def _cli_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -275,10 +342,10 @@ class KidoClient:
         validate_network(network)
         validate_disk_mode(disk_mode)
         validate_isolation(isolation)
-        if cpus is not None and (cpus < 1 or cpus > 32):
-            raise ValidationError("cpus must be between 1 and 32")
-        if memory_mb is not None and (memory_mb < 256 or memory_mb > 65536):
-            raise ValidationError("memory_mb must be between 256 and 65536")
+        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1 or cpus > 32):
+            raise ValidationError("cpus must be an integer between 1 and 32")
+        if memory_mb is not None and (not _is_strict_int(memory_mb) or memory_mb < 256 or memory_mb > 65536):
+            raise ValidationError("memory_mb must be an integer between 256 and 65536")
 
         args: list[str] = ["run", "-d", "--entrypoint", ""]
         if name:
@@ -303,12 +370,8 @@ class KidoClient:
         sandbox_id = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ""
         if not sandbox_id:
             raise KidoError("kido run returned empty container ID")
-        return Sandbox(
-            id=sandbox_id,
-            name=name or sandbox_id,
-            image=image,
-            client=self,
-        )
+        validate_ref("sandbox_id", sandbox_id)
+        return Sandbox(id=sandbox_id, name=name or sandbox_id, image=image, client=self)
 
     def exec(
         self,
@@ -398,23 +461,27 @@ class KidoClient:
             validate_ref("name", name)
         validate_network(network)
         validate_disk_mode(disk_mode)
+        validate_byte_size("disk_ram_budget", disk_ram_budget)
+        validate_byte_size("disk_quota", disk_quota)
         validate_isolation(isolation)
 
         if self.use_daemon:
             try:
-                fres: ForkResult = self._daemon().fork(
-                    source,
-                    name=name,
-                    network=network,
-                    rm=rm,
-                    disk_mode=disk_mode,
-                    disk_ram_budget=disk_ram_budget,
-                    disk_quota=disk_quota,
-                    hugepages=hugepages,
-                    isolation=isolation,
-                    headless=headless,
-                    timeout=self.default_timeout if timeout is None else timeout,
-                )
+                with self._borrow_daemon() as dc:
+                    fres: ForkResult = dc.fork(
+                        source,
+                        name=name,
+                        network=network,
+                        rm=rm,
+                        disk_mode=disk_mode,
+                        disk_ram_budget=disk_ram_budget,
+                        disk_quota=disk_quota,
+                        hugepages=hugepages,
+                        isolation=isolation,
+                        headless=headless,
+                        timeout=self.default_timeout if timeout is None else timeout,
+                    )
+                validate_ref("sandbox_id", fres.id)
                 return Sandbox(
                     id=fres.id,
                     name=fres.name or name or fres.id,
@@ -449,6 +516,7 @@ class KidoClient:
         sandbox_id = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ""
         if not sandbox_id:
             raise KidoError("kido fork returned empty container ID")
+        validate_ref("sandbox_id", sandbox_id)
         return Sandbox(
             id=sandbox_id,
             name=name or sandbox_id,
@@ -476,16 +544,25 @@ class KidoClient:
     ) -> ForkBatch:
         """Concurrently fork count isolated sandboxes from source."""
         validate_ref("source", source)
-        if not isinstance(count, int) or count < 1 or count > MAX_FORK_BATCH:
+        if not _is_strict_int(count) or count < 1 or count > MAX_FORK_BATCH:
             raise ValidationError(f"count must be an integer between 1 and {MAX_FORK_BATCH}")
         if name_prefix is not None:
             validate_ref("name_prefix", name_prefix)
             validate_ref("name_prefix", f"{name_prefix}-{count}")
+        validate_network(network)
+        validate_disk_mode(disk_mode)
+        validate_byte_size("disk_ram_budget", disk_ram_budget)
+        validate_byte_size("disk_quota", disk_quota)
+        validate_isolation(isolation)
         workers = max(1, min(max_workers, count))
+
+        created_lock = threading.Lock()
+        created_by_idx: list[Sandbox | None] = [None] * count
+        errors: list[BaseException] = []
 
         def _one(idx: int) -> Sandbox:
             child_name = f"{name_prefix}-{idx + 1}" if name_prefix else None
-            return self.fork(
+            sb = self.fork(
                 source,
                 name=child_name,
                 network=network,
@@ -498,27 +575,43 @@ class KidoClient:
                 headless=headless,
                 timeout=timeout,
             )
+            with created_lock:
+                created_by_idx[idx] = sb
+            return sb
 
-        sandboxes: list[Sandbox | None] = [None] * count
-        errors: list[Exception] = []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(i, pool.submit(_one, i)) for i in range(count)]
-            for i, fut in futs:
+        def _cleanup_created() -> None:
+            with created_lock:
+                to_clean = [s for s in created_by_idx if s is not None]
+            for sb in to_clean:
                 try:
-                    sandboxes[i] = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(exc)
+                    sb.destroy(force=True, timeout=CLEANUP_TIMEOUT_SEC)
+                except KidoError:
+                    pass
 
-        created = [s for s in sandboxes if s is not None]
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_one, i) for i in range(count)]
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(exc)
+        except BaseException:
+            if atomic:
+                _cleanup_created()
+            raise
+
+        created = [s for s in created_by_idx if s is not None]
         if errors:
             if atomic:
-                for sb in created:
-                    try:
-                        sb.destroy(force=True)
-                    except KidoError:
-                        pass
-            raise KidoError(
-                f"fork_many failed ({len(errors)}/{count} failed): {errors[0]}"
+                _cleanup_created()
+                raise KidoError(
+                    f"fork_many failed ({len(errors)}/{count} failed): {errors[0]}"
+                ) from errors[0]
+            raise PartialForkError(
+                f"fork_many partially failed ({len(errors)}/{count} failed): {errors[0]}",
+                batch=ForkBatch(created, client=self),
+                errors=errors,
             ) from errors[0]
 
         return ForkBatch(created, client=self)
@@ -578,10 +671,10 @@ class KidoClient:
             timeout=timeout,
         )
         try:
-            self.destroy(sandbox_id, force=True, timeout=timeout)
-        except Exception:
+            self.destroy(sandbox_id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
+        except BaseException:
             try:
-                self.destroy(replacement.id, force=True, timeout=timeout)
+                self.destroy(replacement.id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
             except KidoError:
                 pass
             raise
@@ -604,11 +697,12 @@ class KidoClient:
         self._run_cli(args, timeout=timeout)
 
     def prewarm(self, snapshot: Snapshot | str) -> None:
-        """Pre-warm kido-d slots for a snapshot (best-effort when daemon is running)."""
+        """Pre-warm kido-d slots for a snapshot."""
         snap_name = snapshot.name if isinstance(snapshot, Snapshot) else snapshot
         validate_ref("snapshot", snap_name)
         if self.use_daemon:
-            self._daemon().prewarm(source=snap_name)
+            with self._borrow_daemon() as dc:
+                dc.prewarm(source=snap_name)
 
 
 _DEFAULT_CLIENT_LOCK = threading.Lock()
@@ -678,7 +772,7 @@ class Sandbox:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if not self._destroyed:
             try:
-                self.destroy(force=True)
+                self.destroy(force=True, timeout=CLEANUP_TIMEOUT_SEC)
             except KidoError:
                 pass
 
@@ -705,10 +799,10 @@ class Sandbox:
         )
 
     def read_file(self, path: str, *, timeout: float | None = None) -> bytes:
-        """Read a guest file safely via base64 over exec (no shell)."""
+        """Read a guest file safely via strict base64 over exec (no shell)."""
         validate_guest_path(path)
         res = self.exec(["python3", "-c", READ_FILE_PY, path], timeout=timeout, check=True)
-        return base64.b64decode(res.stdout.encode("ascii"))
+        return decode_b64_strict(res.stdout)
 
     def write_file(self, path: str, data: bytes | str, *, timeout: float | None = None) -> None:
         """Write a guest file safely via base64 stdin over exec (no shell)."""
@@ -738,6 +832,9 @@ class Sandbox:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         timeout: float | None = None,
@@ -748,6 +845,9 @@ class Sandbox:
             network=network,
             rm=rm,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
             headless=headless,
             timeout=timeout,
@@ -762,6 +862,9 @@ class Sandbox:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         atomic: bool = True,
@@ -775,6 +878,9 @@ class Sandbox:
             network=network,
             rm=rm,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
             headless=headless,
             atomic=atomic,
@@ -952,7 +1058,7 @@ class ForkBatch(Sequence[Sandbox]):
             return
         workers = max(1, min(max_workers, len(alive)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(s.destroy, force=force) for s in alive]
+            futs = [pool.submit(s.destroy, force=force, timeout=CLEANUP_TIMEOUT_SEC) for s in alive]
             for f in futs:
                 try:
                     f.result()

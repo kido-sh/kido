@@ -15,12 +15,16 @@ import time
 from typing import Any, Generator, Iterator, Sequence, overload
 
 from .client import (
+    CLEANUP_TIMEOUT_SEC,
     MAX_FORK_BATCH,
     READ_FILE_PY,
     WRITE_FILE_PY,
     ExecResult,
     RollbackResult,
+    _is_strict_int,
+    decode_b64_strict,
     validate_argv,
+    validate_byte_size,
     validate_disk_mode,
     validate_env,
     validate_guest_path,
@@ -41,9 +45,30 @@ from .daemon import (
     daemon_socket_path,
     default_home,
 )
-from .errors import DaemonUnavailableError, ExecTimeoutError, KidoError, ValidationError
+from .errors import (
+    DaemonUnavailableError,
+    ExecTimeoutError,
+    KidoError,
+    PartialForkError,
+    ValidationError,
+)
 
 DEF_ASYNC_CONC = 16
+
+
+async def _kill_and_wait(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.shield(proc.wait())
+    except BaseException:
+        try:
+            await proc.wait()
+        except BaseException:
+            pass
 
 
 class AsyncDaemonClient:
@@ -60,10 +85,11 @@ class AsyncDaemonClient:
         self.connect_timeout = connect_timeout
 
     async def _rpc(self, req: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(self.socket_path, limit=MAX_RPC_BYTES),
-                timeout=self.connect_timeout,
+                timeout=min(self.connect_timeout, timeout),
             )
         except (OSError, asyncio.TimeoutError) as exc:
             raise DaemonUnavailableError(
@@ -73,8 +99,10 @@ class AsyncDaemonClient:
         try:
             payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
             writer.write(payload)
-            await asyncio.wait_for(writer.drain(), timeout=timeout)
-            raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            rem = max(0.001, deadline - time.monotonic())
+            await asyncio.wait_for(writer.drain(), timeout=rem)
+            rem = max(0.001, deadline - time.monotonic())
+            raw = await asyncio.wait_for(reader.readline(), timeout=rem)
         except asyncio.TimeoutError as exc:
             raise KidoError(f"kido-d RPC timed out after {timeout}s") from exc
         except (OSError, ValueError) as exc:
@@ -216,15 +244,14 @@ class AsyncKidoClient:
                 timeout=eff_timeout,
             )
         except asyncio.TimeoutError as exc:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+            await _kill_and_wait(proc)
             raise ExecTimeoutError(
                 f"kido {args[0]} timed out after {eff_timeout}s",
                 timeout=eff_timeout,
             ) from exc
+        except BaseException:
+            await _kill_and_wait(proc)
+            raise
 
         dur_ms = (time.monotonic() - t0) * 1000.0
         code = proc.returncode if proc.returncode is not None else 125
@@ -255,10 +282,10 @@ class AsyncKidoClient:
         validate_network(network)
         validate_disk_mode(disk_mode)
         validate_isolation(isolation)
-        if cpus is not None and (cpus < 1 or cpus > 32):
-            raise ValidationError("cpus must be between 1 and 32")
-        if memory_mb is not None and (memory_mb < 256 or memory_mb > 65536):
-            raise ValidationError("memory_mb must be between 256 and 65536")
+        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1 or cpus > 32):
+            raise ValidationError("cpus must be an integer between 1 and 32")
+        if memory_mb is not None and (not _is_strict_int(memory_mb) or memory_mb < 256 or memory_mb > 65536):
+            raise ValidationError("memory_mb must be an integer between 256 and 65536")
 
         args: list[str] = ["run", "-d", "--entrypoint", ""]
         if name:
@@ -283,6 +310,7 @@ class AsyncKidoClient:
         sandbox_id = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ""
         if not sandbox_id:
             raise KidoError("kido run returned empty container ID")
+        validate_ref("sandbox_id", sandbox_id)
         return AsyncSandbox(id=sandbox_id, name=name or sandbox_id, image=image, client=self)
 
     async def exec(
@@ -346,6 +374,16 @@ class AsyncKidoClient:
         await self._run_cli(args, timeout=timeout)
         return AsyncSnapshot(name=snap_name, source_id=sandbox_id, client=self)
 
+    async def remove_snapshot(self, name: str, *, timeout: float | None = None) -> None:
+        validate_ref("snapshot", name)
+        await self._run_cli(["snapshot", "rm", "--", name], timeout=timeout)
+
+    async def prewarm(self, snapshot: AsyncSnapshot | str) -> None:
+        snap_name = snapshot.name if isinstance(snapshot, AsyncSnapshot) else snapshot
+        validate_ref("snapshot", snap_name)
+        if self.use_daemon:
+            await self.daemon.prewarm(source=snap_name)
+
     async def fork(
         self,
         source: str,
@@ -366,6 +404,8 @@ class AsyncKidoClient:
             validate_ref("name", name)
         validate_network(network)
         validate_disk_mode(disk_mode)
+        validate_byte_size("disk_ram_budget", disk_ram_budget)
+        validate_byte_size("disk_quota", disk_quota)
         validate_isolation(isolation)
 
         if self.use_daemon:
@@ -383,6 +423,7 @@ class AsyncKidoClient:
                     headless=headless,
                     timeout=self.default_timeout if timeout is None else timeout,
                 )
+                validate_ref("sandbox_id", fres.id)
                 return AsyncSandbox(
                     id=fres.id,
                     name=fres.name or name or fres.id,
@@ -417,6 +458,7 @@ class AsyncKidoClient:
         sandbox_id = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ""
         if not sandbox_id:
             raise KidoError("kido fork returned empty container ID")
+        validate_ref("sandbox_id", sandbox_id)
         return AsyncSandbox(
             id=sandbox_id,
             name=name or sandbox_id,
@@ -434,17 +476,25 @@ class AsyncKidoClient:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         atomic: bool = True,
         timeout: float | None = None,
     ) -> AsyncForkBatch:
         validate_ref("source", source)
-        if not isinstance(count, int) or count < 1 or count > MAX_FORK_BATCH:
+        if not _is_strict_int(count) or count < 1 or count > MAX_FORK_BATCH:
             raise ValidationError(f"count must be an integer between 1 and {MAX_FORK_BATCH}")
         if name_prefix is not None:
             validate_ref("name_prefix", name_prefix)
             validate_ref("name_prefix", f"{name_prefix}-{count}")
+        validate_network(network)
+        validate_disk_mode(disk_mode)
+        validate_byte_size("disk_ram_budget", disk_ram_budget)
+        validate_byte_size("disk_quota", disk_quota)
+        validate_isolation(isolation)
         sem = asyncio.Semaphore(max(1, min(max_concurrency, count)))
 
         async def _one(idx: int) -> AsyncSandbox:
@@ -456,25 +506,54 @@ class AsyncKidoClient:
                     network=network,
                     rm=rm,
                     disk_mode=disk_mode,
+                    disk_ram_budget=disk_ram_budget,
+                    disk_quota=disk_quota,
+                    hugepages=hugepages,
                     isolation=isolation,
                     headless=headless,
                     timeout=timeout,
                 )
 
-        raw = await asyncio.gather(*(_one(i) for i in range(count)), return_exceptions=True)
-        created: list[AsyncSandbox] = []
-        errors: list[BaseException] = []
-        for item in raw:
-            if isinstance(item, BaseException):
-                errors.append(item)
-            else:
-                created.append(item)
+        tasks = [asyncio.create_task(_one(i)) for i in range(count)]
+
+        async def _destroy_all(sandboxes: list[AsyncSandbox]) -> None:
+            if not sandboxes:
+                return
+            await asyncio.gather(
+                *(s.destroy(force=True, timeout=CLEANUP_TIMEOUT_SEC) for s in sandboxes),
+                return_exceptions=True,
+            )
+
+        try:
+            raw = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            settled = await asyncio.gather(*tasks, return_exceptions=True)
+            created = [item for item in settled if isinstance(item, AsyncSandbox)]
+            if atomic and created:
+                await asyncio.shield(_destroy_all(created))
+            raise
+
+        created = [item for item in raw if isinstance(item, AsyncSandbox)]
+        errors = [item for item in raw if isinstance(item, BaseException)]
+        cancelled = next((e for e in errors if isinstance(e, asyncio.CancelledError)), None)
+        if cancelled is not None:
+            if atomic and created:
+                await asyncio.shield(_destroy_all(created))
+            raise cancelled
 
         if errors:
-            if atomic and created:
-                await asyncio.gather(*(s.destroy(force=True) for s in created), return_exceptions=True)
-            raise KidoError(
-                f"fork_many failed ({len(errors)}/{count} failed): {errors[0]}"
+            if atomic:
+                await _destroy_all(created)
+                raise KidoError(
+                    f"fork_many failed ({len(errors)}/{count} failed): {errors[0]}"
+                ) from errors[0]
+            raise PartialForkError(
+                f"fork_many partially failed ({len(errors)}/{count} failed): {errors[0]}",
+                batch=AsyncForkBatch(created, client=self),
+                errors=errors,
             ) from errors[0]
 
         return AsyncForkBatch(created, client=self)
@@ -531,10 +610,12 @@ class AsyncKidoClient:
             timeout=timeout,
         )
         try:
-            await self.destroy(sandbox_id, force=True, timeout=timeout)
-        except Exception:
+            await self.destroy(sandbox_id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
+        except BaseException:
             try:
-                await self.destroy(replacement.id, force=True, timeout=timeout)
+                await asyncio.shield(
+                    self.destroy(replacement.id, force=True, timeout=CLEANUP_TIMEOUT_SEC)
+                )
             except KidoError:
                 pass
             raise
@@ -579,7 +660,7 @@ class _AsyncSandboxStarter:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._sandbox is not None and not self._sandbox._destroyed:
             try:
-                await self._sandbox.destroy(force=True)
+                await self._sandbox.destroy(force=True, timeout=CLEANUP_TIMEOUT_SEC)
             except KidoError:
                 pass
 
@@ -640,7 +721,7 @@ class AsyncSandbox:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if not self._destroyed:
             try:
-                await self.destroy(force=True)
+                await self.destroy(force=True, timeout=CLEANUP_TIMEOUT_SEC)
             except KidoError:
                 pass
 
@@ -669,7 +750,7 @@ class AsyncSandbox:
     async def read_file(self, path: str, *, timeout: float | None = None) -> bytes:
         validate_guest_path(path)
         res = await self.exec(["python3", "-c", READ_FILE_PY, path], timeout=timeout, check=True)
-        return base64.b64decode(res.stdout.encode("ascii"))
+        return decode_b64_strict(res.stdout)
 
     async def write_file(
         self, path: str, data: bytes | str, *, timeout: float | None = None
@@ -699,6 +780,9 @@ class AsyncSandbox:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         timeout: float | None = None,
@@ -709,6 +793,9 @@ class AsyncSandbox:
             network=network,
             rm=rm,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
             headless=headless,
             timeout=timeout,
@@ -723,6 +810,9 @@ class AsyncSandbox:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         atomic: bool = True,
@@ -736,6 +826,9 @@ class AsyncSandbox:
             network=network,
             rm=rm,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
             headless=headless,
             atomic=atomic,
@@ -790,6 +883,9 @@ class AsyncSnapshot:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         timeout: float | None = None,
@@ -800,6 +896,9 @@ class AsyncSnapshot:
             network=network,
             rm=rm,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
             headless=headless,
             timeout=timeout,
@@ -814,6 +913,9 @@ class AsyncSnapshot:
         network: str | None = None,
         rm: bool = True,
         disk_mode: str | None = None,
+        disk_ram_budget: str | None = None,
+        disk_quota: str | None = None,
+        hugepages: bool = False,
         isolation: str | None = None,
         headless: bool = False,
         atomic: bool = True,
@@ -827,11 +929,20 @@ class AsyncSnapshot:
             network=network,
             rm=rm,
             disk_mode=disk_mode,
+            disk_ram_budget=disk_ram_budget,
+            disk_quota=disk_quota,
+            hugepages=hugepages,
             isolation=isolation,
             headless=headless,
             atomic=atomic,
             timeout=timeout,
         )
+
+    async def prewarm(self) -> None:
+        await self.client.prewarm(self.name)
+
+    async def remove(self, *, timeout: float | None = None) -> None:
+        await self.client.remove_snapshot(self.name, timeout=timeout)
 
 
 class AsyncForkBatch(Sequence[AsyncSandbox]):
@@ -907,7 +1018,7 @@ class AsyncForkBatch(Sequence[AsyncSandbox]):
         async def _one(sb: AsyncSandbox) -> None:
             async with sem:
                 try:
-                    await sb.destroy(force=force)
+                    await sb.destroy(force=force, timeout=CLEANUP_TIMEOUT_SEC)
                 except KidoError:
                     pass
 

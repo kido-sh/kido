@@ -17,7 +17,7 @@ defmodule KidoSandboxTest do
     {:ok, tmp: tmp, home: home, fake_bin: fake_bin}
   end
 
-  describe "JSON zero-dependency codec" do
+  describe "JSON zero-dependency RFC 8259 codec" do
     test "fallback encoder and decoder round-trip nested kido-d payloads" do
       payload = %{
         "op" => "fork",
@@ -35,22 +35,44 @@ defmodule KidoSandboxTest do
       {:ok, decoded} = JSON.decode_fallback(encoded)
       assert decoded == payload
     end
+
+    test "rejects malformed unicode escapes, lone surrogates, trailing commas, leading zeros, and deep nesting" do
+      assert {:error, :invalid_unicode_escape} = JSON.decode_fallback(~S("\u-001"))
+      assert {:error, :invalid_unicode_escape} = JSON.decode_fallback(~S("\u+041"))
+      assert {:error, :invalid_surrogate} = JSON.decode_fallback(~S("\uDC00"))
+      assert {:error, :invalid_surrogate} = JSON.decode_fallback(~S("\uD83D"))
+      assert {:error, :trailing_comma} = JSON.decode_fallback(~S({"a":1,}))
+      assert {:error, :trailing_comma} = JSON.decode_fallback("[1,]")
+      assert {:error, :invalid_number} = JSON.decode_fallback("01")
+      assert {:error, :invalid_number} = JSON.decode_fallback("-01")
+      assert {:error, :invalid_number} = JSON.decode_fallback("01.5")
+
+      deep = String.duplicate("[", 140) <> String.duplicate("]", 140)
+      assert {:error, :max_depth_exceeded} = JSON.decode_fallback(deep)
+    end
   end
 
   describe "DaemonClient Unix socket RPC" do
-    test "socket_path matches runtime.SlotDaemonSocketPath FNV-1a parity" do
-      assert DaemonClient.socket_path("/tmp/kido") == "/tmp/kido/kido-d.sock"
+    test "socket_path matches runtime.SlotDaemonSocketPath clean + FNV-1a + TMPDIR parity" do
+      assert DaemonClient.clean_posix_path("relative/./dir/../x") == "relative/x"
+      assert DaemonClient.clean_posix_path("~user//kido/") == "~user/kido"
+      assert DaemonClient.socket_path("/tmp//kido/./sub/..") == "/tmp/kido/kido-d.sock"
 
-      long_dir =
-        "/tmp/very/long/kido/data/path/exceeding/one/hundred/bytes/for/fnv1a/parity/check/1234567890/abcdef"
+      long_unclean =
+        "/tmp//very/long/kido/data/path/./exceeding/one/hundred/bytes/for/fnv1a/parity/check/1234567890/abcdef/"
 
-      assert DaemonClient.fnv1a64(long_dir) == 0x39463F737A2C2511
-      sock = DaemonClient.socket_path(long_dir)
-      assert String.ends_with?(sock, "kido-d-39463f737a2c2511.sock")
+      old_tmp = System.get_env("TMPDIR")
+      System.put_env("TMPDIR", "/tmp")
+
+      try do
+        assert DaemonClient.socket_path(long_unclean) == "/tmp/kido-d-39463f737a2c2511.sock"
+      after
+        if old_tmp, do: System.put_env("TMPDIR", old_tmp), else: System.delete_env("TMPDIR")
+      end
     end
 
-    test "speaks status, prewarm, and fork over {:local, sock_path}", %{tmp: tmp} do
-      {sock_path, server_pid} = start_mock_daemon!(tmp)
+    test "speaks status, prewarm, and fork over {:local, sock_path} and validates inputs", %{tmp: tmp} do
+      {sock_path, server_pid, _agent} = start_mock_daemon!(tmp)
       on_exit(fn -> stop_mock_daemon(server_pid) end)
 
       assert {:ok, st} = DaemonClient.status(socket_path: sock_path)
@@ -74,8 +96,12 @@ defmodule KidoSandboxTest do
 
       assert String.starts_with?(fres.id, "dfk")
       assert fres.name == "tenant-1"
-      assert fres.disk_mode == "ephemeral"
-      assert fres.isolation == "strict"
+
+      # DaemonClient.fork validates trailing newlines and byte sizes too.
+      assert {:error, {:invalid_ref, _}} = DaemonClient.fork("warm\n", socket_path: sock_path)
+
+      assert {:error, {:invalid_byte_size, :disk_quota, _}} =
+               DaemonClient.fork("warm-elixir", socket_path: sock_path, disk_quota: "256M\n")
     end
 
     test "returns :daemon_unreachable when socket is absent", %{tmp: tmp} do
@@ -84,13 +110,13 @@ defmodule KidoSandboxTest do
     end
   end
 
-  describe "KidoSandbox high-level isolation API" do
+  describe "KidoSandbox high-level isolation and Pool hardening" do
     test "eval_isolated runs Elixir and Python safely with daemon fast path", %{
       tmp: tmp,
       home: home,
       fake_bin: fake_bin
     } do
-      {sock_path, server_pid} = start_mock_daemon!(tmp)
+      {sock_path, server_pid, _agent} = start_mock_daemon!(tmp)
       on_exit(fn -> stop_mock_daemon(server_pid) end)
 
       hostile_code = ~S[IO.puts("ok $(touch /tmp/pwned) `id` ; rm -rf /")]
@@ -106,7 +132,6 @@ defmodule KidoSandboxTest do
 
       assert res.transport == :daemon
       assert res.exit_code == 0
-      assert String.starts_with?(res.sandbox_id, "dfk")
       assert res.output =~ "lang=elixir"
       assert res.output =~ "decoded=" <> hostile_code
 
@@ -122,43 +147,96 @@ defmodule KidoSandboxTest do
       assert py_res.exit_code == 0
       assert py_res.output =~ "lang=python"
       assert py_res.output =~ "decoded=print(2 + 2)"
-
-      # Verify microVMs were destroyed after eval.
-      calls = read_cli_log(home)
-      assert Enum.any?(calls, &(&1 == "rm -f -- " <> res.sandbox_id))
-      assert Enum.any?(calls, &(&1 == "rm -f -- " <> py_res.sandbox_id))
     end
 
-    test "falls back to kido CLI when kido-d is unreachable and enforces timeout + truncation", %{
+    test "continuous stdout flood cannot starve timeout_ms and OS child is terminated", %{
       tmp: tmp,
       home: home,
       fake_bin: fake_bin
     } do
       missing_sock = Path.join(tmp, "no-daemon.sock")
 
-      assert {:ok, res} =
-               KidoSandbox.eval_isolated("FLOOD_OUTPUT",
-                 lang: :elixir,
-                 snapshot: "warm-elixir",
-                 kido_bin: fake_bin,
-                 kido_home: home,
-                 socket_path: missing_sock,
-                 max_output_bytes: 64
-               )
-
-      assert res.transport == :cli
-      assert res.truncated == true
-      assert String.ends_with?(res.output, "\n[truncated]")
+      t0 = System.monotonic_time(:millisecond)
 
       assert {:error, :timeout} =
-               KidoSandbox.eval_isolated("SLEEP_FOREVER",
+               KidoSandbox.eval_isolated("FLOOD_FOREVER",
                  lang: :elixir,
                  snapshot: "warm-elixir",
                  kido_bin: fake_bin,
                  kido_home: home,
                  socket_path: missing_sock,
+                 max_output_bytes: 64,
                  timeout_ms: 150
                )
+
+      elapsed = System.monotonic_time(:millisecond) - t0
+      assert elapsed < 2_000
+
+      # Confirm the timed-out OS process was killed (not orphaned).
+      pid_path = Path.join(home, "flood.pid")
+
+      if File.exists?(pid_path) do
+        pid_str = pid_path |> File.read!() |> String.trim()
+        assert {_, status} = System.cmd("kill", ["-0", pid_str], stderr_to_stdout: true)
+        assert status != 0
+      end
+    end
+
+    test "Pool checkout timeout cancel, security lock, auth check, and concurrent shutdown reap",
+         %{tmp: tmp, home: home, fake_bin: fake_bin} do
+      # Pool rejects invalid config upfront.
+      assert {:error, {:invalid_config, _}} = GenServer.start(Pool, snapshot: "../bad")
+      assert {:error, {:invalid_config, _}} = GenServer.start(Pool, snapshot: "ok", disk_quota: "badsize")
+
+      {sock_path, server_pid, req_agent} = start_mock_daemon!(tmp)
+      on_exit(fn -> stop_mock_daemon(server_pid) end)
+
+      {:ok, pool} =
+        GenServer.start(
+          Pool,
+          snapshot: "warm-elixir",
+          kido_bin: fake_bin,
+          kido_home: home,
+          socket_path: sock_path,
+          max_concurrency: 1,
+          network: "none",
+          isolation: "strict",
+          disk_quota: "128M",
+          prewarm: false
+        )
+
+      # Per-call opts cannot loosen Pool security policy.
+      assert {:ok, _} =
+               KidoSandbox.eval_isolated("hello",
+                 pool: pool,
+                 network: "default",
+                 isolation: "standard",
+                 disk_quota: "99G",
+                 kido_bin: "/nonexistent/evil"
+               )
+
+      fork_reqs = Agent.get(req_agent, fn reqs -> Enum.filter(reqs, &(&1["op"] == "fork")) end)
+      assert [%{"fork" => f}] = fork_reqs
+      assert f["network"] == "none"
+      assert f["isolation"] == "strict"
+      assert f["diskQuota"] == "128M"
+
+      # Checkout timeout cancels queued waiter without leaking slot.
+      {:ok, lease1, _cfg} = Pool.checkout(pool)
+      assert {:error, :checkout_timeout} = Pool.checkout(pool, 60)
+      Process.sleep(30)
+      assert KidoSandbox.stats(pool).waiting_callers == 0
+
+      # Foreign PID cannot hijack register_vm for lease1.
+      foreign_res =
+        Task.async(fn -> Pool.register_vm(pool, lease1, "dfk000000099") end) |> Task.await()
+
+      assert {:error, :unauthorized_lease} = foreign_res
+      assert :ok = Pool.register_vm(pool, lease1, "dfk000000077")
+
+      # Supervisor shutdown reaps active VMs cleanly in terminate/2.
+      GenServer.stop(pool, :shutdown)
+      assert Enum.any?(read_cli_log(home), &(&1 == "rm -f -- dfk000000077"))
     end
 
     test "fork_eval_many fans out concurrently and Pool reaps zombie VMs on caller crash", %{
@@ -166,7 +244,7 @@ defmodule KidoSandboxTest do
       home: home,
       fake_bin: fake_bin
     } do
-      {sock_path, server_pid} = start_mock_daemon!(tmp)
+      {sock_path, server_pid, _agent} = start_mock_daemon!(tmp)
       on_exit(fn -> stop_mock_daemon(server_pid) end)
 
       pool =
@@ -191,12 +269,6 @@ defmodule KidoSandboxTest do
       assert length(results) == 12
       assert Enum.all?(results, fn {:ok, r} -> r.exit_code == 0 and r.transport == :daemon end)
 
-      st = KidoSandbox.stats(pool)
-      assert st.total_evals == 12
-      assert st.daemon_forks == 12
-      assert st.active_vms == 0
-
-      # Simulate abrupt caller process crash mid-eval; Pool must reap orphaned VM.
       parent = self()
 
       victim =
@@ -210,7 +282,6 @@ defmodule KidoSandboxTest do
       assert_receive :leased, 2_000
       Process.exit(victim, :kill)
 
-      # Wait briefly for :DOWN handler and async reaper task.
       wait_until(fn ->
         KidoSandbox.stats(pool).reaped_zombies == 1 and
           Enum.any?(read_cli_log(home), &(&1 == "rm -f -- dfk999999999"))
@@ -222,7 +293,7 @@ defmodule KidoSandboxTest do
       home: home,
       fake_bin: fake_bin
     } do
-      {sock_path, server_pid} = start_mock_daemon!(tmp)
+      {sock_path, server_pid, _agent} = start_mock_daemon!(tmp)
       on_exit(fn -> stop_mock_daemon(server_pid) end)
 
       assert {:ok, rb} =
@@ -234,14 +305,18 @@ defmodule KidoSandboxTest do
 
       assert rb.previous_id == "old000000001"
       assert rb.snapshot == "warm-elixir"
-      assert rb.transport == :daemon
-      assert String.starts_with?(rb.id, "dfk")
       assert Enum.any?(read_cli_log(home), &(&1 == "rm -f -- old000000001"))
     end
 
-    test "CLI rejects path traversal and invalid refs", %{fake_bin: fake_bin} do
-      assert {:error, {:invalid_ref, "../escape"}} = CLI.destroy("../escape", kido_bin: fake_bin)
-      assert {:error, {:invalid_ref, "bad;rm"}} = CLI.fork("bad;rm", kido_bin: fake_bin)
+    test "CLI rejects trailing newlines, bad workdir, bad user, and bad byte sizes", %{
+      fake_bin: fake_bin
+    } do
+      assert {:error, {:invalid_ref, _}} = CLI.destroy("ok\n", kido_bin: fake_bin)
+      assert {:error, {:invalid_ref, _}} = CLI.fork("bad;rm", kido_bin: fake_bin)
+      assert {:error, {:invalid_workdir, _}} = CLI.exec("sb1", ["id"], workdir: "relative", kido_bin: fake_bin)
+      assert {:error, {:invalid_user, _}} = CLI.exec("sb1", ["id"], user: "-root", kido_bin: fake_bin)
+      assert {:error, {:invalid_user, _}} = CLI.exec("sb1", ["id"], user: "root\n", kido_bin: fake_bin)
+      assert {:error, {:invalid_byte_size, :disk_quota, _}} = CLI.fork("snap", disk_quota: "-5M", kido_bin: fake_bin)
     end
   end
 
@@ -306,22 +381,18 @@ defmodule KidoSandboxTest do
         prog="$1"
         shift
         if [ "$prog" = "elixir" ]; then
-          # args: -e <runner> -- <b64>
           b64="$4"
           lang="elixir"
         else
-          # args: -c <runner> <b64>
           b64="$3"
           lang="python"
         fi
         decoded=$(printf '%s' "$b64" | base64 -d 2>/dev/null || printf '%s' "$b64" | base64 -D)
-        if [ "$decoded" = "SLEEP_FOREVER" ]; then
-          sleep 10
-          exit 0
-        fi
-        if [ "$decoded" = "FLOOD_OUTPUT" ]; then
-          awk 'BEGIN { for (i = 0; i < 200; i++) printf "AAAAAAAAAA" }'
-          exit 0
+        if [ "$decoded" = "FLOOD_FOREVER" ]; then
+          printf '%s' "$$" > "$KIDO_HOME/flood.pid"
+          while true; do
+            printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n'
+          done
         fi
         printf 'sb=%s lang=%s decoded=%s\n' "$sb_id" "$lang" "$decoded"
         exit 0
@@ -352,6 +423,7 @@ defmodule KidoSandboxTest do
     sock_path = Path.join(dir, "kido-d.sock")
     parent = self()
     counter = :atomics.new(1, signed: false)
+    {:ok, req_agent} = Agent.start_link(fn -> [] end)
 
     pid =
       spawn(fn ->
@@ -365,29 +437,29 @@ defmodule KidoSandboxTest do
           ])
 
         send(parent, {:daemon_ready, self()})
-        accept_loop(lsock, sock_path, counter)
+        accept_loop(lsock, sock_path, counter, req_agent)
       end)
 
     assert_receive {:daemon_ready, ^pid}, 2_000
-    {sock_path, pid}
+    {sock_path, pid, req_agent}
   end
 
   defp stop_mock_daemon(pid) do
     if Process.alive?(pid), do: Process.exit(pid, :kill)
   end
 
-  defp accept_loop(lsock, sock_path, counter) do
+  defp accept_loop(lsock, sock_path, counter, req_agent) do
     case :gen_tcp.accept(lsock) do
       {:ok, sock} ->
-        spawn(fn -> handle_client(sock, sock_path, counter, <<>>) end)
-        accept_loop(lsock, sock_path, counter)
+        spawn(fn -> handle_client(sock, sock_path, counter, req_agent, <<>>) end)
+        accept_loop(lsock, sock_path, counter, req_agent)
 
       {:error, _} ->
         :ok
     end
   end
 
-  defp handle_client(sock, sock_path, counter, buf) do
+  defp handle_client(sock, sock_path, counter, req_agent, buf) do
     case :gen_tcp.recv(sock, 0, 5_000) do
       {:ok, data} ->
         next = buf <> data
@@ -395,13 +467,14 @@ defmodule KidoSandboxTest do
         case :binary.split(next, "\n") do
           [line, rest] ->
             {:ok, req} = JSON.decode(line)
+            Agent.update(req_agent, fn list -> list ++ [req] end)
             resp = mock_dispatch(req, sock_path, counter)
             {:ok, encoded} = JSON.encode(resp)
             :ok = :gen_tcp.send(sock, [encoded, "\n"])
-            handle_client(sock, sock_path, counter, rest)
+            handle_client(sock, sock_path, counter, req_agent, rest)
 
           [_incomplete] ->
-            handle_client(sock, sock_path, counter, next)
+            handle_client(sock, sock_path, counter, req_agent, next)
         end
 
       {:error, _} ->

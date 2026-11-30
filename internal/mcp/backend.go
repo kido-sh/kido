@@ -120,7 +120,8 @@ type Backend interface {
 	Fork(ctx context.Context, req ForkReq) (*SandboxInfo, error)
 	Rollback(ctx context.Context, req RollbackReq) (*RollbackRes, error)
 	List(ctx context.Context, all bool) ([]SandboxInfo, []SnapshotInfo, error)
-	Destroy(ctx context.Context, id string, force bool) error
+	Destroy(ctx context.Context, id string, force bool) (string, error)
+	ResolveImage(ctx context.Context, source string) (string, error)
 	Close() error
 }
 
@@ -200,7 +201,13 @@ func (b *RuntimeBackend) Create(ctx context.Context, req CreateReq) (*SandboxInf
 	}
 	ctr, err := b.rt.Create(ctx, opts)
 	if err != nil {
+		if ctr != nil {
+			_ = b.rt.Remove(context.Background(), ctr.ID, true)
+		}
 		return nil, err
+	}
+	if ctr == nil {
+		return nil, errors.New("runtime created nil container")
 	}
 	_ = b.rt.Update(ctr.ID, func(i *runtime.Info) {
 		i.Detached = true
@@ -301,10 +308,9 @@ func (b *RuntimeBackend) Fork(ctx context.Context, req ForkReq) (*SandboxInfo, e
 		Isolation:  req.Isolation,
 		Headless:   req.Headless,
 	}
-	// Fast path: direct kido-d Unix socket FORK RPC when daemon is listening.
 	if res, derr := runtime.TryDirectDaemonFork(ctx, b.home, req.Source, opts); derr == nil {
-		durMS := res.ForkDurationNs / int64(time.Millisecond)
-		if durMS == 0 {
+		durMS := time.Duration(res.ForkDurationNs).Milliseconds()
+		if durMS <= 0 {
 			durMS = time.Since(start).Milliseconds()
 		}
 		return &SandboxInfo{
@@ -323,6 +329,9 @@ func (b *RuntimeBackend) Fork(ctx context.Context, req ForkReq) (*SandboxInfo, e
 	ctr, err := b.rt.Fork(ctx, req.Source, opts)
 	if err != nil {
 		return nil, err
+	}
+	if ctr == nil {
+		return nil, errors.New("runtime forked nil container")
 	}
 	info := &SandboxInfo{
 		ID:         ctr.ID,
@@ -345,7 +354,6 @@ func (b *RuntimeBackend) Fork(ctx context.Context, req ForkReq) (*SandboxInfo, e
 
 // Rollback rewinds an existing sandbox to a named snapshot by forking a fresh VM
 // first, and only stopping/removing the old sandbox after the replacement is live.
-// Designed to delegate to rt.Rollback once added, while working cleanly today.
 func (b *RuntimeBackend) Rollback(ctx context.Context, req RollbackReq) (*RollbackRes, error) {
 	start := time.Now()
 	oldInfo, err := b.rt.Get(req.ID)
@@ -364,7 +372,6 @@ func (b *RuntimeBackend) Rollback(ctx context.Context, req RollbackReq) (*Rollba
 		isolation = oldInfo.Isolation
 	}
 
-	// 1. Fork fresh VM from snapshot first so old sandbox stays intact on failure.
 	forked, err := b.Fork(ctx, ForkReq{
 		Source:    req.Snapshot,
 		RM:        oldInfo.AutoRemove,
@@ -375,14 +382,11 @@ func (b *RuntimeBackend) Rollback(ctx context.Context, req RollbackReq) (*Rollba
 		return nil, fmt.Errorf("rollback fork from %s: %w", req.Snapshot, err)
 	}
 
-	// 2. Only after replacement is up, destroy the old container.
 	if err := b.rt.Remove(ctx, oldInfo.ID, true); err != nil {
-		// Roll back the replacement if old container could not be removed.
 		_ = b.rt.Remove(context.Background(), forked.ID, true)
 		return nil, fmt.Errorf("rollback remove old sandbox %s: %w", oldInfo.ID, err)
 	}
 
-	// 3. Preserve logical container name when possible.
 	finalName := forked.Name
 	if oldInfo.Name != "" && oldInfo.Name != oldInfo.ID && oldInfo.Name != forked.Name {
 		if rerr := b.rt.Rename(forked.ID, oldInfo.Name); rerr == nil {
@@ -432,13 +436,31 @@ func (b *RuntimeBackend) List(ctx context.Context, all bool) ([]SandboxInfo, []S
 	return sandboxes, snapInfos, nil
 }
 
-func (b *RuntimeBackend) Destroy(ctx context.Context, id string, force bool) error {
+func (b *RuntimeBackend) Destroy(ctx context.Context, id string, force bool) (string, error) {
+	canonicalID := id
+	if info, err := b.rt.Get(id); err == nil {
+		canonicalID = info.ID
+	}
 	if !force {
 		stopCtx, cancel := context.WithTimeout(ctx, StopWaitSec*time.Second)
-		_ = b.rt.Stop(stopCtx, id, StopWaitSec*time.Second)
+		_ = b.rt.Stop(stopCtx, canonicalID, StopWaitSec*time.Second)
 		cancel()
 	}
-	return b.rt.Remove(ctx, id, force)
+	if err := b.rt.Remove(ctx, canonicalID, force); err != nil {
+		return "", err
+	}
+	return canonicalID, nil
+}
+
+// ResolveImage looks up the base image of a snapshot or container for allowlist enforcement.
+func (b *RuntimeBackend) ResolveImage(ctx context.Context, source string) (string, error) {
+	if snap, err := b.rt.GetSnapshot(source); err == nil {
+		return snap.Image, nil
+	}
+	if info, err := b.rt.Get(source); err == nil {
+		return info.Image, nil
+	}
+	return "", fmt.Errorf("no such snapshot or sandbox: %s", source)
 }
 
 func (b *RuntimeBackend) Close() error { return nil }
