@@ -4,13 +4,20 @@ import (
 	"fmt"
 	"os"
 	goruntime "runtime"
+
+	"github.com/kido-sh/kido/internal/engine"
 )
 
 const (
 	backendQEMU = "qemu"
 	backendVZ   = "vz"
+	backendHVF  = "hvf"
 	backendKVM  = "kvm"
 )
+
+func isRustVMMBackend(b string) bool {
+	return b == backendKVM || b == backendHVF
+}
 
 func BackendFromEnv() (string, error) {
 	return backendFromEnv(goruntime.GOOS, os.Getenv("KIDO_BACKEND"), linuxKVMAvailable())
@@ -31,9 +38,14 @@ func backendFromEnv(goos, b string, linuxKVM bool) (string, error) {
 			return "", fmt.Errorf("KIDO_BACKEND=%s requires macOS (Virtualization.framework is not available on %s); use %s", backendVZ, goos, backendQEMU)
 		}
 		return backendVZ, nil
+	case backendHVF:
+		if goos != "darwin" {
+			return "", fmt.Errorf("KIDO_BACKEND=%s requires macOS on Apple Silicon (Hypervisor.framework is not available on %s); use %s or %s", backendHVF, goos, backendKVM, backendQEMU)
+		}
+		return backendHVF, nil
 	case backendKVM:
 		if goos != "linux" {
-			return "", fmt.Errorf("KIDO_BACKEND=%s requires Linux (/dev/kvm is not available on %s); use %s or %s", backendKVM, goos, backendVZ, backendQEMU)
+			return "", fmt.Errorf("KIDO_BACKEND=%s requires Linux (/dev/kvm is not available on %s); use %s, %s, or %s", backendKVM, goos, backendHVF, backendVZ, backendQEMU)
 		}
 		return backendKVM, nil
 	case backendQEMU:
@@ -45,6 +57,23 @@ func backendFromEnv(goos, b string, linuxKVM bool) (string, error) {
 		if goos != "darwin" {
 			return "", fmt.Errorf("KIDO_BACKEND=%q: must be %s on %s", b, backendQEMU, goos)
 		}
-		return "", fmt.Errorf("KIDO_BACKEND=%q: must be %s or %s", b, backendVZ, backendQEMU)
+		return "", fmt.Errorf("KIDO_BACKEND=%q: must be %s, %s, or %s", b, backendVZ, backendHVF, backendQEMU)
 	}
+}
+
+// resolveContainerBackend picks the effective backend for a newly created container.
+// On macOS arm64 with no explicit KIDO_BACKEND, Linux guests without --gpu/--display/custom
+// vmnet networks auto-select native Hypervisor.framework (hvf) when kido-vmm-hvf is present.
+func (r *Runtime) resolveContainerBackend(imgOS string, opts engine.CreateOptions) string {
+	netName := opts.Network
+	if netName == "default" || netName == "bridge" {
+		netName = ""
+	}
+	if goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64" &&
+		!r.BackendExplicit && r.Backend == backendVZ &&
+		!opts.GPU && !opts.Display && (netName == "" || netName == NetworkNone) &&
+		IsLinuxGuest(imgOS) && (r.vmmPath != "" || HVFVMMPath() != "") {
+		return backendHVF
+	}
+	return r.Backend
 }

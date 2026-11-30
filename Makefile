@@ -45,8 +45,12 @@ SIGN_ID_PREFIX ?= sh.kido.
 export DEVELOPER_ID SIGN_IDENTITY SIGN_ID_PREFIX
 
 ifeq ($(TARGET_OS),darwin)
-BINARIES      := kido kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-agent $(OUT)/kido-vmm
+BINARIES      := kido kido-d kido-agent kido-vmm
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
+ifeq ($(TARGET_ARCH),arm64)
+BINARIES      += kido-vmm-hvf
+BUILD_TARGETS += $(OUT)/kido-vmm-hvf
+endif
 SIGN_DEP      := sign
 KIDO_ENV      := GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
@@ -136,6 +140,12 @@ $(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m v
 	@mkdir -p $(OUT)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 \
 	  -framework AppKit -framework CoreServices -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
+
+# Native Hypervisor.framework MAP_PRIVATE CoW microVM helper; `make sign` gives it com.apple.security.hypervisor.
+$(OUT)/kido-vmm-hvf: $(VMM_LINUX_SOURCES)
+	@mkdir -p $(OUT)
+	cd vmm-linux && $(CARGO) build --release --locked
+	cp vmm-linux/target/release/kido-vmm $@
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
@@ -234,6 +244,10 @@ dist: $(SIGN_DEP)
 ifeq ($(HAVE_VMM),yes)
 	install -m 0755 $(OUT)/kido-vmm $(DIST_ROOT)/libexec/kido/kido-vmm
 endif
+ifeq ($(TARGET_OS),darwin)
+	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
+	@if [ -f "$(OUT)/kido-vmm-hvf" ]; then install -m 0755 "$(OUT)/kido-vmm-hvf" "$(DIST_ROOT)/libexec/kido/kido-vmm-hvf"; fi
+endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
 	@if [ "$(REQUIRE_VK_WORKER)" = "1" ] && [ ! -f "$(OUT)/kido-vk-worker" ]; then \
@@ -274,6 +288,11 @@ install: $(SIGN_DEP)
 ifeq ($(HAVE_VMM),yes)
 	install -m 0755 $(OUT)/kido-vmm $(LIBEXECDIR)/kido-vmm
 endif
+ifeq ($(TARGET_OS),darwin)
+	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
+	@if [ -f "$(OUT)/kido-vmm-hvf" ]; then echo "install -m 0755 $(OUT)/kido-vmm-hvf $(LIBEXECDIR)/kido-vmm-hvf"; \
+	  install -m 0755 "$(OUT)/kido-vmm-hvf" "$(LIBEXECDIR)/kido-vmm-hvf"; fi
+endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
 	@for h in kido-vk-worker kido-probe; do \
@@ -285,7 +304,7 @@ endif
 	install -m 0644 LICENSE $(DOCDIR)/LICENSE
 
 uninstall:
-	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
+	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vmm-hvf $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
 	-rmdir $(LIBEXECDIR) $(DOCDIR) 2>/dev/null
 
 ifeq ($(TARGET_OS),darwin)

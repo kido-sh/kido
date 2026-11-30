@@ -49,6 +49,9 @@ func ctrBackendPath(rt *runtime.Runtime) string {
 	if rt.Backend == "kvm" {
 		return runtime.VMMPath()
 	}
+	if rt.Backend == "hvf" {
+		return runtime.HVFVMMPath()
+	}
 	return ""
 }
 

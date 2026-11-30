@@ -33,7 +33,7 @@ func processAlive(pid int, start int64) bool {
 		return false
 	}
 	comm, _, _ := strings.Cut(string(kp.Proc.P_comm[:]), "\x00")
-	if comm == "" || !strings.HasPrefix("qemu-system-aarch64", comm) && comm != vmmComm {
+	if comm == "" || (!strings.HasPrefix("qemu-system-aarch64", comm) && comm != vmmComm && comm != vmmHVFComm) {
 		return false
 	}
 	if start != 0 && kp.Proc.P_starttime.Sec*1_000_000+int64(kp.Proc.P_starttime.Usec) != start {

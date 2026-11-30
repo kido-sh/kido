@@ -489,8 +489,11 @@ func diskUsage(root string) int64 {
 
 // BackendVersion is the version line of the VM monitor that runs containers.
 func (r *Runtime) BackendVersion(ctx context.Context) (string, error) {
-	if r.Backend == backendKVM {
+	if isRustVMMBackend(r.Backend) {
 		vmm := VMMPath()
+		if r.Backend == backendHVF {
+			vmm = HVFVMMPath()
+		}
 		if vmm == "" {
 			return "", nil
 		}

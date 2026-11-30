@@ -42,8 +42,10 @@ type Runtime struct {
 	QEMUImg string
 	// QEMUErr is why setup.FindQEMU found no usable QEMU; QEMU work returns it.
 	QEMUErr error
-	// Backend ($KIDO_BACKEND, qemu or vz) runs the containers this Runtime creates.
+	// Backend ($KIDO_BACKEND, qemu, vz, hvf, or kvm) runs the containers this Runtime creates.
 	Backend string
+	// BackendExplicit records whether KIDO_BACKEND was explicitly set in the environment.
+	BackendExplicit bool
 
 	// Optional in-process hooks set by SlotPoolDaemon for zero-hop direct FORK RPCs.
 	slotClaimer func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error)
@@ -85,7 +87,7 @@ func New(home string) (*Runtime, error) {
 		return nil, err
 	}
 	q, qerr := setup.FindQEMU(abs)
-	return &Runtime{Home: abs, QEMU: q.Path, QEMUImg: q.Img, QEMUErr: qerr, Backend: backend}, nil
+	return &Runtime{Home: abs, QEMU: q.Path, QEMUImg: q.Img, QEMUErr: qerr, Backend: backend, BackendExplicit: os.Getenv("KIDO_BACKEND") != ""}, nil
 }
 
 // Process is the container's main process, run by `kido run`.

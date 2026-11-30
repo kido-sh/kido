@@ -283,9 +283,9 @@ func run(ctx context.Context, cfg config) error {
 	fmt.Printf("fork_bench: host=%s/%s snapshot=%s backend=%s cpus=%d mem=%dMiB disk=%s\n",
 		stdruntime.GOOS, stdruntime.GOARCH, snap.Name, snap.Backend, snap.CPUs, snap.MemoryMB, snap.DiskFormat)
 
-	// Start or connect to kido-d when needed (daemon modes or Linux audit).
+	// Start or connect to kido-d when needed (daemon modes or Rust VMM audit).
 	needDaemon := !cfg.auditOnly && (slices.Contains(cfg.modes, "daemon-cli") || slices.Contains(cfg.modes, "daemon-direct"))
-	if cfg.runAudit && snap.Backend == "kvm" {
+	if cfg.runAudit && isSlotPoolBackend(snap.Backend) {
 		needDaemon = true
 	}
 
@@ -332,7 +332,7 @@ func run(ctx context.Context, cfg config) error {
 		if _, err := client.PrewarmSnapshot(ctx, snap.Name); err != nil {
 			fmt.Fprintf(os.Stderr, "fork_bench: note: prewarm returned %v\n", err)
 		}
-		if cfg.waitWarm && snap.Backend == "kvm" {
+		if cfg.waitWarm && isSlotPoolBackend(snap.Backend) {
 			waitForWarmSlot(ctx, client, snap.CPUs, 5*time.Second)
 		}
 	}
@@ -522,7 +522,7 @@ func benchMode(ctx context.Context, rt *runtime.Runtime, client *runtime.DaemonC
 		if ctx.Err() != nil {
 			return modeResult{}, ctx.Err()
 		}
-		if (mode == "daemon-cli" || mode == "daemon-direct") && cfg.waitWarm && snap.Backend == "kvm" {
+		if (mode == "daemon-cli" || mode == "daemon-direct") && cfg.waitWarm && isSlotPoolBackend(snap.Backend) {
 			waitForWarmSlot(ctx, client, snap.CPUs, 2*time.Second)
 		}
 
@@ -806,13 +806,17 @@ func evalCheck2Credentials(results []forkAuditData, snapHostSeed, snapAgentPub [
 	}
 }
 
+func isSlotPoolBackend(b string) bool {
+	return b == "kvm" || b == "hvf"
+}
+
 func evalCheck3MACAndClock(results []forkAuditData, backend string) auditCheck {
 	macs := make(map[string]bool)
 	for i, r := range results {
 		if r.err != nil {
 			return auditCheck{ID: 3, Name: "Distinct MACs, monotonic timer, UTC wall clock", Passed: false, Details: fmt.Sprintf("fork %d failed: %v", i, r.err)}
 		}
-		if backend == "kvm" {
+		if isSlotPoolBackend(backend) {
 			if r.mac == "" || macs[r.mac] {
 				return auditCheck{ID: 3, Name: "Distinct MACs, monotonic timer, UTC wall clock", Passed: false, Details: fmt.Sprintf("duplicate or empty MAC %q on fork %d", r.mac, i)}
 			}
@@ -870,8 +874,8 @@ func runCheck4DiskIsolation(ctx context.Context, rt *runtime.Runtime, client *ru
 
 func runCheck5StrictQuota(ctx context.Context, rt *runtime.Runtime, client *runtime.DaemonClient, snap *runtime.Snapshot) auditCheck {
 	const name = "Strict isolation + disk-quota ENOSPC enforcement"
-	if snap.Backend != "kvm" {
-		return auditCheck{ID: 5, Name: name, Passed: true, Details: fmt.Sprintf("skipped on %s backend (Linux KVM seccomp/Landlock/MemCowDisk quota check)", snap.Backend)}
+	if !isSlotPoolBackend(snap.Backend) {
+		return auditCheck{ID: 5, Name: name, Passed: true, Details: fmt.Sprintf("skipped on %s backend (Rust VMM MemCowDisk quota check)", snap.Backend)}
 	}
 	id, err := forkForAudit(ctx, rt, client, snap.Name, runtime.ForkOptions{
 		AutoRemove:    true,

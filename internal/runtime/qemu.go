@@ -64,7 +64,8 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.Name != "" && !ValidName(opts.Name) {
 		return nil, fmt.Errorf("invalid container name %q: must match %s", opts.Name, nameRE)
 	}
-	cpus, err := resolveQEMUCPUs(opts.CPUs, r.Backend)
+	backend := r.resolveContainerBackend(img.OS, opts)
+	cpus, err := resolveQEMUCPUs(opts.CPUs, backend)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +118,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 			return nil, err
 		}
 		if opts.Display {
-			if r.Backend != backendVZ {
+			if backend != backendVZ {
 				return nil, errors.New("--display is currently supported only on macOS with the vz backend (Linux display support is planned for Stage G3)")
 			}
 			if prof.Mode == GPUModeCompute {
@@ -152,13 +153,13 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		opts.GPUMaxMetal = FormatMetalAPI(prof.MaxMetal)
 		opts.GPUMinFamily = prof.MinFamily
 		opts.GPUMaxFamily = prof.MaxFamily
-		if r.Backend != backendVZ && r.Backend != backendKVM {
+		if backend != backendVZ && backend != backendKVM {
 			return nil, errors.New("--gpu requires the vz backend on macOS 27+ or the kvm backend on Linux")
 		}
-		if opts.GPUWorker != "" && r.Backend != backendKVM {
+		if opts.GPUWorker != "" && backend != backendKVM {
 			return nil, errors.New("--gpu-worker is only supported on Linux with the kvm backend")
 		}
-		if err := gpuSupported(r.Backend, opts.GPUWorker); err != nil {
+		if err := gpuSupported(backend, opts.GPUWorker); err != nil {
 			return nil, err
 		}
 		if opts.GPUMemoryMB != 0 && (opts.GPUMemoryMB < 64 || opts.GPUMemoryMB > 131072) {
@@ -184,10 +185,12 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		opts.Network = ""
 	}
 	if opts.Network != "" && opts.Network != NetworkNone {
-		if r.Backend != backendVZ {
+		if backend != backendVZ {
 			name := "QEMU"
-			if r.Backend == backendKVM {
+			if backend == backendKVM {
 				name = "the kvm backend"
+			} else if backend == backendHVF {
+				name = "the hvf backend"
 			}
 			return nil, fmt.Errorf("--network %s: networks need the vz backend (KIDO_BACKEND=vz); %s has the default network and none", opts.Network, name)
 		}
@@ -197,7 +200,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		}
 		opts.Network = n.Name
 	}
-	if opts.Network != "" && r.Backend == backendVZ {
+	if opts.Network != "" && backend == backendVZ {
 		if err := vmnetSupported(); err != nil {
 			return nil, fmt.Errorf("--network %s: %w", opts.Network, err)
 		}
@@ -246,7 +249,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.DisplayTitle = opts.DisplayTitle
 		info.DisplayCapture = opts.DisplayCapture
 		info.Labels = opts.Labels
-		info.Backend = r.Backend
+		info.Backend = backend
 		info.AutoRemove = opts.AutoRemove
 		info.DiskMode = diskMode
 		info.DiskRAMBudget = opts.DiskRAMBudget
@@ -266,7 +269,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		return nil, err
 	}
 	dir := r.dir(info.ID)
-	live := (info.Backend == backendVZ || info.Backend == backendKVM) && img.Config.Labels[mount.LiveLabel] == "1" && !opts.CopyMounts
+	live := (info.Backend == backendVZ || isRustVMMBackend(info.Backend)) && img.Config.Labels[mount.LiveLabel] == "1" && !opts.CopyMounts
 	if err := mount.Save(dir, opts.Mounts, live); err != nil {
 		if idRE.MatchString(info.ID) {
 			os.RemoveAll(dir)
@@ -276,6 +279,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	backing := filepath.Join(ref.Dir(r.Home), "disk.img")
 	if info.Backend == backendKVM {
 		return r.kvmPrepareDisk(info, backing)
+	}
+	if info.Backend == backendHVF {
+		return r.hvfPrepareDisk(info, backing)
 	}
 	if info.Backend == backendVZ {
 		return r.vzPrepareDisk(info, backing)
@@ -415,6 +421,9 @@ func (r *Runtime) Start(ctx context.Context, ref string) error {
 func (r *Runtime) boot(ctx context.Context, info *Info) error {
 	if info.Backend == backendVZ {
 		return r.vzBoot(ctx, info)
+	}
+	if info.Backend == backendHVF {
+		return r.hvfBoot(ctx, info)
 	}
 	if info.Backend == backendKVM {
 		return r.kvmBoot(ctx, info)
@@ -698,7 +707,7 @@ func killQEMU(info *Info) error {
 	if !processAlive(info.PID, info.PIDStart) {
 		return nil
 	}
-	if info.Backend == backendVZ || info.Backend == backendKVM {
+	if info.Backend == backendVZ || isRustVMMBackend(info.Backend) {
 		if err := syscall.Kill(info.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("terminate vmm %d: %w", info.PID, err)
 		}

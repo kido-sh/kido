@@ -549,7 +549,7 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 	parentDir := parent.Dir(r.Home)
 	return r.storeImage(target, &imageJSON{OS: info.OS, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
 		cowPath := filepath.Join(dir, "disk.cow")
-		if info.DiskMode == DiskModeEphemeral && info.Backend == backendKVM {
+		if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
 			basePath := info.DiskBase
 			if basePath == "" {
 				basePath = filepath.Join(parentDir, "disk.img")

@@ -264,12 +264,12 @@ func (r *Runtime) checkForkable(info *Info) error {
 	if info.State != engine.StateRunning {
 		return fmt.Errorf("container %s is not running (state: %s); live memory snapshots require a running container", info.Name, info.State)
 	}
-	if info.Backend != backendVZ && info.Backend != backendKVM {
+	if info.Backend != backendVZ && !isRustVMMBackend(info.Backend) {
 		backend := info.Backend
 		if backend == "" {
 			backend = backendQEMU
 		}
-		return fmt.Errorf("container %s uses backend %q; memory snapshots and forks require the vz (macOS) or kvm (ARM64 Linux) backend", info.Name, backend)
+		return fmt.Errorf("container %s uses backend %q; memory snapshots and forks require the vz/hvf (macOS) or kvm (ARM64 Linux) backend", info.Name, backend)
 	}
 	sockPath := r.file(info.ID, "control.sock")
 	sockSt, sockErr := os.Lstat(sockPath)
@@ -449,9 +449,9 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		if err := r.cloneVZBootFilesToSnapshot(info, srcDir, tmpDir); err != nil {
 			return nil, err
 		}
-	case backendKVM:
+	case backendKVM, backendHVF:
 		if _, err := vmmControl(srcDir, "SNAPSHOT "+tmpDir, snapshotSaveTimeout); err != nil {
-			return nil, fmt.Errorf("save KVM state for %s: %w", info.Name, err)
+			return nil, fmt.Errorf("save %s state for %s: %w", info.Backend, info.Name, err)
 		}
 		if _, err := os.Lstat(filepath.Join(tmpDir, "metal-state.kmst")); err == nil {
 			for _, gf := range []string{"metal-state.kmst", "metal-bar4.shm"} {
@@ -479,7 +479,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	diskFormat := "raw"
 	promotedCow := filepath.Join(tmpDir, "disk.cow")
 	cowPath := filepath.Join(srcDir, "disk.cow")
-	if info.DiskMode == DiskModeEphemeral && info.Backend == backendKVM {
+	if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
 		// kido-vmm's SNAPSHOT command already promoted MemCowDisk dirty blocks into tmpDir/disk.cow.
 		if err := requireRegularFile(promotedCow); err != nil {
 			return nil, fmt.Errorf("snapshot promoted ephemeral disk: %w", err)
@@ -563,7 +563,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 
 	labels := maps.Clone(info.Labels)
 	guestIP, guestGW, guestMask, guestMAC := info.GuestIP, info.GuestGW, info.GuestMask, info.GuestMAC
-	if info.Backend == backendKVM {
+	if isRustVMMBackend(info.Backend) {
 		if guestIP == "" {
 			guestIP = "10.0.2.15"
 		}
@@ -791,6 +791,11 @@ func checkSnapshotBackendPlatform(backend string) error {
 	case backendVZ:
 		if stdruntime.GOOS != "darwin" {
 			return errors.New("vz snapshots can only be forked on macOS")
+		}
+		return nil
+	case backendHVF:
+		if stdruntime.GOOS != "darwin" || stdruntime.GOARCH != "arm64" {
+			return errors.New("hvf snapshots can only be forked on Apple Silicon macOS")
 		}
 		return nil
 	case backendKVM:
@@ -1358,7 +1363,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	// Prepare root disk:
 	// - Ephemeral KVM mode: zero filesystem disk copy; MemCowDisk layers directly in RAM over RO base.
 	// - Persistent mode: FICLONE reflink or KIDOCOW2 multi-layer overlay.
-	if snap.Backend == backendKVM && diskMode == DiskModeEphemeral {
+	if isRustVMMBackend(snap.Backend) && diskMode == DiskModeEphemeral {
 		if snap.DiskFormat == "cow" {
 			baseSrc := filepath.Join(snapDir, "base.img")
 			cowSrc := filepath.Join(snapDir, "disk.cow")
@@ -1454,6 +1459,8 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	switch snap.Backend {
 	case backendVZ:
 		err = r.vzRestore(ctx, info, snap, snapDir, opts)
+	case backendHVF:
+		err = r.hvfRestore(ctx, info, snap, snapDir, opts)
 	case backendKVM:
 		err = r.kvmRestore(ctx, info, snap, snapDir, opts)
 	}

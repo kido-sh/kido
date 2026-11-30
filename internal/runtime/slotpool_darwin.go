@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"strconv"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -151,6 +154,75 @@ func readLineFromFD(fd int, timeout time.Duration) (string, error) {
 	return "", errors.New("slot response line exceeded 4096 bytes")
 }
 
-func spawnEmptyKVMSlot(_ context.Context, _ SlotPoolConfig, _ int) (*WarmSlot, error) {
-	return nil, errors.New("pre-warmed KVM slot pool requires ARM64 Linux")
+func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+	vmm := cfg.VMMPath
+	if vmm == "" {
+		vmm = HVFVMMPath()
+	}
+	if vmm == "" {
+		return nil, errors.New("kido-vmm-hvf binary not found")
+	}
+	parentFD, childFD, err := socketpairUnix()
+	if err != nil {
+		return nil, fmt.Errorf("socketpair: %w", err)
+	}
+	childFile := os.NewFile(uintptr(childFD), "slot-ctrl")
+
+	args := []string{
+		"--slot-wait", "3",
+		"--cpus", strconv.Itoa(cpus),
+		"--max-ram-mib", strconv.Itoa(cfg.MaxRAMMiB),
+		"--isolation", cfg.Isolation,
+	}
+	cmd := exec.Command(vmm, args...)
+	cmd.ExtraFiles = []*os.File{childFile}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if devNull, nerr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nerr == nil {
+		cmd.Stdin = devNull
+		cmd.Stdout = devNull
+		cmd.Stderr = devNull
+		defer devNull.Close()
+	}
+	if err := cmd.Start(); err != nil {
+		_ = childFile.Close()
+		_ = unix.Close(parentFD)
+		return nil, fmt.Errorf("start slot %s: %w", vmm, err)
+	}
+	_ = childFile.Close()
+
+	// Reap the process if it exits while kido-d is alive so no zombies accumulate.
+	go func() {
+		_ = cmd.Wait()
+	}()
+
+	readyTimeout := 10 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem < readyTimeout {
+			readyTimeout = rem
+		}
+	}
+	line, err := readLineFromFD(parentFD, readyTimeout)
+	if err != nil {
+		_ = unix.Close(parentFD)
+		_ = cmd.Process.Kill()
+		return nil, fmt.Errorf("wait slot ready: %w", err)
+	}
+	gotCPUs, gic, ipaBits, pageSize, maxRAMMiB, err := parseSlotReadyLine(line)
+	if err != nil {
+		_ = unix.Close(parentFD)
+		_ = cmd.Process.Kill()
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	return &WarmSlot{
+		PID:       pid,
+		PIDStart:  procStart(pid),
+		CPUs:      gotCPUs,
+		GIC:       gic,
+		IPABits:   ipaBits,
+		PageSize:  pageSize,
+		MaxRAMMiB: maxRAMMiB,
+		CtrlFD:    parentFD,
+		CreatedAt: time.Now().UTC(),
+	}, nil
 }

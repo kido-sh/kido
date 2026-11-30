@@ -82,59 +82,11 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir string) error {
 }
 
 func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []int, extraDisks []SnapshotDisk, cow bool, hasGPU bool, readyFD int) []string {
-	args := []string{"--restore", snapDir}
-	if info.DiskMode == DiskModeEphemeral {
-		args = append(args, "--disk-mode", DiskModeEphemeral, "--disk-base", info.DiskBase)
-		for _, layer := range info.DiskLayers {
-			args = append(args, "--disk-layer", layer)
-		}
-		if info.DiskRAMBudget != "" {
-			args = append(args, "--disk-ram-budget", info.DiskRAMBudget)
-		}
-		if info.DiskQuota != "" {
-			args = append(args, "--disk-quota", info.DiskQuota)
-		}
-	} else if cow {
-		args = append(args, "--disk-mode", DiskModePersistent, "--disk-base", "base.img", "--disk", "disk.cow")
-		for _, layer := range info.DiskLayers {
-			args = append(args, "--disk-layer", layer)
-		}
-	} else {
-		args = append(args, "--disk", "disk.img")
-	}
-	args = append(args,
-		"--cpus", strconv.Itoa(info.CPUs),
-		"--memory", strconv.Itoa(info.MemoryMB),
-		"--console-log", "console.log",
-		"--state-file", "vmm.state",
-		"--control-sock", "control.sock",
-	)
-	if readyFD >= 3 {
-		args = append(args, "--ready-fd", strconv.Itoa(readyFD))
-	}
-	if mac != "" {
-		args = append(args, "--mac", mac)
-	}
-	if len(pinCPUs) > 0 {
-		args = append(args, "--pin-cpus", FormatCPUList(pinCPUs))
-	}
-	if info.Network == NetworkNone {
-		args = append(args, "--restrict")
-	}
-	if info.Hugepages {
-		args = append(args, "--hugepages")
-	}
-	if info.Isolation != "" && info.Isolation != IsolationStandard {
-		args = append(args, "--isolation", info.Isolation)
-	}
+	var gpuArgs []string
 	if hasGPU {
-		args = appendKVMGPUArgs(args, info)
+		gpuArgs = appendKVMGPUArgs(nil, info)
 	}
-	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
-	for _, p := range info.Ports {
-		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, kvmGuestIP, p.GuestPort))
-	}
-	return append(args, extraDiskVMMArgs(extraDisks)...)
+	return rustVMMRestoreArgs(info, snapDir, mac, agentPort, pinCPUs, extraDisks, cow, gpuArgs, readyFD)
 }
 
 func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {

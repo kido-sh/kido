@@ -36,6 +36,7 @@ const (
 	snapshotStateHeaderSize = 20
 	snapshotMaxStatePayload = 16 << 20
 	snapshotArchAArch64     = 1
+	snapshotArchHVFAArch64  = 2
 	snapshotRAMBase         = 0x4000_0000
 	snapshotMinRAMBytes     = 64 << 20
 	snapshotMaxRAMBytes     = 64 << 30
@@ -669,7 +670,7 @@ func validateSnapshotStateHeaderAndMeta(raw []byte) (parsedSnapMeta, error) {
 		return parsedSnapMeta{}, errors.New("snapshot payload truncated in metadata")
 	}
 	archID := binary.LittleEndian.Uint32(payload[0:4])
-	if archID != snapshotArchAArch64 {
+	if archID != snapshotArchAArch64 && archID != snapshotArchHVFAArch64 {
 		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot arch %d", archID)
 	}
 	var gic string

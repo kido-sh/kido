@@ -20,14 +20,16 @@ func TestBackendFromEnv(t *testing.T) {
 	}{
 		{"darwin", "", false, backendVZ, ""},
 		{"darwin", "vz", false, backendVZ, ""},
+		{"darwin", "hvf", false, backendHVF, ""},
 		{"darwin", "qemu", false, backendQEMU, ""},
 		{"darwin", "kvm", false, "", "requires Linux"},
-		{"darwin", "invalid", false, "", "must be vz or qemu"},
+		{"darwin", "invalid", false, "", "must be vz, hvf, or qemu"},
 		{"linux", "", false, backendQEMU, ""},
 		{"linux", "", true, backendKVM, ""},
 		{"linux", "kvm", false, backendKVM, ""},
 		{"linux", "qemu", true, backendQEMU, ""},
 		{"linux", "vz", true, "", "requires macOS"},
+		{"linux", "hvf", true, "", "requires macOS"},
 		{"linux", "invalid", true, "", "must be kvm or qemu on linux"},
 	}
 	for _, tc := range cases {

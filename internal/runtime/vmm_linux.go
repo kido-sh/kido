@@ -21,16 +21,11 @@ import (
 
 	"github.com/kido-sh/kido/internal/imageref"
 	"github.com/kido-sh/kido/internal/mount"
-	"github.com/kido-sh/kido/internal/proto"
 	"github.com/kido-sh/kido/internal/upgrade"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	kvmGuestIP           = "10.0.2.15"
-	kvmGatewayIP         = "10.0.2.2"
-	kvmDNSIP             = "10.0.2.3"
-	kvmMaxCPUs           = 32
 	vkWorkerComm         = "kido-vk-worker"
 	workerManifestSubdir = "metal-workers.d"
 	workerDirEtc         = "/etc/kido/" + workerManifestSubdir
@@ -297,14 +292,6 @@ func linuxKVMAvailable() bool {
 	return err == nil
 }
 
-func kvmMAC(id string) string {
-	b, err := hex.DecodeString(id)
-	if err != nil || len(b) < 3 {
-		return "02:dc:72:00:00:01"
-	}
-	return fmt.Sprintf("02:dc:72:%02x:%02x:%02x", b[0], b[1], b[2])
-}
-
 func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 	cleanup := func() {
 		if idRE.MatchString(info.ID) {
@@ -378,59 +365,11 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 }
 
 func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool) []string {
-	args := []string{
-		"--kernel", filepath.Join(imgDir, "kernel"),
-		"--initrd", filepath.Join(imgDir, "initrd.cpio"),
-	}
-	if info.DiskMode == DiskModeEphemeral {
-		base := info.DiskBase
-		if base == "" {
-			base = filepath.Join(imgDir, "disk.img")
-		}
-		args = append(args, "--disk-mode", DiskModeEphemeral, "--disk-base", base)
-		for _, layer := range info.DiskLayers {
-			args = append(args, "--disk-layer", layer)
-		}
-		if info.DiskRAMBudget != "" {
-			args = append(args, "--disk-ram-budget", info.DiskRAMBudget)
-		}
-		if info.DiskQuota != "" {
-			args = append(args, "--disk-quota", info.DiskQuota)
-		}
-	} else if cow {
-		args = append(args, "--disk-mode", DiskModePersistent, "--disk-base", "base.img", "--disk", "disk.cow")
-		for _, layer := range info.DiskLayers {
-			args = append(args, "--disk-layer", layer)
-		}
-	} else {
-		args = append(args, "--disk", "disk.img")
-	}
-	if info.Isolation != "" && info.Isolation != IsolationStandard {
-		args = append(args, "--isolation", info.Isolation)
-	}
-	args = append(args,
-		"--cmdline-file", "boot-args",
-		"--cpus", strconv.Itoa(info.CPUs),
-		"--memory", strconv.Itoa(info.MemoryMB),
-		"--mac", mac,
-		"--console-log", "console.log",
-		"--state-file", "vmm.state",
-		"--control-sock", "control.sock",
-	)
-	if len(pinCPUs) > 0 {
-		args = append(args, "--pin-cpus", FormatCPUList(pinCPUs))
-	}
-	if info.Network == NetworkNone {
-		args = append(args, "--restrict")
-	}
+	var gpuArgs []string
 	if info.GPU {
-		args = appendKVMGPUArgs(args, info)
+		gpuArgs = appendKVMGPUArgs(nil, info)
 	}
-	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
-	for _, p := range info.Ports {
-		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, kvmGuestIP, p.GuestPort))
-	}
-	return append(args, mountArgs...)
+	return rustVMMBootArgs(info, imgDir, mac, agentPort, pinCPUs, mountArgs, cow, gpuArgs)
 }
 
 func appendKVMGPUArgs(args []string, info *Info) []string {
