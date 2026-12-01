@@ -436,11 +436,12 @@ impl EgressPolicy {
         })
     }
 
-    /// Resolves effective policy from optional CLI spec, `KIDO_NET_EGRESS` env var,
-    /// `--restrict` flag, and strict isolation mode. Always fails closed on malformed specs
-    /// and never weakens `--restrict`.
-    pub fn from_cli_or_env(
+    /// Resolves effective policy from explicit CLI/env inputs, `--restrict` flag, and strict
+    /// isolation mode. Always fails closed on malformed specs and never weakens `--restrict`.
+    pub fn from_cli_and_env(
         cli_spec: Option<&str>,
+        env_spec: Option<&str>,
+        env_strict: bool,
         restrict: bool,
         strict_isolation: bool,
     ) -> Result<Self, String> {
@@ -458,21 +459,37 @@ impl EgressPolicy {
         if let Some(spec) = cli_spec.filter(|s| !s.trim().is_empty()) {
             return Self::from_spec(spec);
         }
-        if let Ok(env_spec) = std::env::var("KIDO_NET_EGRESS") {
-            let trimmed = env_spec.trim();
-            if !trimmed.is_empty() {
-                return Self::from_spec(trimmed);
-            }
+        if let Some(spec) = env_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_spec(spec);
         }
-        let env_strict = std::env::var("KIDO_ISOLATION")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
         if strict_isolation || env_strict {
             return Ok(Self::public_only());
         }
         Ok(Self::standard())
     }
 
+    /// Resolves effective policy from optional CLI spec, `KIDO_NET_EGRESS` env var,
+    /// `--restrict` flag, and strict isolation mode. Always fails closed on malformed specs
+    /// and never weakens `--restrict`.
+    pub fn from_cli_or_env(
+        cli_spec: Option<&str>,
+        restrict: bool,
+        strict_isolation: bool,
+    ) -> Result<Self, String> {
+        let env_spec = std::env::var("KIDO_NET_EGRESS").ok();
+        let env_strict = std::env::var("KIDO_ISOLATION")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+        Self::from_cli_and_env(
+            cli_spec,
+            env_spec.as_deref(),
+            env_strict,
+            restrict,
+            strict_isolation,
+        )
+    }
+
     /// Convenience resolver used by `NetEngine::bind` / `bind_with_quotas`.
+    #[allow(dead_code)]
     pub fn from_env_or_default(restrict: bool) -> Result<Self, String> {
         Self::from_cli_or_env(None, restrict, false)
     }

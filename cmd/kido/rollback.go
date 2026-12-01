@@ -29,6 +29,7 @@ type ctrRollbackJSON struct {
 func ctrRollback(ctx context.Context, args []string) int {
 	fs := ctrFlags("rollback", "[OPTIONS] CONTAINER SNAPSHOT")
 	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
+	netEgress := fs.String("net-egress", "", "outbound egress firewall policy: standard, public-only, allowlist, or none (default: inherit)")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
 	diskPreset := fs.String("disk-preset", "", "KIDOCOW3 disk preset: balanced, large-blob, or ephemeral (default: inherit)")
 	fs.StringVar(diskPreset, "disk-profile", "", "alias for --disk-preset")
@@ -61,6 +62,7 @@ func ctrRollback(ctx context.Context, args []string) int {
 	containerRef, snapName := fs.Arg(0), fs.Arg(1)
 	opts := runtime.RollbackOptions{
 		NoDaemon:       *noDaemon,
+		NetEgress:      *netEgress,
 		DiskMode:       *diskMode,
 		DiskPreset:     *diskPreset,
 		DiskConf:       diskConfPath,

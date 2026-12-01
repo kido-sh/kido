@@ -255,6 +255,17 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err != nil {
 		return nil, err
 	}
+	netEgress, err := ResolveNetEgress(opts.NetEgress, "", "", isolation, opts.Network)
+	if err != nil {
+		return nil, err
+	}
+	if backend == backendQEMU {
+		if err := CheckQEMUEgressSupported(isolation, opts.Network, netEgress); err != nil {
+			return nil, err
+		}
+	} else if err := ValidateNetEgressForBackend(netEgress, backend); err != nil {
+		return nil, err
+	}
 	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
 		return nil, fmt.Errorf("--disk-ram-budget: %w", err)
 	}
@@ -269,6 +280,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.RootUUID = img.RootUUID
 		info.Ports = ports
 		info.Network = opts.Network
+		info.NetEgress = netEgress
 		info.CPUs = opts.CPUs
 		info.MemoryMB = opts.MemoryMB
 		info.GPU = opts.GPU
@@ -598,6 +610,9 @@ func (r *Runtime) boot(ctx context.Context, info *Info) error {
 	}
 	if err := checkGuestPlatform(backendQEMU, info.OS, info.Arch); err != nil {
 		return fmt.Errorf("image %s: %w", info.Image, err)
+	}
+	if err := CheckQEMUEgressSupported(info.Isolation, info.Network, info.NetEgress); err != nil {
+		return err
 	}
 	ref, err := imageref.Parse(info.Image)
 	if err != nil {

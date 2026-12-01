@@ -324,7 +324,8 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 	if IsLinuxGuest(info.OS) {
 		cmdlineMask = guestMask
 	}
-	bootArgs := guestBootArgs(info.OS, "hvc0", info.RootUUID, nw.Guest.String(), nw.Gateway.String(), nw.Gateway.String(), cmdlineMask, time.Now().Unix(), authArgs)
+	guestDNS := ResolveVZGuestDNS(info, nw.Gateway.String())
+	bootArgs := guestBootArgs(info.OS, "hvc0", info.RootUUID, nw.Guest.String(), nw.Gateway.String(), guestDNS, cmdlineMask, time.Now().Unix(), authArgs)
 	// kido-vmm reads and deletes this file, which keeps the credential out of its argv.
 	if err := os.WriteFile(filepath.Join(dir, "boot-args"), []byte(bootArgs), 0o600); err != nil {
 		return err
@@ -338,19 +339,29 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		"--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, nw.Guest, proto.DefaultPort),
 	}
 	// Use the save/restore-capable VirtIO-Net proxy on forkable VMs (including live-GPU VMs)
-	// so source and forked clones expose the exact same PCI device topology across VZ save/restore.
-	if len(shares) == 0 && len(dev) == 0 {
+	// and whenever egress filtering is enforced, so VZ never falls back to unfiltered NAT.
+	if VZNeedsNetProxy(info, len(shares), len(dev)) {
 		args = append(args, "--net-proxy", fmt.Sprintf("%s:%s:%s:%s:%s", nw.Guest, nw.Gateway, guestMask, nw.Guest, nw.Gateway))
+	}
+	if vzEgress := ResolveVZNetEgress(info); vzEgress != "" {
+		args = append(args, "--net-egress", vzEgress)
 	}
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
 	}
 	if info.GPU {
-		gpuCacheDir := filepath.Join(r.Home, "cache", "metal")
-		if info.Isolation == IsolationStrict {
-			gpuCacheDir = filepath.Join(dir, "metal-cache")
+		gpuLayout, gerr := ResolveGPUCacheLayout(GPUCacheOptions{
+			Home:         r.Home,
+			ContainerDir: dir,
+			ImageDir:     ref.Dir(r.Home),
+			Isolation:    effectiveVZIsolation(info),
+			TenantID:     gpuCacheTenantID(info.Labels),
+		})
+		if gerr != nil {
+			os.Remove(filepath.Join(dir, "boot-args"))
+			return fmt.Errorf("prepare GPU shader cache: %w", gerr)
 		}
-		args = appendVZGPUArgs(args, info, gpuCacheDir)
+		args = appendVZGPUArgs(args, info, gpuLayout)
 	}
 	args = append(args, margs...)
 	vmm := VMMPath()
@@ -658,11 +669,12 @@ func isDir(path string) bool {
 	return err == nil && fi.IsDir()
 }
 
-func appendVZGPUArgs(args []string, info *Info, gpuCacheDir string) []string {
+func appendVZGPUArgs(args []string, info *Info, layout GPUCacheLayout) []string {
 	if !info.GPU {
 		return args
 	}
-	args = append(args, "--gpu", "--gpu-cache-dir", gpuCacheDir)
+	args = append(args, "--gpu")
+	args = AppendVZGPUCacheArgs(args, layout)
 	if info.GPUMemoryMB > 0 {
 		args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
 	}

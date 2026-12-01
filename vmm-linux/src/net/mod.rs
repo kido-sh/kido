@@ -541,6 +541,7 @@ impl Drop for NetEngine {
 }
 
 impl NetEngine {
+    #[allow(dead_code)]
     pub fn bind(
         channel: Arc<NetChannel>,
         guest_mac: [u8; 6],
@@ -556,6 +557,7 @@ impl NetEngine {
         )
     }
 
+    #[allow(dead_code)]
     pub fn bind_with_quotas(
         channel: Arc<NetChannel>,
         guest_mac: [u8; 6],

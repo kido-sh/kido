@@ -2247,12 +2247,14 @@ fn run_prepared_vm(
             .unwrap_or(cfg.mac);
         let device_mac = if cfg.mac_explicit { cfg.mac } else { net_mac };
 
+        let egress_policy = crate::resolve_egress_policy(&cfg)?;
         let net_channel = NetChannel::new();
-        let net_engine = NetEngine::bind(
+        let net_engine = NetEngine::bind_with_policy(
             Arc::clone(&net_channel),
             net_mac,
             &cfg.forwards,
-            cfg.restrict,
+            crate::net::NetQuotaConfig::default(),
+            egress_policy,
         )?;
 
         let irq_mux = SpiMux::new(vm.irq_backend());

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -311,6 +312,19 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				ramBudgetSet = info.DiskRAMBudget != ""
 				diskQuotaSet = info.DiskQuota != ""
 			}
+			claimNetEgress := info.NetEgress
+			if claimNetEgress == "" && info.Network != NetworkNone && !r.enforceStrictIsolation {
+				if envSpec := strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")); envSpec != "" {
+					if _, eerr := NormalizeNetEgress(envSpec); eerr != nil {
+						return eerr
+					}
+					claimNetEgress = envSpec
+				}
+			}
+			claimIso := info.Isolation
+			if claimIso != IsolationStrict && !r.enforceStrictIsolation && envStrictIsolation() {
+				claimIso = IsolationStrict
+			}
 			claimReq := SlotClaimRPC{
 				Op:               "claim",
 				SnapDir:          snapDir,
@@ -324,11 +338,12 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				MAC:              forkMAC,
 				Forwards:         forwards,
 				Restrict:         info.Network == NetworkNone,
+				NetEgress:        claimNetEgress,
 				ConsoleLog:       "console.log",
 				StateFile:        "vmm.state",
 				ControlSock:      "control.sock",
 				Hugepages:        info.Hugepages,
-				Isolation:        info.Isolation,
+				Isolation:        claimIso,
 				ExtraDisks:       info.ExtraDisks,
 			}
 			if info.DiskFormat == DiskFormatCow3 {

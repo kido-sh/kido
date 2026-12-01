@@ -48,8 +48,9 @@ type Runtime struct {
 	BackendExplicit bool
 
 	// Optional in-process hooks set by SlotPoolDaemon for zero-hop direct FORK RPCs.
-	slotClaimer func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error)
-	vmmPath     string
+	slotClaimer            func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error)
+	vmmPath                string
+	enforceStrictIsolation bool
 }
 
 var _ engine.Engine = (*Runtime)(nil)
@@ -109,6 +110,7 @@ type Info struct {
 	Created           time.Time            `json:"created"`
 	Ports             []engine.PortMapping `json:"ports,omitempty"`
 	Network           string               `json:"network,omitempty"`
+	NetEgress         string               `json:"netEgress,omitempty"`
 	IP                string               `json:"ip,omitempty"`     // vz on a network: the container's address
 	Subnet            string               `json:"subnet,omitempty"` // vz with --network none: its private subnet
 	CPUs              int                  `json:"cpus"`
@@ -180,7 +182,7 @@ func cloneInt64Ptr(p *int64) *int64 {
 func (i *Info) container() *engine.Container {
 	return &engine.Container{
 		ID: i.ID, Name: i.Name, Image: i.Image, OS: i.OS, Arch: i.Arch, State: i.State, Created: i.Created,
-		Ports: i.Ports, CPUs: i.CPUs, MemoryMB: i.MemoryMB, GPU: i.GPU, GPUMemoryMB: i.GPUMemoryMB,
+		Ports: i.Ports, NetEgress: i.NetEgress, CPUs: i.CPUs, MemoryMB: i.MemoryMB, GPU: i.GPU, GPUMemoryMB: i.GPUMemoryMB,
 		GPUWorker: i.GPUWorker, GPUTrace: i.GPUTrace, GPUMode: i.GPUMode, GPUMinMetal: i.GPUMinMetal,
 		GPUMaxMetal: i.GPUMaxMetal, GPUMinFamily: i.GPUMinFamily, GPUMaxFamily: i.GPUMaxFamily,
 		GPUDrainTimeoutMs: cloneInt64Ptr(i.GPUDrainTimeoutMs),

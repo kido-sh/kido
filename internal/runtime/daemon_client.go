@@ -244,6 +244,14 @@ func (c *DaemonClient) PrewarmSnapshot(ctx context.Context, snapName string) (*S
 // Fork executes a direct in-daemon microVM fork from a snapshot name or running container
 // without spawning a kido CLI process.
 func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions) (*ForkRPCResult, error) {
+	envNetEgress := opts.EnvNetEgress
+	if envNetEgress == "" && strings.TrimSpace(opts.NetEgress) == "" && opts.Network != NetworkNone {
+		envNetEgress = strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS"))
+	}
+	isolation := opts.Isolation
+	if strings.TrimSpace(isolation) == "" && envStrictIsolation() {
+		isolation = IsolationStrict
+	}
 	resp, err := c.roundTrip(ctx, SlotClaimRPC{
 		Op: "fork",
 		Fork: &ForkRPCRequest{
@@ -251,6 +259,8 @@ func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions
 			Name:           opts.Name,
 			Ports:          opts.Ports,
 			Network:        opts.Network,
+			NetEgress:      opts.NetEgress,
+			EnvNetEgress:   envNetEgress,
 			AutoRemove:     opts.AutoRemove,
 			NoDaemon:       opts.NoDaemon,
 			DiskMode:       opts.DiskMode,
@@ -260,7 +270,7 @@ func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions
 			DiskRAMBudget:  opts.DiskRAMBudget,
 			DiskQuota:      opts.DiskQuota,
 			Hugepages:      opts.Hugepages,
-			Isolation:      opts.Isolation,
+			Isolation:      isolation,
 			Headless:       opts.Headless,
 			Display:        opts.Display,
 			DisplayCapture: opts.DisplayCapture,
@@ -277,12 +287,22 @@ func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions
 
 // Rollback executes an atomic in-daemon container rollback to snapshotName using warm slots.
 func (c *DaemonClient) Rollback(ctx context.Context, containerRef, snapshotName string, opts RollbackOptions) (*RollbackRPCResult, error) {
+	envNetEgress := opts.EnvNetEgress
+	if envNetEgress == "" && strings.TrimSpace(opts.NetEgress) == "" {
+		envNetEgress = strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS"))
+	}
+	isolation := opts.Isolation
+	if strings.TrimSpace(isolation) == "" && envStrictIsolation() {
+		isolation = IsolationStrict
+	}
 	resp, err := c.roundTrip(ctx, SlotClaimRPC{
 		Op: "rollback",
 		Rollback: &RollbackRPCRequest{
 			Container:      containerRef,
 			Snapshot:       snapshotName,
 			NoDaemon:       opts.NoDaemon,
+			NetEgress:      opts.NetEgress,
+			EnvNetEgress:   envNetEgress,
 			DiskMode:       opts.DiskMode,
 			DiskPreset:     opts.DiskPreset,
 			DiskConf:       opts.DiskConf,
@@ -290,7 +310,7 @@ func (c *DaemonClient) Rollback(ctx context.Context, containerRef, snapshotName 
 			DiskRAMBudget:  opts.DiskRAMBudget,
 			DiskQuota:      opts.DiskQuota,
 			Hugepages:      opts.Hugepages,
-			Isolation:      opts.Isolation,
+			Isolation:      isolation,
 			Headless:       opts.Headless,
 			Display:        opts.Display,
 			DisplayCapture: opts.DisplayCapture,

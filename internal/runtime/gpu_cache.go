@@ -26,6 +26,10 @@ type GPUCacheOptions struct {
 	// ImageDir is the optional base image directory that may contain a read-only
 	// pre-baked Metal binary archive under GPUCacheBaseArchiveName.
 	ImageDir string
+	// AllowMissingImageDir treats ENOENT on ImageDir as absent (for example when
+	// restoring a snapshot whose source image was later removed), while still
+	// failing closed on symlinks or permission errors.
+	AllowMissingImageDir bool
 	// Isolation selects IsolationStandard or IsolationStrict (empty defaults to standard).
 	Isolation string
 	// TenantID optionally scopes strict writable shader caches to a single tenant
@@ -84,7 +88,7 @@ func ResolveGPUCacheLayout(opts GPUCacheOptions) (GPUCacheLayout, error) {
 		return GPUCacheLayout{}, fmt.Errorf("gpu cache requires an absolute Home path, got %q", opts.Home)
 	}
 
-	baseArchiveDir, baseStat, err := resolveReadOnlyBaseArchive(opts.ImageDir)
+	baseArchiveDir, baseStat, err := resolveReadOnlyBaseArchive(opts.ImageDir, opts.AllowMissingImageDir)
 	if err != nil {
 		return GPUCacheLayout{}, err
 	}
@@ -220,7 +224,7 @@ func ensurePrivateRealDir(anchor string, forbidAlias *syscall.Stat_t, relParts .
 	return cur, st, nil
 }
 
-func resolveReadOnlyBaseArchive(imageDir string) (string, syscall.Stat_t, error) {
+func resolveReadOnlyBaseArchive(imageDir string, allowMissing bool) (string, syscall.Stat_t, error) {
 	if imageDir == "" {
 		return "", syscall.Stat_t{}, nil
 	}
@@ -230,6 +234,9 @@ func resolveReadOnlyBaseArchive(imageDir string) (string, syscall.Stat_t, error)
 	}
 	imgFD, _, err := openVerifiedRealDir(cleanImg, false, false, nil)
 	if err != nil {
+		if allowMissing && (errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist)) {
+			return "", syscall.Stat_t{}, nil
+		}
 		return "", syscall.Stat_t{}, fmt.Errorf("invalid GPU base image dir %q: %w", cleanImg, err)
 	}
 	_ = syscall.Close(imgFD)

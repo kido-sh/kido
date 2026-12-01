@@ -98,6 +98,7 @@ type Snapshot struct {
 	DisplayTitle      string            `json:"displayTitle,omitempty"`
 	DisplayCapture    string            `json:"displayCapture,omitempty"`
 	Network           string            `json:"network,omitempty"`
+	NetEgress         string            `json:"netEgress,omitempty"`
 	GuestIP           string            `json:"guestIP,omitempty"`
 	GuestGW           string            `json:"guestGW,omitempty"`
 	GuestMask         string            `json:"guestMask,omitempty"`
@@ -121,6 +122,8 @@ type ForkOptions struct {
 	Name             string
 	Ports            []engine.PortMapping
 	Network          string
+	NetEgress        string
+	EnvNetEgress     string   // caller KIDO_NET_EGRESS fallback used only when NetEgress and snap.NetEgress are empty
 	AutoRemove       bool     // --rm: routes --disk-mode=auto deterministically to ephemeral
 	NoDaemon         bool     // --no-daemon: Mode A cold-process kido-vmm --restore
 	DiskMode         string   // auto, ephemeral, or persistent
@@ -148,6 +151,8 @@ type ForkManyOptions struct {
 // RollbackOptions controls Rollback.
 type RollbackOptions struct {
 	NoDaemon       bool
+	NetEgress      string
+	EnvNetEgress   string // caller KIDO_NET_EGRESS fallback used only when NetEgress and inherited egress are empty
 	DiskMode       string
 	DiskPreset     string
 	DiskConf       string
@@ -856,6 +861,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		DisplayTitle:      info.DisplayTitle,
 		DisplayCapture:    info.DisplayCapture,
 		Network:           info.Network,
+		NetEgress:         info.NetEgress,
 		GuestIP:           guestIP,
 		GuestGW:           guestGW,
 		GuestMask:         guestMask,
@@ -1166,6 +1172,12 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 	if _, err := resolvePorts(opts.Ports); err != nil {
 		return nil, err
 	}
+	if _, err := NormalizeNetEgress(opts.NetEgress); err != nil {
+		return nil, err
+	}
+	if _, err := NormalizeNetEgress(opts.EnvNetEgress); err != nil {
+		return nil, err
+	}
 	if _, _, _, _, _, err := ResolveCow3DiskSettings("", opts.Isolation, opts.DiskMode, opts.DiskPreset, opts.DiskConf, opts.DiskOpts, opts.AutoRemove); err != nil {
 		return nil, err
 	}
@@ -1254,6 +1266,12 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 		}
 	}
 	if _, err := resolvePorts(opts.Ports); err != nil {
+		return nil, err
+	}
+	if _, err := NormalizeNetEgress(opts.NetEgress); err != nil {
+		return nil, err
+	}
+	if _, err := NormalizeNetEgress(opts.EnvNetEgress); err != nil {
 		return nil, err
 	}
 	if _, _, _, _, _, err := ResolveCow3DiskSettings("", opts.Isolation, opts.DiskMode, opts.DiskPreset, opts.DiskConf, opts.DiskOpts, opts.AutoRemove); err != nil {
@@ -1468,6 +1486,46 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		// Preserve default NAT explicitly so forkFromSnapshot does not inherit a user network from snap.
 		rbNetwork = "default"
 	}
+	explicitNetEgress, err := NormalizeNetEgress(opts.NetEgress)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	envNetEgress, err := NormalizeNetEgress(opts.EnvNetEgress)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	// Resolve effective target isolation (including snap.Isolation and --disk-conf/--disk-opt)
+	// before deciding whether inherited oldInfo.NetEgress can survive rollback.
+	effPresetIn := diskPreset
+	if effPresetIn == "" {
+		effPresetIn = snap.DiskPreset
+	}
+	effConfIn := diskConf
+	if effConfIn == "" {
+		effConfIn = snap.DiskConf
+	}
+	effOptsIn := diskOpts
+	if len(effOptsIn) == 0 {
+		effOptsIn = snap.DiskOpts
+	}
+	_, _, _, _, targetIso, err := ResolveCow3DiskSettings(
+		snap.Isolation,
+		isolation,
+		diskMode,
+		effPresetIn,
+		effConfIn,
+		effOptsIn,
+		oldInfo.AutoRemove,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
+	}
+	rbNetEgress := resolveRollbackNetEgress(oldInfo, targetIso, explicitNetEgress)
+	if r.enforceStrictIsolation {
+		if targetIso != IsolationStrict || NetEgressMode(rbNetEgress) == egressModeStandard {
+			return nil, ErrStrictIsolationRequired
+		}
+	}
 
 	rbDisplay := oldInfo.Display
 	if opts.Headless {
@@ -1485,6 +1543,8 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		Name:             "",
 		Ports:            rollbackPorts,
 		Network:          rbNetwork,
+		NetEgress:        rbNetEgress,
+		EnvNetEgress:     envNetEgress,
 		AutoRemove:       oldInfo.AutoRemove,
 		NoDaemon:         opts.NoDaemon,
 		DiskMode:         diskMode,
@@ -1706,6 +1766,29 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 			return nil, fmt.Errorf("--network %s: %w", targetNet, err)
 		}
 	}
+	netEgress, err := ResolveNetEgress(opts.NetEgress, snap.NetEgress, snap.Isolation, isolation, targetNet)
+	if err != nil {
+		return nil, err
+	}
+	if netEgress == "" && targetNet != NetworkNone && strings.TrimSpace(opts.EnvNetEgress) != "" {
+		envNorm, eerr := NormalizeNetEgress(opts.EnvNetEgress)
+		if eerr != nil {
+			return nil, eerr
+		}
+		netEgress = envNorm
+	}
+	if r.enforceStrictIsolation {
+		if isolation != IsolationStrict || NetEgressMode(netEgress) == egressModeStandard {
+			return nil, ErrStrictIsolationRequired
+		}
+	}
+	if snap.Backend == backendQEMU {
+		if err := CheckQEMUEgressSupported(isolation, targetNet, netEgress); err != nil {
+			return nil, err
+		}
+	} else if err := ValidateNetEgressForBackend(netEgress, snap.Backend); err != nil {
+		return nil, err
+	}
 
 	labels := maps.Clone(snap.Labels)
 	info, err := r.allocate(opts.Name, func(info *Info) error {
@@ -1715,6 +1798,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		info.RootUUID = snap.RootUUID
 		info.Ports = ports
 		info.Network = targetNet
+		info.NetEgress = netEgress
 		info.CPUs = snap.CPUs
 		info.MemoryMB = snap.MemoryMB
 		info.GPU = snap.GPU
@@ -2080,17 +2164,31 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 	for _, p := range info.Ports {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
 	}
+	if vzEgress := ResolveVZNetEgress(info); vzEgress != "" {
+		args = append(args, "--net-egress", vzEgress)
+	}
 	if hasGPUCheckpoint {
-		gpuCacheDir := filepath.Join(r.Home, "cache", "metal")
-		if info.Isolation == IsolationStrict {
-			gpuCacheDir = filepath.Join(dir, "metal-cache")
+		gpuImgDir := ""
+		if ref, rerr := imageref.Parse(info.Image); rerr == nil {
+			gpuImgDir = ref.Dir(r.Home)
+		}
+		gpuLayout, gerr := ResolveGPUCacheLayout(GPUCacheOptions{
+			Home:                 r.Home,
+			ContainerDir:         dir,
+			ImageDir:             gpuImgDir,
+			AllowMissingImageDir: true,
+			Isolation:            effectiveVZIsolation(info),
+			TenantID:             gpuCacheTenantID(info.Labels),
+		})
+		if gerr != nil {
+			return fmt.Errorf("prepare GPU shader cache: %w", gerr)
 		}
 		args = append(args,
 			"--gpu",
 			"--gpu-checkpoint", "metal-state.kmst",
 			"--gpu-shm", "metal-bar4.shm",
-			"--gpu-cache-dir", gpuCacheDir,
 		)
+		args = AppendVZGPUCacheArgs(args, gpuLayout)
 		if snap.GPUMemoryMB > 0 {
 			args = append(args, "--gpu-memory", strconv.Itoa(snap.GPUMemoryMB))
 		}

@@ -152,6 +152,7 @@ pub(crate) struct CliConfig {
     pub(crate) mac_explicit: bool,
     pub(crate) forwards: Vec<ForwardSpec>,
     pub(crate) restrict: bool,
+    pub(crate) net_egress: Option<String>,
     pub(crate) hugepages: bool,
     pub(crate) isolation: IsolationProfile,
     pub(crate) gpu: bool,
@@ -211,7 +212,7 @@ fn usage() -> ! {
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
          [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--hugepages] [--isolation standard|strict] \
+         [--restrict] [--net-egress SPEC] [--hugepages] [--isolation standard|strict] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
@@ -273,6 +274,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut mac_explicit = false;
     let mut forwards: Vec<ForwardSpec> = Vec::new();
     let mut restrict = false;
+    let mut net_egress: Option<String> = None;
     let mut hugepages = false;
     let mut isolation = IsolationProfile::Standard;
     let mut gpu = false;
@@ -444,6 +446,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 mac_explicit = true;
             }
             "--forward" => forwards.push(parse_forward(&val)?),
+            "--net-egress" => {
+                if val.trim().is_empty() {
+                    return Err("empty value for --net-egress".to_string());
+                }
+                net_egress = Some(val);
+            }
             "--gpu-memory" => {
                 gpu_memory_mib = val
                     .parse::<usize>()
@@ -660,6 +668,20 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         );
     }
 
+    let parsed_egress = crate::net::EgressPolicy::from_cli_and_env(
+        net_egress.as_deref(),
+        None,
+        false,
+        restrict,
+        isolation == IsolationProfile::Strict,
+    )?;
+    if slot_wait_fd.is_some()
+        && isolation == IsolationProfile::Strict
+        && parsed_egress.mode == crate::net::EgressMode::Standard
+    {
+        return Err("--slot-wait --isolation strict cannot use standard egress policy".to_string());
+    }
+
     Ok(CliConfig {
         kernel,
         initrd,
@@ -701,6 +723,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         mac_explicit,
         forwards,
         restrict,
+        net_egress,
         hugepages,
         isolation,
         gpu,
@@ -912,6 +935,37 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
     Ok(Some(std::sync::Arc::new(blk)))
 }
 
+pub(crate) fn resolve_egress_policy_with_env(
+    cfg: &CliConfig,
+    env_spec: Option<&str>,
+    env_strict: bool,
+) -> Result<crate::net::EgressPolicy, String> {
+    crate::net::EgressPolicy::from_cli_and_env(
+        cfg.net_egress.as_deref(),
+        env_spec,
+        env_strict,
+        cfg.restrict,
+        cfg.isolation == IsolationProfile::Strict,
+    )
+}
+
+pub(crate) fn resolve_egress_policy(cfg: &CliConfig) -> Result<crate::net::EgressPolicy, String> {
+    let env_spec = std::env::var("KIDO_NET_EGRESS").ok();
+    let env_strict = std::env::var("KIDO_ISOLATION")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    resolve_egress_policy_with_env(cfg, env_spec.as_deref(), env_strict)
+}
+
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn build_hotplug_policy(cfg: &CliConfig) -> HotplugPolicy {
+    HotplugPolicy {
+        max_slots: cfg.gpu_max_slots,
+        gpu_drain_timeout: cfg.gpu_drain_timeout,
+        strict_isolation: cfg.isolation == IsolationProfile::Strict,
+        ..Default::default()
+    }
+}
+
 /// Applies a validated `SlotClaim` onto `CliConfig`, resolving any `KIDOCOW3` preset/conf/opts
 /// while monotonically enforcing `--isolation=strict`.
 #[cfg_attr(not(any(
@@ -921,6 +975,22 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
 pub(crate) fn apply_slot_claim(
     cfg: &mut CliConfig,
     claim: crate::slot::SlotClaim,
+) -> Result<(Option<PathBuf>, Option<PathBuf>, IsolationProfile), String> {
+    let env_spec = std::env::var("KIDO_NET_EGRESS").ok();
+    let env_strict = std::env::var("KIDO_ISOLATION")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    apply_slot_claim_with_env(cfg, claim, env_spec.as_deref(), env_strict)
+}
+
+#[cfg_attr(not(any(
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "macos", target_arch = "aarch64"),
+)), allow(dead_code))]
+pub(crate) fn apply_slot_claim_with_env(
+    cfg: &mut CliConfig,
+    claim: crate::slot::SlotClaim,
+    env_spec: Option<&str>,
+    env_strict: bool,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, IsolationProfile), String> {
     let mut eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
     let resolved_conf = claim.disk_conf.as_ref().map(|p| {
@@ -979,6 +1049,42 @@ pub(crate) fn apply_slot_claim(
         }
     }
 
+    let next_net_egress = if let Some(spec) = claim.net_egress {
+        let parsed = crate::net::EgressPolicy::from_spec(&spec)?;
+        if cfg.isolation == IsolationProfile::Strict
+            && parsed.mode == crate::net::EgressMode::Standard
+        {
+            return Err(
+                "slot claim cannot downgrade strict egress policy to standard".to_string(),
+            );
+        }
+        Some(spec)
+    } else if eff_isolation == IsolationProfile::Strict
+        && cfg.isolation != IsolationProfile::Strict
+        && cfg
+            .net_egress
+            .as_deref()
+            .and_then(|s| crate::net::EgressPolicy::from_spec(s).ok())
+            .is_some_and(|p| p.mode == crate::net::EgressMode::Standard)
+    {
+        // Upgrading a standard slot to strict clears any inherited standard egress policy.
+        None
+    } else {
+        cfg.net_egress.clone()
+    };
+    let resolved_egress = crate::net::EgressPolicy::from_cli_and_env(
+        next_net_egress.as_deref(),
+        env_spec,
+        env_strict,
+        claim.restrict,
+        eff_isolation == IsolationProfile::Strict,
+    )?;
+    if cfg.isolation == IsolationProfile::Strict
+        && resolved_egress.mode == crate::net::EgressMode::Standard
+    {
+        return Err("strict slot cannot run with standard egress policy".to_string());
+    }
+
     if let Some(ref patch) = disk_cow3_patch {
         cfg.disk_ram_budget = if claim.disk_ram_budget_explicit {
             claim.disk_ram_budget
@@ -1034,6 +1140,7 @@ pub(crate) fn apply_slot_claim(
     }
     cfg.forwards = claim.forwards;
     cfg.restrict = claim.restrict;
+    cfg.net_egress = next_net_egress;
     cfg.console_log = claim.console_log;
     cfg.console_max = claim.console_max;
     cfg.state_file = claim.state_file;
@@ -1455,8 +1562,7 @@ fn run_prepared_vm(
     use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
     use crate::virtio::metal::{
-        peek_kmst_bar_size, AttachRequest, Bar4SliceMapper, HotplugPolicy, VirtioMetal,
-        VirtioMetalAdapter,
+        peek_kmst_bar_size, AttachRequest, Bar4SliceMapper, VirtioMetal, VirtioMetalAdapter,
     };
     use crate::virtio::net::{NetChannel, VirtioNet};
     use crate::virtio::pci::VirtioPciDevice;
@@ -1498,12 +1604,14 @@ fn run_prepared_vm(
             .unwrap_or(cfg.mac);
         let device_mac = if cfg.mac_explicit { cfg.mac } else { net_mac };
 
+        let egress_policy = resolve_egress_policy(&cfg)?;
         let net_channel = NetChannel::new();
-        let net_engine = NetEngine::bind(
+        let net_engine = NetEngine::bind_with_policy(
             Arc::clone(&net_channel),
             net_mac,
             &cfg.forwards,
-            cfg.restrict,
+            crate::net::NetQuotaConfig::default(),
+            egress_policy,
         )?;
 
         let spi_mux = SpiMux::new(vm.spi_backend());
@@ -1580,11 +1688,7 @@ fn run_prepared_vm(
                 bar_size = ecam.mmio64_size;
             }
             let bar4_mapper = vm.bar4_mapper();
-            let policy = HotplugPolicy {
-                max_slots: cfg.gpu_max_slots,
-                gpu_drain_timeout: cfg.gpu_drain_timeout,
-                ..Default::default()
-            };
+            let policy = build_hotplug_policy(&cfg);
             let metal = VirtioMetal::new_dormant(
                 bar_size,
                 policy,
@@ -2276,12 +2380,14 @@ fn run_prepared_hvf_vm(
         .unwrap_or(cfg.mac);
     let device_mac = if cfg.mac_explicit { cfg.mac } else { net_mac };
 
+    let egress_policy = resolve_egress_policy(&cfg)?;
     let net_channel = NetChannel::new();
-    let net_engine = NetEngine::bind(
+    let net_engine = NetEngine::bind_with_policy(
         Arc::clone(&net_channel),
         net_mac,
         &cfg.forwards,
-        cfg.restrict,
+        crate::net::NetQuotaConfig::default(),
+        egress_policy,
     )?;
 
     let spi_mux = SpiMux::new(vm.spi_backend());
@@ -2512,6 +2618,21 @@ fn main() {
             usage();
         }
     };
+    match resolve_egress_policy(&cfg) {
+        Ok(pol)
+            if cfg.slot_wait_fd.is_some()
+                && cfg.isolation == IsolationProfile::Strict
+                && pol.mode == crate::net::EgressMode::Standard =>
+        {
+            eprintln!("kido-vmm: --slot-wait --isolation strict cannot use standard egress policy");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("kido-vmm: {e}");
+            std::process::exit(1);
+        }
+        Ok(_) => {}
+    }
     if let Err(e) = run_vm(cfg) {
         eprintln!("kido-vmm: {e}");
         std::process::exit(1);
@@ -3459,6 +3580,157 @@ mod tests {
         assert_eq!(
             slot_cfg.disk_key_file,
             Some(PathBuf::from("/tmp/a/master.key"))
+        );
+    }
+
+    #[test]
+    fn parse_args_net_egress_strict_default_override_and_hotplug_policy() {
+        // Strict isolation defaults egress to public-only and enables strict GPU hotplug policy.
+        let strict_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "strict",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(strict_cfg.net_egress, None);
+        let strict_egress = resolve_egress_policy_with_env(&strict_cfg, None, false).unwrap();
+        assert_eq!(strict_egress.mode, crate::net::EgressMode::PublicOnly);
+        assert!(!strict_egress.allows_ipv4(std::net::Ipv4Addr::new(169, 254, 169, 254)));
+        assert!(!strict_egress.allows_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(strict_egress.allows_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(build_hotplug_policy(&strict_cfg).strict_isolation);
+
+        // Standard isolation defaults egress to standard and leaves strict GPU isolation off.
+        let std_cfg = parse_args(["kido-vmm", "--kernel", "/tmp/k"].into_iter().map(String::from))
+            .unwrap();
+        assert_eq!(
+            resolve_egress_policy_with_env(&std_cfg, None, false)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::Standard
+        );
+        assert!(!build_hotplug_policy(&std_cfg).strict_isolation);
+
+        // Explicit --net-egress overrides default and propagates allowlist rules.
+        let override_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "strict",
+                "--net-egress",
+                "public-only,allow=10.50.0.0/16",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let override_egress = resolve_egress_policy_with_env(&override_cfg, None, false).unwrap();
+        assert_eq!(override_egress.mode, crate::net::EgressMode::PublicOnly);
+        assert!(override_egress.allows_ipv4(std::net::Ipv4Addr::new(10, 50, 1, 2)));
+        assert!(!override_egress.allows_ipv4(std::net::Ipv4Addr::new(10, 51, 1, 2)));
+
+        // Malformed --net-egress, --restrict conflicts, and strict slot-wait with standard egress fail closed.
+        assert!(parse_args(
+            ["kido-vmm", "--kernel", "/tmp/k", "--net-egress", "bogus"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--restrict",
+                "--net-egress",
+                "public-only",
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--slot-wait",
+                "3",
+                "--isolation",
+                "strict",
+                "--net-egress",
+                "standard",
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+
+        // Strict slot rejects downgrade to standard egress (via claim OR ambient KIDO_NET_EGRESS=standard).
+        let mut strict_slot = parse_args(
+            ["kido-vmm", "--slot-wait", "3", "--isolation", "strict"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        let downgrade = crate::slot::parse_slot_claim(
+            "CLAIM\nnet_egress=standard\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert!(apply_slot_claim_with_env(&mut strict_slot, downgrade, None, false).is_err());
+
+        let ambient_downgrade = crate::slot::parse_slot_claim("CLAIM\nEND\n", 1024).unwrap();
+        assert!(
+            apply_slot_claim_with_env(&mut strict_slot, ambient_downgrade, Some("standard"), false)
+                .is_err()
+        );
+
+        let conflict = crate::slot::parse_slot_claim(
+            "CLAIM\nrestrict=1\nnet_egress=public-only\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert!(apply_slot_claim_with_env(&mut strict_slot, conflict, None, false).is_err());
+
+        let narrow = crate::slot::parse_slot_claim(
+            "CLAIM\nnet_egress=allowlist,allow=1.1.1.1/32\nEND\n",
+            1024,
+        )
+        .unwrap();
+        apply_slot_claim_with_env(&mut strict_slot, narrow, None, false).unwrap();
+        let slot_egress = resolve_egress_policy_with_env(&strict_slot, None, false).unwrap();
+        assert_eq!(slot_egress.mode, crate::net::EgressMode::Allowlist);
+        assert!(slot_egress.allows_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!slot_egress.allows_ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)));
+
+        // Upgrading a standard slot with cfg.net_egress=standard to strict clears standard egress.
+        let mut std_slot = parse_args(
+            [
+                "kido-vmm",
+                "--slot-wait",
+                "3",
+                "--net-egress",
+                "standard",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let strict_upgrade = crate::slot::parse_slot_claim("CLAIM\nisolation=strict\nEND\n", 1024).unwrap();
+        apply_slot_claim_with_env(&mut std_slot, strict_upgrade, None, false).unwrap();
+        assert_eq!(std_slot.net_egress, None);
+        assert_eq!(
+            resolve_egress_policy_with_env(&std_slot, None, false)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::PublicOnly
         );
     }
 }

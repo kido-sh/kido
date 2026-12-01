@@ -183,6 +183,7 @@ func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*Warm
 
 	args := slotWaitVMMArgs(cpus, cfg)
 	cmd := exec.Command(vmm, args...)
+	cmd.Env = sanitizeDaemonEnv(os.Environ())
 	cmd.ExtraFiles = []*os.File{childFile}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if devNull, nerr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nerr == nil {

@@ -132,7 +132,7 @@ func TestVZGPUDrainTimeoutArgsAndRequiresGPU(t *testing.T) {
 		Name:              "gpu-c",
 		GPU:               true,
 		GPUDrainTimeoutMs: &ms,
-	}, "/tmp/metal-cache")
+	}, GPUCacheLayout{WritableDir: "/tmp/metal-cache"})
 	if !slices.Contains(args, "--gpu") {
 		t.Fatalf("appendVZGPUArgs(GPU=true) missing --gpu: %v", args)
 	}
@@ -146,13 +146,13 @@ func TestVZGPUDrainTimeoutArgsAndRequiresGPU(t *testing.T) {
 		Name:              "gpu-z",
 		GPU:               true,
 		GPUDrainTimeoutMs: &zero,
-	}, "/tmp/metal-cache")
+	}, GPUCacheLayout{WritableDir: "/tmp/metal-cache"})
 	zidx := slices.Index(argsZero, "--gpu-drain-timeout")
 	if zidx < 0 || zidx+1 >= len(argsZero) || argsZero[zidx+1] != "0" {
 		t.Fatalf("appendVZGPUArgs(zero) missing --gpu-drain-timeout 0: %v", argsZero)
 	}
 
-	argsNil := appendVZGPUArgs(nil, &Info{Name: "gpu-def", GPU: true}, "/tmp/metal-cache")
+	argsNil := appendVZGPUArgs(nil, &Info{Name: "gpu-def", GPU: true}, GPUCacheLayout{WritableDir: "/tmp/metal-cache"})
 	if slices.Contains(argsNil, "--gpu-drain-timeout") {
 		t.Fatalf("appendVZGPUArgs(nil timeout) should omit --gpu-drain-timeout: %v", argsNil)
 	}
@@ -162,9 +162,42 @@ func TestVZGPUDrainTimeoutArgsAndRequiresGPU(t *testing.T) {
 		Name:              "no-gpu",
 		GPU:               false,
 		GPUDrainTimeoutMs: &ms,
-	}, "/tmp/metal-cache")
+	}, GPUCacheLayout{WritableDir: "/tmp/metal-cache"})
 	if len(argsNoGPU) != 0 {
 		t.Fatalf("appendVZGPUArgs(GPU=false) = %v, want empty", argsNoGPU)
+	}
+
+	// Two-tier RO base archive + per-tenant strict cache wiring into VZ CLI args.
+	home := t.TempDir()
+	ctrDir := filepath.Join(home, "containers", "ctr-gpu-strict")
+	baseImgDir := filepath.Join(home, "images", "darwin", "base")
+	baseArchiveDir := filepath.Join(baseImgDir, GPUCacheBaseArchiveName)
+	for _, d := range []string{ctrDir, baseArchiveDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(baseArchiveDir, "default.mtla"), []byte("mtla"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := ResolveGPUCacheLayout(GPUCacheOptions{
+		Home:         home,
+		ContainerDir: ctrDir,
+		ImageDir:     baseImgDir,
+		Isolation:    IsolationStrict,
+		TenantID:     gpuCacheTenantID(map[string]string{TenantLabel: "tenant-a"}),
+	})
+	if err != nil {
+		t.Fatalf("ResolveGPUCacheLayout: %v", err)
+	}
+	argsTiered := appendVZGPUArgs(nil, &Info{Name: "gpu-tiered", GPU: true, Isolation: IsolationStrict}, layout)
+	cidx := slices.Index(argsTiered, "--gpu-cache-dir")
+	if cidx < 0 || cidx+1 >= len(argsTiered) || argsTiered[cidx+1] != filepath.Join(home, "cache", "metal-tenants", "tenant-a") {
+		t.Fatalf("appendVZGPUArgs missing tenant --gpu-cache-dir: %v", argsTiered)
+	}
+	bidx := slices.Index(argsTiered, "--gpu-base-archive")
+	if bidx < 0 || bidx+1 >= len(argsTiered) || argsTiered[bidx+1] != baseArchiveDir {
+		t.Fatalf("appendVZGPUArgs missing --gpu-base-archive %q: %v", baseArchiveDir, argsTiered)
 	}
 
 	// prepare() enforces --gpu-drain-timeout requires --gpu and rejects negative values.

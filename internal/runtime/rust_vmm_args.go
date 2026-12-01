@@ -117,6 +117,9 @@ func rustVMMBootArgsWithDisk(info *Info, imgDir, mac string, agentPort int, pinC
 	if info.Network == NetworkNone {
 		args = append(args, "--restrict")
 	}
+	if info.NetEgress != "" {
+		args = append(args, "--net-egress", info.NetEgress)
+	}
 	args = append(args, extraGPUArgs...)
 	args = append(args, "--forward", fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
 	for _, p := range info.Ports {
@@ -173,6 +176,9 @@ func rustVMMRestoreArgsWithDisk(info *Info, snapDir, mac string, agentPort int, 
 	}
 	if info.Network == NetworkNone {
 		args = append(args, "--restrict")
+	}
+	if info.NetEgress != "" {
+		args = append(args, "--net-egress", info.NetEgress)
 	}
 	if info.Hugepages {
 		args = append(args, "--hugepages")

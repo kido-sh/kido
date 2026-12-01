@@ -60,6 +60,7 @@ pub struct SlotClaim {
     pub mac: Option<[u8; 6]>,
     pub forwards: Vec<ForwardSpec>,
     pub restrict: bool,
+    pub net_egress: Option<String>,
     pub console_log: Option<PathBuf>,
     pub console_max: u64,
     pub state_file: Option<PathBuf>,
@@ -165,6 +166,7 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         mac: None,
         forwards: Vec::new(),
         restrict: false,
+        net_egress: None,
         console_log: None,
         console_max: default_console_max,
         state_file: None,
@@ -257,6 +259,16 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             "mac" => claim.mac = Some(parse_mac(v)?),
             "forward" => claim.forwards.push(parse_forward(v)?),
             "restrict" => claim.restrict = parse_bool01(k, v)?,
+            "net_egress" => {
+                if claim.net_egress.is_some() {
+                    return Err("duplicate net_egress in slot claim".to_string());
+                }
+                if v.trim().is_empty() {
+                    return Err("empty value for net_egress in slot claim".to_string());
+                }
+                let _ = crate::net::EgressPolicy::from_spec(v)?;
+                claim.net_egress = Some(v.to_string());
+            }
             "console_log" => claim.console_log = Some(validate_claim_path("console_log", v)?),
             "console_max" => {
                 claim.console_max = v
@@ -552,5 +564,17 @@ mod tests {
         assert!(parse_slot_claim("CLAIM\nisolation=strict\nisolation=standard\nEND\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\ndisk_preset=unknown\nEND\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\ndisk_cow3_snap=notanumber\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\nnet_egress=\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\nnet_egress=bogus\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\nnet_egress=public-only\nnet_egress=standard\nEND\n", 1024).is_err());
+        let egress_claim = parse_slot_claim(
+            "CLAIM\nnet_egress=public-only,allow=10.50.0.0/16\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert_eq!(
+            egress_claim.net_egress.as_deref(),
+            Some("public-only,allow=10.50.0.0/16")
+        );
     }
 }

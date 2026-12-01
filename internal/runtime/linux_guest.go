@@ -319,7 +319,9 @@ func guestBootArgs(guestOS, consoleDev, rootUUID, guestIP, guestGW, guestDNS, gu
 	netArgs := []string{
 		"kido_ip=" + guestIP,
 		"kido_gw=" + guestGW,
-		"kido_dns=" + guestDNS,
+	}
+	if guestDNS != "" {
+		netArgs = append(netArgs, "kido_dns="+guestDNS)
 	}
 	if guestMask != "" {
 		netArgs = append(netArgs, "kido_mask="+guestMask)

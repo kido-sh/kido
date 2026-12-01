@@ -179,6 +179,8 @@ type ForkRPCRequest struct {
 	Name           string               `json:"name,omitempty"`
 	Ports          []engine.PortMapping `json:"ports,omitempty"`
 	Network        string               `json:"network,omitempty"`
+	NetEgress      string               `json:"netEgress,omitempty"`
+	EnvNetEgress   string               `json:"envNetEgress,omitempty"`
 	AutoRemove     bool                 `json:"autoRemove,omitempty"`
 	NoDaemon       bool                 `json:"noDaemon,omitempty"`
 	DiskMode       string               `json:"diskMode,omitempty"`
@@ -216,6 +218,8 @@ type RollbackRPCRequest struct {
 	Container      string   `json:"container"`
 	Snapshot       string   `json:"snapshot"`
 	NoDaemon       bool     `json:"noDaemon,omitempty"`
+	NetEgress      string   `json:"netEgress,omitempty"`
+	EnvNetEgress   string   `json:"envNetEgress,omitempty"`
 	DiskMode       string   `json:"diskMode,omitempty"`
 	DiskPreset     string   `json:"diskPreset,omitempty"`
 	DiskConf       string   `json:"diskConf,omitempty"`
@@ -268,6 +272,7 @@ type SlotClaimRPC struct {
 	MAC              string              `json:"mac,omitempty"`
 	Forwards         []string            `json:"forwards,omitempty"`
 	Restrict         bool                `json:"restrict,omitempty"`
+	NetEgress        string              `json:"netEgress,omitempty"`
 	ConsoleLog       string              `json:"consoleLog,omitempty"`
 	StateFile        string              `json:"stateFile,omitempty"`
 	ControlSock      string              `json:"controlSock,omitempty"`
@@ -1073,6 +1078,9 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) 
 	if req.Restrict {
 		b.WriteString("restrict=1\n")
 	}
+	if err := writeKV("net_egress", req.NetEgress); err != nil {
+		return "", err
+	}
 	if err := writeKV("console_log", req.ConsoleLog); err != nil {
 		return "", err
 	}
@@ -1568,10 +1576,14 @@ func (d *SlotPoolDaemon) daemonRuntime() (*Runtime, error) {
 		return nil, err
 	}
 	rt.vmmPath = d.cfg.VMMPath
+	rt.enforceStrictIsolation = (d.cfg.Isolation == IsolationStrict)
 	rt.slotClaimer = func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
 		resp := d.handleClaim(ctx, req)
 		if !resp.OK {
 			if resp.Error != "" {
+				if strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
+					return &resp, fmt.Errorf("%w", ErrStrictIsolationRequired)
+				}
 				return &resp, errors.New(resp.Error)
 			}
 			return &resp, errors.New("in-process slot claim failed")
@@ -1642,6 +1654,24 @@ func (d *SlotPoolDaemon) enforceDaemonIsolation(requested string) (string, error
 	return norm, nil
 }
 
+func (d *SlotPoolDaemon) enforceDaemonNetEgress(requested string, restrict bool) (string, error) {
+	norm, err := NormalizeNetEgress(requested)
+	if err != nil {
+		return "", err
+	}
+	if norm == "" {
+		return "", nil
+	}
+	mode := NetEgressMode(norm)
+	if restrict && mode != egressModeNone {
+		return "", fmt.Errorf("--net-egress %q conflicts with --network none (requires none)", norm)
+	}
+	if d.cfg.Isolation == IsolationStrict && mode == egressModeStandard {
+		return "", ErrStrictIsolationRequired
+	}
+	return norm, nil
+}
+
 func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
 	if req.Fork == nil {
 		return SlotClaimResponse{OK: false, Error: "fork RPC requires fork parameters"}
@@ -1675,8 +1705,21 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 			return SlotClaimResponse{OK: false, Error: ierr.Error()}
 		}
 	}
+	normEgress, egErr := d.enforceDaemonNetEgress(fReq.NetEgress, fReq.Network == NetworkNone)
+	if egErr != nil {
+		return SlotClaimResponse{OK: false, Error: egErr.Error()}
+	}
+	normEnvEgress := ""
+	if normEgress == "" && fReq.Network != NetworkNone && strings.TrimSpace(fReq.EnvNetEgress) != "" {
+		normEnvEgress, egErr = d.enforceDaemonNetEgress(fReq.EnvNetEgress, false)
+		if egErr != nil {
+			return SlotClaimResponse{OK: false, Error: egErr.Error()}
+		}
+	}
 	fReqCopy := *fReq
 	fReqCopy.Isolation = effIso
+	fReqCopy.NetEgress = normEgress
+	fReqCopy.EnvNetEgress = normEnvEgress
 	fReq = &fReqCopy
 
 	start := time.Now()
@@ -1704,6 +1747,8 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		Name:           fReq.Name,
 		Ports:          fReq.Ports,
 		Network:        fReq.Network,
+		NetEgress:      fReq.NetEgress,
+		EnvNetEgress:   fReq.EnvNetEgress,
 		AutoRemove:     fReq.AutoRemove,
 		NoDaemon:       fReq.NoDaemon,
 		DiskMode:       fReq.DiskMode,
@@ -1776,12 +1821,25 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 			}
 		}
 	}
+	normEgress, egErr := d.enforceDaemonNetEgress(rb.NetEgress, false)
+	if egErr != nil {
+		return SlotClaimResponse{OK: false, Error: egErr.Error()}
+	}
+	normEnvEgress := ""
+	if normEgress == "" && strings.TrimSpace(rb.EnvNetEgress) != "" {
+		normEnvEgress, egErr = d.enforceDaemonNetEgress(rb.EnvNetEgress, false)
+		if egErr != nil {
+			return SlotClaimResponse{OK: false, Error: egErr.Error()}
+		}
+	}
 	rt, err := d.daemonRuntime()
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
 	}
 	out, err := rt.Rollback(ctx, rb.Container, rb.Snapshot, RollbackOptions{
 		NoDaemon:       rb.NoDaemon,
+		NetEgress:      normEgress,
+		EnvNetEgress:   normEnvEgress,
 		DiskMode:       rb.DiskMode,
 		DiskPreset:     rb.DiskPreset,
 		DiskConf:       rb.DiskConf,
@@ -1901,6 +1959,11 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: err.Error()}
 	}
+	normEgress, egErr := d.enforceDaemonNetEgress(req.NetEgress, req.Restrict)
+	if egErr != nil {
+		return SlotClaimResponse{OK: false, Error: egErr.Error()}
+	}
+	req.NetEgress = normEgress
 	if req.DiskPreset != "" || req.DiskConf != "" || len(req.DiskOpts) > 0 {
 		_, _, absConf, cleanOpts, checkedIso, cerr := ResolveCow3DiskSettings(effIso, effIso, req.DiskMode, req.DiskPreset, req.DiskConf, req.DiskOpts, false)
 		if cerr != nil {
@@ -2125,7 +2188,7 @@ func EnsureSlotDaemon(ctx context.Context, home string) (string, error) {
 		return "", errors.New("cannot locate kido-d or kido binary for slot daemon")
 	}
 
-	cmd.Env = append(os.Environ(), "KIDO_HOME="+home)
+	cmd.Env = append(sanitizeDaemonEnv(os.Environ()), "KIDO_HOME="+home)
 	if devNull, nerr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nerr == nil {
 		cmd.Stdin = devNull
 		cmd.Stdout = devNull
