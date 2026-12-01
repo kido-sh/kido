@@ -6,6 +6,9 @@ use std::sync::Arc;
 pub const EV_READ: u32 = 1;
 pub const EV_WRITE: u32 = 2;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const POLL_BATCH: usize = 1024;
+
 #[derive(Debug, Clone, Copy)]
 pub struct PollEvent {
     pub token: u64,
@@ -150,9 +153,22 @@ impl Waker {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct KeventBuf(Vec<libc::kevent>);
+
+// SAFETY: `udata` only stores an opaque integer `u64` token and is never dereferenced.
+#[cfg(target_os = "macos")]
+unsafe impl Send for KeventBuf {}
+
 pub struct Poller {
     #[cfg(target_os = "linux")]
     epfd: OwnedFd,
+    #[cfg(target_os = "linux")]
+    raw: Vec<libc::epoll_event>,
+    #[cfg(target_os = "macos")]
+    kqfd: OwnedFd,
+    #[cfg(target_os = "macos")]
+    raw: KeventBuf,
     entries: HashMap<RawFd, (u64, u32)>,
 }
 
@@ -166,10 +182,26 @@ impl Poller {
             }
             Ok(Self {
                 epfd: unsafe { OwnedFd::from_raw_fd(epfd) },
+                raw: vec![libc::epoll_event { events: 0, u64: 0 }; POLL_BATCH],
                 entries: HashMap::new(),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let kqfd = unsafe { libc::kqueue() };
+            if kqfd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                libc::fcntl(kqfd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(Self {
+                kqfd: unsafe { OwnedFd::from_raw_fd(kqfd) },
+                raw: KeventBuf(vec![unsafe { std::mem::zeroed() }; POLL_BATCH]),
+                entries: HashMap::new(),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Ok(Self {
                 entries: HashMap::new(),
@@ -191,15 +223,19 @@ impl Poller {
                 return Err(io::Error::last_os_error());
             }
         }
+        #[cfg(target_os = "macos")]
+        if interest != 0 {
+            self.kq_update(fd, token, 0, interest, false)?;
+        }
         self.entries.insert(fd, (token, interest));
         Ok(())
     }
 
     pub fn modify(&mut self, fd: RawFd, token: u64, interest: u32) -> io::Result<()> {
-        let Some(&(_, cur)) = self.entries.get(&fd) else {
+        let Some(&(old_token, cur)) = self.entries.get(&fd) else {
             return Ok(());
         };
-        if cur == interest {
+        if old_token == token && cur == interest {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -243,6 +279,10 @@ impl Poller {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.kq_update(fd, token, cur, interest, old_token != token)?;
+        }
         self.entries.insert(fd, (token, interest));
         Ok(())
     }
@@ -260,21 +300,24 @@ impl Poller {
                     );
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            if cur != 0 {
+                let _ = self.kq_update(fd, 0, cur, 0, false);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let _ = cur;
         }
     }
 
-    pub fn wait(&self, out: &mut Vec<PollEvent>, timeout_ms: i32) -> io::Result<()> {
+    pub fn wait(&mut self, out: &mut Vec<PollEvent>, timeout_ms: i32) -> io::Result<()> {
         out.clear();
         #[cfg(target_os = "linux")]
         {
-            let mut raw = [libc::epoll_event { events: 0, u64: 0 }; 64];
             let n = unsafe {
                 libc::epoll_wait(
                     self.epfd.as_raw_fd(),
-                    raw.as_mut_ptr(),
-                    raw.len() as i32,
+                    self.raw.as_mut_ptr(),
+                    self.raw.len() as i32,
                     timeout_ms,
                 )
             };
@@ -285,7 +328,7 @@ impl Poller {
                 }
                 return Err(err);
             }
-            for ev in &raw[..n as usize] {
+            for ev in &self.raw[..n as usize] {
                 let bits = ev.events;
                 out.push(PollEvent {
                     token: ev.u64,
@@ -295,7 +338,72 @@ impl Poller {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let ts = if timeout_ms >= 0 {
+                Some(libc::timespec {
+                    tv_sec: (timeout_ms / 1000) as libc::time_t,
+                    tv_nsec: ((timeout_ms % 1000) * 1_000_000) as libc::c_long,
+                })
+            } else {
+                None
+            };
+            let ts_ptr = ts
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            let n = unsafe {
+                libc::kevent(
+                    self.kqfd.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    self.raw.0.as_mut_ptr(),
+                    self.raw.0.len() as libc::c_int,
+                    ts_ptr,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            let count = n as usize;
+            let mut seen: Option<HashMap<u64, usize>> = if count > 16 {
+                Some(HashMap::with_capacity(count))
+            } else {
+                None
+            };
+            for ev in &self.raw.0[..count] {
+                let token = ev.udata as usize as u64;
+                let writable = ev.filter == libc::EVFILT_WRITE;
+                let hup_or_err = (ev.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0;
+                if let Some(ref mut map) = seen {
+                    if let Some(&idx) = map.get(&token) {
+                        out[idx].writable |= writable;
+                        out[idx].hup_or_err |= hup_or_err;
+                    } else {
+                        map.insert(token, out.len());
+                        out.push(PollEvent {
+                            token,
+                            writable,
+                            hup_or_err,
+                        });
+                    }
+                } else if let Some(existing) = out.iter_mut().find(|e| e.token == token) {
+                    existing.writable |= writable;
+                    existing.hup_or_err |= hup_or_err;
+                } else {
+                    out.push(PollEvent {
+                        token,
+                        writable,
+                        hup_or_err,
+                    });
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let mut pfds = Vec::with_capacity(self.entries.len());
             let mut tokens = Vec::with_capacity(self.entries.len());
@@ -352,5 +460,224 @@ impl Poller {
             ev |= libc::EPOLLOUT as u32;
         }
         ev
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kq_update(
+        &self,
+        fd: RawFd,
+        token: u64,
+        old_interest: u32,
+        new_interest: u32,
+        token_changed: bool,
+    ) -> io::Result<()> {
+        let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+        let mut is_delete = [false; 2];
+        let mut n = 0usize;
+
+        let had_read = (old_interest & EV_READ) != 0;
+        let want_read = (new_interest & EV_READ) != 0;
+        if want_read && (!had_read || token_changed) {
+            changes[n] = libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
+                fflags: 0,
+                data: 0,
+                udata: token as usize as *mut libc::c_void,
+            };
+            n += 1;
+        } else if !want_read && had_read {
+            changes[n] = libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_DELETE | libc::EV_RECEIPT,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            is_delete[n] = true;
+            n += 1;
+        }
+
+        let had_write = (old_interest & EV_WRITE) != 0;
+        let want_write = (new_interest & EV_WRITE) != 0;
+        if want_write && (!had_write || token_changed) {
+            changes[n] = libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_WRITE,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
+                fflags: 0,
+                data: 0,
+                udata: token as usize as *mut libc::c_void,
+            };
+            n += 1;
+        } else if !want_write && had_write {
+            changes[n] = libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_WRITE,
+                flags: libc::EV_DELETE | libc::EV_RECEIPT,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            is_delete[n] = true;
+            n += 1;
+        }
+
+        if n == 0 {
+            return Ok(());
+        }
+
+        let mut receipts: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::kevent(
+                self.kqfd.as_raw_fd(),
+                changes.as_ptr(),
+                n as libc::c_int,
+                receipts.as_mut_ptr(),
+                n as libc::c_int,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+
+        let mut first_err: Option<io::Error> = None;
+        for i in 0..(rc as usize).min(n) {
+            let code = receipts[i].data as i32;
+            if code != 0 && !(is_delete[i] && code == libc::ENOENT) {
+                first_err = Some(io::Error::from_raw_os_error(code));
+                break;
+            }
+        }
+        if let Some(err) = first_err {
+            // Roll back any newly added filter if a companion filter failed on register.
+            if old_interest == 0 {
+                for i in 0..(rc as usize).min(n) {
+                    if !is_delete[i] && receipts[i].data == 0 {
+                        let rollback = libc::kevent {
+                            ident: changes[i].ident,
+                            filter: changes[i].filter,
+                            flags: libc::EV_DELETE,
+                            fflags: 0,
+                            data: 0,
+                            udata: std::ptr::null_mut(),
+                        };
+                        unsafe {
+                            libc::kevent(
+                                self.kqfd.as_raw_fd(),
+                                &rollback,
+                                1,
+                                std::ptr::null_mut(),
+                                0,
+                                std::ptr::null(),
+                            );
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn poller_wakeup_level_triggered_and_drain() {
+        let wakeup = Wakeup::new().unwrap();
+        let waker = wakeup.waker();
+        let mut poller = Poller::new().unwrap();
+        poller.register(wakeup.raw_fd(), 42, EV_READ).unwrap();
+
+        let mut evs = Vec::new();
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
+
+        waker.wake();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 42);
+        assert!(!evs[0].writable);
+        assert!(!evs[0].hup_or_err);
+
+        // Level-triggered: remains ready until drained.
+        poller.wait(&mut evs, 0).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 42);
+
+        wakeup.drain();
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn poller_modify_coalesce_eof_deregister_and_high_fd_scale() {
+        let mut poller = Poller::new().unwrap();
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+
+        poller.register(a.as_raw_fd(), 100, EV_READ).unwrap();
+        let mut evs = Vec::new();
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
+
+        // Make `a` both readable and writable -> coalesced into 1 PollEvent with writable=true.
+        b.write_all(b"hi").unwrap();
+        poller
+            .modify(a.as_raw_fd(), 100, EV_READ | EV_WRITE)
+            .unwrap();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 100);
+        assert!(evs[0].writable);
+
+        // Interest 0 silences events without closing FD.
+        poller.modify(a.as_raw_fd(), 100, 0).unwrap();
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
+
+        // Drain data and close peer -> EV_EOF / hup_or_err fires on EV_READ.
+        let mut tmp = [0u8; 8];
+        assert_eq!(a.read(&mut tmp).unwrap(), 2);
+        poller.modify(a.as_raw_fd(), 101, EV_READ).unwrap();
+        drop(b);
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 101);
+        assert!(evs[0].hup_or_err);
+
+        poller.deregister(a.as_raw_fd());
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
+
+        // Register 32 socketpairs simultaneously and wake one -> O(1) exact token returned.
+        let mut pairs = Vec::with_capacity(32);
+        for i in 0..32u64 {
+            let (s1, s2) = UnixStream::pair().unwrap();
+            s1.set_nonblocking(true).unwrap();
+            s2.set_nonblocking(true).unwrap();
+            poller.register(s1.as_raw_fd(), 1000 + i, EV_READ).unwrap();
+            pairs.push((s1, s2));
+        }
+        pairs[21].1.write_all(b"x").unwrap();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 1021);
+        for (s1, _) in &pairs {
+            poller.deregister(s1.as_raw_fd());
+        }
     }
 }

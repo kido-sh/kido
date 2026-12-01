@@ -34,10 +34,10 @@ const SECTOR_SIZE: u64 = 512;
 const DEFAULT_BLK_SIZE: u32 = 512;
 const DEFAULT_SIZE_MAX: u32 = 1024 * 1024;
 const DEFAULT_SEG_MAX: u32 = 126;
-const QUEUE_MAX_SIZE: u16 = 128;
+const QUEUE_MAX_SIZE: u16 = 1024;
 
-const MAX_DISCARD_SECTORS: u32 = 65_536;
-const MAX_DISCARD_SEGS: usize = 16;
+const MAX_DISCARD_SECTORS: u32 = 2_097_152; // 1 GiB
+const MAX_DISCARD_SEGS: usize = 256;
 const DISCARD_SECTOR_ALIGN: u32 = 8;
 
 pub const COW_MAGIC: [u8; 8] = *b"KIDOCOW1";
@@ -1371,5 +1371,63 @@ mod tests {
 
         let _ = std::fs::remove_file(&base_path);
         let _ = std::fs::remove_file(&cow_path);
+    }
+
+    #[test]
+    fn queue_size_1024_and_high_discard_limits_work() {
+        let path = unique_tmp("blk-discard-256");
+        let disk_size = 64 * 4096usize;
+        std::fs::write(&path, vec![0x77u8; disk_size]).unwrap();
+        let blk = VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap();
+
+        assert_eq!(blk.queue_max_sizes(), &[1024]);
+        let mut cfg = [0u8; 48];
+        blk.read_config(0, &mut cfg);
+        assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), 2_097_152);
+        assert_eq!(u32::from_le_bytes(cfg[40..44].try_into().unwrap()), 256);
+
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 128 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x10000;
+
+        // 32 discard segments (> legacy 16 cap) succeed.
+        let mut segs32 = Vec::with_capacity(32 * 16);
+        for i in 0..32u64 {
+            segs32.extend_from_slice(&(i * 8).to_le_bytes());
+            segs32.extend_from_slice(&8u32.to_le_bytes());
+            segs32.extend_from_slice(&0u32.to_le_bytes());
+        }
+        mem.write_slice(data_gpa, &segs32).unwrap();
+        let chain = make_chain(
+            &mem,
+            VIRTIO_BLK_T_DISCARD,
+            0,
+            data_gpa,
+            segs32.len() as u32,
+            false,
+            status_gpa,
+        );
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+
+        // 257 discard segments (> 256 cap) fail with IOERR.
+        let mut segs257 = Vec::with_capacity(257 * 16);
+        for _ in 0..257 {
+            segs257.extend_from_slice(&0u64.to_le_bytes());
+            segs257.extend_from_slice(&8u32.to_le_bytes());
+            segs257.extend_from_slice(&0u32.to_le_bytes());
+        }
+        mem.write_slice(data_gpa, &segs257).unwrap();
+        let chain_bad = make_chain(
+            &mem,
+            VIRTIO_BLK_T_DISCARD,
+            0,
+            data_gpa,
+            segs257.len() as u32,
+            false,
+            status_gpa,
+        );
+        assert_eq!(blk.execute_chain(&chain_bad, &mem).0, VIRTIO_BLK_S_IOERR);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

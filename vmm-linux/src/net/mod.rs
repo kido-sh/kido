@@ -30,17 +30,91 @@ pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
-const MAX_INBOUND_TCP_SESSIONS: usize = 64;
-const MAX_OUTBOUND_TCP_SESSIONS: usize = 192;
-const MAX_UDP_SESSIONS: usize = 256;
-const MAX_UDP_RECV_PER_TICK: usize = 64;
-const MAX_TCP_ACCEPT_PER_TICK: usize = 32;
-const TCP_SOCKET_BUF_SIZE: usize = 64 * 1024;
+const NET_FD_HEADROOM: usize = 128;
+const NET_NOFILE_FALLBACK: usize = 4096;
+const MAX_UDP_RECV_TICK: usize = 1024;
+const MAX_TCP_ACC_TICK: usize = 256;
+const DEF_TCP_BUF_BYTES: usize = 256 * 1024;
+const MIN_TCP_BUF_BYTES: usize = 16 * 1024;
+const MAX_TCP_BUF_BYTES: usize = 4 * 1024 * 1024;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME_LEN: usize = 1514;
+
+/// Optional control-plane network quotas. A field value of `0` selects the
+/// unrestricted OSS default (dynamic `RLIMIT_NOFILE` scaling / 256 KiB TCP buffers).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetQuotaConfig {
+    pub max_inbound_tcp: usize,
+    pub max_outbound_tcp: usize,
+    pub max_udp: usize,
+    pub tcp_buf_size: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetLimits {
+    pub fd_budget: usize,
+    pub max_inbound_tcp: usize,
+    pub max_outbound_tcp: usize,
+    pub max_udp: usize,
+    pub tcp_buf_size: usize,
+}
+
+impl NetLimits {
+    pub fn from_nofile(nofile: usize, quota: NetQuotaConfig) -> Self {
+        let headroom = if nofile >= 256 {
+            NET_FD_HEADROOM
+        } else {
+            nofile / 2
+        };
+        let fd_budget = nofile.saturating_sub(headroom).max(32);
+        let max_inbound_tcp = if quota.max_inbound_tcp > 0 {
+            quota.max_inbound_tcp
+        } else {
+            fd_budget
+        };
+        let max_outbound_tcp = if quota.max_outbound_tcp > 0 {
+            quota.max_outbound_tcp
+        } else {
+            fd_budget
+        };
+        let max_udp = if quota.max_udp > 0 {
+            quota.max_udp
+        } else {
+            fd_budget
+        };
+        let tcp_buf_size = if quota.tcp_buf_size > 0 {
+            quota.tcp_buf_size.clamp(MIN_TCP_BUF_BYTES, MAX_TCP_BUF_BYTES)
+        } else {
+            DEF_TCP_BUF_BYTES
+        };
+        Self {
+            fd_budget,
+            max_inbound_tcp,
+            max_outbound_tcp,
+            max_udp,
+            tcp_buf_size,
+        }
+    }
+
+    pub fn probe_current(quota: NetQuotaConfig) -> Self {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let nofile = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
+            && rl.rlim_cur != libc::RLIM_INFINITY
+        {
+            usize::try_from(rl.rlim_cur).unwrap_or(NET_NOFILE_FALLBACK)
+        } else {
+            NET_NOFILE_FALLBACK
+        };
+        Self::from_nofile(nofile, quota)
+    }
+}
 
 const TOKEN_KIND_SHIFT: u32 = 60;
 const TOKEN_ID_MASK: u64 = (1u64 << TOKEN_KIND_SHIFT) - 1;
@@ -381,6 +455,7 @@ struct TcpSession {
     host_eof: bool,
     guest_eof: bool,
     pending_to_host: VecDeque<u8>,
+    session_tuple: (Ipv4Addr, u16, Ipv4Addr, u16),
     outbound_tuple: Option<(Ipv4Addr, u16, Ipv4Addr, u16)>,
     time_wait_since: Option<StdInstant>,
     closing_drain_since: Option<StdInstant>,
@@ -409,6 +484,7 @@ pub struct NetEngine {
     guest_mac: [u8; 6],
     pause_ctrl: Option<Arc<NetPauseControl>>,
     restrict: bool,
+    limits: NetLimits,
     dns_upstreams: Vec<Ipv4Addr>,
     start_instant: StdInstant,
     paused_total: Duration,
@@ -421,6 +497,7 @@ pub struct NetEngine {
     tcp_forwards: Vec<TcpForwardListener>,
     udp_forwards: Vec<UdpForwardListener>,
     tcp_sessions: HashMap<u64, TcpSession>,
+    tcp_by_tuple: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u64>,
     next_tcp_seq: u64,
     next_ephemeral_port: u16,
     udp_inbound_by_ephem: HashMap<u16, UdpInboundSession>,
@@ -444,6 +521,23 @@ impl NetEngine {
         forwards: &[ForwardSpec],
         restrict: bool,
     ) -> Result<Self, String> {
+        Self::bind_with_quotas(
+            channel,
+            guest_mac,
+            forwards,
+            restrict,
+            NetQuotaConfig::default(),
+        )
+    }
+
+    pub fn bind_with_quotas(
+        channel: Arc<NetChannel>,
+        guest_mac: [u8; 6],
+        forwards: &[ForwardSpec],
+        restrict: bool,
+        quotas: NetQuotaConfig,
+    ) -> Result<Self, String> {
+        let limits = NetLimits::probe_current(quotas);
         let wakeup = Wakeup::new().map_err(|e| format!("create net wakeup fd: {e}"))?;
         let mut poller = Poller::new().map_err(|e| format!("create net poller: {e}"))?;
         poller
@@ -513,7 +607,7 @@ impl NetEngine {
 
         let seed_bytes = read_urandom_seed()?;
         let random_seed = u64::from_le_bytes(seed_bytes[0..8].try_into().unwrap());
-        let ephem_start = 40000u16 + (u16::from_le_bytes([seed_bytes[8], seed_bytes[9]]) % 20000);
+        let ephem_start = 32768u16 + (u16::from_le_bytes([seed_bytes[8], seed_bytes[9]]) % 27000);
         let init_ip_id = u16::from_le_bytes([seed_bytes[10], seed_bytes[11]]).max(1);
         let start_instant = StdInstant::now();
         let mut phy = VirtioPhy::new();
@@ -537,6 +631,7 @@ impl NetEngine {
             guest_mac,
             pause_ctrl: None,
             restrict,
+            limits,
             dns_upstreams: read_resolv_conf_ipv4(),
             start_instant,
             paused_total: Duration::ZERO,
@@ -549,6 +644,7 @@ impl NetEngine {
             tcp_forwards,
             udp_forwards,
             tcp_sessions: HashMap::new(),
+            tcp_by_tuple: HashMap::new(),
             next_tcp_seq: 1,
             next_ephemeral_port: ephem_start,
             udp_inbound_by_ephem: HashMap::new(),
@@ -560,6 +656,44 @@ impl NetEngine {
         };
         eng.seed_guest_neighbor(GUEST_IP);
         Ok(eng)
+    }
+
+    #[allow(dead_code)]
+    pub fn start_with_quotas(
+        channel: Arc<NetChannel>,
+        guest_mac: [u8; 6],
+        forwards: &[ForwardSpec],
+        restrict: bool,
+        quotas: NetQuotaConfig,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<(Arc<NetPauseControl>, JoinHandle<()>), String> {
+        let eng = Self::bind_with_quotas(channel, guest_mac, forwards, restrict, quotas)?;
+        eng.spawn(shutdown)
+    }
+
+    #[allow(dead_code)]
+    pub fn limits(&self) -> NetLimits {
+        self.limits
+    }
+
+    fn active_host_fds(&self) -> usize {
+        self.tcp_sessions
+            .values()
+            .filter(|s| s.host.is_some())
+            .count()
+            + self.udp_outbound_by_token.len()
+    }
+
+    fn remove_tcp_session(&mut self, token: u64) {
+        if let Some(sess) = self.tcp_sessions.remove(&token) {
+            if self.tcp_by_tuple.get(&sess.session_tuple) == Some(&token) {
+                self.tcp_by_tuple.remove(&sess.session_tuple);
+            }
+            if sess.host.is_some() {
+                self.poller.deregister(sess.host_fd);
+            }
+            self.sockets.remove(sess.handle);
+        }
     }
 
     fn alloc_tcp_token(&mut self) -> u64 {
@@ -650,9 +784,9 @@ impl NetEngine {
     }
 
     fn alloc_ephemeral_port(&mut self) -> u16 {
-        for _ in 0..20000 {
+        for _ in 0..32767 {
             let p = self.next_ephemeral_port;
-            self.next_ephemeral_port = if p >= 59999 { 40000 } else { p + 1 };
+            self.next_ephemeral_port = if p >= 65534 { 32768 } else { p + 1 };
             let in_tcp = self.tcp_sessions.values().any(|s| {
                 self.sockets
                     .get::<TcpSocket>(s.handle)
@@ -663,12 +797,12 @@ impl NetEngine {
                 return p;
             }
         }
-        40000
+        32768
     }
 
     fn run_loop(&mut self, shutdown: &AtomicBool, pause_ctrl: &NetPauseControl) {
-        let mut events = Vec::with_capacity(64);
-        let mut tx_batch = Vec::with_capacity(64);
+        let mut events = Vec::with_capacity(256);
+        let mut tx_batch = Vec::with_capacity(256);
         let mut last_gc = StdInstant::now();
 
         while !shutdown.load(Ordering::Acquire) {
@@ -836,18 +970,22 @@ impl NetEngine {
                         ) {
                             return;
                         }
+                        let src_port = tcp.src_port();
+                        let dst_port = tcp.dst_port();
+                        let tuple = (src_ip, src_port, dst_ip, dst_port);
                         if tcp.syn() && !tcp.ack() {
-                            let src_port = tcp.src_port();
-                            let dst_port = tcp.dst_port();
+                            if tcp.rst() {
+                                return;
+                            }
                             let seq = tcp.seq_number().0;
-                            if let Some(existing) = self.tcp_sessions.values().find(|s| {
-                                s.outbound_tuple == Some((src_ip, src_port, dst_ip, dst_port))
-                            }) {
-                                if existing.host_connecting {
+                            if let Some(&tok) = self.tcp_by_tuple.get(&tuple) {
+                                if let Some(existing) = self.tcp_sessions.get(&tok) {
+                                    if existing.host_connecting {
+                                        return;
+                                    }
+                                    self.phy.ingress.push_back(frame);
                                     return;
                                 }
-                                self.phy.ingress.push_back(frame);
-                                return;
                             }
                             if self.restrict {
                                 self.emit_tcp_rst(
@@ -894,8 +1032,54 @@ impl NetEngine {
                                     seq.wrapping_add(1),
                                 );
                             }
-                        } else {
+                        } else if tcp.rst() {
+                            // Deliver RST only to existing active sessions; never send RST-on-RST.
+                            if self.tcp_by_tuple.contains_key(&tuple) {
+                                self.phy.ingress.push_back(frame);
+                            }
+                        } else if self.tcp_by_tuple.contains_key(&tuple) {
                             self.phy.ingress.push_back(frame);
+                        } else {
+                            // Unknown or stale post-fork TCP packet with no active smoltcp socket:
+                            // immediately synthesize an RFC 9293 TCP RST so guest clients fail fast.
+                            if dst_ip.is_multicast()
+                                || dst_ip.is_broadcast()
+                                || dst_ip.is_unspecified()
+                                || dst_ip.is_loopback()
+                                || src_ip.is_unspecified()
+                                || src_ip.is_multicast()
+                                || src_ip.is_broadcast()
+                                || dst_ip == src_ip
+                            {
+                                return;
+                            }
+                            let eth_src = eth.src_addr().0;
+                            let eth_dst = eth.dst_addr().0;
+                            let reply_src_mac = if (eth_dst[0] & 1) == 0 && eth_dst != [0; 6] {
+                                eth_dst
+                            } else {
+                                ROUTER_MAC
+                            };
+                            let (seq_num, ack_num) = if tcp.ack() {
+                                (tcp.ack_number().0, None)
+                            } else {
+                                let seg_len = tcp
+                                    .payload()
+                                    .len()
+                                    .saturating_add(usize::from(tcp.syn()))
+                                    .saturating_add(usize::from(tcp.fin()));
+                                (0i32, Some(tcp.seq_number().0.wrapping_add(seg_len as i32)))
+                            };
+                            self.emit_tcp_rst_frame(
+                                reply_src_mac,
+                                eth_src,
+                                dst_ip,
+                                dst_port,
+                                src_ip,
+                                src_port,
+                                seq_num,
+                                ack_num,
+                            );
                         }
                     }
                     _ => {}
@@ -905,10 +1089,11 @@ impl NetEngine {
         }
     }
 
-    fn new_smol_tcp_socket() -> TcpSocket<'static> {
+    fn new_smol_tcp_socket(&self) -> TcpSocket<'static> {
+        let buf_sz = self.limits.tcp_buf_size;
         let mut sock = TcpSocket::new(
-            TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
-            TcpSocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
+            TcpSocketBuffer::new(vec![0u8; buf_sz]),
+            TcpSocketBuffer::new(vec![0u8; buf_sz]),
         );
         sock.set_nagle_enabled(false);
         sock.set_ack_delay(None);
@@ -921,7 +1106,7 @@ impl NetEngine {
         let Some(spec) = self.tcp_forwards.get(fwd_idx).map(|f| f.spec) else {
             return;
         };
-        for _ in 0..MAX_TCP_ACCEPT_PER_TICK {
+        for _ in 0..MAX_TCP_ACC_TICK {
             let accept_res = self.tcp_forwards[fwd_idx].listener.accept();
             let (stream, _) = match accept_res {
                 Ok(pair) => pair,
@@ -929,7 +1114,9 @@ impl NetEngine {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             };
-            if self.inbound_tcp_count() >= MAX_INBOUND_TCP_SESSIONS {
+            if self.inbound_tcp_count() >= self.limits.max_inbound_tcp
+                || self.active_host_fds() >= self.limits.fd_budget
+            {
                 drop(stream);
                 continue;
             }
@@ -938,7 +1125,7 @@ impl NetEngine {
 
             self.seed_guest_neighbor(spec.guest_ip);
             let local_port = self.alloc_ephemeral_port();
-            let mut sock = Self::new_smol_tcp_socket();
+            let mut sock = self.new_smol_tcp_socket();
             let remote =
                 IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(spec.guest_ip)), spec.guest_port);
             let local = IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(GATEWAY_IP)), local_port);
@@ -953,6 +1140,8 @@ impl NetEngine {
                 continue;
             }
             let handle = self.sockets.add(sock);
+            let session_tuple = (spec.guest_ip, spec.guest_port, GATEWAY_IP, local_port);
+            self.tcp_by_tuple.insert(session_tuple, token);
             self.tcp_sessions.insert(
                 token,
                 TcpSession {
@@ -969,6 +1158,7 @@ impl NetEngine {
                     host_eof: false,
                     guest_eof: false,
                     pending_to_host: VecDeque::new(),
+                    session_tuple,
                     outbound_tuple: None,
                     time_wait_since: None,
                     closing_drain_since: None,
@@ -989,7 +1179,9 @@ impl NetEngine {
         rst_ack: i32,
         syn_frame: Vec<u8>,
     ) -> bool {
-        if self.outbound_tcp_count() >= MAX_OUTBOUND_TCP_SESSIONS {
+        if self.outbound_tcp_count() >= self.limits.max_outbound_tcp
+            || self.active_host_fds() >= self.limits.fd_budget
+        {
             return false;
         }
         let Ok((stream, connecting)) = connect_nonblocking_tcp(connect_ip, connect_port) else {
@@ -1019,7 +1211,7 @@ impl NetEngine {
         rst_ack: i32,
         syn_frame: Vec<u8>,
     ) -> bool {
-        let mut sock = Self::new_smol_tcp_socket();
+        let mut sock = self.new_smol_tcp_socket();
         if !connecting {
             let listen_ep = IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(dst_ip)), dst_port);
             if sock.listen(listen_ep).is_err() {
@@ -1047,6 +1239,8 @@ impl NetEngine {
             }
             (None, Some(StdInstant::now()))
         };
+        let session_tuple = (src_ip, src_port, dst_ip, dst_port);
+        self.tcp_by_tuple.insert(session_tuple, token);
         self.tcp_sessions.insert(
             token,
             TcpSession {
@@ -1067,7 +1261,8 @@ impl NetEngine {
                 host_eof: false,
                 guest_eof: false,
                 pending_to_host: VecDeque::new(),
-                outbound_tuple: Some((src_ip, src_port, dst_ip, dst_port)),
+                session_tuple,
+                outbound_tuple: Some(session_tuple),
                 time_wait_since: None,
                 closing_drain_since: None,
             },
@@ -1167,13 +1362,10 @@ impl NetEngine {
                 .get(&tok)
                 .is_some_and(|s| self.sockets.get::<TcpSocket>(s.handle).state() == State::Listen);
             if still_listen {
-                if let Some(sess) = self.tcp_sessions.remove(&tok) {
+                if let Some(sess) = self.tcp_sessions.get(&tok) {
                     self.sockets.get_mut::<TcpSocket>(sess.handle).abort();
-                    if sess.host.is_some() {
-                        self.poller.deregister(sess.host_fd);
-                    }
-                    self.sockets.remove(sess.handle);
                 }
+                self.remove_tcp_session(tok);
             }
         }
         if let Some((src_ip, src_port, dst_ip, dst_port, ack)) = rst_target {
@@ -1185,7 +1377,7 @@ impl NetEngine {
         let tokens: Vec<u64> = self.tcp_sessions.keys().copied().collect();
         let mut dead = Vec::new();
         let mut rst_targets = Vec::new();
-        let mut rx_buf = [0u8; 16384];
+        let mut rx_buf = vec![0u8; 65536];
 
         for token in tokens {
             let Some(sess) = self.tcp_sessions.get_mut(&token) else {
@@ -1445,12 +1637,7 @@ impl NetEngine {
         }
 
         for token in dead {
-            if let Some(sess) = self.tcp_sessions.remove(&token) {
-                if sess.host.is_some() {
-                    self.poller.deregister(sess.host_fd);
-                }
-                self.sockets.remove(sess.handle);
-            }
+            self.remove_tcp_session(token);
         }
         for (src_ip, src_port, dst_ip, dst_port, ack) in rst_targets {
             self.emit_tcp_rst(src_ip, src_port, dst_ip, dst_port, ack);
@@ -1462,7 +1649,7 @@ impl NetEngine {
             return;
         };
         let mut buf = [0u8; 2048];
-        for _ in 0..MAX_UDP_RECV_PER_TICK {
+        for _ in 0..MAX_UDP_RECV_TICK {
             let res = self.udp_forwards[fwd_idx].socket.recv_from(&mut buf);
             let (n, peer) = match res {
                 Ok((n, std::net::SocketAddr::V4(v4))) => (n, v4),
@@ -1477,7 +1664,7 @@ impl NetEngine {
                 }
                 port
             } else {
-                if self.udp_inbound_by_ephem.len() >= MAX_UDP_SESSIONS {
+                if self.udp_inbound_by_ephem.len() >= self.limits.max_udp {
                     self.evict_oldest_inbound_udp();
                 }
                 let port = self.alloc_ephemeral_port();
@@ -1584,8 +1771,13 @@ impl NetEngine {
         }
 
         for target_addr in targets {
-            if self.udp_outbound_by_token.len() >= MAX_UDP_SESSIONS {
+            if self.udp_outbound_by_token.len() >= self.limits.max_udp
+                || self.active_host_fds() >= self.limits.fd_budget
+            {
                 self.evict_oldest_outbound_udp();
+                if self.active_host_fds() >= self.limits.fd_budget {
+                    return;
+                }
             }
             let bind_ip = if target_addr.ip().is_loopback() {
                 Ipv4Addr::LOCALHOST
@@ -1634,7 +1826,7 @@ impl NetEngine {
         let mut buf = [0u8; 2048];
         let mut replies = Vec::new();
         if let Some(sess) = self.udp_outbound_by_token.get_mut(&token) {
-            for _ in 0..MAX_UDP_RECV_PER_TICK {
+            for _ in 0..MAX_UDP_RECV_TICK {
                 match sess.socket.recv_from(&mut buf) {
                     Ok((n, std::net::SocketAddr::V4(peer))) => {
                         if peer != sess.expected_peer {
@@ -1796,12 +1988,36 @@ impl NetEngine {
         dst_port: u16,
         ack_num: i32,
     ) {
+        self.emit_tcp_rst_frame(
+            ROUTER_MAC,
+            self.guest_mac,
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            0,
+            Some(ack_num),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_tcp_rst_frame(
+        &mut self,
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        seq_num: i32,
+        ack_num: Option<i32>,
+    ) {
         let tcp_repr = TcpRepr {
             src_port,
             dst_port,
             control: TcpControl::Rst,
-            seq_number: smoltcp::wire::TcpSeqNumber(0),
-            ack_number: Some(smoltcp::wire::TcpSeqNumber(ack_num)),
+            seq_number: smoltcp::wire::TcpSeqNumber(seq_num),
+            ack_number: ack_num.map(smoltcp::wire::TcpSeqNumber),
             window_len: 0,
             window_scale: None,
             max_seg_size: None,
@@ -1818,8 +2034,8 @@ impl NetEngine {
             hop_limit: 64,
         };
         let eth_repr = EthernetRepr {
-            src_addr: EthernetAddress(ROUTER_MAC),
-            dst_addr: EthernetAddress(self.guest_mac),
+            src_addr: EthernetAddress(src_mac),
+            dst_addr: EthernetAddress(dst_mac),
             ethertype: EthernetProtocol::Ipv4,
         };
         let total = eth_repr.buffer_len() + ip_repr.buffer_len() + tcp_repr.buffer_len();
@@ -2699,5 +2915,402 @@ mod tests {
         eng.ingest_guest_frame(frame);
         assert_eq!(eng.guest_mac, learned);
         assert_eq!(ctrl.guest_mac(), learned);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_tcp_eth(
+        src_mac: [u8; 6],
+        dst_mac: [u8; 6],
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        control: TcpControl,
+        seq: i32,
+        ack: Option<i32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_repr = TcpRepr {
+            src_port,
+            dst_port,
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq),
+            ack_number: ack.map(smoltcp::wire::TcpSeqNumber),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload,
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: smol_ipv4(src_ip),
+            dst_addr: smol_ipv4(dst_ip),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut frame = vec![0u8; 14 + ip_repr.buffer_len() + tcp_repr.buffer_len()];
+        let mut eth = EthernetFrame::new_unchecked(&mut frame);
+        EthernetRepr {
+            src_addr: EthernetAddress(src_mac),
+            dst_addr: EthernetAddress(dst_mac),
+            ethertype: EthernetProtocol::Ipv4,
+        }
+        .emit(&mut eth);
+        let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+        ip_repr.emit(&mut ip, &ChecksumCapabilities::default());
+        tcp_repr.emit(
+            &mut TcpPacket::new_unchecked(ip.payload_mut()),
+            &IpAddress::Ipv4(ip_repr.src_addr),
+            &IpAddress::Ipv4(ip_repr.dst_addr),
+            &ChecksumCapabilities::default(),
+        );
+        frame
+    }
+
+    #[test]
+    fn net_limits_scale_from_rlimit_and_enforce_explicit_quotas() {
+        let lim1024 = NetLimits::from_nofile(1024, NetQuotaConfig::default());
+        assert_eq!(lim1024.fd_budget, 1024 - NET_FD_HEADROOM);
+        assert_eq!(lim1024.max_inbound_tcp, lim1024.fd_budget);
+        assert_eq!(lim1024.max_outbound_tcp, lim1024.fd_budget);
+        assert_eq!(lim1024.max_udp, lim1024.fd_budget);
+        assert_eq!(lim1024.tcp_buf_size, 256 * 1024);
+
+        let lim_big = NetLimits::from_nofile(131_072, NetQuotaConfig::default());
+        assert_eq!(lim_big.fd_budget, 131_072 - NET_FD_HEADROOM);
+        assert!(lim_big.max_outbound_tcp > 100_000);
+        assert!(lim_big.max_inbound_tcp > 100_000);
+        assert!(lim_big.max_udp > 100_000);
+
+        let lim_small = NetLimits::from_nofile(128, NetQuotaConfig::default());
+        assert_eq!(lim_small.fd_budget, 64);
+
+        let quota = NetQuotaConfig {
+            max_inbound_tcp: 8,
+            max_outbound_tcp: 12,
+            max_udp: 20,
+            tcp_buf_size: 512 * 1024,
+        };
+        let lim_q = NetLimits::from_nofile(131_072, quota);
+        assert_eq!(lim_q.max_inbound_tcp, 8);
+        assert_eq!(lim_q.max_outbound_tcp, 12);
+        assert_eq!(lim_q.max_udp, 20);
+        assert_eq!(lim_q.tcp_buf_size, 512 * 1024);
+
+        let ch = NetChannel::new();
+        let eng = NetEngine::bind_with_quotas(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, quota)
+            .unwrap();
+        assert_eq!(eng.limits().max_inbound_tcp, 8);
+        assert_eq!(eng.limits().max_outbound_tcp, 12);
+        assert_eq!(eng.limits().max_udp, 20);
+        assert_eq!(eng.limits().tcp_buf_size, 512 * 1024);
+        let sock = eng.new_smol_tcp_socket();
+        assert_eq!(sock.recv_capacity(), 512 * 1024);
+        assert_eq!(sock.send_capacity(), 512 * 1024);
+    }
+
+    #[test]
+    fn immediate_sub_ms_tcp_rst_for_unknown_post_fork_packets_and_no_rst_on_rst() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ch = NetChannel::new();
+        let rx_wakes = Arc::new(AtomicUsize::new(0));
+        let rx_wakes_cb = Arc::clone(&rx_wakes);
+        ch.set_wake_guest_rx(Arc::new(move || {
+            rx_wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false).unwrap();
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+
+        let ext_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let guest_mac = [0x02, 0xdc, 0x72, 0xaa, 0xbb, 0xcc];
+
+        // Warm up once before timing.
+        let check_rst = |eng: &mut NetEngine,
+                         ch: &Arc<NetChannel>,
+                         ev: &mut Vec<PollEvent>,
+                         tx: &mut Vec<Vec<u8>>,
+                         gc: &mut StdInstant,
+                         frame: Vec<u8>,
+                         expect_src_ip: Ipv4Addr,
+                         expect_src_port: u16,
+                         expect_dst_port: u16,
+                         expect_ack_flag: bool,
+                         expect_seq: i32,
+                         expect_ack: i32| {
+            let wakes_before = rx_wakes.load(Ordering::Acquire);
+            let t0 = StdInstant::now();
+            ch.push_tx_from_guest(frame);
+            eng.step(ev, tx, gc, false);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(10),
+                "RST synthesis took too long: {elapsed:?}"
+            );
+            assert!(
+                rx_wakes.load(Ordering::Acquire) > wakes_before,
+                "guest RX must be woken for synthesized RST"
+            );
+            let reply = ch.pop_rx_for_guest().expect("expected immediate TCP RST");
+            assert!(ch.pop_rx_for_guest().is_none(), "expected exactly 1 RST frame");
+            let reth = EthernetFrame::new_checked(&reply).unwrap();
+            assert_eq!(reth.src_addr().0, ROUTER_MAC);
+            assert_eq!(reth.dst_addr().0, guest_mac);
+            assert_eq!(reth.ethertype(), EthernetProtocol::Ipv4);
+            let rip = Ipv4Packet::new_checked(reth.payload()).unwrap();
+            assert!(rip.verify_checksum(), "IPv4 checksum must be valid");
+            assert_eq!(std_ipv4(rip.src_addr()), expect_src_ip);
+            assert_eq!(std_ipv4(rip.dst_addr()), GUEST_IP);
+            assert_eq!(rip.next_header(), IpProtocol::Tcp);
+            let rtcp = TcpPacket::new_checked(rip.payload()).unwrap();
+            assert!(
+                rtcp.verify_checksum(
+                    &IpAddress::Ipv4(rip.src_addr()),
+                    &IpAddress::Ipv4(rip.dst_addr()),
+                ),
+                "TCP checksum must be valid"
+            );
+            assert!(rtcp.rst(), "RST flag must be set");
+            assert!(!rtcp.syn(), "SYN flag must be clear");
+            assert!(!rtcp.fin(), "FIN flag must be clear");
+            assert_eq!(rtcp.ack(), expect_ack_flag);
+            assert_eq!(rtcp.src_port(), expect_src_port);
+            assert_eq!(rtcp.dst_port(), expect_dst_port);
+            assert_eq!(rtcp.seq_number().0, expect_seq);
+            if expect_ack_flag {
+                assert_eq!(rtcp.ack_number().0, expect_ack);
+            }
+            elapsed
+        };
+
+        // 1. Bare ACK (stale post-fork established socket): RFC 9293 -> RST (no ACK), seq = incoming.ack.
+        let ack_pkt = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40001,
+            ext_ip,
+            443,
+            TcpControl::None,
+            1000,
+            Some(7777),
+            &[],
+        );
+        check_rst(&mut eng, &ch, &mut ev, &mut tx, &mut gc, ack_pkt, ext_ip, 443, 40001, false, 7777, 0);
+
+        // 2. PSH+ACK with payload: RFC 9293 -> RST (no ACK), seq = incoming.ack.
+        let mut psh_ack = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40002,
+            ext_ip,
+            443,
+            TcpControl::Psh,
+            2000,
+            Some(8888),
+            b"GET / HTTP/1.1\r\n",
+        );
+        let d_psh = check_rst(
+            &mut eng,
+            &ch,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+            psh_ack.clone(),
+            ext_ip,
+            443,
+            40002,
+            false,
+            8888,
+            0,
+        );
+        assert!(d_psh < Duration::from_millis(1), "warm RST must be < 1 ms, got {d_psh:?}");
+
+        // 3. FIN+ACK: RFC 9293 -> RST (no ACK), seq = incoming.ack.
+        let fin_ack = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40003,
+            ext_ip,
+            80,
+            TcpControl::Fin,
+            3000,
+            Some(9999),
+            &[],
+        );
+        check_rst(&mut eng, &ch, &mut ev, &mut tx, &mut gc, fin_ack, ext_ip, 80, 40003, false, 9999, 0);
+
+        // 4. SYN+ACK: RFC 9293 -> RST (no ACK), seq = incoming.ack.
+        let syn_ack = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40004,
+            ext_ip,
+            8443,
+            TcpControl::Syn,
+            4000,
+            Some(12345),
+            &[],
+        );
+        check_rst(&mut eng, &ch, &mut ev, &mut tx, &mut gc, syn_ack, ext_ip, 8443, 40004, false, 12345, 0);
+
+        // 5. Bare data without ACK (PSH only): RFC 9293 -> RST|ACK, seq = 0, ack = seq + payload_len.
+        let bare_data = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40005,
+            ext_ip,
+            8080,
+            TcpControl::Psh,
+            5000,
+            None,
+            b"hello-world!!",
+        );
+        check_rst(
+            &mut eng,
+            &ch,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+            bare_data,
+            ext_ip,
+            8080,
+            40005,
+            true,
+            0,
+            5013,
+        );
+
+        // 6. Bare FIN without ACK (FIN + 5B payload): RFC 9293 -> RST|ACK, seq = 0, ack = seq + 5 + 1.
+        let bare_fin = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40006,
+            ext_ip,
+            8080,
+            TcpControl::Fin,
+            6000,
+            None,
+            b"12345",
+        );
+        check_rst(
+            &mut eng,
+            &ch,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+            bare_fin,
+            ext_ip,
+            8080,
+            40006,
+            true,
+            0,
+            6006,
+        );
+
+        // 7. Stale pre-fork inbound connection to GATEWAY_IP also gets immediate RST.
+        let stale_gw = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            1023,
+            GATEWAY_IP,
+            45123,
+            TcpControl::Psh,
+            7000,
+            Some(3333),
+            b"stale",
+        );
+        check_rst(
+            &mut eng,
+            &ch,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+            stale_gw,
+            GATEWAY_IP,
+            45123,
+            1023,
+            false,
+            3333,
+            0,
+        );
+
+        // 8. Incoming RST and RST+ACK MUST be dropped silently (NEVER send RST-on-RST!).
+        let rst_only = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40007,
+            ext_ip,
+            443,
+            TcpControl::Rst,
+            9000,
+            None,
+            &[],
+        );
+        ch.push_tx_from_guest(rst_only);
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        assert!(ch.pop_rx_for_guest().is_none(), "must never send RST-on-RST");
+
+        let rst_ack = make_tcp_eth(
+            guest_mac,
+            ROUTER_MAC,
+            GUEST_IP,
+            40008,
+            ext_ip,
+            443,
+            TcpControl::Rst,
+            9001,
+            Some(9002),
+            &[],
+        );
+        ch.push_tx_from_guest(rst_ack);
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        assert!(ch.pop_rx_for_guest().is_none(), "must never send RST-on-RST+ACK");
+
+        // 9. Normal SYN to a live outbound session is unaffected (does not synthesize immediate RST).
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+        let (stream, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
+        let syn_frame = make_tcp_syn_eth(GUEST_IP, 40009, ext_ip, 80, 12000);
+        assert!(eng.register_outbound_tcp(
+            GUEST_IP,
+            40009,
+            ext_ip,
+            80,
+            stream,
+            true,
+            12001,
+            syn_frame.clone(),
+        ));
+        ch.push_tx_from_guest(syn_frame);
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        while let Some(f) = ch.pop_rx_for_guest() {
+            let reth = EthernetFrame::new_checked(&f).unwrap();
+            if reth.ethertype() == EthernetProtocol::Ipv4 {
+                let rip = Ipv4Packet::new_checked(reth.payload()).unwrap();
+                if rip.next_header() == IpProtocol::Tcp {
+                    let rtcp = TcpPacket::new_checked(rip.payload()).unwrap();
+                    assert!(!rtcp.rst(), "normal SYN must not be RST");
+                }
+            }
+        }
+        // Corrupt checksum frame is silently dropped without RST.
+        let last = psh_ack.len() - 1;
+        psh_ack[last] ^= 0xff;
+        ch.push_tx_from_guest(psh_ack);
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        assert!(ch.pop_rx_for_guest().is_none());
     }
 }

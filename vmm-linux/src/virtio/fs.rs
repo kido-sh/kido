@@ -25,8 +25,9 @@ pub const DEFAULT_FS_TAG: &str = "kido";
 const TAG_LEN: usize = 36;
 const DEV_CONFIG_LEN: usize = 40;
 const HIPRIO_QUEUE_SIZE: u16 = 64;
-const REQ_QUEUE_SIZE: u16 = 256;
-const NUM_WORKERS: usize = 4;
+const REQ_QUEUE_SIZE: u16 = 1024;
+const MIN_FS_WORKERS: usize = 4;
+const MAX_FS_WORKERS: usize = 32;
 
 // FUSE 7.x protocol constants matching Darwin VirtioFS.kext (fuse.h).
 const FUSE_KERNEL_VERSION: u32 = 7;
@@ -119,14 +120,14 @@ const FUSE_RENAME_NOREPLACE: u32 = 1 << 0;
 const FUSE_RENAME_EXCHANGE: u32 = 1 << 1;
 
 // Resource bounds and protocol quotas.
-const MAX_IO_BYTES: u32 = 1 << 17; // 128 KiB, matches VirtioFSDevice kMaxIO
-const MAX_REQ_BYTES: usize = 256 * 1024;
+const MAX_IO_BYTES: u32 = 1024 * 1024; // 1 MiB negotiated via FUSE_INIT
+const MAX_REQ_BYTES: usize = (MAX_IO_BYTES as usize) + 128 * 1024;
 const MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HIPRIO_QUEUED: usize = 64;
-const MAX_REQ_QUEUED: usize = 256;
-const MAX_INODES: usize = 65_536;
-const MAX_OPEN_FILES: usize = 2048;
-const MAX_OPEN_DIRS: usize = 512;
+const MAX_REQ_QUEUED: usize = 1024;
+const FS_FD_HEADROOM: usize = 256;
+const FS_FD_CEILING: usize = 524_288;
+const FS_NOFILE_FALLBACK: usize = 65_536;
 const MAX_XATTR_VALUE: usize = 64 * 1024;
 const MAX_SYMLINK_LEN: usize = 4096;
 const MAX_NAME_LEN: usize = 255;
@@ -1604,14 +1605,18 @@ pub struct FsLimits {
 
 impl FsLimits {
     pub fn from_nofile(nofile: usize) -> Self {
-        let reserved = if nofile >= 1024 { 512 } else { nofile / 2 };
-        let usable = nofile.saturating_sub(reserved).max(64);
-        let max_open_files = (usable / 8).clamp(16, MAX_OPEN_FILES);
-        let max_open_dirs = (usable / 32).clamp(8, MAX_OPEN_DIRS);
-        let max_inodes = usable
+        let reserved = if nofile >= 512 {
+            FS_FD_HEADROOM
+        } else {
+            nofile / 2
+        };
+        let budget = nofile.saturating_sub(reserved).clamp(64, FS_FD_CEILING);
+        let max_open_files = (budget / 4).max(16);
+        let max_open_dirs = (budget / 16).max(8);
+        let max_inodes = budget
             .saturating_sub(max_open_files)
             .saturating_sub(max_open_dirs)
-            .clamp(32, MAX_INODES);
+            .max(32);
         Self {
             max_inodes,
             max_open_files,
@@ -1624,18 +1629,22 @@ impl FsLimits {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
+        let nofile = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
             && rl.rlim_cur != libc::RLIM_INFINITY
         {
-            Self::from_nofile(rl.rlim_cur as usize)
+            usize::try_from(rl.rlim_cur).unwrap_or(FS_NOFILE_FALLBACK)
         } else {
-            Self {
-                max_inodes: MAX_INODES,
-                max_open_files: MAX_OPEN_FILES,
-                max_open_dirs: MAX_OPEN_DIRS,
-            }
-        }
+            FS_NOFILE_FALLBACK
+        };
+        Self::from_nofile(nofile)
     }
+}
+
+fn default_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(MIN_FS_WORKERS)
+        .clamp(MIN_FS_WORKERS, MAX_FS_WORKERS)
 }
 
 struct DroppedTables {
@@ -1986,7 +1995,7 @@ impl VirtioFs {
             return Err("VirtioFs workers already started".to_string());
         }
         let _ = self.vpci.set(Arc::downgrade(&vpci));
-        for idx in 0..NUM_WORKERS {
+        for idx in 0..default_worker_count() {
             let fs_weak = Arc::downgrade(self);
             let jobs = Arc::clone(&self.jobs);
             let shutdown_flag = Arc::clone(&self.shutdown_flag);
@@ -2258,6 +2267,7 @@ impl VirtioFs {
         } else {
             max_readahead.min(MAX_IO_BYTES)
         };
+        let max_pages = (MAX_IO_BYTES / 4096) as u16;
         let mut out = vec![0u8; FUSE_OUT_HEADER_LEN + FUSE_INIT_OUT_LEN];
         finish_ok(&mut out, unique);
         let p = &mut out[FUSE_OUT_HEADER_LEN..];
@@ -2265,11 +2275,11 @@ impl VirtioFs {
         p[4..8].copy_from_slice(&minor.min(FUSE_KERNEL_MINOR_VERSION).to_le_bytes());
         p[8..12].copy_from_slice(&ra.to_le_bytes());
         p[12..16].copy_from_slice(&negotiated.to_le_bytes());
-        p[16..18].copy_from_slice(&64u16.to_le_bytes()); // max_background
-        p[18..20].copy_from_slice(&48u16.to_le_bytes()); // congestion_threshold
+        p[16..18].copy_from_slice(&256u16.to_le_bytes()); // max_background
+        p[18..20].copy_from_slice(&192u16.to_le_bytes()); // congestion_threshold
         p[20..24].copy_from_slice(&MAX_IO_BYTES.to_le_bytes()); // max_write
         p[24..28].copy_from_slice(&1u32.to_le_bytes()); // time_gran = 1 ns
-        p[28..30].copy_from_slice(&32u16.to_le_bytes()); // max_pages = 32 (128 KiB)
+        p[28..30].copy_from_slice(&max_pages.to_le_bytes()); // max_pages = 256 (1 MiB)
         Ok(out)
     }
 
@@ -4363,7 +4373,7 @@ mod tests {
         assert_eq!(adapter.pci_device_id(), PCI_DEVICE_VIRTIO_FS);
         assert_eq!(adapter.pci_subsystem_id(), 26);
         assert_eq!(adapter.pci_class_code(), 0x018000);
-        assert_eq!(adapter.queue_max_sizes(), &[64, 256]);
+        assert_eq!(adapter.queue_max_sizes(), &[64, 1024]);
         let mut cfg = [0u8; 40];
         adapter.read_config(0, &mut cfg);
         assert_eq!(&cfg[0..5], b"kido\0");
@@ -4593,13 +4603,14 @@ mod tests {
     #[test]
     fn full_crud_unlinked_open_rename2_hardlink_and_forget_refcounts() {
         let dir = TempDir::new("crud");
-        let fs_dev = VirtioFs::new(
+        let fs_dev = VirtioFs::new_with_limits(
             DEFAULT_FS_TAG,
             &[ShareConfig {
                 name: "m0".to_string(),
                 path: dir.path().to_path_buf(),
                 read_only: false,
             }],
+            FsLimits::from_nofile(1024),
         )
         .unwrap();
         fuse_init(&fs_dev);
@@ -4733,13 +4744,14 @@ mod tests {
     fn malformed_headers_and_quotas_do_not_panic_or_leak() {
         let dir = TempDir::new("malformed");
         fs::write(dir.path().join("f"), b"1").unwrap();
-        let fs_dev = VirtioFs::new(
+        let fs_dev = VirtioFs::new_with_limits(
             DEFAULT_FS_TAG,
             &[ShareConfig {
                 name: "m0".to_string(),
                 path: dir.path().to_path_buf(),
                 read_only: false,
             }],
+            FsLimits::from_nofile(1024),
         )
         .unwrap();
         fuse_init(&fs_dev);
@@ -4795,13 +4807,14 @@ mod tests {
     #[test]
     fn multithreaded_concurrent_fuse_and_virtqueue_worker_pool() {
         let dir = TempDir::new("concurrent");
-        let fs_dev = VirtioFs::new(
+        let fs_dev = VirtioFs::new_with_limits(
             DEFAULT_FS_TAG,
             &[ShareConfig {
                 name: "m0".to_string(),
                 path: dir.path().to_path_buf(),
                 read_only: false,
             }],
+            FsLimits::from_nofile(1024),
         )
         .unwrap();
         fuse_init(&fs_dev);
@@ -5130,13 +5143,22 @@ mod tests {
         fs::create_dir(&ro_share).unwrap();
         fs::write(share.join("existing.txt"), b"abc").unwrap();
 
-        // H2: dynamic FD quota always reserves headroom for non-FS subsystems.
+        // H2: dynamic FD quota always reserves headroom for non-FS subsystems and scales past legacy caps.
         let lim1024 = FsLimits::from_nofile(1024);
-        assert!(lim1024.max_inodes + lim1024.max_open_files + lim1024.max_open_dirs <= 512);
+        assert!(lim1024.max_inodes + lim1024.max_open_files + lim1024.max_open_dirs <= 1024 - FS_FD_HEADROOM);
         let lim_big = FsLimits::from_nofile(131_072);
-        assert_eq!(lim_big.max_inodes, MAX_INODES);
-        assert_eq!(lim_big.max_open_files, MAX_OPEN_FILES);
-        assert_eq!(lim_big.max_open_dirs, MAX_OPEN_DIRS);
+        assert!(lim_big.max_inodes > 65_536);
+        assert!(lim_big.max_open_files > 16_384);
+        assert!(lim_big.max_open_dirs > 4_096);
+        assert!(lim_big.max_inodes + lim_big.max_open_files + lim_big.max_open_dirs <= 131_072 - FS_FD_HEADROOM);
+        // Anti-OOM ceiling caps extreme 1M+ NOFILE values cleanly.
+        let lim_huge = FsLimits::from_nofile(10_000_000);
+        assert_eq!(
+            lim_huge.max_inodes + lim_huge.max_open_files + lim_huge.max_open_dirs,
+            FS_FD_CEILING
+        );
+        let workers = default_worker_count();
+        assert!((MIN_FS_WORKERS..=MAX_FS_WORKERS).contains(&workers));
 
         // H3 (Linux): open_share_root rejects paths with an intermediate symlink.
         #[cfg(target_os = "linux")]
@@ -5292,5 +5314,99 @@ mod tests {
         let epoch_before = fs_dev.current_epoch();
         VirtioFsAdapter(Arc::clone(&fs_dev)).reset();
         assert_ne!(fs_dev.current_epoch(), epoch_before);
+    }
+
+    #[test]
+    fn fuse_init_1mib_linux_and_128k_darwin_negotiation_and_1mib_io() {
+        let dir = TempDir::new("io1m");
+        let fs_dev = VirtioFs::new(
+            DEFAULT_FS_TAG,
+            &[ShareConfig {
+                name: "m0".to_string(),
+                path: dir.path().to_path_buf(),
+                read_only: false,
+            }],
+        )
+        .unwrap();
+
+        // Darwin guest: requests 128 KiB max_readahead -> gets 128 KiB ra, 1 MiB max_write.
+        let mut darwin_init = vec![0u8; 64];
+        darwin_init[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+        darwin_init[4..8].copy_from_slice(&38u32.to_le_bytes());
+        darwin_init[8..12].copy_from_slice(&(128 * 1024u32).to_le_bytes());
+        darwin_init[12..16].copy_from_slice(&(FUSE_ASYNC_READ | FUSE_BIG_WRITES).to_le_bytes());
+        let drep = fs_dev
+            .dispatch_fuse_bytes(&build_req(FUSE_OP_INIT, 1, 0, &darwin_init), 4096)
+            .unwrap();
+        assert_eq!(reply_header(&drep).1, 0);
+        assert_eq!(read_u32_le(&drep, 16 + 8), 128 * 1024);
+        assert_eq!(read_u32_le(&drep, 16 + 20), 1024 * 1024);
+
+        // Linux guest: requests 2 MiB max_readahead + FUSE_MAX_PAGES -> gets 1 MiB ra, 1 MiB max_write, 256 pages.
+        let mut linux_init = vec![0u8; 64];
+        linux_init[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+        linux_init[4..8].copy_from_slice(&46u32.to_le_bytes());
+        linux_init[8..12].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        linux_init[12..16].copy_from_slice(
+            &(FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_MAX_PAGES | FUSE_PARALLEL_DIROPS)
+                .to_le_bytes(),
+        );
+        let lrep = fs_dev
+            .dispatch_fuse_bytes(&build_req(FUSE_OP_INIT, 2, 0, &linux_init), 4096)
+            .unwrap();
+        assert_eq!(reply_header(&lrep).1, 0);
+        assert_eq!(read_u32_le(&lrep, 16 + 8), 1024 * 1024);
+        assert_eq!(read_u32_le(&lrep, 16 + 20), 1024 * 1024);
+        assert_eq!(u16::from_le_bytes(lrep[16 + 28..16 + 30].try_into().unwrap()), 256);
+
+        // Full 1 MiB WRITE + 1 MiB READ roundtrip succeeds cleanly.
+        let (m0, _, _) = fuse_lookup(&fs_dev, FUSE_ROOT_ID, "m0").unwrap();
+        let mut cbody = vec![0u8; 16];
+        cbody[0..4].copy_from_slice(&(FUSE_O_RDWR | FUSE_O_CREAT | FUSE_O_EXCL).to_le_bytes());
+        cbody[4..8].copy_from_slice(&(libc::S_IFREG as u32 | 0o644).to_le_bytes());
+        cbody.extend_from_slice(b"big.bin\0");
+        let crep = fs_dev
+            .dispatch_fuse_bytes(&build_req(FUSE_OP_CREATE, 3, m0, &cbody), 4096)
+            .unwrap();
+        assert_eq!(reply_header(&crep).1, 0);
+        let nid = read_u64_le(&crep, 16);
+        let fh = read_u64_le(&crep, 16 + FUSE_ENTRY_OUT_LEN);
+
+        let payload: Vec<u8> = (0usize..(1024 * 1024))
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let mut wbody = vec![0u8; 40];
+        wbody[0..8].copy_from_slice(&fh.to_le_bytes());
+        wbody[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        wbody.extend_from_slice(&payload);
+        let wrep = fs_dev
+            .dispatch_fuse_bytes(&build_req(FUSE_OP_WRITE, 4, nid, &wbody), 4096)
+            .unwrap();
+        assert_eq!(reply_header(&wrep).1, 0);
+        assert_eq!(read_u32_le(&wrep, 16), 1024 * 1024);
+
+        let mut rbody = vec![0u8; 40];
+        rbody[0..8].copy_from_slice(&fh.to_le_bytes());
+        rbody[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        let rrep = fs_dev
+            .dispatch_fuse_bytes(
+                &build_req(FUSE_OP_READ, 5, nid, &rbody),
+                FUSE_OUT_HEADER_LEN + 1024 * 1024,
+            )
+            .unwrap();
+        assert_eq!(reply_header(&rrep).1, 0);
+        assert_eq!(&rrep[FUSE_OUT_HEADER_LEN..], payload.as_slice());
+
+        // > 1 MiB read/write still rejected with EINVAL.
+        let mut bad_r = vec![0u8; 40];
+        bad_r[0..8].copy_from_slice(&fh.to_le_bytes());
+        bad_r[16..20].copy_from_slice(&(MAX_IO_BYTES + 1).to_le_bytes());
+        let bad_rep = fs_dev
+            .dispatch_fuse_bytes(
+                &build_req(FUSE_OP_READ, 6, nid, &bad_r),
+                FUSE_OUT_HEADER_LEN + (MAX_IO_BYTES as usize) + 64,
+            )
+            .unwrap();
+        assert_eq!(reply_header(&bad_rep).1, -LINUX_EINVAL);
     }
 }

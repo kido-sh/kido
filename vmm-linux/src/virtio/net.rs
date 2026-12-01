@@ -13,8 +13,8 @@ pub const VIRTIO_NET_HDR_LEN: usize = 12;
 pub const VIRTIO_NET_MAX_FRAME: usize = 2048;
 const DEFAULT_MTU: u16 = 1500;
 const LINK_STATUS_UP: u16 = 1;
-const QUEUE_MAX_SIZES: [u16; 2] = [256, 256];
-const MAX_PENDING_FRAMES: usize = 512;
+const QUEUE_MAX_SIZES: [u16; 2] = [1024, 1024];
+const MAX_PENDING_FRAMES: usize = 4096;
 
 type WakeCb = Arc<dyn Fn() + Send + Sync>;
 
@@ -330,6 +330,8 @@ mod tests {
         let ch = NetChannel::new();
         let mac = [0x02, 0xdc, 0x72, 0x11, 0x22, 0x33];
         let dev = VirtioNet::new(mac, Arc::clone(&ch));
+        assert_eq!(dev.queue_max_sizes(), &[1024, 1024]);
+        assert_eq!(MAX_PENDING_FRAMES, 4096);
 
         let mut cfg = [0u8; 12];
         dev.read_config(0, &mut cfg);

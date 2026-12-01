@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -533,6 +534,8 @@ pub const KMTL_FRAME_VMM_RESET: u8 = 1;
 pub const KMTL_FRAME_GUEST_RPC_PREFLUSHED: u8 = 2;
 pub const KMTL_FRAME_CHECKPOINT: u8 = 3;
 pub const KMTL_FRAME_RESTORE: u8 = 4;
+pub const KMTL_FRAME_CHECKPOINT_FD: u8 = 5;
+pub const KMTL_FRAME_RESTORE_FD: u8 = 6;
 
 pub const KMST_FILE_NAME: &str = "metal-state.kmst";
 pub const KMST_BAR4_FILE_NAME: &str = "metal-bar4.shm";
@@ -543,6 +546,8 @@ pub const KMST_SEC_HDR_LEN: usize = 16;
 pub const KMST_SLOT_REC_LEN: usize = 448;
 pub const KMST_MAX_SECTIONS: usize = 256;
 pub const KMST_MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
+const KMST_MAX_META_BYTES: u64 = 64 * 1024 * 1024;
+const KMST_STREAM_BUF: usize = 256 * 1024;
 pub const KMST_SEC_SLOTS: u32 = 1;
 pub const KMST_SEC_CLIENTS: u32 = 2;
 pub const KMST_SEC_BUFFERS: u32 = 9;
@@ -550,10 +555,11 @@ pub const KMST_SEC_BUFFERS: u32 = 9;
 pub const KMTL_MIN_LEASE_FLOOR: Duration = Duration::from_millis(5);
 #[allow(dead_code)]
 pub const KMTL_MIN_LEASE_NS: u64 = 5_000_000;
-pub const DEFAULT_MAX_GPU_SLOTS: u32 = 16;
-pub const DEFAULT_HOTPLUG_RATE_PER_SEC: f64 = 2.0;
-pub const DEFAULT_HOTPLUG_BURST: f64 = 4.0;
-pub const DEFAULT_PREWARM_POOL_CAP: usize = 4;
+const DEF_GPU_DRAIN_SECS: u64 = 30;
+pub const DEFAULT_MAX_GPU_SLOTS: u32 = u32::MAX;
+pub const DEFAULT_HOTPLUG_RATE_PER_SEC: f64 = 0.0;
+pub const DEFAULT_HOTPLUG_BURST: f64 = 0.0;
+pub const DEFAULT_PREWARM_POOL_CAP: usize = usize::MAX;
 
 pub trait ShmDirtySync: Send + Sync {
     /// Clean and invalidate all guest-dirtied BAR4 SHM pages to the ARM64 Point
@@ -623,12 +629,11 @@ pub const KMTL_MAX_OUT_PAYLOAD: usize = 8 * 1024 * 1024;
 pub const KMTL_MAX_INFLIGHT_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_LINUX_GPU_MIB: usize = 512;
 pub const MIN_GPU_MIB: usize = 64;
-pub const MAX_GPU_MIB: usize = 131_072;
 pub const MIN_GPU_BAR_BYTES: u64 = 64u64 << 20;
 pub const MAX_GPU_BAR_BYTES: u64 = 16u64 << 40;
+pub const MAX_GPU_MIB: usize = (MAX_GPU_BAR_BYTES >> 20) as usize;
 
-const QUEUE_MAX_SIZE: u16 = 128;
-const MAX_QUEUED_JOBS: usize = 64;
+const QUEUE_MAX_SIZE: u16 = 1024;
 
 pub struct ShmBacking {
     ptr: usize,
@@ -954,6 +959,16 @@ pub struct HotplugPolicy {
     pub rate_per_sec: f64,
     pub rate_burst: f64,
     pub prewarm_pool_cap: usize,
+    pub gpu_drain_timeout: Option<Duration>,
+}
+
+#[allow(dead_code)]
+pub type MetalPolicy = HotplugPolicy;
+
+impl HotplugPolicy {
+    pub fn effective_drain_timeout(&self) -> Option<Duration> {
+        self.gpu_drain_timeout.filter(|d| !d.is_zero())
+    }
 }
 
 impl Default for HotplugPolicy {
@@ -964,6 +979,7 @@ impl Default for HotplugPolicy {
             rate_per_sec: DEFAULT_HOTPLUG_RATE_PER_SEC,
             rate_burst: DEFAULT_HOTPLUG_BURST,
             prewarm_pool_cap: DEFAULT_PREWARM_POOL_CAP,
+            gpu_drain_timeout: Some(Duration::from_secs(DEF_GPU_DRAIN_SECS)),
         }
     }
 }
@@ -978,14 +994,17 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn new(rate_per_sec: f64, burst: f64) -> Self {
-        let rate = if rate_per_sec > 0.0 {
-            rate_per_sec
-        } else {
-            DEFAULT_HOTPLUG_RATE_PER_SEC
-        };
+        if !rate_per_sec.is_finite() || rate_per_sec <= 0.0 || !burst.is_finite() {
+            return Self {
+                rate_per_sec: 0.0,
+                burst: 0.0,
+                tokens: f64::INFINITY,
+                last: None,
+            };
+        }
         let cap = burst.max(1.0);
         Self {
-            rate_per_sec: rate,
+            rate_per_sec,
             burst: cap,
             tokens: cap,
             last: None,
@@ -993,6 +1012,9 @@ impl TokenBucket {
     }
 
     pub fn try_take(&mut self, now: Instant) -> bool {
+        if self.rate_per_sec <= 0.0 || !self.rate_per_sec.is_finite() {
+            return true;
+        }
         if let Some(prev) = self.last {
             if now > prev {
                 let dt = now.duration_since(prev).as_secs_f64();
@@ -1093,6 +1115,11 @@ impl PendingCompletion {
     }
 }
 
+enum WorkerCkptOutput {
+    File(File),
+    Bytes(Vec<u8>),
+}
+
 enum SlotJob {
     Rpc {
         pending: Arc<PendingCompletion>,
@@ -1108,7 +1135,9 @@ enum SlotJob {
         slot_id: u32,
         slot_gen: u32,
         allow_graphics: bool,
-        reply: SyncSender<Result<Vec<u8>, String>>,
+        drain_timeout_ms: u64,
+        ckpt_file: File,
+        reply: SyncSender<Result<WorkerCkptOutput, String>>,
     },
     WakeReset,
 }
@@ -1274,6 +1303,112 @@ fn exchange_blob_frame(
     out_cap: u32,
 ) -> io::Result<([u8; KMTL_RESP_HDR_LEN], Vec<u8>)> {
     exchange_frame_with_limit(sock, kind, req_hdr, in_payload, out_cap, KMST_MAX_BLOB_BYTES)
+}
+
+fn send_all_with_fd(sock: &mut UnixStream, data: &[u8], fd: RawFd) -> io::Result<()> {
+    if data.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS requires at least 1 byte of payload",
+        ));
+    }
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
+    let mut cmsg_buf = [0u64; 8];
+    if cmsg_space > std::mem::size_of_val(&cmsg_buf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS control buffer too small",
+        ));
+    }
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast::<libc::c_void>(),
+        iov_len: data.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CMSG_FIRSTHDR returned null",
+            ));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
+        let dst = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+        std::ptr::write_unaligned(dst, fd);
+    }
+
+    #[cfg(target_os = "linux")]
+    let send_flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let send_flags = 0;
+
+    let sent = loop {
+        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, send_flags) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "sendmsg returned 0 bytes",
+            ));
+        }
+        break n as usize;
+    };
+    if sent < data.len() {
+        sock.write_all(&data[sent..])?;
+    }
+    Ok(())
+}
+
+fn exchange_frame_with_fd(
+    sock: &mut UnixStream,
+    kind: u8,
+    req_hdr: &[u8; KMTL_REQ_HDR_LEN],
+    fd: RawFd,
+    out_cap: u32,
+) -> io::Result<([u8; KMTL_RESP_HDR_LEN], Vec<u8>)> {
+    let mut frame_hdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+    frame_hdr[0] = kind;
+    frame_hdr[1..1 + KMTL_REQ_HDR_LEN].copy_from_slice(req_hdr);
+    frame_hdr[1 + KMTL_REQ_HDR_LEN..1 + KMTL_REQ_HDR_LEN + 4]
+        .copy_from_slice(&0u32.to_le_bytes());
+    frame_hdr[1 + KMTL_REQ_HDR_LEN + 4..1 + KMTL_REQ_HDR_LEN + 8]
+        .copy_from_slice(&out_cap.to_le_bytes());
+    send_all_with_fd(sock, &frame_hdr, fd)?;
+
+    let mut resp_hdr = [0u8; KMTL_RESP_HDR_LEN];
+    sock.read_exact(&mut resp_hdr)?;
+    let extra_len = u32::from_le_bytes(resp_hdr[4..8].try_into().unwrap());
+    if extra_len > out_cap || extra_len as usize > KMTL_MAX_OUT_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("worker extra_len {extra_len} exceeds cap {out_cap}"),
+        ));
+    }
+    let mut extra = vec![0u8; extra_len as usize];
+    if extra_len > 0 {
+        sock.read_exact(&mut extra)?;
+    }
+    Ok((resp_hdr, extra))
+}
+
+fn is_legacy_fd_frame_unsupported(status: i32, extra: &[u8]) -> bool {
+    status == KMTL_ERR_UNSUPP
+        || (status == KMTL_ERR_INVAL
+            && String::from_utf8_lossy(extra).contains("unknown frame kind"))
 }
 
 fn scatter_write(mem: &GuestMemory, segs: &[(u64, u32)], data: &[u8]) -> u32 {
@@ -2480,7 +2615,7 @@ struct SlotRuntime {
     returned_sock: Mutex<Option<UnixStream>>,
     #[cfg(target_os = "linux")]
     child: Mutex<Option<std::process::Child>>,
-    tx: Mutex<Option<SyncSender<SlotJob>>>,
+    tx: Mutex<Option<Sender<SlotJob>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     pending_list: Mutex<Vec<Arc<PendingCompletion>>>,
     tracked_buffers: Mutex<HashMap<(u32, u64), u64>>,
@@ -2664,7 +2799,7 @@ impl HotplugState {
     }
 
     fn allocate_slot_id(&self, requested: Option<u32>, max_slots: u32) -> Result<u32, String> {
-        if self.slots.len() as u32 >= max_slots {
+        if max_slots != 0 && max_slots != u32::MAX && self.slots.len() as u32 >= max_slots {
             return Err(format!(
                 "ENOSPC: maximum GPU slots ({max_slots}) already attached"
             ));
@@ -2773,7 +2908,7 @@ impl VirtioMetal {
             effective_policy.min_lease_floor = KMTL_MIN_LEASE_FLOOR;
         }
         if effective_policy.max_slots == 0 {
-            effective_policy.max_slots = DEFAULT_MAX_GPU_SLOTS;
+            effective_policy.max_slots = u32::MAX;
         }
         let bar4 = Bar4Aperture::new(bar_size)?;
         let dev_config = make_dormant_device_config(bar_size, 0, 0, effective_policy.max_slots);
@@ -3247,7 +3382,7 @@ impl VirtioMetal {
             .as_ref()
             .and_then(|p| MetalTracer::open(p, &device_name).ok());
 
-        let (tx, rx) = mpsc::sync_channel::<SlotJob>(MAX_QUEUED_JOBS);
+        let (tx, rx) = mpsc::channel::<SlotJob>();
         let effective_lease = req.lease_min.max(self.policy.min_lease_floor);
 
         let slot = Arc::new(SlotRuntime {
@@ -3580,6 +3715,7 @@ impl VirtioMetal {
                 .cloned()
                 .collect()
         };
+        let deadline = self.policy.effective_drain_timeout().map(|d| Instant::now() + d);
         for slot in slots {
             let tx = slot.tx.lock().unwrap().clone();
             let Some(tx) = tx else {
@@ -3588,9 +3724,34 @@ impl VirtioMetal {
             let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             tx.send(SlotJob::Quiesce { reply: reply_tx })
                 .map_err(|_| format!("GPU slot {} worker thread stopped during quiesce", slot.slot_id))?;
-            reply_rx
-                .recv_timeout(Duration::from_secs(30))
-                .map_err(|e| format!("GPU slot {} quiesce timed out: {e}", slot.slot_id))??;
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(format!(
+                        "EBUSY: GPU slot {} quiesce drain timed out",
+                        slot.slot_id
+                    ));
+                }
+                match reply_rx.recv_timeout(rem) {
+                    Ok(res) => res?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        return Err(format!(
+                            "EBUSY: GPU slot {} quiesce drain timed out",
+                            slot.slot_id
+                        ));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(format!(
+                            "GPU slot {} worker thread disconnected during quiesce",
+                            slot.slot_id
+                        ));
+                    }
+                }
+            } else {
+                reply_rx
+                    .recv()
+                    .map_err(|e| format!("GPU slot {} quiesce failed: {e}", slot.slot_id))??;
+            }
         }
         Ok(())
     }
@@ -3599,6 +3760,8 @@ impl VirtioMetal {
     /// `metal-bar4.shm` inside `dir`. Returns `Ok(false)` when dormant (writing
     /// no files so non-GPU snapshot fast paths stay unchanged).
     pub fn checkpoint_to_dir(&self, dir: &Path) -> Result<bool, String> {
+        static CKPT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
         let (slots, removed_clients, topology_epoch, next_generation, bar_size) = {
             let st = self.state.lock().unwrap();
             let active: Vec<Arc<SlotRuntime>> = st
@@ -3628,33 +3791,125 @@ impl VirtioMetal {
             )
         };
 
-        // 1. Checkpoint every active worker first so each worker drains
-        // in-flight Vulkan work, flushes GPU-dirty BAR4 buffers, and publishes
-        // final completion-page sequences before we snapshot BAR4 SHM.
-        let mut worker_blobs: Vec<Vec<u8>> = Vec::with_capacity(slots.len());
-        let mut max_next_handle = 1u64;
+        let drain_timeout_ms = self
+            .policy
+            .effective_drain_timeout()
+            .map(|d| d.as_millis().clamp(1, u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let mut temp_guard = TempFilesGuard::default();
+
+        // 1. Dispatch checkpoints to every active worker in parallel so all
+        // slots drain in-flight Vulkan work concurrently under the single
+        // wall-clock drain_timeout_ms budget, flush GPU-dirty BAR4 buffers, and
+        // publish final completion-page sequences before we snapshot BAR4 SHM.
+        enum ScannedWorkerCkpt {
+            File {
+                file: File,
+                secs: Vec<(u32, u32, u64, u64)>,
+            },
+            Bytes(Vec<u8>),
+        }
+
+        let mut pending_replies: Vec<(u32, mpsc::Receiver<Result<WorkerCkptOutput, String>>)> =
+            Vec::with_capacity(slots.len());
+        let mut dispatch_err: Option<String> = None;
         for slot in &slots {
-            let tx = slot
-                .tx
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| format!("GPU slot {} worker channel closed", slot.slot_id))?;
+            let seq = CKPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let slot_tmp = dir.join(format!(
+                ".kmst-slot-{}-{}-{seq}.tmp",
+                slot.slot_id,
+                std::process::id()
+            ));
+            let ckpt_file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(0o600)
+                .open(&slot_tmp)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    dispatch_err = Some(format!("create '{}': {e}", slot_tmp.display()));
+                    break;
+                }
+            };
+            temp_guard.push(slot_tmp);
+
+            let tx = match slot.tx.lock().unwrap().clone() {
+                Some(tx) => tx,
+                None => {
+                    dispatch_err = Some(format!("GPU slot {} worker channel closed", slot.slot_id));
+                    break;
+                }
+            };
             let allow_graphics = (slot.effective_features & KMTL_FEAT_GRAPHICS as u64) != 0;
-            let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-            tx.send(SlotJob::Checkpoint {
-                slot_id: slot.slot_id,
-                slot_gen: slot.generation,
-                allow_graphics,
-                reply: reply_tx,
-            })
-            .map_err(|_| format!("GPU slot {} worker stopped before checkpoint", slot.slot_id))?;
-            let blob = reply_rx
-                .recv_timeout(Duration::from_secs(35))
-                .map_err(|e| format!("GPU slot {} checkpoint timed out: {e}", slot.slot_id))??;
-            let (whdr, _) = parse_kmst_sections(&blob)?;
-            max_next_handle = max_next_handle.max(whdr.next_handle);
-            worker_blobs.push(blob);
+            let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<WorkerCkptOutput, String>>(1);
+            if tx
+                .send(SlotJob::Checkpoint {
+                    slot_id: slot.slot_id,
+                    slot_gen: slot.generation,
+                    allow_graphics,
+                    drain_timeout_ms,
+                    ckpt_file,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                dispatch_err = Some(format!(
+                    "GPU slot {} worker stopped before checkpoint",
+                    slot.slot_id
+                ));
+                break;
+            }
+            pending_replies.push((slot.slot_id, reply_rx));
+        }
+
+        // Always drain every dispatched reply before returning so no worker is
+        // still writing to a temp file when TempFilesGuard unlinks it.
+        let mut worker_ckpts: Vec<ScannedWorkerCkpt> = Vec::with_capacity(pending_replies.len());
+        let mut max_next_handle = 1u64;
+        let mut first_err = dispatch_err;
+        for (slot_id, reply_rx) in pending_replies {
+            let output = match reply_rx.recv() {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!(
+                            "GPU slot {slot_id} worker thread disconnected during checkpoint"
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if first_err.is_some() {
+                continue;
+            }
+            match output {
+                WorkerCkptOutput::File(mut f) => match scan_kmst_file_sections(&mut f) {
+                    Ok((whdr, secs)) => {
+                        max_next_handle = max_next_handle.max(whdr.next_handle);
+                        worker_ckpts.push(ScannedWorkerCkpt::File { file: f, secs });
+                    }
+                    Err(e) => first_err = Some(e),
+                },
+                WorkerCkptOutput::Bytes(blob) => match parse_kmst_sections(&blob) {
+                    Ok((whdr, _)) => {
+                        max_next_handle = max_next_handle.max(whdr.next_handle);
+                        worker_ckpts.push(ScannedWorkerCkpt::Bytes(blob));
+                    }
+                    Err(e) => first_err = Some(e),
+                },
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
 
         // 2. Save sparse BAR4 backing image (zero pages remain holes).
@@ -3669,89 +3924,156 @@ impl VirtioMetal {
             return Err(e);
         }
 
-        // 3. Build merged metal-state.kmst v1 with KMST_SEC_SLOTS + worker sections.
-        let mut sections_buf = Vec::new();
-        let mut section_count = 0u32;
+        // 3. Stream-merge metal-state.kmst v1 with KMST_SEC_SLOTS + worker sections
+        // without buffering multi-GiB VRAM sections in memory.
+        let kmst_tmp = PathBuf::from(format!("{}.tmp", kmst_path.display()));
+        let merge_res: Result<(), String> = (|| {
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .mode(0o600)
+                .open(&kmst_tmp)
+                .map_err(|e| format!("create '{}': {e}", kmst_tmp.display()))?;
 
-        let mut slots_payload = Vec::with_capacity(slots.len() * KMST_SLOT_REC_LEN);
-        for slot in &slots {
-            let rec = KmstSlotRec {
-                slot_id: slot.slot_id,
-                generation: slot.generation,
-                state: slot.state.load(Ordering::Acquire),
-                flags: slot.flags,
-                bar4_offset: slot.bar4_offset,
-                bar4_size: slot.bar4_size,
-                private_vram_bytes: slot.private_vram_bytes,
-                lease_min_ns: slot.lease_min.as_nanos().min(u64::MAX as u128) as u64,
-                effective_features: slot.effective_features,
-                effective_family_mask: slot.effective_family_mask,
-                spec: slot.spec.clone(),
-                info: slot.dev_info,
-            };
-            rec.encode(&mut slots_payload);
-        }
-        append_kmst_section(
-            &mut sections_buf,
-            KMST_SEC_SLOTS,
-            slots.len() as u32,
-            &slots_payload,
-            &mut section_count,
-        );
+            // Reserve 64-byte header at offset 0; backfilled once section_count is final.
+            out_file
+                .write_all(&[0u8; KMST_HDR_LEN])
+                .map_err(|e| format!("write KMST header placeholder: {e}"))?;
 
-        if !removed_clients.is_empty() {
-            let mut rem_payload = Vec::with_capacity(removed_clients.len() * 24);
-            for (cid, sid, sgen) in &removed_clients {
-                rem_payload.extend_from_slice(&cid.to_le_bytes());
-                rem_payload.extend_from_slice(&sid.to_le_bytes());
-                rem_payload.extend_from_slice(&sgen.to_le_bytes());
-                rem_payload.extend_from_slice(&1u32.to_le_bytes()); // removed flag
-                rem_payload.extend_from_slice(&0u64.to_le_bytes()); // session token
+            let mut section_count = 0u32;
+
+            let mut slots_payload = Vec::with_capacity(slots.len() * KMST_SLOT_REC_LEN);
+            for slot in &slots {
+                let rec = KmstSlotRec {
+                    slot_id: slot.slot_id,
+                    generation: slot.generation,
+                    state: slot.state.load(Ordering::Acquire),
+                    flags: slot.flags,
+                    bar4_offset: slot.bar4_offset,
+                    bar4_size: slot.bar4_size,
+                    private_vram_bytes: slot.private_vram_bytes,
+                    lease_min_ns: slot.lease_min.as_nanos().min(u64::MAX as u128) as u64,
+                    effective_features: slot.effective_features,
+                    effective_family_mask: slot.effective_family_mask,
+                    spec: slot.spec.clone(),
+                    info: slot.dev_info,
+                };
+                rec.encode(&mut slots_payload);
             }
-            append_kmst_section(
-                &mut sections_buf,
-                KMST_SEC_CLIENTS,
-                removed_clients.len() as u32,
-                &rem_payload,
+            write_kmst_section_to_file(
+                &mut out_file,
+                KMST_SEC_SLOTS,
+                slots.len() as u32,
+                &slots_payload,
                 &mut section_count,
-            );
-        }
+            )?;
 
-        for blob in &worker_blobs {
-            let (_, secs) = parse_kmst_sections(blob)?;
-            for (sec_type, count, data) in secs {
-                if sec_type == KMST_SEC_SLOTS {
-                    continue;
+            if !removed_clients.is_empty() {
+                let mut rem_payload = Vec::with_capacity(removed_clients.len() * 24);
+                for (cid, sid, sgen) in &removed_clients {
+                    rem_payload.extend_from_slice(&cid.to_le_bytes());
+                    rem_payload.extend_from_slice(&sid.to_le_bytes());
+                    rem_payload.extend_from_slice(&sgen.to_le_bytes());
+                    rem_payload.extend_from_slice(&1u32.to_le_bytes()); // removed flag
+                    rem_payload.extend_from_slice(&0u64.to_le_bytes()); // session token
                 }
-                if (section_count as usize) >= KMST_MAX_SECTIONS {
-                    let _ = std::fs::remove_file(&bar4_path);
-                    return Err("KMST checkpoint exceeded maximum section count".to_string());
-                }
-                append_kmst_section(&mut sections_buf, sec_type, count, data, &mut section_count);
+                write_kmst_section_to_file(
+                    &mut out_file,
+                    KMST_SEC_CLIENTS,
+                    removed_clients.len() as u32,
+                    &rem_payload,
+                    &mut section_count,
+                )?;
             }
-        }
 
-        let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let hdr = KmstHeader {
-            flags: 0,
-            host_page_size: if host_page > 0 { host_page as u32 } else { DARWIN_PAGE_SIZE },
-            shm_limit_bytes: bar_size,
-            next_handle: max_next_handle,
-            next_session_tok: 0,
-            topology_epoch,
-            hotplug_next_gen: next_generation,
-            hotplug_max_slots: self.policy.max_slots,
-            section_count,
-        };
-        let mut out = Vec::with_capacity(KMST_HDR_LEN + sections_buf.len());
-        out.extend_from_slice(&hdr.encode());
-        out.extend_from_slice(&sections_buf);
+            for ckpt in &mut worker_ckpts {
+                match ckpt {
+                    ScannedWorkerCkpt::File { file, secs } => {
+                        for &(sec_type, count, data_off, payload_len) in secs.iter() {
+                            if sec_type == KMST_SEC_SLOTS {
+                                continue;
+                            }
+                            if (section_count as usize) >= KMST_MAX_SECTIONS {
+                                return Err(
+                                    "KMST checkpoint exceeded maximum section count".to_string()
+                                );
+                            }
+                            write_kmst_section_hdr(&mut out_file, sec_type, count, payload_len)?;
+                            file.seek(SeekFrom::Start(data_off))
+                                .map_err(|e| format!("seek worker KMST section: {e}"))?;
+                            stream_copy_exact(file, &mut out_file, payload_len)?;
+                            section_count += 1;
+                        }
+                    }
+                    ScannedWorkerCkpt::Bytes(blob) => {
+                        let (_, secs) = parse_kmst_sections(blob)?;
+                        for (sec_type, count, data) in secs {
+                            if sec_type == KMST_SEC_SLOTS {
+                                continue;
+                            }
+                            if (section_count as usize) >= KMST_MAX_SECTIONS {
+                                return Err(
+                                    "KMST checkpoint exceeded maximum section count".to_string()
+                                );
+                            }
+                            write_kmst_section_to_file(
+                                &mut out_file,
+                                sec_type,
+                                count,
+                                data,
+                                &mut section_count,
+                            )?;
+                        }
+                    }
+                }
+            }
 
-        if let Err(e) = write_file_atomic(&kmst_path, &out) {
+            let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let hdr = KmstHeader {
+                flags: 0,
+                host_page_size: if host_page > 0 {
+                    host_page as u32
+                } else {
+                    DARWIN_PAGE_SIZE
+                },
+                shm_limit_bytes: bar_size,
+                next_handle: max_next_handle,
+                next_session_tok: 0,
+                topology_epoch,
+                hotplug_next_gen: next_generation,
+                hotplug_max_slots: self.policy.max_slots,
+                section_count,
+            };
+            out_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek KMST header: {e}"))?;
+            out_file
+                .write_all(&hdr.encode())
+                .map_err(|e| format!("write KMST header: {e}"))?;
+            out_file
+                .flush()
+                .map_err(|e| format!("flush KMST file: {e}"))?;
+            drop(out_file);
+
+            std::fs::rename(&kmst_tmp, &kmst_path).map_err(|e| {
+                format!(
+                    "rename '{}' -> '{}': {e}",
+                    kmst_tmp.display(),
+                    kmst_path.display()
+                )
+            })
+        })();
+
+        if let Err(e) = merge_res {
+            let _ = std::fs::remove_file(&kmst_tmp);
             let _ = std::fs::remove_file(&bar4_path);
             let _ = std::fs::remove_file(&kmst_path);
             return Err(e);
         }
+        drop(worker_ckpts);
+        drop(temp_guard);
         Ok(true)
     }
 
@@ -3806,8 +4128,10 @@ impl VirtioMetal {
             return Err("cannot restore GPU checkpoint into non-dormant VirtioMetal".to_string());
         }
 
-        let kmst_bytes = read_file_bounded(&kmst_path, KMST_MAX_BLOB_BYTES)?;
-        let (hdr, secs) = parse_kmst_sections(&kmst_bytes)?;
+        let mut kmst_file = open_regular_readonly(&kmst_path)?;
+        let parsed = parse_kmst_meta_from_file(&mut kmst_file)?;
+        drop(kmst_file);
+
         let bar4_path = dir.join(KMST_BAR4_FILE_NAME);
         let bar4_file = open_regular_readonly(&bar4_path)?;
         let bar4_file_len = bar4_file
@@ -3815,40 +4139,19 @@ impl VirtioMetal {
             .map_err(|e| format!("stat '{}': {e}", bar4_path.display()))?
             .len();
 
-        let mut slot_recs: Vec<KmstSlotRec> = Vec::new();
-        let mut client_recs: Vec<KmstClientRec> = Vec::new();
-        let mut buf_recs: Vec<(u32, u32, u64, u64)> = Vec::new();
-        for &(sec_type, count, data) in &secs {
-            match sec_type {
-                KMST_SEC_SLOTS => {
-                    let expected = (count as usize)
-                        .checked_mul(KMST_SLOT_REC_LEN)
-                        .ok_or_else(|| "KMST slots section size overflow".to_string())?;
-                    if data.len() != expected {
-                        return Err(format!(
-                            "KMST slots section length {} != expected {expected}",
-                            data.len()
-                        ));
-                    }
-                    for i in 0..(count as usize) {
-                        let off = i * KMST_SLOT_REC_LEN;
-                        slot_recs.push(KmstSlotRec::decode(&data[off..off + KMST_SLOT_REC_LEN])?);
-                    }
-                }
-                KMST_SEC_CLIENTS => {
-                    parse_kmst_clients(data, count, &mut client_recs)?;
-                }
-                KMST_SEC_BUFFERS => {
-                    parse_kmst_buffers(data, count, &mut buf_recs)?;
-                }
-                _ => {}
-            }
-        }
+        let hdr = parsed.hdr;
+        let kmst_file_len = parsed.file_len;
+        let slot_recs = parsed.slots;
+        let client_recs = parsed.clients;
+        let buf_recs = parsed.buffers;
 
         if slot_recs.is_empty() {
             return Ok(false);
         }
-        if slot_recs.len() as u32 > self.policy.max_slots {
+        if self.policy.max_slots != 0
+            && self.policy.max_slots != u32::MAX
+            && slot_recs.len() as u32 > self.policy.max_slots
+        {
             return Err(format!(
                 "GPU checkpoint has {} slots, exceeding max_slots {}",
                 slot_recs.len(),
@@ -3861,6 +4164,8 @@ impl VirtioMetal {
             st.topology_epoch = hdr.topology_epoch;
             st.next_generation = hdr.hotplug_next_gen.max(1);
         }
+
+        let mut legacy_kmst_bytes: Option<Vec<u8>> = None;
 
         let res: Result<(), String> = (|| {
             for rec in &slot_recs {
@@ -3899,22 +4204,31 @@ impl VirtioMetal {
                     }
                 };
 
+                let mut slot_kmst = match open_regular_readonly(&kmst_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        rw.terminate();
+                        let mut st = self.state.lock().unwrap();
+                        st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                        return Err(e);
+                    }
+                };
+
                 let mut rst_req = [0u8; KMTL_REQ_HDR_LEN];
                 rst_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
                 rst_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
                 rst_req[24..32].copy_from_slice(&(rec.slot_id as u64).to_le_bytes());
-                let _ = rw.sock.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = rw.sock.set_write_timeout(Some(Duration::from_secs(30)));
-                let restore_res = exchange_blob_frame(
-                    &mut rw.sock,
-                    KMTL_FRAME_RESTORE,
-                    &rst_req,
-                    &kmst_bytes,
-                    1024,
-                );
+                rst_req[32..40].copy_from_slice(&kmst_file_len.to_le_bytes());
                 let _ = rw.sock.set_read_timeout(None);
                 let _ = rw.sock.set_write_timeout(None);
-                let (resp_hdr, extra) = match restore_res {
+                let fd_res = exchange_frame_with_fd(
+                    &mut rw.sock,
+                    KMTL_FRAME_RESTORE_FD,
+                    &rst_req,
+                    slot_kmst.as_raw_fd(),
+                    1024,
+                );
+                let (mut resp_hdr, mut extra) = match fd_res {
                     Ok(v) => v,
                     Err(e) => {
                         rw.terminate();
@@ -3926,7 +4240,60 @@ impl VirtioMetal {
                         ));
                     }
                 };
-                let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+                let mut status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+                if is_legacy_fd_frame_unsupported(status, &extra) {
+                    // Legacy worker fallback (KMTL_FRAME_RESTORE = 4).
+                    if kmst_file_len > KMST_MAX_BLOB_BYTES as u64 {
+                        rw.terminate();
+                        let mut st = self.state.lock().unwrap();
+                        st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                        return Err(format!(
+                            "GPU slot {} worker lacks KMTL_FRAME_RESTORE_FD for {kmst_file_len}-byte checkpoint",
+                            rec.slot_id
+                        ));
+                    }
+                    let blob = match legacy_kmst_bytes.as_ref() {
+                        Some(b) => b,
+                        None => {
+                            let mut buf = vec![0u8; kmst_file_len as usize];
+                            if let Err(e) = slot_kmst
+                                .seek(SeekFrom::Start(0))
+                                .and_then(|_| slot_kmst.read_exact(&mut buf))
+                            {
+                                rw.terminate();
+                                let mut st = self.state.lock().unwrap();
+                                st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                                return Err(format!("read '{}': {e}", kmst_path.display()));
+                            }
+                            legacy_kmst_bytes = Some(buf);
+                            legacy_kmst_bytes.as_ref().unwrap()
+                        }
+                    };
+                    let mut legacy_req = rst_req;
+                    legacy_req[32..40].fill(0);
+                    match exchange_blob_frame(
+                        &mut rw.sock,
+                        KMTL_FRAME_RESTORE,
+                        &legacy_req,
+                        blob,
+                        1024,
+                    ) {
+                        Ok((rh, ex)) => {
+                            resp_hdr = rh;
+                            extra = ex;
+                            status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
+                        }
+                        Err(e) => {
+                            rw.terminate();
+                            let mut st = self.state.lock().unwrap();
+                            st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                            return Err(format!(
+                                "GPU slot {} legacy restore RPC I/O error: {e}",
+                                rec.slot_id
+                            ));
+                        }
+                    }
+                }
                 if status != 0 {
                     rw.terminate();
                     let mut st = self.state.lock().unwrap();
@@ -3963,7 +4330,7 @@ impl VirtioMetal {
                     .trace_path
                     .as_ref()
                     .and_then(|p| MetalTracer::open(p, &rw.device_name).ok());
-                let (tx, rx) = mpsc::sync_channel::<SlotJob>(MAX_QUEUED_JOBS);
+                let (tx, rx) = mpsc::channel::<SlotJob>();
 
                 let mut tracked_buffers = HashMap::new();
                 for &(sid, cid, handle, alloc_size) in &buf_recs {
@@ -4259,6 +4626,26 @@ struct KmstClientRec {
     comp_page: Option<(u64, u32)>,
 }
 
+#[derive(Default)]
+struct TempFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFilesGuard {
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(test)]
 fn append_kmst_section(
     out: &mut Vec<u8>,
     sec_type: u32,
@@ -4271,6 +4658,287 @@ fn append_kmst_section(
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(payload);
     *sec_count += 1;
+}
+
+fn write_kmst_section_hdr(
+    out: &mut File,
+    sec_type: u32,
+    count: u32,
+    payload_len: u64,
+) -> Result<(), String> {
+    let mut hdr = [0u8; KMST_SEC_HDR_LEN];
+    hdr[0..4].copy_from_slice(&sec_type.to_le_bytes());
+    hdr[4..8].copy_from_slice(&count.to_le_bytes());
+    hdr[8..16].copy_from_slice(&payload_len.to_le_bytes());
+    out.write_all(&hdr)
+        .map_err(|e| format!("write KMST section header {sec_type}: {e}"))
+}
+
+fn write_kmst_section_to_file(
+    out: &mut File,
+    sec_type: u32,
+    count: u32,
+    payload: &[u8],
+    sec_count: &mut u32,
+) -> Result<(), String> {
+    write_kmst_section_hdr(out, sec_type, count, payload.len() as u64)?;
+    out.write_all(payload)
+        .map_err(|e| format!("write KMST section payload {sec_type}: {e}"))?;
+    *sec_count += 1;
+    Ok(())
+}
+
+fn stream_copy_exact(src: &mut File, dst: &mut File, mut remaining: u64) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let src_fd = src.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        while remaining > 0 {
+            let want = remaining.min(1u64 << 30) as libc::size_t;
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_copy_file_range,
+                    src_fd,
+                    std::ptr::null_mut::<libc::off_t>(),
+                    dst_fd,
+                    std::ptr::null_mut::<libc::off_t>(),
+                    want,
+                    0 as libc::c_uint,
+                )
+            };
+            if rc > 0 {
+                remaining -= rc as u64;
+                continue;
+            }
+            if rc == 0 {
+                return Err("unexpected EOF while streaming KMST section".to_string());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            // Fall back cleanly to buffered copy on EXDEV / ENOSYS / EINVAL / EOPNOTSUPP.
+            break;
+        }
+    }
+    if remaining == 0 {
+        return Ok(());
+    }
+    let dst_start = dst
+        .stream_position()
+        .map_err(|e| format!("query streamed KMST position: {e}"))?;
+    let target_end = dst_start
+        .checked_add(remaining)
+        .ok_or_else(|| "streamed KMST section offset overflow".to_string())?;
+    let mut buf = vec![0u8; KMST_STREAM_BUF];
+    let mut trailing_hole = false;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        match src.read(&mut buf[..want]) {
+            Ok(0) => return Err("unexpected EOF while streaming KMST section".to_string()),
+            Ok(n) => {
+                if buf[..n].iter().all(|&b| b == 0) {
+                    dst.seek(SeekFrom::Current(n as i64))
+                        .map_err(|e| format!("seek sparse KMST hole: {e}"))?;
+                    trailing_hole = true;
+                } else {
+                    dst.write_all(&buf[..n])
+                        .map_err(|e| format!("write streamed KMST section: {e}"))?;
+                    trailing_hole = false;
+                }
+                remaining -= n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read streamed KMST section: {e}")),
+        }
+    }
+    if trailing_hole {
+        dst.set_len(target_end)
+            .map_err(|e| format!("extend sparse KMST tail: {e}"))?;
+    }
+    Ok(())
+}
+
+type KmstFileSec = (u32, u32, u64, u64);
+
+fn scan_kmst_file_sections(file: &mut File) -> Result<(KmstHeader, Vec<KmstFileSec>), String> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat worker KMST file: {e}"))?
+        .len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek worker KMST header: {e}"))?;
+    if file_len < KMST_HDR_LEN as u64 {
+        return Err(format!("truncated worker KMST file ({file_len} bytes)"));
+    }
+    let mut hdr_buf = [0u8; KMST_HDR_LEN];
+    file.read_exact(&mut hdr_buf)
+        .map_err(|e| format!("read worker KMST header: {e}"))?;
+    let hdr = KmstHeader::decode(&hdr_buf)?;
+    let mut pos = KMST_HDR_LEN as u64;
+    let mut secs = Vec::with_capacity(hdr.section_count as usize);
+    for _ in 0..hdr.section_count {
+        if pos
+            .checked_add(KMST_SEC_HDR_LEN as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err("truncated worker KMST section header".to_string());
+        }
+        let mut shdr = [0u8; KMST_SEC_HDR_LEN];
+        file.read_exact(&mut shdr)
+            .map_err(|e| format!("read worker KMST section header: {e}"))?;
+        let sec_type = read_u32_le(&shdr, 0);
+        let count = read_u32_le(&shdr, 4);
+        let payload_len = read_u64_le(&shdr, 8);
+        pos += KMST_SEC_HDR_LEN as u64;
+        let next_pos = pos
+            .checked_add(payload_len)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| format!("truncated worker KMST section type {sec_type}"))?;
+        secs.push((sec_type, count, pos, payload_len));
+        pos = next_pos;
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek past worker KMST section {sec_type}: {e}"))?;
+    }
+    Ok((hdr, secs))
+}
+
+struct ParsedKmstMeta {
+    hdr: KmstHeader,
+    file_len: u64,
+    slots: Vec<KmstSlotRec>,
+    clients: Vec<KmstClientRec>,
+    buffers: Vec<(u32, u32, u64, u64)>,
+}
+
+fn parse_kmst_buffers_from_file(
+    file: &mut File,
+    sec_start: u64,
+    sec_len: u64,
+    count: u32,
+    out: &mut Vec<(u32, u32, u64, u64)>,
+) -> Result<(), String> {
+    let sec_end = sec_start
+        .checked_add(sec_len)
+        .ok_or_else(|| "KMST buffers section end overflow".to_string())?;
+    let mut pos = sec_start;
+    let mut rec = [0u8; 61];
+    for _ in 0..count {
+        if pos.checked_add(61).is_none_or(|end| end > sec_end) {
+            return Err("truncated KMST buffers section".to_string());
+        }
+        file.read_exact(&mut rec)
+            .map_err(|e| format!("read KMST buffer record: {e}"))?;
+        let handle = read_u64_le(&rec, 0);
+        let cid = read_u32_le(&rec, 8);
+        let sid = read_u32_le(&rec, 12);
+        let alen = read_u64_le(&rec, 36);
+        let rlen = read_u64_le(&rec, 44);
+        let dlen = read_u64_le(&rec, 53);
+        pos += 61;
+        let next_pos = pos
+            .checked_add(dlen)
+            .filter(|&end| end <= sec_end)
+            .ok_or_else(|| "truncated KMST buffer raw payload".to_string())?;
+        pos = next_pos;
+        if dlen > 0 {
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("seek past KMST buffer payload: {e}"))?;
+        }
+        out.push((sid, cid, handle, alen.max(rlen)));
+    }
+    Ok(())
+}
+
+fn parse_kmst_meta_from_file(file: &mut File) -> Result<ParsedKmstMeta, String> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat KMST file: {e}"))?
+        .len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek KMST header: {e}"))?;
+    if file_len < KMST_HDR_LEN as u64 {
+        return Err(format!("truncated KMST header ({file_len} bytes)"));
+    }
+    let mut hdr_buf = [0u8; KMST_HDR_LEN];
+    file.read_exact(&mut hdr_buf)
+        .map_err(|e| format!("read KMST header: {e}"))?;
+    let hdr = KmstHeader::decode(&hdr_buf)?;
+
+    let mut slots: Vec<KmstSlotRec> = Vec::new();
+    let mut clients: Vec<KmstClientRec> = Vec::new();
+    let mut buffers: Vec<(u32, u32, u64, u64)> = Vec::new();
+    let mut pos = KMST_HDR_LEN as u64;
+
+    for _ in 0..hdr.section_count {
+        if pos
+            .checked_add(KMST_SEC_HDR_LEN as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err("truncated KMST section header".to_string());
+        }
+        let mut shdr = [0u8; KMST_SEC_HDR_LEN];
+        file.read_exact(&mut shdr)
+            .map_err(|e| format!("read KMST section header: {e}"))?;
+        let sec_type = read_u32_le(&shdr, 0);
+        let count = read_u32_le(&shdr, 4);
+        let payload_len = read_u64_le(&shdr, 8);
+        pos += KMST_SEC_HDR_LEN as u64;
+        let next_pos = pos
+            .checked_add(payload_len)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| format!("truncated KMST section type {sec_type}"))?;
+
+        match sec_type {
+            KMST_SEC_SLOTS => {
+                if payload_len > KMST_MAX_META_BYTES {
+                    return Err("KMST slots metadata section exceeds safety bound".to_string());
+                }
+                let expected = (count as u64)
+                    .checked_mul(KMST_SLOT_REC_LEN as u64)
+                    .ok_or_else(|| "KMST slots section size overflow".to_string())?;
+                if payload_len != expected {
+                    return Err(format!(
+                        "KMST slots section length {payload_len} != expected {expected}"
+                    ));
+                }
+                let mut data = vec![0u8; payload_len as usize];
+                file.read_exact(&mut data)
+                    .map_err(|e| format!("read KMST slots section: {e}"))?;
+                for i in 0..(count as usize) {
+                    let off = i * KMST_SLOT_REC_LEN;
+                    slots.push(KmstSlotRec::decode(&data[off..off + KMST_SLOT_REC_LEN])?);
+                }
+            }
+            KMST_SEC_CLIENTS => {
+                if payload_len > KMST_MAX_META_BYTES {
+                    return Err("KMST clients metadata section exceeds safety bound".to_string());
+                }
+                let mut data = vec![0u8; payload_len as usize];
+                file.read_exact(&mut data)
+                    .map_err(|e| format!("read KMST clients section: {e}"))?;
+                parse_kmst_clients(&data, count, &mut clients)?;
+            }
+            KMST_SEC_BUFFERS => {
+                parse_kmst_buffers_from_file(file, pos, payload_len, count, &mut buffers)?;
+                file.seek(SeekFrom::Start(next_pos))
+                    .map_err(|e| format!("seek end of KMST buffers section: {e}"))?;
+            }
+            _ => {
+                file.seek(SeekFrom::Start(next_pos))
+                    .map_err(|e| format!("seek past KMST section {sec_type}: {e}"))?;
+            }
+        }
+        pos = next_pos;
+    }
+
+    Ok(ParsedKmstMeta {
+        hdr,
+        file_len,
+        slots,
+        clients,
+        buffers,
+    })
 }
 
 type KmstSec<'a> = (u32, u32, &'a [u8]);
@@ -4334,33 +5002,6 @@ fn parse_kmst_clients(
     Ok(())
 }
 
-fn parse_kmst_buffers(
-    data: &[u8],
-    count: u32,
-    out: &mut Vec<(u32, u32, u64, u64)>,
-) -> Result<(), String> {
-    let mut pos = 0usize;
-    for _ in 0..count {
-        // h(8) + cid(4) + sid(4) + is_priv(4) + ropts(8) + soff(8) + alen(8) + rlen(8) + dkind(1) + dlen(8) = 61B
-        if pos + 61 > data.len() {
-            return Err("truncated KMST buffers section".to_string());
-        }
-        let handle = read_u64_le(data, pos);
-        let cid = read_u32_le(data, pos + 8);
-        let sid = read_u32_le(data, pos + 12);
-        let alen = read_u64_le(data, pos + 36);
-        let rlen = read_u64_le(data, pos + 44);
-        let dlen = read_u64_le(data, pos + 53) as usize;
-        pos += 61;
-        if dlen > data.len() - pos {
-            return Err("truncated KMST buffer raw payload".to_string());
-        }
-        pos += dlen;
-        out.push((sid, cid, handle, alen.max(rlen)));
-    }
-    Ok(())
-}
-
 /// Peeks `metal-state.kmst` in `dir` to recover the checkpointed BAR4 aperture size.
 #[allow(dead_code)]
 pub fn peek_kmst_bar_size(dir: &Path) -> Option<u64> {
@@ -4390,45 +5031,6 @@ fn open_regular_readonly(path: &Path) -> Result<File, String> {
         return Err(format!("'{}' is not a regular file", path.display()));
     }
     Ok(file)
-}
-
-fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut file = open_regular_readonly(path)?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("stat '{}': {e}", path.display()))?
-        .len();
-    if len as usize > max_bytes {
-        return Err(format!(
-            "'{}' size ({len} bytes) exceeds limit ({max_bytes} bytes)",
-            path.display()
-        ));
-    }
-    let mut buf = vec![0u8; len as usize];
-    file.read_exact(&mut buf)
-        .map_err(|e| format!("read '{}': {e}", path.display()))?;
-    Ok(buf)
-}
-
-fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("create '{}': {e}", tmp.display()))?;
-    if let Err(e) = file.write_all(data) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write '{}': {e}", tmp.display()));
-    }
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename '{}' -> '{}': {e}", tmp.display(), path.display())
-    })
 }
 
 fn is_slice_all_zero(buf: &[u8]) -> bool {
@@ -4801,6 +5403,8 @@ fn slot_worker_loop(
                 slot_id,
                 slot_gen,
                 allow_graphics,
+                drain_timeout_ms,
+                ckpt_file,
                 reply,
             } => {
                 if sock_dead {
@@ -4812,37 +5416,94 @@ fn slot_worker_loop(
                 let mut req_hdr = [0u8; KMTL_REQ_HDR_LEN];
                 req_hdr[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
                 req_hdr[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+                req_hdr[16..24].copy_from_slice(&drain_timeout_ms.to_le_bytes());
                 req_hdr[24..32].copy_from_slice(&(slot_id as u64).to_le_bytes());
                 let arg1 = ((slot_gen as u64) << 32) | if allow_graphics { 2u64 } else { 0u64 };
                 req_hdr[32..40].copy_from_slice(&arg1.to_le_bytes());
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
-                let res = exchange_blob_frame(
-                    &mut sock,
-                    KMTL_FRAME_CHECKPOINT,
-                    &req_hdr,
-                    &[],
-                    KMST_MAX_BLOB_BYTES as u32,
-                );
                 let _ = sock.set_read_timeout(None);
-                match res {
+                let _ = sock.set_write_timeout(None);
+                let fd_res = exchange_frame_with_fd(
+                    &mut sock,
+                    KMTL_FRAME_CHECKPOINT_FD,
+                    &req_hdr,
+                    ckpt_file.as_raw_fd(),
+                    1024,
+                );
+                let out_res: Result<WorkerCkptOutput, String> = match fd_res {
                     Ok((resp_hdr, extra)) => {
                         let status = i32::from_le_bytes(resp_hdr[0..4].try_into().unwrap());
-                        if status != 0 {
+                        if status == 0 {
+                            Ok(WorkerCkptOutput::File(ckpt_file))
+                        } else if status == KMTL_ERR_BUSY {
                             let msg = String::from_utf8_lossy(&extra);
-                            let _ = reply.send(Err(format!(
-                                "GPU slot {slot_id} checkpoint failed (status={status}): {msg}"
-                            )));
+                            Err(format!(
+                                "EBUSY: GPU slot {slot_id} checkpoint drain timed out: {msg}"
+                            ))
+                        } else if is_legacy_fd_frame_unsupported(status, &extra) {
+                            // Legacy worker fallback (KMTL_FRAME_CHECKPOINT = 3).
+                            match exchange_blob_frame(
+                                &mut sock,
+                                KMTL_FRAME_CHECKPOINT,
+                                &req_hdr,
+                                &[],
+                                KMST_MAX_BLOB_BYTES as u32,
+                            ) {
+                                Ok((lresp, lextra)) => {
+                                    let lstatus =
+                                        i32::from_le_bytes(lresp[0..4].try_into().unwrap());
+                                    if lstatus == 0 {
+                                        Ok(WorkerCkptOutput::Bytes(lextra))
+                                    } else if lstatus == KMTL_ERR_BUSY {
+                                        let msg = String::from_utf8_lossy(&lextra);
+                                        Err(format!(
+                                            "EBUSY: GPU slot {slot_id} checkpoint drain timed out: {msg}"
+                                        ))
+                                    } else {
+                                        let msg = String::from_utf8_lossy(&lextra);
+                                        Err(format!(
+                                            "GPU slot {slot_id} checkpoint failed (status={lstatus}): {msg}"
+                                        ))
+                                    }
+                                }
+                                Err(e) => {
+                                    sock_dead = true;
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                    ) {
+                                        Err(format!(
+                                            "EBUSY: GPU slot {slot_id} checkpoint drain timed out: {e}"
+                                        ))
+                                    } else {
+                                        Err(format!(
+                                            "GPU slot {slot_id} legacy checkpoint RPC I/O error: {e}"
+                                        ))
+                                    }
+                                }
+                            }
                         } else {
-                            let _ = reply.send(Ok(extra));
+                            let msg = String::from_utf8_lossy(&extra);
+                            Err(format!(
+                                "GPU slot {slot_id} checkpoint failed (status={status}): {msg}"
+                            ))
                         }
                     }
                     Err(e) => {
                         sock_dead = true;
-                        let _ = reply.send(Err(format!(
-                            "GPU slot {slot_id} checkpoint RPC I/O error: {e}"
-                        )));
+                        if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                            Err(format!(
+                                "EBUSY: GPU slot {slot_id} checkpoint drain timed out: {e}"
+                            ))
+                        } else {
+                            Err(format!(
+                                "GPU slot {slot_id} checkpoint RPC I/O error: {e}"
+                            ))
+                        }
                     }
-                }
+                };
+                let _ = sock.set_read_timeout(None);
+                let _ = sock.set_write_timeout(None);
+                let _ = reply.send(out_res);
             }
             SlotJob::Rpc {
                 pending,
@@ -5493,7 +6154,7 @@ impl VirtioDevice for VirtioMetalAdapter {
             slot.inflight_rpcs.fetch_add(1, Ordering::AcqRel);
 
             let send_status = match slot.tx.lock().unwrap().as_ref() {
-                Some(tx) => match tx.try_send(SlotJob::Rpc {
+                Some(tx) => match tx.send(SlotJob::Rpc {
                     pending: Arc::clone(&pending),
                     req_hdr,
                     in_payload,
@@ -5501,8 +6162,7 @@ impl VirtioDevice for VirtioMetalAdapter {
                     _budget: budget_guard,
                 }) {
                     Ok(()) => Ok(()),
-                    Err(mpsc::TrySendError::Full(_)) => Err(KMTL_ERR_NOMEM),
-                    Err(mpsc::TrySendError::Disconnected(_)) => Err(KMTL_ERR_DEV_REMOVED),
+                    Err(_) => Err(KMTL_ERR_DEV_REMOVED),
                 },
                 None => Err(KMTL_ERR_DEV_REMOVED),
             };
@@ -5536,7 +6196,7 @@ impl VirtioDevice for VirtioMetalAdapter {
             slot.tracked_comp_pages.lock().unwrap().clear();
             slot.desired_reset_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(tx) = slot.tx.lock().unwrap().as_ref() {
-                let _ = tx.try_send(SlotJob::WakeReset);
+                let _ = tx.send(SlotJob::WakeReset);
             }
         }
     }
@@ -6414,6 +7074,8 @@ mod tests {
         desc_gpa: u64,
         avail_gpa: u64,
         used_gpa: u64,
+        qsize: u16,
+        slot_stride: u64,
         next_avail: AtomicU32,
         next_used: AtomicU32,
         next_buf_slot: AtomicU32,
@@ -6421,6 +7083,10 @@ mod tests {
 
     impl TestVirtioHarness {
         fn new(metal: Arc<VirtioMetal>) -> Self {
+            Self::with_queue_size(metal, 32)
+        }
+
+        fn with_queue_size(metal: Arc<VirtioMetal>, qsize: u16) -> Self {
             use crate::irq::test_util::MockSpiBackend;
             use crate::irq::SpiMux;
             use crate::memory::RAM_BASE;
@@ -6433,7 +7099,10 @@ mod tests {
             const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
             const VIRTIO_STATUS_DRIVER: u8 = 2;
 
-            let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 4 * 1024 * 1024]));
+            let slot_stride: u64 = if qsize <= 32 { 0x20000 } else { 0x4000 };
+            let mem_len = (4 * 1024 * 1024usize)
+                .max(0x20000 + ((qsize as usize) / 2) * (slot_stride as usize));
+            let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; mem_len]));
             let spi_backend = MockSpiBackend::new();
             let mux = SpiMux::new(spi_backend.clone());
             let vpci = Arc::new(VirtioPciDevice::new(
@@ -6445,8 +7114,8 @@ mod tests {
             vpci.set_bus_master(true);
 
             let desc_gpa = RAM_BASE + 0x1000;
-            let avail_gpa = RAM_BASE + 0x2000;
-            let used_gpa = RAM_BASE + 0x3000;
+            let avail_gpa = RAM_BASE + 0x6000;
+            let used_gpa = RAM_BASE + 0x8000;
 
             vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &1u32.to_le_bytes());
             vpci.bar_write(COMMON_DRIVER_FEATURE, &1u32.to_le_bytes());
@@ -6455,7 +7124,7 @@ mod tests {
                 &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
             );
             vpci.bar_write(COMMON_QUEUE_SELECT, &0u16.to_le_bytes());
-            vpci.bar_write(COMMON_QUEUE_SIZE, &32u16.to_le_bytes());
+            vpci.bar_write(COMMON_QUEUE_SIZE, &qsize.to_le_bytes());
             vpci.bar_write(COMMON_QUEUE_DESC, &desc_gpa.to_le_bytes());
             vpci.bar_write(COMMON_QUEUE_DRIVER, &avail_gpa.to_le_bytes());
             vpci.bar_write(COMMON_QUEUE_DEVICE, &used_gpa.to_le_bytes());
@@ -6475,6 +7144,8 @@ mod tests {
                 desc_gpa,
                 avail_gpa,
                 used_gpa,
+                qsize,
+                slot_stride,
                 next_avail: AtomicU32::new(0),
                 next_used: AtomicU32::new(0),
                 next_buf_slot: AtomicU32::new(0),
@@ -6495,11 +7166,12 @@ mod tests {
             use crate::memory::RAM_BASE;
             use crate::pci::VIRTIO_NOTIFY_OFF;
 
-            let slot = self.next_buf_slot.fetch_add(1, Ordering::AcqRel) % 16;
+            let max_slots = (self.qsize / 2) as u32;
+            let slot = self.next_buf_slot.fetch_add(1, Ordering::AcqRel) % max_slots;
             let d_in = (slot * 2) as u16;
             let d_out = d_in + 1;
-            let req_gpa = RAM_BASE + 0x10000 + (slot as u64) * 0x20000;
-            let resp_gpa = req_gpa + 0x10000;
+            let req_gpa = RAM_BASE + 0x20000 + (slot as u64) * self.slot_stride;
+            let resp_gpa = req_gpa + self.slot_stride / 2;
 
             let mut req_buf = Vec::with_capacity(KMTL_REQ_HDR_LEN + in_payload.len());
             req_buf.extend_from_slice(&KMTL_MAGIC.to_le_bytes());
@@ -6530,7 +7202,7 @@ mod tests {
             write_desc(d_out, resp_gpa, resp_len as u32, 2, 0);
 
             let avail_idx = self.next_avail.fetch_add(1, Ordering::AcqRel) as u16;
-            let ring_off = self.avail_gpa + 4 + ((avail_idx % 32) as u64) * 2;
+            let ring_off = self.avail_gpa + 4 + ((avail_idx % self.qsize) as u64) * 2;
             self.mem.write_slice(ring_off, &d_in.to_le_bytes()).unwrap();
             let new_idx = avail_idx.wrapping_add(1);
             self.mem
@@ -6552,7 +7224,7 @@ mod tests {
                 let used_idx = u16::from_le_bytes(idx_bytes);
                 let cur = self.next_used.load(Ordering::Acquire) as u16;
                 if used_idx != cur {
-                    let elem_off = self.used_gpa + 4 + ((cur % 32) as u64) * 8;
+                    let elem_off = self.used_gpa + 4 + ((cur % self.qsize) as u64) * 8;
                     let mut raw = [0u8; 8];
                     self.mem.read_slice(elem_off, &mut raw).unwrap();
                     let head = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as u16;
@@ -6609,6 +7281,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 16.0,
             prewarm_pool_cap: 0,
+            ..Default::default()
         };
         let metal = VirtioMetal::new_dormant(
             256u64 << 30,
@@ -6775,6 +7448,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 16.0,
             prewarm_pool_cap: 0,
+            ..Default::default()
         };
         let metal = VirtioMetal::new_dormant(256u64 << 30, policy, None, None, None).unwrap();
         let harness = TestVirtioHarness::new(Arc::clone(&metal));
@@ -6866,6 +7540,7 @@ mod tests {
             rate_per_sec: 2.0,
             rate_burst: 4.0,
             prewarm_pool_cap: 0,
+            ..Default::default()
         };
         let metal = VirtioMetal::new_dormant(256u64 << 30, policy, None, None, None).unwrap();
 
@@ -6956,6 +7631,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 16.0,
             prewarm_pool_cap: 0,
+            ..Default::default()
         };
         let metal = VirtioMetal::new_dormant(256u64 << 30, policy, None, None, None).unwrap();
         metal.set_zeroizer(Arc::clone(&zeroizer) as Arc<dyn VramZeroizer>);
@@ -7042,6 +7718,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 16.0,
             prewarm_pool_cap: 2,
+            ..Default::default()
         };
         // 4 TiB BAR4 virtual aperture
         let metal = VirtioMetal::new_dormant(4u64 << 40, policy, None, None, None).unwrap();
@@ -7191,6 +7868,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 32.0,
             prewarm_pool_cap: 2,
+            ..Default::default()
         };
         let metal = VirtioMetal::new_dormant(256u64 << 20, policy, None, None, None).unwrap();
         let harness = TestVirtioHarness::new(Arc::clone(&metal));
@@ -7403,6 +8081,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 32.0,
             prewarm_pool_cap: 0,
+            ..Default::default()
         };
         let metal = VirtioMetal::new_dormant(256u64 << 20, policy, None, None, None).unwrap();
         let harness = TestVirtioHarness::new(Arc::clone(&metal));
@@ -7619,6 +8298,7 @@ mod tests {
             rate_per_sec: 100.0,
             rate_burst: 16.0,
             prewarm_pool_cap: 0,
+            ..Default::default()
         };
 
         // Dormant VirtioMetal writes no GPU checkpoint files.
@@ -7702,6 +8382,12 @@ mod tests {
                         resp[16..24].copy_from_slice(&2u64.to_le_bytes());
                     } else if kind == KMTL_FRAME_VMM_RESET {
                         // ok
+                    } else if kind != KMTL_FRAME_GUEST_RPC && kind != KMTL_FRAME_GUEST_RPC_PREFLUSHED {
+                        // Simulate legacy worker rejecting unknown FD frame kinds like kido-vk-worker.c.
+                        let msg = b"unknown frame kind";
+                        resp[0..4].copy_from_slice(&KMTL_ERR_INVAL.to_le_bytes());
+                        resp[4..8].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+                        extra.extend_from_slice(msg);
                     } else {
                         let opcode = read_u32_le(req, 8);
                         if opcode == KMTL_OP_GET_DEVICE_INFO {
@@ -7821,6 +8507,645 @@ mod tests {
         for th in child_threads {
             th.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn recv_frame_with_opt_fd(
+        sock: &mut UnixStream,
+    ) -> io::Result<([u8; 1 + KMTL_REQ_HDR_LEN + 8], Option<File>)> {
+        use std::os::unix::io::FromRawFd;
+
+        let mut hdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+        let mut received_fd: Option<File> = None;
+        let mut got = 0usize;
+        while got < hdr.len() {
+            let mut iov = libc::iovec {
+                iov_base: unsafe { hdr.as_mut_ptr().add(got) }.cast::<libc::c_void>(),
+                iov_len: hdr.len() - got,
+            };
+            let mut cmsg_buf = [0u64; 16];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
+            let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed during recvmsg",
+                ));
+            }
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let fd_ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                        let raw_fd = std::ptr::read_unaligned(fd_ptr);
+                        if received_fd.is_none() {
+                            received_fd = Some(File::from_raw_fd(raw_fd));
+                        } else {
+                            libc::close(raw_fd);
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+            got += n as usize;
+        }
+        Ok((hdr, received_fd))
+    }
+
+    #[test]
+    fn oss_unrestricted_defaults_and_explicit_quota_enforcement() {
+        // Default unrestricted policy, BAR size ceiling, and virtqueue size.
+        assert_eq!(MAX_GPU_MIB, (MAX_GPU_BAR_BYTES >> 20) as usize);
+        assert_eq!(MAX_GPU_MIB, 16 * 1024 * 1024);
+        assert_eq!(QUEUE_MAX_SIZE, 1024);
+
+        let def: MetalPolicy = MetalPolicy::default();
+        assert_eq!(def.max_slots, u32::MAX);
+        assert_eq!(def.rate_per_sec, 0.0);
+        assert_eq!(def.rate_burst, 0.0);
+        assert_eq!(def.prewarm_pool_cap, usize::MAX);
+        assert_eq!(def.gpu_drain_timeout, Some(Duration::from_secs(30)));
+
+        // Unrestricted OSS default allows rapid burst attach/detach with zero rate-limit rejections
+        // and uncapped prewarm pooling.
+        let open_policy = MetalPolicy {
+            min_lease_floor: Duration::ZERO,
+            ..Default::default()
+        };
+        let metal = VirtioMetal::new_dormant(256u64 << 20, open_policy, None, None, None).unwrap();
+        assert_eq!(
+            VirtioMetalAdapter(Arc::clone(&metal)).queue_max_sizes(),
+            &[1024, 1024]
+        );
+
+        let mut threads = Vec::new();
+        for i in 0u32..10 {
+            let (sock, th) = spawn_mock_worker(MockWorkerBehavior::fast("OpenGPU", 0x700 + i as u64));
+            threads.push(th);
+            metal
+                .attach_slot_with_stream(
+                    AttachRequest {
+                        spec: format!("open:{i}"),
+                        slot_id: Some(i),
+                        memory_bytes: 4 << 20,
+                        lease_min: Duration::ZERO,
+                        ..Default::default()
+                    },
+                    sock,
+                    ShmBacking::new_anonymous(4 << 20).unwrap(),
+                    true,
+                )
+                .unwrap();
+        }
+        assert_eq!(metal.active_device_count(), 10);
+        thread::sleep(Duration::from_millis(8));
+        for i in 0u32..10 {
+            metal
+                .detach_slot(DetachRequest {
+                    slot_id: Some(i),
+                    target: None,
+                    timeout: Duration::from_millis(200),
+                    force: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(metal.prewarmed_count(), 10);
+        metal.drain_prewarmed_pool();
+        assert_eq!(metal.prewarmed_count(), 0);
+
+        // >64 concurrent RPCs queued behind a gated command buffer succeed without NOMEM.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut b = MockWorkerBehavior::fast("DeepQueueGPU", 0x888);
+        b.commit_gate = Some(Arc::clone(&gate));
+        b.commit_entered = Some(Arc::clone(&entered));
+        let (qsock, qw) = spawn_mock_worker(b);
+        threads.push(qw);
+        let s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "deep".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                qsock,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+        let harness = TestVirtioHarness::with_queue_size(Arc::clone(&metal), 256);
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 1, 0, 0, s0.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_r[0..4].try_into().unwrap()), 0);
+
+        let (cb_head, cb_resp) =
+            harness.submit_async(KMTL_OP_COMMIT_COMMAND_BUFFER, 1, 1, 0, 0, &[], 0);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        // Enqueue 95 additional RPCs (96 total > old 64-job sync_channel cap).
+        let mut resp_gpas = vec![(cb_head, cb_resp)];
+        for _ in 0..95 {
+            resp_gpas.push(harness.submit_async(KMTL_OP_CREATE_BUFFER, 1, 0, 4096, 0, &[], 0));
+        }
+        {
+            let mut g = gate.0.lock().unwrap();
+            *g = true;
+            gate.1.notify_all();
+        }
+        let mut completed = 0usize;
+        while completed < resp_gpas.len() {
+            assert!(
+                harness.wait_completion(Duration::from_secs(5)).is_some(),
+                "timed out waiting for completion {completed}/{}",
+                resp_gpas.len()
+            );
+            completed += 1;
+        }
+        for &(_, resp_gpa) in &resp_gpas {
+            let mut hdr = [0u8; KMTL_RESP_HDR_LEN];
+            harness.mem.read_slice(resp_gpa, &mut hdr).unwrap();
+            assert_eq!(i32::from_le_bytes(hdr[0..4].try_into().unwrap()), 0);
+        }
+        metal.shutdown();
+        for th in threads {
+            th.join().unwrap();
+        }
+
+        // Explicit finite quota policy still strictly enforces max_slots and rate_burst.
+        let slot_capped_policy = MetalPolicy {
+            max_slots: 1,
+            min_lease_floor: Duration::ZERO,
+            prewarm_pool_cap: 0,
+            ..Default::default()
+        };
+        let slot_capped =
+            VirtioMetal::new_dormant(64u64 << 20, slot_capped_policy, None, None, None).unwrap();
+        let (sc0, sw0) = spawn_mock_worker(MockWorkerBehavior::fast("SlotCap0", 0x8F0));
+        slot_capped
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "sc0".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    lease_min: Duration::ZERO,
+                    ..Default::default()
+                },
+                sc0,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+        let (sc1, sw1) = spawn_mock_worker(MockWorkerBehavior::fast("SlotCap1", 0x8F1));
+        let slot_err = slot_capped
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "sc1".to_string(),
+                    slot_id: Some(1),
+                    memory_bytes: 4 << 20,
+                    lease_min: Duration::ZERO,
+                    ..Default::default()
+                },
+                sc1,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            slot_err.contains("max_slots") || slot_err.contains("ENOSPC"),
+            "expected max_slots limit error, got: {slot_err}"
+        );
+        slot_capped.shutdown();
+        sw0.join().unwrap();
+        sw1.join().unwrap();
+
+        let tight_policy = MetalPolicy {
+            max_slots: 16,
+            min_lease_floor: Duration::ZERO,
+            rate_per_sec: 1.0,
+            rate_burst: 1.0,
+            prewarm_pool_cap: 0,
+            ..Default::default()
+        };
+        let tight = VirtioMetal::new_dormant(64u64 << 20, tight_policy, None, None, None).unwrap();
+        let (ts0, tw0) = spawn_mock_worker(MockWorkerBehavior::fast("Quota0", 0x900));
+        tight
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "q0".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                ts0,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+        let (ts1, tw1) = spawn_mock_worker(MockWorkerBehavior::fast("Quota1", 0x901));
+        let err = tight
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "q1".to_string(),
+                    slot_id: Some(1),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                ts1,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap_err();
+        assert!(err.contains("EBUSY"), "expected rate-limit EBUSY, got: {err}");
+        tight.shutdown();
+        tw0.join().unwrap();
+        tw1.join().unwrap();
+    }
+
+    #[test]
+    fn scm_rights_fd_checkpoint_and_restore_over_256mib_sparse_kmst() {
+        const SPARSE_BUF_BYTES: u64 = 300 * 1024 * 1024; // 300 MiB (> 256 MiB KMST_MAX_BLOB_BYTES)
+        const HEAD_TAG: &[u8] = b"HEAD-300M";
+        const TAIL_TAG: &[u8] = b"TAIL-300M";
+
+        static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kido-metal-fd-ckpt-300m-{}-{}",
+            std::process::id(),
+            TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let observed_drain_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let restore_verified = Arc::new(AtomicU32::new(0));
+
+        let spawn_fd_worker = |obs_drain: Arc<AtomicU64>,
+                               obs_restore: Arc<AtomicU32>|
+         -> (UnixStream, JoinHandle<()>) {
+            let (vmm_sock, mut ws) = UnixStream::pair().unwrap();
+            let h = thread::spawn(move || {
+                loop {
+                    let Ok((fhdr, opt_fd)) = recv_frame_with_opt_fd(&mut ws) else {
+                        break;
+                    };
+                    let kind = fhdr[0];
+                    let req = &fhdr[1..1 + KMTL_REQ_HDR_LEN];
+                    let in_len = u32::from_le_bytes(fhdr[41..45].try_into().unwrap()) as usize;
+                    let out_cap = u32::from_le_bytes(fhdr[45..49].try_into().unwrap());
+                    let mut in_buf = vec![0u8; in_len];
+                    if in_len > 0 && ws.read_exact(&mut in_buf).is_err() {
+                        break;
+                    }
+                    let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                    let mut extra = Vec::new();
+                    if kind == KMTL_FRAME_CHECKPOINT_FD {
+                        assert_eq!(in_len, 0);
+                        assert_eq!(out_cap, 1024);
+                        let mut fd_file = opt_fd.expect("expected SCM_RIGHTS writable FD");
+                        let drain_ms = read_u64_le(req, 16);
+                        let sid = read_u64_le(req, 24) as u32;
+                        let arg1 = read_u64_le(req, 32);
+                        let sgen = (arg1 >> 32) as u32;
+                        obs_drain.store(drain_ms, Ordering::Release);
+
+                        // Write header + KMST_SEC_CLIENTS + 300 MiB sparse KMST_SEC_BUFFERS.
+                        let mut csec = Vec::new();
+                        csec.extend_from_slice(&7u32.to_le_bytes());
+                        csec.extend_from_slice(&sid.to_le_bytes());
+                        csec.extend_from_slice(&sgen.to_le_bytes());
+                        csec.extend_from_slice(&(2u32 | 8u32).to_le_bytes());
+                        csec.extend_from_slice(&0u64.to_le_bytes());
+                        csec.extend_from_slice(&0u64.to_le_bytes());
+                        csec.extend_from_slice(&16384u64.to_le_bytes());
+                        csec.extend_from_slice(&64u32.to_le_bytes());
+                        csec.extend_from_slice(&1u64.to_le_bytes());
+                        csec.extend_from_slice(&[0u8; (KMTL_MAX_COMP_SLOTS as usize) * 4]);
+
+                        let mut bmeta = Vec::with_capacity(61);
+                        bmeta.extend_from_slice(&505u64.to_le_bytes()); // handle
+                        bmeta.extend_from_slice(&7u32.to_le_bytes()); // client_id
+                        bmeta.extend_from_slice(&sid.to_le_bytes()); // slot_id
+                        bmeta.extend_from_slice(&0u32.to_le_bytes()); // flags
+                        bmeta.extend_from_slice(&0u64.to_le_bytes()); // opts
+                        bmeta.extend_from_slice(&KMTL_SHM_OFFSET_NONE.to_le_bytes()); // private buf
+                        bmeta.extend_from_slice(&SPARSE_BUF_BYTES.to_le_bytes()); // alloc_len
+                        bmeta.extend_from_slice(&SPARSE_BUF_BYTES.to_le_bytes()); // req_len
+                        bmeta.push(1u8); // has_data
+                        bmeta.extend_from_slice(&SPARSE_BUF_BYTES.to_le_bytes()); // data_len = 300 MiB
+                        assert_eq!(bmeta.len(), 61);
+
+                        let whdr = KmstHeader {
+                            flags: 0,
+                            host_page_size: 16384,
+                            shm_limit_bytes: 8 << 20,
+                            next_handle: 999,
+                            next_session_tok: 0,
+                            topology_epoch: 0,
+                            hotplug_next_gen: 0,
+                            hotplug_max_slots: 0,
+                            section_count: 2,
+                        };
+                        fd_file.write_all(&whdr.encode()).unwrap();
+                        let mut sc = 0u32;
+                        write_kmst_section_to_file(&mut fd_file, KMST_SEC_CLIENTS, 1, &csec, &mut sc)
+                            .unwrap();
+                        let bsec_len = 61u64 + SPARSE_BUF_BYTES;
+                        write_kmst_section_hdr(&mut fd_file, KMST_SEC_BUFFERS, 1, bsec_len)
+                            .unwrap();
+                        fd_file.write_all(&bmeta).unwrap();
+                        let payload_start = fd_file.stream_position().unwrap();
+                        fd_file.write_all(HEAD_TAG).unwrap();
+                        fd_file
+                            .seek(SeekFrom::Start(
+                                payload_start + SPARSE_BUF_BYTES - TAIL_TAG.len() as u64,
+                            ))
+                            .unwrap();
+                        fd_file.write_all(TAIL_TAG).unwrap();
+                        fd_file.flush().unwrap();
+                    } else if kind == KMTL_FRAME_RESTORE_FD {
+                        assert_eq!(in_len, 0);
+                        assert_eq!(out_cap, 1024);
+                        let mut fd_file = opt_fd.expect("expected SCM_RIGHTS read-only FD");
+                        let sid = read_u64_le(req, 24) as u32;
+                        let advertised_len = read_u64_le(req, 32);
+                        let actual_len = fd_file.metadata().unwrap().len();
+                        assert_eq!(sid, 0);
+                        assert_eq!(advertised_len, actual_len);
+                        assert!(actual_len > KMST_MAX_BLOB_BYTES as u64);
+
+                        let (hdr, secs) = scan_kmst_file_sections(&mut fd_file).unwrap();
+                        assert_eq!(hdr.next_handle, 999);
+                        let &(_, count, bstart, blen) = secs
+                            .iter()
+                            .find(|&&(t, _, _, _)| t == KMST_SEC_BUFFERS)
+                            .expect("missing KMST_SEC_BUFFERS");
+                        assert_eq!(count, 1);
+                        assert_eq!(blen, 61 + SPARSE_BUF_BYTES);
+                        fd_file.seek(SeekFrom::Start(bstart + 61)).unwrap();
+                        let mut head = [0u8; 9];
+                        fd_file.read_exact(&mut head).unwrap();
+                        assert_eq!(&head, HEAD_TAG);
+                        fd_file
+                            .seek(SeekFrom::Start(
+                                bstart + 61 + SPARSE_BUF_BYTES - TAIL_TAG.len() as u64,
+                            ))
+                            .unwrap();
+                        let mut tail = [0u8; 9];
+                        fd_file.read_exact(&mut tail).unwrap();
+                        assert_eq!(&tail, TAIL_TAG);
+
+                        obs_restore.fetch_add(1, Ordering::AcqRel);
+                        resp[16..24].copy_from_slice(&2u64.to_le_bytes());
+                    } else if kind == KMTL_FRAME_VMM_RESET {
+                        // ok
+                    } else {
+                        let opcode = read_u32_le(req, 8);
+                        if opcode == KMTL_OP_GET_DEVICE_INFO {
+                            let mut info = [0u8; KMTL_DEV_INFO_LEN];
+                            info[0..7].copy_from_slice(b"FdGPU01");
+                            info[128..136].copy_from_slice(&0xF00Du64.to_le_bytes());
+                            info[136..144].copy_from_slice(&(8u64 << 20).to_le_bytes());
+                            info[144..152].copy_from_slice(&(8u64 << 20).to_le_bytes());
+                            info[160..168]
+                                .copy_from_slice(&(KMTL_FAM_COMMON3 | KMTL_FAM_METAL3).to_le_bytes());
+                            info[184..188].copy_from_slice(&16384u32.to_le_bytes());
+                            let feats = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_COMPLETION_PAGE;
+                            info[188..192].copy_from_slice(&feats.to_le_bytes());
+                            resp[4..8]
+                                .copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                            extra.extend_from_slice(&info);
+                        }
+                    }
+                    if ws.write_all(&resp).is_err() {
+                        break;
+                    }
+                    if !extra.is_empty() && ws.write_all(&extra).is_err() {
+                        break;
+                    }
+                }
+            });
+            (vmm_sock, h)
+        };
+
+        let policy = MetalPolicy {
+            min_lease_floor: Duration::ZERO,
+            prewarm_pool_cap: 0,
+            gpu_drain_timeout: Some(Duration::from_millis(4321)),
+            ..Default::default()
+        };
+        let metal1 = VirtioMetal::new_dormant(64 << 20, policy.clone(), None, None, None).unwrap();
+        let (sock1, w1) = spawn_fd_worker(
+            Arc::clone(&observed_drain_ms),
+            Arc::clone(&restore_verified),
+        );
+        metal1
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "auto".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 8 << 20,
+                    ..Default::default()
+                },
+                sock1,
+                ShmBacking::new_anonymous(8 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        metal1.quiesce_for_snapshot().unwrap();
+        assert!(metal1.checkpoint_to_dir(&tmp_dir).unwrap());
+        assert_eq!(observed_drain_ms.load(Ordering::Acquire), 4321);
+        let kmst_len = std::fs::metadata(tmp_dir.join(KMST_FILE_NAME))
+            .unwrap()
+            .len();
+        assert!(
+            kmst_len > SPARSE_BUF_BYTES && kmst_len > KMST_MAX_BLOB_BYTES as u64,
+            "expected >300 MiB merged KMST file, got {kmst_len}"
+        );
+
+        let metal2 = VirtioMetal::new_dormant(64 << 20, policy, None, None, None).unwrap();
+        let mut child_threads = Vec::new();
+        let restored = metal2
+            .restore_from_snapshot_dir_with_factory(&tmp_dir, |_spec, bar4_size, load_fn| {
+                let shm = ShmBacking::new_anonymous(bar4_size)?;
+                load_fn(&shm)?;
+                let (mut sock, th) = spawn_fd_worker(
+                    Arc::clone(&observed_drain_ms),
+                    Arc::clone(&restore_verified),
+                );
+                let (raw_dev_info, device_name) =
+                    handshake_worker_stream(&mut sock, Duration::from_secs(5))?;
+                child_threads.push(th);
+                Ok(RestoredWorker {
+                    sock,
+                    shm,
+                    #[cfg(target_os = "linux")]
+                    child: None,
+                    raw_dev_info,
+                    device_name,
+                })
+            })
+            .unwrap();
+        assert!(restored);
+        assert_eq!(restore_verified.load(Ordering::Acquire), 1);
+
+        {
+            let st2 = metal2.state.lock().unwrap();
+            assert!(st2.clients.contains_key(&7));
+            let rt2 = st2.slots.get(&0).unwrap();
+            assert_eq!(
+                rt2.tracked_buffers.lock().unwrap().get(&(7, 505)),
+                Some(&SPARSE_BUF_BYTES)
+            );
+        }
+
+        metal1.shutdown();
+        metal2.shutdown();
+        w1.join().unwrap();
+        for th in child_threads {
+            th.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn checkpoint_drain_timeout_ebusy_preserves_socket_and_unlimited_zero() {
+        static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kido-metal-ebusy-test-{}-{}",
+            std::process::id(),
+            TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let fail_first = Arc::new(AtomicBool::new(true));
+        let fail_c = Arc::clone(&fail_first);
+        let seen_drain_ms = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_c = Arc::clone(&seen_drain_ms);
+
+        let (vmm_sock, mut ws) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            loop {
+                let Ok((fhdr, opt_fd)) = recv_frame_with_opt_fd(&mut ws) else {
+                    break;
+                };
+                let kind = fhdr[0];
+                let req = &fhdr[1..1 + KMTL_REQ_HDR_LEN];
+                let in_len = u32::from_le_bytes(fhdr[41..45].try_into().unwrap()) as usize;
+                let mut in_buf = vec![0u8; in_len];
+                if in_len > 0 && ws.read_exact(&mut in_buf).is_err() {
+                    break;
+                }
+                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                let mut extra = Vec::new();
+                if kind == KMTL_FRAME_CHECKPOINT_FD {
+                    seen_c.lock().unwrap().push(read_u64_le(req, 16));
+                    if fail_c.swap(false, Ordering::AcqRel) {
+                        let msg = b"gpu drain fence busy";
+                        resp[0..4].copy_from_slice(&KMTL_ERR_BUSY.to_le_bytes());
+                        resp[4..8].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+                        extra.extend_from_slice(msg);
+                    } else {
+                        let mut f = opt_fd.expect("expected writable checkpoint FD");
+                        let whdr = KmstHeader {
+                            flags: 0,
+                            host_page_size: 16384,
+                            shm_limit_bytes: 4 << 20,
+                            next_handle: 10,
+                            next_session_tok: 0,
+                            topology_epoch: 0,
+                            hotplug_next_gen: 0,
+                            hotplug_max_slots: 0,
+                            section_count: 0,
+                        };
+                        f.write_all(&whdr.encode()).unwrap();
+                        f.flush().unwrap();
+                    }
+                } else if kind != KMTL_FRAME_VMM_RESET {
+                    let opcode = read_u32_le(req, 8);
+                    if opcode == KMTL_OP_GET_DEVICE_INFO {
+                        let mut info = [0u8; KMTL_DEV_INFO_LEN];
+                        info[0..7].copy_from_slice(b"BusyGPU");
+                        info[128..136].copy_from_slice(&0xBEEFu64.to_le_bytes());
+                        info[136..144].copy_from_slice(&(4u64 << 20).to_le_bytes());
+                        info[144..152].copy_from_slice(&(4u64 << 20).to_le_bytes());
+                        info[184..188].copy_from_slice(&16384u32.to_le_bytes());
+                        info[188..192].copy_from_slice(&KMTL_FEAT_UNIFIED_MEMORY.to_le_bytes());
+                        resp[4..8].copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                        extra.extend_from_slice(&info);
+                    }
+                }
+                if ws.write_all(&resp).is_err() {
+                    break;
+                }
+                if !extra.is_empty() && ws.write_all(&extra).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let policy_none = MetalPolicy {
+            min_lease_floor: Duration::ZERO,
+            prewarm_pool_cap: 0,
+            gpu_drain_timeout: None,
+            ..Default::default()
+        };
+        assert_eq!(policy_none.effective_drain_timeout(), None);
+        assert_eq!(
+            MetalPolicy {
+                gpu_drain_timeout: Some(Duration::ZERO),
+                ..Default::default()
+            }
+            .effective_drain_timeout(),
+            None
+        );
+
+        let metal = VirtioMetal::new_dormant(64 << 20, policy_none, None, None, None).unwrap();
+        metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "busy".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                vmm_sock,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        // First checkpoint hits KMTL_ERR_BUSY -> propagated as EBUSY, temp files cleaned up, socket stays alive!
+        let err = metal.checkpoint_to_dir(&tmp_dir).unwrap_err();
+        assert!(err.contains("EBUSY"), "expected EBUSY, got: {err}");
+        assert!(!tmp_dir.join(KMST_FILE_NAME).exists());
+        assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
+
+        // Retry checkpoint on the SAME slot succeeds (proving socket stayed healthy after EBUSY).
+        assert!(metal.checkpoint_to_dir(&tmp_dir).unwrap());
+        assert!(tmp_dir.join(KMST_FILE_NAME).exists());
+        assert_eq!(*seen_drain_ms.lock().unwrap(), vec![0, 0]);
+
+        metal.shutdown();
+        worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
