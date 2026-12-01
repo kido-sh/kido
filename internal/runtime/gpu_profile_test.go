@@ -136,7 +136,7 @@ func TestGPUProfileValidationAndContradictions(t *testing.T) {
 func TestGPUProfileHardwareMatchingAndMonotonicCapping(t *testing.T) {
 	m5Feats, m5Fam := fullAppleM5Mask()
 
-	// Simulating Apple M1 compute-only slot on Apple M5 Max hardware.
+	// Simulating Apple M1 compute-only slot on a graphics-capable host GPU.
 	p, err := ParseGPUProfile("compute", "", "3", "", "apple7")
 	if err != nil {
 		t.Fatal(err)

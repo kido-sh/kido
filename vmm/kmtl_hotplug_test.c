@@ -22,7 +22,7 @@ int main(void) {
 
   struct kmtl_device_info dev0;
   memset(&dev0, 0, sizeof(dev0));
-  strlcpy(dev0.name, "Apple M4 Max", sizeof(dev0.name));
+  strlcpy(dev0.name, "Kido Virtual GPU", sizeof(dev0.name));
   dev0.max_buffer_length = 64ULL << 30;
   dev0.recommended_max_working_set_size = 128ULL << 30;
   dev0.flags = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE;
@@ -198,7 +198,7 @@ int main(void) {
     assert(!kmtl_profile_validate_config(&bad5, err, sizeof(err)));
     assert(strstr(err, "incompatible") != NULL);
 
-    /* Simulate Apple M5 Max hardware capabilities. */
+    /* Simulate graphics-capable Apple Silicon GPU hardware capabilities. */
     uint64_t m5_feat = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_BFLOAT16 |
                        KMTL_FEAT_SIMDGROUP_MATRIX | KMTL_FEAT_MULTI_DEVICE | KMTL_FEAT_GRAPHICS;
     uint64_t m5_fam = KMTL_FAM_APPLE1 | KMTL_FAM_APPLE2 | KMTL_FAM_APPLE3 | KMTL_FAM_APPLE4 |
@@ -206,7 +206,7 @@ int main(void) {
                       KMTL_FAM_APPLE9 | KMTL_FAM_APPLE10 | KMTL_FAM_COMMON1 | KMTL_FAM_COMMON2 |
                       KMTL_FAM_COMMON3 | KMTL_FAM_MAC2 | KMTL_FAM_METAL3 | KMTL_FAM_METAL4;
 
-    /* Compute-only + Metal 3 + Apple 7 cap (M1 simulation) on M5 Max. */
+    /* Compute-only + Metal 3 + Apple 7 cap (M1 simulation) on graphics-capable host GPU. */
     kmtl_gpu_profile_t m1_compute = {
         .mode = KMTL_GPU_MODE_COMPUTE,
         .max_metal = 3,

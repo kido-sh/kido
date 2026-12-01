@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Metal-to-Vulkan format/enum translation tables and SPIR-V descriptor
- * reflection utilities for kido-vk-worker Stage G3 graphics.
+ * reflection utilities for kido-vk-worker Vulkan 1.3 graphics.
  */
 #pragma once
 
@@ -20,7 +20,7 @@
 #define KMTL_FN_TYPE_FRAGMENT 2u
 #define KMTL_FN_TYPE_KERNEL 3u
 
-/* Shared Stage G3 Descriptor Binding ABI constants. */
+/* Shared Vulkan 1.3 Descriptor Binding ABI constants. */
 #define KMTL_VK_TEX_BINDING_BASE 32u
 #define KMTL_VK_SAMP_BINDING_BASE 48u
 #define KMTL_VK_MAX_GFX_TEXTURES 16u

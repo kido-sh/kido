@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-const sampleGPUTraceJSON = `{"displayTimeUnit":"ms","otherData":{"tracer":"kido-gpu-trace","version":1,"device":"Apple M5 Max"},"traceEvents":[
-{"ph":"M","pid":1,"tid":0,"name":"process_name","args":{"name":"GPU Execution (Apple M5 Max)"}},
+const sampleGPUTraceJSON = `{"displayTimeUnit":"ms","otherData":{"tracer":"kido-gpu-trace","version":1,"device":"Kido Virtual GPU"},"traceEvents":[
+{"ph":"M","pid":1,"tid":0,"name":"process_name","args":{"name":"GPU Execution (Kido Virtual GPU)"}},
 {"ph":"M","pid":1,"tid":0,"name":"process_sort_index","args":{"sort_index":1}},
 {"ph":"M","pid":2,"tid":0,"name":"process_name","args":{"name":"Host Metal Bridge"}},
 {"ph":"M","pid":2,"tid":0,"name":"process_sort_index","args":{"sort_index":2}},
@@ -44,8 +44,8 @@ func TestAnalyzeTraceDataComplete(t *testing.T) {
 	if sum.Truncated {
 		t.Fatal("expected complete trace to have Truncated=false")
 	}
-	if sum.Device != "Apple M5 Max" {
-		t.Fatalf("device = %q, want Apple M5 Max", sum.Device)
+	if sum.Device != "Kido Virtual GPU" {
+		t.Fatalf("device = %q, want Kido Virtual GPU", sum.Device)
 	}
 	if sum.CommandBuffers != 4 || sum.HardwareTimed != 3 || sum.HostFallback != 1 || sum.Errors != 1 {
 		t.Fatalf("unexpected counts: %+v", sum)
@@ -83,7 +83,7 @@ func TestAnalyzeTraceDataComplete(t *testing.T) {
 	text := textBuf.String()
 	for _, want := range []string{
 		"GPU Trace Summary: sample.json",
-		"Apple M5 Max",
+		"Kido Virtual GPU",
 		"4 (3 hardware-timed, 1 host-fallback, 5 dispatches, 2 blits, 1 errors)",
 		"2.000 ms",
 		"kernel_matmul_q4 (+2 dispatches)",
@@ -123,8 +123,8 @@ func TestAnalyzeTraceDataTruncatedRecovery(t *testing.T) {
 	if !sum.Truncated {
 		t.Fatal("expected Truncated=true")
 	}
-	if sum.Device != "Apple M5 Max" {
-		t.Fatalf("device = %q, want Apple M5 Max", sum.Device)
+	if sum.Device != "Kido Virtual GPU" {
+		t.Fatalf("device = %q, want Kido Virtual GPU", sum.Device)
 	}
 	if sum.CommandBuffers != 3 {
 		t.Fatalf("recovered command buffers = %d, want 3", sum.CommandBuffers)

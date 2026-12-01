@@ -75,7 +75,7 @@
 #define KMTL_SLOT_FLAG_REMOVABLE (1u << 0)
 #define KMTL_SLOT_FLAG_REMOTE (1u << 1)
 
-/* Legacy 64-byte config size vs Phase 2B 80-byte config size with topology_epoch. */
+/* Legacy 64-byte config size vs extended 80-byte config size with topology_epoch. */
 #define KMTL_DEV_CFG_V1_LEN 64u
 #define KMTL_DEV_CFG_LEN 80u
 
@@ -124,7 +124,7 @@ enum kmtl_opcode {
   KMTL_OP_COMMIT_COMMAND_BUFFER = 40,
   KMTL_OP_WAIT_QUEUE = 41,
 
-  /* Stage G1 graphics opcodes (append-only, gated by KMTL_FEAT_GRAPHICS). */
+  /* Graphics opcodes (append-only, gated by KMTL_FEAT_GRAPHICS). */
   KMTL_OP_CREATE_TEXTURE = 50,
   KMTL_OP_DESTROY_TEXTURE = 51,
   KMTL_OP_TEXTURE_REPLACE_REGION = 52,
@@ -136,7 +136,7 @@ enum kmtl_opcode {
   KMTL_OP_CREATE_RENDER_PIPELINE = 58,
   KMTL_OP_DESTROY_RENDER_PIPELINE = 59,
 
-  /* Stage G2 display presentation opcodes (append-only, gated by KMTL_FEAT_DISPLAY). */
+  /* Display presentation opcodes (append-only, gated by KMTL_FEAT_DISPLAY). */
   KMTL_OP_CREATE_SURFACE = 60,
   KMTL_OP_DESTROY_SURFACE = 61,
   KMTL_OP_CONFIGURE_SURFACE = 62,
@@ -199,7 +199,7 @@ enum kmtl_cmd_op {
   KMTL_CMD_BLIT_COPY_TEXTURE_TO_TEXTURE = 25,
   KMTL_CMD_BLIT_GENERATE_MIPMAPS = 26,
 
-  /* Stage G1 render pass, state, resource binding, and draw commands. */
+  /* Render pass, state, resource binding, and draw commands. */
   KMTL_CMD_BEGIN_RENDER_PASS = 40,
   KMTL_CMD_SET_RENDER_PIPELINE = 41,
   KMTL_CMD_SET_VIEWPORT = 42,
@@ -231,7 +231,7 @@ enum kmtl_cmd_op {
   KMTL_CMD_DRAW_PRIMITIVES_INDIRECT = 72,
   KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 73,
 
-  /* Stage G2 display presentation command (gated by KMTL_FEAT_DISPLAY). */
+  /* Display presentation command (gated by KMTL_FEAT_DISPLAY). */
   KMTL_CMD_PRESENT_DRAWABLE = 80,
 };
 
@@ -247,7 +247,7 @@ struct kmtl_device_config {
   uint32_t max_threads_per_threadgroup[3];
   uint32_t max_threadgroup_memory_length;
   uint64_t registry_id;
-  /* Phase 2B multi-device hotplug fields (offsets 64..80). */
+  /* Multi-device hotplug fields (offsets 64..80). */
   uint64_t topology_epoch;
   uint32_t active_devices;
   uint32_t max_slots;
@@ -414,7 +414,7 @@ struct kmtl_cmd_blit_fill {
   uint8_t pad[7];
 };
 
-/* --- Stage G1 Graphics Descriptor & Command Stream Structs (all 8-byte aligned) --- */
+/* --- Graphics Descriptor & Command Stream Structs (all 8-byte aligned) --- */
 
 #define KMTL_TEX_DESC_FLAG_SWIZZLE (1u << 0)
 #define KMTL_TEX_DESC_FLAG_VIEW (1u << 1)
@@ -782,7 +782,7 @@ struct kmtl_cmd_blit_gen_mipmaps {
   uint64_t tex_handle;
 };
 
-/* --- Stage G2 Display Surface & Present Structs (all 8-byte aligned) --- */
+/* --- Display Surface & Present Structs (all 8-byte aligned) --- */
 
 #define KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY (1u << 0)
 #define KMTL_SURFACE_FLAG_DISPLAY_SYNC     (1u << 1)

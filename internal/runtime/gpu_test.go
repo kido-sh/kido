@@ -223,18 +223,18 @@ func TestDisplayValidationAndJSONRoundTrip(t *testing.T) {
 			GPU:            true,
 			Display:        true,
 			DisplaySize:    "960X640",
-			DisplayTitle:   "Stage G2 Demo",
+			DisplayTitle:   "Display Demo",
 			DisplayCapture: capPath,
 		})
 		if err != nil {
 			t.Fatalf("prepare valid --gpu --display failed: %v", err)
 		}
-		if !info.Display || info.DisplaySize != "960x640" || info.DisplayTitle != "Stage G2 Demo" ||
+		if !info.Display || info.DisplaySize != "960x640" || info.DisplayTitle != "Display Demo" ||
 			info.DisplayCapture != capPath || info.GPUMode != GPUModeGraphics {
 			t.Fatalf("unexpected info display fields: %+v", info)
 		}
 		c := info.container()
-		if !c.Display || c.DisplaySize != "960x640" || c.DisplayTitle != "Stage G2 Demo" || c.DisplayCapture != capPath {
+		if !c.Display || c.DisplaySize != "960x640" || c.DisplayTitle != "Display Demo" || c.DisplayCapture != capPath {
 			t.Fatalf("container() omitted display fields: %+v", c)
 		}
 	}

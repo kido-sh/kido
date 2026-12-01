@@ -122,7 +122,7 @@ pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 #[allow(dead_code)]
 pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
-/// Stage G2 macOS display presentation bit; never advertised on Linux VMM.
+/// macOS display presentation bit; never advertised on Linux VMM.
 #[allow(dead_code)]
 pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
 
@@ -6970,7 +6970,7 @@ mod tests {
             }
         }
 
-        fn apple_m5_graphics(name: &str, registry_id: u64) -> Self {
+        fn graphics_capable_gpu(name: &str, registry_id: u64) -> Self {
             let mut b = Self::fast(name, registry_id);
             b.features = KMTL_FEAT_UNIFIED_MEMORY
                 | KMTL_FEAT_NATIVE_METALLIB
@@ -7374,7 +7374,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2b_multi_gpu_0_to_2_to_1_to_0_and_zero_hol_blocking() {
+    fn hotplug_multi_gpu_0_to_2_to_1_to_0_and_zero_hol_blocking() {
         use crate::pci::VIRTIO_ISR_OFF;
 
         let mapper = TestBar4Mapper::new();
@@ -7545,7 +7545,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2b_force_detach_timeout_escalation_returns_dev_removed() {
+    fn hotplug_force_detach_timeout_escalation_returns_dev_removed() {
         let policy = HotplugPolicy {
             max_slots: 16,
             min_lease_floor: Duration::from_millis(5),
@@ -7637,7 +7637,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2b_antidos_lease_floor_and_token_bucket_rate_limit() {
+    fn hotplug_antidos_lease_floor_and_token_bucket_rate_limit() {
         let policy = HotplugPolicy {
             max_slots: 16,
             min_lease_floor: Duration::from_millis(5),
@@ -7727,7 +7727,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2b_vram_zeroization_gpu_blit_and_shm_scrub() {
+    fn hotplug_vram_zeroization_gpu_blit_and_shm_scrub() {
         let zeroizer = RecordingZeroizer::new();
         let policy = HotplugPolicy {
             max_slots: 16,
@@ -7808,7 +7808,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2b_pb_scale_64bit_private_zero_bar4_and_unbounded_slot_id() {
+    fn hotplug_pb_scale_64bit_private_zero_bar4_and_unbounded_slot_id() {
         assert_eq!(parse_gpu_bar_size("256G").unwrap(), 256u64 << 30);
         assert_eq!(parse_gpu_bar_size("1T").unwrap(), 1u64 << 40);
         assert_eq!(parse_gpu_bar_size("4TiB").unwrap(), 4u64 << 40);
@@ -7999,9 +7999,9 @@ mod tests {
         assert!(metal.is_dormant());
         comp_w.join().unwrap();
 
-        // 3. Graphics-capable Apple M5 Max mock worker capped to compute + metal3 + apple7.
+        // 3. Graphics-capable mock worker capped to compute + metal3 + apple7.
         let (gfx_sock, gfx_w) =
-            spawn_mock_worker(MockWorkerBehavior::apple_m5_graphics("Apple M5 Max", 0x505));
+            spawn_mock_worker(MockWorkerBehavior::graphics_capable_gpu("Kido Virtual GPU", 0x505));
         let summary = metal
             .attach_slot_with_stream(
                 AttachRequest {
@@ -8103,7 +8103,7 @@ mod tests {
 
         // 4. Graphics-enabled slot on another graphics-capable worker allows CREATE_TEXTURE.
         let (gfx2_sock, gfx2_w) =
-            spawn_mock_worker(MockWorkerBehavior::apple_m5_graphics("Apple M5 Max", 0x506));
+            spawn_mock_worker(MockWorkerBehavior::graphics_capable_gpu("Kido Virtual GPU", 0x506));
         let s1 = metal
             .attach_slot_with_stream(
                 AttachRequest {

@@ -2,8 +2,8 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Stage G3 unit + end-to-end Lavapipe Vulkan 1.3 Dynamic Rendering test suite.
- * Drives kido-vk-worker over a real socketpair + memfd using Stage G1 wire RPCs
+ * Graphics unit + end-to-end Lavapipe Vulkan 1.3 Dynamic Rendering test suite.
+ * Drives kido-vk-worker over a real socketpair + memfd using graphics wire RPCs
  * and asserts pixel-exact 3D rendering, depth testing, texture sampling/mipmaps,
  * negative viewport Y-up NDC, winding/culling, compute-only gating, and zero
  * Vulkan validation errors.
@@ -466,7 +466,7 @@ static void test_e2e_lavapipe_graphics(void) {
   rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
   uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
 
-  /* Stage G2 display opcodes & commands must return KMTL_ERR_UNSUPP on Linux worker. */
+  /* Display opcodes & commands must return KMTL_ERR_UNSUPP on Linux worker. */
   for (uint32_t dop = KMTL_OP_CREATE_SURFACE; dop <= KMTL_OP_PRESENT_DRAWABLE; dop++) {
     assert(rpc_call(&tw, dop, cid, 0, 0, 0, NULL, 0, NULL, 0).status == KMTL_ERR_UNSUPP);
   }

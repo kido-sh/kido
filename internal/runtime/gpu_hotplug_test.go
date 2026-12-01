@@ -34,7 +34,7 @@ func TestGPUHotplugAttachListDetachAndDormantForkability(t *testing.T) {
 			Generation:       1,
 			State:            "online",
 			Spec:             "local",
-			Name:             "Apple M4 Max",
+			Name:             "Kido Virtual GPU",
 			BAR4Offset:       0,
 			BAR4Size:         512 << 20,
 			PrivateVRAMBytes: 64 << 30,

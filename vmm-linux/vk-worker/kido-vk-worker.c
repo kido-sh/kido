@@ -5581,7 +5581,7 @@ static bool handle_commit(worker_t *w,
       }                                                                     \
     } while (0)
 
-  /* Phase 1: Validate full stream and collect touched resources with zero GPU side effects. */
+  /* Pass 1: Validate full stream and collect touched resources with zero GPU side effects. */
   {
     bool in_comp = false, in_blit = false, in_render = false;
     ptrdiff_t cur_pso_idx = -1;
@@ -6507,7 +6507,7 @@ static bool handle_commit(worker_t *w,
     return send_err(w->sock_fd, bad_status, bad_reason, out_cap);
   }
 
-  /* Phase 2: Pre-submit CPU->GPU coherency sync once over all touched buffers. */
+  /* Pass 2: Pre-submit CPU->GPU coherency sync once over all touched buffers. */
   for (size_t i = 0; i < slot->n_touched; i++) {
     vk_buffer_t *b = &w->buffers[slot->touched_idx[i]];
     if (b->is_dmabuf || b->is_host_ptr) {

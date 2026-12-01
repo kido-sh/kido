@@ -139,7 +139,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		}
 		if opts.Display {
 			if backend != backendVZ {
-				return nil, errors.New("--display is currently supported only on macOS with the vz backend (Linux display support is planned for Stage G3)")
+				return nil, errors.New("--display is currently supported only on macOS with the vz backend")
 			}
 			if prof.Mode == GPUModeCompute {
 				return nil, errors.New("--display requires graphics capability (cannot be combined with --gpu-mode compute)")
