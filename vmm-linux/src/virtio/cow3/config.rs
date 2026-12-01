@@ -1,6 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use crate::cow_io::{
@@ -266,7 +267,7 @@ impl Cow3Config {
             let key = k.trim().to_ascii_lowercase();
             let val = unquote_conf_value(v.trim())
                 .map_err(|e| format!("kido-disk.conf line {line_no}: {e}"))?;
-            if key == "profile" {
+            if key == "profile" || key == "preset" {
                 let prof = Cow3Profile::parse(&val)
                     .map_err(|e| format!("kido-disk.conf line {line_no}: {e}"))?;
                 cfg = Self::for_profile(prof);
@@ -301,6 +302,7 @@ impl Cow3Config {
                 MAX_CONF_BYTES
             ));
         }
+        clear_nonblock_fd(f.as_raw_fd());
         let mut raw = Vec::new();
         f.take(MAX_CONF_BYTES + 1)
             .read_to_end(&mut raw)
@@ -331,7 +333,7 @@ impl Cow3Config {
             };
             let key = k.trim().to_ascii_lowercase();
             let val = unquote_conf_value(v.trim())?;
-            if key == "profile" {
+            if key == "profile" || key == "preset" {
                 let prof = Cow3Profile::parse(&val)?;
                 let iso = self.isolation;
                 *self = Self::for_profile(prof);
@@ -395,7 +397,14 @@ impl Cow3Config {
                 self.dedup_offline = parse_bool(val)?;
             }
             "isolation" => {
-                self.isolation = IsolationProfile::parse(val)?;
+                let parsed = IsolationProfile::parse(val)?;
+                if self.isolation == IsolationProfile::Strict && parsed != IsolationProfile::Strict
+                {
+                    return Err(
+                        "cannot downgrade isolation from strict to standard".to_string(),
+                    );
+                }
+                self.isolation = parsed;
             }
             "ram_budget" | "disk_ram_budget" => {
                 self.ram_budget = parse_byte_size(val)?;
@@ -411,6 +420,349 @@ impl Cow3Config {
             _ => return Err(format!("unknown disk config parameter '{key}'")),
         }
         Ok(())
+    }
+}
+
+fn clear_nonblock_fd(fd: libc::c_int) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Sparse set of explicitly requested `KIDOCOW3` overrides so runtime opens
+/// preserve arena-header tunables for any parameter the caller did not set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cow3ConfigPatch {
+    pub profile: Option<Cow3Profile>,
+    pub isolation: Option<IsolationProfile>,
+    pub block_bytes: Option<u32>,
+    pub subcluster_bits: Option<u8>,
+    pub segment_max_bytes: Option<u64>,
+    pub fd_lru_cap: Option<usize>,
+    pub read_coalesce_bytes: Option<usize>,
+    pub radix_cache_entries: Option<usize>,
+    pub gc_live_ratio_pct: Option<u8>,
+    pub gc_geometric_ratio: Option<u8>,
+    pub gc_grace_epochs: Option<u64>,
+    pub ram_budget: Option<u64>,
+    pub disk_quota: Option<u64>,
+    pub sync_on_commit: Option<bool>,
+    pub dedup_offline: Option<bool>,
+}
+
+impl Cow3ConfigPatch {
+    pub fn from_config(cfg: &Cow3Config) -> Self {
+        Self {
+            profile: Some(cfg.profile),
+            isolation: Some(cfg.isolation),
+            block_bytes: Some(cfg.block_bytes),
+            subcluster_bits: Some(cfg.subcluster_bits),
+            segment_max_bytes: Some(cfg.segment_max_bytes),
+            fd_lru_cap: Some(cfg.fd_lru_cap),
+            read_coalesce_bytes: Some(cfg.read_coalesce_bytes),
+            radix_cache_entries: Some(cfg.radix_cache_entries),
+            gc_live_ratio_pct: Some(cfg.gc_live_ratio_pct),
+            gc_geometric_ratio: Some(cfg.gc_geometric_ratio),
+            gc_grace_epochs: Some(cfg.gc_grace_epochs),
+            ram_budget: Some(cfg.ram_budget),
+            disk_quota: Some(cfg.disk_quota),
+            sync_on_commit: Some(cfg.sync_on_commit),
+            dedup_offline: Some(cfg.dedup_offline),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn apply_profile(&mut self, prof: Cow3Profile) {
+        let base = Cow3Config::for_profile(prof);
+        let prev_iso = self.isolation;
+        self.profile = Some(prof);
+        self.block_bytes = Some(base.block_bytes);
+        self.subcluster_bits = Some(base.subcluster_bits);
+        self.segment_max_bytes = Some(base.segment_max_bytes);
+        self.fd_lru_cap = Some(base.fd_lru_cap);
+        self.read_coalesce_bytes = Some(base.read_coalesce_bytes);
+        self.radix_cache_entries = Some(base.radix_cache_entries);
+        self.gc_live_ratio_pct = Some(base.gc_live_ratio_pct);
+        self.gc_geometric_ratio = Some(base.gc_geometric_ratio);
+        self.gc_grace_epochs = Some(base.gc_grace_epochs);
+        self.ram_budget = Some(base.ram_budget);
+        self.disk_quota = Some(base.disk_quota);
+        self.sync_on_commit = Some(base.sync_on_commit);
+        self.dedup_offline = Some(base.dedup_offline);
+        if prev_iso == Some(IsolationProfile::Strict) {
+            self.isolation = Some(IsolationProfile::Strict);
+            self.dedup_offline = Some(false);
+        }
+    }
+
+    pub fn parse_conf_str(text: &str) -> Result<Self, String> {
+        let mut patch = Self::default();
+        patch.merge_conf_str(text, false)?;
+        Ok(patch)
+    }
+
+    /// Merges a `kido-disk.conf` body into this patch. When `ignore_profile_key` is true
+    /// (because a CLI `--disk-preset`/`--disk-profile` already selected the profile),
+    /// `profile`/`preset` lines in the file are still syntax-validated but do not clobber
+    /// the CLI-selected profile.
+    pub fn merge_conf_str(&mut self, text: &str, ignore_profile_key: bool) -> Result<(), String> {
+        let mut overrides: Vec<(usize, String, String)> = Vec::new();
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let stripped = strip_conf_comment(raw_line).trim();
+            if stripped.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = stripped.split_once('=') else {
+                return Err(format!(
+                    "kido-disk.conf line {line_no}: expected 'key = value'"
+                ));
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = unquote_conf_value(v.trim())
+                .map_err(|e| format!("kido-disk.conf line {line_no}: {e}"))?;
+            if key == "profile" || key == "preset" {
+                let prof = Cow3Profile::parse(&val)
+                    .map_err(|e| format!("kido-disk.conf line {line_no}: {e}"))?;
+                if !ignore_profile_key {
+                    self.apply_profile(prof);
+                }
+            } else {
+                overrides.push((line_no, key, val));
+            }
+        }
+        for (line_no, key, val) in overrides {
+            self.apply_kv(&key, &val)
+                .map_err(|e| format!("kido-disk.conf line {line_no}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn load_conf_file(path: &Path) -> Result<Self, String> {
+        let mut patch = Self::default();
+        patch.merge_conf_file(path, false)?;
+        Ok(patch)
+    }
+
+    pub fn merge_conf_file(&mut self, path: &Path, ignore_profile_key: bool) -> Result<(), String> {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("open disk config '{}': {e}", path.display()))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("stat disk config '{}': {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("disk config '{}' is not a regular file", path.display()));
+        }
+        if meta.len() > MAX_CONF_BYTES {
+            return Err(format!(
+                "disk config '{}' exceeds {} bytes",
+                path.display(),
+                MAX_CONF_BYTES
+            ));
+        }
+        clear_nonblock_fd(f.as_raw_fd());
+        let mut raw = Vec::new();
+        f.take(MAX_CONF_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read disk config '{}': {e}", path.display()))?;
+        if raw.len() as u64 > MAX_CONF_BYTES {
+            return Err(format!(
+                "disk config '{}' exceeds {} bytes",
+                path.display(),
+                MAX_CONF_BYTES
+            ));
+        }
+        let text = String::from_utf8(raw)
+            .map_err(|_| format!("disk config '{}' is not valid UTF-8", path.display()))?;
+        self.merge_conf_str(&text, ignore_profile_key)
+    }
+
+    pub fn apply_disk_opt(&mut self, opt: &str) -> Result<(), String> {
+        for part in opt.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                return Err(format!(
+                    "invalid --disk-opt '{trimmed}' (expected key=value)"
+                ));
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = unquote_conf_value(v.trim())?;
+            if key == "profile" || key == "preset" {
+                let prof = Cow3Profile::parse(&val)?;
+                self.apply_profile(prof);
+            } else {
+                self.apply_kv(&key, &val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_kv(&mut self, key: &str, val: &str) -> Result<(), String> {
+        match key {
+            "block_size" | "block_bytes" => {
+                let bytes = parse_byte_size(val)?;
+                self.block_bytes = Some(
+                    u32::try_from(bytes)
+                        .map_err(|_| format!("block_size '{val}' exceeds u32"))?,
+                );
+            }
+            "subcluster_count" | "subcluster_bits" => {
+                self.subcluster_bits = Some(
+                    val.parse::<u8>()
+                        .map_err(|_| format!("invalid subcluster_count '{val}'"))?,
+                );
+            }
+            "segment_max_bytes" | "segment_size" => {
+                self.segment_max_bytes = Some(parse_byte_size(val)?);
+            }
+            "fd_lru_cap" | "max_open_segments" => {
+                self.fd_lru_cap = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid fd_lru_cap '{val}'"))?,
+                );
+            }
+            "radix_cache_entries" => {
+                self.radix_cache_entries = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid radix_cache_entries '{val}'"))?,
+                );
+            }
+            "read_coalesce_bytes" => {
+                let bytes = parse_byte_size(val)?;
+                self.read_coalesce_bytes = Some(
+                    usize::try_from(bytes)
+                        .map_err(|_| format!("read_coalesce_bytes '{val}' overflows usize"))?,
+                );
+            }
+            "gc_live_ratio_pct" => {
+                self.gc_live_ratio_pct = Some(
+                    val.parse::<u8>()
+                        .map_err(|_| format!("invalid gc_live_ratio_pct '{val}'"))?,
+                );
+            }
+            "gc_geometric_ratio" => {
+                self.gc_geometric_ratio = Some(
+                    val.parse::<u8>()
+                        .map_err(|_| format!("invalid gc_geometric_ratio '{val}'"))?,
+                );
+            }
+            "gc_grace_epochs" => {
+                self.gc_grace_epochs = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| format!("invalid gc_grace_epochs '{val}'"))?,
+                );
+            }
+            "dedup_offline" => {
+                self.dedup_offline = Some(parse_bool(val)?);
+            }
+            "isolation" => {
+                let parsed = IsolationProfile::parse(val)?;
+                if self.isolation == Some(IsolationProfile::Strict)
+                    && parsed != IsolationProfile::Strict
+                {
+                    return Err(
+                        "cannot downgrade isolation from strict to standard".to_string(),
+                    );
+                }
+                self.isolation = Some(parsed);
+            }
+            "ram_budget" | "disk_ram_budget" => {
+                self.ram_budget = Some(parse_byte_size(val)?);
+            }
+            "disk_quota" => {
+                self.disk_quota = Some(parse_byte_size(val)?);
+            }
+            "sync_mode" => match val.to_ascii_lowercase().as_str() {
+                "full" | "on" | "true" => self.sync_on_commit = Some(true),
+                "none" | "off" | "false" => self.sync_on_commit = Some(false),
+                _ => return Err(format!("invalid sync_mode '{val}' (expected full|none)")),
+            },
+            _ => return Err(format!("unknown disk config parameter '{key}'")),
+        }
+        Ok(())
+    }
+
+    /// Applies this sparse patch on top of an existing arena's runtime `Cow3Config`,
+    /// preserving any header tunables that were not explicitly overridden.
+    pub fn apply_to_runtime(&self, cfg: &mut Cow3Config) -> Result<(), String> {
+        if let Some(iso) = self.isolation {
+            if cfg.isolation == IsolationProfile::Strict && iso != IsolationProfile::Strict {
+                return Err(
+                    "cannot downgrade isolation from strict to standard".to_string(),
+                );
+            }
+            cfg.isolation = iso;
+        }
+        if let Some(v) = self.fd_lru_cap {
+            cfg.fd_lru_cap = v;
+        }
+        if let Some(v) = self.radix_cache_entries {
+            cfg.radix_cache_entries = v;
+        }
+        if let Some(v) = self.read_coalesce_bytes {
+            cfg.read_coalesce_bytes = v;
+        }
+        if let Some(v) = self.gc_live_ratio_pct {
+            cfg.gc_live_ratio_pct = v;
+        }
+        if let Some(v) = self.gc_geometric_ratio {
+            cfg.gc_geometric_ratio = v;
+        }
+        if let Some(v) = self.gc_grace_epochs {
+            cfg.gc_grace_epochs = v;
+        }
+        if let Some(v) = self.ram_budget {
+            cfg.ram_budget = v;
+        }
+        if let Some(v) = self.disk_quota {
+            cfg.disk_quota = v;
+        }
+        if let Some(v) = self.sync_on_commit {
+            cfg.sync_on_commit = v;
+        }
+        if let Some(v) = self.dedup_offline {
+            if cfg.isolation == IsolationProfile::Strict && v {
+                return Err(
+                    "dedup_offline is forbidden under --isolation=strict".to_string(),
+                );
+            }
+            cfg.dedup_offline = v;
+        }
+        if cfg.isolation == IsolationProfile::Strict {
+            cfg.dedup_offline = false;
+        }
+        cfg.validate()
+    }
+
+    /// Materializes a full `Cow3Config` (starting from `Cow3Config::default()` or the patched profile).
+    pub fn to_full_config(&self) -> Result<Cow3Config, String> {
+        let mut cfg = self
+            .profile
+            .map(Cow3Config::for_profile)
+            .unwrap_or_default();
+        if let Some(v) = self.block_bytes {
+            cfg.block_bytes = v;
+        }
+        if let Some(v) = self.subcluster_bits {
+            cfg.subcluster_bits = v;
+        }
+        if let Some(v) = self.segment_max_bytes {
+            cfg.segment_max_bytes = v;
+        }
+        self.apply_to_runtime(&mut cfg)?;
+        Ok(cfg)
     }
 }
 

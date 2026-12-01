@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -5,10 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cow_io::{CowError, IsolationProfile, COW_BLOCK_SIZE_USIZE};
-use crate::cow3::config::{Cow3Config, Cow3Profile};
-use crate::cow3::disk::{Cow3Arena, Cow3Disk, EpochLease, HEADER_FILE_NAME, MANIFEST_FILE_NAME};
+use crate::cow3::cli::{resolve_cow3_cli_patch, run_cow3_cli};
+use crate::cow3::config::{Cow3Config, Cow3ConfigPatch, Cow3Profile};
+use crate::cow3::disk::{
+    generate_strict_key_file, read_strict_key_file, write_tip_file_atomic, Cow3Arena, Cow3Disk,
+    DirtyBlock, EpochLease, HEADER_FILE_NAME, MANIFEST_FILE_NAME,
+};
 use crate::cow3::format::Cow3Descriptor;
-use crate::crypto::read_urandom_seed;
+use crate::crypto::{read_urandom_seed, ZeroizingKey};
 
 fn unique_tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1025,6 +1030,642 @@ fn manifest_auto_checkpoints_across_flushes_and_ro_lease_rejects_eacces() {
             ro_res.is_err(),
             "RO open must fail closed when lease creation fails with EACCES (non-EROFS)"
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_arena_concurrent_readers_depth_16_delete_gc_and_compact() {
+    let dir = unique_tmp_dir("shared-arena-depth16");
+    let base_path = dir.join("base.img");
+    let base_bytes = write_pattern_base(&base_path, 512 * 1024);
+    let arena_dir = dir.join("arena");
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    cfg.gc_grace_epochs = 0;
+    {
+        let _arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    }
+
+    // Build a 16-deep snapshot chain via persistent shared-arena writers, holding concurrent
+    // read-only / ephemeral siblings open simultaneously to prove non-blocking lock sharing.
+    let mut tip_snap = 0u64;
+    let mut snaps = Vec::new();
+    let mut expected = base_bytes.clone();
+
+    let spill_root = dir.join("spill");
+    std::fs::create_dir_all(&spill_root).unwrap();
+
+    for depth in 0..16u64 {
+        let ctr_dir = dir.join(format!("ctr-{depth}"));
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        let tip_file = ctr_dir.join("cow3.tip");
+
+        let child_tip = {
+            let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+            let id = meta.commit_dirty_blocks(tip_snap, &BTreeMap::new()).unwrap();
+            write_tip_file_atomic(&tip_file, id).unwrap();
+            id
+        };
+
+        let mut vm = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            child_tip,
+            None,
+            false,
+            false,
+            None,
+            ctr_dir.clone(),
+            Some(tip_file.clone()),
+        )
+        .unwrap();
+
+        // Keep an ephemeral reader open concurrently while the persistent VM flushes and commits.
+        let mut sibling_eph = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            tip_snap,
+            None,
+            false,
+            true,
+            None,
+            spill_root.join(format!("eph-{depth}")),
+            None,
+        )
+        .unwrap();
+
+        let off = (depth as usize) * 4096;
+        let payload = vec![0x30 + depth as u8; 4096];
+        vm.write_at(off as u64, &payload).unwrap();
+        expected[off..off + 4096].copy_from_slice(&payload);
+        vm.flush(true).unwrap();
+
+        // Sibling ephemeral VM still sees pre-commit snapshot state cleanly.
+        let mut sib_buf = [0u8; 4096];
+        sibling_eph.read_at(off as u64, &mut sib_buf).unwrap();
+        assert_eq!(&sib_buf[..], &base_bytes[off..off + 4096]);
+
+        let named_snap = vm.commit_snapshot().unwrap();
+        snaps.push(named_snap);
+        tip_snap = named_snap;
+
+        // Clean up container tip (as `kido rm` does) while leaving `named_snap` alive.
+        let cur_tip = std::fs::read_to_string(&tip_file).unwrap();
+        let cur_tip_id: u64 = cur_tip.trim().parse().unwrap();
+        assert_ne!(cur_tip_id, named_snap);
+        drop(vm);
+        drop(sibling_eph);
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+        meta.delete_snapshot(cur_tip_id).unwrap();
+    }
+
+    // Delete intermediate snapshots (indices 2..10) in O(1) while keeping leaf snap 15 intact.
+    {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+        for &dead in &snaps[2..10] {
+            meta.delete_snapshot(dead).unwrap();
+        }
+        let _gc1 = meta.run_gc().unwrap();
+        let _gc2 = meta.run_gc().unwrap();
+        let _cmp = meta.compact(Some(95), false, Some(0)).unwrap();
+    }
+
+    // Flatten leaf snapshot 15 and verify bit-exact match across all 16 depth writes.
+    let flat_path = dir.join("flat.img");
+    {
+        let mut arena =
+            Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, None).unwrap();
+        arena.flatten_snapshot(snaps[15], &flat_path).unwrap();
+    }
+    let flat_bytes = std::fs::read(&flat_path).unwrap();
+    assert_eq!(flat_bytes, expected);
+
+    // Verify ephemeral strict-over-standard RO open works cleanly.
+    let strict_patch = Cow3ConfigPatch {
+        isolation: Some(IsolationProfile::Strict),
+        ..Default::default()
+    };
+    let mut strict_eph = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        snaps[1],
+        Some(&strict_patch),
+        false,
+        true,
+        None,
+        spill_root.join("strict-eph"),
+        None,
+    )
+    .unwrap();
+    let mut b0 = [0u8; 4096];
+    strict_eph.read_at(0, &mut b0).unwrap();
+    assert!(b0.iter().all(|&b| b == 0x30));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_key_file_permissions_generation_and_encrypted_ciphertext() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tmp_dir("strict-key-enc");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+    let arena_dir = dir.join("strict-arena");
+    let key_path = dir.join("master.key");
+
+    let key = generate_strict_key_file(&key_path).unwrap();
+    let loaded = read_strict_key_file(&key_path).unwrap();
+    assert_eq!(key.0, loaded.0);
+    assert!(key.0.iter().any(|&b| b != 0));
+
+    // Reject group/world readable key file and symlinks.
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read_strict_key_file(&key_path).is_err());
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let key_link = dir.join("master.key.link");
+    std::os::unix::fs::symlink(&key_path, &key_link).unwrap();
+    assert!(read_strict_key_file(&key_link).is_err());
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.isolation = IsolationProfile::Strict;
+    cfg.dedup_offline = false;
+    cfg.sync_on_commit = false;
+    {
+        let _arena = Cow3Arena::create(&arena_dir, &base_path, cfg, Some(loaded.0)).unwrap();
+    }
+
+    let tip_file = dir.join("cow3.tip");
+    let child_tip = {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, Some(&loaded)).unwrap();
+        let id = meta.commit_dirty_blocks(0, &BTreeMap::new()).unwrap();
+        write_tip_file_atomic(&tip_file, id).unwrap();
+        id
+    };
+
+    let sentinel = b"KIDO_STRICT_AES256_XTS_UNIT_SENTINEL_94F1A2C8";
+    let mut block = vec![0u8; 4096];
+    block[..sentinel.len()].copy_from_slice(sentinel);
+
+    let snap_id = {
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            child_tip,
+            None,
+            false,
+            false,
+            Some(ZeroizingKey(loaded.0)),
+            dir.join("spill"),
+            Some(tip_file),
+        )
+        .unwrap();
+        disk.write_at(4096, &block).unwrap();
+        disk.flush(true).unwrap();
+        disk.commit_snapshot().unwrap()
+    };
+
+    // Every segment file on disk MUST contain ciphertext only (zero plaintext sentinel matches).
+    let segs_dir = arena_dir.join("segs");
+    let mut seg_count = 0usize;
+    for entry in std::fs::read_dir(&segs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            seg_count += 1;
+            let raw = std::fs::read(&p).unwrap();
+            assert!(
+                !raw.windows(sentinel.len()).any(|w| w == sentinel),
+                "plaintext sentinel leaked into strict segment '{}'",
+                p.display()
+            );
+        }
+    }
+    assert!(seg_count > 0);
+
+    // Reopening with the valid master key decrypts the exact plaintext sentinel.
+    let mut reader = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        snap_id,
+        None,
+        true,
+        true,
+        Some(ZeroizingKey(loaded.0)),
+        dir.join("spill-ro"),
+        None,
+    )
+    .unwrap();
+    let mut out = [0u8; 4096];
+    reader.read_at(4096, &mut out).unwrap();
+    assert_eq!(&out[..sentinel.len()], sentinel);
+
+    // Wrong key fails closed.
+    let mut wrong_key = loaded.0;
+    wrong_key[0] ^= 0xff;
+    assert!(Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        snap_id,
+        None,
+        true,
+        true,
+        Some(ZeroizingKey(wrong_key)),
+        dir.join("spill-bad"),
+        None,
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_cli_subcommands_end_to_end_json() {
+    let dir = unique_tmp_dir("cow3-cli-e2e");
+    let base_path = dir.join("base.img");
+    let base_bytes = write_pattern_base(&base_path, 256 * 1024);
+    let arena_dir = dir.join("arena");
+    let key_file = dir.join("master.key");
+    let flat_out = dir.join("flat.img");
+
+    let s = |v: &str| v.to_string();
+    let p = |path: &std::path::Path| path.display().to_string();
+
+    run_cow3_cli(&[
+        s("init"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--base"),
+        p(&base_path),
+        s("--disk-preset"),
+        s("balanced"),
+        s("--isolation"),
+        s("strict"),
+        s("--gen-key-file"),
+        p(&key_file),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("branch"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--parent"),
+        s("0"),
+        s("--key-file"),
+        p(&key_file),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("snapshot"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--parent"),
+        s("1"),
+        s("--key-file"),
+        p(&key_file),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("inspect"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--base"),
+        p(&base_path),
+        s("--key-file"),
+        p(&key_file),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("delete"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--snap"),
+        s("1"),
+        s("--key-file"),
+        p(&key_file),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("gc"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--key-file"),
+        p(&key_file),
+        s("--grace-epochs"),
+        s("0"),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("compact"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--key-file"),
+        p(&key_file),
+        s("--live-ratio"),
+        s("90"),
+        s("--grace-epochs"),
+        s("0"),
+        s("--json"),
+    ])
+    .unwrap();
+
+    run_cow3_cli(&[
+        s("flatten"),
+        s("--arena"),
+        p(&arena_dir),
+        s("--base"),
+        p(&base_path),
+        s("--snap"),
+        s("2"),
+        s("--out"),
+        p(&flat_out),
+        s("--key-file"),
+        p(&key_file),
+        s("--json"),
+    ])
+    .unwrap();
+    assert_eq!(std::fs::read(&flat_out).unwrap(), base_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ephemeral_shared_disk_commit_is_detached_and_deletable() {
+    let dir = unique_tmp_dir("ephemeral-detached-commit");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+    let arena_dir = dir.join("arena");
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    cfg.gc_grace_epochs = 0;
+    {
+        let mut arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut dirty = BTreeMap::new();
+        dirty.insert(0, DirtyBlock::Data(Box::new([0x11u8; 4096])));
+        let s1 = arena.commit_dirty_blocks(0, &dirty).unwrap();
+        assert_eq!(s1, 1);
+    }
+
+    let mut eph = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        1,
+        None,
+        false,
+        true,
+        None,
+        dir.join("spill-eph"),
+        None,
+    )
+    .unwrap();
+    eph.write_at(4096, &[0x77u8; 4096]).unwrap();
+
+    // Committing a snapshot from an ephemeral disk must NOT mutate active_snap_id or clear dirty.
+    let committed = eph.commit_snapshot().unwrap();
+    assert_eq!(eph.active_snap_id(), 1);
+    assert_ne!(committed, 1);
+
+    let mut buf = [0u8; 4096];
+    eph.read_at(4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x77));
+
+    // Committed snapshot must contain both parent block 0 and ephemeral dirty block 1.
+    {
+        let mut ro = Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, None).unwrap();
+        ro.read_snapshot_range(committed, 0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x11));
+        ro.read_snapshot_range(committed, 4096, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x77));
+    }
+
+    // Deleting the detached snapshot while the ephemeral disk is still running must succeed
+    // and must NOT advance the ephemeral disk's lease past its pinned base snapshot.
+    eph.delete_snapshot(committed).unwrap();
+    assert_eq!(eph.active_snap_id(), 1);
+    eph.read_at(0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x11));
+    eph.read_at(4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x77));
+
+    // Subsequent compaction while ephemeral VM runs preserves pinned snap 1's segments.
+    {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+        meta.compact(Some(95), false, Some(0)).unwrap();
+    }
+    eph.read_at(0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x11));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_disk_lease_protects_pinned_l0_across_delete_and_compact() {
+    let dir = unique_tmp_dir("lease-pinned-l0");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+    let arena_dir = dir.join("arena");
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    cfg.gc_grace_epochs = 0;
+    cfg.segment_max_bytes = 1024 * 1024;
+    let s1 = {
+        let mut arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut d1 = BTreeMap::new();
+        d1.insert(0, DirtyBlock::Data(Box::new([0x22u8; 4096])));
+        arena.commit_dirty_blocks(0, &d1).unwrap()
+    };
+
+    // Open a shared ephemeral VM pinned to s1 at epoch 1.
+    let mut pinned = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        s1,
+        None,
+        false,
+        true,
+        None,
+        dir.join("spill-pin"),
+        None,
+    )
+    .unwrap();
+
+    // Commit a detached snapshot s2, delete s1 from another writer, and compact with grace=0.
+    // Because `pinned` never advanced its EpochLease past epoch 1, its pinned segments stay live.
+    let s2 = pinned.commit_snapshot().unwrap();
+    {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+        meta.delete_snapshot(s1).unwrap();
+        meta.compact(Some(95), false, Some(0)).unwrap();
+    }
+    // Even after deleting s2 through `pinned` itself, lease epoch must stay <= epoch 1.
+    pinned.delete_snapshot(s2).unwrap();
+    {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+        meta.compact(Some(95), false, Some(0)).unwrap();
+    }
+
+    let mut buf = [0u8; 4096];
+    pinned.read_at(0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x22));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sparse_patch_preserves_arena_tunables_and_enforces_strict_invariants() {
+    let dir = unique_tmp_dir("sparse-patch-invariants");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 512 * 1024);
+
+    // 1. Sparse patch on a large-blob arena preserves header tunables not present in the patch.
+    let std_arena = dir.join("std-arena");
+    let mut lb = Cow3Config::for_profile(Cow3Profile::LargeBlob);
+    lb.gc_live_ratio_pct = 62;
+    lb.sync_on_commit = false;
+    {
+        let _a = Cow3Arena::create(&std_arena, &base_path, lb.clone(), None).unwrap();
+    }
+    let (patch, iso) = resolve_cow3_cli_patch(
+        None,
+        None,
+        &["ram_budget=32MiB".to_string()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(iso, IsolationProfile::Standard);
+    let reopened =
+        Cow3Arena::open_with_patch(&std_arena, &base_path, Some(&patch), true, None).unwrap();
+    assert_eq!(reopened.config().profile, Cow3Profile::LargeBlob);
+    assert_eq!(reopened.config().block_bytes, lb.block_bytes);
+    assert_eq!(reopened.config().gc_live_ratio_pct, 62);
+    assert_eq!(reopened.config().fd_lru_cap, lb.fd_lru_cap);
+    assert_eq!(reopened.config().read_coalesce_bytes, lb.read_coalesce_bytes);
+    assert_eq!(reopened.config().ram_budget, 32 * 1024 * 1024);
+
+    // 2. Standard arena must reject a strict master key on open and inspect.
+    let dummy_key = ZeroizingKey([0x5Au8; 32]);
+    assert!(Cow3Arena::open_with_patch(&std_arena, &base_path, None, true, Some(&dummy_key)).is_err());
+    assert!(Cow3Arena::open_meta_rw_blocking(&std_arena, None, Some(&dummy_key)).is_err());
+    assert!(Cow3Arena::inspect(&std_arena, None, Some(&dummy_key)).is_err());
+
+    // 3. Comma-separated strict downgrade and strict+dedup_offline must fail closed.
+    assert!(resolve_cow3_cli_patch(
+        None,
+        None,
+        &["isolation=strict,isolation=standard".to_string()],
+        None,
+    )
+    .is_err());
+    let (_, upgraded_iso) = resolve_cow3_cli_patch(
+        None,
+        None,
+        &["sync_mode=full,isolation=strict".to_string()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(upgraded_iso, IsolationProfile::Strict);
+
+    // 4. Opening a strict arena with sparse dedup_offline=true fails closed.
+    let strict_arena = dir.join("strict-arena");
+    let key_path = strict_arena.join("master.key");
+    let key = generate_strict_key_file(&key_path).unwrap();
+    let mut scfg = Cow3Config::layout_4k();
+    scfg.isolation = IsolationProfile::Strict;
+    scfg.dedup_offline = false;
+    scfg.sync_on_commit = false;
+    {
+        let _a = Cow3Arena::create_with_key(&strict_arena, &base_path, scfg, Some(&key)).unwrap();
+    }
+    let (dedup_patch, _) = resolve_cow3_cli_patch(
+        None,
+        None,
+        &["dedup_offline=true".to_string()],
+        None,
+    )
+    .unwrap();
+    assert!(Cow3Arena::open_meta_rw_blocking(&strict_arena, Some(&dedup_patch), Some(&key)).is_err());
+
+    // 5. Shared persistent disk without tip_file does not delete its starting snapshot on flush.
+    let snap1 = {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&std_arena, None, None).unwrap();
+        meta.commit_dirty_blocks(0, &BTreeMap::new()).unwrap()
+    };
+    {
+        let mut disk = Cow3Disk::open_shared_arena(
+            &std_arena,
+            &base_path,
+            snap1,
+            None,
+            false,
+            false,
+            None,
+            dir.join("spill-notip"),
+            None,
+        )
+        .unwrap();
+        disk.write_at(0, &[0xCCu8; 4096]).unwrap();
+        disk.flush(true).unwrap();
+    }
+    {
+        let info = Cow3Arena::inspect(&std_arena, None, None).unwrap();
+        assert!(
+            info.snapshots.iter().any(|s| s.snap_id == snap1),
+            "starting snapshot {snap1} must remain live when tip_file is None"
+        );
+    }
+
+    // 6. prune_if_empty respects active leases and zeroizes/unlinks master.key when unleased.
+    let s_strict = {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&strict_arena, None, Some(&key)).unwrap();
+        // Deleting a missing snapshot must report "not found" explicitly.
+        let missing_err = meta.delete_snapshot(999_999).unwrap_err();
+        assert!(
+            missing_err.to_ascii_lowercase().contains("not found"),
+            "missing snapshot delete error should report not found: {missing_err}"
+        );
+        meta.commit_dirty_blocks(0, &BTreeMap::new()).unwrap()
+    };
+    // Concurrent/duplicate create into an existing arena must fail atomically without overwriting header.kc3.
+    let orig_hdr = std::fs::read(std_arena.join(HEADER_FILE_NAME)).unwrap();
+    let dup_err = Cow3Arena::create(&std_arena, &base_path, lb, None)
+        .err()
+        .expect("duplicate arena create must fail");
+    assert!(
+        dup_err.contains("already exists"),
+        "duplicate arena create should fail with already exists: {dup_err}"
+    );
+    assert_eq!(std::fs::read(std_arena.join(HEADER_FILE_NAME)).unwrap(), orig_hdr);
+    let active_reader =
+        Cow3Arena::open_with_patch(&strict_arena, &base_path, None, true, Some(&key)).unwrap();
+    {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&strict_arena, None, Some(&key)).unwrap();
+        meta.delete_snapshot(s_strict).unwrap();
+        assert!(!meta.prune_if_empty(Some("master.key")).unwrap());
+        assert!(key_path.exists());
+    }
+    drop(active_reader);
+    {
+        let mut meta = Cow3Arena::open_meta_rw_blocking(&strict_arena, None, Some(&key)).unwrap();
+        assert!(meta.prune_if_empty(Some("master.key")).unwrap());
+        assert!(!key_path.exists());
+        assert!(!strict_arena.join(HEADER_FILE_NAME).exists());
     }
 
     let _ = std::fs::remove_dir_all(&dir);

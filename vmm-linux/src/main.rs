@@ -50,7 +50,7 @@ use crate::virtio::cow::{
     parse_byte_size, DiskMode, IsolationProfile, DEFAULT_DISK_QUOTA, DEFAULT_DISK_RAM_BUDGET,
     MAX_COW_CHAIN_DEPTH,
 };
-use crate::virtio::cow3::{Cow3Config, Cow3Profile};
+use crate::virtio::cow3::{Cow3ConfigPatch, Cow3Profile};
 use crate::virtio::fs::{parse_share_spec, ShareConfig};
 use crate::virtio::metal::{
     parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile, HotplugPolicy,
@@ -125,8 +125,14 @@ pub(crate) struct CliConfig {
     pub(crate) cow_store: Option<PathBuf>,
     pub(crate) disk_mode: DiskMode,
     pub(crate) disk_ram_budget: u64,
+    pub(crate) disk_ram_budget_explicit: bool,
     pub(crate) disk_quota: u64,
-    pub(crate) disk_cow3_cfg: Option<Cow3Config>,
+    pub(crate) disk_quota_explicit: bool,
+    pub(crate) disk_cow3_patch: Option<Cow3ConfigPatch>,
+    pub(crate) disk_cow3_arena: Option<PathBuf>,
+    pub(crate) disk_cow3_snap: u64,
+    pub(crate) disk_cow3_tip_file: Option<PathBuf>,
+    pub(crate) disk_key_file: Option<PathBuf>,
     pub(crate) auto_remove: bool,
     pub(crate) extra_disks: Vec<DiskSpec>,
     pub(crate) shares: Vec<ShareConfig>,
@@ -194,9 +200,10 @@ fn default_linux_gpu_mib(memory_mib: usize, bar4_bytes: Option<u64>) -> usize {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: kido-vmm (--kernel PATH [--initrd PATH] | --restore SNAPSHOT_DIR | --slot-wait FD) \
+        "usage: kido-vmm (--kernel PATH [--initrd PATH] | --restore SNAPSHOT_DIR | --slot-wait FD | cow3 <subcommand>) \
          [--disk PATH [--disk-base PATH] [--disk-layer PATH ...] [--cow-store DIR]] \
-         [--disk-mode auto|ephemeral|persistent] [--disk-profile balanced|large-blob|ephemeral] \
+         [--disk-cow3-arena DIR [--disk-cow3-snap N] [--disk-cow3-tip-file PATH] [--disk-key-file PATH]] \
+         [--disk-mode auto|ephemeral|persistent] [--disk-preset|--disk-profile balanced|large-blob|ephemeral] \
          [--disk-conf PATH] [--disk-opt KEY=VAL ...] [--disk-ram-budget SIZE] [--disk-quota SIZE] [--rm] \
          [--extra-disk PATH] [--extra-disk-ro PATH] \
          [--share NAME=DIR] [--share-ro NAME=DIR] [--notify-fd N --watch DIR ...] \
@@ -243,6 +250,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut disk_profile: Option<Cow3Profile> = None;
     let mut disk_conf_path: Option<PathBuf> = None;
     let mut disk_opts: Vec<String> = Vec::new();
+    let mut disk_cow3_arena: Option<PathBuf> = None;
+    let mut disk_cow3_snap: u64 = 0;
+    let mut disk_cow3_tip_file: Option<PathBuf> = None;
+    let mut disk_key_file: Option<PathBuf> = None;
     let mut auto_remove = false;
     let mut extra_disks: Vec<DiskSpec> = Vec::new();
     let mut shares: Vec<ShareConfig> = Vec::new();
@@ -336,9 +347,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--cow-store" => cow_store = Some(PathBuf::from(val)),
             "--disk-mode" => disk_mode = DiskMode::parse(&val)?,
-            "--disk-profile" => disk_profile = Some(Cow3Profile::parse(&val)?),
+            "--disk-profile" | "--disk-preset" => disk_profile = Some(Cow3Profile::parse(&val)?),
             "--disk-conf" => disk_conf_path = Some(PathBuf::from(val)),
             "--disk-opt" => disk_opts.push(val),
+            "--disk-cow3-arena" => disk_cow3_arena = Some(PathBuf::from(val)),
+            "--disk-cow3-snap" => {
+                disk_cow3_snap = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --disk-cow3-snap '{val}'"))?;
+            }
+            "--disk-cow3-tip-file" => disk_cow3_tip_file = Some(PathBuf::from(val)),
+            "--disk-key-file" => disk_key_file = Some(PathBuf::from(val)),
             "--disk-ram-budget" => {
                 disk_ram_budget = parse_byte_size(&val)?;
                 disk_ram_budget_explicit = true;
@@ -347,7 +366,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 disk_quota = parse_byte_size(&val)?;
                 disk_quota_explicit = true;
             }
-            "--isolation" => isolation = IsolationProfile::parse(&val)?,
+            "--isolation" => {
+                let parsed = IsolationProfile::parse(&val)?;
+                if isolation == IsolationProfile::Strict && parsed != IsolationProfile::Strict {
+                    return Err(
+                        "--isolation cannot downgrade isolation from strict to standard".to_string(),
+                    );
+                }
+                isolation = parsed;
+            }
             "--extra-disk" => extra_disks.push(DiskSpec {
                 path: PathBuf::from(val),
                 read_only: false,
@@ -568,79 +595,69 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     if slot_wait_fd.is_some() && (gpu || !shares.is_empty()) {
         return Err("--slot-wait cannot be combined with --gpu or --share".to_string());
     }
-    let mut disk_cow3_cfg: Option<Cow3Config> = if let Some(ref conf_path) = disk_conf_path {
-        Some(Cow3Config::load_conf_file(conf_path)?)
-    } else if let Some(prof) = disk_profile {
-        Some(Cow3Config::for_profile(prof))
-    } else if !disk_opts.is_empty() {
-        Some(Cow3Config::default())
-    } else {
-        None
-    };
-    if let Some(ref mut c3) = disk_cow3_cfg {
-        if let Some(prof) = disk_profile {
-            if disk_conf_path.is_some() {
-                c3.profile = prof;
-            }
-        }
-        // Enforce monotonic strict isolation across --isolation, --disk-conf, and --disk-opt.
-        if isolation == IsolationProfile::Strict {
-            c3.isolation = IsolationProfile::Strict;
-            c3.dedup_offline = false;
-        } else if c3.isolation == IsolationProfile::Strict {
-            isolation = IsolationProfile::Strict;
-            c3.dedup_offline = false;
-        }
+    let mut disk_cow3_patch: Option<Cow3ConfigPatch> = if disk_conf_path.is_some()
+        || disk_profile.is_some()
+        || !disk_opts.is_empty()
+    {
+        let base_iso = (isolation == IsolationProfile::Strict).then_some(IsolationProfile::Strict);
+        let (mut patch, eff_iso) = crate::virtio::cow3::resolve_cow3_cli_patch(
+            disk_profile,
+            disk_conf_path.as_deref(),
+            &disk_opts,
+            base_iso,
+        )?;
+        isolation = eff_iso;
         if disk_ram_budget_explicit {
-            c3.ram_budget = disk_ram_budget;
+            patch.ram_budget = Some(disk_ram_budget);
+        } else if let Some(v) = patch.ram_budget {
+            disk_ram_budget = v;
         }
         if disk_quota_explicit {
-            c3.disk_quota = disk_quota;
+            patch.disk_quota = Some(disk_quota);
+        } else if let Some(v) = patch.disk_quota {
+            disk_quota = v;
         }
         if disk_sync_explicit {
-            c3.sync_on_commit = disk_sync != DiskSyncMode::None;
-        }
-        for opt in &disk_opts {
-            let prev_strict = c3.isolation == IsolationProfile::Strict;
-            c3.apply_disk_opt(opt)?;
-            if prev_strict && c3.isolation != IsolationProfile::Strict {
-                return Err(
-                    "--disk-opt cannot downgrade isolation from strict to standard".to_string(),
-                );
-            }
-            if c3.isolation == IsolationProfile::Strict {
-                isolation = IsolationProfile::Strict;
-            }
-        }
-        c3.validate()?;
-        if !disk_ram_budget_explicit {
-            disk_ram_budget = c3.ram_budget;
-        }
-        if !disk_quota_explicit {
-            disk_quota = c3.disk_quota;
-        }
-        if !disk_sync_explicit {
-            disk_sync = if c3.sync_on_commit {
+            patch.sync_on_commit = Some(disk_sync != DiskSyncMode::None);
+        } else if let Some(sync_on) = patch.sync_on_commit {
+            disk_sync = if sync_on {
                 DiskSyncMode::Full
             } else {
                 DiskSyncMode::None
             };
         }
-    }
+        let _ = patch.to_full_config()?;
+        Some(patch)
+    } else {
+        None
+    };
 
-    let cow3_ephemeral = disk_cow3_cfg
+    let cow3_ephemeral = disk_cow3_patch
         .as_ref()
-        .is_some_and(|c| c.profile == Cow3Profile::Ephemeral);
+        .is_some_and(|p| p.profile == Some(Cow3Profile::Ephemeral));
     let resolved_disk_mode = if cow3_ephemeral && disk_mode == DiskMode::Auto {
         DiskMode::Ephemeral
     } else {
         disk_mode.resolve(auto_remove)
     };
+    if disk_cow3_arena.is_some() {
+        if root_disk_base.is_none() {
+            return Err("--disk-cow3-arena requires --disk-base".to_string());
+        }
+        if !disk_layers.is_empty() || cow_store.is_some() {
+            return Err(
+                "--disk-cow3-arena cannot be combined with --disk-layer or --cow-store".to_string(),
+            );
+        }
+    }
     if root_disk_base.is_some()
         && root_disk.is_none()
+        && disk_cow3_arena.is_none()
         && resolved_disk_mode != DiskMode::Ephemeral
     {
-        return Err("--disk-base requires --disk (or --disk-mode=ephemeral)".to_string());
+        return Err(
+            "--disk-base requires --disk, --disk-cow3-arena, or --disk-mode=ephemeral".to_string(),
+        );
     }
 
     Ok(CliConfig {
@@ -657,8 +674,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         cow_store,
         disk_mode: resolved_disk_mode,
         disk_ram_budget,
+        disk_ram_budget_explicit,
         disk_quota,
-        disk_cow3_cfg,
+        disk_quota_explicit,
+        disk_cow3_patch: disk_cow3_patch.take(),
+        disk_cow3_arena,
+        disk_cow3_snap,
+        disk_cow3_tip_file,
+        disk_key_file,
         auto_remove,
         extra_disks,
         shares,
@@ -782,8 +805,56 @@ impl Drop for FsShutdownGuard {
 pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<std::sync::Arc<crate::virtio::blk::VirtioBlk>>, String> {
     use crate::virtio::blk::VirtioBlk;
     use crate::virtio::cow::{DiskMode, MemCowConfig};
+    use crate::virtio::cow3::read_strict_key_file;
 
+    let strict_key = cfg
+        .disk_key_file
+        .as_deref()
+        .map(read_strict_key_file)
+        .transpose()?;
     let resolved_mode = cfg.disk_mode.resolve(cfg.auto_remove);
+
+    if let Some(ref arena_dir) = cfg.disk_cow3_arena {
+        let base_path = cfg
+            .root_disk_base
+            .as_ref()
+            .ok_or_else(|| "--disk-cow3-arena requires --disk-base".to_string())?;
+        let ephemeral_overlay = resolved_mode == DiskMode::Ephemeral;
+        let spill_dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let tip_file = if ephemeral_overlay {
+            None
+        } else {
+            cfg.disk_cow3_tip_file.clone()
+        };
+        let mut c3_patch = cfg.disk_cow3_patch.clone().unwrap_or_default();
+        if cfg.disk_ram_budget_explicit {
+            c3_patch.ram_budget = Some(cfg.disk_ram_budget);
+        }
+        if cfg.disk_quota_explicit {
+            c3_patch.disk_quota = Some(cfg.disk_quota);
+        }
+        if cfg.isolation == IsolationProfile::Strict {
+            c3_patch.isolation = Some(IsolationProfile::Strict);
+        }
+        let patch_opt = (!c3_patch.is_empty()).then_some(&c3_patch);
+        let blk = VirtioBlk::open_cow3_shared(
+            arena_dir,
+            base_path,
+            cfg.disk_cow3_snap,
+            patch_opt,
+            false,
+            ephemeral_overlay,
+            cfg.disk_sync,
+            cfg.disk_sync_explicit,
+            cfg.isolation,
+            strict_key,
+            spill_dir,
+            tip_file,
+            disk_idx,
+        )?;
+        return Ok(Some(std::sync::Arc::new(blk)));
+    }
+
     if resolved_mode == DiskMode::Ephemeral {
         let base_path = cfg
             .root_disk_base
@@ -814,12 +885,21 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
         || cfg.cow_store.is_some()
         || !cfg.disk_layers.is_empty()
     {
-        VirtioBlk::open_cow_with_cow3_options(
+        let mut c3_patch = cfg.disk_cow3_patch.clone().unwrap_or_default();
+        if cfg.disk_ram_budget_explicit {
+            c3_patch.ram_budget = Some(cfg.disk_ram_budget);
+        }
+        if cfg.disk_quota_explicit {
+            c3_patch.disk_quota = Some(cfg.disk_quota);
+        }
+        let patch_opt = (!c3_patch.is_empty()).then_some(&c3_patch);
+        VirtioBlk::open_cow_with_cow3_options_and_key(
             cfg.root_disk_base.as_deref(),
             root_path,
             &cfg.disk_layers,
             cfg.cow_store.as_deref(),
-            cfg.disk_cow3_cfg.as_ref(),
+            patch_opt,
+            strict_key.as_ref(),
             false,
             cfg.disk_sync,
             cfg.disk_sync_explicit,
@@ -830,6 +910,138 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
         VirtioBlk::open(root_path, false, cfg.disk_sync, disk_idx)?
     };
     Ok(Some(std::sync::Arc::new(blk)))
+}
+
+/// Applies a validated `SlotClaim` onto `CliConfig`, resolving any `KIDOCOW3` preset/conf/opts
+/// while monotonically enforcing `--isolation=strict`.
+#[cfg_attr(not(any(
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "macos", target_arch = "aarch64"),
+)), allow(dead_code))]
+pub(crate) fn apply_slot_claim(
+    cfg: &mut CliConfig,
+    claim: crate::slot::SlotClaim,
+) -> Result<(Option<PathBuf>, Option<PathBuf>, IsolationProfile), String> {
+    let mut eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
+    let resolved_conf = claim.disk_conf.as_ref().map(|p| {
+        if !p.is_absolute() {
+            if let Some(ref wd) = claim.work_dir {
+                return wd.join(p);
+            }
+        }
+        p.clone()
+    });
+    let disk_cow3_patch = if resolved_conf.is_some()
+        || claim.disk_preset.is_some()
+        || !claim.disk_opts.is_empty()
+    {
+        let base_iso = (eff_isolation == IsolationProfile::Strict)
+            .then_some(IsolationProfile::Strict);
+        let (mut patch, iso) = crate::virtio::cow3::resolve_cow3_cli_patch(
+            claim.disk_preset,
+            resolved_conf.as_deref(),
+            &claim.disk_opts,
+            base_iso,
+        )?;
+        eff_isolation = iso;
+        if claim.disk_ram_budget_explicit {
+            patch.ram_budget = Some(claim.disk_ram_budget);
+        }
+        if claim.disk_quota_explicit {
+            patch.disk_quota = Some(claim.disk_quota);
+        }
+        if claim.disk_sync_explicit {
+            patch.sync_on_commit = Some(claim.disk_sync != DiskSyncMode::None);
+        }
+        let _ = patch.to_full_config()?;
+        Some(patch)
+    } else {
+        None
+    };
+
+    let cow3_ephemeral = disk_cow3_patch
+        .as_ref()
+        .is_some_and(|p| p.profile == Some(Cow3Profile::Ephemeral));
+    let resolved_disk_mode = if cow3_ephemeral && claim.disk_mode == DiskMode::Auto {
+        DiskMode::Ephemeral
+    } else {
+        claim.disk_mode.resolve(false)
+    };
+    if claim.disk_cow3_arena.is_some() {
+        if claim.root_disk_base.is_none() {
+            return Err("slot claim disk_cow3_arena requires disk_base".to_string());
+        }
+        if !claim.disk_layers.is_empty() || claim.cow_store.is_some() {
+            return Err(
+                "slot claim disk_cow3_arena cannot be combined with disk_layer or cow_store"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some(ref patch) = disk_cow3_patch {
+        cfg.disk_ram_budget = if claim.disk_ram_budget_explicit {
+            claim.disk_ram_budget
+        } else {
+            patch.ram_budget.unwrap_or(claim.disk_ram_budget)
+        };
+        cfg.disk_quota = if claim.disk_quota_explicit {
+            claim.disk_quota
+        } else {
+            patch.disk_quota.unwrap_or(claim.disk_quota)
+        };
+        cfg.disk_sync = if claim.disk_sync_explicit {
+            claim.disk_sync
+        } else if let Some(sync_on) = patch.sync_on_commit {
+            if sync_on {
+                DiskSyncMode::Full
+            } else {
+                DiskSyncMode::None
+            }
+        } else {
+            claim.disk_sync
+        };
+    } else {
+        cfg.disk_ram_budget = claim.disk_ram_budget;
+        cfg.disk_quota = claim.disk_quota;
+        cfg.disk_sync = claim.disk_sync;
+    }
+    cfg.disk_ram_budget_explicit = claim.disk_ram_budget_explicit;
+    cfg.disk_quota_explicit = claim.disk_quota_explicit;
+    cfg.disk_sync_explicit = claim.disk_sync_explicit;
+
+    cfg.disk_mode = resolved_disk_mode;
+    cfg.root_disk = claim.root_disk;
+    cfg.root_disk_base = claim.root_disk_base;
+    cfg.disk_layers = claim.disk_layers;
+    cfg.cow_store = claim.cow_store;
+    cfg.disk_cow3_patch = disk_cow3_patch;
+    cfg.disk_cow3_arena = claim.disk_cow3_arena;
+    cfg.disk_cow3_snap = claim.disk_cow3_snap;
+    cfg.disk_cow3_tip_file = claim.disk_cow3_tip_file;
+    cfg.disk_key_file = claim.disk_key_file;
+    cfg.extra_disks = claim
+        .extra_disks
+        .into_iter()
+        .map(|d| DiskSpec {
+            path: d.path,
+            read_only: d.read_only,
+        })
+        .collect();
+    if let Some(m) = claim.mac {
+        cfg.mac = m;
+        cfg.mac_explicit = true;
+    }
+    cfg.forwards = claim.forwards;
+    cfg.restrict = claim.restrict;
+    cfg.console_log = claim.console_log;
+    cfg.console_max = claim.console_max;
+    cfg.state_file = claim.state_file;
+    cfg.control_sock = claim.control_sock;
+    cfg.pin_cpus = claim.pin_cpus;
+    cfg.hugepages = claim.hugepages;
+    cfg.isolation = eff_isolation;
+    Ok((claim.work_dir, claim.parent_ram, eff_isolation))
 }
 
 const MAX_STARTUP_ERR_BYTES: usize = 3800;
@@ -926,43 +1138,16 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     };
 
     let claim = received.claim;
-    let eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
-    // Apply claim configuration into CliConfig before setup so state_file is available if chdir succeeds.
-    cfg.disk_mode = claim.disk_mode;
-    cfg.root_disk = claim.root_disk;
-    cfg.root_disk_base = claim.root_disk_base;
-    cfg.disk_layers = claim.disk_layers;
-    cfg.cow_store = claim.cow_store;
-    cfg.disk_ram_budget = claim.disk_ram_budget;
-    cfg.disk_quota = claim.disk_quota;
-    cfg.disk_sync = claim.disk_sync;
-    cfg.disk_sync_explicit = true;
-    cfg.extra_disks = claim
-        .extra_disks
-        .into_iter()
-        .map(|d| DiskSpec {
-            path: d.path,
-            read_only: d.read_only,
-        })
-        .collect();
-    if let Some(m) = claim.mac {
-        cfg.mac = m;
-        cfg.mac_explicit = true;
-    }
-    cfg.forwards = claim.forwards;
-    cfg.restrict = claim.restrict;
-    cfg.console_log = claim.console_log;
-    cfg.console_max = claim.console_max;
-    cfg.state_file = claim.state_file;
-    cfg.control_sock = claim.control_sock;
-    cfg.pin_cpus = claim.pin_cpus;
-    cfg.hugepages = claim.hugepages;
-    cfg.isolation = eff_isolation;
+    let (claim_work_dir, claim_parent_ram, eff_isolation) =
+        match apply_slot_claim(&mut cfg, claim) {
+            Ok(v) => v,
+            Err(e) => return Err(report_startup_err(&mut ctrl_fd, None, e)),
+        };
 
-    let mut chdir_done = claim.work_dir.is_none();
+    let mut chdir_done = claim_work_dir.is_none();
     let setup = (|| -> Result<_, String> {
         let sig_fd = setup_control_signalfd()?;
-        if let Some(ref work_dir) = claim.work_dir {
+        if let Some(ref work_dir) = claim_work_dir {
             std::env::set_current_dir(work_dir)
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
@@ -1021,11 +1206,10 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
             ));
         }
 
-        let parent_ram = claim
-            .parent_ram
+        let parent_ram = claim_parent_ram
             .clone()
             .map(|p| (p, file_identity_of_file(&received.ram_file)));
-        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, eff_isolation);
+        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, eff_isolation);
         let mem = Arc::new(reserved.map_private_fixed(
             received.ram_file.as_raw_fd(),
             ram_size,
@@ -1725,42 +1909,15 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     };
 
     let claim = received.claim;
-    let eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
-    // Apply claim configuration into CliConfig before setup so state_file is available if chdir succeeds.
-    cfg.disk_mode = claim.disk_mode;
-    cfg.root_disk = claim.root_disk;
-    cfg.root_disk_base = claim.root_disk_base;
-    cfg.disk_layers = claim.disk_layers;
-    cfg.cow_store = claim.cow_store;
-    cfg.disk_ram_budget = claim.disk_ram_budget;
-    cfg.disk_quota = claim.disk_quota;
-    cfg.disk_sync = claim.disk_sync;
-    cfg.disk_sync_explicit = true;
-    cfg.extra_disks = claim
-        .extra_disks
-        .into_iter()
-        .map(|d| DiskSpec {
-            path: d.path,
-            read_only: d.read_only,
-        })
-        .collect();
-    if let Some(m) = claim.mac {
-        cfg.mac = m;
-        cfg.mac_explicit = true;
-    }
-    cfg.forwards = claim.forwards;
-    cfg.restrict = claim.restrict;
-    cfg.console_log = claim.console_log;
-    cfg.console_max = claim.console_max;
-    cfg.state_file = claim.state_file;
-    cfg.control_sock = claim.control_sock;
-    cfg.pin_cpus = claim.pin_cpus;
-    cfg.hugepages = claim.hugepages;
-    cfg.isolation = eff_isolation;
+    let (claim_work_dir, claim_parent_ram, eff_isolation) =
+        match apply_slot_claim(&mut cfg, claim) {
+            Ok(v) => v,
+            Err(e) => return Err(report_startup_err(&mut ctrl_fd, None, e)),
+        };
 
-    let mut chdir_done = claim.work_dir.is_none();
+    let mut chdir_done = claim_work_dir.is_none();
     let setup = (|| -> Result<_, String> {
-        if let Some(ref work_dir) = claim.work_dir {
+        if let Some(ref work_dir) = claim_work_dir {
             std::env::set_current_dir(work_dir)
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
@@ -1816,11 +1973,10 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
             ));
         }
 
-        let parent_ram = claim
-            .parent_ram
+        let parent_ram = claim_parent_ram
             .clone()
             .map(|p| (p, file_identity_of_file(&received.ram_file)));
-        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, eff_isolation);
+        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, eff_isolation);
         let mem = Arc::new(reserved.map_private_fixed(
             received.ram_file.as_raw_fd(),
             ram_size,
@@ -2337,6 +2493,13 @@ fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.len() == 2 && raw_args[1] == "--version" {
         println!("kido-vmm {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if raw_args.len() >= 2 && raw_args[1] == "cow3" {
+        if let Err(e) = crate::virtio::cow3::run_cow3_cli(&raw_args[2..]) {
+            eprintln!("kido-vmm cow3: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     if raw_args.len() <= 1 || raw_args.iter().any(|a| a == "-h" || a == "--help") {
@@ -3146,11 +3309,12 @@ mod tests {
         assert_eq!(parsed.disk_quota, 512 * 1024 * 1024);
         assert_eq!(parsed.disk_sync, DiskSyncMode::None);
         assert!(!parsed.disk_sync_explicit);
-        let c3 = parsed.disk_cow3_cfg.unwrap();
-        assert_eq!(c3.isolation, IsolationProfile::Strict);
-        assert!(!c3.sync_on_commit);
+        let c3 = parsed.disk_cow3_patch.unwrap();
+        assert_eq!(c3.isolation, Some(IsolationProfile::Strict));
+        assert_eq!(c3.sync_on_commit, Some(false));
 
-        // 2. --disk-opt cannot downgrade strict isolation set via --disk-conf or --isolation=strict.
+        // 2. --disk-opt cannot downgrade strict isolation set via --disk-conf or --isolation=strict,
+        // including comma-separated opts or repeated --isolation flags.
         let mut downgrade_conf = base.clone();
         downgrade_conf.extend([
             "--disk-conf".to_string(),
@@ -3169,6 +3333,22 @@ mod tests {
         ]);
         assert!(parse_args(downgrade_cli).is_err());
 
+        let mut downgrade_comma = base.clone();
+        downgrade_comma.extend([
+            "--disk-opt".to_string(),
+            "isolation=strict,isolation=standard".to_string(),
+        ]);
+        assert!(parse_args(downgrade_comma).is_err());
+
+        let mut downgrade_repeated_flag = base.clone();
+        downgrade_repeated_flag.extend([
+            "--isolation".to_string(),
+            "strict".to_string(),
+            "--isolation".to_string(),
+            "standard".to_string(),
+        ]);
+        assert!(parse_args(downgrade_repeated_flag).is_err());
+
         // 3. Explicit CLI flags override conf file values.
         let mut override_cli = base;
         override_cli.extend([
@@ -3183,8 +3363,102 @@ mod tests {
         assert_eq!(parsed2.disk_ram_budget, 16 * 1024 * 1024);
         assert_eq!(parsed2.disk_sync, DiskSyncMode::Full);
         assert!(parsed2.disk_sync_explicit);
-        assert!(parsed2.disk_cow3_cfg.unwrap().sync_on_commit);
+        assert_eq!(parsed2.disk_cow3_patch.unwrap().sync_on_commit, Some(true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_and_apply_slot_claim_cow3_preset_alias_and_strict_monotonic() {
+        let parsed = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--disk-base",
+                "/tmp/arena/base.img",
+                "--disk-cow3-arena",
+                "/tmp/arena",
+                "--disk-cow3-snap",
+                "17",
+                "--disk-cow3-tip-file",
+                "/tmp/ctr/cow3.tip",
+                "--disk-key-file",
+                "/tmp/arena/master.key",
+                "--disk-preset",
+                "large-blob",
+                "--isolation",
+                "strict",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(parsed.disk_cow3_arena, Some(PathBuf::from("/tmp/arena")));
+        assert_eq!(parsed.disk_cow3_snap, 17);
+        assert_eq!(
+            parsed.disk_cow3_tip_file,
+            Some(PathBuf::from("/tmp/ctr/cow3.tip"))
+        );
+        assert_eq!(
+            parsed.disk_key_file,
+            Some(PathBuf::from("/tmp/arena/master.key"))
+        );
+        assert_eq!(parsed.isolation, IsolationProfile::Strict);
+        assert_eq!(
+            parsed.disk_cow3_patch.as_ref().unwrap().profile,
+            Some(Cow3Profile::LargeBlob)
+        );
+
+        // --disk-cow3-arena without --disk-base must fail.
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--disk-cow3-arena",
+                "/tmp/arena",
+            ]
+            .into_iter()
+            .map(String::from)
+        )
+        .is_err());
+
+        // Slot claim cannot downgrade strict slot isolation via disk_opt.
+        let mut slot_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--slot-wait",
+                "3",
+                "--isolation",
+                "strict",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let downgrade_claim = crate::slot::parse_slot_claim(
+            "CLAIM\ndisk_base=/tmp/a/base.img\ndisk_cow3_arena=/tmp/a\ndisk_opt=isolation=standard\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert!(apply_slot_claim(&mut slot_cfg, downgrade_claim).is_err());
+
+        let valid_claim = crate::slot::parse_slot_claim(
+            "CLAIM\ndisk_mode=persistent\ndisk_base=/tmp/a/base.img\ndisk_cow3_arena=/tmp/a\ndisk_cow3_snap=9\ndisk_key_file=/tmp/a/master.key\ndisk_preset=balanced\nEND\n",
+            1024,
+        )
+        .unwrap();
+        let (_, _, eff_iso) = apply_slot_claim(&mut slot_cfg, valid_claim).unwrap();
+        assert_eq!(eff_iso, IsolationProfile::Strict);
+        assert_eq!(slot_cfg.disk_cow3_snap, 9);
+        assert_eq!(
+            slot_cfg.disk_cow3_arena,
+            Some(PathBuf::from("/tmp/a"))
+        );
+        assert_eq!(
+            slot_cfg.disk_key_file,
+            Some(PathBuf::from("/tmp/a/master.key"))
+        );
     }
 }

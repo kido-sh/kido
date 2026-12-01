@@ -54,8 +54,8 @@ use crate::x86_64::snapshot::{
     X86VmStateSnapshot,
 };
 use crate::{
-    effective_isolation, open_root_disk, parse_snapshot_cmd, raise_nofile_limit, resolve_boot_args,
-    write_state, CliConfig, DiskSpec, FsShutdownGuard, PCI_SLOT_VIRTIO_RNG,
+    open_root_disk, parse_snapshot_cmd, raise_nofile_limit, resolve_boot_args, write_state,
+    CliConfig, FsShutdownGuard, PCI_SLOT_VIRTIO_RNG,
 };
 
 const KVM_API_VERSION: i32 = 12;
@@ -1757,24 +1757,35 @@ impl X86KvmVm {
             };
             let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
 
-            if let Some(ref blk) = snap_ctx.root_blk {
-                if blk.is_ephemeral() {
-                    let cow_dst = dir.join("disk.cow");
-                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
-                        let _ = std::fs::remove_file(&ram_path);
-                        return Err(format!("promote ephemeral root disk: {e}"));
-                    }
-                }
-            }
-
             if !hot_extents.is_empty() {
                 let hotset = HotSet {
                     extents: hot_extents,
                 };
                 if let Err(e) = hotset.write_to_file(&hotset_path) {
                     let _ = std::fs::remove_file(&ram_path);
-                    let _ = std::fs::remove_file(dir.join("disk.cow"));
                     return Err(e);
+                }
+            }
+
+            let mut committed_cow3_snap: Option<u64> = None;
+            if let Some(ref blk) = snap_ctx.root_blk {
+                if blk.is_cow3() {
+                    let snap_dst = dir.join("cow3.snap");
+                    match blk.commit_cow3_snapshot_to_file(&snap_dst) {
+                        Ok(snap_id) => committed_cow3_snap = Some(snap_id),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&ram_path);
+                            let _ = std::fs::remove_file(&hotset_path);
+                            return Err(format!("commit KIDOCOW3 root disk snapshot: {e}"));
+                        }
+                    }
+                } else if blk.is_ephemeral() {
+                    let cow_dst = dir.join("disk.cow");
+                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
+                        let _ = std::fs::remove_file(&ram_path);
+                        let _ = std::fs::remove_file(&hotset_path);
+                        return Err(format!("promote ephemeral root disk: {e}"));
+                    }
                 }
             }
 
@@ -1799,6 +1810,12 @@ impl X86KvmVm {
                 let _ = std::fs::remove_file(&ram_path);
                 let _ = std::fs::remove_file(&hotset_path);
                 let _ = std::fs::remove_file(dir.join("disk.cow"));
+                let _ = std::fs::remove_file(dir.join("cow3.snap"));
+                if let (Some(snap_id), Some(blk)) =
+                    (committed_cow3_snap, snap_ctx.root_blk.as_ref())
+                {
+                    let _ = blk.delete_cow3_snapshot(snap_id);
+                }
                 return Err(e);
             }
             Ok(())
@@ -1827,7 +1844,11 @@ impl X86KvmVm {
             let Some(ref blk) = snap_ctx.root_blk else {
                 return Err("VM has no root disk attached".to_string());
             };
-            blk.promote_to_cow2(p)?;
+            if blk.is_cow3() {
+                blk.commit_cow3_snapshot_to_file(p)?;
+            } else {
+                blk.promote_to_cow2(p)?;
+            }
             Ok(())
         };
 
@@ -1972,41 +1993,16 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     };
 
     let claim = received.claim;
-    cfg.disk_mode = claim.disk_mode;
-    cfg.root_disk = claim.root_disk;
-    cfg.root_disk_base = claim.root_disk_base;
-    cfg.disk_layers = claim.disk_layers;
-    cfg.cow_store = claim.cow_store;
-    cfg.disk_ram_budget = claim.disk_ram_budget;
-    cfg.disk_quota = claim.disk_quota;
-    cfg.disk_sync = claim.disk_sync;
-    cfg.extra_disks = claim
-        .extra_disks
-        .into_iter()
-        .map(|d| DiskSpec {
-            path: d.path,
-            read_only: d.read_only,
-        })
-        .collect();
-    if let Some(m) = claim.mac {
-        cfg.mac = m;
-        cfg.mac_explicit = true;
-    }
-    cfg.forwards = claim.forwards;
-    cfg.restrict = claim.restrict;
-    cfg.console_log = claim.console_log;
-    cfg.console_max = claim.console_max;
-    cfg.state_file = claim.state_file;
-    cfg.control_sock = claim.control_sock;
-    let eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
-    cfg.pin_cpus = claim.pin_cpus;
-    cfg.hugepages = claim.hugepages;
-    cfg.isolation = eff_isolation;
+    let (claim_work_dir, claim_parent_ram, eff_isolation) =
+        match crate::apply_slot_claim(&mut cfg, claim) {
+            Ok(v) => v,
+            Err(e) => return Err(report_startup_err(&mut ctrl_fd, None, e)),
+        };
 
-    let mut chdir_done = claim.work_dir.is_none();
+    let mut chdir_done = claim_work_dir.is_none();
     let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, ParsedX86Snapshot, ParentRamRef), String> {
         let sig_fd = setup_control_signalfd()?;
-        if let Some(ref work_dir) = claim.work_dir {
+        if let Some(ref work_dir) = claim_work_dir {
             std::env::set_current_dir(work_dir)
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
@@ -2045,11 +2041,10 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
             ));
         }
 
-        let parent_ram = claim
-            .parent_ram
+        let parent_ram = claim_parent_ram
             .clone()
             .map(|p| (p, file_identity_of_file(&received.ram_file)));
-        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, eff_isolation);
+        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, eff_isolation);
         let mem = Arc::new(
             reserved
                 .map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts)?

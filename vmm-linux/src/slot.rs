@@ -3,16 +3,31 @@ use std::io;
 #[cfg(test)]
 use std::io::Write;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use crate::net::{parse_forward, parse_mac, ForwardSpec, DEFAULT_GUEST_MAC};
 use crate::virtio::blk::DiskSyncMode;
 use crate::virtio::cow::{
     DiskMode, IsolationProfile, DEFAULT_DISK_QUOTA, DEFAULT_DISK_RAM_BUDGET, MAX_COW_CHAIN_DEPTH,
 };
+use crate::virtio::cow3::Cow3Profile;
 
 const MAX_CLAIM_BYTES: usize = 16 * 1024;
 const MAX_CLAIM_FDS: usize = 4;
+const MAX_CLAIM_DISK_OPTS: usize = 64;
+
+fn validate_claim_path(key: &str, v: &str) -> Result<PathBuf, String> {
+    if v.is_empty() {
+        return Err(format!("empty path for {key} in slot claim"));
+    }
+    let p = Path::new(v);
+    for c in p.components() {
+        if matches!(c, Component::ParentDir) {
+            return Err(format!("{key} in slot claim must not contain '..'"));
+        }
+    }
+    Ok(p.to_path_buf())
+}
 
 #[derive(Debug, Clone)]
 pub struct SlotExtraDisk {
@@ -28,9 +43,19 @@ pub struct SlotClaim {
     pub root_disk_base: Option<PathBuf>,
     pub disk_layers: Vec<PathBuf>,
     pub cow_store: Option<PathBuf>,
+    pub disk_preset: Option<Cow3Profile>,
+    pub disk_conf: Option<PathBuf>,
+    pub disk_opts: Vec<String>,
+    pub disk_cow3_arena: Option<PathBuf>,
+    pub disk_cow3_snap: u64,
+    pub disk_cow3_tip_file: Option<PathBuf>,
+    pub disk_key_file: Option<PathBuf>,
     pub disk_ram_budget: u64,
+    pub disk_ram_budget_explicit: bool,
     pub disk_quota: u64,
+    pub disk_quota_explicit: bool,
     pub disk_sync: DiskSyncMode,
+    pub disk_sync_explicit: bool,
     pub extra_disks: Vec<SlotExtraDisk>,
     pub mac: Option<[u8; 6]>,
     pub forwards: Vec<ForwardSpec>,
@@ -123,9 +148,19 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         root_disk_base: None,
         disk_layers: Vec::new(),
         cow_store: None,
+        disk_preset: None,
+        disk_conf: None,
+        disk_opts: Vec::new(),
+        disk_cow3_arena: None,
+        disk_cow3_snap: 0,
+        disk_cow3_tip_file: None,
+        disk_key_file: None,
         disk_ram_budget: DEFAULT_DISK_RAM_BUDGET,
+        disk_ram_budget_explicit: false,
         disk_quota: DEFAULT_DISK_QUOTA,
+        disk_quota_explicit: false,
         disk_sync: DiskSyncMode::Full,
+        disk_sync_explicit: false,
         extra_disks: Vec::new(),
         mac: None,
         forwards: Vec::new(),
@@ -154,26 +189,54 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             .split_once('=')
             .ok_or_else(|| format!("malformed slot claim line '{line}'"))?;
         match k {
-            "work_dir" => claim.work_dir = Some(PathBuf::from(v)),
+            "work_dir" => claim.work_dir = Some(validate_claim_path("work_dir", v)?),
             "disk_mode" => claim.disk_mode = DiskMode::parse(v)?,
-            "disk" => claim.root_disk = Some(PathBuf::from(v)),
-            "disk_base" => claim.root_disk_base = Some(PathBuf::from(v)),
+            "disk" => claim.root_disk = Some(validate_claim_path("disk", v)?),
+            "disk_base" => claim.root_disk_base = Some(validate_claim_path("disk_base", v)?),
             "disk_layer" => {
                 if claim.disk_layers.len() >= MAX_COW_CHAIN_DEPTH {
                     return Err("too many disk_layer entries in slot claim".to_string());
                 }
-                claim.disk_layers.push(PathBuf::from(v));
+                claim.disk_layers.push(validate_claim_path("disk_layer", v)?);
             }
-            "cow_store" => claim.cow_store = Some(PathBuf::from(v)),
+            "cow_store" => claim.cow_store = Some(validate_claim_path("cow_store", v)?),
+            "disk_preset" | "disk_profile" => {
+                claim.disk_preset = Some(Cow3Profile::parse(v)?);
+            }
+            "disk_conf" => {
+                claim.disk_conf = Some(validate_claim_path("disk_conf", v)?);
+            }
+            "disk_opt" => {
+                if claim.disk_opts.len() >= MAX_CLAIM_DISK_OPTS {
+                    return Err("too many disk_opt entries in slot claim".to_string());
+                }
+                claim.disk_opts.push(v.to_string());
+            }
+            "disk_cow3_arena" => {
+                claim.disk_cow3_arena = Some(validate_claim_path("disk_cow3_arena", v)?);
+            }
+            "disk_cow3_snap" => {
+                claim.disk_cow3_snap = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid disk_cow3_snap '{v}'"))?;
+            }
+            "disk_cow3_tip_file" => {
+                claim.disk_cow3_tip_file = Some(validate_claim_path("disk_cow3_tip_file", v)?);
+            }
+            "disk_key_file" => {
+                claim.disk_key_file = Some(validate_claim_path("disk_key_file", v)?);
+            }
             "disk_ram_budget" => {
                 claim.disk_ram_budget = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid disk_ram_budget '{v}'"))?;
+                claim.disk_ram_budget_explicit = true;
             }
             "disk_quota" => {
                 claim.disk_quota = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid disk_quota '{v}'"))?;
+                claim.disk_quota_explicit = true;
             }
             "disk_sync" => {
                 claim.disk_sync = match v {
@@ -181,31 +244,42 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
                     "none" => DiskSyncMode::None,
                     _ => return Err(format!("invalid disk_sync '{v}'")),
                 };
+                claim.disk_sync_explicit = true;
             }
             "extra_disk" => claim.extra_disks.push(SlotExtraDisk {
-                path: PathBuf::from(v),
+                path: validate_claim_path("extra_disk", v)?,
                 read_only: false,
             }),
             "extra_disk_ro" => claim.extra_disks.push(SlotExtraDisk {
-                path: PathBuf::from(v),
+                path: validate_claim_path("extra_disk_ro", v)?,
                 read_only: true,
             }),
             "mac" => claim.mac = Some(parse_mac(v)?),
             "forward" => claim.forwards.push(parse_forward(v)?),
             "restrict" => claim.restrict = parse_bool01(k, v)?,
-            "console_log" => claim.console_log = Some(PathBuf::from(v)),
+            "console_log" => claim.console_log = Some(validate_claim_path("console_log", v)?),
             "console_max" => {
                 claim.console_max = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid console_max '{v}'"))?;
             }
-            "state_file" => claim.state_file = Some(PathBuf::from(v)),
-            "control_sock" => claim.control_sock = Some(PathBuf::from(v)),
+            "state_file" => claim.state_file = Some(validate_claim_path("state_file", v)?),
+            "control_sock" => claim.control_sock = Some(validate_claim_path("control_sock", v)?),
             "pin_cpus" => claim.pin_cpus = Some(v.to_string()),
             "hugepages" => claim.hugepages = parse_bool01(k, v)?,
-            "isolation" => claim.isolation = IsolationProfile::parse(v)?,
+            "isolation" => {
+                let parsed = IsolationProfile::parse(v)?;
+                if claim.isolation == IsolationProfile::Strict
+                    && parsed != IsolationProfile::Strict
+                {
+                    return Err(
+                        "slot claim cannot downgrade isolation from strict to standard".to_string(),
+                    );
+                }
+                claim.isolation = parsed;
+            }
             "has_hotset" => claim.has_hotset = parse_bool01(k, v)?,
-            "parent_ram" => claim.parent_ram = Some(PathBuf::from(v)),
+            "parent_ram" => claim.parent_ram = Some(validate_claim_path("parent_ram", v)?),
             other => return Err(format!("unknown slot claim key '{other}'")),
         }
     }
@@ -429,5 +503,54 @@ mod tests {
         assert!(parse_slot_claim("CLAIM\nunknown_key=1\nEND\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\nno_end=1\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\nmac=bad\0\nEND\n", 1024).is_err());
+    }
+
+    #[test]
+    fn slot_claim_cow3_fields_and_path_traversal_rejection() {
+        let body = concat!(
+            "CLAIM\n",
+            "disk_mode=persistent\n",
+            "disk_base=/tmp/arena/base.img\n",
+            "disk_cow3_arena=/tmp/arena\n",
+            "disk_cow3_snap=42\n",
+            "disk_cow3_tip_file=/tmp/ctr/cow3.tip\n",
+            "disk_key_file=/tmp/arena/master.key\n",
+            "disk_preset=large-blob\n",
+            "disk_conf=/tmp/disk.conf\n",
+            "disk_opt=sync_mode=full\n",
+            "disk_opt=ram_budget=64MiB\n",
+            "isolation=strict\n",
+            "END\n",
+        );
+        let claim = parse_slot_claim(body, 1024).unwrap();
+        assert_eq!(claim.disk_cow3_arena, Some(PathBuf::from("/tmp/arena")));
+        assert_eq!(claim.disk_cow3_snap, 42);
+        assert_eq!(
+            claim.disk_cow3_tip_file,
+            Some(PathBuf::from("/tmp/ctr/cow3.tip"))
+        );
+        assert_eq!(
+            claim.disk_key_file,
+            Some(PathBuf::from("/tmp/arena/master.key"))
+        );
+        assert_eq!(
+            claim.disk_preset,
+            Some(crate::virtio::cow3::Cow3Profile::LargeBlob)
+        );
+        assert_eq!(claim.disk_conf, Some(PathBuf::from("/tmp/disk.conf")));
+        assert_eq!(claim.disk_opts, vec!["sync_mode=full", "ram_budget=64MiB"]);
+        assert_eq!(claim.isolation, IsolationProfile::Strict);
+
+        // Path traversal must be rejected on all claim path fields, and isolation is monotonic.
+        assert!(parse_slot_claim("CLAIM\ndisk_cow3_arena=/tmp/../etc\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ndisk_key_file=../master.key\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ndisk_conf=/tmp/../disk.conf\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ndisk_cow3_tip_file=/tmp/../tip\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\nwork_dir=/tmp/../escape\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ndisk_base=/tmp/../base.img\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ncontrol_sock=/tmp/../ctrl.sock\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\nisolation=strict\nisolation=standard\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ndisk_preset=unknown\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ndisk_cow3_snap=notanumber\nEND\n", 1024).is_err());
     }
 }

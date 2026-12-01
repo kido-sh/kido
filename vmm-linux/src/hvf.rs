@@ -1012,24 +1012,35 @@ impl HvfVm {
             };
             let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
 
-            if let Some(ref blk) = snap_ctx.root_blk {
-                if blk.is_ephemeral() {
-                    let cow_dst = dir.join("disk.cow");
-                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
-                        let _ = std::fs::remove_file(&ram_path);
-                        return Err(format!("promote ephemeral root disk: {e}"));
-                    }
-                }
-            }
-
             if !hot_extents.is_empty() {
                 let hotset = HotSet {
                     extents: hot_extents,
                 };
                 if let Err(e) = hotset.write_to_file(&hotset_path) {
                     let _ = std::fs::remove_file(&ram_path);
-                    let _ = std::fs::remove_file(dir.join("disk.cow"));
                     return Err(e);
+                }
+            }
+
+            let mut committed_cow3_snap: Option<u64> = None;
+            if let Some(ref blk) = snap_ctx.root_blk {
+                if blk.is_cow3() {
+                    let snap_dst = dir.join("cow3.snap");
+                    match blk.commit_cow3_snapshot_to_file(&snap_dst) {
+                        Ok(snap_id) => committed_cow3_snap = Some(snap_id),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&ram_path);
+                            let _ = std::fs::remove_file(&hotset_path);
+                            return Err(format!("commit KIDOCOW3 root disk snapshot: {e}"));
+                        }
+                    }
+                } else if blk.is_ephemeral() {
+                    let cow_dst = dir.join("disk.cow");
+                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
+                        let _ = std::fs::remove_file(&ram_path);
+                        let _ = std::fs::remove_file(&hotset_path);
+                        return Err(format!("promote ephemeral root disk: {e}"));
+                    }
                 }
             }
 
@@ -1056,6 +1067,12 @@ impl HvfVm {
                 let _ = std::fs::remove_file(&ram_path);
                 let _ = std::fs::remove_file(&hotset_path);
                 let _ = std::fs::remove_file(dir.join("disk.cow"));
+                let _ = std::fs::remove_file(dir.join("cow3.snap"));
+                if let (Some(snap_id), Some(blk)) =
+                    (committed_cow3_snap, snap_ctx.root_blk.as_ref())
+                {
+                    let _ = blk.delete_cow3_snapshot(snap_id);
+                }
                 return Err(e);
             }
             Ok(())
@@ -1084,7 +1101,11 @@ impl HvfVm {
             let Some(ref blk) = snap_ctx.root_blk else {
                 return Err("VM has no root disk attached".to_string());
             };
-            blk.promote_to_cow2(p)?;
+            if blk.is_cow3() {
+                blk.commit_cow3_snapshot_to_file(p)?;
+            } else {
+                blk.promote_to_cow2(p)?;
+            }
             Ok(())
         };
 

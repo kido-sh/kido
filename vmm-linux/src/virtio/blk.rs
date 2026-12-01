@@ -13,7 +13,7 @@ use crate::virtio::cow::{
     open_regular_nofollow, BackingChain, Cow2Disk, CowError, IsolationProfile, MemCowConfig,
     MemCowDisk, COW2_MAGIC,
 };
-use crate::virtio::cow3::{Cow3Config, Cow3Disk, COW3_MAGIC};
+use crate::virtio::cow3::{Cow3Config, Cow3ConfigPatch, Cow3Disk, ZeroizingKey, COW3_MAGIC};
 use crate::virtio::queue::{DescriptorChain, QueueError, VirtQueue};
 use crate::virtio::{QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1};
 
@@ -674,7 +674,36 @@ impl VirtioBlk {
         overlay_path: &Path,
         ro_layers: &[PathBuf],
         cow_store: Option<&Path>,
-        cow3_override: Option<&Cow3Config>,
+        cow3_patch: Option<&Cow3ConfigPatch>,
+        read_only: bool,
+        sync_mode: DiskSyncMode,
+        sync_explicit: bool,
+        isolation: IsolationProfile,
+        index: usize,
+    ) -> Result<Self, String> {
+        Self::open_cow_with_cow3_options_and_key(
+            base_path,
+            overlay_path,
+            ro_layers,
+            cow_store,
+            cow3_patch,
+            None,
+            read_only,
+            sync_mode,
+            sync_explicit,
+            isolation,
+            index,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cow_with_cow3_options_and_key(
+        base_path: Option<&Path>,
+        overlay_path: &Path,
+        ro_layers: &[PathBuf],
+        cow_store: Option<&Path>,
+        cow3_patch: Option<&Cow3ConfigPatch>,
+        strict_key: Option<&ZeroizingKey>,
         read_only: bool,
         sync_mode: DiskSyncMode,
         sync_explicit: bool,
@@ -705,28 +734,26 @@ impl VirtioBlk {
             let base = base_path.ok_or_else(|| {
                 "KIDOCOW3 disk requires --disk-base".to_string()
             })?;
-            let mut runtime_cfg = cow3_override.cloned().unwrap_or_default();
-            if isolation == IsolationProfile::Strict
-                || runtime_cfg.isolation == IsolationProfile::Strict
-            {
-                runtime_cfg.isolation = IsolationProfile::Strict;
-                runtime_cfg.dedup_offline = false;
+            let mut runtime_patch = cow3_patch.cloned().unwrap_or_default();
+            if isolation == IsolationProfile::Strict {
+                runtime_patch.isolation = Some(IsolationProfile::Strict);
             }
-            if sync_explicit || cow3_override.is_none() {
-                runtime_cfg.sync_on_commit = sync_mode != DiskSyncMode::None;
+            if sync_explicit {
+                runtime_patch.sync_on_commit = Some(sync_mode != DiskSyncMode::None);
             }
-            let eff_sync = if runtime_cfg.sync_on_commit {
+            let patch_opt = (!runtime_patch.is_empty()).then_some(&runtime_patch);
+            let cow3 = Cow3Disk::open_from_path_with_patch(
+                overlay_path,
+                base,
+                patch_opt,
+                read_only,
+                strict_key,
+            )?;
+            let eff_sync = if cow3.arena().config().sync_on_commit {
                 DiskSyncMode::Full
             } else {
                 DiskSyncMode::None
             };
-            let cow3 = Cow3Disk::open_from_path(
-                overlay_path,
-                base,
-                Some(&runtime_cfg),
-                read_only,
-                None,
-            )?;
             let disk_bytes = cow3.disk_bytes();
             return Ok(Self::from_backend(
                 DiskBackend::Cow3(Box::new(Mutex::new(cow3))),
@@ -802,7 +829,60 @@ impl VirtioBlk {
         ))
     }
 
-    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cow3_shared(
+        arena_dir: &Path,
+        base_path: &Path,
+        snap_id: u64,
+        cfg_patch: Option<&Cow3ConfigPatch>,
+        read_only: bool,
+        ephemeral_overlay: bool,
+        sync_mode: DiskSyncMode,
+        sync_explicit: bool,
+        isolation: IsolationProfile,
+        strict_key: Option<ZeroizingKey>,
+        spill_dir: PathBuf,
+        tip_file: Option<PathBuf>,
+        index: usize,
+    ) -> Result<Self, String> {
+        let mut runtime_patch = cfg_patch.cloned().unwrap_or_default();
+        if isolation == IsolationProfile::Strict {
+            runtime_patch.isolation = Some(IsolationProfile::Strict);
+        }
+        if sync_explicit {
+            runtime_patch.sync_on_commit = Some(sync_mode != DiskSyncMode::None);
+        }
+        let patch_opt = (!runtime_patch.is_empty()).then_some(&runtime_patch);
+        let cow3 = Cow3Disk::open_shared_arena(
+            arena_dir,
+            base_path,
+            snap_id,
+            patch_opt,
+            read_only,
+            ephemeral_overlay,
+            strict_key,
+            spill_dir,
+            tip_file,
+        )?;
+        let eff_sync = if cow3.arena().config().sync_on_commit {
+            DiskSyncMode::Full
+        } else {
+            DiskSyncMode::None
+        };
+        let disk_bytes = cow3.disk_bytes();
+        Ok(Self::from_backend(
+            DiskBackend::Cow3(Box::new(Mutex::new(cow3))),
+            disk_bytes,
+            read_only,
+            eff_sync,
+            index,
+        ))
+    }
+
+    pub fn is_cow3(&self) -> bool {
+        matches!(self.backend, DiskBackend::Cow3(_))
+    }
+
     pub fn commit_cow3_snapshot(&self) -> Result<u64, String> {
         match &self.backend {
             DiskBackend::Cow3(cow3) => cow3
@@ -811,6 +891,26 @@ impl VirtioBlk {
                 .commit_snapshot(),
             _ => Err("KIDOCOW3 snapshot commit requires a KIDOCOW3 disk backend".to_string()),
         }
+    }
+
+    pub fn delete_cow3_snapshot(&self, snap_id: u64) -> Result<(), String> {
+        match &self.backend {
+            DiskBackend::Cow3(cow3) => cow3
+                .lock()
+                .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
+                .delete_snapshot(snap_id),
+            _ => Err("KIDOCOW3 snapshot delete requires a KIDOCOW3 disk backend".to_string()),
+        }
+    }
+
+    /// Commits a `KIDOCOW3` snapshot and records `<snap_id>\n` atomically at `dst_path`.
+    pub fn commit_cow3_snapshot_to_file(&self, dst_path: &Path) -> Result<u64, String> {
+        let snap_id = self.commit_cow3_snapshot()?;
+        if let Err(e) = crate::virtio::cow3::write_tip_file_atomic(dst_path, snap_id) {
+            let _ = self.delete_cow3_snapshot(snap_id);
+            return Err(format!("write KIDOCOW3 snapshot metadata '{}': {e}", dst_path.display()));
+        }
+        Ok(snap_id)
     }
 
     pub fn open_ephemeral(
@@ -1265,7 +1365,9 @@ impl VirtioDevice for VirtioBlk {
             }
             DiskBackend::Cow3(cow3) => {
                 if let Ok(mut g) = cow3.lock() {
-                    let _ = g.flush(sync);
+                    if let Err(e) = g.flush(sync) {
+                        eprintln!("kido-vmm: KIDOCOW3 disk flush failed: {e}");
+                    }
                 }
             }
             DiskBackend::MemCow(_) => {}
@@ -1790,15 +1892,17 @@ mod tests {
         )
         .is_err());
 
-        // When sync_explicit is false, Cow3Config::sync_on_commit is preserved onto VirtioBlk.
-        let mut unsync_cfg = Cow3Config::layout_4k();
-        unsync_cfg.sync_on_commit = false;
+        // When sync_explicit is false, Cow3ConfigPatch::sync_on_commit is preserved onto VirtioBlk.
+        let unsync_patch = Cow3ConfigPatch {
+            sync_on_commit: Some(false),
+            ..Default::default()
+        };
         let blk_unsync = VirtioBlk::open_cow_with_cow3_options(
             Some(&base_path),
             &hdr_path,
             &[],
             None,
-            Some(&unsync_cfg),
+            Some(&unsync_patch),
             true,
             DiskSyncMode::Full,
             false,

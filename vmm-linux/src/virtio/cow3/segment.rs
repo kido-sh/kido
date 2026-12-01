@@ -98,7 +98,76 @@ impl SegmentStore {
         manifest_active_seg_id: u32,
         manifest_active_tail: u64,
     ) -> Result<Self, String> {
-        if (isolation == IsolationProfile::Strict) != cipher.is_some() {
+        Self::open_inner(
+            arena_dir_fd,
+            segs_dir,
+            segs_subdir_name,
+            arena_uuid,
+            segment_max_bytes,
+            fd_lru_cap,
+            isolation,
+            read_only,
+            false,
+            cipher,
+            manifest_next_seg_id,
+            manifest_active_seg_id,
+            manifest_active_tail,
+        )
+    }
+
+    /// Opens a read-only segment store with strict `O_DIRECT`/`F_NOCACHE`/`FADV_DONTNEED`
+    /// isolation over an unencrypted standard parent arena (never writable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_ro_strict_over_standard(
+        arena_dir_fd: RawFd,
+        segs_dir: PathBuf,
+        segs_subdir_name: &str,
+        arena_uuid: [u8; 16],
+        segment_max_bytes: u64,
+        fd_lru_cap: usize,
+        manifest_next_seg_id: u32,
+        manifest_active_seg_id: u32,
+        manifest_active_tail: u64,
+    ) -> Result<Self, String> {
+        Self::open_inner(
+            arena_dir_fd,
+            segs_dir,
+            segs_subdir_name,
+            arena_uuid,
+            segment_max_bytes,
+            fd_lru_cap,
+            IsolationProfile::Strict,
+            true,
+            true,
+            None,
+            manifest_next_seg_id,
+            manifest_active_seg_id,
+            manifest_active_tail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(
+        arena_dir_fd: RawFd,
+        segs_dir: PathBuf,
+        segs_subdir_name: &str,
+        arena_uuid: [u8; 16],
+        segment_max_bytes: u64,
+        fd_lru_cap: usize,
+        isolation: IsolationProfile,
+        read_only: bool,
+        allow_unencrypted_ro_strict: bool,
+        cipher: Option<Aes256Xts>,
+        manifest_next_seg_id: u32,
+        manifest_active_seg_id: u32,
+        manifest_active_tail: u64,
+    ) -> Result<Self, String> {
+        let valid_cipher = if allow_unencrypted_ro_strict && read_only && isolation == IsolationProfile::Strict {
+            cipher.is_none()
+        } else {
+            (isolation == IsolationProfile::Strict) == cipher.is_some()
+        };
+        if !valid_cipher {
             return Err("KIDOCOW3 segment store cipher/isolation invariant mismatch".to_string());
         }
         if !read_only {
