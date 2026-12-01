@@ -63,11 +63,17 @@ func kvmMAC(id string) string {
 }
 
 func rustVMMBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool, extraGPUArgs []string) []string {
+	return rustVMMBootArgsWithDisk(info, imgDir, mac, agentPort, pinCPUs, mountArgs, cow, nil, extraGPUArgs)
+}
+
+func rustVMMBootArgsWithDisk(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool, cow3DiskArgs []string, extraGPUArgs []string) []string {
 	args := []string{
 		"--kernel", filepath.Join(imgDir, "kernel"),
 		"--initrd", filepath.Join(imgDir, "initrd.cpio"),
 	}
-	if info.DiskMode == DiskModeEphemeral {
+	if len(cow3DiskArgs) > 0 {
+		args = append(args, cow3DiskArgs...)
+	} else if info.DiskMode == DiskModeEphemeral {
 		base := info.DiskBase
 		if base == "" {
 			base = filepath.Join(imgDir, "disk.img")
@@ -82,13 +88,16 @@ func rustVMMBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []in
 		if info.DiskQuota != "" {
 			args = append(args, "--disk-quota", info.DiskQuota)
 		}
+		args = appendCow3OptionArgs(args, info)
 	} else if cow {
 		args = append(args, "--disk-mode", DiskModePersistent, "--disk-base", "base.img", "--disk", "disk.cow")
 		for _, layer := range info.DiskLayers {
 			args = append(args, "--disk-layer", layer)
 		}
+		args = appendCow3OptionArgs(args, info)
 	} else {
 		args = append(args, "--disk", "disk.img")
+		args = appendCow3OptionArgs(args, info)
 	}
 	if info.Isolation != "" && info.Isolation != IsolationStandard {
 		args = append(args, "--isolation", info.Isolation)
@@ -117,8 +126,14 @@ func rustVMMBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []in
 }
 
 func rustVMMRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []int, extraDisks []SnapshotDisk, cow bool, extraGPUArgs []string, readyFD int) []string {
+	return rustVMMRestoreArgsWithDisk(info, snapDir, mac, agentPort, pinCPUs, extraDisks, cow, nil, extraGPUArgs, readyFD)
+}
+
+func rustVMMRestoreArgsWithDisk(info *Info, snapDir, mac string, agentPort int, pinCPUs []int, extraDisks []SnapshotDisk, cow bool, cow3DiskArgs []string, extraGPUArgs []string, readyFD int) []string {
 	args := []string{"--restore", snapDir}
-	if info.DiskMode == DiskModeEphemeral {
+	if len(cow3DiskArgs) > 0 {
+		args = append(args, cow3DiskArgs...)
+	} else if info.DiskMode == DiskModeEphemeral {
 		args = append(args, "--disk-mode", DiskModeEphemeral, "--disk-base", info.DiskBase)
 		for _, layer := range info.DiskLayers {
 			args = append(args, "--disk-layer", layer)
@@ -129,13 +144,16 @@ func rustVMMRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs 
 		if info.DiskQuota != "" {
 			args = append(args, "--disk-quota", info.DiskQuota)
 		}
+		args = appendCow3OptionArgs(args, info)
 	} else if cow {
 		args = append(args, "--disk-mode", DiskModePersistent, "--disk-base", "base.img", "--disk", "disk.cow")
 		for _, layer := range info.DiskLayers {
 			args = append(args, "--disk-layer", layer)
 		}
+		args = appendCow3OptionArgs(args, info)
 	} else {
 		args = append(args, "--disk", "disk.img")
+		args = appendCow3OptionArgs(args, info)
 	}
 	args = append(args,
 		"--cpus", strconv.Itoa(info.CPUs),

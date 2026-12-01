@@ -161,7 +161,14 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	}
 
 	cow := false
-	if info.DiskMode != DiskModeEphemeral {
+	var cow3DiskArgs []string
+	if info.DiskFormat == DiskFormatCow3 {
+		var derr error
+		cow3DiskArgs, derr = r.rustVMMCow3DiskArgs(info, dir)
+		if derr != nil {
+			return derr
+		}
+	} else if info.DiskMode != DiskModeEphemeral {
 		if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
 			cow = true
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -208,36 +215,60 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		triedDaemonThisAttempt := false
 		if tryDaemon {
 			triedDaemonThisAttempt = true
-			ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
-			diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
-			claimReq := SlotClaimRPC{
-				Op:            "claim",
-				SnapDir:       snapDir,
-				WorkDir:       dir,
-				CPUs:          info.CPUs,
-				DiskMode:      info.DiskMode,
-				DiskRAMBudget: ramBudget,
-				DiskQuota:     diskQuota,
-				MAC:           forkMAC,
-				Forwards:      forwards,
-				Restrict:      info.Network == NetworkNone,
-				ConsoleLog:    "console.log",
-				StateFile:     "vmm.state",
-				ControlSock:   "control.sock",
-				PinCPUs:       FormatCPUList(plan.PinCPUs),
-				Hugepages:     info.Hugepages,
-				Isolation:     info.Isolation,
-				ExtraDisks:    info.ExtraDisks,
+			var ramBudget, diskQuota int64
+			var ramBudgetSet, diskQuotaSet bool
+			if info.DiskFormat == DiskFormatCow3 {
+				if info.DiskRAMBudget != "" {
+					ramBudget, _ = ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
+					ramBudgetSet = true
+				}
+				if info.DiskQuota != "" {
+					diskQuota, _ = ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
+					diskQuotaSet = true
+				}
+			} else {
+				ramBudget, _ = ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
+				diskQuota, _ = ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
+				ramBudgetSet = info.DiskRAMBudget != ""
+				diskQuotaSet = info.DiskQuota != ""
 			}
-			if info.DiskMode == DiskModeEphemeral {
+			claimReq := SlotClaimRPC{
+				Op:               "claim",
+				SnapDir:          snapDir,
+				WorkDir:          dir,
+				CPUs:             info.CPUs,
+				DiskMode:         info.DiskMode,
+				DiskRAMBudget:    ramBudget,
+				DiskRAMBudgetSet: ramBudgetSet,
+				DiskQuota:        diskQuota,
+				DiskQuotaSet:     diskQuotaSet,
+				MAC:              forkMAC,
+				Forwards:         forwards,
+				Restrict:         info.Network == NetworkNone,
+				ConsoleLog:       "console.log",
+				StateFile:        "vmm.state",
+				ControlSock:      "control.sock",
+				PinCPUs:          FormatCPUList(plan.PinCPUs),
+				Hugepages:        info.Hugepages,
+				Isolation:        info.Isolation,
+				ExtraDisks:       info.ExtraDisks,
+			}
+			if info.DiskFormat == DiskFormatCow3 {
+				if cerr := r.populateCow3SlotClaim(&claimReq, info, dir); cerr != nil {
+					return cerr
+				}
+			} else if info.DiskMode == DiskModeEphemeral {
 				claimReq.DiskBase = info.DiskBase
 				claimReq.DiskLayers = info.DiskLayers
+				_ = r.populateCow3SlotClaim(&claimReq, info, dir)
 			} else if cow {
 				claimReq.DiskBase = "base.img"
 				claimReq.DiskPath = "disk.cow"
 				claimReq.DiskLayers = info.DiskLayers
+				_ = r.populateCow3SlotClaim(&claimReq, info, dir)
 			} else {
 				claimReq.DiskPath = "disk.img"
+				_ = r.populateCow3SlotClaim(&claimReq, info, dir)
 			}
 			if resp, derr := r.claimSlotViaDaemon(ctx, claimReq); derr == nil {
 				claimedViaDaemon = true
@@ -294,7 +325,11 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				return fmt.Errorf("create readiness pipe: %w", err)
 			}
 
-			args := kvmRestoreArgs(info, snapDir, forkMAC, agentPort, plan.PinCPUs, info.ExtraDisks, cow, hasGPUCheckpoint, 3)
+			var gpuArgs []string
+			if hasGPUCheckpoint {
+				gpuArgs = appendKVMGPUArgs(nil, info)
+			}
+			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, plan.PinCPUs, info.ExtraDisks, cow, cow3DiskArgs, gpuArgs, 3)
 			cmd := exec.Command(vmm, args...)
 			cmd.Dir = dir
 			cmd.Stdout = vlog

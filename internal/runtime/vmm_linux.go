@@ -311,13 +311,15 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 			os.RemoveAll(r.dir(info.ID))
 		}
 	}
-	diskMode, err := ResolveDiskMode(info.DiskMode, info.AutoRemove)
+	handled, err := r.prepareCow3ContainerDisk(info, backing)
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
-	info.DiskMode = diskMode
-	if diskMode == DiskModeEphemeral {
+	if handled {
+		return info, nil
+	}
+	if info.DiskMode == DiskModeEphemeral {
 		if err := requireRegularFile(backing); err != nil {
 			cleanup()
 			return nil, err
@@ -524,14 +526,26 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 	}
 
 	cow := false
-	if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
+	var cow3DiskArgs []string
+	if info.DiskFormat == DiskFormatCow3 {
+		var derr error
+		cow3DiskArgs, derr = r.rustVMMCow3DiskArgs(info, dir)
+		if derr != nil {
+			os.Remove(filepath.Join(dir, "boot-args"))
+			return derr
+		}
+	} else if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
 		cow = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		os.Remove(filepath.Join(dir, "boot-args"))
 		return err
 	}
 	mac := kvmMAC(info.ID)
-	args := kvmBootArgs(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow)
+	var gpuArgs []string
+	if info.GPU {
+		gpuArgs = appendKVMGPUArgs(nil, info)
+	}
+	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, gpuArgs)
 	var extra []*os.File
 	if nb != nil {
 		args = append(args, nb.vmmArgs(3+len(extra))...)

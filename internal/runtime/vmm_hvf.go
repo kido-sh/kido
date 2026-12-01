@@ -33,13 +33,15 @@ func (r *Runtime) hvfPrepareDisk(info *Info, backing string) (*Info, error) {
 			os.RemoveAll(r.dir(info.ID))
 		}
 	}
-	diskMode, err := ResolveDiskMode(info.DiskMode, info.AutoRemove)
+	handled, err := r.prepareCow3ContainerDisk(info, backing)
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
-	info.DiskMode = diskMode
-	if diskMode == DiskModeEphemeral {
+	if handled {
+		return info, nil
+	}
+	if info.DiskMode == DiskModeEphemeral {
 		if err := requireRegularFile(backing); err != nil {
 			cleanup()
 			return nil, err
@@ -123,14 +125,22 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 	}
 
 	cow := false
-	if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
+	var cow3DiskArgs []string
+	if info.DiskFormat == DiskFormatCow3 {
+		var derr error
+		cow3DiskArgs, derr = r.rustVMMCow3DiskArgs(info, dir)
+		if derr != nil {
+			os.Remove(filepath.Join(dir, "boot-args"))
+			return derr
+		}
+	} else if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
 		cow = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		os.Remove(filepath.Join(dir, "boot-args"))
 		return err
 	}
 	mac := kvmMAC(info.ID)
-	args := rustVMMBootArgs(info, ref.Dir(r.Home), mac, agentPort, nil, margs, cow, nil)
+	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, nil, margs, cow, cow3DiskArgs, nil)
 	cmd := exec.Command(vmm, args...)
 	cmd.Dir = dir
 	cmd.Stdout = vlog
@@ -232,7 +242,14 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	}
 
 	cow := false
-	if info.DiskMode != DiskModeEphemeral {
+	var cow3DiskArgs []string
+	if info.DiskFormat == DiskFormatCow3 {
+		var derr error
+		cow3DiskArgs, derr = r.rustVMMCow3DiskArgs(info, dir)
+		if derr != nil {
+			return derr
+		}
+	} else if info.DiskMode != DiskModeEphemeral {
 		if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
 			cow = true
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -277,35 +294,59 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		triedDaemonThisAttempt := false
 		if tryDaemon {
 			triedDaemonThisAttempt = true
-			ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
-			diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
-			claimReq := SlotClaimRPC{
-				Op:            "claim",
-				SnapDir:       snapDir,
-				WorkDir:       dir,
-				CPUs:          info.CPUs,
-				DiskMode:      info.DiskMode,
-				DiskRAMBudget: ramBudget,
-				DiskQuota:     diskQuota,
-				MAC:           forkMAC,
-				Forwards:      forwards,
-				Restrict:      info.Network == NetworkNone,
-				ConsoleLog:    "console.log",
-				StateFile:     "vmm.state",
-				ControlSock:   "control.sock",
-				Hugepages:     info.Hugepages,
-				Isolation:     info.Isolation,
-				ExtraDisks:    info.ExtraDisks,
+			var ramBudget, diskQuota int64
+			var ramBudgetSet, diskQuotaSet bool
+			if info.DiskFormat == DiskFormatCow3 {
+				if info.DiskRAMBudget != "" {
+					ramBudget, _ = ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
+					ramBudgetSet = true
+				}
+				if info.DiskQuota != "" {
+					diskQuota, _ = ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
+					diskQuotaSet = true
+				}
+			} else {
+				ramBudget, _ = ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
+				diskQuota, _ = ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
+				ramBudgetSet = info.DiskRAMBudget != ""
+				diskQuotaSet = info.DiskQuota != ""
 			}
-			if info.DiskMode == DiskModeEphemeral {
+			claimReq := SlotClaimRPC{
+				Op:               "claim",
+				SnapDir:          snapDir,
+				WorkDir:          dir,
+				CPUs:             info.CPUs,
+				DiskMode:         info.DiskMode,
+				DiskRAMBudget:    ramBudget,
+				DiskRAMBudgetSet: ramBudgetSet,
+				DiskQuota:        diskQuota,
+				DiskQuotaSet:     diskQuotaSet,
+				MAC:              forkMAC,
+				Forwards:         forwards,
+				Restrict:         info.Network == NetworkNone,
+				ConsoleLog:       "console.log",
+				StateFile:        "vmm.state",
+				ControlSock:      "control.sock",
+				Hugepages:        info.Hugepages,
+				Isolation:        info.Isolation,
+				ExtraDisks:       info.ExtraDisks,
+			}
+			if info.DiskFormat == DiskFormatCow3 {
+				if cerr := r.populateCow3SlotClaim(&claimReq, info, dir); cerr != nil {
+					return cerr
+				}
+			} else if info.DiskMode == DiskModeEphemeral {
 				claimReq.DiskBase = info.DiskBase
 				claimReq.DiskLayers = info.DiskLayers
+				_ = r.populateCow3SlotClaim(&claimReq, info, dir)
 			} else if cow {
 				claimReq.DiskBase = "base.img"
 				claimReq.DiskPath = "disk.cow"
 				claimReq.DiskLayers = info.DiskLayers
+				_ = r.populateCow3SlotClaim(&claimReq, info, dir)
 			} else {
 				claimReq.DiskPath = "disk.img"
+				_ = r.populateCow3SlotClaim(&claimReq, info, dir)
 			}
 			if resp, derr := r.claimSlotViaDaemon(ctx, claimReq); derr == nil {
 				claimedViaDaemon = true
@@ -361,7 +402,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				return fmt.Errorf("create readiness pipe: %w", err)
 			}
 
-			args := rustVMMRestoreArgs(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, nil, 3)
+			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, cow3DiskArgs, nil, 3)
 			cmd := exec.Command(vmm, args...)
 			cmd.Dir = dir
 			cmd.Stdout = vlog

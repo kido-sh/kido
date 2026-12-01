@@ -74,7 +74,7 @@ func New(home string) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i, d := range []string{abs, filepath.Join(abs, "images"), filepath.Join(abs, "containers"), filepath.Join(abs, "networks"), filepath.Join(abs, "snapshots")} {
+	for i, d := range []string{abs, filepath.Join(abs, "images"), filepath.Join(abs, "containers"), filepath.Join(abs, "networks"), filepath.Join(abs, "snapshots"), filepath.Join(abs, "arenas")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
@@ -136,7 +136,13 @@ type Info struct {
 	Restarts          int                  `json:"restartCount,omitempty"`
 	UserStop          bool                 `json:"userStopped,omitempty"` // kido stop or kill: no restart until a kido start
 	Backend           string               `json:"backend,omitempty"`
+	DiskFormat        string               `json:"diskFormat,omitempty"`
+	DiskArena         string               `json:"diskArena,omitempty"`
+	DiskSnapID        uint64               `json:"diskSnapID,omitempty"`
 	DiskMode          string               `json:"diskMode,omitempty"`
+	DiskPreset        string               `json:"diskPreset,omitempty"`
+	DiskConf          string               `json:"diskConf,omitempty"`
+	DiskOpts          []string             `json:"diskOpts,omitempty"`
 	DiskRAMBudget     string               `json:"diskRamBudget,omitempty"`
 	DiskQuota         string               `json:"diskQuota,omitempty"`
 	Hugepages         bool                 `json:"hugepages,omitempty"`
@@ -432,6 +438,14 @@ func (r *Runtime) Remove(ctx context.Context, ref string, force bool) error {
 	}
 	if err := os.Rename(dir, tomb); err != nil {
 		return err
+	}
+	if info.DiskFormat == DiskFormatCow3 && info.DiskArena != "" {
+		if info.DiskMode != DiskModeEphemeral {
+			tipSnap := readCow3Tip(tomb, info.DiskSnapID)
+			r.cleanupCow3ContainerTip(ctx, info.Backend, info.DiskArena, tipSnap)
+		} else if tipSnap, err := readCow3SnapFile(filepath.Join(tomb, cow3TipFileName)); err == nil && tipSnap > 0 {
+			r.cleanupCow3ContainerTip(ctx, info.Backend, info.DiskArena, tipSnap)
+		}
 	}
 	return os.RemoveAll(tomb)
 }

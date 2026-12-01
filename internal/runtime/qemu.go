@@ -240,11 +240,18 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err := mount.Check(opts.Mounts); err != nil {
 		return nil, err
 	}
-	diskMode, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove)
-	if err != nil {
-		return nil, err
+	if (opts.DiskPreset != "" || opts.DiskConf != "" || len(opts.DiskOpts) > 0) && !isRustVMMBackend(backend) {
+		return nil, errors.New("--disk-preset/--disk-conf/--disk-opt require the hvf (macOS) or kvm (Linux) backend")
 	}
-	isolation, err := NormalizeIsolation(opts.Isolation)
+	diskMode, effPreset, absDiskConf, cleanDiskOpts, isolation, err := ResolveCow3DiskSettings(
+		"",
+		opts.Isolation,
+		opts.DiskMode,
+		opts.DiskPreset,
+		opts.DiskConf,
+		opts.DiskOpts,
+		opts.AutoRemove,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -282,6 +289,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.Backend = backend
 		info.AutoRemove = opts.AutoRemove
 		info.DiskMode = diskMode
+		info.DiskPreset = effPreset
+		info.DiskConf = absDiskConf
+		info.DiskOpts = cleanDiskOpts
 		info.DiskRAMBudget = opts.DiskRAMBudget
 		info.DiskQuota = opts.DiskQuota
 		info.Hugepages = opts.Hugepages

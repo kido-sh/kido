@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/kido-sh/kido/internal/runtime"
@@ -29,6 +30,11 @@ func ctrRollback(ctx context.Context, args []string) int {
 	fs := ctrFlags("rollback", "[OPTIONS] CONTAINER SNAPSHOT")
 	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
+	diskPreset := fs.String("disk-preset", "", "KIDOCOW3 disk preset: balanced, large-blob, or ephemeral (default: inherit)")
+	fs.StringVar(diskPreset, "disk-profile", "", "alias for --disk-preset")
+	diskConf := fs.String("disk-conf", "", "path to a kido-disk.conf configuration file for KIDOCOW3")
+	var diskOpts ctrList
+	fs.Var(&diskOpts, "disk-opt", "repeatable KEY=VAL override for KIDOCOW3 disk settings")
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default: inherit)")
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default: inherit)")
 	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages")
@@ -44,10 +50,21 @@ func ctrRollback(ctx context.Context, args []string) int {
 		fs.Usage()
 		return 125
 	}
+	diskConfPath := *diskConf
+	if diskConfPath != "" {
+		var err error
+		diskConfPath, err = filepath.Abs(diskConfPath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
 	containerRef, snapName := fs.Arg(0), fs.Arg(1)
 	opts := runtime.RollbackOptions{
 		NoDaemon:       *noDaemon,
 		DiskMode:       *diskMode,
+		DiskPreset:     *diskPreset,
+		DiskConf:       diskConfPath,
+		DiskOpts:       []string(diskOpts),
 		DiskRAMBudget:  *diskRAMBudget,
 		DiskQuota:      *diskQuota,
 		Hugepages:      *hugepages,

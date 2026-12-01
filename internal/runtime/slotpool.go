@@ -182,6 +182,9 @@ type ForkRPCRequest struct {
 	AutoRemove     bool                 `json:"autoRemove,omitempty"`
 	NoDaemon       bool                 `json:"noDaemon,omitempty"`
 	DiskMode       string               `json:"diskMode,omitempty"`
+	DiskPreset     string               `json:"diskPreset,omitempty"`
+	DiskConf       string               `json:"diskConf,omitempty"`
+	DiskOpts       []string             `json:"diskOpts,omitempty"`
 	DiskRAMBudget  string               `json:"diskRamBudget,omitempty"`
 	DiskQuota      string               `json:"diskQuota,omitempty"`
 	Hugepages      bool                 `json:"hugepages,omitempty"`
@@ -210,17 +213,20 @@ type ForkRPCResult struct {
 
 // RollbackRPCRequest carries the parameters for a direct kido-d ROLLBACK RPC.
 type RollbackRPCRequest struct {
-	Container      string `json:"container"`
-	Snapshot       string `json:"snapshot"`
-	NoDaemon       bool   `json:"noDaemon,omitempty"`
-	DiskMode       string `json:"diskMode,omitempty"`
-	DiskRAMBudget  string `json:"diskRamBudget,omitempty"`
-	DiskQuota      string `json:"diskQuota,omitempty"`
-	Hugepages      bool   `json:"hugepages,omitempty"`
-	Isolation      string `json:"isolation,omitempty"`
-	Headless       bool   `json:"headless,omitempty"`
-	Display        bool   `json:"display,omitempty"`
-	DisplayCapture string `json:"displayCapture,omitempty"`
+	Container      string   `json:"container"`
+	Snapshot       string   `json:"snapshot"`
+	NoDaemon       bool     `json:"noDaemon,omitempty"`
+	DiskMode       string   `json:"diskMode,omitempty"`
+	DiskPreset     string   `json:"diskPreset,omitempty"`
+	DiskConf       string   `json:"diskConf,omitempty"`
+	DiskOpts       []string `json:"diskOpts,omitempty"`
+	DiskRAMBudget  string   `json:"diskRamBudget,omitempty"`
+	DiskQuota      string   `json:"diskQuota,omitempty"`
+	Hugepages      bool     `json:"hugepages,omitempty"`
+	Isolation      string   `json:"isolation,omitempty"`
+	Headless       bool     `json:"headless,omitempty"`
+	Display        bool     `json:"display,omitempty"`
+	DisplayCapture string   `json:"displayCapture,omitempty"`
 }
 
 // RollbackRPCResult describes the restored container returned by a direct kido-d ROLLBACK RPC.
@@ -238,30 +244,39 @@ type RollbackRPCResult struct {
 
 // SlotClaimRPC is the local JSON RPC request sent by kido CLI or DaemonClient to kido-d.
 type SlotClaimRPC struct {
-	Op            string              `json:"op"`
-	Source        string              `json:"source,omitempty"`
-	SnapDir       string              `json:"snapDir,omitempty"`
-	WorkDir       string              `json:"workDir,omitempty"`
-	CPUs          int                 `json:"cpus,omitempty"`
-	DiskMode      string              `json:"diskMode,omitempty"`
-	DiskPath      string              `json:"diskPath,omitempty"`
-	DiskBase      string              `json:"diskBase,omitempty"`
-	DiskLayers    []string            `json:"diskLayers,omitempty"`
-	CowStore      string              `json:"cowStore,omitempty"`
-	DiskRAMBudget int64               `json:"diskRamBudget,omitempty"`
-	DiskQuota     int64               `json:"diskQuota,omitempty"`
-	MAC           string              `json:"mac,omitempty"`
-	Forwards      []string            `json:"forwards,omitempty"`
-	Restrict      bool                `json:"restrict,omitempty"`
-	ConsoleLog    string              `json:"consoleLog,omitempty"`
-	StateFile     string              `json:"stateFile,omitempty"`
-	ControlSock   string              `json:"controlSock,omitempty"`
-	PinCPUs       string              `json:"pinCPUs,omitempty"`
-	Hugepages     bool                `json:"hugepages,omitempty"`
-	Isolation     string              `json:"isolation,omitempty"`
-	ExtraDisks    []SnapshotDisk      `json:"extraDisks,omitempty"`
-	Fork          *ForkRPCRequest     `json:"fork,omitempty"`
-	Rollback      *RollbackRPCRequest `json:"rollback,omitempty"`
+	Op               string              `json:"op"`
+	Source           string              `json:"source,omitempty"`
+	SnapDir          string              `json:"snapDir,omitempty"`
+	WorkDir          string              `json:"workDir,omitempty"`
+	CPUs             int                 `json:"cpus,omitempty"`
+	DiskMode         string              `json:"diskMode,omitempty"`
+	DiskPath         string              `json:"diskPath,omitempty"`
+	DiskBase         string              `json:"diskBase,omitempty"`
+	DiskLayers       []string            `json:"diskLayers,omitempty"`
+	CowStore         string              `json:"cowStore,omitempty"`
+	DiskPreset       string              `json:"diskPreset,omitempty"`
+	DiskConf         string              `json:"diskConf,omitempty"`
+	DiskOpts         []string            `json:"diskOpts,omitempty"`
+	DiskCow3Arena    string              `json:"diskCow3Arena,omitempty"`
+	DiskCow3Snap     uint64              `json:"diskCow3Snap,omitempty"`
+	DiskCow3TipFile  string              `json:"diskCow3TipFile,omitempty"`
+	DiskKeyFile      string              `json:"diskKeyFile,omitempty"`
+	DiskRAMBudget    int64               `json:"diskRamBudget,omitempty"`
+	DiskRAMBudgetSet bool                `json:"diskRamBudgetSet,omitempty"`
+	DiskQuota        int64               `json:"diskQuota,omitempty"`
+	DiskQuotaSet     bool                `json:"diskQuotaSet,omitempty"`
+	MAC              string              `json:"mac,omitempty"`
+	Forwards         []string            `json:"forwards,omitempty"`
+	Restrict         bool                `json:"restrict,omitempty"`
+	ConsoleLog       string              `json:"consoleLog,omitempty"`
+	StateFile        string              `json:"stateFile,omitempty"`
+	ControlSock      string              `json:"controlSock,omitempty"`
+	PinCPUs          string              `json:"pinCPUs,omitempty"`
+	Hugepages        bool                `json:"hugepages,omitempty"`
+	Isolation        string              `json:"isolation,omitempty"`
+	ExtraDisks       []SnapshotDisk      `json:"extraDisks,omitempty"`
+	Fork             *ForkRPCRequest     `json:"fork,omitempty"`
+	Rollback         *RollbackRPCRequest `json:"rollback,omitempty"`
 }
 
 // SlotClaimResponse is the reply from kido-d to kido CLI or DaemonClient.
@@ -986,6 +1001,9 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) 
 	if err := writeKV("disk_base", req.DiskBase); err != nil {
 		return "", err
 	}
+	if req.DiskCow3Arena != "" && (len(req.DiskLayers) > 0 || req.CowStore != "") {
+		return "", errors.New("slot claim diskCow3Arena cannot be combined with diskLayers or cowStore")
+	}
 	if len(req.DiskLayers) > cowMaxChainDepth {
 		return "", fmt.Errorf("disk layer count %d exceeds maximum %d", len(req.DiskLayers), cowMaxChainDepth)
 	}
@@ -997,12 +1015,40 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) 
 	if err := writeKV("cow_store", req.CowStore); err != nil {
 		return "", err
 	}
-	if req.DiskRAMBudget > 0 {
+	if err := writeKV("disk_preset", req.DiskPreset); err != nil {
+		return "", err
+	}
+	if err := writeKV("disk_conf", req.DiskConf); err != nil {
+		return "", err
+	}
+	if len(req.DiskOpts) > cow3MaxDiskOpts {
+		return "", fmt.Errorf("disk opt count %d exceeds maximum %d", len(req.DiskOpts), cow3MaxDiskOpts)
+	}
+	for _, opt := range req.DiskOpts {
+		if err := writeKV("disk_opt", opt); err != nil {
+			return "", err
+		}
+	}
+	if req.DiskCow3Arena != "" {
+		if err := writeKV("disk_cow3_arena", req.DiskCow3Arena); err != nil {
+			return "", err
+		}
+		b.WriteString("disk_cow3_snap=")
+		b.WriteString(strconv.FormatUint(req.DiskCow3Snap, 10))
+		b.WriteByte('\n')
+		if err := writeKV("disk_cow3_tip_file", req.DiskCow3TipFile); err != nil {
+			return "", err
+		}
+	}
+	if err := writeKV("disk_key_file", req.DiskKeyFile); err != nil {
+		return "", err
+	}
+	if req.DiskRAMBudget > 0 || req.DiskRAMBudgetSet {
 		b.WriteString("disk_ram_budget=")
 		b.WriteString(strconv.FormatInt(req.DiskRAMBudget, 10))
 		b.WriteByte('\n')
 	}
-	if req.DiskQuota > 0 {
+	if req.DiskQuota > 0 || req.DiskQuotaSet {
 		b.WriteString("disk_quota=")
 		b.WriteString(strconv.FormatInt(req.DiskQuota, 10))
 		b.WriteByte('\n')
@@ -1604,9 +1650,30 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 	if strings.TrimSpace(fReq.Source) == "" {
 		return SlotClaimResponse{OK: false, Error: "fork source must not be empty"}
 	}
-	effIso, err := d.enforceDaemonIsolation(fReq.Isolation)
-	if err != nil {
-		return SlotClaimResponse{OK: false, Error: err.Error()}
+	if strings.TrimSpace(fReq.DiskConf) != "" && !filepath.IsAbs(fReq.DiskConf) {
+		return SlotClaimResponse{OK: false, Error: "diskConf must be an absolute path"}
+	}
+	effIso := strings.TrimSpace(fReq.Isolation)
+	if d.cfg.Isolation == IsolationStrict {
+		var ierr error
+		effIso, ierr = d.enforceDaemonIsolation(fReq.Isolation)
+		if ierr != nil {
+			return SlotClaimResponse{OK: false, Error: ierr.Error()}
+		}
+		if fReq.DiskConf != "" || len(fReq.DiskOpts) > 0 {
+			if _, _, _, _, _, cerr := ResolveCow3DiskSettings(IsolationStrict, effIso, fReq.DiskMode, fReq.DiskPreset, fReq.DiskConf, fReq.DiskOpts, fReq.AutoRemove); cerr != nil {
+				if strings.Contains(cerr.Error(), "downgrade") {
+					return SlotClaimResponse{OK: false, Error: ErrStrictIsolationRequired.Error()}
+				}
+				return SlotClaimResponse{OK: false, Error: cerr.Error()}
+			}
+		}
+	} else if effIso != "" {
+		var ierr error
+		effIso, ierr = NormalizeIsolation(effIso)
+		if ierr != nil {
+			return SlotClaimResponse{OK: false, Error: ierr.Error()}
+		}
 	}
 	fReqCopy := *fReq
 	fReqCopy.Isolation = effIso
@@ -1640,6 +1707,9 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		AutoRemove:     fReq.AutoRemove,
 		NoDaemon:       fReq.NoDaemon,
 		DiskMode:       fReq.DiskMode,
+		DiskPreset:     fReq.DiskPreset,
+		DiskConf:       fReq.DiskConf,
+		DiskOpts:       slices.Clone(fReq.DiskOpts),
 		DiskRAMBudget:  fReq.DiskRAMBudget,
 		DiskQuota:      fReq.DiskQuota,
 		Hugepages:      fReq.Hugepages,
@@ -1687,12 +1757,23 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 	if strings.TrimSpace(rb.Container) == "" || strings.TrimSpace(rb.Snapshot) == "" {
 		return SlotClaimResponse{OK: false, Error: "rollback requires container and snapshot"}
 	}
+	if strings.TrimSpace(rb.DiskConf) != "" && !filepath.IsAbs(rb.DiskConf) {
+		return SlotClaimResponse{OK: false, Error: "diskConf must be an absolute path"}
+	}
 	effIso := rb.Isolation
 	if d.cfg.Isolation == IsolationStrict {
 		var ierr error
 		effIso, ierr = d.enforceDaemonIsolation(rb.Isolation)
 		if ierr != nil {
 			return SlotClaimResponse{OK: false, Error: ierr.Error()}
+		}
+		if rb.DiskConf != "" || len(rb.DiskOpts) > 0 {
+			if _, _, _, _, _, cerr := ResolveCow3DiskSettings(IsolationStrict, effIso, rb.DiskMode, rb.DiskPreset, rb.DiskConf, rb.DiskOpts, false); cerr != nil {
+				if strings.Contains(cerr.Error(), "downgrade") {
+					return SlotClaimResponse{OK: false, Error: ErrStrictIsolationRequired.Error()}
+				}
+				return SlotClaimResponse{OK: false, Error: cerr.Error()}
+			}
 		}
 	}
 	rt, err := d.daemonRuntime()
@@ -1702,6 +1783,9 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 	out, err := rt.Rollback(ctx, rb.Container, rb.Snapshot, RollbackOptions{
 		NoDaemon:       rb.NoDaemon,
 		DiskMode:       rb.DiskMode,
+		DiskPreset:     rb.DiskPreset,
+		DiskConf:       rb.DiskConf,
+		DiskOpts:       slices.Clone(rb.DiskOpts),
 		DiskRAMBudget:  rb.DiskRAMBudget,
 		DiskQuota:      rb.DiskQuota,
 		Hugepages:      rb.Hugepages,
@@ -1778,6 +1862,9 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	if req.WorkDir == "" || !filepath.IsAbs(req.WorkDir) {
 		return SlotClaimResponse{OK: false, Error: "workDir must be an absolute path"}
 	}
+	if strings.TrimSpace(req.DiskConf) != "" && !filepath.IsAbs(req.DiskConf) {
+		return SlotClaimResponse{OK: false, Error: "diskConf must be an absolute path"}
+	}
 	cached, ramFD, stateFD, hotsetFD, err := d.cache.OpenClaimFDs(req.SnapDir)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: err.Error()}
@@ -1813,6 +1900,18 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	effIso, err := d.enforceDaemonIsolation(req.Isolation)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	if req.DiskPreset != "" || req.DiskConf != "" || len(req.DiskOpts) > 0 {
+		_, _, absConf, cleanOpts, checkedIso, cerr := ResolveCow3DiskSettings(effIso, effIso, req.DiskMode, req.DiskPreset, req.DiskConf, req.DiskOpts, false)
+		if cerr != nil {
+			if d.cfg.Isolation == IsolationStrict && strings.Contains(cerr.Error(), "downgrade") {
+				return SlotClaimResponse{OK: false, Error: ErrStrictIsolationRequired.Error()}
+			}
+			return SlotClaimResponse{OK: false, Error: cerr.Error()}
+		}
+		req.DiskConf = absConf
+		req.DiskOpts = cleanOpts
+		effIso = checkedIso
 	}
 	req.Isolation = effIso
 

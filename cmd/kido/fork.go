@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/kido-sh/kido/internal/runtime"
@@ -37,10 +38,15 @@ func ctrFork(ctx context.Context, args []string) int {
 	autoRemove := fs.Bool("rm", false, "remove the container when it exits (routes --disk-mode=auto to ephemeral)")
 	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
+	diskPreset := fs.String("disk-preset", "", "KIDOCOW3 disk preset: balanced, large-blob, or ephemeral")
+	fs.StringVar(diskPreset, "disk-profile", "", "alias for --disk-preset")
+	diskConf := fs.String("disk-conf", "", "path to a kido-disk.conf configuration file for KIDOCOW3")
+	var diskOpts ctrList
+	fs.Var(&diskOpts, "disk-opt", "repeatable KEY=VAL override for KIDOCOW3 disk settings")
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 0 = unlimited)")
 	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages for forked VM memory")
-	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
+	isolation := fs.String("isolation", "", "host isolation profile: standard or strict (default: inherit)")
 	headless := fs.Bool("headless", false, "rebind forked GPU display surfaces to headless Black-Hole offscreen mode")
 	horizon := fs.Bool("horizon", false, "alias for --headless (Black-Hole offscreen GPU surface rebind)")
 	display := fs.Bool("display", false, "open a host display window when forking a display-enabled GPU container")
@@ -64,12 +70,23 @@ func ctrFork(ctx context.Context, args []string) int {
 	if *count > 1 && *displayCapture != "" {
 		return ctrFail(errors.New("--display-capture cannot be combined with --count > 1"))
 	}
+	diskConfPath := *diskConf
+	if diskConfPath != "" {
+		var err error
+		diskConfPath, err = filepath.Abs(diskConfPath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
 	opts := runtime.ForkOptions{
 		Name:           *name,
 		Network:        *network,
 		AutoRemove:     *autoRemove,
 		NoDaemon:       *noDaemon,
 		DiskMode:       *diskMode,
+		DiskPreset:     *diskPreset,
+		DiskConf:       diskConfPath,
+		DiskOpts:       []string(diskOpts),
 		DiskRAMBudget:  *diskRAMBudget,
 		DiskQuota:      *diskQuota,
 		Hugepages:      *hugepages,

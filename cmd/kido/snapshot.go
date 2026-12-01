@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/kido-sh/kido/internal/runtime"
@@ -23,6 +24,11 @@ func init() {
 func ctrSnapshotCreate(ctx context.Context, args []string) int {
 	fs := ctrFlags("snapshot create", "[OPTIONS] CONTAINER NAME")
 	stop := fs.Bool("stop", false, "stop the source container after saving the snapshot")
+	diskPreset := fs.String("disk-preset", "", "KIDOCOW3 disk preset: balanced, large-blob, or ephemeral")
+	fs.StringVar(diskPreset, "disk-profile", "", "alias for --disk-preset")
+	diskConf := fs.String("disk-conf", "", "path to a kido-disk.conf configuration file for KIDOCOW3")
+	var diskOpts ctrList
+	fs.Var(&diskOpts, "disk-opt", "repeatable KEY=VAL override for KIDOCOW3 disk settings")
 	if err := fs.Parse(ctrInterspersed(fs, args)); err != nil {
 		return 125
 	}
@@ -30,13 +36,26 @@ func ctrSnapshotCreate(ctx context.Context, args []string) int {
 		fs.Usage()
 		return 125
 	}
+	diskConfPath := *diskConf
+	if diskConfPath != "" {
+		var err error
+		diskConfPath, err = filepath.Abs(diskConfPath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
 	rt, err := ctrOpen()
 	if err != nil {
 		return ctrFail(err)
 	}
 	snapCtx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP)
 	defer cancel()
-	snap, err := rt.CreateSnapshot(snapCtx, fs.Arg(0), fs.Arg(1), runtime.SnapshotOptions{Stop: *stop})
+	snap, err := rt.CreateSnapshot(snapCtx, fs.Arg(0), fs.Arg(1), runtime.SnapshotOptions{
+		Stop:       *stop,
+		DiskPreset: *diskPreset,
+		DiskConf:   diskConfPath,
+		DiskOpts:   []string(diskOpts),
+	})
 	if err != nil {
 		return ctrFail(err)
 	}

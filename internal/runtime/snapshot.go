@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	stdruntime "runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,8 +74,14 @@ type Snapshot struct {
 	Arch              string            `json:"arch,omitempty"`
 	RootUUID          string            `json:"rootUUID"`
 	Backend           string            `json:"backend"`
-	DiskFormat        string            `json:"diskFormat"` // "cow" or "raw"
+	DiskFormat        string            `json:"diskFormat"` // "cow3", "cow", or "raw"
+	DiskArena         string            `json:"diskArena,omitempty"`
+	DiskSnapID        uint64            `json:"diskSnapID,omitempty"`
 	DiskLayers        []string          `json:"diskLayers,omitempty"`
+	Isolation         string            `json:"isolation,omitempty"`
+	DiskPreset        string            `json:"diskPreset,omitempty"`
+	DiskConf          string            `json:"diskConf,omitempty"`
+	DiskOpts          []string          `json:"diskOpts,omitempty"`
 	CPUs              int               `json:"cpus"`
 	MemoryMB          int               `json:"memoryMB"`
 	GPU               bool              `json:"gpu,omitempty"`
@@ -103,7 +110,10 @@ type Snapshot struct {
 
 // SnapshotOptions controls CreateSnapshot.
 type SnapshotOptions struct {
-	Stop bool // stop the source container after saving the snapshot instead of resuming it
+	Stop       bool     // stop the source container after saving the snapshot instead of resuming it
+	DiskPreset string   // optional KIDOCOW3 preset metadata (balanced, large-blob, ephemeral)
+	DiskConf   string   // optional path to kido-disk.conf
+	DiskOpts   []string // repeatable KEY=VAL overrides for KIDOCOW3
 }
 
 // ForkOptions controls Fork.
@@ -111,17 +121,20 @@ type ForkOptions struct {
 	Name             string
 	Ports            []engine.PortMapping
 	Network          string
-	AutoRemove       bool   // --rm: routes --disk-mode=auto deterministically to ephemeral
-	NoDaemon         bool   // --no-daemon: Mode A cold-process kido-vmm --restore
-	DiskMode         string // auto, ephemeral, or persistent
-	DiskRAMBudget    string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota        string // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
-	Hugepages        bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
-	Isolation        string // standard or strict
-	Headless         bool   // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
-	Display          bool   // --display: open a fresh host window when forking a display-enabled GPU VM
-	DisplayCapture   string // --display-capture: optional PNG capture path for a forked display GPU VM
-	hostnameOverride string // internal: logical hostname injected via OpForkInit during Rollback
+	AutoRemove       bool     // --rm: routes --disk-mode=auto deterministically to ephemeral
+	NoDaemon         bool     // --no-daemon: Mode A cold-process kido-vmm --restore
+	DiskMode         string   // auto, ephemeral, or persistent
+	DiskPreset       string   // balanced, large-blob, or ephemeral
+	DiskConf         string   // optional path to kido-disk.conf
+	DiskOpts         []string // repeatable KEY=VAL overrides for KIDOCOW3
+	DiskRAMBudget    string   // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota        string   // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
+	Hugepages        bool     // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
+	Isolation        string   // standard or strict
+	Headless         bool     // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
+	Display          bool     // --display: open a fresh host window when forking a display-enabled GPU VM
+	DisplayCapture   string   // --display-capture: optional PNG capture path for a forked display GPU VM
+	hostnameOverride string   // internal: logical hostname injected via OpForkInit during Rollback
 }
 
 // ForkManyOptions controls ForkMany.
@@ -136,6 +149,9 @@ type ForkManyOptions struct {
 type RollbackOptions struct {
 	NoDaemon       bool
 	DiskMode       string
+	DiskPreset     string
+	DiskConf       string
+	DiskOpts       []string
 	DiskRAMBudget  string
 	DiskQuota      string
 	Hugepages      bool
@@ -470,7 +486,7 @@ func (r *Runtime) CreateSnapshot(ctx context.Context, containerRef, name string,
 		return nil
 	}
 
-	snap, err := r.createSnapshotToDir(ctx, info.ID, name, tmpDir, opts.Stop, commit)
+	snap, err := r.createSnapshotToDir(ctx, info.ID, name, tmpDir, opts, commit)
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +533,7 @@ func dirAllocatedBytes(dir string) int64 {
 	return total
 }
 
-func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName, tmpDir string, stopSource bool, commitFn func() error) (*Snapshot, error) {
+func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName, tmpDir string, opts SnapshotOptions, commitFn func() error) (*Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -534,6 +550,33 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	if err := r.checkForkable(info); err != nil {
 		return nil, err
 	}
+	if (opts.DiskPreset != "" || opts.DiskConf != "" || len(opts.DiskOpts) > 0) && !isRustVMMBackend(info.Backend) {
+		return nil, errors.New("--disk-preset/--disk-conf/--disk-opt require the hvf (macOS) or kvm (Linux) backend")
+	}
+	effPreset := opts.DiskPreset
+	if effPreset == "" {
+		effPreset = info.DiskPreset
+	}
+	effConf := opts.DiskConf
+	if effConf == "" {
+		effConf = info.DiskConf
+	}
+	effOpts := opts.DiskOpts
+	if len(effOpts) == 0 {
+		effOpts = info.DiskOpts
+	}
+	_, snapDiskPreset, snapDiskConf, snapDiskOpts, snapIsolation, err := ResolveCow3DiskSettings(
+		info.Isolation,
+		"",
+		info.DiskMode,
+		effPreset,
+		effConf,
+		effOpts,
+		info.AutoRemove,
+	)
+	if err != nil {
+		return nil, err
+	}
 	if info.Backend == backendVZ && (info.GuestIP == "" || info.GuestGW == "" || info.GuestMAC == "") {
 		return nil, fmt.Errorf("container %s is missing guest network metadata; stop and start it again", info.Name)
 	}
@@ -546,6 +589,30 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	defer func() {
 		if needResume {
 			_, _ = vmmControl(srcDir, "RESUME", snapshotControlTimeout)
+		}
+	}()
+
+	diskFormat := "raw"
+	var snapDiskArena string
+	var snapDiskSnapID uint64
+	var snapDiskLayers []string
+	committedCow3Owned := info.DiskFormat == DiskFormatCow3 && isRustVMMBackend(info.Backend)
+	var createdStrictArenaDir string
+	defer func() {
+		if !committedCow3Owned {
+			return
+		}
+		if snapDiskArena == "" && info.DiskFormat == DiskFormatCow3 && isRustVMMBackend(info.Backend) {
+			if sid, serr := readCow3SnapFile(filepath.Join(tmpDir, cow3SnapFileName)); serr == nil && sid > 0 {
+				snapDiskArena = info.DiskArena
+				snapDiskSnapID = sid
+			}
+		}
+		if snapDiskArena != "" && snapDiskSnapID > 0 {
+			r.cleanupCow3ContainerTip(context.Background(), info.Backend, snapDiskArena, snapDiskSnapID)
+		}
+		if createdStrictArenaDir != "" {
+			removeArenaDirSecure(createdStrictArenaDir)
 		}
 	}()
 
@@ -604,11 +671,50 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	}
 
 	// Snapshot root disk.
-	diskFormat := "raw"
-	var snapDiskLayers []string
 	promotedCow := filepath.Join(tmpDir, "disk.cow")
 	cowPath := filepath.Join(srcDir, "disk.cow")
-	if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
+	if info.DiskFormat == DiskFormatCow3 && isRustVMMBackend(info.Backend) {
+		snapMetaPath := filepath.Join(tmpDir, cow3SnapFileName)
+		snapID, serr := readCow3SnapFile(snapMetaPath)
+		if serr != nil {
+			return nil, fmt.Errorf("snapshot KIDOCOW3 metadata: %w", serr)
+		}
+		if snapID == 0 {
+			return nil, errors.New("snapshot KIDOCOW3 returned invalid snap_id 0")
+		}
+		diskFormat = DiskFormatCow3
+		snapDiskArena = info.DiskArena
+		snapDiskSnapID = snapID
+		if snapIsolation == IsolationStrict && !cow3ArenaIsStrictID(info.DiskArena) {
+			// Explicit strict upgrade during snapshot creation: materialize into a fresh
+			// per-tenant AES-256-XTS encrypted arena and release the temporary standard snap.
+			tmpFlatPath := filepath.Join(tmpDir, ".cow3-strict-snap-"+randomHex(8)+".img")
+			defer os.Remove(tmpFlatPath)
+
+			if _, ferr := r.Cow3Flatten(ctx, info.Backend, info.DiskArena, snapID, tmpFlatPath); ferr != nil {
+				return nil, fmt.Errorf("flatten KIDOCOW3 snapshot for strict upgrade: %w", ferr)
+			}
+			newArenaID, _, ierr := r.Cow3InitArena(ctx, info.Backend, tmpFlatPath, IsolationStrict, snapDiskPreset, snapDiskConf, snapDiskOpts)
+			if ierr != nil {
+				return nil, fmt.Errorf("init strict KIDOCOW3 snapshot arena: %w", ierr)
+			}
+			newArenaDir, aerr := r.cow3ArenaDir(newArenaID)
+			if aerr != nil {
+				return nil, aerr
+			}
+			createdStrictArenaDir = newArenaDir
+			newSnapID, berr := r.Cow3Branch(ctx, info.Backend, newArenaID, 0)
+			if berr != nil {
+				return nil, fmt.Errorf("branch strict KIDOCOW3 snapshot arena: %w", berr)
+			}
+			r.cleanupCow3ContainerTip(context.Background(), info.Backend, info.DiskArena, snapID)
+			snapDiskArena = newArenaID
+			snapDiskSnapID = newSnapID
+			if werr := writeFileAtomic(snapMetaPath, []byte(strconv.FormatUint(newSnapID, 10)+"\n")); werr != nil {
+				return nil, fmt.Errorf("write upgraded KIDOCOW3 snapshot metadata: %w", werr)
+			}
+		}
+	} else if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
 		// kido-vmm's SNAPSHOT command already promoted MemCowDisk dirty blocks into tmpDir/disk.cow.
 		if err := requireRegularFile(promotedCow); err != nil {
 			return nil, fmt.Errorf("snapshot promoted ephemeral disk: %w", err)
@@ -727,7 +833,13 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		RootUUID:          info.RootUUID,
 		Backend:           info.Backend,
 		DiskFormat:        diskFormat,
+		DiskArena:         snapDiskArena,
+		DiskSnapID:        snapDiskSnapID,
 		DiskLayers:        snapDiskLayers,
+		Isolation:         snapIsolation,
+		DiskPreset:        snapDiskPreset,
+		DiskConf:          snapDiskConf,
+		DiskOpts:          slices.Clone(snapDiskOpts),
 		CPUs:              info.CPUs,
 		MemoryMB:          info.MemoryMB,
 		GPU:               info.GPU || hasKVMGPUCheckpoint,
@@ -761,8 +873,13 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			return nil, err
 		}
 	}
+	committedCow3Owned = false
 
-	if stopSource {
+	if info.DiskFormat == DiskFormatCow3 && info.DiskMode != DiskModeEphemeral {
+		info.DiskSnapID = readCow3Tip(srcDir, info.DiskSnapID)
+	}
+
+	if opts.Stop {
 		if err := killQEMU(info); err != nil {
 			return nil, fmt.Errorf("stop container %s after snapshot: %w", info.Name, err)
 		}
@@ -781,13 +898,17 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			return nil, fmt.Errorf("resume container %s after snapshot: %w", info.Name, err)
 		}
 		needResume = false
+		needSave := info.DiskFormat == DiskFormatCow3 && info.DiskMode != DiskModeEphemeral
 		if snapName != "" && isRustVMMBackend(info.Backend) {
 			if dev, ino, _, ok := regularFileIdentity(filepath.Join(r.snapshotDir(snapName), "ram.bin")); ok {
 				info.ParentSnapshot = snapName
 				info.ParentRAMDev = dev
 				info.ParentRAMIno = ino
-				_ = r.save(info)
+				needSave = true
 			}
+		}
+		if needSave {
+			_ = r.save(info)
 		}
 	}
 
@@ -932,6 +1053,18 @@ func (r *Runtime) RemoveSnapshot(name string) error {
 	if filepath.Dir(filepath.Clean(dir)) != filepath.Clean(r.snapshotsDir()) {
 		return fmt.Errorf("refusing to remove %s", dir)
 	}
+	snap, _ := r.loadSnapshotDir(dir, name)
+	if snap != nil && snap.DiskFormat == DiskFormatCow3 && snap.DiskArena != "" && snap.DiskSnapID > 0 {
+		if arenaDir, aerr := r.cow3ArenaDir(snap.DiskArena); aerr == nil {
+			if _, serr := os.Lstat(filepath.Join(arenaDir, cow3HeaderFileName)); serr == nil {
+				if _, derr := r.Cow3DeleteWithPrune(context.Background(), snap.Backend, snap.DiskArena, snap.DiskSnapID, true); derr != nil {
+					if !strings.Contains(strings.ToLower(derr.Error()), "not found") {
+						return fmt.Errorf("delete KIDOCOW3 snapshot %d in arena %s: %w", snap.DiskSnapID, snap.DiskArena, derr)
+					}
+				}
+			}
+		}
+	}
 	tomb := filepath.Join(r.snapshotsDir(), ".rm-"+name+"-"+randomHex(4))
 	if err := os.Rename(dir, tomb); err != nil {
 		return err
@@ -1013,7 +1146,7 @@ func (r *Runtime) resolveForkSource(ctx context.Context, sourceRef string) (snap
 		os.RemoveAll(ephemDir)
 		return nil, "", "", err
 	}
-	snap, err = r.createSnapshotToDir(ctx, srcInfo.ID, "", ephemDir, false, nil)
+	snap, err = r.createSnapshotToDir(ctx, srcInfo.ID, "", ephemDir, SnapshotOptions{}, nil)
 	if err != nil {
 		os.RemoveAll(ephemDir)
 		return nil, "", "", err
@@ -1033,10 +1166,7 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 	if _, err := resolvePorts(opts.Ports); err != nil {
 		return nil, err
 	}
-	if _, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove); err != nil {
-		return nil, err
-	}
-	if _, err := NormalizeIsolation(opts.Isolation); err != nil {
+	if _, _, _, _, _, err := ResolveCow3DiskSettings("", opts.Isolation, opts.DiskMode, opts.DiskPreset, opts.DiskConf, opts.DiskOpts, opts.AutoRemove); err != nil {
 		return nil, err
 	}
 	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
@@ -1051,7 +1181,12 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 		return nil, err
 	}
 	if ephemDir != "" {
-		defer os.RemoveAll(ephemDir)
+		defer func() {
+			if snap != nil && snap.DiskFormat == DiskFormatCow3 && snap.DiskSnapID > 0 {
+				r.cleanupCow3ContainerTip(context.Background(), snap.Backend, snap.DiskArena, snap.DiskSnapID)
+			}
+			os.RemoveAll(ephemDir)
+		}()
 	}
 	return r.forkFromSnapshot(ctx, snap, snapDir, ephemDir != "", opts)
 }
@@ -1121,10 +1256,7 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if _, err := resolvePorts(opts.Ports); err != nil {
 		return nil, err
 	}
-	if _, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove); err != nil {
-		return nil, err
-	}
-	if _, err := NormalizeIsolation(opts.Isolation); err != nil {
+	if _, _, _, _, _, err := ResolveCow3DiskSettings("", opts.Isolation, opts.DiskMode, opts.DiskPreset, opts.DiskConf, opts.DiskOpts, opts.AutoRemove); err != nil {
 		return nil, err
 	}
 	if _, err := ParseByteSize(opts.DiskRAMBudget, DefaultDiskRAMBudgetBytes); err != nil {
@@ -1139,7 +1271,12 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 		return nil, err
 	}
 	if ephemDir != "" {
-		defer os.RemoveAll(ephemDir)
+		defer func() {
+			if snap != nil && snap.DiskFormat == DiskFormatCow3 && snap.DiskSnapID > 0 {
+				r.cleanupCow3ContainerTip(context.Background(), snap.Backend, snap.DiskArena, snap.DiskSnapID)
+			}
+			os.RemoveAll(ephemDir)
+		}()
 	}
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return nil, err
@@ -1291,9 +1428,31 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 			diskMode = DiskModeAuto
 		}
 	}
-	isolation := opts.Isolation
-	if isolation == "" {
-		isolation = oldInfo.Isolation
+	isolation := strings.TrimSpace(opts.Isolation)
+	if isolation != "" {
+		normIso, ierr := NormalizeIsolation(isolation)
+		if ierr != nil {
+			return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, ierr)
+		}
+		if oldInfo.Isolation == IsolationStrict && normIso != IsolationStrict {
+			return nil, fmt.Errorf("rollback %s: cannot downgrade --isolation from strict to standard", oldInfo.Name)
+		}
+		isolation = normIso
+	}
+	if oldInfo.Isolation == IsolationStrict {
+		isolation = IsolationStrict
+	}
+	diskPreset := opts.DiskPreset
+	if diskPreset == "" {
+		diskPreset = oldInfo.DiskPreset
+	}
+	diskConf := opts.DiskConf
+	if diskConf == "" {
+		diskConf = oldInfo.DiskConf
+	}
+	diskOpts := opts.DiskOpts
+	if len(diskOpts) == 0 {
+		diskOpts = oldInfo.DiskOpts
 	}
 	ramBudget := opts.DiskRAMBudget
 	if ramBudget == "" {
@@ -1329,6 +1488,9 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		AutoRemove:       oldInfo.AutoRemove,
 		NoDaemon:         opts.NoDaemon,
 		DiskMode:         diskMode,
+		DiskPreset:       diskPreset,
+		DiskConf:         diskConf,
+		DiskOpts:         slices.Clone(diskOpts),
 		DiskRAMBudget:    ramBudget,
 		DiskQuota:        diskQuota,
 		Hugepages:        opts.Hugepages || oldInfo.Hugepages,
@@ -1455,6 +1617,14 @@ func (r *Runtime) commitRollbackCutover(ctx context.Context, oldInfo *Info, newC
 	unlockNew()
 	unlockAll()
 
+	if curOld.DiskFormat == DiskFormatCow3 && curOld.DiskArena != "" {
+		if curOld.DiskMode != DiskModeEphemeral {
+			tipSnap := readCow3Tip(tomb, curOld.DiskSnapID)
+			r.cleanupCow3ContainerTip(context.Background(), curOld.Backend, curOld.DiskArena, tipSnap)
+		} else if tipSnap, err := readCow3SnapFile(filepath.Join(tomb, cow3TipFileName)); err == nil && tipSnap > 0 {
+			r.cleanupCow3ContainerTip(context.Background(), curOld.Backend, curOld.DiskArena, tipSnap)
+		}
+	}
 	_ = os.RemoveAll(tomb)
 	return ctr, nil
 }
@@ -1467,11 +1637,30 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	if err != nil {
 		return nil, err
 	}
-	diskMode, err := ResolveDiskMode(opts.DiskMode, opts.AutoRemove)
-	if err != nil {
-		return nil, err
+	if (opts.DiskPreset != "" || opts.DiskConf != "" || len(opts.DiskOpts) > 0) && !isRustVMMBackend(snap.Backend) {
+		return nil, errors.New("--disk-preset/--disk-conf/--disk-opt require the hvf (macOS) or kvm (Linux) backend")
 	}
-	isolation, err := NormalizeIsolation(opts.Isolation)
+	effPresetIn := opts.DiskPreset
+	if effPresetIn == "" {
+		effPresetIn = snap.DiskPreset
+	}
+	effConfIn := opts.DiskConf
+	if effConfIn == "" {
+		effConfIn = snap.DiskConf
+	}
+	effOptsIn := opts.DiskOpts
+	if len(effOptsIn) == 0 {
+		effOptsIn = snap.DiskOpts
+	}
+	diskMode, effPreset, absDiskConf, cleanDiskOpts, isolation, err := ResolveCow3DiskSettings(
+		snap.Isolation,
+		opts.Isolation,
+		opts.DiskMode,
+		effPresetIn,
+		effConfIn,
+		effOptsIn,
+		opts.AutoRemove,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1547,6 +1736,9 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		info.Detached = true
 		info.AutoRemove = opts.AutoRemove
 		info.DiskMode = diskMode
+		info.DiskPreset = effPreset
+		info.DiskConf = absDiskConf
+		info.DiskOpts = cleanDiskOpts
 		info.DiskRAMBudget = opts.DiskRAMBudget
 		info.DiskQuota = opts.DiskQuota
 		info.Hugepages = opts.Hugepages
@@ -1572,9 +1764,14 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	}
 
 	dstDir := r.dir(info.ID)
+	var cow3Cleanup func()
 	cleanupOnErr := func() {
 		if info.PID > 0 {
 			_ = killQEMU(info)
+		}
+		if cow3Cleanup != nil {
+			cow3Cleanup()
+			cow3Cleanup = nil
 		}
 		if idRE.MatchString(info.ID) {
 			os.RemoveAll(dstDir)
@@ -1582,9 +1779,18 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	}
 
 	// Prepare root disk:
-	// - Ephemeral KVM mode: zero filesystem disk copy; MemCowDisk layers directly in RAM over RO base.
-	// - Persistent mode: FICLONE reflink or KIDOCOW2 multi-layer overlay.
-	if isRustVMMBackend(snap.Backend) && diskMode == DiskModeEphemeral {
+	// - KIDOCOW3 snapshot: O(1) manifest branch (persistent) or zero-write RO arena + EpochLease (ephemeral),
+	//   with unlimited chain depth and strict per-tenant AES-256-XTS arena upgrade when requested.
+	// - Legacy Ephemeral KVM mode: zero filesystem disk copy; MemCowDisk layers directly in RAM over RO base.
+	// - Legacy Persistent mode: FICLONE reflink or KIDOCOW2 multi-layer overlay.
+	if snap.DiskFormat == DiskFormatCow3 && isRustVMMBackend(snap.Backend) {
+		var cerr error
+		cow3Cleanup, cerr = r.forkCow3FromSnapshot(ctx, info, snap, dstDir, ephemSnap)
+		if cerr != nil {
+			cleanupOnErr()
+			return nil, cerr
+		}
+	} else if isRustVMMBackend(snap.Backend) && diskMode == DiskModeEphemeral {
 		if snap.DiskFormat == "cow" {
 			baseSrc := filepath.Join(snapDir, "base.img")
 			cowSrc := filepath.Join(snapDir, "disk.cow")

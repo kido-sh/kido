@@ -164,12 +164,17 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	pull := fs.String("pull", "missing", `pull the image before running ("missing" or "never")`)
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
+	diskPreset := fs.String("disk-preset", "", "KIDOCOW3 disk preset: balanced, large-blob, or ephemeral")
+	fs.StringVar(diskPreset, "disk-profile", "", "alias for --disk-preset")
+	diskConf := fs.String("disk-conf", "", "path to a kido-disk.conf configuration file for KIDOCOW3")
+	var diskOpts ctrList
+	fs.Var(&diskOpts, "disk-opt", "repeatable KEY=VAL override for KIDOCOW3 disk settings")
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 0 = unlimited)")
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-preset", "disk-profile", "disk-conf", "disk-opt", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -273,12 +278,19 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 			return ctrFail(err)
 		}
 	}
+	diskConfPath := *diskConf
+	if diskConfPath != "" {
+		diskConfPath, err = filepath.Abs(diskConfPath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
 		GPUWorker: workerPath, GPUTrace: tracePath, GPUMode: *gpuMode, GPUMinMetal: *gpuMinMetal, GPUMaxMetal: *gpuMaxMetal,
 		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, GPUDrainTimeoutMs: gpuDrainMs, Display: *display, DisplaySize: normDisplaySize,
 		DisplayTitle: *displayTitle, DisplayCapture: capturePath, Network: *network, CopyMounts: mounts.copyDirs,
-		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota,
-		Hugepages: *hugepages, Isolation: *isolation}
+		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskPreset: *diskPreset, DiskConf: diskConfPath, DiskOpts: []string(diskOpts),
+		DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota, Hugepages: *hugepages, Isolation: *isolation}
 	for _, s := range ports {
 		p, err := ctrPort(s)
 		if err != nil {

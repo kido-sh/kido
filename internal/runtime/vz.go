@@ -520,14 +520,24 @@ func resolveContainerDiskLayers(dir string, raw []string) ([]string, error) {
 // APFS clone of the container's raw disk.
 func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent imageref.Ref, cfg engine.ImageConfig) (*engine.Image, error) {
 	dir := r.dir(info.ID)
+	runningCow3 := info.State == engine.StateRunning && info.DiskFormat == DiskFormatCow3 && isRustVMMBackend(info.Backend)
 	if info.State == engine.StateRunning {
 		syncCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		r.ExecNotify(syncCtx, info.ID, engine.ProcessSpec{Args: []string{"/bin/sync"}}, engine.Stdio{}, nil)
 		cancel()
-		if err := vzSetPaused(dir, info, true); err != nil {
-			return nil, fmt.Errorf("pause: %w", err)
+		if runningCow3 {
+			if _, err := vmmControl(dir, "PAUSE", snapshotControlTimeout); err != nil {
+				return nil, fmt.Errorf("pause: %w", err)
+			}
+			defer func() {
+				_, _ = vmmControl(dir, "RESUME", snapshotControlTimeout)
+			}()
+		} else {
+			if err := vzSetPaused(dir, info, true); err != nil {
+				return nil, fmt.Errorf("pause: %w", err)
+			}
+			defer vzSetPaused(dir, info, false)
 		}
-		defer vzSetPaused(dir, info, false)
 	}
 	parentDir := parent.Dir(r.Home)
 	var parentTarget *engine.TargetDescriptor
@@ -536,7 +546,31 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 	}
 	return r.storeImage(target, &imageJSON{OS: info.OS, Arch: info.Arch, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg, Target: parentTarget}, func(tmp string) error {
 		cowPath := filepath.Join(dir, "disk.cow")
-		if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
+		if info.DiskFormat == DiskFormatCow3 && isRustVMMBackend(info.Backend) {
+			if runningCow3 {
+				snapMeta := filepath.Join(tmp, cow3SnapFileName)
+				if _, err := vmmControl(dir, "PROMOTE_DISK "+snapMeta, snapshotSaveTimeout); err != nil {
+					return fmt.Errorf("promote KIDOCOW3 disk: %w", err)
+				}
+				defer os.Remove(snapMeta)
+				snapID, serr := readCow3SnapFile(snapMeta)
+				if serr != nil {
+					return fmt.Errorf("read promoted KIDOCOW3 snapshot id: %w", serr)
+				}
+				if snapID == 0 {
+					return errors.New("read promoted KIDOCOW3 snapshot id: returned 0")
+				}
+				defer r.cleanupCow3ContainerTip(context.Background(), info.Backend, info.DiskArena, snapID)
+				if _, err := r.Cow3Flatten(ctx, info.Backend, info.DiskArena, snapID, filepath.Join(tmp, "disk.img")); err != nil {
+					return fmt.Errorf("flatten KIDOCOW3 disk: %w", err)
+				}
+			} else {
+				snapID := readCow3Tip(dir, info.DiskSnapID)
+				if _, err := r.Cow3Flatten(ctx, info.Backend, info.DiskArena, snapID, filepath.Join(tmp, "disk.img")); err != nil {
+					return fmt.Errorf("flatten KIDOCOW3 disk: %w", err)
+				}
+			}
+		} else if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
 			basePath := info.DiskBase
 			if basePath == "" {
 				basePath = filepath.Join(parentDir, "disk.img")
