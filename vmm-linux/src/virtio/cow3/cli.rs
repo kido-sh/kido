@@ -243,7 +243,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let hdr = arena.header();
     if json_out {
         println!(
-            "{{\"arena_dir\":{},\"arena_uuid\":{},\"format\":\"KIDOCOW3\",\"version\":{},\"profile\":{},\"isolation\":{},\"encrypted\":{},\"block_bytes\":{},\"subcluster_bits\":{},\"segment_max_bytes\":{},\"disk_bytes\":{},\"base_sha256\":{}}}",
+            "{{\"arena_dir\":{},\"arena_uuid\":{},\"format\":\"KIDOCOW3\",\"version\":{},\"profile\":{},\"isolation\":{},\"encrypted\":{},\"block_bytes\":{},\"subcluster_bits\":{},\"segment_max_bytes\":{},\"disk_bytes\":{},\"base_sha256\":{},\"base_sparse_hash\":{}}}",
             json_escape(&arena_dir.display().to_string()),
             json_escape(&uuid_string(&hdr.arena_uuid)),
             crate::cow3::format::COW3_VERSION,
@@ -255,6 +255,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
             hdr.segment_max_bytes,
             hdr.disk_bytes,
             json_escape(&sha256_hex(&hdr.base_sha256)),
+            hdr.has_sparse_base_hash(),
         );
     } else {
         println!(
@@ -622,7 +623,7 @@ fn format_inspect_json(info: &Cow3InspectInfo) -> String {
     }
     snaps.push(']');
     format!(
-        "{{\"arena_dir\":{},\"arena_uuid\":{},\"format\":\"KIDOCOW3\",\"version\":{},\"profile\":{},\"isolation\":{},\"encrypted\":{},\"dedup_offline\":{},\"block_bytes\":{},\"subcluster_bits\":{},\"segment_max_bytes\":{},\"disk_bytes\":{},\"base_sha256\":{},\"epoch\":{},\"latest_snap_id\":{},\"snapshot_count\":{},\"snapshots\":{},\"segment_count\":{},\"segment_bytes\":{},\"allocated_bytes\":{},\"quarantined_segments\":{},\"manifest_bytes\":{},\"active_leases\":{},\"fd_lru_cap\":{},\"read_coalesce_bytes\":{},\"radix_cache_entries\":{},\"gc_live_ratio_pct\":{},\"gc_geometric_ratio\":{},\"gc_grace_epochs\":{}}}",
+        "{{\"arena_dir\":{},\"arena_uuid\":{},\"format\":\"KIDOCOW3\",\"version\":{},\"profile\":{},\"isolation\":{},\"encrypted\":{},\"dedup_offline\":{},\"block_bytes\":{},\"subcluster_bits\":{},\"segment_max_bytes\":{},\"disk_bytes\":{},\"base_sha256\":{},\"base_sparse_hash\":{},\"epoch\":{},\"latest_snap_id\":{},\"snapshot_count\":{},\"snapshots\":{},\"segment_count\":{},\"segment_bytes\":{},\"allocated_bytes\":{},\"quarantined_segments\":{},\"manifest_bytes\":{},\"active_leases\":{},\"fd_lru_cap\":{},\"read_coalesce_bytes\":{},\"radix_cache_entries\":{},\"gc_live_ratio_pct\":{},\"gc_geometric_ratio\":{},\"gc_grace_epochs\":{}}}",
         json_escape(&info.arena_dir.display().to_string()),
         json_escape(&uuid_string(&info.arena_uuid)),
         info.version,
@@ -635,6 +636,7 @@ fn format_inspect_json(info: &Cow3InspectInfo) -> String {
         info.segment_max_bytes,
         info.disk_bytes,
         json_escape(&sha256_hex(&info.base_sha256)),
+        info.base_sparse_hash,
         info.epoch,
         info.latest_snap_id,
         info.snapshot_count,

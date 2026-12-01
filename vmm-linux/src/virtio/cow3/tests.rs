@@ -1670,3 +1670,122 @@ fn sparse_patch_preserves_arena_tunables_and_enforces_strict_invariants() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cow3_strict_sparse_base_hash_detects_tamper_and_rejects_flag_downgrade() {
+    use crate::cow3::format::{Cow3VolumeHeader, COW3_HDR_BYTES, HDR_FLAG_BASE_SPARSE_HASH};
+    use crate::cow_io::BaseDiskReader;
+    use crate::crypto::crc32c;
+
+    let dir = unique_tmp_dir("strict-sparse-base");
+    let base_path = dir.join("base.img");
+    let total_bytes: u64 = 16 * 1024 * 1024; // 16 MiB sparse base image (4 full 4 MiB groups)
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&base_path)
+            .unwrap();
+        f.set_len(total_bytes).unwrap();
+        f.write_all_at(&[0x3cu8; 8192], 0).unwrap();
+        f.write_all_at(&[0x71u8; 4096], 12 * 1024 * 1024).unwrap();
+    }
+
+    let arena_dir = dir.join("strict-arena");
+    let key = [0x4du8; 32];
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.isolation = IsolationProfile::Strict;
+    cfg.dedup_offline = false;
+    cfg.sync_on_commit = false;
+
+    let expected_sparse_sha = {
+        let a = Cow3Arena::create(&arena_dir, &base_path, cfg, Some(key)).unwrap();
+        assert!(a.header().has_sparse_base_hash());
+        assert_ne!(a.header().flags & HDR_FLAG_BASE_SPARSE_HASH, 0);
+        a.header().base_sha256
+    };
+
+    // Inspect with --verify succeeds and reports base_sparse_hash = true.
+    let key_guard = ZeroizingKey(key);
+    let info = Cow3Arena::inspect(&arena_dir, Some(&base_path), Some(&key_guard)).unwrap();
+    assert!(info.base_sparse_hash);
+    assert_eq!(info.base_sha256, expected_sparse_sha);
+
+    // Reopening strict arena with verified base succeeds.
+    {
+        let _reopened = Cow3Arena::open(&arena_dir, &base_path, None, true, Some(key)).unwrap();
+    }
+
+    // Tamper 1 byte inside a previously-zero sparse hole (group 1, offset 5 MiB + 123).
+    let tampered_hole = dir.join("base-tampered-hole.img");
+    std::fs::copy(&base_path, &tampered_hole).unwrap();
+    {
+        let f = OpenOptions::new().write(true).open(&tampered_hole).unwrap();
+        f.write_all_at(&[0x01u8], 5 * 1024 * 1024 + 123).unwrap();
+    }
+    assert!(Cow3Arena::open(&arena_dir, &tampered_hole, None, true, Some(key)).is_err());
+    assert!(Cow3Arena::inspect(&arena_dir, Some(&tampered_hole), Some(&key_guard)).is_err());
+
+    // Tamper 1 byte inside allocated data (offset 17).
+    let tampered_data = dir.join("base-tampered-data.img");
+    std::fs::copy(&base_path, &tampered_data).unwrap();
+    {
+        let f = OpenOptions::new().write(true).open(&tampered_data).unwrap();
+        f.write_all_at(&[0x3du8], 17).unwrap();
+    }
+    assert!(Cow3Arena::open(&arena_dir, &tampered_data, None, true, Some(key)).is_err());
+
+    // Downgrade attack: clear HDR_FLAG_BASE_SPARSE_HASH and recompute header CRC32C while
+    // keeping the sparse-root digest in base_sha256 -> MUST fail closed because sparse root != flat SHA-256.
+    let hdr_path = arena_dir.join(HEADER_FILE_NAME);
+    let orig_hdr_bytes = std::fs::read(&hdr_path).unwrap();
+    assert_eq!(orig_hdr_bytes.len(), COW3_HDR_BYTES);
+    let mut forged = [0u8; COW3_HDR_BYTES];
+    forged.copy_from_slice(&orig_hdr_bytes);
+    let old_flags = u32::from_le_bytes(forged[20..24].try_into().unwrap());
+    let cleared_flags = old_flags & !HDR_FLAG_BASE_SPARSE_HASH;
+    forged[20..24].copy_from_slice(&cleared_flags.to_le_bytes());
+    let new_crc = crc32c(&forged[0..156]);
+    forged[156..160].copy_from_slice(&new_crc.to_le_bytes());
+    std::fs::write(&hdr_path, forged).unwrap();
+    assert!(Cow3Arena::open(&arena_dir, &base_path, None, true, Some(key)).is_err());
+    assert!(Cow3Arena::inspect(&arena_dir, Some(&base_path), Some(&key_guard)).is_err());
+
+    // Legacy compatibility: a legacy header with HDR_FLAG_BASE_SPARSE_HASH == 0 and the
+    // legacy flat SHA-256 of base.img opens and verifies cleanly, and rejects tampered bases.
+    let mut base_reader = BaseDiskReader::open_lazy(&base_path, IsolationProfile::Strict).unwrap();
+    let flat_sha = base_reader.sha256().unwrap();
+    assert_ne!(flat_sha, expected_sparse_sha);
+    forged[64..96].copy_from_slice(&flat_sha);
+    let legacy_crc = crc32c(&forged[0..156]);
+    forged[156..160].copy_from_slice(&legacy_crc.to_le_bytes());
+    std::fs::write(&hdr_path, forged).unwrap();
+
+    let legacy_info = Cow3Arena::inspect(&arena_dir, Some(&base_path), Some(&key_guard)).unwrap();
+    assert!(!legacy_info.base_sparse_hash);
+    assert_eq!(legacy_info.base_sha256, flat_sha);
+    {
+        let _legacy_open = Cow3Arena::open(&arena_dir, &base_path, None, true, Some(key)).unwrap();
+    }
+    assert!(Cow3Arena::open(&arena_dir, &tampered_hole, None, true, Some(key)).is_err());
+
+    // Zero base_sha256 must be rejected on both construct and decode.
+    assert!(Cow3VolumeHeader::from_config(
+        &Cow3Config::layout_4k(),
+        total_bytes,
+        [1u8; 16],
+        [0u8; 32],
+        [0u8; 32],
+    )
+    .is_err());
+    let mut zero_base_raw = [0u8; COW3_HDR_BYTES];
+    zero_base_raw.copy_from_slice(&orig_hdr_bytes);
+    zero_base_raw[64..96].fill(0);
+    let zb_crc = crc32c(&zero_base_raw[0..156]);
+    zero_base_raw[156..160].copy_from_slice(&zb_crc.to_le_bytes());
+    assert!(Cow3VolumeHeader::decode(&zero_base_raw).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

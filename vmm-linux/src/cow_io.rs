@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crate::crypto::{
     parse_sha256_hex, sha256_hex, zeroize_bytes, Aes256Xts, Sha256, ZeroizingBuf,
@@ -23,6 +24,15 @@ pub const DEFAULT_DISK_QUOTA: u64 = 0; // 0 = unlimited (OSS default)
 pub const DEF_BASE_CACHE_BLKS: usize = 4096; // 16 MiB default per-VM read cache under strict isolation
 pub const MAX_BASE_CACHE_BLKS: usize = 262_144; // 1 GiB anti-OOM ceiling per VM
 const SHA256_IO_CHUNK: usize = 256 * 1024;
+
+pub const SPARSE_ROOT_LEAF_BYTES: usize = 64 * 1024;
+pub const SPARSE_ROOT_GROUP_LEAVES: usize = 64;
+pub const SPARSE_ROOT_GROUP_BYTES: u64 =
+    (SPARSE_ROOT_LEAF_BYTES as u64) * (SPARSE_ROOT_GROUP_LEAVES as u64);
+const SPARSE_ROOT_BATCH_LEAVES: usize = 16; // 1 MiB aligned O_DIRECT I/O batch
+const SPARSE_ROOT_LEAF_DOMAIN: &[u8; 16] = b"KIDOBLK-LEAF0001";
+const SPARSE_ROOT_GROUP_DOMAIN: &[u8; 16] = b"KIDOBLK-GRP00001";
+const SPARSE_ROOT_DOMAIN: &[u8; 16] = b"KIDOBLK-SPARSE01";
 
 pub static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -444,12 +454,19 @@ pub fn advise_dontneed_strict(file: &File) {
     }
 }
 
+struct StrictDontNeedGuard<'a>(&'a File);
+
+impl Drop for StrictDontNeedGuard<'_> {
+    fn drop(&mut self) {
+        advise_dontneed_strict(self.0);
+    }
+}
+
 pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], String> {
     if !use_cache {
         advise_nocache_strict(file);
-        let res = sha256_file(file);
-        advise_dontneed_strict(file);
-        return res;
+        let _guard = StrictDontNeedGuard(file);
+        return sha256_file(file);
     }
     let key = sha256_cache_key(file)?;
     let cache_dir = sha256_cache_dir();
@@ -462,6 +479,461 @@ pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], Stri
     if let Some(ref dir) = cache_dir {
         if sha256_cache_key(file).ok() == Some(key) {
             sha256_cache_write_tag(dir, "v1", key, &digest);
+        }
+    }
+    Ok(digest)
+}
+
+/// Precomputed digest for a full 64 KiB all-zero leaf under `KIDOBLK-SPARSE01`.
+pub fn zero_sparse_leaf_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let zeros = [0u8; COW_BLOCK_SIZE_USIZE];
+        let mut h = Sha256::new();
+        h.update(SPARSE_ROOT_LEAF_DOMAIN);
+        h.update(&(SPARSE_ROOT_LEAF_BYTES as u32).to_le_bytes());
+        for _ in 0..(SPARSE_ROOT_LEAF_BYTES / zeros.len()) {
+            h.update(&zeros);
+        }
+        h.finalize()
+    })
+}
+
+/// Precomputed digest for a full 4 MiB (64 x 64 KiB) all-zero group under `KIDOBLK-SPARSE01`.
+pub fn zero_sparse_group_digest() -> [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        let zleaf = zero_sparse_leaf_digest();
+        let mut h = Sha256::new();
+        h.update(SPARSE_ROOT_GROUP_DOMAIN);
+        h.update(&(SPARSE_ROOT_GROUP_LEAVES as u32).to_le_bytes());
+        for _ in 0..SPARSE_ROOT_GROUP_LEAVES {
+            h.update(&zleaf);
+        }
+        h.finalize()
+    })
+}
+
+#[inline]
+fn hash_sparse_leaf(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(SPARSE_ROOT_LEAF_DOMAIN);
+    h.update(&(data.len() as u32).to_le_bytes());
+    h.update(data);
+    h.finalize()
+}
+
+fn hash_sparse_zero_partial_leaf(len: usize) -> [u8; 32] {
+    debug_assert!(len > 0 && len < SPARSE_ROOT_LEAF_BYTES);
+    let zeros = [0u8; COW_BLOCK_SIZE_USIZE];
+    let mut h = Sha256::new();
+    h.update(SPARSE_ROOT_LEAF_DOMAIN);
+    h.update(&(len as u32).to_le_bytes());
+    let mut remain = len;
+    while remain > 0 {
+        let step = remain.min(zeros.len());
+        h.update(&zeros[..step]);
+        remain -= step;
+    }
+    h.finalize()
+}
+
+fn init_sparse_root_hasher(file_len: u64) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(SPARSE_ROOT_DOMAIN);
+    h.update(&file_len.to_le_bytes());
+    h.update(&(SPARSE_ROOT_LEAF_BYTES as u32).to_le_bytes());
+    h.update(&(SPARSE_ROOT_GROUP_LEAVES as u32).to_le_bytes());
+    h
+}
+
+/// Canonical in-memory reference computation of the 2-level `KIDOBLK-SPARSE01` root digest.
+/// Produces the exact same digest as `sha256_file_sparse_root` regardless of physical file holes.
+pub fn sha256_bytes_sparse_root(data: &[u8]) -> [u8; 32] {
+    let file_len = data.len() as u64;
+    let mut root = init_sparse_root_hasher(file_len);
+    for group_bytes in data.chunks(SPARSE_ROOT_GROUP_BYTES as usize) {
+        let leaf_count = group_bytes.len().div_ceil(SPARSE_ROOT_LEAF_BYTES);
+        let mut gh = Sha256::new();
+        gh.update(SPARSE_ROOT_GROUP_DOMAIN);
+        gh.update(&(leaf_count as u32).to_le_bytes());
+        for leaf in group_bytes.chunks(SPARSE_ROOT_LEAF_BYTES) {
+            let lh = hash_sparse_leaf(leaf);
+            gh.update(&lh);
+        }
+        root.update(&gh.finalize());
+    }
+    root.finalize()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lseek_retry(fd: RawFd, offset: libc::off_t, whence: libc::c_int) -> Result<libc::off_t, i32> {
+    loop {
+        let rc = unsafe { libc::lseek(fd, offset, whence) };
+        if rc >= 0 {
+            return Ok(rc);
+        }
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+        if errno == libc::EINTR {
+            continue;
+        }
+        return Err(errno);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[inline]
+fn is_seek_unsupported_errno(errno: i32) -> bool {
+    errno == libc::EINVAL
+        || errno == libc::EOPNOTSUPP
+        || errno == libc::ENOTSUP
+        || errno == libc::ENOSYS
+        || errno == libc::ENOTTY
+}
+
+struct SparseExtentCursor {
+    fd: RawFd,
+    file_len: u64,
+    seek_supported: bool,
+    saved_offset: Option<libc::off_t>,
+    cur_ext: Option<(u64, u64)>,
+}
+
+impl SparseExtentCursor {
+    fn new(fd: RawFd, file_len: u64, allow_seek: bool) -> Result<Self, String> {
+        let seek_supported = allow_seek && cfg!(any(target_os = "linux", target_os = "macos"));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let saved_offset = if seek_supported {
+            lseek_retry(fd, 0, libc::SEEK_CUR).ok()
+        } else {
+            None
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let saved_offset = None;
+
+        let mut c = Self {
+            fd,
+            file_len,
+            seek_supported,
+            saved_offset,
+            cur_ext: None,
+        };
+        if file_len > 0 {
+            c.cur_ext = c.query_next(0)?;
+        }
+        Ok(c)
+    }
+
+    fn query_next(&mut self, from: u64) -> Result<Option<(u64, u64)>, String> {
+        if from >= self.file_len {
+            return Ok(None);
+        }
+        if !self.seek_supported {
+            return Ok(Some((from, self.file_len)));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let from_off = libc::off_t::try_from(from)
+                .map_err(|_| format!("base disk offset {from} overflows off_t"))?;
+            let data_raw = match lseek_retry(self.fd, from_off, libc::SEEK_DATA) {
+                Ok(v) => v,
+                Err(errno) if errno == libc::ENXIO => return Ok(None),
+                Err(errno) if is_seek_unsupported_errno(errno) => {
+                    self.seek_supported = false;
+                    return Ok(Some((from, self.file_len)));
+                }
+                Err(errno) => {
+                    return Err(format!("lseek(SEEK_DATA) base disk at {from}: errno={errno}"));
+                }
+            };
+            let data_start = (data_raw as u64).max(from);
+            if data_start >= self.file_len {
+                return Ok(None);
+            }
+            let data_off = libc::off_t::try_from(data_start)
+                .map_err(|_| format!("base disk offset {data_start} overflows off_t"))?;
+            let hole_raw = match lseek_retry(self.fd, data_off, libc::SEEK_HOLE) {
+                Ok(v) => v,
+                Err(errno) if errno == libc::ENXIO => {
+                    return Ok(Some((data_start, self.file_len)));
+                }
+                Err(errno) if is_seek_unsupported_errno(errno) => {
+                    self.seek_supported = false;
+                    return Ok(Some((data_start, self.file_len)));
+                }
+                Err(errno) => {
+                    return Err(format!(
+                        "lseek(SEEK_HOLE) base disk at {data_start}: errno={errno}"
+                    ));
+                }
+            };
+            let data_end = (hole_raw as u64).min(self.file_len);
+            if data_end <= data_start {
+                self.seek_supported = false;
+                return Ok(Some((data_start, self.file_len)));
+            }
+            Ok(Some((data_start, data_end)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Ok(Some((from, self.file_len)))
+        }
+    }
+
+    /// Advances the cursor to the first data extent `[s, e)` with `e > pos`, or `None`
+    /// if `[pos .. file_len)` consists exclusively of sparse zero holes.
+    fn advance_to(&mut self, pos: u64) -> Result<Option<(u64, u64)>, String> {
+        while let Some((s, e)) = self.cur_ext {
+            if e > pos {
+                return Ok(Some((s, e)));
+            }
+            self.cur_ext = self.query_next(e.max(pos))?;
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for SparseExtentCursor {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(off) = self.saved_offset {
+            let _ = lseek_retry(self.fd, off, libc::SEEK_SET);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = self.saved_offset;
+    }
+}
+
+/// Reads `want` bytes starting at 4 KiB-aligned `offset` into 4 KiB-aligned `buf` using
+/// 4 KiB-aligned `O_DIRECT`-compatible `pread` requests. Fails closed on EOF before `want`.
+fn read_aligned_exact(file: &File, offset: u64, buf: &mut [u8], want: usize) -> Result<(), String> {
+    debug_assert_eq!(offset % COW_BLOCK_SIZE, 0);
+    debug_assert_eq!(buf.len() % COW_BLOCK_SIZE_USIZE, 0);
+    debug_assert!(want <= buf.len());
+
+    let mut done = 0usize;
+    let mut bounce: Option<Box<AlignedBlock>> = None;
+    while done < want {
+        let remain = want - done;
+        if done.is_multiple_of(COW_BLOCK_SIZE_USIZE) {
+            let req_len = remain.div_ceil(COW_BLOCK_SIZE_USIZE) * COW_BLOCK_SIZE_USIZE;
+            let req_len = req_len.min(buf.len() - done);
+            match file.read_at(&mut buf[done..done + req_len], offset + done as u64) {
+                Ok(0) => {
+                    return Err(format!(
+                        "unexpected EOF hashing base disk at offset {}",
+                        offset + done as u64
+                    ));
+                }
+                Ok(n) => {
+                    done += n.min(remain);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "hash base disk at offset {}: {e}",
+                        offset + done as u64
+                    ));
+                }
+            }
+        } else {
+            // Preserve 4 KiB alignment for O_DIRECT even after a hypothetical unaligned short read.
+            let abs_off = offset + done as u64;
+            let aligned_off = abs_off & !(COW_BLOCK_SIZE - 1);
+            let in_blk = (abs_off - aligned_off) as usize;
+            let blk = bounce.get_or_insert_with(AlignedBlock::new_zeroed);
+            match file.read_at(&mut blk.0, aligned_off) {
+                Ok(0) => {
+                    return Err(format!("unexpected EOF hashing base disk at offset {abs_off}"));
+                }
+                Ok(n) => {
+                    if n <= in_blk {
+                        return Err(format!("unexpected EOF hashing base disk at offset {abs_off}"));
+                    }
+                    let take = (n - in_blk).min(remain);
+                    buf[done..done + take].copy_from_slice(&blk.0[in_blk..in_blk + take]);
+                    done += take;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("hash base disk at offset {abs_off}: {e}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sha256_file_sparse_root_inner(
+    file: &File,
+    expected_len: u64,
+    allow_seek: bool,
+) -> Result<[u8; 32], String> {
+    if expected_len > i64::MAX as u64 {
+        return Err(format!("base disk length {expected_len} exceeds off_t limit"));
+    }
+    let before_key = sha256_cache_key(file)?;
+    if before_key.size != expected_len {
+        return Err(format!(
+            "base disk length changed during integrity check (expected {expected_len}, got {})",
+            before_key.size
+        ));
+    }
+    let mut root = init_sparse_root_hasher(expected_len);
+    if expected_len == 0 {
+        if sha256_cache_key(file)? != before_key {
+            return Err("base disk was modified concurrently during integrity verification".to_string());
+        }
+        return Ok(root.finalize());
+    }
+
+    let zleaf = zero_sparse_leaf_digest();
+    let zgroup = zero_sparse_group_digest();
+    let leaf_bytes_u64 = SPARSE_ROOT_LEAF_BYTES as u64;
+    let total_leaves = expected_len.div_ceil(leaf_bytes_u64);
+    let total_groups = total_leaves.div_ceil(SPARSE_ROOT_GROUP_LEAVES as u64);
+
+    let batch_pages = (SPARSE_ROOT_BATCH_LEAVES * SPARSE_ROOT_LEAF_BYTES) / COW_BLOCK_SIZE_USIZE;
+    let mut pages = vec![AlignedBlock([0u8; COW_BLOCK_SIZE_USIZE]); batch_pages];
+    let io_buf_len = batch_pages * COW_BLOCK_SIZE_USIZE;
+    let mut cursor = SparseExtentCursor::new(file.as_raw_fd(), expected_len, allow_seek)?;
+
+    let mut g = 0u64;
+    while g < total_groups {
+        let group_byte_start = g * SPARSE_ROOT_GROUP_BYTES;
+        let group_byte_end = (group_byte_start + SPARSE_ROOT_GROUP_BYTES).min(expected_len);
+        let group_leaf_start = g * (SPARSE_ROOT_GROUP_LEAVES as u64);
+        let group_leaf_count = (total_leaves - group_leaf_start).min(SPARSE_ROOT_GROUP_LEAVES as u64) as usize;
+
+        let ext = cursor.advance_to(group_byte_start)?;
+        let group_is_hole = match ext {
+            None => true,
+            Some((s, _)) => s >= group_byte_end,
+        };
+        if group_is_hole {
+            let hole_until = match ext {
+                Some((s, _)) => s,
+                None => expected_len,
+            };
+            let full_groups_end = (hole_until / SPARSE_ROOT_GROUP_BYTES).min(total_groups);
+            if g < full_groups_end {
+                while g < full_groups_end {
+                    root.update(&zgroup);
+                    g += 1;
+                }
+                continue;
+            }
+            // Final partial group consists exclusively of holes.
+            let mut gh = Sha256::new();
+            gh.update(SPARSE_ROOT_GROUP_DOMAIN);
+            gh.update(&(group_leaf_count as u32).to_le_bytes());
+            for li in 0..group_leaf_count {
+                let lstart = group_byte_start + (li as u64) * leaf_bytes_u64;
+                let llen = (expected_len - lstart).min(leaf_bytes_u64) as usize;
+                if llen == SPARSE_ROOT_LEAF_BYTES {
+                    gh.update(&zleaf);
+                } else {
+                    gh.update(&hash_sparse_zero_partial_leaf(llen));
+                }
+            }
+            root.update(&gh.finalize());
+            g += 1;
+            continue;
+        }
+
+        let mut gh = Sha256::new();
+        gh.update(SPARSE_ROOT_GROUP_DOMAIN);
+        gh.update(&(group_leaf_count as u32).to_le_bytes());
+
+        let mut li = 0usize;
+        while li < group_leaf_count {
+            let leaf_byte_start = group_byte_start + (li as u64) * leaf_bytes_u64;
+            let leaf_byte_end = (leaf_byte_start + leaf_bytes_u64).min(expected_len);
+            let leaf_ext = cursor.advance_to(leaf_byte_start)?;
+            match leaf_ext {
+                None => {
+                    let llen = (leaf_byte_end - leaf_byte_start) as usize;
+                    if llen == SPARSE_ROOT_LEAF_BYTES {
+                        gh.update(&zleaf);
+                    } else {
+                        gh.update(&hash_sparse_zero_partial_leaf(llen));
+                    }
+                    li += 1;
+                }
+                Some((s, _)) if s >= leaf_byte_end => {
+                    let llen = (leaf_byte_end - leaf_byte_start) as usize;
+                    if llen == SPARSE_ROOT_LEAF_BYTES {
+                        gh.update(&zleaf);
+                    } else {
+                        gh.update(&hash_sparse_zero_partial_leaf(llen));
+                    }
+                    li += 1;
+                }
+                Some((_, e)) => {
+                    let covered_end = e.min(group_byte_end);
+                    let max_batch = SPARSE_ROOT_BATCH_LEAVES.min(group_leaf_count - li);
+                    let batch_leaves = ((covered_end - leaf_byte_start).div_ceil(leaf_bytes_u64) as usize)
+                        .clamp(1, max_batch);
+                    let batch_end = (leaf_byte_start + (batch_leaves as u64) * leaf_bytes_u64)
+                        .min(expected_len);
+                    let batch_bytes = (batch_end - leaf_byte_start) as usize;
+                    let io_buf: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), io_buf_len)
+                    };
+                    read_aligned_exact(file, leaf_byte_start, io_buf, batch_bytes)?;
+                    for k in 0..batch_leaves {
+                        let off = k * SPARSE_ROOT_LEAF_BYTES;
+                        let end = (off + SPARSE_ROOT_LEAF_BYTES).min(batch_bytes);
+                        let lh = hash_sparse_leaf(&io_buf[off..end]);
+                        gh.update(&lh);
+                    }
+                    li += batch_leaves;
+                }
+            }
+        }
+        root.update(&gh.finalize());
+        g += 1;
+    }
+
+    let digest = root.finalize();
+    if sha256_cache_key(file)? != before_key {
+        return Err("base disk was modified concurrently during integrity verification".to_string());
+    }
+    Ok(digest)
+}
+
+/// Computes the canonical 2-level `KIDOBLK-SPARSE01` root digest over `file` (`expected_len` bytes),
+/// using `SEEK_DATA`/`SEEK_HOLE` to skip full zero chunks with precomputed SHA-256 constants while
+/// reading allocated extents via 4 KiB-aligned `O_DIRECT`-compatible `pread` batches.
+pub fn sha256_file_sparse_root(file: &File, expected_len: u64) -> Result<[u8; 32], String> {
+    sha256_file_sparse_root_inner(file, expected_len, true)
+}
+
+pub fn sha256_file_sparse_root_cached(
+    file: &File,
+    expected_len: u64,
+    use_cache: bool,
+) -> Result<[u8; 32], String> {
+    if !use_cache {
+        advise_nocache_strict(file);
+        let _guard = StrictDontNeedGuard(file);
+        return sha256_file_sparse_root(file, expected_len);
+    }
+    let key = sha256_cache_key(file)?;
+    if key.size != expected_len {
+        return Err(format!(
+            "base disk length changed during integrity check (expected {expected_len}, got {})",
+            key.size
+        ));
+    }
+    let cache_dir = sha256_cache_dir();
+    if let Some(ref dir) = cache_dir {
+        if let Some(hit) = sha256_cache_read_tag(dir, "v3", key) {
+            return Ok(hit);
+        }
+    }
+    let digest = sha256_file_sparse_root(file, expected_len)?;
+    if let Some(ref dir) = cache_dir {
+        if sha256_cache_key(file).ok() == Some(key) {
+            sha256_cache_write_tag(dir, "v3", key, &digest);
         }
     }
     Ok(digest)
@@ -853,7 +1325,9 @@ impl Drop for AlignedBlock {
 pub struct BaseDiskReader {
     file: File,
     len: u64,
+    open_key: Sha256CacheKey,
     sha256: Option<[u8; 32]>,
+    sparse_sha256: Option<[u8; 32]>,
     isolation: IsolationProfile,
     base_cache_blocks: usize,
     cache: HashMap<u64, Box<[u8; COW_BLOCK_SIZE_USIZE]>>,
@@ -872,10 +1346,19 @@ impl BaseDiskReader {
         if len < SECTOR_SIZE {
             return Err(format!("disk base '{}' too small ({len} bytes)", path.display()));
         }
+        let open_key = sha256_cache_key(&file)?;
+        if open_key.size != len {
+            return Err(format!(
+                "disk base '{}' was modified while opening",
+                path.display()
+            ));
+        }
         let mut reader = Self {
             file,
             len,
+            open_key,
             sha256: None,
+            sparse_sha256: None,
             isolation,
             base_cache_blocks: default_base_cache_blocks(),
             cache: HashMap::new(),
@@ -912,6 +1395,10 @@ impl BaseDiskReader {
         self.sha256
     }
 
+    pub fn cached_sparse_sha256(&self) -> Option<[u8; 32]> {
+        self.sparse_sha256
+    }
+
     pub fn base_cache_blocks(&self) -> usize {
         self.base_cache_blocks
     }
@@ -941,18 +1428,42 @@ impl BaseDiskReader {
         if let Some(cached) = self.sha256 {
             return Ok(cached);
         }
+        if sha256_cache_key(&self.file)? != self.open_key {
+            return Err("base disk was modified after open".to_string());
+        }
         let use_cache = self.isolation != IsolationProfile::Strict;
         let digest = if self.isolation == IsolationProfile::Strict {
             // Hash the already-opened FD directly with 4 KiB-aligned reads (zero path-reopen TOCTOU
             // and full O_DIRECT compatibility on Linux + F_NOCACHE on macOS).
             advise_nocache_strict(&self.file);
-            let res = sha256_file_aligned_direct(&self.file, self.len);
-            advise_dontneed_strict(&self.file);
-            res?
+            let _guard = StrictDontNeedGuard(&self.file);
+            sha256_file_aligned_direct(&self.file, self.len)?
         } else {
             sha256_file_cached(&self.file, use_cache)?
         };
+        if sha256_cache_key(&self.file)? != self.open_key {
+            return Err("base disk was modified after open".to_string());
+        }
         self.sha256 = Some(digest);
+        Ok(digest)
+    }
+
+    /// Computes the canonical `KIDOBLK-SPARSE01` chunked Merkle root digest of the pinned base FD.
+    /// Under `--isolation=strict`, bypasses all host digest caches, reads allocated extents via
+    /// `O_DIRECT`/`F_NOCACHE`, and re-verifies `fstat` invariance before and after hashing.
+    pub fn sparse_sha256(&mut self) -> Result<[u8; 32], String> {
+        if let Some(cached) = self.sparse_sha256 {
+            return Ok(cached);
+        }
+        if sha256_cache_key(&self.file)? != self.open_key {
+            return Err("base disk was modified after open".to_string());
+        }
+        let use_cache = self.isolation != IsolationProfile::Strict;
+        let digest = sha256_file_sparse_root_cached(&self.file, self.len, use_cache)?;
+        if sha256_cache_key(&self.file)? != self.open_key {
+            return Err("base disk was modified after open".to_string());
+        }
+        self.sparse_sha256 = Some(digest);
         Ok(digest)
     }
 
@@ -1051,33 +1562,61 @@ impl BaseDiskReader {
 }
 
 fn sha256_file_aligned_direct(file: &File, file_len: u64) -> Result<[u8; 32], String> {
+    if file_len > i64::MAX as u64 {
+        return Err(format!("base disk length {file_len} exceeds off_t limit"));
+    }
+    let before_key = sha256_cache_key(file)?;
+    if before_key.size != file_len {
+        return Err(format!(
+            "base disk length changed during integrity check (expected {file_len}, got {})",
+            before_key.size
+        ));
+    }
     if file_len == 0 {
+        if sha256_cache_key(file)? != before_key {
+            return Err("base disk was modified concurrently during integrity verification".to_string());
+        }
         return Ok(Sha256::new().finalize());
     }
     let mut h = Sha256::new();
     let num_pages = SHA256_IO_CHUNK / COW_BLOCK_SIZE_USIZE;
     let mut pages = vec![AlignedBlock([0u8; COW_BLOCK_SIZE_USIZE]); num_pages];
-    let buf: &mut [u8] = unsafe {
-        std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), SHA256_IO_CHUNK)
-    };
+    let zeros = vec![0u8; SHA256_IO_CHUNK];
+    let mut cursor = SparseExtentCursor::new(file.as_raw_fd(), file_len, true)?;
+
     let mut off = 0u64;
     while off < file_len {
-        let remain = (file_len - off) as usize;
-        let req_len = remain.min(buf.len()).div_ceil(COW_BLOCK_SIZE_USIZE) * COW_BLOCK_SIZE_USIZE;
-        match file.read_at(&mut buf[..req_len], off) {
-            Ok(0) => {
-                return Err(format!("unexpected EOF hashing base disk at offset {off}"));
-            }
-            Ok(n) => {
-                let take = n.min(remain);
-                h.update(&buf[..take]);
-                off += take as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("hash base disk at offset {off}: {e}")),
+        let Some((ext_start, ext_end)) = cursor.advance_to(off)? else {
+            sha256_feed_zeros(&mut h, file_len - off, &zeros);
+            break;
+        };
+        // Align data reads outward to 4 KiB boundaries for O_DIRECT while never skipping data.
+        let aligned_start = (ext_start & !(COW_BLOCK_SIZE - 1)).max(off);
+        if aligned_start > off {
+            sha256_feed_zeros(&mut h, aligned_start - off, &zeros);
+            off = aligned_start;
+        }
+        let aligned_end = ext_end
+            .saturating_add(COW_BLOCK_SIZE - 1)
+            .checked_div(COW_BLOCK_SIZE)
+            .map(|b| b.saturating_mul(COW_BLOCK_SIZE))
+            .unwrap_or(file_len)
+            .min(file_len);
+        while off < aligned_end {
+            let want = (aligned_end - off).min(SHA256_IO_CHUNK as u64) as usize;
+            let buf: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), SHA256_IO_CHUNK)
+            };
+            read_aligned_exact(file, off, buf, want)?;
+            h.update(&buf[..want]);
+            off += want as u64;
         }
     }
-    Ok(h.finalize())
+    let digest = h.finalize();
+    if sha256_cache_key(file)? != before_key {
+        return Err("base disk was modified concurrently during integrity verification".to_string());
+    }
+    Ok(digest)
 }
 
 impl Drop for BaseDiskReader {
@@ -1202,4 +1741,283 @@ pub fn open_unlinked_spill_file(dir: &Path) -> Result<File, CowError> {
         }
     }
     Err(CowError::Io(libc::EIO))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn test_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cowio-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sparse_root_digest_matches_reference_across_boundary_sizes() {
+        let dir = test_tmp_dir("sparse-bounds");
+        let sizes: &[usize] = &[
+            0,
+            1,
+            512,
+            4095,
+            4096,
+            4097,
+            SPARSE_ROOT_LEAF_BYTES - 1,
+            SPARSE_ROOT_LEAF_BYTES,
+            SPARSE_ROOT_LEAF_BYTES + 1,
+            SPARSE_ROOT_LEAF_BYTES * 2 + 513,
+            (SPARSE_ROOT_GROUP_BYTES as usize) - 1,
+            SPARSE_ROOT_GROUP_BYTES as usize,
+            (SPARSE_ROOT_GROUP_BYTES as usize) + 1,
+            (SPARSE_ROOT_GROUP_BYTES as usize) + SPARSE_ROOT_LEAF_BYTES * 3 + 512,
+            (SPARSE_ROOT_GROUP_BYTES as usize) * 2 + 4096,
+        ];
+        for &sz in sizes {
+            let mut data = vec![0u8; sz];
+            // Populate deterministic non-zero ranges while leaving zero regions across leaf/group edges.
+            for (i, b) in data.iter_mut().enumerate() {
+                if i < 5000
+                    || (i >= SPARSE_ROOT_LEAF_BYTES.saturating_sub(17)
+                        && i < SPARSE_ROOT_LEAF_BYTES + 33)
+                    || (i >= (SPARSE_ROOT_GROUP_BYTES as usize).saturating_sub(11)
+                        && i < (SPARSE_ROOT_GROUP_BYTES as usize) + 29)
+                    || i + 64 >= sz
+                {
+                    *b = ((i.wrapping_mul(131) ^ (sz >> 3)) & 0xff) as u8;
+                    if *b == 0 {
+                        *b = 0xa5;
+                    }
+                }
+            }
+            let expected = sha256_bytes_sparse_root(&data);
+
+            // 1. Dense file (all bytes written).
+            let dense_path = dir.join(format!("dense-{sz}.img"));
+            std::fs::write(&dense_path, &data).unwrap();
+            let dense_f = File::open(&dense_path).unwrap();
+            let got_dense = sha256_file_sparse_root(&dense_f, sz as u64).unwrap();
+            assert_eq!(got_dense, expected, "dense mismatch for size {sz}");
+
+            // 2. Forced non-SEEK_DATA fallback path must match identically.
+            let got_noseek = sha256_file_sparse_root_inner(&dense_f, sz as u64, false).unwrap();
+            assert_eq!(got_noseek, expected, "no-seek mismatch for size {sz}");
+
+            // 3. Sparse file containing only non-zero 4 KiB slices (true filesystem holes elsewhere).
+            let sparse_path = dir.join(format!("sparse-{sz}.img"));
+            let sparse_f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&sparse_path)
+                .unwrap();
+            sparse_f.set_len(sz as u64).unwrap();
+            let mut off = 0usize;
+            while off < sz {
+                let end = (off + COW_BLOCK_SIZE_USIZE).min(sz);
+                if data[off..end].iter().any(|&b| b != 0) {
+                    write_all_at_retry(&sparse_f, &data[off..end], off as u64).unwrap();
+                }
+                off = end;
+            }
+            let got_sparse = sha256_file_sparse_root(&sparse_f, sz as u64).unwrap();
+            assert_eq!(got_sparse, expected, "sparse mismatch for size {sz}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_root_digest_handles_all_zero_holes_and_partial_chunk_extents() {
+        let dir = test_tmp_dir("sparse-holes");
+
+        // Pure-hole files at full group, partial group, and unaligned tail boundaries.
+        for &sz in &[
+            SPARSE_ROOT_LEAF_BYTES as u64,
+            SPARSE_ROOT_GROUP_BYTES,
+            SPARSE_ROOT_GROUP_BYTES + 512,
+            SPARSE_ROOT_GROUP_BYTES + (SPARSE_ROOT_LEAF_BYTES as u64) * 3 + 777,
+            SPARSE_ROOT_GROUP_BYTES * 3,
+        ] {
+            let p = dir.join(format!("holes-{sz}.img"));
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&p)
+                .unwrap();
+            f.set_len(sz).unwrap();
+            let expected = sha256_bytes_sparse_root(&vec![0u8; sz as usize]);
+            let got_seek = sha256_file_sparse_root(&f, sz).unwrap();
+            let got_noseek = sha256_file_sparse_root_inner(&f, sz, false).unwrap();
+            assert_eq!(got_seek, expected, "all-hole seek mismatch at {sz}");
+            assert_eq!(got_noseek, expected, "all-hole noseek mismatch at {sz}");
+        }
+
+        // Partial-chunk holes: two tiny non-adjacent extents inside the same 64 KiB leaf,
+        // plus one extent straddling a leaf boundary and one straddling a 4 MiB group boundary.
+        let total = (SPARSE_ROOT_GROUP_BYTES as usize) * 2 + 128 * 1024 + 512;
+        let mut mem = vec![0u8; total];
+        let p = dir.join("partial-extents.img");
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)
+            .unwrap();
+        f.set_len(total as u64).unwrap();
+
+        let patches: &[(usize, &[u8])] = &[
+            (4096, &[0x11; 4096]),
+            (32768, &[0x22; 4096]),
+            (SPARSE_ROOT_LEAF_BYTES - 2048, &[0x33; 4096]),
+            ((SPARSE_ROOT_GROUP_BYTES as usize) - 4096, &[0x44; 8192]),
+            (total - 512, &[0x55; 512]),
+        ];
+        for &(off, bytes) in patches {
+            mem[off..off + bytes.len()].copy_from_slice(bytes);
+            write_all_at_retry(&f, bytes, off as u64).unwrap();
+        }
+        let expected = sha256_bytes_sparse_root(&mem);
+        let got_seek = sha256_file_sparse_root(&f, total as u64).unwrap();
+        let got_noseek = sha256_file_sparse_root_inner(&f, total as u64, false).unwrap();
+        assert_eq!(got_seek, expected);
+        assert_eq!(got_noseek, expected);
+
+        // Domain separation: sparse-root digest must differ from flat SHA-256.
+        let flat = sha256_file(&f).unwrap();
+        assert_ne!(got_seek, flat);
+
+        // Tamper sensitivity: flipping 1 bit in allocated data, flipping 1 bit inside a hole,
+        // truncating 1 byte, or extending 1 zero byte must each change the digest.
+        let mut mem_data_flip = mem.clone();
+        mem_data_flip[4096] ^= 0x01;
+        assert_ne!(sha256_bytes_sparse_root(&mem_data_flip), expected);
+
+        let mut mem_hole_flip = mem.clone();
+        mem_hole_flip[SPARSE_ROOT_GROUP_BYTES as usize + 512 * 1024] ^= 0x80;
+        assert_ne!(sha256_bytes_sparse_root(&mem_hole_flip), expected);
+
+        assert_ne!(sha256_bytes_sparse_root(&mem[..total - 1]), expected);
+
+        let mut mem_extended = mem;
+        mem_extended.push(0);
+        assert_ne!(sha256_bytes_sparse_root(&mem_extended), expected);
+
+        // Length mismatch must fail closed.
+        assert!(sha256_file_sparse_root(&f, total as u64 - 1).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_root_digest_strict_2gib_fast_tamper_proof_and_zero_cache_io() {
+        let dir = test_tmp_dir("strict-2gib");
+        let base_path = dir.join("base.img");
+        let total_len: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB sparse ext4-shaped image
+
+        {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&base_path)
+                .unwrap();
+            f.set_len(total_len).unwrap();
+            // Simulate ~12 MiB rootfs at offset 0 + 15 backup superblock extents every 128 MiB.
+            let chunk = vec![0x6bu8; 1024 * 1024];
+            for mb in 0..12u64 {
+                write_all_at_retry(&f, &chunk, mb * 1024 * 1024).unwrap();
+            }
+            let sb = [0x9du8; 16 * 1024];
+            for grp in 1..16u64 {
+                write_all_at_retry(&f, &sb, grp * 128 * 1024 * 1024).unwrap();
+            }
+        }
+
+        // Strict BaseDiskReader::sparse_sha256 opens with O_DIRECT/F_NOCACHE and bypasses host cache.
+        let t0 = Instant::now();
+        let mut reader = BaseDiskReader::open_lazy(&base_path, IsolationProfile::Strict).unwrap();
+        let d1 = reader.sparse_sha256().unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(reader.cached_sparse_sha256(), Some(d1));
+        assert!(reader.cached_sha256().is_none());
+        assert!(
+            elapsed_ms < 500.0,
+            "2 GiB sparse strict verification took {elapsed_ms:.1} ms (expected well under 500 ms)"
+        );
+
+        // Verify v3 cache tag is isolated from v1 and never written when use_cache == false.
+        let key = sha256_cache_key(reader.file()).unwrap();
+        let fake_cache_dir = dir.join("cache");
+        sha256_cache_write_tag(&fake_cache_dir, "v1", key, &[0x11u8; 32]);
+        assert_eq!(sha256_cache_read_tag(&fake_cache_dir, "v3", key), None);
+        drop(reader);
+
+        // Flip 1 single byte deep inside a sparse hole (offset 1.5 GiB + 12345) -> digest MUST change.
+        {
+            let f = OpenOptions::new().write(true).open(&base_path).unwrap();
+            write_all_at_retry(&f, &[0x01u8], 1536 * 1024 * 1024 + 12345).unwrap();
+        }
+        let mut reader2 = BaseDiskReader::open_lazy(&base_path, IsolationProfile::Strict).unwrap();
+        let d2 = reader2.sparse_sha256().unwrap();
+        assert_ne!(d1, d2, "1-byte tamper inside sparse zero hole must change digest");
+
+        // Also confirm zero-leaf and zero-group precomputed digests are non-zero and distinct.
+        let zl = zero_sparse_leaf_digest();
+        let zg = zero_sparse_group_digest();
+        assert_ne!(zl, [0u8; 32]);
+        assert_ne!(zg, [0u8; 32]);
+        assert_ne!(zl, zg);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aligned_direct_flat_sha256_matches_standard_across_sparse_extents() {
+        let dir = test_tmp_dir("flat-direct");
+        let p = dir.join("sparse-flat.img");
+        let total = 6 * 1024 * 1024 + 512;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&p)
+            .unwrap();
+        f.set_len(total as u64).unwrap();
+        write_all_at_retry(&f, &[0x2au8; 8192], 0).unwrap();
+        write_all_at_retry(&f, &[0x7bu8; 4096], 2 * 1024 * 1024 + 4096).unwrap();
+        write_all_at_retry(&f, &[0xe3u8; 512], (total - 512) as u64).unwrap();
+
+        let std_digest = sha256_file(&f).unwrap();
+        let mut strict_reader = BaseDiskReader::open(&p, IsolationProfile::Strict).unwrap();
+        let strict_digest = strict_reader.sha256().unwrap();
+        assert_eq!(strict_digest, std_digest);
+
+        // Verify SparseExtentCursor restores the caller's SEEK_CUR offset across both hash paths.
+        let cursor_pos: u64 = 12345;
+        let rc = unsafe { libc::lseek(f.as_raw_fd(), cursor_pos as libc::off_t, libc::SEEK_SET) };
+        assert_eq!(rc, cursor_pos as libc::off_t);
+        let _ = sha256_file_sparse_root(&f, total as u64).unwrap();
+        let after_sparse = unsafe { libc::lseek(f.as_raw_fd(), 0, libc::SEEK_CUR) };
+        assert_eq!(after_sparse, cursor_pos as libc::off_t);
+        let _ = sha256_file_aligned_direct(&f, total as u64).unwrap();
+        let after_flat = unsafe { libc::lseek(f.as_raw_fd(), 0, libc::SEEK_CUR) };
+        assert_eq!(after_flat, cursor_pos as libc::off_t);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

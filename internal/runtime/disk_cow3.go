@@ -58,6 +58,7 @@ type Cow3InitResult struct {
 	SegmentMaxBytes uint64 `json:"segment_max_bytes"`
 	DiskBytes       uint64 `json:"disk_bytes"`
 	BaseSHA256      string `json:"base_sha256"`
+	BaseSparseHash  bool   `json:"base_sparse_hash"`
 }
 
 // Cow3BranchResult is the JSON payload returned by `kido-vmm cow3 branch --json`.
@@ -99,6 +100,7 @@ type Cow3InspectResult struct {
 	SegmentMaxBytes     uint64            `json:"segment_max_bytes"`
 	DiskBytes           uint64            `json:"disk_bytes"`
 	BaseSHA256          string            `json:"base_sha256"`
+	BaseSparseHash      bool              `json:"base_sparse_hash"`
 	Epoch               uint64            `json:"epoch"`
 	LatestSnapID        uint64            `json:"latest_snap_id"`
 	SnapshotCount       int               `json:"snapshot_count"`

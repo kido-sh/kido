@@ -88,6 +88,7 @@ pub struct Cow3InspectInfo {
     pub segment_max_bytes: u64,
     pub disk_bytes: u64,
     pub base_sha256: [u8; 32],
+    pub base_sparse_hash: bool,
     pub epoch: u64,
     pub latest_snap_id: u64,
     pub snapshot_count: usize,
@@ -640,7 +641,7 @@ impl Cow3Arena {
         if disk_bytes == 0 {
             return Err(format!("base disk '{}' too small", base_path.display()));
         }
-        let base_sha256 = base.sha256()?;
+        let base_sha256 = base.sparse_sha256()?;
 
         DirBuilder::new()
             .recursive(true)
@@ -957,9 +958,20 @@ impl Cow3Arena {
             }
         }
         if let Some(bp) = verify_base {
-            let mut base = BaseDiskReader::open(bp, hdr.isolation)?;
-            let base_sha = base.sha256()?;
-            if base_sha != hdr.base_sha256 {
+            let mut base = BaseDiskReader::open_lazy(bp, hdr.isolation)?;
+            if base.len() < hdr.disk_bytes {
+                return Err(format!(
+                    "base disk ({} B) smaller than KIDOCOW3 volume ({} B)",
+                    base.len(),
+                    hdr.disk_bytes
+                ));
+            }
+            let base_sha = if hdr.has_sparse_base_hash() {
+                base.sparse_sha256()?
+            } else {
+                base.sha256()?
+            };
+            if !constant_time_eq32(&base_sha, &hdr.base_sha256) {
                 return Err("KIDOCOW3 base disk SHA-256 does not match volume header".to_string());
             }
         }
@@ -1047,6 +1059,7 @@ impl Cow3Arena {
             segment_max_bytes: hdr.segment_max_bytes,
             disk_bytes: hdr.disk_bytes,
             base_sha256: hdr.base_sha256,
+            base_sparse_hash: hdr.has_sparse_base_hash(),
             epoch: manifest.state.epoch,
             latest_snap_id: manifest.state.latest_snap_id,
             snapshot_count: snapshots.len(),
@@ -1203,17 +1216,21 @@ impl Cow3Arena {
         };
 
         let base = if let Some(bp) = base_path {
-            let mut b = BaseDiskReader::open(bp, cfg.isolation)?;
-            let base_sha = b.sha256()?;
-            if base_sha != hdr.base_sha256 {
-                return Err("KIDOCOW3 base disk SHA-256 does not match volume header".to_string());
-            }
+            let mut b = BaseDiskReader::open_lazy(bp, cfg.isolation)?;
             if b.len() < hdr.disk_bytes {
                 return Err(format!(
                     "base disk ({} B) smaller than KIDOCOW3 volume ({} B)",
                     b.len(),
                     hdr.disk_bytes
                 ));
+            }
+            let base_sha = if hdr.has_sparse_base_hash() {
+                b.sparse_sha256()?
+            } else {
+                b.sha256()?
+            };
+            if !constant_time_eq32(&base_sha, &hdr.base_sha256) {
+                return Err("KIDOCOW3 base disk SHA-256 does not match volume header".to_string());
             }
             Some(b)
         } else {

@@ -34,7 +34,8 @@ pub const MAX_SEG_ID: u32 = (1u32 << 27) - 1;
 
 pub const HDR_FLAG_DEDUP: u32 = 1 << 0;
 pub const HDR_FLAG_ENC: u32 = 1 << 1;
-const HDR_FLAGS_MASK: u32 = HDR_FLAG_DEDUP | HDR_FLAG_ENC;
+pub const HDR_FLAG_BASE_SPARSE_HASH: u32 = 1 << 2;
+const HDR_FLAGS_MASK: u32 = HDR_FLAG_DEDUP | HDR_FLAG_ENC | HDR_FLAG_BASE_SPARSE_HASH;
 
 const KEYCHK_DOMAIN: &[u8; 16] = b"KIDOCOW3-KEYCHK1";
 
@@ -134,7 +135,10 @@ impl Cow3VolumeHeader {
         {
             return Err(format!("invalid KIDOCOW3 disk_bytes {disk_bytes}"));
         }
-        let mut flags = 0u32;
+        if base_sha256 == [0u8; 32] {
+            return Err("KIDOCOW3 volume header requires non-zero base_sha256".to_string());
+        }
+        let mut flags = HDR_FLAG_BASE_SPARSE_HASH;
         if cfg.dedup_offline && cfg.isolation == IsolationProfile::Standard {
             flags |= HDR_FLAG_DEDUP;
         }
@@ -159,6 +163,10 @@ impl Cow3VolumeHeader {
             read_coalesce_bytes: cfg.read_coalesce_bytes as u32,
             radix_cache_entries: cfg.radix_cache_entries as u32,
         })
+    }
+
+    pub fn has_sparse_base_hash(&self) -> bool {
+        (self.flags & HDR_FLAG_BASE_SPARSE_HASH) != 0
     }
 
     pub fn to_config(&self) -> Result<Cow3Config, String> {
@@ -268,6 +276,9 @@ impl Cow3VolumeHeader {
         }
         let mut base_sha256 = [0u8; 32];
         base_sha256.copy_from_slice(&raw[64..96]);
+        if base_sha256 == [0u8; 32] {
+            return Err("KIDOCOW3 volume header has zero base_sha256".to_string());
+        }
         let mut key_check = [0u8; 32];
         key_check.copy_from_slice(&raw[96..128]);
         if isolation == IsolationProfile::Strict && key_check == [0u8; 32] {
