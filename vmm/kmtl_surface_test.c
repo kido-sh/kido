@@ -32,9 +32,10 @@ int main(void) {
   assert(kmtl_display_parse_size("960X640", &w, &h) && w == 960 && h == 640);
   assert(kmtl_display_parse_size("64x64", &w, &h) && w == 64 && h == 64);
   assert(kmtl_display_parse_size("7680x4320", &w, &h) && w == 7680 && h == 4320);
+  assert(kmtl_display_parse_size("16384x16384", &w, &h) && w == 16384 && h == 16384);
   assert(!kmtl_display_parse_size("", &w, &h));
   assert(!kmtl_display_parse_size("63x64", &w, &h));
-  assert(!kmtl_display_parse_size("7681x720", &w, &h));
+  assert(!kmtl_display_parse_size("16385x720", &w, &h));
   assert(!kmtl_display_parse_size("1280", &w, &h));
   assert(!kmtl_display_parse_size("1280x", &w, &h));
   assert(!kmtl_display_parse_size("x720", &w, &h));
@@ -125,13 +126,26 @@ int main(void) {
   assert(destN == 2 && destTex[0] == 301 && destTex[1] == 302);
   assert(gReleaseCount == 2);
 
-  /* 6. Per-client surface limit enforcement. */
-  for (uint32_t i = 0; i < KMTL_MAX_SURFACES_PER_CLIENT; i++) {
+  /* 6a. Unlimited OSS default: >16 surfaces per client grow dynamically on heap. */
+  assert(tbl.max_per_client == 0);
+  const uint32_t uncapCount = 64;
+  for (uint32_t i = 0; i < uncapCount; i++) {
     uint64_t tt[2] = {1000 + i * 2, 1001 + i * 2};
     assert(kmtl_surface_create(&tbl, 500 + i, 9, 256, 256, 80, 2, true, true, tt) != NULL);
   }
+  assert(kmtl_surface_count_client(&tbl, 9) == uncapCount);
+
+  /* 6b. Explicit per-client quota cap enforcement, then restore unlimited default. */
+  kmtl_surface_table_set_quota(&tbl, KMTL_MAX_SURFACES_PER_CLIENT);
+  for (uint32_t i = 0; i < KMTL_MAX_SURFACES_PER_CLIENT; i++) {
+    uint64_t tt[2] = {2000 + i * 2, 2001 + i * 2};
+    assert(kmtl_surface_create(&tbl, 600 + i, 10, 256, 256, 80, 2, true, true, tt) != NULL);
+  }
   uint64_t extra[2] = {9001, 9002};
-  assert(kmtl_surface_create(&tbl, 999, 9, 256, 256, 80, 2, true, true, extra) == NULL);
+  assert(kmtl_surface_create(&tbl, 999, 10, 256, 256, 80, 2, true, true, extra) == NULL);
+  kmtl_surface_table_set_quota(&tbl, 0);
+  assert(kmtl_surface_create(&tbl, 999, 10, 256, 256, 80, 2, true, true, extra) != NULL);
+  assert(kmtl_surface_count_client(&tbl, 10) == KMTL_MAX_SURFACES_PER_CLIENT + 1);
 
   /* 7. Exact surface restore preserving generation, cursor, and acquired drawables. */
   kmtl_surface_t snapSurf = {0};
@@ -160,7 +174,7 @@ int main(void) {
   assert(kmtl_surface_validate_present(restored, 41, &rSlot, &rTex) && rSlot == 0 && rTex == 7001);
 
   kmtl_surface_table_destroy(&tbl);
-  assert(gReleaseCount == 2 + KMTL_MAX_SURFACES_PER_CLIENT + 1);
+  assert(gReleaseCount == 2 + uncapCount + (KMTL_MAX_SURFACES_PER_CLIENT + 1) + 1);
 
   printf("kmtl_surface_test: PASS\n");
   return 0;

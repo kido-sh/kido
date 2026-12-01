@@ -21,7 +21,6 @@ NS_ASSUME_NONNULL_BEGIN
 #define KMST_VZ_MAGIC         0x5A564D4Bu /* "KMVZ" */
 #define KMST_VZ_VERSION       1u
 #define KMST_SHA256_LEN       32u
-#define KMST_MAX_FILE_BYTES   (2ULL << 30)
 
 #define KMST_HDR_HAS_DISPLAY  (1u << 0)
 #define KMST_HDR_DORMANT      (1u << 1)

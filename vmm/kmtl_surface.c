@@ -78,6 +78,7 @@ bool kmtl_surface_table_init(kmtl_surface_table_t *t, kmtl_surface_release_fn re
   if (!t) return false;
   memset(t, 0, sizeof(*t));
   t->cap = 16u;
+  t->max_per_client = 0u; /* Unlimited OSS default unless quota configured. */
   t->items = (kmtl_surface_t *)calloc(t->cap, sizeof(kmtl_surface_t));
   if (!t->items) {
     t->cap = 0;
@@ -85,6 +86,11 @@ bool kmtl_surface_table_init(kmtl_surface_table_t *t, kmtl_surface_release_fn re
   }
   t->release_fn = release_fn;
   return true;
+}
+
+void kmtl_surface_table_set_quota(kmtl_surface_table_t *t, uint32_t max_per_client) {
+  if (!t) return;
+  t->max_per_client = max_per_client;
 }
 
 void kmtl_surface_table_clear(kmtl_surface_table_t *t) {
@@ -144,15 +150,18 @@ kmtl_surface_t *kmtl_surface_create(kmtl_surface_table_t *t,
   if (!kmtl_surface_valid_pixel_format(pixel_format)) return NULL;
   if (drawable_count < 2u || drawable_count > KMTL_MAX_SWAPCHAIN_DRAWABLES) return NULL;
   if (kmtl_surface_find(t, handle, 0) != NULL) return NULL;
-  if (kmtl_surface_count_client(t, client_id) >= KMTL_MAX_SURFACES_PER_CLIENT) return NULL;
+  if (t->max_per_client > 0u && kmtl_surface_count_client(t, client_id) >= t->max_per_client) {
+    return NULL;
+  }
 
   for (uint32_t i = 0; i < drawable_count; i++) {
     if (tex_handles[i] == 0) return NULL;
   }
 
   if (t->count == t->cap) {
-    if (t->cap >= 4096u) return NULL;
-    uint32_t nc = t->cap * 2u;
+    if (t->cap > (UINT32_MAX / 2u)) return NULL;
+    uint32_t nc = t->cap ? (t->cap * 2u) : 16u;
+    if ((size_t)nc > SIZE_MAX / sizeof(kmtl_surface_t)) return NULL;
     kmtl_surface_t *ni = (kmtl_surface_t *)realloc(t->items, (size_t)nc * sizeof(kmtl_surface_t));
     if (!ni) return NULL;
     memset(ni + t->cap, 0, (size_t)(nc - t->cap) * sizeof(kmtl_surface_t));

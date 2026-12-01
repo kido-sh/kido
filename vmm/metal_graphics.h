@@ -26,15 +26,134 @@ NS_ASSUME_NONNULL_BEGIN
 @class KidoIOSurfaceRegistry;
 
 enum {
-  KMTL_MAX_CLIENTS = 256,
-  KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE = 256,
-  KMTL_MAX_GLOBAL_INFLIGHT_CMDS = 1024,
-  KMTL_MAX_ACTIVE_COMPILES = 64,
-  KMTL_MAX_QUEUE_WAITERS = 64,
   KMTL_MAX_QUEUE_ERRORS = 64,
   KMTL_MAX_FUNC_CONST_INDEX = 65535,
   KMTL_PIN_STACK_CAP = 64,
+  KMTL_DEF_COMPILES_MIN = 16,
+  KMTL_DEF_COMPILES_MULT = 4,
+  KMTL_DONE_INLINE_WORDS = 4,
+  KMTL_DONE_INLINE_BITS = KMTL_DONE_INLINE_WORDS * 64,
+  KMTL_DONE_MAX_WORDS = (1u << 20),
 };
+
+/*
+ * Hybrid fast-path + dynamic completion tracker for arbitrary in-flight CB depth.
+ * Keeps a 256-bit inline bitset for zero-allocation fast-path operation and seamlessly
+ * promotes to a power-of-2 heap ring bitset when out-of-order delta exceeds 256.
+ */
+typedef struct {
+  uint64_t inline_bits[KMTL_DONE_INLINE_WORDS];
+  uint64_t *_Nullable heap_bits;
+  uint32_t heap_words;
+  uint32_t pending_bits;
+} kmtl_done_tracker_t;
+
+static inline void kmtl_done_init(kmtl_done_tracker_t *t) {
+  memset(t, 0, sizeof(*t));
+}
+
+static inline void kmtl_done_destroy(kmtl_done_tracker_t *t) {
+  if (!t) return;
+  free(t->heap_bits);
+  memset(t, 0, sizeof(*t));
+}
+
+static inline uint64_t kmtl_done_cap_bits(const kmtl_done_tracker_t *t) {
+  return t->heap_bits ? ((uint64_t)t->heap_words * 64ULL) : (uint64_t)KMTL_DONE_INLINE_BITS;
+}
+
+static inline bool kmtl_done_ensure_cap(kmtl_done_tracker_t *t, uint64_t completed_seq, uint64_t target_seq) {
+  if (target_seq <= completed_seq) return true;
+  uint64_t delta = target_seq - completed_seq;
+  if (delta <= kmtl_done_cap_bits(t)) return true;
+
+  uint32_t old_words = t->heap_bits ? t->heap_words : (uint32_t)KMTL_DONE_INLINE_WORDS;
+  uint32_t new_words = old_words;
+  while ((uint64_t)new_words * 64ULL < delta) {
+    if (new_words >= (uint32_t)KMTL_DONE_MAX_WORDS) return false;
+    new_words <<= 1;
+  }
+  uint64_t *nb = (uint64_t *)calloc(new_words, sizeof(uint64_t));
+  if (!nb) return false;
+
+  if (t->pending_bits > 0) {
+    const uint64_t *old_bits = t->heap_bits ? t->heap_bits : t->inline_bits;
+    uint64_t old_cap = (uint64_t)old_words * 64ULL;
+    uint64_t old_mask = old_cap - 1ULL;
+    uint64_t lo = completed_seq + 1ULL;
+    uint64_t rem = lo & old_mask;
+    uint32_t new_word_mask = new_words - 1u;
+
+    for (uint32_t wi = 0; wi < old_words; wi++) {
+      uint64_t w = old_bits[wi];
+      while (w != 0) {
+        uint32_t b = (uint32_t)__builtin_ctzll(w);
+        w &= (w - 1ULL);
+        uint64_t pos = ((uint64_t)wi << 6) | (uint64_t)b;
+        uint64_t off = (pos - rem) & old_mask;
+        uint64_t s = lo + off;
+        nb[(s >> 6) & new_word_mask] |= (1ULL << (s & 63u));
+      }
+    }
+  }
+  free(t->heap_bits);
+  memset(t->inline_bits, 0, sizeof(t->inline_bits));
+  t->heap_bits = nb;
+  t->heap_words = new_words;
+  return true;
+}
+
+static inline void kmtl_done_maybe_shrink(kmtl_done_tracker_t *t, uint64_t completed_seq, uint64_t submitted_seq) {
+  if (t->heap_bits && t->pending_bits == 0) {
+    uint64_t in_flight = (submitted_seq >= completed_seq) ? (submitted_seq - completed_seq) : 0ULL;
+    if (in_flight <= (uint64_t)KMTL_DONE_INLINE_BITS) {
+      free(t->heap_bits);
+      t->heap_bits = NULL;
+      t->heap_words = 0;
+    }
+  }
+}
+
+static inline bool kmtl_done_mark_and_advance(kmtl_done_tracker_t *t,
+                                              uint64_t seq,
+                                              uint64_t *completed_seq,
+                                              uint64_t submitted_seq) {
+  uint64_t comp = *completed_seq;
+  if (seq <= comp) return true;
+
+  if (seq == comp + 1ULL && t->pending_bits == 0) {
+    *completed_seq = seq;
+    kmtl_done_maybe_shrink(t, seq, submitted_seq);
+    return true;
+  }
+
+  if (!kmtl_done_ensure_cap(t, comp, seq)) {
+    return false;
+  }
+
+  uint64_t *bits = t->heap_bits ? t->heap_bits : t->inline_bits;
+  uint32_t word_mask = (t->heap_bits ? t->heap_words : (uint32_t)KMTL_DONE_INLINE_WORDS) - 1u;
+
+  uint64_t sbit = 1ULL << (seq & 63u);
+  uint32_t sw = (uint32_t)((seq >> 6) & word_mask);
+  if ((bits[sw] & sbit) == 0) {
+    bits[sw] |= sbit;
+    t->pending_bits++;
+  }
+
+  while (comp < submitted_seq && t->pending_bits > 0) {
+    uint64_t next_seq = comp + 1ULL;
+    uint64_t nbit = 1ULL << (next_seq & 63u);
+    uint32_t nw = (uint32_t)((next_seq >> 6) & word_mask);
+    if ((bits[nw] & nbit) == 0) break;
+    bits[nw] &= ~nbit;
+    t->pending_bits--;
+    comp = next_seq;
+  }
+  *completed_seq = comp;
+  kmtl_done_maybe_shrink(t, comp, submitted_seq);
+  return true;
+}
 
 typedef struct {
   uint64_t seq;
@@ -121,8 +240,8 @@ API_AVAILABLE(macos(27.0))
   uint64_t _fastSubmittedSeq;
   uint64_t _fastCompletedSeq;
   uint64_t _fastErrorSeq;
-  uint64_t _fastDoneBits[4];
-  uint64_t _devDoneBits[4];
+  kmtl_done_tracker_t _fastDone;
+  kmtl_done_tracker_t _devDone;
   uint32_t _inFlightCount;
   struct kmtl_queue_completion *_Nullable _compSlot;
 }
@@ -219,6 +338,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) BOOL stopped;
 @property (nonatomic) BOOL vmStopped;
 @property (nonatomic) BOOL paused;
+@property (nonatomic) BOOL drainingForSnapshot;
 @property (nonatomic) int shmBackingFD;
 @property (nonatomic, copy, nullable) NSString *shmBackingPath;
 @property (nonatomic, copy, nullable) NSString *cacheDir;

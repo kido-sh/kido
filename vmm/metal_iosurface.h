@@ -35,6 +35,8 @@ API_AVAILABLE(macos(27.0))
 
 API_AVAILABLE(macos(27.0))
 @interface KidoIOSurfaceRegistry : NSObject
+@property (nonatomic) uint32_t maxGlobal;    /* 0 = unlimited OSS default */
+@property (nonatomic) uint32_t maxPerClient; /* 0 = unlimited OSS default */
 - (NSUInteger)count;
 - (nullable KidoIOSurfaceEntry *)exportTexture:(id<MTLTexture>)tex
                                         handle:(uint64_t)handle

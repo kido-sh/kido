@@ -43,6 +43,7 @@ API_AVAILABLE(macos(27.0))
 
 - (void)showWindow;
 - (void)quiesce;
+- (BOOL)quiesceUntilUptimeNs:(uint64_t)deadlineNs hasDeadline:(BOOL)hasDeadline;
 - (uint64_t)presentEventValue;
 - (void)restorePresentEventValue:(uint64_t)value;
 
@@ -91,8 +92,47 @@ typedef struct {
 } kmtl_pending_present_t;
 
 enum {
-  KMTL_MAX_PRESENTS_PER_CB = 8,
+  KMTL_INLINE_PRESENTS = 8,
 };
+
+typedef struct {
+  kmtl_pending_present_t inline_items[KMTL_INLINE_PRESENTS];
+  kmtl_pending_present_t *_Nullable heap_items;
+  size_t count;
+  size_t cap;
+} kmtl_present_list_t;
+
+static inline const kmtl_pending_present_t *kmtl_present_list_items(const kmtl_present_list_t *pl) {
+  return pl->heap_items ? pl->heap_items : pl->inline_items;
+}
+
+static inline bool kmtl_present_list_push(kmtl_present_list_t *pl, kmtl_pending_present_t item) {
+  if (!pl->heap_items && pl->count < (size_t)KMTL_INLINE_PRESENTS) {
+    pl->inline_items[pl->count++] = item;
+    return true;
+  }
+  if (pl->count >= pl->cap) {
+    size_t nc = pl->cap ? (pl->cap * 2u) : (size_t)(KMTL_INLINE_PRESENTS * 2);
+    if (nc < pl->cap || nc > SIZE_MAX / sizeof(kmtl_pending_present_t)) return false;
+    kmtl_pending_present_t *ni = (kmtl_pending_present_t *)realloc(pl->heap_items, nc * sizeof(*ni));
+    if (!ni) return false;
+    if (!pl->heap_items && pl->count > 0) {
+      memcpy(ni, pl->inline_items, pl->count * sizeof(*ni));
+    }
+    pl->heap_items = ni;
+    pl->cap = nc;
+  }
+  pl->heap_items[pl->count++] = item;
+  return true;
+}
+
+static inline void kmtl_present_list_destroy(kmtl_present_list_t *pl) {
+  if (!pl) return;
+  free(pl->heap_items);
+  pl->heap_items = NULL;
+  pl->count = 0;
+  pl->cap = 0;
+}
 
 API_AVAILABLE(macos(27.0))
 @interface KidoMetalDevice (Display)

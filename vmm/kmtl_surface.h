@@ -15,10 +15,10 @@ extern "C" {
 #endif
 
 #define KMTL_DISPLAY_MIN_DIM 64u
-#define KMTL_DISPLAY_MAX_DIM 7680u
+#define KMTL_SURFACE_MAX_DIM 16384u
+#define KMTL_DISPLAY_MAX_DIM KMTL_SURFACE_MAX_DIM
 #define KMTL_DISP_DEF_W 1280u
 #define KMTL_DISP_DEF_H 720u
-#define KMTL_SURFACE_MAX_DIM 16384u
 #define KMTL_SURFACE_DEFAULT_DRAWABLES 3u
 
 enum {
@@ -56,6 +56,7 @@ typedef struct {
   kmtl_surface_t *items;
   uint32_t count;
   uint32_t cap;
+  uint32_t max_per_client; /* 0 = unlimited OSS default */
   kmtl_surface_release_fn release_fn;
 } kmtl_surface_table_t;
 
@@ -64,6 +65,7 @@ uint32_t kmtl_surface_clamp_drawable_count(uint32_t requested);
 bool kmtl_display_parse_size(const char *s, uint32_t *w_out, uint32_t *h_out);
 
 bool kmtl_surface_table_init(kmtl_surface_table_t *t, kmtl_surface_release_fn release_fn);
+void kmtl_surface_table_set_quota(kmtl_surface_table_t *t, uint32_t max_per_client);
 void kmtl_surface_table_clear(kmtl_surface_table_t *t);
 void kmtl_surface_table_destroy(kmtl_surface_table_t *t);
 

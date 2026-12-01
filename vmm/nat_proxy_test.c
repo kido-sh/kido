@@ -1,4 +1,6 @@
 #include "nat_proxy.h"
+#define KIDO_PORT_RELAY_IMPL
+#include "port_relay.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -238,10 +240,308 @@ static void test_mac_isolation_and_arp_dad(void) {
   assert(ipkt[14 + 20 + 6] == 0 && ipkt[14 + 20 + 7] == 0);
 }
 
+typedef struct {
+  int listen_fd;
+  int stop_pipe[2];
+  bool udp;
+} echo_srv_t;
+
+static void *tcp_echo_loop(void *arg) {
+  echo_srv_t *s = (echo_srv_t *)arg;
+  int kq = kqueue();
+  assert(kq >= 0);
+  struct kevent ch[2];
+  EV_SET(&ch[0], (uintptr_t)s->listen_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  EV_SET(&ch[1], (uintptr_t)s->stop_pipe[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+  assert(kevent(kq, ch, 2, NULL, 0, NULL) == 0);
+
+  int *fds = NULL;
+  size_t nfds = 0, cap = 0;
+  char buf[4096];
+  bool stopping = false;
+  while (!stopping) {
+    struct kevent evs[64];
+    int n = kevent(kq, NULL, 0, evs, 64, NULL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (int i = 0; i < n; i++) {
+      int fd = (int)evs[i].ident;
+      if (fd == s->stop_pipe[0]) {
+        stopping = true;
+        break;
+      }
+      if (fd == s->listen_fd) {
+        for (;;) {
+          int cfd = accept(s->listen_fd, NULL, NULL);
+          if (cfd < 0) break;
+          kido_relay_setup_sock(cfd, true);
+          struct kevent cev;
+          EV_SET(&cev, (uintptr_t)cfd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+          (void)kevent(kq, &cev, 1, NULL, 0, NULL);
+          if (nfds == cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            int *g = (int *)realloc(fds, ncap * sizeof(int));
+            assert(g != NULL);
+            fds = g;
+            cap = ncap;
+          }
+          fds[nfds++] = cfd;
+        }
+        continue;
+      }
+      for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r > 0) {
+          ssize_t off = 0;
+          while (off < r) {
+            ssize_t w = write(fd, buf + off, (size_t)(r - off));
+            if (w > 0) off += w;
+            else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) usleep(100);
+            else break;
+          }
+        } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+          close(fd);
+          for (size_t k = 0; k < nfds; k++) {
+            if (fds[k] == fd) {
+              fds[k] = fds[--nfds];
+              break;
+            }
+          }
+          break;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  for (size_t k = 0; k < nfds; k++) close(fds[k]);
+  free(fds);
+  close(kq);
+  return NULL;
+}
+
+static void *udp_echo_loop(void *arg) {
+  echo_srv_t *s = (echo_srv_t *)arg;
+  int kq = kqueue();
+  assert(kq >= 0);
+  struct kevent ch[2];
+  EV_SET(&ch[0], (uintptr_t)s->listen_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  EV_SET(&ch[1], (uintptr_t)s->stop_pipe[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+  assert(kevent(kq, ch, 2, NULL, 0, NULL) == 0);
+
+  char buf[2048];
+  bool stopping = false;
+  while (!stopping) {
+    struct kevent evs[16];
+    int n = kevent(kq, NULL, 0, evs, 16, NULL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (int i = 0; i < n; i++) {
+      int fd = (int)evs[i].ident;
+      if (fd == s->stop_pipe[0]) {
+        stopping = true;
+        break;
+      }
+      for (;;) {
+        struct sockaddr_in from;
+        socklen_t flen = sizeof(from);
+        ssize_t r = recvfrom(s->listen_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+        if (r < 0) break;
+        (void)sendto(s->listen_fd, buf, (size_t)r, 0, (struct sockaddr *)&from, flen);
+      }
+    }
+  }
+  close(kq);
+  return NULL;
+}
+
+static int bind_loopback_sock(bool udp, struct sockaddr_in *out_addr) {
+  int fd = socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+  assert(fd >= 0);
+  int one = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_len = sizeof(sa);
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = 0;
+  assert(bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+  if (!udp) assert(listen(fd, SOMAXCONN) == 0);
+  socklen_t alen = sizeof(*out_addr);
+  assert(getsockname(fd, (struct sockaddr *)out_addr, &alen) == 0);
+  kido_relay_setup_sock(fd, !udp);
+  return fd;
+}
+
+static void write_all_blocking(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t w = write(fd, p + off, len - off);
+    if (w > 0) off += (size_t)w;
+    else assert(w < 0 && errno == EINTR);
+  }
+}
+
+static void read_exact_blocking(int fd, void *buf, size_t len) {
+  uint8_t *p = (uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t r = read(fd, p + off, len - off);
+    if (r > 0) off += (size_t)r;
+    else assert(r < 0 && errno == EINTR);
+  }
+}
+
+static void test_kqueue_tcp_relay_uncapped(void) {
+  enum { kNumConns = 320 };
+  struct sockaddr_in backend_addr, relay_addr;
+  echo_srv_t srv;
+  memset(&srv, 0, sizeof(srv));
+  srv.listen_fd = bind_loopback_sock(false, &backend_addr);
+  assert(pipe(srv.stop_pipe) == 0);
+  pthread_t srv_thr;
+  assert(pthread_create(&srv_thr, NULL, tcp_echo_loop, &srv) == 0);
+
+  kido_port_relay_t relay;
+  memset(&relay, 0, sizeof(relay));
+  relay.fd = bind_loopback_sock(false, &relay_addr);
+  relay.host = relay_addr;
+  relay.guest = backend_addr;
+  relay.udp = false;
+  relay.bind_bridge = false;
+  assert(kido_relay_start(&relay) == 0);
+
+  int clients[kNumConns];
+  for (int i = 0; i < kNumConns; i++) {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    assert(c >= 0);
+    assert(connect(c, (struct sockaddr *)&relay_addr, sizeof(relay_addr)) == 0);
+    clients[i] = c;
+  }
+
+  /* Verify all 320 simultaneous connections (>256 old cap) echo bit-exact while concurrently open. */
+  for (int i = 0; i < kNumConns; i++) {
+    char msg[64], reply[64];
+    int n = snprintf(msg, sizeof(msg), "kido-tcp-conn-%04d-payload-check-ok", i);
+    assert(n > 0);
+    write_all_blocking(clients[i], msg, (size_t)n);
+    read_exact_blocking(clients[i], reply, (size_t)n);
+    assert(memcmp(msg, reply, (size_t)n) == 0);
+  }
+  assert(atomic_load(&relay.peak_count) >= kNumConns);
+
+  /* Half-close every client and confirm clean EOF propagation and zero stuck sessions. */
+  for (int i = 0; i < kNumConns; i++) {
+    assert(shutdown(clients[i], SHUT_WR) == 0);
+  }
+  for (int i = 0; i < kNumConns; i++) {
+    char eof_buf[8];
+    ssize_t r = read(clients[i], eof_buf, sizeof(eof_buf));
+    assert(r == 0);
+    close(clients[i]);
+  }
+  for (int w = 0; w < 200 && atomic_load(&relay.active_count) > 0; w++) {
+    usleep(5000);
+  }
+  assert(atomic_load(&relay.active_count) == 0);
+
+  kido_relay_stop(&relay);
+  close(relay.fd);
+  uint8_t stopb = 1;
+  (void)write(srv.stop_pipe[1], &stopb, 1);
+  assert(pthread_join(srv_thr, NULL) == 0);
+  close(srv.stop_pipe[0]);
+  close(srv.stop_pipe[1]);
+  close(srv.listen_fd);
+}
+
+static void test_kqueue_udp_relay_uncapped(void) {
+  enum { kNumSessions = 320, kBatch = 32 };
+  struct sockaddr_in backend_addr, relay_addr;
+  echo_srv_t srv;
+  memset(&srv, 0, sizeof(srv));
+  srv.udp = true;
+  srv.listen_fd = bind_loopback_sock(true, &backend_addr);
+  assert(pipe(srv.stop_pipe) == 0);
+  pthread_t srv_thr;
+  assert(pthread_create(&srv_thr, NULL, udp_echo_loop, &srv) == 0);
+
+  kido_port_relay_t relay;
+  memset(&relay, 0, sizeof(relay));
+  relay.fd = bind_loopback_sock(true, &relay_addr);
+  relay.host = relay_addr;
+  relay.guest = backend_addr;
+  relay.udp = true;
+  relay.bind_bridge = false;
+  relay.udp_idle_sec = 90;
+  assert(kido_relay_start(&relay) == 0);
+
+  int clients[kNumSessions];
+  struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+  for (int i = 0; i < kNumSessions; i++) {
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(c >= 0);
+    assert(setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+    struct sockaddr_in bind_sa;
+    memset(&bind_sa, 0, sizeof(bind_sa));
+    bind_sa.sin_len = sizeof(bind_sa);
+    bind_sa.sin_family = AF_INET;
+    bind_sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_sa.sin_port = 0;
+    assert(bind(c, (struct sockaddr *)&bind_sa, sizeof(bind_sa)) == 0);
+    clients[i] = c;
+  }
+
+  /* Send in batches of 32 while holding all 320 UDP sessions concurrently live. */
+  for (int base = 0; base < kNumSessions; base += kBatch) {
+    for (int i = base; i < base + kBatch; i++) {
+      char msg[48];
+      int n = snprintf(msg, sizeof(msg), "kido-udp-sess-%04d", i);
+      assert(sendto(clients[i], msg, (size_t)n, 0, (struct sockaddr *)&relay_addr, sizeof(relay_addr)) == n);
+    }
+    for (int i = base; i < base + kBatch; i++) {
+      char expected[48], reply[48];
+      int n = snprintf(expected, sizeof(expected), "kido-udp-sess-%04d", i);
+      ssize_t r = recv(clients[i], reply, sizeof(reply), 0);
+      assert(r == n && memcmp(expected, reply, (size_t)n) == 0);
+    }
+  }
+  assert(atomic_load(&relay.active_count) == kNumSessions);
+  assert(atomic_load(&relay.peak_count) >= kNumSessions);
+
+  /* Confirm oldest session #0 was NOT evicted at 256 and still echoes cleanly. */
+  const char *probe = "session-zero-alive";
+  assert(sendto(clients[0], probe, strlen(probe), 0, (struct sockaddr *)&relay_addr, sizeof(relay_addr)) ==
+         (ssize_t)strlen(probe));
+  char pbuf[64];
+  ssize_t pr = recv(clients[0], pbuf, sizeof(pbuf), 0);
+  assert(pr == (ssize_t)strlen(probe) && memcmp(pbuf, probe, strlen(probe)) == 0);
+
+  for (int i = 0; i < kNumSessions; i++) close(clients[i]);
+  kido_relay_stop(&relay);
+  close(relay.fd);
+  uint8_t stopb = 1;
+  (void)write(srv.stop_pipe[1], &stopb, 1);
+  assert(pthread_join(srv_thr, NULL) == 0);
+  close(srv.stop_pipe[0]);
+  close(srv.stop_pipe[1]);
+  close(srv.listen_fd);
+}
+
 int main(void) {
   test_arp_and_gw_learning();
   test_tcp_and_udp_checksum_roundtrip();
   test_mac_isolation_and_arp_dad();
-  printf("nat_proxy_test: ok\n");
+  uint64_t nofile = kido_relay_raise_nofile();
+  assert(nofile > 1024);
+  test_kqueue_tcp_relay_uncapped();
+  test_kqueue_udp_relay_uncapped();
+  printf("nat_proxy_test: ok (nofile=%llu tcp_320=OK udp_320=OK)\n", (unsigned long long)nofile);
   return 0;
 }

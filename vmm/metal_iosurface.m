@@ -91,6 +91,16 @@ static uint32_t kmtl_compute_bpr(id<MTLTexture> tex, uint32_t bprHint) {
   return n;
 }
 
+- (NSUInteger)countForClientLocked:(uint32_t)clientId {
+  NSUInteger n = 0;
+  for (NSNumber *hKey in _byHandle) {
+    KidoIOSurfaceEntry *entry = _byHandle[hKey];
+    NSNumber *owner = entry.holders[hKey];
+    if (owner && owner.unsignedIntValue == clientId) n++;
+  }
+  return n;
+}
+
 - (nullable KidoIOSurfaceEntry *)exportTexture:(id<MTLTexture>)tex
                                         handle:(uint64_t)handle
                                       clientId:(uint32_t)clientId
@@ -111,6 +121,12 @@ static uint32_t kmtl_compute_bpr(id<MTLTexture> tex, uint32_t bprHint) {
     existing = _byTexPtr[texKey];
   }
   if (existing) {
+    if (!existing.holders[@(handle)] && _maxPerClient > 0 &&
+        [self countForClientLocked:clientId] >= _maxPerClient) {
+      os_unfair_lock_unlock(&_lock);
+      if (statusOut) *statusOut = KMTL_ERR_NOMEM;
+      return nil;
+    }
     existing.holders[@(handle)] = @(clientId);
     _byHandle[@(handle)] = existing;
     os_unfair_lock_unlock(&_lock);
@@ -118,7 +134,8 @@ static uint32_t kmtl_compute_bpr(id<MTLTexture> tex, uint32_t bprHint) {
     return existing;
   }
 
-  if (_byToken.count >= KMTL_MAX_IOSURF_GLOBAL) {
+  if ((_maxGlobal > 0 && _byToken.count >= _maxGlobal) ||
+      (_maxPerClient > 0 && [self countForClientLocked:clientId] >= _maxPerClient)) {
     os_unfair_lock_unlock(&_lock);
     if (statusOut) *statusOut = KMTL_ERR_NOMEM;
     return nil;
@@ -246,7 +263,7 @@ static uint32_t kmtl_compute_bpr(id<MTLTexture> tex, uint32_t bprHint) {
   if (!token || kmtl_token_is_zero(token) || !tex || holders.count == 0) return NO;
   NSData *tokData = [NSData dataWithBytes:token length:KMTL_IOSURFACE_TOKEN_LEN];
   os_unfair_lock_lock(&_lock);
-  if (_byToken[tokData] || _byToken.count >= KMTL_MAX_IOSURF_GLOBAL) {
+  if (_byToken[tokData] || (_maxGlobal > 0 && _byToken.count >= _maxGlobal)) {
     os_unfair_lock_unlock(&_lock);
     return NO;
   }
@@ -336,8 +353,21 @@ API_AVAILABLE(macos(27.0))
   const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&self->_hotplug, cs.slotId);
   if (!hs || !(hs->effective_features & KMTL_FEAT_IOSURFACE)) return KMTL_ERR_UNSUPP;
 
-  if (kmtl_ht_count_client(&self->_gfx.textures, clientId) >= KMTL_MAX_TEXTURES_PER_CLIENT) {
+  if (self.quotas.max_tex_client > 0 &&
+      kmtl_ht_count_client(&self->_gfx.textures, clientId) >= self.quotas.max_tex_client) {
     return KMTL_ERR_NOMEM;
+  }
+  if (self.iosurfaceRegistry.maxPerClient > 0) {
+    /* Enforce optional per-client IOSurface handle quota on import as well. */
+    uint32_t curClient = 0;
+    for (KidoIOSurfaceEntry *ent in [self.iosurfaceRegistry allEntries]) {
+      for (NSNumber *hk in ent.holders) {
+        if (ent.holders[hk].unsignedIntValue == clientId) curClient++;
+      }
+    }
+    if (curClient >= self.iosurfaceRegistry.maxPerClient) {
+      return KMTL_ERR_NOMEM;
+    }
   }
 
   KidoIOSurfaceEntry *entry = [self.iosurfaceRegistry lookupToken:token];

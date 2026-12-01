@@ -91,8 +91,14 @@ int main(void) {
   assert(mgr.total_zeroize_passes == 2);
   assert(mgr.total_zeroized_bytes == (640ULL << 20));
 
-  /* 6. Token-bucket rate limiter rejects rapid thrashing beyond burst=4 with EBUSY. */
-  /* Already consumed 4 tokens (2 attaches + 2 detaches) at ~t; next immediate attach must return KMTL_ERR_BUSY. */
+  /* 6a. Explicit token-bucket rate limiter rejects rapid thrashing beyond burst=4 with EBUSY. */
+  kmtl_hotplug_set_rate_limit(&mgr, 2.0, 4.0);
+  uint32_t rs = 0, rg = 0;
+  for (uint32_t bi = 0; bi < 4; bi++) {
+    assert(kmtl_hotplug_attach(&mgr, t, true, 100 + bi, KMTL_MIN_LEASE_NS, 0, 64ULL << 20, 0, 0, "local", &dev0, &rs,
+                               &rg) == KMTL_OK);
+  }
+  /* 5th immediate attach in same instant exceeds burst=4 -> KMTL_ERR_BUSY. */
   assert(kmtl_hotplug_attach(&mgr, t, false, 0, KMTL_MIN_LEASE_NS, 0, 64ULL << 20, 0, 0, "local", &dev0, &s0, &g0) ==
          KMTL_ERR_BUSY);
 
@@ -100,9 +106,36 @@ int main(void) {
   t += 1000000000ULL;
   assert(kmtl_hotplug_attach(&mgr, t, false, 0, KMTL_MIN_LEASE_NS, 0, 64ULL << 20, 0, 0, "local", &dev0, &s0, &g0) ==
          KMTL_OK);
-  assert(s0 == 0 && g0 == 3);
+  assert(s0 == 0 && g0 == 7);
 
   kmtl_hotplug_destroy(&mgr);
+
+  /* 6b. Unlimited OSS default (max_slots=0, rate=0, burst=0) allows >16 slots & instant burst,
+         while explicit max_slots cap still returns KMTL_ERR_NOSPC. */
+  {
+    kmtl_hotplug_mgr_t umgr;
+    assert(kmtl_hotplug_init(&umgr, 0));
+    assert(umgr.max_slots == 0 && umgr.limiter.rate_per_sec == 0.0 && umgr.limiter.burst == 0.0);
+    uint64_t ut = 5000000000ULL;
+    for (uint32_t i = 0; i < 32; i++) {
+      uint32_t us = 0, ug = 0;
+      assert(kmtl_hotplug_attach(&umgr, ut, false, 0, KMTL_MIN_LEASE_NS, KMTL_SHM_OFFSET_NONE, 0, 64ULL << 20, 0,
+                                 "local", &dev0, &us, &ug) == KMTL_OK);
+    }
+    assert(kmtl_hotplug_active_count(&umgr) == 32);
+
+    /* Enforcing an explicit slot quota rejects the 33rd attach with NOSPC. */
+    kmtl_hotplug_set_max_slots(&umgr, 32);
+    uint32_t us = 0, ug = 0;
+    assert(kmtl_hotplug_attach(&umgr, ut, false, 0, KMTL_MIN_LEASE_NS, KMTL_SHM_OFFSET_NONE, 0, 64ULL << 20, 0,
+                               "local", &dev0, &us, &ug) == KMTL_ERR_NOSPC);
+    /* Restoring unlimited (0) allows further attaches immediately. */
+    kmtl_hotplug_set_max_slots(&umgr, 0);
+    assert(kmtl_hotplug_attach(&umgr, ut, false, 0, KMTL_MIN_LEASE_NS, KMTL_SHM_OFFSET_NONE, 0, 64ULL << 20, 0,
+                               "local", &dev0, &us, &ug) == KMTL_OK);
+    assert(kmtl_hotplug_active_count(&umgr) == 33);
+    kmtl_hotplug_destroy(&umgr);
+  }
 
   /* 7. GPU capability profile parsing, contradiction validation, hardware matching, and monotonic capping. */
   {

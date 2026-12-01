@@ -8,6 +8,7 @@
 #import "metal_graphics.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include <sys/clonefile.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -677,11 +679,386 @@ static int runTests(void) API_AVAILABLE(macos(27.0)) {
 }
 #endif
 
+static uint8_t readPrivateBufByteAt(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> privBuf, size_t offset) {
+  size_t aligned = offset & ~3ULL;
+  size_t rem = offset - aligned;
+  id<MTLBuffer> stg = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+  assert(stg != nil);
+  id<MTLCommandBuffer> cb = [q commandBuffer];
+  id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+  [b copyFromBuffer:privBuf sourceOffset:aligned toBuffer:stg destinationOffset:0 size:4];
+  [b endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  assert(cb.status == MTLCommandBufferStatusCompleted);
+  return ((const uint8_t *)stg.contents)[rem];
+}
+
+static void writeSyntheticSectionsKMST(NSString *path, uint64_t shmLimit, uint32_t secCount) {
+  int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  assert(fd >= 0);
+  kmst_header_t hdr = {0};
+  hdr.magic = KMST_MAGIC;
+  hdr.version = KMST_VERSION;
+  hdr.host_page_size = (uint32_t)getpagesize();
+  hdr.shm_limit_bytes = shmLimit;
+  hdr.section_count = secCount;
+  hdr.next_handle = 1;
+  hdr.next_session_tok = 1;
+  hdr.hotplug_next_gen = 1;
+  assert(write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+  kmst_sec_hdr_t sh = {.type = 0x7F00u, .count = 0, .payload_bytes = 0};
+  for (uint32_t i = 0; i < secCount; i++) {
+    assert(write(fd, &sh, sizeof(sh)) == (ssize_t)sizeof(sh));
+  }
+  close(fd);
+}
+
+static void testUncappedRuntimeAndStreaming(id<MTLDevice> gpu) API_AVAILABLE(macos(27.0)) {
+  /* A. Hybrid completion tracker: 0-heap inline fast path + dynamic >1024 out-of-order + shrink. */
+  {
+    kmtl_done_tracker_t dt;
+    kmtl_done_init(&dt);
+    assert(dt.heap_bits == NULL && kmtl_done_cap_bits(&dt) == KMTL_DONE_INLINE_BITS);
+    uint64_t comp = 0;
+    uint64_t sub = 255;
+    for (uint64_t s = 255; s >= 2; s--) {
+      assert(kmtl_done_mark_and_advance(&dt, s, &comp, sub));
+      assert(comp == 0);
+    }
+    assert(dt.heap_bits == NULL);
+    assert(kmtl_done_mark_and_advance(&dt, 1, &comp, sub));
+    assert(comp == 255);
+
+    /* Promote dynamically beyond 256 & 1024 in-flight CBs. */
+    sub = 255 + 1200;
+    assert(kmtl_done_ensure_cap(&dt, comp, sub));
+    assert(dt.heap_bits != NULL && kmtl_done_cap_bits(&dt) >= 1200);
+    for (uint64_t s = sub; s >= 257; s--) {
+      assert(kmtl_done_mark_and_advance(&dt, s, &comp, sub));
+      assert(comp == 255);
+    }
+    assert(kmtl_done_mark_and_advance(&dt, 256, &comp, sub));
+    assert(comp == sub);
+    kmtl_done_maybe_shrink(&dt, comp, sub);
+    assert(dt.heap_bits == NULL && kmtl_done_cap_bits(&dt) == KMTL_DONE_INLINE_BITS);
+
+    /* Non-zero base wrap-around test across 1500 scrambled completions. */
+    comp = 50000;
+    sub = 51500;
+    assert(kmtl_done_ensure_cap(&dt, comp, sub));
+    for (uint64_t s = 50001; s <= 51500; s += 2) {
+      assert(kmtl_done_mark_and_advance(&dt, s, &comp, sub));
+    }
+    assert(comp == 50001);
+    for (uint64_t s = 51500; s >= 50002; s -= 2) {
+      assert(kmtl_done_mark_and_advance(&dt, s, &comp, sub));
+    }
+    assert(comp == 51500);
+    kmtl_done_maybe_shrink(&dt, comp, sub);
+    assert(dt.heap_bits == NULL);
+    kmtl_done_destroy(&dt);
+  }
+
+  /* B. Real Metal queue executing >300 concurrent CBs through hybrid tracker. */
+  {
+    id<MTLCommandQueue> mq = [gpu newCommandQueue];
+    assert(mq != nil);
+    KidoMetalQueueState *qs = [[KidoMetalQueueState alloc] initWithQueue:mq];
+    dispatch_group_t grp = dispatch_group_create();
+    const uint64_t totalCBs = 320;
+    os_unfair_lock_lock(&qs->_completionLock);
+    assert(kmtl_done_ensure_cap(&qs->_fastDone, 0, totalCBs));
+    qs->_fastSubmittedSeq = totalCBs;
+    os_unfair_lock_unlock(&qs->_completionLock);
+    for (uint64_t seq = 1; seq <= totalCBs; seq++) {
+      dispatch_group_enter(grp);
+      id<MTLCommandBuffer> cb = [mq commandBuffer];
+      assert(cb != nil);
+      [cb addCompletedHandler:^(id<MTLCommandBuffer> cbuf) {
+        (void)cbuf;
+        os_unfair_lock_lock(&qs->_completionLock);
+        (void)kmtl_done_mark_and_advance(&qs->_fastDone, seq, &qs->_fastCompletedSeq, qs->_fastSubmittedSeq);
+        kmtl_done_maybe_shrink(&qs->_fastDone, qs->_fastCompletedSeq, qs->_fastSubmittedSeq);
+        os_unfair_lock_unlock(&qs->_completionLock);
+        dispatch_group_leave(grp);
+      }];
+      [cb commit];
+    }
+    assert(dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) == 0);
+    assert(qs->_fastCompletedSeq == totalCBs);
+    assert(qs->_fastDone.heap_bits == NULL);
+  }
+
+  /* C. Dynamic pending presents list (>8 per CB) & lifted display dimension (>7680). */
+  {
+    kmtl_present_list_t pl = {0};
+    for (uint32_t i = 0; i < 24; i++) {
+      kmtl_pending_present_t item = {
+        .surface_handle = 100 + i,
+        .drawable_id = 1000 + i,
+        .flags = 0,
+        .target_time_ns = 0,
+        .min_duration_ns = 0,
+      };
+      assert(kmtl_present_list_push(&pl, item));
+    }
+    assert(pl.count == 24 && pl.heap_items != NULL);
+    const kmtl_pending_present_t *items = kmtl_present_list_items(&pl);
+    for (uint32_t i = 0; i < 24; i++) {
+      assert(items[i].surface_handle == 100 + i && items[i].drawable_id == 1000 + i);
+    }
+    kmtl_present_list_destroy(&pl);
+
+    assert(KMTL_DISPLAY_MAX_DIM == KMTL_SURFACE_MAX_DIM);
+    NSError *dErr = nil;
+    KidoMetalDisplay *disp8k = [[KidoMetalDisplay alloc] initHeadlessWithDevice:gpu
+                                                                          width:8192
+                                                                         height:4320
+                                                                    capturePath:nil
+                                                                          error:&dErr];
+    assert(disp8k != nil && dErr == nil);
+    uint32_t bw = 0, bh = 0;
+    [disp8k getGeometryOutWidth:&bw height:&bh windowWidth:NULL windowHeight:NULL scaleMilli:NULL stateFlags:NULL];
+    assert(bw == 8192 && bh == 4320);
+    [disp8k shutdown];
+  }
+
+  /* D. Uncapped default GPU memory limit (> 8 GiB on hosts with >16 GiB RAM). */
+  {
+    NSError *uErr = nil;
+    kmtl_gpu_profile_t prof = {.mode = KMTL_GPU_MODE_GRAPHICS};
+    KidoMetalDevice *defDev = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:0
+                                                                        dormant:NO
+                                                                        profile:prof
+                                                                        display:nil
+                                                                      tracePath:nil
+                                                                          error:&uErr];
+    assert(defDev != nil && uErr == nil);
+    assert(defDev.gpuDrainTimeoutMs == KMTL_DEF_DRAIN_MS);
+    assert(defDev.quotas.max_clients == 0);
+    assert(defDev.quotas.max_inflight_queue == 0);
+    assert(defDev.quotas.max_inflight_global == 0);
+    assert(defDev.quotas.max_queues_client == 0);
+    assert(defDev.quotas.max_buffers_client == 0);
+    assert(defDev.quotas.max_surfaces_client == 0);
+    assert(defDev.quotas.max_active_compiles >= 16);
+
+    uint64_t hostRam = 0;
+    size_t sz = sizeof(hostRam);
+    if (sysctlbyname("hw.memsize", &hostRam, &sz, NULL, 0) == 0 &&
+        hostRam > (16ULL << 30) && gpu.recommendedMaxWorkingSetSize > (8ULL << 30)) {
+      assert(defDev.memoryLimitBytes > (8ULL << 30));
+    }
+    [defDev shutdown];
+  }
+
+  /* E. Streaming checkpoint + mmap restore of >16 MiB private buffers, >64 queues,
+        70 vs 257 section limits, and monotonic --gpu-drain-timeout EBUSY. */
+  {
+    char tmpTpl[] = "/tmp/kido-uncap-ckpt-XXXXXX";
+    char *tmpDirC = mkdtemp(tmpTpl);
+    assert(tmpDirC != NULL);
+    NSString *tmpDir = @(tmpDirC);
+    NSString *statePath = [tmpDir stringByAppendingPathComponent:@"stream.kmst"];
+    NSString *shmPath = [tmpDir stringByAppendingPathComponent:@"stream.shm"];
+
+    NSError *err = nil;
+    kmtl_gpu_profile_t prof = {.mode = KMTL_GPU_MODE_GRAPHICS};
+    const uint64_t lim = 64ULL << 20;
+    KidoMetalDevice *src = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:lim
+                                                                     dormant:NO
+                                                                     profile:prof
+                                                                     display:nil
+                                                                   tracePath:nil
+                                                                       error:&err];
+    assert(src != nil && err == nil);
+
+    __block uint64_t bigNonZeroH = 0, bigZeroH = 0;
+    uint64_t queueHandlesBuf[80] = {0};
+    uint64_t *queueHandles = queueHandlesBuf;
+    const uint64_t bigLen = 20ULL << 20; /* > KMST_STAGING_CHUNK (16 MiB) -> forces chunked streaming! */
+    const uint32_t cid = 1;
+
+    dispatch_sync(src.deviceQueue, ^{
+      const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&src->_hotplug, 0);
+      assert(hs != NULL);
+      KidoMetalClientState *cs = [KidoMetalClientState new];
+      cs.clientId = cid;
+      cs.slotId = hs->slot_id;
+      cs.slotGeneration = hs->generation;
+      cs.allowGraphics = YES;
+      cs.allowDisplay = YES;
+      cs.slotGpu = gpu;
+      cs.sessionToken = src.nextSessionToken++;
+
+      uint64_t cpLen = src.hostPageSize;
+      uint64_t cpOff = 0;
+      assert(kmtl_shm_alloc(&src->_shmAlloc, cpLen, &cpOff));
+      void *cpPtr = mmap(NULL, (size_t)cpLen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+      assert(cpPtr != MAP_FAILED);
+      KidoMetalCompletionPage *cp = [KidoMetalCompletionPage new];
+      cp.clientId = cid;
+      cp->_hostPtr = cpPtr;
+      cp->_shmOffset = cpOff;
+      cp->_len = cpLen;
+      cp->_slotCount = KMTL_MAX_COMPLETION_SLOTS;
+      cp->_usedMask = 0;
+      cs.compPage = cp;
+      src.clients[@(cid)] = cs;
+      kmtl_gfx_register_client(&src->_gfx, cid, cs);
+
+      /* Register 80 queues on 1 client (>64 completion slots): slots 1..64 get fast slots, 65..80 get 0. */
+      for (uint32_t qi = 0; qi < 80; qi++) {
+        id<MTLCommandQueue> q = [gpu newCommandQueue];
+        assert(q != nil);
+        KidoMetalQueueState *qs = [[KidoMetalQueueState alloc] initWithQueue:q];
+        uint64_t qh = src.nextHandle++;
+        if (qi < KMTL_MAX_COMPLETION_SLOTS) {
+          cp->_usedMask |= (1ULL << qi);
+          cp->_slotGen[qi] = 1u;
+          qs.compPage = cp;
+          qs.compSlotIndex = qi + 1u;
+          qs.compGeneration = 1u;
+          qs->_compSlot = (struct kmtl_queue_completion *)cp->_hostPtr + qi;
+        }
+        KidoMetalObjEntry *qe = [KidoMetalObjEntry new];
+        qe.handle = qh;
+        qe.clientId = cid;
+        qe.obj = qs;
+        src.queues[@(qh)] = qe;
+        kmtl_gfx_register_queue(&src->_gfx, qh, cid, qs);
+        queueHandles[qi] = qh;
+      }
+      assert(cp->_usedMask == UINT64_MAX);
+
+      /* Allocate 20 MiB patterned private buffer + 20 MiB all-zero private buffer. */
+      id<MTLCommandQueue> bq = [gpu newCommandQueue];
+      id<MTLBuffer> p1 = [gpu newBufferWithLength:(NSUInteger)bigLen options:MTLResourceStorageModePrivate];
+      id<MTLBuffer> p2 = [gpu newBufferWithLength:(NSUInteger)bigLen options:MTLResourceStorageModePrivate];
+      assert(p1 != nil && p2 != nil);
+      id<MTLCommandBuffer> cb = [bq commandBuffer];
+      id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+      [b fillBuffer:p1 range:NSMakeRange(0, (NSUInteger)(16ULL << 20)) value:0xA1];
+      [b fillBuffer:p1 range:NSMakeRange((NSUInteger)(16ULL << 20), (NSUInteger)(4ULL << 20)) value:0xB2];
+      [b fillBuffer:p2 range:NSMakeRange(0, (NSUInteger)bigLen) value:0x00];
+      [b endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      assert(cb.status == MTLCommandBufferStatusCompleted);
+
+      bigNonZeroH = src.nextHandle++;
+      KidoMetalBufferSlot *s1 = [KidoMetalBufferSlot new];
+      s1.handle = bigNonZeroH;
+      s1.clientId = cid;
+      s1.slotId = hs->slot_id;
+      s1.isPrivate = YES;
+      s1.resourceOptions = MTLResourceStorageModePrivate;
+      s1.alignedLen = bigLen;
+      s1.requestedLen = bigLen;
+      s1.mtlBuffer = p1;
+      src.buffers[@(bigNonZeroH)] = s1;
+      kmtl_gfx_register_buffer(&src->_gfx, bigNonZeroH, cid, s1);
+
+      bigZeroH = src.nextHandle++;
+      KidoMetalBufferSlot *s2 = [KidoMetalBufferSlot new];
+      s2.handle = bigZeroH;
+      s2.clientId = cid;
+      s2.slotId = hs->slot_id;
+      s2.isPrivate = YES;
+      s2.resourceOptions = MTLResourceStorageModePrivate;
+      s2.alignedLen = bigLen;
+      s2.requestedLen = bigLen;
+      s2.mtlBuffer = p2;
+      src.buffers[@(bigZeroH)] = s2;
+      kmtl_gfx_register_buffer(&src->_gfx, bigZeroH, cid, s2);
+    });
+
+    /* Verify monotonic --gpu-drain-timeout returns EBUSY promptly under a single deadline. */
+    src.gpuDrainTimeoutMs = 80;
+    dispatch_group_enter(src.inFlightGroup);
+    uint64_t dt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSError *busyErr = nil;
+    BOOL busyOk = [src checkpointSyncToStatePath:statePath shmPath:shmPath stats:NULL error:&busyErr];
+    uint64_t dtElapsedMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - dt0) / 1000000ULL;
+    dispatch_group_leave(src.inFlightGroup);
+    assert(!busyOk && busyErr != nil && busyErr.code == EBUSY);
+    assert(dtElapsedMs >= 70 && dtElapsedMs < 1500);
+    dispatch_sync(src.deviceQueue, ^{
+      assert(!src.drainingForSnapshot);
+    });
+
+    /* Now restore normal drain timeout and perform streaming checkpoint. */
+    src.gpuDrainTimeoutMs = KMTL_DEF_DRAIN_MS;
+    kmst_stats_t sStats = {0};
+    assert([src checkpointSyncToStatePath:statePath shmPath:shmPath stats:&sStats error:&err] && err == nil);
+    /* 20 MiB non-zero streamed + 20 MiB zero compacted -> state_bytes in [20 MiB, 25 MiB). */
+    assert(sStats.state_bytes >= bigLen && sStats.state_bytes < (25ULL << 20));
+
+    KidoMetalDevice *dst = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:lim
+                                                                     dormant:NO
+                                                                     profile:prof
+                                                                     display:nil
+                                                                   tracePath:nil
+                                                                       error:&err];
+    assert(dst != nil && err == nil);
+    kmst_stats_t rStats = {0};
+    assert([dst restoreSyncFromStatePath:statePath shmPath:shmPath stats:&rStats error:&err] && err == nil);
+    assert(rStats.state_bytes == sStats.state_bytes);
+
+    dispatch_sync(dst.deviceQueue, ^{
+      assert(dst.queues.count == 80);
+      for (uint32_t qi = 0; qi < 80; qi++) {
+        KidoMetalObjEntry *qe = dst.queues[@(queueHandles[qi])];
+        assert(qe != nil);
+        KidoMetalQueueState *qs = (KidoMetalQueueState *)qe.obj;
+        if (qi < KMTL_MAX_COMPLETION_SLOTS) {
+          assert(qs.compSlotIndex == qi + 1u && qs->_compSlot != NULL);
+        } else {
+          assert(qs.compSlotIndex == 0u && qs->_compSlot == NULL);
+        }
+      }
+      id<MTLCommandQueue> vq = [gpu newCommandQueue];
+      KidoMetalBufferSlot *rs1 = dst.buffers[@(bigNonZeroH)];
+      KidoMetalBufferSlot *rs2 = dst.buffers[@(bigZeroH)];
+      assert(rs1 != nil && rs1.mtlBuffer != nil && rs2 != nil && rs2.mtlBuffer != nil);
+      assert(readPrivateBufByteAt(gpu, vq, rs1.mtlBuffer, 0) == 0xA1);
+      assert(readPrivateBufByteAt(gpu, vq, rs1.mtlBuffer, (16ULL << 20) - 1) == 0xA1);
+      assert(readPrivateBufByteAt(gpu, vq, rs1.mtlBuffer, (16ULL << 20)) == 0xB2);
+      assert(readPrivateBufByteAt(gpu, vq, rs1.mtlBuffer, bigLen - 1) == 0xB2);
+      assert(readPrivateBufByteAt(gpu, vq, rs2.mtlBuffer, 0) == 0x00);
+      assert(readPrivateBufByteAt(gpu, vq, rs2.mtlBuffer, bigLen - 1) == 0x00);
+    });
+
+    /* Section count limit: 70 sections accepted, 257 sections (>256 ceiling) rejected. */
+    NSString *sec70 = [tmpDir stringByAppendingPathComponent:@"sec70.kmst"];
+    NSString *sec257 = [tmpDir stringByAppendingPathComponent:@"sec257.kmst"];
+    writeSyntheticSectionsKMST(sec70, lim, 70);
+    writeSyntheticSectionsKMST(sec257, lim, 257);
+    NSError *sErr = nil;
+    assert([dst restoreSyncFromStatePath:sec70 shmPath:shmPath stats:NULL error:&sErr] && sErr == nil);
+    sErr = nil;
+    assert(![dst restoreSyncFromStatePath:sec257 shmPath:shmPath stats:NULL error:&sErr] && sErr != nil);
+
+    [src shutdown];
+    [dst shutdown];
+    [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+  }
+}
+
 int main(void) {
   @autoreleasepool {
 #if defined(__MAC_27_0)
     if (@available(macOS 27.0, *)) {
-      return runTests();
+      int rc = runTests();
+      if (rc == 0) {
+        id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+        if (gpu) {
+          testUncappedRuntimeAndStreaming(gpu);
+          printf("metal_checkpoint_test (uncapped+streaming+ebusy): PASS\n");
+        }
+      }
+      return rc;
     }
 #endif
     printf("metal_checkpoint_test: SKIP (requires macOS 27)\n");

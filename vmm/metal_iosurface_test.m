@@ -360,6 +360,57 @@ static int runTests(void) API_AVAILABLE(macos(27.0)) {
     assert(gotMoves == pushedMoves && gotMoves == 2450);
   });
 
+  /* 9. Verify IOSurface OSS unlimited defaults and explicit control-plane quota enforcement. */
+  dispatch_sync(child.deviceQueue, ^{
+    assert(child.iosurfaceRegistry.maxGlobal == 0);
+    assert(child.iosurfaceRegistry.maxPerClient == 0);
+    kmtl_quotas_t q = child.quotas;
+    q.max_iosurf_client = 2;
+    q.max_iosurf_global = 3;
+    child.quotas = q;
+    assert(child.iosurfaceRegistry.maxPerClient == 2);
+    assert(child.iosurfaceRegistry.maxGlobal == 3);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:16
+                                                                                 height:16
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    uint64_t hs[4] = {0};
+    for (int i = 0; i < 4; i++) {
+      id<MTLTexture> t = [gpu newTextureWithDescriptor:td];
+      assert(t != nil);
+      uint64_t h = child.nextHandle++;
+      kmtl_handle_entry_t e = {
+        .handle = h,
+        .client_id = (i < 3) ? 1u : 2u,
+        .flags = (uint32_t)t.storageMode,
+        .obj = (__bridge_retained void *)t,
+      };
+      assert(kmtl_ht_insert(&child->_gfx.textures, e));
+      hs[i] = h;
+    }
+    struct kmtl_iosurface_info info = {0};
+    assert([child exportIOSurfaceTextureHandle:hs[0] clientId:1u flags:0 bytesPerRowHint:0 outInfo:&info] == KMTL_OK);
+    assert([child exportIOSurfaceTextureHandle:hs[1] clientId:1u flags:0 bytesPerRowHint:0 outInfo:&info] == KMTL_OK);
+    /* 3rd export on client 1 hits max_iosurf_client=2 */
+    assert([child exportIOSurfaceTextureHandle:hs[2] clientId:1u flags:0 bytesPerRowHint:0 outInfo:&info] ==
+           KMTL_ERR_NOMEM);
+    /* Client 2 can still export 1 (global total = 3) */
+    assert([child exportIOSurfaceTextureHandle:hs[3] clientId:2u flags:0 bytesPerRowHint:0 outInfo:&info] == KMTL_OK);
+    /* Raising client cap while keeping global=3 still enforces global=3 */
+    q.max_iosurf_client = 0;
+    child.quotas = q;
+    assert([child exportIOSurfaceTextureHandle:hs[2] clientId:1u flags:0 bytesPerRowHint:0 outInfo:&info] ==
+           KMTL_ERR_NOMEM);
+    /* Restoring OSS unlimited (0, 0) lets export proceed immediately */
+    q.max_iosurf_global = 0;
+    child.quotas = q;
+    assert([child exportIOSurfaceTextureHandle:hs[2] clientId:1u flags:0 bytesPerRowHint:0 outInfo:&info] == KMTL_OK);
+    assert(child.iosurfaceRegistry.count == 4);
+  });
+
   [child shutdown];
   [parent shutdown];
   [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];

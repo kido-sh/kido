@@ -353,6 +353,7 @@ const char *kmtl_profile_format_family(uint64_t effective_family_mask) {
 }
 
 static bool rate_limiter_take(kmtl_rate_limiter_t *rl, uint64_t now_ns) {
+  if (rl->rate_per_sec <= 0.0) return true;
   if (!rl->initialized) {
     rl->tokens = rl->burst;
     rl->last_ns = now_ns;
@@ -371,7 +372,7 @@ static bool rate_limiter_take(kmtl_rate_limiter_t *rl, uint64_t now_ns) {
 bool kmtl_hotplug_init(kmtl_hotplug_mgr_t *mgr, uint32_t max_slots) {
   if (!mgr) return false;
   memset(mgr, 0, sizeof(*mgr));
-  mgr->max_slots = max_slots ? max_slots : KMTL_HOTPLUG_DEFAULT_MAX_SLOTS;
+  mgr->max_slots = max_slots; /* 0 = unlimited OSS default */
   mgr->next_generation = 1u;
   mgr->limiter.rate_per_sec = KMTL_HOTPLUG_DEFAULT_RATE_PER_SEC;
   mgr->limiter.burst = KMTL_HOTPLUG_DEFAULT_BURST;
@@ -385,9 +386,20 @@ void kmtl_hotplug_destroy(kmtl_hotplug_mgr_t *mgr) {
   memset(mgr, 0, sizeof(*mgr));
 }
 
+void kmtl_hotplug_set_max_slots(kmtl_hotplug_mgr_t *mgr, uint32_t max_slots) {
+  if (!mgr) return;
+  mgr->max_slots = max_slots;
+}
+
 void kmtl_hotplug_set_rate_limit(kmtl_hotplug_mgr_t *mgr, double rate_per_sec, double burst) {
   if (!mgr) return;
-  if (rate_per_sec <= 0.0) rate_per_sec = KMTL_HOTPLUG_DEFAULT_RATE_PER_SEC;
+  if (rate_per_sec <= 0.0) {
+    mgr->limiter.rate_per_sec = 0.0;
+    mgr->limiter.burst = 0.0;
+    mgr->limiter.tokens = 0.0;
+    mgr->limiter.initialized = false;
+    return;
+  }
   if (burst < 1.0) burst = 1.0;
   mgr->limiter.rate_per_sec = rate_per_sec;
   mgr->limiter.burst = burst;
@@ -464,7 +476,7 @@ int32_t kmtl_hotplug_attach(kmtl_hotplug_mgr_t *mgr,
     return KMTL_ERR_INVAL;
   }
 
-  if (kmtl_hotplug_active_count(mgr) >= mgr->max_slots) {
+  if (mgr->max_slots > 0 && kmtl_hotplug_active_count(mgr) >= mgr->max_slots) {
     return KMTL_ERR_NOSPC;
   }
 
@@ -492,6 +504,7 @@ int32_t kmtl_hotplug_attach(kmtl_hotplug_mgr_t *mgr,
   }
   if (!target) {
     if (mgr->count == mgr->cap) {
+      if (mgr->cap > SIZE_MAX / (2 * sizeof(*mgr->slots))) return KMTL_ERR_NOMEM;
       size_t new_cap = mgr->cap ? mgr->cap * 2 : 16;
       kmtl_hotplug_slot_t *grown = realloc(mgr->slots, new_cap * sizeof(*grown));
       if (!grown) return KMTL_ERR_NOMEM;

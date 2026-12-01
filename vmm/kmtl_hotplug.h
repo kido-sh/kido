@@ -10,9 +10,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KMTL_HOTPLUG_DEFAULT_MAX_SLOTS 16u
-#define KMTL_HOTPLUG_DEFAULT_RATE_PER_SEC 2.0
-#define KMTL_HOTPLUG_DEFAULT_BURST 4.0
+/* Unrestricted OSS defaults (0 = unlimited slots and rate unless explicitly configured). */
+#define KMTL_HOTPLUG_DEFAULT_MAX_SLOTS 0u
+#define KMTL_HOTPLUG_DEFAULT_RATE_PER_SEC 0.0
+#define KMTL_HOTPLUG_DEFAULT_BURST 0.0
 
 enum kmtl_gpu_mode {
   KMTL_GPU_MODE_AUTO = 0,
@@ -114,7 +115,8 @@ typedef struct {
 bool kmtl_hotplug_init(kmtl_hotplug_mgr_t *mgr, uint32_t max_slots);
 void kmtl_hotplug_destroy(kmtl_hotplug_mgr_t *mgr);
 
-/* Configure token-bucket anti-DoS rate limiter (transitions/sec, burst). */
+/* Configure optional slot cap (0 = unlimited) and token-bucket rate limiter (rate <= 0 = unlimited). */
+void kmtl_hotplug_set_max_slots(kmtl_hotplug_mgr_t *mgr, uint32_t max_slots);
 void kmtl_hotplug_set_rate_limit(kmtl_hotplug_mgr_t *mgr, double rate_per_sec, double burst);
 
 /* Returns true iff zero logical GPUs are attached (snapshot/fork eligible). */

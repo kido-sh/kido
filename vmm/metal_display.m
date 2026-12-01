@@ -28,6 +28,14 @@ enum {
   KMTL_GC_SCROLL_WIN_NS = 50000000ULL,
 };
 
+static uint32_t kmtl_probe_max_tex_dim(id<MTLDevice> device) {
+  if (!device) return KMTL_DISPLAY_MAX_DIM;
+  if ([device supportsFamily:MTLGPUFamilyApple3] || [device supportsFamily:MTLGPUFamilyMac2]) {
+    return KMTL_SURFACE_MAX_DIM;
+  }
+  return 8192u;
+}
+
 static uint64_t parseCaptureEveryEnv(void) {
   const char *raw = getenv("KIDO_DISPLAY_CAPTURE_EVERY");
   if (!raw || !raw[0]) return KMTL_CAP_DEF_EVERY;
@@ -490,8 +498,9 @@ API_AVAILABLE(macos(27.0))
     return nil;
   }
 
-  if (width < KMTL_DISPLAY_MIN_DIM || width > KMTL_DISPLAY_MAX_DIM ||
-      height < KMTL_DISPLAY_MIN_DIM || height > KMTL_DISPLAY_MAX_DIM) {
+  uint32_t maxDim = kmtl_probe_max_tex_dim(device);
+  if (width < KMTL_DISPLAY_MIN_DIM || width > maxDim ||
+      height < KMTL_DISPLAY_MIN_DIM || height > maxDim) {
     width = KMTL_DISP_DEF_W;
     height = KMTL_DISP_DEF_H;
   }
@@ -653,8 +662,9 @@ API_AVAILABLE(macos(27.0))
     return nil;
   }
 
-  if (width < KMTL_DISPLAY_MIN_DIM || width > KMTL_DISPLAY_MAX_DIM ||
-      height < KMTL_DISPLAY_MIN_DIM || height > KMTL_DISPLAY_MAX_DIM) {
+  uint32_t maxDim = kmtl_probe_max_tex_dim(device);
+  if (width < KMTL_DISPLAY_MIN_DIM || width > maxDim ||
+      height < KMTL_DISPLAY_MIN_DIM || height > maxDim) {
     width = KMTL_DISP_DEF_W;
     height = KMTL_DISP_DEF_H;
   }
@@ -1104,13 +1114,33 @@ API_AVAILABLE(macos(27.0))
   kmtl_input_ring_set_caps(&_inputRing, tier, maxHz, capFlags);
 }
 
-- (void)quiesce {
+- (BOOL)quiesceUntilUptimeNs:(uint64_t)deadlineNs hasDeadline:(BOOL)hasDeadline {
   if (_presentGroup) {
-    dispatch_group_wait(_presentGroup, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    dispatch_time_t wt = DISPATCH_TIME_FOREVER;
+    if (hasDeadline) {
+      uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (now >= deadlineNs) return NO;
+      uint64_t rem = deadlineNs - now;
+      wt = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rem > (uint64_t)INT64_MAX ? (uint64_t)INT64_MAX : rem));
+    }
+    if (dispatch_group_wait(_presentGroup, wt) != 0) return NO;
   }
   if (_captureGroup) {
-    dispatch_group_wait(_captureGroup, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    dispatch_time_t wt = DISPATCH_TIME_FOREVER;
+    if (hasDeadline) {
+      uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (now >= deadlineNs) return NO;
+      uint64_t rem = deadlineNs - now;
+      wt = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rem > (uint64_t)INT64_MAX ? (uint64_t)INT64_MAX : rem));
+    }
+    if (dispatch_group_wait(_captureGroup, wt) != 0) return NO;
   }
+  return YES;
+}
+
+- (void)quiesce {
+  uint64_t dl = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5ULL * NSEC_PER_SEC;
+  (void)[self quiesceUntilUptimeNs:dl hasDeadline:YES];
 }
 
 - (uint64_t)presentEventValue {
@@ -1774,6 +1804,7 @@ API_AVAILABLE(macos(27.0))
 - (void)ensureSurfaceTableInit {
   if (!self->_surfacesInitialized) {
     if (kmtl_surface_table_init(&self->_surfaces, kmtl_surface_release_aux)) {
+      kmtl_surface_table_set_quota(&self->_surfaces, self.quotas.max_surfaces_client);
       self->_surfacesInitialized = YES;
     }
   }
@@ -2059,7 +2090,8 @@ fail:
   BOOL fbOnly = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
   BOOL dispSync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
 
-  if (kmtl_surface_count_client(&self->_surfaces, req.client_id) >= KMTL_MAX_SURFACES_PER_CLIENT) {
+  if (self.quotas.max_surfaces_client > 0 &&
+      kmtl_surface_count_client(&self->_surfaces, req.client_id) >= self.quotas.max_surfaces_client) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"surface limit reached");
     return;
   }
@@ -2273,7 +2305,7 @@ fail:
 
   /* At least one slot is PRESENTING: queue async waiter (non-blocking on deviceQueue). */
   KidoSurfaceAux *aux = s->user_data ? (__bridge KidoSurfaceAux *)s->user_data : nil;
-  if (!aux || aux.waiters.count >= 32) {
+  if (!aux || (self.quotas.max_queue_waiters > 0 && aux.waiters.count >= self.quotas.max_queue_waiters)) {
     kmtl_reply_error_now(elem, KMTL_ERR_BUSY, @"too many pending drawable waiters");
     return;
   }

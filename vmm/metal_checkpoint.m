@@ -24,16 +24,17 @@
 
 enum {
   KMST_BLIT_ROW_ALIGN = 256u,
-  KMST_QUIESCE_MAX_MS = 10000u,
-  KMST_MAX_SECTIONS   = 64u,
+  KMST_MAX_SECTIONS   = 256u,
   KMST_MAX_STR_LEN    = 65536u,
   KMST_MAX_ERRORS     = 64u,
+  KMST_STREAM_BUF_SZ  = (256u << 10),
+  KMST_STAGING_CHUNK  = (16u << 20),
+  KMST_BATCH_STG_MAX  = (64u << 20),
+  KMST_MAX_META_BLOB  = KMTL_MAX_IN_PAYLOAD,
 };
 
 static uint64_t kmst_now_ns(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
 static uint64_t kmst_align_up(uint64_t v, uint64_t align) {
@@ -92,40 +93,6 @@ static bool kmst_write_all(int fd, const void *buf, size_t len) {
   return true;
 }
 
-static bool kmst_atomic_write_data(NSString *path, NSData *data, NSError **errorOut) {
-  NSString *tmp = [path stringByAppendingFormat:@".tmp.%d.%llu",
-                                                getpid(), (unsigned long long)kmst_now_ns()];
-  int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0) {
-    if (errorOut) {
-      *errorOut = kmst_err(errno, [NSString stringWithFormat:@"open %@: %s", tmp, strerror(errno)]);
-    }
-    return false;
-  }
-  bool ok = kmst_write_all(fd, data.bytes, data.length);
-  int savedErrno = errno;
-  if (close(fd) != 0 && ok) {
-    ok = false;
-    savedErrno = errno;
-  }
-  if (!ok) {
-    unlink(tmp.fileSystemRepresentation);
-    if (errorOut) {
-      *errorOut = kmst_err(savedErrno, [NSString stringWithFormat:@"write %@: %s", path, strerror(savedErrno)]);
-    }
-    return false;
-  }
-  if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
-    savedErrno = errno;
-    unlink(tmp.fileSystemRepresentation);
-    if (errorOut) {
-      *errorOut = kmst_err(savedErrno, [NSString stringWithFormat:@"rename %@: %s", path, strerror(savedErrno)]);
-    }
-    return false;
-  }
-  return true;
-}
-
 void kmst_sha256_tagged(uint32_t tag, const void *_Nullable data, size_t len, uint8_t *_Nonnull out_hash) {
   CC_SHA256_CTX ctx;
   CC_SHA256_Init(&ctx);
@@ -156,24 +123,122 @@ bool kmst_peek_header(const char *path, kmst_header_t *out_hdr) {
   return true;
 }
 
-/* --- Safe Binary Writer / Reader --- */
+/* --- Streaming Buffered Binary Writer / Reader --- */
 
-static inline void kw_bytes(NSMutableData *buf, const void *src, size_t len) {
-  if (len > 0) [buf appendBytes:src length:len];
+typedef struct {
+  int fd;
+  uint64_t pos;
+  uint8_t *buf;
+  size_t used;
+  size_t cap;
+  int err;
+} kmst_writer_t;
+
+typedef struct {
+  uint64_t hdr_off;
+  uint64_t data_off;
+  uint32_t type;
+} kmst_sec_mark_t;
+
+static bool kw_init(kmst_writer_t *w, int fd) {
+  memset(w, 0, sizeof(*w));
+  w->fd = fd;
+  w->cap = KMST_STREAM_BUF_SZ;
+  w->buf = (uint8_t *)malloc(w->cap);
+  if (!w->buf) {
+    w->err = ENOMEM;
+    return false;
+  }
+  return true;
 }
-static inline void kw_u8(NSMutableData *buf, uint8_t v) { [buf appendBytes:&v length:sizeof(v)]; }
-static inline void kw_u32(NSMutableData *buf, uint32_t v) { [buf appendBytes:&v length:sizeof(v)]; }
-static inline void kw_u64(NSMutableData *buf, uint64_t v) { [buf appendBytes:&v length:sizeof(v)]; }
 
-static void kw_str(NSMutableData *buf, NSString *_Nullable s) {
+static void kw_destroy(kmst_writer_t *w) {
+  free(w->buf);
+  w->buf = NULL;
+  w->used = 0;
+  w->cap = 0;
+}
+
+static bool kw_flush(kmst_writer_t *w) {
+  if (w->err != 0) return false;
+  if (w->used == 0) return true;
+  if (!kmst_write_all(w->fd, w->buf, w->used)) {
+    w->err = errno ? errno : EIO;
+    return false;
+  }
+  w->used = 0;
+  return true;
+}
+
+static bool kw_bytes(kmst_writer_t *w, const void *src, size_t len) {
+  if (w->err != 0) return false;
+  if (len == 0) return true;
+  if (len <= w->cap - w->used) {
+    memcpy(w->buf + w->used, src, len);
+    w->used += len;
+    w->pos += (uint64_t)len;
+    return true;
+  }
+  if (!kw_flush(w)) return false;
+  if (len >= w->cap) {
+    if (!kmst_write_all(w->fd, src, len)) {
+      w->err = errno ? errno : EIO;
+      return false;
+    }
+    w->pos += (uint64_t)len;
+    return true;
+  }
+  memcpy(w->buf, src, len);
+  w->used = len;
+  w->pos += (uint64_t)len;
+  return true;
+}
+
+static bool kw_zeros(kmst_writer_t *w, uint64_t len) {
+  static const uint8_t zbuf[16384] = {0};
+  while (len > 0) {
+    size_t chunk = len > sizeof(zbuf) ? sizeof(zbuf) : (size_t)len;
+    if (!kw_bytes(w, zbuf, chunk)) return false;
+    len -= (uint64_t)chunk;
+  }
+  return true;
+}
+
+static inline bool kw_u8(kmst_writer_t *w, uint8_t v) { return kw_bytes(w, &v, sizeof(v)); }
+static inline bool kw_u32(kmst_writer_t *w, uint32_t v) { return kw_bytes(w, &v, sizeof(v)); }
+static inline bool kw_u64(kmst_writer_t *w, uint64_t v) { return kw_bytes(w, &v, sizeof(v)); }
+
+static bool kw_str(kmst_writer_t *w, NSString *_Nullable s) {
   if (s.length == 0) {
-    kw_u32(buf, 0);
-    return;
+    return kw_u32(w, 0);
   }
   NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
   uint32_t len = (uint32_t)MIN(d.length, (NSUInteger)KMST_MAX_STR_LEN);
-  kw_u32(buf, len);
-  kw_bytes(buf, d.bytes, len);
+  return kw_u32(w, len) && kw_bytes(w, d.bytes, len);
+}
+
+static bool kw_begin_sec(kmst_writer_t *w, uint32_t type, kmst_sec_mark_t *mark) {
+  mark->hdr_off = w->pos;
+  mark->type = type;
+  kmst_sec_hdr_t placeholder = {0};
+  if (!kw_bytes(w, &placeholder, sizeof(placeholder))) return false;
+  mark->data_off = w->pos;
+  return true;
+}
+
+static bool kw_end_sec(kmst_writer_t *w, const kmst_sec_mark_t *mark, uint32_t count, uint32_t *secCount) {
+  if (!kw_flush(w)) return false;
+  kmst_sec_hdr_t sh = {
+    .type = mark->type,
+    .count = count,
+    .payload_bytes = w->pos - mark->data_off,
+  };
+  if (!kmst_pwrite_all(w->fd, &sh, sizeof(sh), (off_t)mark->hdr_off)) {
+    w->err = errno ? errno : EIO;
+    return false;
+  }
+  (*secCount)++;
+  return true;
 }
 
 typedef struct {
@@ -207,7 +272,7 @@ static bool kr_str(kmst_reader_t *r, NSString *_Nullable *_Nonnull out) {
 }
 
 static bool kr_data(kmst_reader_t *r, uint64_t len, NSData *_Nullable *_Nonnull out) {
-  if (len > KMST_MAX_FILE_BYTES || len > r->len - r->pos) return false;
+  if (len > KMST_MAX_META_BLOB || len > r->len - r->pos) return false;
   *out = [NSData dataWithBytes:r->base + r->pos length:(NSUInteger)len];
   r->pos += (size_t)len;
   return true;
@@ -1090,20 +1155,36 @@ API_AVAILABLE(macos(27.0))
   *outCount = n;
 }
 
-/* Quiesce all in-flight Metal command buffers, compiles, maps, and presents. Runs off deviceQueue. */
+/* Quiesce all in-flight Metal command buffers, compiles, maps, and presents under a single monotonic deadline. */
 - (BOOL)quiesceOffDeviceQueueWithError:(NSError **)errorOut {
-  uint64_t deadlineNs = kmst_now_ns() + (uint64_t)KMST_QUIESCE_MAX_MS * 1000000ULL;
+  uint64_t timeoutMs = self.gpuDrainTimeoutMs;
+  BOOL hasDeadline = (timeoutMs > 0);
+  uint64_t startNs = kmst_now_ns();
+  uint64_t timeoutNs = (timeoutMs > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (timeoutMs * 1000000ULL);
+  uint64_t deadlineNs = (hasDeadline && startNs <= UINT64_MAX - timeoutNs)
+                            ? (startNs + timeoutNs)
+                            : UINT64_MAX;
   for (;;) {
-    dispatch_time_t waitT = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
+    uint64_t nowNs = kmst_now_ns();
+    if (hasDeadline && nowNs >= deadlineNs) {
+      if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: timed out waiting for in-flight GPU work");
+      return NO;
+    }
+    dispatch_time_t waitT = DISPATCH_TIME_FOREVER;
+    if (hasDeadline) {
+      uint64_t rem = deadlineNs - nowNs;
+      waitT = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rem > (uint64_t)INT64_MAX ? (uint64_t)INT64_MAX : rem));
+    }
     if (dispatch_group_wait(self.inFlightGroup, waitT) != 0) {
-      if (kmst_now_ns() >= deadlineNs) {
-        if (errorOut) *errorOut = kmst_err(ETIMEDOUT, @"timed out waiting for in-flight GPU work");
+      if (hasDeadline && kmst_now_ns() >= deadlineNs) {
+        if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: timed out waiting for in-flight GPU work");
         return NO;
       }
       continue;
     }
-    if (self.display) {
-      [self.display quiesce];
+    if (self.display && ![self.display quiesceUntilUptimeNs:deadlineNs hasDeadline:hasDeadline]) {
+      if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: timed out draining display presentation");
+      return NO;
     }
 
     __block NSMutableArray<dispatch_group_t> *groups = [NSMutableArray array];
@@ -1131,7 +1212,17 @@ API_AVAILABLE(macos(27.0))
 
     BOOL groupsDone = YES;
     for (dispatch_group_t g in groups) {
-      if (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0) {
+      uint64_t gNow = kmst_now_ns();
+      if (hasDeadline && gNow >= deadlineNs) {
+        if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: timed out draining pending GPU operations");
+        return NO;
+      }
+      uint64_t stepNs = 100ULL * NSEC_PER_MSEC;
+      if (hasDeadline) {
+        uint64_t rem = deadlineNs - gNow;
+        if (rem < stepNs) stepNs = rem;
+      }
+      if (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)stepNs)) != 0) {
         groupsDone = NO;
         break;
       }
@@ -1139,24 +1230,239 @@ API_AVAILABLE(macos(27.0))
     if (idle && groupsDone) {
       return YES;
     }
-    if (kmst_now_ns() >= deadlineNs) {
-      if (errorOut) *errorOut = kmst_err(ETIMEDOUT, @"timed out quiescing Metal device state");
+    uint64_t afterNs = kmst_now_ns();
+    if (hasDeadline && afterNs >= deadlineNs) {
+      if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: timed out quiescing Metal device state");
       return NO;
     }
-    usleep(1000);
+    useconds_t sleepUs = 1000;
+    if (hasDeadline) {
+      uint64_t remUs = (deadlineNs - afterNs) / 1000ULL;
+      if (remUs == 0) continue;
+      if (remUs < (uint64_t)sleepUs) sleepUs = (useconds_t)remUs;
+    }
+    usleep(sleepUs);
   }
 }
 
-/* Helper to append a tagged section into the top-level checkpoint buffer. */
-static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSData *payload, uint32_t *secCount) {
-  kmst_sec_hdr_t sh = {
-    .type = type,
-    .count = count,
-    .payload_bytes = (uint64_t)payload.length,
-  };
-  kw_bytes(out, &sh, sizeof(sh));
-  if (payload.length > 0) [out appendData:payload];
-  (*secCount)++;
+/* Stream one texture subimage (row-band chunked when large) directly to kmst_writer_t. */
+static bool streamSubimgToWriter(kmst_writer_t *w,
+                                 id<MTLTexture> tex,
+                                 const kmst_subimg_info_t *info,
+                                 id<MTLBuffer> _Nullable preStg,
+                                 id<MTLDevice> dev,
+                                 NSError **errorOut) {
+  if (tex.storageMode == MTLStorageModePrivate) {
+    if (preStg) {
+      if (kmst_is_all_zero((const uint8_t *)preStg.contents, (size_t)info->total_bytes)) {
+        return kw_u8(w, (uint8_t)KMST_DATA_ZERO) && kw_u64(w, 0);
+      }
+      return kw_u8(w, (uint8_t)KMST_DATA_RAW) && kw_u64(w, info->total_bytes) &&
+             kw_bytes(w, preStg.contents, (size_t)info->total_bytes);
+    }
+    /* Stream row-bands of <= KMST_STAGING_CHUNK bytes from private texture. */
+    kmtl_pixfmt_info_t pf = {1, 1, 4};
+    if (info->aspect == 1) pf.block_bytes = 4;
+    else if (info->aspect == 2) pf.block_bytes = 1;
+    else (void)kmtl_pixel_format_layout((uint32_t)tex.pixelFormat, &pf);
+
+    uint64_t maxBlockRows = info->bpr > 0 ? (KMST_STAGING_CHUNK / info->bpr) : 1ULL;
+    if (maxBlockRows == 0) maxBlockRows = 1ULL;
+    uint64_t bandH64 = maxBlockRows * (uint64_t)pf.block_h;
+    if (bandH64 > info->h) bandH64 = info->h;
+    uint32_t bandH = (uint32_t)bandH64;
+    uint64_t maxBandRows = ((uint64_t)bandH + pf.block_h - 1ULL) / pf.block_h;
+    uint64_t stgBytes = maxBandRows * info->bpr;
+    id<MTLCommandQueue> sq = [dev newCommandQueue];
+    id<MTLBuffer> stg = sq ? [dev newBufferWithLength:(NSUInteger)stgBytes options:MTLResourceStorageModeShared] : nil;
+    if (!stg) {
+      if (errorOut) *errorOut = kmst_err(ENOMEM, @"texture streaming staging buffer allocation failed");
+      return false;
+    }
+    uint64_t leadingZeros = 0;
+    BOOL wroteHdr = NO;
+    for (uint32_t z = 0; z < info->d; z++) {
+      for (uint32_t y = 0; y < info->h; y += bandH) {
+        uint32_t curH = (info->h - y) < bandH ? (info->h - y) : bandH;
+        uint64_t curBlockRows = ((uint64_t)curH + pf.block_h - 1ULL) / pf.block_h;
+        uint64_t curBytes = curBlockRows * info->bpr;
+        @autoreleasepool {
+          id<MTLCommandBuffer> cb = [sq commandBuffer];
+          id<MTLBlitCommandEncoder> b = cb ? [cb blitCommandEncoder] : nil;
+          if (!b) {
+            if (errorOut) *errorOut = kmst_err(EIO, @"blit encoder unavailable during texture stream");
+            return false;
+          }
+          [b copyFromTexture:tex
+                 sourceSlice:info->slice
+                 sourceLevel:info->level
+                sourceOrigin:MTLOriginMake(0, y, z)
+                  sourceSize:MTLSizeMake(info->w, curH, 1)
+                    toBuffer:stg
+           destinationOffset:0
+      destinationBytesPerRow:blitBprForTexture(tex, info->bpr)
+    destinationBytesPerImage:0
+                     options:texBlitOptionForAspect(info->aspect)];
+          [b endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          if (cb.status != MTLCommandBufferStatusCompleted) {
+            if (errorOut) *errorOut = kmst_err(EIO, @"GPU blit readback failed during texture stream");
+            return false;
+          }
+          if (!wroteHdr) {
+            if (kmst_is_all_zero((const uint8_t *)stg.contents, (size_t)curBytes)) {
+              leadingZeros += curBytes;
+            } else {
+              if (!kw_u8(w, (uint8_t)KMST_DATA_RAW) || !kw_u64(w, info->total_bytes) ||
+                  !kw_zeros(w, leadingZeros) || !kw_bytes(w, stg.contents, (size_t)curBytes)) {
+                return false;
+              }
+              wroteHdr = YES;
+            }
+          } else {
+            if (!kw_bytes(w, stg.contents, (size_t)curBytes)) return false;
+          }
+        }
+      }
+    }
+    if (!wroteHdr) {
+      return kw_u8(w, (uint8_t)KMST_DATA_ZERO) && kw_u64(w, 0);
+    }
+    return true;
+  }
+
+  /* Shared/Managed texture: stream row-bands if subimage exceeds KMST_STAGING_CHUNK. */
+  if (info->total_bytes <= KMST_STAGING_CHUNK) {
+    uint8_t *tmp = (uint8_t *)calloc(1, (size_t)info->total_bytes);
+    if (!tmp) {
+      if (errorOut) *errorOut = kmst_err(ENOMEM, @"shared texture readback allocation failed");
+      return false;
+    }
+    MTLRegion reg = MTLRegionMake3D(0, 0, 0, info->w, info->h, info->d);
+    [tex getBytes:tmp
+      bytesPerRow:(NSUInteger)info->bpr
+    bytesPerImage:(NSUInteger)info->bpi
+       fromRegion:reg
+      mipmapLevel:info->level
+            slice:info->slice];
+    bool ok = false;
+    if (kmst_is_all_zero(tmp, (size_t)info->total_bytes)) {
+      ok = kw_u8(w, (uint8_t)KMST_DATA_ZERO) && kw_u64(w, 0);
+    } else {
+      ok = kw_u8(w, (uint8_t)KMST_DATA_RAW) && kw_u64(w, info->total_bytes) &&
+           kw_bytes(w, tmp, (size_t)info->total_bytes);
+    }
+    free(tmp);
+    return ok;
+  }
+
+  kmtl_pixfmt_info_t pf = {1, 1, 4};
+  (void)kmtl_pixel_format_layout((uint32_t)tex.pixelFormat, &pf);
+  uint64_t maxBlockRows = info->bpr > 0 ? (KMST_STAGING_CHUNK / info->bpr) : 1ULL;
+  if (maxBlockRows == 0) maxBlockRows = 1ULL;
+  uint64_t bandH64 = maxBlockRows * (uint64_t)pf.block_h;
+  if (bandH64 > info->h) bandH64 = info->h;
+  uint32_t bandH = (uint32_t)bandH64;
+  uint64_t maxBandBytes = (((uint64_t)bandH + pf.block_h - 1ULL) / pf.block_h) * info->bpr;
+  uint8_t *bandBuf = (uint8_t *)malloc((size_t)maxBandBytes);
+  if (!bandBuf) {
+    if (errorOut) *errorOut = kmst_err(ENOMEM, @"shared texture streaming buffer failed");
+    return false;
+  }
+  uint64_t leadingZeros = 0;
+  BOOL wroteHdr = NO;
+  for (uint32_t z = 0; z < info->d; z++) {
+    for (uint32_t y = 0; y < info->h; y += bandH) {
+      uint32_t curH = (info->h - y) < bandH ? (info->h - y) : bandH;
+      uint64_t curBytes = (((uint64_t)curH + pf.block_h - 1ULL) / pf.block_h) * info->bpr;
+      memset(bandBuf, 0, (size_t)curBytes);
+      [tex getBytes:bandBuf
+        bytesPerRow:(NSUInteger)info->bpr
+      bytesPerImage:0
+         fromRegion:MTLRegionMake3D(0, y, z, info->w, curH, 1)
+        mipmapLevel:info->level
+              slice:info->slice];
+      if (!wroteHdr) {
+        if (kmst_is_all_zero(bandBuf, (size_t)curBytes)) {
+          leadingZeros += curBytes;
+        } else {
+          if (!kw_u8(w, (uint8_t)KMST_DATA_RAW) || !kw_u64(w, info->total_bytes) ||
+              !kw_zeros(w, leadingZeros) || !kw_bytes(w, bandBuf, (size_t)curBytes)) {
+            free(bandBuf);
+            return false;
+          }
+          wroteHdr = YES;
+        }
+      } else {
+        if (!kw_bytes(w, bandBuf, (size_t)curBytes)) {
+          free(bandBuf);
+          return false;
+        }
+      }
+    }
+  }
+  free(bandBuf);
+  if (!wroteHdr) {
+    return kw_u8(w, (uint8_t)KMST_DATA_ZERO) && kw_u64(w, 0);
+  }
+  return true;
+}
+
+/* Stream a large private MTLBuffer directly to kmst_writer_t in <= KMST_STAGING_CHUNK pieces. */
+static bool streamPrivBufToWriter(kmst_writer_t *w,
+                                  id<MTLBuffer> pbuf,
+                                  uint64_t len,
+                                  id<MTLDevice> dev,
+                                  NSError **errorOut) {
+  if (!pbuf || len == 0) {
+    return kw_u8(w, (uint8_t)KMST_DATA_ZERO) && kw_u64(w, 0);
+  }
+  uint64_t chunkCap = len < KMST_STAGING_CHUNK ? len : KMST_STAGING_CHUNK;
+  id<MTLCommandQueue> sq = [dev newCommandQueue];
+  id<MTLBuffer> stg = sq ? [dev newBufferWithLength:(NSUInteger)chunkCap options:MTLResourceStorageModeShared] : nil;
+  if (!stg) {
+    if (errorOut) *errorOut = kmst_err(ENOMEM, @"private buffer streaming staging allocation failed");
+    return false;
+  }
+  uint64_t leadingZeros = 0;
+  BOOL wroteHdr = NO;
+  for (uint64_t off = 0; off < len; off += chunkCap) {
+    uint64_t cur = (len - off) < chunkCap ? (len - off) : chunkCap;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [sq commandBuffer];
+      id<MTLBlitCommandEncoder> b = cb ? [cb blitCommandEncoder] : nil;
+      if (!b) {
+        if (errorOut) *errorOut = kmst_err(EIO, @"blit encoder unavailable during private buffer stream");
+        return false;
+      }
+      [b copyFromBuffer:pbuf sourceOffset:(NSUInteger)off toBuffer:stg destinationOffset:0 size:(NSUInteger)cur];
+      [b endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        if (errorOut) *errorOut = kmst_err(EIO, @"GPU blit readback failed during private buffer stream");
+        return false;
+      }
+      if (!wroteHdr) {
+        if (kmst_is_all_zero((const uint8_t *)stg.contents, (size_t)cur)) {
+          leadingZeros += cur;
+        } else {
+          if (!kw_u8(w, (uint8_t)KMST_DATA_RAW) || !kw_u64(w, len) ||
+              !kw_zeros(w, leadingZeros) || !kw_bytes(w, stg.contents, (size_t)cur)) {
+            return false;
+          }
+          wroteHdr = YES;
+        }
+      } else {
+        if (!kw_bytes(w, stg.contents, (size_t)cur)) return false;
+      }
+    }
+  }
+  if (!wroteHdr) {
+    return kw_u8(w, (uint8_t)KMST_DATA_ZERO) && kw_u64(w, 0);
+  }
+  return true;
 }
 
 /* Serialize quiesced Metal state to statePath + sparse BAR4 backing file shmPath (runs on deviceQueue). */
@@ -1228,8 +1534,10 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     [[KidoMetalPipelineCache sharedCache] flushBinaryArchiveForDevice:self.gpu];
   }
 
-  /* 3. Batched GPU->staging readback for private buffers & private textures (1 CB per device). */
+  /* 3. Batched GPU->staging readback for small private buffers & textures (<= KMST_BATCH_STG_MAX);
+        larger private resources stream directly to disk in <= KMST_STAGING_CHUNK pieces during section serialization. */
   uint64_t tBlit0 = kmst_now_ns();
+  uint64_t batchStgBytes = 0;
   NSMutableDictionary<NSNumber *, id<MTLBuffer>> *privBufStaging = [NSMutableDictionary dictionary];
   NSMutableDictionary<NSNumber *, NSArray<id<MTLBuffer>> *> *texStaging = [NSMutableDictionary dictionary];
   NSMutableDictionary<NSNumber *, id<MTLCommandBuffer>> *devBlitCBs = [NSMutableDictionary dictionary];
@@ -1252,6 +1560,9 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
   for (NSNumber *bk in self.buffers) {
     KidoMetalBufferSlot *slot = self.buffers[bk];
     if (!slot.isPrivate || slot.destroyed || !slot.mtlBuffer || slot.alignedLen == 0) continue;
+    if (slot.alignedLen > KMST_STAGING_CHUNK || batchStgBytes > KMST_BATCH_STG_MAX - slot.alignedLen) {
+      continue; /* Stream in <= KMST_STAGING_CHUNK pieces directly to disk. */
+    }
     id<MTLDevice> dev = slot.mtlBuffer.device ?: self.gpu;
     id<MTLBuffer> stg = [dev newBufferWithLength:(NSUInteger)slot.alignedLen options:MTLResourceStorageModeShared];
     id<MTLBlitCommandEncoder> benc = stg ? getBlitEnc(dev) : nil;
@@ -1261,6 +1572,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     }
     [benc copyFromBuffer:slot.mtlBuffer sourceOffset:0 toBuffer:stg destinationOffset:0 size:(NSUInteger)slot.alignedLen];
     privBufStaging[bk] = stg;
+    batchStgBytes += slot.alignedLen;
   }
 
   /* Collect all textures requiring GPU readback: live private root textures, detached private parents,
@@ -1278,7 +1590,6 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     id<MTLTexture> tex = (__bridge id<MTLTexture>)e->obj;
     KidoMetalTexJournal *tj = self.textureJournals[@(e->handle)];
     if ((e->flags & KMTL_TEX_ENTRY_FLAG_SWAPCHAIN) != 0) {
-      /* Dump acquired swapchain textures so mid-frame rendering survives fork. */
       BOOL isAcquired = NO;
       if (self->_surfacesInitialized) {
         for (uint32_t si = 0; si < self->_surfaces.count && !isAcquired; si++) {
@@ -1297,7 +1608,6 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
       continue;
     }
     if (tj && (tj.desc.flags & KMTL_TEX_DESC_FLAG_VIEW)) {
-      /* If parent handle was destroyed, register detached parent with synthetic ID. */
       if (!kmtl_ht_find(&self->_gfx.textures, tj.desc.parent_handle) && tj.parentTex && tj.parentJournal) {
         NSValue *pv = [NSValue valueWithNonretainedObject:tj.parentJournal];
         if (!detachedParentIds[pv]) {
@@ -1326,15 +1636,33 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
   for (NSNumber *tk in allDumpTex) {
     id<MTLTexture> tex = allDumpTex[tk];
     if (tex.storageMode != MTLStorageModePrivate) continue;
+    uint32_t slices = texTotalSlices(tex);
+    uint32_t mips = (uint32_t)tex.mipmapLevelCount;
+    uint32_t aspects = texAspectCount(tex.pixelFormat);
+    uint64_t texTotal = 0;
+    BOOL canBatch = YES;
+    for (uint32_t s = 0; s < slices && canBatch; s++) {
+      for (uint32_t m = 0; m < mips && canBatch; m++) {
+        for (uint32_t a = 0; a < aspects; a++) {
+          kmst_subimg_info_t info;
+          computeSubimgLayout(tex, s, m, texAspectCode(tex.pixelFormat, a), &info);
+          if (info.total_bytes > KMST_STAGING_CHUNK || texTotal > KMST_STAGING_CHUNK - info.total_bytes) {
+            canBatch = NO;
+            break;
+          }
+          texTotal += info.total_bytes;
+        }
+      }
+    }
+    if (!canBatch || batchStgBytes > KMST_BATCH_STG_MAX - texTotal) {
+      continue; /* Stream row-bands directly to disk during section serialization. */
+    }
     id<MTLDevice> dev = tex.device ?: self.gpu;
     id<MTLBlitCommandEncoder> benc = getBlitEnc(dev);
     if (!benc) {
       if (errorOut) *errorOut = kmst_err(ENOMEM, @"blit encoder unavailable for private texture dump");
       return NO;
     }
-    uint32_t slices = texTotalSlices(tex);
-    uint32_t mips = (uint32_t)tex.mipmapLevelCount;
-    uint32_t aspects = texAspectCount(tex.pixelFormat);
     NSMutableArray<id<MTLBuffer>> *subBufs = [NSMutableArray arrayWithCapacity:(NSUInteger)slices * mips * aspects];
     for (uint32_t s = 0; s < slices; s++) {
       for (uint32_t m = 0; m < mips; m++) {
@@ -1361,6 +1689,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
       }
     }
     texStaging[tk] = subBufs;
+    batchStgBytes += texTotal;
   }
 
   for (NSNumber *rk in devBlitEncs) {
@@ -1415,8 +1744,23 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     regFn(rj.fragFnJournal);
   }
 
-  /* 5. Build top-level KMST binary image. */
-  NSMutableData *out = [NSMutableData dataWithCapacity:65536];
+  /* 5. Stream top-level KMST binary image directly to atomic temp file (no multi-GiB RAM buffer). */
+  NSString *tmpState = [statePath stringByAppendingFormat:@".tmp.%d.%llu",
+                                                          getpid(), (unsigned long long)kmst_now_ns()];
+  int fd = open(tmpState.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    if (errorOut) *errorOut = kmst_err(errno, [NSString stringWithFormat:@"create %@: %s", statePath, strerror(errno)]);
+    return NO;
+  }
+  kmst_writer_t w;
+  if (!kw_init(&w, fd)) {
+    close(fd);
+    unlink(tmpState.fileSystemRepresentation);
+    if (errorOut) *errorOut = kmst_err(ENOMEM, @"checkpoint stream buffer allocation failed");
+    return NO;
+  }
+
+  NSError *streamErr = nil;
   kmst_header_t hdr = {0};
   hdr.magic = KMST_MAGIC;
   hdr.version = KMST_VERSION;
@@ -1433,286 +1777,242 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
   hdr.topology_epoch = self->_hotplug.topology_epoch;
   hdr.hotplug_next_gen = self->_hotplug.next_generation;
   hdr.hotplug_max_slots = self->_hotplug.max_slots;
-  kw_bytes(out, &hdr, sizeof(hdr));
+
   uint32_t secCount = 0;
+  kmst_sec_mark_t mark;
+  BOOL streamOk = kw_bytes(&w, &hdr, sizeof(hdr));
+
+  /* Helper to stream texture pixel subimages directly into kmst_writer_t. */
+  __block NSError *texStreamErr = nil;
+  BOOL (^emitTexPixels)(kmst_writer_t *, NSNumber *, id<MTLTexture>) =
+      ^BOOL(kmst_writer_t *wr, NSNumber *tk, id<MTLTexture> tex) {
+        if (!texNeedsPixelDump(tex)) {
+          return kw_u32(wr, 0);
+        }
+        uint32_t slices = texTotalSlices(tex);
+        uint32_t mips = (uint32_t)tex.mipmapLevelCount;
+        uint32_t aspects = texAspectCount(tex.pixelFormat);
+        uint32_t totalSubs = slices * mips * aspects;
+        if (!kw_u32(wr, totalSubs)) return NO;
+        NSArray<id<MTLBuffer>> *stgList = texStaging[tk];
+        NSUInteger stgIdx = 0;
+        id<MTLDevice> dev = tex.device ?: self.gpu;
+        for (uint32_t s = 0; s < slices; s++) {
+          for (uint32_t m = 0; m < mips; m++) {
+            for (uint32_t a = 0; a < aspects; a++) {
+              kmst_subimg_info_t info;
+              computeSubimgLayout(tex, s, m, texAspectCode(tex.pixelFormat, a), &info);
+              if (!kw_u32(wr, info.slice) || !kw_u32(wr, info.level) || !kw_u32(wr, info.aspect) ||
+                  !kw_u32(wr, info.w) || !kw_u32(wr, info.h) || !kw_u32(wr, info.d) ||
+                  !kw_u64(wr, info.bpr) || !kw_u64(wr, info.bpi)) {
+                return NO;
+              }
+              id<MTLBuffer> preStg = (tex.storageMode == MTLStorageModePrivate && stgIdx < stgList.count)
+                                         ? stgList[stgIdx++]
+                                         : nil;
+              if (!streamSubimgToWriter(wr, tex, &info, preStg, dev, &texStreamErr)) {
+                return NO;
+              }
+            }
+          }
+        }
+        return YES;
+      };
 
   /* Section 1: Hotplug Slots */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_SLOTS, &mark)) {
     uint32_t cnt = 0;
-    for (size_t i = 0; i < self->_hotplug.count; i++) {
+    for (size_t i = 0; i < self->_hotplug.count && streamOk; i++) {
       const kmtl_hotplug_slot_t *s = &self->_hotplug.slots[i];
       if (!s->in_use) continue;
-      kw_u32(sec, s->slot_id);
-      kw_u32(sec, s->generation);
-      kw_u32(sec, s->state);
-      kw_u32(sec, s->flags);
-      kw_u64(sec, s->bar4_offset);
-      kw_u64(sec, s->bar4_size);
-      kw_u64(sec, s->private_vram_bytes);
-      kw_u64(sec, s->lease_min_ns);
-      kw_u64(sec, s->effective_features);
-      kw_u64(sec, s->effective_family_mask);
-      kw_bytes(sec, s->spec, sizeof(s->spec));
-      kw_bytes(sec, &s->info, sizeof(s->info));
+      streamOk = kw_u32(&w, s->slot_id) && kw_u32(&w, s->generation) && kw_u32(&w, s->state) &&
+                 kw_u32(&w, s->flags) && kw_u64(&w, s->bar4_offset) && kw_u64(&w, s->bar4_size) &&
+                 kw_u64(&w, s->private_vram_bytes) && kw_u64(&w, s->lease_min_ns) &&
+                 kw_u64(&w, s->effective_features) && kw_u64(&w, s->effective_family_mask) &&
+                 kw_bytes(&w, s->spec, sizeof(s->spec)) && kw_bytes(&w, &s->info, sizeof(s->info));
       cnt++;
     }
-    appendSection(out, KMST_SEC_SLOTS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 2: Clients + Completion Pages */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_CLIENTS, &mark)) {
     uint32_t cnt = 0;
     for (NSNumber *cid in self.clients) {
+      if (!streamOk) break;
       KidoMetalClientState *cs = self.clients[cid];
-      kw_u32(sec, cs.clientId);
-      kw_u32(sec, cs.slotId);
-      kw_u32(sec, cs.slotGeneration);
       uint32_t cflags = (cs.removed ? 1u : 0u) | (cs.allowGraphics ? 2u : 0u) | (cs.allowDisplay ? 4u : 0u);
       KidoMetalCompletionPage *cp = cs.compPage;
       BOOL hasCP = (cp != nil && !cp.destroyed && cp->_hostPtr != NULL && cp->_len > 0);
       if (hasCP) cflags |= 8u;
-      kw_u32(sec, cflags);
-      kw_u64(sec, cs.sessionToken);
-      if (hasCP) {
-        kw_u64(sec, cp->_shmOffset);
-        kw_u64(sec, cp->_len);
-        kw_u32(sec, cp->_slotCount);
-        kw_u64(sec, cp->_usedMask);
-        kw_bytes(sec, cp->_slotGen, sizeof(cp->_slotGen));
+      streamOk = kw_u32(&w, cs.clientId) && kw_u32(&w, cs.slotId) && kw_u32(&w, cs.slotGeneration) &&
+                 kw_u32(&w, cflags) && kw_u64(&w, cs.sessionToken);
+      if (streamOk && hasCP) {
+        streamOk = kw_u64(&w, cp->_shmOffset) && kw_u64(&w, cp->_len) && kw_u32(&w, cp->_slotCount) &&
+                   kw_u64(&w, cp->_usedMask) && kw_bytes(&w, cp->_slotGen, sizeof(cp->_slotGen));
       }
       cnt++;
     }
-    appendSection(out, KMST_SEC_CLIENTS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 3: Deduplicated Library Blobs */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_LIB_BLOBS, &mark)) {
     uint32_t cnt = 0;
     for (NSData *hk in uniqueLibs) {
+      if (!streamOk) break;
       KidoMetalLibJournal *lj = uniqueLibs[hk];
-      kw_bytes(sec, lj->_sha256, KMST_SHA256_LEN);
-      kw_u32(sec, lj.kind);
-      kw_u64(sec, (uint64_t)lj.payload.length);
-      kw_bytes(sec, lj.payload.bytes, lj.payload.length);
+      streamOk = kw_bytes(&w, lj->_sha256, KMST_SHA256_LEN) && kw_u32(&w, lj.kind) &&
+                 kw_u64(&w, (uint64_t)lj.payload.length) && kw_bytes(&w, lj.payload.bytes, lj.payload.length);
       cnt++;
     }
-    appendSection(out, KMST_SEC_LIB_BLOBS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 4: Deduplicated Function Specs */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_FN_SPECS, &mark)) {
     uint32_t cnt = 0;
     for (NSData *hk in uniqueFns) {
+      if (!streamOk) break;
       KidoMetalFnJournal *fj = uniqueFns[hk];
-      kw_bytes(sec, fj->_sha256, KMST_SHA256_LEN);
-      kw_bytes(sec, fj.libJournal->_sha256, KMST_SHA256_LEN);
-      kw_str(sec, fj.name);
-      kw_u64(sec, (uint64_t)fj.payload.length);
-      kw_bytes(sec, fj.payload.bytes, fj.payload.length);
+      streamOk = kw_bytes(&w, fj->_sha256, KMST_SHA256_LEN) &&
+                 kw_bytes(&w, fj.libJournal->_sha256, KMST_SHA256_LEN) && kw_str(&w, fj.name) &&
+                 kw_u64(&w, (uint64_t)fj.payload.length) && kw_bytes(&w, fj.payload.bytes, fj.payload.length);
       cnt++;
     }
-    appendSection(out, KMST_SEC_FN_SPECS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 5: Live Libraries */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_LIBRARIES, &mark)) {
     uint32_t cnt = 0;
     for (NSNumber *k in self.libraries) {
+      if (!streamOk) break;
       KidoMetalObjEntry *e = self.libraries[k];
       KidoMetalLibJournal *lj = (KidoMetalLibJournal *)e.journal;
       if (!lj) continue;
-      kw_u64(sec, e.handle);
-      kw_u32(sec, e.clientId);
-      kw_bytes(sec, lj->_sha256, KMST_SHA256_LEN);
+      streamOk = kw_u64(&w, e.handle) && kw_u32(&w, e.clientId) &&
+                 kw_bytes(&w, lj->_sha256, KMST_SHA256_LEN);
       cnt++;
     }
-    appendSection(out, KMST_SEC_LIBRARIES, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 6: Live Functions */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_FUNCTIONS, &mark)) {
     uint32_t cnt = 0;
     for (NSNumber *k in self.functions) {
+      if (!streamOk) break;
       KidoMetalObjEntry *e = self.functions[k];
       KidoMetalFnJournal *fj = (KidoMetalFnJournal *)e.journal;
       if (!fj) continue;
-      kw_u64(sec, e.handle);
-      kw_u32(sec, e.clientId);
-      kw_bytes(sec, fj->_sha256, KMST_SHA256_LEN);
-      kw_str(sec, e.debugName);
+      streamOk = kw_u64(&w, e.handle) && kw_u32(&w, e.clientId) &&
+                 kw_bytes(&w, fj->_sha256, KMST_SHA256_LEN) && kw_str(&w, e.debugName);
       cnt++;
     }
-    appendSection(out, KMST_SEC_FUNCTIONS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 7: Live Compute PSOs */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_COMPUTE_PSOS, &mark)) {
     uint32_t cnt = 0;
     for (NSNumber *k in self.pipelines) {
+      if (!streamOk) break;
       KidoMetalObjEntry *e = self.pipelines[k];
       KidoMetalComputePSOJournal *pj = (KidoMetalComputePSOJournal *)e.journal;
       if (!pj) continue;
-      kw_u64(sec, e.handle);
-      kw_u32(sec, e.clientId);
-      kw_bytes(sec, pj.fnJournal->_sha256, KMST_SHA256_LEN);
-      kw_u64(sec, pj.maxTG);
-      kw_u64(sec, pj.flags);
-      kw_str(sec, e.debugName);
+      streamOk = kw_u64(&w, e.handle) && kw_u32(&w, e.clientId) &&
+                 kw_bytes(&w, pj.fnJournal->_sha256, KMST_SHA256_LEN) && kw_u64(&w, pj.maxTG) &&
+                 kw_u64(&w, pj.flags) && kw_str(&w, e.debugName);
       cnt++;
     }
-    appendSection(out, KMST_SEC_COMPUTE_PSOS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 8: Live Queues */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_QUEUES, &mark)) {
     uint32_t cnt = 0;
     for (NSNumber *k in self.queues) {
+      if (!streamOk) break;
       KidoMetalObjEntry *e = self.queues[k];
       KidoMetalQueueState *qs = (KidoMetalQueueState *)e.obj;
-      kw_u64(sec, e.handle);
-      kw_u32(sec, e.clientId);
-      kw_u32(sec, qs.compSlotIndex);
-      kw_u32(sec, qs.compGeneration);
-      kw_u64(sec, qs.submittedSeq);
-      kw_u64(sec, qs.completedSeq);
-      kw_u64(sec, qs->_fastErrorSeq);
-      kw_u64(sec, qs.lastGpuStartNs);
-      kw_u64(sec, qs.lastGpuEndNs);
-      kw_bytes(sec, qs->timings, sizeof(qs->timings));
       uint32_t errCnt = (uint32_t)MIN(qs.errors.count, (NSUInteger)KMST_MAX_ERRORS);
-      kw_u32(sec, errCnt);
+      streamOk = kw_u64(&w, e.handle) && kw_u32(&w, e.clientId) && kw_u32(&w, qs.compSlotIndex) &&
+                 kw_u32(&w, qs.compGeneration) && kw_u64(&w, qs.submittedSeq) &&
+                 kw_u64(&w, qs.completedSeq) && kw_u64(&w, qs->_fastErrorSeq) &&
+                 kw_u64(&w, qs.lastGpuStartNs) && kw_u64(&w, qs.lastGpuEndNs) &&
+                 kw_bytes(&w, qs->timings, sizeof(qs->timings)) && kw_u32(&w, errCnt);
       uint32_t emitted = 0;
       for (NSNumber *ek in qs.errors) {
-        if (emitted >= errCnt) break;
-        kw_u64(sec, ek.unsignedLongLongValue);
-        kw_str(sec, qs.errors[ek]);
+        if (!streamOk || emitted >= errCnt) break;
+        streamOk = kw_u64(&w, ek.unsignedLongLongValue) && kw_str(&w, qs.errors[ek]);
         emitted++;
       }
       cnt++;
     }
-    appendSection(out, KMST_SEC_QUEUES, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
-  /* Section 9: Live Shared & Private Buffers */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  /* Section 9: Live Shared & Private Buffers (streamed directly to disk) */
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_BUFFERS, &mark)) {
     uint32_t cnt = 0;
     for (NSNumber *k in self.buffers) {
+      if (!streamOk) break;
       KidoMetalBufferSlot *slot = self.buffers[k];
       if (slot.destroyed) continue;
-      kw_u64(sec, slot.handle);
-      kw_u32(sec, slot.clientId);
-      kw_u32(sec, slot.slotId);
-      kw_u32(sec, slot.isPrivate ? 1u : 0u);
-      kw_u64(sec, slot.resourceOptions);
-      kw_u64(sec, slot.shmOffset);
-      kw_u64(sec, slot.alignedLen);
-      kw_u64(sec, slot.requestedLen);
+      streamOk = kw_u64(&w, slot.handle) && kw_u32(&w, slot.clientId) && kw_u32(&w, slot.slotId) &&
+                 kw_u32(&w, slot.isPrivate ? 1u : 0u) && kw_u64(&w, slot.resourceOptions) &&
+                 kw_u64(&w, slot.shmOffset) && kw_u64(&w, slot.alignedLen) && kw_u64(&w, slot.requestedLen);
+      if (!streamOk) break;
       if (slot.isPrivate) {
         id<MTLBuffer> stg = privBufStaging[k];
-        if (!stg || stg.length < slot.alignedLen || kmst_is_all_zero((const uint8_t *)stg.contents, (size_t)slot.alignedLen)) {
-          kw_u8(sec, (uint8_t)KMST_DATA_ZERO);
-          kw_u64(sec, 0);
+        if (stg && stg.length >= slot.alignedLen) {
+          if (kmst_is_all_zero((const uint8_t *)stg.contents, (size_t)slot.alignedLen)) {
+            streamOk = kw_u8(&w, (uint8_t)KMST_DATA_ZERO) && kw_u64(&w, 0);
+          } else {
+            streamOk = kw_u8(&w, (uint8_t)KMST_DATA_RAW) && kw_u64(&w, slot.alignedLen) &&
+                       kw_bytes(&w, stg.contents, (size_t)slot.alignedLen);
+          }
         } else {
-          kw_u8(sec, (uint8_t)KMST_DATA_RAW);
-          kw_u64(sec, slot.alignedLen);
-          kw_bytes(sec, stg.contents, (size_t)slot.alignedLen);
+          id<MTLDevice> dev = slot.mtlBuffer.device ?: self.gpu;
+          streamOk = streamPrivBufToWriter(&w, slot.mtlBuffer, slot.alignedLen, dev, &streamErr);
         }
       } else {
-        kw_u8(sec, (uint8_t)KMST_DATA_NONE);
-        kw_u64(sec, 0);
+        streamOk = kw_u8(&w, (uint8_t)KMST_DATA_NONE) && kw_u64(&w, 0);
       }
       cnt++;
     }
-    appendSection(out, KMST_SEC_BUFFERS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
-
-  /* Helper to serialize texture pixel subimages into sec. */
-  void (^emitTexPixels)(NSMutableData *, NSNumber *, id<MTLTexture>) = ^(NSMutableData *sec, NSNumber *tk, id<MTLTexture> tex) {
-    if (!texNeedsPixelDump(tex)) {
-      kw_u32(sec, 0);
-      return;
-    }
-    uint32_t slices = texTotalSlices(tex);
-    uint32_t mips = (uint32_t)tex.mipmapLevelCount;
-    uint32_t aspects = texAspectCount(tex.pixelFormat);
-    uint32_t totalSubs = slices * mips * aspects;
-    kw_u32(sec, totalSubs);
-    NSArray<id<MTLBuffer>> *stgList = texStaging[tk];
-    NSUInteger stgIdx = 0;
-    for (uint32_t s = 0; s < slices; s++) {
-      for (uint32_t m = 0; m < mips; m++) {
-        for (uint32_t a = 0; a < aspects; a++) {
-          kmst_subimg_info_t info;
-          computeSubimgLayout(tex, s, m, texAspectCode(tex.pixelFormat, a), &info);
-          kw_u32(sec, info.slice);
-          kw_u32(sec, info.level);
-          kw_u32(sec, info.aspect);
-          kw_u32(sec, info.w);
-          kw_u32(sec, info.h);
-          kw_u32(sec, info.d);
-          kw_u64(sec, info.bpr);
-          kw_u64(sec, info.bpi);
-          if (tex.storageMode == MTLStorageModePrivate) {
-            id<MTLBuffer> stg = (stgIdx < stgList.count) ? stgList[stgIdx++] : nil;
-            if (!stg || kmst_is_all_zero((const uint8_t *)stg.contents, (size_t)info.total_bytes)) {
-              kw_u8(sec, (uint8_t)KMST_DATA_ZERO);
-              kw_u64(sec, 0);
-            } else {
-              kw_u8(sec, (uint8_t)KMST_DATA_RAW);
-              kw_u64(sec, info.total_bytes);
-              kw_bytes(sec, stg.contents, (size_t)info.total_bytes);
-            }
-          } else {
-            uint8_t *tmp = (uint8_t *)malloc((size_t)info.total_bytes);
-            if (!tmp) {
-              kw_u8(sec, (uint8_t)KMST_DATA_ZERO);
-              kw_u64(sec, 0);
-            } else {
-              memset(tmp, 0, (size_t)info.total_bytes);
-              MTLRegion reg = MTLRegionMake3D(0, 0, 0, info.w, info.h, info.d);
-              [tex getBytes:tmp
-                bytesPerRow:(NSUInteger)info.bpr
-              bytesPerImage:(NSUInteger)info.bpi
-                 fromRegion:reg
-                mipmapLevel:m
-                      slice:s];
-              if (kmst_is_all_zero(tmp, (size_t)info.total_bytes)) {
-                kw_u8(sec, (uint8_t)KMST_DATA_ZERO);
-                kw_u64(sec, 0);
-              } else {
-                kw_u8(sec, (uint8_t)KMST_DATA_RAW);
-                kw_u64(sec, info.total_bytes);
-                kw_bytes(sec, tmp, (size_t)info.total_bytes);
-              }
-              free(tmp);
-            }
-          }
-        }
-      }
-    }
-  };
+  [privBufStaging removeAllObjects];
 
   /* Section 10: Live Non-Swapchain Textures (detached parents first, then root textures, then views). */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_TEXTURES, &mark)) {
     uint32_t cnt = 0;
-
-    /* Detached parents of surviving views (flagged with texFlags=1 so restore doesn't expose handle to guest). */
     for (KidoMetalTexJournal *pj in detachedParents) {
+      if (!streamOk) break;
       NSValue *pv = [NSValue valueWithNonretainedObject:pj];
       NSNumber *synId = detachedParentIds[pv];
       id<MTLTexture> ptex = allDumpTex[synId];
       if (!synId || !ptex) continue;
-      /* Find any client owning a view of this parent to resolve device on restore. */
       uint32_t ownerCid = 0;
       for (uint32_t i = 0; i < self->_gfx.textures.cap; i++) {
         kmtl_handle_entry_t *e = &self->_gfx.textures.slots[i];
@@ -1721,17 +2021,13 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
         if (tj && tj.parentJournal == pj) { ownerCid = e->client_id; break; }
       }
       struct kmtl_texture_desc td = pj.desc;
-      kw_u64(sec, synId.unsignedLongLongValue);
-      kw_u32(sec, ownerCid);
-      kw_u32(sec, 1u); /* detached parent flag */
-      kw_bytes(sec, &td, sizeof(td));
-      emitTexPixels(sec, synId, ptex);
+      streamOk = kw_u64(&w, synId.unsignedLongLongValue) && kw_u32(&w, ownerCid) &&
+                 kw_u32(&w, 1u) && kw_bytes(&w, &td, sizeof(td)) &&
+                 emitTexPixels(&w, synId, ptex);
       cnt++;
     }
-
-    /* Pass A: canonical root textures, Pass B: IOSurface aliases, Pass C: views */
-    for (int pass = 0; pass < 3; pass++) {
-      for (uint32_t i = 0; i < self->_gfx.textures.cap; i++) {
+    for (int pass = 0; pass < 3 && streamOk; pass++) {
+      for (uint32_t i = 0; i < self->_gfx.textures.cap && streamOk; i++) {
         kmtl_handle_entry_t *e = &self->_gfx.textures.slots[i];
         if (e->handle == 0 || !e->obj) continue;
         if ((e->flags & KMTL_TEX_ENTRY_FLAG_SWAPCHAIN) != 0) continue;
@@ -1753,132 +2049,128 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
           NSNumber *synId = detachedParentIds[[NSValue valueWithNonretainedObject:tj.parentJournal]];
           if (synId) td.parent_handle = synId.unsignedLongLongValue;
         }
-        kw_u64(sec, e->handle);
-        kw_u32(sec, e->client_id);
-        kw_u32(sec, tflags);
-        kw_bytes(sec, &td, sizeof(td));
-        if (isView || isAlias) {
-          kw_u32(sec, 0u); /* views and IOSurface aliases share canonical texture pixels */
-        } else {
-          emitTexPixels(sec, @(e->handle), (__bridge id<MTLTexture>)e->obj);
-        }
-        cnt++;
-      }
-    }
-    appendSection(out, KMST_SEC_TEXTURES, cnt, sec, &secCount);
-  }
-
-  /* Section 11: Samplers */
-  {
-    NSMutableData *sec = [NSMutableData data];
-    uint32_t cnt = 0;
-    for (uint32_t i = 0; i < self->_gfx.samplers.cap; i++) {
-      kmtl_handle_entry_t *e = &self->_gfx.samplers.slots[i];
-      if (e->handle == 0 || !e->obj) continue;
-      NSData *sd = self.samplerJournals[@(e->handle)];
-      if (!sd || sd.length != sizeof(struct kmtl_sampler_desc)) continue;
-      kw_u64(sec, e->handle);
-      kw_u32(sec, e->client_id);
-      kw_bytes(sec, sd.bytes, sizeof(struct kmtl_sampler_desc));
-      cnt++;
-    }
-    appendSection(out, KMST_SEC_SAMPLERS, cnt, sec, &secCount);
-  }
-
-  /* Section 12: Depth-Stencil States */
-  {
-    NSMutableData *sec = [NSMutableData data];
-    uint32_t cnt = 0;
-    for (uint32_t i = 0; i < self->_gfx.depth_stencils.cap; i++) {
-      kmtl_handle_entry_t *e = &self->_gfx.depth_stencils.slots[i];
-      if (e->handle == 0 || !e->obj) continue;
-      NSData *dsd = self.depthStencilJournals[@(e->handle)];
-      if (!dsd || dsd.length != sizeof(struct kmtl_depth_stencil_desc)) continue;
-      kw_u64(sec, e->handle);
-      kw_u32(sec, e->client_id);
-      kw_bytes(sec, dsd.bytes, sizeof(struct kmtl_depth_stencil_desc));
-      cnt++;
-    }
-    appendSection(out, KMST_SEC_DEPTH_STENC, cnt, sec, &secCount);
-  }
-
-  /* Section 13: Render Pipelines */
-  {
-    NSMutableData *sec = [NSMutableData data];
-    uint32_t cnt = 0;
-    uint8_t zeroHash[KMST_SHA256_LEN] = {0};
-    for (uint32_t i = 0; i < self->_gfx.render_pipelines.cap; i++) {
-      kmtl_handle_entry_t *e = &self->_gfx.render_pipelines.slots[i];
-      if (e->handle == 0 || !e->obj) continue;
-      KidoMetalRenderPSOJournal *rj = self.renderPSOJournals[@(e->handle)];
-      if (!rj) continue;
-      kw_u64(sec, e->handle);
-      kw_u32(sec, e->client_id);
-      kw_bytes(sec, rj.vtxFnJournal->_sha256, KMST_SHA256_LEN);
-      kw_u8(sec, rj.fragFnJournal ? 1u : 0u);
-      kw_bytes(sec, rj.fragFnJournal ? rj.fragFnJournal->_sha256 : zeroHash, KMST_SHA256_LEN);
-      kw_u64(sec, (uint64_t)rj.payload.length);
-      kw_bytes(sec, rj.payload.bytes, rj.payload.length);
-      cnt++;
-    }
-    appendSection(out, KMST_SEC_RENDER_PSOS, cnt, sec, &secCount);
-  }
-
-  /* Section 14: Display Surfaces */
-  {
-    NSMutableData *sec = [NSMutableData data];
-    uint32_t cnt = 0;
-    if (self->_surfacesInitialized) {
-      for (uint32_t i = 0; i < self->_surfaces.count; i++) {
-        const kmtl_surface_t *sf = &self->_surfaces.items[i];
-        kw_u64(sec, sf->handle);
-        kw_u32(sec, sf->client_id);
-        kw_u32(sec, sf->width);
-        kw_u32(sec, sf->height);
-        kw_u32(sec, sf->pixel_format);
-        kw_u32(sec, sf->drawable_count);
-        uint32_t sflags = (sf->framebuffer_only ? 1u : 0u) | (sf->display_sync ? 2u : 0u);
-        kw_u32(sec, sflags);
-        kw_u32(sec, sf->generation);
-        kw_u64(sec, sf->next_drawable_id);
-        kw_u32(sec, sf->cursor);
-        for (uint32_t k = 0; k < sf->drawable_count; k++) {
-          kw_u64(sec, sf->slots[k].tex_handle);
-          kw_u64(sec, sf->slots[k].drawable_id);
-          kw_u32(sec, sf->slots[k].state);
-          kw_u32(sec, sf->slots[k].generation);
-          id<MTLTexture> stex = (sf->slots[k].state == KMTL_SWAP_SLOT_ACQUIRED)
-                                    ? allDumpTex[@(sf->slots[k].tex_handle)]
-                                    : nil;
-          if (stex) {
-            emitTexPixels(sec, @(sf->slots[k].tex_handle), stex);
+        streamOk = kw_u64(&w, e->handle) && kw_u32(&w, e->client_id) && kw_u32(&w, tflags) &&
+                   kw_bytes(&w, &td, sizeof(td));
+        if (streamOk) {
+          if (isView || isAlias) {
+            streamOk = kw_u32(&w, 0u);
           } else {
-            kw_u32(sec, 0u);
+            streamOk = emitTexPixels(&w, @(e->handle), (__bridge id<MTLTexture>)e->obj);
           }
         }
         cnt++;
       }
     }
-    appendSection(out, KMST_SEC_SURFACES, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
-  /* Section 15: Host Shared Events */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  /* Section 11: Samplers */
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_SAMPLERS, &mark)) {
     uint32_t cnt = 0;
-    for (NSNumber *ek in self.events) {
-      KidoMetalEventEntry *ent = self.events[ek];
-      kw_u64(sec, ent.handle);
-      kw_u32(sec, ent.clientId);
-      kw_u64(sec, ent.event.signaledValue);
+    for (uint32_t i = 0; i < self->_gfx.samplers.cap && streamOk; i++) {
+      kmtl_handle_entry_t *e = &self->_gfx.samplers.slots[i];
+      if (e->handle == 0 || !e->obj) continue;
+      NSData *sd = self.samplerJournals[@(e->handle)];
+      if (!sd || sd.length != sizeof(struct kmtl_sampler_desc)) continue;
+      streamOk = kw_u64(&w, e->handle) && kw_u32(&w, e->client_id) &&
+                 kw_bytes(&w, sd.bytes, sizeof(struct kmtl_sampler_desc));
       cnt++;
     }
-    appendSection(out, KMST_SEC_EVENTS, cnt, sec, &secCount);
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
+  }
+
+  /* Section 12: Depth-Stencil States */
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_DEPTH_STENC, &mark)) {
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < self->_gfx.depth_stencils.cap && streamOk; i++) {
+      kmtl_handle_entry_t *e = &self->_gfx.depth_stencils.slots[i];
+      if (e->handle == 0 || !e->obj) continue;
+      NSData *dsd = self.depthStencilJournals[@(e->handle)];
+      if (!dsd || dsd.length != sizeof(struct kmtl_depth_stencil_desc)) continue;
+      streamOk = kw_u64(&w, e->handle) && kw_u32(&w, e->client_id) &&
+                 kw_bytes(&w, dsd.bytes, sizeof(struct kmtl_depth_stencil_desc));
+      cnt++;
+    }
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
+  }
+
+  /* Section 13: Render Pipelines */
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_RENDER_PSOS, &mark)) {
+    uint32_t cnt = 0;
+    uint8_t zeroHash[KMST_SHA256_LEN] = {0};
+    for (uint32_t i = 0; i < self->_gfx.render_pipelines.cap && streamOk; i++) {
+      kmtl_handle_entry_t *e = &self->_gfx.render_pipelines.slots[i];
+      if (e->handle == 0 || !e->obj) continue;
+      KidoMetalRenderPSOJournal *rj = self.renderPSOJournals[@(e->handle)];
+      if (!rj) continue;
+      streamOk = kw_u64(&w, e->handle) && kw_u32(&w, e->client_id) &&
+                 kw_bytes(&w, rj.vtxFnJournal->_sha256, KMST_SHA256_LEN) &&
+                 kw_u8(&w, rj.fragFnJournal ? 1u : 0u) &&
+                 kw_bytes(&w, rj.fragFnJournal ? rj.fragFnJournal->_sha256 : zeroHash, KMST_SHA256_LEN) &&
+                 kw_u64(&w, (uint64_t)rj.payload.length) &&
+                 kw_bytes(&w, rj.payload.bytes, rj.payload.length);
+      cnt++;
+    }
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
+  }
+
+  /* Section 14: Display Surfaces */
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_SURFACES, &mark)) {
+    uint32_t cnt = 0;
+    if (self->_surfacesInitialized) {
+      for (uint32_t i = 0; i < self->_surfaces.count && streamOk; i++) {
+        const kmtl_surface_t *sf = &self->_surfaces.items[i];
+        uint32_t sflags = (sf->framebuffer_only ? 1u : 0u) | (sf->display_sync ? 2u : 0u);
+        streamOk = kw_u64(&w, sf->handle) && kw_u32(&w, sf->client_id) && kw_u32(&w, sf->width) &&
+                   kw_u32(&w, sf->height) && kw_u32(&w, sf->pixel_format) && kw_u32(&w, sf->drawable_count) &&
+                   kw_u32(&w, sflags) && kw_u32(&w, sf->generation) && kw_u64(&w, sf->next_drawable_id) &&
+                   kw_u32(&w, sf->cursor);
+        for (uint32_t k = 0; k < sf->drawable_count && streamOk; k++) {
+          streamOk = kw_u64(&w, sf->slots[k].tex_handle) && kw_u64(&w, sf->slots[k].drawable_id) &&
+                     kw_u32(&w, sf->slots[k].state) && kw_u32(&w, sf->slots[k].generation);
+          if (!streamOk) break;
+          id<MTLTexture> stex = (sf->slots[k].state == KMTL_SWAP_SLOT_ACQUIRED)
+                                    ? allDumpTex[@(sf->slots[k].tex_handle)]
+                                    : nil;
+          if (stex) {
+            streamOk = emitTexPixels(&w, @(sf->slots[k].tex_handle), stex);
+          } else {
+            streamOk = kw_u32(&w, 0u);
+          }
+        }
+        cnt++;
+      }
+    }
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
+  }
+  [texStaging removeAllObjects];
+
+  /* Section 15: Host Shared Events */
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_EVENTS, &mark)) {
+    uint32_t cnt = 0;
+    for (NSNumber *ek in self.events) {
+      if (!streamOk) break;
+      KidoMetalEventEntry *ent = self.events[ek];
+      streamOk = kw_u64(&w, ent.handle) && kw_u32(&w, ent.clientId) && kw_u64(&w, ent.event.signaledValue);
+      cnt++;
+    }
+    if (streamOk) streamOk = kw_end_sec(&w, &mark, cnt, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 16: Display Geometry & Present Event Counter */
-  {
-    NSMutableData *sec = [NSMutableData data];
+  if (streamOk && kw_begin_sec(&w, KMST_SEC_DISPLAY, &mark)) {
     uint32_t bw = KMTL_DISP_DEF_W, bh = KMTL_DISP_DEF_H, ww = KMTL_DISP_DEF_W, wh = KMTL_DISP_DEF_H,
              sm = 1000, sf = 0;
     uint64_t presentVal = 0;
@@ -1889,20 +2181,18 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
                              scaleMilli:&sm stateFlags:&sf];
       presentVal = [self.display presentEventValue];
     }
-    kw_u32(sec, hasDisp);
-    kw_u32(sec, bw);
-    kw_u32(sec, bh);
-    kw_u32(sec, ww);
-    kw_u32(sec, wh);
-    kw_u32(sec, sm);
-    kw_u64(sec, presentVal);
-    appendSection(out, KMST_SEC_DISPLAY, 1u, sec, &secCount);
+    streamOk = kw_u32(&w, hasDisp) && kw_u32(&w, bw) && kw_u32(&w, bh) && kw_u32(&w, ww) &&
+               kw_u32(&w, wh) && kw_u32(&w, sm) && kw_u64(&w, presentVal) &&
+               kw_end_sec(&w, &mark, 1u, &secCount);
+  } else {
+    streamOk = NO;
   }
 
   /* Section 17: Cross-Process Exported IOSurface Capability Registry */
-  if (self.iosurfaceRegistry && self.iosurfaceRegistry.count > 0) {
-    NSMutableData *sec = [NSMutableData data];
-    uint32_t cnt = 0;
+  if (streamOk && self.iosurfaceRegistry && self.iosurfaceRegistry.count > 0) {
+    NSMutableArray<KidoIOSurfaceEntry *> *liveEntries = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *liveCanonHandles = [NSMutableArray array];
+    NSMutableArray<NSArray<NSNumber *> *> *liveHolderLists = [NSMutableArray array];
     for (KidoIOSurfaceEntry *ent in [self.iosurfaceRegistry allEntries]) {
       if (!ent.texture || ent.tokenData.length != KMTL_IOSURFACE_TOKEN_LEN) continue;
       NSValue *ptrKey = [NSValue valueWithPointer:(__bridge const void *)ent.texture];
@@ -1915,33 +2205,69 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
         }
       }
       if (canonH == 0 || liveHandles.count == 0) continue;
-      kw_bytes(sec, ent.tokenData.bytes, KMTL_IOSURFACE_TOKEN_LEN);
-      kw_u64(sec, canonH);
-      kw_u32(sec, ent.bytesPerRow);
-      kw_u32(sec, ent.flags);
-      kw_u32(sec, (uint32_t)liveHandles.count);
-      for (NSNumber *hk in liveHandles) {
-        kw_u64(sec, hk.unsignedLongLongValue);
-        kw_u32(sec, ent.holders[hk].unsignedIntValue);
-      }
-      cnt++;
+      [liveEntries addObject:ent];
+      [liveCanonHandles addObject:@(canonH)];
+      [liveHolderLists addObject:liveHandles];
     }
-    if (cnt > 0) {
-      appendSection(out, KMST_SEC_IOSURFACES, cnt, sec, &secCount);
+    if (liveEntries.count > 0) {
+      if (kw_begin_sec(&w, KMST_SEC_IOSURFACES, &mark)) {
+        for (NSUInteger idx = 0; idx < liveEntries.count && streamOk; idx++) {
+          KidoIOSurfaceEntry *ent = liveEntries[idx];
+          uint64_t canonH = liveCanonHandles[idx].unsignedLongLongValue;
+          NSArray<NSNumber *> *liveHandles = liveHolderLists[idx];
+          streamOk = kw_bytes(&w, ent.tokenData.bytes, KMTL_IOSURFACE_TOKEN_LEN) &&
+                     kw_u64(&w, canonH) && kw_u32(&w, ent.bytesPerRow) && kw_u32(&w, ent.flags) &&
+                     kw_u32(&w, (uint32_t)liveHandles.count);
+          for (NSNumber *hk in liveHandles) {
+            if (!streamOk) break;
+            streamOk = kw_u64(&w, hk.unsignedLongLongValue) && kw_u32(&w, ent.holders[hk].unsignedIntValue);
+          }
+        }
+        if (streamOk) streamOk = kw_end_sec(&w, &mark, (uint32_t)liveEntries.count, &secCount);
+      } else {
+        streamOk = NO;
+      }
     }
   }
 
-  /* Patch section_count in header and write atomically. */
-  hdr.section_count = secCount;
-  [out replaceBytesInRange:NSMakeRange(0, sizeof(hdr)) withBytes:&hdr];
-
-  if (!kmst_atomic_write_data(statePath, out, errorOut)) {
+  /* Flush stream buffer, patch 64-byte header at offset 0, close, and atomically rename. */
+  if (streamOk) {
+    streamOk = kw_flush(&w);
+  }
+  if (streamOk) {
+    hdr.section_count = secCount;
+    if (!kmst_pwrite_all(fd, &hdr, sizeof(hdr), 0)) {
+      w.err = errno ? errno : EIO;
+      streamOk = NO;
+    }
+  }
+  uint64_t totalStateBytes = w.pos;
+  int wErr = w.err;
+  kw_destroy(&w);
+  if (close(fd) != 0 && streamOk) {
+    wErr = errno ? errno : EIO;
+    streamOk = NO;
+  }
+  if (!streamOk) {
+    unlink(tmpState.fileSystemRepresentation);
+    if (errorOut) {
+      *errorOut = texStreamErr ?: streamErr ?: kmst_err(wErr ? wErr : EIO,
+                                                        [NSString stringWithFormat:@"stream write %@: %s",
+                                                                                   statePath,
+                                                                                   strerror(wErr ? wErr : EIO)]);
+    }
+    return NO;
+  }
+  if (rename(tmpState.fileSystemRepresentation, statePath.fileSystemRepresentation) != 0) {
+    int se = errno;
+    unlink(tmpState.fileSystemRepresentation);
+    if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"rename %@: %s", statePath, strerror(se)]);
     return NO;
   }
   uint64_t tSerEnd = kmst_now_ns();
   if (statsOut) {
     statsOut->serialize_ns = tSerEnd - tSerStart;
-    statsOut->state_bytes = (uint64_t)out.length;
+    statsOut->state_bytes = totalStateBytes;
   }
   return YES;
 }
@@ -2021,9 +2347,15 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
                         completion:(void (^)(NSError *_Nullable err))completion {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     __block kmst_stats_t localStats = {0};
+    dispatch_sync(self.deviceQueue, ^{
+      self.drainingForSnapshot = YES;
+    });
     uint64_t tq0 = kmst_now_ns();
     NSError *qErr = nil;
     if (![self quiesceOffDeviceQueueWithError:&qErr]) {
+      dispatch_sync(self.deviceQueue, ^{
+        self.drainingForSnapshot = NO;
+      });
       dispatch_async(dispatch_get_main_queue(), ^{
         if (statsOut) *statsOut = localStats;
         completion(qErr);
@@ -2035,6 +2367,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     dispatch_async(self.deviceQueue, ^{
       NSError *sErr = nil;
       if (![self serializeStateLockedToPath:statePath shmPath:shmPath stats:&localStats error:&sErr]) {
+        self.drainingForSnapshot = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
           if (statsOut) *statsOut = localStats;
           completion(sErr);
@@ -2045,6 +2378,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
       if (statsCopy) *statsCopy = localStats;
       [self unmapAllSHMLockedWithStats:statsCopy
                             completion:^(NSError *_Nullable uErr) {
+                              if (uErr) self.drainingForSnapshot = NO;
                               kmst_stats_t finalStats = statsCopy ? *statsCopy : localStats;
                               free(statsCopy);
                               dispatch_async(dispatch_get_main_queue(), ^{
@@ -2062,6 +2396,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
     kmst_stats_t *statsCopy = (kmst_stats_t *)calloc(1, sizeof(*statsCopy));
     [self remapAllSHMLockedWithStats:statsCopy
                           completion:^(NSError *_Nullable err) {
+                            self.drainingForSnapshot = NO;
                             uint64_t remapNs = statsCopy ? statsCopy->remap_ns : 0;
                             free(statsCopy);
                             dispatch_async(dispatch_get_main_queue(), ^{
@@ -2074,6 +2409,7 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
 
 /* Clear device tables before replaying a checkpoint (runs on deviceQueue). */
 - (void)resetStateForRestoreLocked {
+  self.drainingForSnapshot = NO;
   for (NSNumber *k in self.queues) {
     KidoMetalQueueState *qs = (KidoMetalQueueState *)self.queues[k].obj;
     qs->_compSlot = NULL;
@@ -2124,15 +2460,52 @@ static void appendSection(NSMutableData *out, uint32_t type, uint32_t count, NSD
   kmtl_shm_destroy(&self->_shmAlloc);
   kmtl_shm_init(&self->_shmAlloc, self.memoryLimitBytes);
   kmtl_hotplug_destroy(&self->_hotplug);
-  kmtl_hotplug_init(&self->_hotplug, KMTL_HOTPLUG_DEFAULT_MAX_SLOTS);
+  kmtl_hotplug_init(&self->_hotplug, 0);
 }
 
-/* Helper to read & upload texture subimages during restore. */
+/* Stream-upload a large private MTLBuffer from mmap'd checkpoint data in <= KMST_STAGING_CHUNK pieces. */
+static bool uploadPrivBufChunked(id<MTLDevice> dev,
+                                 id<MTLBuffer> dst,
+                                 const uint8_t *src,
+                                 uint64_t len,
+                                 NSError **errorOut) {
+  uint64_t chunkCap = len < KMST_STAGING_CHUNK ? len : KMST_STAGING_CHUNK;
+  id<MTLCommandQueue> sq = [dev newCommandQueue];
+  id<MTLBuffer> stg = sq ? [dev newBufferWithLength:(NSUInteger)chunkCap options:MTLResourceStorageModeShared] : nil;
+  if (!stg) {
+    if (errorOut) *errorOut = kmst_err(ENOMEM, @"private buffer restore staging allocation failed");
+    return false;
+  }
+  for (uint64_t off = 0; off < len; off += chunkCap) {
+    uint64_t cur = (len - off) < chunkCap ? (len - off) : chunkCap;
+    memcpy(stg.contents, src + off, (size_t)cur);
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [sq commandBuffer];
+      id<MTLBlitCommandEncoder> b = cb ? [cb blitCommandEncoder] : nil;
+      if (!b) {
+        if (errorOut) *errorOut = kmst_err(EIO, @"blit encoder unavailable on private buffer restore");
+        return false;
+      }
+      [b copyFromBuffer:stg sourceOffset:0 toBuffer:dst destinationOffset:(NSUInteger)off size:(NSUInteger)cur];
+      [b endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        if (errorOut) *errorOut = kmst_err(EIO, @"GPU blit upload failed during private buffer restore");
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/* Helper to read & upload texture subimages during restore (batches small textures, streams large ones). */
 static bool restoreTexPixels(kmst_reader_t *r,
                              id<MTLTexture> tex,
                              id<MTLDevice> dev,
                              id<MTLBlitCommandEncoder> (^getBlitEnc)(id<MTLDevice>),
                              NSMutableArray<id<MTLBuffer>> *keepAliveStaging,
+                             uint64_t *batchStgBytes,
                              NSError **errorOut) {
   uint32_t subCount = 0;
   if (!kr_u32(r, &subCount)) {
@@ -2156,32 +2529,116 @@ static bool restoreTexPixels(kmst_reader_t *r,
       }
       continue;
     }
-    if (dataLen > KMST_MAX_FILE_BYTES || dataLen > r->len - r->pos) {
-      if (errorOut) *errorOut = kmst_err(102, @"truncated texture subimage payload");
+    if (dataKind != KMST_DATA_RAW || dataLen > r->len - r->pos) {
+      if (errorOut) *errorOut = kmst_err(102, @"truncated or invalid texture subimage payload");
       return false;
     }
     const uint8_t *px = r->base + r->pos;
     r->pos += (size_t)dataLen;
 
     if (!tex) continue;
+    if (level >= tex.mipmapLevelCount || slice >= texTotalSlices(tex) || aspect > 2u ||
+        w == 0 || h == 0 || d == 0) {
+      if (errorOut) *errorOut = kmst_err(EINVAL, @"invalid texture subimage coordinates on restore");
+      return false;
+    }
+    kmst_subimg_info_t exp;
+    computeSubimgLayout(tex, slice, level, aspect, &exp);
+    if (w > exp.w || h > exp.h || d > exp.d) {
+      if (errorOut) *errorOut = kmst_err(EINVAL, @"texture subimage dimensions exceed target texture");
+      return false;
+    }
+    kmtl_pixfmt_info_t pf = {1, 1, 4};
+    if (aspect == 1u) pf.block_bytes = 4;
+    else if (aspect == 2u) pf.block_bytes = 1;
+    else (void)kmtl_pixel_format_layout((uint32_t)tex.pixelFormat, &pf);
+    uint64_t bw = ((uint64_t)w + pf.block_w - 1ULL) / pf.block_w;
+    uint64_t bh = ((uint64_t)h + pf.block_h - 1ULL) / pf.block_h;
+    uint64_t minBpr = bw * (uint64_t)pf.block_bytes;
+    if (bpr < minBpr || bh == 0 || bpr > UINT64_MAX / bh) {
+      if (errorOut) *errorOut = kmst_err(EINVAL, @"invalid texture subimage row stride on restore");
+      return false;
+    }
+    uint64_t minBpi = bpr * bh;
+    if (d > 1u && (bpi < minBpi || bpi > UINT64_MAX / (uint64_t)(d - 1u))) {
+      if (errorOut) *errorOut = kmst_err(EINVAL, @"invalid texture subimage image stride on restore");
+      return false;
+    }
+    uint64_t needBytes = (d > 1u) ? ((uint64_t)(d - 1u) * bpi) : 0ULL;
+    if (needBytes > UINT64_MAX - minBpi || needBytes + minBpi > dataLen) {
+      if (errorOut) *errorOut = kmst_err(EINVAL, @"texture subimage payload smaller than layout");
+      return false;
+    }
+
     if (tex.storageMode == MTLStorageModePrivate) {
-      id<MTLBuffer> stg = [dev newBufferWithBytes:px length:(NSUInteger)dataLen options:MTLResourceStorageModeShared];
-      id<MTLBlitCommandEncoder> benc = stg ? getBlitEnc(dev) : nil;
-      if (!stg || !benc) {
-        if (errorOut) *errorOut = kmst_err(ENOMEM, @"staging buffer failed on texture restore");
-        return false;
+      if (dataLen <= KMST_STAGING_CHUNK && *batchStgBytes <= KMST_BATCH_STG_MAX - dataLen) {
+        id<MTLBuffer> stg = [dev newBufferWithBytes:px length:(NSUInteger)dataLen options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> benc = stg ? getBlitEnc(dev) : nil;
+        if (!stg || !benc) {
+          if (errorOut) *errorOut = kmst_err(ENOMEM, @"staging buffer failed on texture restore");
+          return false;
+        }
+        [keepAliveStaging addObject:stg];
+        *batchStgBytes += dataLen;
+        [benc copyFromBuffer:stg
+                sourceOffset:0
+           sourceBytesPerRow:blitBprForTexture(tex, bpr)
+         sourceBytesPerImage:blitBpiForTexture(tex, bpi)
+                  sourceSize:MTLSizeMake(w, h, d)
+                   toTexture:tex
+            destinationSlice:slice
+            destinationLevel:level
+           destinationOrigin:MTLOriginMake(0, 0, 0)
+                     options:texBlitOptionForAspect(aspect)];
+      } else {
+        /* Stream row-band upload in <= KMST_STAGING_CHUNK pieces. */
+        uint64_t maxBlockRows = bpr > 0 ? (KMST_STAGING_CHUNK / bpr) : 1ULL;
+        if (maxBlockRows == 0) maxBlockRows = 1ULL;
+        uint64_t bandH64 = maxBlockRows * (uint64_t)pf.block_h;
+        if (bandH64 > h) bandH64 = h;
+        uint32_t bandH = (uint32_t)bandH64;
+        uint64_t maxBandBytes = (((uint64_t)bandH + pf.block_h - 1ULL) / pf.block_h) * bpr;
+        id<MTLCommandQueue> sq = [dev newCommandQueue];
+        id<MTLBuffer> stg = sq ? [dev newBufferWithLength:(NSUInteger)maxBandBytes options:MTLResourceStorageModeShared] : nil;
+        if (!stg) {
+          if (errorOut) *errorOut = kmst_err(ENOMEM, @"texture restore streaming buffer failed");
+          return false;
+        }
+        for (uint32_t z = 0; z < d; z++) {
+          uint64_t sliceOff = (z > 0) ? ((uint64_t)z * bpi) : 0ULL;
+          for (uint32_t y = 0; y < h; y += bandH) {
+            uint32_t curH = (h - y) < bandH ? (h - y) : bandH;
+            uint64_t rowOff = ((uint64_t)y / pf.block_h) * bpr;
+            uint64_t curBytes = (((uint64_t)curH + pf.block_h - 1ULL) / pf.block_h) * bpr;
+            memcpy(stg.contents, px + sliceOff + rowOff, (size_t)curBytes);
+            @autoreleasepool {
+              id<MTLCommandBuffer> cb = [sq commandBuffer];
+              id<MTLBlitCommandEncoder> b = cb ? [cb blitCommandEncoder] : nil;
+              if (!b) {
+                if (errorOut) *errorOut = kmst_err(EIO, @"blit encoder unavailable during texture stream restore");
+                return false;
+              }
+              [b copyFromBuffer:stg
+                   sourceOffset:0
+              sourceBytesPerRow:blitBprForTexture(tex, bpr)
+            sourceBytesPerImage:0
+                     sourceSize:MTLSizeMake(w, curH, 1)
+                      toTexture:tex
+               destinationSlice:slice
+               destinationLevel:level
+              destinationOrigin:MTLOriginMake(0, y, z)
+                        options:texBlitOptionForAspect(aspect)];
+              [b endEncoding];
+              [cb commit];
+              [cb waitUntilCompleted];
+              if (cb.status != MTLCommandBufferStatusCompleted) {
+                if (errorOut) *errorOut = kmst_err(EIO, @"GPU blit upload failed during texture stream restore");
+                return false;
+              }
+            }
+          }
+        }
       }
-      [keepAliveStaging addObject:stg];
-      [benc copyFromBuffer:stg
-              sourceOffset:0
-         sourceBytesPerRow:blitBprForTexture(tex, bpr)
-       sourceBytesPerImage:blitBpiForTexture(tex, bpi)
-                sourceSize:MTLSizeMake(w, h, d)
-                 toTexture:tex
-          destinationSlice:slice
-          destinationLevel:level
-         destinationOrigin:MTLOriginMake(0, 0, 0)
-                   options:texBlitOptionForAspect(aspect)];
     } else if (tex.storageMode != MTLStorageModeMemoryless) {
       MTLRegion reg = MTLRegionMake3D(0, 0, 0, w, h, d);
       [tex replaceRegion:reg
@@ -2202,36 +2659,65 @@ static bool restoreTexPixels(kmst_reader_t *r,
                              stats:(kmst_stats_t *_Nullable)statsOut
                         completion:(void (^)(NSError *_Nullable err))completion {
   uint64_t tStart = kmst_now_ns();
-  NSError *readErr = nil;
-  NSData *fileData = [NSData dataWithContentsOfFile:statePath options:NSDataReadingMappedIfSafe error:&readErr];
-  if (!fileData || fileData.length < sizeof(kmst_header_t) || fileData.length > KMST_MAX_FILE_BYTES) {
-    completion(readErr ?: kmst_err(EINVAL, @"invalid or unreadable metal checkpoint file"));
+  int cfd = open(statePath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (cfd < 0) {
+    completion(kmst_err(errno, [NSString stringWithFormat:@"open %@: %s", statePath, strerror(errno)]));
     return;
   }
+  struct stat cst;
+  if (fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode) || cst.st_size < (off_t)sizeof(kmst_header_t)) {
+    close(cfd);
+    completion(kmst_err(EINVAL, @"invalid or unreadable metal checkpoint file"));
+    return;
+  }
+  uint64_t fileLenU64 = (uint64_t)cst.st_size;
+  if (fileLenU64 > (uint64_t)SIZE_MAX) {
+    close(cfd);
+    completion(kmst_err(EFBIG, @"checkpoint file exceeds address space"));
+    return;
+  }
+  size_t fileLen = (size_t)fileLenU64;
+  __block void *mapped = mmap(NULL, fileLen, PROT_READ, MAP_PRIVATE, cfd, 0);
+  close(cfd);
+  if (mapped == MAP_FAILED) {
+    completion(kmst_err(errno, [NSString stringWithFormat:@"mmap %@: %s", statePath, strerror(errno)]));
+    return;
+  }
+  (void)madvise(mapped, fileLen, MADV_SEQUENTIAL);
+  void (^unmapFile)(void) = ^{
+    if (mapped && mapped != MAP_FAILED) {
+      munmap(mapped, fileLen);
+      mapped = NULL;
+    }
+  };
+  void (^finish)(NSError *_Nullable) = ^(NSError *_Nullable err) {
+    unmapFile();
+    completion(err);
+  };
 
-  kmst_reader_t r = {.base = (const uint8_t *)fileData.bytes, .len = fileData.length, .pos = 0};
+  kmst_reader_t r = {.base = (const uint8_t *)mapped, .len = fileLen, .pos = 0};
   kmst_header_t hdr = {0};
   if (!kr_bytes(&r, &hdr, sizeof(hdr)) || hdr.magic != KMST_MAGIC || hdr.version != KMST_VERSION ||
       hdr.section_count > KMST_MAX_SECTIONS) {
-    completion(kmst_err(EINVAL, @"invalid KMST checkpoint header"));
+    finish(kmst_err(EINVAL, @"invalid KMST checkpoint header"));
     return;
   }
   if (hdr.shm_limit_bytes != self.memoryLimitBytes) {
-    completion(kmst_err(EINVAL, [NSString stringWithFormat:@"checkpoint SHM limit %llu != device limit %llu",
-                                                           (unsigned long long)hdr.shm_limit_bytes,
-                                                           (unsigned long long)self.memoryLimitBytes]));
+    finish(kmst_err(EINVAL, [NSString stringWithFormat:@"checkpoint SHM limit %llu != device limit %llu",
+                                                       (unsigned long long)hdr.shm_limit_bytes,
+                                                       (unsigned long long)self.memoryLimitBytes]));
     return;
   }
 
   int sfd = open(shmPath.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
   if (sfd < 0) {
-    completion(kmst_err(errno, [NSString stringWithFormat:@"open BAR4 SHM %@: %s", shmPath, strerror(errno)]));
+    finish(kmst_err(errno, [NSString stringWithFormat:@"open BAR4 SHM %@: %s", shmPath, strerror(errno)]));
     return;
   }
   struct stat sst;
   if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || (uint64_t)sst.st_size < hdr.shm_limit_bytes) {
     close(sfd);
-    completion(kmst_err(EINVAL, @"BAR4 SHM backing file is invalid or truncated"));
+    finish(kmst_err(EINVAL, @"BAR4 SHM backing file is invalid or truncated"));
     return;
   }
 
@@ -2242,13 +2728,14 @@ static bool restoreTexPixels(kmst_reader_t *r,
   self.nextSessionToken = hdr.next_session_tok > 0 ? hdr.next_session_tok : 1;
   self->_hotplug.topology_epoch = hdr.topology_epoch;
   self->_hotplug.next_generation = hdr.hotplug_next_gen > 0 ? hdr.hotplug_next_gen : 1u;
-  self->_hotplug.max_slots = hdr.hotplug_max_slots > 0 ? hdr.hotplug_max_slots : KMTL_HOTPLUG_DEFAULT_MAX_SLOTS;
+  self->_hotplug.max_slots = hdr.hotplug_max_slots;
 
   KidoMetalPipelineCache *cache = [KidoMetalPipelineCache sharedCache];
   if (self.cacheDir.length > 0) {
     [cache setCacheDirectory:self.cacheDir];
   }
   uint64_t libHits = 0, psoHits = 0;
+  uint64_t batchUploadBytes = 0;
 
   NSMutableDictionary<NSData *, KidoMetalLibJournal *> *libBlobs = [NSMutableDictionary dictionary];
   NSMutableDictionary<NSData *, KidoMetalFnJournal *> *fnSpecs = [NSMutableDictionary dictionary];
@@ -2283,7 +2770,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
   for (uint32_t si = 0; si < hdr.section_count; si++) {
     kmst_sec_hdr_t sh = {0};
     if (!kr_bytes(&r, &sh, sizeof(sh)) || sh.payload_bytes > r.len - r.pos) {
-      completion(kmst_err(EINVAL, @"truncated KMST section header"));
+      finish(kmst_err(EINVAL, @"truncated KMST section header"));
       return;
     }
     kmst_reader_t sr = {.base = r.base + r.pos, .len = (size_t)sh.payload_bytes, .pos = 0};
@@ -2300,19 +2787,23 @@ static bool restoreTexPixels(kmst_reader_t *r,
             !kr_u64(&sr, &bar4Off) || !kr_u64(&sr, &bar4Sz) || !kr_u64(&sr, &privVram) ||
             !kr_u64(&sr, &leaseNs) || !kr_u64(&sr, &effFeat) || !kr_u64(&sr, &effFam) ||
             !kr_bytes(&sr, spec, sizeof(spec)) || !kr_bytes(&sr, &dinfo, sizeof(dinfo))) {
-          completion(kmst_err(EINVAL, @"truncated slot section"));
+          finish(kmst_err(EINVAL, @"truncated slot section"));
           return;
         }
         spec[sizeof(spec) - 1] = '\0';
         id<MTLDevice> dev = kmtl_resolve_host_gpu_for_spec(@(spec)) ?: MTLCreateSystemDefaultDevice();
         if (!dev) {
-          completion(kmst_err(ENODEV, @"no host Metal GPU available for restore"));
+          finish(kmst_err(ENODEV, @"no host Metal GPU available for restore"));
           return;
         }
         if (self->_hotplug.count == self->_hotplug.cap) {
           size_t ncap = self->_hotplug.cap ? self->_hotplug.cap * 2 : 16;
+          if (ncap > SIZE_MAX / sizeof(kmtl_hotplug_slot_t)) {
+            finish(kmst_err(ENOMEM, @"slot table overflow on restore"));
+            return;
+          }
           kmtl_hotplug_slot_t *grown = realloc(self->_hotplug.slots, ncap * sizeof(*grown));
-          if (!grown) { completion(kmst_err(ENOMEM, @"slot realloc failed")); return; }
+          if (!grown) { finish(kmst_err(ENOMEM, @"slot realloc failed")); return; }
           self->_hotplug.slots = grown;
           self->_hotplug.cap = ncap;
         }
@@ -2345,7 +2836,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         uint64_t tok = 0;
         if (!kr_u32(&sr, &cid) || !kr_u32(&sr, &slotId) || !kr_u32(&sr, &slotGen) ||
             !kr_u32(&sr, &cflags) || !kr_u64(&sr, &tok)) {
-          completion(kmst_err(EINVAL, @"truncated client section"));
+          finish(kmst_err(EINVAL, @"truncated client section"));
           return;
         }
         KidoMetalClientState *cs = [KidoMetalClientState new];
@@ -2364,17 +2855,23 @@ static bool restoreTexPixels(kmst_reader_t *r,
           uint32_t slotGenArr[KMTL_MAX_COMPLETION_SLOTS] = {0};
           if (!kr_u64(&sr, &cpOff) || !kr_u64(&sr, &cpLen) || !kr_u32(&sr, &slotCount) ||
               !kr_u64(&sr, &usedMask) || !kr_bytes(&sr, slotGenArr, sizeof(slotGenArr))) {
-            completion(kmst_err(EINVAL, @"truncated client completion page metadata"));
+            finish(kmst_err(EINVAL, @"truncated client completion page metadata"));
+            return;
+          }
+          if (cpLen == 0 || slotCount > KMTL_MAX_COMPLETION_SLOTS ||
+              (uint64_t)slotCount * sizeof(struct kmtl_queue_completion) > cpLen ||
+              cpOff > self.memoryLimitBytes || cpLen > self.memoryLimitBytes - cpOff) {
+            finish(kmst_err(EINVAL, @"invalid client completion page bounds on restore"));
             return;
           }
           if (!kmtl_shm_reserve(&self->_shmAlloc, cpOff, cpLen)) {
-            completion(kmst_err(EINVAL, @"completion page SHM range conflict on restore"));
+            finish(kmst_err(EINVAL, @"completion page SHM range conflict on restore"));
             return;
           }
           void *ptr = mmap(NULL, (size_t)cpLen, PROT_READ | PROT_WRITE, MAP_PRIVATE,
                            self.shmBackingFD, (off_t)cpOff);
           if (ptr == MAP_FAILED) {
-            completion(kmst_err(errno, @"mmap completion page failed on restore"));
+            finish(kmst_err(errno, @"mmap completion page failed on restore"));
             return;
           }
           self.usedBytes += cpLen;
@@ -2402,12 +2899,12 @@ static bool restoreTexPixels(kmst_reader_t *r,
         NSData *payload = nil;
         if (!kr_bytes(&sr, hash, sizeof(hash)) || !kr_u32(&sr, &kind) ||
             !kr_u64(&sr, &plen) || !kr_data(&sr, plen, &payload)) {
-          completion(kmst_err(EINVAL, @"truncated library blob section"));
+          finish(kmst_err(EINVAL, @"truncated library blob section"));
           return;
         }
         KidoMetalLibJournal *lj = [[KidoMetalLibJournal alloc] initWithKind:kind payload:payload];
         if (memcmp(lj->_sha256, hash, KMST_SHA256_LEN) != 0) {
-          completion(kmst_err(EINVAL, @"library blob SHA-256 mismatch"));
+          finish(kmst_err(EINVAL, @"library blob SHA-256 mismatch"));
           return;
         }
         libBlobs[[NSData dataWithBytes:hash length:KMST_SHA256_LEN]] = lj;
@@ -2423,12 +2920,12 @@ static bool restoreTexPixels(kmst_reader_t *r,
         NSData *payload = nil;
         if (!kr_bytes(&sr, fnHash, sizeof(fnHash)) || !kr_bytes(&sr, libHash, sizeof(libHash)) ||
             !kr_str(&sr, &name) || !kr_u64(&sr, &plen) || !kr_data(&sr, plen, &payload)) {
-          completion(kmst_err(EINVAL, @"truncated function spec section"));
+          finish(kmst_err(EINVAL, @"truncated function spec section"));
           return;
         }
         KidoMetalLibJournal *lj = libBlobs[[NSData dataWithBytes:libHash length:KMST_SHA256_LEN]];
         if (!lj) {
-          completion(kmst_err(EINVAL, @"missing library blob for function spec"));
+          finish(kmst_err(EINVAL, @"missing library blob for function spec"));
           return;
         }
         KidoMetalFnJournal *fj = [[KidoMetalFnJournal alloc] initWithLibJournal:lj payload:payload name:name ?: @""];
@@ -2443,16 +2940,16 @@ static bool restoreTexPixels(kmst_reader_t *r,
         uint32_t cid = 0;
         uint8_t libHash[KMST_SHA256_LEN];
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, libHash, sizeof(libHash))) {
-          completion(kmst_err(EINVAL, @"truncated libraries section"));
+          finish(kmst_err(EINVAL, @"truncated libraries section"));
           return;
         }
         KidoMetalLibJournal *lj = libBlobs[[NSData dataWithBytes:libHash length:KMST_SHA256_LEN]];
         id<MTLDevice> dev = devForClient(cid);
-        if (!lj || !dev) { completion(kmst_err(EINVAL, @"cannot resolve library on restore")); return; }
+        if (!lj || !dev) { finish(kmst_err(EINVAL, @"cannot resolve library on restore")); return; }
         BOOL hit = NO;
         NSError *err = nil;
         id<MTLLibrary> lib = [cache libraryForDevice:dev journal:lj cacheHit:&hit error:&err];
-        if (!lib) { completion(err ?: kmst_err(EIO, @"library restore compile failed")); return; }
+        if (!lib) { finish(err ?: kmst_err(EIO, @"library restore compile failed")); return; }
         if (hit) libHits++;
         KidoMetalObjEntry *ent = [KidoMetalObjEntry new];
         ent.handle = h;
@@ -2472,15 +2969,15 @@ static bool restoreTexPixels(kmst_reader_t *r,
         NSString *dbgName = nil;
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, fnHash, sizeof(fnHash)) ||
             !kr_str(&sr, &dbgName)) {
-          completion(kmst_err(EINVAL, @"truncated functions section"));
+          finish(kmst_err(EINVAL, @"truncated functions section"));
           return;
         }
         KidoMetalFnJournal *fj = fnSpecs[[NSData dataWithBytes:fnHash length:KMST_SHA256_LEN]];
         id<MTLDevice> dev = devForClient(cid);
-        if (!fj || !dev) { completion(kmst_err(EINVAL, @"cannot resolve function on restore")); return; }
+        if (!fj || !dev) { finish(kmst_err(EINVAL, @"cannot resolve function on restore")); return; }
         NSError *err = nil;
         id<MTLFunction> fn = [cache functionForDevice:dev journal:fj cacheHit:NULL error:&err];
-        if (!fn) { completion(err ?: kmst_err(EIO, @"function restore failed")); return; }
+        if (!fn) { finish(err ?: kmst_err(EIO, @"function restore failed")); return; }
         KidoMetalObjEntry *ent = [KidoMetalObjEntry new];
         ent.handle = h;
         ent.clientId = cid;
@@ -2500,18 +2997,18 @@ static bool restoreTexPixels(kmst_reader_t *r,
         NSString *dbgName = nil;
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, fnHash, sizeof(fnHash)) ||
             !kr_u64(&sr, &maxTG) || !kr_u64(&sr, &pflags) || !kr_str(&sr, &dbgName)) {
-          completion(kmst_err(EINVAL, @"truncated compute PSO section"));
+          finish(kmst_err(EINVAL, @"truncated compute PSO section"));
           return;
         }
         KidoMetalFnJournal *fj = fnSpecs[[NSData dataWithBytes:fnHash length:KMST_SHA256_LEN]];
         id<MTLDevice> dev = devForClient(cid);
-        if (!fj || !dev) { completion(kmst_err(EINVAL, @"cannot resolve compute PSO on restore")); return; }
+        if (!fj || !dev) { finish(kmst_err(EINVAL, @"cannot resolve compute PSO on restore")); return; }
         KidoMetalComputePSOJournal *pj =
             [[KidoMetalComputePSOJournal alloc] initWithFnJournal:fj maxTG:maxTG flags:pflags];
         BOOL hit = NO;
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [cache computePSOForDevice:dev journal:pj cacheHit:&hit error:&err];
-        if (!pso) { completion(err ?: kmst_err(EIO, @"compute PSO restore failed")); return; }
+        if (!pso) { finish(err ?: kmst_err(EIO, @"compute PSO restore failed")); return; }
         if (hit) psoHits++;
         KidoMetalObjEntry *ent = [KidoMetalObjEntry new];
         ent.handle = h;
@@ -2534,12 +3031,12 @@ static bool restoreTexPixels(kmst_reader_t *r,
             !kr_u32(&sr, &compGen) || !kr_u64(&sr, &subSeq) || !kr_u64(&sr, &compSeq) ||
             !kr_u64(&sr, &errSeq) || !kr_u64(&sr, &gStart) || !kr_u64(&sr, &gEnd) ||
             !kr_bytes(&sr, timings, sizeof(timings)) || !kr_u32(&sr, &errCnt) || errCnt > KMST_MAX_ERRORS) {
-          completion(kmst_err(EINVAL, @"truncated queues section"));
+          finish(kmst_err(EINVAL, @"truncated queues section"));
           return;
         }
         id<MTLDevice> dev = devForClient(cid);
         id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
-        if (!q) { completion(kmst_err(ENOMEM, @"newCommandQueue failed on restore")); return; }
+        if (!q) { finish(kmst_err(ENOMEM, @"newCommandQueue failed on restore")); return; }
         KidoMetalQueueState *qs = [[KidoMetalQueueState alloc] initWithQueue:q];
         qs.submittedSeq = subSeq;
         qs.completedSeq = compSeq;
@@ -2553,7 +3050,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
           uint64_t eseq = 0;
           NSString *emsg = nil;
           if (!kr_u64(&sr, &eseq) || !kr_str(&sr, &emsg)) {
-            completion(kmst_err(EINVAL, @"truncated queue error entry"));
+            finish(kmst_err(EINVAL, @"truncated queue error entry"));
             return;
           }
           if (emsg) qs.errors[@(eseq)] = emsg;
@@ -2588,11 +3085,11 @@ static bool restoreTexPixels(kmst_reader_t *r,
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_u32(&sr, &slotId) || !kr_u32(&sr, &isPriv) ||
             !kr_u64(&sr, &resOpts) || !kr_u64(&sr, &shmOff) || !kr_u64(&sr, &alignedLen) ||
             !kr_u64(&sr, &reqLen) || !kr_u8(&sr, &dataKind) || !kr_u64(&sr, &dataLen)) {
-          completion(kmst_err(EINVAL, @"truncated buffers section"));
+          finish(kmst_err(EINVAL, @"truncated buffers section"));
           return;
         }
         id<MTLDevice> dev = devForClient(cid);
-        if (!dev) { completion(kmst_err(ENODEV, @"GPU unavailable restoring buffer")); return; }
+        if (!dev) { finish(kmst_err(ENODEV, @"GPU unavailable restoring buffer")); return; }
 
         KidoMetalBufferSlot *slot = [KidoMetalBufferSlot new];
         slot.handle = h;
@@ -2606,38 +3103,52 @@ static bool restoreTexPixels(kmst_reader_t *r,
 
         if (slot.isPrivate) {
           id<MTLBuffer> pmb = [dev newBufferWithLength:(NSUInteger)alignedLen options:MTLResourceStorageModePrivate];
-          if (!pmb) { completion(kmst_err(ENOMEM, @"private buffer alloc failed on restore")); return; }
+          if (!pmb) { finish(kmst_err(ENOMEM, @"private buffer alloc failed on restore")); return; }
           slot.mtlBuffer = pmb;
           if (dataKind == KMST_DATA_RAW && dataLen > 0) {
             if (dataLen > sr.len - sr.pos || dataLen > alignedLen) {
-              completion(kmst_err(EINVAL, @"truncated private buffer payload"));
+              finish(kmst_err(EINVAL, @"truncated private buffer payload"));
               return;
             }
-            id<MTLBuffer> stg = [dev newBufferWithBytes:sr.base + sr.pos
-                                                 length:(NSUInteger)dataLen
-                                                options:MTLResourceStorageModeShared];
+            const uint8_t *srcPtr = sr.base + sr.pos;
             sr.pos += (size_t)dataLen;
-            id<MTLBlitCommandEncoder> benc = stg ? getUploadEnc(dev) : nil;
-            if (!stg || !benc) { completion(kmst_err(ENOMEM, @"private buffer staging failed")); return; }
-            [keepAliveStaging addObject:stg];
-            [benc copyFromBuffer:stg sourceOffset:0 toBuffer:pmb destinationOffset:0 size:(NSUInteger)dataLen];
+            if (dataLen <= KMST_STAGING_CHUNK && batchUploadBytes <= KMST_BATCH_STG_MAX - dataLen) {
+              id<MTLBuffer> stg = [dev newBufferWithBytes:srcPtr
+                                                   length:(NSUInteger)dataLen
+                                                  options:MTLResourceStorageModeShared];
+              id<MTLBlitCommandEncoder> benc = stg ? getUploadEnc(dev) : nil;
+              if (!stg || !benc) { finish(kmst_err(ENOMEM, @"private buffer staging failed")); return; }
+              [keepAliveStaging addObject:stg];
+              batchUploadBytes += dataLen;
+              [benc copyFromBuffer:stg sourceOffset:0 toBuffer:pmb destinationOffset:0 size:(NSUInteger)dataLen];
+            } else {
+              NSError *upErr = nil;
+              if (!uploadPrivBufChunked(dev, pmb, srcPtr, dataLen, &upErr)) {
+                finish(upErr ?: kmst_err(EIO, @"private buffer stream restore failed"));
+                return;
+              }
+            }
           } else if (dataLen > 0) {
-            if (dataLen > sr.len - sr.pos) { completion(kmst_err(EINVAL, @"truncated buffer")); return; }
+            if (dataLen > sr.len - sr.pos) { finish(kmst_err(EINVAL, @"truncated buffer")); return; }
             sr.pos += (size_t)dataLen;
           }
         } else {
           if (dataLen > 0) {
-            if (dataLen > sr.len - sr.pos) { completion(kmst_err(EINVAL, @"truncated shared buffer")); return; }
+            if (dataLen > sr.len - sr.pos) { finish(kmst_err(EINVAL, @"truncated shared buffer")); return; }
             sr.pos += (size_t)dataLen;
           }
+          if (alignedLen == 0 || shmOff > self.memoryLimitBytes || alignedLen > self.memoryLimitBytes - shmOff) {
+            finish(kmst_err(EINVAL, @"shared buffer SHM bounds invalid on restore"));
+            return;
+          }
           if (!kmtl_shm_reserve(&self->_shmAlloc, shmOff, alignedLen)) {
-            completion(kmst_err(EINVAL, @"shared buffer SHM range conflict on restore"));
+            finish(kmst_err(EINVAL, @"shared buffer SHM range conflict on restore"));
             return;
           }
           void *ptr = mmap(NULL, (size_t)alignedLen, PROT_READ | PROT_WRITE, MAP_PRIVATE,
                            self.shmBackingFD, (off_t)shmOff);
           if (ptr == MAP_FAILED) {
-            completion(kmst_err(errno, @"mmap shared buffer failed on restore"));
+            finish(kmst_err(errno, @"mmap shared buffer failed on restore"));
             return;
           }
           id<MTLBuffer> mb = [dev newBufferWithBytesNoCopy:ptr
@@ -2646,7 +3157,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
                                                deallocator:nil];
           if (!mb) {
             munmap(ptr, (size_t)alignedLen);
-            completion(kmst_err(ENOMEM, @"newBufferWithBytesNoCopy failed on restore"));
+            finish(kmst_err(ENOMEM, @"newBufferWithBytesNoCopy failed on restore"));
             return;
           }
           self.usedBytes += alignedLen;
@@ -2666,18 +3177,18 @@ static bool restoreTexPixels(kmst_reader_t *r,
         struct kmtl_texture_desc td = {0};
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_u32(&sr, &tflags) ||
             !kr_bytes(&sr, &td, sizeof(td))) {
-          completion(kmst_err(EINVAL, @"truncated textures section"));
+          finish(kmst_err(EINVAL, @"truncated textures section"));
           return;
         }
         id<MTLDevice> dev = devForClient(cid);
-        if (!dev) { completion(kmst_err(ENODEV, @"GPU unavailable restoring texture")); return; }
+        if (!dev) { finish(kmst_err(ENODEV, @"GPU unavailable restoring texture")); return; }
         id<MTLTexture> tex = nil;
         KidoMetalTexJournal *parentJ = nil;
         id<MTLTexture> parentTex = nil;
         if ((tflags & KMST_TEX_FLAG_ALIAS) != 0) {
           kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.textures, td.parent_handle);
           if (!ce || !ce->obj) {
-            completion(kmst_err(EINVAL, @"missing canonical texture for IOSurface alias restore"));
+            finish(kmst_err(EINVAL, @"missing canonical texture for IOSurface alias restore"));
             return;
           }
           tex = (__bridge id<MTLTexture>)ce->obj;
@@ -2692,7 +3203,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
             parentJ = detachedJournalMap[@(td.parent_handle)];
           }
           if (!parentTex) {
-            completion(kmst_err(EINVAL, @"missing parent texture for texture view restore"));
+            finish(kmst_err(EINVAL, @"missing parent texture for texture view restore"));
             return;
           }
           @try {
@@ -2712,24 +3223,24 @@ static bool restoreTexPixels(kmst_reader_t *r,
                                                       slices:NSMakeRange(td.base_slice, td.slice_count)];
             }
           } @catch (NSException *ex) {
-            completion(kmst_err(EINVAL, ex.reason ?: @"texture view restore failed"));
+            finish(kmst_err(EINVAL, ex.reason ?: @"texture view restore failed"));
             return;
           }
         } else {
           MTLTextureDescriptor *desc = kmtl_build_mtl_texture_desc(dev, &td);
-          if (!desc) { completion(kmst_err(EINVAL, @"invalid texture descriptor on restore")); return; }
+          if (!desc) { finish(kmst_err(EINVAL, @"invalid texture descriptor on restore")); return; }
           @try {
             tex = [dev newTextureWithDescriptor:desc];
           } @catch (NSException *ex) {
-            completion(kmst_err(EINVAL, ex.reason ?: @"texture alloc threw on restore"));
+            finish(kmst_err(EINVAL, ex.reason ?: @"texture alloc threw on restore"));
             return;
           }
         }
-        if (!tex) { completion(kmst_err(ENOMEM, @"texture allocation failed on restore")); return; }
+        if (!tex) { finish(kmst_err(ENOMEM, @"texture allocation failed on restore")); return; }
 
         NSError *pxErr = nil;
-        if (!restoreTexPixels(&sr, tex, dev, getUploadEnc, keepAliveStaging, &pxErr)) {
-          completion(pxErr ?: kmst_err(EIO, @"texture pixel restore failed"));
+        if (!restoreTexPixels(&sr, tex, dev, getUploadEnc, keepAliveStaging, &batchUploadBytes, &pxErr)) {
+          finish(pxErr ?: kmst_err(EIO, @"texture pixel restore failed"));
           return;
         }
         KidoMetalTexJournal *tj = [KidoMetalTexJournal new];
@@ -2753,7 +3264,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
           };
           if (!kmtl_ht_insert(&self->_gfx.textures, entry)) {
             CFRelease(entry.obj);
-            completion(kmst_err(ENOMEM, @"texture table insert failed on restore"));
+            finish(kmst_err(ENOMEM, @"texture table insert failed on restore"));
             return;
           }
           self.textureJournals[@(h)] = tj;
@@ -2768,13 +3279,13 @@ static bool restoreTexPixels(kmst_reader_t *r,
         uint32_t cid = 0;
         struct kmtl_sampler_desc sd = {0};
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, &sd, sizeof(sd))) {
-          completion(kmst_err(EINVAL, @"truncated samplers section"));
+          finish(kmst_err(EINVAL, @"truncated samplers section"));
           return;
         }
         id<MTLDevice> dev = devForClient(cid);
         MTLSamplerDescriptor *desc = kmtl_build_mtl_sampler_desc(&sd);
         id<MTLSamplerState> samp = (dev && desc) ? [dev newSamplerStateWithDescriptor:desc] : nil;
-        if (!samp) { completion(kmst_err(ENOMEM, @"sampler restore failed")); return; }
+        if (!samp) { finish(kmst_err(ENOMEM, @"sampler restore failed")); return; }
         kmtl_handle_entry_t entry = {
           .handle = h,
           .client_id = cid,
@@ -2783,7 +3294,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         };
         if (!kmtl_ht_insert(&self->_gfx.samplers, entry)) {
           CFRelease(entry.obj);
-          completion(kmst_err(ENOMEM, @"sampler insert failed on restore"));
+          finish(kmst_err(ENOMEM, @"sampler insert failed on restore"));
           return;
         }
         self.samplerJournals[@(h)] = [NSData dataWithBytes:&sd length:sizeof(sd)];
@@ -2797,13 +3308,13 @@ static bool restoreTexPixels(kmst_reader_t *r,
         uint32_t cid = 0;
         struct kmtl_depth_stencil_desc dsd = {0};
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, &dsd, sizeof(dsd))) {
-          completion(kmst_err(EINVAL, @"truncated depth-stencil section"));
+          finish(kmst_err(EINVAL, @"truncated depth-stencil section"));
           return;
         }
         id<MTLDevice> dev = devForClient(cid);
         MTLDepthStencilDescriptor *desc = kmtl_build_mtl_depth_stencil_desc(&dsd);
         id<MTLDepthStencilState> st = (dev && desc) ? [dev newDepthStencilStateWithDescriptor:desc] : nil;
-        if (!st) { completion(kmst_err(ENOMEM, @"depth-stencil restore failed")); return; }
+        if (!st) { finish(kmst_err(ENOMEM, @"depth-stencil restore failed")); return; }
         kmtl_handle_entry_t entry = {
           .handle = h,
           .client_id = cid,
@@ -2812,7 +3323,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         };
         if (!kmtl_ht_insert(&self->_gfx.depth_stencils, entry)) {
           CFRelease(entry.obj);
-          completion(kmst_err(ENOMEM, @"depth-stencil insert failed on restore"));
+          finish(kmst_err(ENOMEM, @"depth-stencil insert failed on restore"));
           return;
         }
         self.depthStencilJournals[@(h)] = [NSData dataWithBytes:&dsd length:sizeof(dsd)];
@@ -2830,14 +3341,14 @@ static bool restoreTexPixels(kmst_reader_t *r,
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, vtxHash, sizeof(vtxHash)) ||
             !kr_u8(&sr, &hasFrag) || !kr_bytes(&sr, fragHash, sizeof(fragHash)) ||
             !kr_u64(&sr, &plen) || !kr_data(&sr, plen, &payload)) {
-          completion(kmst_err(EINVAL, @"truncated render PSO section"));
+          finish(kmst_err(EINVAL, @"truncated render PSO section"));
           return;
         }
         KidoMetalFnJournal *vf = fnSpecs[[NSData dataWithBytes:vtxHash length:KMST_SHA256_LEN]];
         KidoMetalFnJournal *ff = hasFrag ? fnSpecs[[NSData dataWithBytes:fragHash length:KMST_SHA256_LEN]] : nil;
         id<MTLDevice> dev = devForClient(cid);
         if (!vf || (hasFrag && !ff) || !dev) {
-          completion(kmst_err(EINVAL, @"missing function spec for render PSO restore"));
+          finish(kmst_err(EINVAL, @"missing function spec for render PSO restore"));
           return;
         }
         KidoMetalRenderPSOJournal *rj =
@@ -2845,7 +3356,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         BOOL hit = NO;
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = [cache renderPSOForDevice:dev journal:rj cacheHit:&hit error:&err];
-        if (!pso) { completion(err ?: kmst_err(EIO, @"render PSO restore failed")); return; }
+        if (!pso) { finish(err ?: kmst_err(EIO, @"render PSO restore failed")); return; }
         if (hit) psoHits++;
         kmtl_handle_entry_t entry = {
           .handle = h,
@@ -2855,7 +3366,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         };
         if (!kmtl_ht_insert(&self->_gfx.render_pipelines, entry)) {
           CFRelease(entry.obj);
-          completion(kmst_err(ENOMEM, @"render PSO table insert failed on restore"));
+          finish(kmst_err(ENOMEM, @"render PSO table insert failed on restore"));
           return;
         }
         self.renderPSOJournals[@(h)] = rj;
@@ -2867,7 +3378,6 @@ static bool restoreTexPixels(kmst_reader_t *r,
       if (sh.count > 0) {
         [self ensureSurfaceTableInit];
         if (!self.display) {
-          /* Auto-attach Black-Hole headless offscreen display so forked 3D apps keep rendering invisibly. */
           id<MTLDevice> dgpu = self.gpu ?: MTLCreateSystemDefaultDevice();
           self.display = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dgpu
                                                                     width:KMTL_DISP_DEF_W
@@ -2884,22 +3394,22 @@ static bool restoreTexPixels(kmst_reader_t *r,
             !kr_u32(&sr, &srec.pixel_format) || !kr_u32(&sr, &srec.drawable_count) ||
             !kr_u32(&sr, &sflags) || !kr_u32(&sr, &srec.generation) ||
             !kr_u64(&sr, &srec.next_drawable_id) || !kr_u32(&sr, &srec.cursor)) {
-          completion(kmst_err(EINVAL, @"truncated surface record"));
+          finish(kmst_err(EINVAL, @"truncated surface record"));
           return;
         }
         if (srec.drawable_count < 2u || srec.drawable_count > KMTL_MAX_SWAPCHAIN_DRAWABLES) {
-          completion(kmst_err(EINVAL, @"invalid surface drawable_count on restore"));
+          finish(kmst_err(EINVAL, @"invalid surface drawable_count on restore"));
           return;
         }
         srec.framebuffer_only = (sflags & 1u) != 0;
         srec.display_sync = (sflags & 2u) != 0;
         id<MTLDevice> dev = devForClient(srec.client_id);
-        if (!dev) { completion(kmst_err(ENODEV, @"GPU unavailable restoring surface")); return; }
+        if (!dev) { finish(kmst_err(ENODEV, @"GPU unavailable restoring surface")); return; }
 
         for (uint32_t k = 0; k < srec.drawable_count; k++) {
           if (!kr_u64(&sr, &srec.slots[k].tex_handle) || !kr_u64(&sr, &srec.slots[k].drawable_id) ||
               !kr_u32(&sr, &srec.slots[k].state) || !kr_u32(&sr, &srec.slots[k].generation)) {
-            completion(kmst_err(EINVAL, @"truncated surface swap slot"));
+            finish(kmst_err(EINVAL, @"truncated surface swap slot"));
             return;
           }
           id<MTLTexture> stex = [self allocateSwapchainTextureForDevice:dev
@@ -2907,10 +3417,10 @@ static bool restoreTexPixels(kmst_reader_t *r,
                                                                  height:srec.height
                                                             pixelFormat:(MTLPixelFormat)srec.pixel_format
                                                         framebufferOnly:srec.framebuffer_only];
-          if (!stex) { completion(kmst_err(ENOMEM, @"swapchain texture restore failed")); return; }
+          if (!stex) { finish(kmst_err(ENOMEM, @"swapchain texture restore failed")); return; }
           NSError *pxErr = nil;
-          if (!restoreTexPixels(&sr, stex, dev, getUploadEnc, keepAliveStaging, &pxErr)) {
-            completion(pxErr ?: kmst_err(EIO, @"swapchain pixel restore failed"));
+          if (!restoreTexPixels(&sr, stex, dev, getUploadEnc, keepAliveStaging, &batchUploadBytes, &pxErr)) {
+            finish(pxErr ?: kmst_err(EIO, @"swapchain pixel restore failed"));
             return;
           }
           kmtl_handle_entry_t entry = {
@@ -2923,12 +3433,12 @@ static bool restoreTexPixels(kmst_reader_t *r,
           };
           if (!kmtl_ht_insert(&self->_gfx.textures, entry)) {
             CFRelease(entry.obj);
-            completion(kmst_err(ENOMEM, @"swapchain texture table insert failed"));
+            finish(kmst_err(ENOMEM, @"swapchain texture table insert failed"));
             return;
           }
         }
         kmtl_surface_t *restored = kmtl_surface_restore(&self->_surfaces, &srec);
-        if (!restored) { completion(kmst_err(ENOMEM, @"surface table restore failed")); return; }
+        if (!restored) { finish(kmst_err(ENOMEM, @"surface table restore failed")); return; }
         [self attachAuxToSurface:restored];
       }
       break;
@@ -2939,12 +3449,12 @@ static bool restoreTexPixels(kmst_reader_t *r,
         uint64_t h = 0, sigVal = 0;
         uint32_t cid = 0;
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_u64(&sr, &sigVal)) {
-          completion(kmst_err(EINVAL, @"truncated events section"));
+          finish(kmst_err(EINVAL, @"truncated events section"));
           return;
         }
         id<MTLDevice> dev = devForClient(cid);
         id<MTLSharedEvent> ev = dev ? [dev newSharedEvent] : nil;
-        if (!ev) { completion(kmst_err(ENOMEM, @"shared event restore failed")); return; }
+        if (!ev) { finish(kmst_err(ENOMEM, @"shared event restore failed")); return; }
         ev.signaledValue = sigVal;
         KidoMetalEventEntry *ent = [KidoMetalEventEntry new];
         ent.handle = h;
@@ -2962,7 +3472,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         if (!kr_u32(&sr, &hasDisp) || !kr_u32(&sr, &bw) || !kr_u32(&sr, &bh) ||
             !kr_u32(&sr, &ww) || !kr_u32(&sr, &wh) || !kr_u32(&sr, &sm) ||
             !kr_u64(&sr, &presentVal)) {
-          completion(kmst_err(EINVAL, @"truncated display section"));
+          finish(kmst_err(EINVAL, @"truncated display section"));
           return;
         }
         if (hasDisp && !self.display) {
@@ -2987,8 +3497,8 @@ static bool restoreTexPixels(kmst_reader_t *r,
         uint32_t bpr = 0, iflags = 0, hcnt = 0;
         if (!kr_bytes(&sr, tok, sizeof(tok)) || !kr_u64(&sr, &canonH) ||
             !kr_u32(&sr, &bpr) || !kr_u32(&sr, &iflags) || !kr_u32(&sr, &hcnt) ||
-            hcnt == 0 || hcnt > KMTL_MAX_IOSURF_GLOBAL) {
-          completion(kmst_err(EINVAL, @"truncated iosurfaces section"));
+            hcnt == 0 || (uint64_t)hcnt > (uint64_t)(sr.len - sr.pos) / 12ULL) {
+          finish(kmst_err(EINVAL, @"truncated iosurfaces section"));
           return;
         }
         NSMutableDictionary<NSNumber *, NSNumber *> *holders = [NSMutableDictionary dictionaryWithCapacity:hcnt];
@@ -2996,7 +3506,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
           uint64_t hh = 0;
           uint32_t hcid = 0;
           if (!kr_u64(&sr, &hh) || !kr_u32(&sr, &hcid)) {
-            completion(kmst_err(EINVAL, @"truncated iosurface holder entry"));
+            finish(kmst_err(EINVAL, @"truncated iosurface holder entry"));
             return;
           }
           holders[@(hh)] = @(hcid);
@@ -3005,7 +3515,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         }
         kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.textures, canonH);
         if (!ce || !ce->obj) {
-          completion(kmst_err(EINVAL, @"missing canonical texture for iosurface restore"));
+          finish(kmst_err(EINVAL, @"missing canonical texture for iosurface restore"));
           return;
         }
         id<MTLTexture> tex = (__bridge id<MTLTexture>)ce->obj;
@@ -3014,7 +3524,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
                                                bytesPerRow:bpr
                                                      flags:iflags
                                                    holders:holders]) {
-          completion(kmst_err(ENOMEM, @"iosurface registry restore failed"));
+          finish(kmst_err(ENOMEM, @"iosurface registry restore failed"));
           return;
         }
       }
@@ -3026,6 +3536,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
       break;
     }
   }
+
+  /* Unmap checkpoint file now that all sections and staged payloads have been read. */
+  unmapFile();
 
   /* Execute batched private buffer & texture uploads in a single CB per GPU. */
   for (NSNumber *rk in devUploadEncs) {
@@ -3048,7 +3561,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
                           completion:^(NSError *_Nullable mapErr) {
                             if (statsOut) {
                               statsOut->restore_ns = kmst_now_ns() - tStart;
-                              statsOut->state_bytes = (uint64_t)fileData.length;
+                              statsOut->state_bytes = fileLenU64;
                               statsOut->lib_cache_hits = libHits;
                               statsOut->pso_cache_hits = psoHits;
                             }
@@ -3066,7 +3579,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
 
   if (statsOut) {
     statsOut->restore_ns = kmst_now_ns() - tStart;
-    statsOut->state_bytes = (uint64_t)fileData.length;
+    statsOut->state_bytes = fileLenU64;
     statsOut->lib_cache_hits = libHits;
     statsOut->pso_cache_hits = psoHits;
   }
@@ -3099,14 +3612,23 @@ static bool restoreTexPixels(kmst_reader_t *r,
                             stats:(kmst_stats_t *_Nullable)statsOut
                             error:(NSError **)errorOut {
   __block kmst_stats_t local = {0};
+  dispatch_sync(self.deviceQueue, ^{
+    self.drainingForSnapshot = YES;
+  });
   uint64_t tq0 = kmst_now_ns();
-  if (![self quiesceOffDeviceQueueWithError:errorOut]) return NO;
+  if (![self quiesceOffDeviceQueueWithError:errorOut]) {
+    dispatch_sync(self.deviceQueue, ^{
+      self.drainingForSnapshot = NO;
+    });
+    return NO;
+  }
   local.quiesce_ns = kmst_now_ns() - tq0;
 
   __block BOOL ok = NO;
   __block NSError *serErr = nil;
   dispatch_sync(self.deviceQueue, ^{
     ok = [self serializeStateLockedToPath:statePath shmPath:shmPath stats:&local error:&serErr];
+    self.drainingForSnapshot = NO;
   });
   if (statsOut) *statsOut = local;
   if (errorOut && serErr) *errorOut = serErr;

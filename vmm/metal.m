@@ -17,8 +17,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+_Static_assert(KMTL_MAX_COMPLETION_SLOTS == 64u, "completion page usedMask requires 64 slots");
 
 @implementation KidoMetalPendingElem
 @end
@@ -59,10 +62,15 @@
     _waiters = [NSMutableArray array];
     _commitWaiters = [NSMutableSet set];
     memset(timings, 0, sizeof(timings));
-    memset(_fastDoneBits, 0, sizeof(_fastDoneBits));
-    memset(_devDoneBits, 0, sizeof(_devDoneBits));
+    kmtl_done_init(&_fastDone);
+    kmtl_done_init(&_devDone);
   }
   return self;
+}
+
+- (void)dealloc {
+  kmtl_done_destroy(&_fastDone);
+  kmtl_done_destroy(&_devDone);
 }
 @end
 
@@ -317,18 +325,31 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   _hostPageSize = (uint32_t)getpagesize();
   if (_hostPageSize < 4096) _hostPageSize = 16384;
 
+  uint64_t hostMem = 0;
+  size_t hsz = sizeof(hostMem);
+  if (sysctlbyname("hw.memsize", &hostMem, &hsz, NULL, 0) != 0) hostMem = 0;
+
   id<MTLDevice> probeGpu = gpu ?: MTLCreateSystemDefaultDevice();
-  uint64_t recMax = probeGpu ? (uint64_t)probeGpu.recommendedMaxWorkingSetSize : (4ULL << 30);
-  if (recMax == 0) recMax = 4ULL << 30;
-  uint64_t defaultLimit = recMax / 2;
-  if (defaultLimit > (8ULL << 30)) defaultLimit = 8ULL << 30;
+  uint64_t recMax = probeGpu ? (uint64_t)probeGpu.recommendedMaxWorkingSetSize : 0;
+  uint64_t baseMax = recMax > 0 ? recMax : (hostMem > 0 ? hostMem : (4ULL << 30));
+  uint64_t defaultLimit = baseMax / 2;
   if (defaultLimit < (256ULL << 20)) defaultLimit = 256ULL << 20;
 
+  uint64_t hardCap = hostMem > recMax ? hostMem : recMax;
   uint64_t lim = limitBytes > 0 ? limitBytes : defaultLimit;
-  if (lim > recMax && recMax >= (64ULL << 20)) lim = recMax;
+  if (hardCap >= (64ULL << 20) && lim > hardCap) lim = hardCap;
   if (lim < (64ULL << 20)) lim = 64ULL << 20;
   lim = (lim / _hostPageSize) * _hostPageSize;
   _memoryLimitBytes = lim;
+  _gpuDrainTimeoutMs = KMTL_DEF_DRAIN_MS;
+
+  memset(&_quotas, 0, sizeof(_quotas));
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  if (ncpu < 1) ncpu = 4;
+  uint64_t defCompiles = (uint64_t)ncpu * (uint64_t)KMTL_DEF_COMPILES_MULT;
+  if (defCompiles < (uint64_t)KMTL_DEF_COMPILES_MIN) defCompiles = (uint64_t)KMTL_DEF_COMPILES_MIN;
+  if (defCompiles > UINT32_MAX) defCompiles = UINT32_MAX;
+  _quotas.max_active_compiles = (uint32_t)defCompiles;
 
   if (!kmtl_shm_init(&_shmAlloc, _memoryLimitBytes)) {
     if (errorOut) {
@@ -459,6 +480,24 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 - (void)setCacheDirectory:(nullable NSString *)dirPath {
   self.cacheDir = [dirPath copy];
   [[KidoMetalPipelineCache sharedCache] setCacheDirectory:dirPath];
+}
+
+- (void)setQuotas:(kmtl_quotas_t)quotas {
+  _quotas = quotas;
+  if (_surfacesInitialized) {
+    kmtl_surface_table_set_quota(&_surfaces, quotas.max_surfaces_client);
+  }
+  if (_iosurfaceRegistry) {
+    _iosurfaceRegistry.maxGlobal = quotas.max_iosurf_global;
+    _iosurfaceRegistry.maxPerClient = quotas.max_iosurf_client;
+  }
+}
+
+- (void)setHotplugMaxSlots:(uint32_t)maxSlots ratePerSec:(double)ratePerSec burst:(double)burst {
+  dispatch_sync(_deviceQueue, ^{
+    kmtl_hotplug_set_max_slots(&self->_hotplug, maxSlots);
+    kmtl_hotplug_set_rate_limit(&self->_hotplug, ratePerSec, burst);
+  });
 }
 
 #pragma mark - Pending Element Tracking
@@ -1121,7 +1160,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
 
   KidoMetalCompletionPage *page = qs.compPage;
   uint32_t slotIdx = qs.compSlotIndex;
-  if (page && slotIdx >= 1u && slotIdx <= KMTL_MAX_COMPLETION_SLOTS) {
+  if (page && slotIdx >= 1u && slotIdx <= page->_slotCount && slotIdx <= KMTL_MAX_COMPLETION_SLOTS) {
     page->_usedMask &= ~(1ULL << (slotIdx - 1u));
   }
   qs.compSlotIndex = 0;
@@ -1627,7 +1666,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU slot generation mismatch");
       return;
     }
-    if (!self.clients[@(req.client_id)] && self.clients.count >= KMTL_MAX_CLIENTS) {
+    if (self->_quotas.max_clients > 0 && !self.clients[@(req.client_id)] &&
+        self.clients.count >= self->_quotas.max_clients) {
       replyErrorNow(elem, KMTL_ERR_NOMEM, @"client limit reached");
       return;
     }
@@ -1787,7 +1827,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
       replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
       return;
     }
-    if ([self countForClient:req.client_id inTable:self.queues] >= KMTL_MAX_QUEUES_PER_CLIENT) {
+    if (self->_quotas.max_queues_client > 0 &&
+        [self countForClient:req.client_id inTable:self.queues] >= self->_quotas.max_queues_client) {
       replyErrorNow(elem, KMTL_ERR_NOMEM, @"queue limit reached");
       return;
     }
@@ -2027,7 +2068,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
     return;
   }
-  if ([self bufferCountForClient:req.client_id] + cs.pendingBuffers >= KMTL_MAX_BUFFERS_PER_CLIENT) {
+  if (self->_quotas.max_buffers_client > 0 &&
+      [self bufferCountForClient:req.client_id] + cs.pendingBuffers >= self->_quotas.max_buffers_client) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"buffer handle limit reached");
     return;
   }
@@ -2194,11 +2236,12 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     replyErrorNow(elem, KMTL_ERR_PERM, @"unknown client");
     return;
   }
-  if ([self countForClient:req.client_id inTable:self.libraries] + cs.pendingLibraries >= KMTL_MAX_LIBS_PER_CLIENT) {
+  if (self->_quotas.max_libs_client > 0 &&
+      [self countForClient:req.client_id inTable:self.libraries] + cs.pendingLibraries >= self->_quotas.max_libs_client) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"library limit reached");
     return;
   }
-  if (self.activeCompiles >= KMTL_MAX_ACTIVE_COMPILES) {
+  if (self->_quotas.max_active_compiles > 0 && self.activeCompiles >= self->_quotas.max_active_compiles) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many concurrent shader compilations");
     return;
   }
@@ -2356,7 +2399,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     replyErrorNow(elem, KMTL_ERR_PERM, @"unknown client");
     return;
   }
-  if ([self countForClient:req.client_id inTable:self.libraries] + cs.pendingLibraries >= KMTL_MAX_LIBS_PER_CLIENT) {
+  if (self->_quotas.max_libs_client > 0 &&
+      [self countForClient:req.client_id inTable:self.libraries] + cs.pendingLibraries >= self->_quotas.max_libs_client) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"library limit reached");
     return;
   }
@@ -2429,7 +2473,8 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown library handle");
     return;
   }
-  if ([self countForClient:req.client_id inTable:self.functions] + cs.pendingFunctions >= KMTL_MAX_FNS_PER_CLIENT) {
+  if (self->_quotas.max_fns_client > 0 &&
+      [self countForClient:req.client_id inTable:self.functions] + cs.pendingFunctions >= self->_quotas.max_fns_client) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"function limit reached");
     return;
   }
@@ -2507,7 +2552,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     return;
   }
 
-  if (self.activeCompiles >= KMTL_MAX_ACTIVE_COMPILES) {
+  if (self->_quotas.max_active_compiles > 0 && self.activeCompiles >= self->_quotas.max_active_compiles) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many concurrent compilations");
     return;
   }
@@ -2599,11 +2644,12 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
     replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown function handle");
     return;
   }
-  if ([self countForClient:req.client_id inTable:self.pipelines] + cs.pendingPipelines >= KMTL_MAX_PSOS_PER_CLIENT) {
+  if (self->_quotas.max_psos_client > 0 &&
+      [self countForClient:req.client_id inTable:self.pipelines] + cs.pendingPipelines >= self->_quotas.max_psos_client) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"pipeline limit reached");
     return;
   }
-  if (self.activeCompiles >= KMTL_MAX_ACTIVE_COMPILES) {
+  if (self->_quotas.max_active_compiles > 0 && self.activeCompiles >= self->_quotas.max_active_compiles) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many concurrent compilations");
     return;
   }
@@ -2765,14 +2811,23 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown queue handle");
     return;
   }
+  if (self.drainingForSnapshot) {
+    replyErrorNow(elem, KMTL_ERR_BUSY, @"GPU draining for snapshot");
+    return;
+  }
   if ((req.arg0 & ~(KMTL_COMMIT_WAIT_COMPLETED | KMTL_COMMIT_WAIT_SCHEDULED)) != 0) {
     replyErrorNow(elem, KMTL_ERR_INVAL, @"unsupported commit flags");
     return;
   }
-  if (qs->_inFlightCount >= KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE ||
-      (qs.submittedSeq - qs.completedSeq) >= KMTL_MAX_INFLIGHT_CMDS_PER_QUEUE ||
-      self.globalInFlightCmds >= KMTL_MAX_GLOBAL_INFLIGHT_CMDS) {
-    replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many in-flight command buffers");
+  if (self->_quotas.max_inflight_queue > 0 &&
+      (qs->_inFlightCount >= self->_quotas.max_inflight_queue ||
+       (qs.submittedSeq - qs.completedSeq) >= self->_quotas.max_inflight_queue)) {
+    replyErrorNow(elem, KMTL_ERR_NOMEM, @"per-queue in-flight command buffer quota reached");
+    return;
+  }
+  if (self->_quotas.max_inflight_global > 0 &&
+      self.globalInFlightCmds >= self->_quotas.max_inflight_global) {
+    replyErrorNow(elem, KMTL_ERR_NOMEM, @"global in-flight command buffer quota reached");
     return;
   }
   NSUInteger avail = elem.readBuffersAvailableByteCount;
@@ -2829,8 +2884,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 
   BOOL allowGraphics = cs.allowGraphics;
   BOOL allowDisplay = cs.allowDisplay;
-  kmtl_pending_present_t pendingPresents[KMTL_MAX_PRESENTS_PER_CB];
-  size_t pendingPresentCount = 0;
+  kmtl_present_list_t pendingPresents = {0};
 
   size_t pos = 0;
   BOOL bad = NO;
@@ -3235,18 +3289,18 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
             badReason = @"display presentation disabled on GPU slot";
             break;
           }
-          if (hdr.size < sizeof(struct kmtl_cmd_present_drawable) ||
-              pendingPresentCount >= KMTL_MAX_PRESENTS_PER_CB) {
+          if (hdr.size < sizeof(struct kmtl_cmd_present_drawable)) {
             bad = YES;
-            badReason = @"invalid or excessive presentDrawable command";
+            badReason = @"invalid presentDrawable command";
             break;
           }
           struct kmtl_cmd_present_drawable c;
           memcpy(&c, rec, sizeof(c));
           BOOL dup = NO;
-          for (size_t pi = 0; pi < pendingPresentCount; pi++) {
-            if (pendingPresents[pi].surface_handle == c.surface_handle &&
-                pendingPresents[pi].drawable_id == c.drawable_id) {
+          const kmtl_pending_present_t *items = kmtl_present_list_items(&pendingPresents);
+          for (size_t pi = 0; pi < pendingPresents.count; pi++) {
+            if (items[pi].surface_handle == c.surface_handle &&
+                items[pi].drawable_id == c.drawable_id) {
               dup = YES;
               break;
             }
@@ -3263,13 +3317,19 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
             bad = YES;
             break;
           }
-          pendingPresents[pendingPresentCount++] = (kmtl_pending_present_t){
+          kmtl_pending_present_t pitem = {
             .surface_handle = c.surface_handle,
             .drawable_id = c.drawable_id,
             .flags = c.flags,
             .target_time_ns = c.target_time_ns,
             .min_duration_ns = c.min_duration_ns,
           };
+          if (!kmtl_present_list_push(&pendingPresents, pitem)) {
+            bad = YES;
+            badStatus = KMTL_ERR_NOMEM;
+            badReason = @"out of memory tracking presentDrawable commands";
+            break;
+          }
           break;
         }
 
@@ -3311,18 +3371,33 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   }
 
   if (bad) {
+    kmtl_present_list_destroy(&pendingPresents);
     free(traceCB);
     replyErrorNow(elem, badStatus, badReason);
     return;
   }
 
-  if (pendingPresentCount > 0) {
-    [self dispatchPendingPresents:pendingPresents
-                            count:pendingPresentCount
+  /* Ensure hybrid completion trackers can absorb this sequence before mutating queue state. */
+  uint64_t nextSeqCheck = qs.submittedSeq + 1ULL;
+  bool devTrackerOk = kmtl_done_ensure_cap(&qs->_devDone, qs.completedSeq, nextSeqCheck);
+  os_unfair_lock_lock(&qs->_completionLock);
+  bool fastTrackerOk = devTrackerOk && kmtl_done_ensure_cap(&qs->_fastDone, qs->_fastCompletedSeq, nextSeqCheck);
+  os_unfair_lock_unlock(&qs->_completionLock);
+  if (!fastTrackerOk) {
+    kmtl_present_list_destroy(&pendingPresents);
+    free(traceCB);
+    replyErrorNow(elem, KMTL_ERR_NOMEM, @"completion tracker allocation failed");
+    return;
+  }
+
+  if (pendingPresents.count > 0) {
+    [self dispatchPendingPresents:kmtl_present_list_items(&pendingPresents)
+                            count:pendingPresents.count
                          clientId:req.client_id
                       clientState:cs
                     commandBuffer:cb];
   }
+  kmtl_present_list_destroy(&pendingPresents);
 
   // Pin every unique referenced buffer across GPU execution to prevent use-after-unmap.
   // Fast inline capture for <= 4 buffers avoids NSMutableArray allocation on every commit.
@@ -3417,18 +3492,11 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
      * thread BEFORE dispatching onto self.deviceQueue so spinning guests wake up in ~100-300 ns.
      */
     os_unfair_lock_lock(&qs->_completionLock);
-    qs->_fastDoneBits[(seq >> 6) & 3u] |= (1ULL << (seq & 63u));
+    (void)kmtl_done_mark_and_advance(&qs->_fastDone, seq, &qs->_fastCompletedSeq, qs->_fastSubmittedSeq);
     if (!ok) {
       if (qs->_fastErrorSeq == 0 || seq < qs->_fastErrorSeq) {
         qs->_fastErrorSeq = seq;
       }
-    }
-    while (qs->_fastCompletedSeq < qs->_fastSubmittedSeq) {
-      uint64_t nextSeq = qs->_fastCompletedSeq + 1ULL;
-      uint64_t bit = 1ULL << (nextSeq & 63u);
-      if ((qs->_fastDoneBits[(nextSeq >> 6) & 3u] & bit) == 0) break;
-      qs->_fastDoneBits[(nextSeq >> 6) & 3u] &= ~bit;
-      qs->_fastCompletedSeq = nextSeq;
     }
     struct kmtl_queue_completion *cslot = qs->_compSlot;
     if (cslot) {
@@ -3499,14 +3567,9 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
       }
 
       if (qs->_inFlightCount > 0) qs->_inFlightCount--;
-      qs->_devDoneBits[(seq >> 6) & 3u] |= (1ULL << (seq & 63u));
-      while (qs.completedSeq < qs.submittedSeq) {
-        uint64_t nextSeq = qs.completedSeq + 1ULL;
-        uint64_t bit = 1ULL << (nextSeq & 63u);
-        if ((qs->_devDoneBits[(nextSeq >> 6) & 3u] & bit) == 0) break;
-        qs->_devDoneBits[(nextSeq >> 6) & 3u] &= ~bit;
-        qs.completedSeq = nextSeq;
-      }
+      uint64_t devComp = qs.completedSeq;
+      (void)kmtl_done_mark_and_advance(&qs->_devDone, seq, &devComp, qs.submittedSeq);
+      qs.completedSeq = devComp;
 
       if (syncCompleted && syncPE) {
         [qs.commitWaiters removeObject:syncPE];
@@ -3614,7 +3677,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
       return;
     }
   }
-  if (qs.waiters.count >= KMTL_MAX_QUEUE_WAITERS) {
+  if (self->_quotas.max_queue_waiters > 0 && qs.waiters.count >= self->_quotas.max_queue_waiters) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"too many concurrent queue waiters");
     return;
   }

@@ -651,7 +651,8 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
     return;
   }
-  if (kmtl_ht_count_client(&self->_gfx.textures, req.client_id) >= KMTL_MAX_TEXTURES_PER_CLIENT) {
+  if (self.quotas.max_tex_client > 0 &&
+      kmtl_ht_count_client(&self->_gfx.textures, req.client_id) >= self.quotas.max_tex_client) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"texture limit reached");
     return;
   }
@@ -941,7 +942,8 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
     return;
   }
-  if (kmtl_ht_count_client(&self->_gfx.samplers, req.client_id) >= KMTL_MAX_SAMPLERS_PER_CLIENT) {
+  if (self.quotas.max_samplers_client > 0 &&
+      kmtl_ht_count_client(&self->_gfx.samplers, req.client_id) >= self.quotas.max_samplers_client) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"sampler limit reached");
     return;
   }
@@ -1060,7 +1062,8 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
     kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
     return;
   }
-  if (kmtl_ht_count_client(&self->_gfx.depth_stencils, req.client_id) >= KMTL_MAX_DEPTH_STENCILS_PER_CLIENT) {
+  if (self.quotas.max_ds_client > 0 &&
+      kmtl_ht_count_client(&self->_gfx.depth_stencils, req.client_id) >= self.quotas.max_ds_client) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"depth-stencil state limit reached");
     return;
   }
@@ -1148,12 +1151,13 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
     kmtl_reply_error_now(elem, KMTL_ERR_DEV_REMOVED, @"GPU device unavailable");
     return;
   }
-  if (kmtl_ht_count_client(&self->_gfx.render_pipelines, req.client_id) + cs.pendingRenderPipelines >=
-      KMTL_MAX_RENDER_PSOS_PER_CLIENT) {
+  if (self.quotas.max_rpsos_client > 0 &&
+      kmtl_ht_count_client(&self->_gfx.render_pipelines, req.client_id) + cs.pendingRenderPipelines >=
+          self.quotas.max_rpsos_client) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"render pipeline limit reached");
     return;
   }
-  if (self.activeCompiles >= KMTL_MAX_ACTIVE_COMPILES) {
+  if (self.quotas.max_active_compiles > 0 && self.activeCompiles >= self.quotas.max_active_compiles) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"too many concurrent shader compilations");
     return;
   }
