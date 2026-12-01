@@ -849,12 +849,12 @@ mod tests {
         poller.wait(&mut evs, 0).unwrap();
         assert!(evs.is_empty());
 
-        // Closing FD and failing modify(EV_READ -> EV_WRITE) must leave state clean.
-        poller.register(a.as_raw_fd(), 60, EV_READ).unwrap();
-        let closed_fd = a.as_raw_fd();
-        drop(a);
-        assert!(poller.modify(closed_fd, 61, EV_WRITE).is_err());
-        poller.deregister(closed_fd);
+        // Failing modify(EV_READ -> EV_WRITE) on an invalid FD (avoiding
+        // parallel-test FD reuse after close) must return Err and stay clean.
+        let bad_fd: RawFd = i32::MAX - 1;
+        poller.entries.insert(bad_fd, (60, EV_READ));
+        assert!(poller.modify(bad_fd, 61, EV_WRITE).is_err());
+        poller.deregister(bad_fd);
         poller.wait(&mut evs, 0).unwrap();
         assert!(evs.is_empty());
     }
