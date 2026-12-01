@@ -106,7 +106,8 @@ static inline bool kmtl_done_ensure_cap(kmtl_done_tracker_t *t, uint64_t complet
 static inline void kmtl_done_maybe_shrink(kmtl_done_tracker_t *t, uint64_t completed_seq, uint64_t submitted_seq) {
   if (t->heap_bits && t->pending_bits == 0) {
     uint64_t in_flight = (submitted_seq >= completed_seq) ? (submitted_seq - completed_seq) : 0ULL;
-    if (in_flight <= (uint64_t)KMTL_DONE_INLINE_BITS) {
+    /* Hysteresis (<= 128) avoids 256<->257 thrash and keeps ensure->submit safe under concurrency. */
+    if (in_flight <= (uint64_t)(KMTL_DONE_INLINE_BITS / 2u)) {
       free(t->heap_bits);
       t->heap_bits = NULL;
       t->heap_words = 0;
@@ -339,6 +340,10 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) BOOL vmStopped;
 @property (nonatomic) BOOL paused;
 @property (nonatomic) BOOL drainingForSnapshot;
+@property (nonatomic) BOOL hasExplicitHotplugSlots;
+@property (nonatomic) uint32_t explicitHotplugSlots;
+@property (nonatomic) double cfgHotplugRate;
+@property (nonatomic) double cfgHotplugBurst;
 @property (nonatomic) int shmBackingFD;
 @property (nonatomic, copy, nullable) NSString *shmBackingPath;
 @property (nonatomic, copy, nullable) NSString *cacheDir;

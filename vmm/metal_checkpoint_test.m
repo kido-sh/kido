@@ -757,6 +757,18 @@ static void testUncappedRuntimeAndStreaming(id<MTLDevice> gpu) API_AVAILABLE(mac
     assert(comp == 51500);
     kmtl_done_maybe_shrink(&dt, comp, sub);
     assert(dt.heap_bits == NULL);
+
+    /* Shrink hysteresis: stays on heap for in_flight > 128 (e.g. 200, 129), shrinks at <= 128. */
+    comp = 0;
+    sub = 300;
+    assert(kmtl_done_ensure_cap(&dt, comp, sub));
+    assert(dt.heap_bits != NULL);
+    kmtl_done_maybe_shrink(&dt, 100, sub); /* in_flight = 200 > 128 */
+    assert(dt.heap_bits != NULL);
+    kmtl_done_maybe_shrink(&dt, 171, sub); /* in_flight = 129 > 128 */
+    assert(dt.heap_bits != NULL);
+    kmtl_done_maybe_shrink(&dt, 172, sub); /* in_flight = 128 <= 128 */
+    assert(dt.heap_bits == NULL && kmtl_done_cap_bits(&dt) == KMTL_DONE_INLINE_BITS);
     kmtl_done_destroy(&dt);
   }
 
@@ -988,12 +1000,48 @@ static void testUncappedRuntimeAndStreaming(id<MTLDevice> gpu) API_AVAILABLE(mac
       assert(!src.drainingForSnapshot);
     });
 
+    /* Verify concurrent drainingForSnapshot fails fast with EBUSY without clobbering active drain. */
+    src.gpuDrainTimeoutMs = 2000;
+    dispatch_group_enter(src.inFlightGroup);
+    dispatch_semaphore_t firstDone = dispatch_semaphore_create(0);
+    __block BOOL firstOk = NO;
+    __block NSError *firstErr = nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      firstOk = [src checkpointSyncToStatePath:statePath shmPath:shmPath stats:NULL error:&firstErr];
+      dispatch_semaphore_signal(firstDone);
+    });
+    for (int w = 0; w < 200; w++) {
+      __block BOOL isD = NO;
+      dispatch_sync(src.deviceQueue, ^{ isD = src.drainingForSnapshot; });
+      if (isD) break;
+      usleep(2000);
+    }
+    uint64_t ct0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSError *concErr = nil;
+    BOOL concOk = [src checkpointSyncToStatePath:statePath shmPath:shmPath stats:NULL error:&concErr];
+    uint64_t concMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ct0) / 1000000ULL;
+    assert(!concOk && concErr != nil && concErr.code == EBUSY && concMs < 200);
+    /* Active snapshot's drainingForSnapshot flag MUST still be YES (not clobbered!). */
+    dispatch_sync(src.deviceQueue, ^{
+      assert(src.drainingForSnapshot);
+    });
+    dispatch_group_leave(src.inFlightGroup);
+    assert(dispatch_semaphore_wait(firstDone, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+    assert(firstOk && firstErr == nil);
+    dispatch_sync(src.deviceQueue, ^{
+      assert(!src.drainingForSnapshot);
+    });
+
     /* Now restore normal drain timeout and perform streaming checkpoint. */
     src.gpuDrainTimeoutMs = KMTL_DEF_DRAIN_MS;
     kmst_stats_t sStats = {0};
     assert([src checkpointSyncToStatePath:statePath shmPath:shmPath stats:&sStats error:&err] && err == nil);
     /* 20 MiB non-zero streamed + 20 MiB zero compacted -> state_bytes in [20 MiB, 25 MiB). */
     assert(sStats.state_bytes >= bigLen && sStats.state_bytes < (25ULL << 20));
+
+    /* kmst_peek_header rejects directories and non-regular files cleanly. */
+    kmst_header_t dirPeek = {0};
+    assert(!kmst_peek_header(tmpDir.fileSystemRepresentation, &dirPeek));
 
     KidoMetalDevice *dst = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:lim
                                                                      dormant:NO
@@ -1002,11 +1050,16 @@ static void testUncappedRuntimeAndStreaming(id<MTLDevice> gpu) API_AVAILABLE(mac
                                                                    tracePath:nil
                                                                        error:&err];
     assert(dst != nil && err == nil);
+    /* Operator-configured hotplug quotas and rate limiter must survive restore. */
+    [dst setHotplugMaxSlots:12 ratePerSec:3.5 burst:5.0];
     kmst_stats_t rStats = {0};
     assert([dst restoreSyncFromStatePath:statePath shmPath:shmPath stats:&rStats error:&err] && err == nil);
     assert(rStats.state_bytes == sStats.state_bytes);
 
     dispatch_sync(dst.deviceQueue, ^{
+      assert(dst->_hotplug.max_slots == 12u);
+      assert(dst->_hotplug.limiter.rate_per_sec == 3.5);
+      assert(dst->_hotplug.limiter.burst == 5.0);
       assert(dst.queues.count == 80);
       for (uint32_t qi = 0; qi < 80; qi++) {
         KidoMetalObjEntry *qe = dst.queues[@(queueHandles[qi])];
@@ -1035,8 +1088,15 @@ static void testUncappedRuntimeAndStreaming(id<MTLDevice> gpu) API_AVAILABLE(mac
     NSString *sec257 = [tmpDir stringByAppendingPathComponent:@"sec257.kmst"];
     writeSyntheticSectionsKMST(sec70, lim, 70);
     writeSyntheticSectionsKMST(sec257, lim, 257);
+    /* Verify clearing explicit slot cap adopts hdr.hotplug_max_slots while preserving rate/burst. */
+    [dst setHotplugMaxSlots:0 ratePerSec:2.0 burst:4.0];
     NSError *sErr = nil;
     assert([dst restoreSyncFromStatePath:sec70 shmPath:shmPath stats:NULL error:&sErr] && sErr == nil);
+    dispatch_sync(dst.deviceQueue, ^{
+      assert(dst->_hotplug.max_slots == 0u);
+      assert(dst->_hotplug.limiter.rate_per_sec == 2.0);
+      assert(dst->_hotplug.limiter.burst == 4.0);
+    });
     sErr = nil;
     assert(![dst restoreSyncFromStatePath:sec257 shmPath:shmPath stats:NULL error:&sErr] && sErr != nil);
 

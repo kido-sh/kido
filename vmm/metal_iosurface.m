@@ -101,6 +101,13 @@ static uint32_t kmtl_compute_bpr(id<MTLTexture> tex, uint32_t bprHint) {
   return n;
 }
 
+- (NSUInteger)countForClient:(uint32_t)clientId {
+  os_unfair_lock_lock(&_lock);
+  NSUInteger n = [self countForClientLocked:clientId];
+  os_unfair_lock_unlock(&_lock);
+  return n;
+}
+
 - (nullable KidoIOSurfaceEntry *)exportTexture:(id<MTLTexture>)tex
                                         handle:(uint64_t)handle
                                       clientId:(uint32_t)clientId
@@ -357,17 +364,9 @@ API_AVAILABLE(macos(27.0))
       kmtl_ht_count_client(&self->_gfx.textures, clientId) >= self.quotas.max_tex_client) {
     return KMTL_ERR_NOMEM;
   }
-  if (self.iosurfaceRegistry.maxPerClient > 0) {
-    /* Enforce optional per-client IOSurface handle quota on import as well. */
-    uint32_t curClient = 0;
-    for (KidoIOSurfaceEntry *ent in [self.iosurfaceRegistry allEntries]) {
-      for (NSNumber *hk in ent.holders) {
-        if (ent.holders[hk].unsignedIntValue == clientId) curClient++;
-      }
-    }
-    if (curClient >= self.iosurfaceRegistry.maxPerClient) {
-      return KMTL_ERR_NOMEM;
-    }
+  if (self.iosurfaceRegistry.maxPerClient > 0 &&
+      [self.iosurfaceRegistry countForClient:clientId] >= self.iosurfaceRegistry.maxPerClient) {
+    return KMTL_ERR_NOMEM;
   }
 
   KidoIOSurfaceEntry *entry = [self.iosurfaceRegistry lookupToken:token];

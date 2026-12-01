@@ -38,6 +38,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) uint32_t maxGlobal;    /* 0 = unlimited OSS default */
 @property (nonatomic) uint32_t maxPerClient; /* 0 = unlimited OSS default */
 - (NSUInteger)count;
+- (NSUInteger)countForClient:(uint32_t)clientId;
 - (nullable KidoIOSurfaceEntry *)exportTexture:(id<MTLTexture>)tex
                                         handle:(uint64_t)handle
                                       clientId:(uint32_t)clientId

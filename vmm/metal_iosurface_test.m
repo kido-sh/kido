@@ -409,6 +409,8 @@ static int runTests(void) API_AVAILABLE(macos(27.0)) {
     child.quotas = q;
     assert([child exportIOSurfaceTextureHandle:hs[2] clientId:1u flags:0 bytesPerRowHint:0 outInfo:&info] == KMTL_OK);
     assert(child.iosurfaceRegistry.count == 4);
+    assert([child.iosurfaceRegistry countForClient:1u] == 3);
+    assert([child.iosurfaceRegistry countForClient:2u] == 1);
   });
 
   [child shutdown];

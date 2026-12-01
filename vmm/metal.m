@@ -261,7 +261,10 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   return kmtl_resolve_host_gpu_for_spec(spec);
 }
 
+static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
+
 @implementation KidoMetalDevice
+@synthesize quotas = _quotas;
 
 - (nullable instancetype)initWithMemoryLimitBytes:(uint64_t)limitBytes
                                         tracePath:(nullable NSString *)tracePath
@@ -432,6 +435,7 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   dispatch_queue_attr_t qattr =
       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
   _deviceQueue = dispatch_queue_create("sh.kido.vmm.metal", qattr);
+  dispatch_queue_set_specific(_deviceQueue, kMetalDevQueueKey, (__bridge void *)self, NULL);
   _inFlightGroup = dispatch_group_create();
   _nextHandle = 1;
   _nextSessionToken = 1;
@@ -482,22 +486,51 @@ static id<MTLDevice> _Nullable resolveHostMetalGPUForSpec(NSString *spec) {
   [[KidoMetalPipelineCache sharedCache] setCacheDirectory:dirPath];
 }
 
-- (void)setQuotas:(kmtl_quotas_t)quotas {
-  _quotas = quotas;
-  if (_surfacesInitialized) {
-    kmtl_surface_table_set_quota(&_surfaces, quotas.max_surfaces_client);
+- (kmtl_quotas_t)quotas {
+  if (_deviceQueue && dispatch_get_specific(kMetalDevQueueKey) != (__bridge void *)self) {
+    __block kmtl_quotas_t out;
+    dispatch_sync(_deviceQueue, ^{
+      out = self->_quotas;
+    });
+    return out;
   }
-  if (_iosurfaceRegistry) {
-    _iosurfaceRegistry.maxGlobal = quotas.max_iosurf_global;
-    _iosurfaceRegistry.maxPerClient = quotas.max_iosurf_client;
+  return _quotas;
+}
+
+- (void)setQuotas:(kmtl_quotas_t)quotas {
+  void (^apply)(void) = ^{
+    self->_quotas = quotas;
+    if (self->_surfacesInitialized) {
+      kmtl_surface_table_set_quota(&self->_surfaces, quotas.max_surfaces_client);
+    }
+    if (self->_iosurfaceRegistry) {
+      self->_iosurfaceRegistry.maxGlobal = quotas.max_iosurf_global;
+      self->_iosurfaceRegistry.maxPerClient = quotas.max_iosurf_client;
+    }
+  };
+  if (_deviceQueue && dispatch_get_specific(kMetalDevQueueKey) != (__bridge void *)self) {
+    dispatch_sync(_deviceQueue, apply);
+  } else {
+    apply();
   }
 }
 
 - (void)setHotplugMaxSlots:(uint32_t)maxSlots ratePerSec:(double)ratePerSec burst:(double)burst {
-  dispatch_sync(_deviceQueue, ^{
+  void (^apply)(void) = ^{
+    self.hasExplicitHotplugSlots = (maxSlots > 0);
+    self.explicitHotplugSlots = maxSlots;
+    self.cfgHotplugRate = (isfinite(ratePerSec) && ratePerSec > 0.0) ? ratePerSec : 0.0;
+    self.cfgHotplugBurst = (self.cfgHotplugRate > 0.0)
+                               ? ((isfinite(burst) && burst >= 1.0) ? burst : 1.0)
+                               : 0.0;
     kmtl_hotplug_set_max_slots(&self->_hotplug, maxSlots);
-    kmtl_hotplug_set_rate_limit(&self->_hotplug, ratePerSec, burst);
-  });
+    kmtl_hotplug_set_rate_limit(&self->_hotplug, self.cfgHotplugRate, self.cfgHotplugBurst);
+  };
+  if (_deviceQueue && dispatch_get_specific(kMetalDevQueueKey) != (__bridge void *)self) {
+    dispatch_sync(_deviceQueue, apply);
+  } else {
+    apply();
+  }
 }
 
 #pragma mark - Pending Element Tracking

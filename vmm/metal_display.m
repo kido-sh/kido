@@ -189,6 +189,7 @@ static uint32_t kmtl_mods_from_nsevent(NSEventModifierFlags mf) {
 API_AVAILABLE(macos(27.0))
 @interface KidoMetalDisplayView : NSView {
   NSTrackingArea *_trackingArea;
+  uint32_t _maxDrawableDim;
 }
 @property (nonatomic, readonly, strong) CAMetalLayer *metalLayer;
 @property (nonatomic, copy, nullable) void (^onGeometryChange)(CGSize pointsSize, CGFloat scale);
@@ -200,6 +201,7 @@ API_AVAILABLE(macos(27.0))
 - (instancetype)initWithFrame:(NSRect)frameRect device:(id<MTLDevice>)device scale:(CGFloat)scale {
   self = [super initWithFrame:frameRect];
   if (self) {
+    _maxDrawableDim = kmtl_probe_max_tex_dim(device);
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
     self.allowedTouchTypes = NSTouchTypeMaskIndirect;
@@ -214,7 +216,9 @@ API_AVAILABLE(macos(27.0))
     if (scale < 1.0) scale = 1.0;
     if (scale > 4.0) scale = 4.0;
     ml.contentsScale = scale;
-    ml.drawableSize = CGSizeMake(round(frameRect.size.width * scale), round(frameRect.size.height * scale));
+    CGFloat pw = MIN((CGFloat)_maxDrawableDim, MAX(1.0, round(frameRect.size.width * scale)));
+    CGFloat ph = MIN((CGFloat)_maxDrawableDim, MAX(1.0, round(frameRect.size.height * scale)));
+    ml.drawableSize = CGSizeMake(pw, ph);
   }
   return self;
 }
@@ -390,8 +394,10 @@ API_AVAILABLE(macos(27.0))
   CGFloat scale = self.window ? self.window.backingScaleFactor : self.metalLayer.contentsScale;
   if (scale < 1.0) scale = 1.0;
   if (scale > 4.0) scale = 4.0;
-  CGFloat pw = round(MAX(1.0, sz.width) * scale);
-  CGFloat ph = round(MAX(1.0, sz.height) * scale);
+  CGFloat pw = MIN((CGFloat)(_maxDrawableDim ? _maxDrawableDim : KMTL_DISPLAY_MAX_DIM),
+                   round(MAX(1.0, sz.width) * scale));
+  CGFloat ph = MIN((CGFloat)(_maxDrawableDim ? _maxDrawableDim : KMTL_DISPLAY_MAX_DIM),
+                   round(MAX(1.0, sz.height) * scale));
   CAMetalLayer *ml = self.metalLayer;
   ml.contentsScale = scale;
   ml.drawableSize = CGSizeMake(pw, ph);

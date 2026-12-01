@@ -28,14 +28,16 @@
 #include <unistd.h>
 
 enum {
-  KIDO_RELAY_FD_RESERVE = 128,
-  KIDO_RELAY_EV_BATCH = 128,
-  KIDO_RELAY_TCP_BUF = (256u << 10),
-  KIDO_RELAY_UDP_BUF = 65536,
-  KIDO_RELAY_UDP_IDLE_S = 90,
-  KIDO_RELAY_DIAL_MS = 2000,
-  KIDO_RELAY_MAX_PUMPS = 8,
-  KIDO_RELAY_MAX_DGRM = 64,
+  KIDO_RELAY_FD_MIN_RES  = 256,
+  KIDO_RELAY_EV_BATCH    = 128,
+  KIDO_RELAY_MAX_ACCEPTS = 128,
+  KIDO_RELAY_TCP_BUF     = (256u << 10),
+  KIDO_RELAY_MAX_QBYTES  = (64u << 20),
+  KIDO_RELAY_UDP_BUF     = 65536,
+  KIDO_RELAY_UDP_IDLE_S  = 90,
+  KIDO_RELAY_DIAL_MS     = 2000,
+  KIDO_RELAY_MAX_PUMPS   = 8,
+  KIDO_RELAY_MAX_DGRM    = 64,
 };
 
 typedef void (*kido_relay_log_fn)(const char *msg);
@@ -48,7 +50,8 @@ typedef struct {
   bool bind_bridge;
   uint32_t dial_timeout_ms;
   uint32_t udp_idle_sec;
-  size_t max_conns; /* 0 = auto-scale from RLIMIT_NOFILE headroom */
+  size_t max_conns;        /* 0 = auto-scale from RLIMIT_NOFILE headroom */
+  size_t max_queued_bytes; /* 0 = default KIDO_RELAY_MAX_QBYTES (64 MiB) */
   kido_relay_log_fn log_fn;
   int stop_pipe[2];
   pthread_t thread;
@@ -91,18 +94,32 @@ static uint64_t kido_relay_raise_nofile(void) {
   return (uint64_t)rl.rlim_cur;
 }
 
-static size_t kido_relay_tcp_cap(uint64_t nofile) {
-  if (nofile > (uint64_t)KIDO_RELAY_FD_RESERVE + 128ULL) {
-    return (size_t)((nofile - (uint64_t)KIDO_RELAY_FD_RESERVE) / 2ULL);
-  }
-  return 64u;
+static size_t kido_relay_fd_reserve(uint64_t nofile) {
+  uint64_t r = nofile / 8ULL;
+  if (r < (uint64_t)KIDO_RELAY_FD_MIN_RES) r = (uint64_t)KIDO_RELAY_FD_MIN_RES;
+  if (r > nofile / 2ULL) r = nofile / 2ULL;
+  return (size_t)r;
 }
 
-static size_t kido_relay_udp_cap(uint64_t nofile) {
-  if (nofile > (uint64_t)KIDO_RELAY_FD_RESERVE + 64ULL) {
-    return (size_t)(nofile - (uint64_t)KIDO_RELAY_FD_RESERVE);
-  }
-  return 64u;
+static size_t kido_relay_fd_budget(uint64_t nofile, size_t relay_count) {
+  size_t reserve = kido_relay_fd_reserve(nofile);
+  uint64_t avail = (nofile > (uint64_t)reserve) ? (nofile - (uint64_t)reserve) : 0ULL;
+  size_t n = relay_count > 0 ? relay_count : 1u;
+  uint64_t per = avail / (uint64_t)n;
+  if (per > 4ULL) per -= 4ULL; /* listen sock + kq + stop_pipe[2] */
+  else per = 0ULL;
+  return (size_t)per;
+}
+
+static size_t kido_relay_tcp_cap(uint64_t nofile, size_t relay_count) {
+  size_t budget = kido_relay_fd_budget(nofile, relay_count);
+  size_t cap = budget / 2u;
+  return cap > 0 ? cap : 1u;
+}
+
+static size_t kido_relay_udp_cap(uint64_t nofile, size_t relay_count) {
+  size_t budget = kido_relay_fd_budget(nofile, relay_count);
+  return budget > 0 ? budget : 1u;
 }
 
 static void kido_relay_record_peak(kido_port_relay_t *r, size_t cur) {
@@ -144,58 +161,82 @@ static void kido_relay_setup_sock(int fd, bool is_tcp) {
   }
 }
 
-static int kido_relay_dial_tcp_nb(const struct sockaddr_in *sa, bool bind_bridge, bool *connected_now) {
+static int kido_relay_dial_tcp_nb(const struct sockaddr_in *sa,
+                                  bool bind_bridge,
+                                  unsigned *cached_idx,
+                                  bool *connected_now) {
   *connected_now = false;
-  unsigned idx = 0;
-  if (bind_bridge) {
-    idx = kido_relay_bridge_index(sa->sin_addr);
-    if (!idx) {
-      errno = ENETUNREACH;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    unsigned idx = 0;
+    if (bind_bridge) {
+      idx = (cached_idx && *cached_idx) ? *cached_idx : kido_relay_bridge_index(sa->sin_addr);
+      if (cached_idx) *cached_idx = idx;
+      if (!idx) {
+        errno = ENETUNREACH;
+        return -1;
+      }
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    kido_relay_setup_sock(s, true);
+    if (bind_bridge && setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) != 0) {
+      int saved = errno;
+      close(s);
+      if (cached_idx) *cached_idx = 0;
+      if (attempt == 0) continue;
+      errno = saved;
       return -1;
     }
-  }
-  int s = socket(AF_INET, SOCK_STREAM, 0);
-  if (s < 0) return -1;
-  kido_relay_setup_sock(s, true);
-  if (bind_bridge && setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) != 0) {
+    if (connect(s, (const struct sockaddr *)sa, sizeof(*sa)) == 0) {
+      *connected_now = true;
+      return s;
+    }
+    if (errno == EINPROGRESS) {
+      return s;
+    }
     int saved = errno;
     close(s);
+    if (bind_bridge && cached_idx && attempt == 0 &&
+        (saved == ENXIO || saved == ENETDOWN || saved == ENETUNREACH || saved == EADDRNOTAVAIL)) {
+      *cached_idx = 0;
+      continue;
+    }
     errno = saved;
     return -1;
   }
-  if (connect(s, (const struct sockaddr *)sa, sizeof(*sa)) == 0) {
-    *connected_now = true;
-    return s;
-  }
-  if (errno == EINPROGRESS) {
-    return s;
-  }
-  int saved = errno;
-  close(s);
-  errno = saved;
+  errno = ENETUNREACH;
   return -1;
 }
 
-static int kido_relay_dial_udp_nb(const struct sockaddr_in *sa, bool bind_bridge) {
-  unsigned idx = 0;
-  if (bind_bridge) {
-    idx = kido_relay_bridge_index(sa->sin_addr);
-    if (!idx) {
-      errno = ENETUNREACH;
+static int kido_relay_dial_udp_nb(const struct sockaddr_in *sa, bool bind_bridge, unsigned *cached_idx) {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    unsigned idx = 0;
+    if (bind_bridge) {
+      idx = (cached_idx && *cached_idx) ? *cached_idx : kido_relay_bridge_index(sa->sin_addr);
+      if (cached_idx) *cached_idx = idx;
+      if (!idx) {
+        errno = ENETUNREACH;
+        return -1;
+      }
+    }
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    kido_relay_setup_sock(s, false);
+    if ((bind_bridge && setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) != 0) ||
+        connect(s, (const struct sockaddr *)sa, sizeof(*sa)) != 0) {
+      int saved = errno;
+      close(s);
+      if (bind_bridge && cached_idx && attempt == 0) {
+        *cached_idx = 0;
+        continue;
+      }
+      errno = saved;
       return -1;
     }
+    return s;
   }
-  int s = socket(AF_INET, SOCK_DGRAM, 0);
-  if (s < 0) return -1;
-  kido_relay_setup_sock(s, false);
-  if ((bind_bridge && setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx)) != 0) ||
-      connect(s, (const struct sockaddr *)sa, sizeof(*sa)) != 0) {
-    int saved = errno;
-    close(s);
-    errno = saved;
-    return -1;
-  }
-  return s;
+  errno = ENETUNREACH;
+  return -1;
 }
 
 /* --- kqueue TCP Relay --- */
@@ -236,16 +277,17 @@ static void kido_relay_buf_free(kido_relay_buf_t *b) {
   b->cap = 0;
 }
 
-static bool kido_relay_buf_append(kido_relay_buf_t *b, const uint8_t *src, size_t n) {
+static bool kido_relay_buf_append(kido_relay_buf_t *b, const uint8_t *src, size_t n, size_t max_buf) {
   if (n == 0) return true;
   if (b->off > 0 && b->off == b->len) {
     b->off = 0;
     b->len = 0;
   }
+  size_t live = b->len - b->off;
+  if (n > max_buf || live > max_buf - n) return false;
   if (b->len > SIZE_MAX - n) return false;
   if (b->len + n > b->cap) {
-    size_t live = b->len - b->off;
-    if (b->off > 0 && live <= SIZE_MAX - n && live + n <= b->cap) {
+    if (b->off > 0 && live + n <= b->cap) {
       memmove(b->data, b->data + b->off, live);
       b->off = 0;
       b->len = live;
@@ -259,6 +301,7 @@ static bool kido_relay_buf_append(kido_relay_buf_t *b, const uint8_t *src, size_
         }
         nc *= 2u;
       }
+      if (nc > max_buf) nc = max_buf;
       uint8_t *nd = (uint8_t *)malloc(nc);
       if (!nd) return false;
       if (live > 0) memcpy(nd, b->data + b->off, live);
@@ -274,20 +317,26 @@ static bool kido_relay_buf_append(kido_relay_buf_t *b, const uint8_t *src, size_
   return true;
 }
 
-static void kido_tcp_arm(int kq, kido_tcp_conn_t *c, bool client_side, int16_t filter, bool enable) {
+static bool kido_tcp_arm(int kq, kido_tcp_conn_t *c, bool client_side, int16_t filter, bool enable) {
   int fd = client_side ? c->cfd : c->gfd;
-  if (fd < 0) return;
+  if (fd < 0) return !enable;
   bool *flag = NULL;
   if (client_side) {
     flag = (filter == EVFILT_READ) ? &c->c_read_armed : &c->c_write_armed;
   } else {
     flag = (filter == EVFILT_READ) ? &c->g_read_armed : &c->g_write_armed;
   }
-  if (*flag == enable) return;
+  if (*flag == enable) return true;
   struct kevent ev;
   EV_SET(&ev, (uintptr_t)fd, filter, enable ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0, c);
-  (void)kevent(kq, &ev, 1, NULL, 0, NULL);
+  if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+    if (enable) {
+      *flag = false;
+      return false;
+    }
+  }
   *flag = enable;
+  return true;
 }
 
 typedef struct {
@@ -295,11 +344,18 @@ typedef struct {
   kido_tcp_conn_t *dead_head;
   size_t active;
   size_t connecting;
+  size_t queued_bytes;
+  size_t max_queued_bytes;
 } kido_tcp_state_t;
 
 static void kido_tcp_mark_dead(kido_tcp_state_t *st, kido_port_relay_t *r, kido_tcp_conn_t *c) {
   if (c->closed) return;
   c->closed = true;
+  size_t drop = (c->c2g.len - c->c2g.off) + (c->g2c.len - c->g2c.off);
+  if (st->queued_bytes >= drop) st->queued_bytes -= drop;
+  else st->queued_bytes = 0;
+  kido_relay_buf_free(&c->c2g);
+  kido_relay_buf_free(&c->g2c);
   if (c->connecting) {
     c->connecting = false;
     if (st->connecting > 0) st->connecting--;
@@ -335,7 +391,12 @@ static void kido_tcp_reap_dead(kido_tcp_state_t *st) {
   }
 }
 
-static bool kido_tcp_pump_dir(int kq, kido_tcp_conn_t *c, bool from_client, uint8_t *scratch, size_t scratch_cap) {
+static bool kido_tcp_pump_dir(int kq,
+                              kido_tcp_state_t *st,
+                              kido_tcp_conn_t *c,
+                              bool from_client,
+                              uint8_t *scratch,
+                              size_t scratch_cap) {
   int sfd = from_client ? c->cfd : c->gfd;
   int dfd = from_client ? c->gfd : c->cfd;
   kido_relay_buf_t *pb = from_client ? &c->c2g : &c->g2c;
@@ -352,7 +413,7 @@ static bool kido_tcp_pump_dir(int kq, kido_tcp_conn_t *c, bool from_client, uint
     }
     if (n == 0) {
       *seof = true;
-      kido_tcp_arm(kq, c, from_client, EVFILT_READ, false);
+      (void)kido_tcp_arm(kq, c, from_client, EVFILT_READ, false);
       if (pb->off == pb->len && !*dshut) {
         (void)shutdown(dfd, SHUT_WR);
         *dshut = true;
@@ -365,9 +426,14 @@ static bool kido_tcp_pump_dir(int kq, kido_tcp_conn_t *c, bool from_client, uint
       if (w < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          if (!kido_relay_buf_append(pb, scratch + off, (size_t)n - off)) return false;
-          kido_tcp_arm(kq, c, from_client, EVFILT_READ, false);
-          kido_tcp_arm(kq, c, !from_client, EVFILT_WRITE, true);
+          size_t rem = (size_t)n - off;
+          if (rem > st->max_queued_bytes || st->queued_bytes > st->max_queued_bytes - rem) {
+            return false;
+          }
+          if (!kido_relay_buf_append(pb, scratch + off, rem, KIDO_RELAY_TCP_BUF)) return false;
+          st->queued_bytes += rem;
+          (void)kido_tcp_arm(kq, c, from_client, EVFILT_READ, false);
+          if (!kido_tcp_arm(kq, c, !from_client, EVFILT_WRITE, true)) return false;
           return true;
         }
         return false;
@@ -380,7 +446,7 @@ static bool kido_tcp_pump_dir(int kq, kido_tcp_conn_t *c, bool from_client, uint
   return true;
 }
 
-static bool kido_tcp_flush_dir(int kq, kido_tcp_conn_t *c, bool to_client) {
+static bool kido_tcp_flush_dir(int kq, kido_tcp_state_t *st, kido_tcp_conn_t *c, bool to_client) {
   int dfd = to_client ? c->cfd : c->gfd;
   kido_relay_buf_t *pb = to_client ? &c->g2c : &c->c2g;
   bool seof = to_client ? c->g_eof : c->c_eof;
@@ -395,16 +461,18 @@ static bool kido_tcp_flush_dir(int kq, kido_tcp_conn_t *c, bool to_client) {
     }
     if (w == 0) return false;
     pb->off += (size_t)w;
+    if (st->queued_bytes >= (size_t)w) st->queued_bytes -= (size_t)w;
+    else st->queued_bytes = 0;
   }
   kido_relay_buf_free(pb);
-  kido_tcp_arm(kq, c, to_client, EVFILT_WRITE, false);
+  (void)kido_tcp_arm(kq, c, to_client, EVFILT_WRITE, false);
   if (seof) {
     if (!*dshut) {
       (void)shutdown(dfd, SHUT_WR);
       *dshut = true;
     }
   } else {
-    kido_tcp_arm(kq, c, !to_client, EVFILT_READ, true);
+    if (!kido_tcp_arm(kq, c, !to_client, EVFILT_READ, true)) return false;
   }
   return true;
 }
@@ -412,7 +480,7 @@ static bool kido_tcp_flush_dir(int kq, kido_tcp_conn_t *c, bool to_client) {
 static void *kido_tcp_relay_thread(void *arg) {
   kido_port_relay_t *r = (kido_port_relay_t *)arg;
   uint64_t nofile = kido_relay_raise_nofile();
-  size_t max_conns = r->max_conns > 0 ? r->max_conns : kido_relay_tcp_cap(nofile);
+  size_t max_conns = r->max_conns > 0 ? r->max_conns : kido_relay_tcp_cap(nofile, 1u);
   uint64_t dial_ns = (uint64_t)(r->dial_timeout_ms ? r->dial_timeout_ms : KIDO_RELAY_DIAL_MS) * 1000000ULL;
 
   int kq = kqueue();
@@ -436,9 +504,12 @@ static void *kido_tcp_relay_thread(void *arg) {
   }
 
   kido_tcp_state_t st = {0};
+  st.max_queued_bytes = r->max_queued_bytes > 0 ? r->max_queued_bytes : KIDO_RELAY_MAX_QBYTES;
   struct kevent evs[KIDO_RELAY_EV_BATCH];
   bool listen_paused = false;
+  size_t paused_at_active = 0;
   uint64_t resume_listen_ns = 0;
+  unsigned cached_bridge_idx = 0;
   uint32_t dial_errs = 0;
   uint32_t refuse_errs = 0;
   bool reached = false;
@@ -472,7 +543,7 @@ static void *kido_tcp_relay_thread(void *arg) {
         break;
       }
       if (ud == &listen_tag) {
-        for (;;) {
+        for (int acc = 0; acc < KIDO_RELAY_MAX_ACCEPTS; acc++) {
           int cfd = accept(r->fd, NULL, NULL);
           if (cfd < 0) {
             if (errno == EINTR) continue;
@@ -482,6 +553,7 @@ static void *kido_tcp_relay_thread(void *arg) {
               EV_SET(&lev, (uintptr_t)r->fd, EVFILT_READ, EV_DELETE, 0, 0, &listen_tag);
               (void)kevent(kq, &lev, 1, NULL, 0, NULL);
               listen_paused = true;
+              paused_at_active = st.active;
               resume_listen_ns = now + 50000000ULL;
             }
             break;
@@ -499,9 +571,17 @@ static void *kido_tcp_relay_thread(void *arg) {
             continue;
           }
           bool connected_now = false;
-          int gfd = kido_relay_dial_tcp_nb(&r->guest, r->bind_bridge, &connected_now);
+          int gfd = kido_relay_dial_tcp_nb(&r->guest, r->bind_bridge, &cached_bridge_idx, &connected_now);
           if (gfd < 0) {
             int de = errno;
+            if (de == EMFILE || de == ENFILE) {
+              struct kevent lev;
+              EV_SET(&lev, (uintptr_t)r->fd, EVFILT_READ, EV_DELETE, 0, 0, &listen_tag);
+              (void)kevent(kq, &lev, 1, NULL, 0, NULL);
+              listen_paused = true;
+              paused_at_active = st.active;
+              resume_listen_ns = now + 50000000ULL;
+            }
             if (r->log_fn && de != ENETUNREACH && dial_errs < 20) {
               dial_errs++;
               char msg[128];
@@ -509,6 +589,7 @@ static void *kido_tcp_relay_thread(void *arg) {
               r->log_fn(msg);
             }
             close(cfd);
+            if (listen_paused) break;
             continue;
           }
           kido_tcp_conn_t *c = (kido_tcp_conn_t *)calloc(1, sizeof(*c));
@@ -530,13 +611,19 @@ static void *kido_tcp_relay_thread(void *arg) {
               reached = true;
               r->log_fn("first connection to the guest");
             }
-            kido_tcp_arm(kq, c, true, EVFILT_READ, true);
-            kido_tcp_arm(kq, c, false, EVFILT_READ, true);
+            if (!kido_tcp_arm(kq, c, true, EVFILT_READ, true) ||
+                !kido_tcp_arm(kq, c, false, EVFILT_READ, true)) {
+              kido_tcp_mark_dead(&st, r, c);
+              continue;
+            }
           } else {
             c->connecting = true;
             c->connect_deadline_ns = now + dial_ns;
             st.connecting++;
-            kido_tcp_arm(kq, c, false, EVFILT_WRITE, true);
+            if (!kido_tcp_arm(kq, c, false, EVFILT_WRITE, true)) {
+              kido_tcp_mark_dead(&st, r, c);
+              continue;
+            }
           }
         }
         continue;
@@ -557,6 +644,9 @@ static void *kido_tcp_relay_thread(void *arg) {
         int soerr = 0;
         socklen_t slen = sizeof(soerr);
         if (getsockopt(c->gfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
+          if (r->bind_bridge && (soerr == ENETUNREACH || soerr == ENETDOWN || soerr == ENXIO)) {
+            cached_bridge_idx = 0;
+          }
           if (r->log_fn && soerr != ENETUNREACH && dial_errs < 20) {
             dial_errs++;
             char msg[128];
@@ -573,17 +663,20 @@ static void *kido_tcp_relay_thread(void *arg) {
           reached = true;
           r->log_fn("first connection to the guest");
         }
-        kido_tcp_arm(kq, c, false, EVFILT_WRITE, false);
-        kido_tcp_arm(kq, c, true, EVFILT_READ, true);
-        kido_tcp_arm(kq, c, false, EVFILT_READ, true);
+        (void)kido_tcp_arm(kq, c, false, EVFILT_WRITE, false);
+        if (!kido_tcp_arm(kq, c, true, EVFILT_READ, true) ||
+            !kido_tcp_arm(kq, c, false, EVFILT_READ, true)) {
+          kido_tcp_mark_dead(&st, r, c);
+          continue;
+        }
         continue;
       }
 
       bool ok = true;
       if (evs[i].filter == EVFILT_READ) {
-        ok = kido_tcp_pump_dir(kq, c, is_client, scratch, KIDO_RELAY_TCP_BUF);
+        ok = kido_tcp_pump_dir(kq, &st, c, is_client, scratch, KIDO_RELAY_TCP_BUF);
       } else if (evs[i].filter == EVFILT_WRITE) {
-        ok = kido_tcp_flush_dir(kq, c, is_client);
+        ok = kido_tcp_flush_dir(kq, &st, c, is_client);
       }
       if (!ok || (c->c_eof && c->g_shut_wr && c->g_eof && c->c_shut_wr)) {
         kido_tcp_mark_dead(&st, r, c);
@@ -609,11 +702,14 @@ static void *kido_tcp_relay_thread(void *arg) {
 
     kido_tcp_reap_dead(&st);
 
-    if (listen_paused && !stopping && (st.active < max_conns || now >= resume_listen_ns)) {
+    if (listen_paused && !stopping && (st.active < paused_at_active || now >= resume_listen_ns)) {
       struct kevent lev;
       EV_SET(&lev, (uintptr_t)r->fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, &listen_tag);
-      (void)kevent(kq, &lev, 1, NULL, 0, NULL);
-      listen_paused = false;
+      if (kevent(kq, &lev, 1, NULL, 0, NULL) == 0) {
+        listen_paused = false;
+      } else {
+        resume_listen_ns = now + 50000000ULL;
+      }
     }
   }
 
@@ -764,7 +860,7 @@ static void kido_udp_reap_dead(kido_udp_table_t *t) {
 static void *kido_udp_relay_thread(void *arg) {
   kido_port_relay_t *r = (kido_port_relay_t *)arg;
   uint64_t nofile = kido_relay_raise_nofile();
-  size_t max_sessions = r->max_conns > 0 ? r->max_conns : kido_relay_udp_cap(nofile);
+  size_t max_sessions = r->max_conns > 0 ? r->max_conns : kido_relay_udp_cap(nofile, 1u);
   uint64_t idle_ns = (uint64_t)(r->udp_idle_sec ? r->udp_idle_sec : KIDO_RELAY_UDP_IDLE_S) * 1000000000ULL;
 
   int kq = kqueue();
@@ -795,6 +891,7 @@ static void *kido_udp_relay_thread(void *arg) {
   (void)kevent(kq, reg, nreg, NULL, 0, NULL);
 
   struct kevent evs[KIDO_RELAY_EV_BATCH];
+  unsigned cached_bridge_idx = 0;
   uint32_t dial_errs = 0;
   bool stopping = false;
 
@@ -824,12 +921,15 @@ static void *kido_udp_relay_thread(void *arg) {
             if (errno == EINTR) continue;
             break;
           }
+          if (flen < (socklen_t)sizeof(from) || from.sin_family != AF_INET) {
+            continue;
+          }
           kido_udp_sess_t *s = kido_udp_find(&tbl, from.sin_addr.s_addr, from.sin_port);
           if (!s) {
             if (tbl.count >= max_sessions && tbl.lru_tail) {
               kido_udp_evict(&tbl, r, tbl.lru_tail);
             }
-            int gfd = kido_relay_dial_udp_nb(&r->guest, r->bind_bridge);
+            int gfd = kido_relay_dial_udp_nb(&r->guest, r->bind_bridge, &cached_bridge_idx);
             if (gfd < 0) {
               int de = errno;
               if (r->log_fn && de != ENETUNREACH && dial_errs < 20) {

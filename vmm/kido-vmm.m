@@ -14,6 +14,7 @@
 #import <Virtualization/Virtualization.h>
 #import <vmnet/vmnet.h>
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -237,27 +238,28 @@ static int listenOn(kido_port_relay_t *f) {
     if (f->fd < 0) return -1;
     fcntl(f->fd, F_SETFD, FD_CLOEXEC);
     fcntl(f->fd, F_SETFL, fcntl(f->fd, F_GETFL) | O_NONBLOCK);
-    if (bind(f->fd, (struct sockaddr *)&f->host, sizeof(f->host)) != 0) {
+    if (bind(f->fd, (struct sockaddr *)&f->host, sizeof(f->host)) != 0 || kido_relay_start(f) != 0) {
       int se = errno;
       close(f->fd);
       f->fd = -1;
       errno = se;
       return -1;
     }
-    return kido_relay_start(f);
+    return 0;
   }
   f->fd = socket(AF_INET, SOCK_STREAM, 0);
   if (f->fd < 0) return -1;
   setsockopt(f->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   fcntl(f->fd, F_SETFD, FD_CLOEXEC);
-  if (bind(f->fd, (struct sockaddr *)&f->host, sizeof(f->host)) != 0 || listen(f->fd, SOMAXCONN) != 0) {
+  if (bind(f->fd, (struct sockaddr *)&f->host, sizeof(f->host)) != 0 || listen(f->fd, SOMAXCONN) != 0 ||
+      kido_relay_start(f) != 0) {
     int se = errno;
     close(f->fd);
     f->fd = -1;
     errno = se;
     return -1;
   }
-  return kido_relay_start(f);
+  return 0;
 }
 
 static bool parseU64Arg(const char *s, uint64_t *out) {
@@ -278,7 +280,7 @@ static bool parseU32Arg(const char *s, uint32_t *out) {
 }
 
 static bool parseDoubleArg(const char *s, double *out) {
-  if (!s || *s == '\0' || *s == '-' || *s == '+' || *s == ' ') return false;
+  if (!s || *s == '\0' || *s == '-' || *s == '+' || isspace((unsigned char)*s)) return false;
   char *end = NULL;
   errno = 0;
   double v = strtod(s, &end);
@@ -2223,8 +2225,11 @@ int main(int argc, const char **argv) {
       }
     }
     gActiveRelays = [NSMutableArray arrayWithCapacity:forwards.count];
+    uint64_t relayNofile = forwards.count > 0 ? kido_relay_raise_nofile() : 0;
     for (NSValue *v in forwards) {
       kido_port_relay_t *f = v.pointerValue;
+      f->max_conns = f->udp ? kido_relay_udp_cap(relayNofile, forwards.count)
+                            : kido_relay_tcp_cap(relayNofile, forwards.count);
       char ip[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, &f->host.sin_addr, ip, sizeof(ip));
       if (listenOn(f) != 0) {

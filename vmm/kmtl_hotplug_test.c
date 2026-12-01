@@ -5,6 +5,7 @@
 #include "kmtl_hotplug.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -134,6 +135,16 @@ int main(void) {
     assert(kmtl_hotplug_attach(&umgr, ut, false, 0, KMTL_MIN_LEASE_NS, KMTL_SHM_OFFSET_NONE, 0, 64ULL << 20, 0,
                                "local", &dev0, &us, &ug) == KMTL_OK);
     assert(kmtl_hotplug_active_count(&umgr) == 33);
+
+    /* Non-finite (NAN/INFINITY) rate/burst inputs must never poison token-bucket math. */
+    kmtl_hotplug_set_rate_limit(&umgr, (double)NAN, (double)NAN);
+    assert(umgr.limiter.rate_per_sec == 0.0 && umgr.limiter.burst == 0.0);
+    assert(kmtl_hotplug_attach(&umgr, ut, false, 0, KMTL_MIN_LEASE_NS, KMTL_SHM_OFFSET_NONE, 0, 64ULL << 20, 0,
+                               "local", &dev0, &us, &ug) == KMTL_OK);
+    kmtl_hotplug_set_rate_limit(&umgr, (double)INFINITY, (double)INFINITY);
+    assert(umgr.limiter.rate_per_sec == 0.0 && umgr.limiter.burst == 0.0);
+    kmtl_hotplug_set_rate_limit(&umgr, 2.0, (double)NAN);
+    assert(umgr.limiter.rate_per_sec == 2.0 && umgr.limiter.burst == 1.0);
     kmtl_hotplug_destroy(&umgr);
   }
 

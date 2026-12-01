@@ -5,6 +5,7 @@
 #include "kmtl_hotplug.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -353,7 +354,7 @@ const char *kmtl_profile_format_family(uint64_t effective_family_mask) {
 }
 
 static bool rate_limiter_take(kmtl_rate_limiter_t *rl, uint64_t now_ns) {
-  if (rl->rate_per_sec <= 0.0) return true;
+  if (!(rl->rate_per_sec > 0.0) || !isfinite(rl->rate_per_sec)) return true;
   if (!rl->initialized) {
     rl->tokens = rl->burst;
     rl->last_ns = now_ns;
@@ -393,14 +394,14 @@ void kmtl_hotplug_set_max_slots(kmtl_hotplug_mgr_t *mgr, uint32_t max_slots) {
 
 void kmtl_hotplug_set_rate_limit(kmtl_hotplug_mgr_t *mgr, double rate_per_sec, double burst) {
   if (!mgr) return;
-  if (rate_per_sec <= 0.0) {
+  if (!(rate_per_sec > 0.0) || !isfinite(rate_per_sec)) {
     mgr->limiter.rate_per_sec = 0.0;
     mgr->limiter.burst = 0.0;
     mgr->limiter.tokens = 0.0;
     mgr->limiter.initialized = false;
     return;
   }
-  if (burst < 1.0) burst = 1.0;
+  if (!(burst >= 1.0) || !isfinite(burst)) burst = 1.0;
   mgr->limiter.rate_per_sec = rate_per_sec;
   mgr->limiter.burst = burst;
   mgr->limiter.tokens = burst;

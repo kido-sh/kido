@@ -46,7 +46,7 @@ API_AVAILABLE(macos(27.0))
 @interface KidoMetalDevice : NSObject <VZCustomVirtioDeviceConfigurationDelegate, VZCustomVirtioDeviceDelegate>
 
 /* Monotonic GPU drain timeout for checkpoint/snapshot quiesce (ms; 0 = unlimited). */
-@property (nonatomic) uint64_t gpuDrainTimeoutMs;
+@property (atomic) uint64_t gpuDrainTimeoutMs;
 /* Optional control-plane resource quotas (0 fields = unrestricted OSS default). */
 @property (nonatomic) kmtl_quotas_t quotas;
 

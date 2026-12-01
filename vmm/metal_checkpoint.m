@@ -30,6 +30,7 @@ enum {
   KMST_STREAM_BUF_SZ  = (256u << 10),
   KMST_STAGING_CHUNK  = (16u << 20),
   KMST_BATCH_STG_MAX  = (64u << 20),
+  KMST_IO_CHUNK       = (256u << 20),
   KMST_MAX_META_BLOB  = KMTL_MAX_IN_PAYLOAD,
 };
 
@@ -64,15 +65,24 @@ static bool kmst_is_all_zero(const uint8_t *buf, size_t len) {
 }
 
 static bool kmst_pwrite_all(int fd, const void *buf, size_t len, off_t off) {
+  if (off < 0 || (uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)len) {
+    errno = EOVERFLOW;
+    return false;
+  }
   const uint8_t *p = (const uint8_t *)buf;
   size_t done = 0;
   while (done < len) {
-    ssize_t w = pwrite(fd, p + done, len - done, off + (off_t)done);
+    size_t rem = len - done;
+    size_t step = rem > (size_t)KMST_IO_CHUNK ? (size_t)KMST_IO_CHUNK : rem;
+    ssize_t w = pwrite(fd, p + done, step, off + (off_t)done);
     if (w < 0) {
       if (errno == EINTR) continue;
       return false;
     }
-    if (w == 0) return false;
+    if (w == 0) {
+      errno = EIO;
+      return false;
+    }
     done += (size_t)w;
   }
   return true;
@@ -82,12 +92,17 @@ static bool kmst_write_all(int fd, const void *buf, size_t len) {
   const uint8_t *p = (const uint8_t *)buf;
   size_t done = 0;
   while (done < len) {
-    ssize_t w = write(fd, p + done, len - done);
+    size_t rem = len - done;
+    size_t step = rem > (size_t)KMST_IO_CHUNK ? (size_t)KMST_IO_CHUNK : rem;
+    ssize_t w = write(fd, p + done, step);
     if (w < 0) {
       if (errno == EINTR) continue;
       return false;
     }
-    if (w == 0) return false;
+    if (w == 0) {
+      errno = EIO;
+      return false;
+    }
     done += (size_t)w;
   }
   return true;
@@ -112,8 +127,13 @@ void kmst_sha256_tagged(uint32_t tag, const void *_Nullable data, size_t len, ui
 
 bool kmst_peek_header(const char *path, kmst_header_t *out_hdr) {
   if (!path || !out_hdr) return false;
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return false;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return false;
+  }
   kmst_header_t hdr = {0};
   ssize_t n = read(fd, &hdr, sizeof(hdr));
   close(fd);
@@ -1156,8 +1176,7 @@ API_AVAILABLE(macos(27.0))
 }
 
 /* Quiesce all in-flight Metal command buffers, compiles, maps, and presents under a single monotonic deadline. */
-- (BOOL)quiesceOffDeviceQueueWithError:(NSError **)errorOut {
-  uint64_t timeoutMs = self.gpuDrainTimeoutMs;
+- (BOOL)quiesceOffDeviceQueueWithTimeoutMs:(uint64_t)timeoutMs error:(NSError **)errorOut {
   BOOL hasDeadline = (timeoutMs > 0);
   uint64_t startNs = kmst_now_ns();
   uint64_t timeoutNs = (timeoutMs > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (timeoutMs * 1000000ULL);
@@ -1493,13 +1512,16 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
   size_t mapCount = 0;
   [self collectLiveSHMMappingsLocked:&maps count:&mapCount];
   BOOL shmOk = YES;
+  int shmErr = 0;
   for (size_t i = 0; i < mapCount; i++) {
     if (maps[i].offset > self.memoryLimitBytes || maps[i].len > self.memoryLimitBytes - maps[i].offset) {
+      shmErr = EINVAL;
       shmOk = NO;
       break;
     }
     if (!kmst_is_all_zero((const uint8_t *)maps[i].ptr, (size_t)maps[i].len)) {
       if (!kmst_pwrite_all(sfd, maps[i].ptr, (size_t)maps[i].len, (off_t)maps[i].offset)) {
+        shmErr = errno ? errno : EIO;
         shmOk = NO;
         break;
       }
@@ -1507,9 +1529,12 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     }
   }
   free(maps);
-  if (close(sfd) != 0) shmOk = NO;
+  if (close(sfd) != 0 && shmOk) {
+    shmErr = errno ? errno : EIO;
+    shmOk = NO;
+  }
   if (!shmOk) {
-    int se = errno;
+    int se = shmErr ? shmErr : EIO;
     unlink(tmpShm.fileSystemRepresentation);
     if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"write BAR4 SHM %@: %s", shmPath, strerror(se)]);
     return NO;
@@ -1556,6 +1581,12 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     }
     return enc;
   };
+  void (^endOpenBlits)(void) = ^{
+    for (NSNumber *rk in devBlitEncs) {
+      [devBlitEncs[rk] endEncoding];
+    }
+    [devBlitEncs removeAllObjects];
+  };
 
   for (NSNumber *bk in self.buffers) {
     KidoMetalBufferSlot *slot = self.buffers[bk];
@@ -1567,6 +1598,7 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     id<MTLBuffer> stg = [dev newBufferWithLength:(NSUInteger)slot.alignedLen options:MTLResourceStorageModeShared];
     id<MTLBlitCommandEncoder> benc = stg ? getBlitEnc(dev) : nil;
     if (!stg || !benc) {
+      endOpenBlits();
       if (errorOut) *errorOut = kmst_err(ENOMEM, @"staging buffer allocation failed for private buffer");
       return NO;
     }
@@ -1660,6 +1692,7 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     id<MTLDevice> dev = tex.device ?: self.gpu;
     id<MTLBlitCommandEncoder> benc = getBlitEnc(dev);
     if (!benc) {
+      endOpenBlits();
       if (errorOut) *errorOut = kmst_err(ENOMEM, @"blit encoder unavailable for private texture dump");
       return NO;
     }
@@ -1671,6 +1704,7 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
           computeSubimgLayout(tex, s, m, texAspectCode(tex.pixelFormat, a), &info);
           id<MTLBuffer> stg = [dev newBufferWithLength:(NSUInteger)info.total_bytes options:MTLResourceStorageModeShared];
           if (!stg) {
+            endOpenBlits();
             if (errorOut) *errorOut = kmst_err(ENOMEM, @"texture staging buffer allocation failed");
             return NO;
           }
@@ -2347,12 +2381,27 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
                         completion:(void (^)(NSError *_Nullable err))completion {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     __block kmst_stats_t localStats = {0};
+    __block BOOL alreadyDraining = NO;
+    __block uint64_t drainTimeoutMs = 0;
     dispatch_sync(self.deviceQueue, ^{
-      self.drainingForSnapshot = YES;
+      if (self.drainingForSnapshot) {
+        alreadyDraining = YES;
+      } else {
+        self.drainingForSnapshot = YES;
+        drainTimeoutMs = self.gpuDrainTimeoutMs;
+      }
     });
+    if (alreadyDraining) {
+      NSError *busyErr = kmst_err(EBUSY, @"EBUSY: GPU snapshot drain already in progress");
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (statsOut) *statsOut = localStats;
+        completion(busyErr);
+      });
+      return;
+    }
     uint64_t tq0 = kmst_now_ns();
     NSError *qErr = nil;
-    if (![self quiesceOffDeviceQueueWithError:&qErr]) {
+    if (![self quiesceOffDeviceQueueWithTimeoutMs:drainTimeoutMs error:&qErr]) {
       dispatch_sync(self.deviceQueue, ^{
         self.drainingForSnapshot = NO;
       });
@@ -2459,8 +2508,12 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
 
   kmtl_shm_destroy(&self->_shmAlloc);
   kmtl_shm_init(&self->_shmAlloc, self.memoryLimitBytes);
+  double prevRate = self.cfgHotplugRate > 0.0 ? self.cfgHotplugRate : self->_hotplug.limiter.rate_per_sec;
+  double prevBurst = self.cfgHotplugRate > 0.0 ? self.cfgHotplugBurst : self->_hotplug.limiter.burst;
+  uint32_t initSlots = self.hasExplicitHotplugSlots ? self.explicitHotplugSlots : 0u;
   kmtl_hotplug_destroy(&self->_hotplug);
-  kmtl_hotplug_init(&self->_hotplug, 0);
+  kmtl_hotplug_init(&self->_hotplug, initSlots);
+  kmtl_hotplug_set_rate_limit(&self->_hotplug, prevRate, prevBurst);
 }
 
 /* Stream-upload a large private MTLBuffer from mmap'd checkpoint data in <= KMST_STAGING_CHUNK pieces. */
@@ -2540,6 +2593,11 @@ static bool restoreTexPixels(kmst_reader_t *r,
     if (level >= tex.mipmapLevelCount || slice >= texTotalSlices(tex) || aspect > 2u ||
         w == 0 || h == 0 || d == 0) {
       if (errorOut) *errorOut = kmst_err(EINVAL, @"invalid texture subimage coordinates on restore");
+      return false;
+    }
+    bool isDS = (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+    if ((isDS && aspect != 1u && aspect != 2u) || (!isDS && aspect != 0u)) {
+      if (errorOut) *errorOut = kmst_err(EINVAL, @"texture subimage aspect mismatches pixel format");
       return false;
     }
     kmst_subimg_info_t exp;
@@ -2684,6 +2742,8 @@ static bool restoreTexPixels(kmst_reader_t *r,
     return;
   }
   (void)madvise(mapped, fileLen, MADV_SEQUENTIAL);
+  NSMutableDictionary<NSNumber *, id<MTLCommandBuffer>> *devUploadCBs = [NSMutableDictionary dictionary];
+  NSMutableDictionary<NSNumber *, id<MTLBlitCommandEncoder>> *devUploadEncs = [NSMutableDictionary dictionary];
   void (^unmapFile)(void) = ^{
     if (mapped && mapped != MAP_FAILED) {
       munmap(mapped, fileLen);
@@ -2691,6 +2751,10 @@ static bool restoreTexPixels(kmst_reader_t *r,
     }
   };
   void (^finish)(NSError *_Nullable) = ^(NSError *_Nullable err) {
+    for (NSNumber *rk in devUploadEncs) {
+      [devUploadEncs[rk] endEncoding];
+    }
+    [devUploadEncs removeAllObjects];
     unmapFile();
     completion(err);
   };
@@ -2728,7 +2792,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
   self.nextSessionToken = hdr.next_session_tok > 0 ? hdr.next_session_tok : 1;
   self->_hotplug.topology_epoch = hdr.topology_epoch;
   self->_hotplug.next_generation = hdr.hotplug_next_gen > 0 ? hdr.hotplug_next_gen : 1u;
-  self->_hotplug.max_slots = hdr.hotplug_max_slots;
+  if (!self.hasExplicitHotplugSlots) {
+    self->_hotplug.max_slots = hdr.hotplug_max_slots;
+  }
 
   KidoMetalPipelineCache *cache = [KidoMetalPipelineCache sharedCache];
   if (self.cacheDir.length > 0) {
@@ -2742,8 +2808,6 @@ static bool restoreTexPixels(kmst_reader_t *r,
   NSMutableDictionary<NSNumber *, id<MTLTexture>> *detachedTexMap = [NSMutableDictionary dictionary];
   NSMutableDictionary<NSNumber *, KidoMetalTexJournal *> *detachedJournalMap = [NSMutableDictionary dictionary];
   NSMutableArray<id<MTLBuffer>> *keepAliveStaging = [NSMutableArray array];
-  NSMutableDictionary<NSNumber *, id<MTLCommandBuffer>> *devUploadCBs = [NSMutableDictionary dictionary];
-  NSMutableDictionary<NSNumber *, id<MTLBlitCommandEncoder>> *devUploadEncs = [NSMutableDictionary dictionary];
 
   id<MTLBlitCommandEncoder> (^getUploadEnc)(id<MTLDevice>) = ^id<MTLBlitCommandEncoder>(id<MTLDevice> dev) {
     NSNumber *rk = @(dev.registryID);
@@ -3612,11 +3676,22 @@ static bool restoreTexPixels(kmst_reader_t *r,
                             stats:(kmst_stats_t *_Nullable)statsOut
                             error:(NSError **)errorOut {
   __block kmst_stats_t local = {0};
+  __block BOOL alreadyDraining = NO;
+  __block uint64_t drainTimeoutMs = 0;
   dispatch_sync(self.deviceQueue, ^{
-    self.drainingForSnapshot = YES;
+    if (self.drainingForSnapshot) {
+      alreadyDraining = YES;
+    } else {
+      self.drainingForSnapshot = YES;
+      drainTimeoutMs = self.gpuDrainTimeoutMs;
+    }
   });
+  if (alreadyDraining) {
+    if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: GPU snapshot drain already in progress");
+    return NO;
+  }
   uint64_t tq0 = kmst_now_ns();
-  if (![self quiesceOffDeviceQueueWithError:errorOut]) {
+  if (![self quiesceOffDeviceQueueWithTimeoutMs:drainTimeoutMs error:errorOut]) {
     dispatch_sync(self.deviceQueue, ^{
       self.drainingForSnapshot = NO;
     });

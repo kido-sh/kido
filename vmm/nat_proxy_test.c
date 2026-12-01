@@ -534,14 +534,127 @@ static void test_kqueue_udp_relay_uncapped(void) {
   close(srv.listen_fd);
 }
 
+static void test_relay_fd_and_oom_hardening(void) {
+  /* Low-NOFILE & multi-relay FD budget invariants: never exceed nofile - reserve. */
+  const uint64_t nofiles[] = {32, 64, 256, 512, 1024, 4096, 184320};
+  const size_t counts[] = {1, 2, 4, 8};
+  for (size_t ni = 0; ni < sizeof(nofiles) / sizeof(nofiles[0]); ni++) {
+    uint64_t nf = nofiles[ni];
+    size_t res = kido_relay_fd_reserve(nf);
+    assert(res <= nf / 2ULL);
+    if (nf >= 512ULL) assert(res >= 256u);
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+      size_t nrel = counts[ci];
+      size_t budget = kido_relay_fd_budget(nf, nrel);
+      size_t tcap = kido_relay_tcp_cap(nf, nrel);
+      size_t ucap = kido_relay_udp_cap(nf, nrel);
+      if (budget >= 2u) {
+        assert(tcap * 2u <= budget);
+        assert((tcap * 2u + 4u) * nrel <= nf - res);
+      }
+      if (budget >= 1u) {
+        assert(ucap <= budget);
+        assert((ucap + 4u) * nrel <= nf - res);
+      }
+    }
+  }
+  assert(kido_relay_tcp_cap(64, 1) == 14u);
+  assert(kido_relay_udp_cap(64, 1) == 28u);
+  assert(kido_relay_tcp_cap(1024, 8) == 46u);
+  assert(kido_relay_udp_cap(1024, 8) == 92u);
+
+  /* Defensive per-buffer cap in kido_relay_buf_append. */
+  kido_relay_buf_t qb = {0};
+  uint8_t chunk[512];
+  memset(chunk, 0xAB, sizeof(chunk));
+  assert(kido_relay_buf_append(&qb, chunk, 512, 1024));
+  assert(kido_relay_buf_append(&qb, chunk, 512, 1024));
+  assert(!kido_relay_buf_append(&qb, chunk, 1, 1024));
+  assert(qb.len == 1024 && qb.cap == 1024);
+  kido_relay_buf_free(&qb);
+
+  /* kido_tcp_arm returns false and leaves armed flag cleared on kevent failure. */
+  int kq = kqueue();
+  assert(kq >= 0);
+  kido_tcp_conn_t badc;
+  memset(&badc, 0, sizeof(badc));
+  badc.cfd = -1;
+  badc.gfd = 999999;
+  assert(!kido_tcp_arm(kq, &badc, true, EVFILT_READ, true));
+  assert(!badc.c_read_armed);
+  assert(!kido_tcp_arm(kq, &badc, false, EVFILT_READ, true));
+  assert(!badc.g_read_armed);
+  close(kq);
+
+  /* Global queued_bytes anti-OOM ceiling closes stalled connections cleanly. */
+  struct sockaddr_in stall_addr, relay_addr;
+  int stall_listen = bind_loopback_sock(false, &stall_addr);
+  kido_port_relay_t relay;
+  memset(&relay, 0, sizeof(relay));
+  relay.fd = bind_loopback_sock(false, &relay_addr);
+  relay.host = relay_addr;
+  relay.guest = stall_addr;
+  relay.udp = false;
+  relay.bind_bridge = false;
+  relay.max_queued_bytes = 64u << 10;
+  assert(kido_relay_start(&relay) == 0);
+
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  assert(client >= 0);
+  int one = 1;
+  (void)setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  assert(connect(client, (struct sockaddr *)&relay_addr, sizeof(relay_addr)) == 0);
+
+  /* Accept on backend with small SO_RCVBUF and intentionally never read to induce backpressure. */
+  int backend_peer = -1;
+  for (int w = 0; w < 200 && backend_peer < 0; w++) {
+    backend_peer = accept(stall_listen, NULL, NULL);
+    if (backend_peer < 0) usleep(5000);
+  }
+  assert(backend_peer >= 0);
+  int small_rcv = 4096;
+  (void)setsockopt(backend_peer, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+
+  uint8_t blast[32768];
+  memset(blast, 0x55, sizeof(blast));
+  bool dropped = false;
+  for (int i = 0; i < 128; i++) {
+    ssize_t w = write(client, blast, sizeof(blast));
+    if (w <= 0) {
+      dropped = true;
+      break;
+    }
+  }
+  if (!dropped) {
+    /* Wait briefly for relay to observe backpressure overflow and close the stalled socket. */
+    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+    (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t b = 0;
+    ssize_t r = read(client, &b, 1);
+    assert(r <= 0);
+  }
+  for (int w = 0; w < 200 && atomic_load(&relay.active_count) > 0; w++) {
+    usleep(5000);
+  }
+  assert(atomic_load(&relay.active_count) == 0);
+
+  close(client);
+  close(backend_peer);
+  kido_relay_stop(&relay);
+  close(relay.fd);
+  close(stall_listen);
+}
+
 int main(void) {
   test_arp_and_gw_learning();
   test_tcp_and_udp_checksum_roundtrip();
   test_mac_isolation_and_arp_dad();
   uint64_t nofile = kido_relay_raise_nofile();
   assert(nofile > 1024);
+  test_relay_fd_and_oom_hardening();
   test_kqueue_tcp_relay_uncapped();
   test_kqueue_udp_relay_uncapped();
-  printf("nat_proxy_test: ok (nofile=%llu tcp_320=OK udp_320=OK)\n", (unsigned long long)nofile);
+  printf("nat_proxy_test: ok (nofile=%llu tcp_320=OK udp_320=OK oom_fd_hardened=OK)\n",
+         (unsigned long long)nofile);
   return 0;
 }
