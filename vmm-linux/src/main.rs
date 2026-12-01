@@ -730,14 +730,15 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_AARCH64};
 
     raise_nofile_limit();
-    if cfg.isolation == IsolationProfile::Strict {
-        apply_early_slot_strict_hardening()?;
-    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
+    if cfg.isolation == IsolationProfile::Strict {
+        apply_early_slot_strict_hardening()
+            .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
+    }
 
     let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
     let reserved = ReservedMemory::reserve(RAM_BASE, max_ram_bytes).map_err(|e| {
@@ -815,6 +816,9 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
         }
+        if eff_isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
 
         let parsed = ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file)?;
         if parsed.state.meta.arch_id != ARCH_AARCH64 {
@@ -854,10 +858,6 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
                 "claimed ram_fd invalid length {} (expected {ram_size})",
                 ram_meta.len()
             ));
-        }
-
-        if eff_isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
         }
 
         let parent_ram = claim
@@ -1515,13 +1515,14 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_HVF_AARCH64};
 
     raise_nofile_limit();
-    if cfg.isolation == IsolationProfile::Strict {
-        apply_early_slot_strict_hardening()?;
-    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
+    if cfg.isolation == IsolationProfile::Strict {
+        apply_early_slot_strict_hardening()
+            .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
+    }
     let sig_pipe = setup_control_signal_pipe()
         .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
 
@@ -1594,6 +1595,9 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
         }
+        if eff_isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
 
         let parsed = ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file)?;
         if parsed.state.meta.arch_id != ARCH_HVF_AARCH64 {
@@ -1640,10 +1644,6 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
                 "claimed ram_fd invalid length {} (expected {ram_size})",
                 ram_meta.len()
             ));
-        }
-
-        if eff_isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
         }
 
         let parent_ram = claim

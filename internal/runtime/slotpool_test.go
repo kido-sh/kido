@@ -1096,7 +1096,7 @@ func TestSlotPoolStrictDaemonRefusesDowngradeAndSetsParentRAM(t *testing.T) {
 	}
 	defer d.cache.Close()
 
-	// Explicit downgrade to standard must fail closed.
+	// Explicit downgrade to standard must fail closed and return ErrStrictIsolationRequired.
 	resp := d.handleClaim(context.Background(), SlotClaimRPC{
 		Op:        "claim",
 		SnapDir:   snapDir,
@@ -1104,7 +1104,7 @@ func TestSlotPoolStrictDaemonRefusesDowngradeAndSetsParentRAM(t *testing.T) {
 		CPUs:      2,
 		Isolation: IsolationStandard,
 	})
-	if resp.OK || !strings.Contains(resp.Error, "strict") {
+	if resp.OK || !strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
 		t.Fatalf("expected strict downgrade rejection, got %+v", resp)
 	}
 
@@ -1112,11 +1112,11 @@ func TestSlotPoolStrictDaemonRefusesDowngradeAndSetsParentRAM(t *testing.T) {
 		Op:   "fork",
 		Fork: &ForkRPCRequest{Source: "s1", Isolation: IsolationStandard},
 	})
-	if forkResp.OK || !strings.Contains(forkResp.Error, "strict") {
+	if forkResp.OK || !strings.Contains(forkResp.Error, strictDaemonDowngradeMsg) {
 		t.Fatalf("expected strict fork downgrade rejection, got %+v", forkResp)
 	}
 
-	// Empty isolation inherits daemon strict policy and passes parent_ram for named snapshots.
+	// Empty isolation inherits daemon strict policy and suppresses parent_ram to break sharing.
 	resp = d.handleClaim(context.Background(), SlotClaimRPC{
 		Op:      "claim",
 		SnapDir: snapDir,
@@ -1127,30 +1127,95 @@ func TestSlotPoolStrictDaemonRefusesDowngradeAndSetsParentRAM(t *testing.T) {
 		t.Fatalf("strict claim with inherited isolation failed: %+v", resp)
 	}
 
-	// Ephemeral snapshot claim must NOT include parent_ram.
-	resp = d.handleClaim(context.Background(), SlotClaimRPC{
+	// Standard daemon passes parent_ram for named standard claims, omits for strict or ephemeral.
+	dStd, err := NewSlotPoolDaemon(SlotPoolConfig{
+		Home:       t.TempDir(),
+		SocketPath: filepath.Join(t.TempDir(), "std-d.sock"),
+		PoolSize:   1,
+		Shapes:     []int{2},
+		Isolation:  IsolationStandard,
+		Spawner:    mockSpawner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dStd.cache.Close()
+
+	resp = dStd.handleClaim(context.Background(), SlotClaimRPC{
+		Op:      "claim",
+		SnapDir: snapDir,
+		WorkDir: workDir,
+		CPUs:    2,
+	})
+	if !resp.OK {
+		t.Fatalf("standard named claim failed: %+v", resp)
+	}
+	resp = dStd.handleClaim(context.Background(), SlotClaimRPC{
 		Op:      "claim",
 		SnapDir: ephemDir,
 		WorkDir: workDir,
 		CPUs:    2,
 	})
 	if !resp.OK {
-		t.Fatalf("ephemeral strict claim failed: %+v", resp)
+		t.Fatalf("standard ephemeral claim failed: %+v", resp)
+	}
+
+	// Verify live SlotDaemonRPC wraps strict downgrade rejection as ErrStrictIsolationRequired.
+	srvDir, err := os.MkdirTemp("/tmp", "kido-sp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(srvDir)
+	srvSock := filepath.Join(srvDir, "s.sock")
+	dLive, err := NewSlotPoolDaemon(SlotPoolConfig{
+		Home:       t.TempDir(),
+		SocketPath: srvSock,
+		PoolSize:   0,
+		Shapes:     []int{2},
+		Isolation:  IsolationStrict,
+		Spawner:    mockSpawner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- dLive.Serve(runCtx) }()
+	for range 100 {
+		if _, serr := os.Stat(srvSock); serr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, rpcErr := SlotDaemonRPC(context.Background(), srvSock, SlotClaimRPC{
+		Op:        "claim",
+		SnapDir:   snapDir,
+		WorkDir:   workDir,
+		CPUs:      2,
+		Isolation: IsolationStandard,
+	})
+	runCancel()
+	<-doneCh
+	if !errors.Is(rpcErr, ErrStrictIsolationRequired) {
+		t.Fatalf("SlotDaemonRPC downgrade err = %v, want ErrStrictIsolationRequired", rpcErr)
 	}
 
 	payloadsMu.Lock()
 	defer payloadsMu.Unlock()
-	if len(payloads) != 2 {
-		t.Fatalf("captured payloads = %d, want 2", len(payloads))
+	if len(payloads) != 3 {
+		t.Fatalf("captured payloads = %d, want 3", len(payloads))
 	}
 	if !strings.Contains(payloads[0], "isolation=strict\n") {
 		t.Fatalf("payload 0 missing inherited isolation=strict:\n%s", payloads[0])
 	}
-	wantParent := "parent_ram=" + filepath.Join(snapDir, "ram.bin") + "\n"
-	if !strings.Contains(payloads[0], wantParent) {
-		t.Fatalf("payload 0 missing %q:\n%s", wantParent, payloads[0])
+	if strings.Contains(payloads[0], "parent_ram=") {
+		t.Fatalf("strict claim must suppress parent_ram:\n%s", payloads[0])
 	}
-	if strings.Contains(payloads[1], "parent_ram=") {
-		t.Fatalf("ephemeral claim must not pass parent_ram:\n%s", payloads[1])
+	wantParent := "parent_ram=" + filepath.Join(snapDir, "ram.bin") + "\n"
+	if !strings.Contains(payloads[1], wantParent) {
+		t.Fatalf("standard named claim missing %q:\n%s", wantParent, payloads[1])
+	}
+	if strings.Contains(payloads[2], "parent_ram=") {
+		t.Fatalf("ephemeral claim must not pass parent_ram:\n%s", payloads[2])
 	}
 }

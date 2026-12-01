@@ -135,6 +135,9 @@ func sha256FileCached(path string, useCache bool) ([32]byte, error) {
 		return zero, fmt.Errorf("%s is not a regular file", path)
 	}
 	if !useCache {
+		defer func() {
+			_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+		}()
 		return sha256FileSparse(f, st.Size)
 	}
 	dev := uint64(st.Dev)

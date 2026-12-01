@@ -13,6 +13,8 @@ const SCHED_CORE_GET: libc::c_ulong = 0;
 #[cfg(target_os = "linux")]
 const SCHED_CORE_CREATE: libc::c_ulong = 1;
 #[cfg(target_os = "linux")]
+const SCHED_CORE_PID: libc::c_ulong = 0;
+#[cfg(target_os = "linux")]
 const SCHED_CORE_TGID: libc::c_ulong = 1;
 
 #[cfg(target_os = "linux")]
@@ -55,6 +57,7 @@ impl fmt::Display for ControlStatus {
 #[allow(dead_code)]
 pub enum CoreSchedStatus {
     Created(u64),
+    ReadbackError(i32),
     Unsupported(i32),
     NotApplicable,
 }
@@ -63,6 +66,7 @@ impl fmt::Display for CoreSchedStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Created(cookie) => write!(f, "cookie={cookie:#018x}"),
+            Self::ReadbackError(errno) => write!(f, "created(get-errno={errno})"),
             Self::Unsupported(errno) => write!(f, "unsupported(errno={errno})"),
             Self::NotApplicable => f.write_str("n/a(no-smt)"),
         }
@@ -142,12 +146,13 @@ fn set_non_dumpable() -> Result<ControlStatus, String> {
 #[cfg(target_os = "linux")]
 pub fn current_core_sched_cookie() -> Result<u64, i32> {
     let mut cookie: u64 = 0;
+    // Linux sched_core_share_pid() strictly requires PIDTYPE_PID (0) for PR_SCHED_CORE_GET.
     let rc = unsafe {
         libc::prctl(
             PR_SCHED_CORE,
             SCHED_CORE_GET,
             0 as libc::c_ulong,
-            SCHED_CORE_TGID,
+            SCHED_CORE_PID,
             (&mut cookie as *mut u64) as libc::c_ulong,
         )
     };
@@ -195,7 +200,7 @@ fn create_unique_core_sched_cookie() -> CoreSchedStatus {
     }
     match current_core_sched_cookie() {
         Ok(cookie) => CoreSchedStatus::Created(cookie),
-        Err(errno) => CoreSchedStatus::Unsupported(errno),
+        Err(errno) => CoreSchedStatus::ReadbackError(errno),
     }
 }
 
@@ -330,6 +335,7 @@ mod tests {
                 let dumpable = current_dumpable().unwrap_or(-1);
                 let (supported, cookie_or_err) = match rep.core_sched {
                     CoreSchedStatus::Created(c) => (1i32, c),
+                    CoreSchedStatus::ReadbackError(e) => (2i32, e as u64),
                     CoreSchedStatus::Unsupported(e) => (0i32, e as u64),
                     CoreSchedStatus::NotApplicable => (-1i32, 0),
                 };
@@ -364,6 +370,10 @@ mod tests {
             let dumpable = i32::from_le_bytes(buf[0..4].try_into().unwrap());
             let supported = i32::from_le_bytes(buf[4..8].try_into().unwrap());
             let val = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            assert_ne!(
+                supported, 2,
+                "PR_SCHED_CORE_CREATE succeeded but PR_SCHED_CORE_GET failed with errno={val}"
+            );
             let cs = if supported == 1 {
                 Ok(val)
             } else {

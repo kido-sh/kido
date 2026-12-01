@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -752,5 +753,49 @@ func TestSnapshotIncrementalParentRAMProvenanceAndLayers(t *testing.T) {
 	}
 	if len(gotSnapCmds) != 3 || strings.Contains(gotSnapCmds[2], "\t") {
 		t.Fatalf("replaced parent inode must fall back to plain SNAPSHOT, got %q", gotSnapCmds[2])
+	}
+
+	// 4. Strict containers must suppress parent_ram to prevent reflink storage extent sharing.
+	strictInfo, err := rt.load(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictInfo.Isolation = IsolationStrict
+	if got := rt.resolveParentRAMPath(strictInfo); got != "" {
+		t.Fatalf("strict container resolveParentRAMPath = %q, want empty", got)
+	}
+
+	// 5. Layer depth cap enforces max cowMaxChainDepth-1 RO layers (leaving room for disk.cow).
+	var eight []string
+	for i := range cowMaxChainDepth {
+		eight = append(eight, fmt.Sprintf("layers/layer-%d.cow", i))
+	}
+	if _, err := copySnapshotDiskLayers(eight, ctrDir, t.TempDir()); err == nil {
+		t.Fatal("copySnapshotDiskLayers must reject cowMaxChainDepth layers")
+	}
+	if _, err := saveContainerDiskLayers(eight, ctrDir, t.TempDir()); err == nil {
+		t.Fatal("saveContainerDiskLayers must reject cowMaxChainDepth layers")
+	}
+
+	// 6. resolveContainerDiskLayers resolves relative persistent layers independent of process CWD
+	// and rejects traversal paths.
+	relDir := t.TempDir()
+	relLayer := filepath.Join("layers", "layer-0.cow")
+	if err := os.MkdirAll(filepath.Join(relDir, "layers"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, relLayer), []byte("layer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveContainerDiskLayers(relDir, []string{relLayer, layer0})
+	if err != nil {
+		t.Fatalf("resolveContainerDiskLayers: %v", err)
+	}
+	wantRel := filepath.Join(relDir, relLayer)
+	if len(resolved) != 2 || resolved[0] != wantRel || resolved[1] != layer0 {
+		t.Fatalf("resolveContainerDiskLayers = %v, want [%s %s]", resolved, wantRel, layer0)
+	}
+	if _, err := resolveContainerDiskLayers(relDir, []string{"../escape.cow"}); err == nil {
+		t.Fatal("resolveContainerDiskLayers must reject traversal")
 	}
 }

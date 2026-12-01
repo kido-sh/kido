@@ -327,6 +327,8 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				return fmt.Errorf("fork interrupted: %w", ctx.Err())
 			} else if errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
 				return derr
+			} else if errors.Is(derr, ErrStrictIsolationRequired) {
+				return derr
 			} else if isRetryableAgentBindErr(derr, agentPort) || isRetryablePreReadyErr(derr) {
 				if attempt+1 < vmmRestoreAttempts {
 					continue

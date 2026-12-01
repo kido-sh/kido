@@ -1448,6 +1448,13 @@ func (d *SlotPoolDaemon) handlePrewarm(ctx context.Context, req SlotClaimRPC) Sl
 	return SlotClaimResponse{OK: true, Status: d.status()}
 }
 
+const strictDaemonDowngradeMsg = "kido-d enforces --isolation=strict; cannot downgrade to standard"
+
+// ErrStrictIsolationRequired is returned when a caller requests standard
+// isolation against a kido-d daemon enforcing --isolation=strict. Clients must
+// fail closed rather than falling back to Mode A standard.
+var ErrStrictIsolationRequired = errors.New(strictDaemonDowngradeMsg)
+
 func (d *SlotPoolDaemon) enforceDaemonIsolation(requested string) (string, error) {
 	if strings.TrimSpace(requested) == "" {
 		return d.cfg.Isolation, nil
@@ -1457,7 +1464,7 @@ func (d *SlotPoolDaemon) enforceDaemonIsolation(requested string) (string, error
 		return "", err
 	}
 	if d.cfg.Isolation == IsolationStrict && norm != IsolationStrict {
-		return "", errors.New("kido-d enforces --isolation=strict; cannot downgrade to standard")
+		return "", ErrStrictIsolationRequired
 	}
 	return norm, nil
 }
@@ -1674,7 +1681,7 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	req.Isolation = effIso
 
 	parentRAM := ""
-	if !isEphemeralSnapDir(cached.SnapDir) {
+	if effIso != IsolationStrict && !isEphemeralSnapDir(cached.SnapDir) {
 		parentRAM = filepath.Join(cached.SnapDir, "ram.bin")
 	}
 	payload, err := formatSlotClaimPayload(req, hotsetFD >= 0, parentRAM)
@@ -1801,6 +1808,9 @@ func SlotDaemonRPC(ctx context.Context, sockPath string, req SlotClaimRPC) (*Slo
 	}
 	if !resp.OK {
 		if resp.Error != "" {
+			if strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
+				return &resp, fmt.Errorf("%w", ErrStrictIsolationRequired)
+			}
 			return &resp, errors.New(resp.Error)
 		}
 		return &resp, errors.New("kido-d request failed")

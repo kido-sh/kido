@@ -172,10 +172,14 @@ func regularFileIdentity(path string) (dev, ino uint64, uid uint32, ok bool) {
 }
 
 func (r *Runtime) resolveParentRAMPath(info *Info) string {
-	if info == nil || info.ParentSnapshot == "" || !ValidName(info.ParentSnapshot) {
+	if info == nil || info.Isolation == IsolationStrict || info.ParentSnapshot == "" || !ValidName(info.ParentSnapshot) {
 		return ""
 	}
-	cand := filepath.Clean(filepath.Join(r.snapshotDir(info.ParentSnapshot), "ram.bin"))
+	snapDir := r.snapshotDir(info.ParentSnapshot)
+	if err := requireRealDir(snapDir); err != nil {
+		return ""
+	}
+	cand := filepath.Clean(filepath.Join(snapDir, "ram.bin"))
 	if strings.ContainsAny(cand, "\t\r\n\x00") {
 		return ""
 	}
@@ -196,8 +200,8 @@ func copySnapshotDiskLayers(layerRels []string, srcDir, dstDir string) ([]string
 	if len(layerRels) == 0 {
 		return nil, nil
 	}
-	if len(layerRels) > cowMaxChainDepth {
-		return nil, fmt.Errorf("snapshot disk layer count %d exceeds maximum %d", len(layerRels), cowMaxChainDepth)
+	if len(layerRels) > cowMaxChainDepth-1 {
+		return nil, fmt.Errorf("snapshot disk layer count %d exceeds maximum %d", len(layerRels), cowMaxChainDepth-1)
 	}
 	layersDir := filepath.Join(dstDir, "layers")
 	if err := os.MkdirAll(layersDir, 0o700); err != nil {
@@ -225,8 +229,8 @@ func saveContainerDiskLayers(infoLayers []string, srcDir, tmpDir string) ([]stri
 	if len(infoLayers) == 0 {
 		return nil, nil
 	}
-	if len(infoLayers) > cowMaxChainDepth {
-		return nil, fmt.Errorf("container disk layer count %d exceeds maximum %d", len(infoLayers), cowMaxChainDepth)
+	if len(infoLayers) > cowMaxChainDepth-1 {
+		return nil, fmt.Errorf("container disk layer count %d exceeds maximum %d", len(infoLayers), cowMaxChainDepth-1)
 	}
 	layersDir := filepath.Join(tmpDir, "layers")
 	if err := os.MkdirAll(layersDir, 0o700); err != nil {
@@ -547,8 +551,11 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			return nil, err
 		}
 	case backendKVM, backendHVF:
+		if strings.ContainsAny(tmpDir, "\t\r\n\x00") {
+			return nil, fmt.Errorf("snapshot path %q contains invalid control characters", tmpDir)
+		}
 		snapCmd := "SNAPSHOT " + tmpDir
-		if parentRAM := r.resolveParentRAMPath(info); parentRAM != "" && !strings.ContainsAny(tmpDir, "\t\r\n\x00") {
+		if parentRAM := r.resolveParentRAMPath(info); parentRAM != "" {
 			snapCmd = "SNAPSHOT " + tmpDir + "\t" + parentRAM
 		}
 		if _, err := vmmControl(srcDir, snapCmd, snapshotSaveTimeout); err != nil {
@@ -1578,6 +1585,10 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 				}
 				info.DiskLayers = append(absLayers, dstLayer)
 			} else {
+				if len(snap.DiskLayers) > cowMaxChainDepth-1 {
+					cleanupOnErr()
+					return nil, fmt.Errorf("ephemeral fork parent layer count %d exceeds maximum %d", len(snap.DiskLayers), cowMaxChainDepth-1)
+				}
 				info.DiskBase = baseSrc
 				layers := make([]string, 0, len(snap.DiskLayers)+1)
 				for i, rel := range snap.DiskLayers {

@@ -540,6 +540,25 @@ func vzSetPaused(dir string, info *Info, pause bool) error {
 	return fmt.Errorf("VM did not reach state %s", want)
 }
 
+func resolveContainerDiskLayers(dir string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for i, lp := range raw {
+		if filepath.IsAbs(lp) {
+			out = append(out, lp)
+			continue
+		}
+		resolved, err := safeSubpath(dir, lp)
+		if err != nil {
+			return nil, fmt.Errorf("container disk layer %d: %w", i, err)
+		}
+		out = append(out, resolved)
+	}
+	return out, nil
+}
+
 // vzCommit is Commit for the vz backend: the guest syncs, the VM pauses, and the image's disk is an
 // APFS clone of the container's raw disk.
 func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent imageref.Ref, cfg engine.ImageConfig) (*engine.Image, error) {
@@ -567,7 +586,11 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 					return fmt.Errorf("promote ephemeral disk: %w", err)
 				}
 				defer os.Remove(promotedCow)
-				layers := append(append([]string(nil), info.DiskLayers...), promotedCow)
+				resolvedLayers, lerr := resolveContainerDiskLayers(dir, info.DiskLayers)
+				if lerr != nil {
+					return lerr
+				}
+				layers := append(resolvedLayers, promotedCow)
 				if err := flattenCow2Chain(basePath, layers, filepath.Join(tmp, "disk.img")); err != nil {
 					return err
 				}
@@ -582,7 +605,11 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 				}
 			}
 			if len(info.DiskLayers) > 0 {
-				layers := append(append([]string(nil), info.DiskLayers...), cowPath)
+				resolvedLayers, lerr := resolveContainerDiskLayers(dir, info.DiskLayers)
+				if lerr != nil {
+					return lerr
+				}
+				layers := append(resolvedLayers, cowPath)
 				if err := flattenCow2Chain(basePath, layers, filepath.Join(tmp, "disk.img")); err != nil {
 					return err
 				}

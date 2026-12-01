@@ -1611,6 +1611,11 @@ fn set_block_state_raw(table: &mut [u8], block: u64, state: BlockState) -> bool 
 /// One immutable read-only KIDOCOW2 layer inside a backing chain.
 struct RoCow2Layer {
     file: File,
+    #[cfg(target_os = "linux")]
+    direct_file: Option<File>,
+    #[cfg(target_os = "linux")]
+    aligned_scratch: Option<Box<AlignedBlock>>,
+    strict: bool,
     open_key: Sha256CacheKey,
     raw_hdr: [u8; COW2_HEADER_SIZE as usize],
     hdr: Cow2Header,
@@ -1629,8 +1634,9 @@ impl RoCow2Layer {
         compute_digest: bool,
         use_cache: bool,
     ) -> Result<OpenedRoLayer, String> {
+        let strict = !use_cache;
         #[cfg(target_os = "macos")]
-        let layer_direct = !use_cache;
+        let layer_direct = strict;
         #[cfg(not(target_os = "macos"))]
         let layer_direct = false;
         let (file, file_len) = open_regular_nofollow(path, false, layer_direct, "KIDOCOW2 layer")?;
@@ -1693,9 +1699,34 @@ impl RoCow2Layer {
         } else {
             None
         };
+        if strict {
+            advise_dontneed_strict(&file);
+        }
+        #[cfg(target_os = "linux")]
+        let (direct_file, aligned_scratch) = if strict {
+            let df = match open_regular_nofollow(path, false, true, "KIDOCOW2 layer direct") {
+                Ok((f, _)) if sha256_cache_key(&f).ok() == Some(open_key) => {
+                    let fl = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+                    if fl >= 0 && (fl & libc::O_DIRECT) != 0 {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (df, Some(Box::new(AlignedBlock([0u8; COW_BLOCK_SIZE_USIZE]))))
+        } else {
+            (None, None)
+        };
         Ok((
             Self {
                 file,
+                #[cfg(target_os = "linux")]
+                direct_file,
+                #[cfg(target_os = "linux")]
+                aligned_scratch,
+                strict,
                 open_key,
                 raw_hdr,
                 hdr: hdr.clone(),
@@ -1734,13 +1765,61 @@ impl RoCow2Layer {
         get_block_state(&self.state_table, block)
     }
 
-    fn read_block(&self, block: u64, dst: &mut [u8]) -> Result<(), CowError> {
+    fn read_block(&mut self, block: u64, dst: &mut [u8]) -> Result<(), CowError> {
         let off = block
             .checked_mul(COW_BLOCK_SIZE)
             .ok_or(CowError::Io(libc::EINVAL))?;
-        let len = ((self.disk_bytes.saturating_sub(off)).min(COW_BLOCK_SIZE) as usize).min(dst.len());
-        read_exact_at_retry(&self.file, self.data_offset + off, &mut dst[..len])?;
-        dst[len..].fill(0);
+        let valid_len = ((self.disk_bytes.saturating_sub(off)).min(COW_BLOCK_SIZE) as usize)
+            .min(dst.len());
+        let file_off = self.data_offset + off;
+        #[cfg(target_os = "linux")]
+        if self.strict {
+            if let (Some(ref df), Some(ref mut scratch)) = (&self.direct_file, &mut self.aligned_scratch)
+            {
+                let full_block = self.disk_bytes.saturating_sub(off) >= COW_BLOCK_SIZE;
+                if full_block {
+                    scratch.0.fill(0);
+                    let mut done = 0usize;
+                    let mut direct_ok = true;
+                    while done < COW_BLOCK_SIZE_USIZE {
+                        match df.read_at(&mut scratch.0[done..], file_off + done as u64) {
+                            Ok(0) => break,
+                            Ok(n) => done += n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                                direct_ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                return Err(CowError::Io(e.raw_os_error().unwrap_or(libc::EIO)));
+                            }
+                        }
+                    }
+                    if direct_ok {
+                        if done < valid_len {
+                            return Err(CowError::Io(libc::EIO));
+                        }
+                        dst[..valid_len].copy_from_slice(&scratch.0[..valid_len]);
+                        dst[valid_len..].fill(0);
+                        return Ok(());
+                    }
+                }
+            }
+            read_exact_at_retry(&self.file, file_off, &mut dst[..valid_len])?;
+            dst[valid_len..].fill(0);
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    file_off as libc::off_t,
+                    valid_len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+            return Ok(());
+        }
+        let _ = self.strict;
+        read_exact_at_retry(&self.file, file_off, &mut dst[..valid_len])?;
+        dst[valid_len..].fill(0);
         Ok(())
     }
 }
@@ -2037,7 +2116,7 @@ impl BackingChain {
     }
 
     pub fn read_block(&mut self, block: u64, dst: &mut [u8]) -> Result<(), CowError> {
-        for layer in &self.ro_layers {
+        for layer in &mut self.ro_layers {
             match layer.state_of(block)? {
                 BlockState::Unallocated => continue,
                 BlockState::Allocated => return layer.read_block(block, dst),
@@ -2915,6 +2994,12 @@ impl MemCowDisk {
     /// and tombstones into a new immutable `KIDOCOW2` file referencing `self.chain.top_sha256()`.
     /// Enforces write-data-before-bitmap ordering and `sync_all`.
     pub fn promote_to_cow2(&mut self, dst_path: &Path) -> Result<u64, String> {
+        if self.chain.depth() + 1 > MAX_COW_CHAIN_DEPTH {
+            return Err(format!(
+                "KIDOCOW2 backing chain depth {} exceeds maximum {MAX_COW_CHAIN_DEPTH}",
+                self.chain.depth() + 1
+            ));
+        }
         let parent_sha256 = self.chain.top_sha256()?;
         let (_, state_bytes, data_offset) = Cow2Header::layout(self.disk_bytes)?;
         let state_len = usize::try_from(state_bytes)
@@ -3271,6 +3356,23 @@ mod tests {
         );
         assert!(too_deep.is_err());
         assert!(too_deep.err().unwrap().contains("exceeds maximum"));
+
+        // Ephemeral VM with 8 RO layers boots, but promoting it into a 9th layer must fail!
+        let ephem_chain = BackingChain::open_explicit(
+            &base_path,
+            &layer_paths[..MAX_COW_CHAIN_DEPTH],
+            IsolationProfile::Strict,
+            0,
+        )
+        .unwrap();
+        let mut ephem_at_max = MemCowDisk::new(ephem_chain, false, MemCowConfig::default());
+        let promo_dst = unique_tmp("promote-depth9.cow");
+        let promo_err = ephem_at_max.promote_to_cow2(&promo_dst).unwrap_err();
+        assert!(
+            promo_err.contains("exceeds maximum"),
+            "expected depth limit error, got: {promo_err}"
+        );
+        assert!(!promo_dst.exists());
 
         // 4. Circular backing chain via store (A -> B -> A using symlink/inode or hash trick)
         // Explicit duplicate layer cycle check:

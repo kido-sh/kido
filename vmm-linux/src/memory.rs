@@ -31,6 +31,8 @@ const LINUX_MADV_WIPEONFORK: libc::c_int = 18;
 #[cfg(target_os = "linux")]
 const LINUX_FICLONE: libc::c_ulong = 0x4004_9409;
 #[cfg(target_os = "linux")]
+const RENAME_NOREPLACE: libc::c_uint = 1;
+#[cfg(target_os = "linux")]
 const PM_PRESENT: u64 = 1u64 << 63;
 #[cfg(target_os = "linux")]
 const PM_SWAPPED: u64 = 1u64 << 62;
@@ -41,6 +43,8 @@ const PM_FILE_SHARED: u64 = 1u64 << 61;
 const MAC_F_NOCACHE: libc::c_int = 48;
 #[cfg(target_os = "macos")]
 const MAC_F_PUNCHHOLE: libc::c_int = 99;
+#[cfg(target_os = "macos")]
+const MAC_RENAME_EXCL: libc::c_uint = 0x0000_0004;
 #[cfg(target_os = "macos")]
 const CLONE_NOFOLLOW_OWNER: u32 = 0x0001 | 0x0002;
 #[cfg(target_os = "macos")]
@@ -74,8 +78,25 @@ pub struct SaveRamStats {
 }
 
 fn zeroize_volatile(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe { ptr::write_volatile(b, 0) };
+    let mut ptr = buf.as_mut_ptr();
+    let mut rem = buf.len();
+    while rem > 0 && (ptr as usize) & 7 != 0 {
+        unsafe { ptr::write_volatile(ptr, 0) };
+        ptr = unsafe { ptr.add(1) };
+        rem -= 1;
+    }
+    let mut wptr = ptr.cast::<u64>();
+    let words = rem / 8;
+    for _ in 0..words {
+        unsafe { ptr::write_volatile(wptr, 0u64) };
+        wptr = unsafe { wptr.add(1) };
+    }
+    ptr = wptr.cast::<u8>();
+    rem &= 7;
+    while rem > 0 {
+        unsafe { ptr::write_volatile(ptr, 0) };
+        ptr = unsafe { ptr.add(1) };
+        rem -= 1;
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -94,8 +115,15 @@ impl Drop for ZeroizeBuf {
     }
 }
 
+struct FdStat {
+    id: FileIdentity,
+    uid: u32,
+    nlink: u64,
+    is_regular: bool,
+}
+
 #[allow(clippy::unnecessary_cast)]
-fn stat_raw_fd(fd: RawFd) -> Result<(FileIdentity, u32, bool), String> {
+fn stat_raw_fd(fd: RawFd) -> Result<FdStat, String> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         let err = io::Error::last_os_error();
@@ -110,11 +138,16 @@ fn stat_raw_fd(fd: RawFd) -> Result<(FileIdentity, u32, bool), String> {
         mtime: st.st_mtime as i64,
         mtime_nsec: st.st_mtime_nsec as i64,
     };
-    Ok((id, st.st_uid as u32, is_regular))
+    Ok(FdStat {
+        id,
+        uid: st.st_uid as u32,
+        nlink: st.st_nlink as u64,
+        is_regular,
+    })
 }
 
 pub fn file_identity_of_file(file: &File) -> Option<FileIdentity> {
-    stat_raw_fd(file.as_raw_fd()).ok().map(|(id, _, _)| id)
+    stat_raw_fd(file.as_raw_fd()).ok().map(|s| s.id)
 }
 
 #[inline]
@@ -174,10 +207,7 @@ fn copy_nonzero_pages_from_scratch(
     let mut rel = 0usize;
     while rel + page <= scratch.len() {
         let chunk = &scratch[rel..rel + page];
-        let words = unsafe {
-            std::slice::from_raw_parts(chunk.as_ptr().cast::<u64>(), page / 8)
-        };
-        if words.iter().any(|&w| w != 0) {
+        if !page_is_all_zero(chunk) {
             unsafe {
                 ptr::copy_nonoverlapping(chunk.as_ptr(), dst_base.add(base_off + rel), page);
             }
@@ -205,24 +235,33 @@ fn pread_skip_zeros(
     Ok(())
 }
 
+struct AdviseDontNeedGuard(RawFd);
+
+impl Drop for AdviseDontNeedGuard {
+    fn drop(&mut self) {
+        advise_file_dontneed(self.0);
+    }
+}
+
 /// Copies only allocated non-zero host pages from `fd` into freshly mapped
 /// anonymous private memory at `dst..dst+len`, skipping sparse holes via
 /// `SEEK_DATA`/`SEEK_HOLE` and skipping zero pages inside data extents so
 /// untouched RAM pages never fault into RSS.
 fn load_sparse_fd_into_anon(fd: RawFd, dst: *mut u8, len: usize) -> Result<(), String> {
     let page = host_page_size();
-    let (id, _, is_regular) = stat_raw_fd(fd)?;
-    if !is_regular {
+    let st = stat_raw_fd(fd)?;
+    if !st.is_regular {
         return Err("snapshot RAM is not a regular file".to_string());
     }
-    if id.len != len as u64 {
+    if st.id.len != len as u64 {
         return Err(format!(
             "snapshot RAM length {} does not match expected {len}",
-            id.len
+            st.id.len
         ));
     }
 
     advise_file_nocache(fd);
+    let _dontneed_guard = AdviseDontNeedGuard(fd);
 
     let buf_len = SPARSE_IO_BUF_BYTES.max(page).next_multiple_of(page);
     let mut scratch = ZeroizeBuf::new(buf_len);
@@ -290,7 +329,6 @@ fn load_sparse_fd_into_anon(fd: RawFd, dst: *mut u8, len: usize) -> Result<(), S
         pos = copy_end as u64;
     }
 
-    advise_file_dontneed(fd);
     Ok(())
 }
 
@@ -451,8 +489,9 @@ impl ReservedMemory {
                 self.len
             ));
         }
-        let (file_id, _, is_regular) = stat_raw_fd(ram_fd)?;
-        if !is_regular {
+        let st = stat_raw_fd(ram_fd)?;
+        let file_id = st.id;
+        if !st.is_regular {
             return Err("snapshot RAM is not a regular file".to_string());
         }
         if file_id.len != ram_size as u64 {
@@ -490,8 +529,13 @@ impl ReservedMemory {
                 ));
             }
             apply_memory_madvise(raw, ram_size, opts);
-            // If loading fails, `self` is NOT forgotten so Drop cleanly unmaps the entire hole.
-            load_sparse_fd_into_anon(ram_fd, raw.cast::<u8>(), ram_size)?;
+            // If loading fails, scrub any partially loaded strict pages before Drop unmaps.
+            if let Err(e) = load_sparse_fd_into_anon(ram_fd, raw.cast::<u8>(), ram_size) {
+                unsafe {
+                    zeroize_resident_pages(raw.cast::<u8>(), ram_size);
+                }
+                return Err(e);
+            }
             None
         } else {
             let raw = unsafe {
@@ -681,8 +725,9 @@ impl GuestMemory {
                 _ => format!("guest memory size {expected_size:#x} at {base:#x} is invalid"),
             });
         }
-        let (file_id, _, is_regular) = stat_raw_fd(file.as_raw_fd())?;
-        if !is_regular {
+        let st = stat_raw_fd(file.as_raw_fd())?;
+        let file_id = st.id;
+        if !st.is_regular {
             return Err("snapshot RAM is not a regular file".to_string());
         }
         if file_id.len != expected_size as u64 {
@@ -907,25 +952,32 @@ impl GuestMemory {
     }
 
     /// Saves guest RAM as a sparse file, skipping all-zero host pages.
-    /// Writes to a sibling `.tmp` file, `fsync`s, and atomically renames into `path`.
+    /// Writes to a sibling `.tmp` file anchored to `dir_fd`, `fsync`s, and
+    /// atomically renames into `path` without overwriting existing files.
     /// Caller must ensure all vCPUs and DMA writers are paused.
     /// Returns the number of non-zero host pages written.
     pub fn save_sparse(&self, path: &Path) -> Result<u64, String> {
         let page = host_page_size();
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(format!("snapshot RAM '{}' already exists", path.display()));
-        }
-        let tmp_path = sibling_tmp_path(path)?;
-        let mut tmp_guard = TmpFileGuard::new(tmp_path.clone());
+        let (dst_dir, c_dst_name, c_tmp_name, tmp_path) = split_dst_and_tmp(path)?;
+        let dir_fd = open_dir_nofollow(dst_dir)?;
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|e| format!("create snapshot RAM '{}': {e}", tmp_path.display()))?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_tmp_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!("create snapshot RAM '{}': {err}", tmp_path.display()));
+        }
+        let mut tmp_guard = TmpFileGuard::new(dir_fd.as_raw_fd(), c_tmp_name.clone());
+        let file = unsafe { File::from_raw_fd(fd) };
+        if self.strict {
+            advise_file_nocache(file.as_raw_fd());
+        }
 
         file.set_len(self.len as u64).map_err(|e| {
             format!(
@@ -964,12 +1016,11 @@ impl GuestMemory {
         }
         file.sync_all()
             .map_err(|e| format!("sync snapshot RAM '{}': {e}", tmp_path.display()))?;
-        drop(file);
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(format!("snapshot RAM '{}' already exists", path.display()));
+        if self.strict {
+            advise_file_dontneed(file.as_raw_fd());
         }
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("rename snapshot RAM '{}': {e}", path.display()))?;
+        drop(file);
+        rename_noreplace_at(dir_fd.as_raw_fd(), &c_tmp_name, &c_dst_name, path)?;
         tmp_guard.disarm();
         Ok(nonzero_pages)
     }
@@ -978,6 +1029,8 @@ impl GuestMemory {
     /// macOS APFS / `FICLONE` on Linux XFS/Btrfs) + dirty-page delta overwrite
     /// when `parent_ram` is a valid immutable parent snapshot on a reflink
     /// filesystem, and falling back transparently to `save_sparse` otherwise.
+    /// Under `--isolation=strict`, reflinking is disabled to break all physical
+    /// storage extent sharing with parent snapshots.
     pub fn save_snapshot_ram(
         &self,
         dst_path: &Path,
@@ -993,11 +1046,13 @@ impl GuestMemory {
         dst_path: &Path,
         parent_ram: Option<(&Path, Option<FileIdentity>)>,
     ) -> Result<SaveRamStats, String> {
-        if let Some((parent_path, expected_id)) = parent_ram {
-            if let Some(stats) =
-                self.try_save_incremental(dst_path, parent_path, expected_id)?
-            {
-                return Ok(stats);
+        if !self.strict {
+            if let Some((parent_path, expected_id)) = parent_ram {
+                if let Some(stats) =
+                    self.try_save_incremental(dst_path, parent_path, expected_id)?
+                {
+                    return Ok(stats);
+                }
             }
         }
         let nonzero_pages = self.save_sparse(dst_path)?;
@@ -1015,11 +1070,8 @@ impl GuestMemory {
         parent_path: &Path,
         expected_id: Option<FileIdentity>,
     ) -> Result<Option<SaveRamStats>, String> {
-        if !is_valid_parent_ram_path(parent_path) {
+        if self.strict || !is_valid_parent_ram_path(parent_path) {
             return Ok(None);
-        }
-        if std::fs::symlink_metadata(dst_path).is_ok() {
-            return Err(format!("snapshot RAM '{}' already exists", dst_path.display()));
         }
 
         let parent_file = match OpenOptions::new()
@@ -1030,12 +1082,13 @@ impl GuestMemory {
             Ok(f) => f,
             Err(_) => return Ok(None),
         };
-        let (parent_id, parent_uid, is_regular) = match stat_raw_fd(parent_file.as_raw_fd()) {
+        let parent_st = match stat_raw_fd(parent_file.as_raw_fd()) {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
+        let parent_id = parent_st.id;
         let my_uid = unsafe { libc::geteuid() } as u32;
-        if !is_regular || parent_uid != my_uid || parent_id.len != self.len as u64 {
+        if !parent_st.is_regular || parent_st.uid != my_uid || parent_id.len != self.len as u64 {
             return Ok(None);
         }
         if let Some(exp) = expected_id {
@@ -1044,12 +1097,12 @@ impl GuestMemory {
             }
         }
 
-        let Some((tmp_file, tmp_path)) =
-            reflink_clone_to_tmp(&parent_file, dst_path, parent_id)?
+        let Some((dir_fd, tmp_file, c_dst_name, c_tmp_name, tmp_path)) =
+            reflink_clone_to_tmp(&parent_file, dst_path, parent_id, my_uid)?
         else {
             return Ok(None);
         };
-        let mut tmp_guard = TmpFileGuard::new(tmp_path.clone());
+        let mut tmp_guard = TmpFileGuard::new(dir_fd.as_raw_fd(), c_tmp_name.clone());
 
         let page = host_page_size();
         let total_pages = self.len / page;
@@ -1059,9 +1112,6 @@ impl GuestMemory {
 
         let same_backing = self.backing_file == Some(parent_id);
         let is_anon = self.backing_file.is_none();
-        if self.strict {
-            advise_file_nocache(parent_file.as_raw_fd());
-        }
 
         let base_ptr = self.ptr.as_ptr();
         let mut parent_page_buf = ZeroizeBuf::new(page);
@@ -1159,16 +1209,13 @@ impl GuestMemory {
         if let Some(s) = run_start {
             write_mem_run(&tmp_file, base_ptr, s, total_pages, page, &tmp_path)?;
         }
-        if self.strict {
-            advise_file_dontneed(parent_file.as_raw_fd());
-        }
 
         // Re-verify parent snapshot immutability before committing the delta file.
-        let (after_id, _, after_reg) = match stat_raw_fd(parent_file.as_raw_fd()) {
+        let after_st = match stat_raw_fd(parent_file.as_raw_fd()) {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
-        if !after_reg || after_id != parent_id {
+        if !after_st.is_regular || after_st.id != parent_id {
             return Ok(None);
         }
 
@@ -1176,14 +1223,7 @@ impl GuestMemory {
             .sync_all()
             .map_err(|e| format!("sync snapshot RAM '{}': {e}", tmp_path.display()))?;
         drop(tmp_file);
-        if std::fs::symlink_metadata(dst_path).is_ok() {
-            return Err(format!(
-                "snapshot RAM '{}' already exists",
-                dst_path.display()
-            ));
-        }
-        std::fs::rename(&tmp_path, dst_path)
-            .map_err(|e| format!("rename snapshot RAM '{}': {e}", dst_path.display()))?;
+        rename_noreplace_at(dir_fd.as_raw_fd(), &c_tmp_name, &c_dst_name, dst_path)?;
         tmp_guard.disarm();
 
         let nonzero_pages = ((parent_data_pages as i64).saturating_add(delta_nonzero))
@@ -1580,38 +1620,142 @@ impl Drop for GuestMemory {
     }
 }
 
-struct TmpFileGuard(Option<PathBuf>);
+struct TmpFileGuard {
+    dir_fd: RawFd,
+    c_name: Option<CString>,
+}
 
 impl TmpFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
+    fn new(dir_fd: RawFd, c_name: CString) -> Self {
+        Self {
+            dir_fd,
+            c_name: Some(c_name),
+        }
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        self.c_name = None;
     }
 }
 
 impl Drop for TmpFileGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+        if let Some(c) = self.c_name.take() {
+            unsafe {
+                let _ = libc::unlinkat(self.dir_fd, c.as_ptr(), 0);
+            }
         }
     }
 }
 
-fn sibling_tmp_path(dst_path: &Path) -> Result<PathBuf, String> {
+fn split_dst_and_tmp(dst_path: &Path) -> Result<(&Path, CString, CString, PathBuf), String> {
     let fname = dst_path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("invalid snapshot RAM path '{}'", dst_path.display()))?;
+    if fname.is_empty() || fname == "." || fname == ".." || fname.contains('/') {
+        return Err(format!("invalid snapshot RAM path '{}'", dst_path.display()));
+    }
     let parent = dst_path.parent().unwrap_or_else(|| Path::new("."));
     let dir = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
         parent
     };
-    Ok(dir.join(format!("{fname}.tmp")))
+    let tmp_name = format!("{fname}.tmp");
+    let c_dst = CString::new(fname.as_bytes())
+        .map_err(|_| format!("invalid snapshot RAM name '{}'", dst_path.display()))?;
+    let c_tmp = CString::new(tmp_name.as_bytes())
+        .map_err(|_| format!("invalid tmp RAM name '{}'", dst_path.display()))?;
+    Ok((dir, c_dst, c_tmp, dir.join(tmp_name)))
+}
+
+fn rename_noreplace_at(
+    dir_fd: RawFd,
+    c_tmp: &CString,
+    c_dst: &CString,
+    dst_path: &Path,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn renameatx_np(
+                fromfd: libc::c_int,
+                from: *const libc::c_char,
+                tofd: libc::c_int,
+                to: *const libc::c_char,
+                flags: libc::c_uint,
+            ) -> libc::c_int;
+        }
+        let rc = unsafe {
+            renameatx_np(
+                dir_fd,
+                c_tmp.as_ptr(),
+                dir_fd,
+                c_dst.as_ptr(),
+                MAC_RENAME_EXCL,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            return Err(format!(
+                "snapshot RAM '{}' already exists",
+                dst_path.display()
+            ));
+        }
+        Err(format!("rename snapshot RAM '{}': {err}", dst_path.display()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir_fd,
+                c_tmp.as_ptr(),
+                dir_fd,
+                c_dst.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            return Err(format!(
+                "snapshot RAM '{}' already exists",
+                dst_path.display()
+            ));
+        }
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(dir_fd, c_dst.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+                == 0
+            {
+                return Err(format!(
+                    "snapshot RAM '{}' already exists",
+                    dst_path.display()
+                ));
+            }
+            if unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_dst.as_ptr()) } == 0 {
+                return Ok(());
+            }
+            let err2 = io::Error::last_os_error();
+            return Err(format!(
+                "rename snapshot RAM '{}': {err2}",
+                dst_path.display()
+            ));
+        }
+        Err(format!("rename snapshot RAM '{}': {err}", dst_path.display()))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (dir_fd, c_tmp, c_dst, dst_path);
+        Err("rename_noreplace_at unsupported on this OS".to_string())
+    }
 }
 
 fn is_valid_parent_ram_path(path: &Path) -> bool {
@@ -1636,8 +1780,11 @@ fn is_valid_parent_ram_path(path: &Path) -> bool {
 
 #[inline]
 fn page_is_all_zero(slice: &[u8]) -> bool {
-    let words = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u64>(), slice.len() / 8) };
-    words.iter().all(|&w| w == 0)
+    let mut chunks = slice.chunks_exact(8);
+    if chunks.any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0) {
+        return false;
+    }
+    chunks.remainder().iter().all(|&b| b == 0)
 }
 
 fn write_all_at_file(file: &File, slice: &[u8], off: u64, path: &Path) -> Result<(), String> {
@@ -1749,18 +1896,15 @@ fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+type ReflinkTmpResult = (OwnedFd, File, CString, CString, PathBuf);
+
 fn reflink_clone_to_tmp(
     parent_file: &File,
     dst_path: &Path,
     parent_id: FileIdentity,
-) -> Result<Option<(File, PathBuf)>, String> {
-    let tmp_path = sibling_tmp_path(dst_path)?;
-    let dst_dir = tmp_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = tmp_path
-        .file_name()
-        .ok_or_else(|| format!("invalid tmp RAM path '{}'", tmp_path.display()))?;
-    let c_tmp_name = CString::new(tmp_name.as_bytes())
-        .map_err(|_| format!("invalid tmp RAM name '{}'", tmp_path.display()))?;
+    my_uid: u32,
+) -> Result<Option<ReflinkTmpResult>, String> {
+    let (dst_dir, c_dst_name, c_tmp_name, tmp_path) = split_dst_and_tmp(dst_path)?;
     let dir_fd = open_dir_nofollow(dst_dir)?;
 
     #[cfg(target_os = "macos")]
@@ -1803,7 +1947,7 @@ fn reflink_clone_to_tmp(
                 tmp_path.display()
             ));
         }
-        let mut guard = TmpFileGuard::new(tmp_path.clone());
+        let mut guard = TmpFileGuard::new(dir_fd.as_raw_fd(), c_tmp_name.clone());
         let fd = unsafe {
             libc::openat(
                 dir_fd.as_raw_fd(),
@@ -1819,6 +1963,16 @@ fn reflink_clone_to_tmp(
             ));
         }
         let tmp_file = unsafe { File::from_raw_fd(fd) };
+        // Stat BEFORE fchmod to prevent mutating a raced hardlink's permissions.
+        let tmp_st = stat_raw_fd(tmp_file.as_raw_fd())?;
+        if !tmp_st.is_regular
+            || tmp_st.uid != my_uid
+            || tmp_st.nlink != 1
+            || tmp_st.id.len != parent_id.len
+            || (tmp_st.id.dev == parent_id.dev && tmp_st.id.ino == parent_id.ino)
+        {
+            return Ok(None);
+        }
         if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
             let err = io::Error::last_os_error();
             return Err(format!(
@@ -1826,15 +1980,8 @@ fn reflink_clone_to_tmp(
                 tmp_path.display()
             ));
         }
-        let (tmp_id, _, is_reg) = stat_raw_fd(tmp_file.as_raw_fd())?;
-        if !is_reg
-            || tmp_id.len != parent_id.len
-            || (tmp_id.dev == parent_id.dev && tmp_id.ino == parent_id.ino)
-        {
-            return Ok(None);
-        }
         guard.disarm();
-        Ok(Some((tmp_file, tmp_path)))
+        Ok(Some((dir_fd, tmp_file, c_dst_name, c_tmp_name, tmp_path)))
     }
 
     #[cfg(target_os = "linux")]
@@ -1854,7 +2001,7 @@ fn reflink_clone_to_tmp(
                 tmp_path.display()
             ));
         }
-        let mut guard = TmpFileGuard::new(tmp_path.clone());
+        let mut guard = TmpFileGuard::new(dir_fd.as_raw_fd(), c_tmp_name.clone());
         let tmp_file = unsafe { File::from_raw_fd(fd) };
         let rc = unsafe {
             libc::ioctl(
@@ -1884,20 +2031,22 @@ fn reflink_clone_to_tmp(
                 tmp_path.display()
             ));
         }
-        let (tmp_id, _, is_reg) = stat_raw_fd(tmp_file.as_raw_fd())?;
-        if !is_reg
-            || tmp_id.len != parent_id.len
-            || (tmp_id.dev == parent_id.dev && tmp_id.ino == parent_id.ino)
+        let tmp_st = stat_raw_fd(tmp_file.as_raw_fd())?;
+        if !tmp_st.is_regular
+            || tmp_st.uid != my_uid
+            || tmp_st.nlink != 1
+            || tmp_st.id.len != parent_id.len
+            || (tmp_st.id.dev == parent_id.dev && tmp_st.id.ino == parent_id.ino)
         {
             return Ok(None);
         }
         guard.disarm();
-        Ok(Some((tmp_file, tmp_path)))
+        Ok(Some((dir_fd, tmp_file, c_dst_name, c_tmp_name, tmp_path)))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (parent_file, dir_fd, c_tmp_name, parent_id);
+        let _ = (parent_file, dir_fd, c_dst_name, c_tmp_name, parent_id, my_uid, tmp_path);
         Ok(None)
     }
 }
@@ -2598,7 +2747,7 @@ mod tests {
         }
         let _ = saw_reflink;
 
-        // Verify strict anonymous VM saving incrementally over parent is also bit-exact.
+        // Verify strict anonymous VM NEVER reflinks from parent (breaks all physical extent sharing).
         let strict_f = File::open(&prev_path).unwrap();
         let strict_mem = GuestMemory::map_private_opened_file(
             RAM_BASE,
@@ -2617,12 +2766,44 @@ mod tests {
         let strict_stats = strict_mem
             .save_snapshot_ram_stats(&strict_dst, Some((&prev_path, None)))
             .unwrap();
+        assert!(
+            !strict_stats.used_reflink,
+            "strict VM snapshot must not reflink physical extents from parent"
+        );
         assert_eq!(std::fs::read(&strict_dst).unwrap(), strict_want);
-        if strict_stats.used_reflink {
-            assert_eq!(strict_stats.pages_written, 1);
-        }
 
-        // Verify fallback when expected inode does not match or parent is missing.
+        // Verify atomic non-overwriting rename rejects existing dst_path.
+        let dup_err = strict_mem
+            .save_snapshot_ram_stats(&strict_dst, None)
+            .unwrap_err();
+        assert!(
+            dup_err.contains("already exists"),
+            "expected already-exists error, got: {dup_err}"
+        );
+
+        // Verify pre-existing .tmp file is NOT unlinked when save_sparse fails with EEXIST.
+        let eexist_dst = dir.join("s_eexist.bin");
+        let eexist_tmp = dir.join("s_eexist.bin.tmp");
+        std::fs::write(&eexist_tmp, b"KEEP_ME_INTACT").unwrap();
+        assert!(strict_mem.save_sparse(&eexist_dst).is_err());
+        assert_eq!(
+            std::fs::read(&eexist_tmp).unwrap(),
+            b"KEEP_ME_INTACT",
+            "save_sparse must not unlink a pre-existing .tmp file it did not create"
+        );
+
+        // Verify fallback when expected inode does not match on standard GuestMemory.
+        let std_f2 = File::open(&prev_path).unwrap();
+        let std_mem2 = GuestMemory::map_private_opened_file(
+            RAM_BASE,
+            &std_f2,
+            ram_len,
+            MemoryMappingOptions::fork_restore(false, IsolationProfile::Standard),
+        )
+        .unwrap();
+        drop(std_f2);
+        let mut std2_want = vec![0u8; ram_len];
+        std_mem2.read_slice(RAM_BASE, &mut std2_want).unwrap();
         let bad_id = FileIdentity {
             dev: 0,
             ino: u64::MAX,
@@ -2631,11 +2812,11 @@ mod tests {
             mtime_nsec: 0,
         };
         let fb_dst = dir.join("s_fallback.bin");
-        let fb_stats = strict_mem
+        let fb_stats = std_mem2
             .save_snapshot_ram_stats(&fb_dst, Some((&prev_path, Some(bad_id))))
             .unwrap();
         assert!(!fb_stats.used_reflink);
-        assert_eq!(std::fs::read(&fb_dst).unwrap(), strict_want);
+        assert_eq!(std::fs::read(&fb_dst).unwrap(), std2_want);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

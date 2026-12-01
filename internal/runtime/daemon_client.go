@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -189,6 +190,9 @@ func (c *DaemonClient) roundTrip(ctx context.Context, req SlotClaimRPC, timeout 
 		}
 		if !resp.OK {
 			if resp.Error != "" {
+				if strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
+					return &resp, fmt.Errorf("%w", ErrStrictIsolationRequired)
+				}
 				return &resp, errors.New(resp.Error)
 			}
 			return &resp, errors.New("kido-d request failed")

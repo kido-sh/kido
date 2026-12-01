@@ -1915,14 +1915,15 @@ use crate::{report_startup_err, take_passed_fd};
 
 fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     raise_nofile_limit();
-    if cfg.isolation == IsolationProfile::Strict {
-        apply_early_slot_strict_hardening()?;
-    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
+    if cfg.isolation == IsolationProfile::Strict {
+        apply_early_slot_strict_hardening()
+            .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
+    }
 
     let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
     let reserved = ReservedMemory::reserve(X86_RAM_BASE, max_ram_bytes)

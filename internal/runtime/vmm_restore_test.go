@@ -420,6 +420,32 @@ func runRestoreRetrySuite(t *testing.T, backend string, restoreFn func(rt *Runti
 			t.Fatalf("expected wrapped context.Canceled, got: %v", err)
 		}
 	})
+
+	t.Run("modeB_strict_policy_fails_closed_without_modeA_fallback", func(t *testing.T) {
+		rt, info, snapDir, _, _ := setupRestoreRetryFixture(t, backend)
+		modeAMarker := filepath.Join(t.TempDir(), "modeA-invoked")
+		fakeVMM := filepath.Join(t.TempDir(), "fake-vmm-strict-guard.sh")
+		script := fmt.Sprintf("#!/bin/sh\ntouch %q\nprintf 'ERR should-not-run\\n' >&3\nexit 1\n", modeAMarker)
+		if err := os.WriteFile(fakeVMM, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rt.vmmPath = fakeVMM
+		var attempts atomic.Int32
+		rt.slotClaimer = func(_ context.Context, _ SlotClaimRPC) (*SlotClaimResponse, error) {
+			attempts.Add(1)
+			return nil, fmt.Errorf("%w", ErrStrictIsolationRequired)
+		}
+		err := restoreFn(rt, context.Background(), info, snapDir, ForkOptions{})
+		if !errors.Is(err, ErrStrictIsolationRequired) {
+			t.Fatalf("expected ErrStrictIsolationRequired, got: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("strict policy rejection retried %d times, want 1", attempts.Load())
+		}
+		if _, serr := os.Stat(modeAMarker); serr == nil {
+			t.Fatal("strict daemon policy rejection fell back to Mode A VMM execution")
+		}
+	})
 }
 
 func TestWaitAgentForkUniqueSlowAndFailFast(t *testing.T) {
