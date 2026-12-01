@@ -9,42 +9,75 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  macos:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: rust musl targets for Linux guest agents
+        run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: vet
         run: go vet ./...
-      - name: test
-        run: go test ./...
-      - name: kido-vmm tests
+      - name: go test (-race)
+        run: go test -race ./internal/... ./cmd/... ./agent/...
+      - name: kido-vmm C and ObjC tests
         run: make test-vmm
-      - name: build
-        run: make
+      - name: Makefile signing tests
+        run: sh test/sign-makefile.sh
+      - name: build and sign
+        run: make sign
+      - name: check shell scripts
+        run: sh -n install.sh && bash -n install.sh && bash -n test/e2e-linux.sh
 
-  linux-arm64:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: rust target (aarch64-unknown-linux-musl)
-        run: rustup target add aarch64-unknown-linux-musl
-      - name: test kido-vmm (rust)
+      - name: install Vulkan and shader test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            vulkan-validationlayers \
+            glslang-tools
+      - name: rust musl targets (arm64 and amd64)
+        run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+      - name: test vmm-linux (rust)
         run: cd vmm-linux && RUSTFLAGS="-D warnings" cargo test --locked
-      - name: check kido-vmm (linux/arm64)
-        run: cd vmm-linux && cargo clippy --all-targets --locked --target aarch64-unknown-linux-musl -- -D warnings
-      - name: vet (linux/arm64)
-        run: GOOS=linux GOARCH=arm64 go vet ./...
-      - name: dist (linux/arm64)
-        run: TARGET_OS=linux TARGET_ARCH=arm64 make dist
-      - name: test (linux)
-        run: go test ./...
-      - name: check install.sh
-        run: sh -n install.sh && bash -n install.sh
+      - name: clippy vmm-linux (arm64 and amd64 musl)
+        run: |
+          cd vmm-linux
+          cargo clippy --locked --all-targets --target aarch64-unknown-linux-musl -- -D warnings
+          cargo clippy --locked --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+      - name: test and clippy agent-rs (arm64 and amd64 musl)
+        run: |
+          cd agent-rs
+          RUSTFLAGS="-D warnings" cargo test --locked -- --skip bench_channel_32k
+          cargo clippy --locked --all-targets --target aarch64-unknown-linux-musl -- -D warnings
+          cargo clippy --locked --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+      - name: build and test vmm-linux/vk-worker
+        run: |
+          make -C vmm-linux/vk-worker ENABLE_AIR2=0 all vk_graphics_test vk_uncap_test
+          (cd vmm-linux/vk-worker && ./vk_graphics_test && VK_UNCAP_SKIP_256M=1 ./vk_uncap_test)
+      - name: test sdk/python/kido_fork
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s sdk/python/kido_fork/tests -v
+      - name: vet (linux/arm64 and linux/amd64)
+        run: |
+          GOOS=linux GOARCH=arm64 go vet ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+      - name: go test (-race)
+        run: go test -race ./internal/... ./cmd/...
+      - name: dist (linux/arm64 and linux/amd64)
+        run: |
+          TARGET_OS=linux TARGET_ARCH=arm64 OUT=bin/linux-arm64 DISTDIR=dist/linux-arm64 make dist
+          TARGET_OS=linux TARGET_ARCH=amd64 OUT=bin/linux-amd64 DISTDIR=dist/linux-amd64 make dist
+      - name: check shell scripts and Makefile signing
+        run: sh -n install.sh && bash -n install.sh && bash -n test/e2e-linux.sh && sh test/sign-makefile.sh
