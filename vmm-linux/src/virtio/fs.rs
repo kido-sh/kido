@@ -126,7 +126,7 @@ const MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HIPRIO_QUEUED: usize = 64;
 const MAX_REQ_QUEUED: usize = 1024;
 const FS_FD_HEADROOM: usize = 256;
-const FS_FD_CEILING: usize = 524_288;
+const FS_FD_CEILING: usize = 262_144;
 const FS_NOFILE_FALLBACK: usize = 65_536;
 const MAX_XATTR_VALUE: usize = 64 * 1024;
 const MAX_SYMLINK_LEN: usize = 4096;
@@ -1610,13 +1610,18 @@ impl FsLimits {
         } else {
             nofile / 2
         };
-        let budget = nofile.saturating_sub(reserved).clamp(64, FS_FD_CEILING);
-        let max_open_files = (budget / 4).max(16);
-        let max_open_dirs = (budget / 16).max(8);
+        let avail = nofile.saturating_sub(reserved);
+        // Reserve half of available process FDs for VirtioFs so NetEngine + VirtioFs
+        // cannot exhaust shared RLIMIT_NOFILE, and never exceed `avail` when small.
+        let budget = (avail / 2).min(FS_FD_CEILING);
+        let max_open_files = (budget / 4).max(1).min(budget);
+        let max_open_dirs = (budget / 16)
+            .max(1)
+            .min(budget.saturating_sub(max_open_files));
         let max_inodes = budget
             .saturating_sub(max_open_files)
             .saturating_sub(max_open_dirs)
-            .max(32);
+            .max(1);
         Self {
             max_inodes,
             max_open_files,
@@ -1995,16 +2000,27 @@ impl VirtioFs {
             return Err("VirtioFs workers already started".to_string());
         }
         let _ = self.vpci.set(Arc::downgrade(&vpci));
+        let mut spawn_err: Option<String> = None;
         for idx in 0..default_worker_count() {
             let fs_weak = Arc::downgrade(self);
             let jobs = Arc::clone(&self.jobs);
             let shutdown_flag = Arc::clone(&self.shutdown_flag);
             let vpci_weak = Arc::downgrade(&vpci);
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("virtiofs-{idx}"))
                 .spawn(move || Self::worker_loop(fs_weak, jobs, shutdown_flag, vpci_weak))
-                .map_err(|e| format!("spawn virtiofs worker {idx}: {e}"))?;
-            workers.push(handle);
+            {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    spawn_err = Some(format!("spawn virtiofs worker {idx}: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = spawn_err {
+            drop(workers);
+            self.shutdown();
+            return Err(err);
         }
         self.workers_started.store(true, Ordering::Release);
         Ok(())
@@ -3197,10 +3213,10 @@ impl VirtioFs {
         }
         let fh = read_u64_le(body, 0);
         let offset = read_u64_le(body, 8);
-        let size = read_u32_le(body, 16) as usize;
-        if size > MAX_IO_BYTES as usize || size > max_payload {
-            return Err(-LINUX_EINVAL);
-        }
+        let req_size = read_u32_le(body, 16) as usize;
+        // Clamp oversized reads (e.g. 16K/64K Linux O_DIRECT requesting > 1 MiB)
+        // to a valid FUSE short read instead of failing with EINVAL.
+        let size = req_size.min(MAX_IO_BYTES as usize).min(max_payload);
         if offset
             .checked_add(size as u64)
             .is_none_or(|end| end > VIRTIOFS_SIZE_MAX)
@@ -5143,14 +5159,23 @@ mod tests {
         fs::create_dir(&ro_share).unwrap();
         fs::write(share.join("existing.txt"), b"abc").unwrap();
 
-        // H2: dynamic FD quota always reserves headroom for non-FS subsystems and scales past legacy caps.
+        // H2: dynamic FD quota splits shared RLIMIT_NOFILE cleanly, never exceeds small limits,
+        // and scales far past legacy caps on high-NOFILE hosts.
+        let lim_small = FsLimits::from_nofile(64);
+        assert!(lim_small.max_inodes + lim_small.max_open_files + lim_small.max_open_dirs <= 32);
         let lim1024 = FsLimits::from_nofile(1024);
-        assert!(lim1024.max_inodes + lim1024.max_open_files + lim1024.max_open_dirs <= 1024 - FS_FD_HEADROOM);
-        let lim_big = FsLimits::from_nofile(131_072);
+        assert!(
+            lim1024.max_inodes + lim1024.max_open_files + lim1024.max_open_dirs
+                <= (1024 - FS_FD_HEADROOM) / 2
+        );
+        let lim_big = FsLimits::from_nofile(262_144);
         assert!(lim_big.max_inodes > 65_536);
         assert!(lim_big.max_open_files > 16_384);
         assert!(lim_big.max_open_dirs > 4_096);
-        assert!(lim_big.max_inodes + lim_big.max_open_files + lim_big.max_open_dirs <= 131_072 - FS_FD_HEADROOM);
+        assert!(
+            lim_big.max_inodes + lim_big.max_open_files + lim_big.max_open_dirs
+                <= (262_144 - FS_FD_HEADROOM) / 2
+        );
         // Anti-OOM ceiling caps extreme 1M+ NOFILE values cleanly.
         let lim_huge = FsLimits::from_nofile(10_000_000);
         assert_eq!(
@@ -5397,16 +5422,27 @@ mod tests {
         assert_eq!(reply_header(&rrep).1, 0);
         assert_eq!(&rrep[FUSE_OUT_HEADER_LEN..], payload.as_slice());
 
-        // > 1 MiB read/write still rejected with EINVAL.
-        let mut bad_r = vec![0u8; 40];
-        bad_r[0..8].copy_from_slice(&fh.to_le_bytes());
-        bad_r[16..20].copy_from_slice(&(MAX_IO_BYTES + 1).to_le_bytes());
-        let bad_rep = fs_dev
+        // > 1 MiB read (e.g. 16K/64K Linux O_DIRECT) returns a valid clamped 1 MiB short read,
+        // while > 1 MiB write still rejects with EINVAL.
+        let mut big_r = vec![0u8; 40];
+        big_r[0..8].copy_from_slice(&fh.to_le_bytes());
+        big_r[16..20].copy_from_slice(&(MAX_IO_BYTES * 2).to_le_bytes());
+        let big_rep = fs_dev
             .dispatch_fuse_bytes(
-                &build_req(FUSE_OP_READ, 6, nid, &bad_r),
+                &build_req(FUSE_OP_READ, 6, nid, &big_r),
                 FUSE_OUT_HEADER_LEN + (MAX_IO_BYTES as usize) + 64,
             )
             .unwrap();
-        assert_eq!(reply_header(&bad_rep).1, -LINUX_EINVAL);
+        assert_eq!(reply_header(&big_rep).1, 0);
+        assert_eq!(&big_rep[FUSE_OUT_HEADER_LEN..], payload.as_slice());
+
+        let mut bad_w = vec![0u8; 40];
+        bad_w[0..8].copy_from_slice(&fh.to_le_bytes());
+        bad_w[16..20].copy_from_slice(&(MAX_IO_BYTES + 1).to_le_bytes());
+        bad_w.resize(40 + (MAX_IO_BYTES as usize) + 1, 0x55);
+        let bad_wrep = fs_dev
+            .dispatch_fuse_bytes(&build_req(FUSE_OP_WRITE, 7, nid, &bad_w), 4096)
+            .unwrap();
+        assert_eq!(reply_header(&bad_wrep).1, -LINUX_EINVAL);
     }
 }

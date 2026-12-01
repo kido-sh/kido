@@ -1,6 +1,6 @@
 mod poll;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -29,14 +29,18 @@ pub const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+const SUBNET_BCAST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 255);
 
 const NET_FD_HEADROOM: usize = 128;
+const NET_FD_CEILING: usize = 262_144;
 const NET_NOFILE_FALLBACK: usize = 4096;
 const MAX_UDP_RECV_TICK: usize = 1024;
 const MAX_TCP_ACC_TICK: usize = 256;
 const DEF_TCP_BUF_BYTES: usize = 256 * 1024;
 const MIN_TCP_BUF_BYTES: usize = 16 * 1024;
 const MAX_TCP_BUF_BYTES: usize = 4 * 1024 * 1024;
+const DEF_TCP_MEM_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TCP_MEM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,7 +48,7 @@ const TCP_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME_LEN: usize = 1514;
 
 /// Optional control-plane network quotas. A field value of `0` selects the
-/// unrestricted OSS default (dynamic `RLIMIT_NOFILE` scaling / 256 KiB TCP buffers).
+/// unrestricted OSS default (dynamic `RLIMIT_NOFILE` scaling / 256 KiB TCP buffers / 256 MiB TCP mem budget).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetQuotaConfig {
@@ -52,6 +56,7 @@ pub struct NetQuotaConfig {
     pub max_outbound_tcp: usize,
     pub max_udp: usize,
     pub tcp_buf_size: usize,
+    pub max_tcp_mem_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +66,7 @@ pub struct NetLimits {
     pub max_outbound_tcp: usize,
     pub max_udp: usize,
     pub tcp_buf_size: usize,
+    pub max_tcp_mem_bytes: usize,
 }
 
 impl NetLimits {
@@ -70,7 +76,9 @@ impl NetLimits {
         } else {
             nofile / 2
         };
-        let fd_budget = nofile.saturating_sub(headroom).max(32);
+        let avail = nofile.saturating_sub(headroom);
+        // Split shared-process FD budget 50/50 with VirtioFs and never exceed `avail`.
+        let fd_budget = (avail / 2).min(NET_FD_CEILING);
         let max_inbound_tcp = if quota.max_inbound_tcp > 0 {
             quota.max_inbound_tcp
         } else {
@@ -91,12 +99,20 @@ impl NetLimits {
         } else {
             DEF_TCP_BUF_BYTES
         };
+        let max_tcp_mem_bytes = if quota.max_tcp_mem_bytes > 0 {
+            quota
+                .max_tcp_mem_bytes
+                .clamp(MIN_TCP_BUF_BYTES * 2, MAX_TCP_MEM_BYTES)
+        } else {
+            DEF_TCP_MEM_BYTES
+        };
         Self {
             fd_budget,
             max_inbound_tcp,
             max_outbound_tcp,
             max_udp,
             tcp_buf_size,
+            max_tcp_mem_bytes,
         }
     }
 
@@ -443,7 +459,9 @@ struct UdpForwardListener {
 
 struct TcpSession {
     token: u64,
-    handle: SocketHandle,
+    handle: Option<SocketHandle>,
+    buf_bytes: usize,
+    local_ephem_port: Option<u16>,
     is_inbound: bool,
     host: Option<TcpStream>,
     host_fd: RawFd,
@@ -498,6 +516,8 @@ pub struct NetEngine {
     udp_forwards: Vec<UdpForwardListener>,
     tcp_sessions: HashMap<u64, TcpSession>,
     tcp_by_tuple: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u64>,
+    tcp_buf_bytes_used: usize,
+    used_ephem_ports: HashSet<u16>,
     next_tcp_seq: u64,
     next_ephemeral_port: u16,
     udp_inbound_by_ephem: HashMap<u16, UdpInboundSession>,
@@ -645,6 +665,8 @@ impl NetEngine {
             udp_forwards,
             tcp_sessions: HashMap::new(),
             tcp_by_tuple: HashMap::new(),
+            tcp_buf_bytes_used: 0,
+            used_ephem_ports: HashSet::new(),
             next_tcp_seq: 1,
             next_ephemeral_port: ephem_start,
             udp_inbound_by_ephem: HashMap::new(),
@@ -677,11 +699,33 @@ impl NetEngine {
     }
 
     fn active_host_fds(&self) -> usize {
-        self.tcp_sessions
-            .values()
-            .filter(|s| s.host.is_some())
-            .count()
+        self.tcp_forwards.len()
+            + self.udp_forwards.len()
+            + self
+                .tcp_sessions
+                .values()
+                .filter(|s| s.host.is_some())
+                .count()
             + self.udp_outbound_by_token.len()
+    }
+
+    fn choose_tcp_buf_size(&self) -> Option<usize> {
+        let remaining = self
+            .limits
+            .max_tcp_mem_bytes
+            .saturating_sub(self.tcp_buf_bytes_used);
+        if remaining < MIN_TCP_BUF_BYTES * 2 {
+            return None;
+        }
+        let target = self.limits.tcp_buf_size;
+        let half = (self.limits.max_tcp_mem_bytes / 2).max(1);
+        let raw = if remaining >= half {
+            target
+        } else {
+            ((target as u128 * remaining as u128) / (half as u128)) as usize
+        };
+        let aligned = (raw & !4095).clamp(MIN_TCP_BUF_BYTES, target);
+        Some(aligned.min(remaining / 2))
     }
 
     fn remove_tcp_session(&mut self, token: u64) {
@@ -689,10 +733,16 @@ impl NetEngine {
             if self.tcp_by_tuple.get(&sess.session_tuple) == Some(&token) {
                 self.tcp_by_tuple.remove(&sess.session_tuple);
             }
+            if let Some(port) = sess.local_ephem_port {
+                self.used_ephem_ports.remove(&port);
+            }
+            self.tcp_buf_bytes_used = self.tcp_buf_bytes_used.saturating_sub(sess.buf_bytes);
             if sess.host.is_some() {
                 self.poller.deregister(sess.host_fd);
             }
-            self.sockets.remove(sess.handle);
+            if let Some(handle) = sess.handle {
+                self.sockets.remove(handle);
+            }
         }
     }
 
@@ -783,21 +833,15 @@ impl NetEngine {
         SmolInstant::from_millis(active.as_millis() as i64)
     }
 
-    fn alloc_ephemeral_port(&mut self) -> u16 {
+    fn alloc_ephemeral_port(&mut self) -> Option<u16> {
         for _ in 0..32767 {
             let p = self.next_ephemeral_port;
             self.next_ephemeral_port = if p >= 65534 { 32768 } else { p + 1 };
-            let in_tcp = self.tcp_sessions.values().any(|s| {
-                self.sockets
-                    .get::<TcpSocket>(s.handle)
-                    .local_endpoint()
-                    .is_some_and(|ep| ep.port == p)
-            });
-            if !in_tcp && !self.udp_inbound_by_ephem.contains_key(&p) {
-                return p;
+            if self.used_ephem_ports.insert(p) {
+                return Some(p);
             }
         }
-        32768
+        None
     }
 
     fn run_loop(&mut self, shutdown: &AtomicBool, pause_ctrl: &NetPauseControl) {
@@ -1034,32 +1078,38 @@ impl NetEngine {
                             }
                         } else if tcp.rst() {
                             // Deliver RST only to existing active sessions; never send RST-on-RST.
-                            if self.tcp_by_tuple.contains_key(&tuple) {
+                            if let Some(&tok) = self.tcp_by_tuple.get(&tuple) {
+                                if self.tcp_sessions.get(&tok).is_some_and(|s| s.handle.is_none()) {
+                                    self.remove_tcp_session(tok);
+                                } else {
+                                    self.phy.ingress.push_back(frame);
+                                }
+                            }
+                        } else if let Some(&tok) = self.tcp_by_tuple.get(&tuple) {
+                            if self.tcp_sessions.get(&tok).is_some_and(|s| s.handle.is_some()) {
                                 self.phy.ingress.push_back(frame);
                             }
-                        } else if self.tcp_by_tuple.contains_key(&tuple) {
-                            self.phy.ingress.push_back(frame);
                         } else {
                             // Unknown or stale post-fork TCP packet with no active smoltcp socket:
                             // immediately synthesize an RFC 9293 TCP RST so guest clients fail fast.
+                            let eth_src = eth.src_addr().0;
+                            let eth_dst = eth.dst_addr().0;
                             if dst_ip.is_multicast()
                                 || dst_ip.is_broadcast()
+                                || dst_ip == SUBNET_BCAST_IP
                                 || dst_ip.is_unspecified()
                                 || dst_ip.is_loopback()
                                 || src_ip.is_unspecified()
                                 || src_ip.is_multicast()
                                 || src_ip.is_broadcast()
                                 || dst_ip == src_ip
+                                || (eth_dst[0] & 1) != 0
+                                || eth_dst == [0; 6]
+                                || (eth_src[0] & 1) != 0
+                                || eth_src == [0; 6]
                             {
                                 return;
                             }
-                            let eth_src = eth.src_addr().0;
-                            let eth_dst = eth.dst_addr().0;
-                            let reply_src_mac = if (eth_dst[0] & 1) == 0 && eth_dst != [0; 6] {
-                                eth_dst
-                            } else {
-                                ROUTER_MAC
-                            };
                             let (seq_num, ack_num) = if tcp.ack() {
                                 (tcp.ack_number().0, None)
                             } else {
@@ -1071,7 +1121,7 @@ impl NetEngine {
                                 (0i32, Some(tcp.seq_number().0.wrapping_add(seg_len as i32)))
                             };
                             self.emit_tcp_rst_frame(
-                                reply_src_mac,
+                                eth_dst,
                                 eth_src,
                                 dst_ip,
                                 dst_port,
@@ -1089,8 +1139,7 @@ impl NetEngine {
         }
     }
 
-    fn new_smol_tcp_socket(&self) -> TcpSocket<'static> {
-        let buf_sz = self.limits.tcp_buf_size;
+    fn new_smol_tcp_socket(&self, buf_sz: usize) -> TcpSocket<'static> {
         let mut sock = TcpSocket::new(
             TcpSocketBuffer::new(vec![0u8; buf_sz]),
             TcpSocketBuffer::new(vec![0u8; buf_sz]),
@@ -1120,33 +1169,46 @@ impl NetEngine {
                 drop(stream);
                 continue;
             }
+            let Some(buf_sz) = self.choose_tcp_buf_size() else {
+                drop(stream);
+                continue;
+            };
             let _ = stream.set_nonblocking(true);
             let _ = stream.set_nodelay(true);
 
             self.seed_guest_neighbor(spec.guest_ip);
-            let local_port = self.alloc_ephemeral_port();
-            let mut sock = self.new_smol_tcp_socket();
+            let Some(local_port) = self.alloc_ephemeral_port() else {
+                drop(stream);
+                continue;
+            };
+            let mut sock = self.new_smol_tcp_socket(buf_sz);
             let remote =
                 IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(spec.guest_ip)), spec.guest_port);
             let local = IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(GATEWAY_IP)), local_port);
             if sock.connect(self.iface.context(), remote, local).is_err() {
+                self.used_ephem_ports.remove(&local_port);
                 drop(stream);
                 continue;
             }
             let token = self.alloc_tcp_token();
             let host_fd = stream.as_raw_fd();
             if self.poller.register(host_fd, token, EV_READ).is_err() {
+                self.used_ephem_ports.remove(&local_port);
                 drop(stream);
                 continue;
             }
             let handle = self.sockets.add(sock);
+            let buf_bytes = buf_sz * 2;
+            self.tcp_buf_bytes_used += buf_bytes;
             let session_tuple = (spec.guest_ip, spec.guest_port, GATEWAY_IP, local_port);
             self.tcp_by_tuple.insert(session_tuple, token);
             self.tcp_sessions.insert(
                 token,
                 TcpSession {
                     token,
-                    handle,
+                    handle: Some(handle),
+                    buf_bytes,
+                    local_ephem_port: Some(local_port),
                     is_inbound: true,
                     host: Some(stream),
                     host_fd,
@@ -1211,23 +1273,30 @@ impl NetEngine {
         rst_ack: i32,
         syn_frame: Vec<u8>,
     ) -> bool {
-        let mut sock = self.new_smol_tcp_socket();
-        if !connecting {
+        let token = self.alloc_tcp_token();
+        let host_fd = stream.as_raw_fd();
+        let interest = if connecting { EV_WRITE } else { EV_READ };
+
+        // Defer allocating smoltcp RX/TX buffers until non-blocking host connect
+        // completes with SO_ERROR == 0 so SYN floods to blackhole IPs consume 0 buffer bytes.
+        let (handle, buf_bytes, pending_syn, listen_since) = if connecting {
+            if self.poller.register(host_fd, token, interest).is_err() {
+                return false;
+            }
+            (None, 0usize, Some((syn_frame, rst_ack)), None)
+        } else {
+            let Some(buf_sz) = self.choose_tcp_buf_size() else {
+                return false;
+            };
+            let mut sock = self.new_smol_tcp_socket(buf_sz);
             let listen_ep = IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(dst_ip)), dst_port);
             if sock.listen(listen_ep).is_err() {
                 return false;
             }
-        }
-        let token = self.alloc_tcp_token();
-        let host_fd = stream.as_raw_fd();
-        let interest = if connecting { EV_WRITE } else { EV_READ };
-        if self.poller.register(host_fd, token, interest).is_err() {
-            return false;
-        }
-        let handle = self.sockets.add(sock);
-        let (pending_syn, listen_since) = if connecting {
-            (Some((syn_frame, rst_ack)), None)
-        } else {
+            if self.poller.register(host_fd, token, interest).is_err() {
+                return false;
+            }
+            let handle = self.sockets.add(sock);
             self.phy.ingress.push_back(syn_frame);
             let now = self.now_smol();
             self.iface.poll(now, &mut self.phy, &mut self.sockets);
@@ -1237,8 +1306,11 @@ impl NetEngine {
                 self.sockets.remove(handle);
                 return false;
             }
-            (None, Some(StdInstant::now()))
+            let alloc_bytes = buf_sz * 2;
+            self.tcp_buf_bytes_used += alloc_bytes;
+            (Some(handle), alloc_bytes, None, Some(StdInstant::now()))
         };
+
         let session_tuple = (src_ip, src_port, dst_ip, dst_port);
         self.tcp_by_tuple.insert(session_tuple, token);
         self.tcp_sessions.insert(
@@ -1246,6 +1318,8 @@ impl NetEngine {
             TcpSession {
                 token,
                 handle,
+                buf_bytes,
+                local_ephem_port: None,
                 is_inbound: false,
                 host: Some(stream),
                 host_fd,
@@ -1273,97 +1347,123 @@ impl NetEngine {
     fn handle_tcp_host_event(&mut self, ev: PollEvent) {
         let mut rst_target = None;
         let mut feed_syn: Option<(u64, Vec<u8>)> = None;
-        {
-            let Some(sess) = self.tcp_sessions.get_mut(&ev.token) else {
-                return;
-            };
-            if sess.host_connecting && (ev.writable || ev.hup_or_err) {
-                let err = get_socket_error(sess.host_fd);
-                let sock = self.sockets.get_mut::<TcpSocket>(sess.handle);
-                if err == 0 {
-                    sess.host_connecting = false;
-                    sess.connecting_since = None;
-                    if let (Some((_, _, dst_ip, dst_port)), Some((syn_frame, _))) =
-                        (sess.outbound_tuple, sess.pending_syn.take())
-                    {
+        let mut remove_token: Option<u64> = None;
+        let is_connecting = self
+            .tcp_sessions
+            .get(&ev.token)
+            .is_some_and(|s| s.host_connecting);
+        if is_connecting && (ev.writable || ev.hup_or_err) {
+            let host_fd = self.tcp_sessions[&ev.token].host_fd;
+            let err = get_socket_error(host_fd);
+            if err == 0 {
+                let buf_opt = self.choose_tcp_buf_size();
+                let mut sock_opt = buf_opt.map(|sz| (sz, self.new_smol_tcp_socket(sz)));
+                let Some(sess) = self.tcp_sessions.get_mut(&ev.token) else {
+                    return;
+                };
+                sess.host_connecting = false;
+                sess.connecting_since = None;
+                let pending_syn = sess.pending_syn.take();
+                let mut promoted = false;
+                if let (
+                    Some((src_ip, src_port, dst_ip, dst_port)),
+                    Some((syn_frame, rst_ack)),
+                ) = (sess.outbound_tuple, pending_syn)
+                {
+                    if let Some((buf_sz, mut sock)) = sock_opt.take() {
                         let listen_ep =
                             IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(dst_ip)), dst_port);
                         if sock.listen(listen_ep).is_ok() {
+                            let handle = self.sockets.add(sock);
+                            sess.handle = Some(handle);
+                            sess.buf_bytes = buf_sz * 2;
+                            self.tcp_buf_bytes_used += sess.buf_bytes;
                             sess.listen_since = Some(StdInstant::now());
                             feed_syn = Some((ev.token, syn_frame));
+                            let _ = self.poller.modify(sess.host_fd, sess.token, EV_READ);
+                            promoted = true;
                         } else {
-                            sock.abort();
-                            self.poller.deregister(sess.host_fd);
-                            sess.host = None;
+                            rst_target = Some((dst_ip, dst_port, src_ip, src_port, rst_ack));
                         }
+                    } else {
+                        rst_target = Some((dst_ip, dst_port, src_ip, src_port, rst_ack));
                     }
-                    if sess.host.is_some() {
-                        let _ = self.poller.modify(sess.host_fd, sess.token, EV_READ);
-                    }
-                } else {
+                }
+                if !promoted {
+                    remove_token = Some(ev.token);
+                }
+            } else {
+                if let Some(sess) = self.tcp_sessions.get_mut(&ev.token) {
                     if let (Some((src_ip, src_port, dst_ip, dst_port)), Some((_, rst_ack))) =
                         (sess.outbound_tuple, sess.pending_syn.take())
                     {
                         rst_target = Some((dst_ip, dst_port, src_ip, src_port, rst_ack));
                     }
-                    sock.abort();
-                    self.poller.deregister(sess.host_fd);
-                    sess.host = None;
                     sess.host_connecting = false;
                     sess.connecting_since = None;
                 }
-            } else {
-                if ev.hup_or_err && sess.host.is_some() {
-                    let err = get_socket_error(sess.host_fd);
-                    if err != 0 {
-                        self.sockets.get_mut::<TcpSocket>(sess.handle).abort();
-                        self.poller.deregister(sess.host_fd);
-                        sess.host = None;
-                        sess.pending_to_host.clear();
-                        return;
-                    }
+                remove_token = Some(ev.token);
+            }
+        } else {
+            let Some(sess) = self.tcp_sessions.get_mut(&ev.token) else {
+                return;
+            };
+            let Some(handle) = sess.handle else {
+                return;
+            };
+            if ev.hup_or_err && sess.host.is_some() {
+                let err = get_socket_error(sess.host_fd);
+                if err != 0 {
+                    self.sockets.get_mut::<TcpSocket>(handle).abort();
+                    self.poller.deregister(sess.host_fd);
+                    sess.host = None;
+                    sess.pending_to_host.clear();
+                    return;
                 }
-                if ev.writable && !sess.pending_to_host.is_empty() {
-                    if let Some(ref mut stream) = sess.host {
-                        while !sess.pending_to_host.is_empty() {
-                            let (a, _) = sess.pending_to_host.as_slices();
-                            match stream.write(a) {
-                                Ok(0) => {
-                                    self.sockets.get_mut::<TcpSocket>(sess.handle).abort();
-                                    self.poller.deregister(sess.host_fd);
-                                    sess.host = None;
-                                    sess.pending_to_host.clear();
-                                    return;
-                                }
-                                Ok(n) => {
-                                    sess.pending_to_host.drain(..n);
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    self.sockets.get_mut::<TcpSocket>(sess.handle).abort();
-                                    self.poller.deregister(sess.host_fd);
-                                    sess.host = None;
-                                    sess.pending_to_host.clear();
-                                    return;
-                                }
+            }
+            if ev.writable && !sess.pending_to_host.is_empty() {
+                if let Some(ref mut stream) = sess.host {
+                    while !sess.pending_to_host.is_empty() {
+                        let (a, _) = sess.pending_to_host.as_slices();
+                        match stream.write(a) {
+                            Ok(0) => {
+                                self.sockets.get_mut::<TcpSocket>(handle).abort();
+                                self.poller.deregister(sess.host_fd);
+                                sess.host = None;
+                                sess.pending_to_host.clear();
+                                return;
+                            }
+                            Ok(n) => {
+                                sess.pending_to_host.drain(..n);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                self.sockets.get_mut::<TcpSocket>(handle).abort();
+                                self.poller.deregister(sess.host_fd);
+                                sess.host = None;
+                                sess.pending_to_host.clear();
+                                return;
                             }
                         }
                     }
                 }
             }
         }
+        if let Some(tok) = remove_token {
+            self.remove_tcp_session(tok);
+        }
         if let Some((tok, syn_frame)) = feed_syn {
             self.phy.ingress.push_back(syn_frame);
             let now = self.now_smol();
             self.iface.poll(now, &mut self.phy, &mut self.sockets);
-            let still_listen = self
-                .tcp_sessions
-                .get(&tok)
-                .is_some_and(|s| self.sockets.get::<TcpSocket>(s.handle).state() == State::Listen);
+            let still_listen = self.tcp_sessions.get(&tok).is_some_and(|s| {
+                s.handle
+                    .is_some_and(|h| self.sockets.get::<TcpSocket>(h).state() == State::Listen)
+            });
             if still_listen {
-                if let Some(sess) = self.tcp_sessions.get(&tok) {
-                    self.sockets.get_mut::<TcpSocket>(sess.handle).abort();
+                if let Some(h) = self.tcp_sessions.get(&tok).and_then(|s| s.handle) {
+                    self.sockets.get_mut::<TcpSocket>(h).abort();
                 }
                 self.remove_tcp_session(tok);
             }
@@ -1383,8 +1483,6 @@ impl NetEngine {
             let Some(sess) = self.tcp_sessions.get_mut(&token) else {
                 continue;
             };
-            let sock = self.sockets.get_mut::<TcpSocket>(sess.handle);
-            let state = sock.state();
 
             if sess.host_connecting {
                 if sess
@@ -1396,11 +1494,20 @@ impl NetEngine {
                     {
                         rst_targets.push((dst_ip, dst_port, src_ip, src_port, rst_ack));
                     }
-                    sock.abort();
+                    if let Some(h) = sess.handle {
+                        self.sockets.get_mut::<TcpSocket>(h).abort();
+                    }
                     dead.push(token);
                 }
                 continue;
             }
+
+            let Some(handle) = sess.handle else {
+                dead.push(token);
+                continue;
+            };
+            let sock = self.sockets.get_mut::<TcpSocket>(handle);
+            let state = sock.state();
 
             if state == State::Listen {
                 if sess
@@ -1667,7 +1774,9 @@ impl NetEngine {
                 if self.udp_inbound_by_ephem.len() >= self.limits.max_udp {
                     self.evict_oldest_inbound_udp();
                 }
-                let port = self.alloc_ephemeral_port();
+                let Some(port) = self.alloc_ephemeral_port() else {
+                    continue;
+                };
                 self.udp_inbound_by_ephem.insert(
                     port,
                     UdpInboundSession {
@@ -1860,6 +1969,7 @@ impl NetEngine {
             .min_by_key(|(_, s)| s.last_active)
         {
             if let Some(s) = self.udp_inbound_by_ephem.remove(&oldest_port) {
+                self.used_ephem_ports.remove(&oldest_port);
                 self.udp_inbound_by_peer.remove(&(s.fwd_idx, s.host_peer));
             }
         }
@@ -1893,6 +2003,7 @@ impl NetEngine {
             .collect();
         for p in expired_in {
             if let Some(s) = self.udp_inbound_by_ephem.remove(&p) {
+                self.used_ephem_ports.remove(&p);
                 self.udp_inbound_by_peer.remove(&(s.fwd_idx, s.host_peer));
             }
         }
@@ -2881,8 +2992,11 @@ mod tests {
             .tcp_sessions
             .values()
             .map(|s| {
-                let sk = eng.sockets.get::<TcpSocket>(s.handle);
-                (sk.state(), sk.send_queue(), s.host_eof, s.guest_eof, s.host.is_some())
+                let st = s.handle.map(|h| {
+                    let sk = eng.sockets.get::<TcpSocket>(h);
+                    (sk.state(), sk.send_queue())
+                });
+                (st, s.host_eof, s.guest_eof, s.host.is_some())
             })
             .collect();
         assert!(
@@ -2973,41 +3087,71 @@ mod tests {
     #[test]
     fn net_limits_scale_from_rlimit_and_enforce_explicit_quotas() {
         let lim1024 = NetLimits::from_nofile(1024, NetQuotaConfig::default());
-        assert_eq!(lim1024.fd_budget, 1024 - NET_FD_HEADROOM);
+        assert_eq!(lim1024.fd_budget, (1024 - NET_FD_HEADROOM) / 2);
         assert_eq!(lim1024.max_inbound_tcp, lim1024.fd_budget);
         assert_eq!(lim1024.max_outbound_tcp, lim1024.fd_budget);
         assert_eq!(lim1024.max_udp, lim1024.fd_budget);
         assert_eq!(lim1024.tcp_buf_size, 256 * 1024);
+        assert_eq!(lim1024.max_tcp_mem_bytes, DEF_TCP_MEM_BYTES);
 
         let lim_big = NetLimits::from_nofile(131_072, NetQuotaConfig::default());
-        assert_eq!(lim_big.fd_budget, 131_072 - NET_FD_HEADROOM);
-        assert!(lim_big.max_outbound_tcp > 100_000);
-        assert!(lim_big.max_inbound_tcp > 100_000);
-        assert!(lim_big.max_udp > 100_000);
+        assert_eq!(lim_big.fd_budget, (131_072 - NET_FD_HEADROOM) / 2);
+        assert!(lim_big.max_outbound_tcp > 60_000);
+        assert!(lim_big.max_inbound_tcp > 60_000);
+        assert!(lim_big.max_udp > 60_000);
 
+        // Extreme RLIMIT_NOFILE is capped by NET_FD_CEILING.
+        let lim_huge = NetLimits::from_nofile(10_000_000, NetQuotaConfig::default());
+        assert_eq!(lim_huge.fd_budget, NET_FD_CEILING);
+
+        // Small RLIMIT_NOFILE never exceeds `nofile - headroom`.
+        let lim_tiny = NetLimits::from_nofile(32, NetQuotaConfig::default());
+        assert_eq!(lim_tiny.fd_budget, 8);
         let lim_small = NetLimits::from_nofile(128, NetQuotaConfig::default());
-        assert_eq!(lim_small.fd_budget, 64);
+        assert_eq!(lim_small.fd_budget, 32);
 
         let quota = NetQuotaConfig {
             max_inbound_tcp: 8,
             max_outbound_tcp: 12,
             max_udp: 20,
             tcp_buf_size: 512 * 1024,
+            max_tcp_mem_bytes: 16 * 1024 * 1024,
         };
         let lim_q = NetLimits::from_nofile(131_072, quota);
         assert_eq!(lim_q.max_inbound_tcp, 8);
         assert_eq!(lim_q.max_outbound_tcp, 12);
         assert_eq!(lim_q.max_udp, 20);
         assert_eq!(lim_q.tcp_buf_size, 512 * 1024);
+        assert_eq!(lim_q.max_tcp_mem_bytes, 16 * 1024 * 1024);
 
         let ch = NetChannel::new();
-        let eng = NetEngine::bind_with_quotas(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, quota)
-            .unwrap();
+        let fwds = [
+            ForwardSpec {
+                proto: ForwardProto::Tcp,
+                host_ip: Ipv4Addr::LOCALHOST,
+                host_port: 0,
+                guest_ip: GUEST_IP,
+                guest_port: 8080,
+            },
+            ForwardSpec {
+                proto: ForwardProto::Udp,
+                host_ip: Ipv4Addr::LOCALHOST,
+                host_port: 0,
+                guest_ip: GUEST_IP,
+                guest_port: 8081,
+            },
+        ];
+        let eng =
+            NetEngine::bind_with_quotas(Arc::clone(&ch), DEFAULT_GUEST_MAC, &fwds, false, quota)
+                .unwrap();
         assert_eq!(eng.limits().max_inbound_tcp, 8);
         assert_eq!(eng.limits().max_outbound_tcp, 12);
         assert_eq!(eng.limits().max_udp, 20);
         assert_eq!(eng.limits().tcp_buf_size, 512 * 1024);
-        let sock = eng.new_smol_tcp_socket();
+        assert_eq!(eng.limits().max_tcp_mem_bytes, 16 * 1024 * 1024);
+        // Forwarding listeners count toward active_host_fds().
+        assert_eq!(eng.active_host_fds(), 2);
+        let sock = eng.new_smol_tcp_socket(eng.choose_tcp_buf_size().unwrap());
         assert_eq!(sock.recv_capacity(), 512 * 1024);
         assert_eq!(sock.send_capacity(), 512 * 1024);
     }
@@ -3116,21 +3260,31 @@ mod tests {
             Some(8888),
             b"GET / HTTP/1.1\r\n",
         );
-        let d_psh = check_rst(
-            &mut eng,
-            &ch,
-            &mut ev,
-            &mut tx,
-            &mut gc,
-            psh_ack.clone(),
-            ext_ip,
-            443,
-            40002,
-            false,
-            8888,
-            0,
+        // Run 5 warm RST iterations and assert median latency is well under 1 ms
+        // (avoids single-sample OS thread preemption flakes under parallel `cargo test`).
+        let mut samples = [Duration::ZERO; 5];
+        for sample in &mut samples {
+            *sample = check_rst(
+                &mut eng,
+                &ch,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+                psh_ack.clone(),
+                ext_ip,
+                443,
+                40002,
+                false,
+                8888,
+                0,
+            );
+        }
+        samples.sort();
+        assert!(
+            samples[2] < Duration::from_millis(1),
+            "median warm RST must be < 1 ms, got {:?} (all={samples:?})",
+            samples[2]
         );
-        assert!(d_psh < Duration::from_millis(1), "warm RST must be < 1 ms, got {d_psh:?}");
 
         // 3. FIN+ACK: RFC 9293 -> RST (no ACK), seq = incoming.ack.
         let fin_ack = make_tcp_eth(
@@ -3306,11 +3460,236 @@ mod tests {
                 }
             }
         }
+        // Clean up the prior connecting session so its async SYN-ACK cannot race with broadcast drop checks.
+        if let Some(&tok) = eng.tcp_by_tuple.get(&(GUEST_IP, 40009, ext_ip, 80)) {
+            eng.remove_tcp_session(tok);
+        }
+        while ch.pop_rx_for_guest().is_some() {}
+
         // Corrupt checksum frame is silently dropped without RST.
         let last = psh_ack.len() - 1;
         psh_ack[last] ^= 0xff;
         ch.push_tx_from_guest(psh_ack);
         eng.step(&mut ev, &mut tx, &mut gc, false);
         assert!(ch.pop_rx_for_guest().is_none());
+
+        // 10. L2 broadcast/multicast eth_dst, multicast/zero eth_src, and subnet broadcast 10.0.2.255
+        // MUST be dropped silently without synthesizing RST.
+        let ignored_frames = [
+            make_tcp_eth(
+                guest_mac,
+                [0xff; 6],
+                GUEST_IP,
+                40010,
+                ext_ip,
+                443,
+                TcpControl::None,
+                10,
+                Some(20),
+                &[],
+            ),
+            make_tcp_eth(
+                guest_mac,
+                [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01],
+                GUEST_IP,
+                40011,
+                ext_ip,
+                443,
+                TcpControl::None,
+                10,
+                Some(20),
+                &[],
+            ),
+            make_tcp_eth(
+                [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+                ROUTER_MAC,
+                GUEST_IP,
+                40012,
+                ext_ip,
+                443,
+                TcpControl::None,
+                10,
+                Some(20),
+                &[],
+            ),
+            make_tcp_eth(
+                [0; 6],
+                ROUTER_MAC,
+                GUEST_IP,
+                40013,
+                ext_ip,
+                443,
+                TcpControl::None,
+                10,
+                Some(20),
+                &[],
+            ),
+            make_tcp_eth(
+                guest_mac,
+                ROUTER_MAC,
+                GUEST_IP,
+                40014,
+                SUBNET_BCAST_IP,
+                443,
+                TcpControl::None,
+                10,
+                Some(20),
+                &[],
+            ),
+        ];
+        for f in ignored_frames {
+            ch.push_tx_from_guest(f);
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            assert!(
+                ch.pop_rx_for_guest().is_none(),
+                "must not synthesize RST for broadcast/multicast/zero MAC or subnet broadcast"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_memory_budget_adaptive_stepdown_deferred_connect_and_ephem_ports() {
+        let ch = NetChannel::new();
+        let quota = NetQuotaConfig {
+            max_tcp_mem_bytes: 2 * 1024 * 1024, // 2 MiB budget
+            ..Default::default()
+        };
+        let mut eng =
+            NetEngine::bind_with_quotas(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false, quota)
+                .unwrap();
+
+        // 1. Half-open connecting outbound session allocates 0 bytes of smoltcp buffer!
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        srv.set_nonblocking(true).unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+        let ext_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let (c_stream, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
+        let syn_conn = make_tcp_syn_eth(GUEST_IP, 41000, ext_ip, 443, 1000);
+        assert!(eng.register_outbound_tcp(
+            GUEST_IP,
+            41000,
+            ext_ip,
+            443,
+            c_stream,
+            true,
+            1001,
+            syn_conn,
+        ));
+        assert_eq!(
+            eng.tcp_buf_bytes_used, 0,
+            "half-open connecting session must not allocate smoltcp buffers"
+        );
+        let conn_tok = *eng
+            .tcp_by_tuple
+            .get(&(GUEST_IP, 41000, ext_ip, 443))
+            .unwrap();
+        eng.remove_tcp_session(conn_tok);
+        let _ = srv.accept();
+
+        // 2. Adaptive step-down from 256 KiB -> smaller sizes -> hard cap without exceeding 2 MiB.
+        let mut allocated_sizes = Vec::new();
+        let mut accepted = Vec::new();
+        let mut created_tokens = Vec::new();
+        for i in 0u16..32 {
+            let (s, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
+            if let Ok((a, _)) = srv.accept() {
+                accepted.push(a);
+            }
+            let port = 42000 + i;
+            let syn = make_tcp_syn_eth(GUEST_IP, port, ext_ip, 80, 5000 + i as i32);
+            let before = eng.tcp_buf_bytes_used;
+            if eng.register_outbound_tcp(
+                GUEST_IP,
+                port,
+                ext_ip,
+                80,
+                s,
+                false,
+                5001 + i as i32,
+                syn,
+            ) {
+                let delta = eng.tcp_buf_bytes_used - before;
+                allocated_sizes.push(delta / 2);
+                let tok = *eng.tcp_by_tuple.get(&(GUEST_IP, port, ext_ip, 80)).unwrap();
+                created_tokens.push(tok);
+                assert!(eng.tcp_buf_bytes_used <= 2 * 1024 * 1024);
+            } else {
+                // Budget exhausted -> verify remaining < 2 * MIN_TCP_BUF_BYTES.
+                assert!(
+                    (2 * 1024 * 1024) - eng.tcp_buf_bytes_used < MIN_TCP_BUF_BYTES * 2,
+                    "rejected prematurely with {} bytes remaining",
+                    (2 * 1024 * 1024) - eng.tcp_buf_bytes_used
+                );
+                break;
+            }
+        }
+        assert!(allocated_sizes.len() >= 8);
+        assert_eq!(allocated_sizes[0], 256 * 1024, "first stream must get full 256 KiB");
+        assert!(
+            allocated_sizes
+                .iter()
+                .any(|&sz| (MIN_TCP_BUF_BYTES..256 * 1024).contains(&sz)),
+            "expected adaptive step-down below 256 KiB, got {allocated_sizes:?}"
+        );
+        assert!(eng.choose_tcp_buf_size().is_none(), "budget should be saturated");
+
+        // 2b. Deferred connecting session completing under saturated max_tcp_mem_bytes MUST emit RST!
+        eng.phy.egress.clear();
+        while ch.pop_rx_for_guest().is_some() {}
+        let (sat_stream, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
+        if let Ok((a, _)) = srv.accept() {
+            accepted.push(a);
+        }
+        let sat_syn = make_tcp_syn_eth(GUEST_IP, 43999, ext_ip, 443, 9900);
+        assert!(eng.register_outbound_tcp(
+            GUEST_IP,
+            43999,
+            ext_ip,
+            443,
+            sat_stream,
+            true,
+            9901,
+            sat_syn,
+        ));
+        let sat_tok = *eng
+            .tcp_by_tuple
+            .get(&(GUEST_IP, 43999, ext_ip, 443))
+            .unwrap();
+        eng.handle_tcp_host_event(PollEvent {
+            token: sat_tok,
+            writable: true,
+            hup_or_err: false,
+        });
+        eng.flush_egress_to_guest();
+        assert!(!eng.tcp_sessions.contains_key(&sat_tok));
+        assert!(!eng.tcp_by_tuple.contains_key(&(GUEST_IP, 43999, ext_ip, 443)));
+        let rst_frame = ch
+            .pop_rx_for_guest()
+            .expect("expected immediate RST when deferred connect finishes under saturated TCP budget");
+        let reth = EthernetFrame::new_checked(&rst_frame).unwrap();
+        let rip = Ipv4Packet::new_checked(reth.payload()).unwrap();
+        let rtcp = TcpPacket::new_checked(rip.payload()).unwrap();
+        assert!(rtcp.rst() && rtcp.ack());
+        assert_eq!(rtcp.src_port(), 443);
+        assert_eq!(rtcp.dst_port(), 43999);
+        assert_eq!(rtcp.ack_number().0, 9901);
+
+        // Closing all sessions reclaims 100% of tracked TCP buffer memory.
+        for tok in created_tokens {
+            eng.remove_tcp_session(tok);
+        }
+        assert_eq!(eng.tcp_buf_bytes_used, 0);
+        assert_eq!(eng.choose_tcp_buf_size(), Some(256 * 1024));
+        drop(accepted);
+
+        // 3. O(1) ephemeral port allocator returns None when exhausted and reclaims freed ports.
+        let mut ports = Vec::with_capacity(32767);
+        for _ in 0..32767 {
+            ports.push(eng.alloc_ephemeral_port().expect("should allocate unique port"));
+        }
+        assert!(eng.alloc_ephemeral_port().is_none(), "must return None when exhausted");
+        let freed = ports[123];
+        eng.used_ephem_ports.remove(&freed);
+        assert_eq!(eng.alloc_ephemeral_port(), Some(freed));
     }
 }

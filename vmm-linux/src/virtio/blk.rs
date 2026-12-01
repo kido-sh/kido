@@ -918,19 +918,22 @@ impl VirtioBlk {
         if self.read_only {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
-        let mut total_segs = 0usize;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut total_sectors = 0u64;
         for d in descs {
             if d.is_write() || d.len == 0 || (d.len % 16) != 0 {
                 return (VIRTIO_BLK_S_IOERR, 0);
             }
             let mut pos = 0u64;
             while pos < d.len as u64 {
-                total_segs += 1;
-                if total_segs > MAX_DISCARD_SEGS {
+                if ranges.len() >= MAX_DISCARD_SEGS {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
+                let Some(seg_gpa) = d.addr.checked_add(pos) else {
+                    return (VIRTIO_BLK_S_IOERR, 0);
+                };
                 let mut seg = [0u8; 16];
-                if mem.read_slice(d.addr + pos, &mut seg).is_err() {
+                if mem.read_slice(seg_gpa, &mut seg).is_err() {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
                 let sector = u64::from_le_bytes(seg[0..8].try_into().unwrap());
@@ -938,6 +941,10 @@ impl VirtioBlk {
                 if num_sectors > MAX_DISCARD_SECTORS {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
+                total_sectors = match total_sectors.checked_add(num_sectors as u64) {
+                    Some(t) if t <= MAX_DISCARD_SECTORS as u64 => t,
+                    _ => return (VIRTIO_BLK_S_IOERR, 0),
+                };
                 let Some(off) = sector.checked_mul(SECTOR_SIZE) else {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 };
@@ -950,34 +957,37 @@ impl VirtioBlk {
                 if end > self.disk_bytes {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
-                if bytes > 0 {
-                    let res = match &self.backend {
-                        DiskBackend::Raw(file) => punch_hole_range(file, off, bytes),
-                        DiskBackend::Cow(cow) => cow.lock().unwrap().discard_range(off, bytes),
-                        DiskBackend::Cow2(cow2) => cow2
-                            .lock()
-                            .unwrap()
-                            .discard_range(off, bytes)
-                            .map_err(|e| match e {
-                                CowError::Unsupported => DiscardErr::Unsupported,
-                                _ => DiscardErr::Io,
-                            }),
-                        DiskBackend::MemCow(mcow) => mcow
-                            .lock()
-                            .unwrap()
-                            .discard_range(off, bytes)
-                            .map_err(|e| match e {
-                                CowError::Unsupported => DiscardErr::Unsupported,
-                                _ => DiscardErr::Io,
-                            }),
-                    };
-                    match res {
-                        Ok(()) => {}
-                        Err(DiscardErr::Unsupported) => return (VIRTIO_BLK_S_UNSUPP, 0),
-                        Err(DiscardErr::Io) => return (VIRTIO_BLK_S_IOERR, 0),
-                    }
-                }
+                ranges.push((off, bytes));
                 pos += 16;
+            }
+        }
+        for (off, bytes) in ranges {
+            if bytes > 0 {
+                let res = match &self.backend {
+                    DiskBackend::Raw(file) => punch_hole_range(file, off, bytes),
+                    DiskBackend::Cow(cow) => cow.lock().unwrap().discard_range(off, bytes),
+                    DiskBackend::Cow2(cow2) => cow2
+                        .lock()
+                        .unwrap()
+                        .discard_range(off, bytes)
+                        .map_err(|e| match e {
+                            CowError::Unsupported => DiscardErr::Unsupported,
+                            _ => DiscardErr::Io,
+                        }),
+                    DiskBackend::MemCow(mcow) => mcow
+                        .lock()
+                        .unwrap()
+                        .discard_range(off, bytes)
+                        .map_err(|e| match e {
+                            CowError::Unsupported => DiscardErr::Unsupported,
+                            _ => DiscardErr::Io,
+                        }),
+                };
+                match res {
+                    Ok(()) => {}
+                    Err(DiscardErr::Unsupported) => return (VIRTIO_BLK_S_UNSUPP, 0),
+                    Err(DiscardErr::Io) => return (VIRTIO_BLK_S_IOERR, 0),
+                }
             }
         }
         (VIRTIO_BLK_S_OK, 0)
@@ -1428,6 +1438,45 @@ mod tests {
         );
         assert_eq!(blk.execute_chain(&chain_bad, &mem).0, VIRTIO_BLK_S_IOERR);
 
+        // 256 x 1 GiB cumulative discard (> 1 GiB total cap) fails atomically with IOERR.
+        let sparse_path = unique_tmp("blk-discard-256g");
+        {
+            let f = File::create(&sparse_path).unwrap();
+            f.set_len(2u64 << 30).unwrap(); // 2 GiB sparse file
+        }
+        let big_blk = VirtioBlk::open(&sparse_path, false, DiskSyncMode::None, 0).unwrap();
+        let mut segs_256x1g = Vec::with_capacity(256 * 16);
+        for _ in 0..256 {
+            segs_256x1g.extend_from_slice(&0u64.to_le_bytes());
+            segs_256x1g.extend_from_slice(&MAX_DISCARD_SECTORS.to_le_bytes());
+            segs_256x1g.extend_from_slice(&0u32.to_le_bytes());
+        }
+        mem.write_slice(data_gpa, &segs_256x1g).unwrap();
+        let chain_cum = make_chain(
+            &mem,
+            VIRTIO_BLK_T_DISCARD,
+            0,
+            data_gpa,
+            segs_256x1g.len() as u32,
+            false,
+            status_gpa,
+        );
+        assert_eq!(big_blk.execute_chain(&chain_cum, &mem).0, VIRTIO_BLK_S_IOERR);
+
+        // Descriptor GPA overflow (`u64::MAX - 8` + 16) fails cleanly with IOERR.
+        let chain_ovf = make_chain(
+            &mem,
+            VIRTIO_BLK_T_DISCARD,
+            0,
+            u64::MAX - 8,
+            32,
+            false,
+            status_gpa,
+        );
+        assert_eq!(big_blk.execute_chain(&chain_ovf, &mem).0, VIRTIO_BLK_S_IOERR);
+
+        drop(big_blk);
+        let _ = std::fs::remove_file(&sparse_path);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -1312,9 +1312,14 @@ fn send_all_with_fd(sock: &mut UnixStream, data: &[u8], fd: RawFd) -> io::Result
             "SCM_RIGHTS requires at least 1 byte of payload",
         ));
     }
+    #[repr(C)]
+    union CmsgBuf {
+        _align: libc::cmsghdr,
+        raw: [u8; 64],
+    }
     let cmsg_space =
         unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
-    let mut cmsg_buf = [0u64; 8];
+    let mut cmsg_buf = CmsgBuf { raw: [0u8; 64] };
     if cmsg_space > std::mem::size_of_val(&cmsg_buf) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1328,7 +1333,7 @@ fn send_all_with_fd(sock: &mut UnixStream, data: &[u8], fd: RawFd) -> io::Result
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_control = unsafe { cmsg_buf.raw.as_mut_ptr() }.cast::<libc::c_void>();
     msg.msg_controllen = cmsg_space as _;
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -2608,6 +2613,7 @@ struct SlotRuntime {
     state: AtomicU32,
     shutdown_flag: Arc<AtomicBool>,
     desired_reset_gen: Arc<AtomicU64>,
+    reset_wake_pending: AtomicBool,
     inflight_rpcs: AtomicUsize,
     active_clients: AtomicUsize,
     shm: Arc<ShmBacking>,
@@ -3405,6 +3411,7 @@ impl VirtioMetal {
             state: AtomicU32::new(KMTL_SLOT_STATE_ONLINE),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             desired_reset_gen: Arc::new(AtomicU64::new(0)),
+            reset_wake_pending: AtomicBool::new(false),
             inflight_rpcs: AtomicUsize::new(0),
             active_clients: AtomicUsize::new(0),
             shm,
@@ -3926,16 +3933,20 @@ impl VirtioMetal {
 
         // 3. Stream-merge metal-state.kmst v1 with KMST_SEC_SLOTS + worker sections
         // without buffering multi-GiB VRAM sections in memory.
-        let kmst_tmp = PathBuf::from(format!("{}.tmp", kmst_path.display()));
+        let merge_seq = CKPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let kmst_tmp = dir.join(format!(
+            ".{KMST_FILE_NAME}.{}.{merge_seq}.tmp",
+            std::process::id()
+        ));
         let merge_res: Result<(), String> = (|| {
             let mut out_file = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .mode(0o600)
                 .open(&kmst_tmp)
                 .map_err(|e| format!("create '{}': {e}", kmst_tmp.display()))?;
+            temp_guard.push(kmst_tmp.clone());
 
             // Reserve 64-byte header at offset 0; backfilled once section_count is final.
             out_file
@@ -4063,11 +4074,12 @@ impl VirtioMetal {
                     kmst_tmp.display(),
                     kmst_path.display()
                 )
-            })
+            })?;
+            temp_guard.disarm(&kmst_tmp);
+            Ok(())
         })();
 
         if let Err(e) = merge_res {
-            let _ = std::fs::remove_file(&kmst_tmp);
             let _ = std::fs::remove_file(&bar4_path);
             let _ = std::fs::remove_file(&kmst_path);
             return Err(e);
@@ -4130,7 +4142,6 @@ impl VirtioMetal {
 
         let mut kmst_file = open_regular_readonly(&kmst_path)?;
         let parsed = parse_kmst_meta_from_file(&mut kmst_file)?;
-        drop(kmst_file);
 
         let bar4_path = dir.join(KMST_BAR4_FILE_NAME);
         let bar4_file = open_regular_readonly(&bar4_path)?;
@@ -4204,15 +4215,12 @@ impl VirtioMetal {
                     }
                 };
 
-                let mut slot_kmst = match open_regular_readonly(&kmst_path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        rw.terminate();
-                        let mut st = self.state.lock().unwrap();
-                        st.bar4.free(rec.bar4_offset, rec.bar4_size);
-                        return Err(e);
-                    }
-                };
+                if let Err(e) = kmst_file.seek(SeekFrom::Start(0)) {
+                    rw.terminate();
+                    let mut st = self.state.lock().unwrap();
+                    st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                    return Err(format!("seek '{}': {e}", kmst_path.display()));
+                }
 
                 let mut rst_req = [0u8; KMTL_REQ_HDR_LEN];
                 rst_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
@@ -4225,7 +4233,7 @@ impl VirtioMetal {
                     &mut rw.sock,
                     KMTL_FRAME_RESTORE_FD,
                     &rst_req,
-                    slot_kmst.as_raw_fd(),
+                    kmst_file.as_raw_fd(),
                     1024,
                 );
                 let (mut resp_hdr, mut extra) = match fd_res {
@@ -4256,9 +4264,9 @@ impl VirtioMetal {
                         Some(b) => b,
                         None => {
                             let mut buf = vec![0u8; kmst_file_len as usize];
-                            if let Err(e) = slot_kmst
+                            if let Err(e) = kmst_file
                                 .seek(SeekFrom::Start(0))
-                                .and_then(|_| slot_kmst.read_exact(&mut buf))
+                                .and_then(|_| kmst_file.read_exact(&mut buf))
                             {
                                 rw.terminate();
                                 let mut st = self.state.lock().unwrap();
@@ -4369,6 +4377,7 @@ impl VirtioMetal {
                     state: AtomicU32::new(rec.state),
                     shutdown_flag: Arc::new(AtomicBool::new(false)),
                     desired_reset_gen: Arc::new(AtomicU64::new(0)),
+                    reset_wake_pending: AtomicBool::new(false),
                     inflight_rpcs: AtomicUsize::new(0),
                     active_clients: AtomicUsize::new(live_client_count),
                     shm: rw.shm,
@@ -4635,6 +4644,10 @@ impl TempFilesGuard {
     fn push(&mut self, path: PathBuf) {
         self.paths.push(path);
     }
+
+    fn disarm(&mut self, path: &Path) {
+        self.paths.retain(|p| p != path);
+    }
 }
 
 impl Drop for TempFilesGuard {
@@ -4737,7 +4750,7 @@ fn stream_copy_exact(src: &mut File, dst: &mut File, mut remaining: u64) -> Resu
         match src.read(&mut buf[..want]) {
             Ok(0) => return Err("unexpected EOF while streaming KMST section".to_string()),
             Ok(n) => {
-                if buf[..n].iter().all(|&b| b == 0) {
+                if is_slice_all_zero(&buf[..n]) {
                     dst.seek(SeekFrom::Current(n as i64))
                         .map_err(|e| format!("seek sparse KMST hole: {e}"))?;
                     trailing_hole = true;
@@ -4818,6 +4831,12 @@ fn parse_kmst_buffers_from_file(
     count: u32,
     out: &mut Vec<(u32, u32, u64, u64)>,
 ) -> Result<(), String> {
+    if (count as u64)
+        .checked_mul(61)
+        .is_none_or(|m| m > KMST_MAX_META_BYTES)
+    {
+        return Err("KMST buffers metadata count exceeds safety bound".to_string());
+    }
     let sec_end = sec_start
         .checked_add(sec_len)
         .ok_or_else(|| "KMST buffers section end overflow".to_string())?;
@@ -5372,7 +5391,7 @@ fn slot_worker_loop(
                       sock_dead: &mut bool,
                       applied: &mut u64,
                       tracer: &mut Option<MetalTracer>| {
-        let want = slot.desired_reset_gen.load(Ordering::Acquire);
+        let want = slot.desired_reset_gen.load(Ordering::SeqCst);
         if want > *applied {
             *applied = want;
             if let Some(ref mut t) = tracer {
@@ -5393,6 +5412,7 @@ fn slot_worker_loop(
         if slot.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
+        slot.reset_wake_pending.store(false, Ordering::SeqCst);
         sync_reset(&mut sock, &mut sock_dead, &mut applied_reset_gen, &mut tracer);
         match job {
             SlotJob::WakeReset => {}
@@ -5441,6 +5461,14 @@ fn slot_worker_loop(
                             ))
                         } else if is_legacy_fd_frame_unsupported(status, &extra) {
                             // Legacy worker fallback (KMTL_FRAME_CHECKPOINT = 3).
+                            if drain_timeout_ms > 0 {
+                                let legacy_t = Some(
+                                    Duration::from_millis(drain_timeout_ms)
+                                        .saturating_add(Duration::from_secs(5)),
+                                );
+                                let _ = sock.set_read_timeout(legacy_t);
+                                let _ = sock.set_write_timeout(legacy_t);
+                            }
                             match exchange_blob_frame(
                                 &mut sock,
                                 KMTL_FRAME_CHECKPOINT,
@@ -5490,15 +5518,9 @@ fn slot_worker_loop(
                     }
                     Err(e) => {
                         sock_dead = true;
-                        if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
-                            Err(format!(
-                                "EBUSY: GPU slot {slot_id} checkpoint drain timed out: {e}"
-                            ))
-                        } else {
-                            Err(format!(
-                                "GPU slot {slot_id} checkpoint RPC I/O error: {e}"
-                            ))
-                        }
+                        Err(format!(
+                            "GPU slot {slot_id} checkpoint RPC I/O error: {e}"
+                        ))
                     }
                 };
                 let _ = sock.set_read_timeout(None);
@@ -5852,7 +5874,13 @@ impl VirtioDevice for VirtioMetalAdapter {
             }
 
             let payload_len = total_read - KMTL_REQ_HDR_LEN;
-            let reserved = payload_len.max(1);
+            let reserved = payload_len
+                .saturating_add(
+                    out_segs
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(u64, u32)>() * 2),
+                )
+                .saturating_add(KMTL_REQ_HDR_LEN + 256);
             let mut budget_ok = false;
             loop {
                 let cur = self.0.inflight_bytes.load(Ordering::Acquire);
@@ -6144,6 +6172,32 @@ impl VirtioDevice for VirtioMetalAdapter {
                 }
             };
 
+            // Enforce genuine VirtIO ring invariant: a compliant guest cannot have more
+            // than QUEUE_MAX_SIZE uncompleted chains in flight on a 1024-entry ring.
+            let mut slot_ok = false;
+            loop {
+                let cur = slot.inflight_rpcs.load(Ordering::Acquire);
+                if cur >= QUEUE_MAX_SIZE as usize {
+                    break;
+                }
+                if slot
+                    .inflight_rpcs
+                    .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    slot_ok = true;
+                    break;
+                }
+            }
+            if !slot_ok {
+                let err_resp = make_error_resp(KMTL_ERR_NOMEM);
+                let written = scatter_write(mem, &out_segs, &err_resp);
+                if queue.push_used(mem, chain.head_index, written) {
+                    raise_irq = true;
+                }
+                continue;
+            }
+
             let pending = Arc::new(PendingCompletion {
                 head_index: chain.head_index,
                 expected_gen,
@@ -6151,7 +6205,6 @@ impl VirtioDevice for VirtioMetalAdapter {
                 completed: AtomicBool::new(false),
             });
             slot.add_pending(Arc::clone(&pending));
-            slot.inflight_rpcs.fetch_add(1, Ordering::AcqRel);
 
             let send_status = match slot.tx.lock().unwrap().as_ref() {
                 Some(tx) => match tx.send(SlotJob::Rpc {
@@ -6194,9 +6247,15 @@ impl VirtioDevice for VirtioMetalAdapter {
             slot.active_clients.store(0, Ordering::Release);
             slot.tracked_buffers.lock().unwrap().clear();
             slot.tracked_comp_pages.lock().unwrap().clear();
-            slot.desired_reset_gen.fetch_add(1, Ordering::AcqRel);
-            if let Some(tx) = slot.tx.lock().unwrap().as_ref() {
-                let _ = tx.send(SlotJob::WakeReset);
+            slot.desired_reset_gen.fetch_add(1, Ordering::SeqCst);
+            if !slot.reset_wake_pending.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = slot.tx.lock().unwrap().as_ref() {
+                    if tx.send(SlotJob::WakeReset).is_err() {
+                        slot.reset_wake_pending.store(false, Ordering::Release);
+                    }
+                } else {
+                    slot.reset_wake_pending.store(false, Ordering::Release);
+                }
             }
         }
     }
@@ -9147,5 +9206,151 @@ mod tests {
         metal.shutdown();
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn queue_max_size_inflight_cap_and_reset_wake_coalescing() {
+        let policy = MetalPolicy {
+            min_lease_floor: Duration::ZERO,
+            prewarm_pool_cap: 0,
+            ..Default::default()
+        };
+        let metal = VirtioMetal::new_dormant(64u64 << 20, policy, None, None, None).unwrap();
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut b = MockWorkerBehavior::fast("CapResetGPU", 0xAB1);
+        b.commit_gate = Some(Arc::clone(&gate));
+        b.commit_entered = Some(Arc::clone(&entered));
+        let reset_count = Arc::clone(&b.reset_count);
+        let (sock, w) = spawn_mock_worker(b);
+
+        let s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "cap".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 5, 0, 0, s0.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_r[0..4].try_into().unwrap()), 0);
+
+        // 1. Simulate slot at QUEUE_MAX_SIZE (1024) inflight RPCs -> next RPC rejected with NOMEM.
+        let slot_arc = {
+            let st = metal.state.lock().unwrap();
+            Arc::clone(st.slots.get(&0).unwrap())
+        };
+        slot_arc
+            .inflight_rpcs
+            .store(QUEUE_MAX_SIZE as usize, Ordering::Release);
+        let (nomem_r, _) = harness.rpc(KMTL_OP_CREATE_BUFFER, 5, 0, 4096, 0, &[], 0);
+        assert_eq!(
+            i32::from_le_bytes(nomem_r[0..4].try_into().unwrap()),
+            KMTL_ERR_NOMEM
+        );
+        assert_eq!(
+            slot_arc.inflight_rpcs.load(Ordering::Acquire),
+            QUEUE_MAX_SIZE as usize
+        );
+        assert_eq!(metal.inflight_bytes.load(Ordering::Acquire), 0);
+
+        // Restoring inflight_rpcs allows subsequent RPCs cleanly.
+        slot_arc.inflight_rpcs.store(0, Ordering::Release);
+        let (ok_r, _) = harness.rpc(KMTL_OP_CREATE_BUFFER, 5, 0, 4096, 0, &[], 0);
+        assert_eq!(i32::from_le_bytes(ok_r[0..4].try_into().unwrap()), 0);
+
+        // 2. Block worker inside COMMIT_COMMAND_BUFFER, fire 100 rapid resets -> WakeReset coalesces.
+        let (cb_head, _) = harness.submit_async(KMTL_OP_COMMIT_COMMAND_BUFFER, 5, 1, 0, 0, &[], 0);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        let adapter = VirtioMetalAdapter(Arc::clone(&metal));
+        for _ in 0..100 {
+            adapter.reset();
+        }
+        assert!(slot_arc.reset_wake_pending.load(Ordering::Acquire));
+
+        // Release worker gate; all 100 resets coalesce into 1 KMTL_FRAME_VMM_RESET.
+        {
+            let mut g = gate.0.lock().unwrap();
+            *g = true;
+            gate.1.notify_all();
+        }
+        let (done_head, _) = harness.wait_completion(Duration::from_secs(2)).unwrap();
+        assert_eq!(done_head, cb_head);
+        metal.quiesce_for_snapshot().unwrap();
+        assert_eq!(reset_count.load(Ordering::Acquire), 1);
+        assert!(!slot_arc.reset_wake_pending.load(Ordering::Acquire));
+
+        // A fresh reset after draining still wakes the worker and increments reset_count to 2.
+        adapter.reset();
+        metal.quiesce_for_snapshot().unwrap();
+        assert_eq!(reset_count.load(Ordering::Acquire), 2);
+
+        metal.shutdown();
+        w.join().unwrap();
+    }
+
+    #[test]
+    fn crafted_sparse_kmst_buffers_huge_count_rejected_without_oom() {
+        static SPARSE_BAD_SEQ: AtomicU64 = AtomicU64::new(1);
+        let path = std::env::temp_dir().join(format!(
+            "kido-kmst-huge-cnt-{}-{}.kmst",
+            std::process::id(),
+            SPARSE_BAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // 2_000_000 records * 61 B = 122 MB > 64 MiB KMST_MAX_META_BYTES, backed by a sparse hole.
+        let fake_count: u32 = 2_000_000;
+        let fake_sec_len: u64 = (fake_count as u64) * 61;
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let hdr = KmstHeader {
+                flags: 0,
+                host_page_size: 16384,
+                shm_limit_bytes: 64 << 20,
+                next_handle: 1,
+                next_session_tok: 0,
+                topology_epoch: 1,
+                hotplug_next_gen: 1,
+                hotplug_max_slots: u32::MAX,
+                section_count: 1,
+            };
+            f.write_all(&hdr.encode()).unwrap();
+            write_kmst_section_hdr(&mut f, KMST_SEC_BUFFERS, fake_count, fake_sec_len).unwrap();
+            f.set_len(KMST_HDR_LEN as u64 + KMST_SEC_HDR_LEN as u64 + fake_sec_len)
+                .unwrap();
+        }
+
+        let start = Instant::now();
+        let mut ro = open_regular_readonly(&path).unwrap();
+        let err = parse_kmst_meta_from_file(&mut ro)
+            .err()
+            .expect("expected huge buffer metadata count to be rejected");
+        assert!(
+            err.contains("safety bound"),
+            "unexpected error for huge KMST_SEC_BUFFERS count: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "rejection should happen before looping over 2M records"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

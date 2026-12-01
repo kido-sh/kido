@@ -210,23 +210,80 @@ impl Poller {
     }
 
     pub fn register(&mut self, fd: RawFd, token: u64, interest: u32) -> io::Result<()> {
+        let prev = self.entries.get(&fd).copied();
         #[cfg(target_os = "linux")]
-        if interest != 0 {
-            let mut ev = libc::epoll_event {
-                events: Self::to_epoll_events(interest),
-                u64: token,
-            };
-            let rc = unsafe {
-                libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev)
-            };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
+        {
+            let cur = prev.map_or(0, |(_, i)| i);
+            if cur == 0 && interest != 0 {
+                let mut ev = libc::epoll_event {
+                    events: Self::to_epoll_events(interest),
+                    u64: token,
+                };
+                let rc = unsafe {
+                    libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev)
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if cur != 0 && interest == 0 {
+                let rc = unsafe {
+                    libc::epoll_ctl(
+                        self.epfd.as_raw_fd(),
+                        libc::EPOLL_CTL_DEL,
+                        fd,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(err);
+                    }
+                }
+            } else if cur != 0 && interest != 0 {
+                let mut ev = libc::epoll_event {
+                    events: Self::to_epoll_events(interest),
+                    u64: token,
+                };
+                let rc = unsafe {
+                    libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev)
+                };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENOENT) {
+                        let add_rc = unsafe {
+                            libc::epoll_ctl(
+                                self.epfd.as_raw_fd(),
+                                libc::EPOLL_CTL_ADD,
+                                fd,
+                                &mut ev,
+                            )
+                        };
+                        if add_rc != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
         }
         #[cfg(target_os = "macos")]
-        if interest != 0 {
-            self.kq_update(fd, token, 0, interest, false)?;
+        {
+            let (old_token, old_interest) = prev.unwrap_or((token, 0));
+            if old_interest != 0 || interest != 0 {
+                if let Err((err, surviving)) =
+                    self.kq_update(fd, token, old_token, old_interest, interest)
+                {
+                    if prev.is_some() || surviving != 0 {
+                        self.entries.insert(fd, (old_token, surviving));
+                    }
+                    return Err(err);
+                }
+            }
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = prev;
         self.entries.insert(fd, (token, interest));
         Ok(())
     }
@@ -281,14 +338,17 @@ impl Poller {
         }
         #[cfg(target_os = "macos")]
         {
-            self.kq_update(fd, token, cur, interest, old_token != token)?;
+            if let Err((err, surviving)) = self.kq_update(fd, token, old_token, cur, interest) {
+                self.entries.insert(fd, (old_token, surviving));
+                return Err(err);
+            }
         }
         self.entries.insert(fd, (token, interest));
         Ok(())
     }
 
     pub fn deregister(&mut self, fd: RawFd) {
-        if let Some((_, cur)) = self.entries.remove(&fd) {
+        if let Some((old_token, cur)) = self.entries.remove(&fd) {
             #[cfg(target_os = "linux")]
             if cur != 0 {
                 unsafe {
@@ -302,10 +362,12 @@ impl Poller {
             }
             #[cfg(target_os = "macos")]
             if cur != 0 {
-                let _ = self.kq_update(fd, 0, cur, 0, false);
+                let _ = self.kq_update(fd, old_token, old_token, cur, 0);
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let _ = cur;
+            let _ = (old_token, cur);
+            #[cfg(target_os = "linux")]
+            let _ = old_token;
         }
     }
 
@@ -467,13 +529,15 @@ impl Poller {
         &self,
         fd: RawFd,
         token: u64,
+        old_token: u64,
         old_interest: u32,
         new_interest: u32,
-        token_changed: bool,
-    ) -> io::Result<()> {
+    ) -> Result<(), (io::Error, u32)> {
         let mut changes: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
         let mut is_delete = [false; 2];
+        let mut filter_bit = [0u32; 2];
         let mut n = 0usize;
+        let token_changed = old_token != token;
 
         let had_read = (old_interest & EV_READ) != 0;
         let want_read = (new_interest & EV_READ) != 0;
@@ -486,6 +550,7 @@ impl Poller {
                 data: 0,
                 udata: token as usize as *mut libc::c_void,
             };
+            filter_bit[n] = EV_READ;
             n += 1;
         } else if !want_read && had_read {
             changes[n] = libc::kevent {
@@ -497,6 +562,7 @@ impl Poller {
                 udata: std::ptr::null_mut(),
             };
             is_delete[n] = true;
+            filter_bit[n] = EV_READ;
             n += 1;
         }
 
@@ -511,6 +577,7 @@ impl Poller {
                 data: 0,
                 udata: token as usize as *mut libc::c_void,
             };
+            filter_bit[n] = EV_WRITE;
             n += 1;
         } else if !want_write && had_write {
             changes[n] = libc::kevent {
@@ -522,6 +589,7 @@ impl Poller {
                 udata: std::ptr::null_mut(),
             };
             is_delete[n] = true;
+            filter_bit[n] = EV_WRITE;
             n += 1;
         }
 
@@ -530,59 +598,115 @@ impl Poller {
         }
 
         let mut receipts: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::kevent(
-                self.kqfd.as_raw_fd(),
-                changes.as_ptr(),
-                n as libc::c_int,
-                receipts.as_mut_ptr(),
-                n as libc::c_int,
-                std::ptr::null(),
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                return Ok(());
+        let rc = loop {
+            let r = unsafe {
+                libc::kevent(
+                    self.kqfd.as_raw_fd(),
+                    changes.as_ptr(),
+                    n as libc::c_int,
+                    receipts.as_mut_ptr(),
+                    n as libc::c_int,
+                    std::ptr::null(),
+                )
+            };
+            if r < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err((err, old_interest));
             }
-            return Err(err);
+            break r as usize;
+        };
+        if rc != n {
+            return Err((
+                io::Error::other(format!(
+                    "kevent EV_RECEIPT returned {rc} receipts for {n} changes"
+                )),
+                old_interest,
+            ));
         }
 
+        let mut surviving = old_interest;
+        let mut succeeded = [false; 2];
         let mut first_err: Option<io::Error> = None;
-        for i in 0..(rc as usize).min(n) {
+        for i in 0..n {
             let code = receipts[i].data as i32;
-            if code != 0 && !(is_delete[i] && code == libc::ENOENT) {
+            if code == 0 || (is_delete[i] && code == libc::ENOENT) {
+                succeeded[i] = true;
+                if is_delete[i] {
+                    surviving &= !filter_bit[i];
+                } else {
+                    surviving |= filter_bit[i];
+                }
+            } else if first_err.is_none() {
                 first_err = Some(io::Error::from_raw_os_error(code));
-                break;
             }
         }
         if let Some(err) = first_err {
-            // Roll back any newly added filter if a companion filter failed on register.
-            if old_interest == 0 {
-                for i in 0..(rc as usize).min(n) {
-                    if !is_delete[i] && receipts[i].data == 0 {
-                        let rollback = libc::kevent {
-                            ident: changes[i].ident,
-                            filter: changes[i].filter,
-                            flags: libc::EV_DELETE,
-                            fflags: 0,
-                            data: 0,
-                            udata: std::ptr::null_mut(),
-                        };
-                        unsafe {
-                            libc::kevent(
-                                self.kqfd.as_raw_fd(),
-                                &rollback,
-                                1,
-                                std::ptr::null_mut(),
-                                0,
-                                std::ptr::null(),
-                            );
-                        }
+            // Roll back any change that succeeded so kernel and userspace remain synced.
+            for i in 0..n {
+                if !succeeded[i] {
+                    continue;
+                }
+                let bit = filter_bit[i];
+                let was_set = (old_interest & bit) != 0;
+                let rollback = if is_delete[i] && was_set {
+                    libc::kevent {
+                        ident: changes[i].ident,
+                        filter: changes[i].filter,
+                        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
+                        fflags: 0,
+                        data: 0,
+                        udata: old_token as usize as *mut libc::c_void,
+                    }
+                } else if !is_delete[i] && !was_set {
+                    libc::kevent {
+                        ident: changes[i].ident,
+                        filter: changes[i].filter,
+                        flags: libc::EV_DELETE | libc::EV_RECEIPT,
+                        fflags: 0,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    }
+                } else if !is_delete[i] && was_set && token_changed {
+                    libc::kevent {
+                        ident: changes[i].ident,
+                        filter: changes[i].filter,
+                        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
+                        fflags: 0,
+                        data: 0,
+                        udata: old_token as usize as *mut libc::c_void,
+                    }
+                } else {
+                    continue;
+                };
+                let mut rb_rcpt: libc::kevent = unsafe { std::mem::zeroed() };
+                let rb_rc = loop {
+                    let r = unsafe {
+                        libc::kevent(
+                            self.kqfd.as_raw_fd(),
+                            &rollback,
+                            1,
+                            &mut rb_rcpt,
+                            1,
+                            std::ptr::null(),
+                        )
+                    };
+                    if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break r;
+                };
+                if rb_rc == 1 && rb_rcpt.data == 0 {
+                    if was_set {
+                        surviving |= bit;
+                    } else {
+                        surviving &= !bit;
                     }
                 }
             }
-            return Err(err);
+            return Err((err, surviving));
         }
         Ok(())
     }
@@ -679,5 +803,59 @@ mod tests {
         for (s1, _) in &pairs {
             poller.deregister(s1.as_raw_fd());
         }
+    }
+
+    #[test]
+    fn poller_reregister_and_modify_transitions_stay_in_sync() {
+        let mut poller = Poller::new().unwrap();
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        b.write_all(b"z").unwrap();
+
+        // Register READ|WRITE, then re-register same FD with READ only & new token.
+        // Old EVFILT_WRITE knote must be removed rather than leaked!
+        poller
+            .register(a.as_raw_fd(), 10, EV_READ | EV_WRITE)
+            .unwrap();
+        let mut evs = Vec::new();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 10);
+        assert!(evs[0].writable);
+
+        poller.register(a.as_raw_fd(), 20, EV_READ).unwrap();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 20);
+        assert!(!evs[0].writable, "stale EVFILT_WRITE knote leaked across re-register");
+
+        // Transition READ -> WRITE (simultaneous delete READ + add WRITE) with token change.
+        poller.modify(a.as_raw_fd(), 30, EV_WRITE).unwrap();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 30);
+        assert!(evs[0].writable);
+
+        // Transition WRITE -> READ (simultaneous add READ + delete WRITE).
+        poller.modify(a.as_raw_fd(), 40, EV_READ).unwrap();
+        poller.wait(&mut evs, 50).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].token, 40);
+        assert!(!evs[0].writable);
+
+        // Re-register with interest 0 silences all filters cleanly.
+        poller.register(a.as_raw_fd(), 50, 0).unwrap();
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
+
+        // Closing FD and failing modify(EV_READ -> EV_WRITE) must leave state clean.
+        poller.register(a.as_raw_fd(), 60, EV_READ).unwrap();
+        let closed_fd = a.as_raw_fd();
+        drop(a);
+        assert!(poller.modify(closed_fd, 61, EV_WRITE).is_err());
+        poller.deregister(closed_fd);
+        poller.wait(&mut evs, 0).unwrap();
+        assert!(evs.is_empty());
     }
 }
