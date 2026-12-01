@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1335,5 +1336,159 @@ func TestUncappedSnapshotMetaAndSlotPoolScaling(t *testing.T) {
 	}
 	if got := ProbeDefaultSlotMaxRAMMiB(); got < DefaultSlotMaxRAMMiB {
 		t.Errorf("ProbeDefaultSlotMaxRAMMiB() = %d, want >= %d", got, DefaultSlotMaxRAMMiB)
+	}
+}
+
+func TestSlotPoolAutoMaxRAMObservationDemandGrowthAndO1LRU(t *testing.T) {
+	// Auto (MaxRAMMiB=0) omits --max-ram-mib so kido-vmm probes exact host IPA/phys_bits.
+	autoArgs := slotWaitVMMArgs(2, SlotPoolConfig{Isolation: IsolationStandard, MaxRAMMiB: 0})
+	if slices.Contains(autoArgs, "--max-ram-mib") {
+		t.Fatalf("slotWaitVMMArgs(MaxRAMMiB=0) should omit --max-ram-mib: %v", autoArgs)
+	}
+	fixedArgs := slotWaitVMMArgs(2, SlotPoolConfig{Isolation: IsolationStandard, MaxRAMMiB: 4096})
+	idx := slices.Index(fixedArgs, "--max-ram-mib")
+	if idx < 0 || idx+1 >= len(fixedArgs) || fixedArgs[idx+1] != "4096" {
+		t.Fatalf("slotWaitVMMArgs(MaxRAMMiB=4096) missing --max-ram-mib 4096: %v", fixedArgs)
+	}
+
+	// Reject negative --max-ram-mib and --max-cached-snapshots cleanly.
+	if _, err := NewSlotPoolDaemon(SlotPoolConfig{Home: t.TempDir(), MaxRAMMiB: -1}); err == nil {
+		t.Fatal("expected NewSlotPoolDaemon to reject negative MaxRAMMiB")
+	}
+	if _, err := NewSlotPoolDaemon(SlotPoolConfig{Home: t.TempDir(), MaxCachedSnapshots: -1}); err == nil {
+		t.Fatal("expected NewSlotPoolDaemon to reject negative MaxCachedSnapshots")
+	}
+
+	// Verify auto mode records observedAutoMaxRAM from SLOT_READY and grows on demand when a larger snapshot arrives.
+	snapSmall := createTestSnapDir(t, 128<<20, 2, nil)
+	snapLarge := createTestSnapDir(t, 512<<20, 2, nil)
+	workDir := t.TempDir()
+
+	var spawnMu sync.Mutex
+	var seenSpawnMaxRAM []int
+	mockAutoSpawner := func(ctx context.Context, cfg SlotPoolConfig, cpus int) (*WarmSlot, error) {
+		spawnMu.Lock()
+		seenSpawnMaxRAM = append(seenSpawnMaxRAM, cfg.MaxRAMMiB)
+		spawnMu.Unlock()
+
+		pFD, cFD, err := socketpairUnix()
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer unix.Close(cFD)
+			buf := make([]byte, 4096)
+			oob := make([]byte, unix.CmsgSpace(4*3))
+			_, oobn, _, _, rerr := unix.Recvmsg(cFD, buf, oob, 0)
+			if rerr != nil {
+				return
+			}
+			msgs, _ := unix.ParseSocketControlMessage(oob[:oobn])
+			for _, m := range msgs {
+				fds, _ := unix.ParseUnixRights(&m)
+				for _, fd := range fds {
+					_ = unix.Close(fd)
+				}
+			}
+			_, _ = unix.Write(cFD, []byte("CLAIMED ok\n"))
+		}()
+
+		reported := cfg.MaxRAMMiB
+		if reported == 0 {
+			reported = 256 // simulate host kido-vmm probing 256 MiB auto ceiling
+		}
+		gic := "v3"
+		if goruntime.GOARCH == GuestArchAMD64 {
+			gic = "apic"
+		}
+		return &WarmSlot{
+			PID:       88001,
+			CPUs:      cpus,
+			GIC:       gic,
+			MaxRAMMiB: reported,
+			CtrlFD:    pFD,
+		}, nil
+	}
+
+	d, err := NewSlotPoolDaemon(SlotPoolConfig{
+		Home:       t.TempDir(),
+		SocketPath: filepath.Join(t.TempDir(), "auto-d.sock"),
+		PoolSize:   1,
+		Shapes:     []int{2},
+		MaxRAMMiB:  0,
+		Isolation:  IsolationStandard,
+		Spawner:    mockAutoSpawner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.cache.Close()
+
+	if d.cfg.MaxRAMMiB != 0 {
+		t.Fatalf("d.cfg.MaxRAMMiB = %d, want 0 (auto)", d.cfg.MaxRAMMiB)
+	}
+	if st := d.status(); st.MaxRAMMiB != ProbeDefaultSlotMaxRAMMiB() {
+		t.Fatalf("initial status().MaxRAMMiB = %d, want fallback %d", st.MaxRAMMiB, ProbeDefaultSlotMaxRAMMiB())
+	}
+
+	// Claim 128 MiB snapshot with no pre-warmed slot: spawns with MaxRAMMiB=0, observes reported 256 MiB.
+	resp1 := d.handleClaim(context.Background(), SlotClaimRPC{
+		Op:      "claim",
+		SnapDir: snapSmall,
+		WorkDir: workDir,
+		CPUs:    2,
+	})
+	if !resp1.OK {
+		t.Fatalf("small auto claim failed: %+v", resp1)
+	}
+	if st := d.status(); st.MaxRAMMiB != 256 {
+		t.Fatalf("post-observation status().MaxRAMMiB = %d, want 256", st.MaxRAMMiB)
+	}
+
+	// Claim 512 MiB snapshot (> observed 256 MiB): must grow spawnCfg.MaxRAMMiB to 512 on demand.
+	resp2 := d.handleClaim(context.Background(), SlotClaimRPC{
+		Op:      "claim",
+		SnapDir: snapLarge,
+		WorkDir: workDir,
+		CPUs:    2,
+	})
+	if !resp2.OK {
+		t.Fatalf("large on-demand claim failed: %+v", resp2)
+	}
+	spawnMu.Lock()
+	gotSpawns := slices.Clone(seenSpawnMaxRAM)
+	spawnMu.Unlock()
+	if !slices.Equal(gotSpawns, []int{0, 512}) {
+		t.Fatalf("spawned MaxRAMMiB sequence = %v, want [0 512]", gotSpawns)
+	}
+
+	// Verify O(1) container/list LRU eviction touches and evicts the least-recently-used entry.
+	lruCache := NewSnapshotPoolCache(2)
+	defer lruCache.Close()
+	snapA := createTestSnapDir(t, 64<<20, 2, nil)
+	snapB := createTestSnapDir(t, 64<<20, 2, nil)
+	snapC := createTestSnapDir(t, 64<<20, 2, nil)
+	if _, hit, err := lruCache.GetOrLoad(snapA); err != nil || hit {
+		t.Fatalf("GetOrLoad(A) = (hit=%v, err=%v), want miss", hit, err)
+	}
+	if _, hit, err := lruCache.GetOrLoad(snapB); err != nil || hit {
+		t.Fatalf("GetOrLoad(B) = (hit=%v, err=%v), want miss", hit, err)
+	}
+	// Touch A so B becomes least recently used.
+	if _, hit, err := lruCache.GetOrLoad(snapA); err != nil || !hit {
+		t.Fatalf("GetOrLoad(A touch) = (hit=%v, err=%v), want hit", hit, err)
+	}
+	// Insert C: must evict B, keeping A and C.
+	if _, hit, err := lruCache.GetOrLoad(snapC); err != nil || hit {
+		t.Fatalf("GetOrLoad(C) = (hit=%v, err=%v), want miss", hit, err)
+	}
+	if _, hit, err := lruCache.GetOrLoad(snapA); err != nil || !hit {
+		t.Fatalf("GetOrLoad(A after C) = (hit=%v, err=%v), want hit (B should be evicted)", hit, err)
+	}
+	if _, hit, err := lruCache.GetOrLoad(snapB); err != nil || hit {
+		t.Fatalf("GetOrLoad(B after eviction) = (hit=%v, err=%v), want miss", hit, err)
+	}
+	if cnt, hits, misses := lruCache.Stats(); cnt != 2 || hits != 2 || misses != 4 {
+		t.Fatalf("lruCache.Stats() = (cnt=%d, hits=%d, misses=%d), want (2, 2, 4)", cnt, hits, misses)
 	}
 }

@@ -156,7 +156,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuMaxMetal := fs.String("gpu-max-metal", "", "maximum Metal API level cap: 2, 3, or 4 (requires --gpu)")
 	gpuMinFamily := fs.String("gpu-min-family", "", "minimum GPU family: apple1..apple10, common1..common3, mac2 (requires --gpu)")
 	gpuMaxFamily := fs.String("gpu-max-family", "", "maximum GPU family cap: apple1..apple10, common1..common3, mac2 (requires --gpu)")
-	gpuDrainTimeout := fs.String("gpu-drain-timeout", "", "GPU hot-unplug drain timeout in ms or duration (default 30000, 0 = unlimited, requires --gpu)")
+	gpuDrainTimeout := fs.String("gpu-drain-timeout", "", "GPU snapshot/fork quiesce drain timeout in ms or duration (default 30000, 0 = unlimited, requires --gpu)")
 	display := fs.Bool("display", false, "open a live native macOS Metal display window (requires --gpu)")
 	displaySize := fs.String("display-size", "", "initial display window size as WxH, e.g. 1280x720 (requires --display)")
 	displayTitle := fs.String("display-title", "", "display window title (requires --display)")

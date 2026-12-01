@@ -3757,7 +3757,10 @@ impl VirtioMetal {
                 .cloned()
                 .collect()
         };
-        let deadline = self.policy.effective_drain_timeout().map(|d| Instant::now() + d);
+        let deadline = self
+            .policy
+            .effective_drain_timeout()
+            .and_then(|d| Instant::now().checked_add(d));
         for slot in slots {
             let tx = slot.tx.lock().unwrap().clone();
             let Some(tx) = tx else {
@@ -5472,7 +5475,13 @@ fn slot_worker_loop(
                 let mut req_hdr = [0u8; KMTL_REQ_HDR_LEN];
                 req_hdr[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
                 req_hdr[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
-                req_hdr[16..24].copy_from_slice(&drain_timeout_ms.to_le_bytes());
+                // Match vk_checkpoint_impl.h: UINT64_MAX overrides worker CLI drain timeout to unlimited.
+                let wire_drain_ms = if drain_timeout_ms == 0 {
+                    u64::MAX
+                } else {
+                    drain_timeout_ms
+                };
+                req_hdr[16..24].copy_from_slice(&wire_drain_ms.to_le_bytes());
                 req_hdr[24..32].copy_from_slice(&(slot_id as u64).to_le_bytes());
                 let arg1 = ((slot_gen as u64) << 32) | if allow_graphics { 2u64 } else { 0u64 };
                 req_hdr[32..40].copy_from_slice(&arg1.to_le_bytes());
@@ -9237,11 +9246,24 @@ mod tests {
         // Retry checkpoint on the SAME slot succeeds (proving socket stayed healthy after EBUSY).
         assert!(metal.checkpoint_to_dir(&tmp_dir).unwrap());
         assert!(tmp_dir.join(KMST_FILE_NAME).exists());
-        assert_eq!(*seen_drain_ms.lock().unwrap(), vec![0, 0]);
+        // Unlimited drain timeout sends u64::MAX on KMTL_FRAME_CHECKPOINT_FD (matching vk_checkpoint_impl.h).
+        assert_eq!(*seen_drain_ms.lock().unwrap(), vec![u64::MAX, u64::MAX]);
 
         metal.shutdown();
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Verify quiesce_for_snapshot handles huge Duration without Instant::now() + d overflow panic.
+        let policy_huge = MetalPolicy {
+            min_lease_floor: Duration::ZERO,
+            prewarm_pool_cap: 0,
+            gpu_drain_timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let metal_huge =
+            VirtioMetal::new_dormant(64 << 20, policy_huge, None, None, None).unwrap();
+        assert!(metal_huge.quiesce_for_snapshot().is_ok());
+        metal_huge.shutdown();
     }
 
     #[test]

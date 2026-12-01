@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -173,14 +172,7 @@ func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*Warm
 	}
 	childFile := os.NewFile(uintptr(childFD), "slot-ctrl")
 
-	args := []string{
-		"--slot-wait", "3",
-		"--cpus", strconv.Itoa(cpus),
-		"--isolation", cfg.Isolation,
-	}
-	if cfg.MaxRAMMiB > 0 {
-		args = append(args, "--max-ram-mib", strconv.Itoa(cfg.MaxRAMMiB))
-	}
+	args := slotWaitVMMArgs(cpus, cfg)
 	cmd := exec.Command(vmm, args...)
 	cmd.ExtraFiles = []*os.File{childFile}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

@@ -228,6 +228,9 @@ func TestForkManyAndRollbackValidation(t *testing.T) {
 	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{MaxForkCount: -1}); err == nil {
 		t.Fatal("expected error for negative MaxForkCount quota")
 	}
+	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{Workers: -1}); err == nil {
+		t.Fatal("expected error for negative Workers")
+	}
 	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{
 		ForkOptions: ForkOptions{Name: "fixed"},
 	}); err == nil {

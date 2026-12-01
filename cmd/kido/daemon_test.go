@@ -84,3 +84,15 @@ func TestForkRejectsInvalidPhase2Flags(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonStartRejectsNegativeLimits(t *testing.T) {
+	t.Setenv("KIDO_HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"--max-ram-mib", "-1"},
+		{"--max-cached-snapshots", "-1"},
+	} {
+		if code := ctrDaemonStart(context.Background(), args); code == 0 {
+			t.Errorf("ctrDaemonStart(%v) unexpectedly succeeded", args)
+		}
+	}
+}

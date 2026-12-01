@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -461,13 +462,19 @@ func isEphemeralSnapDir(clean string) bool {
 	return strings.HasPrefix(filepath.Base(clean), ".ephem-")
 }
 
+type snapCacheEntry struct {
+	key  string
+	snap *CachedSnapshot
+	elem *list.Element
+}
+
 // SnapshotPoolCache validates snapshot metadata once per unique snapshot directory and caches
-// immutable descriptors with bounded LRU eviction.
+// immutable descriptors with bounded O(1) LRU eviction.
 type SnapshotPoolCache struct {
 	mu      sync.Mutex
 	max     int
-	entries map[string]*CachedSnapshot
-	order   []string
+	entries map[string]*snapCacheEntry
+	lru     *list.List
 	hits    uint64
 	misses  uint64
 }
@@ -483,7 +490,8 @@ func NewSnapshotPoolCache(maxEntries int) *SnapshotPoolCache {
 	}
 	return &SnapshotPoolCache{
 		max:     maxEntries,
-		entries: make(map[string]*CachedSnapshot, min(maxEntries, 64)),
+		entries: make(map[string]*snapCacheEntry, min(maxEntries, 64)),
+		lru:     list.New(),
 	}
 }
 
@@ -497,10 +505,10 @@ func (c *SnapshotPoolCache) Close() {
 	c.mu.Lock()
 	toClose := make([]*CachedSnapshot, 0, len(c.entries))
 	for _, e := range c.entries {
-		toClose = append(toClose, e)
+		toClose = append(toClose, e.snap)
 	}
-	c.entries = make(map[string]*CachedSnapshot)
-	c.order = nil
+	c.entries = make(map[string]*snapCacheEntry)
+	c.lru.Init()
 	c.mu.Unlock()
 	for _, e := range toClose {
 		e.closeFD()
@@ -516,30 +524,31 @@ func (c *SnapshotPoolCache) Stats() (int, uint64, uint64) {
 
 func (c *SnapshotPoolCache) insertOrReuseLocked(clean string, loaded *CachedSnapshot) (chosen *CachedSnapshot, toClose []*CachedSnapshot, reused bool) {
 	if existing, ok := c.entries[clean]; ok {
-		if existing.DirDev == loaded.DirDev &&
-			existing.DirIno == loaded.DirIno &&
-			existing.StateIno == loaded.StateIno &&
-			existing.StateSize == loaded.StateSize &&
-			existing.StateMtime == loaded.StateMtime {
+		s := existing.snap
+		if s.DirDev == loaded.DirDev &&
+			s.DirIno == loaded.DirIno &&
+			s.StateIno == loaded.StateIno &&
+			s.StateSize == loaded.StateSize &&
+			s.StateMtime == loaded.StateMtime {
 			c.hits++
-			c.touchLocked(clean)
-			return existing, []*CachedSnapshot{loaded}, true
+			c.lru.MoveToBack(existing.elem)
+			return s, []*CachedSnapshot{loaded}, true
 		}
-		toClose = append(toClose, existing)
+		toClose = append(toClose, s)
+		c.lru.Remove(existing.elem)
 		delete(c.entries, clean)
-		c.removeOrderLocked(clean)
 	}
 	c.misses++
-	for len(c.entries) >= c.max && len(c.order) > 0 {
-		victim := c.order[0]
-		c.order = c.order[1:]
-		if v, ok := c.entries[victim]; ok {
-			toClose = append(toClose, v)
-			delete(c.entries, victim)
-		}
+	for len(c.entries) >= c.max && c.lru.Len() > 0 {
+		front := c.lru.Front()
+		victim := front.Value.(*snapCacheEntry)
+		c.lru.Remove(front)
+		delete(c.entries, victim.key)
+		toClose = append(toClose, victim.snap)
 	}
-	c.entries[clean] = loaded
-	c.order = append(c.order, clean)
+	entry := &snapCacheEntry{key: clean, snap: loaded}
+	entry.elem = c.lru.PushBack(entry)
+	c.entries[clean] = entry
 	return loaded, toClose, false
 }
 
@@ -584,19 +593,20 @@ func (c *SnapshotPoolCache) OpenClaimFDs(snapDir string) (meta *CachedSnapshot, 
 	}
 
 	c.mu.Lock()
-	if existing, ok := c.entries[clean]; ok && existing.sameIdentity(dirSt, stateSt) {
+	if existing, ok := c.entries[clean]; ok && existing.snap.sameIdentity(dirSt, stateSt) {
 		_ = unix.Close(dirFD)
 		c.hits++
-		c.touchLocked(clean)
+		c.lru.MoveToBack(existing.elem)
+		s := existing.snap
 		// Acquire entry RLock before releasing cache mutex (strict lock order: c.mu -> entry.fdMu).
-		existing.fdMu.RLock()
+		s.fdMu.RLock()
 		c.mu.Unlock()
-		ramFD, stateFD, hotsetFD, err = existing.openClaimFDsRLocked()
-		existing.fdMu.RUnlock()
+		ramFD, stateFD, hotsetFD, err = s.openClaimFDsRLocked()
+		s.fdMu.RUnlock()
 		if err != nil {
 			return nil, -1, -1, -1, err
 		}
-		return existing, ramFD, stateFD, hotsetFD, nil
+		return s, ramFD, stateFD, hotsetFD, nil
 	}
 	c.mu.Unlock()
 
@@ -657,12 +667,13 @@ func (c *SnapshotPoolCache) GetOrLoad(snapDir string) (*CachedSnapshot, bool, er
 	}
 
 	c.mu.Lock()
-	if existing, ok := c.entries[clean]; ok && existing.sameIdentity(dirSt, stateSt) {
+	if existing, ok := c.entries[clean]; ok && existing.snap.sameIdentity(dirSt, stateSt) {
 		_ = unix.Close(dirFD)
 		c.hits++
-		c.touchLocked(clean)
+		c.lru.MoveToBack(existing.elem)
+		s := existing.snap
 		c.mu.Unlock()
-		return existing, true, nil
+		return s, true, nil
 	}
 	c.mu.Unlock()
 
@@ -679,20 +690,6 @@ func (c *SnapshotPoolCache) GetOrLoad(snapDir string) (*CachedSnapshot, bool, er
 		old.closeFD()
 	}
 	return chosen, reused, nil
-}
-
-func (c *SnapshotPoolCache) touchLocked(key string) {
-	c.removeOrderLocked(key)
-	c.order = append(c.order, key)
-}
-
-func (c *SnapshotPoolCache) removeOrderLocked(key string) {
-	for i, k := range c.order {
-		if k == key {
-			c.order = append(c.order[:i], c.order[i+1:]...)
-			return
-		}
-	}
 }
 
 func loadAndValidateSnapshotDir(clean string, dirFD int, dirSt unix.Stat_t) (*CachedSnapshot, error) {
@@ -1094,6 +1091,18 @@ func parseSlotReadyLine(line string) (cpus int, gic string, ipaBits, pageSize, m
 	return cpus, gic, ipaBits, pageSize, maxRAMMiB, nil
 }
 
+func slotWaitVMMArgs(cpus int, cfg SlotPoolConfig) []string {
+	args := []string{
+		"--slot-wait", "3",
+		"--cpus", strconv.Itoa(cpus),
+		"--isolation", cfg.Isolation,
+	}
+	if cfg.MaxRAMMiB > 0 {
+		args = append(args, "--max-ram-mib", strconv.Itoa(cfg.MaxRAMMiB))
+	}
+	return args
+}
+
 // SlotPoolDaemon manages one-shot pre-warmed empty KVM slots and an immutable snapshot descriptor cache.
 type SlotPoolDaemon struct {
 	cfg       SlotPoolConfig
@@ -1101,12 +1110,13 @@ type SlotPoolDaemon struct {
 	cache     *SnapshotPoolCache
 	startedAt time.Time
 
-	mu      sync.Mutex
-	pools   map[int][]*WarmSlot
-	inFill  map[int]int
-	conns   map[*net.UnixConn]struct{}
-	closing bool
-	ln      *net.UnixListener
+	mu                 sync.Mutex
+	pools              map[int][]*WarmSlot
+	inFill             map[int]int
+	conns              map[*net.UnixConn]struct{}
+	closing            bool
+	ln                 *net.UnixListener
+	observedAutoMaxRAM int
 
 	rtMu sync.Mutex
 	rt   *Runtime
@@ -1125,8 +1135,11 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = DefaultSlotPoolSize
 	}
-	if cfg.MaxRAMMiB <= 0 {
-		cfg.MaxRAMMiB = ProbeDefaultSlotMaxRAMMiB()
+	if cfg.MaxRAMMiB < 0 {
+		return nil, fmt.Errorf("invalid max-ram-mib %d (must be >= 0)", cfg.MaxRAMMiB)
+	}
+	if cfg.MaxCachedSnapshots < 0 {
+		return nil, fmt.Errorf("invalid max-cached-snapshots %d (must be >= 0)", cfg.MaxCachedSnapshots)
 	}
 	if len(cfg.Shapes) == 0 {
 		cfg.Shapes = DefaultSlotPoolShapes()
@@ -1334,6 +1347,12 @@ func (d *SlotPoolDaemon) ensureShape(cpus int) bool {
 	return true
 }
 
+func (d *SlotPoolDaemon) recordObservedMaxRAMLocked(maxRAMMiB int) {
+	if d.cfg.MaxRAMMiB == 0 && maxRAMMiB > 0 {
+		d.observedAutoMaxRAM = maxRAMMiB
+	}
+}
+
 func (d *SlotPoolDaemon) scheduleRefill(ctx context.Context, cpus int) {
 	d.mu.Lock()
 	if d.closing || !slices.Contains(d.cfg.Shapes, cpus) {
@@ -1355,6 +1374,9 @@ func (d *SlotPoolDaemon) scheduleRefill(ctx context.Context, cpus int) {
 			slot, err := d.spawner(ctx, d.cfg, shape)
 			d.mu.Lock()
 			d.inFill[shape]--
+			if err == nil && slot != nil {
+				d.recordObservedMaxRAMLocked(slot.MaxRAMMiB)
+			}
 			if err != nil || slot == nil || d.closing || len(d.pools[shape]) >= d.cfg.PoolSize {
 				d.mu.Unlock()
 				if slot != nil {
@@ -1722,13 +1744,21 @@ func (d *SlotPoolDaemon) status() *SlotDaemonStatus {
 	for k, v := range d.pools {
 		warm[k] = len(v)
 	}
+	maxRAMMiB := d.cfg.MaxRAMMiB
+	if maxRAMMiB == 0 {
+		if d.observedAutoMaxRAM > 0 {
+			maxRAMMiB = d.observedAutoMaxRAM
+		} else {
+			maxRAMMiB = ProbeDefaultSlotMaxRAMMiB()
+		}
+	}
 	d.mu.Unlock()
 	cached, hits, misses := d.cache.Stats()
 	return &SlotDaemonStatus{
 		PID:                os.Getpid(),
 		Socket:             d.cfg.SocketPath,
 		PoolSize:           d.cfg.PoolSize,
-		MaxRAMMiB:          d.cfg.MaxRAMMiB,
+		MaxRAMMiB:          maxRAMMiB,
 		MaxCachedSnapshots: d.cache.Cap(),
 		Isolation:          d.cfg.Isolation,
 		WarmSlots:          warm,
@@ -1802,12 +1832,28 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	} else {
 		spawnCfg := d.cfg
 		minMiB := int((cached.RAMSize + (1<<20 - 1)) >> 20)
-		if minMiB > spawnCfg.MaxRAMMiB {
+		d.mu.Lock()
+		obsMaxRAM := d.observedAutoMaxRAM
+		d.mu.Unlock()
+		if (spawnCfg.MaxRAMMiB > 0 && minMiB > spawnCfg.MaxRAMMiB) || (obsMaxRAM > 0 && minMiB > obsMaxRAM) {
 			spawnCfg.MaxRAMMiB = minMiB
 		}
 		slot, err = d.spawner(ctx, spawnCfg, cpus)
 		if err != nil {
 			return SlotClaimResponse{OK: false, Error: "spawn slot: " + err.Error()}
+		}
+		if spawnCfg.MaxRAMMiB == 0 && slot.MaxRAMMiB > 0 {
+			d.mu.Lock()
+			d.recordObservedMaxRAMLocked(slot.MaxRAMMiB)
+			d.mu.Unlock()
+			if slot.MaxRAMMiB < minMiB {
+				slot.CloseAndDiscard()
+				spawnCfg.MaxRAMMiB = minMiB
+				slot, err = d.spawner(ctx, spawnCfg, cpus)
+				if err != nil {
+					return SlotClaimResponse{OK: false, Error: "spawn slot: " + err.Error()}
+				}
+			}
 		}
 	}
 

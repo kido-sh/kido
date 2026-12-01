@@ -45,6 +45,10 @@ func main() {
 			os.Exit(2)
 		}
 	}
+	if *maxRAM < 0 {
+		fmt.Fprintf(os.Stderr, "kido-d: invalid --max-ram-mib %d (must be >= 0)\n", *maxRAM)
+		os.Exit(2)
+	}
 	if *maxCached < 0 {
 		fmt.Fprintf(os.Stderr, "kido-d: invalid --max-cached-snapshots %d (must be >= 0)\n", *maxCached)
 		os.Exit(2)

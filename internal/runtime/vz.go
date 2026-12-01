@@ -350,53 +350,7 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		if info.Isolation == IsolationStrict {
 			gpuCacheDir = filepath.Join(dir, "metal-cache")
 		}
-		args = append(args, "--gpu", "--gpu-cache-dir", gpuCacheDir)
-		if info.GPUMemoryMB > 0 {
-			args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
-		}
-		if info.GPUTrace != "" {
-			tracePath := info.GPUTrace
-			if abs, err := filepath.Abs(tracePath); err == nil {
-				tracePath = abs
-			}
-			args = append(args, "--gpu-trace", tracePath)
-		}
-		if info.GPUMode != "" {
-			args = append(args, "--gpu-mode", info.GPUMode)
-		}
-		if info.GPUMinMetal != "" {
-			args = append(args, "--gpu-min-metal", info.GPUMinMetal)
-		}
-		if info.GPUMaxMetal != "" {
-			args = append(args, "--gpu-max-metal", info.GPUMaxMetal)
-		}
-		if info.GPUMinFamily != "" {
-			args = append(args, "--gpu-min-family", info.GPUMinFamily)
-		}
-		if info.GPUMaxFamily != "" {
-			args = append(args, "--gpu-max-family", info.GPUMaxFamily)
-		}
-		if info.GPUDrainTimeoutMs != nil {
-			args = append(args, "--gpu-drain-timeout", strconv.FormatInt(*info.GPUDrainTimeoutMs, 10))
-		}
-		if info.Display {
-			args = append(args, "--display")
-			if info.DisplaySize != "" {
-				args = append(args, "--display-size", info.DisplaySize)
-			}
-			title := info.DisplayTitle
-			if title == "" {
-				title = fmt.Sprintf("Kido Metal Display (%s)", info.Name)
-			}
-			args = append(args, "--display-title", title)
-			if info.DisplayCapture != "" {
-				capPath := info.DisplayCapture
-				if abs, err := filepath.Abs(capPath); err == nil {
-					capPath = abs
-				}
-				args = append(args, "--display-capture", capPath)
-			}
-		}
+		args = appendVZGPUArgs(args, info, gpuCacheDir)
 	}
 	args = append(args, margs...)
 	vmm := VMMPath()
@@ -664,4 +618,58 @@ func devShares(spec string) ([]string, error) {
 func isDir(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
+}
+
+func appendVZGPUArgs(args []string, info *Info, gpuCacheDir string) []string {
+	if !info.GPU {
+		return args
+	}
+	args = append(args, "--gpu", "--gpu-cache-dir", gpuCacheDir)
+	if info.GPUMemoryMB > 0 {
+		args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
+	}
+	if info.GPUTrace != "" {
+		tracePath := info.GPUTrace
+		if abs, err := filepath.Abs(tracePath); err == nil {
+			tracePath = abs
+		}
+		args = append(args, "--gpu-trace", tracePath)
+	}
+	if info.GPUMode != "" {
+		args = append(args, "--gpu-mode", info.GPUMode)
+	}
+	if info.GPUMinMetal != "" {
+		args = append(args, "--gpu-min-metal", info.GPUMinMetal)
+	}
+	if info.GPUMaxMetal != "" {
+		args = append(args, "--gpu-max-metal", info.GPUMaxMetal)
+	}
+	if info.GPUMinFamily != "" {
+		args = append(args, "--gpu-min-family", info.GPUMinFamily)
+	}
+	if info.GPUMaxFamily != "" {
+		args = append(args, "--gpu-max-family", info.GPUMaxFamily)
+	}
+	if info.GPUDrainTimeoutMs != nil {
+		args = append(args, "--gpu-drain-timeout", strconv.FormatInt(*info.GPUDrainTimeoutMs, 10))
+	}
+	if info.Display {
+		args = append(args, "--display")
+		if info.DisplaySize != "" {
+			args = append(args, "--display-size", info.DisplaySize)
+		}
+		title := info.DisplayTitle
+		if title == "" {
+			title = fmt.Sprintf("Kido Metal Display (%s)", info.Name)
+		}
+		args = append(args, "--display-title", title)
+		if info.DisplayCapture != "" {
+			capPath := info.DisplayCapture
+			if abs, err := filepath.Abs(capPath); err == nil {
+				capPath = abs
+			}
+			args = append(args, "--display-capture", capPath)
+		}
+	}
+	return args
 }

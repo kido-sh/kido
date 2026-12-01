@@ -55,6 +55,9 @@ func ctrDaemonStart(ctx context.Context, args []string) int {
 			return ctrFail(fmt.Errorf("invalid --idle-timeout %q", *idleRaw))
 		}
 	}
+	if *maxRAM < 0 {
+		return ctrFail(fmt.Errorf("invalid --max-ram-mib %d (must be >= 0)", *maxRAM))
+	}
 	if *maxCached < 0 {
 		return ctrFail(fmt.Errorf("invalid --max-cached-snapshots %d (must be >= 0)", *maxCached))
 	}

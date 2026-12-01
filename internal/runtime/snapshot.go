@@ -1066,6 +1066,9 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if opts.MaxForkCount < 0 {
 		return nil, fmt.Errorf("max fork count %d: must be >= 0", opts.MaxForkCount)
 	}
+	if opts.Workers < 0 {
+		return nil, fmt.Errorf("fork workers %d: must be >= 0", opts.Workers)
+	}
 	limit := MaxSafeForkCount
 	if opts.MaxForkCount > 0 && opts.MaxForkCount < limit {
 		limit = opts.MaxForkCount
