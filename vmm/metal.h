@@ -71,6 +71,7 @@ API_AVAILABLE(macos(27.0))
 - (VZCustomVirtioDeviceConfiguration *)makeConfiguration;
 - (BOOL)isDormant;
 - (void)setCacheDirectory:(nullable NSString *)dirPath;
+- (void)setBaseArchiveDirectory:(nullable NSString *)dirPath;
 - (void)setHotplugMaxSlots:(uint32_t)maxSlots ratePerSec:(double)ratePerSec burst:(double)burst;
 - (NSString *)listDevicesJSON;
 - (void)attachDeviceWithSpec:(NSString *)spec

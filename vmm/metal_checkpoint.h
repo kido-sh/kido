@@ -184,6 +184,7 @@ API_AVAILABLE(macos(27.0))
 + (instancetype)sharedCache;
 
 - (void)setCacheDirectory:(nullable NSString *)dirPath;
+- (void)setBaseArchiveDirectory:(nullable NSString *)dirPath;
 - (nullable id<MTLLibrary>)libraryForDevice:(id<MTLDevice>)dev
                                     journal:(KidoMetalLibJournal *)journal
                                    cacheHit:(BOOL *_Nullable)hitOut
@@ -213,6 +214,8 @@ API_AVAILABLE(macos(27.0))
              forDevice:(id<MTLDevice>)dev
                journal:(KidoMetalRenderPSOJournal *)journal;
 - (nullable id<MTLBinaryArchive>)binaryArchiveForDevice:(id<MTLDevice>)dev;
+- (nullable id<MTLBinaryArchive>)baseBinaryArchiveForDevice:(id<MTLDevice>)dev;
+- (NSArray<id<MTLBinaryArchive>> *)binaryArchivesForDevice:(id<MTLDevice>)dev;
 - (void)recordComputeDescriptor:(MTLComputePipelineDescriptor *)desc
                       forDevice:(id<MTLDevice>)dev;
 - (void)recordRenderDescriptor:(MTLRenderPipelineDescriptor *)desc

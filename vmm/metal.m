@@ -486,6 +486,11 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   [[KidoMetalPipelineCache sharedCache] setCacheDirectory:dirPath];
 }
 
+- (void)setBaseArchiveDirectory:(nullable NSString *)dirPath {
+  self.baseArchiveDir = [dirPath copy];
+  [[KidoMetalPipelineCache sharedCache] setBaseArchiveDirectory:dirPath];
+}
+
 - (kmtl_quotas_t)quotas {
   if (_deviceQueue && dispatch_get_specific(kMetalDevQueueKey) != (__bridge void *)self) {
     __block kmtl_quotas_t out;
@@ -2720,11 +2725,55 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
                       : nil;
   NSString *fnName = _tracer ? (fnEntry.debugName ?: fn.name) : nil;
   uint64_t compileStartNs = _tracer ? kmtl_trace_now_ns() : 0;
-  id<MTLBinaryArchive> binArch = [[KidoMetalPipelineCache sharedCache] binaryArchiveForDevice:dev];
-  if (binArch) {
-    desc.binaryArchives = @[ binArch ];
+  NSArray<id<MTLBinaryArchive>> *binArchs = [[KidoMetalPipelineCache sharedCache] binaryArchivesForDevice:dev];
+  if (binArchs.count > 0) {
+    desc.binaryArchives = binArchs;
+    id<MTLComputePipelineState> hitPSO = nil;
+    @try {
+      hitPSO = [dev newComputePipelineStateWithDescriptor:desc
+                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                               reflection:nil
+                                                    error:nil];
+    } @catch (NSException *ex) {
+      (void)ex;
+    }
+    if (hitPSO) {
+      uint64_t h = self.nextHandle++;
+      KidoMetalObjEntry *entry = [KidoMetalObjEntry new];
+      entry.handle = h;
+      entry.clientId = cid;
+      entry.obj = hitPSO;
+      entry.journal = psoJournal;
+      if (_tracer) {
+        entry.debugName = fnName;
+        char evName[160];
+        if (fnName.length > 0) {
+          snprintf(evName, sizeof(evName), "compile_pipeline:%s", fnName.UTF8String);
+        } else {
+          snprintf(evName, sizeof(evName), "compile_pipeline");
+        }
+        kmtl_tracer_record_compile(_tracer, "CREATE_COMPUTE_PIPELINE",
+                                   evName, fnName.UTF8String, cid, h, fnHandle,
+                                   0, 0, compileStartNs, kmtl_trace_now_ns(),
+                                   true, NULL);
+      }
+      self.pipelines[@(h)] = entry;
+      kmtl_gfx_register_pipeline(&_gfx, h, cid, entry, hitPSO);
+      if (psoJournal) {
+        [[KidoMetalPipelineCache sharedCache] storeComputePSO:hitPSO forDevice:dev journal:psoJournal];
+      }
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      resp.handle = h;
+      resp.arg0 = ((uint64_t)hitPSO.maxTotalThreadsPerThreadgroup & 0xFFFFFFFFULL) |
+                  (((uint64_t)hitPSO.threadExecutionWidth & 0xFFFFFFFFULL) << 32);
+      resp.arg1 = (uint64_t)hitPSO.staticThreadgroupMemoryLength;
+      kmtl_reply_elem_now(elem, resp, NULL, 0);
+      return;
+    }
   }
-  MTLComputePipelineDescriptor *archiveDesc = binArch ? [desc copy] : nil;
+  MTLComputePipelineDescriptor *archiveDesc =
+      [[KidoMetalPipelineCache sharedCache] binaryArchiveForDevice:dev] ? [desc copy] : nil;
 
   cs.pendingPipelines++;
   self.activeCompiles++;

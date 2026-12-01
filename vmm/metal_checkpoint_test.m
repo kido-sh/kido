@@ -1106,6 +1106,141 @@ static void testUncappedRuntimeAndStreaming(id<MTLDevice> gpu) API_AVAILABLE(mac
   }
 }
 
+API_AVAILABLE(macos(27.0))
+static void testReadOnlyBaseAndTenantArchives(id<MTLDevice> gpu) {
+  @autoreleasepool {
+    NSString *tmpDir = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"kido-metal-base-tenant-%d-%llu",
+                                                                  getpid(), (unsigned long long)now_ns()]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    assert([fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *baseDir = [tmpDir stringByAppendingPathComponent:@"base-ro"];
+    NSString *tenantADir = [tmpDir stringByAppendingPathComponent:@"tenant-a"];
+    NSString *tenantBDir = [tmpDir stringByAppendingPathComponent:@"tenant-b"];
+    NSString *symBase = [tmpDir stringByAppendingPathComponent:@"sym-base"];
+    NSString *symCache = [tmpDir stringByAppendingPathComponent:@"sym-cache"];
+
+    NSString *mtlaName = [NSString stringWithFormat:@"pipelines-%llx.mtla", (unsigned long long)gpu.registryID];
+    NSString *baseMtla = [baseDir stringByAppendingPathComponent:mtlaName];
+    NSString *tenantAMtla = [tenantADir stringByAppendingPathComponent:mtlaName];
+    NSString *tenantBMtla = [tenantBDir stringByAppendingPathComponent:mtlaName];
+
+    KidoMetalPipelineCache *cache = [KidoMetalPipelineCache sharedCache];
+    [cache reset];
+    [cache setBaseArchiveDirectory:nil];
+    [cache setCacheDirectory:baseDir];
+
+    KidoMetalLibJournal *baseLibJ = [[KidoMetalLibJournal alloc] initWithKind:KMST_LIB_SOURCE
+                                                                      payload:makeCompilePayload(kTestShaderMSL)];
+    KidoMetalFnJournal *baseFnJ = [[KidoMetalFnJournal alloc] initWithLibJournal:baseLibJ
+                                                                         payload:makeFunctionPayload("add_val", false, 0)
+                                                                            name:@"add_val"];
+    KidoMetalComputePSOJournal *basePsoJ = [[KidoMetalComputePSOJournal alloc] initWithFnJournal:baseFnJ maxTG:0 flags:0];
+
+    NSError *err = nil;
+    BOOL hit = NO;
+    id<MTLComputePipelineState> psoBase = [cache computePSOForDevice:gpu journal:basePsoJ cacheHit:&hit error:&err];
+    assert(psoBase != nil && err == nil && !hit);
+    [cache flushBinaryArchiveForDevice:gpu];
+    assert([fm fileExistsAtPath:baseMtla]);
+
+    /* Freeze base archive directory and file read-only so any write attempt would fail. */
+    assert(chmod(baseMtla.fileSystemRepresentation, 0400) == 0);
+    assert(chmod(baseDir.fileSystemRepresentation, 0500) == 0);
+    struct stat baseBefore;
+    assert(lstat(baseMtla.fileSystemRepresentation, &baseBefore) == 0);
+
+    /* Tenant A: hits base archive on add_val without duplicating into tenantA dir. */
+    [cache reset];
+    [cache setBaseArchiveDirectory:baseDir];
+    [cache setCacheDirectory:tenantADir];
+    hit = NO;
+    id<MTLComputePipelineState> pA = [cache computePSOForDevice:gpu journal:basePsoJ cacheHit:&hit error:&err];
+    assert(pA != nil && err == nil && hit);
+    [cache flushBinaryArchiveForDevice:gpu];
+    assert(![fm fileExistsAtPath:tenantAMtla]);
+
+    /* Tenant A compiles a private shader: persisted only into tenantA dir, never baseDir. */
+    const char *tenantAMSL =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void tenant_xor(device uint32_t *buf [[buffer(0)]], uint tid [[thread_position_in_grid]]) {\n"
+        "  buf[tid] ^= 0x55aau;\n"
+        "}\n";
+    KidoMetalLibJournal *tLibJ = [[KidoMetalLibJournal alloc] initWithKind:KMST_LIB_SOURCE
+                                                                   payload:makeCompilePayload(tenantAMSL)];
+    KidoMetalFnJournal *tFnJ = [[KidoMetalFnJournal alloc] initWithLibJournal:tLibJ
+                                                                      payload:makeFunctionPayload("tenant_xor", false, 0)
+                                                                         name:@"tenant_xor"];
+    KidoMetalComputePSOJournal *tPsoJ = [[KidoMetalComputePSOJournal alloc] initWithFnJournal:tFnJ maxTG:0 flags:0];
+    hit = NO;
+    id<MTLComputePipelineState> pPrivA = [cache computePSOForDevice:gpu journal:tPsoJ cacheHit:&hit error:&err];
+    assert(pPrivA != nil && err == nil && !hit);
+    [cache flushBinaryArchiveForDevice:gpu];
+    assert([fm fileExistsAtPath:tenantAMtla]);
+    struct stat tASt;
+    assert(lstat(tenantADir.fileSystemRepresentation, &tASt) == 0 && (tASt.st_mode & 0777) == 0700);
+
+    /* Tenant A fork 2 (fresh cache state, same tenantADir + baseDir) hits BOTH base and tenant shaders! */
+    [cache reset];
+    [cache setBaseArchiveDirectory:baseDir];
+    [cache setCacheDirectory:tenantADir];
+    hit = NO;
+    assert([cache computePSOForDevice:gpu journal:basePsoJ cacheHit:&hit error:&err] != nil && hit);
+    hit = NO;
+    assert([cache computePSOForDevice:gpu journal:tPsoJ cacheHit:&hit error:&err] != nil && hit);
+
+    /* Tenant B (isolated tenantBDir + shared RO baseDir) hits base shader, misses Tenant A's private shader! */
+    [cache reset];
+    [cache setBaseArchiveDirectory:baseDir];
+    [cache setCacheDirectory:tenantBDir];
+    hit = NO;
+    assert([cache computePSOForDevice:gpu journal:basePsoJ cacheHit:&hit error:&err] != nil && hit);
+    hit = NO;
+    assert([cache computePSOForDevice:gpu journal:tPsoJ cacheHit:&hit error:&err] != nil && !hit);
+    assert(![fm fileExistsAtPath:tenantBMtla]);
+
+    /* Base archive file remained byte-untouched and read-only throughout. */
+    struct stat baseAfter;
+    assert(lstat(baseMtla.fileSystemRepresentation, &baseAfter) == 0);
+    assert(baseAfter.st_size == baseBefore.st_size);
+    assert(baseAfter.st_ino == baseBefore.st_ino);
+
+    /* Symlink rejection (including trailing-slash symlinks) on both baseArchiveDir and writable cacheDir. */
+    assert(symlink(baseDir.fileSystemRepresentation, symBase.fileSystemRepresentation) == 0);
+    assert(symlink(tenantADir.fileSystemRepresentation, symCache.fileSystemRepresentation) == 0);
+    [cache reset];
+    [cache setBaseArchiveDirectory:symBase];
+    [cache setCacheDirectory:symCache];
+    assert([cache baseBinaryArchiveForDevice:gpu] == nil);
+    assert([cache binaryArchiveForDevice:gpu] == nil);
+    assert([cache binaryArchivesForDevice:gpu].count == 0);
+
+    [cache reset];
+    [cache setBaseArchiveDirectory:[symBase stringByAppendingString:@"/"]];
+    [cache setCacheDirectory:[symCache stringByAppendingString:@"/"]];
+    assert([cache baseBinaryArchiveForDevice:gpu] == nil);
+    assert([cache binaryArchiveForDevice:gpu] == nil);
+
+    /* Reject aliasing writable cache directory to the 0500 RO base archive without mutating its mode. */
+    [cache reset];
+    [cache setBaseArchiveDirectory:baseDir];
+    [cache setCacheDirectory:baseDir];
+    assert([cache baseBinaryArchiveForDevice:gpu] != nil);
+    assert([cache binaryArchiveForDevice:gpu] == nil);
+    struct stat baseDirAfterAlias;
+    assert(lstat(baseDir.fileSystemRepresentation, &baseDirAfterAlias) == 0);
+    assert((baseDirAfterAlias.st_mode & 0777) == 0500);
+
+    [cache setBaseArchiveDirectory:nil];
+    [cache setCacheDirectory:nil];
+    [cache reset];
+    chmod(baseDir.fileSystemRepresentation, 0700);
+    chmod(baseMtla.fileSystemRepresentation, 0600);
+    [fm removeItemAtPath:tmpDir error:nil];
+  }
+}
+
 int main(void) {
   @autoreleasepool {
 #if defined(__MAC_27_0)
@@ -1116,6 +1251,8 @@ int main(void) {
         if (gpu) {
           testUncappedRuntimeAndStreaming(gpu);
           printf("metal_checkpoint_test (uncapped+streaming+ebusy): PASS\n");
+          testReadOnlyBaseAndTenantArchives(gpu);
+          printf("metal_checkpoint_test (ro-base+per-tenant-archive+symlink-guard): PASS\n");
         }
       }
       return rc;

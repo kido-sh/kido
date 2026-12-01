@@ -1308,11 +1308,52 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
                    : nil;
   NSString *traceLabel = self->_tracer ? (labelStr ?: vtxEntry.debugName ?: vtxFn.name) : nil;
   uint64_t compileStartNs = self->_tracer ? kmtl_trace_now_ns() : 0;
-  id<MTLBinaryArchive> binArch = [[KidoMetalPipelineCache sharedCache] binaryArchiveForDevice:dev];
-  if (binArch) {
-    desc.binaryArchives = @[ binArch ];
+  NSArray<id<MTLBinaryArchive>> *binArchs = [[KidoMetalPipelineCache sharedCache] binaryArchivesForDevice:dev];
+  if (binArchs.count > 0) {
+    desc.binaryArchives = binArchs;
+    id<MTLRenderPipelineState> hitPSO = nil;
+    @try {
+      hitPSO = [dev newRenderPipelineStateWithDescriptor:desc
+                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                              reflection:nil
+                                                   error:nil];
+    } @catch (NSException *ex) {
+      (void)ex;
+    }
+    if (hitPSO) {
+      uint64_t h = self.nextHandle++;
+      kmtl_handle_entry_t entry = {
+        .handle = h,
+        .client_id = cid,
+        .flags = 0,
+        .obj = (__bridge_retained void *)hitPSO,
+        .aux0 = 0,
+        .aux1 = 0,
+      };
+      if (!kmtl_ht_insert(&self->_gfx.render_pipelines, entry)) {
+        CFRelease(entry.obj);
+        kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"render pipeline table full");
+        return;
+      }
+      if (rpsoJournal) {
+        self.renderPSOJournals[@(h)] = rpsoJournal;
+        [[KidoMetalPipelineCache sharedCache] storeRenderPSO:hitPSO forDevice:dev journal:rpsoJournal];
+      }
+      if (self->_tracer) {
+        kmtl_tracer_record_compile(self->_tracer, "CREATE_RENDER_PIPELINE",
+                                   "compile_render_pipeline", traceLabel.UTF8String,
+                                   cid, h, vtxHandle, 0, 0, compileStartNs,
+                                   kmtl_trace_now_ns(), true, NULL);
+      }
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      resp.handle = h;
+      kmtl_reply_elem_now(elem, resp, NULL, 0);
+      return;
+    }
   }
-  MTLRenderPipelineDescriptor *archiveDesc = binArch ? [desc copy] : nil;
+  MTLRenderPipelineDescriptor *archiveDesc =
+      [[KidoMetalPipelineCache sharedCache] binaryArchiveForDevice:dev] ? [desc copy] : nil;
 
   cs.pendingRenderPipelines++;
   self.activeCompiles++;

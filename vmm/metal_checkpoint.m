@@ -551,6 +551,164 @@ static id<MTLFunction> _Nullable createFunctionSync(id<MTLLibrary> lib,
   }
 }
 
+static NSString *_Nullable kmst_normalize_abs_path(NSString *_Nullable raw) {
+  if (raw.length == 0) return nil;
+  const char *cpath = raw.fileSystemRepresentation;
+  if (!cpath || cpath[0] != '/') return nil;
+  /* Reject embedded NUL bytes (raw length > C string UTF-8 byte length). */
+  NSData *utf8 = [raw dataUsingEncoding:NSUTF8StringEncoding];
+  if (!utf8 || strlen(cpath) != utf8.length) return nil;
+
+  /* Strip trailing slashes and reject bare root "/". */
+  size_t len = strlen(cpath);
+  while (len > 1 && cpath[len - 1] == '/') {
+    len--;
+  }
+  if (len <= 1) return nil;
+
+  /* Reject empty/dot/dot-dot traversal components. */
+  const char *p = cpath;
+  const char *end = cpath + len;
+  while (p < end) {
+    while (p < end && *p == '/') p++;
+    if (p >= end) break;
+    const char *seg = p;
+    while (p < end && *p != '/') p++;
+    size_t segLen = (size_t)(p - seg);
+    if ((segLen == 1 && seg[0] == '.') || (segLen == 2 && seg[0] == '.' && seg[1] == '.')) {
+      return nil;
+    }
+  }
+  return [[NSString alloc] initWithBytes:cpath length:len encoding:NSUTF8StringEncoding];
+}
+
+static int kmst_open_real_dir(const char *path, bool requireOwner, struct stat *outSt) {
+  if (!path || path[0] != '/') {
+    errno = EINVAL;
+    return -1;
+  }
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    close(fd);
+    errno = ENOTDIR;
+    return -1;
+  }
+  if (requireOwner && st.st_uid != geteuid()) {
+    close(fd);
+    errno = EPERM;
+    return -1;
+  }
+  if (outSt) *outSt = st;
+  return fd;
+}
+
+static bool kmst_target_aliases_base(const struct stat *dirSt,
+                                     const struct stat *_Nullable fileSt,
+                                     NSString *_Nullable rawBase) {
+  if (rawBase.length == 0) return false;
+  NSString *normBase = kmst_normalize_abs_path(rawBase);
+  if (normBase.length == 0) return false;
+  int bfd = open(normBase.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (bfd < 0) return false;
+  struct stat bst;
+  bool ok = (fstat(bfd, &bst) == 0);
+  close(bfd);
+  if (!ok) return false;
+  if (dirSt && S_ISDIR(bst.st_mode) && bst.st_dev == dirSt->st_dev && bst.st_ino == dirSt->st_ino) {
+    return true;
+  }
+  if (fileSt && S_ISREG(bst.st_mode) && bst.st_dev == fileSt->st_dev && bst.st_ino == fileSt->st_ino) {
+    return true;
+  }
+  return false;
+}
+
+static bool kmst_ensure_private_cache_dir(NSString *rawDirPath,
+                                          NSString *_Nullable baseCopy,
+                                          int *outDirFD,
+                                          struct stat *outSt) {
+  NSString *norm = kmst_normalize_abs_path(rawDirPath);
+  if (norm.length == 0) return false;
+  const char *cpath = norm.fileSystemRepresentation;
+
+  struct stat st;
+  int fd = kmst_open_real_dir(cpath, true, &st);
+  if (fd >= 0) {
+    if (kmst_target_aliases_base(&st, NULL, baseCopy) || fchmod(fd, 0700) != 0) {
+      close(fd);
+      return false;
+    }
+    if (outSt) *outSt = st;
+    if (outDirFD) *outDirFD = fd;
+    else close(fd);
+    return true;
+  }
+  if (errno != ENOENT) {
+    return false;
+  }
+
+  /* Walk upward to the deepest existing ancestor, collecting missing components. */
+  NSMutableArray<NSString *> *missing = [NSMutableArray array];
+  NSString *cur = norm;
+  while (cur.length > 1) {
+    struct stat probe;
+    if (lstat(cur.fileSystemRepresentation, &probe) == 0) {
+      break;
+    }
+    if (errno != ENOENT) {
+      return false;
+    }
+    NSString *leaf = [cur lastPathComponent];
+    if (leaf.length == 0 || [leaf isEqualToString:@"/"] ||
+        [leaf isEqualToString:@"."] || [leaf isEqualToString:@".."]) {
+      return false;
+    }
+    [missing addObject:leaf];
+    cur = [cur stringByDeletingLastPathComponent];
+  }
+  if (missing.count == 0) return false;
+
+  /* On macOS, /tmp and /var are root-owned OS symlinks to /private/tmp and /private/var. */
+  const char *ancPath = cur.fileSystemRepresentation;
+  if ([cur isEqualToString:@"/tmp"]) ancPath = "/private/tmp";
+  else if ([cur isEqualToString:@"/var"]) ancPath = "/private/var";
+  int curFD = kmst_open_real_dir(ancPath, false, NULL);
+  if (curFD < 0) return false;
+
+  for (NSInteger i = (NSInteger)missing.count - 1; i >= 0; i--) {
+    const char *comp = missing[(NSUInteger)i].fileSystemRepresentation;
+    if (mkdirat(curFD, comp, 0700) != 0 && errno != EEXIST) {
+      close(curFD);
+      return false;
+    }
+    int nextFD = openat(curFD, comp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(curFD);
+    if (nextFD < 0) return false;
+    if (fstat(nextFD, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+      close(nextFD);
+      return false;
+    }
+    if (kmst_target_aliases_base(&st, NULL, baseCopy) || fchmod(nextFD, 0700) != 0) {
+      close(nextFD);
+      return false;
+    }
+    curFD = nextFD;
+  }
+
+  if (outSt) *outSt = st;
+  if (outDirFD) *outDirFD = curFD;
+  else close(curFD);
+  return true;
+}
+
 API_AVAILABLE(macos(27.0))
 @interface KidoMetalPipelineCache () {
   os_unfair_lock _lock;
@@ -560,11 +718,13 @@ API_AVAILABLE(macos(27.0))
   uint64_t _psoMisses;
 }
 @property (nonatomic, copy, nullable) NSString *dirPath;
+@property (nonatomic, copy, nullable) NSString *baseArchiveDirPath;
 @property (nonatomic, strong) NSMutableDictionary<NSData *, id<MTLLibrary>> *libs;
 @property (nonatomic, strong) NSMutableDictionary<NSData *, id<MTLFunction>> *fns;
 @property (nonatomic, strong) NSMutableDictionary<NSData *, id<MTLComputePipelineState>> *cPSOs;
 @property (nonatomic, strong) NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *rPSOs;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLBinaryArchive>> *archives;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLBinaryArchive>> *baseArchives;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *dirtyArchives;
 @property (nonatomic, strong) dispatch_queue_t archiveQueue;
 @end
@@ -589,6 +749,7 @@ API_AVAILABLE(macos(27.0))
     _cPSOs = [NSMutableDictionary dictionary];
     _rPSOs = [NSMutableDictionary dictionary];
     _archives = [NSMutableDictionary dictionary];
+    _baseArchives = [NSMutableDictionary dictionary];
     _dirtyArchives = [NSMutableSet set];
     _archiveQueue = dispatch_queue_create("kido.metal.binarch", DISPATCH_QUEUE_SERIAL);
   }
@@ -608,29 +769,118 @@ API_AVAILABLE(macos(27.0))
   });
 }
 
-- (nullable NSString *)archivePathLockedForDevice:(id<MTLDevice>)dev {
-  if (_dirPath.length == 0) return nil;
-  return [_dirPath stringByAppendingPathComponent:
-      [NSString stringWithFormat:@"pipelines-%llx.mtla", (unsigned long long)dev.registryID]];
+- (void)setBaseArchiveDirectory:(nullable NSString *)dirPath {
+  dispatch_sync(_archiveQueue, ^{
+    os_unfair_lock_lock(&self->_lock);
+    if ((dirPath == nil && self->_baseArchiveDirPath != nil) ||
+        (dirPath != nil && ![self->_baseArchiveDirPath isEqualToString:dirPath])) {
+      self->_baseArchiveDirPath = [dirPath copy];
+      [self->_baseArchives removeAllObjects];
+      [self->_archives removeAllObjects];
+      [self->_dirtyArchives removeAllObjects];
+    }
+    os_unfair_lock_unlock(&self->_lock);
+  });
+}
+
+- (nullable id<MTLBinaryArchive>)baseBinaryArchiveForDevice:(id<MTLDevice>)dev {
+  if (!dev) return nil;
+  NSString *baseCopy = nil;
+  id<MTLBinaryArchive> existing = nil;
+  os_unfair_lock_lock(&_lock);
+  existing = _baseArchives[@(dev.registryID)];
+  baseCopy = _baseArchiveDirPath;
+  os_unfair_lock_unlock(&_lock);
+  if (existing || baseCopy.length == 0) return existing;
+
+  NSString *normBase = kmst_normalize_abs_path(baseCopy);
+  if (normBase.length == 0) return nil;
+
+  int bfd = open(normBase.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (bfd < 0) return nil;
+  struct stat st;
+  if (fstat(bfd, &st) != 0) {
+    close(bfd);
+    return nil;
+  }
+
+  NSString *archPath = nil;
+  if (S_ISREG(st.st_mode)) {
+    close(bfd);
+    archPath = normBase;
+  } else if (S_ISDIR(st.st_mode)) {
+    NSString *mtlaName =
+        [NSString stringWithFormat:@"pipelines-%llx.mtla", (unsigned long long)dev.registryID];
+    int ffd = openat(bfd, mtlaName.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(bfd);
+    if (ffd < 0) return nil;
+    struct stat fst;
+    bool isReg = (fstat(ffd, &fst) == 0 && S_ISREG(fst.st_mode));
+    close(ffd);
+    if (!isReg) return nil;
+    archPath = [normBase stringByAppendingPathComponent:mtlaName];
+  } else {
+    close(bfd);
+    return nil;
+  }
+
+  MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
+  desc.url = [NSURL fileURLWithPath:archPath];
+  NSError *err = nil;
+  id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:desc error:&err];
+  if (!arch) return nil;
+
+  os_unfair_lock_lock(&_lock);
+  if ((self->_baseArchiveDirPath == nil) || ![self->_baseArchiveDirPath isEqualToString:baseCopy]) {
+    os_unfair_lock_unlock(&_lock);
+    return nil;
+  }
+  id<MTLBinaryArchive> raced = _baseArchives[@(dev.registryID)];
+  if (!raced) {
+    _baseArchives[@(dev.registryID)] = arch;
+    raced = arch;
+  }
+  os_unfair_lock_unlock(&_lock);
+  return raced;
 }
 
 - (nullable id<MTLBinaryArchive>)binaryArchiveForDevice:(id<MTLDevice>)dev {
+  if (!dev) return nil;
   NSString *dirCopy = nil;
+  NSString *baseCopy = nil;
   id<MTLBinaryArchive> existing = nil;
   os_unfair_lock_lock(&_lock);
   existing = _archives[@(dev.registryID)];
   dirCopy = _dirPath;
+  baseCopy = _baseArchiveDirPath;
   os_unfair_lock_unlock(&_lock);
   if (existing || dirCopy.length == 0) return existing;
 
-  NSFileManager *fm = [NSFileManager defaultManager];
-  [fm createDirectoryAtPath:dirCopy withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @(0700)} error:nil];
-  NSString *archPath = [dirCopy stringByAppendingPathComponent:
-      [NSString stringWithFormat:@"pipelines-%llx.mtla", (unsigned long long)dev.registryID]];
+  NSString *normDir = kmst_normalize_abs_path(dirCopy);
+  if (normDir.length == 0) return nil;
+
+  int dirFD = -1;
+  struct stat dirSt;
+  if (!kmst_ensure_private_cache_dir(normDir, baseCopy, &dirFD, &dirSt)) return nil;
+
+  NSString *mtlaName =
+      [NSString stringWithFormat:@"pipelines-%llx.mtla", (unsigned long long)dev.registryID];
+  NSString *archPath = [normDir stringByAppendingPathComponent:mtlaName];
   MTLBinaryArchiveDescriptor *desc = [MTLBinaryArchiveDescriptor new];
-  if ([fm fileExistsAtPath:archPath]) {
+  struct stat ast;
+  if (fstatat(dirFD, mtlaName.fileSystemRepresentation, &ast, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!S_ISREG(ast.st_mode) || ast.st_uid != geteuid() ||
+        kmst_target_aliases_base(&dirSt, &ast, baseCopy)) {
+      close(dirFD);
+      return nil;
+    }
     desc.url = [NSURL fileURLWithPath:archPath];
+  } else if (errno != ENOENT) {
+    close(dirFD);
+    return nil;
   }
+  close(dirFD);
+
   NSError *err = nil;
   id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:desc error:&err];
   if (!arch && desc.url) {
@@ -640,6 +890,10 @@ API_AVAILABLE(macos(27.0))
   if (!arch) return nil;
 
   os_unfair_lock_lock(&_lock);
+  if ((self->_dirPath == nil) || ![self->_dirPath isEqualToString:dirCopy]) {
+    os_unfair_lock_unlock(&_lock);
+    return nil;
+  }
   id<MTLBinaryArchive> raced = _archives[@(dev.registryID)];
   if (!raced) {
     _archives[@(dev.registryID)] = arch;
@@ -647,6 +901,18 @@ API_AVAILABLE(macos(27.0))
   }
   os_unfair_lock_unlock(&_lock);
   return raced;
+}
+
+- (NSArray<id<MTLBinaryArchive>> *)binaryArchivesForDevice:(id<MTLDevice>)dev {
+  if (!dev) return @[];
+  id<MTLBinaryArchive> baseArch = [self baseBinaryArchiveForDevice:dev];
+  id<MTLBinaryArchive> privArch = [self binaryArchiveForDevice:dev];
+  if (baseArch && privArch) {
+    return @[ baseArch, privArch ];
+  }
+  if (baseArch) return @[ baseArch ];
+  if (privArch) return @[ privArch ];
+  return @[];
 }
 
 - (void)recordComputeDescriptor:(MTLComputePipelineDescriptor *)desc
@@ -660,7 +926,9 @@ API_AVAILABLE(macos(27.0))
     @try {
       if ([arch addComputePipelineFunctionsWithDescriptor:copy error:nil]) {
         os_unfair_lock_lock(&self->_lock);
-        [self->_dirtyArchives addObject:@(dev.registryID)];
+        if (self->_archives[@(dev.registryID)] == arch) {
+          [self->_dirtyArchives addObject:@(dev.registryID)];
+        }
         os_unfair_lock_unlock(&self->_lock);
       }
     } @catch (NSException *ex) {
@@ -680,7 +948,9 @@ API_AVAILABLE(macos(27.0))
     @try {
       if ([arch addRenderPipelineFunctionsWithDescriptor:copy error:nil]) {
         os_unfair_lock_lock(&self->_lock);
-        [self->_dirtyArchives addObject:@(dev.registryID)];
+        if (self->_archives[@(dev.registryID)] == arch) {
+          [self->_dirtyArchives addObject:@(dev.registryID)];
+        }
         os_unfair_lock_unlock(&self->_lock);
       }
     } @catch (NSException *ex) {
@@ -693,27 +963,78 @@ API_AVAILABLE(macos(27.0))
   if (!dev) return;
   dispatch_sync(_archiveQueue, ^{
     id<MTLBinaryArchive> arch = nil;
-    NSString *archPath = nil;
+    NSString *dirCopy = nil;
+    NSString *baseCopy = nil;
     os_unfair_lock_lock(&self->_lock);
     if ([self->_dirtyArchives containsObject:@(dev.registryID)]) {
       arch = self->_archives[@(dev.registryID)];
-      archPath = [self archivePathLockedForDevice:dev];
+      dirCopy = self->_dirPath;
+      baseCopy = self->_baseArchiveDirPath;
       [self->_dirtyArchives removeObject:@(dev.registryID)];
     }
     os_unfair_lock_unlock(&self->_lock);
-    if (!arch || archPath.length == 0) return;
+    if (!arch || dirCopy.length == 0) return;
 
-    NSString *tmpPath = [archPath stringByAppendingFormat:@".tmp.%d.%llu",
-                                                          getpid(), (unsigned long long)kmst_now_ns()];
+    NSString *normDir = kmst_normalize_abs_path(dirCopy);
+    if (normDir.length == 0) return;
+    struct stat dirSt;
+    int dirFD = kmst_open_real_dir(normDir.fileSystemRepresentation, true, &dirSt);
+    if (dirFD < 0) return;
+    if (kmst_target_aliases_base(&dirSt, NULL, baseCopy) || fchmod(dirFD, 0700) != 0) {
+      close(dirFD);
+      return;
+    }
+
+    NSString *mtlaName =
+        [NSString stringWithFormat:@"pipelines-%llx.mtla", (unsigned long long)dev.registryID];
+    struct stat ast;
+    if (fstatat(dirFD, mtlaName.fileSystemRepresentation, &ast, AT_SYMLINK_NOFOLLOW) == 0) {
+      if (!S_ISREG(ast.st_mode) || ast.st_uid != geteuid() ||
+          kmst_target_aliases_base(&dirSt, &ast, baseCopy)) {
+        close(dirFD);
+        return;
+      }
+    } else if (errno != ENOENT) {
+      close(dirFD);
+      return;
+    }
+
+    uint8_t rnd[16];
+    arc4random_buf(rnd, sizeof(rnd));
+    char hex[33];
+    static const char kHex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(rnd); i++) {
+      hex[i * 2] = kHex[rnd[i] >> 4];
+      hex[i * 2 + 1] = kHex[rnd[i] & 0x0f];
+    }
+    hex[32] = '\0';
+    NSString *tmpName = [NSString stringWithFormat:@"%@.tmp.%d.%s", mtlaName, getpid(), hex];
+    if (fstatat(dirFD, tmpName.fileSystemRepresentation, &ast, AT_SYMLINK_NOFOLLOW) == 0 ||
+        errno != ENOENT) {
+      close(dirFD);
+      return;
+    }
+    NSString *tmpPath = [normDir stringByAppendingPathComponent:tmpName];
+
     NSError *err = nil;
     if ([arch serializeToURL:[NSURL fileURLWithPath:tmpPath] error:&err]) {
-      chmod(tmpPath.fileSystemRepresentation, 0600);
-      if (rename(tmpPath.fileSystemRepresentation, archPath.fileSystemRepresentation) != 0) {
-        unlink(tmpPath.fileSystemRepresentation);
+      int tmpFD = openat(dirFD, tmpName.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      bool ok = false;
+      if (tmpFD >= 0) {
+        struct stat tst;
+        if (fstat(tmpFD, &tst) == 0 && S_ISREG(tst.st_mode) && tst.st_uid == geteuid() &&
+            fchmod(tmpFD, 0600) == 0) {
+          ok = true;
+        }
+        close(tmpFD);
+      }
+      if (!ok || renameat(dirFD, tmpName.fileSystemRepresentation, dirFD, mtlaName.fileSystemRepresentation) != 0) {
+        unlinkat(dirFD, tmpName.fileSystemRepresentation, 0);
       }
     } else {
-      unlink(tmpPath.fileSystemRepresentation);
+      unlinkat(dirFD, tmpName.fileSystemRepresentation, 0);
     }
+    close(dirFD);
   });
 }
 
@@ -823,11 +1144,11 @@ API_AVAILABLE(macos(27.0))
   if (journal.maxTG > 0) desc.maxTotalThreadsPerThreadgroup = (NSUInteger)journal.maxTG;
   if (journal.flags & 1ULL) desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
 
-  id<MTLBinaryArchive> arch = [self binaryArchiveForDevice:dev];
+  NSArray<id<MTLBinaryArchive>> *archs = [self binaryArchivesForDevice:dev];
   BOOL archiveHit = NO;
   id<MTLComputePipelineState> pso = nil;
-  if (arch) {
-    desc.binaryArchives = @[ arch ];
+  if (archs.count > 0) {
+    desc.binaryArchives = archs;
     @try {
       pso = [dev newComputePipelineStateWithDescriptor:desc
                                                options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -856,7 +1177,7 @@ API_AVAILABLE(macos(27.0))
       if (_psoMisses > 0) _psoMisses--;
       os_unfair_lock_unlock(&_lock);
       if (hitOut) *hitOut = YES;
-    } else if (arch) {
+    } else if ([self binaryArchiveForDevice:dev]) {
       [self recordComputeDescriptor:desc forDevice:dev];
     }
     os_unfair_lock_lock(&_lock);
@@ -909,11 +1230,11 @@ API_AVAILABLE(macos(27.0))
     if (errorOut) *errorOut = kmst_err(21, descErr ?: @"render PSO descriptor rebuild failed");
     return nil;
   }
-  id<MTLBinaryArchive> arch = [self binaryArchiveForDevice:dev];
+  NSArray<id<MTLBinaryArchive>> *archs = [self binaryArchivesForDevice:dev];
   BOOL archiveHit = NO;
   id<MTLRenderPipelineState> pso = nil;
-  if (arch) {
-    desc.binaryArchives = @[ arch ];
+  if (archs.count > 0) {
+    desc.binaryArchives = archs;
     @try {
       pso = [dev newRenderPipelineStateWithDescriptor:desc
                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -939,7 +1260,7 @@ API_AVAILABLE(macos(27.0))
       if (_psoMisses > 0) _psoMisses--;
       os_unfair_lock_unlock(&_lock);
       if (hitOut) *hitOut = YES;
-    } else if (arch) {
+    } else if ([self binaryArchiveForDevice:dev]) {
       [self recordRenderDescriptor:desc forDevice:dev];
     }
     os_unfair_lock_lock(&_lock);
@@ -970,6 +1291,7 @@ API_AVAILABLE(macos(27.0))
     [self->_cPSOs removeAllObjects];
     [self->_rPSOs removeAllObjects];
     [self->_archives removeAllObjects];
+    [self->_baseArchives removeAllObjects];
     [self->_dirtyArchives removeAllObjects];
     self->_libHits = 0;
     self->_libMisses = 0;
@@ -2799,6 +3121,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
   KidoMetalPipelineCache *cache = [KidoMetalPipelineCache sharedCache];
   if (self.cacheDir.length > 0) {
     [cache setCacheDirectory:self.cacheDir];
+  }
+  if (self.baseArchiveDir.length > 0) {
+    [cache setBaseArchiveDirectory:self.baseArchiveDir];
   }
   uint64_t libHits = 0, psoHits = 0;
   uint64_t batchUploadBytes = 0;

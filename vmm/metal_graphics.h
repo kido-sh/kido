@@ -347,6 +347,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) int shmBackingFD;
 @property (nonatomic, copy, nullable) NSString *shmBackingPath;
 @property (nonatomic, copy, nullable) NSString *cacheDir;
+@property (nonatomic, copy, nullable) NSString *baseArchiveDir;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalClientState *> *clients;
 @property (nonatomic, strong) NSMutableSet<KidoMetalPendingElem *> *pendingElems;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, KidoMetalBufferSlot *> *buffers;
