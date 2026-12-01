@@ -652,3 +652,105 @@ func TestCreateSnapshotKVMLiveGPU(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotIncrementalParentRAMProvenanceAndLayers(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "kido-inc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	rt, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctr := makeFakeContainer(t, rt, "00000000002e", "inc-vm", backendHVF, true, false)
+	info, err := rt.load(ctr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.OS = GuestOSLinux
+	info.DiskMode = DiskModeEphemeral
+	ctrDir := rt.dir(info.ID)
+	basePath := filepath.Join(ctrDir, "base.img")
+	layer0 := filepath.Join(ctrDir, "l0.cow")
+	if err := os.WriteFile(basePath, []byte("base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layer0, []byte("layer0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "key"), priv.Seed(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "agent.pub"), pub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info.DiskBase = basePath
+	info.DiskLayers = []string{layer0}
+	if err := rt.save(info); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSnapCmds []string
+	stop := startMockControlSock(t, ctrDir, func(cmd string) string {
+		switch {
+		case cmd == "PAUSE", cmd == "RESUME":
+			return "OK"
+		case strings.HasPrefix(cmd, "SNAPSHOT "):
+			gotSnapCmds = append(gotSnapCmds, cmd)
+			arg := strings.TrimPrefix(cmd, "SNAPSHOT ")
+			dir, _, _ := strings.Cut(arg, "\t")
+			_ = os.WriteFile(filepath.Join(dir, "ram.bin"), []byte("ram-bytes"), 0o600)
+			_ = os.WriteFile(filepath.Join(dir, "state.bin"), []byte("state"), 0o600)
+			_ = os.WriteFile(filepath.Join(dir, "disk.cow"), []byte("cow"), 0o600)
+			return "OK"
+		default:
+			return "ERR unknown"
+		}
+	})
+	defer stop()
+
+	// 1. First snapshot has no parent RAM: sends plain "SNAPSHOT <tmpDir>" and preserves DiskLayers.
+	s1, err := rt.CreateSnapshot(context.Background(), "inc-vm", "s1", SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("CreateSnapshot(s1): %v", err)
+	}
+	if len(gotSnapCmds) != 1 || strings.Contains(gotSnapCmds[0], "\t") {
+		t.Fatalf("first snapshot should not pass parent_ram, got %q", gotSnapCmds[0])
+	}
+	if len(s1.DiskLayers) != 1 || s1.DiskLayers[0] != filepath.Join("layers", "layer-0.cow") {
+		t.Fatalf("expected preserved DiskLayers, got %v", s1.DiskLayers)
+	}
+	if err := requireRegularFile(filepath.Join(rt.snapshotDir("s1"), s1.DiskLayers[0])); err != nil {
+		t.Fatalf("expected copied layer file in s1: %v", err)
+	}
+
+	// 2. Second snapshot of the same running VM automatically passes s1/ram.bin via tab delimiter!
+	if _, err := rt.CreateSnapshot(context.Background(), "inc-vm", "s2", SnapshotOptions{}); err != nil {
+		t.Fatalf("CreateSnapshot(s2): %v", err)
+	}
+	wantParent := filepath.Join(rt.snapshotDir("s1"), "ram.bin")
+	if len(gotSnapCmds) != 2 || !strings.HasSuffix(gotSnapCmds[1], "\t"+wantParent) {
+		t.Fatalf("second snapshot cmd = %q, want suffix %q", gotSnapCmds[1], "\t"+wantParent)
+	}
+
+	// 3. Replacing s2/ram.bin with a different inode invalidates ParentRAMIno and falls back cleanly.
+	s2RAM := filepath.Join(rt.snapshotDir("s2"), "ram.bin")
+	if err := os.Remove(s2RAM); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s2RAM, []byte("different-inode"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.CreateSnapshot(context.Background(), "inc-vm", "s3", SnapshotOptions{}); err != nil {
+		t.Fatalf("CreateSnapshot(s3): %v", err)
+	}
+	if len(gotSnapCmds) != 3 || strings.Contains(gotSnapCmds[2], "\t") {
+		t.Fatalf("replaced parent inode must fall back to plain SNAPSHOT, got %q", gotSnapCmds[2])
+	}
+}

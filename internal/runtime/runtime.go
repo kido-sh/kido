@@ -142,6 +142,9 @@ type Info struct {
 	Isolation      string               `json:"isolation,omitempty"`
 	DiskBase       string               `json:"diskBase,omitempty"`
 	DiskLayers     []string             `json:"diskLayers,omitempty"`
+	ParentSnapshot string               `json:"parentSnapshot,omitempty"`
+	ParentRAMDev   uint64               `json:"parentRamDev,omitempty"`
+	ParentRAMIno   uint64               `json:"parentRamIno,omitempty"`
 	AgentPort      int                  `json:"agentPort,omitempty"`
 	GuestIP        string               `json:"guestIP,omitempty"`
 	GuestGW        string               `json:"guestGW,omitempty"`

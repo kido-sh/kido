@@ -57,6 +57,7 @@ type Snapshot struct {
 	RootUUID       string            `json:"rootUUID"`
 	Backend        string            `json:"backend"`
 	DiskFormat     string            `json:"diskFormat"` // "cow" or "raw"
+	DiskLayers     []string          `json:"diskLayers,omitempty"`
 	CPUs           int               `json:"cpus"`
 	MemoryMB       int               `json:"memoryMB"`
 	GPU            bool              `json:"gpu,omitempty"`
@@ -156,6 +157,101 @@ func requireRegularFile(path string) error {
 		return fmt.Errorf("%s is not a regular file", path)
 	}
 	return nil
+}
+
+func regularFileIdentity(path string) (dev, ino uint64, uid uint32, ok bool) {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return 0, 0, 0, false
+	}
+	sys, sok := st.Sys().(*syscall.Stat_t)
+	if !sok {
+		return 0, 0, 0, false
+	}
+	return uint64(sys.Dev), uint64(sys.Ino), sys.Uid, true
+}
+
+func (r *Runtime) resolveParentRAMPath(info *Info) string {
+	if info == nil || info.ParentSnapshot == "" || !ValidName(info.ParentSnapshot) {
+		return ""
+	}
+	cand := filepath.Clean(filepath.Join(r.snapshotDir(info.ParentSnapshot), "ram.bin"))
+	if strings.ContainsAny(cand, "\t\r\n\x00") {
+		return ""
+	}
+	if filepath.Dir(filepath.Dir(cand)) != filepath.Clean(r.snapshotsDir()) {
+		return ""
+	}
+	dev, ino, uid, ok := regularFileIdentity(cand)
+	if !ok || int(uid) != os.Geteuid() {
+		return ""
+	}
+	if info.ParentRAMIno != 0 && (dev != info.ParentRAMDev || ino != info.ParentRAMIno) {
+		return ""
+	}
+	return cand
+}
+
+func copySnapshotDiskLayers(layerRels []string, srcDir, dstDir string) ([]string, error) {
+	if len(layerRels) == 0 {
+		return nil, nil
+	}
+	if len(layerRels) > cowMaxChainDepth {
+		return nil, fmt.Errorf("snapshot disk layer count %d exceeds maximum %d", len(layerRels), cowMaxChainDepth)
+	}
+	layersDir := filepath.Join(dstDir, "layers")
+	if err := os.MkdirAll(layersDir, 0o700); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(layerRels))
+	for i, rel := range layerRels {
+		srcPath, err := safeSubpath(srcDir, rel)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot disk layer %d: %w", i, err)
+		}
+		if err := requireRegularFile(srcPath); err != nil {
+			return nil, fmt.Errorf("snapshot disk layer %d: %w", i, err)
+		}
+		dstRel := filepath.Join("layers", fmt.Sprintf("layer-%d.cow", i))
+		if err := hardlinkOrClone(srcPath, filepath.Join(dstDir, dstRel)); err != nil {
+			return nil, fmt.Errorf("snapshot disk layer %d: %w", i, err)
+		}
+		out = append(out, dstRel)
+	}
+	return out, nil
+}
+
+func saveContainerDiskLayers(infoLayers []string, srcDir, tmpDir string) ([]string, error) {
+	if len(infoLayers) == 0 {
+		return nil, nil
+	}
+	if len(infoLayers) > cowMaxChainDepth {
+		return nil, fmt.Errorf("container disk layer count %d exceeds maximum %d", len(infoLayers), cowMaxChainDepth)
+	}
+	layersDir := filepath.Join(tmpDir, "layers")
+	if err := os.MkdirAll(layersDir, 0o700); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(infoLayers))
+	for i, lp := range infoLayers {
+		srcPath := lp
+		if !filepath.IsAbs(lp) {
+			var err error
+			srcPath, err = safeSubpath(srcDir, lp)
+			if err != nil {
+				return nil, fmt.Errorf("container disk layer %d: %w", i, err)
+			}
+		}
+		if err := requireRegularFile(srcPath); err != nil {
+			return nil, fmt.Errorf("container disk layer %d: %w", i, err)
+		}
+		rel := filepath.Join("layers", fmt.Sprintf("layer-%d.cow", i))
+		if err := hardlinkOrClone(srcPath, filepath.Join(tmpDir, rel)); err != nil {
+			return nil, fmt.Errorf("container disk layer %d: %w", i, err)
+		}
+		out = append(out, rel)
+	}
+	return out, nil
 }
 
 func requireRealDir(path string) error {
@@ -451,7 +547,11 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			return nil, err
 		}
 	case backendKVM, backendHVF:
-		if _, err := vmmControl(srcDir, "SNAPSHOT "+tmpDir, snapshotSaveTimeout); err != nil {
+		snapCmd := "SNAPSHOT " + tmpDir
+		if parentRAM := r.resolveParentRAMPath(info); parentRAM != "" && !strings.ContainsAny(tmpDir, "\t\r\n\x00") {
+			snapCmd = "SNAPSHOT " + tmpDir + "\t" + parentRAM
+		}
+		if _, err := vmmControl(srcDir, snapCmd, snapshotSaveTimeout); err != nil {
 			return nil, fmt.Errorf("save %s state for %s: %w", info.Backend, info.Name, err)
 		}
 		if _, err := os.Lstat(filepath.Join(tmpDir, "metal-state.kmst")); err == nil {
@@ -478,6 +578,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 
 	// Snapshot root disk.
 	diskFormat := "raw"
+	var snapDiskLayers []string
 	promotedCow := filepath.Join(tmpDir, "disk.cow")
 	cowPath := filepath.Join(srcDir, "disk.cow")
 	if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
@@ -496,6 +597,11 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		if err := hardlinkOrClone(basePath, filepath.Join(tmpDir, "base.img")); err != nil {
 			return nil, fmt.Errorf("snapshot ephemeral base disk: %w", err)
 		}
+		var lerr error
+		snapDiskLayers, lerr = saveContainerDiskLayers(info.DiskLayers, srcDir, tmpDir)
+		if lerr != nil {
+			return nil, fmt.Errorf("snapshot ephemeral disk layers: %w", lerr)
+		}
 	} else if st, err := os.Lstat(cowPath); err == nil {
 		if !st.Mode().IsRegular() {
 			return nil, fmt.Errorf("container %s: disk.cow is not a regular file", info.Name)
@@ -512,6 +618,11 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		}
 		if err := hardlinkOrClone(basePath, filepath.Join(tmpDir, "base.img")); err != nil {
 			return nil, fmt.Errorf("snapshot base disk: %w", err)
+		}
+		var lerr error
+		snapDiskLayers, lerr = saveContainerDiskLayers(info.DiskLayers, srcDir, tmpDir)
+		if lerr != nil {
+			return nil, fmt.Errorf("snapshot disk layers: %w", lerr)
 		}
 		if err := cloneFile(cowPath, filepath.Join(tmpDir, "disk.cow")); err != nil {
 			return nil, fmt.Errorf("snapshot CoW overlay: %w", err)
@@ -589,6 +700,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		RootUUID:       info.RootUUID,
 		Backend:        info.Backend,
 		DiskFormat:     diskFormat,
+		DiskLayers:     snapDiskLayers,
 		CPUs:           info.CPUs,
 		MemoryMB:       info.MemoryMB,
 		GPU:            info.GPU || hasKVMGPUCheckpoint,
@@ -641,6 +753,14 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			return nil, fmt.Errorf("resume container %s after snapshot: %w", info.Name, err)
 		}
 		needResume = false
+		if snapName != "" && isRustVMMBackend(info.Backend) {
+			if dev, ino, _, ok := regularFileIdentity(filepath.Join(r.snapshotDir(snapName), "ram.bin")); ok {
+				info.ParentSnapshot = snapName
+				info.ParentRAMDev = dev
+				info.ParentRAMIno = ino
+				_ = r.save(info)
+			}
+		}
 	}
 
 	return snap, nil
@@ -1388,6 +1508,13 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		info.DiskQuota = opts.DiskQuota
 		info.Hugepages = opts.Hugepages
 		info.Isolation = isolation
+		if !ephemSnap && snap.Name != "" && isRustVMMBackend(snap.Backend) {
+			if dev, ino, _, ok := regularFileIdentity(filepath.Join(snapDir, "ram.bin")); ok {
+				info.ParentSnapshot = snap.Name
+				info.ParentRAMDev = dev
+				info.ParentRAMIno = ino
+			}
+		}
 		if info.Backend != backendVZ || info.Network == "" {
 			return nil
 		}
@@ -1428,22 +1555,44 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 			}
 			if ephemSnap {
 				// Live-container ephemeral fork: ephemDir is removed after Fork returns,
-				// so retain hardlinks inside dstDir so base/layer stay accessible for mid-run promote.
+				// so retain hardlinks inside dstDir so base/layers stay accessible for mid-run promote.
 				dstBase := filepath.Join(dstDir, "base.img")
 				dstLayer := filepath.Join(dstDir, "parent.cow")
 				if err := hardlinkOrClone(baseSrc, dstBase); err != nil {
 					cleanupOnErr()
 					return nil, fmt.Errorf("link ephemeral base disk: %w", err)
 				}
+				copiedLayers, lerr := copySnapshotDiskLayers(snap.DiskLayers, snapDir, dstDir)
+				if lerr != nil {
+					cleanupOnErr()
+					return nil, fmt.Errorf("link ephemeral parent layers: %w", lerr)
+				}
 				if err := hardlinkOrClone(cowSrc, dstLayer); err != nil {
 					cleanupOnErr()
 					return nil, fmt.Errorf("link ephemeral parent layer: %w", err)
 				}
 				info.DiskBase = dstBase
-				info.DiskLayers = []string{dstLayer}
+				absLayers := make([]string, 0, len(copiedLayers)+1)
+				for _, rel := range copiedLayers {
+					absLayers = append(absLayers, filepath.Join(dstDir, rel))
+				}
+				info.DiskLayers = append(absLayers, dstLayer)
 			} else {
 				info.DiskBase = baseSrc
-				info.DiskLayers = []string{cowSrc}
+				layers := make([]string, 0, len(snap.DiskLayers)+1)
+				for i, rel := range snap.DiskLayers {
+					lp, lerr := safeSubpath(snapDir, rel)
+					if lerr != nil {
+						cleanupOnErr()
+						return nil, fmt.Errorf("ephemeral fork parent layer %d: %w", i, lerr)
+					}
+					if lerr := requireRegularFile(lp); lerr != nil {
+						cleanupOnErr()
+						return nil, fmt.Errorf("ephemeral fork parent layer %d: %w", i, lerr)
+					}
+					layers = append(layers, lp)
+				}
+				info.DiskLayers = append(layers, cowSrc)
 			}
 		} else {
 			rawSrc := filepath.Join(snapDir, "disk.img")
@@ -1463,10 +1612,12 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 			}
 		}
 	} else {
-		if err := forkDiskFromSnapshot(snap, snapDir, dstDir, info.Isolation); err != nil {
+		dstLayers, err := forkDiskFromSnapshot(snap, snapDir, dstDir, info.Isolation)
+		if err != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("clone root disk: %w", err)
 		}
+		info.DiskLayers = dstLayers
 	}
 	var dstExtras []SnapshotDisk
 	if len(snap.ExtraDisks) > 0 {
@@ -1677,11 +1828,15 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
 	}
 	if hasGPUCheckpoint {
+		gpuCacheDir := filepath.Join(r.Home, "cache", "metal")
+		if info.Isolation == IsolationStrict {
+			gpuCacheDir = filepath.Join(dir, "metal-cache")
+		}
 		args = append(args,
 			"--gpu",
 			"--gpu-checkpoint", "metal-state.kmst",
 			"--gpu-shm", "metal-bar4.shm",
-			"--gpu-cache-dir", filepath.Join(r.Home, "cache", "metal"),
+			"--gpu-cache-dir", gpuCacheDir,
 		)
 		if snap.GPUMemoryMB > 0 {
 			args = append(args, "--gpu-memory", strconv.Itoa(snap.GPUMemoryMB))

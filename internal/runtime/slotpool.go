@@ -852,7 +852,7 @@ func checkClaimFieldSafe(k, v string) error {
 }
 
 // formatSlotClaimPayload formats the framed text Claim message expected by kido-vmm --slot-wait.
-func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool) (string, error) {
+func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) (string, error) {
 	var b strings.Builder
 	b.WriteString("CLAIM\n")
 	writeKV := func(k, v string) error {
@@ -951,6 +951,9 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool) (string, error) {
 		b.WriteString("has_hotset=1\n")
 	} else {
 		b.WriteString("has_hotset=0\n")
+	}
+	if err := writeKV("parent_ram", parentRAM); err != nil {
+		return "", err
 	}
 	b.WriteString("END\n")
 	return b.String(), nil
@@ -1445,6 +1448,20 @@ func (d *SlotPoolDaemon) handlePrewarm(ctx context.Context, req SlotClaimRPC) Sl
 	return SlotClaimResponse{OK: true, Status: d.status()}
 }
 
+func (d *SlotPoolDaemon) enforceDaemonIsolation(requested string) (string, error) {
+	if strings.TrimSpace(requested) == "" {
+		return d.cfg.Isolation, nil
+	}
+	norm, err := NormalizeIsolation(requested)
+	if err != nil {
+		return "", err
+	}
+	if d.cfg.Isolation == IsolationStrict && norm != IsolationStrict {
+		return "", errors.New("kido-d enforces --isolation=strict; cannot downgrade to standard")
+	}
+	return norm, nil
+}
+
 func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
 	if req.Fork == nil {
 		return SlotClaimResponse{OK: false, Error: "fork RPC requires fork parameters"}
@@ -1453,6 +1470,13 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 	if strings.TrimSpace(fReq.Source) == "" {
 		return SlotClaimResponse{OK: false, Error: "fork source must not be empty"}
 	}
+	effIso, err := d.enforceDaemonIsolation(fReq.Isolation)
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	fReqCopy := *fReq
+	fReqCopy.Isolation = effIso
+	fReq = &fReqCopy
 
 	start := time.Now()
 	if d.cfg.ForkHandler != nil {
@@ -1529,6 +1553,14 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 	if strings.TrimSpace(rb.Container) == "" || strings.TrimSpace(rb.Snapshot) == "" {
 		return SlotClaimResponse{OK: false, Error: "rollback requires container and snapshot"}
 	}
+	effIso := rb.Isolation
+	if d.cfg.Isolation == IsolationStrict {
+		var ierr error
+		effIso, ierr = d.enforceDaemonIsolation(rb.Isolation)
+		if ierr != nil {
+			return SlotClaimResponse{OK: false, Error: ierr.Error()}
+		}
+	}
 	rt, err := d.daemonRuntime()
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
@@ -1539,7 +1571,7 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 		DiskRAMBudget:  rb.DiskRAMBudget,
 		DiskQuota:      rb.DiskQuota,
 		Hugepages:      rb.Hugepages,
-		Isolation:      rb.Isolation,
+		Isolation:      effIso,
 		Headless:       rb.Headless,
 		Display:        rb.Display,
 		DisplayCapture: rb.DisplayCapture,
@@ -1635,7 +1667,17 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 		}
 	}
 
-	payload, err := formatSlotClaimPayload(req, hotsetFD >= 0)
+	effIso, err := d.enforceDaemonIsolation(req.Isolation)
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	req.Isolation = effIso
+
+	parentRAM := ""
+	if !isEphemeralSnapDir(cached.SnapDir) {
+		parentRAM = filepath.Join(cached.SnapDir, "ram.bin")
+	}
+	payload, err := formatSlotClaimPayload(req, hotsetFD >= 0, parentRAM)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: err.Error()}
 	}

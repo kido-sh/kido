@@ -36,32 +36,39 @@ func hardlinkOrClone(src, dst string) error {
 	return err
 }
 
-func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, isolation string) error {
+func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, isolation string) ([]string, error) {
 	if snap.DiskFormat == "cow" {
 		baseSrc := filepath.Join(snapDir, "base.img")
 		cowSrc := filepath.Join(snapDir, "disk.cow")
 		if err := requireRegularFile(baseSrc); err != nil {
-			return err
+			return nil, err
 		}
 		if err := requireRegularFile(cowSrc); err != nil {
-			return err
+			return nil, err
 		}
 		if err := hardlinkOrClone(baseSrc, filepath.Join(dstDir, "base.img")); err != nil {
-			return err
+			return nil, err
+		}
+		dstLayers, err := copySnapshotDiskLayers(snap.DiskLayers, snapDir, dstDir)
+		if err != nil {
+			return nil, err
 		}
 		// Prefer zero-copy reflink for the overlay; otherwise clone/copy.
-		return cloneFile(cowSrc, filepath.Join(dstDir, "disk.cow"))
+		if err := cloneFile(cowSrc, filepath.Join(dstDir, "disk.cow")); err != nil {
+			return nil, err
+		}
+		return dstLayers, nil
 	}
 	src := filepath.Join(snapDir, "disk.img")
 	if err := requireRegularFile(src); err != nil {
-		return err
+		return nil, err
 	}
 	ok, err := tryReflink(src, filepath.Join(dstDir, "disk.img"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if ok {
-		return nil
+		return nil, nil
 	}
 	// On ext4 without reflinks, hardlink the snapshot's immutable raw disk as base.img
 	// and layer a KIDOCOW2 overlay referencing its SHA-256 on top.
@@ -72,13 +79,13 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, isolation string) err
 			diskSize := (st.Size() / cowSectorSize) * cowSectorSize
 			if baseSHA, herr := sha256FileCached(basePath, isolation != IsolationStrict); herr == nil {
 				if cerr := createCow2Overlay(filepath.Join(dstDir, "disk.cow"), diskSize, baseSHA); cerr == nil {
-					return nil
+					return nil, nil
 				}
 			}
 		}
 		os.Remove(basePath)
 	}
-	return cloneFile(src, filepath.Join(dstDir, "disk.img"))
+	return nil, cloneFile(src, filepath.Join(dstDir, "disk.img"))
 }
 
 func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []int, extraDisks []SnapshotDisk, cow bool, hasGPU bool, readyFD int) []string {

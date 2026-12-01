@@ -24,26 +24,33 @@ func hardlinkOrClone(src, dst string) error {
 	return cloneFile(src, dst)
 }
 
-func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, _ string) error {
+func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, _ string) ([]string, error) {
 	if snap.DiskFormat == "cow" {
 		baseSrc := filepath.Join(snapDir, "base.img")
 		cowSrc := filepath.Join(snapDir, "disk.cow")
 		if err := requireRegularFile(baseSrc); err != nil {
-			return err
+			return nil, err
 		}
 		if err := requireRegularFile(cowSrc); err != nil {
-			return err
+			return nil, err
 		}
 		if err := hardlinkOrClone(baseSrc, filepath.Join(dstDir, "base.img")); err != nil {
-			return err
+			return nil, err
 		}
-		return cloneFile(cowSrc, filepath.Join(dstDir, "disk.cow"))
+		dstLayers, err := copySnapshotDiskLayers(snap.DiskLayers, snapDir, dstDir)
+		if err != nil {
+			return nil, err
+		}
+		if err := cloneFile(cowSrc, filepath.Join(dstDir, "disk.cow")); err != nil {
+			return nil, err
+		}
+		return dstLayers, nil
 	}
 	rawSrc := filepath.Join(snapDir, "disk.img")
 	if err := requireRegularFile(rawSrc); err != nil {
-		return err
+		return nil, err
 	}
-	return cloneFile(rawSrc, filepath.Join(dstDir, "disk.img"))
+	return nil, cloneFile(rawSrc, filepath.Join(dstDir, "disk.img"))
 }
 
 func (r *Runtime) kvmRestore(_ context.Context, _ *Info, _ *Snapshot, _ string, _ ForkOptions) error {

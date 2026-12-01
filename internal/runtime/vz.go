@@ -346,7 +346,11 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		args = append(args, "--forward", fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, nw.Guest, p.GuestPort))
 	}
 	if info.GPU {
-		args = append(args, "--gpu", "--gpu-cache-dir", filepath.Join(r.Home, "cache", "metal"))
+		gpuCacheDir := filepath.Join(r.Home, "cache", "metal")
+		if info.Isolation == IsolationStrict {
+			gpuCacheDir = filepath.Join(dir, "metal-cache")
+		}
+		args = append(args, "--gpu", "--gpu-cache-dir", gpuCacheDir)
 		if info.GPUMemoryMB > 0 {
 			args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
 		}
