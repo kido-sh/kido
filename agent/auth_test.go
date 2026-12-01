@@ -402,3 +402,273 @@ func TestForkInitTenConcurrentUniqueEntropyAndKeyRotation(t *testing.T) {
 		keySet[o.agentKeyHex] = true
 	}
 }
+
+// startDropFirstReplyProxy proxies TCP to targetAddr, forwarding Challenge on connection 1 and
+// waiting for the agent's sealed FrameResponse bytes before dropping both sockets so the client
+// observes mid-reply EOF strictly AFTER the agent mutated state.
+func startDropFirstReplyProxy(t *testing.T, targetAddr string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		var connNum int
+		for {
+			clientConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connNum++
+			dropReply := connNum == 1
+			go func(c net.Conn, drop bool) {
+				defer c.Close()
+				up, err := net.Dial("tcp", targetAddr)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				if !drop {
+					go func() {
+						_, _ = io.Copy(up, c)
+						if tc, ok := up.(*net.TCPConn); ok {
+							_ = tc.CloseWrite()
+						}
+					}()
+					_, _ = io.Copy(c, up)
+					return
+				}
+				go func() {
+					_, _ = io.Copy(up, c)
+				}()
+				upReader := bufio.NewReader(up)
+				challengeLine, err := upReader.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				if _, err := c.Write(challengeLine); err != nil {
+					return
+				}
+				// Wait for at least 1 byte of the sealed FrameResponse so we know the agent
+				// completed OpForkInit and rotated keys, then drop the connection before delivery.
+				var one [1]byte
+				_, _ = io.ReadFull(upReader, one[:])
+			}(clientConn, dropReply)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestForkInitIdempotencyAndSecurityInvariants(t *testing.T) {
+	dir := t.TempDir()
+	entPath := filepath.Join(dir, "entropy.bin")
+	if err := os.WriteFile(entPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr, oldHostPriv := startAgentWithEnv(t, []string{"KIDO_AGENT_ENTROPY_PATH=" + entPath})
+
+	oldAgentPub, resp, err := keyRequest(t, addr, oldHostPriv, nil, proto.Request{Op: proto.OpPing})
+	if err != nil || !resp.OK {
+		t.Fatalf("initial ping: %v %+v", err, resp)
+	}
+
+	ent1 := make([]byte, proto.ForkEntropySize)
+	tok1 := make([]byte, proto.ForkTokenSize)
+	txID := make([]byte, proto.ForkTxIDSize)
+	_, _ = rand.Read(ent1)
+	_, _ = rand.Read(tok1)
+	_, _ = rand.Read(txID)
+	newHostPub, newHostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Test 1 (Drop-reply recovery): drop connection 1 AFTER guest executes OpForkInit & rotates keys.
+	proxyAddr := startDropFirstReplyProxy(t, addr)
+	forkReq := proto.Request{
+		Op:         proto.OpForkInit,
+		Entropy:    ent1,
+		NewHostKey: newHostPub,
+		AuthToken:  tok1,
+		ForkTxID:   txID,
+	}
+	if _, _, err := keyRequest(t, proxyAddr, oldHostPriv, oldAgentPub, forkReq); err == nil {
+		t.Fatal("expected dropped reply error on attempt 1")
+	}
+
+	// Verify attempt 1 actually ran on the agent (entropy written).
+	gotEnt1, err := os.ReadFile(entPath)
+	if err != nil || !bytes.Equal(gotEnt1, ent1) {
+		t.Fatalf("attempt 1 did not write entropy before drop: err=%v len=%d", err, len(gotEnt1))
+	}
+
+	// Test 2 (Security rejection BEFORE confirmation):
+	// (2a) prev_host_key + DIFFERENT ForkTxID -> strictly rejected.
+	badTxID := bytes.Clone(txID)
+	badTxID[0] ^= 0x01
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:         proto.OpForkInit,
+		Entropy:    ent1,
+		NewHostKey: newHostPub,
+		AuthToken:  tok1,
+		ForkTxID:   badTxID,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("different ForkTxID must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+
+	// (2b) prev_host_key + empty ForkTxID -> strictly rejected.
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:         proto.OpForkInit,
+		Entropy:    ent1,
+		NewHostKey: newHostPub,
+		AuthToken:  tok1,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("empty ForkTxID must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+
+	// (2c) prev_host_key + SAME ForkTxID + DIFFERENT NewHostKey -> strictly rejected.
+	otherHostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:         proto.OpForkInit,
+		Entropy:    ent1,
+		NewHostKey: otherHostPub,
+		AuthToken:  tok1,
+		ForkTxID:   txID,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("different NewHostKey must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+
+	// (2d) prev_host_key + OpPing -> strictly rejected.
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:       proto.OpPing,
+		ForkTxID: txID,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("OpPing with prev_host_key must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+
+	// (2e) prev_host_key + OpExec -> strictly rejected.
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:       proto.OpExec,
+		Args:     []string{"/bin/echo", "pwned"},
+		ForkTxID: txID,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("OpExec with prev_host_key must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+
+	// (2e2) prev_host_key + OpShutdown and unknown op -> strictly rejected (and agent stays up).
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:       proto.OpShutdown,
+		ForkTxID: txID,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("OpShutdown with prev_host_key must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+	if _, r, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, proto.Request{
+		Op:       "bogus_op",
+		ForkTxID: txID,
+	}); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("unknown op with prev_host_key must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+
+	// (2e3) Challenge.Proof MUST be omitted on prev_identity handshakes, and non-32B Hello.AgentKey
+	// must NOT select prev_identity.
+	{
+		x25519Base := make([]byte, 32)
+		x25519Base[0] = 9
+		c2, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+		c2.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := proto.WriteLine(c2, proto.Hello{
+			Op:       proto.OpHello,
+			Nonce:    proto.NewNonce(),
+			Eph:      x25519Base,
+			AgentKey: oldAgentPub,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var ch proto.Challenge
+		if err := proto.ReadLine(bufio.NewReader(c2), &ch); err != nil {
+			t.Fatalf("read prev_identity challenge: %v", err)
+		}
+		if !bytes.Equal(ch.Key, oldAgentPub) {
+			t.Fatalf("expected prev_identity key %x, got %x", oldAgentPub, ch.Key)
+		}
+		if len(ch.Proof) != 0 {
+			t.Fatalf("prev_identity challenge must not include boot proof, got %d bytes", len(ch.Proof))
+		}
+
+		c3, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c3.Close()
+		c3.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := proto.WriteLine(c3, proto.Hello{
+			Op:       proto.OpHello,
+			Nonce:    proto.NewNonce(),
+			Eph:      x25519Base,
+			AgentKey: []byte("too-short-key"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var ch3 proto.Challenge
+		if err := proto.ReadLine(bufio.NewReader(c3), &ch3); err != nil {
+			t.Fatalf("read malformed-agent_key challenge: %v", err)
+		}
+		if bytes.Equal(ch3.Key, oldAgentPub) {
+			t.Fatal("malformed Hello.AgentKey must not select prev_identity")
+		}
+	}
+
+	// (2f) Cross-domain mix: prev_agent_pub in Hello + new_host_priv signature -> strictly rejected.
+	if _, r, err := keyRequest(t, addr, newHostPriv, oldAgentPub, forkReq); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("new_host_priv on prev_agent_pub handshake must be rejected: err=%v resp=%+v", err, r)
+	}
+
+	// Legitimate retry with SAME ForkTxID & NewHostKey MUST succeed and NOT re-apply side effects!
+	entDifferent := bytes.Repeat([]byte{0x5A}, proto.ForkEntropySize)
+	retryReq := forkReq
+	retryReq.Entropy = entDifferent
+	_, retryResp1, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, retryReq)
+	if err != nil || !retryResp1.OK {
+		t.Fatalf("idempotent retry 1 failed: err=%v resp=%+v", err, retryResp1)
+	}
+	if len(retryResp1.NewAgentKey) != ed25519.PublicKeySize || bytes.Equal(retryResp1.NewAgentKey, oldAgentPub) {
+		t.Fatalf("invalid rotated agent key: %x", retryResp1.NewAgentKey)
+	}
+
+	// Second retry must return the EXACT same new_agent_pub (zero re-rotation).
+	_, retryResp2, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, retryReq)
+	if err != nil || !retryResp2.OK || !bytes.Equal(retryResp2.NewAgentKey, retryResp1.NewAgentKey) {
+		t.Fatalf("idempotent retry 2 mismatch: err=%v resp=%+v want=%x", err, retryResp2, retryResp1.NewAgentKey)
+	}
+
+	// Entropy file must NOT have been overwritten by the idempotent retries.
+	gotEntAfter, err := os.ReadFile(entPath)
+	if err != nil || !bytes.Equal(gotEntAfter, ent1) {
+		t.Fatalf("idempotent retry re-applied entropy side effect: err=%v", err)
+	}
+
+	// Cross-domain mix: new_agent_pub in Hello + old_host_priv signature -> strictly rejected.
+	if _, r, err := keyRequest(t, addr, oldHostPriv, ed25519.PublicKey(retryResp1.NewAgentKey), forkReq); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("old_host_priv on new_agent_pub handshake must be rejected: err=%v resp=%+v", err, r)
+	}
+
+	// Test 3 (Post-confirmation wipe): first OpPing with new_host_priv + new_agent_pub confirms fork
+	// and permanently wipes prev_host_key, prev_identity, and pending_fork_tx.
+	newAgentPub := ed25519.PublicKey(retryResp1.NewAgentKey)
+	if _, pingResp, err := keyRequest(t, addr, newHostPriv, newAgentPub, proto.Request{Op: proto.OpPing}); err != nil || !pingResp.OK {
+		t.Fatalf("post-fork ping with new credentials failed: err=%v resp=%+v", err, pingResp)
+	}
+
+	// Retrying OpForkInit with old credentials + old ForkTxID AFTER confirmation MUST be rejected!
+	if _, _, err := keyRequest(t, addr, oldHostPriv, oldAgentPub, forkReq); !errors.Is(err, proto.ErrAgentIdentity) {
+		t.Fatalf("post-confirmation prev_agent_pub retry must fail with ErrAgentIdentity, got: %v", err)
+	}
+	if _, r, err := keyRequest(t, addr, oldHostPriv, newAgentPub, forkReq); err != nil || r.OK || r.Error != proto.ErrUnauthorized.Error() {
+		t.Fatalf("post-confirmation prev_host_key retry must be rejected as unauthorized: err=%v resp=%+v", err, r)
+	}
+}

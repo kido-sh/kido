@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -30,16 +32,53 @@ const (
 	rbHalt   = 0x08 // RB_HALT from <sys/reboot.h>
 )
 
+type pendingForkTx struct {
+	txID         [proto.ForkTxIDSize]byte
+	prevHostKey  ed25519.PublicKey
+	prevIdentity ed25519.PrivateKey
+	newHostKey   ed25519.PublicKey
+	newAgentPub  ed25519.PublicKey
+	generation   uint64
+}
+
+func (p *pendingForkTx) zeroize() {
+	if p == nil {
+		return
+	}
+	clear(p.txID[:])
+	clear(p.prevHostKey)
+	clear(p.prevIdentity)
+	clear(p.newHostKey)
+	clear(p.newAgentPub)
+}
+
+func (p *pendingForkTx) matches(req *proto.Request, authHostKey ed25519.PublicKey) bool {
+	if p == nil ||
+		len(req.ForkTxID) != proto.ForkTxIDSize ||
+		len(req.NewHostKey) != ed25519.PublicKeySize ||
+		len(authHostKey) != ed25519.PublicKeySize {
+		return false
+	}
+	txOK := subtle.ConstantTimeCompare(req.ForkTxID, p.txID[:])
+	newHostOK := subtle.ConstantTimeCompare(req.NewHostKey, p.newHostKey)
+	prevHostOK := subtle.ConstantTimeCompare(authHostKey, p.prevHostKey)
+	return (txOK & newHostOK & prevHostOK) == 1
+}
+
 type server struct {
-	credMu   sync.RWMutex
-	hostKey  ed25519.PublicKey  // verifies requests
-	identity ed25519.PrivateKey // proves this agent to the host; memory only
-	boot     []byte             // this boot's secret, proven at the host's first contact
-	pending  pending
-	conns    chan struct{}
-	refusals rateLog
-	halt     sync.Once
-	poweroff func()
+	forkInitMu     sync.Mutex // serializes fork_init & pending-fork confirmation; always acquire before credMu
+	credMu         sync.RWMutex
+	hostKey        ed25519.PublicKey  // verifies requests
+	identity       ed25519.PrivateKey // proves this agent to the host; memory only
+	boot           []byte             // this boot's secret, proven at the host's first contact
+	generation     uint64
+	pendingFork    *pendingForkTx // unconfirmed fork_init cache until first non-fork_init RPC with new hostKey
+	hasPendingFork atomic.Bool
+	pending        pending
+	conns          chan struct{}
+	refusals       rateLog
+	halt           sync.Once
+	poweroff       func()
 
 	mounts     mountTable
 	notifyMu   sync.Mutex
@@ -179,11 +218,14 @@ func (s *server) serve(conn net.Conn) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(preAuthTimeout))
 	br := bufio.NewReaderSize(conn, 4<<10)
-	req, ch, err := s.authenticate(conn, br)
+	req, ch, actx, err := s.authenticate(conn, br)
 	s.pending.remove(conn)
 	if err != nil {
 		s.refusals.printf("%s: %v", conn.RemoteAddr(), err)
 		return
+	}
+	if !actx.usedPrevKey && req.Op != proto.OpForkInit {
+		s.confirmPendingFork(actx.snapGen)
 	}
 	if br.Buffered() == 0 {
 		ch.SetReader(bufio.NewReaderSize(conn, 64<<10))
@@ -193,6 +235,9 @@ func (s *server) serve(conn net.Conn) {
 	case s.conns <- struct{}{}:
 		defer func() { <-s.conns }()
 	default:
+		clear(req.Entropy)
+		clear(req.AuthToken)
+		clear(req.ForkTxID)
 		s.refusals.printf("refusing %s: %d sessions open", conn.RemoteAddr(), maxConns)
 		respond(proto.Response{Error: "too many sessions"})
 		return
@@ -203,7 +248,7 @@ func (s *server) serve(conn net.Conn) {
 	case proto.OpPing:
 		respond(proto.Response{OK: true, Version: proto.Version})
 	case proto.OpForkInit:
-		respond(s.forkInit(req))
+		respond(s.forkInit(req, actx))
 	case proto.OpExec:
 		s.exec(conn, ch, req)
 	case proto.OpNotify:
@@ -215,6 +260,21 @@ func (s *server) serve(conn net.Conn) {
 		s.halt.Do(func() { go s.poweroff() })
 	default:
 		respond(proto.Response{Error: fmt.Sprintf("unknown op %q", req.Op)})
+	}
+}
+
+func (s *server) confirmPendingFork(authGen uint64) {
+	if !s.hasPendingFork.Load() {
+		return
+	}
+	s.forkInitMu.Lock()
+	defer s.forkInitMu.Unlock()
+	s.credMu.Lock()
+	defer s.credMu.Unlock()
+	if s.pendingFork != nil && (authGen-s.pendingFork.generation) < (1<<63) {
+		s.pendingFork.zeroize()
+		s.pendingFork = nil
+		s.hasPendingFork.Store(false)
 	}
 }
 
@@ -244,11 +304,49 @@ func injectGuestEntropy(entropy []byte) error {
 	return nil
 }
 
-func (s *server) forkInit(req *proto.Request) proto.Response {
+func (s *server) forkInit(req *proto.Request, actx authContext) proto.Response {
+	s.forkInitMu.Lock()
+	defer s.forkInitMu.Unlock()
 	defer func() {
 		clear(req.Entropy)
 		clear(req.AuthToken)
+		clear(req.ForkTxID)
 	}()
+
+	s.credMu.RLock()
+	if actx.usedPrevKey {
+		if s.pendingFork != nil &&
+			s.pendingFork.generation == actx.snapGen &&
+			s.pendingFork.matches(req, actx.authHostKey) {
+			cachedPub := append([]byte(nil), s.pendingFork.newAgentPub...)
+			s.credMu.RUnlock()
+			return proto.Response{
+				OK:          true,
+				Version:     proto.Version,
+				NewAgentKey: cachedPub,
+			}
+		}
+		s.credMu.RUnlock()
+		return proto.Response{Error: proto.ErrUnauthorized.Error()}
+	}
+	if s.generation != actx.snapGen {
+		if s.pendingFork != nil &&
+			s.pendingFork.generation == s.generation &&
+			s.generation == actx.snapGen+1 &&
+			s.pendingFork.matches(req, actx.authHostKey) {
+			cachedPub := append([]byte(nil), s.pendingFork.newAgentPub...)
+			s.credMu.RUnlock()
+			return proto.Response{
+				OK:          true,
+				Version:     proto.Version,
+				NewAgentKey: cachedPub,
+			}
+		}
+		s.credMu.RUnlock()
+		return proto.Response{Error: "stale fork_init: credentials already rotated"}
+	}
+	s.credMu.RUnlock()
+
 	if len(req.Entropy) != proto.ForkEntropySize {
 		return proto.Response{Error: fmt.Sprintf("fork_init requires %d bytes of entropy", proto.ForkEntropySize)}
 	}
@@ -257,6 +355,9 @@ func (s *server) forkInit(req *proto.Request) proto.Response {
 	}
 	if len(req.AuthToken) != proto.ForkTokenSize {
 		return proto.Response{Error: fmt.Sprintf("fork_init requires %d-byte auth_token", proto.ForkTokenSize)}
+	}
+	if len(req.ForkTxID) != 0 && len(req.ForkTxID) != proto.ForkTxIDSize {
+		return proto.Response{Error: fmt.Sprintf("fork_init fork_tx_id must be %d bytes", proto.ForkTxIDSize)}
 	}
 	if err := injectGuestEntropy(req.Entropy); err != nil {
 		return proto.Response{Error: fmt.Sprintf("inject entropy: %v", err)}
@@ -279,11 +380,35 @@ func (s *server) forkInit(req *proto.Request) proto.Response {
 	copy(newBoot, req.AuthToken)
 
 	s.credMu.Lock()
+	if s.generation != actx.snapGen {
+		s.credMu.Unlock()
+		clear(newIdentity)
+		clear(newBoot)
+		return proto.Response{Error: "stale fork_init: credentials already rotated"}
+	}
+	s.pendingFork.zeroize()
 	clear(s.boot)
-	clear(s.identity)
+	nextGen := s.generation + 1
+	if len(req.ForkTxID) == proto.ForkTxIDSize {
+		pf := &pendingForkTx{
+			prevHostKey:  s.hostKey,
+			prevIdentity: s.identity,
+			newHostKey:   append(ed25519.PublicKey(nil), newHost...),
+			newAgentPub:  append(ed25519.PublicKey(nil), newPub...),
+			generation:   nextGen,
+		}
+		copy(pf.txID[:], req.ForkTxID)
+		s.pendingFork = pf
+		s.hasPendingFork.Store(true)
+	} else {
+		clear(s.identity)
+		s.pendingFork = nil
+		s.hasPendingFork.Store(false)
+	}
 	s.hostKey = newHost
 	s.identity = newIdentity
 	s.boot = newBoot
+	s.generation = nextGen
 	s.credMu.Unlock()
 
 	return proto.Response{

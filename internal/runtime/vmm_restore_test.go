@@ -562,26 +562,408 @@ func TestWaitAgentForkUniqueSlowAndFailFast(t *testing.T) {
 		readyCh := make(chan error, 1)
 		readyCh <- nil
 		exited := make(chan struct{})
+		exitAt := make(chan time.Time, 1)
 		go func() {
 			<-accepted
 			time.Sleep(50 * time.Millisecond)
+			exitAt <- time.Now()
 			close(exited)
 		}()
 
-		t0 := time.Now()
 		err = rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
 			Hostname: "exit-vm",
 			GuestIP:  "10.0.2.15",
 			GuestMAC: "02:dc:72:00:00:03",
 		}, readyCh, exited, 10*time.Second)
-		elapsed := time.Since(t0)
+		abortLatency := time.Since(<-exitAt)
 		ln.Close()
 		<-done
 		if err == nil || !strings.Contains(err.Error(), "VM exited during restore") {
 			t.Fatalf("expected VM exited error, got: %v", err)
 		}
+		if abortLatency >= 50*time.Millisecond {
+			t.Fatalf("expected <50ms abort on VM exit during connected RPC, took %v", abortLatency)
+		}
+	})
+
+	t.Run("drop_reply_after_key_rotation_recovers_idempotently_with_same_fork_tx_id", func(t *testing.T) {
+		rt, info, snapDir, snapHostPub, snapAgentPriv := setupRestoreRetryFixture(t, backendKVM)
+		snapAgentPub := snapAgentPriv.Public().(ed25519.PublicKey)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		// Minimal in-test idempotent agent matching kido-agent protocol:
+		// Attempt 1 rotates keys and drops TCP BEFORE sending FrameResponse.
+		// Attempt 2 receives the SAME ForkTxID + NewHostKey + Hello.AgentKey=snapAgentPub,
+		// does NOT re-rotate keys, and delivers the cached new_agent_pub.
+		// Attempt 3 receives OpPing with the persisted rotated credentials and wipes pending_fork.
+		var (
+			rotatedAgentPriv ed25519.PrivateKey
+			rotatedAgentPub  ed25519.PublicKey
+			rotatedHostPub   ed25519.PublicKey
+			pendingTxID      []byte
+			pendingActive    bool
+			rotations        atomic.Int32
+			seenTxIDs        [][]byte
+			mu               sync.Mutex
+		)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for connIdx := 1; connIdx <= 4; connIdx++ {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				br := bufio.NewReader(conn)
+				var h proto.Hello
+				if proto.ReadLine(br, &h) != nil {
+					conn.Close()
+					continue
+				}
+				mu.Lock()
+				usePrev := pendingActive && len(h.AgentKey) == ed25519.PublicKeySize &&
+					string(h.AgentKey) == string(snapAgentPub)
+				idKey := snapAgentPriv
+				verifyHost := snapHostPub
+				if rotatedAgentPriv != nil && !usePrev {
+					idKey = rotatedAgentPriv
+					verifyHost = rotatedHostPub
+				}
+				mu.Unlock()
+
+				ch, cw, herr := proto.AgentChallenge(idKey, nil, h, conn, br)
+				if herr != nil || proto.WriteLine(conn, ch) != nil {
+					conn.Close()
+					continue
+				}
+				req, rerr := cw.ReadRequest(verifyHost)
+				if rerr != nil {
+					if errors.Is(rerr, proto.ErrUnauthorized) {
+						_ = cw.WriteMessage(proto.FrameResponse, proto.Response{Error: proto.ErrUnauthorized.Error()})
+					}
+					conn.Close()
+					continue
+				}
+				mu.Lock()
+				switch {
+				case usePrev:
+					if req.Op == proto.OpForkInit &&
+						len(req.ForkTxID) == proto.ForkTxIDSize &&
+						string(req.ForkTxID) == string(pendingTxID) &&
+						string(req.NewHostKey) == string(rotatedHostPub) {
+						seenTxIDs = append(seenTxIDs, append([]byte(nil), req.ForkTxID...))
+						_ = cw.WriteMessage(proto.FrameResponse, proto.Response{
+							OK:          true,
+							Version:     proto.Version,
+							NewAgentKey: rotatedAgentPub,
+						})
+					} else {
+						_ = cw.WriteMessage(proto.FrameResponse, proto.Response{Error: proto.ErrUnauthorized.Error()})
+					}
+				case req.Op == proto.OpForkInit:
+					rotations.Add(1)
+					seenTxIDs = append(seenTxIDs, append([]byte(nil), req.ForkTxID...))
+					rotatedAgentPub, rotatedAgentPriv, _ = ed25519.GenerateKey(rand.Reader)
+					rotatedHostPub = append(ed25519.PublicKey(nil), req.NewHostKey...)
+					pendingTxID = append([]byte(nil), req.ForkTxID...)
+					pendingActive = true
+					// Fault injection: drop connection BEFORE writing FrameResponse on attempt 1!
+				case req.Op == proto.OpPing:
+					pendingActive = false
+					_ = cw.WriteMessage(proto.FrameResponse, proto.Response{OK: true, Version: proto.Version})
+				}
+				mu.Unlock()
+				conn.Close()
+			}
+		}()
+
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		if err := rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+			Hostname: "drop-reply-vm",
+			GuestIP:  "10.0.2.15",
+			GuestMAC: "02:dc:72:00:00:04",
+		}, readyCh, exited, 10*time.Second); err != nil {
+			t.Fatalf("waitAgentForkUnique failed to recover from dropped reply: %v", err)
+		}
+
+		// Confirm with rotated creds and verify post-confirmation old creds fail.
+		newCred, err := rt.agentCred(info.ID)
+		if err != nil {
+			t.Fatalf("load rotated cred: %v", err)
+		}
+		if err := ping(context.Background(), port, newCred, 2*time.Second); err != nil {
+			t.Fatalf("ping with rotated cred failed: %v", err)
+		}
+		oldCred, err := readSnapshotCreds(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ping(context.Background(), port, oldCred, 2*time.Second); !errors.Is(err, proto.ErrAgentIdentity) {
+			t.Fatalf("expected post-confirmation old cred rejection with ErrAgentIdentity, got: %v", err)
+		}
+		ln.Close()
+		<-done
+
+		if rotations.Load() != 1 {
+			t.Fatalf("rotations = %d, want 1 (no double rotation)", rotations.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenTxIDs) != 2 || len(seenTxIDs[0]) != proto.ForkTxIDSize || string(seenTxIDs[0]) != string(seenTxIDs[1]) {
+			t.Fatalf("expected identical 16-byte ForkTxID across drop-reply retry, got %x", seenTxIDs)
+		}
+		if string(newCred.agent) != string(rotatedAgentPub) {
+			t.Fatalf("persisted agent key mismatch")
+		}
+	})
+
+	t.Run("legacy_agent_without_fork_tx_id_works_and_ctx_deadline_bounds_rpc", func(t *testing.T) {
+		rt, info, snapDir, hostPub, agentPriv := setupRestoreRetryFixture(t, backendKVM)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		// Legacy agent: decodes ONLY pre-ForkTxID Hello/Request structs and succeeds cleanly.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			var legacyHello struct {
+				Op    string `json:"op"`
+				Nonce []byte `json:"nonce"`
+				Eph   []byte `json:"eph"`
+			}
+			if proto.ReadLine(br, &legacyHello) != nil {
+				return
+			}
+			ch, cw, herr := proto.AgentChallenge(agentPriv, nil, proto.Hello{
+				Op:    legacyHello.Op,
+				Nonce: legacyHello.Nonce,
+				Eph:   legacyHello.Eph,
+			}, conn, br)
+			if herr != nil || proto.WriteLine(conn, ch) != nil {
+				return
+			}
+			if _, rerr := cw.ReadRequest(hostPub); rerr != nil {
+				return
+			}
+			newAgentPub, _, _ := ed25519.GenerateKey(rand.Reader)
+			_ = cw.WriteMessage(proto.FrameResponse, proto.Response{
+				OK:          true,
+				Version:     proto.Version,
+				NewAgentKey: newAgentPub,
+			})
+		}()
+
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		if err := rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+			Hostname: "legacy-agent-vm",
+		}, readyCh, exited, 10*time.Second); err != nil {
+			t.Fatalf("legacy agent fork_init failed: %v", err)
+		}
+		<-done
+
+		// Verify ctx deadline < overall timeout strictly bounds a stalled connected RPC.
+		lnStall, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lnStall.Close()
+		stallDone := make(chan struct{})
+		go func() {
+			defer close(stallDone)
+			conn, aerr := lnStall.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		readyCh2 := make(chan error, 1)
+		readyCh2 <- nil
+		t0 := time.Now()
+		err = rt.waitAgentForkUnique(ctx, info.ID, snapDir, lnStall.Addr().(*net.TCPAddr).Port, forkUniqueParams{
+			Hostname: "ctx-bound-vm",
+		}, readyCh2, exited, 10*time.Second)
+		elapsed := time.Since(t0)
+		lnStall.Close()
+		<-stallDone
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+		}
 		if elapsed > 2*time.Second {
-			t.Fatalf("expected fast abort on VM exit, took %v", elapsed)
+			t.Fatalf("ctx deadline did not bound connected RPC (took %v)", elapsed)
+		}
+	})
+
+	t.Run("unauthorized_refusal_wraps_err_unauthorized_and_fails_fast", func(t *testing.T) {
+		rt, info, snapDir, _, agentPriv := setupRestoreRetryFixture(t, backendKVM)
+		differentHostPub, _, _ := ed25519.GenerateKey(rand.Reader)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		var accepts atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				accepts.Add(1)
+				br := bufio.NewReader(conn)
+				var h proto.Hello
+				if proto.ReadLine(br, &h) == nil {
+					if ch, cw, err := proto.AgentChallenge(agentPriv, nil, h, conn, br); err == nil {
+						if proto.WriteLine(conn, ch) == nil {
+							if _, rerr := cw.ReadRequest(differentHostPub); errors.Is(rerr, proto.ErrUnauthorized) {
+								_ = cw.WriteMessage(proto.FrameResponse, proto.Response{Error: proto.ErrUnauthorized.Error()})
+							}
+						}
+					}
+				}
+				conn.Close()
+			}
+		}()
+
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		err = rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+			Hostname: "unauth-vm",
+		}, readyCh, exited, 10*time.Second)
+		ln.Close()
+		<-done
+		if !errors.Is(err, proto.ErrUnauthorized) {
+			t.Fatalf("expected wrapped proto.ErrUnauthorized, got: %v", err)
+		}
+		if accepts.Load() != 1 {
+			t.Fatalf("expected immediate fail-fast on unauthorized refusal, accepts = %d", accepts.Load())
+		}
+	})
+
+	t.Run("wait_agent_pinned_slow_rpc_succeeds_and_exited_aborts_under_50ms", func(t *testing.T) {
+		rt, info, snapDir, hostPub, agentPriv := setupRestoreRetryFixture(t, backendKVM)
+		// Copy snapshot creds into container dir so r.agentCred(info.ID) can load them.
+		snapKey, err := os.ReadFile(filepath.Join(snapDir, "key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapPub, err := os.ReadFile(filepath.Join(snapDir, "agent.pub"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rt.file(info.ID, "key"), snapKey, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rt.file(info.ID, "agent.pub"), snapPub, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Slow connected ping (350ms > 200ms agentDialTimeout) must succeed on attempt 1.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var accepts atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			accepts.Add(1)
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			var h proto.Hello
+			if proto.ReadLine(br, &h) != nil {
+				return
+			}
+			ch, cw, herr := proto.AgentChallenge(agentPriv, nil, h, conn, br)
+			if herr != nil || proto.WriteLine(conn, ch) != nil {
+				return
+			}
+			if _, rerr := cw.ReadRequest(hostPub); rerr != nil {
+				return
+			}
+			time.Sleep(350 * time.Millisecond)
+			_ = cw.WriteMessage(proto.FrameResponse, proto.Response{OK: true, Version: proto.Version})
+		}()
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		if err := rt.waitAgentPinnedWithReady(context.Background(), info.ID, ln.Addr().(*net.TCPAddr).Port, readyCh, exited, 5*time.Second); err != nil {
+			t.Fatalf("slow pinned ping failed: %v", err)
+		}
+		<-done
+		if accepts.Load() != 1 {
+			t.Fatalf("expected 1 accept for slow pinned ping, got %d", accepts.Load())
+		}
+
+		// VM crash during connected pinned ping aborts in < 50ms.
+		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln2.Close()
+		accepted := make(chan struct{})
+		done2 := make(chan struct{})
+		go func() {
+			defer close(done2)
+			conn, aerr := ln2.Accept()
+			if aerr != nil {
+				return
+			}
+			close(accepted)
+			defer conn.Close()
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+		exited2 := make(chan struct{})
+		exitAt := make(chan time.Time, 1)
+		go func() {
+			<-accepted
+			time.Sleep(25 * time.Millisecond)
+			exitAt <- time.Now()
+			close(exited2)
+		}()
+		readyCh2 := make(chan error, 1)
+		readyCh2 <- nil
+		err = rt.waitAgentPinnedWithReady(context.Background(), info.ID, ln2.Addr().(*net.TCPAddr).Port, readyCh2, exited2, 5*time.Second)
+		abortLatency := time.Since(<-exitAt)
+		ln2.Close()
+		<-done2
+		if err == nil || !strings.Contains(err.Error(), "VM exited during restore") {
+			t.Fatalf("expected VM exited error, got: %v", err)
+		}
+		if abortLatency >= 50*time.Millisecond {
+			t.Fatalf("expected <50ms abort on VM exit during pinned ping, took %v", abortLatency)
 		}
 	})
 }

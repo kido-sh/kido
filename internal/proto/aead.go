@@ -82,6 +82,7 @@ func directionAEAD(secret []byte, transcript [sha256.Size]byte, info string) (ci
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err

@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::proto::{
     self, ChannelReader, ChannelWriter, DeadlineStream, ERR_BAD_REQUEST, ERR_UNAUTHORIZED,
-    FRAME_RESPONSE, Hello, NEEDS_NEWER_CLI, NONCE_SIZE, OP_HELLO, ReadRequestError, Request,
-    Response,
+    FORK_TX_ID_SIZE, FRAME_RESPONSE, Hello, NEEDS_NEWER_CLI, NONCE_SIZE, OP_FORK_INIT, OP_HELLO,
+    ReadRequestError, Request, Response,
 };
 
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -89,24 +90,45 @@ impl RateLog {
     }
 }
 
+pub struct PrevRetryExpect {
+    pub tx_id: Zeroizing<[u8; FORK_TX_ID_SIZE]>,
+    pub new_host_key: VerifyingKey,
+}
+
+pub struct SelectedAuthCreds {
+    pub identity: SigningKey,
+    pub boot: Option<Zeroizing<[u8; 32]>>,
+    pub host_key: VerifyingKey,
+    pub snap_gen: u64,
+    pub prev_retry: Option<PrevRetryExpect>,
+}
+
+pub struct AuthInfo {
+    pub snap_gen: u64,
+    pub used_prev_key: bool,
+    pub auth_host_key: VerifyingKey,
+}
+
 pub type AuthResult = Result<
     (
         Request,
         ChannelWriter<DeadlineStream>,
         ChannelReader<BufReader<DeadlineStream>>,
+        AuthInfo,
     ),
     String,
 >;
 
-pub fn authenticate(
-    identity: &SigningKey,
-    boot: Option<&[u8; 32]>,
-    host_key: &VerifyingKey,
+pub fn authenticate<F>(
+    select_creds: F,
     pending: &Pending,
     conn_id: u64,
     stream: Arc<TcpStream>,
     deadline: Instant,
-) -> AuthResult {
+) -> AuthResult
+where
+    F: FnOnce(&Hello) -> SelectedAuthCreds,
+{
     let mut br = BufReader::with_capacity(
         4 << 10,
         DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
@@ -121,9 +143,10 @@ pub fn authenticate(
         return Err("client did not start with a hello carrying an ephemeral key".into());
     }
     pending.hello_seen(conn_id);
+    let sel = select_creds(&h);
     let (challenge, mut cw, mut cr) = proto::agent_challenge(
-        identity,
-        boot,
+        &sel.identity,
+        sel.boot.as_deref(),
         &h,
         DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
         br,
@@ -133,7 +156,7 @@ pub fn authenticate(
         &challenge,
     )
     .map_err(|e| e.to_string())?;
-    let req = match cr.read_request(host_key) {
+    let mut req = match cr.read_request(&sel.host_key) {
         Ok(req) => {
             pending.remove(conn_id);
             req
@@ -148,9 +171,34 @@ pub fn authenticate(
         }
         Err(e) => return Err(e.to_string()),
     };
+    let used_prev_key = if let Some(ref expect) = sel.prev_retry {
+        let tx_ok = req.fork_tx_id.len() == FORK_TX_ID_SIZE
+            && proto::ct_eq(&req.fork_tx_id, &*expect.tx_id);
+        let host_ok = req.new_host_key.len() == 32
+            && proto::ct_eq(&req.new_host_key, expect.new_host_key.as_bytes());
+        if req.op != OP_FORK_INIT || !(tx_ok & host_ok) {
+            req.entropy.zeroize();
+            req.auth_token.zeroize();
+            req.fork_tx_id.zeroize();
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(ERR_UNAUTHORIZED));
+            return Err(ERR_UNAUTHORIZED.into());
+        }
+        true
+    } else {
+        false
+    };
     let mut cr = proto::upgrade_reader_if_empty(cr, 64 << 10);
     cr.reader_mut().get_mut().set_deadline(None);
-    Ok((req, cw, cr))
+    Ok((
+        req,
+        cw,
+        cr,
+        AuthInfo {
+            snap_gen: sel.snap_gen,
+            used_prev_key,
+            auth_host_key: sel.host_key,
+        },
+    ))
 }
 
 pub fn evict_stream(stream: &TcpStream) {
@@ -191,9 +239,13 @@ mod tests {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(600);
         let res = authenticate(
-            &identity,
-            None,
-            &host.verifying_key(),
+            |_| SelectedAuthCreds {
+                identity: SigningKey::from_bytes(&identity.to_bytes()),
+                boot: None,
+                host_key: host.verifying_key(),
+                snap_gen: 0,
+                prev_retry: None,
+            },
             &pending,
             1,
             stream,

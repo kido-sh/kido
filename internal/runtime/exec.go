@@ -30,32 +30,73 @@ func agentAddr(port int) string { return net.JoinHostPort("127.0.0.1", strconv.I
 
 const connectAttempts = 5
 
+func effectiveDeadline(ctx context.Context, timeout time.Duration) time.Time {
+	d := time.Now().Add(timeout)
+	if cd, ok := ctx.Deadline(); ok && cd.Before(d) {
+		return cd
+	}
+	return d
+}
+
+func agentRefusalErr(op, msg string) error {
+	if msg == proto.ErrUnauthorized.Error() {
+		return fmt.Errorf("agent refused %s: %w", op, proto.ErrUnauthorized)
+	}
+	return fmt.Errorf("agent refused %s: %s", op, msg)
+}
+
 // request retries a connection reset before the challenge: QEMU's user-net port forward resets
 // connections that arrive at the same moment, and the agent has then seen only the hello.
 func request(ctx context.Context, port int, cred *agentCred, req proto.Request, timeout time.Duration) (net.Conn, *proto.Channel, *proto.Response, error) {
+	return requestWithDeadline(ctx, port, cred, req, timeout, effectiveDeadline(ctx, timeout))
+}
+
+// requestWithDeadline separates the short TCP dial timeout from the connected in-flight RPC
+// deadline so an overloaded guest is never sliced mid-RPC by a short per-attempt cutoff.
+func requestWithDeadline(ctx context.Context, port int, cred *agentCred, req proto.Request, dialTimeout time.Duration, rpcDeadline time.Time) (net.Conn, *proto.Channel, *proto.Response, error) {
 	for attempt := 1; ; attempt++ {
-		conn, ch, resp, err := requestOnce(ctx, port, cred, req, timeout)
+		rem := time.Until(rpcDeadline)
+		if rem <= 0 {
+			if ctx.Err() != nil {
+				return nil, nil, nil, ctx.Err()
+			}
+			return nil, nil, nil, context.DeadlineExceeded
+		}
+		dt := dialTimeout
+		if dt <= 0 || dt > rem {
+			dt = rem
+		}
+		conn, ch, resp, err := requestOnce(ctx, port, cred, req, dt, rpcDeadline)
 		if err == nil || attempt == connectAttempts || !errors.Is(err, proto.ErrNoChallenge) ||
 			!(errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF)) {
 			return conn, ch, resp, err
 		}
+		delay := time.Duration(attempt*(1+rand.IntN(4))) * time.Millisecond
+		if left := time.Until(rpcDeadline); left <= 0 {
+			return nil, nil, nil, err
+		} else if delay > left {
+			delay = left
+		}
+		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return nil, nil, nil, ctx.Err()
-		case <-time.After(time.Duration(attempt*(1+rand.IntN(4))) * time.Millisecond):
+		case <-t.C:
 		}
 	}
 }
 
-func requestOnce(ctx context.Context, port int, cred *agentCred, req proto.Request, timeout time.Duration) (net.Conn, *proto.Channel, *proto.Response, error) {
-	d := net.Dialer{Timeout: timeout}
+func requestOnce(ctx context.Context, port int, cred *agentCred, req proto.Request, dialTimeout time.Duration, rpcDeadline time.Time) (net.Conn, *proto.Channel, *proto.Response, error) {
+	d := net.Dialer{Timeout: dialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", agentAddr(port))
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	conn.SetDeadline(time.Now().Add(timeout))
+	conn.SetDeadline(rpcDeadline)
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	fail := func(err error) (net.Conn, *proto.Channel, *proto.Response, error) {
+		stop()
 		conn.Close()
 		if ctx.Err() != nil {
 			return nil, nil, nil, ctx.Err()
@@ -78,28 +119,32 @@ func requestOnce(ctx context.Context, port int, cred *agentCred, req proto.Reque
 }
 
 func ping(ctx context.Context, port int, cred *agentCred, timeout time.Duration) error {
-	conn, _, resp, err := request(ctx, port, cred, proto.Request{Op: proto.OpPing}, timeout)
+	return pingWithDeadline(ctx, port, cred, timeout, effectiveDeadline(ctx, timeout))
+}
+
+func pingWithDeadline(ctx context.Context, port int, cred *agentCred, dialTimeout time.Duration, rpcDeadline time.Time) error {
+	conn, _, resp, err := requestWithDeadline(ctx, port, cred, proto.Request{Op: proto.OpPing}, dialTimeout, rpcDeadline)
 	if err != nil {
 		return err
 	}
 	conn.Close()
 	if !resp.OK {
-		return fmt.Errorf("agent refused ping: %s", resp.Error)
+		return agentRefusalErr("ping", resp.Error)
 	}
 	return nil
 }
 
 // forkInit sends the mandatory post-fork uniqueness control frame (64-byte CSPRNG entropy,
-// fresh Ed25519 host public key, fresh 32-byte auth token, hostname/MAC/IP) over the sealed
-// channel and returns the agent's freshly rotated Ed25519 identity public key.
-func forkInit(ctx context.Context, port int, cred *agentCred, req proto.Request, timeout time.Duration) ([]byte, error) {
-	conn, _, resp, err := request(ctx, port, cred, req, timeout)
+// fresh Ed25519 host public key, fresh 32-byte auth token, 16-byte ForkTxID, hostname/MAC/IP)
+// over the sealed channel and returns the agent's freshly rotated Ed25519 identity public key.
+func forkInit(ctx context.Context, port int, cred *agentCred, req proto.Request, dialTimeout time.Duration, rpcDeadline time.Time) ([]byte, error) {
+	conn, _, resp, err := requestWithDeadline(ctx, port, cred, req, dialTimeout, rpcDeadline)
 	if err != nil {
 		return nil, err
 	}
 	conn.Close()
 	if !resp.OK {
-		return nil, fmt.Errorf("agent refused fork_init: %s", resp.Error)
+		return nil, agentRefusalErr("fork_init", resp.Error)
 	}
 	return resp.NewAgentKey, nil
 }
@@ -111,7 +156,7 @@ func shutdown(port int, cred *agentCred) error {
 	}
 	conn.Close()
 	if !resp.OK {
-		return fmt.Errorf("agent refused shutdown: %s", resp.Error)
+		return agentRefusalErr("shutdown", resp.Error)
 	}
 	return nil
 }

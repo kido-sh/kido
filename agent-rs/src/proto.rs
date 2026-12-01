@@ -26,6 +26,7 @@ pub const FRAME_HEADER_SIZE: usize = 5;
 pub const GCM_TAG_SIZE: usize = 16;
 pub const FORK_ENTROPY_SIZE: usize = 64;
 pub const FORK_TOKEN_SIZE: usize = 32;
+pub const FORK_TX_ID_SIZE: usize = 16;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_PING: &str = "ping";
@@ -115,6 +116,8 @@ pub struct Hello {
     pub nonce: Vec<u8>,
     #[serde(default, deserialize_with = "de_opt_b64")]
     pub eph: Vec<u8>,
+    #[serde(default, deserialize_with = "de_opt_b64")]
+    pub agent_key: Vec<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +184,13 @@ pub struct Request {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub auth_token: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub fork_tx_id: Vec<u8>,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
     pub hostname: String,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
@@ -203,6 +213,7 @@ impl fmt::Debug for Request {
             .field("rows", &self.rows)
             .field("cols", &self.cols)
             .field("has_entropy", &(!self.entropy.is_empty()))
+            .field("has_fork_tx_id", &(!self.fork_tx_id.is_empty()))
             .field("hostname", &self.hostname)
             .finish()
     }
@@ -254,6 +265,19 @@ impl Response {
             ..Default::default()
         }
     }
+}
+
+/// Constant-time byte-slice equality without short-circuiting on mismatches.
+#[inline(never)]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 pub fn parse_key(s: &str) -> Result<VerifyingKey, String> {
@@ -615,6 +639,7 @@ impl<R: Read> ChannelReader<R> {
         let (typ, payload) = self
             .read_frame_max(MAX_LINE - 1)
             .map_err(ReadRequestError::Channel)?;
+        let payload = Zeroizing::new(payload);
         if typ != FRAME_REQUEST {
             let err = FrameError::Protocol(format!("proto: got frame type {}, want a request", typ));
             self.rerr = Some(err.clone_sticky());
@@ -631,7 +656,7 @@ impl<R: Read> ChannelReader<R> {
             Err(_) => return Err(ReadRequestError::Unauthorized),
         };
         let sig = Signature::from_bytes(&sig_arr);
-        let mut msg = Vec::with_capacity(REQUEST_DOMAIN.len() + 32 + raw_req.len());
+        let mut msg = Zeroizing::new(Vec::with_capacity(REQUEST_DOMAIN.len() + 32 + raw_req.len()));
         msg.extend_from_slice(REQUEST_DOMAIN);
         msg.extend_from_slice(&self.transcript);
         msg.extend_from_slice(raw_req);
@@ -897,11 +922,17 @@ mod tests {
             op: OP_EXEC.into(),
             args: vec!["env".into()],
             env: vec!["API_TOKEN=super-secret-value".into()],
+            fork_tx_id: b"0123456789abcdef".to_vec(),
             ..Default::default()
         };
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("super-secret-value"));
         assert!(!dbg.contains("API_TOKEN"));
+        assert!(!dbg.contains("0123456789abcdef"));
+        assert!(dbg.contains("has_fork_tx_id: true"));
+        assert!(ct_eq(b"hello", b"hello"));
+        assert!(!ct_eq(b"hello", b"hellp"));
+        assert!(!ct_eq(b"hello", b"hell"));
     }
 
     #[test]
@@ -918,6 +949,7 @@ mod tests {
             op: OP_HELLO.into(),
             nonce: cn.to_vec(),
             eph: ec.as_bytes().to_vec(),
+            agent_key: Vec::new(),
         };
 
         let mut to_cli: Vec<u8> = Vec::new();

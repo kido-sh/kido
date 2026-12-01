@@ -488,8 +488,45 @@ func TestHelloCarriesEphemeralKey(t *testing.T) {
 	ClientHandshake(cc, bufio.NewReader(cc), key, nil, Request{Op: OpPing})
 	h := <-got
 	b, _ := json.Marshal(h)
-	if h.Op != OpHello || len(h.Nonce) != NonceSize || len(h.Eph) != 32 {
-		t.Fatalf("hello %s", b)
+	if h.Op != OpHello || len(h.Nonce) != NonceSize || len(h.Eph) != 32 || len(h.AgentKey) != 0 {
+		t.Fatalf("unpinned hello %s", b)
+	}
+
+	// Pinned handshake includes AgentKey so agents can identify unconfirmed OpForkInit retries.
+	cc2, ac2 := pipe(t)
+	got2 := make(chan Hello, 1)
+	go func() {
+		var h Hello
+		ReadLine(bufio.NewReader(ac2), &h)
+		got2 <- h
+		ac2.Close()
+	}()
+	agentPub, _, _ := ed25519.GenerateKey(nil)
+	ClientHandshake(cc2, bufio.NewReader(cc2), key, agentPub, Request{Op: OpPing})
+	h2 := <-got2
+	if !bytes.Equal(h2.AgentKey, agentPub) {
+		t.Fatalf("pinned hello AgentKey mismatch: got %x, want %x", h2.AgentKey, agentPub)
+	}
+}
+
+func TestForkTxIDRoundTrip(t *testing.T) {
+	p := newPeers(t)
+	cc, ac := pipe(t)
+	res := p.serveAgent(ac, ac)
+	txID := make([]byte, ForkTxIDSize)
+	rand.Read(txID)
+	req := Request{Op: OpForkInit, ForkTxID: txID}
+	_, ch, err := ClientHandshake(cc, bufio.NewReader(cc), p.host, p.agentPub(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp Response
+	if err := ch.ReadMessage(FrameResponse, &resp); err != nil || !resp.OK {
+		t.Fatalf("response: %v %+v", err, resp)
+	}
+	r := <-res
+	if r.err != nil || !bytes.Equal(r.req.ForkTxID, txID) {
+		t.Fatalf("agent got err=%v fork_tx_id=%x want %x", r.err, r.req.ForkTxID, txID)
 	}
 }
 

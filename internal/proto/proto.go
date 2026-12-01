@@ -23,6 +23,7 @@ const (
 	MaxFrame        = 1 << 20
 	ForkEntropySize = 64
 	ForkTokenSize   = 32
+	ForkTxIDSize    = 16
 )
 
 const (
@@ -45,6 +46,7 @@ type Request struct {
 	Entropy    []byte   `json:"entropy,omitempty"`
 	NewHostKey []byte   `json:"new_host_key,omitempty"`
 	AuthToken  []byte   `json:"auth_token,omitempty"`
+	ForkTxID   []byte   `json:"fork_tx_id,omitempty"`
 	Hostname   string   `json:"hostname,omitempty"`
 	GuestIP    string   `json:"guest_ip,omitempty"`
 	GuestMAC   string   `json:"guest_mac,omitempty"`

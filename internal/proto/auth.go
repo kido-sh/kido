@@ -66,9 +66,10 @@ var (
 )
 
 type Hello struct {
-	Op    string `json:"op"`
-	Nonce []byte `json:"nonce"`
-	Eph   []byte `json:"eph,omitempty"`
+	Op       string `json:"op"`
+	Nonce    []byte `json:"nonce"`
+	Eph      []byte `json:"eph,omitempty"`
+	AgentKey []byte `json:"agent_key,omitempty"`
 }
 
 // Challenge is the agent's answer to a Hello. A refusal is a Challenge with only Error set.
@@ -157,6 +158,7 @@ func AgentChallenge(identity ed25519.PrivateKey, boot []byte, h Hello, w io.Writ
 	if err != nil {
 		return Challenge{}, nil, fmt.Errorf("hello: %w", err)
 	}
+	defer clear(secret)
 	an, ea := NewNonce(), eph.PublicKey().Bytes()
 	key := identity.Public().(ed25519.PublicKey)
 	t := transcriptHash(h.Nonce, h.Eph, an, ea, key)
@@ -178,6 +180,7 @@ func (c *Channel) ReadRequest(host ed25519.PublicKey) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clear(p)
 	if typ != FrameRequest {
 		c.rerr = fmt.Errorf("proto: got frame type %d, want a request", typ)
 		return nil, c.rerr
@@ -186,8 +189,11 @@ func (c *Channel) ReadRequest(host ed25519.PublicKey) (*Request, error) {
 	if err := json.Unmarshal(p, &sr); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
+	defer clear(sr.Req)
+	msg := message(RequestDomain, c.transcript[:], sr.Req)
+	defer clear(msg)
 	if len(sr.Sig) != ed25519.SignatureSize || len(sr.Req) == 0 ||
-		!ed25519.Verify(host, message(RequestDomain, c.transcript[:], sr.Req), sr.Sig) {
+		!ed25519.Verify(host, msg, sr.Sig) {
 		return nil, ErrUnauthorized
 	}
 	var req Request
@@ -207,7 +213,11 @@ func ClientHandshake(w io.Writer, br *bufio.Reader, key ed25519.PrivateKey, agen
 		return nil, nil, err
 	}
 	cn, ec := NewNonce(), eph.PublicKey().Bytes()
-	if err := WriteLine(w, Hello{Op: OpHello, Nonce: cn, Eph: ec}); err != nil {
+	hello := Hello{Op: OpHello, Nonce: cn, Eph: ec}
+	if len(agent) == ed25519.PublicKeySize {
+		hello.AgentKey = agent
+	}
+	if err := WriteLine(w, hello); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrNoChallenge, err)
 	}
 	var c Challenge
@@ -238,6 +248,7 @@ func ClientHandshake(w io.Writer, br *bufio.Reader, key ed25519.PrivateKey, agen
 	if err != nil {
 		return nil, nil, ErrAgentIdentity
 	}
+	defer clear(secret)
 	ch, err := newChannel(secret, t, true, w, br)
 	if err != nil {
 		return nil, nil, err
@@ -246,8 +257,12 @@ func ClientHandshake(w io.Writer, br *bufio.Reader, key ed25519.PrivateKey, agen
 	if err != nil {
 		return nil, nil, err
 	}
-	sig := ed25519.Sign(key, message(RequestDomain, t[:], body))
+	defer clear(body)
+	signMsg := message(RequestDomain, t[:], body)
+	defer clear(signMsg)
+	sig := ed25519.Sign(key, signMsg)
 	line := fmt.Appendf(nil, `{"sig":"%s","req":%s}`, base64.StdEncoding.EncodeToString(sig), body)
+	defer clear(line)
 	if len(line) >= MaxLine {
 		return nil, nil, fmt.Errorf("proto: request of %d bytes exceeds %d", len(line), MaxLine)
 	}

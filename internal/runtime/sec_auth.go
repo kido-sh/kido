@@ -117,11 +117,10 @@ func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exi
 }
 
 const (
-	vmmRestoreAttempts     = 3
-	vmmRetryBaseDelay      = 10 * time.Millisecond
-	readyDrainGrace        = 250 * time.Millisecond
-	forkInitAttemptTimeout = 5 * time.Second
-	pingAttemptTimeout     = 2 * time.Second
+	vmmRestoreAttempts = 3
+	vmmRetryBaseDelay  = 10 * time.Millisecond
+	readyDrainGrace    = 250 * time.Millisecond
+	agentDialTimeout   = 200 * time.Millisecond
 )
 
 // vmmReadyErr marks a failure reported before the VMM signaled READY, so restore
@@ -377,6 +376,12 @@ func (r *Runtime) waitAgentForkUnique(
 	}
 	defer clear(authToken)
 
+	forkTxID := make([]byte, proto.ForkTxIDSize)
+	if _, err := rand.Read(forkTxID); err != nil {
+		return fmt.Errorf("generate fork tx id: %w", err)
+	}
+	defer clear(forkTxID)
+
 	newPub, newPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate fork host key: %w", err)
@@ -388,6 +393,7 @@ func (r *Runtime) waitAgentForkUnique(
 		Entropy:    entropy,
 		NewHostKey: newPub,
 		AuthToken:  authToken,
+		ForkTxID:   forkTxID,
 		Hostname:   params.Hostname,
 		GuestIP:    params.GuestIP,
 		GuestMAC:   params.GuestMAC,
@@ -406,10 +412,10 @@ func (r *Runtime) waitAgentForkUnique(
 		}()
 	}
 
-	deadline := time.Now().Add(timeout)
+	overallDeadline := effectiveDeadline(ctx, timeout)
 	backoff := 200 * time.Microsecond
 	var last error
-	for time.Now().Before(deadline) {
+	for time.Now().Before(overallDeadline) {
 		select {
 		case <-exited:
 			return errors.New("the VM exited during restore")
@@ -417,16 +423,11 @@ func (r *Runtime) waitAgentForkUnique(
 			return ctx.Err()
 		default:
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if time.Until(overallDeadline) <= 0 {
 			break
 		}
-		attemptTimeout := forkInitAttemptTimeout
-		if remaining < attemptTimeout {
-			attemptTimeout = remaining
-		}
 		req.UnixTime = time.Now().Unix()
-		newAgentKey, ferr := forkInit(attemptCtx, port, snapCred, req, attemptTimeout)
+		newAgentKey, ferr := forkInit(attemptCtx, port, snapCred, req, agentDialTimeout, overallDeadline)
 		if ferr == nil {
 			if len(newAgentKey) != ed25519.PublicKeySize {
 				return errors.New("fork_init returned malformed agent identity key")
@@ -473,7 +474,16 @@ func (r *Runtime) waitAgentForkUnique(
 			}
 		}
 	}
-	return fmt.Errorf("restored guest agent did not complete fork_init within %s (last error: %v)", timeout, last)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if cd, ok := ctx.Deadline(); ok && !time.Now().Before(cd) {
+		return context.DeadlineExceeded
+	}
+	if last != nil {
+		return fmt.Errorf("restored guest agent did not complete fork_init within %s (last error: %w)", timeout, last)
+	}
+	return fmt.Errorf("restored guest agent did not complete fork_init within %s", timeout)
 }
 
 // waitAgentPinned polls the restored agent of a forked container using its already-pinned
@@ -533,10 +543,10 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 		}()
 	}
 
-	deadline := time.Now().Add(timeout)
+	overallDeadline := effectiveDeadline(ctx, timeout)
 	backoff := 200 * time.Microsecond
 	var last error
-	for time.Now().Before(deadline) {
+	for time.Now().Before(overallDeadline) {
 		select {
 		case <-exited:
 			return errors.New("the VM exited during restore")
@@ -544,15 +554,10 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 			return ctx.Err()
 		default:
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if time.Until(overallDeadline) <= 0 {
 			break
 		}
-		attemptTimeout := pingAttemptTimeout
-		if remaining < attemptTimeout {
-			attemptTimeout = remaining
-		}
-		if last = ping(attemptCtx, port, cred, attemptTimeout); last == nil {
+		if last = pingWithDeadline(attemptCtx, port, cred, agentDialTimeout, overallDeadline); last == nil {
 			if !checkVMAlive(info.PID, info.PIDStart) {
 				return errors.New("the VM process exited during restore")
 			}
@@ -582,7 +587,16 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 			}
 		}
 	}
-	return fmt.Errorf("restored guest agent did not answer within %s (last error: %v)", timeout, last)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if cd, ok := ctx.Deadline(); ok && !time.Now().Before(cd) {
+		return context.DeadlineExceeded
+	}
+	if last != nil {
+		return fmt.Errorf("restored guest agent did not answer within %s (last error: %w)", timeout, last)
+	}
+	return fmt.Errorf("restored guest agent did not answer within %s", timeout)
 }
 
 func waitListenerFast(ctx context.Context, pid, port int, exited <-chan struct{}, timeout time.Duration) error {
