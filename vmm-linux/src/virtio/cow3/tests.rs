@@ -1,0 +1,1031 @@
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::cow_io::{CowError, IsolationProfile, COW_BLOCK_SIZE_USIZE};
+use crate::cow3::config::{Cow3Config, Cow3Profile};
+use crate::cow3::disk::{Cow3Arena, Cow3Disk, EpochLease, HEADER_FILE_NAME, MANIFEST_FILE_NAME};
+use crate::cow3::format::Cow3Descriptor;
+use crate::crypto::read_urandom_seed;
+
+fn unique_tmp_dir(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "kido-cow3-test-{tag}-{}-{nanos}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_pattern_base(path: &std::path::Path, size: usize) -> Vec<u8> {
+    let mut data = vec![0u8; size];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i / 4096) as u8).wrapping_mul(31).wrapping_add((i % 251) as u8);
+    }
+    std::fs::write(path, &data).unwrap();
+    data
+}
+
+#[test]
+fn config_conf_parser_presets_and_strict_dedup_rejection() {
+    let balanced = Cow3Config::for_profile(Cow3Profile::Balanced);
+    assert!(balanced.validate().is_ok());
+    let large = Cow3Config::for_profile(Cow3Profile::LargeBlob);
+    assert!(large.validate().is_ok());
+    let ephem = Cow3Config::for_profile(Cow3Profile::Ephemeral);
+    assert!(ephem.validate().is_ok());
+
+    let conf = r#"
+        # Sample kido-disk.conf
+        profile = balanced
+        block_size = 64KiB # inline comment
+        subcluster_count = 16
+        segment_max_bytes = '16M'
+        fd_lru_cap = 24
+        radix_cache_entries = 2048
+        read_coalesce_bytes = "2M"
+        gc_live_ratio_pct = 45
+        gc_geometric_ratio = 3
+        gc_grace_epochs = 4
+        dedup_offline = on
+        isolation = standard
+        ram_budget = 64MiB
+        disk_quota = 2G
+        sync_mode = full
+    "#;
+    let parsed = Cow3Config::parse_conf_str(conf).unwrap();
+    assert_eq!(parsed.profile, Cow3Profile::Balanced);
+    assert_eq!(parsed.block_bytes, 65_536);
+    assert_eq!(parsed.subcluster_bits, 16);
+    assert_eq!(parsed.segment_max_bytes, 16 * 1024 * 1024);
+    assert_eq!(parsed.fd_lru_cap, 24);
+    assert_eq!(parsed.radix_cache_entries, 2048);
+    assert_eq!(parsed.read_coalesce_bytes, 2 * 1024 * 1024);
+    assert_eq!(parsed.gc_live_ratio_pct, 45);
+    assert_eq!(parsed.gc_geometric_ratio, 3);
+    assert_eq!(parsed.gc_grace_epochs, 4);
+    assert!(parsed.dedup_offline);
+    assert_eq!(parsed.ram_budget, 64 * 1024 * 1024);
+    assert_eq!(parsed.disk_quota, 2 * 1024 * 1024 * 1024);
+    assert!(parsed.sync_on_commit);
+
+    let mut overridden = parsed.clone();
+    overridden
+        .apply_disk_opt("fd_lru_cap=16,sync_mode=none")
+        .unwrap();
+    assert_eq!(overridden.fd_lru_cap, 16);
+    assert!(!overridden.sync_on_commit);
+
+    // Strict mode forbids offline dedup.
+    let bad_strict = "isolation = strict\ndedup_offline = on\n";
+    assert!(Cow3Config::parse_conf_str(bad_strict).is_err());
+
+    // Unknown key fails closed.
+    assert!(Cow3Config::parse_conf_str("mystery_knob = 42\n").is_err());
+
+    // Mismatched subcluster_bits for 4K block fails closed.
+    assert!(Cow3Config::parse_conf_str("block_size = 4K\nsubcluster_count = 16\n").is_err());
+}
+
+#[test]
+fn all_four_layouts_rw_tombstone_and_subcluster_zero_rmw() {
+    let dir = unique_tmp_dir("layouts");
+    let base_path = dir.join("base.img");
+    let disk_size = 2 * 1024 * 1024usize;
+    let base_data = write_pattern_base(&base_path, disk_size);
+
+    let layouts = [
+        ("4k", Cow3Config::layout_4k()),
+        ("64k-sub4k", Cow3Config::layout_64k_sub4k()),
+        ("64k-naive", Cow3Config::layout_64k_naive()),
+        ("256k-naive", Cow3Config::layout_256k_naive()),
+    ];
+
+    let mut written_4k_single_sub = 0u64;
+    let mut written_64k_naive_single = 0u64;
+
+    for (name, mut cfg) in layouts {
+        cfg.sync_on_commit = false;
+        let arena_dir = dir.join(format!("arena-{name}"));
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Snapshot 1: write a single 4 KiB block at subcluster 3 of cluster 2.
+        let off1 = (2 * 65_536 + 3 * 4096) as u64;
+        let pat1 = vec![0xA1u8; 4096];
+        disk.arena().reset_io_counters();
+        disk.write_at(off1, &pat1).unwrap();
+        let s1 = disk.commit_snapshot().unwrap();
+        let bytes_s1 = disk.arena().phys_bytes_written();
+        if name == "64k-sub4k" {
+            written_4k_single_sub = bytes_s1;
+        } else if name == "64k-naive" {
+            written_64k_naive_single = bytes_s1;
+        }
+
+        // Snapshot 2: write subcluster 11 of the same cluster + unaligned 512B write + discard subcluster 3.
+        let off2 = (2 * 65_536 + 11 * 4096) as u64;
+        let pat2 = vec![0xB2u8; 4096];
+        disk.write_at(off2, &pat2).unwrap();
+        let unaligned_off = 512u64;
+        let pat_unaligned = vec![0xCCu8; 1024];
+        disk.write_at(unaligned_off, &pat_unaligned).unwrap();
+        disk.discard_range(off1, 4096).unwrap();
+        let s2 = disk.commit_snapshot().unwrap();
+
+        // Verify full disk image at s2.
+        let mut expected_s2 = base_data.clone();
+        expected_s2[off2 as usize..off2 as usize + 4096].fill(0xB2);
+        expected_s2[unaligned_off as usize..unaligned_off as usize + 1024].fill(0xCC);
+        expected_s2[off1 as usize..off1 as usize + 4096].fill(0x00);
+        let mut got_s2 = vec![0u8; disk_size];
+        disk.read_at(0, &mut got_s2).unwrap();
+        assert_eq!(got_s2, expected_s2, "layout {name} s2 mismatch");
+
+        // Verify s1 is untouched and still returns pat1 at off1.
+        let mut expected_s1 = base_data.clone();
+        expected_s1[off1 as usize..off1 as usize + 4096].fill(0xA1);
+        let mut got_s1 = vec![0u8; disk_size];
+        disk.arena_mut().read_snapshot_range(s1, 0, &mut got_s1).unwrap();
+        assert_eq!(got_s1, expected_s1, "layout {name} s1 mismatch");
+
+        // Reopen from disk and re-verify both snapshots.
+        drop(disk);
+        let reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        let mut rdisk = Cow3Disk::from_arena(reopened, Some(s2), true).unwrap();
+        let mut got_reopen = vec![0u8; disk_size];
+        rdisk.read_at(0, &mut got_reopen).unwrap();
+        assert_eq!(got_reopen, expected_s2, "layout {name} reopen mismatch");
+    }
+
+    // Subcluster 64K writes only 4K data (+ seg hdr + 2 radix nodes), whereas naive 64K writes 64K data.
+    assert!(
+        written_4k_single_sub + 48 * 1024 <= written_64k_naive_single,
+        "expected subcluster mode ({written_4k_single_sub} B) to avoid 64K RMW ({written_64k_naive_single} B)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn depth_1000_bounded_fds_and_intermediate_snapshot_delete() {
+    let dir = unique_tmp_dir("depth1000");
+    let base_path = dir.join("base.img");
+    let disk_size = 8 * 1024 * 1024usize;
+    let base_data = write_pattern_base(&base_path, disk_size);
+
+    let mut cfg = Cow3Config::layout_64k_sub4k();
+    cfg.segment_max_bytes = 1024 * 1024; // 1 MiB segments to exercise rotation & FD LRU
+    cfg.fd_lru_cap = 8;
+    cfg.radix_cache_entries = 256;
+    cfg.sync_on_commit = false;
+
+    let arena_dir = dir.join("arena");
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Build a 1,000-deep snapshot chain, mutating 1 distinct 4 KiB block per depth.
+    let mut snap_ids = Vec::with_capacity(1000);
+    for depth in 1..=1000u64 {
+        let blk = (depth - 1) % 2048;
+        let mut page = [0u8; COW_BLOCK_SIZE_USIZE];
+        page[0..8].copy_from_slice(&depth.to_le_bytes());
+        page[8..].fill((depth & 0xff) as u8);
+        disk.write_at(blk * 4096, &page).unwrap();
+        let sid = disk.commit_snapshot().unwrap();
+        snap_ids.push(sid);
+    }
+
+    assert_eq!(disk.arena().snapshot_count(), 1000);
+    assert!(
+        disk.arena().open_ro_fd_count() <= 8,
+        "RO open FDs {} exceeded LRU cap 8",
+        disk.arena().open_ro_fd_count()
+    );
+
+    // Delete all 500 odd-depth intermediate snapshots (S1, S3, ..., S999).
+    for &sid in snap_ids.iter().step_by(2) {
+        disk.arena_mut().delete_snapshot(sid).unwrap();
+    }
+    assert_eq!(disk.arena().snapshot_count(), 500);
+
+    // Verify surviving even snapshots across the full depth range (2, 10, 100, 500, 1000).
+    let mut buf = [0u8; COW_BLOCK_SIZE_USIZE];
+    for check_depth in [2u64, 10, 100, 500, 1000] {
+        let sid = snap_ids[(check_depth - 1) as usize];
+        // Check a block written at an odd ancestor depth (check_depth - 1) that was deleted!
+        let odd_ancestor = check_depth - 1;
+        let blk = odd_ancestor - 1;
+        disk.arena_mut()
+            .read_snapshot_range(sid, blk * 4096, &mut buf)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            odd_ancestor,
+            "even child snap {sid} lost data inherited from deleted odd parent {odd_ancestor}"
+        );
+        // Check own block written at check_depth.
+        let own_blk = check_depth - 1;
+        disk.arena_mut()
+            .read_snapshot_range(sid, own_blk * 4096, &mut buf)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            check_depth
+        );
+        // Check an untouched base block at the tail of the disk.
+        let tail_off = (disk_size - 4096) as u64;
+        disk.arena_mut()
+            .read_snapshot_range(sid, tail_off, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..], &base_data[disk_size - 4096..]);
+    }
+    assert!(
+        disk.arena().open_ro_fd_count() <= 8,
+        "RO open FDs {} exceeded LRU cap 8 after depth reads",
+        disk.arena().open_ro_fd_count()
+    );
+
+    // Reopen and verify persistence.
+    drop(disk);
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    assert_eq!(reopened.snapshot_count(), 500);
+    reopened
+        .read_snapshot_range(snap_ids[999], 998 * 4096, &mut buf)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap()), 999);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gc_compaction_offline_dedup_and_epoch_lease_protection() {
+    let dir = unique_tmp_dir("gc");
+    let base_path = dir.join("base.img");
+    let disk_size = 4 * 1024 * 1024usize;
+    let _base_data = write_pattern_base(&base_path, disk_size);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 1024 * 1024;
+    cfg.gc_live_ratio_pct = 60;
+    cfg.gc_grace_epochs = 1;
+    cfg.dedup_offline = true;
+    cfg.sync_on_commit = false;
+
+    let arena_dir = dir.join("arena");
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Write 3 x 512 KiB snapshots to rotate across multiple 1 MiB segments,
+    // creating dead overwritten blocks and duplicate identical blocks across sibling regions.
+    let shared_blk = vec![0x5Au8; 4096];
+    let mut dead_snaps = Vec::new();
+    for round in 0..4u64 {
+        let mut chunk = vec![0x10 + round as u8; 512 * 1024];
+        // Plant identical 4 KiB blocks in two offsets for offline dedup during compaction.
+        chunk[0..4096].copy_from_slice(&shared_blk);
+        chunk[4096..8192].copy_from_slice(&shared_blk);
+        disk.write_at(0, &chunk).unwrap();
+        let sid = disk.commit_snapshot().unwrap();
+        if round < 3 {
+            dead_snaps.push(sid);
+        }
+    }
+    let keep_snap = disk.active_snap_id();
+    let bytes_before_gc = disk.arena().total_segment_bytes().unwrap();
+
+    // Delete the 3 superseded snapshots so old segments become dead/sparse.
+    for sid in dead_snaps {
+        disk.arena_mut().delete_snapshot(sid).unwrap();
+    }
+
+    // Acquire an external reader lease pinned at epoch 0 so GC cannot unlink quarantined segments yet.
+    let old_lease = EpochLease::acquire(&disk.arena().leases_dir(), 0).unwrap();
+    let gc1 = disk.arena_mut().run_gc().unwrap();
+    assert!(
+        gc1.dead_segments_quarantined > 0 || gc1.segments_compacted > 0,
+        "expected GC to quarantine or compact dead segments: {gc1:?}"
+    );
+    assert_eq!(
+        gc1.segments_unlinked, 0,
+        "GC must not unlink quarantined segments while an older epoch lease is active"
+    );
+
+    // Release old lease, drop disk's lease by moving arena out, advance epoch past grace window, and reclaim.
+    drop(old_lease);
+    drop(disk);
+
+    let mut arena = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    // Create + delete one tiny snapshot to advance epoch past gc_grace_epochs=1.
+    let mut dummy = std::collections::BTreeMap::new();
+    dummy.insert(1000u64, crate::cow3::DirtyBlock::Data(Box::new([0x77u8; 4096])));
+    let tmp_s = arena.commit_dirty_blocks(keep_snap, &dummy).unwrap();
+    arena.delete_snapshot(tmp_s).unwrap();
+    // Create one more epoch advance so dead_epoch + 1 <= current_epoch.
+    let tmp_s2 = arena.commit_dirty_blocks(keep_snap, &dummy).unwrap();
+    arena.delete_snapshot(tmp_s2).unwrap();
+
+    let gc2 = arena.run_gc().unwrap();
+    assert!(
+        gc2.segments_unlinked > 0 && gc2.bytes_reclaimed > 0,
+        "expected GC to unlink quarantined segments after lease release: {gc2:?}"
+    );
+    let bytes_after_gc = arena.total_segment_bytes().unwrap();
+    assert!(
+        bytes_after_gc < bytes_before_gc,
+        "expected arena size to shrink after GC ({bytes_after_gc} < {bytes_before_gc})"
+    );
+
+    // Verify surviving snapshot data is 100% intact after compaction and unlink.
+    let mut verify = vec![0u8; 512 * 1024];
+    arena.read_snapshot_range(keep_snap, 0, &mut verify).unwrap();
+    assert_eq!(&verify[0..4096], &shared_blk[..]);
+    assert_eq!(&verify[4096..8192], &shared_blk[..]);
+    assert!(verify[8192..].iter().all(|&b| b == 0x13));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crash_recovery_torn_manifest_tail_and_midlog_corruption_rejection() {
+    let dir = unique_tmp_dir("crash-manifest");
+    let base_path = dir.join("base.img");
+    let disk_size = 512 * 1024usize;
+    let _base_data = write_pattern_base(&base_path, disk_size);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    let arena_dir = dir.join("arena");
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    let mut snaps = Vec::new();
+    for i in 1..=5u8 {
+        disk.write_at((i as u64) * 4096, &vec![i.wrapping_mul(17); 4096])
+            .unwrap();
+        snaps.push(disk.commit_snapshot().unwrap());
+    }
+    drop(disk);
+
+    let man_path = arena_dir.join(MANIFEST_FILE_NAME);
+    let orig_man = std::fs::read(&man_path).unwrap();
+
+    // Case 1: Truncate the final snapshot record mid-payload (simulating power loss mid-append).
+    std::fs::write(&man_path, &orig_man[..orig_man.len() - 19]).unwrap();
+    {
+        let mut recovered = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        assert!(recovered.recovered_torn_tail());
+        assert_eq!(recovered.snapshot_count(), 4);
+        assert_eq!(recovered.latest_snap_id(), snaps[3]);
+        let mut blk = [0u8; 4096];
+        recovered.read_snapshot_range(snaps[3], 4 * 4096, &mut blk).unwrap();
+        assert!(blk.iter().all(|&b| b == 4 * 17));
+    }
+
+    // Case 2: Corrupt a byte inside the very last record (CRC mismatch on tail).
+    let mut bad_tail = orig_man.clone();
+    let tail_idx = bad_tail.len() - 10;
+    bad_tail[tail_idx] ^= 0xff;
+    std::fs::write(&man_path, &bad_tail).unwrap();
+    {
+        let recovered = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        assert!(recovered.recovered_torn_tail());
+        assert_eq!(recovered.snapshot_count(), 4);
+    }
+
+    // Case 3: Corrupt a byte in the MIDDLE of the manifest (first record) while later records follow -> MUST fail closed!
+    let mut bad_mid = orig_man.clone();
+    bad_mid[24] ^= 0x55;
+    std::fs::write(&man_path, &bad_mid).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, false, None).is_err(),
+        "mid-log manifest corruption must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_aes256_xts_encryption_wrong_key_and_crash_tweak_rotation() {
+    let dir = unique_tmp_dir("strict-xts");
+    let base_path = dir.join("base.img");
+    let disk_size = 512 * 1024usize;
+    let _base_data = write_pattern_base(&base_path, disk_size);
+
+    let mut cfg = Cow3Config::layout_64k_sub4k();
+    cfg.isolation = IsolationProfile::Strict;
+    cfg.dedup_offline = false;
+    cfg.ram_budget = 4096; // force spill on >1 dirty block
+    cfg.disk_quota = 16 * 1024; // 4-block quota
+    cfg.sync_on_commit = true;
+
+    let key = read_urandom_seed().unwrap();
+    let arena_dir = dir.join("arena");
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), Some(key)).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    let secret_marker = b"SUPER_SECRET_TENANT_KEY_MATERIAL_99887766";
+    let mut secret_blk = [0u8; 4096];
+    for chunk in secret_blk.chunks_mut(secret_marker.len()) {
+        let n = chunk.len().min(secret_marker.len());
+        chunk[..n].copy_from_slice(&secret_marker[..n]);
+    }
+    disk.write_at(0, &secret_blk).unwrap();
+    disk.write_at(4096, &secret_blk).unwrap(); // triggers encrypted spill (ram_budget = 4K)
+    disk.write_at(8192, &secret_blk).unwrap();
+    disk.write_at(12288, &secret_blk).unwrap();
+    // 5th block exceeds 16 KiB disk_quota -> ENOSPC!
+    assert_eq!(disk.write_at(16384, &secret_blk), Err(CowError::NoSpace));
+
+    let s1 = disk.commit_snapshot().unwrap();
+    let seg_id_1 = disk.arena().header().arena_uuid;
+    assert_ne!(seg_id_1, [0u8; 16]);
+    drop(disk);
+
+    // Scan every segment file on disk: plaintext marker MUST NOT appear anywhere.
+    let segs_dir = arena_dir.join("segs");
+    let mut seg_files = Vec::new();
+    for entry in std::fs::read_dir(&segs_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(
+            !raw.windows(secret_marker.len()).any(|w| w == secret_marker),
+            "plaintext secret leaked into strict segment '{}'",
+            path.display()
+        );
+        seg_files.push(path);
+    }
+    assert!(!seg_files.is_empty());
+
+    // Wrong key or missing key fails closed.
+    let mut wrong_key = key;
+    wrong_key[0] ^= 0x01;
+    assert!(Cow3Arena::open(&arena_dir, &base_path, None, false, None).is_err());
+    assert!(Cow3Arena::open(&arena_dir, &base_path, None, false, Some(wrong_key)).is_err());
+
+    // Simulate an uncommitted crash tail on segment 1 so reopen MUST rotate to fresh seg_id (zero XTS tweak reuse).
+    {
+        let seg1 = segs_dir.join("seg-00000001.kc3");
+        let f = OpenOptions::new().read(true).write(true).open(&seg1).unwrap();
+        let len = f.metadata().unwrap().len();
+        f.write_all_at(&[0xEEu8; 4096], len).unwrap();
+    }
+
+    let reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, Some(key)).unwrap();
+    let mut rdisk = Cow3Disk::from_arena(reopened, Some(s1), false).unwrap();
+    let mut got = [0u8; 4096];
+    rdisk.read_at(0, &mut got).unwrap();
+    assert_eq!(got, secret_blk);
+    rdisk.read_at(4096, &mut got).unwrap();
+    assert_eq!(got, secret_blk);
+
+    // Next commit must write into a new segment file (> seg 1), never reusing seg 1's uncommitted tail offset.
+    rdisk.write_at(32768, &[0x42u8; 4096]).unwrap();
+    let s2 = rdisk.commit_snapshot().unwrap();
+    assert!(segs_dir.join("seg-00000002.kc3").exists());
+    rdisk.arena_mut().read_snapshot_range(s2, 32768, &mut got).unwrap();
+    assert!(got.iter().all(|&b| b == 0x42));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descriptor_handle_validation_and_open_by_handle() {
+    let dir = unique_tmp_dir("desc");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    // Reject traversal, absolute path, and NUL in descriptor.
+    assert!(Cow3Descriptor {
+        snap_id: 1,
+        arena_rel: "../escape".to_string()
+    }
+    .encode()
+    .is_err());
+    assert!(Cow3Descriptor {
+        snap_id: 1,
+        arena_rel: "/etc/passwd".to_string()
+    }
+    .encode()
+    .is_err());
+    assert!(Cow3Descriptor {
+        snap_id: 1,
+        arena_rel: "a\0b".to_string()
+    }
+    .encode()
+    .is_err());
+
+    let arena_dir = dir.join("my.arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+    disk.write_at(4096, &[0x99u8; 4096]).unwrap();
+    let s1 = disk.commit_snapshot().unwrap();
+    disk.write_at(4096, &[0x88u8; 4096]).unwrap();
+    let _s2 = disk.commit_snapshot().unwrap();
+
+    let desc_path = dir.join("snap1.kc3");
+    disk.arena().write_descriptor(&desc_path, s1, "my.arena").unwrap();
+    drop(disk);
+
+    // Opening via descriptor pins to s1 (0x99), while opening via header.kc3 opens latest s2 (0x88).
+    let mut d1 = Cow3Disk::open_from_path(&desc_path, &base_path, None, true, None).unwrap();
+    let mut buf = [0u8; 4096];
+    d1.read_at(4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x99));
+
+    let hdr_path = arena_dir.join(HEADER_FILE_NAME);
+    let mut d2 = Cow3Disk::open_from_path(&hdr_path, &base_path, None, true, None).unwrap();
+    d2.read_at(4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x88));
+
+    // Corrupt descriptor CRC fails closed.
+    let mut raw = std::fs::read(&desc_path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0xff;
+    let bad_path = dir.join("bad.kc3");
+    let _ = File::create(&bad_path);
+    std::fs::write(&bad_path, &raw).unwrap();
+    assert!(Cow3Disk::open_from_path(&bad_path, &base_path, None, true, None).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fanout_1000_branches_visits_shared_subtrees_once_and_dedups_siblings() {
+    let dir = unique_tmp_dir("fanout1000");
+    let base_path = dir.join("base.img");
+    let disk_size = 10 * 1024 * 1024usize;
+    let _base = write_pattern_base(&base_path, disk_size);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 1024 * 1024;
+    cfg.gc_live_ratio_pct = 75;
+    cfg.gc_grace_epochs = 0;
+    cfg.dedup_offline = true;
+    cfg.sync_on_commit = false;
+
+    let arena_dir = dir.join("arena");
+    let mut arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+
+    // Seed root snapshot across 4 distinct leaves (leaf 0, 1, 2, 3 -> 5 nodes total: 1 L1 + 4 leaves).
+    let mut root_dirty = std::collections::BTreeMap::new();
+    for leaf_idx in 0..4u64 {
+        let blk = leaf_idx * 510 + 1;
+        root_dirty.insert(blk, crate::cow3::DirtyBlock::Data(Box::new([0x22u8; 4096])));
+    }
+    let root_snap = arena.commit_dirty_blocks(0, &root_dirty).unwrap();
+
+    // Create 1,000 sibling branches off `root_snap`, each mutating only leaf 0 (block 10)
+    // with identical payload, leaving leaves 1..3 shared across all 1,001 snapshots.
+    let mut one_dirty = std::collections::BTreeMap::new();
+    one_dirty.insert(10u64, crate::cow3::DirtyBlock::Data(Box::new([0xABu8; 4096])));
+    let mut siblings = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        siblings.push(arena.commit_dirty_blocks(root_snap, &one_dirty).unwrap());
+    }
+    assert_eq!(arena.snapshot_count(), 1001);
+
+    // Mark pass visits the 3 shared leaves ONCE across all 1,001 snapshots
+    // (1001 * 2 unique L1+leaf0 + 3 shared leaves = 2005, vs 5005 without visited-node dedup).
+    let gc_mark = arena.run_gc().unwrap();
+    assert_eq!(gc_mark.live_snaps, 1001);
+    assert_eq!(gc_mark.visited_radix_nodes, 2005);
+
+    // Delete 500 sibling snapshots so sealed segments drop to ~50% live ratio (< 75%),
+    // triggering sparse compaction + offline sibling block deduplication.
+    for &sid in siblings.iter().step_by(2) {
+        arena.delete_snapshot(sid).unwrap();
+    }
+    let gc_compact = arena.run_gc().unwrap();
+    assert!(
+        gc_compact.segments_compacted > 0,
+        "expected sparse segments to compact: {gc_compact:?}"
+    );
+    assert!(
+        gc_compact.dedup_extents_saved >= 400,
+        "expected offline dedup across identical surviving sibling branches: {gc_compact:?}"
+    );
+
+    // Verify a surviving sibling still reads both its own block and shared leaves bit-exact.
+    let survivor = siblings[1];
+    let mut buf = [0u8; 4096];
+    arena.read_snapshot_range(survivor, 10 * 4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0xAB));
+    arena.read_snapshot_range(survivor, (3 * 510 + 1) * 4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x22));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_corruption_fail_closed_checkpoint_and_midlog_rec_len() {
+    let dir = unique_tmp_dir("manifest-corrupt");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let arena_dir = dir.join("arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        for i in 0..3u64 {
+            disk.write_at(i * 4096, &[(0x40 + i) as u8; 4096]).unwrap();
+            disk.commit_snapshot().unwrap();
+        }
+        disk.arena_mut().checkpoint_manifest().unwrap();
+    }
+
+    let manifest_path = arena_dir.join("manifest.log");
+    let clean_checkpoint = std::fs::read(&manifest_path).unwrap();
+    assert!(clean_checkpoint.len() > 16);
+
+    // 1. Corrupted REC_CHECKPOINT MUST fail closed and NEVER truncate manifest.log to 0.
+    let mut bad_ckpt = clean_checkpoint.clone();
+    let mid = bad_ckpt.len() / 2;
+    bad_ckpt[mid] ^= 0xff;
+    std::fs::write(&manifest_path, &bad_ckpt).unwrap();
+    let err = Cow3Arena::open(&arena_dir, &base_path, None, false, None);
+    assert!(err.is_err(), "corrupted REC_CHECKPOINT must fail closed");
+    assert_eq!(
+        std::fs::metadata(&manifest_path).unwrap().len(),
+        bad_ckpt.len() as u64,
+        "corrupted REC_CHECKPOINT must not truncate manifest.log"
+    );
+
+    // 2. Restore clean checkpoint, append 2 snapshots, then corrupt an earlier frame's rec_len
+    //    past EOF while valid frames exist after it -> MUST fail closed without truncating!
+    std::fs::write(&manifest_path, &clean_checkpoint).unwrap();
+    let after_ckpt_len = clean_checkpoint.len();
+    {
+        let arena = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        disk.write_at(4 * 4096, &[0xA1u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap();
+        disk.write_at(5 * 4096, &[0xA2u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap();
+    }
+    let with_appends = std::fs::read(&manifest_path).unwrap();
+    assert!(with_appends.len() > after_ckpt_len + 64);
+    // 2a. Corrupt rec_len (bytes 4..8 of the first appended frame) past EOF while a valid
+    //     subsequent frame exists -> MUST fail closed without truncating!
+    let mut with_big_len = with_appends.clone();
+    with_big_len[after_ckpt_len + 4..after_ckpt_len + 8]
+        .copy_from_slice(&(1024u32 * 1024).to_le_bytes());
+    std::fs::write(&manifest_path, &with_big_len).unwrap();
+    let err2 = Cow3Arena::open(&arena_dir, &base_path, None, false, None);
+    assert!(
+        err2.is_err(),
+        "mid-log oversized rec_len with later valid frames must fail closed"
+    );
+    assert_eq!(
+        std::fs::metadata(&manifest_path).unwrap().len(),
+        with_big_len.len() as u64,
+        "mid-log oversized rec_len must not truncate later frames"
+    );
+
+    // 2b. Corrupt rec_len (bytes 4..8) to a short valid-range length (16 B) while a valid
+    //     subsequent frame exists -> MUST fail closed without truncating!
+    let mut with_short_len = with_appends.clone();
+    with_short_len[after_ckpt_len + 4..after_ckpt_len + 8].copy_from_slice(&16u32.to_le_bytes());
+    std::fs::write(&manifest_path, &with_short_len).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, false, None).is_err(),
+        "mid-log short rec_len with later valid frames must fail closed"
+    );
+    assert_eq!(
+        std::fs::metadata(&manifest_path).unwrap().len(),
+        with_short_len.len() as u64,
+        "mid-log short rec_len must not truncate later frames"
+    );
+
+    // 3. Non-zero < 16B garbage at offset 0 MUST fail closed.
+    std::fs::write(&manifest_path, [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, false, None).is_err(),
+        "non-zero short garbage at manifest offset 0 must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn symlink_containment_blocks_intermediate_dirs_segs_leases_and_bad_seg_ids() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_tmp_dir("symlink-contain");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let outside_dir = dir.join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let real_arena = outside_dir.join("arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&real_arena, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        disk.write_at(0, &[0x55u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap();
+    }
+
+    // 1. Intermediate symlink in Cow3Descriptor arena_rel ("sub/arena") MUST be rejected.
+    let sub_link = dir.join("sub");
+    symlink(&outside_dir, &sub_link).unwrap();
+    let desc_path = dir.join("escape.kc3");
+    let raw_desc = Cow3Descriptor {
+        snap_id: 1,
+        arena_rel: "sub/arena".to_string(),
+    }
+    .encode()
+    .unwrap();
+    std::fs::write(&desc_path, &raw_desc).unwrap();
+    assert!(
+        Cow3Disk::open_from_path(&desc_path, &base_path, None, true, None).is_err(),
+        "descriptor traversing an intermediate symlink must be rejected"
+    );
+
+    // 2. Symlinked segs/ subdirectory inside arena MUST be rejected.
+    let arena_bad_segs = dir.join("arena-bad-segs");
+    {
+        let _arena = Cow3Arena::create(&arena_bad_segs, &base_path, cfg.clone(), None).unwrap();
+    }
+    let decoy_segs = dir.join("decoy-segs");
+    std::fs::create_dir_all(&decoy_segs).unwrap();
+    std::fs::remove_dir_all(arena_bad_segs.join("segs")).unwrap();
+    symlink(&decoy_segs, arena_bad_segs.join("segs")).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_bad_segs, &base_path, None, false, None).is_err(),
+        "symlinked segs/ directory must be rejected"
+    );
+
+    // 3. Symlinked leases/ subdirectory inside arena MUST be rejected.
+    let arena_bad_leases = dir.join("arena-bad-leases");
+    {
+        let _arena = Cow3Arena::create(&arena_bad_leases, &base_path, cfg.clone(), None).unwrap();
+    }
+    let decoy_leases = dir.join("decoy-leases");
+    std::fs::create_dir_all(&decoy_leases).unwrap();
+    std::fs::remove_dir_all(arena_bad_leases.join("leases")).unwrap();
+    symlink(&decoy_leases, arena_bad_leases.join("leases")).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_bad_leases, &base_path, None, false, None).is_err(),
+        "symlinked leases/ directory must be rejected"
+    );
+
+    // 4. Out-of-range segment IDs (0, 0x08000000, 0xffffffff) MUST fail closed.
+    for bad_name in ["seg-00000000.kc3", "seg-08000000.kc3", "seg-ffffffff.kc3"] {
+        let arena_bad_id = dir.join(format!("arena-{bad_name}"));
+        {
+            let _arena = Cow3Arena::create(&arena_bad_id, &base_path, cfg.clone(), None).unwrap();
+        }
+        std::fs::write(arena_bad_id.join("segs").join(bad_name), [0u8; 64]).unwrap();
+        assert!(
+            Cow3Arena::open(&arena_bad_id, &base_path, None, false, None).is_err(),
+            "out-of-range segment filename {bad_name} must be rejected"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writer_lock_survives_checkpoint_and_ro_arena_lease_blocks_gc() {
+    let dir = unique_tmp_dir("lock-and-ro-lease");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 2 * 1024 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 1024 * 1024;
+    cfg.gc_live_ratio_pct = 80;
+    cfg.gc_grace_epochs = 0;
+    cfg.sync_on_commit = false;
+
+    let arena_dir = dir.join("arena");
+    let mut rw_arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+
+    // Write enough snapshots to seal multiple 1 MiB segments.
+    let mut snaps = Vec::new();
+    for s in 0..8u64 {
+        let mut dirty = std::collections::BTreeMap::new();
+        for b in 0..128u64 {
+            dirty.insert(
+                b,
+                crate::cow3::DirtyBlock::Data(Box::new([((s * 17 + b) & 0xff) as u8; 4096])),
+            );
+        }
+        snaps.push(rw_arena.commit_dirty_blocks(snaps.last().copied().unwrap_or(0), &dirty).unwrap());
+    }
+
+    // Checkpoint renames manifest.log, yet writer lock on immutable header.kc3 MUST remain held.
+    rw_arena.checkpoint_manifest().unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, false, None).is_err(),
+        "second RW opener must fail lock acquisition even after manifest checkpoint rename"
+    );
+
+    // Open a concurrent RO handle: it automatically acquires an EpochLease BEFORE manifest replay.
+    let mut ro_arena = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+    let old_snap = snaps[0];
+
+    // Delete all older snapshots on RW arena and run GC multiple times with grace=0.
+    for &sid in &snaps[..7] {
+        rw_arena.delete_snapshot(sid).unwrap();
+    }
+    let gc_blocked1 = rw_arena.run_gc().unwrap();
+    let gc_blocked2 = rw_arena.run_gc().unwrap();
+    assert_eq!(
+        gc_blocked1.segments_unlinked + gc_blocked2.segments_unlinked,
+        0,
+        "live RO arena EpochLease must prevent GC from unlinking quarantined segments"
+    );
+    // RO reader can still read its snapshot bit-exact without ENOENT.
+    let mut page = [0u8; 4096];
+    ro_arena.read_snapshot_range(old_snap, 0, &mut page).unwrap();
+    assert!(page.iter().all(|&b| b == 0));
+
+    // Also place a stale un-flocked lease file in leases/ and drop the live RO reader.
+    let stale_lease = arena_dir.join("leases").join("lease-999999-stale.lock");
+    std::fs::write(&stale_lease, b"00000000000000000000\n").unwrap();
+    drop(ro_arena);
+
+    // Next GC sweeps the stale un-flocked lease AND reclaims the quarantined segments.
+    let gc_reclaim = rw_arena.run_gc().unwrap();
+    assert!(
+        !stale_lease.exists(),
+        "stale un-flocked lease file should be unlinked by GC"
+    );
+    assert!(
+        gc_reclaim.segments_unlinked > 0,
+        "GC should unlink quarantined segments once RO lease is dropped: {gc_reclaim:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_commit_tiny_ram_budget_flush_recycling_and_pinned_rw_rejection() {
+    let dir = unique_tmp_dir("stream-flush");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 512 * 1024);
+
+    let arena_dir = dir.join("arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.ram_budget = 8 * 1024; // Only 2 blocks fit in RAM -> forces heavy spill.
+    cfg.disk_quota = 4 * 1024 * 1024;
+    cfg.sync_on_commit = false;
+
+    {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Repeatedly overwrite block 0 past the 256-entry compaction watermark, then dirty 32 blocks (128 KiB >> 8 KiB).
+        for round in 0..300u32 {
+            disk.write_at(0, &[(round & 0xff) as u8; 4096]).unwrap();
+        }
+        assert!(
+            disk.lru_len() <= 64,
+            "LRU queue should compact duplicate overwrites (got {})",
+            disk.lru_len()
+        );
+        for blk in 0..32u64 {
+            disk.write_at(blk * 4096, &[0xC0u8.wrapping_add(blk as u8); 4096])
+                .unwrap();
+        }
+
+        // Verify reads from mixed RAM + spill before commit.
+        let mut buf = [0u8; 4096];
+        for blk in 0..32u64 {
+            disk.read_at(blk * 4096, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == (0xC0 + (blk as u8))));
+        }
+
+        // Streaming commit persists all 32 blocks despite tiny ram_budget.
+        let explicit_snap = disk.commit_snapshot().unwrap();
+        assert_eq!(explicit_snap, 1);
+
+        // 15 guest VIRTIO_BLK_T_FLUSH calls recycle ephemeral_flush_tip instead of leaking snapshots.
+        for f in 0..15u8 {
+            disk.write_at(40 * 4096, &[f + 1; 4096]).unwrap();
+            disk.flush(true).unwrap();
+        }
+        assert!(
+            disk.arena().snapshot_count() <= 2,
+            "repeated flush() must recycle ephemeral flush tip (got {} snapshots)",
+            disk.arena().snapshot_count()
+        );
+        assert!(
+            disk.arena().snapshot_record(explicit_snap).is_some(),
+            "explicit commit_snapshot() must never be recycled by flush()"
+        );
+
+        let desc_path = dir.join("pinned.kc3");
+        disk.arena()
+            .write_descriptor(&desc_path, explicit_snap, "arena")
+            .unwrap();
+    }
+
+    // Reopen latest tip and verify both explicit snapshot blocks and final flushed block.
+    let mut reopened = Cow3Disk::open_from_path(
+        &arena_dir.join(HEADER_FILE_NAME),
+        &base_path,
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    let mut buf = [0u8; 4096];
+    for blk in 0..32u64 {
+        reopened.read_at(blk * 4096, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == (0xC0 + (blk as u8))));
+    }
+    reopened.read_at(40 * 4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 15));
+
+    // Pinned descriptor (snap_id > 0) MUST reject RW open, and succeed RO.
+    let desc_path = dir.join("pinned.kc3");
+    assert!(
+        Cow3Disk::open_from_path(&desc_path, &base_path, None, false, None).is_err(),
+        "pinned Cow3Descriptor must reject read-write open"
+    );
+    let mut pinned_ro =
+        Cow3Disk::open_from_path(&desc_path, &base_path, None, true, None).unwrap();
+    pinned_ro.read_at(0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0xC0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_auto_checkpoints_across_flushes_and_ro_lease_rejects_eacces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tmp_dir("auto-ckpt-eacces");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let arena_dir = dir.join("arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+
+    {
+        let mut arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        // Low compaction watermark so 200 flushes repeatedly trigger automatic checkpointing.
+        arena.set_manifest_auto_ckpt_bytes(8192);
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        for round in 0..200u32 {
+            disk.write_at(0, &[(round & 0xff) as u8; 4096]).unwrap();
+            disk.flush(true).unwrap();
+            assert!(
+                disk.arena().manifest_file_len() <= 16384,
+                "manifest.log exceeded auto-checkpoint bound on round {round}: {} B",
+                disk.arena().manifest_file_len()
+            );
+        }
+        assert!(disk.arena().snapshot_count() <= 2);
+    }
+
+    // Verify reopened volume reads final flushed byte (199) bit-exact.
+    let manifest_on_disk = std::fs::metadata(arena_dir.join("manifest.log"))
+        .unwrap()
+        .len();
+    assert!(manifest_on_disk <= 16384);
+    {
+        let mut reopened = Cow3Disk::open_from_path(
+            &arena_dir.join(HEADER_FILE_NAME),
+            &base_path,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        reopened.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 199));
+    }
+
+    // Non-EROFS lease acquisition failure (EACCES on chmod 0500 leases/) MUST fail closed on RO open.
+    if unsafe { libc::geteuid() } != 0 {
+        let leases_dir = arena_dir.join("leases");
+        std::fs::set_permissions(&leases_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_res = Cow3Arena::open(&arena_dir, &base_path, None, true, None);
+        std::fs::set_permissions(&leases_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            ro_res.is_err(),
+            "RO open must fail closed when lease creation fails with EACCES (non-EROFS)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

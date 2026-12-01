@@ -5,9 +5,17 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Native Linux /dev/kvm VMM for Kido (ARM64 and x86_64)"
 
+[lib]
+name = "kido_vmm"
+path = "src/lib.rs"
+
 [[bin]]
 name = "kido-vmm"
 path = "src/main.rs"
+
+[[example]]
+name = "cow3_bench"
+path = "examples/cow3_bench.rs"
 
 [dependencies]
 libc = "0.2"

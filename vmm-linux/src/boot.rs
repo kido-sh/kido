@@ -1,7 +1,3 @@
-#[cfg(not(target_os = "linux"))]
-use std::fs::File;
-#[cfg(not(target_os = "linux"))]
-use std::io::Read;
 use std::path::Path;
 
 use vm_fdt::FdtWriter;
@@ -354,50 +350,7 @@ pub struct FdtConfig<'a> {
     pub rng_seed: [u8; 32],
 }
 
-pub fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-pub fn read_urandom_seed() -> Result<[u8; 32], String> {
-    let mut seed = [0u8; 32];
-    #[cfg(target_os = "linux")]
-    {
-        let mut done = 0usize;
-        while done < seed.len() {
-            let n = unsafe {
-                libc::getrandom(
-                    seed.as_mut_ptr().add(done).cast::<libc::c_void>(),
-                    seed.len() - done,
-                    0,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(format!("getrandom failed: {err}"));
-            }
-            if n == 0 {
-                return Err("getrandom returned 0 bytes".to_string());
-            }
-            done += n as usize;
-        }
-        Ok(seed)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-        f.read_exact(&mut seed)
-            .map_err(|e| format!("read /dev/urandom: {e}"))?;
-        Ok(seed)
-    }
-}
+pub use kido_vmm::crypto::{read_urandom_seed, zeroize_bytes};
 
 pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
     if cfg.cpu_mpidrs.is_empty() {

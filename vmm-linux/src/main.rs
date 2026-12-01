@@ -50,6 +50,7 @@ use crate::virtio::cow::{
     parse_byte_size, DiskMode, IsolationProfile, DEFAULT_DISK_QUOTA, DEFAULT_DISK_RAM_BUDGET,
     MAX_COW_CHAIN_DEPTH,
 };
+use crate::virtio::cow3::{Cow3Config, Cow3Profile};
 use crate::virtio::fs::{parse_share_spec, ShareConfig};
 use crate::virtio::metal::{
     parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile, HotplugPolicy,
@@ -125,6 +126,7 @@ pub(crate) struct CliConfig {
     pub(crate) disk_mode: DiskMode,
     pub(crate) disk_ram_budget: u64,
     pub(crate) disk_quota: u64,
+    pub(crate) disk_cow3_cfg: Option<Cow3Config>,
     pub(crate) auto_remove: bool,
     pub(crate) extra_disks: Vec<DiskSpec>,
     pub(crate) shares: Vec<ShareConfig>,
@@ -139,6 +141,7 @@ pub(crate) struct CliConfig {
     pub(crate) pin_cpus: Option<String>,
     pub(crate) state_file: Option<PathBuf>,
     pub(crate) disk_sync: DiskSyncMode,
+    pub(crate) disk_sync_explicit: bool,
     pub(crate) mac: [u8; 6],
     pub(crate) mac_explicit: bool,
     pub(crate) forwards: Vec<ForwardSpec>,
@@ -193,7 +196,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: kido-vmm (--kernel PATH [--initrd PATH] | --restore SNAPSHOT_DIR | --slot-wait FD) \
          [--disk PATH [--disk-base PATH] [--disk-layer PATH ...] [--cow-store DIR]] \
-         [--disk-mode auto|ephemeral|persistent] [--disk-ram-budget SIZE] [--disk-quota SIZE] [--rm] \
+         [--disk-mode auto|ephemeral|persistent] [--disk-profile balanced|large-blob|ephemeral] \
+         [--disk-conf PATH] [--disk-opt KEY=VAL ...] [--disk-ram-budget SIZE] [--disk-quota SIZE] [--rm] \
          [--extra-disk PATH] [--extra-disk-ro PATH] \
          [--share NAME=DIR] [--share-ro NAME=DIR] [--notify-fd N --watch DIR ...] \
          [--memory MIB] [--max-ram-mib MIB] [--cpus N] [--boot-args STR | --cmdline-file PATH] \
@@ -233,7 +237,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut cow_store: Option<PathBuf> = None;
     let mut disk_mode = DiskMode::Auto;
     let mut disk_ram_budget: u64 = DEFAULT_DISK_RAM_BUDGET;
+    let mut disk_ram_budget_explicit = false;
     let mut disk_quota: u64 = DEFAULT_DISK_QUOTA;
+    let mut disk_quota_explicit = false;
+    let mut disk_profile: Option<Cow3Profile> = None;
+    let mut disk_conf_path: Option<PathBuf> = None;
+    let mut disk_opts: Vec<String> = Vec::new();
     let mut auto_remove = false;
     let mut extra_disks: Vec<DiskSpec> = Vec::new();
     let mut shares: Vec<ShareConfig> = Vec::new();
@@ -248,6 +257,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut pin_cpus: Option<String> = None;
     let mut state_file: Option<PathBuf> = None;
     let mut disk_sync = DiskSyncMode::Full;
+    let mut disk_sync_explicit = false;
     let mut mac = DEFAULT_GUEST_MAC;
     let mut mac_explicit = false;
     let mut forwards: Vec<ForwardSpec> = Vec::new();
@@ -326,8 +336,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--cow-store" => cow_store = Some(PathBuf::from(val)),
             "--disk-mode" => disk_mode = DiskMode::parse(&val)?,
-            "--disk-ram-budget" => disk_ram_budget = parse_byte_size(&val)?,
-            "--disk-quota" => disk_quota = parse_byte_size(&val)?,
+            "--disk-profile" => disk_profile = Some(Cow3Profile::parse(&val)?),
+            "--disk-conf" => disk_conf_path = Some(PathBuf::from(val)),
+            "--disk-opt" => disk_opts.push(val),
+            "--disk-ram-budget" => {
+                disk_ram_budget = parse_byte_size(&val)?;
+                disk_ram_budget_explicit = true;
+            }
+            "--disk-quota" => {
+                disk_quota = parse_byte_size(&val)?;
+                disk_quota_explicit = true;
+            }
             "--isolation" => isolation = IsolationProfile::parse(&val)?,
             "--extra-disk" => extra_disks.push(DiskSpec {
                 path: PathBuf::from(val),
@@ -381,11 +400,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--pin-cpus" => pin_cpus = Some(val),
             "--state-file" => state_file = Some(PathBuf::from(val)),
-            "--disk-sync" => match val.as_str() {
-                "full" | "fsync" => disk_sync = DiskSyncMode::Full,
-                "none" => disk_sync = DiskSyncMode::None,
-                _ => return Err(format!("invalid --disk-sync '{val}' (expected full|none)")),
-            },
+            "--disk-sync" => {
+                match val.as_str() {
+                    "full" | "fsync" => disk_sync = DiskSyncMode::Full,
+                    "none" => disk_sync = DiskSyncMode::None,
+                    _ => {
+                        return Err(format!(
+                            "invalid --disk-sync '{val}' (expected full|none)"
+                        ));
+                    }
+                }
+                disk_sync_explicit = true;
+            }
             "--mac" => {
                 mac = parse_mac(&val)?;
                 mac_explicit = true;
@@ -542,7 +568,74 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     if slot_wait_fd.is_some() && (gpu || !shares.is_empty()) {
         return Err("--slot-wait cannot be combined with --gpu or --share".to_string());
     }
-    let resolved_disk_mode = disk_mode.resolve(auto_remove);
+    let mut disk_cow3_cfg: Option<Cow3Config> = if let Some(ref conf_path) = disk_conf_path {
+        Some(Cow3Config::load_conf_file(conf_path)?)
+    } else if let Some(prof) = disk_profile {
+        Some(Cow3Config::for_profile(prof))
+    } else if !disk_opts.is_empty() {
+        Some(Cow3Config::default())
+    } else {
+        None
+    };
+    if let Some(ref mut c3) = disk_cow3_cfg {
+        if let Some(prof) = disk_profile {
+            if disk_conf_path.is_some() {
+                c3.profile = prof;
+            }
+        }
+        // Enforce monotonic strict isolation across --isolation, --disk-conf, and --disk-opt.
+        if isolation == IsolationProfile::Strict {
+            c3.isolation = IsolationProfile::Strict;
+            c3.dedup_offline = false;
+        } else if c3.isolation == IsolationProfile::Strict {
+            isolation = IsolationProfile::Strict;
+            c3.dedup_offline = false;
+        }
+        if disk_ram_budget_explicit {
+            c3.ram_budget = disk_ram_budget;
+        }
+        if disk_quota_explicit {
+            c3.disk_quota = disk_quota;
+        }
+        if disk_sync_explicit {
+            c3.sync_on_commit = disk_sync != DiskSyncMode::None;
+        }
+        for opt in &disk_opts {
+            let prev_strict = c3.isolation == IsolationProfile::Strict;
+            c3.apply_disk_opt(opt)?;
+            if prev_strict && c3.isolation != IsolationProfile::Strict {
+                return Err(
+                    "--disk-opt cannot downgrade isolation from strict to standard".to_string(),
+                );
+            }
+            if c3.isolation == IsolationProfile::Strict {
+                isolation = IsolationProfile::Strict;
+            }
+        }
+        c3.validate()?;
+        if !disk_ram_budget_explicit {
+            disk_ram_budget = c3.ram_budget;
+        }
+        if !disk_quota_explicit {
+            disk_quota = c3.disk_quota;
+        }
+        if !disk_sync_explicit {
+            disk_sync = if c3.sync_on_commit {
+                DiskSyncMode::Full
+            } else {
+                DiskSyncMode::None
+            };
+        }
+    }
+
+    let cow3_ephemeral = disk_cow3_cfg
+        .as_ref()
+        .is_some_and(|c| c.profile == Cow3Profile::Ephemeral);
+    let resolved_disk_mode = if cow3_ephemeral && disk_mode == DiskMode::Auto {
+        DiskMode::Ephemeral
+    } else {
+        disk_mode.resolve(auto_remove)
+    };
     if root_disk_base.is_some()
         && root_disk.is_none()
         && resolved_disk_mode != DiskMode::Ephemeral
@@ -565,6 +658,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         disk_mode: resolved_disk_mode,
         disk_ram_budget,
         disk_quota,
+        disk_cow3_cfg,
         auto_remove,
         extra_disks,
         shares,
@@ -579,6 +673,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         pin_cpus,
         state_file,
         disk_sync,
+        disk_sync_explicit,
         mac,
         mac_explicit,
         forwards,
@@ -719,13 +814,15 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
         || cfg.cow_store.is_some()
         || !cfg.disk_layers.is_empty()
     {
-        VirtioBlk::open_cow_with_options(
+        VirtioBlk::open_cow_with_cow3_options(
             cfg.root_disk_base.as_deref(),
             root_path,
             &cfg.disk_layers,
             cfg.cow_store.as_deref(),
+            cfg.disk_cow3_cfg.as_ref(),
             false,
             cfg.disk_sync,
+            cfg.disk_sync_explicit,
             cfg.isolation,
             disk_idx,
         )?
@@ -839,6 +936,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     cfg.disk_ram_budget = claim.disk_ram_budget;
     cfg.disk_quota = claim.disk_quota;
     cfg.disk_sync = claim.disk_sync;
+    cfg.disk_sync_explicit = true;
     cfg.extra_disks = claim
         .extra_disks
         .into_iter()
@@ -1637,6 +1735,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     cfg.disk_ram_budget = claim.disk_ram_budget;
     cfg.disk_quota = claim.disk_quota;
     cfg.disk_sync = claim.disk_sync;
+    cfg.disk_sync_explicit = true;
     cfg.extra_disks = claim
         .extra_disks
         .into_iter()
@@ -3012,5 +3111,80 @@ mod tests {
         let mut over_cpu_args = base;
         over_cpu_args.extend(["--cpus".to_string(), (hw_max + 1).to_string()]);
         assert!(parse_args(over_cpu_args).is_err());
+    }
+
+    #[test]
+    fn parse_args_cow3_conf_precedence_strict_monotonic_and_ephemeral_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-vmm-cow3-cli-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("disk.conf");
+        fs::write(
+            &conf_path,
+            "profile = ephemeral\nisolation = strict\nram_budget = 32MiB\ndisk_quota = 512MiB\nsync_mode = none\n",
+        )
+        .unwrap();
+
+        let base = vec![
+            "kido-vmm".to_string(),
+            "--kernel".to_string(),
+            "/tmp/k".to_string(),
+            "--disk-base".to_string(),
+            "/tmp/b".to_string(),
+        ];
+
+        // 1. Conf file settings must NOT be clobbered by default CLI values.
+        let mut from_conf = base.clone();
+        from_conf.extend(["--disk-conf".to_string(), conf_path.display().to_string()]);
+        let parsed = parse_args(from_conf).unwrap();
+        assert_eq!(parsed.isolation, IsolationProfile::Strict);
+        assert_eq!(parsed.disk_mode, DiskMode::Ephemeral);
+        assert_eq!(parsed.disk_ram_budget, 32 * 1024 * 1024);
+        assert_eq!(parsed.disk_quota, 512 * 1024 * 1024);
+        assert_eq!(parsed.disk_sync, DiskSyncMode::None);
+        assert!(!parsed.disk_sync_explicit);
+        let c3 = parsed.disk_cow3_cfg.unwrap();
+        assert_eq!(c3.isolation, IsolationProfile::Strict);
+        assert!(!c3.sync_on_commit);
+
+        // 2. --disk-opt cannot downgrade strict isolation set via --disk-conf or --isolation=strict.
+        let mut downgrade_conf = base.clone();
+        downgrade_conf.extend([
+            "--disk-conf".to_string(),
+            conf_path.display().to_string(),
+            "--disk-opt".to_string(),
+            "isolation=standard".to_string(),
+        ]);
+        assert!(parse_args(downgrade_conf).is_err());
+
+        let mut downgrade_cli = base.clone();
+        downgrade_cli.extend([
+            "--isolation".to_string(),
+            "strict".to_string(),
+            "--disk-opt".to_string(),
+            "isolation=standard".to_string(),
+        ]);
+        assert!(parse_args(downgrade_cli).is_err());
+
+        // 3. Explicit CLI flags override conf file values.
+        let mut override_cli = base;
+        override_cli.extend([
+            "--disk-conf".to_string(),
+            conf_path.display().to_string(),
+            "--disk-ram-budget".to_string(),
+            "16MiB".to_string(),
+            "--disk-sync".to_string(),
+            "full".to_string(),
+        ]);
+        let parsed2 = parse_args(override_cli).unwrap();
+        assert_eq!(parsed2.disk_ram_budget, 16 * 1024 * 1024);
+        assert_eq!(parsed2.disk_sync, DiskSyncMode::Full);
+        assert!(parsed2.disk_sync_explicit);
+        assert!(parsed2.disk_cow3_cfg.unwrap().sync_on_commit);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

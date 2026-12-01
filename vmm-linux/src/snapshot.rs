@@ -118,18 +118,7 @@ pub struct VmSnapshot {
     pub devices: DevicesSnapshot,
 }
 
-/// Castagnoli CRC32C (polynomial 0x82F63B78 in reflected form).
-pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-        }
-    }
-    !crc
-}
+pub use kido_vmm::crypto::crc32c;
 
 pub fn current_host_page_size() -> u32 {
     let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };

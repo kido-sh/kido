@@ -1,5 +1,7 @@
 pub mod blk;
 pub mod cow;
+#[allow(unused_imports)]
+pub use kido_vmm::cow3;
 pub mod fs;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub mod metal;
