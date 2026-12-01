@@ -1591,14 +1591,14 @@ static void usage(void) {
   fprintf(stderr, "usage: kido-vmm --kernel IMAGE --initrd CPIO --disk RAW [--cmdline-file FILE | --restore-state FILE]\n"
                   "               [--cpus N] [--memory MB] [--mac MAC] [--machine-id FILE] [--control-sock PATH]\n"
                   "               [--console FILE [--console-max BYTES]] [--state-file FILE] [--disk-sync full|fsync|none]\n"
-                  "               [--network FILE] [--net-proxy ORIG_IP:ORIG_GW:ORIG_MASK:EXT_IP:EXT_GW]\n"
+                  "               [--network FILE] [--net-proxy ORIG_IP:ORIG_GW:ORIG_MASK:EXT_IP:EXT_GW] [--net-egress SPEC]\n"
                   "               [--forward tcp|udp:HOSTIP:HOSTPORT:GUESTIP:GUESTPORT ...]\n"
                   "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
                   "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
                   "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE] [--gpu-drain-timeout MS]\n"
                   "               [--gpu-max-inflight-per-queue N] [--gpu-max-inflight-global N] [--gpu-max-clients N]\n"
                   "               [--gpu-max-slots N] [--gpu-hotplug-rate R] [--gpu-hotplug-burst B]\n"
-                  "               [--gpu-checkpoint FILE] [--gpu-shm FILE] [--gpu-cache-dir DIR]\n"
+                  "               [--gpu-checkpoint FILE] [--gpu-shm FILE] [--gpu-cache-dir DIR] [--gpu-base-archive PATH]\n"
                   "               [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4]\n"
                   "               [--gpu-min-family FAMILY] [--gpu-max-family FAMILY]\n"
                   "               [--display|--display-headless [--display-size WxH] [--display-title TEXT] [--display-capture PATH]]\n"
@@ -1666,8 +1666,8 @@ int main(int argc, const char **argv) {
     (void)kido_relay_raise_nofile();
     if (argc > 1 && !strcmp(argv[1], "hold-network")) return holdNetworkMain(argc - 2, argv + 2);
     NSString *kernel, *initrd, *disk, *cmdlineFile, *mac, *console, *network, *sync = @"full";
-    NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil, *gpuTrace = nil;
-    NSString *gpuCheckpoint = nil, *gpuShm = nil, *gpuCacheDir = nil;
+    NSString *machineIdFile = nil, *controlSock = nil, *restoreState = nil, *netProxy = nil, *netEgress = nil, *gpuTrace = nil;
+    NSString *gpuCheckpoint = nil, *gpuShm = nil, *gpuCacheDir = nil, *gpuBaseArchive = nil;
     NSString *displayTitle = nil, *displayCapture = nil;
     NSInteger cpus = 2, memoryMB = 1024;
     long long consoleMax = 2 << 20;
@@ -1788,6 +1788,8 @@ int main(int argc, const char **argv) {
       else if (!strcmp(a, "--gpu-checkpoint")) gpuCheckpoint = v;
       else if (!strcmp(a, "--gpu-shm")) gpuShm = v;
       else if (!strcmp(a, "--gpu-cache-dir")) gpuCacheDir = v;
+      else if (!strcmp(a, "--gpu-base-archive")) gpuBaseArchive = v;
+      else if (!strcmp(a, "--net-egress")) netEgress = v;
       else if (!strcmp(a, "--gpu-mode")) {
         if (!kmtl_profile_parse_mode(v.UTF8String, &gpuProfile.mode)) {
           fprintf(stderr, "kido-vmm: bad --gpu-mode %s (expected auto, compute, or graphics)\n", v.UTF8String);
@@ -2002,9 +2004,38 @@ int main(int argc, const char **argv) {
 #endif
     NSString *logMacStr = mac ?: @"auto";
     BOOL useCustomVirtioNet = NO;
+    if (!netEgress) {
+      const char *envEgress = getenv("KIDO_NET_EGRESS");
+      if (envEgress && envEgress[0] != '\0') {
+        netEgress = @(envEgress);
+      } else {
+        const char *envIso = getenv("KIDO_ISOLATION");
+        if (envIso && strcasecmp(envIso, "strict") == 0) {
+          netEgress = @"public-only";
+        }
+      }
+    }
+    kido_egress_policy_t egressPolicy;
+    memset(&egressPolicy, 0, sizeof(egressPolicy));
+    if (netEgress && !kido_egress_parse_spec(netEgress.UTF8String, &egressPolicy)) {
+      fprintf(stderr, "kido-vmm: bad --net-egress %s\n", netEgress.UTF8String);
+      return 2;
+    }
+    if (kido_egress_requires_enforcement(&egressPolicy) && !netProxy) {
+      fprintf(stderr, "kido-vmm: enforced egress policy '%s' requires --net-proxy (refusing unfiltered NAT)\n",
+              netEgress ? netEgress.UTF8String : "strict");
+      return 2;
+    }
+    if (!gpuBaseArchive) {
+      const char *envBase = getenv("KIDO_GPU_BASE_ARCHIVE");
+      if (envBase && envBase[0] != '\0') {
+        gpuBaseArchive = @(envBase);
+      }
+    }
     if (netProxy) {
       kido_nat_state natCfg;
       memset(&natCfg, 0, sizeof(natCfg));
+      natCfg.egress = egressPolicy;
       VZMACAddress *m = mac ? [[VZMACAddress alloc] initWithString:mac] : nil;
       if (!m || !parseNetProxy(netProxy.UTF8String, &natCfg) ||
           !kido_parse_mac(m.string.UTF8String, natCfg.orig_mac)) {
@@ -2175,6 +2206,9 @@ int main(int argc, const char **argv) {
         if (gpuCacheDir.length > 0) {
           [gMetalDevice setCacheDirectory:gpuCacheDir];
         }
+        if (gpuBaseArchive.length > 0) {
+          [gMetalDevice setBaseArchiveDirectory:gpuBaseArchive];
+        }
         [customDevices addObject:[gMetalDevice makeConfiguration]];
       } else if (useGPU) {
         fprintf(stderr, "kido-vmm: --gpu requires macOS 27 or later\n");
@@ -2190,6 +2224,7 @@ int main(int argc, const char **argv) {
       (void)gpuHotplugRate;
       (void)gpuHotplugBurst;
       (void)gpuTrace;
+      (void)gpuBaseArchive;
       (void)displayWidth;
       (void)displayHeight;
       (void)displayTitle;
