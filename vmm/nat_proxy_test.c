@@ -36,7 +36,7 @@ static uint16_t l4_checksum(uint32_t src_ip, uint32_t dst_ip, uint8_t proto, con
   pseudo[10] = (uint8_t)(l4_len >> 8);
   pseudo[11] = (uint8_t)(l4_len & 0xff);
 
-  uint8_t combined[256];
+  uint8_t combined[512];
   assert(12 + l4_len <= sizeof(combined));
   memcpy(combined, pseudo, 12);
   memcpy(combined + 12, l4, l4_len);
@@ -645,16 +645,432 @@ static void test_relay_fd_and_oom_hardening(void) {
   close(stall_listen);
 }
 
+static void ip6_parse(const char *s, uint8_t out[16]) {
+  struct in6_addr a;
+  assert(inet_pton(AF_INET6, s, &a) == 1);
+  memcpy(out, a.s6_addr, 16);
+}
+
+static void build_guest_tcp_frame(const kido_nat_state *st, uint32_t dst_ip, uint16_t sport,
+                                  uint16_t dport, uint8_t tcp_flags, uint16_t frag_field,
+                                  uint8_t out[14 + 20 + 20]) {
+  memset(out, 0, 54);
+  memcpy(out, st->ext_gw_mac, 6);
+  memcpy(out + 6, st->orig_mac, 6);
+  out[12] = 0x08;
+  out[13] = 0x00;
+  uint8_t *ip = out + 14;
+  ip[0] = 0x45;
+  ip[3] = 40;
+  ip[6] = (uint8_t)(frag_field >> 8);
+  ip[7] = (uint8_t)(frag_field & 0xffu);
+  ip[8] = 64;
+  ip[9] = 6;
+  memcpy(ip + 12, &st->orig_ip, 4);
+  memcpy(ip + 16, &dst_ip, 4);
+  uint16_t ipcsum = ones_checksum(ip, 20);
+  memcpy(ip + 10, &ipcsum, 2);
+  uint8_t *tcp = ip + 20;
+  tcp[0] = (uint8_t)(sport >> 8);
+  tcp[1] = (uint8_t)(sport & 0xffu);
+  tcp[2] = (uint8_t)(dport >> 8);
+  tcp[3] = (uint8_t)(dport & 0xffu);
+  tcp[12] = 0x50;
+  tcp[13] = tcp_flags;
+  uint16_t tcpcsum = l4_checksum(st->orig_ip, dst_ip, 6, tcp, 20);
+  memcpy(tcp + 16, &tcpcsum, 2);
+}
+
+static void test_egress_ssrf_policy_and_packet_filtering(void) {
+  kido_egress_policy_t pol;
+  assert(kido_egress_parse_spec("public-only", &pol));
+  assert(pol.mode == KIDO_EGRESS_PUBLIC_ONLY);
+
+  // IPv4 RFC 1918, CGNAT, RFC 6890, loopback, link-local/IMDS, unspecified, multicast, reserved blocked.
+  const char *blocked_v4[] = {
+    "0.0.0.0", "0.1.2.3",
+    "10.0.0.1", "10.255.255.254",
+    "100.64.0.1", "100.127.255.254",
+    "127.0.0.1", "127.255.255.254",
+    "169.254.169.254", "169.254.0.1",
+    "172.16.0.1", "172.31.255.254",
+    "192.0.0.1", "192.0.2.1", "192.88.99.1",
+    "192.168.1.1", "192.168.255.254",
+    "198.18.0.1", "198.19.255.254", "198.51.100.1", "203.0.113.1",
+    "224.0.0.1", "239.255.255.250",
+    "240.0.0.1", "255.255.255.255",
+  };
+  for (size_t i = 0; i < sizeof(blocked_v4) / sizeof(blocked_v4[0]); i++) {
+    assert(!kido_egress_allows_v4(&pol, ip4(blocked_v4[i])));
+  }
+
+  const char *allowed_v4[] = {
+    "1.1.1.1", "8.8.8.8", "93.184.216.34",
+    "100.63.255.255", "100.128.0.1",
+    "172.15.255.255", "172.32.0.1",
+    "192.167.255.255", "192.169.0.1",
+  };
+  for (size_t i = 0; i < sizeof(allowed_v4) / sizeof(allowed_v4[0]); i++) {
+    assert(kido_egress_allows_v4(&pol, ip4(allowed_v4[i])));
+  }
+
+  // IPv6 loopback, link-local, ULA, multicast, Teredo, RFC 6890, IPv4-mapped/NAT64/6to4 private blocked.
+  const char *blocked_v6[] = {
+    "::", "::1", "::127.0.0.1",
+    "fe80::1", "febf::ffff",
+    "fc00::1", "fd12:3456:789a::1",
+    "ff02::1",
+    "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+    "::ffff:172.16.0.1", "::ffff:192.168.1.1", "::ffff:100.64.0.1",
+    "64:ff9b::169.254.169.254", "2002:0a00:0001::1",
+    "2001::4136:e378:8000:63bf:3fff:fdd2", "2001:db8::1", "2001:2::1", "5f00::1",
+  };
+  for (size_t i = 0; i < sizeof(blocked_v6) / sizeof(blocked_v6[0]); i++) {
+    uint8_t ip6[16];
+    ip6_parse(blocked_v6[i], ip6);
+    assert(!kido_egress_allows_v6(&pol, ip6));
+  }
+
+  const char *allowed_v6[] = {
+    "2606:4700:4700::1111", "2001:4860:4860::8888",
+    "::ffff:1.1.1.1", "::ffff:93.184.216.34",
+    "64:ff9b::93.184.216.34",
+  };
+  for (size_t i = 0; i < sizeof(allowed_v6) / sizeof(allowed_v6[0]); i++) {
+    uint8_t ip6[16];
+    ip6_parse(allowed_v6[i], ip6);
+    assert(kido_egress_allows_v6(&pol, ip6));
+  }
+
+  // Allowlist override + IPv4-mapped normalization + always-forbidden invariants.
+  assert(kido_egress_parse_spec("public-only,allow=10.1.2.0/24,allow=fd00:abcd::/32,dns=1.1.1.1", &pol));
+  assert(kido_egress_allows_v4(&pol, ip4("10.1.2.55")));
+  assert(!kido_egress_allows_v4(&pol, ip4("10.1.3.1")));
+  uint8_t ip6_ok[16], ip6_mapped[16], ip6_bad[16];
+  ip6_parse("fd00:abcd::42", ip6_ok);
+  ip6_parse("::ffff:10.1.2.55", ip6_mapped);
+  ip6_parse("fd00:1234::42", ip6_bad);
+  assert(kido_egress_allows_v6(&pol, ip6_ok));
+  assert(kido_egress_allows_v6(&pol, ip6_mapped));
+  assert(!kido_egress_allows_v6(&pol, ip6_bad));
+
+  // Broad 0.0.0.0/0 allowlist still cannot bypass always-forbidden loopback/IMDS.
+  kido_egress_policy_t wide;
+  assert(kido_egress_parse_spec("allowlist,allow=0.0.0.0/0", &wide));
+  assert(!kido_egress_allows_v4(&wide, ip4("127.0.0.1")));
+  assert(!kido_egress_allows_v4(&wide, ip4("169.254.169.254")));
+  assert(!kido_egress_allows_v4(&wide, ip4("0.0.0.0")));
+  assert(kido_egress_allows_v4(&wide, ip4("10.1.2.3")));
+
+  // Fail-closed invalid specs (including private dns without allow=, allowlist un-allowlisted dns, non-zero max-conns).
+  const char *bad_specs[] = {
+    "", "bogus", "public-only,", "public-only,allow=10.0.0.1/33",
+    "public-only,allow=::1/129", "none,allow=1.1.1.1/32", "none,dns=1.1.1.1",
+    "public-only,dns=127.0.0.1", "public-only,dns=192.168.1.1",
+    "allowlist,allow=93.184.216.34/32,dns=1.1.1.1",
+    "public-only,max-conns=10",
+    "public-only,unknown=1",
+    "allow=10.1.2.0/24", "public-only,standard",
+  };
+  for (size_t i = 0; i < sizeof(bad_specs) / sizeof(bad_specs[0]); i++) {
+    kido_egress_policy_t tmp;
+    assert(!kido_egress_parse_spec(bad_specs[i], &tmp));
+  }
+
+  // Packet-level enforcement through kido_nat_guest_to_ext and kido_nat_ext_to_guest.
+  kido_nat_state st = make_state("192.168.64.180", "192.168.64.1", "192.168.128.2", "192.168.128.1");
+  uint8_t gw_mac[6] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
+  memcpy(st.ext_gw_mac, gw_mac, 6);
+  st.has_ext_gw_mac = true;
+  assert(kido_egress_parse_spec("public-only,allow=10.1.2.0/24,max-conn-rate=10,max-conn-burst=2", &st.egress));
+
+  uint8_t frame[54];
+  // 1. Public destination allowed (consumes token 1 of burst 2).
+  build_guest_tcp_frame(&st, ip4("93.184.216.34"), 50000, 443, 0x02, 0, frame);
+  assert(kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  // 2. Allowlisted private subnet allowed (consumes token 2 of burst 2).
+  build_guest_tcp_frame(&st, ip4("10.1.2.10"), 50001, 443, 0x02, 0, frame);
+  assert(kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  // 2b. 3rd immediate SYN exceeds max-conn-burst=2 and is dropped!
+  build_guest_tcp_frame(&st, ip4("93.184.216.34"), 50099, 443, 0x02, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  // Reset burst for remaining functional checks.
+  st.egress.max_conn_rate_per_sec = 0;
+
+  // 3. Unlisted RFC 1918, CGNAT, and IMDS dropped.
+  build_guest_tcp_frame(&st, ip4("10.0.0.1"), 50002, 80, 0x02, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st, ip4("100.64.0.1"), 50003, 80, 0x02, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st, ip4("169.254.169.254"), 50004, 80, 0x02, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+
+  // 3b. Spoofed source IP and IPv4 options (ihl=6 -> 24B) are dropped.
+  build_guest_tcp_frame(&st, ip4("93.184.216.34"), 50010, 443, 0x02, 0, frame);
+  uint32_t spoof_src = ip4("192.168.128.1");
+  memcpy(frame + 14 + 12, &spoof_src, 4);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+
+  uint8_t opt_frame[58];
+  memset(opt_frame, 0, sizeof(opt_frame));
+  memcpy(opt_frame, gw_mac, 6);
+  memcpy(opt_frame + 6, st.orig_mac, 6);
+  opt_frame[12] = 0x08; opt_frame[13] = 0x00;
+  opt_frame[14] = 0x46; // IPv4 + 4 bytes of options (LSRR/NOP)
+  opt_frame[17] = 44; opt_frame[22] = 64; opt_frame[23] = 6;
+  uint32_t pub_dst = ip4("93.184.216.34");
+  memcpy(opt_frame + 14 + 12, &st.orig_ip, 4);
+  memcpy(opt_frame + 14 + 16, &pub_dst, 4);
+  assert(!kido_nat_guest_to_ext(&st, opt_frame, sizeof(opt_frame)));
+
+  // 4. Unsolicited TCP packets to gateway (SYN, ACK, SYN+ACK, RST) are ALL dropped until host initiates flow!
+  build_guest_tcp_frame(&st, st.orig_gw, 50005, 22, 0x02, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x12, 0, frame); // unsolicited SYN+ACK
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x10, 0, frame); // unsolicited ACK
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+
+  // Host initiates inbound TCP SYN from ext_gw:49153 -> ext_ip:1023 (kido-agent).
+  uint8_t in_syn[54];
+  memset(in_syn, 0, sizeof(in_syn));
+  memcpy(in_syn, st.ext_mac, 6);
+  memcpy(in_syn + 6, gw_mac, 6);
+  in_syn[12] = 0x08; in_syn[13] = 0x00;
+  in_syn[14] = 0x45; in_syn[17] = 40; in_syn[22] = 64; in_syn[23] = 6;
+  memcpy(in_syn + 14 + 12, &st.ext_gw, 4);
+  memcpy(in_syn + 14 + 16, &st.ext_ip, 4);
+  in_syn[34] = (uint8_t)(49153 >> 8); in_syn[35] = (uint8_t)(49153 & 0xff);
+  in_syn[36] = (uint8_t)(1023 >> 8);  in_syn[37] = (uint8_t)(1023 & 0xff);
+  in_syn[46] = 0x50; in_syn[47] = 0x02; // SYN
+  assert(kido_nat_ext_to_guest(&st, in_syn, sizeof(in_syn), NULL));
+
+  // Now guest SYN+ACK and ACK replies for that exact (49153, 1023) flow pass cleanly!
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x12, 0, frame);
+  assert(kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x10, 0, frame);
+  assert(kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  // Fragmented packet to gateway still dropped.
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x10, 0x2000, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  // Guest RST closes tracked flow so subsequent spoofed ACK is dropped.
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x14, 0, frame);
+  assert(kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st, st.orig_gw, 1023, 49153, 0x10, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+
+  // 5. Covert broadcast UDP 68->67 payload dropped; genuine BOOTP/DHCP DISCOVER allowed.
+  uint8_t bad_dhcp[14 + 20 + 8 + 16];
+  memset(bad_dhcp, 0, sizeof(bad_dhcp));
+  memset(bad_dhcp, 0xff, 6);
+  memcpy(bad_dhcp + 6, st.orig_mac, 6);
+  bad_dhcp[12] = 0x08; bad_dhcp[13] = 0x00;
+  bad_dhcp[14] = 0x45; bad_dhcp[17] = 44; bad_dhcp[22] = 64; bad_dhcp[23] = 17;
+  uint32_t bcast = 0xffffffffu;
+  memcpy(bad_dhcp + 14 + 16, &bcast, 4);
+  bad_dhcp[35] = 68; bad_dhcp[37] = 67; bad_dhcp[39] = 24;
+  memcpy(bad_dhcp + 42, "covert-channel!", 15);
+  assert(!kido_nat_guest_to_ext(&st, bad_dhcp, sizeof(bad_dhcp)));
+
+  uint8_t good_dhcp[14 + 20 + 8 + 244];
+  memset(good_dhcp, 0, sizeof(good_dhcp));
+  memset(good_dhcp, 0xff, 6);
+  memcpy(good_dhcp + 6, st.orig_mac, 6);
+  good_dhcp[12] = 0x08; good_dhcp[13] = 0x00;
+  good_dhcp[14] = 0x45;
+  uint16_t dtot = 20 + 8 + 244;
+  good_dhcp[16] = (uint8_t)(dtot >> 8); good_dhcp[17] = (uint8_t)(dtot & 0xff);
+  good_dhcp[22] = 64; good_dhcp[23] = 17;
+  memcpy(good_dhcp + 14 + 16, &bcast, 4);
+  good_dhcp[35] = 68; good_dhcp[37] = 67;
+  uint16_t dulen = 8 + 244;
+  good_dhcp[38] = (uint8_t)(dulen >> 8); good_dhcp[39] = (uint8_t)(dulen & 0xff);
+  uint8_t *bp = good_dhcp + 42;
+  bp[0] = 1; bp[1] = 1; bp[2] = 6;
+  memcpy(bp + 28, st.orig_mac, 6);
+  bp[236] = 0x63; bp[237] = 0x82; bp[238] = 0x53; bp[239] = 0x63;
+  bp[240] = 53; bp[241] = 1; bp[242] = 1; bp[243] = 255;
+  assert(kido_nat_guest_to_ext(&st, good_dhcp, sizeof(good_dhcp)));
+
+  // 6. ARP neighbor scan and ARP SPA spoofing dropped under strict egress.
+  uint8_t arp[42];
+  memset(arp, 0, sizeof(arp));
+  memset(arp, 0xff, 6);
+  memcpy(arp + 6, st.orig_mac, 6);
+  arp[12] = 0x08; arp[13] = 0x06;
+  arp[15] = 1; arp[16] = 0x08; arp[18] = 6; arp[19] = 4; arp[21] = 1;
+  memcpy(arp + 22, st.orig_mac, 6);
+  memcpy(arp + 28, &st.orig_ip, 4);
+  uint32_t neighbor = ip4("192.168.64.99");
+  memcpy(arp + 38, &neighbor, 4);
+  assert(!kido_nat_guest_to_ext(&st, arp, sizeof(arp)));
+  // Spoofed SPA=ext_gw attempting ARP poisoning is dropped.
+  memcpy(arp + 28, &st.ext_gw, 4);
+  memcpy(arp + 38, &st.orig_gw, 4);
+  assert(!kido_nat_guest_to_ext(&st, arp, sizeof(arp)));
+  // Legitimate ARP for orig_gw passes.
+  memcpy(arp + 28, &st.orig_ip, 4);
+  memcpy(arp + 38, &st.orig_gw, 4);
+  assert(kido_nat_guest_to_ext(&st, arp, sizeof(arp)));
+
+  // 7. Inbound UDP DNS reply filtering blocks private A rebinding and allows public A.
+  uint8_t dns_pkt[14 + 20 + 8 + 46];
+  memset(dns_pkt, 0, sizeof(dns_pkt));
+  memcpy(dns_pkt, st.ext_mac, 6);
+  memcpy(dns_pkt + 6, gw_mac, 6);
+  dns_pkt[12] = 0x08; dns_pkt[13] = 0x00;
+  dns_pkt[14] = 0x45; dns_pkt[17] = 20 + 8 + 46; dns_pkt[22] = 64; dns_pkt[23] = 17;
+  uint32_t pub_dns = ip4("1.1.1.1");
+  memcpy(dns_pkt + 14 + 12, &pub_dns, 4);
+  memcpy(dns_pkt + 14 + 16, &st.ext_ip, 4);
+  dns_pkt[35] = 53; dns_pkt[36] = 0xc0; dns_pkt[37] = 0x01; dns_pkt[39] = 8 + 46;
+  uint8_t *dp = dns_pkt + 42;
+  dp[0] = 0x12; dp[1] = 0x34; dp[2] = 0x81; dp[3] = 0x80; dp[5] = 1; dp[7] = 1;
+  memcpy(dp + 12, "\x04" "rebd" "\x07" "example\x00", 14);
+  dp[27] = 1; dp[29] = 1; // QTYPE=A, QCLASS=IN
+  dp[30] = 0xc0; dp[31] = 0x0c; // pointer to offset 12
+  dp[33] = 1; dp[35] = 1; dp[39] = 60; dp[41] = 4;
+  dp[42] = 169; dp[43] = 254; dp[44] = 169; dp[45] = 254;
+  assert(!kido_nat_ext_to_guest(&st, dns_pkt, sizeof(dns_pkt), NULL));
+  // Replacing answer with public 93.184.216.34 passes cleanly.
+  dp[42] = 93; dp[43] = 184; dp[44] = 216; dp[45] = 34;
+  assert(kido_nat_ext_to_guest(&st, dns_pkt, sizeof(dns_pkt), NULL));
+
+  // 7b. Fragmented inbound UDP/53 DNS reply and fragmented outbound TCP SYN are dropped fail-closed.
+  uint8_t frag_dns[sizeof(dns_pkt)];
+  memcpy(frag_dns, dns_pkt, sizeof(dns_pkt));
+  frag_dns[14 + 6] = 0x20; frag_dns[14 + 7] = 0x00; // MF=1
+  assert(!kido_nat_ext_to_guest(&st, frag_dns, sizeof(frag_dns), NULL));
+
+  build_guest_tcp_frame(&st, ip4("93.184.216.34"), 50077, 443, 0x02, 0x2000, frame);
+  assert(!kido_nat_guest_to_ext(&st, frame, sizeof(frame)));
+
+  // 7c. Inbound sibling-VM private IPv4 and ARP packets are dropped under public-only, allowlist, and none.
+  uint8_t lateral_ip[54];
+  memset(lateral_ip, 0, sizeof(lateral_ip));
+  memcpy(lateral_ip, st.ext_mac, 6);
+  memcpy(lateral_ip + 6, gw_mac, 6);
+  lateral_ip[12] = 0x08; lateral_ip[13] = 0x00;
+  lateral_ip[14] = 0x45; lateral_ip[17] = 40; lateral_ip[22] = 64; lateral_ip[23] = 6;
+  uint32_t sibling_ip = ip4("192.168.128.99");
+  memcpy(lateral_ip + 14 + 12, &sibling_ip, 4);
+  memcpy(lateral_ip + 14 + 16, &st.ext_ip, 4);
+  assert(!kido_nat_ext_to_guest(&st, lateral_ip, sizeof(lateral_ip), NULL));
+
+  uint8_t lateral_arp[42];
+  memset(lateral_arp, 0, sizeof(lateral_arp));
+  memcpy(lateral_arp, st.ext_mac, 6);
+  memcpy(lateral_arp + 6, gw_mac, 6);
+  lateral_arp[12] = 0x08; lateral_arp[13] = 0x06;
+  lateral_arp[15] = 1; lateral_arp[16] = 0x08; lateral_arp[18] = 6; lateral_arp[19] = 4; lateral_arp[21] = 1;
+  memcpy(lateral_arp + 22, gw_mac, 6);
+  memcpy(lateral_arp + 28, &sibling_ip, 4);
+  memcpy(lateral_arp + 38, &st.ext_ip, 4);
+  assert(!kido_nat_ext_to_guest(&st, lateral_arp, sizeof(lateral_arp), NULL));
+
+  kido_nat_state st_none = st;
+  assert(kido_egress_parse_spec("none", &st_none.egress));
+  uint8_t pub_inbound[54];
+  memcpy(pub_inbound, lateral_ip, sizeof(pub_inbound));
+  uint32_t pub_src = ip4("93.184.216.34");
+  memcpy(pub_inbound + 14 + 12, &pub_src, 4);
+  assert(!kido_nat_ext_to_guest(&st_none, pub_inbound, sizeof(pub_inbound), NULL));
+
+  // 7d. Persistent host->guest TCP flow survives 260 short FIN-closed gateway RPC flows (FIN-aware LRU).
+  kido_nat_state st_lru = make_state("192.168.64.180", "192.168.64.1", "192.168.128.2", "192.168.128.1");
+  memcpy(st_lru.ext_gw_mac, gw_mac, 6);
+  st_lru.has_ext_gw_mac = true;
+  assert(kido_egress_parse_spec("public-only", &st_lru.egress));
+  // Open persistent host->guest flow (gw_port=40000 -> guest_port=1023).
+  memcpy(in_syn, st_lru.ext_mac, 6);
+  memcpy(in_syn + 14 + 12, &st_lru.ext_gw, 4);
+  memcpy(in_syn + 14 + 16, &st_lru.ext_ip, 4);
+  in_syn[34] = (uint8_t)(40000 >> 8); in_syn[35] = (uint8_t)(40000 & 0xff);
+  in_syn[36] = (uint8_t)(1023 >> 8);  in_syn[37] = (uint8_t)(1023 & 0xff);
+  in_syn[47] = 0x02;
+  assert(kido_nat_ext_to_guest(&st_lru, in_syn, sizeof(in_syn), NULL));
+  // Open and FIN-close 260 short-lived flows (> KIDO_NAT_MAX_GW_FLOWS = 256).
+  for (uint16_t k = 0; k < 260; k++) {
+    uint16_t gwp = (uint16_t)(41000u + k);
+    uint8_t tmp_in[54];
+    memcpy(tmp_in, in_syn, sizeof(tmp_in));
+    memcpy(tmp_in, st_lru.ext_mac, 6);
+    memcpy(tmp_in + 14 + 12, &st_lru.ext_gw, 4);
+    memcpy(tmp_in + 14 + 16, &st_lru.ext_ip, 4);
+    tmp_in[34] = (uint8_t)(gwp >> 8); tmp_in[35] = (uint8_t)(gwp & 0xff);
+    tmp_in[36] = (uint8_t)(1023 >> 8); tmp_in[37] = (uint8_t)(1023 & 0xff);
+    tmp_in[47] = 0x02; // host SYN
+    assert(kido_nat_ext_to_guest(&st_lru, tmp_in, sizeof(tmp_in), NULL));
+    // Host FIN + Guest FIN close the short flow cleanly.
+    memcpy(tmp_in, st_lru.ext_mac, 6);
+    memcpy(tmp_in + 14 + 12, &st_lru.ext_gw, 4);
+    memcpy(tmp_in + 14 + 16, &st_lru.ext_ip, 4);
+    tmp_in[47] = 0x11; // host FIN+ACK
+    assert(kido_nat_ext_to_guest(&st_lru, tmp_in, sizeof(tmp_in), NULL));
+    build_guest_tcp_frame(&st_lru, st_lru.orig_gw, 1023, gwp, 0x11, 0, frame);
+    assert(kido_nat_guest_to_ext(&st_lru, frame, sizeof(frame)));
+  }
+  // Persistent flow (40000, 1023) must NOT have been evicted!
+  build_guest_tcp_frame(&st_lru, st_lru.orig_gw, 1023, 40000, 0x10, 0, frame);
+  assert(kido_nat_guest_to_ext(&st_lru, frame, sizeof(frame)));
+
+  // 8. Inbound DHCP OFFER Option 6 is rewritten from private ext_gw to public 1.1.1.1 with valid checksum.
+  uint8_t offer[14 + 20 + 8 + 250];
+  memset(offer, 0, sizeof(offer));
+  memcpy(offer, st.ext_mac, 6);
+  memcpy(offer + 6, gw_mac, 6);
+  offer[12] = 0x08; offer[13] = 0x00;
+  offer[14] = 0x45;
+  uint16_t otot = 20 + 8 + 250;
+  offer[16] = (uint8_t)(otot >> 8); offer[17] = (uint8_t)(otot & 0xff);
+  offer[22] = 64; offer[23] = 17;
+  memcpy(offer + 14 + 12, &st.ext_gw, 4);
+  memcpy(offer + 14 + 16, &st.ext_ip, 4);
+  uint16_t oipcsum = ones_checksum(offer + 14, 20);
+  memcpy(offer + 14 + 10, &oipcsum, 2);
+  offer[35] = 67; offer[37] = 68;
+  uint16_t oulen = 8 + 250;
+  offer[38] = (uint8_t)(oulen >> 8); offer[39] = (uint8_t)(oulen & 0xff);
+  uint8_t *obp = offer + 42;
+  obp[0] = 2; obp[1] = 1; obp[2] = 6;
+  obp[236] = 0x63; obp[237] = 0x82; obp[238] = 0x53; obp[239] = 0x63;
+  obp[240] = 6; obp[241] = 4;
+  memcpy(obp + 242, &st.ext_gw, 4);
+  obp[246] = 255;
+  uint16_t oucsum = l4_checksum(st.ext_gw, st.ext_ip, 17, offer + 34, 8 + 250);
+  memcpy(offer + 40, &oucsum, 2);
+  assert(kido_nat_ext_to_guest(&st, offer, sizeof(offer), NULL));
+  uint32_t expected_dns = ip4("1.1.1.1");
+  assert(memcmp(obp + 242, &expected_dns, 4) == 0);
+  assert(l4_checksum(st.orig_gw, st.orig_ip, 17, offer + 34, 8 + 250) == 0);
+
+  // 9. Standard mode with explicit max-conn-rate and dns= requires enforcement and applies both.
+  kido_nat_state st_std = make_state("192.168.64.180", "192.168.64.1", "192.168.128.2", "192.168.128.1");
+  memcpy(st_std.ext_gw_mac, gw_mac, 6);
+  st_std.has_ext_gw_mac = true;
+  assert(kido_egress_parse_spec("standard,max-conn-rate=10,max-conn-burst=1,dns=8.8.8.8", &st_std.egress));
+  assert(kido_egress_requires_enforcement(&st_std.egress));
+  build_guest_tcp_frame(&st_std, ip4("10.0.0.1"), 51000, 80, 0x02, 0, frame);
+  assert(kido_nat_guest_to_ext(&st_std, frame, sizeof(frame)));
+  build_guest_tcp_frame(&st_std, ip4("10.0.0.1"), 51001, 80, 0x02, 0, frame);
+  assert(!kido_nat_guest_to_ext(&st_std, frame, sizeof(frame)));
+  // Plain standard requires no enforcement.
+  kido_egress_policy_t plain_std;
+  assert(kido_egress_parse_spec("standard", &plain_std));
+  assert(!kido_egress_requires_enforcement(&plain_std));
+}
+
 int main(void) {
   test_arp_and_gw_learning();
   test_tcp_and_udp_checksum_roundtrip();
   test_mac_isolation_and_arp_dad();
+  test_egress_ssrf_policy_and_packet_filtering();
   uint64_t nofile = kido_relay_raise_nofile();
   assert(nofile > 1024);
   test_relay_fd_and_oom_hardening();
   test_kqueue_tcp_relay_uncapped();
   test_kqueue_udp_relay_uncapped();
-  printf("nat_proxy_test: ok (nofile=%llu tcp_320=OK udp_320=OK oom_fd_hardened=OK)\n",
+  printf("nat_proxy_test: ok (nofile=%llu tcp_320=OK udp_320=OK oom_fd_hardened=OK egress_ssrf=OK)\n",
          (unsigned long long)nofile);
   return 0;
 }

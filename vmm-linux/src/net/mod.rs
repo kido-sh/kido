@@ -1,4 +1,9 @@
+pub mod egress;
 mod poll;
+
+#[allow(unused_imports)]
+pub use egress::{EgressMode, EgressPolicy};
+use egress::{filter_dns_reply, ConnRateLimiter, DnsFilterDecision};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
@@ -232,16 +237,9 @@ pub fn parse_forward(spec: &str) -> Result<ForwardSpec, String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn is_blocked_outbound_ip(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || o[0] == 0
-        || o[0] >= 240
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || (o[0] == 10 && o[1] == 0 && o[2] == 2)
+    egress::is_always_forbidden_v4(ip)
 }
 
 fn parse_resolv_conf_str(text: &str) -> Vec<Ipv4Addr> {
@@ -463,6 +461,9 @@ struct TcpSession {
     buf_bytes: usize,
     local_ephem_port: Option<u16>,
     is_inbound: bool,
+    dns_inspect: bool,
+    dns_rx_buf: Vec<u8>,
+    dns_tx_buf: VecDeque<u8>,
     host: Option<TcpStream>,
     host_fd: RawFd,
     host_connecting: bool,
@@ -493,15 +494,20 @@ struct UdpOutboundSession {
     virtual_dst_ip: Ipv4Addr,
     virtual_dst_port: u16,
     expected_peer: SocketAddrV4,
+    is_dns: bool,
     socket: UdpSocket,
     last_active: StdInstant,
 }
+
+const MAX_TCP_DNS_MSG_LEN: usize = 65535;
+const TCP_DNS_INSPECT_OVERHEAD_BYTES: usize = (MAX_TCP_DNS_MSG_LEN + 2) * 2;
 
 pub struct NetEngine {
     channel: Arc<NetChannel>,
     guest_mac: [u8; 6],
     pause_ctrl: Option<Arc<NetPauseControl>>,
-    restrict: bool,
+    egress: EgressPolicy,
+    conn_rate_limiter: ConnRateLimiter,
     limits: NetLimits,
     dns_upstreams: Vec<Ipv4Addr>,
     start_instant: StdInstant,
@@ -557,7 +563,22 @@ impl NetEngine {
         restrict: bool,
         quotas: NetQuotaConfig,
     ) -> Result<Self, String> {
+        let egress = EgressPolicy::from_env_or_default(restrict)?;
+        Self::bind_with_policy(channel, guest_mac, forwards, quotas, egress)
+    }
+
+    pub fn bind_with_policy(
+        channel: Arc<NetChannel>,
+        guest_mac: [u8; 6],
+        forwards: &[ForwardSpec],
+        quotas: NetQuotaConfig,
+        egress: EgressPolicy,
+    ) -> Result<Self, String> {
         let limits = NetLimits::probe_current(quotas);
+        let host_dns = read_resolv_conf_ipv4();
+        let dns_upstreams = egress.resolve_dns_upstreams(&host_dns);
+        let conn_rate_limiter =
+            ConnRateLimiter::new(egress.max_conn_rate_per_sec, egress.max_conn_burst);
         let wakeup = Wakeup::new().map_err(|e| format!("create net wakeup fd: {e}"))?;
         let mut poller = Poller::new().map_err(|e| format!("create net poller: {e}"))?;
         poller
@@ -650,9 +671,10 @@ impl NetEngine {
             channel,
             guest_mac,
             pause_ctrl: None,
-            restrict,
+            egress,
+            conn_rate_limiter,
             limits,
-            dns_upstreams: read_resolv_conf_ipv4(),
+            dns_upstreams,
             start_instant,
             paused_total: Duration::ZERO,
             connect_timeout: TCP_CONNECT_TIMEOUT,
@@ -694,6 +716,24 @@ impl NetEngine {
     }
 
     #[allow(dead_code)]
+    pub fn start_with_policy(
+        channel: Arc<NetChannel>,
+        guest_mac: [u8; 6],
+        forwards: &[ForwardSpec],
+        quotas: NetQuotaConfig,
+        egress: EgressPolicy,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<(Arc<NetPauseControl>, JoinHandle<()>), String> {
+        let eng = Self::bind_with_policy(channel, guest_mac, forwards, quotas, egress)?;
+        eng.spawn(shutdown)
+    }
+
+    #[allow(dead_code)]
+    pub fn egress_policy(&self) -> &EgressPolicy {
+        &self.egress
+    }
+
+    #[allow(dead_code)]
     pub fn limits(&self) -> NetLimits {
         self.limits
     }
@@ -710,10 +750,14 @@ impl NetEngine {
     }
 
     fn choose_tcp_buf_size(&self) -> Option<usize> {
+        self.choose_tcp_buf_size_with_extra(0)
+    }
+
+    fn choose_tcp_buf_size_with_extra(&self, extra_reserved: usize) -> Option<usize> {
         let remaining = self
             .limits
             .max_tcp_mem_bytes
-            .saturating_sub(self.tcp_buf_bytes_used);
+            .saturating_sub(self.tcp_buf_bytes_used.saturating_add(extra_reserved));
         if remaining < MIN_TCP_BUF_BYTES * 2 {
             return None;
         }
@@ -774,6 +818,10 @@ impl NetEngine {
 
     fn outbound_tcp_count(&self) -> usize {
         self.tcp_sessions.values().filter(|s| !s.is_inbound).count()
+    }
+
+    fn active_outbound_conns(&self) -> usize {
+        self.outbound_tcp_count() + self.udp_outbound_by_token.len()
     }
 
     fn seed_guest_neighbor(&mut self, guest_ip: Ipv4Addr) {
@@ -1031,7 +1079,7 @@ impl NetEngine {
                                     return;
                                 }
                             }
-                            if self.restrict {
+                            if self.egress.denies_all() {
                                 self.emit_tcp_rst(
                                     dst_ip,
                                     dst_port,
@@ -1043,7 +1091,7 @@ impl NetEngine {
                             }
                             let connect_target = if dst_ip == DNS_IP && dst_port == 53 {
                                 self.dns_upstreams.first().copied().map(|ip| (ip, 53))
-                            } else if is_blocked_outbound_ip(dst_ip) {
+                            } else if !self.egress.allows_ipv4(dst_ip) {
                                 None
                             } else {
                                 Some((dst_ip, dst_port))
@@ -1210,6 +1258,9 @@ impl NetEngine {
                     buf_bytes,
                     local_ephem_port: Some(local_port),
                     is_inbound: true,
+                    dns_inspect: false,
+                    dns_rx_buf: Vec::new(),
+                    dns_tx_buf: VecDeque::new(),
                     host: Some(stream),
                     host_fd,
                     host_connecting: false,
@@ -1246,6 +1297,14 @@ impl NetEngine {
         {
             return false;
         }
+        if self.egress.max_active_conns > 0
+            && self.active_outbound_conns() >= self.egress.max_active_conns
+        {
+            return false;
+        }
+        if !self.conn_rate_limiter.try_acquire() {
+            return false;
+        }
         let Ok((stream, connecting)) = connect_nonblocking_tcp(connect_ip, connect_port) else {
             return false;
         };
@@ -1277,6 +1336,13 @@ impl NetEngine {
         let host_fd = stream.as_raw_fd();
         let interest = if connecting { EV_WRITE } else { EV_READ };
 
+        let dns_inspect = dst_port == 53 && self.egress.filters_dns_replies();
+        let dns_overhead = if dns_inspect {
+            TCP_DNS_INSPECT_OVERHEAD_BYTES
+        } else {
+            0
+        };
+
         // Defer allocating smoltcp RX/TX buffers until non-blocking host connect
         // completes with SO_ERROR == 0 so SYN floods to blackhole IPs consume 0 buffer bytes.
         let (handle, buf_bytes, pending_syn, listen_since) = if connecting {
@@ -1285,7 +1351,7 @@ impl NetEngine {
             }
             (None, 0usize, Some((syn_frame, rst_ack)), None)
         } else {
-            let Some(buf_sz) = self.choose_tcp_buf_size() else {
+            let Some(buf_sz) = self.choose_tcp_buf_size_with_extra(dns_overhead) else {
                 return false;
             };
             let mut sock = self.new_smol_tcp_socket(buf_sz);
@@ -1306,7 +1372,7 @@ impl NetEngine {
                 self.sockets.remove(handle);
                 return false;
             }
-            let alloc_bytes = buf_sz * 2;
+            let alloc_bytes = buf_sz * 2 + dns_overhead;
             self.tcp_buf_bytes_used += alloc_bytes;
             (Some(handle), alloc_bytes, None, Some(StdInstant::now()))
         };
@@ -1321,6 +1387,9 @@ impl NetEngine {
                 buf_bytes,
                 local_ephem_port: None,
                 is_inbound: false,
+                dns_inspect,
+                dns_rx_buf: Vec::new(),
+                dns_tx_buf: VecDeque::new(),
                 host: Some(stream),
                 host_fd,
                 host_connecting: connecting,
@@ -1354,9 +1423,14 @@ impl NetEngine {
             .is_some_and(|s| s.host_connecting);
         if is_connecting && (ev.writable || ev.hup_or_err) {
             let host_fd = self.tcp_sessions[&ev.token].host_fd;
+            let dns_overhead = if self.tcp_sessions[&ev.token].dns_inspect {
+                TCP_DNS_INSPECT_OVERHEAD_BYTES
+            } else {
+                0
+            };
             let err = get_socket_error(host_fd);
             if err == 0 {
-                let buf_opt = self.choose_tcp_buf_size();
+                let buf_opt = self.choose_tcp_buf_size_with_extra(dns_overhead);
                 let mut sock_opt = buf_opt.map(|sz| (sz, self.new_smol_tcp_socket(sz)));
                 let Some(sess) = self.tcp_sessions.get_mut(&ev.token) else {
                     return;
@@ -1376,7 +1450,7 @@ impl NetEngine {
                         if sock.listen(listen_ep).is_ok() {
                             let handle = self.sockets.add(sock);
                             sess.handle = Some(handle);
-                            sess.buf_bytes = buf_sz * 2;
+                            sess.buf_bytes = buf_sz * 2 + dns_overhead;
                             self.tcp_buf_bytes_used += sess.buf_bytes;
                             sess.listen_since = Some(StdInstant::now());
                             feed_syn = Some((ev.token, syn_frame));
@@ -1649,6 +1723,26 @@ impl NetEngine {
                 sess.guest_eof = true;
             }
 
+            if sess.dns_inspect && !sess.dns_tx_buf.is_empty() && sock.can_send() {
+                while !sess.dns_tx_buf.is_empty() {
+                    let avail = sock.send_capacity().saturating_sub(sock.send_queue());
+                    if avail == 0 {
+                        break;
+                    }
+                    let (a, _) = sess.dns_tx_buf.as_slices();
+                    let take = a.len().min(avail);
+                    if sock.send_slice(&a[..take]).is_err() {
+                        sock.abort();
+                        dead.push(token);
+                        break;
+                    }
+                    sess.dns_tx_buf.drain(..take);
+                }
+            }
+            if dead.last() == Some(&token) {
+                continue;
+            }
+
             if !sess.host_eof {
                 if let Some(ref mut stream) = sess.host {
                     if state == State::SynSent {
@@ -1673,6 +1767,100 @@ impl NetEngine {
                                         break;
                                     }
                                 }
+                            }
+                        }
+                    } else if sess.dns_inspect && sock.can_send() {
+                        sess.syn_sent_has_data = false;
+                        // Drain at most one decoded DNS frame at a time into dns_tx_buf so
+                        // per-session buffering never exceeds TCP_DNS_INSPECT_OVERHEAD_BYTES.
+                        while sess.dns_tx_buf.is_empty() {
+                            let mut processed_buffered = false;
+                            let mut malformed = false;
+                            if sess.dns_rx_buf.len() >= 2 {
+                                let msg_len = u16::from_be_bytes([
+                                    sess.dns_rx_buf[0],
+                                    sess.dns_rx_buf[1],
+                                ]) as usize;
+                                if msg_len == 0 {
+                                    malformed = true;
+                                } else if sess.dns_rx_buf.len() >= 2 + msg_len {
+                                    processed_buffered = true;
+                                    let decision = filter_dns_reply(
+                                        &sess.dns_rx_buf[2..2 + msg_len],
+                                        &self.egress,
+                                    );
+                                    match decision {
+                                        DnsFilterDecision::Allow => {
+                                            sess.dns_tx_buf
+                                                .extend(&sess.dns_rx_buf[..2 + msg_len]);
+                                        }
+                                        DnsFilterDecision::Refuse(refused) => {
+                                            if refused.len() > u16::MAX as usize {
+                                                malformed = true;
+                                            } else {
+                                                let len_be = (refused.len() as u16).to_be_bytes();
+                                                sess.dns_tx_buf.extend(len_be);
+                                                sess.dns_tx_buf.extend(&refused);
+                                            }
+                                        }
+                                        DnsFilterDecision::Drop => {
+                                            malformed = true;
+                                        }
+                                    }
+                                    if !malformed {
+                                        sess.dns_rx_buf.drain(..2 + msg_len);
+                                    }
+                                }
+                            }
+                            if malformed {
+                                sock.abort();
+                                dead.push(token);
+                                break;
+                            }
+                            if !processed_buffered {
+                                let rx_room = (MAX_TCP_DNS_MSG_LEN + 2)
+                                    .saturating_sub(sess.dns_rx_buf.len());
+                                if rx_room == 0 {
+                                    sock.abort();
+                                    dead.push(token);
+                                    break;
+                                }
+                                let want = rx_room.min(rx_buf.len());
+                                match stream.read(&mut rx_buf[..want]) {
+                                    Ok(0) => {
+                                        sess.host_eof = true;
+                                        sess.dns_rx_buf.clear();
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        sess.dns_rx_buf.extend_from_slice(&rx_buf[..n]);
+                                        continue;
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(_) => {
+                                        sock.abort();
+                                        dead.push(token);
+                                        break;
+                                    }
+                                }
+                            }
+                            while !sess.dns_tx_buf.is_empty() {
+                                let avail = sock.send_capacity().saturating_sub(sock.send_queue());
+                                if avail == 0 {
+                                    break;
+                                }
+                                let (a, _) = sess.dns_tx_buf.as_slices();
+                                let take = a.len().min(avail);
+                                if sock.send_slice(&a[..take]).is_err() {
+                                    sock.abort();
+                                    dead.push(token);
+                                    break;
+                                }
+                                sess.dns_tx_buf.drain(..take);
+                            }
+                            if dead.last() == Some(&token) {
+                                break;
                             }
                         }
                     } else if sock.can_send() {
@@ -1712,6 +1900,7 @@ impl NetEngine {
             }
 
             if sess.host_eof
+                && sess.dns_tx_buf.is_empty()
                 && sock.send_queue() == 0
                 && matches!(sock.state(), State::Established | State::CloseWait)
             {
@@ -1719,16 +1908,25 @@ impl NetEngine {
             }
 
             if sess.host.is_some() {
+                let can_read_data = if sess.dns_inspect {
+                    sock.can_send() && sess.dns_tx_buf.is_empty()
+                } else {
+                    sock.can_send() && sock.send_capacity() > sock.send_queue()
+                };
                 let want_read = !sess.host_eof
                     && ((sock.state() == State::SynSent && !sess.syn_sent_has_data)
-                        || (sock.can_send() && sock.send_capacity() > sock.send_queue()));
+                        || can_read_data);
                 let want_write = !sess.pending_to_host.is_empty();
                 let interest = (if want_read { EV_READ } else { 0 })
                     | (if want_write { EV_WRITE } else { 0 });
                 let _ = self.poller.modify(sess.host_fd, sess.token, interest);
             }
 
-            if sess.host_eof && sess.guest_eof && sess.pending_to_host.is_empty() {
+            if sess.host_eof
+                && sess.guest_eof
+                && sess.pending_to_host.is_empty()
+                && sess.dns_tx_buf.is_empty()
+            {
                 if sess.host.is_some() {
                     self.poller.deregister(sess.host_fd);
                     sess.host = None;
@@ -1804,7 +2002,7 @@ impl NetEngine {
     ) {
         if src_port == 68 && dst_port == 67 {
             if let Some((reply_dst_ip, reply_dst_mac, reply)) =
-                build_dhcp_reply(payload, self.restrict)
+                build_dhcp_reply(payload, self.egress.denies_all() || self.dns_upstreams.is_empty())
             {
                 self.emit_udp_frame_to(
                     GATEWAY_IP,
@@ -1837,7 +2035,7 @@ impl NetEngine {
             return;
         }
 
-        if self.restrict || src_ip.is_unspecified() {
+        if self.egress.denies_all() || src_ip.is_unspecified() {
             return;
         }
 
@@ -1848,7 +2046,7 @@ impl NetEngine {
                 .map(|&ip| SocketAddrV4::new(ip, 53))
                 .collect()
         } else {
-            if is_blocked_outbound_ip(dst_ip) {
+            if !self.egress.allows_ipv4(dst_ip) {
                 return;
             }
             vec![SocketAddrV4::new(dst_ip, dst_port)]
@@ -1877,6 +2075,15 @@ impl NetEngine {
                 self.poller.deregister(old.socket.as_raw_fd());
             }
             self.udp_outbound_by_key.remove(&key);
+        }
+
+        if self.egress.max_active_conns > 0
+            && self.active_outbound_conns() >= self.egress.max_active_conns
+        {
+            return;
+        }
+        if !self.conn_rate_limiter.try_acquire() {
+            return;
         }
 
         for target_addr in targets {
@@ -1923,6 +2130,7 @@ impl NetEngine {
                     virtual_dst_ip: dst_ip,
                     virtual_dst_port: dst_port,
                     expected_peer: target_addr,
+                    is_dns: is_dns || dst_port == 53,
                     socket: sock,
                     last_active: StdInstant::now(),
                 },
@@ -1932,8 +2140,9 @@ impl NetEngine {
     }
 
     fn recv_udp_outbound_reply(&mut self, token: u64) {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 4096];
         let mut replies = Vec::new();
+        let filter_dns = self.egress.filters_dns_replies();
         if let Some(sess) = self.udp_outbound_by_token.get_mut(&token) {
             for _ in 0..MAX_UDP_RECV_TICK {
                 match sess.socket.recv_from(&mut buf) {
@@ -1942,12 +2151,21 @@ impl NetEngine {
                             continue;
                         }
                         sess.last_active = StdInstant::now();
+                        let payload = if sess.is_dns && filter_dns {
+                            match filter_dns_reply(&buf[..n], &self.egress) {
+                                DnsFilterDecision::Allow => buf[..n].to_vec(),
+                                DnsFilterDecision::Refuse(refused) => refused,
+                                DnsFilterDecision::Drop => continue,
+                            }
+                        } else {
+                            buf[..n].to_vec()
+                        };
                         replies.push((
                             sess.virtual_dst_ip,
                             sess.virtual_dst_port,
                             sess.guest_src_ip,
                             sess.guest_src_port,
-                            buf[..n].to_vec(),
+                            payload,
                         ));
                     }
                     Ok(_) => continue,
@@ -2663,6 +2881,7 @@ mod tests {
                 virtual_dst_ip: DNS_IP,
                 virtual_dst_port: 53,
                 expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, genuine_port),
+                is_dns: true,
                 socket: sock,
                 last_active: StdInstant::now(),
             },
@@ -3691,5 +3910,299 @@ mod tests {
         let freed = ports[123];
         eng.used_ephem_ports.remove(&freed);
         assert_eq!(eng.alloc_ephemeral_port(), Some(freed));
+    }
+
+    #[test]
+    fn egress_public_only_blocks_private_tcp_with_rst_and_filters_udp_dns_rebinding() {
+        let ch = NetChannel::new();
+        let pol = EgressPolicy::from_spec("public-only").unwrap();
+        let mut eng = NetEngine::bind_with_policy(
+            Arc::clone(&ch),
+            DEFAULT_GUEST_MAC,
+            &[],
+            NetQuotaConfig::default(),
+            pol,
+        )
+        .unwrap();
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+
+        // Private RFC 1918, CGNAT, IMDS, and loopback SYN packets must all receive immediate TCP RST.
+        for (i, dst_ip) in [
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(127, 0, 0, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sport = 54000 + i as u16;
+            let syn = make_tcp_syn_eth(GUEST_IP, sport, dst_ip, 80, 1000 + i as i32);
+            ch.push_tx_from_guest(syn);
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            let rst = ch
+                .pop_rx_for_guest()
+                .unwrap_or_else(|| panic!("expected TCP RST for blocked {dst_ip}"));
+            let eth = EthernetFrame::new_checked(&rst).unwrap();
+            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.rst() && tcp.ack(), "expected RST+ACK for {dst_ip}");
+            assert_eq!(std_ipv4(ip.src_addr()), dst_ip);
+            assert_eq!(tcp.dst_port(), sport);
+        }
+        assert!(eng.tcp_sessions.is_empty());
+
+        // UDP DNS reply resolving to 169.254.169.254 must be rewritten to RFC 1035 REFUSED.
+        let fake_dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fake_dns_port = fake_dns.local_addr().unwrap().port();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let local_addr = sock.local_addr().unwrap();
+        let tok = eng.alloc_udp_token();
+        eng.poller.register(sock.as_raw_fd(), tok, EV_READ).unwrap();
+        eng.udp_outbound_by_token.insert(
+            tok,
+            UdpOutboundSession {
+                guest_src_ip: GUEST_IP,
+                guest_src_port: 55123,
+                virtual_dst_ip: DNS_IP,
+                virtual_dst_port: 53,
+                expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, fake_dns_port),
+                is_dns: true,
+                socket: sock,
+                last_active: StdInstant::now(),
+            },
+        );
+
+        let build_a_reply = |id: u16, ip: Ipv4Addr| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(&0x8180u16.to_be_bytes());
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&0u16.to_be_bytes());
+            p.extend_from_slice(&0u16.to_be_bytes());
+            p.extend_from_slice(b"\x04rebd\x07example\x00");
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&[0xc0, 0x0c]);
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&60u32.to_be_bytes());
+            p.extend_from_slice(&4u16.to_be_bytes());
+            p.extend_from_slice(&ip.octets());
+            p
+        };
+
+        // 1. Rebinding reply -> 169.254.169.254 must become REFUSED (RCODE=5, ANCOUNT=0).
+        let evil = build_a_reply(0xabcd, Ipv4Addr::new(169, 254, 169, 254));
+        fake_dns.send_to(&evil, local_addr).unwrap();
+        let mut got = None;
+        let deadline = StdInstant::now() + Duration::from_secs(1);
+        while got.is_none() && StdInstant::now() < deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            got = ch.pop_rx_for_guest();
+            if got.is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let frame = got.expect("expected REFUSED DNS reply");
+        let eth = EthernetFrame::new_checked(&frame).unwrap();
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        let dns = udp.payload();
+        assert_eq!(&dns[0..2], &0xabcdu16.to_be_bytes());
+        assert_eq!(u16::from_be_bytes([dns[2], dns[3]]) & 0x000f, 5);
+        assert_eq!(u16::from_be_bytes([dns[6], dns[7]]), 0);
+
+        // 2. Public reply -> 93.184.216.34 passes intact.
+        let good = build_a_reply(0x1357, Ipv4Addr::new(93, 184, 216, 34));
+        fake_dns.send_to(&good, local_addr).unwrap();
+        let mut got_ok = None;
+        let deadline = StdInstant::now() + Duration::from_secs(1);
+        while got_ok.is_none() && StdInstant::now() < deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            got_ok = ch.pop_rx_for_guest();
+            if got_ok.is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let frame = got_ok.expect("expected public DNS reply");
+        let eth = EthernetFrame::new_checked(&frame).unwrap();
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), good.as_slice());
+    }
+
+    #[test]
+    fn egress_tcp_dns_reply_inspection_and_active_conn_rate_ceilings() {
+        let ch = NetChannel::new();
+        let pol = EgressPolicy::from_spec("public-only,max-conns=1,max-conn-rate=10,max-conn-burst=1")
+            .unwrap();
+        let mut eng = NetEngine::bind_with_policy(
+            Arc::clone(&ch),
+            DEFAULT_GUEST_MAC,
+            &[],
+            NetQuotaConfig::default(),
+            pol,
+        )
+        .unwrap();
+
+        // Build a synthetic TCP DNS-over-TCP session to port 53 and verify private A reply is refused.
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+        let srv_thread = thread::spawn(move || {
+            let (mut s, _) = srv.accept().unwrap();
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&0x7777u16.to_be_bytes());
+            reply.extend_from_slice(&0x8180u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&0u16.to_be_bytes());
+            reply.extend_from_slice(&0u16.to_be_bytes());
+            reply.extend_from_slice(b"\x03bad\x07example\x00");
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&[0xc0, 0x0c]);
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&60u32.to_be_bytes());
+            reply.extend_from_slice(&4u16.to_be_bytes());
+            reply.extend_from_slice(&[10, 0, 0, 1]);
+            let mut framed = Vec::with_capacity(2 + reply.len());
+            framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&reply);
+            // Send split across two writes to test TCP reassembly.
+            s.write_all(&framed[..5]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            s.write_all(&framed[5..]).unwrap();
+            let _ = s.shutdown(Shutdown::Write);
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let (stream, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
+        let mut guest_phy = VirtioPhy::new();
+        let mut gcfg =
+            IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(DEFAULT_GUEST_MAC)));
+        gcfg.random_seed = 0x4242;
+        let mut guest_iface = Interface::new(gcfg, &mut guest_phy, SmolInstant::from_millis(0));
+        guest_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(smol_ipv4(GUEST_IP)), 24));
+        });
+        let _ = guest_iface
+            .routes_mut()
+            .add_default_ipv4_route(smol_ipv4(GATEWAY_IP));
+        let mut guest_socks = SocketSet::new(vec![]);
+        let mut gsock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        gsock
+            .connect(
+                guest_iface.context(),
+                IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(DNS_IP)), 53),
+                56000,
+            )
+            .unwrap();
+        let gsock_h = guest_socks.add(gsock);
+        // Pump ARP between guest_iface and eng until guest emits the real TCP SYN frame.
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+        let mut syn_frame = None;
+        for step_ms in 0i64..20 {
+            guest_iface.poll(
+                SmolInstant::from_millis(step_ms),
+                &mut guest_phy,
+                &mut guest_socks,
+            );
+            while let Some(f) = guest_phy.egress.pop_front() {
+                if let Ok(eth) = EthernetFrame::new_checked(&f) {
+                    if eth.ethertype() == EthernetProtocol::Ipv4 {
+                        syn_frame = Some(f);
+                        break;
+                    }
+                }
+                ch.push_tx_from_guest(f);
+            }
+            if syn_frame.is_some() {
+                break;
+            }
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            while let Some(f) = ch.pop_rx_for_guest() {
+                guest_phy.ingress.push_back(f);
+            }
+        }
+        let syn_frame = syn_frame.expect("guest TCP SYN");
+        assert!(eng.register_outbound_tcp(
+            GUEST_IP,
+            56000,
+            DNS_IP,
+            53,
+            stream,
+            true,
+            1,
+            syn_frame,
+        ));
+        assert_eq!(eng.active_outbound_conns(), 1);
+
+        // Second outbound SYN must be rejected immediately by max-conns=1 ceiling with TCP RST.
+        let syn2 = make_tcp_syn_eth(GUEST_IP, 56001, Ipv4Addr::new(93, 184, 216, 34), 443, 500);
+        ch.push_tx_from_guest(syn2);
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        let mut saw_ceiling_rst = false;
+        let mut received = Vec::new();
+        let deadline = StdInstant::now() + Duration::from_secs(2);
+        let mut tick = 25i64;
+        while StdInstant::now() < deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            while let Some(f) = ch.pop_rx_for_guest() {
+                if let Ok(eth) = EthernetFrame::new_checked(&f) {
+                    if let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) {
+                        if ip.next_header() == IpProtocol::Tcp {
+                            if let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
+                                if tcp.rst() && tcp.dst_port() == 56001 {
+                                    saw_ceiling_rst = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                guest_phy.ingress.push_back(f);
+            }
+            guest_iface.poll(SmolInstant::from_millis(tick), &mut guest_phy, &mut guest_socks);
+            while let Some(f) = guest_phy.egress.pop_front() {
+                ch.push_tx_from_guest(f);
+            }
+            let s = guest_socks.get_mut::<TcpSocket>(gsock_h);
+            let mut tmp = [0u8; 256];
+            while s.can_recv() {
+                let n = s.recv_slice(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&tmp[..n]);
+            }
+            if received.len() >= 14 {
+                break;
+            }
+            tick += 1;
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_ceiling_rst, "expected RST from max-conns=1 ceiling");
+        assert!(received.len() >= 14, "expected TCP DNS REFUSED reply, got {} bytes", received.len());
+        let msg_len = u16::from_be_bytes([received[0], received[1]]) as usize;
+        assert_eq!(received.len(), 2 + msg_len);
+        let dns = &received[2..];
+        assert_eq!(&dns[0..2], &0x7777u16.to_be_bytes());
+        assert_eq!(u16::from_be_bytes([dns[2], dns[3]]) & 0x000f, 5);
+        assert_eq!(u16::from_be_bytes([dns[6], dns[7]]), 0);
+        drop(eng);
+        let _ = srv_thread.join();
     }
 }
