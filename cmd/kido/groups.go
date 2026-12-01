@@ -89,6 +89,7 @@ func init() {
 		&ctrSub{Name: "build", cmd: "build"},
 		&ctrSub{Name: "history", cmd: "history"},
 		&ctrSub{Name: "import", summary: "Import a directory holding disk.img, kernel and initrd.cpio as an image", run: ctrImageImport},
+		&ctrSub{Name: "import-oci", cmd: "import-oci"},
 		&ctrSub{Name: "inspect", summary: "Display detailed information on one or more images", run: inspectAs("image")},
 		&ctrSub{Name: "load", cmd: "load"},
 		&ctrSub{Name: "ls", Aliases: []string{"list"}, cmd: "images"},
@@ -124,5 +125,8 @@ func init() {
 		&ctrSub{Name: "df", summary: "Show kido disk usage", run: ctrSystemDf},
 		&ctrSub{Name: "info", cmd: "info"},
 		&ctrSub{Name: "prune", summary: "Remove stopped containers and, with -a, unused images", run: ctrSystemPrune},
+	)
+	registerGroup("host", "Inspect host capabilities",
+		&ctrSub{Name: "caps", summary: "Show probed host hardware and target capabilities", run: ctrHostCaps},
 	)
 }

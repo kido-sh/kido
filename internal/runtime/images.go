@@ -19,19 +19,28 @@ import (
 
 // imageJSON is images/<name>/<tag>/image.json.
 type imageJSON struct {
-	Name     string             `json:"name"`
-	Tag      string             `json:"tag"`
-	OS       string             `json:"os,omitempty"`
-	Arch     string             `json:"arch,omitempty"`
-	Created  time.Time          `json:"created"`
-	RootUUID string             `json:"rootUUID"`
-	Size     int64              `json:"size"`
-	Parent   string             `json:"parent,omitempty"`
-	Config   engine.ImageConfig `json:"config"`
+	Name     string                   `json:"name"`
+	Tag      string                   `json:"tag"`
+	OS       string                   `json:"os,omitempty"`
+	Arch     string                   `json:"arch,omitempty"`
+	Created  time.Time                `json:"created"`
+	RootUUID string                   `json:"rootUUID"`
+	Size     int64                    `json:"size"`
+	Parent   string                   `json:"parent,omitempty"`
+	Config   engine.ImageConfig       `json:"config"`
+	Target   *engine.TargetDescriptor `json:"target,omitempty"`
 }
 
 func (j *imageJSON) image() *engine.Image {
-	return &engine.Image{Name: j.Name, Tag: j.Tag, OS: j.OS, Arch: j.Arch, Created: j.Created, Size: j.Size, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config}
+	target := j.Target.Clone()
+	if target == nil {
+		target = engine.SynthesizeLegacyTarget(j.OS, j.Arch)
+	}
+	return &engine.Image{
+		Name: j.Name, Tag: j.Tag, OS: j.OS, Arch: j.Arch,
+		Created: j.Created, Size: j.Size, RootUUID: j.RootUUID,
+		Parent: j.Parent, Config: j.Config, Target: target,
+	}
 }
 
 var ErrNoImage = errors.New("no such image")
@@ -54,6 +63,9 @@ func (r *Runtime) loadImage(ref imageref.Ref) (*imageJSON, error) {
 		return nil, fmt.Errorf("image %s: %w", ref, err)
 	}
 	if _, err := NormalizeGuestArch(j.Arch); err != nil {
+		return nil, fmt.Errorf("image %s: %w", ref, err)
+	}
+	if err := engine.ValidateTargetDescriptor(j.Target); err != nil {
 		return nil, fmt.Errorf("image %s: %w", ref, err)
 	}
 	j.Name, j.Tag = ref.Name, ref.Tag
@@ -132,6 +144,28 @@ func (r *Runtime) SetImageConfig(ctx context.Context, name string, cfg engine.Im
 		return err
 	}
 	j.Config = cfg
+	return writeJSON(filepath.Join(ref.Dir(r.Home), "image.json"), j)
+}
+
+// SetImageTarget replaces an image's sh.kido.target.v1 descriptor.
+func (r *Runtime) SetImageTarget(ctx context.Context, name string, target *engine.TargetDescriptor) error {
+	if err := engine.ValidateTargetDescriptor(target); err != nil {
+		return err
+	}
+	ref, err := imageref.Parse(name)
+	if err != nil {
+		return err
+	}
+	unlock, err := lock(filepath.Join(r.imagesDir(), ".lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := r.loadImage(ref)
+	if err != nil {
+		return err
+	}
+	j.Target = target.Clone()
 	return writeJSON(filepath.Join(ref.Dir(r.Home), "image.json"), j)
 }
 
@@ -218,6 +252,10 @@ func (r *Runtime) ImportImageWithOS(ctx context.Context, name string, disk, kern
 // storeImage fills a temporary directory with fill, writes image.json and renames it into place,
 // replacing an existing image of the same name only when no container uses it.
 func (r *Runtime) storeImage(ref imageref.Ref, j *imageJSON, fill func(tmp string) error) (*engine.Image, error) {
+	return r.storeImageOpts(ref, j, true, fill)
+}
+
+func (r *Runtime) storeImageOpts(ref imageref.Ref, j *imageJSON, force bool, fill func(tmp string) error) (*engine.Image, error) {
 	if err := os.MkdirAll(filepath.Dir(ref.Dir(r.Home)), 0o700); err != nil {
 		return nil, err
 	}
@@ -250,6 +288,9 @@ func (r *Runtime) storeImage(ref imageref.Ref, j *imageJSON, fill func(tmp strin
 	defer unlock()
 	dst := ref.Dir(r.Home)
 	if _, err := os.Stat(dst); err == nil {
+		if !force {
+			return nil, fmt.Errorf("image %s already exists; pass --force to replace it", ref)
+		}
 		if users := r.imageUsers(ref); len(users) > 0 {
 			return nil, fmt.Errorf("image %s is in use by container %s", ref, users[0])
 		}
@@ -339,7 +380,11 @@ func (r *Runtime) Commit(ctx context.Context, ref string, image string, cfg engi
 		}
 		defer r.monitor(info.ID, "cont")
 	}
-	return r.storeImage(target, &imageJSON{OS: info.OS, Arch: info.Arch, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
+	var parentTarget *engine.TargetDescriptor
+	if pImg, err := r.loadImage(parent); err == nil && pImg.Target != nil {
+		parentTarget = pImg.Target.Clone()
+	}
+	return r.storeImage(target, &imageJSON{OS: info.OS, Arch: info.Arch, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg, Target: parentTarget}, func(tmp string) error {
 		if r.QEMUErr != nil {
 			return r.QEMUErr
 		}

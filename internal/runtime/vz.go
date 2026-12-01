@@ -530,7 +530,11 @@ func (r *Runtime) vzCommit(ctx context.Context, info *Info, target, parent image
 		defer vzSetPaused(dir, info, false)
 	}
 	parentDir := parent.Dir(r.Home)
-	return r.storeImage(target, &imageJSON{OS: info.OS, Arch: info.Arch, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg}, func(tmp string) error {
+	var parentTarget *engine.TargetDescriptor
+	if pImg, err := r.loadImage(parent); err == nil && pImg.Target != nil {
+		parentTarget = pImg.Target.Clone()
+	}
+	return r.storeImage(target, &imageJSON{OS: info.OS, Arch: info.Arch, RootUUID: info.RootUUID, Parent: parent.String(), Config: cfg, Target: parentTarget}, func(tmp string) error {
 		cowPath := filepath.Join(dir, "disk.cow")
 		if info.DiskMode == DiskModeEphemeral && isRustVMMBackend(info.Backend) {
 			basePath := info.DiskBase

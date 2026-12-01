@@ -360,7 +360,7 @@ func (r *Runtime) TagImage(ctx context.Context, source, target string) (*engine.
 		return j.image(), nil
 	}
 	srcDir := src.Dir(r.Home)
-	img, err := r.storeImage(dst, &imageJSON{OS: j.OS, Arch: j.Arch, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config}, func(tmp string) error {
+	img, err := r.storeImage(dst, &imageJSON{OS: j.OS, Arch: j.Arch, RootUUID: j.RootUUID, Parent: j.Parent, Config: j.Config, Target: j.Target.Clone()}, func(tmp string) error {
 		for _, f := range []string{"disk.img", "kernel", "initrd.cpio"} {
 			if err := cloneFile(filepath.Join(srcDir, f), filepath.Join(tmp, f)); err != nil {
 				return err

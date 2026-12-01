@@ -61,6 +61,7 @@ func ctrInspect(ctx context.Context, args []string) int {
 			code = ctrFail(fmt.Errorf("no such object: %s", ref))
 			continue
 		}
+		img.Target = img.EffectiveTarget().FilterForArch()
 		out = append(out, img)
 	}
 	if *format != "" {

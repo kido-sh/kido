@@ -257,13 +257,14 @@ func ociConfig(j *imageJSON) ([]byte, error) {
 		return nil, errors.New("darwin/amd64 images are not supported")
 	}
 	return json.Marshal(struct {
-		Created  time.Time          `json:"created"`
-		RootUUID string             `json:"rootUUID"`
-		OS       string             `json:"os,omitempty"`
-		Arch     string             `json:"arch,omitempty"`
-		Parent   string             `json:"parent,omitempty"`
-		Config   engine.ImageConfig `json:"config"`
-	}{j.Created.UTC(), j.RootUUID, osName, archName, j.Parent, j.Config})
+		Created  time.Time                `json:"created"`
+		RootUUID string                   `json:"rootUUID"`
+		OS       string                   `json:"os,omitempty"`
+		Arch     string                   `json:"arch,omitempty"`
+		Parent   string                   `json:"parent,omitempty"`
+		Config   engine.ImageConfig       `json:"config"`
+		Target   *engine.TargetDescriptor `json:"target,omitempty"`
+	}{j.Created.UTC(), j.RootUUID, osName, archName, j.Parent, j.Config, j.Target})
 }
 
 // ociOpen reads image.json and opens the image's files under the image lock, so a concurrent
@@ -456,7 +457,7 @@ func (r *Runtime) LoadImages(ctx context.Context, rd io.Reader) ([]string, error
 	var refs []string
 	for i, l := range loads {
 		dir := ociImageDir(work, i)
-		img, err := r.storeImage(l.ref, &imageJSON{OS: l.cfg.OS, Arch: l.cfg.Arch, RootUUID: l.cfg.RootUUID, Parent: l.cfg.Parent, Config: l.cfg.Config}, func(tmp string) error {
+		img, err := r.storeImage(l.ref, &imageJSON{OS: l.cfg.OS, Arch: l.cfg.Arch, RootUUID: l.cfg.RootUUID, Parent: l.cfg.Parent, Config: l.cfg.Config, Target: l.cfg.Target.Clone()}, func(tmp string) error {
 			for _, p := range ociParts {
 				if err := os.Rename(filepath.Join(dir, p.file), filepath.Join(tmp, p.file)); err != nil {
 					return err
@@ -796,6 +797,9 @@ func ociParseConfig(b []byte) (*imageJSON, error) {
 		if _, err := imageref.Parse(c.Parent); err != nil {
 			return nil, fmt.Errorf("image config: parent: %w", err)
 		}
+	}
+	if err := engine.ValidateTargetDescriptor(c.Target); err != nil {
+		return nil, fmt.Errorf("image config: %w", err)
 	}
 	return &c, nil
 }

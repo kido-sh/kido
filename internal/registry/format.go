@@ -96,15 +96,16 @@ func digestOf(b []byte) string {
 
 // imageConfig is an image's image.json.
 type imageConfig struct {
-	Name     string             `json:"name"`
-	Tag      string             `json:"tag"`
-	OS       string             `json:"os,omitempty"`
-	Arch     string             `json:"arch,omitempty"`
-	Created  time.Time          `json:"created"`
-	RootUUID string             `json:"rootUUID"`
-	Size     int64              `json:"size"`
-	Parent   string             `json:"parent,omitempty"`
-	Config   engine.ImageConfig `json:"config"`
+	Name     string                   `json:"name"`
+	Tag      string                   `json:"tag"`
+	OS       string                   `json:"os,omitempty"`
+	Arch     string                   `json:"arch,omitempty"`
+	Created  time.Time                `json:"created"`
+	RootUUID string                   `json:"rootUUID"`
+	Size     int64                    `json:"size"`
+	Parent   string                   `json:"parent,omitempty"`
+	Config   engine.ImageConfig       `json:"config"`
+	Target   *engine.TargetDescriptor `json:"target,omitempty"`
 }
 
 // parseImageConfig type-checks image.json. The root UUID ends up on the guest kernel command line,
@@ -144,6 +145,9 @@ func parseImageConfig(b []byte) (*imageConfig, error) {
 			return nil, fmt.Errorf("image.json: parent: %w", err)
 		}
 	}
+	if err := engine.ValidateTargetDescriptor(c.Target); err != nil {
+		return nil, fmt.Errorf("image.json: %w", err)
+	}
 	return &c, nil
 }
 
@@ -160,13 +164,14 @@ func registryConfig(c *imageConfig) ([]byte, error) {
 		archName = ""
 	}
 	return json.Marshal(struct {
-		Created  time.Time          `json:"created"`
-		RootUUID string             `json:"rootUUID"`
-		OS       string             `json:"os,omitempty"`
-		Arch     string             `json:"arch,omitempty"`
-		Parent   string             `json:"parent,omitempty"`
-		Config   engine.ImageConfig `json:"config"`
-	}{c.Created.UTC(), c.RootUUID, osName, archName, c.Parent, c.Config})
+		Created  time.Time                `json:"created"`
+		RootUUID string                   `json:"rootUUID"`
+		OS       string                   `json:"os,omitempty"`
+		Arch     string                   `json:"arch,omitempty"`
+		Parent   string                   `json:"parent,omitempty"`
+		Config   engine.ImageConfig       `json:"config"`
+		Target   *engine.TargetDescriptor `json:"target,omitempty"`
+	}{c.Created.UTC(), c.RootUUID, osName, archName, c.Parent, c.Config, c.Target})
 }
 
 // localImageConfig is image.json for the local copy: the validated fields encoded again, with the

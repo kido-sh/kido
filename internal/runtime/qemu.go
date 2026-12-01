@@ -70,6 +70,11 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err := checkGuestPlatform(r.Backend, img.OS, img.Arch); err != nil {
 		return nil, fmt.Errorf("image %s: %w", opts.Image, err)
 	}
+	if img.Target != nil {
+		if err := engine.MatchHostTarget(ProbeHostTarget(), img.Target); err != nil {
+			return nil, fmt.Errorf("image %s: %w", opts.Image, err)
+		}
+	}
 	if opts.Name != "" && !ValidName(opts.Name) {
 		return nil, fmt.Errorf("invalid container name %q: must match %s", opts.Name, nameRE)
 	}

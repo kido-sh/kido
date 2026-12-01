@@ -54,7 +54,11 @@ func ctrImageID(i *engine.Image) string {
 type ctrImageRow struct {
 	Repository   string
 	Tag          string
+	Target       string
 	OS           string
+	Arch         string
+	ISA          string
+	Platform     string
 	ID           string `header:"IMAGE ID"`
 	Digest       string
 	CreatedSince string `header:"CREATED"`
@@ -115,7 +119,7 @@ func ctrImages(ctx context.Context, args []string) int {
 		return 0
 	}
 	if *format == "" {
-		*format = "table {{.Repository}}\t{{.Tag}}\t{{.OS}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}"
+		*format = "table {{.Repository}}\t{{.Tag}}\t{{.Target}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}"
 	}
 	f, err := ctrNewFormatter(os.Stdout, *format, ctrHeader(ctrImageRow{}))
 	if err != nil {
@@ -127,14 +131,21 @@ func ctrImages(ctx context.Context, args []string) int {
 		if !*noTrunc {
 			id = id[:12]
 		}
-		osName := runtime.Sanitize(i.OS)
-		if osName == "" {
-			osName = runtime.GuestOSDarwin
-		}
+		td := i.EffectiveTarget()
 		row := ctrImageRow{
-			Repository: i.Name, Tag: i.Tag, OS: osName, ID: id, Digest: "<none>",
-			CreatedSince: ctrAgo(i.Created) + " ago", CreatedAt: i.Created.Local().Format("2006-01-02 15:04:05 -0700 MST"),
-			Size: ctrSize(i.Size), Parent: i.Parent,
+			Repository:   i.Name,
+			Tag:          i.Tag,
+			Target:       runtime.Sanitize(td.TargetString()),
+			OS:           runtime.Sanitize(td.OS()),
+			Arch:         runtime.Sanitize(td.Arch()),
+			ISA:          runtime.Sanitize(td.ISA()),
+			Platform:     runtime.Sanitize(td.Platform()),
+			ID:           id,
+			Digest:       "<none>",
+			CreatedSince: ctrAgo(i.Created) + " ago",
+			CreatedAt:    i.Created.Local().Format("2006-01-02 15:04:05 -0700 MST"),
+			Size:         ctrSize(i.Size),
+			Parent:       i.Parent,
 		}
 		if strings.Contains(*format, ".Containers") {
 			users, _ := rt.ImageUsers(i.Name + ":" + i.Tag)

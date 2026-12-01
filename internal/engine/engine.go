@@ -109,12 +109,13 @@ type Container struct {
 }
 
 type ImageConfig struct {
-	Entrypoint []string          `json:"entrypoint,omitempty"`
-	Cmd        []string          `json:"cmd,omitempty"`
-	Env        []string          `json:"env,omitempty"`
-	WorkingDir string            `json:"workingDir,omitempty"`
-	User       string            `json:"user,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
+	Entrypoint   []string          `json:"entrypoint,omitempty"`
+	Cmd          []string          `json:"cmd,omitempty"`
+	Env          []string          `json:"env,omitempty"`
+	WorkingDir   string            `json:"workingDir,omitempty"`
+	User         string            `json:"user,omitempty"`
+	ExposedPorts []string          `json:"exposedPorts,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
 }
 
 type Image struct {
@@ -127,6 +128,7 @@ type Image struct {
 	RootUUID string
 	Parent   string
 	Config   ImageConfig
+	Target   *TargetDescriptor `json:"target,omitempty"`
 }
 
 type Engine interface {

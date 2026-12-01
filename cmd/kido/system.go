@@ -7,6 +7,7 @@ import (
 	goruntime "runtime"
 	"runtime/debug"
 
+	"github.com/kido-sh/kido/internal/engine"
 	"github.com/kido-sh/kido/internal/runtime"
 )
 
@@ -123,6 +124,8 @@ type ctrInfoData struct {
 	OperatingSystem   string
 	KernelVersion     string
 	Architecture      string
+	Target            string
+	HostCapabilities  *engine.TargetDescriptor `json:"hostCapabilities,omitempty"`
 	NCPU              int
 	MemTotal          int64
 }
@@ -153,12 +156,15 @@ func ctrInfo(ctx context.Context, args []string) int {
 		return ctrFail(err)
 	}
 	host := ctrReadHostInfo()
+	hostCaps := runtime.ProbeHostTarget()
 	d := ctrInfoData{
 		Version: version, Backend: rt.Backend, BackendPath: ctrBackendPath(rt), RootDir: rt.Home,
 		Containers: u.Containers, ContainersRunning: u.Running, ContainersStopped: u.Containers - u.Running,
 		Images: u.Images, ImagesSize: u.ImageBytes, ContainersSize: u.ContainerBytes, FreeSpace: u.FreeBytes,
 		OperatingSystem: host.OperatingSystem,
-		KernelVersion:   host.KernelVersion, Architecture: goruntime.GOARCH, NCPU: goruntime.NumCPU(),
+		KernelVersion:   host.KernelVersion, Architecture: goruntime.GOARCH,
+		Target: hostCaps.TargetString(), HostCapabilities: hostCaps,
+		NCPU:     goruntime.NumCPU(),
 		MemTotal: host.MemTotal,
 	}
 	d.BackendVersion, _ = rt.BackendVersion(ctx)
@@ -185,8 +191,8 @@ func ctrInfo(ctx context.Context, args []string) int {
 	fmt.Printf(" Disk Use: %s (images %s, containers %s; clones counted in full)\n",
 		ctrSize(d.ImagesSize+d.ContainersSize), ctrSize(d.ImagesSize), ctrSize(d.ContainersSize))
 	fmt.Printf(" Free Space: %s\n", ctrSize(d.FreeSpace))
-	fmt.Printf(" Operating System: %s\n Kernel Version: %s\n Architecture: %s\n CPUs: %d\n Total Memory: %.4gGiB\n",
-		d.OperatingSystem, d.KernelVersion, d.Architecture, d.NCPU, float64(d.MemTotal)/(1<<30))
+	fmt.Printf(" Operating System: %s\n Kernel Version: %s\n Architecture: %s\n Target: %s\n CPUs: %d\n Total Memory: %.4gGiB\n",
+		d.OperatingSystem, d.KernelVersion, d.Architecture, d.Target, d.NCPU, float64(d.MemTotal)/(1<<30))
 	return 0
 }
 

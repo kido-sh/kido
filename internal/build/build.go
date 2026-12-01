@@ -479,12 +479,13 @@ func (b *builder) finishIntermediateStage(ctx context.Context, st *stage) error 
 
 func cloneImageConfig(cfg engine.ImageConfig) engine.ImageConfig {
 	out := engine.ImageConfig{
-		Entrypoint: slices.Clone(cfg.Entrypoint),
-		Cmd:        slices.Clone(cfg.Cmd),
-		Env:        slices.Clone(cfg.Env),
-		WorkingDir: cfg.WorkingDir,
-		User:       cfg.User,
-		Labels:     map[string]string{},
+		Entrypoint:   slices.Clone(cfg.Entrypoint),
+		Cmd:          slices.Clone(cfg.Cmd),
+		Env:          slices.Clone(cfg.Env),
+		WorkingDir:   cfg.WorkingDir,
+		User:         cfg.User,
+		ExposedPorts: slices.Clone(cfg.ExposedPorts),
+		Labels:       map[string]string{},
 	}
 	for k, v := range cfg.Labels {
 		out.Labels[k] = v
