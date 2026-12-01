@@ -204,7 +204,7 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 // ============================================================================
-// Pure-Rust SHA-256 (FIPS 180-4) with ARMv8 SHA2 acceleration
+// Pure-Rust SHA-256 (FIPS 180-4) with ARMv8 SHA2 / x86_64 SHA-NI / AVX2 / SSSE3
 // ============================================================================
 
 const SHA256_K: [u32; 64] = [
@@ -254,14 +254,14 @@ impl Sha256 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 64 {
-                Self::compress(&mut self.state, &self.buf);
+                Self::compress_blocks(&mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.state, block);
-            data = &data[64..];
+        let full_len = data.len() & !63;
+        if full_len > 0 {
+            Self::compress_blocks(&mut self.state, &data[..full_len]);
+            data = &data[full_len..];
         }
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
@@ -275,12 +275,12 @@ impl Sha256 {
         self.buf_len += 1;
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
-            Self::compress(&mut self.state, &self.buf);
+            Self::compress_blocks(&mut self.state, &self.buf);
             self.buf_len = 0;
         }
         self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
-        Self::compress(&mut self.state, &self.buf);
+        Self::compress_blocks(&mut self.state, &self.buf);
 
         let mut out = [0u8; 32];
         for (i, &w) in self.state.iter().enumerate() {
@@ -295,88 +295,503 @@ impl Sha256 {
         h.finalize()
     }
 
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    /// Returns a human-readable identifier for the active runtime SHA-256 backend.
+    #[allow(dead_code)]
+    pub fn active_backend_name() -> &'static str {
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("sha2") {
-                unsafe { Self::compress_arm64_sha2(state, block) };
+                return "aarch64-sha2";
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("ssse3")
+            {
+                return "x86_64-sha-ni";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return "x86_64-avx2";
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                return "x86_64-ssse3";
+            }
+        }
+        "scalar"
+    }
+
+    fn compress_blocks(state: &mut [u32; 8], blocks: &[u8]) {
+        debug_assert_eq!(blocks.len() % 64, 0);
+        if blocks.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha2") {
+                unsafe { Self::compress_blocks_arm64_sha2(state, blocks) };
                 return;
             }
         }
-        Self::compress_scalar(state, block);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("ssse3")
+            {
+                unsafe { Self::compress_blocks_x86_sha_ni(state, blocks) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe { Self::compress_blocks_x86_avx2(state, blocks) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                unsafe { Self::compress_blocks_x86_ssse3(state, blocks) };
+                return;
+            }
+        }
+        for chunk in blocks.chunks_exact(64) {
+            let block: &[u8; 64] = chunk.try_into().unwrap();
+            Self::compress_scalar(state, block);
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "sha2")]
-    unsafe fn compress_arm64_sha2(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe fn compress_blocks_arm64_sha2(state: &mut [u32; 8], blocks: &[u8]) {
         use std::arch::aarch64::{
             vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
             vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
         };
 
-        let abcd0 = vld1q_u32(state.as_ptr());
-        let efgh0 = vld1q_u32(state.as_ptr().add(4));
-        let mut abcd = abcd0;
-        let mut efgh = efgh0;
+        let mut abcd = vld1q_u32(state.as_ptr());
+        let mut efgh = vld1q_u32(state.as_ptr().add(4));
 
-        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
-        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
-        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
-        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+        for chunk in blocks.chunks_exact(64) {
+            let abcd0 = abcd;
+            let efgh0 = efgh;
 
-        macro_rules! sha2_round4 {
-            ($k_off:expr, $msg:expr) => {{
-                let k = vld1q_u32(SHA256_K.as_ptr().add($k_off));
-                let t = vaddq_u32($msg, k);
-                let prev = abcd;
-                abcd = vsha256hq_u32(abcd, efgh, t);
-                efgh = vsha256h2q_u32(efgh, prev, t);
-            }};
+            let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(chunk.as_ptr())));
+            let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(chunk.as_ptr().add(16))));
+            let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(chunk.as_ptr().add(32))));
+            let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(chunk.as_ptr().add(48))));
+
+            macro_rules! sha2_round4 {
+                ($k_off:expr, $msg:expr) => {{
+                    let k = vld1q_u32(SHA256_K.as_ptr().add($k_off));
+                    let t = vaddq_u32($msg, k);
+                    let prev = abcd;
+                    abcd = vsha256hq_u32(abcd, efgh, t);
+                    efgh = vsha256h2q_u32(efgh, prev, t);
+                }};
+            }
+
+            macro_rules! sha2_sched {
+                ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+                    $a = vsha256su0q_u32($a, $b);
+                    $a = vsha256su1q_u32($a, $c, $d);
+                }};
+            }
+
+            sha2_round4!(0, m0);
+            sha2_sched!(m0, m1, m2, m3);
+            sha2_round4!(4, m1);
+            sha2_sched!(m1, m2, m3, m0);
+            sha2_round4!(8, m2);
+            sha2_sched!(m2, m3, m0, m1);
+            sha2_round4!(12, m3);
+            sha2_sched!(m3, m0, m1, m2);
+
+            sha2_round4!(16, m0);
+            sha2_sched!(m0, m1, m2, m3);
+            sha2_round4!(20, m1);
+            sha2_sched!(m1, m2, m3, m0);
+            sha2_round4!(24, m2);
+            sha2_sched!(m2, m3, m0, m1);
+            sha2_round4!(28, m3);
+            sha2_sched!(m3, m0, m1, m2);
+
+            sha2_round4!(32, m0);
+            sha2_sched!(m0, m1, m2, m3);
+            sha2_round4!(36, m1);
+            sha2_sched!(m1, m2, m3, m0);
+            sha2_round4!(40, m2);
+            sha2_sched!(m2, m3, m0, m1);
+            sha2_round4!(44, m3);
+            sha2_sched!(m3, m0, m1, m2);
+
+            sha2_round4!(48, m0);
+            sha2_round4!(52, m1);
+            sha2_round4!(56, m2);
+            sha2_round4!(60, m3);
+
+            abcd = vaddq_u32(abcd, abcd0);
+            efgh = vaddq_u32(efgh, efgh0);
         }
 
-        macro_rules! sha2_sched {
-            ($a:expr, $b:expr, $c:expr, $d:expr) => {{
-                $a = vsha256su0q_u32($a, $b);
-                $a = vsha256su1q_u32($a, $c, $d);
-            }};
-        }
-
-        sha2_round4!(0, m0);
-        sha2_sched!(m0, m1, m2, m3);
-        sha2_round4!(4, m1);
-        sha2_sched!(m1, m2, m3, m0);
-        sha2_round4!(8, m2);
-        sha2_sched!(m2, m3, m0, m1);
-        sha2_round4!(12, m3);
-        sha2_sched!(m3, m0, m1, m2);
-
-        sha2_round4!(16, m0);
-        sha2_sched!(m0, m1, m2, m3);
-        sha2_round4!(20, m1);
-        sha2_sched!(m1, m2, m3, m0);
-        sha2_round4!(24, m2);
-        sha2_sched!(m2, m3, m0, m1);
-        sha2_round4!(28, m3);
-        sha2_sched!(m3, m0, m1, m2);
-
-        sha2_round4!(32, m0);
-        sha2_sched!(m0, m1, m2, m3);
-        sha2_round4!(36, m1);
-        sha2_sched!(m1, m2, m3, m0);
-        sha2_round4!(40, m2);
-        sha2_sched!(m2, m3, m0, m1);
-        sha2_round4!(44, m3);
-        sha2_sched!(m3, m0, m1, m2);
-
-        sha2_round4!(48, m0);
-        sha2_round4!(52, m1);
-        sha2_round4!(56, m2);
-        sha2_round4!(60, m3);
-
-        abcd = vaddq_u32(abcd, abcd0);
-        efgh = vaddq_u32(efgh, efgh0);
         vst1q_u32(state.as_mut_ptr(), abcd);
         vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sha,sse4.1,ssse3")]
+    unsafe fn compress_blocks_x86_sha_ni(state: &mut [u32; 8], blocks: &[u8]) {
+        use std::arch::x86_64::{
+            __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_set_epi64x,
+            _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
+            _mm_shuffle_epi8, _mm_storeu_si128, _mm_unpackhi_epi64, _mm_unpacklo_epi64,
+        };
+
+        let bswap = _mm_set_epi64x(
+            0x0c0d_0e0f_0809_0a0bu64 as i64,
+            0x0405_0607_0001_0203u64 as i64,
+        );
+
+        let abcd = _mm_loadu_si128(state.as_ptr().cast::<__m128i>());
+        let efgh = _mm_loadu_si128(state.as_ptr().add(4).cast::<__m128i>());
+        let abef = _mm_unpacklo_epi64(abcd, efgh);
+        let cdgh = _mm_unpackhi_epi64(abcd, efgh);
+        // SHA256RNDS2 layout (MSB..LSB): state0 = [A, B, E, F], state1 = [C, D, G, H].
+        let mut state0 = _mm_shuffle_epi32(abef, 0x1b);
+        let mut state1 = _mm_shuffle_epi32(cdgh, 0x1b);
+
+        for chunk in blocks.chunks_exact(64) {
+            let abef_save = state0;
+            let cdgh_save = state1;
+
+            let mut m0 =
+                _mm_shuffle_epi8(_mm_loadu_si128(chunk.as_ptr().cast::<__m128i>()), bswap);
+            let mut m1 = _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(16).cast::<__m128i>()),
+                bswap,
+            );
+            let mut m2 = _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(32).cast::<__m128i>()),
+                bswap,
+            );
+            let mut m3 = _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(48).cast::<__m128i>()),
+                bswap,
+            );
+
+            macro_rules! shani_rnd4 {
+                ($k_off:expr, $w:expr) => {{
+                    let k = _mm_loadu_si128(SHA256_K.as_ptr().add($k_off).cast::<__m128i>());
+                    let mut msg = _mm_add_epi32($w, k);
+                    state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+                    msg = _mm_shuffle_epi32(msg, 0x0e);
+                    state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+                }};
+            }
+
+            macro_rules! shani_sched {
+                ($w0:expr, $w1:expr, $w2:expr, $w3:expr) => {{
+                    $w0 = _mm_sha256msg1_epu32($w0, $w1);
+                    let t = _mm_alignr_epi8($w3, $w2, 4);
+                    $w0 = _mm_add_epi32($w0, t);
+                    $w0 = _mm_sha256msg2_epu32($w0, $w3);
+                }};
+            }
+
+            shani_rnd4!(0, m0);
+            shani_sched!(m0, m1, m2, m3);
+            shani_rnd4!(4, m1);
+            shani_sched!(m1, m2, m3, m0);
+            shani_rnd4!(8, m2);
+            shani_sched!(m2, m3, m0, m1);
+            shani_rnd4!(12, m3);
+            shani_sched!(m3, m0, m1, m2);
+
+            shani_rnd4!(16, m0);
+            shani_sched!(m0, m1, m2, m3);
+            shani_rnd4!(20, m1);
+            shani_sched!(m1, m2, m3, m0);
+            shani_rnd4!(24, m2);
+            shani_sched!(m2, m3, m0, m1);
+            shani_rnd4!(28, m3);
+            shani_sched!(m3, m0, m1, m2);
+
+            shani_rnd4!(32, m0);
+            shani_sched!(m0, m1, m2, m3);
+            shani_rnd4!(36, m1);
+            shani_sched!(m1, m2, m3, m0);
+            shani_rnd4!(40, m2);
+            shani_sched!(m2, m3, m0, m1);
+            shani_rnd4!(44, m3);
+            shani_sched!(m3, m0, m1, m2);
+
+            shani_rnd4!(48, m0);
+            shani_rnd4!(52, m1);
+            shani_rnd4!(56, m2);
+            shani_rnd4!(60, m3);
+
+            state0 = _mm_add_epi32(state0, abef_save);
+            state1 = _mm_add_epi32(state1, cdgh_save);
+        }
+
+        let s0_rev = _mm_shuffle_epi32(state0, 0x1b);
+        let s1_rev = _mm_shuffle_epi32(state1, 0x1b);
+        let out_abcd = _mm_unpacklo_epi64(s0_rev, s1_rev);
+        let out_efgh = _mm_unpackhi_epi64(s0_rev, s1_rev);
+        _mm_storeu_si128(state.as_mut_ptr().cast::<__m128i>(), out_abcd);
+        _mm_storeu_si128(state.as_mut_ptr().add(4).cast::<__m128i>(), out_efgh);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn compress_rounds_preadded(state: &mut [u32; 8], wk: &[u32; 64]) {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        macro_rules! rnd {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $i:expr) => {{
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk[$i]);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                let t2 = s0.wrapping_add(maj);
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(t2);
+            }};
+        }
+        let mut r = 0usize;
+        while r < 64 {
+            rnd!(a, b, c, d, e, f, g, h, r);
+            rnd!(h, a, b, c, d, e, f, g, r + 1);
+            rnd!(g, h, a, b, c, d, e, f, r + 2);
+            rnd!(f, g, h, a, b, c, d, e, r + 3);
+            rnd!(e, f, g, h, a, b, c, d, r + 4);
+            rnd!(d, e, f, g, h, a, b, c, r + 5);
+            rnd!(c, d, e, f, g, h, a, b, r + 6);
+            rnd!(b, c, d, e, f, g, h, a, r + 7);
+            r += 8;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn compress_blocks_x86_ssse3(state: &mut [u32; 8], blocks: &[u8]) {
+        use std::arch::x86_64::{
+            __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_set_epi64x,
+            _mm_shuffle_epi8, _mm_slli_epi32, _mm_slli_si128, _mm_srli_epi32, _mm_srli_si128,
+            _mm_storeu_si128, _mm_xor_si128,
+        };
+
+        let bswap = _mm_set_epi64x(
+            0x0c0d_0e0f_0809_0a0bu64 as i64,
+            0x0405_0607_0001_0203u64 as i64,
+        );
+        let mut wk = [0u32; 64];
+
+        for chunk in blocks.chunks_exact(64) {
+            let mut w0 =
+                _mm_shuffle_epi8(_mm_loadu_si128(chunk.as_ptr().cast::<__m128i>()), bswap);
+            let mut w1 = _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(16).cast::<__m128i>()),
+                bswap,
+            );
+            let mut w2 = _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(32).cast::<__m128i>()),
+                bswap,
+            );
+            let mut w3 = _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(48).cast::<__m128i>()),
+                bswap,
+            );
+
+            macro_rules! store_wk {
+                ($idx:expr, $w:expr) => {{
+                    let k = _mm_loadu_si128(SHA256_K.as_ptr().add($idx).cast::<__m128i>());
+                    _mm_storeu_si128(wk.as_mut_ptr().add($idx).cast::<__m128i>(), _mm_add_epi32($w, k));
+                }};
+            }
+
+            macro_rules! sched4 {
+                ($a:expr, $b:expr, $c:expr, $d:expr, $idx:expr) => {{
+                    let x15 = _mm_alignr_epi8($b, $a, 4);
+                    let r7 = _mm_xor_si128(_mm_srli_epi32(x15, 7), _mm_slli_epi32(x15, 25));
+                    let r18 = _mm_xor_si128(_mm_srli_epi32(x15, 18), _mm_slli_epi32(x15, 14));
+                    let s0 = _mm_xor_si128(_mm_xor_si128(r7, r18), _mm_srli_epi32(x15, 3));
+                    let x7 = _mm_alignr_epi8($d, $c, 4);
+                    let base = _mm_add_epi32(_mm_add_epi32($a, s0), x7);
+
+                    let d_hi = _mm_srli_si128($d, 8);
+                    let l17 = _mm_xor_si128(_mm_srli_epi32(d_hi, 17), _mm_slli_epi32(d_hi, 15));
+                    let l19 = _mm_xor_si128(_mm_srli_epi32(d_hi, 19), _mm_slli_epi32(d_hi, 13));
+                    let s1_lo = _mm_xor_si128(_mm_xor_si128(l17, l19), _mm_srli_epi32(d_hi, 10));
+                    let lo_done = _mm_add_epi32(base, s1_lo);
+
+                    let hi_in = _mm_slli_si128(lo_done, 8);
+                    let h17 = _mm_xor_si128(_mm_srli_epi32(hi_in, 17), _mm_slli_epi32(hi_in, 15));
+                    let h19 = _mm_xor_si128(_mm_srli_epi32(hi_in, 19), _mm_slli_epi32(hi_in, 13));
+                    let s1_hi = _mm_xor_si128(_mm_xor_si128(h17, h19), _mm_srli_epi32(hi_in, 10));
+                    $a = _mm_add_epi32(lo_done, s1_hi);
+                    store_wk!($idx, $a);
+                }};
+            }
+
+            store_wk!(0, w0);
+            store_wk!(4, w1);
+            store_wk!(8, w2);
+            store_wk!(12, w3);
+
+            sched4!(w0, w1, w2, w3, 16);
+            sched4!(w1, w2, w3, w0, 20);
+            sched4!(w2, w3, w0, w1, 24);
+            sched4!(w3, w0, w1, w2, 28);
+
+            sched4!(w0, w1, w2, w3, 32);
+            sched4!(w1, w2, w3, w0, 36);
+            sched4!(w2, w3, w0, w1, 40);
+            sched4!(w3, w0, w1, w2, 44);
+
+            sched4!(w0, w1, w2, w3, 48);
+            sched4!(w1, w2, w3, w0, 52);
+            sched4!(w2, w3, w0, w1, 56);
+            sched4!(w3, w0, w1, w2, 60);
+
+            Self::compress_rounds_preadded(state, &wk);
+        }
+
+        for word in &mut wk {
+            std::ptr::write_volatile(word, 0);
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn compress_blocks_x86_avx2(state: &mut [u32; 8], blocks: &[u8]) {
+        use std::arch::x86_64::{
+            __m128i, _mm256_add_epi32, _mm256_alignr_epi8, _mm256_broadcastsi128_si256,
+            _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_extracti128_si256,
+            _mm256_inserti128_si256, _mm256_set_epi64x, _mm256_shuffle_epi8, _mm256_slli_epi32,
+            _mm256_slli_si256, _mm256_srli_epi32, _mm256_srli_si256, _mm256_xor_si256,
+            _mm_loadu_si128, _mm_storeu_si128,
+        };
+
+        let bswap256 = _mm256_set_epi64x(
+            0x0c0d_0e0f_0809_0a0bu64 as i64,
+            0x0405_0607_0001_0203u64 as i64,
+            0x0c0d_0e0f_0809_0a0bu64 as i64,
+            0x0405_0607_0001_0203u64 as i64,
+        );
+        let mut wk0 = [0u32; 64];
+        let mut wk1 = [0u32; 64];
+
+        let mut pairs = blocks.chunks_exact(128);
+        for pair in pairs.by_ref() {
+            let b0 = pair.as_ptr();
+            let b1 = pair.as_ptr().add(64);
+            macro_rules! load_pair {
+                ($off:expr) => {{
+                    let lo = _mm_loadu_si128(b0.add($off).cast::<__m128i>());
+                    let hi = _mm_loadu_si128(b1.add($off).cast::<__m128i>());
+                    _mm256_shuffle_epi8(
+                        _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1),
+                        bswap256,
+                    )
+                }};
+            }
+
+            let mut w0 = load_pair!(0);
+            let mut w1 = load_pair!(16);
+            let mut w2 = load_pair!(32);
+            let mut w3 = load_pair!(48);
+
+            macro_rules! store_wk_pair {
+                ($idx:expr, $w:expr) => {{
+                    let k = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        SHA256_K.as_ptr().add($idx).cast::<__m128i>(),
+                    ));
+                    let sum = _mm256_add_epi32($w, k);
+                    _mm_storeu_si128(
+                        wk0.as_mut_ptr().add($idx).cast::<__m128i>(),
+                        _mm256_castsi256_si128(sum),
+                    );
+                    _mm_storeu_si128(
+                        wk1.as_mut_ptr().add($idx).cast::<__m128i>(),
+                        _mm256_extracti128_si256(sum, 1),
+                    );
+                }};
+            }
+
+            macro_rules! sched4_pair {
+                ($a:expr, $b:expr, $c:expr, $d:expr, $idx:expr) => {{
+                    let x15 = _mm256_alignr_epi8($b, $a, 4);
+                    let r7 = _mm256_xor_si256(_mm256_srli_epi32(x15, 7), _mm256_slli_epi32(x15, 25));
+                    let r18 =
+                        _mm256_xor_si256(_mm256_srli_epi32(x15, 18), _mm256_slli_epi32(x15, 14));
+                    let s0 = _mm256_xor_si256(_mm256_xor_si256(r7, r18), _mm256_srli_epi32(x15, 3));
+                    let x7 = _mm256_alignr_epi8($d, $c, 4);
+                    let base = _mm256_add_epi32(_mm256_add_epi32($a, s0), x7);
+
+                    let d_hi = _mm256_srli_si256($d, 8);
+                    let l17 =
+                        _mm256_xor_si256(_mm256_srli_epi32(d_hi, 17), _mm256_slli_epi32(d_hi, 15));
+                    let l19 =
+                        _mm256_xor_si256(_mm256_srli_epi32(d_hi, 19), _mm256_slli_epi32(d_hi, 13));
+                    let s1_lo =
+                        _mm256_xor_si256(_mm256_xor_si256(l17, l19), _mm256_srli_epi32(d_hi, 10));
+                    let lo_done = _mm256_add_epi32(base, s1_lo);
+
+                    let hi_in = _mm256_slli_si256(lo_done, 8);
+                    let h17 =
+                        _mm256_xor_si256(_mm256_srli_epi32(hi_in, 17), _mm256_slli_epi32(hi_in, 15));
+                    let h19 =
+                        _mm256_xor_si256(_mm256_srli_epi32(hi_in, 19), _mm256_slli_epi32(hi_in, 13));
+                    let s1_hi =
+                        _mm256_xor_si256(_mm256_xor_si256(h17, h19), _mm256_srli_epi32(hi_in, 10));
+                    $a = _mm256_add_epi32(lo_done, s1_hi);
+                    store_wk_pair!($idx, $a);
+                }};
+            }
+
+            store_wk_pair!(0, w0);
+            store_wk_pair!(4, w1);
+            store_wk_pair!(8, w2);
+            store_wk_pair!(12, w3);
+
+            sched4_pair!(w0, w1, w2, w3, 16);
+            sched4_pair!(w1, w2, w3, w0, 20);
+            sched4_pair!(w2, w3, w0, w1, 24);
+            sched4_pair!(w3, w0, w1, w2, 28);
+
+            sched4_pair!(w0, w1, w2, w3, 32);
+            sched4_pair!(w1, w2, w3, w0, 36);
+            sched4_pair!(w2, w3, w0, w1, 40);
+            sched4_pair!(w3, w0, w1, w2, 44);
+
+            sched4_pair!(w0, w1, w2, w3, 48);
+            sched4_pair!(w1, w2, w3, w0, 52);
+            sched4_pair!(w2, w3, w0, w1, 56);
+            sched4_pair!(w3, w0, w1, w2, 60);
+
+            Self::compress_rounds_preadded(state, &wk0);
+            Self::compress_rounds_preadded(state, &wk1);
+        }
+
+        let rem = pairs.remainder();
+        if !rem.is_empty() {
+            Self::compress_blocks_x86_ssse3(state, rem);
+        }
+
+        for word in &mut wk0 {
+            std::ptr::write_volatile(word, 0);
+        }
+        for word in &mut wk1 {
+            std::ptr::write_volatile(word, 0);
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 
     pub fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -1142,5 +1557,208 @@ mod tests {
         assert_ne!(ct_hw, orig);
         xts_hw.decrypt_unit(0x0001_0000_0000_002a, &mut ct_hw);
         assert_eq!(ct_hw, orig);
+    }
+
+    fn sha256_scalar_reference(data: &[u8]) -> [u8; 32] {
+        let mut state: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut padded = data.to_vec();
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        padded.push(0x80);
+        while (padded.len() % 64) != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in padded.chunks_exact(64) {
+            Sha256::compress_scalar(&mut state, chunk.try_into().unwrap());
+        }
+        let mut out = [0u8; 32];
+        for (i, &w) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips180_4_and_all_hw_backends() {
+        let vectors: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ];
+        for &(msg, expected_hex) in vectors {
+            let d = Sha256::digest(msg);
+            assert_eq!(sha256_hex(&d), expected_hex);
+            assert_eq!(d, sha256_scalar_reference(msg));
+        }
+
+        // NIST 1,000,000x 'a' vector streamed in odd chunk sizes.
+        let million_a = vec![b'a'; 1_000_000];
+        let mut h = Sha256::new();
+        let mut pos = 0usize;
+        for step in [1usize, 7, 63, 64, 65, 127, 128, 129, 257, 1024, 4093] {
+            let take = step.min(million_a.len() - pos);
+            h.update(&million_a[pos..pos + take]);
+            pos += take;
+        }
+        h.update(&million_a[pos..]);
+        assert_eq!(
+            sha256_hex(&h.finalize()),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+
+        // Differential multi-block parity across all supported runtime backends.
+        let blocks: Vec<u8> = (0..64 * 17usize)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 3) ^ 0x5c) as u8)
+            .collect();
+        let init_state: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        for nblocks in [1usize, 2, 3, 4, 5, 17] {
+            let slice = &blocks[..nblocks * 64];
+            let mut scalar_st = init_state;
+            for chunk in slice.chunks_exact(64) {
+                Sha256::compress_scalar(&mut scalar_st, chunk.try_into().unwrap());
+            }
+
+            let mut dispatch_st = init_state;
+            Sha256::compress_blocks(&mut dispatch_st, slice);
+            assert_eq!(dispatch_st, scalar_st, "dispatched mismatch at {nblocks} blocks");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("ssse3") {
+                    let mut st = init_state;
+                    unsafe { Sha256::compress_blocks_x86_ssse3(&mut st, slice) };
+                    assert_eq!(st, scalar_st, "ssse3 mismatch at {nblocks} blocks");
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut st = init_state;
+                    unsafe { Sha256::compress_blocks_x86_avx2(&mut st, slice) };
+                    assert_eq!(st, scalar_st, "avx2 mismatch at {nblocks} blocks");
+                }
+                if std::arch::is_x86_feature_detected!("sha")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                {
+                    let mut st = init_state;
+                    unsafe { Sha256::compress_blocks_x86_sha_ni(&mut st, slice) };
+                    assert_eq!(st, scalar_st, "sha-ni mismatch at {nblocks} blocks");
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("sha2") {
+                    let mut st = init_state;
+                    unsafe { Sha256::compress_blocks_arm64_sha2(&mut st, slice) };
+                    assert_eq!(st, scalar_st, "arm64-sha2 mismatch at {nblocks} blocks");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn sha256_throughput_256mib_benchmark() {
+        use std::time::Instant;
+        const BUF_BYTES: usize = 256 * 1024 * 1024;
+        let mut buf = vec![0u8; BUF_BYTES];
+        for (i, b) in buf.iter_mut().step_by(4096).enumerate() {
+            *b = (i as u8).wrapping_mul(37);
+        }
+        let init_state: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+
+        // Scalar baseline
+        let mut st_scalar = init_state;
+        let t0 = Instant::now();
+        for chunk in buf.chunks_exact(64) {
+            Sha256::compress_scalar(&mut st_scalar, chunk.try_into().unwrap());
+        }
+        let dt_scalar = t0.elapsed();
+        let mib = (BUF_BYTES as f64) / (1024.0 * 1024.0);
+        println!(
+            "sha256_bench backend=scalar ms={:.2} mib_per_sec={:.2}",
+            dt_scalar.as_secs_f64() * 1000.0,
+            mib / dt_scalar.as_secs_f64()
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                let mut st = init_state;
+                let t = Instant::now();
+                unsafe { Sha256::compress_blocks_x86_ssse3(&mut st, &buf) };
+                let dt = t.elapsed();
+                assert_eq!(st, st_scalar);
+                println!(
+                    "sha256_bench backend=x86_64-ssse3 ms={:.2} mib_per_sec={:.2} speedup={:.2}x",
+                    dt.as_secs_f64() * 1000.0,
+                    mib / dt.as_secs_f64(),
+                    dt_scalar.as_secs_f64() / dt.as_secs_f64()
+                );
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut st = init_state;
+                let t = Instant::now();
+                unsafe { Sha256::compress_blocks_x86_avx2(&mut st, &buf) };
+                let dt = t.elapsed();
+                assert_eq!(st, st_scalar);
+                println!(
+                    "sha256_bench backend=x86_64-avx2 ms={:.2} mib_per_sec={:.2} speedup={:.2}x",
+                    dt.as_secs_f64() * 1000.0,
+                    mib / dt.as_secs_f64(),
+                    dt_scalar.as_secs_f64() / dt.as_secs_f64()
+                );
+            }
+            if std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("ssse3")
+            {
+                let mut st = init_state;
+                let t = Instant::now();
+                unsafe { Sha256::compress_blocks_x86_sha_ni(&mut st, &buf) };
+                let dt = t.elapsed();
+                assert_eq!(st, st_scalar);
+                println!(
+                    "sha256_bench backend=x86_64-sha-ni ms={:.2} mib_per_sec={:.2} speedup={:.2}x",
+                    dt.as_secs_f64() * 1000.0,
+                    mib / dt.as_secs_f64(),
+                    dt_scalar.as_secs_f64() / dt.as_secs_f64()
+                );
+            }
+        }
+
+        // Active runtime-dispatched full Sha256::digest
+        let t_act = Instant::now();
+        let d = Sha256::digest(&buf);
+        let dt_act = t_act.elapsed();
+        println!(
+            "sha256_bench active={} ms={:.2} mib_per_sec={:.2} digest={} speedup={:.2}x",
+            Sha256::active_backend_name(),
+            dt_act.as_secs_f64() * 1000.0,
+            mib / dt_act.as_secs_f64(),
+            &sha256_hex(&d)[..16],
+            dt_scalar.as_secs_f64() / dt_act.as_secs_f64()
+        );
     }
 }
