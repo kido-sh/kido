@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -952,6 +952,8 @@ impl Drop for Bar4Aperture {
     }
 }
 
+const DEF_SHUTDOWN_ZEROIZE_SECS: u64 = 2;
+
 #[derive(Debug, Clone)]
 pub struct HotplugPolicy {
     pub max_slots: u32,
@@ -960,6 +962,14 @@ pub struct HotplugPolicy {
     pub rate_burst: f64,
     pub prewarm_pool_cap: usize,
     pub gpu_drain_timeout: Option<Duration>,
+    /// When true, isolates external GPU worker shader/temp caches into private `0700`
+    /// directories, disables prewarm reuse, and unconditionally executes bounded
+    /// GPU VRAM blit zeroization + worker reset during VM-exit `shutdown()`.
+    pub strict_isolation: bool,
+    /// Optional parent directory for private per-VM shader cache directories.
+    pub shader_cache_root: Option<PathBuf>,
+    /// Total monotonic wall-clock bound for VM-exit VRAM zeroization in `shutdown()`.
+    pub shutdown_zeroize_timeout: Duration,
 }
 
 #[allow(dead_code)]
@@ -980,6 +990,154 @@ impl Default for HotplugPolicy {
             rate_burst: DEFAULT_HOTPLUG_BURST,
             prewarm_pool_cap: DEFAULT_PREWARM_POOL_CAP,
             gpu_drain_timeout: Some(Duration::from_secs(DEF_GPU_DRAIN_SECS)),
+            strict_isolation: false,
+            shader_cache_root: None,
+            shutdown_zeroize_timeout: Duration::from_secs(DEF_SHUTDOWN_ZEROIZE_SECS),
+        }
+    }
+}
+
+/// Private per-VM/per-worker `0700` shader and temp cache directory cleaned on Drop.
+#[derive(Debug)]
+pub(crate) struct IsolatedShaderCacheDir {
+    root: PathBuf,
+    mesa_dir: PathBuf,
+    xdg_dir: PathBuf,
+    gl_dir: PathBuf,
+    tmp_dir: PathBuf,
+}
+
+impl IsolatedShaderCacheDir {
+    pub(crate) fn create(parent: Option<&Path>) -> Result<Self, String> {
+        let base_raw = match parent {
+            Some(p) => p.to_path_buf(),
+            None => std::env::temp_dir(),
+        };
+        let base = std::fs::canonicalize(&base_raw).map_err(|e| {
+            format!(
+                "resolve shader cache parent '{}': {e}",
+                base_raw.display()
+            )
+        })?;
+        let base_meta = std::fs::symlink_metadata(&base).map_err(|e| {
+            format!("stat shader cache parent '{}': {e}", base.display())
+        })?;
+        if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
+            return Err(format!(
+                "shader cache parent '{}' is not a real directory",
+                base.display()
+            ));
+        }
+
+        let pid = std::process::id();
+        let mut root: Option<PathBuf> = None;
+        for _ in 0..16 {
+            let seed = crate::boot::read_urandom_seed()?;
+            let mut hex = String::with_capacity(16);
+            for b in &seed[..8] {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            let cand = base.join(format!("kido-gpu-cache-{pid}-{hex}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+                Ok(()) => {
+                    root = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "create private shader cache dir '{}': {e}",
+                        cand.display()
+                    ));
+                }
+            }
+        }
+        let root = root.ok_or_else(|| {
+            "failed to allocate unique private GPU shader cache directory".to_string()
+        })?;
+        if let Err(e) = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(format!(
+                "chmod 0700 shader cache dir '{}': {e}",
+                root.display()
+            ));
+        }
+
+        let mesa_dir = root.join("mesa");
+        let xdg_dir = root.join("xdg");
+        let gl_dir = root.join("gl");
+        let tmp_dir = root.join("tmp");
+        for sub in [&mesa_dir, &xdg_dir, &gl_dir, &tmp_dir] {
+            if let Err(e) = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(sub)
+                .and_then(|()| {
+                    std::fs::set_permissions(sub, std::fs::Permissions::from_mode(0o700))
+                })
+            {
+                let _ = std::fs::remove_dir_all(&root);
+                return Err(format!(
+                    "create shader cache subdir '{}': {e}",
+                    sub.display()
+                ));
+            }
+        }
+
+        Ok(Self {
+            root,
+            mesa_dir,
+            xdg_dir,
+            gl_dir,
+            tmp_dir,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn env_pairs(&self) -> [(&'static str, String); 8] {
+        [
+            ("KIDO_ISOLATION", "strict".to_string()),
+            (
+                "MESA_SHADER_CACHE_DIR",
+                self.mesa_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "MESA_GLSL_CACHE_DIR",
+                self.mesa_dir.to_string_lossy().into_owned(),
+            ),
+            ("XDG_CACHE_HOME", self.xdg_dir.to_string_lossy().into_owned()),
+            (
+                "__GL_SHADER_DISK_CACHE_PATH",
+                self.gl_dir.to_string_lossy().into_owned(),
+            ),
+            ("NV_CACHE_DIR", self.gl_dir.to_string_lossy().into_owned()),
+            (
+                "CUDA_CACHE_PATH",
+                self.gl_dir.to_string_lossy().into_owned(),
+            ),
+            ("TMPDIR", self.tmp_dir.to_string_lossy().into_owned()),
+        ]
+    }
+
+    pub(crate) fn apply_to_command(&self, cmd: &mut Command) {
+        // Prevent Mesa from falling back to host-shared read-only Fossilize caches.
+        cmd.env_remove("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+        cmd.env_remove("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST");
+        cmd.env_remove("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ");
+        cmd.env_remove("MESA_DISK_CACHE_SINGLE_FILE");
+        for (k, v) in self.env_pairs() {
+            cmd.env(k, v);
+        }
+    }
+}
+
+impl Drop for IsolatedShaderCacheDir {
+    fn drop(&mut self) {
+        if !self.root.as_os_str().is_empty() && self.root != Path::new("/") {
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 }
@@ -2567,23 +2725,29 @@ struct ClientBinding {
 
 struct PrewarmedWorker {
     key: String,
-    sock: UnixStream,
-    shm: Arc<ShmBacking>,
+    sock: Option<UnixStream>,
+    shm: Option<Arc<ShmBacking>>,
     dev_info: [u8; KMTL_DEV_INFO_LEN],
     device_name: String,
     #[cfg(target_os = "linux")]
     child: Option<std::process::Child>,
+    shader_cache: Option<IsolatedShaderCacheDir>,
 }
 
 impl PrewarmedWorker {
     fn terminate(&mut self) {
-        let _ = self.sock.shutdown(Shutdown::Both);
+        if let Some(sock) = self.sock.take() {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
         #[cfg(target_os = "linux")]
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.shm.teardown_zero_and_protect();
+        if let Some(shm) = self.shm.take() {
+            shm.teardown_zero_and_protect();
+        }
+        drop(self.shader_cache.take());
     }
 }
 
@@ -2621,8 +2785,10 @@ struct SlotRuntime {
     returned_sock: Mutex<Option<UnixStream>>,
     #[cfg(target_os = "linux")]
     child: Mutex<Option<std::process::Child>>,
+    shader_cache: Mutex<Option<IsolatedShaderCacheDir>>,
     tx: Mutex<Option<Sender<SlotJob>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    worker_done: (Mutex<bool>, Condvar),
     pending_list: Mutex<Vec<Arc<PendingCompletion>>>,
     tracked_buffers: Mutex<HashMap<(u32, u64), u64>>,
     tracked_comp_pages: Mutex<HashMap<u32, (u64, u32)>>,
@@ -2747,6 +2913,40 @@ impl SlotRuntime {
                     AtomicU32::from_ptr(gen_ptr).fetch_add(1, Ordering::Release);
                 }
             }
+        }
+    }
+}
+
+impl Drop for SlotRuntime {
+    fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        if let Ok(mut tx) = self.tx.lock() {
+            drop(tx.take());
+        }
+        if let Ok(mut sock) = self.sock_shutdown.lock() {
+            if let Some(s) = sock.take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(mut child) = self.child.lock() {
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(h) = worker.take() {
+                if h.thread().id() != thread::current().id() {
+                    let _ = h.join();
+                }
+            }
+        }
+        if let Ok(mut rs) = self.returned_sock.lock() {
+            drop(rs.take());
+        }
+        if let Ok(mut sc) = self.shader_cache.lock() {
+            drop(sc.take());
         }
     }
 }
@@ -2899,6 +3099,7 @@ struct SpawnedWorker {
     child: std::process::Child,
     dev_info: [u8; KMTL_DEV_INFO_LEN],
     device_name: String,
+    shader_cache: Option<IsolatedShaderCacheDir>,
 }
 
 impl VirtioMetal {
@@ -2910,6 +3111,12 @@ impl VirtioMetal {
         trace_path: Option<PathBuf>,
     ) -> Result<Arc<Self>, String> {
         let mut effective_policy = policy;
+        if !effective_policy.strict_isolation
+            && std::env::var("KIDO_ISOLATION")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"))
+        {
+            effective_policy.strict_isolation = true;
+        }
         if effective_policy.min_lease_floor < KMTL_MIN_LEASE_FLOOR {
             effective_policy.min_lease_floor = KMTL_MIN_LEASE_FLOOR;
         }
@@ -3049,6 +3256,8 @@ impl VirtioMetal {
         shm_bytes: u64,
         handshake_timeout: Duration,
         drain_timeout: Option<Duration>,
+        strict_isolation: bool,
+        shader_cache_root: Option<&Path>,
     ) -> Result<SpawnedWorker, String> {
         let shm = ShmBacking::new_memfd(shm_bytes)?;
         Self::spawn_external_worker_with_shm(
@@ -3057,6 +3266,8 @@ impl VirtioMetal {
             shm,
             handshake_timeout,
             drain_timeout,
+            strict_isolation,
+            shader_cache_root,
         )
     }
 
@@ -3067,8 +3278,16 @@ impl VirtioMetal {
         shm: Arc<ShmBacking>,
         handshake_timeout: Duration,
         drain_timeout: Option<Duration>,
+        strict_isolation: bool,
+        shader_cache_root: Option<&Path>,
     ) -> Result<SpawnedWorker, String> {
         use std::os::unix::io::FromRawFd;
+
+        let shader_cache = if strict_isolation {
+            Some(IsolatedShaderCacheDir::create(shader_cache_root)?)
+        } else {
+            None
+        };
 
         let shm_bytes = shm.size();
         let shm_fd = shm.raw_fd();
@@ -3105,6 +3324,9 @@ impl VirtioMetal {
         }
         if let Some(sub) = subspec.filter(|s| !s.is_empty()) {
             cmd.env("KIDO_GPU_SPEC", sub);
+        }
+        if let Some(ref cache) = shader_cache {
+            cache.apply_to_command(&mut cmd);
         }
         unsafe {
             cmd.pre_exec(move || {
@@ -3146,10 +3368,12 @@ impl VirtioMetal {
                 child,
                 dev_info,
                 device_name,
+                shader_cache,
             }),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(shader_cache);
                 Err(e)
             }
         }
@@ -3166,41 +3390,53 @@ impl VirtioMetal {
             .map(|(f, p)| (*f, p.as_path()));
         let (selection, subspec) = resolve_metal_worker_for_spec(&req.spec, explicit)?;
         let worker_path = selection.path().to_path_buf();
-        let prewarm_key = format!(
-            "{}:{}:{}",
-            worker_path.display(),
-            subspec.as_deref().unwrap_or(""),
-            req.memory_bytes
-        );
+        let prewarm_key = if self.policy.strict_isolation {
+            None
+        } else {
+            Some(format!(
+                "{}:{}:{}",
+                worker_path.display(),
+                subspec.as_deref().unwrap_or(""),
+                req.memory_bytes
+            ))
+        };
 
-        let reused = {
+        let reused = if let Some(ref key) = prewarm_key {
             let mut st = self.state.lock().unwrap();
-            if let Some(pos) = st.prewarmed.iter().position(|w| w.key == prewarm_key) {
+            if let Some(pos) = st.prewarmed.iter().position(|w| &w.key == key) {
                 let mut w = st.prewarmed.remove(pos);
-                if w.shm.restore_rw() {
-                    Some((
-                        w.sock.try_clone().ok(),
-                        Arc::clone(&w.shm),
-                        w.child.take(),
-                        w.dev_info,
-                        w.device_name.clone(),
-                    ))
+                if w.shm.as_ref().is_some_and(|s| s.restore_rw()) {
+                    if let (Some(sock), Some(shm)) = (w.sock.take(), w.shm.take()) {
+                        Some((
+                            sock,
+                            shm,
+                            w.child.take(),
+                            w.shader_cache.take(),
+                            w.dev_info,
+                            w.device_name.clone(),
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else {
                 None
             }
+        } else {
+            None
         };
 
-        if let Some((Some(sock), shm, child, dev_info, device_name)) = reused {
+        if let Some((sock, shm, child, shader_cache, dev_info, device_name)) = reused {
             return self.attach_slot_internal(
                 req,
                 sock,
                 shm,
                 child,
+                shader_cache,
                 Some((dev_info, device_name)),
-                Some(prewarm_key),
+                prewarm_key,
                 true,
             );
         }
@@ -3211,14 +3447,17 @@ impl VirtioMetal {
             req.memory_bytes,
             req.timeout,
             self.policy.effective_drain_timeout(),
+            self.policy.strict_isolation,
+            self.policy.shader_cache_root.as_deref(),
         )?;
         self.attach_slot_internal(
             req,
             spawned.sock,
             spawned.shm,
             Some(spawned.child),
+            spawned.shader_cache,
             Some((spawned.dev_info, spawned.device_name)),
-            Some(prewarm_key),
+            prewarm_key,
             true,
         )
     }
@@ -3232,7 +3471,7 @@ impl VirtioMetal {
         shm: Arc<ShmBacking>,
         allow_prewarm: bool,
     ) -> Result<SlotSummary, String> {
-        let prewarm_key = if allow_prewarm {
+        let prewarm_key = if allow_prewarm && !self.policy.strict_isolation {
             Some(format!("stream:{}:{}", req.spec, shm.size()))
         } else {
             None
@@ -3242,6 +3481,7 @@ impl VirtioMetal {
             sock,
             shm,
             #[cfg(target_os = "linux")]
+            None,
             None,
             None,
             prewarm_key,
@@ -3267,12 +3507,15 @@ impl VirtioMetal {
             req.memory_bytes,
             req.timeout,
             self.policy.effective_drain_timeout(),
+            self.policy.strict_isolation,
+            self.policy.shader_cache_root.as_deref(),
         )?;
         self.attach_slot_internal(
             req,
             spawned.sock,
             spawned.shm,
             Some(spawned.child),
+            spawned.shader_cache,
             Some((spawned.dev_info, spawned.device_name)),
             None,
             false,
@@ -3286,6 +3529,7 @@ impl VirtioMetal {
         mut sock: UnixStream,
         shm: Arc<ShmBacking>,
         #[cfg(target_os = "linux")] mut child: Option<std::process::Child>,
+        shader_cache: Option<IsolatedShaderCacheDir>,
         pre_handshaked: Option<([u8; KMTL_DEV_INFO_LEN], String)>,
         prewarm_key: Option<String>,
         consume_rate_token: bool,
@@ -3454,8 +3698,10 @@ impl VirtioMetal {
             returned_sock: Mutex::new(None),
             #[cfg(target_os = "linux")]
             child: Mutex::new(child),
+            shader_cache: Mutex::new(shader_cache),
             tx: Mutex::new(Some(tx)),
             worker: Mutex::new(None),
+            worker_done: (Mutex::new(false), Condvar::new()),
             pending_list: Mutex::new(Vec::new()),
             tracked_buffers: Mutex::new(HashMap::new()),
             tracked_comp_pages: Mutex::new(HashMap::new()),
@@ -3575,11 +3821,6 @@ impl VirtioMetal {
         slot.shutdown_flag.store(true, Ordering::Release);
         drop(slot.tx.lock().unwrap().take());
 
-        let tracked: Vec<(u32, u64, u64)> = {
-            let mut map = slot.tracked_buffers.lock().unwrap();
-            map.drain().map(|((cid, h), sz)| (cid, h, sz)).collect()
-        };
-
         if forced && slot.inflight_rpcs.load(Ordering::Acquire) > 0 {
             if let Some(s) = slot.sock_shutdown.lock().unwrap().take() {
                 let _ = s.shutdown(Shutdown::Both);
@@ -3595,7 +3836,14 @@ impl VirtioMetal {
             let _ = h.join();
         }
 
-        // Phase 3: Mandatory VRAM zeroization pass (GPU blit fill 0 + VMM_RESET + host SHM scrub).
+        // Drain tracked_buffers strictly after slot_worker_loop has exited so any
+        // in-flight CREATE_BUFFER completed during drain is included in VRAM zeroization.
+        let tracked: Vec<(u32, u64, u64)> = {
+            let mut map = slot.tracked_buffers.lock().unwrap();
+            map.drain().map(|((cid, h), sz)| (cid, h, sz)).collect()
+        };
+
+        // Mandatory VRAM zeroization pass (GPU blit fill 0 + VMM_RESET + host SHM scrub).
         let mut live_sock = slot.returned_sock.lock().unwrap().take();
         let (gpu_blit_executed, blit_bytes, worker_clean_reset) = match live_sock.as_mut() {
             Some(sock) => run_worker_vram_zeroize_and_reset(sock, &tracked),
@@ -3616,21 +3864,27 @@ impl VirtioMetal {
         slot.shm.teardown_zero_and_protect();
 
         // Optionally stash clean scrubbed worker channel in prewarm pool for sub-ms re-attach.
+        // Disabled in strict isolation mode so each attach runs with a fresh worker and private cache dir.
         let mut stashed_prewarm = false;
-        if worker_clean_reset && !forced {
+        if worker_clean_reset && !forced && !self.policy.strict_isolation {
             if let (Some(key), Some(sock)) = (slot.prewarm_key.clone(), live_sock.take()) {
                 let mut st = self.state.lock().unwrap();
                 if st.prewarmed.len() < self.policy.prewarm_pool_cap {
+                    // Close the dup'd shutdown handle WITHOUT calling shutdown(SHUT_RDWR)
+                    // so SlotRuntime::drop does not tear down the pooled socket.
+                    drop(slot.sock_shutdown.lock().unwrap().take());
                     #[cfg(target_os = "linux")]
                     let child = slot.child.lock().unwrap().take();
+                    let shader_cache = slot.shader_cache.lock().unwrap().take();
                     st.prewarmed.push(PrewarmedWorker {
                         key,
-                        sock,
-                        shm: Arc::clone(&slot.shm),
+                        sock: Some(sock),
+                        shm: Some(Arc::clone(&slot.shm)),
                         dev_info: slot.raw_dev_info,
                         device_name: slot.device_name.clone(),
                         #[cfg(target_os = "linux")]
                         child,
+                        shader_cache,
                     });
                     stashed_prewarm = true;
                 }
@@ -3646,6 +3900,7 @@ impl VirtioMetal {
                 let _ = c.kill();
                 let _ = c.wait();
             }
+            drop(slot.shader_cache.lock().unwrap().take());
         }
 
         {
@@ -4146,11 +4401,14 @@ impl VirtioMetal {
                 shm,
                 Duration::from_secs(10),
                 self.policy.effective_drain_timeout(),
+                self.policy.strict_isolation,
+                self.policy.shader_cache_root.as_deref(),
             )?;
             Ok(RestoredWorker {
-                sock: spawned.sock,
-                shm: spawned.shm,
+                sock: Some(spawned.sock),
+                shm: Some(spawned.shm),
                 child: Some(spawned.child),
+                shader_cache: spawned.shader_cache,
                 raw_dev_info: spawned.dev_info,
                 device_name: spawned.device_name,
             })
@@ -4266,10 +4524,10 @@ impl VirtioMetal {
                 rst_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
                 rst_req[24..32].copy_from_slice(&(rec.slot_id as u64).to_le_bytes());
                 rst_req[32..40].copy_from_slice(&kmst_file_len.to_le_bytes());
-                let _ = rw.sock.set_read_timeout(None);
-                let _ = rw.sock.set_write_timeout(None);
+                let _ = rw.sock_mut().set_read_timeout(None);
+                let _ = rw.sock_mut().set_write_timeout(None);
                 let fd_res = exchange_frame_with_fd(
-                    &mut rw.sock,
+                    rw.sock_mut(),
                     KMTL_FRAME_RESTORE_FD,
                     &rst_req,
                     kmst_file.as_raw_fd(),
@@ -4319,7 +4577,7 @@ impl VirtioMetal {
                     let mut legacy_req = rst_req;
                     legacy_req[32..40].fill(0);
                     match exchange_blob_frame(
-                        &mut rw.sock,
+                        rw.sock_mut(),
                         KMTL_FRAME_RESTORE,
                         &legacy_req,
                         blob,
@@ -4354,11 +4612,15 @@ impl VirtioMetal {
 
                 let live_dma_coherent =
                     (read_u32_le(&rw.raw_dev_info, INFO_OFF_FLAGS) & KMTL_FEAT_DMA_COHERENT) != 0;
+                let rw_shm = rw
+                    .shm
+                    .as_ref()
+                    .expect("RestoredWorker shm missing before consume");
                 let dirty_sync = match self.slice_mapper {
                     Some(ref mapper) => match mapper.map_slice(
                         slice_id,
                         rec.bar4_offset,
-                        Arc::clone(&rw.shm),
+                        Arc::clone(rw_shm),
                         live_dma_coherent,
                     ) {
                         Ok(ds) => ds,
@@ -4372,7 +4634,18 @@ impl VirtioMetal {
                     None => None,
                 };
 
-                let sock_shutdown = rw.sock.try_clone().ok();
+                let sock = rw
+                    .sock
+                    .take()
+                    .expect("RestoredWorker sock missing before consume");
+                let shm = rw
+                    .shm
+                    .take()
+                    .expect("RestoredWorker shm missing before consume");
+                #[cfg(target_os = "linux")]
+                let child = rw.child.take();
+                let shader_cache = rw.shader_cache.take();
+                let sock_shutdown = sock.try_clone().ok();
                 let tracer = self
                     .trace_path
                     .as_ref()
@@ -4419,13 +4692,15 @@ impl VirtioMetal {
                     reset_wake_pending: AtomicBool::new(false),
                     inflight_rpcs: AtomicUsize::new(0),
                     active_clients: AtomicUsize::new(live_client_count),
-                    shm: rw.shm,
+                    shm,
                     sock_shutdown: Mutex::new(sock_shutdown),
                     returned_sock: Mutex::new(None),
                     #[cfg(target_os = "linux")]
-                    child: Mutex::new(rw.child),
+                    child: Mutex::new(child),
+                    shader_cache: Mutex::new(shader_cache),
                     tx: Mutex::new(Some(tx)),
                     worker: Mutex::new(None),
+                    worker_done: (Mutex::new(false), Condvar::new()),
                     pending_list: Mutex::new(Vec::new()),
                     tracked_buffers: Mutex::new(tracked_buffers),
                     tracked_comp_pages: Mutex::new(tracked_comp_pages),
@@ -4434,13 +4709,19 @@ impl VirtioMetal {
 
                 let metal_weak = Arc::downgrade(self);
                 let slot_for_thread = Arc::clone(&slot);
-                let sock = rw.sock;
                 let handle = thread::Builder::new()
                     .name(format!("kido-metal-s{}", rec.slot_id))
                     .spawn(move || {
                         slot_worker_loop(metal_weak, slot_for_thread, sock, rx, dirty_sync, tracer)
                     })
-                    .map_err(|e| format!("spawn restored GPU slot {} worker thread: {e}", rec.slot_id))?;
+                    .map_err(|e| {
+                        if let Some(ref mapper) = self.slice_mapper {
+                            mapper.unmap_slice(slice_id);
+                        }
+                        let mut st = self.state.lock().unwrap();
+                        st.bar4.free(rec.bar4_offset, rec.bar4_size);
+                        format!("spawn restored GPU slot {} worker thread: {e}", rec.slot_id)
+                    })?;
                 *slot.worker.lock().unwrap() = Some(handle);
 
                 let mut st = self.state.lock().unwrap();
@@ -4491,12 +4772,72 @@ impl VirtioMetal {
             list
         };
         let vpci_opt = self.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let strict_total_deadline = if self.policy.strict_isolation {
+            let budget = self
+                .policy
+                .shutdown_zeroize_timeout
+                .max(Duration::from_millis(50));
+            Some(Instant::now() + budget)
+        } else {
+            None
+        };
         for slot in slots {
             slot.state.store(KMTL_SLOT_STATE_REMOVED, Ordering::Release);
             slot.mark_comp_pages_removed();
             slot.shutdown_flag.store(true, Ordering::Release);
             let _ = slot.fail_all_pending(vpci_opt.as_deref(), KMTL_ERR_DEV_REMOVED);
             drop(slot.tx.lock().unwrap().take());
+
+            let mut tracked: Vec<(u32, u64, u64)> = Vec::new();
+            let mut strict_gpu_blit = false;
+            let mut strict_blit_bytes = 0u64;
+            if let Some(deadline) = strict_total_deadline {
+                let rem_total = deadline.saturating_duration_since(Instant::now());
+                let join_wait = (rem_total / 2).min(Duration::from_millis(500));
+                let worker_exited = if rem_total.is_zero() {
+                    *slot.worker_done.0.lock().unwrap()
+                } else {
+                    let (lock, cv) = &slot.worker_done;
+                    let mut done = lock.lock().unwrap();
+                    let join_deadline = Instant::now() + join_wait;
+                    while !*done {
+                        let rem = join_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, res) = cv.wait_timeout(done, rem).unwrap();
+                        done = guard;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    *done
+                };
+
+                if worker_exited {
+                    if let Some(h) = slot.worker.lock().unwrap().take() {
+                        let _ = h.join();
+                    }
+                    // Drain tracked_buffers strictly after slot_worker_loop has exited so any
+                    // in-flight CREATE_BUFFER completed during drain is included in zeroization.
+                    {
+                        let mut map = slot.tracked_buffers.lock().unwrap();
+                        tracked.extend(map.drain().map(|((cid, h), sz)| (cid, h, sz)));
+                    }
+                    let mut live_sock = slot.returned_sock.lock().unwrap().take();
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if let Some(sock) = live_sock.as_mut() {
+                        if !rem.is_zero() {
+                            let (blit_ok, blit_b, _clean_reset) =
+                                run_worker_vram_zeroize_and_reset_bounded(sock, &tracked, rem);
+                            strict_gpu_blit = blit_ok;
+                            strict_blit_bytes = blit_b;
+                        }
+                    }
+                    drop(live_sock);
+                }
+            }
+
             if let Some(s) = slot.sock_shutdown.lock().unwrap().take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
@@ -4508,12 +4849,42 @@ impl VirtioMetal {
             if let Some(h) = slot.worker.lock().unwrap().take() {
                 let _ = h.join();
             }
+            {
+                let mut map = slot.tracked_buffers.lock().unwrap();
+                tracked.extend(map.drain().map(|((cid, h), sz)| (cid, h, sz)));
+            }
+            drop(slot.returned_sock.lock().unwrap().take());
             if let Some(ref mapper) = self.slice_mapper {
                 mapper.unmap_slice(slot.slice_id);
             }
             slot.shm.teardown_zero_and_protect();
-            let mut st = self.state.lock().unwrap();
-            st.bar4.free(slot.bar4_offset, slot.bar4_size);
+            drop(slot.shader_cache.lock().unwrap().take());
+
+            if self.policy.strict_isolation {
+                let mut total_zeroized = strict_blit_bytes.max(slot.bar4_size);
+                for &(_, _, sz) in &tracked {
+                    total_zeroized = total_zeroized.max(sz);
+                }
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.zeroize_passes = st.zeroize_passes.saturating_add(1);
+                    st.zeroized_bytes = st.zeroized_bytes.saturating_add(total_zeroized);
+                    st.bar4.free(slot.bar4_offset, slot.bar4_size);
+                }
+                let z_event = VramZeroizeEvent {
+                    slot_id: slot.slot_id,
+                    generation: slot.generation,
+                    buffer_count: tracked.len(),
+                    zeroized_bytes: total_zeroized,
+                    shm_bytes: slot.bar4_size,
+                    gpu_blit_executed: strict_gpu_blit,
+                };
+                let zeroizer = Arc::clone(&self.zeroizer.lock().unwrap());
+                zeroizer.on_zeroize(&z_event);
+            } else {
+                let mut st = self.state.lock().unwrap();
+                st.bar4.free(slot.bar4_offset, slot.bar4_size);
+            }
         }
     }
 }
@@ -4525,22 +4896,38 @@ impl Drop for VirtioMetal {
 }
 
 pub(crate) struct RestoredWorker {
-    pub(crate) sock: UnixStream,
-    pub(crate) shm: Arc<ShmBacking>,
+    pub(crate) sock: Option<UnixStream>,
+    pub(crate) shm: Option<Arc<ShmBacking>>,
     #[cfg(target_os = "linux")]
     pub(crate) child: Option<std::process::Child>,
+    pub(crate) shader_cache: Option<IsolatedShaderCacheDir>,
     pub(crate) raw_dev_info: [u8; KMTL_DEV_INFO_LEN],
     pub(crate) device_name: String,
 }
 
 impl RestoredWorker {
+    fn sock_mut(&mut self) -> &mut UnixStream {
+        self.sock
+            .as_mut()
+            .expect("RestoredWorker sock missing before consume")
+    }
+
     fn terminate(&mut self) {
-        let _ = self.sock.shutdown(Shutdown::Both);
+        if let Some(s) = self.sock.take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         #[cfg(target_os = "linux")]
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+        drop(self.shader_cache.take());
+    }
+}
+
+impl Drop for RestoredWorker {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }
 
@@ -5333,8 +5720,32 @@ fn run_worker_vram_zeroize_and_reset(
     sock: &mut UnixStream,
     tracked: &[(u32, u64, u64)],
 ) -> (bool, u64, bool) {
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+    run_worker_vram_zeroize_and_reset_bounded(
+        sock,
+        tracked,
+        Duration::from_secs(DEF_SHUTDOWN_ZEROIZE_SECS),
+    )
+}
+
+fn apply_socket_deadline(sock: &UnixStream, deadline: Instant) -> bool {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return false;
+    }
+    let _ = sock.set_read_timeout(Some(rem));
+    let _ = sock.set_write_timeout(Some(rem));
+    true
+}
+
+fn run_worker_vram_zeroize_and_reset_bounded(
+    sock: &mut UnixStream,
+    tracked: &[(u32, u64, u64)],
+    budget: Duration,
+) -> (bool, u64, bool) {
+    let deadline = Instant::now() + budget;
+    if !apply_socket_deadline(sock, deadline) {
+        return (false, 0, false);
+    }
 
     let mut gpu_blit_executed = false;
     let mut blit_bytes = 0u64;
@@ -5348,6 +5759,9 @@ fn run_worker_vram_zeroize_and_reset(
     }
 
     for (cid, bufs) in by_client {
+        if !apply_socket_deadline(sock, deadline) {
+            return (gpu_blit_executed, blit_bytes, false);
+        }
         let mut q_req = [0u8; KMTL_REQ_HDR_LEN];
         q_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
         q_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
@@ -5392,22 +5806,35 @@ fn run_worker_vram_zeroize_and_reset(
         cb_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
         cb_req[24..32].copy_from_slice(&KMTL_COMMIT_WAIT_COMPLETED.to_le_bytes());
 
+        if !apply_socket_deadline(sock, deadline) {
+            return (gpu_blit_executed, blit_bytes, false);
+        }
         if let Ok((cb_resp, _)) = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &cb_req, &payload, 0) {
             if i32::from_le_bytes(cb_resp[0..4].try_into().unwrap()) == 0 {
                 gpu_blit_executed = true;
                 blit_bytes = blit_bytes.saturating_add(client_bytes);
             }
+        } else {
+            return (gpu_blit_executed, blit_bytes, false);
         }
 
+        if !apply_socket_deadline(sock, deadline) {
+            return (gpu_blit_executed, blit_bytes, false);
+        }
         let mut dq_req = [0u8; KMTL_REQ_HDR_LEN];
         dq_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
         dq_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
         dq_req[8..12].copy_from_slice(&KMTL_OP_DESTROY_QUEUE.to_le_bytes());
         dq_req[12..16].copy_from_slice(&cid.to_le_bytes());
         dq_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
-        let _ = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &dq_req, &[], 0);
+        if exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &dq_req, &[], 0).is_err() {
+            return (gpu_blit_executed, blit_bytes, false);
+        }
     }
 
+    if !apply_socket_deadline(sock, deadline) {
+        return (gpu_blit_executed, blit_bytes, false);
+    }
     let mut reset_req = [0u8; KMTL_REQ_HDR_LEN];
     reset_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
     reset_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
@@ -5423,6 +5850,16 @@ fn slot_worker_loop(
     dirty_sync: Option<Arc<dyn ShmDirtySync>>,
     mut tracer: Option<MetalTracer>,
 ) {
+    struct WorkerDoneGuard<'a>(&'a SlotRuntime);
+    impl Drop for WorkerDoneGuard<'_> {
+        fn drop(&mut self) {
+            let (lock, cv) = &self.0.worker_done;
+            let mut done = lock.lock().unwrap();
+            *done = true;
+            cv.notify_all();
+        }
+    }
+    let _done_guard = WorkerDoneGuard(&slot);
     let mut sock_dead = false;
     let mut applied_reset_gen = 0u64;
 
@@ -8565,10 +9002,11 @@ mod tests {
                 child_threads.push(th);
                 child_hits.push(hits);
                 Ok(RestoredWorker {
-                    sock,
-                    shm,
+                    sock: Some(sock),
+                    shm: Some(shm),
                     #[cfg(target_os = "linux")]
                     child: None,
+                    shader_cache: None,
                     raw_dev_info,
                     device_name,
                 })
@@ -9098,10 +9536,11 @@ mod tests {
                     handshake_worker_stream(&mut sock, Duration::from_secs(5))?;
                 child_threads.push(th);
                 Ok(RestoredWorker {
-                    sock,
-                    shm,
+                    sock: Some(sock),
+                    shm: Some(shm),
                     #[cfg(target_os = "linux")]
                     child: None,
+                    shader_cache: None,
                     raw_dev_info,
                     device_name,
                 })
@@ -9434,5 +9873,280 @@ mod tests {
             VirtioMetal::worker_drain_timeout_args(third_party, Some(Duration::from_secs(30)))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn isolated_shader_cache_dir_0700_env_isolation_and_teardown_cleanup() {
+        let base = TempTestDir::new("strict-shader-cache");
+        let c1 = IsolatedShaderCacheDir::create(Some(base.path())).unwrap();
+        let c2 = IsolatedShaderCacheDir::create(Some(base.path())).unwrap();
+        assert_ne!(c1.root(), c2.root(), "distinct VMs must never share shader cache dirs");
+
+        for root in [c1.root(), c2.root()] {
+            let meta = std::fs::symlink_metadata(root).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+
+        let envs = c1.env_pairs();
+        let get_env = |k: &str| {
+            envs.iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert_eq!(get_env("KIDO_ISOLATION"), "strict");
+        for key in [
+            "MESA_SHADER_CACHE_DIR",
+            "MESA_GLSL_CACHE_DIR",
+            "XDG_CACHE_HOME",
+            "__GL_SHADER_DISK_CACHE_PATH",
+            "NV_CACHE_DIR",
+            "CUDA_CACHE_PATH",
+            "TMPDIR",
+        ] {
+            let p = PathBuf::from(get_env(key));
+            assert!(p.starts_with(c1.root()), "{key} must reside inside private root");
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+
+        // Write dummy shader cache file and verify Drop removes the entire private tree.
+        let dummy = PathBuf::from(get_env("MESA_SHADER_CACHE_DIR")).join("shader.bin");
+        std::fs::write(&dummy, b"compiled-shader").unwrap();
+        let root1 = c1.root().to_path_buf();
+        let root2 = c2.root().to_path_buf();
+        drop(c1);
+        assert!(!root1.exists(), "private shader cache dir must be removed on Drop");
+        assert!(root2.exists(), "dropping VM1 cache must not touch VM2 cache");
+        drop(c2);
+        assert!(!root2.exists());
+    }
+
+    #[test]
+    fn strict_shutdown_executes_vram_blit_zeroize_and_reset_before_teardown() {
+        let blit_fills = Arc::new(Mutex::new(Vec::new()));
+        let reset_count = Arc::new(AtomicUsize::new(0));
+        let mut behavior = MockWorkerBehavior::fast("strict-vram", 0x9001);
+        behavior.blit_fills = Arc::clone(&blit_fills);
+        behavior.reset_count = Arc::clone(&reset_count);
+        let (sock, worker_th) = spawn_mock_worker(behavior);
+
+        let policy = HotplugPolicy {
+            strict_isolation: true,
+            shutdown_zeroize_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mapper = TestBar4Mapper::new();
+        let metal = VirtioMetal::new_dormant(
+            64 << 20,
+            policy,
+            Some(Arc::clone(&mapper) as Arc<dyn Bar4SliceMapper>),
+            None,
+            None,
+        )
+        .unwrap();
+        let zeroizer = RecordingZeroizer::new();
+        metal.set_zeroizer(Arc::clone(&zeroizer) as Arc<dyn VramZeroizer>);
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        let shm = ShmBacking::new_anonymous(4 << 20).unwrap();
+        // Dirty SHM so we also verify host SHM zeroization after GPU VRAM blit.
+        unsafe {
+            std::ptr::write_bytes(shm.host_ptr(), 0xA5, 4096);
+        }
+        let s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "strict-vram".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock,
+                Arc::clone(&shm),
+                true,
+            )
+            .unwrap();
+        assert_eq!(mapper.active_count(), 1);
+
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 7, 0, 0, s0.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_r[0..4].try_into().unwrap()), 0);
+
+        // Allocate a private GPU buffer (storage mode Private) tracked on the slot.
+        let priv_opts = KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+        let (buf_r, _) = harness.rpc(KMTL_OP_CREATE_BUFFER, 7, 0, 128 * 1024, priv_opts, &[], 0);
+        assert_eq!(i32::from_le_bytes(buf_r[0..4].try_into().unwrap()), 0);
+        let buf_handle = read_u64_le(&buf_r, 8);
+        assert_ne!(buf_handle, 0);
+
+        // VM-exit shutdown (without explicit detach_slot) must blit-fill-zero + reset BEFORE kill/unmap.
+        metal.shutdown();
+        worker_th.join().unwrap();
+
+        assert_eq!(mapper.active_count(), 0);
+        assert_eq!(metal.zeroize_pass_count(), 1);
+        assert!(metal.total_zeroized_bytes() >= 4 << 20);
+        assert_eq!(reset_count.load(Ordering::Acquire), 1);
+
+        let fills = blit_fills.lock().unwrap();
+        assert!(
+            fills
+                .iter()
+                .any(|&(dst, len, val)| dst == buf_handle && len == 128 * 1024 && val == 0),
+            "expected GPU blit-fill-zero on shutdown for private buffer {buf_handle}, got {fills:?}"
+        );
+        let events = zeroizer.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].gpu_blit_executed);
+        assert_eq!(events[0].buffer_count, 1);
+    }
+
+    #[test]
+    fn strict_shutdown_bounded_on_hung_worker_without_deadlock() {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut behavior = MockWorkerBehavior::fast("hung-vram", 0x9002);
+        behavior.commit_entered = Some(Arc::clone(&entered));
+        behavior.commit_gate = Some(Arc::clone(&gate));
+        let (sock, worker_th) = spawn_mock_worker(behavior);
+
+        let policy = HotplugPolicy {
+            strict_isolation: true,
+            shutdown_zeroize_timeout: Duration::from_millis(120),
+            ..Default::default()
+        };
+        let metal = VirtioMetal::new_dormant(64 << 20, policy, None, None, None).unwrap();
+        let zeroizer = RecordingZeroizer::new();
+        metal.set_zeroizer(Arc::clone(&zeroizer) as Arc<dyn VramZeroizer>);
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        let s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "hung-vram".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                sock,
+                ShmBacking::new_anonymous(4 << 20).unwrap(),
+                false,
+            )
+            .unwrap();
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 9, 0, 0, s0.generation as u64, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_r[0..4].try_into().unwrap()), 0);
+
+        // Wedge the mock worker inside COMMIT_COMMAND_BUFFER.
+        let _ = harness.submit_async(KMTL_OP_COMMIT_COMMAND_BUFFER, 9, 1, 0, 0, &[], 0);
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // Release gate only on a background timer AFTER shutdown should already have returned via timeout.
+        let gate_rel = Arc::clone(&gate);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            let mut g = gate_rel.0.lock().unwrap();
+            *g = true;
+            gate_rel.1.notify_all();
+        });
+
+        let t0 = Instant::now();
+        metal.shutdown();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "strict shutdown hung on wedged worker ({elapsed:?})"
+        );
+        let events = zeroizer.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].gpu_blit_executed);
+
+        releaser.join().unwrap();
+        worker_th.join().unwrap();
+    }
+
+    #[test]
+    fn prewarm_reuse_preserves_live_worker_socket_for_post_reuse_rpc() {
+        let behavior = MockWorkerBehavior::fast("prewarm-live", 0x9003);
+        let (sock, worker_th) = spawn_mock_worker(behavior);
+
+        let policy = HotplugPolicy {
+            strict_isolation: false,
+            min_lease_floor: Duration::ZERO,
+            ..Default::default()
+        };
+        let metal = VirtioMetal::new_dormant(64 << 20, policy, None, None, None).unwrap();
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+
+        let shm = ShmBacking::new_anonymous(4 << 20).unwrap();
+        let s0 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "prewarm-live".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    lease_min: Duration::ZERO,
+                    ..Default::default()
+                },
+                sock,
+                shm,
+                true,
+            )
+            .unwrap();
+        assert_eq!(s0.slot_id, 0);
+        thread::sleep(Duration::from_millis(10));
+
+        // Detach cleanly so the scrubbed worker is stashed in the prewarm pool and SlotRuntime drops.
+        let rep = metal
+            .detach_slot(DetachRequest {
+                slot_id: Some(0),
+                target: None,
+                force: false,
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap();
+        assert!(!rep.forced);
+        assert_eq!(metal.prewarmed_count(), 1);
+
+        // Pop from prewarm pool (mirroring Linux attach_slot reuse), re-attach, and verify a live RPC succeeds.
+        let (reused_sock, reused_shm) = {
+            let mut st = metal.state.lock().unwrap();
+            let mut w = st.prewarmed.remove(0);
+            assert!(w.shm.as_ref().unwrap().restore_rw());
+            (w.sock.take().unwrap(), w.shm.take().unwrap())
+        };
+        let s1 = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "prewarm-live".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    lease_min: Duration::ZERO,
+                    ..Default::default()
+                },
+                reused_sock,
+                reused_shm,
+                false,
+            )
+            .unwrap();
+
+        let (open_r, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 11, 0, 0, s1.generation as u64, &[], 0);
+        assert_eq!(
+            i32::from_le_bytes(open_r[0..4].try_into().unwrap()),
+            0,
+            "reused prewarmed worker socket must remain open for live RPCs after SlotRuntime::drop"
+        );
+        let priv_opts = KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+        let (buf_r, _) = harness.rpc(KMTL_OP_CREATE_BUFFER, 11, 0, 64 * 1024, priv_opts, &[], 0);
+        assert_eq!(i32::from_le_bytes(buf_r[0..4].try_into().unwrap()), 0);
+
+        metal.shutdown();
+        worker_th.join().unwrap();
     }
 }
