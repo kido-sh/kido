@@ -271,12 +271,18 @@ func gpuCacheTenantID(labels map[string]string) string {
 	return labels[TenantLabel]
 }
 
-// sanitizeDaemonEnv strips per-caller policy environment variables so a shared kido-d
-// daemon or warm slot never inherits one caller's ambient KIDO_NET_EGRESS or KIDO_ISOLATION.
+// sanitizeDaemonEnv strips per-caller policy and systemd activation/notification
+// environment variables so a shared kido-d daemon or warm slot never inherits
+// ambient KIDO_NET_EGRESS, KIDO_ISOLATION, NOTIFY_SOCKET, or LISTEN_* state.
 func sanitizeDaemonEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "KIDO_NET_EGRESS=") || strings.HasPrefix(kv, "KIDO_ISOLATION=") {
+		if strings.HasPrefix(kv, "KIDO_NET_EGRESS=") ||
+			strings.HasPrefix(kv, "KIDO_ISOLATION=") ||
+			strings.HasPrefix(kv, "NOTIFY_SOCKET=") ||
+			strings.HasPrefix(kv, "LISTEN_PID=") ||
+			strings.HasPrefix(kv, "LISTEN_FDS=") ||
+			strings.HasPrefix(kv, "LISTEN_FDNAMES=") {
 			continue
 		}
 		out = append(out, kv)

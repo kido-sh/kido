@@ -1,0 +1,73 @@
+[Unit]
+Description=Kido pre-warmed microVM slot pool daemon
+Documentation=https://kido.sh
+Requires=kido-d.socket
+After=network.target kido-d.socket
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+User=kido
+Group=kvm
+SupplementaryGroups=render
+
+RuntimeDirectory=kido
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=kido
+StateDirectoryMode=0700
+CacheDirectory=kido
+CacheDirectoryMode=0700
+
+Environment=KIDO_HOME=/var/lib/kido
+Environment=KIDO_DAEMON_SOCKET=/run/kido/kido-d.sock
+Environment=XDG_CACHE_HOME=/var/cache/kido
+EnvironmentFile=-/etc/default/kido-d
+ExecStart=/usr/local/bin/kido-d --home /var/lib/kido --socket /run/kido/kido-d.sock --idle-timeout 0 $KIDO_D_ARGS
+
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillMode=process
+
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+LimitCORE=0
+TasksMax=infinity
+
+# Sandboxing and least-privilege hardening compatible with KVM and Vulkan GPU workers.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Explicit cgroup device allowlist instead of PrivateDevices=yes (KVM and DRM render nodes required).
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/udmabuf rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+
+[Install]
+Also=kido-d.socket
+WantedBy=multi-user.target

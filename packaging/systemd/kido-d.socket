@@ -1,0 +1,16 @@
+[Unit]
+Description=Kido microVM slot pool daemon socket
+Documentation=https://kido.sh
+
+[Socket]
+ListenStream=/run/kido/kido-d.sock
+SocketUser=kido
+SocketGroup=kvm
+SocketMode=0600
+DirectoryMode=0700
+Accept=no
+RemoveOnStop=yes
+Service=kido-d.service
+
+[Install]
+WantedBy=sockets.target

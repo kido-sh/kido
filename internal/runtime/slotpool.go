@@ -1170,6 +1170,8 @@ type SlotPoolDaemon struct {
 	conns              map[*net.UnixConn]struct{}
 	closing            bool
 	ln                 *net.UnixListener
+	inheritedSocket    bool
+	notifySocket       string
 	observedAutoMaxRAM int
 
 	rtMu sync.Mutex
@@ -1242,43 +1244,61 @@ func (d *SlotPoolDaemon) touchActivity() {
 
 // SocketPath returns the bound Unix socket path.
 func (d *SlotPoolDaemon) SocketPath() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.cfg.SocketPath
 }
 
-// Serve binds the Unix socket, pre-warms empty slots, and serves RPCs until ctx is cancelled,
-// a stop RPC arrives, or IdleTimeout elapses with no activity.
+// Serve binds the Unix socket (or adopts a systemd socket-activated FD), pre-warms empty slots,
+// and serves RPCs until ctx is cancelled, a stop RPC arrives, or IdleTimeout elapses with no activity.
 func (d *SlotPoolDaemon) Serve(ctx context.Context) error {
 	sockPath := d.cfg.SocketPath
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
-		return fmt.Errorf("create daemon dir: %w", err)
-	}
-	// If another daemon is already listening on sockPath, refuse to steal it.
-	if _, err := os.Lstat(sockPath); err == nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		resp, derr := SlotDaemonRPC(probeCtx, sockPath, SlotClaimRPC{Op: "status"})
-		cancel()
-		if derr == nil && resp != nil && resp.OK {
-			return fmt.Errorf("kido-d is already running on %s (pid %d)", sockPath, resp.Status.PID)
-		}
-		_ = os.Remove(sockPath)
-	}
+	notifySock := takeSystemdNotifySocket()
 
-	addr, err := net.ResolveUnixAddr("unix", sockPath)
+	ln, inherited, err := systemdInheritedUnixListener()
 	if err != nil {
-		return err
+		return fmt.Errorf("systemd socket activation: %w", err)
 	}
-	ln, err := net.ListenUnix("unix", addr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", sockPath, err)
-	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
-		ln.Close()
-		os.Remove(sockPath)
-		return err
+	if !inherited {
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+			return fmt.Errorf("create daemon dir: %w", err)
+		}
+		// If another daemon is already listening on sockPath, refuse to steal it.
+		if _, err := os.Lstat(sockPath); err == nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			resp, derr := SlotDaemonRPC(probeCtx, sockPath, SlotClaimRPC{Op: "status"})
+			cancel()
+			if derr == nil && resp != nil && resp.OK {
+				return fmt.Errorf("kido-d is already running on %s (pid %d)", sockPath, resp.Status.PID)
+			}
+			_ = os.Remove(sockPath)
+		}
+
+		addr, err := net.ResolveUnixAddr("unix", sockPath)
+		if err != nil {
+			return err
+		}
+		ln, err = net.ListenUnix("unix", addr)
+		if err != nil {
+			return fmt.Errorf("listen %s: %w", sockPath, err)
+		}
+		if err := os.Chmod(sockPath, 0o600); err != nil {
+			ln.Close()
+			os.Remove(sockPath)
+			return err
+		}
 	}
 	d.mu.Lock()
+	if inherited {
+		if addrStr := ln.Addr().String(); addrStr != "" {
+			d.cfg.SocketPath = addrStr
+		}
+	}
 	d.ln = ln
+	d.inheritedSocket = inherited
+	d.notifySocket = notifySock
 	d.mu.Unlock()
+	systemdNotify(notifySock, "READY=1")
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -1355,11 +1375,13 @@ func (d *SlotPoolDaemon) Stop() {
 		d.mu.Lock()
 		d.closing = true
 		ln := d.ln
+		notifySock := d.notifySocket
 		active := make([]*net.UnixConn, 0, len(d.conns))
 		for c := range d.conns {
 			active = append(active, c)
 		}
 		d.mu.Unlock()
+		systemdNotify(notifySock, "STOPPING=1")
 		close(d.stopCh)
 		if ln != nil {
 			_ = ln.Close()
@@ -1386,7 +1408,13 @@ func (d *SlotPoolDaemon) cleanup() {
 		slot.CloseAndDiscard()
 	}
 	d.cache.Close()
-	_ = os.Remove(d.cfg.SocketPath)
+	d.mu.Lock()
+	inherited := d.inheritedSocket
+	sockPath := d.cfg.SocketPath
+	d.mu.Unlock()
+	if !inherited {
+		_ = os.Remove(sockPath)
+	}
 }
 
 func (d *SlotPoolDaemon) ensureShape(cpus int) bool {
@@ -1894,11 +1922,12 @@ func (d *SlotPoolDaemon) status() *SlotDaemonStatus {
 			maxRAMMiB = ProbeDefaultSlotMaxRAMMiB()
 		}
 	}
+	sockPath := d.cfg.SocketPath
 	d.mu.Unlock()
 	cached, hits, misses := d.cache.Stats()
 	return &SlotDaemonStatus{
 		PID:                os.Getpid(),
-		Socket:             d.cfg.SocketPath,
+		Socket:             sockPath,
 		PoolSize:           d.cfg.PoolSize,
 		MaxRAMMiB:          maxRAMMiB,
 		MaxCachedSnapshots: d.cache.Cap(),
@@ -2074,9 +2103,28 @@ func writeSlotRPCResp(conn net.Conn, resp SlotClaimResponse) {
 	_, _ = conn.Write(b)
 }
 
-// SlotDaemonSocketPath returns the Unix socket path for kido-d under home, falling back to a short
-// hashed path in os.TempDir() if home is too long for sun_path.
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// SlotDaemonSocketPath returns the Unix socket path for kido-d. When KIDO_DAEMON_SOCKET is
+// set to a clean absolute path (e.g. /run/kido/kido-d.sock under systemd), it takes precedence;
+// otherwise it uses <home>/kido-d.sock, falling back to a short hashed path in os.TempDir()
+// if home is too long for sun_path.
 func SlotDaemonSocketPath(home string) string {
+	if raw := strings.TrimSpace(os.Getenv("KIDO_DAEMON_SOCKET")); raw != "" {
+		if filepath.IsAbs(raw) && !hasASCIIControl(raw) {
+			clean := filepath.Clean(raw)
+			if clean != "/" && len(clean) < 100 {
+				return clean
+			}
+		}
+	}
 	p := filepath.Join(home, "kido-d.sock")
 	if len(p) < 100 {
 		return p
