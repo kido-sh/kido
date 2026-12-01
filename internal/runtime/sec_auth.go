@@ -91,10 +91,23 @@ func (r *Runtime) agentCred(id string) (*agentCred, error) {
 // The port is free when the VM process is started, so another local user can bind it first: nothing
 // is sent to it until the VM process itself listens there.
 func (r *Runtime) waitAgent(ctx context.Context, id string, port int, exited <-chan struct{}) error {
-	return r.waitAgentTimeout(ctx, id, port, exited, readyTimeout)
+	return r.waitAgentTimeoutWithReady(ctx, id, port, nil, exited, readyTimeout)
+}
+
+func (r *Runtime) waitAgentWithReady(ctx context.Context, id string, port int, readyR *os.File, exited <-chan struct{}) error {
+	return r.waitAgentTimeoutWithReady(ctx, id, port, readyR, exited, readyTimeout)
 }
 
 func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exited <-chan struct{}, timeout time.Duration) error {
+	return r.waitAgentTimeoutWithReady(ctx, id, port, nil, exited, timeout)
+}
+
+func (r *Runtime) waitAgentTimeoutWithReady(ctx context.Context, id string, port int, readyR *os.File, exited <-chan struct{}, timeout time.Duration) error {
+	defer func() {
+		if readyR != nil {
+			readyR.Close()
+		}
+	}()
 	key, err := r.hostKey(id)
 	if err != nil {
 		return err
@@ -103,14 +116,22 @@ func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exi
 	if err != nil {
 		return err
 	}
-	if err := waitListenerTimeout(ctx, info.PID, port, exited, timeout); err != nil {
-		return err
+	if readyR != nil {
+		pipeR := readyR
+		readyR = nil
+		if err := waitReadyPipe(ctx, pipeR, exited, timeout); err != nil {
+			return err
+		}
+	} else {
+		if err := waitListenerTimeout(ctx, info.PID, port, exited, timeout); err != nil {
+			return err
+		}
 	}
 	cred := &agentCred{key: key}
 	if err := waitReadyTimeout(ctx, port, cred, exited, timeout); err != nil {
 		return err
 	}
-	if !processAlive(info.PID, info.PIDStart) {
+	if !checkVMAlive(info.PID, info.PIDStart) {
 		return errors.New("the VM process exited during boot")
 	}
 	return writeFileAtomic(r.file(id, "agent.pub"), cred.agent)

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1075,5 +1076,94 @@ func TestForkManyPreservesTriggeringErrorOverSiblingCancel(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "simulated-root-trigger-boom") {
 		t.Fatalf("ForkMany returned unexpected error: %v", err)
+	}
+}
+
+func TestWaitAgentWithReadyBypassesProcFDAndPropagatesError(t *testing.T) {
+	home := t.TempDir()
+	rt, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := rt.allocate("strict-boot", func(i *Info) error {
+		i.Isolation = IsolationStrict
+		i.PID = 999999 // Deliberately non-existent PID to prove /proc/<pid>/fd and lsof are bypassed.
+		i.PIDStart = 1
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.authBootArgs(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	hostKey, err := rt.hostKey(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPub := hostKey.Public().(ed25519.PublicKey)
+	agentPub, agentPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origCheckAlive := checkVMAlive
+	checkVMAlive = func(pid int, start int64) bool { return pid == info.PID && start == info.PIDStart }
+	t.Cleanup(func() { checkVMAlive = origCheckAlive })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		var h proto.Hello
+		if proto.ReadLine(br, &h) != nil {
+			return
+		}
+		ch, cw, herr := proto.AgentChallenge(agentPriv, proto.BootSecret(hostKey), h, conn, br)
+		if herr != nil || proto.WriteLine(conn, ch) != nil {
+			return
+		}
+		if _, rerr := cw.ReadRequest(hostPub); rerr != nil {
+			return
+		}
+		_ = cw.WriteMessage(proto.FrameResponse, proto.Response{OK: true, Version: proto.Version})
+	}()
+
+	r1, w1, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w1.WriteString("READY\n")
+	w1.Close()
+
+	exited := make(chan struct{})
+	if err := rt.waitAgentTimeoutWithReady(context.Background(), info.ID, ln.Addr().(*net.TCPAddr).Port, r1, exited, 5*time.Second); err != nil {
+		t.Fatalf("waitAgentTimeoutWithReady(READY): %v", err)
+	}
+	<-done
+	gotPub, err := os.ReadFile(rt.file(info.ID, "agent.pub"))
+	if err != nil || !bytes.Equal(gotPub, agentPub) {
+		t.Fatalf("agent.pub mismatch: err=%v len=%d", err, len(gotPub))
+	}
+
+	// ERR on --ready-fd fails fast without dialing the agent port.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w2.WriteString("ERR bind tcp forward failed\n")
+	w2.Close()
+	if err := rt.waitAgentTimeoutWithReady(context.Background(), info.ID, 1, r2, exited, 5*time.Second); err == nil || !strings.Contains(err.Error(), "bind tcp forward failed") {
+		t.Fatalf("waitAgentTimeoutWithReady(ERR) = %v, want bind error", err)
 	}
 }

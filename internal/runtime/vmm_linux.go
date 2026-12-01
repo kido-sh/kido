@@ -546,11 +546,30 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		gpuArgs = appendKVMGPUArgs(nil, info)
 	}
 	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, gpuArgs)
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		os.Remove(filepath.Join(dir, "boot-args"))
+		return fmt.Errorf("ready pipe: %w", err)
+	}
+	closeReadyR := true
+	defer func() {
+		if closeReadyR {
+			readyR.Close()
+		}
+	}()
+	closeReadyW := true
+	defer func() {
+		if closeReadyW {
+			readyW.Close()
+		}
+	}()
 	var extra []*os.File
 	if nb != nil {
 		args = append(args, nb.vmmArgs(3+len(extra))...)
 		extra = append(extra, nb.w)
 	}
+	args = append(args, "--ready-fd", strconv.Itoa(3+len(extra)))
+	extra = append(extra, readyW)
 	cmd := exec.Command(vmm, args...)
 	cmd.Dir = dir
 	cmd.Stdout = vlog
@@ -561,6 +580,8 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		os.Remove(filepath.Join(dir, "boot-args"))
 		return fmt.Errorf("start %s: %w", vmm, err)
 	}
+	readyW.Close()
+	closeReadyW = false
 	if nb != nil {
 		nb.w.Close()
 		nb.w = nil
@@ -595,7 +616,8 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 
-	err = r.waitAgent(ctx, info.ID, agentPort, exited)
+	closeReadyR = false
+	err = r.waitAgentWithReady(ctx, info.ID, agentPort, readyR, exited)
 	os.Remove(filepath.Join(dir, "boot-args"))
 	if err == nil {
 		if err = mount.Populate(ctx, dir, r.mountGuest(info.ID)); err == nil {

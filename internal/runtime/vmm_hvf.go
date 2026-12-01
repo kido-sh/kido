@@ -142,15 +142,36 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 	}
 	mac := kvmMAC(info.ID)
 	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, nil, margs, cow, cow3DiskArgs, nil)
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		os.Remove(filepath.Join(dir, "boot-args"))
+		return fmt.Errorf("ready pipe: %w", err)
+	}
+	closeReadyR := true
+	defer func() {
+		if closeReadyR {
+			readyR.Close()
+		}
+	}()
+	closeReadyW := true
+	defer func() {
+		if closeReadyW {
+			readyW.Close()
+		}
+	}()
+	args = append(args, "--ready-fd", "3")
 	cmd := exec.Command(vmm, args...)
 	cmd.Dir = dir
 	cmd.Stdout = vlog
 	cmd.Stderr = vlog
+	cmd.ExtraFiles = []*os.File{readyW}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		os.Remove(filepath.Join(dir, "boot-args"))
 		return fmt.Errorf("start %s: %w", vmm, err)
 	}
+	readyW.Close()
+	closeReadyW = false
 	exited := make(chan struct{})
 	go func() {
 		cmd.Wait()
@@ -181,7 +202,8 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 
-	err = r.waitAgent(ctx, info.ID, agentPort, exited)
+	closeReadyR = false
+	err = r.waitAgentWithReady(ctx, info.ID, agentPort, readyR, exited)
 	os.Remove(filepath.Join(dir, "boot-args"))
 	if err == nil {
 		if err = mount.Populate(ctx, dir, r.mountGuest(info.ID)); err == nil {
