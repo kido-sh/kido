@@ -432,16 +432,19 @@ func TestComputeMaxConnsScalingAndPreAuthGuard(t *testing.T) {
 		want     int
 	}{
 		{0, false, "", 256},
-		{0, true, "", 256},
-		{512, true, "", 256},
-		{1024, true, "", 256},
-		{10240, true, "", 2560},
-		{65536, true, "", 16384},
-		{unix.RLIM_INFINITY, true, "", 16384},
-		{10240, true, "0", 2560},
-		{10240, true, "bogus", 2560},
+		{0, false, "1024", 1024},
+		{0, true, "", 1},
+		{256, true, "", 1},
+		{512, true, "", 24},
+		{1024, true, "", 88},
+		{10240, true, "", 1240},
+		{65536, true, "", 8152},
+		{unix.RLIM_INFINITY, true, "", 8152},
+		{10240, true, "0", 1240},
+		{10240, true, "bogus", 1240},
 		{10240, true, "1024", 1024},
-		{512, true, "4096", 4096},
+		{10240, true, "5000", 1240},
+		{512, true, "4096", 24},
 	}
 	for _, tc := range cases {
 		if got := computeMaxConns(tc.nofile, tc.hasLimit, tc.envVal); got != tc.want {

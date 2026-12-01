@@ -40,7 +40,13 @@ from kido_fork import (  # noqa: E402
     daemon_socket_path,
 )
 from kido_fork.async_client import DEF_ASYNC_CONC  # noqa: E402
-from kido_fork.client import DEF_DAEMON_POOL, DEF_WORKERS, parse_rollback_json  # noqa: E402
+from kido_fork.client import (  # noqa: E402
+    DEF_DAEMON_POOL,
+    DEF_WORKERS,
+    MAX_SAFE_CPUS,
+    MAX_SAFE_MEM_MB,
+    parse_rollback_json,
+)
 
 
 class MockKidoDaemon:
@@ -730,6 +736,11 @@ class TestSyncSDK(unittest.TestCase):
         self.addCleanup(quoted.close)
         with self.assertRaises(ValidationError):
             quoted.fork_many("warm-state", 11)
+        # Per-call max_fork_batch=0 or > client quota must fail closed against client quota=10.
+        with self.assertRaises(ValidationError):
+            quoted.fork_many("warm-state", 11, max_fork_batch=0)
+        with self.assertRaises(ValidationError):
+            quoted.fork_many("warm-state", 11, max_fork_batch=20)
         with quoted.fork_many("warm-state", 10) as b10:
             self.assertEqual(len(b10), 10)
         with self.assertRaises(ValidationError):
@@ -744,14 +755,23 @@ class TestSyncSDK(unittest.TestCase):
         self.addCleanup(unlimited0.close)
         self.assertIsNone(unlimited0.max_fork_batch)
 
-        # Invalid lower bounds / pool sizes still fail validation.
+        # Distinct overflow message for memory_mb > MAX_SAFE_MEM_MB and cpus > MAX_SAFE_CPUS.
+        with self.assertRaisesRegex(ValidationError, "exceeds byte-size range"):
+            client.start("linux-alpine:latest", memory_mb=MAX_SAFE_MEM_MB + 1)
+        with self.assertRaises(ValidationError):
+            client.start("linux-alpine:latest", cpus=MAX_SAFE_CPUS + 1)
+
+        # Invalid lower bounds, bool-as-int, and pool sizes still fail validation.
         for bad in [
             lambda: KidoClient(max_daemon_pool=0),
             lambda: KidoClient(max_daemon_pool=True),  # type: ignore[arg-type]
             lambda: KidoClient(max_fork_batch=-1),
+            lambda: KidoClient(max_fork_batch=True),  # type: ignore[arg-type]
             lambda: client.start("linux-alpine:latest", cpus=0),
             lambda: client.start("linux-alpine:latest", memory_mb=128),
             lambda: client.fork_many("warm-state", 0),
+            lambda: client.fork_many("warm-state", 1, max_workers=True),  # type: ignore[arg-type]
+            lambda: client.fork_many("warm-state", 1, max_fork_batch=True),  # type: ignore[arg-type]
         ]:
             with self.assertRaises(ValidationError):
                 bad()
@@ -884,11 +904,23 @@ class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             await quoted.fork_many("warm-async", 13)
         with self.assertRaises(ValidationError):
+            await quoted.fork_many("warm-async", 13, max_fork_batch=0)
+        with self.assertRaises(ValidationError):
+            await quoted.fork_many("warm-async", 13, max_fork_batch=20)
+        with self.assertRaises(ValidationError):
             await client.fork_many("warm-async", 5, max_fork_batch=3)
+        with self.assertRaises(ValidationError):
+            await client.fork_many("warm-async", 1, max_concurrency=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            await client.fork_many("warm-async", 1, max_fork_batch=True)  # type: ignore[arg-type]
         with self.assertRaises(ValidationError):
             await client.start("linux-alpine:latest", cpus=0)
         with self.assertRaises(ValidationError):
+            await client.start("linux-alpine:latest", cpus=MAX_SAFE_CPUS + 1)
+        with self.assertRaises(ValidationError):
             await client.start("linux-alpine:latest", memory_mb=128)
+        with self.assertRaisesRegex(ValidationError, "exceeds byte-size range"):
+            await client.start("linux-alpine:latest", memory_mb=MAX_SAFE_MEM_MB + 1)
 
 
 if __name__ == "__main__":

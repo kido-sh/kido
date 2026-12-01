@@ -4,7 +4,10 @@
 package main
 
 import (
+	"strconv"
 	"testing"
+
+	"github.com/kido-sh/kido/internal/mcp"
 )
 
 func TestParseMCPConfigDefaultsAndFlags(t *testing.T) {
@@ -46,9 +49,11 @@ func TestParseMCPConfigDefaultsAndFlags(t *testing.T) {
 	for _, bad := range [][]string{
 		{"--max-sandboxes", "-1"},
 		{"--max-fork-count", "-1"},
+		{"--max-fork-count", strconv.Itoa(mcp.MaxSafeForkCount + 1)},
 		{"--max-cpus", "-1"},
 		{"--max-memory-mb", "-1"},
 		{"--max-memory-mb", "128"},
+		{"--max-memory-mb", strconv.FormatInt(mcp.MaxSafeMemMB+1, 10)},
 	} {
 		if _, _, err := parseMCPConfig(bad); err == nil {
 			t.Fatalf("parseMCPConfig(%v) succeeded, want error", bad)

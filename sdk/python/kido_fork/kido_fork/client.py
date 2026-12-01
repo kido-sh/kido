@@ -47,6 +47,7 @@ DEF_WORKERS = max(8, os.cpu_count() or 8)
 DEF_DAEMON_POOL = max(32, DEF_WORKERS * 4)
 MIN_MEM_MB = 256
 MAX_SAFE_MEM_MB = ((1 << 63) - 1) >> 20
+MAX_SAFE_CPUS = (1 << 31) - 1
 CLEANUP_TIMEOUT_SEC = 15.0
 
 READ_FILE_PY = (
@@ -417,12 +418,16 @@ class KidoClient:
         validate_network(network)
         validate_disk_mode(disk_mode)
         validate_isolation(isolation)
-        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1):
-            raise ValidationError("cpus must be a positive integer")
-        if memory_mb is not None and (
-            not _is_strict_int(memory_mb) or memory_mb < MIN_MEM_MB or memory_mb > MAX_SAFE_MEM_MB
-        ):
-            raise ValidationError(f"memory_mb must be an integer >= {MIN_MEM_MB}")
+        if cpus is not None:
+            if not _is_strict_int(cpus) or cpus < 1:
+                raise ValidationError("cpus must be a positive integer")
+            if cpus > MAX_SAFE_CPUS:
+                raise ValidationError(f"cpus must be <= {MAX_SAFE_CPUS}")
+        if memory_mb is not None:
+            if not _is_strict_int(memory_mb) or memory_mb < MIN_MEM_MB:
+                raise ValidationError(f"memory_mb must be an integer >= {MIN_MEM_MB}")
+            if memory_mb > MAX_SAFE_MEM_MB:
+                raise ValidationError("memory_mb exceeds byte-size range")
 
         args: list[str] = ["run", "-d", "--entrypoint", ""]
         if name:

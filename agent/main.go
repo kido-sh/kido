@@ -30,6 +30,8 @@ import (
 
 const (
 	minMaxConns    = 256
+	fdReserve      = maxPreAuth + 64
+	fdsPerSession  = 8
 	nofileFallback = 65536
 	darwinDefMaxFD = 10240
 	rbHalt         = 0x08 // RB_HALT from <sys/reboot.h>
@@ -88,26 +90,38 @@ func raiseNofileLimit() {
 }
 
 func computeMaxConns(nofile uint64, hasLimit bool, envVal string) int {
+	override := 0
 	if s := strings.TrimSpace(envVal); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
-			return min(n, math.MaxInt32)
+			override = min(n, math.MaxInt32)
 		}
 	}
-	if !hasLimit || nofile == 0 {
+	if !hasLimit {
+		if override > 0 {
+			return override
+		}
 		return minMaxConns
 	}
 	eff := nofile
 	if eff == unix.RLIM_INFINITY {
 		eff = nofileFallback
 	}
-	scaled := eff / 4
-	if scaled < minMaxConns {
-		return minMaxConns
+	var avail uint64
+	if eff > fdReserve {
+		avail = eff - fdReserve
+	}
+	scaled := avail / fdsPerSession
+	if scaled < 1 {
+		scaled = 1
 	}
 	if scaled > math.MaxInt32 {
-		return math.MaxInt32
+		scaled = math.MaxInt32
 	}
-	return int(scaled)
+	safeMax := int(scaled)
+	if override > 0 {
+		return min(override, safeMax)
+	}
+	return safeMax
 }
 
 func probeMaxConns() int {

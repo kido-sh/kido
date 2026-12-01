@@ -25,15 +25,16 @@ const (
 	ServerName   = "kido-mcp"
 	DefServerVer = "0.8.0"
 
-	MaxLineBytes    = 4 << 20
-	DefMaxOutBytes  = 1 << 20
-	MaxOutBytesCap  = 4 << 20
-	DefMaxSandboxes = 0 // 0 = unlimited (OSS default)
-	DefMaxForkCount = 0 // 0 = unlimited (OSS default)
-	DefMaxExecMS    = 60000
-	MinSandboxMemMB = 256
-	MaxSafeMemMB    = math.MaxInt64 >> 20
-	StopWaitSec     = 5
+	MaxLineBytes     = 4 << 20
+	DefMaxOutBytes   = 1 << 20
+	MaxOutBytesCap   = 4 << 20
+	DefMaxSandboxes  = 0 // 0 = unlimited (OSS default)
+	DefMaxForkCount  = 0 // 0 = unlimited (OSS default)
+	MaxSafeForkCount = 65536
+	DefMaxExecMS     = 60000
+	MinSandboxMemMB  = 256
+	MaxSafeMemMB     = math.MaxInt64 >> 20
+	StopWaitSec      = 5
 
 	ErrParse        = -32700
 	ErrInvalidReq   = -32600
@@ -64,6 +65,9 @@ func MaxForkWorkers() int {
 func maxForkWorkers(ncpu int) int {
 	if ncpu < 1 {
 		return 64
+	}
+	if ncpu > math.MaxInt/4 {
+		return math.MaxInt
 	}
 	return max(64, ncpu*4)
 }

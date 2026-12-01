@@ -29,10 +29,12 @@ pub const DEFAULT_DISK_QUOTA: u64 = 0; // 0 = unlimited (OSS default)
 
 const STATE_TABLE_PAGE_SIZE: usize = 4096;
 pub const DEF_BASE_CACHE_BLKS: usize = 4096; // 16 MiB default per-VM read cache under strict isolation
+pub const MAX_BASE_CACHE_BLKS: usize = 262_144; // 1 GiB anti-OOM ceiling per VM
 
 fn parse_base_cache_blocks(raw: Option<&str>) -> usize {
     raw.and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
+        .map(|v| v.min(MAX_BASE_CACHE_BLKS))
         .unwrap_or(DEF_BASE_CACHE_BLKS)
 }
 
@@ -1311,7 +1313,7 @@ impl BaseDiskReader {
         self.base_cache_blocks = if blocks == 0 {
             DEF_BASE_CACHE_BLKS
         } else {
-            blocks
+            blocks.min(MAX_BASE_CACHE_BLKS)
         };
         while self.cache.len() > self.base_cache_blocks {
             if let Some(evict) = self.cache_order.pop_front() {
@@ -3898,6 +3900,7 @@ mod tests {
         assert_eq!(parse_base_cache_blocks(Some("0")), DEF_BASE_CACHE_BLKS);
         assert_eq!(parse_base_cache_blocks(Some("bad")), DEF_BASE_CACHE_BLKS);
         assert_eq!(parse_base_cache_blocks(Some("8192")), 8192);
+        assert_eq!(parse_base_cache_blocks(Some("999999999")), MAX_BASE_CACHE_BLKS);
 
         let base_path = unique_tmp("unlimited-quota-base.img");
         let disk_size = 64 * 1024u64; // 16 blocks
@@ -3951,6 +3954,8 @@ mod tests {
         assert_eq!(reader.cache.len(), 2);
         reader.set_base_cache_blocks(0);
         assert_eq!(reader.base_cache_blocks(), DEF_BASE_CACHE_BLKS);
+        reader.set_base_cache_blocks(MAX_BASE_CACHE_BLKS + 1024);
+        assert_eq!(reader.base_cache_blocks(), MAX_BASE_CACHE_BLKS);
 
         let _ = std::fs::remove_file(&base_path);
     }

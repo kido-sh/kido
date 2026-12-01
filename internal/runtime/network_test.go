@@ -249,4 +249,32 @@ func TestFreeSubnetSpillsBeyond127AndSkipsNetEngine(t *testing.T) {
 	if p.String() != "172.17.0.0/24" {
 		t.Fatalf("broad-skip subnet = %s, want 172.17.0.0/24", p)
 	}
+
+	// 4. Narrower (/25, /26) and broader (/20) taken prefixes are skipped without overlap.
+	mixedTaken := []netip.Prefix{
+		netip.MustParsePrefix("192.168.128.128/25"),
+		netip.MustParsePrefix("192.168.129.64/26"),
+	}
+	pm, err := freeSubnet(mixedTaken)
+	if err != nil || pm.String() != "192.168.130.0/24" {
+		t.Fatalf("narrow-prefix skip = (%s, %v), want 192.168.130.0/24", pm, err)
+	}
+	slash20Taken := []netip.Prefix{
+		netip.MustParsePrefix("192.168.128.0/17"),
+		netip.MustParsePrefix("172.16.0.0/20"),
+	}
+	p20, err := freeSubnet(slash20Taken)
+	if err != nil || p20.String() != "172.16.16.0/24" {
+		t.Fatalf("/20 skip = (%s, %v), want 172.16.16.0/24", p20, err)
+	}
+
+	// 5. Full 3-tier pool exhaustion returns a clean error.
+	allTaken := []netip.Prefix{
+		netip.MustParsePrefix("192.168.128.0/17"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+	}
+	if _, err := freeSubnet(allTaken); err == nil || !strings.Contains(err.Error(), "no free subnet left") {
+		t.Fatalf("full exhaustion err = %v, want no free subnet left", err)
+	}
 }

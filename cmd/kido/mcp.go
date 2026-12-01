@@ -45,6 +45,9 @@ func parseMCPConfig(args []string) (mcp.Config, bool, error) {
 	if *maxForkCount < 0 {
 		return mcp.Config{}, false, errors.New("--max-fork-count must be >= 0 (0 = unlimited)")
 	}
+	if *maxForkCount > mcp.MaxSafeForkCount {
+		return mcp.Config{}, false, fmt.Errorf("--max-fork-count must be between 0 and %d", mcp.MaxSafeForkCount)
+	}
 	if *maxCPUs < 0 {
 		return mcp.Config{}, false, errors.New("--max-cpus must be >= 0 (0 = unlimited)")
 	}
@@ -53,6 +56,9 @@ func parseMCPConfig(args []string) (mcp.Config, bool, error) {
 	}
 	if *maxMemoryMB > 0 && *maxMemoryMB < mcp.MinSandboxMemMB {
 		return mcp.Config{}, false, fmt.Errorf("--max-memory-mb must be 0 (unlimited) or at least %d", mcp.MinSandboxMemMB)
+	}
+	if int64(*maxMemoryMB) > mcp.MaxSafeMemMB {
+		return mcp.Config{}, false, errors.New("--max-memory-mb exceeds byte-size range")
 	}
 	if *maxExecMS < 1 {
 		return mcp.Config{}, false, errors.New("--max-exec-ms must be at least 1")

@@ -34,6 +34,8 @@ use crate::proto::{
 };
 
 const MIN_MAX_CONNS: usize = 256;
+const FD_RESERVE: u64 = (MAX_PRE_AUTH as u64) + 64;
+const FDS_PER_SESSION: u64 = 8;
 const NOFILE_INF_FALLBACK: u64 = 65_536;
 const MAX_PRE_AUTH_WORKERS: usize = MAX_PRE_AUTH * 2;
 #[cfg(target_os = "macos")]
@@ -941,21 +943,24 @@ fn raise_nofile_limit() {
 }
 
 fn compute_max_conns(nofile: Option<u64>, env_override: Option<&str>) -> usize {
-    if let Some(raw) = env_override
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    let inf = libc::RLIM_INFINITY;
-    let eff_nofile = match nofile {
-        Some(v) if v == inf => NOFILE_INF_FALLBACK,
-        Some(v) if v > 0 => v,
-        _ => return MIN_MAX_CONNS,
+    let override_val = env_override
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let Some(raw_nofile) = nofile else {
+        return override_val.unwrap_or(MIN_MAX_CONNS);
     };
-    usize::try_from(eff_nofile / 4)
+    let eff_nofile = if raw_nofile == libc::RLIM_INFINITY {
+        NOFILE_INF_FALLBACK
+    } else {
+        raw_nofile
+    };
+    let safe_max = usize::try_from(eff_nofile.saturating_sub(FD_RESERVE) / FDS_PER_SESSION)
         .unwrap_or(usize::MAX)
-        .max(MIN_MAX_CONNS)
+        .max(1);
+    match override_val {
+        Some(n) => n.min(safe_max),
+        None => safe_max,
+    }
 }
 
 fn probe_max_conns() -> usize {
@@ -1477,6 +1482,7 @@ mod tests {
             pending: Pending::default(),
             live_pre_auth: AtomicUsize::new(0),
             active_conns: AtomicUsize::new(0),
+            max_conns: MIN_MAX_CONNS,
             refusals: RateLog::default(),
             halt: Once::new(),
             mounts: Arc::new(SysMounts),
@@ -1810,19 +1816,22 @@ mod tests {
         assert_eq!(MAX_PRE_AUTH, 256);
         assert_eq!(MAX_PRE_AUTH_WORKERS, 512);
 
-        // Dynamic scaling from guest RLIMIT_NOFILE.
+        // Dynamic scaling from guest RLIMIT_NOFILE reserving FD_RESERVE=320 FDs at 8 FDs/session.
         assert_eq!(compute_max_conns(None, None), 256);
-        assert_eq!(compute_max_conns(Some(0), None), 256);
-        assert_eq!(compute_max_conns(Some(512), None), 256);
-        assert_eq!(compute_max_conns(Some(1024), None), 256);
-        assert_eq!(compute_max_conns(Some(10_240), None), 2560);
-        assert_eq!(compute_max_conns(Some(65_536), None), 16_384);
-        assert_eq!(compute_max_conns(Some(libc::RLIM_INFINITY), None), 16_384);
+        assert_eq!(compute_max_conns(None, Some("1024")), 1024);
+        assert_eq!(compute_max_conns(Some(0), None), 1);
+        assert_eq!(compute_max_conns(Some(256), None), 1);
+        assert_eq!(compute_max_conns(Some(512), None), 24);
+        assert_eq!(compute_max_conns(Some(1024), None), 88);
+        assert_eq!(compute_max_conns(Some(10_240), None), 1240);
+        assert_eq!(compute_max_conns(Some(65_536), None), 8152);
+        assert_eq!(compute_max_conns(Some(libc::RLIM_INFINITY), None), 8152);
 
-        // KIDO_AGENT_MAX_CONNS override: positive enforces explicit limit; 0/invalid uses dynamic.
-        assert_eq!(compute_max_conns(Some(10_240), Some("0")), 2560);
-        assert_eq!(compute_max_conns(Some(10_240), Some("invalid")), 2560);
+        // KIDO_AGENT_MAX_CONNS override: 0/invalid uses dynamic; positive clamped to safe FD headroom.
+        assert_eq!(compute_max_conns(Some(10_240), Some("0")), 1240);
+        assert_eq!(compute_max_conns(Some(10_240), Some("invalid")), 1240);
         assert_eq!(compute_max_conns(Some(10_240), Some("1024")), 1024);
-        assert_eq!(compute_max_conns(Some(512), Some("4096")), 4096);
+        assert_eq!(compute_max_conns(Some(10_240), Some("5000")), 1240);
+        assert_eq!(compute_max_conns(Some(512), Some("4096")), 24);
     }
 }

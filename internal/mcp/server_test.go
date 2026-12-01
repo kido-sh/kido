@@ -1148,6 +1148,9 @@ func TestOSSDefaultsUnrestrictedAndQuotasEnforced(t *testing.T) {
 	if got := maxForkWorkers(128); got != 512 {
 		t.Fatalf("maxForkWorkers(128) = %d, want 512", got)
 	}
+	if got := maxForkWorkers(math.MaxInt); got != math.MaxInt {
+		t.Fatalf("maxForkWorkers(MaxInt) = %d, want MaxInt", got)
+	}
 
 	// 2. OSS defaults (zero Config): unrestricted sandboxes, fork count (>64), CPUs (>32), RAM (>64 GiB), workers (>16).
 	fb := newFakeBackend()
@@ -1166,8 +1169,8 @@ func TestOSSDefaultsUnrestrictedAndQuotasEnforced(t *testing.T) {
 				t.Fatalf("unrestricted sandbox_create schema unexpectedly set memory_mb.maximum")
 			}
 		case "sandbox_fork_many":
-			if _, has := props["count"].(map[string]any)["maximum"]; has {
-				t.Fatalf("unrestricted sandbox_fork_many schema unexpectedly set count.maximum")
+			if got := props["count"].(map[string]any)["maximum"]; got != MaxSafeForkCount {
+				t.Fatalf("unrestricted sandbox_fork_many count.maximum = %v, want %d", got, MaxSafeForkCount)
 			}
 			if got := props["concurrency"].(map[string]any)["maximum"]; got != MaxForkWorkers() {
 				t.Fatalf("concurrency.maximum = %v, want %d", got, MaxForkWorkers())
@@ -1301,5 +1304,52 @@ func TestOSSDefaultsUnrestrictedAndQuotasEnforced(t *testing.T) {
 	})
 	if r30.Error == nil || r30.Error.Code != ErrInvalidParam || !strings.Contains(r30.Error.Message, "session sandbox quota exceeded") {
 		t.Fatalf("expected session sandbox quota exceeded, got %+v", r30)
+	}
+
+	// 4. Anti-OOM batch ceiling rejects count > MaxSafeForkCount with -32602 without OOM,
+	// and atomic failure aborts remaining dispatch immediately.
+	rOOM := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_fork_many", "arguments": map[string]any{"source": "s-big", "count": MaxSafeForkCount + 1}},
+	})
+	if rOOM.Error == nil || rOOM.Error.Code != ErrInvalidParam {
+		t.Fatalf("expected -32602 for count > MaxSafeForkCount, got %+v", rOOM)
+	}
+
+	fbAbort := newFakeBackend()
+	fbAbort.snapshots["s-ab"] = &SnapshotInfo{Name: "s-ab", Image: "linux-alpine:latest"}
+	fbAbort.failForkAt = 3
+	srvAbort := NewServer(fbAbort, Config{})
+	rAbort := mustCall(t, srvAbort, map[string]any{
+		"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "sandbox_fork_many",
+			"arguments": map[string]any{"source": "s-ab", "count": 500, "concurrency": 1, "atomic": true},
+		},
+	})
+	if rAbort.Error != nil {
+		t.Fatalf("expected tool error result on atomic abort, got RPC error: %+v", rAbort.Error)
+	}
+	if tr := rAbort.Result.(*ToolCallResult); !tr.IsError || !strings.Contains(tr.Content[0].Text, "simulated fork failure") {
+		t.Fatalf("unexpected atomic abort result: %+v", tr)
+	}
+	if calls := fbAbort.forkCalls.Load(); calls != 3 {
+		t.Fatalf("atomic failure dispatched %d forks, want immediate abort at 3", calls)
+	}
+	if srvAbort.OwnedCount() != 0 {
+		t.Fatalf("atomic abort leaked owned sandboxes: %d", srvAbort.OwnedCount())
+	}
+
+	// 5. normalizeConfig clamps out-of-range MaxMemoryMB and MaxForkCount so schema is always satisfiable.
+	srvNorm := NewServer(newFakeBackend(), Config{MaxMemoryMB: 64, MaxForkCount: MaxSafeForkCount + 99})
+	if srvNorm.cfg.MaxMemoryMB != MinSandboxMemMB {
+		t.Fatalf("MaxMemoryMB = %d, want clamped %d", srvNorm.cfg.MaxMemoryMB, MinSandboxMemMB)
+	}
+	if srvNorm.cfg.MaxForkCount != MaxSafeForkCount {
+		t.Fatalf("MaxForkCount = %d, want clamped %d", srvNorm.cfg.MaxForkCount, MaxSafeForkCount)
+	}
+	srvNormHi := NewServer(newFakeBackend(), Config{MaxMemoryMB: math.MaxInt})
+	if int64(srvNormHi.cfg.MaxMemoryMB) > MaxSafeMemMB {
+		t.Fatalf("MaxMemoryMB = %d exceeds MaxSafeMemMB %d", srvNormHi.cfg.MaxMemoryMB, MaxSafeMemMB)
 	}
 }

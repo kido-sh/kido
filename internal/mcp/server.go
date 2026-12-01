@@ -47,6 +47,9 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.MaxForkCount < 0 {
 		cfg.MaxForkCount = 0
 	}
+	if cfg.MaxForkCount > MaxSafeForkCount {
+		cfg.MaxForkCount = MaxSafeForkCount
+	}
 	if cfg.MaxSandboxes > 0 && cfg.MaxForkCount > 0 && cfg.MaxForkCount > cfg.MaxSandboxes {
 		cfg.MaxForkCount = cfg.MaxSandboxes
 	}
@@ -58,6 +61,13 @@ func normalizeConfig(cfg Config) Config {
 	}
 	if cfg.MaxMemoryMB < 0 {
 		cfg.MaxMemoryMB = 0
+	}
+	if cfg.MaxMemoryMB > 0 && cfg.MaxMemoryMB < MinSandboxMemMB {
+		cfg.MaxMemoryMB = MinSandboxMemMB
+	}
+	maxIntMemMB := min(int64(math.MaxInt), MaxSafeMemMB)
+	if int64(cfg.MaxMemoryMB) > maxIntMemMB {
+		cfg.MaxMemoryMB = int(maxIntMemMB)
 	}
 	if cfg.MaxOutputBytes <= 0 {
 		cfg.MaxOutputBytes = DefMaxOutBytes
@@ -853,6 +863,9 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 	if a.Count < 1 {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: "count must be at least 1"}, nil
 	}
+	if a.Count > MaxSafeForkCount {
+		return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("count %d exceeds maximum batch size %d", a.Count, MaxSafeForkCount)}, nil
+	}
 	if s.cfg.MaxForkCount > 0 && a.Count > s.cfg.MaxForkCount {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("count must be between 1 and %d", s.cfg.MaxForkCount)}, nil
 	}
@@ -900,29 +913,63 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 	}()
 
 	start := time.Now()
+	forkCtx, cancelFork := context.WithCancel(ctx)
+	defer cancelFork()
+
 	type item struct {
+		idx  int
 		info *SandboxInfo
 		err  error
 	}
-	results := make([]item, a.Count)
+	var (
+		resMu     sync.Mutex
+		collected []item
+		firstErr  error
+	)
+	record := func(idx int, info *SandboxInfo, err error) {
+		resMu.Lock()
+		collected = append(collected, item{idx: idx, info: info, err: err})
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		resMu.Unlock()
+		if err != nil && atomic {
+			cancelFork()
+		}
+	}
+
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
+	dispatched := 0
+dispatch:
 	for i := 0; i < a.Count; i++ {
+		if forkCtx.Err() != nil {
+			break
+		}
+		select {
+		case <-forkCtx.Done():
+			break dispatch
+		case sem <- struct{}{}:
+		}
+		if forkCtx.Err() != nil {
+			<-sem
+			break
+		}
+		dispatched++
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			defer func() {
 				if r := recover(); r != nil {
-					results[idx] = item{err: fmt.Errorf("fork worker panic: %v", r)}
+					record(idx, nil, fmt.Errorf("fork worker panic: %v", r))
 				}
 			}()
 			childName := ""
 			if a.NamePrefix != "" {
 				childName = fmt.Sprintf("%s-%d", a.NamePrefix, idx+1)
 			}
-			info, err := s.backend.Fork(ctx, ForkReq{
+			info, err := s.backend.Fork(forkCtx, ForkReq{
 				Source:    a.Source,
 				Name:      childName,
 				RM:        a.RM,
@@ -930,20 +977,28 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 				Isolation: a.Isolation,
 				Headless:  a.Headless,
 			})
-			results[idx] = item{info: info, err: err}
+			record(idx, info, err)
 		}(i)
 	}
 	wg.Wait()
 
+	slices.SortFunc(collected, func(x, y item) int { return x.idx - y.idx })
 	var (
 		succeeded []*SandboxInfo
 		errs      []string
 	)
-	for _, r := range results {
+	for _, r := range collected {
 		if r.err != nil {
 			errs = append(errs, r.err.Error())
 		} else if r.info != nil {
 			succeeded = append(succeeded, r.info)
+		}
+	}
+	if dispatched < a.Count && len(errs) == 0 {
+		if cerr := ctx.Err(); cerr != nil {
+			errs = append(errs, cerr.Error())
+		} else {
+			errs = append(errs, context.Canceled.Error())
 		}
 	}
 
@@ -967,8 +1022,13 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 
 	if len(errs) > 0 && atomic {
 		destroyChildren(succeeded)
+		trigger := errs[0]
+		if firstErr != nil {
+			trigger = firstErr.Error()
+		}
+		failedCount := a.Count - len(succeeded)
 		return nil, nil, fmt.Errorf("fork_many failed (%d/%d failed, rolled back %d children): %s",
-			len(errs), a.Count, len(succeeded), errs[0])
+			failedCount, a.Count, len(succeeded), trigger)
 	}
 
 	ids := make([]string, 0, len(succeeded))
@@ -1159,10 +1219,10 @@ func (s *Server) toolDefs() []Tool {
 	if s.cfg.MaxMemoryMB > 0 {
 		memProp["maximum"] = s.cfg.MaxMemoryMB
 	}
-	countProp := map[string]any{"type": "integer", "minimum": 1, "description": "Number of isolated forks to launch."}
+	countProp := map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSafeForkCount, "description": "Number of isolated forks to launch."}
 	if s.cfg.MaxForkCount > 0 {
 		countProp["maximum"] = s.cfg.MaxForkCount
-	} else if s.cfg.MaxSandboxes > 0 {
+	} else if s.cfg.MaxSandboxes > 0 && s.cfg.MaxSandboxes < MaxSafeForkCount {
 		countProp["maximum"] = s.cfg.MaxSandboxes
 	}
 	return []Tool{
