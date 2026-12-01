@@ -1,7 +1,8 @@
 #!/bin/sh
-# Install kido for the current user, without sudo: kido goes into PREFIX (default ~/.local), then
-# `kido setup` pulls the Darwin image into KIDO_HOME (default ~/.kido). Nothing else on the system
-# changes.
+# Install kido for the current user, without sudo: kido goes into PREFIX (default ~/.local), with
+# Linux OCI microVM support ready out of the box (`kido import-oci alpine:3.21 && kido run`). On
+# macOS, `kido setup` can also pull the Darwin base image into KIDO_HOME (default ~/.kido). Nothing
+# else on the system changes.
 #
 #   curl -fsSL https://kido.sh/install.sh | sh
 #   curl -fsSL https://github.com/kido-sh/kido/releases/latest/download/install.sh | sh
@@ -26,7 +27,7 @@ usage() {
 	cat >&2 <<'USAGE'
 usage: install.sh [--prefix DIR] [--version V] [--repo OWNER/NAME] [--tarball FILE]
                   [--image REMOTE_REF] [--no-setup]
-Installs kido into PREFIX/bin (default ~/.local/bin), then runs `kido setup`.
+Installs kido, kido-d, VMM helpers, and Linux guest agents into PREFIX (default ~/.local).
 USAGE
 	exit 2
 }
@@ -96,11 +97,12 @@ main() {
 	Linux)
 		case $(uname -m) in
 		aarch64 | arm64) target=linux-arm64 ;;
-		*) die "kido needs an arm64 (aarch64) Linux host, got: $(uname -m)" ;;
+		x86_64 | amd64) target=linux-amd64 ;;
+		*) die "kido needs an arm64 (aarch64) or amd64 (x86_64) Linux host, got: $(uname -m)" ;;
 		esac
 		;;
 	*)
-		die "kido runs on macOS (arm64) and Linux (arm64) only, got: $host_os"
+		die "kido runs on macOS (arm64) and Linux (arm64, amd64) only, got: $host_os"
 		;;
 	esac
 	[ "$(id -u)" != 0 ] || die "run this as your own user, not root: kido needs no sudo"
@@ -146,17 +148,23 @@ main() {
 
 	mkdir "$tmp/x"
 	tar -xzf "$archive" -C "$tmp/x" || die "cannot unpack $archive"
-	[ -f "$tmp/x/bin/kido" ] || die "$archive has no bin/kido"
+	for d in bin libexec libexec/kido share share/doc share/doc/kido; do
+		[ ! -L "$tmp/x/$d" ] || die "$archive contains unexpected symlink directory: $d"
+	done
+	[ -f "$tmp/x/bin/kido" ] && [ ! -L "$tmp/x/bin/kido" ] || die "$archive has no regular bin/kido"
 
 	install -d "$prefix/bin" "$prefix/libexec/kido" "$prefix/share/doc/kido"
 	install -m 0755 "$tmp/x/bin/kido" "$prefix/bin/kido"
-	for helper in kido-agent kido-vmm kido-vk-worker kido-probe; do
-		if [ -f "$tmp/x/libexec/kido/$helper" ]; then
+	if [ -f "$tmp/x/bin/kido-d" ] && [ ! -L "$tmp/x/bin/kido-d" ]; then
+		install -m 0755 "$tmp/x/bin/kido-d" "$prefix/bin/kido-d"
+	fi
+	for helper in kido-agent kido-agent-linux kido-agent-linux-arm64 kido-agent-linux-amd64 kido-vmm kido-vmm-hvf kido-vk-worker kido-probe; do
+		if [ -f "$tmp/x/libexec/kido/$helper" ] && [ ! -L "$tmp/x/libexec/kido/$helper" ]; then
 			install -m 0755 "$tmp/x/libexec/kido/$helper" "$prefix/libexec/kido/$helper"
 		fi
 	done
 	for doc in "$tmp"/x/share/doc/kido/*; do
-		if [ -f "$doc" ]; then
+		if [ -f "$doc" ] && [ ! -L "$doc" ]; then
 			install -m 0644 "$doc" "$prefix/share/doc/kido/"
 		fi
 	done
@@ -177,8 +185,11 @@ main() {
 		;;
 	esac
 
-	if [ "$run_setup" = 0 ]; then
-		say "Next: $prefix/bin/kido setup   (pulls the Darwin image into KIDO_HOME, ~/.kido by default)"
+	if [ "$run_setup" = 0 ] || { [ "$host_os" = Linux ] && [ -z "$image" ]; }; then
+		say "Next: $prefix/bin/kido import-oci alpine:3.21 && $prefix/bin/kido run --rm alpine:3.21 uname -a"
+		if [ "$host_os" = Darwin ] || [ "$target" = linux-arm64 ]; then
+			say "Optional (Darwin guests): $prefix/bin/kido setup"
+		fi
 		return 0
 	fi
 	set -- setup
@@ -187,6 +198,7 @@ main() {
 		say "kido is installed, but \`kido $*\` failed (see above); fix that and run it again"
 		exit 1
 	fi
+	say "Next (Linux OCI guests): $prefix/bin/kido import-oci alpine:3.21 && $prefix/bin/kido run --rm alpine:3.21 uname -a"
 }
 
 main "$@"

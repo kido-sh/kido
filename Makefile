@@ -10,10 +10,11 @@ CODESIGN    ?= codesign
 HOST_OS     := $(shell $(GO) env GOHOSTOS)
 HOST_ARCH   := $(shell $(GO) env GOHOSTARCH)
 TARGET_OS   ?= $(if $(GOOS),$(GOOS),$(HOST_OS))
-TARGET_ARCH ?= $(if $(GOARCH),$(GOARCH),arm64)
-HAVE_VULKAN_HDR   := $(shell test -f /usr/include/vulkan/vulkan.h && echo yes || echo no)
-BUILD_VK_WORKER   ?= yes
-REQUIRE_VK_WORKER ?= 0
+TARGET_ARCH ?= $(if $(GOARCH),$(GOARCH),$(HOST_ARCH))
+HAVE_VULKAN_HDR    := $(shell test -f /usr/include/vulkan/vulkan.h && echo yes || echo no)
+BUILD_VK_WORKER    ?= yes
+REQUIRE_VK_WORKER  ?= 0
+BUILD_LINUX_AGENTS ?= yes
 PREFIX      ?= /usr/local
 DESTDIR     ?=
 # Where builds and release archives go.
@@ -44,9 +45,14 @@ SIGN_IDENTITY  ?=
 SIGN_ID_PREFIX ?= sh.kido.
 export DEVELOPER_ID SIGN_IDENTITY SIGN_ID_PREFIX
 
+LINUX_AGENT_TARGETS :=
+ifeq ($(BUILD_LINUX_AGENTS),yes)
+LINUX_AGENT_TARGETS := $(OUT)/kido-agent-linux $(OUT)/kido-agent-linux-amd64
+endif
+
 ifeq ($(TARGET_OS),darwin)
 BINARIES      := kido kido-d kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(LINUX_AGENT_TARGETS)
 ifeq ($(TARGET_ARCH),arm64)
 BINARIES      += kido-vmm-hvf
 BUILD_TARGETS += $(OUT)/kido-vmm-hvf
@@ -56,7 +62,7 @@ KIDO_ENV      := GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 BINARIES      := kido kido-d kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(LINUX_AGENT_TARGETS)
 ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 BINARIES      += kido-probe
 BUILD_TARGETS += $(OUT)/kido-probe
@@ -70,7 +76,7 @@ KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
 BINARIES      := kido kido-d kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(LINUX_AGENT_TARGETS)
 SIGN_DEP      := build
 KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
@@ -138,14 +144,14 @@ kido-agent-linux: $(OUT)/kido-agent-linux
 $(OUT)/kido-agent-linux: $(AGENT_RS_SOURCES)
 	@mkdir -p $(OUT)
 	cd agent-rs && $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
-	cp agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent $@
+	install -m 0755 agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent $@
 
 kido-agent-linux-amd64: $(OUT)/kido-agent-linux-amd64
 
 $(OUT)/kido-agent-linux-amd64: $(AGENT_RS_SOURCES)
 	@mkdir -p $(OUT)
 	cd agent-rs && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
-	cp agent-rs/target/x86_64-unknown-linux-musl/release/kido-agent $@
+	install -m 0755 agent-rs/target/x86_64-unknown-linux-musl/release/kido-agent $@
 
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.
@@ -158,12 +164,12 @@ $(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m v
 $(OUT)/kido-vmm-hvf: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
 	cd vmm-linux && $(CARGO) build --release --locked
-	cp vmm-linux/target/release/kido-vmm $@
+	install -m 0755 vmm-linux/target/release/kido-vmm $@
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
 	cd vmm-linux && $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
-	cp vmm-linux/target/aarch64-unknown-linux-musl/release/kido-vmm $@
+	install -m 0755 vmm-linux/target/aarch64-unknown-linux-musl/release/kido-vmm $@
 ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 $(OUT)/kido-probe: vmm-linux/kido-probe/kido-probe.c vmm-linux/kido-probe/Makefile
 	@mkdir -p $(OUT)
@@ -178,7 +184,7 @@ else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
 	cd vmm-linux && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
-	cp vmm-linux/target/x86_64-unknown-linux-musl/release/kido-vmm $@
+	install -m 0755 vmm-linux/target/x86_64-unknown-linux-musl/release/kido-vmm $@
 endif
 
 ifeq ($(TARGET_OS),darwin)
@@ -259,6 +265,16 @@ dist: $(SIGN_DEP)
 	install -d $(DIST_ROOT)/bin $(DIST_ROOT)/libexec/kido $(DIST_ROOT)/share/doc/kido
 	install -m 0755 $(OUT)/kido $(DIST_ROOT)/bin/kido
 	install -m 0755 $(OUT)/kido-agent $(DIST_ROOT)/libexec/kido/kido-agent
+ifeq ($(BUILD_LINUX_AGENTS),yes)
+	@for a in kido-agent-linux kido-agent-linux-amd64; do \
+	  if [ ! -f "$(OUT)/$$a" ]; then echo "error: $(OUT)/$$a is missing; a release needs the static Linux guest agents" >&2; exit 1; fi; \
+	  install -m 0755 "$(OUT)/$$a" "$(DIST_ROOT)/libexec/kido/$$a"; \
+	done
+else
+	@for a in kido-agent-linux kido-agent-linux-amd64; do \
+	  if [ -f "$(OUT)/$$a" ]; then install -m 0755 "$(OUT)/$$a" "$(DIST_ROOT)/libexec/kido/$$a"; fi; \
+	done
+endif
 ifeq ($(HAVE_VMM),yes)
 	install -m 0755 $(OUT)/kido-vmm $(DIST_ROOT)/libexec/kido/kido-vmm
 endif
@@ -305,6 +321,10 @@ install: $(SIGN_DEP)
 	@if [ -f $(OUT)/kido-agent ]; then echo "install -m 0755 $(OUT)/kido-agent $(LIBEXECDIR)/kido-agent"; \
 	  install -m 0755 $(OUT)/kido-agent $(LIBEXECDIR)/kido-agent; \
 	else echo "note: $(OUT)/kido-agent was not built; not installing it" >&2; fi
+	@for a in kido-agent-linux kido-agent-linux-amd64; do \
+	  if [ -f "$(OUT)/$$a" ]; then echo "install -m 0755 $(OUT)/$$a $(LIBEXECDIR)/$$a"; \
+	    install -m 0755 "$(OUT)/$$a" "$(LIBEXECDIR)/$$a"; fi; \
+	done
 ifeq ($(HAVE_VMM),yes)
 	install -m 0755 $(OUT)/kido-vmm $(LIBEXECDIR)/kido-vmm
 endif
@@ -326,7 +346,7 @@ endif
 	install -m 0644 LICENSE $(DOCDIR)/LICENSE
 
 uninstall:
-	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vmm-hvf $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
+	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-agent-linux $(LIBEXECDIR)/kido-agent-linux-arm64 $(LIBEXECDIR)/kido-agent-linux-amd64 $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vmm-hvf $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
 	-rmdir $(LIBEXECDIR) $(DOCDIR) 2>/dev/null
 
 ifeq ($(TARGET_OS),darwin)
@@ -349,7 +369,7 @@ help:
 	@echo "make sign-status  show active macOS signing config and verify $(OUT)/* signatures"
 	@echo "make dist         $(DIST_TAR), $(DISTDIR)/install.sh and $(DISTDIR)/SHA256SUMS"
 	@echo "make sign-dist RELEASE_KEY=FILE   sign SHA256SUMS with ssh-keygen -Y sign"
-	@echo "make install      install into PREFIX=$(PREFIX) (DESTDIR is honored); then run: kido setup"
+	@echo "make install      install into PREFIX=$(PREFIX) (DESTDIR is honored); then run: kido import-oci alpine:3.21 && kido run --rm alpine:3.21 uname -a"
 	@echo "make uninstall    remove what install put there"
 	@echo "make test | vet   go test ./... | go vet ./..."
 	@echo "make clean        remove $(OUT)/ and $(DISTDIR)/"

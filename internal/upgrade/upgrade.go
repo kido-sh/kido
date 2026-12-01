@@ -58,7 +58,11 @@ var payload = []struct {
 	mode os.FileMode
 }{
 	{"libexec/kido/kido-agent", 0o755},
+	{"libexec/kido/kido-agent-linux", 0o755},
+	{"libexec/kido/kido-agent-linux-arm64", 0o755},
+	{"libexec/kido/kido-agent-linux-amd64", 0o755},
 	{"libexec/kido/kido-vmm", 0o755},
+	{"libexec/kido/kido-vmm-hvf", 0o755},
 	{"libexec/kido/kido-vk-worker", 0o755},
 	{"libexec/kido/kido-probe", 0o755},
 	{"share/doc/kido/README.md", 0o644},
@@ -70,7 +74,7 @@ var payload = []struct {
 var required = requiredFiles(goruntime.GOOS, goruntime.GOARCH)
 
 func requiredFiles(goos, goarch string) []string {
-	if goos == "darwin" || (goos == "linux" && goarch == "arm64") {
+	if goos == "darwin" || (goos == "linux" && (goarch == "arm64" || goarch == "amd64")) {
 		return []string{"bin/kido", "libexec/kido/kido-agent", "libexec/kido/kido-vmm"}
 	}
 	return []string{"bin/kido", "libexec/kido/kido-agent"}
