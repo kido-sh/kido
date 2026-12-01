@@ -254,10 +254,8 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		if err != nil {
 			return err
 		}
-		for _, f := range []string{"console.log", "vmm.log"} {
-			if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
-				return err
-			}
+		if err := resetRestoreAttemptDir(dir); err != nil {
+			return err
 		}
 
 		forwards := make([]string, 0, 1+len(info.Ports))
@@ -276,7 +274,9 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 
 		// Mode B (Default): claim a pre-warmed one-shot empty HVF slot from kido-d.
 		claimedViaDaemon := false
+		triedDaemonThisAttempt := false
 		if tryDaemon {
+			triedDaemonThisAttempt = true
 			ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
 			diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
 			claimReq := SlotClaimRPC{
@@ -323,15 +323,19 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 					}
 					info.PID = 0
 				}
-			} else if ctx.Err() != nil || errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
+			} else if ctx.Err() != nil {
+				return fmt.Errorf("fork interrupted: %w", ctx.Err())
+			} else if errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
 				return derr
 			} else if isRetryableAgentBindErr(derr, agentPort) || isRetryablePreReadyErr(derr) {
 				if attempt+1 < vmmRestoreAttempts {
 					continue
 				}
-				if freshPort, perr := freePort("127.0.0.1", "tcp"); perr == nil {
-					agentPort = freshPort
+				freshPort, perr := freePort("127.0.0.1", "tcp")
+				if perr != nil {
+					return perr
 				}
+				agentPort = freshPort
 			} else {
 				tryDaemon = false
 			}
@@ -339,6 +343,11 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 
 		// Mode A (--no-daemon or daemon fallback): direct kido-vmm-hvf --restore with --ready-fd (zero lsof!).
 		if !claimedViaDaemon {
+			if triedDaemonThisAttempt {
+				if err := resetRestoreAttemptDir(dir); err != nil {
+					return err
+				}
+			}
 			vlog, err := os.OpenFile(filepath.Join(dir, "vmm.log"), os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				return err

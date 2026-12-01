@@ -401,29 +401,26 @@ var (
 	portLeases  = make(map[portLeaseKey]time.Time)
 )
 
+func pruneExpiredPortLeasesLocked(now time.Time) {
+	for k, exp := range portLeases {
+		if !now.Before(exp) {
+			delete(portLeases, k)
+		}
+	}
+}
+
 func reservePortLease(proto string, port int, now time.Time) bool {
 	portLeaseMu.Lock()
 	defer portLeaseMu.Unlock()
 	if len(portLeases) >= 64 {
-		for k, exp := range portLeases {
-			if !now.Before(exp) {
-				delete(portLeases, k)
-			}
-		}
+		pruneExpiredPortLeasesLocked(now)
 	}
 	key := portLeaseKey{proto: proto, port: port}
 	if exp, ok := portLeases[key]; ok && now.Before(exp) {
 		return false
 	}
 	if len(portLeases) >= portLeaseMax {
-		for k, exp := range portLeases {
-			if !now.Before(exp) {
-				delete(portLeases, k)
-			}
-		}
-		if len(portLeases) >= portLeaseMax {
-			clear(portLeases)
-		}
+		clear(portLeases)
 	}
 	portLeases[key] = now.Add(portLeaseTTL)
 	return true
@@ -431,6 +428,12 @@ func reservePortLease(proto string, port int, now time.Time) bool {
 
 func forcePortLease(proto string, port int, now time.Time) {
 	portLeaseMu.Lock()
+	if len(portLeases) >= portLeaseMax {
+		pruneExpiredPortLeasesLocked(now)
+		if len(portLeases) >= portLeaseMax {
+			clear(portLeases)
+		}
+	}
 	portLeases[portLeaseKey{proto: proto, port: port}] = now.Add(portLeaseTTL)
 	portLeaseMu.Unlock()
 }

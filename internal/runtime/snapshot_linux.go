@@ -89,6 +89,8 @@ func kvmRestoreArgs(info *Info, snapDir, mac string, agentPort int, pinCPUs []in
 	return rustVMMRestoreArgs(info, snapDir, mac, agentPort, pinCPUs, extraDisks, cow, gpuArgs, readyFD)
 }
 
+var probeDevKVMCheck = probeDevKVM
+
 func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return err
@@ -107,7 +109,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	if vmm == "" {
 		return errors.New("the kvm backend needs kido-vmm: install it next to kido or in ../libexec/kido, or set KIDO_VMM")
 	}
-	if _, err := probeDevKVM(); err != nil {
+	if _, err := probeDevKVMCheck(); err != nil {
 		return err
 	}
 	plan, err := SelectLinuxKVMAffinity()
@@ -175,10 +177,8 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		if err != nil {
 			return err
 		}
-		for _, f := range []string{"console.log", "vmm.log"} {
-			if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
-				return err
-			}
+		if err := resetRestoreAttemptDir(dir); err != nil {
+			return err
 		}
 
 		forwards := make([]string, 0, 1+len(info.Ports))
@@ -198,7 +198,9 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		// Mode B (Default): claim a pre-warmed one-shot empty hardware slot from kido-d.
 		// Live GPU checkpoints bypass the dormant slotpool and restore directly via Mode A.
 		claimedViaDaemon := false
+		triedDaemonThisAttempt := false
 		if tryDaemon {
+			triedDaemonThisAttempt = true
 			ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
 			diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
 			claimReq := SlotClaimRPC{
@@ -247,15 +249,19 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 					}
 					info.PID = 0
 				}
-			} else if ctx.Err() != nil || errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
+			} else if ctx.Err() != nil {
+				return fmt.Errorf("fork interrupted: %w", ctx.Err())
+			} else if errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
 				return derr
 			} else if isRetryableAgentBindErr(derr, agentPort) || isRetryablePreReadyErr(derr) {
 				if attempt+1 < vmmRestoreAttempts {
 					continue
 				}
-				if freshPort, perr := freePort("127.0.0.1", "tcp"); perr == nil {
-					agentPort = freshPort
+				freshPort, perr := freePort("127.0.0.1", "tcp")
+				if perr != nil {
+					return perr
 				}
+				agentPort = freshPort
 			} else {
 				tryDaemon = false
 			}
@@ -263,6 +269,11 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 
 		// Mode A (--no-daemon or daemon fallback): direct cold-process kido-vmm --restore <ro_snapDir>.
 		if !claimedViaDaemon {
+			if triedDaemonThisAttempt {
+				if err := resetRestoreAttemptDir(dir); err != nil {
+					return err
+				}
+			}
 			vlog, err := os.OpenFile(filepath.Join(dir, "vmm.log"), os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				return err

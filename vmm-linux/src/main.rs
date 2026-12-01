@@ -650,22 +650,47 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
     Ok(Some(std::sync::Arc::new(blk)))
 }
 
+const MAX_STARTUP_ERR_BYTES: usize = 3800;
+
+pub(crate) fn take_passed_fd(fd: RawFd) -> std::os::unix::io::OwnedFd {
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        } else {
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        std::os::unix::io::OwnedFd::from_raw_fd(fd)
+    }
+}
+
 pub(crate) fn report_startup_err(
     ready_fd: &mut Option<std::os::unix::io::OwnedFd>,
     state_file: Option<&Path>,
     msg: String,
 ) -> String {
-    let sanitized = msg.replace(['\r', '\n'], " ");
+    // Write terminal state BEFORE signaling ready_fd so a parent retrying or
+    // falling back in the same container directory cannot race with this write.
+    write_state(state_file, "error");
     if let Some(fd) = ready_fd.take() {
+        let mut sanitized = msg.replace(['\r', '\n'], " ");
+        if sanitized.len() > MAX_STARTUP_ERR_BYTES {
+            let mut cut = MAX_STARTUP_ERR_BYTES;
+            while cut > 0 && !sanitized.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            sanitized.truncate(cut);
+            sanitized.push_str("...");
+        }
         crate::slot::signal_ready_fd(Some(fd), &format!("ERR {sanitized}\n"));
     }
-    write_state(state_file, "error");
     msg
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::io::AsRawFd;
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits, GicVersion};
@@ -679,7 +704,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
-    let mut ctrl_fd = Some(unsafe { OwnedFd::from_raw_fd(ctrl_raw_fd) });
+    let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
 
     let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
     let reserved = ReservedMemory::reserve(RAM_BASE, max_ram_bytes).map_err(|e| {
@@ -846,7 +871,6 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn run_vm(cfg: CliConfig) -> Result<(), String> {
-    use std::os::unix::io::{FromRawFd, OwnedFd};
     use std::sync::Arc;
 
     use crate::boot::{
@@ -869,9 +893,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
     }
 
-    let mut ready_fd = cfg
-        .ready_fd
-        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
 
     write_state(cfg.state_file.as_deref(), "starting");
     let setup = (|| -> Result<_, String> {
@@ -1372,7 +1394,6 @@ fn run_prepared_vm(
         pl011: Arc::clone(&pl011),
         pl031: Arc::clone(&pl031),
         pci_bus: Arc::clone(&pci_bus),
-        ready_fd,
         ready_msg,
         metal: metal_dev.clone(),
     };
@@ -1382,6 +1403,7 @@ fn run_prepared_vm(
         &pin_cpus,
         &sig_fd,
         snap_ctx,
+        &mut ready_fd,
         move || {
             net_on_pause.pause();
             pci_pause.flush_all();
@@ -1416,16 +1438,17 @@ fn run_prepared_vm(
             write_state(cfg.state_file.as_deref(), "stopped");
             Ok(())
         }
-        Err(e) => {
-            write_state(cfg.state_file.as_deref(), "error");
-            Err(e)
-        }
+        Err(e) => Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            e,
+        )),
     }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::io::AsRawFd;
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits};
@@ -1440,7 +1463,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let mut ctrl_fd = Some(unsafe { OwnedFd::from_raw_fd(ctrl_raw_fd) });
+    let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
     let sig_pipe = setup_control_signal_pipe()
         .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
 
@@ -1624,7 +1647,6 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_vm(cfg: CliConfig) -> Result<(), String> {
-    use std::os::unix::io::{FromRawFd, OwnedFd};
     use std::sync::Arc;
 
     use crate::boot::{
@@ -1637,8 +1659,11 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         current_host_page_size, ParsedSnapshot, SnapshotDir, ARCH_HVF_AARCH64, RAM_FILE_NAME,
     };
 
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     if cfg.gpu {
-        let mut ready_fd = cfg.ready_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
         return Err(report_startup_err(
             &mut ready_fd,
             cfg.state_file.as_deref(),
@@ -1650,13 +1675,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     }
 
     raise_nofile_limit();
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
 
-    let mut ready_fd = cfg
-        .ready_fd
-        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
     let state_file = cfg.state_file.clone();
 
     write_state(state_file.as_deref(), "starting");
@@ -2047,10 +2067,7 @@ fn run_prepared_hvf_vm(
             write_state(cfg.state_file.as_deref(), "stopped");
             Ok(())
         }
-        Err(e) => {
-            write_state(cfg.state_file.as_deref(), "error");
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -2692,12 +2709,15 @@ mod tests {
     #[test]
     fn report_startup_err_writes_sanitized_err_and_state() {
         use std::io::Read;
-        use std::os::unix::io::{FromRawFd, OwnedFd};
+        use std::os::unix::io::{AsRawFd, FromRawFd};
 
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let mut reader = unsafe { fs::File::from_raw_fd(fds[0]) };
-        let mut ready_fd = Some(unsafe { OwnedFd::from_raw_fd(fds[1]) });
+        let passed = take_passed_fd(fds[1]);
+        let fd_flags = unsafe { libc::fcntl(passed.as_raw_fd(), libc::F_GETFD) };
+        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+        let mut ready_fd = Some(passed);
 
         let state_path = std::env::temp_dir().join(format!(
             "kido-vmm-startup-err-test-{}.state",
@@ -2721,5 +2741,18 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&state_path).unwrap(), "error\n");
         let _ = fs::remove_file(&state_path);
+
+        // Oversized multi-byte UTF-8 message must truncate safely within PIPE_BUF / 4096B reader cap.
+        let mut fds2 = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds2.as_mut_ptr()) }, 0);
+        let mut reader2 = unsafe { fs::File::from_raw_fd(fds2[0]) };
+        let mut ready_fd2 = Some(take_passed_fd(fds2[1]));
+        let huge = "e".repeat(3799) + "\u{3042}".repeat(500).as_str();
+        let _ = report_startup_err(&mut ready_fd2, None, huge);
+        let mut buf2 = String::new();
+        reader2.read_to_string(&mut buf2).unwrap();
+        assert!(buf2.starts_with("ERR "));
+        assert!(buf2.ends_with("...\n"));
+        assert!(buf2.len() <= 4096);
     }
 }

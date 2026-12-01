@@ -1069,7 +1069,6 @@ struct X86SnapCtx {
     root_blk: Option<Arc<VirtioBlk>>,
     irq_mux: Arc<SpiMux>,
     bus: Arc<X86Bus>,
-    ready_fd: Option<OwnedFd>,
     ready_msg: &'static str,
 }
 
@@ -1311,11 +1310,13 @@ fn handle_control_client<FP, FR, FS, FD>(
 }
 
 impl X86KvmVm {
+    #[allow(clippy::too_many_arguments)]
     fn run<FP, FR>(
         self,
         pin_cpus: &[usize],
         sig_fd: &OwnedFd,
         snap_ctx: X86SnapCtx,
+        ready_fd: &mut Option<OwnedFd>,
         on_pause: FP,
         on_resume: FR,
     ) -> Result<(), String>
@@ -1324,16 +1325,9 @@ impl X86KvmVm {
         FR: Fn(),
     {
         install_kick_signal_handler();
-        let mut ready_fd = snap_ctx.ready_fd;
-        let wake_fd = match create_eventfd() {
-            Ok(fd) => Arc::new(fd),
-            Err(e) => return Err(report_startup_err(&mut ready_fd, None, e)),
-        };
+        let wake_fd = Arc::new(create_eventfd()?);
         let ctrl_listener = match snap_ctx.control_sock {
-            Some(ref p) => match bind_control_socket(p) {
-                Ok(l) => Some(l),
-                Err(e) => return Err(report_startup_err(&mut ready_fd, None, e)),
-            },
+            Some(ref p) => Some(bind_control_socket(p)?),
             None => None,
         };
         struct SockCleanup(Option<PathBuf>);
@@ -1549,7 +1543,6 @@ impl X86KvmVm {
             match spawn_res {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    signal_ready_fd(ready_fd.take(), &format!("ERR spawn vcpu-{cpu_idx}: {e}\n"));
                     *alive.0.lock().unwrap() -= 1;
                     shutdown.store(true, Ordering::Release);
                     let mut count = alive.0.lock().unwrap();
@@ -1565,11 +1558,7 @@ impl X86KvmVm {
                     for h in handles {
                         let _ = h.join();
                     }
-                    return Err(report_startup_err(
-                        &mut ready_fd,
-                        None,
-                        format!("spawn vcpu-{cpu_idx}: {e}"),
-                    ));
+                    return Err(format!("spawn vcpu-{cpu_idx}: {e}"));
                 }
             }
         }
@@ -1899,7 +1888,7 @@ impl X86KvmVm {
     }
 }
 
-use crate::report_startup_err;
+use crate::{report_startup_err, take_passed_fd};
 
 fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     raise_nofile_limit();
@@ -1907,7 +1896,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
-    let mut ctrl_fd = Some(unsafe { OwnedFd::from_raw_fd(ctrl_raw_fd) });
+    let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
 
     let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
     let reserved = ReservedMemory::reserve(X86_RAM_BASE, max_ram_bytes)
@@ -2032,8 +2021,11 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
 }
 
 pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     if cfg.gpu {
-        let mut ready_fd = cfg.ready_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
         return Err(report_startup_err(
             &mut ready_fd,
             cfg.state_file.as_deref(),
@@ -2046,13 +2038,10 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     raise_nofile_limit();
     unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
     }
 
-    let mut ready_fd = cfg
-        .ready_fd
-        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
 
     write_state(cfg.state_file.as_deref(), "starting");
     let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, X86KvmVm, Option<ParsedX86Snapshot>), String> {
@@ -2366,7 +2355,6 @@ fn run_prepared_vm(
         root_blk: root_blk_arc,
         irq_mux: Arc::clone(&irq_mux),
         bus: Arc::clone(&bus),
-        ready_fd,
         ready_msg,
     };
 
@@ -2374,6 +2362,7 @@ fn run_prepared_vm(
         &pin_cpus,
         &sig_fd,
         snap_ctx,
+        &mut ready_fd,
         move || {
             net_on_pause.pause();
             pci_pause.flush_all();
@@ -2405,9 +2394,10 @@ fn run_prepared_vm(
             write_state(cfg.state_file.as_deref(), "stopped");
             Ok(())
         }
-        Err(e) => {
-            write_state(cfg.state_file.as_deref(), "error");
-            Err(e)
-        }
+        Err(e) => Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            e,
+        )),
     }
 }

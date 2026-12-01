@@ -117,9 +117,11 @@ func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exi
 }
 
 const (
-	vmmRestoreAttempts = 3
-	vmmRetryBaseDelay  = 10 * time.Millisecond
-	readyDrainGrace    = 250 * time.Millisecond
+	vmmRestoreAttempts     = 3
+	vmmRetryBaseDelay      = 10 * time.Millisecond
+	readyDrainGrace        = 250 * time.Millisecond
+	forkInitAttemptTimeout = 5 * time.Second
+	pingAttemptTimeout     = 2 * time.Second
 )
 
 // vmmReadyErr marks a failure reported before the VMM signaled READY, so restore
@@ -133,6 +135,9 @@ func (e *vmmReadyErr) Error() string { return e.err.Error() }
 func (e *vmmReadyErr) Unwrap() error { return e.err }
 
 func containsExactHostPort(msg, ip string, port int) bool {
+	if ip == "" || port <= 0 {
+		return false
+	}
 	needle := fmt.Sprintf("%s:%d", ip, port)
 	off := 0
 	for {
@@ -140,11 +145,14 @@ func containsExactHostPort(msg, ip string, port int) bool {
 		if idx < 0 {
 			return false
 		}
-		end := off + idx + len(needle)
-		if end == len(msg) || msg[end] < '0' || msg[end] > '9' {
+		start := off + idx
+		end := start + len(needle)
+		leftOK := start == 0 || !((msg[start-1] >= '0' && msg[start-1] <= '9') || msg[start-1] == '.' || msg[start-1] == ':')
+		rightOK := end == len(msg) || msg[end] < '0' || msg[end] > '9'
+		if leftOK && rightOK {
 			return true
 		}
-		off = end
+		off = start + 1
 	}
 }
 
@@ -175,9 +183,24 @@ func isRetryablePreReadyErr(err error) bool {
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "slot closed control socket before replying") ||
 		strings.Contains(lower, "read slot claim ack: eof") ||
+		strings.Contains(lower, "read slot claim ack: connection reset by peer") ||
 		strings.Contains(lower, "vmm closed readiness pipe before signaling ready") ||
 		strings.Contains(lower, "send claim to slot: broken pipe") ||
 		strings.Contains(lower, "send claim to slot: connection reset by peer")
+}
+
+func resetRestoreAttemptDir(dir string) error {
+	for _, f := range []string{"vmm.state", "vmm.state.tmp", "control.sock", "console.log.1"} {
+		if err := os.Remove(filepath.Join(dir, f)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	for _, f := range []string{"console.log", "vmm.log"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -320,7 +343,7 @@ func (r *Runtime) waitAgentForkUnique(
 				return err
 			}
 		case <-exited:
-			drain := time.NewTimer(readyDrainGrace)
+			drain := time.NewTimer(2 * readyDrainGrace)
 			defer drain.Stop()
 			select {
 			case err := <-readyCh:
@@ -371,6 +394,18 @@ func (r *Runtime) waitAgentForkUnique(
 		UnixTime:   time.Now().Unix(),
 	}
 
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	if exited != nil {
+		go func() {
+			select {
+			case <-exited:
+				cancelAttempt()
+			case <-attemptCtx.Done():
+			}
+		}()
+	}
+
 	deadline := time.Now().Add(timeout)
 	backoff := 200 * time.Microsecond
 	var last error
@@ -382,8 +417,16 @@ func (r *Runtime) waitAgentForkUnique(
 			return ctx.Err()
 		default:
 		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		attemptTimeout := forkInitAttemptTimeout
+		if remaining < attemptTimeout {
+			attemptTimeout = remaining
+		}
 		req.UnixTime = time.Now().Unix()
-		newAgentKey, ferr := forkInit(ctx, port, snapCred, req, 500*time.Millisecond)
+		newAgentKey, ferr := forkInit(attemptCtx, port, snapCred, req, attemptTimeout)
 		if ferr == nil {
 			if len(newAgentKey) != ed25519.PublicKeySize {
 				return errors.New("fork_init returned malformed agent identity key")
@@ -401,6 +444,16 @@ func (r *Runtime) waitAgentForkUnique(
 				return fmt.Errorf("persist rotated fork agent identity: %w", err)
 			}
 			return nil
+		}
+		select {
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if errors.Is(ferr, proto.ErrAgentIdentity) || errors.Is(ferr, proto.ErrOlderAgent) || errors.Is(ferr, proto.ErrUnauthorized) {
+			return ferr
 		}
 		if strings.Contains(ferr.Error(), "unknown op") {
 			return fmt.Errorf("%w: %v", errForkInitUnsupported, ferr)
@@ -447,7 +500,7 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 				return err
 			}
 		case <-exited:
-			drain := time.NewTimer(readyDrainGrace)
+			drain := time.NewTimer(2 * readyDrainGrace)
 			defer drain.Stop()
 			select {
 			case err := <-readyCh:
@@ -467,6 +520,19 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 			return err
 		}
 	}
+
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	if exited != nil {
+		go func() {
+			select {
+			case <-exited:
+				cancelAttempt()
+			case <-attemptCtx.Done():
+			}
+		}()
+	}
+
 	deadline := time.Now().Add(timeout)
 	backoff := 200 * time.Microsecond
 	var last error
@@ -478,11 +544,29 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 			return ctx.Err()
 		default:
 		}
-		if last = ping(ctx, port, cred, 500*time.Millisecond); last == nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		attemptTimeout := pingAttemptTimeout
+		if remaining < attemptTimeout {
+			attemptTimeout = remaining
+		}
+		if last = ping(attemptCtx, port, cred, attemptTimeout); last == nil {
 			if !checkVMAlive(info.PID, info.PIDStart) {
 				return errors.New("the VM process exited during restore")
 			}
 			return nil
+		}
+		select {
+		case <-exited:
+			return errors.New("the VM exited during restore")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if errors.Is(last, proto.ErrAgentIdentity) || errors.Is(last, proto.ErrOlderAgent) || errors.Is(last, proto.ErrUnauthorized) {
+			return last
 		}
 		select {
 		case <-exited:

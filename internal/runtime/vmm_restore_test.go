@@ -138,11 +138,14 @@ func TestRetryClassificationPrecision(t *testing.T) {
 			t.Fatalf("expected matching agentPort conflict %q to be retryable", msg)
 		}
 	}
-	// User-specified published port conflict (including numeric prefix 127.0.0.1:4200 vs 42001) -> NOT retryable.
+	// User-specified published port conflict (including left/right boundary spoofs) -> NOT retryable.
 	for _, msg := range []string{
 		"bind tcp forward 0.0.0.0:8080 -> 80: Address already in use (os error 98)",
 		"bind tcp forward 0.0.0.0:8080 -> 80: Address in use (os error 98)",
 		"bind tcp forward 127.0.0.1:42001 -> 80: Address in use (os error 98)",
+		"bind tcp forward 2127.0.0.1:4200 -> 80: Address in use (os error 98)",
+		"bind tcp forward 198.127.0.0.1:4200 -> 80: Address in use (os error 98)",
+		"bind tcp forward ::ffff:127.0.0.1:4200 -> 80: Address in use (os error 98)",
 	} {
 		if isRetryableAgentBindErr(errors.New(msg), 4200) {
 			t.Fatalf("user port conflict %q must not be misclassified as agentPort 4200 conflict", msg)
@@ -151,6 +154,7 @@ func TestRetryClassificationPrecision(t *testing.T) {
 	// Pre-ready EOF / closed control socket -> retryable.
 	for _, msg := range []string{
 		"read slot claim ack: slot closed control socket before replying",
+		"read slot claim ack: connection reset by peer",
 		"send claim to slot: broken pipe",
 		"send claim to slot: connection reset by peer",
 		"VMM closed readiness pipe before signaling READY: EOF",
@@ -402,9 +406,192 @@ func runRestoreRetrySuite(t *testing.T, backend string, restoreFn func(rt *Runti
 			t.Fatalf("deterministic error retried %d times, want 1 (fail fast)", detGot)
 		}
 	})
+
+	t.Run("modeB_stringified_cancel_preserves_context_canceled", func(t *testing.T) {
+		rt, info, snapDir, _, _ := setupRestoreRetryFixture(t, backend)
+		rt.vmmPath = filepath.Join(t.TempDir(), "should-not-exec")
+		ctx, cancel := context.WithCancel(context.Background())
+		rt.slotClaimer = func(_ context.Context, _ SlotClaimRPC) (*SlotClaimResponse, error) {
+			cancel()
+			return nil, errors.New("read slot claim ack: context canceled")
+		}
+		err := restoreFn(rt, ctx, info, snapDir, ForkOptions{})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled, got: %v", err)
+		}
+	})
+}
+
+func TestWaitAgentForkUniqueSlowAndFailFast(t *testing.T) {
+	origAlive := checkVMAlive
+	checkVMAlive = func(int, int64) bool { return true }
+	defer func() { checkVMAlive = origAlive }()
+
+	t.Run("slow_fork_init_past_500ms_succeeds_without_rotating_out_of_sync", func(t *testing.T) {
+		rt, info, snapDir, hostPub, agentPriv := setupRestoreRetryFixture(t, backendKVM)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer conn.Close()
+			br := bufio.NewReader(conn)
+			var hello proto.Hello
+			if proto.ReadLine(br, &hello) != nil {
+				return
+			}
+			ch, cw, err := proto.AgentChallenge(agentPriv, nil, hello, conn, br)
+			if err != nil {
+				return
+			}
+			if proto.WriteLine(conn, ch) != nil {
+				return
+			}
+			if _, err := cw.ReadRequest(hostPub); err != nil {
+				return
+			}
+			// Simulate heavily oversubscribed guest completing OpForkInit in 650ms (past old 500ms cap).
+			time.Sleep(650 * time.Millisecond)
+			newAgentPub, _, _ := ed25519.GenerateKey(rand.Reader)
+			_ = cw.WriteMessage(proto.FrameResponse, proto.Response{
+				OK:          true,
+				Version:     proto.Version,
+				NewAgentKey: newAgentPub,
+			})
+		}()
+
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		err = rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+			Hostname: "slow-vm",
+			GuestIP:  "10.0.2.15",
+			GuestMAC: "02:dc:72:00:00:01",
+		}, readyCh, exited, 10*time.Second)
+		<-done
+		if err != nil {
+			t.Fatalf("slow fork_init failed: %v", err)
+		}
+	})
+
+	t.Run("wrong_agent_identity_fails_fast", func(t *testing.T) {
+		rt, info, snapDir, _, _ := setupRestoreRetryFixture(t, backendKVM)
+		_, wrongAgentPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		var accepts atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				accepts.Add(1)
+				br := bufio.NewReader(conn)
+				var hello proto.Hello
+				if proto.ReadLine(br, &hello) == nil {
+					if ch, _, err := proto.AgentChallenge(wrongAgentPriv, nil, hello, conn, br); err == nil {
+						_ = proto.WriteLine(conn, ch)
+					}
+				}
+				conn.Close()
+			}
+		}()
+
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		t0 := time.Now()
+		err = rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+			Hostname: "mismatch-vm",
+			GuestIP:  "10.0.2.15",
+			GuestMAC: "02:dc:72:00:00:02",
+		}, readyCh, exited, 10*time.Second)
+		elapsed := time.Since(t0)
+		ln.Close()
+		<-done
+		if !errors.Is(err, proto.ErrAgentIdentity) {
+			t.Fatalf("expected ErrAgentIdentity, got: %v", err)
+		}
+		if elapsed > 2*time.Second || accepts.Load() != 1 {
+			t.Fatalf("expected immediate fail-fast on ErrAgentIdentity (elapsed=%v accepts=%d)", elapsed, accepts.Load())
+		}
+	})
+
+	t.Run("exited_aborts_inflight_fork_init_immediately", func(t *testing.T) {
+		rt, info, snapDir, _, _ := setupRestoreRetryFixture(t, backendKVM)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		accepted := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			close(accepted)
+			defer conn.Close()
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+
+		readyCh := make(chan error, 1)
+		readyCh <- nil
+		exited := make(chan struct{})
+		go func() {
+			<-accepted
+			time.Sleep(50 * time.Millisecond)
+			close(exited)
+		}()
+
+		t0 := time.Now()
+		err = rt.waitAgentForkUnique(context.Background(), info.ID, snapDir, port, forkUniqueParams{
+			Hostname: "exit-vm",
+			GuestIP:  "10.0.2.15",
+			GuestMAC: "02:dc:72:00:00:03",
+		}, readyCh, exited, 10*time.Second)
+		elapsed := time.Since(t0)
+		ln.Close()
+		<-done
+		if err == nil || !strings.Contains(err.Error(), "VM exited during restore") {
+			t.Fatalf("expected VM exited error, got: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected fast abort on VM exit, took %v", elapsed)
+		}
+	})
 }
 
 func TestForkManyPreservesTriggeringErrorOverSiblingCancel(t *testing.T) {
+	backend := defaultRestoreTestBackend()
+	if backend == "" {
+		t.Skip("no native Rust VMM restore backend on this platform")
+	}
+	stubRestoreHostChecks(t)
 	home := filepath.Join(t.TempDir(), "home")
 	rt, err := New(home)
 	if err != nil {
@@ -414,8 +601,6 @@ func TestForkManyPreservesTriggeringErrorOverSiblingCancel(t *testing.T) {
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Minimal snapshot metadata using host's native Rust VMM backend.
-	backend := defaultRestoreTestBackend()
 	snap := Snapshot{
 		Name:       "snap-err",
 		Backend:    backend,
