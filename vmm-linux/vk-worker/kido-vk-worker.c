@@ -470,8 +470,10 @@ typedef struct {
   uint64_t cfg_chunk_workgroups;
   uint64_t max_shm_bytes;
   uint64_t drain_timeout_ms;
+  bool drain_timeout_explicit;
   uint64_t fence_timeout_ms;
   uint64_t compile_timeout_ms;
+  bool aux_gpu_fault;
 
   VkInstance instance;
   VkPhysicalDevice phys_dev;
@@ -645,7 +647,7 @@ static bool pwrite_full(int fd, const void *buf, size_t n, uint64_t off) {
   const uint8_t *p = (const uint8_t *)buf;
   size_t done = 0;
   while (done < n) {
-    if (off > (uint64_t)INT64_MAX - done) return false;
+    if (done > (uint64_t)INT64_MAX || off > (uint64_t)INT64_MAX - done) return false;
     ssize_t w = pwrite(fd, p + done, n - done, (off_t)(off + done));
     if (w < 0) {
       if (errno == EINTR) continue;
@@ -655,6 +657,14 @@ static bool pwrite_full(int fd, const void *buf, size_t n, uint64_t off) {
     done += (size_t)w;
   }
   return true;
+}
+
+static bool ftruncate_retry(int fd, off_t len) {
+  int r;
+  do {
+    r = ftruncate(fd, len);
+  } while (r < 0 && errno == EINTR);
+  return r == 0;
 }
 
 static bool recv_frame_header(int fd, void *buf, size_t len, int *out_fd) {
@@ -728,7 +738,12 @@ static bool send_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint
 
 static bool send_vmm_blob_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint32_t extra_len,
                                uint32_t out_cap) {
-  if (out_cap > 0 && extra_len > out_cap) extra_len = out_cap;
+  uint32_t max_len = (out_cap > 0 && out_cap < KMTL_MAX_IN_PAYLOAD) ? out_cap : KMTL_MAX_IN_PAYLOAD;
+  if (extra_len > max_len) {
+    struct kmtl_resp_hdr err = {0};
+    err.status = KMTL_ERR_NOMEM;
+    return write_full(fd, &err, sizeof(err));
+  }
   resp.extra_len = extra ? extra_len : 0;
   if (!write_full(fd, &resp, sizeof(resp))) return false;
   if (resp.extra_len > 0 && !write_full(fd, extra, resp.extra_len)) return false;
@@ -1324,6 +1339,9 @@ static void cmd_slot_trim_idle(worker_t *w, size_t keep_max) {
     s->has_gpu_cmd = false;
     s->had_timestamps = false;
     w->free_slots[w->free_slots_len++] = s;
+  }
+  if (w->inflight && w->inflight_cap > 0) {
+    memset(w->inflight, 0, w->inflight_cap * sizeof(*w->inflight));
   }
   w->slot_head = 0;
   w->slot_tail = 0;
@@ -2462,6 +2480,12 @@ static bool close_client(worker_t *w, uint32_t cid, bool already_drained) {
 }
 
 static bool reset_all(worker_t *w) {
+  if (w->aux_gpu_fault) {
+    if (!w->device || vkDeviceWaitIdle(w->device) != VK_SUCCESS) {
+      return false;
+    }
+    w->aux_gpu_fault = false;
+  }
   bool drained = drain_all_inflight(w);
   bool idle_ok = !w->device || (vkDeviceWaitIdle(w->device) == VK_SUCCESS);
   if (!drained && !idle_ok) {
@@ -3291,7 +3315,10 @@ static bool sb_send_all_deadline(int fd, const void *buf, size_t len, bool has_d
       if (errno == EINTR) continue;
       return false;
     }
-    if (pr == 0) return false;
+    if (pr == 0) {
+      if (has_deadline && monotonic_ns() >= deadline) return false;
+      continue;
+    }
     ssize_t n = send(fd, p + done, len - done, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (n < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -3321,7 +3348,10 @@ static bool sb_recv_all_deadline(int fd, void *buf, size_t len, bool has_deadlin
       if (errno == EINTR) continue;
       return false;
     }
-    if (pr == 0) return false;
+    if (pr == 0) {
+      if (has_deadline && monotonic_ns() >= deadline) return false;
+      continue;
+    }
     ssize_t n = recv(fd, p + done, len - done, MSG_DONTWAIT);
     if (n < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -3644,10 +3674,11 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     if (pfd[1] > 2) close(pfd[1]);
     close_fds_from(3);
     if (compile_timeout_ms > 0) {
-      rlim_t cpu_s = (rlim_t)((compile_timeout_ms + 999ULL) / 1000ULL);
-      if (cpu_s < 1) cpu_s = 1;
-      struct rlimit rl_cpu = {cpu_s, cpu_s};
-      setrlimit(RLIMIT_CPU, &rl_cpu);
+      uint64_t secs = (compile_timeout_ms / 1000ULL) + ((compile_timeout_ms % 1000ULL) ? 1ULL : 0ULL);
+      if (secs < (uint64_t)RLIM_INFINITY) {
+        struct rlimit rl_cpu = {(rlim_t)secs, (rlim_t)secs};
+        setrlimit(RLIMIT_CPU, &rl_cpu);
+      }
     }
     struct rlimit rl_as = {512ULL << 20, 512ULL << 20};
     struct rlimit rl_fsize = {32ULL << 20, 32ULL << 20};
@@ -3689,8 +3720,11 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
       break;
     }
     if (pr == 0 && has_deadline) {
-      timed_out = true;
-      break;
+      if (monotonic_ns() >= deadline) {
+        timed_out = true;
+        break;
+      }
+      continue;
     }
     char chunk[512];
     ssize_t r = read(pfd[0], chunk, sizeof(chunk));
@@ -4558,8 +4592,14 @@ static bool retire_oldest_slot_deadline(worker_t *w,
     if (has_deadline) {
       uint64_t now = monotonic_ns();
       if (now >= deadline_ns) {
-        if (vkGetFenceStatus(w->device, s->fence) != VK_SUCCESS) {
+        VkResult sr = vkGetFenceStatus(w->device, s->fence);
+        if (sr == VK_NOT_READY) {
           if (out_timed_out) *out_timed_out = true;
+          return false;
+        }
+        if (sr != VK_SUCCESS) {
+          vk_queue_t *eq = find_queue(w, s->queue_handle, s->client_id);
+          if (eq) publish_queue_error(w, eq, s->queue_seq, KMTL_ERR_GPU);
           return false;
         }
         wait_ns = 0;
@@ -7828,6 +7868,7 @@ static bool handle_commit(worker_t *w,
 }
 
 static bool submit_oneshot_sync_cmd(worker_t *w, VkCommandBuffer cb, VkFence fence) {
+  if (w->aux_gpu_fault) return false;
   if (vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
   vkResetFences(w->device, 1, &fence);
   VkSubmitInfo si = {
@@ -7835,8 +7876,15 @@ static bool submit_oneshot_sync_cmd(worker_t *w, VkCommandBuffer cb, VkFence fen
       .commandBufferCount = 1,
       .pCommandBuffers = &cb,
   };
-  if (vkQueueSubmit(w->queue, 1, &si, fence) != VK_SUCCESS) return false;
-  return vkWaitForFences(w->device, 1, &fence, VK_TRUE, worker_fence_timeout_ns(w)) == VK_SUCCESS;
+  if (vkQueueSubmit(w->queue, 1, &si, fence) != VK_SUCCESS) {
+    w->aux_gpu_fault = true;
+    return false;
+  }
+  if (vkWaitForFences(w->device, 1, &fence, VK_TRUE, worker_fence_timeout_ns(w)) != VK_SUCCESS) {
+    w->aux_gpu_fault = true;
+    return false;
+  }
+  return true;
 }
 
 static bool handle_create_texture(worker_t *w,
@@ -8318,7 +8366,7 @@ static bool handle_texture_transfer(worker_t *w,
   }
 
   if (!ok) {
-    if (owned_tmp) {
+    if (owned_tmp && (!w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS)) {
       vkUnmapMemory(w->device, xfer_mem);
       vkDestroyBuffer(w->device, xfer_buf, NULL);
       vkFreeMemory(w->device, xfer_mem, NULL);
@@ -10437,7 +10485,7 @@ static bool match_flag_val(int argc, char **argv, int *idx, const char *flag, co
 }
 
 static bool parse_u64_arg(const char *s, uint64_t *out) {
-  if (!s || s[0] == '\0' || s[0] == '-') return false;
+  if (!s || s[0] < '0' || s[0] > '9') return false;
   errno = 0;
   char *end = NULL;
   unsigned long long v = strtoull(s, &end, 10);
@@ -10453,6 +10501,16 @@ static bool parse_u32_arg(const char *s, uint32_t *out) {
   return true;
 }
 
+static bool parse_fd_arg(const char *s, int *out) {
+  if (!s || s[0] < '0' || s[0] > '9') return false;
+  errno = 0;
+  char *end = NULL;
+  long v = strtol(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0' || v < 0 || v > INT_MAX) return false;
+  *out = (int)v;
+  return true;
+}
+
 static void print_usage(void) {
   fprintf(stderr,
           "usage: kido-vk-worker --sock-fd FD --shm-fd FD --shm-bytes N [options] | --probe | --selftest\n"
@@ -10462,7 +10520,7 @@ static void print_usage(void) {
           "  --max-psos-per-client N      --max-queues-per-client N   --max-textures-per-client N\n"
           "  --max-samplers-per-client N  --max-ds-per-client N       --max-rpsos-per-client N\n"
           "  --max-chunk-dispatches N     --max-chunk-workgroups N\n"
-          "  --gpu-drain-timeout MS (default 30000; 0=unlimited)\n"
+          "  --gpu-drain-timeout MS (default unlimited unless set; 0=unlimited)\n"
           "  --gpu-fence-timeout MS (default 0=unlimited)\n"
           "  --gpu-compile-timeout MS (default 0=unlimited)\n");
 }
@@ -10473,7 +10531,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "--air-sandbox") == 0) {
       int sb_fd = -1;
       for (int j = 1; j < argc; j++) {
-        if (strcmp(argv[j], "--sandbox-fd") == 0 && j + 1 < argc) sb_fd = atoi(argv[++j]);
+        if (strcmp(argv[j], "--sandbox-fd") == 0 && j + 1 < argc) {
+          if (!parse_fd_arg(argv[++j], &sb_fd)) return 2;
+        }
       }
       return run_air_sandbox(sb_fd);
     }
@@ -10498,9 +10558,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "--probe") == 0) return run_probe();
     if (strcmp(argv[i], "--selftest") == 0) return run_selftest();
     if (match_flag_val(argc, argv, &i, "--sock-fd", &val)) {
-      sock_fd = atoi(val);
+      if (!parse_fd_arg(val, &sock_fd)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--shm-fd", &val)) {
-      shm_fd = atoi(val);
+      if (!parse_fd_arg(val, &shm_fd)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--shm-bytes", &val)) {
       if (!parse_u64_arg(val, &shm_bytes)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-inflight-cmds", &val)) {
@@ -10533,6 +10593,7 @@ int main(int argc, char **argv) {
       if (!parse_u64_arg(val, &w.max_shm_bytes)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--gpu-drain-timeout", &val)) {
       if (!parse_u64_arg(val, &w.drain_timeout_ms)) { print_usage(); return 2; }
+      w.drain_timeout_explicit = true;
     } else if (match_flag_val(argc, argv, &i, "--gpu-fence-timeout", &val)) {
       if (!parse_u64_arg(val, &w.fence_timeout_ms)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--gpu-compile-timeout", &val)) {
@@ -10600,7 +10661,7 @@ int main(int argc, char **argv) {
     memcpy(&req, frame_hdr + 1, sizeof(req));
     memcpy(&in_len, frame_hdr + 1 + sizeof(req), 4);
     memcpy(&out_cap, frame_hdr + 1 + sizeof(req) + 4, 4);
-    uint32_t max_in = (frame_kind == KMTL_FRAME_RESTORE) ? UINT32_MAX : KMTL_MAX_IN_PAYLOAD;
+    uint32_t max_in = KMTL_MAX_IN_PAYLOAD;
     if (in_len > max_in) {
       if (passed_fd >= 0) close(passed_fd);
       fprintf(stderr, "kido-vk-worker: oversized in_len %u\n", in_len);

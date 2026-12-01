@@ -554,6 +554,23 @@ static void test_clients_queues_and_quotas(const char *worker_bin) {
   int st = 0;
   assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 2);
 
+  /* Verify strict CLI parsing rejects non-numeric fd and leading-space numeric flags with exit 2. */
+  for (int tc = 0; tc < 2; tc++) {
+    pid_t bpid = fork();
+    assert(bpid >= 0);
+    if (bpid == 0) {
+      if (tc == 0) {
+        execl(worker_bin, worker_bin, "--sock-fd", "abc", "--shm-fd", "3", "--shm-bytes", "67108864", (char *)NULL);
+      } else {
+        execl(worker_bin, worker_bin, "--sock-fd", "3", "--shm-fd", "4", "--shm-bytes", "67108864",
+              "--max-clients", " 3", (char *)NULL);
+      }
+      _exit(127);
+    }
+    int bst = 0;
+    assert(waitpid(bpid, &bst, 0) == bpid && WIFEXITED(bst) && WEXITSTATUS(bst) == 2);
+  }
+
   printf("vk_uncap_test: Test 1 (>256 clients, >64 queues comp-slot safety, CLI quotas) PASS\n");
 }
 
@@ -933,33 +950,234 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
   for (int i = 0; i < 6; i++) {
     rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, 1u, 10u, 0, 0, cs.buf, (uint32_t)cs.len, NULL, 0);
   }
-  free(cs.buf);
 
   int ckpt_fd = memfd_create("vk-uncap-busy", MFD_CLOEXEC);
   assert(ckpt_fd >= 0);
   uint64_t t0 = now_ms();
-  /* req.handle = 0 -> honors CLI --gpu-drain-timeout=40 ms! */
+  /* 1) Explicit CLI --gpu-drain-timeout=40 + req.handle=0 -> EBUSY in ~40 ms! */
   struct kmtl_resp_hdr r_busy = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0, 0, 2u,
                                                NULL, 0, NULL, 0, &ckpt_fd, 1);
   uint64_t elapsed_busy = now_ms() - t0;
   if (r_busy.status != KMTL_ERR_BUSY) {
-    fprintf(stderr, "Test 7: expected KMTL_ERR_BUSY (-16), got %d (elapsed=%llu ms)\n",
+    fprintf(stderr, "Test 7a: expected KMTL_ERR_BUSY (-16), got %d (elapsed=%llu ms)\n",
             r_busy.status, (unsigned long long)elapsed_busy);
     abort();
   }
-  /* Worker MUST stay alive after KMTL_ERR_BUSY, and retrying with generous per-request handle=15000 ms MUST succeed! */
-  struct kmtl_resp_hdr r_ok = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 15000ULL, 0, 2u,
+  /* 2) Explicit unlimited override req.handle=UINT64_MAX overrides CLI 40 ms and succeeds! */
+  struct kmtl_resp_hdr r_ok = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, UINT64_MAX, 0, 2u,
                                              NULL, 0, NULL, 0, &ckpt_fd, 1);
   assert(r_ok.status == KMTL_OK && r_ok.arg0 > sizeof(kmst_header_t));
   uint32_t word0 = 0;
   memcpy(&word0, tw.shm + boff, 4);
   assert(word0 != 0u);
+  stop_worker(&tw);
+
+  /* 3) Worker started WITHOUT --gpu-drain-timeout: per-request req.handle=40 -> EBUSY, handle=0 -> unlimited OK! */
+  start_worker_ex(&tw, worker_bin, shm_size, -1, NULL, 0);
+  seed_fd = build_spirv_seed_kmst_fd(1u, 10u, 20u, 1u, spv, spv_len, shm_size, &seed_bytes);
+  rst = send_frame_raw(&tw, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, seed_bytes,
+                       NULL, 0, NULL, 0, &seed_fd, 1);
+  close(seed_fd);
+  assert(rst.status == KMTL_OK);
+  uint64_t boff2 = 0;
+  uint64_t b2 = create_buf(&tw, 1u, 65536u, &boff2);
+  cs_t cs2 = {0};
+  cs_hdr(&cs2, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&cs2, &sp, sizeof(sp));
+  struct kmtl_cmd_set_buffer sb2 = {
+      .hdr = {KMTL_CMD_SET_BUFFER, 0, sizeof(sb2)},
+      .index = 0u,
+      .buf_handle = b2,
+      .offset = 0u,
+  };
+  cs_push(&cs2, &sb2, sizeof(sb2));
+  cs_push(&cs2, &dp, sizeof(dp));
+  cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+  for (int i = 0; i < 6; i++) {
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, 1u, 10u, 0, 0, cs2.buf, (uint32_t)cs2.len, NULL, 0);
+  }
+  free(cs2.buf);
+  free(cs.buf);
+
+  uint64_t t1 = now_ms();
+  struct kmtl_resp_hdr r_req_busy = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 40ULL, 0, 2u,
+                                                   NULL, 0, NULL, 0, &ckpt_fd, 1);
+  uint64_t elapsed_req = now_ms() - t1;
+  if (r_req_busy.status != KMTL_ERR_BUSY) {
+    fprintf(stderr, "Test 7b: expected KMTL_ERR_BUSY (-16), got %d (elapsed=%llu ms)\n",
+            r_req_busy.status, (unsigned long long)elapsed_req);
+    abort();
+  }
+  /* Without CLI override, req.handle=0 means unlimited drain (matches VMM metal.rs)! */
+  struct kmtl_resp_hdr r_unlim = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0ULL, 0, 2u,
+                                                NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(r_unlim.status == KMTL_OK && r_unlim.arg0 > sizeof(kmst_header_t));
+  word0 = 0;
+  memcpy(&word0, tw.shm + boff2, 4);
+  assert(word0 != 0u);
 
   close(ckpt_fd);
   stop_worker(&tw);
   free(spv);
-  printf("vk_uncap_test: Test 7 (single monotonic --gpu-drain-timeout -> EBUSY in %llu ms, live retry OK) PASS\n",
-         (unsigned long long)elapsed_busy);
+  printf("vk_uncap_test: Test 7 (drain timeout: CLI=%llu ms, req=%llu ms, handle=UINT64_MAX & default handle=0 OK) PASS\n",
+         (unsigned long long)elapsed_busy, (unsigned long long)elapsed_req);
+}
+
+static int write_kmst_memfd(const kmst_buf_t *b, uint64_t *out_len) {
+  int fd = memfd_create("vk-uncap-bad-kmst", MFD_CLOEXEC);
+  assert(fd >= 0);
+  assert(write_all(fd, b->data, b->len));
+  *out_len = (uint64_t)b->len;
+  return fd;
+}
+
+/* Test 8: Malformed KMST bounds rejection & legacy checkpoint out_cap non-truncation. */
+static void test_malformed_kmst_and_legacy_cap(const char *worker_bin) {
+  const uint64_t shm_size = 64ULL << 20;
+  test_worker_t tw;
+  start_worker_ex(&tw, worker_bin, shm_size, -1, NULL, 0);
+
+  /* 8a: Legacy KMTL_FRAME_CHECKPOINT (3) MUST reject with KMTL_ERR_NOMEM when > out_cap (never truncate). */
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, 1u, 0, 0, 0, NULL, 0, NULL, 0);
+  uint8_t tiny[64];
+  struct kmtl_resp_hdr lsmall = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT, 0, 0, 0, 0, 2u,
+                                               NULL, 0, tiny, sizeof(tiny), NULL, 0);
+  assert(lsmall.status == KMTL_ERR_NOMEM);
+  /* Worker must remain healthy after legacy out_cap rejection. */
+  uint64_t ok_off = 0;
+  uint64_t ok_b = create_buf(&tw, 1u, 16384u, &ok_off);
+  rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, 1u, ok_b, 0, 0, NULL, 0, NULL, 0);
+
+  /* 8b: Malformed KMST with OOB mip level (m=40) in texture subimage MUST fail cleanly. */
+  {
+    kmst_buf_t out, sec;
+    kmst_buf_init(&out);
+    kmst_buf_init(&sec);
+    kmst_header_t hdr = {.magic = KMST_MAGIC, .version = KMST_VERSION, .host_page_size = 16384u,
+                         .shm_limit_bytes = shm_size, .next_handle = 100u};
+    assert(kmst_w_bytes(&out, &hdr, sizeof(hdr)));
+    uint32_t sc = 0;
+    assert(kmst_w_u32(&sec, 1u) && kmst_w_u32(&sec, 0u) && kmst_w_u32(&sec, 1u) &&
+           kmst_w_u32(&sec, 2u) && kmst_w_u64(&sec, 0u));
+    assert(kmst_append_sec(&out, KMST_SEC_CLIENTS, 1u, &sec, &sc));
+
+    sec.len = 0;
+    struct kmtl_texture_desc td;
+    memset(&td, 0, sizeof(td));
+    td.texture_type = 2u;
+    td.pixel_format = 70u;
+    td.width = 16u;
+    td.height = 16u;
+    td.depth = 1u;
+    td.mipmap_level_count = 1u;
+    td.sample_count = 1u;
+    td.array_length = 1u;
+    td.storage_mode = KMTL_STORAGE_MODE_SHARED;
+    td.usage = 1u;
+    assert(kmst_w_u64(&sec, 50u) && kmst_w_u32(&sec, 1u) && kmst_w_u32(&sec, 0u) &&
+           kmst_w_bytes(&sec, &td, sizeof(td)) && kmst_w_u32(&sec, 1u) &&
+           kmst_w_u32(&sec, 0u) && kmst_w_u32(&sec, 40u /* OOB mip! */) && kmst_w_u32(&sec, 0u) &&
+           kmst_w_u32(&sec, 16u) && kmst_w_u32(&sec, 16u) && kmst_w_u32(&sec, 1u) &&
+           kmst_w_u64(&sec, 64u) && kmst_w_u64(&sec, 1024u) &&
+           kmst_w_u8(&sec, (uint8_t)KMST_DATA_ZERO) && kmst_w_u64(&sec, 0u));
+    assert(kmst_append_sec(&out, KMST_SEC_TEXTURES, 1u, &sec, &sc));
+    hdr.section_count = sc;
+    memcpy(out.data, &hdr, sizeof(hdr));
+    uint64_t blen = 0;
+    int fd = write_kmst_memfd(&out, &blen);
+    struct kmtl_resp_hdr rr = send_frame_raw(&tw, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, blen,
+                                             NULL, 0, NULL, 0, &fd, 1);
+    close(fd);
+    assert(rr.status == KMTL_ERR_IO);
+    kmst_buf_free(&sec);
+    kmst_buf_free(&out);
+  }
+
+  /* 8c: Malformed KMST with invalid completion page (comp_len < comp_cnt * sizeof(kmtl_queue_completion)). */
+  for (int bad_cp = 0; bad_cp < 2; bad_cp++) {
+    kmst_buf_t out, sec;
+    kmst_buf_init(&out);
+    kmst_buf_init(&sec);
+    kmst_header_t hdr = {.magic = KMST_MAGIC, .version = KMST_VERSION, .host_page_size = 16384u,
+                         .shm_limit_bytes = shm_size, .next_handle = 100u};
+    assert(kmst_w_bytes(&out, &hdr, sizeof(hdr)));
+    uint32_t sc = 0;
+    uint32_t cgen[KMTL_MAX_COMPLETION_SLOTS] = {0};
+    uint64_t coff = (bad_cp == 0) ? 0ULL : 3ULL; /* 0 = valid align, 3 = unaligned */
+    uint64_t clen = (bad_cp == 0) ? 16ULL : 16384ULL; /* 16 < 10 * sizeof(entry) */
+    uint32_t ccnt = 10u;
+    assert(kmst_w_u32(&sec, 1u) && kmst_w_u32(&sec, 0u) && kmst_w_u32(&sec, 1u) &&
+           kmst_w_u32(&sec, 2u | 8u) && kmst_w_u64(&sec, 0u) &&
+           kmst_w_u64(&sec, coff) && kmst_w_u64(&sec, clen) &&
+           kmst_w_u32(&sec, ccnt) && kmst_w_u64(&sec, 0ULL) &&
+           kmst_w_bytes(&sec, cgen, sizeof(cgen)));
+    assert(kmst_append_sec(&out, KMST_SEC_CLIENTS, 1u, &sec, &sc));
+    hdr.section_count = sc;
+    memcpy(out.data, &hdr, sizeof(hdr));
+    uint64_t blen = 0;
+    int fd = write_kmst_memfd(&out, &blen);
+    struct kmtl_resp_hdr rr = send_frame_raw(&tw, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, blen,
+                                             NULL, 0, NULL, 0, &fd, 1);
+    close(fd);
+    assert(rr.status == KMTL_ERR_IO);
+    kmst_buf_free(&sec);
+    kmst_buf_free(&out);
+  }
+
+  /* 8d: Malformed KMST with OOB texture view range (base_level + level_count > parent_mips). */
+  {
+    kmst_buf_t out, sec;
+    kmst_buf_init(&out);
+    kmst_buf_init(&sec);
+    kmst_header_t hdr = {.magic = KMST_MAGIC, .version = KMST_VERSION, .host_page_size = 16384u,
+                         .shm_limit_bytes = shm_size, .next_handle = 100u};
+    assert(kmst_w_bytes(&out, &hdr, sizeof(hdr)));
+    uint32_t sc = 0;
+    assert(kmst_w_u32(&sec, 1u) && kmst_w_u32(&sec, 0u) && kmst_w_u32(&sec, 1u) &&
+           kmst_w_u32(&sec, 2u) && kmst_w_u64(&sec, 0u));
+    assert(kmst_append_sec(&out, KMST_SEC_CLIENTS, 1u, &sec, &sc));
+
+    sec.len = 0;
+    struct kmtl_texture_desc par, vw;
+    memset(&par, 0, sizeof(par));
+    par.texture_type = 2u;
+    par.pixel_format = 70u;
+    par.width = 16u;
+    par.height = 16u;
+    par.depth = 1u;
+    par.mipmap_level_count = 1u;
+    par.sample_count = 1u;
+    par.array_length = 1u;
+    par.storage_mode = KMTL_STORAGE_MODE_SHARED;
+    par.usage = 1u;
+    memset(&vw, 0, sizeof(vw));
+    vw.texture_type = 2u;
+    vw.pixel_format = 70u;
+    vw.flags = KMTL_TEX_DESC_FLAG_VIEW;
+    vw.parent_handle = 50u;
+    vw.base_level = 0u;
+    vw.level_count = 4u; /* > parent's 1 mip! */
+    vw.base_slice = 0u;
+    vw.slice_count = 1u;
+    assert(kmst_w_u64(&sec, 50u) && kmst_w_u32(&sec, 1u) && kmst_w_u32(&sec, 0u) &&
+           kmst_w_bytes(&sec, &par, sizeof(par)) && kmst_w_u32(&sec, 0u));
+    assert(kmst_w_u64(&sec, 51u) && kmst_w_u32(&sec, 1u) && kmst_w_u32(&sec, 0u) &&
+           kmst_w_bytes(&sec, &vw, sizeof(vw)) && kmst_w_u32(&sec, 0u));
+    assert(kmst_append_sec(&out, KMST_SEC_TEXTURES, 2u, &sec, &sc));
+    hdr.section_count = sc;
+    memcpy(out.data, &hdr, sizeof(hdr));
+    uint64_t blen = 0;
+    int fd = write_kmst_memfd(&out, &blen);
+    struct kmtl_resp_hdr rr = send_frame_raw(&tw, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, blen,
+                                             NULL, 0, NULL, 0, &fd, 1);
+    close(fd);
+    assert(rr.status == KMTL_ERR_IO);
+    kmst_buf_free(&sec);
+    kmst_buf_free(&out);
+  }
+
+  stop_worker(&tw);
+  printf("vk_uncap_test: Test 8 (legacy >out_cap NOMEM, malformed KMST OOB mip/view/comp_page rejected) PASS\n");
 }
 
 int main(int argc, char **argv) {
@@ -974,6 +1192,7 @@ int main(int argc, char **argv) {
   if (!is_small_gpu) {
     test_monotonic_drain_timeout(worker_bin);
   }
+  test_malformed_kmst_and_legacy_cap(worker_bin);
   printf("vk_uncap_test: ALL TESTS PASSED!\n");
   return 0;
 }

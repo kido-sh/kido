@@ -14,11 +14,13 @@
 typedef struct {
   int fd;          /* >= 0 for FD-streamed mode, < 0 for in-memory kmst_buf_t */
   kmst_buf_t *mem; /* non-NULL when fd < 0 */
+  uint64_t mem_limit; /* > 0 hard cap in bytes when fd < 0 */
   uint64_t pos;
   uint64_t buf_off;
   size_t buf_len;
   uint8_t buf[KMST_SINK_BUF_BYTES];
   bool err;
+  bool limit_hit;
 } kmst_sink_t;
 
 static void kmst_sink_init_fd(kmst_sink_t *s, int fd) {
@@ -26,10 +28,11 @@ static void kmst_sink_init_fd(kmst_sink_t *s, int fd) {
   s->fd = fd;
 }
 
-static void kmst_sink_init_mem(kmst_sink_t *s, kmst_buf_t *mem) {
+static void kmst_sink_init_mem(kmst_sink_t *s, kmst_buf_t *mem, uint64_t mem_limit) {
   memset(s, 0, sizeof(*s));
   s->fd = -1;
   s->mem = mem;
+  s->mem_limit = mem_limit;
   s->pos = mem ? (uint64_t)mem->len : 0ULL;
 }
 
@@ -54,6 +57,11 @@ static bool kmst_sink_write(kmst_sink_t *s, const void *data, size_t len) {
     return false;
   }
   if (s->fd < 0) {
+    if (s->mem_limit > 0 && ((uint64_t)len > s->mem_limit || s->pos > s->mem_limit - (uint64_t)len)) {
+      s->limit_hit = true;
+      s->err = true;
+      return false;
+    }
     if (!kmst_w_bytes(s->mem, data, len)) {
       s->err = true;
       return false;
@@ -175,6 +183,7 @@ static bool ckpt_compute_subimg(uint32_t mtl_tex_type,
                                 uint32_t mip,
                                 uint32_t aspect_idx,
                                 ckpt_subimg_t *out) {
+  if (mip >= 32u) return false;
   uint32_t mw = base_w >> mip;
   uint32_t mh = base_h >> mip;
   uint32_t md = (mtl_tex_type == 7u) ? (base_d >> mip) : 1u;
@@ -241,7 +250,12 @@ static bool ckpt_tex_xfer_slab(worker_t *w,
                                uint32_t z_ext,
                                uint32_t w_ext,
                                VkBuffer xfer_buf,
-                               bool is_upload) {
+                               bool is_upload,
+                               bool *out_gpu_fatal) {
+  if (w->aux_gpu_fault) {
+    if (out_gpu_fatal) *out_gpu_fatal = true;
+    return false;
+  }
   VkCommandBuffer cb = w->aux_cmd_buf;
   VkFence fence = w->aux_fence;
   vkResetCommandBuffer(cb, 0);
@@ -271,7 +285,11 @@ static bool ckpt_tex_xfer_slab(worker_t *w,
   } else {
     vkCmdCopyImageToBuffer(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xfer_buf, 1u, &reg);
   }
-  return submit_oneshot_sync_cmd(w, cb, fence);
+  if (!submit_oneshot_sync_cmd(w, cb, fence)) {
+    if (out_gpu_fatal) *out_gpu_fatal = true;
+    return false;
+  }
+  return true;
 }
 
 static bool ckpt_stream_subimg_out(worker_t *w,
@@ -280,13 +298,15 @@ static bool ckpt_stream_subimg_out(worker_t *w,
                                    uint32_t mtl_tex_type,
                                    uint32_t slice,
                                    uint32_t mip,
-                                   const ckpt_subimg_t *si) {
+                                   const ckpt_subimg_t *si,
+                                   bool *out_gpu_fatal) {
   uint32_t abs_slice = (mtl_tex_type == 7u) ? 0u : slice;
   VkBuffer xfer_buf = w->xfer_staging_buf;
   VkDeviceMemory xfer_mem = VK_NULL_HANDLE;
   uint8_t *xfer_ptr = w->xfer_staging_ptr;
   uint64_t slab_bytes = w->slot_staging_bytes;
   bool owned_tmp = false;
+  bool gpu_fatal = false;
 
   /* Only allocate a temporary 1-row staging buffer if a single block-row exceeds slot_staging_bytes. */
   if (si->bpr > slab_bytes) {
@@ -328,7 +348,8 @@ static bool ckpt_stream_subimg_out(worker_t *w,
     } while (0)
 
   if (ok && si->total_bytes <= slab_bytes) {
-    ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, 0u, si->d, si->w, xfer_buf, false);
+    ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, 0u, si->d, si->w, xfer_buf, false,
+                            &gpu_fatal);
     if (ok) EMIT_SLAB(si->total_bytes);
   } else if (ok && si->bpi <= slab_bytes) {
     uint32_t max_z = (uint32_t)(slab_bytes / si->bpi);
@@ -336,7 +357,8 @@ static bool ckpt_stream_subimg_out(worker_t *w,
     for (uint32_t z = 0; z < si->d && ok; ) {
       uint32_t cz = si->d - z;
       if (cz > max_z) cz = max_z;
-      ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, z, cz, si->w, xfer_buf, false);
+      ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, z, cz, si->w, xfer_buf, false,
+                              &gpu_fatal);
       if (ok) EMIT_SLAB((uint64_t)cz * si->bpi);
       z += cz;
     }
@@ -351,7 +373,8 @@ static bool ckpt_stream_subimg_out(worker_t *w,
         uint64_t y_end = (brow + cb) * si->block_h;
         if (y_end > si->h) y_end = si->h;
         uint32_t y_ext = (uint32_t)(y_end - y_off);
-        ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, y_off, y_ext, z, 1u, si->w, xfer_buf, false);
+        ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, y_off, y_ext, z, 1u, si->w, xfer_buf, false,
+                                &gpu_fatal);
         if (ok) EMIT_SLAB(cb * si->bpr);
         brow += cb;
       }
@@ -359,10 +382,13 @@ static bool ckpt_stream_subimg_out(worker_t *w,
   }
   #undef EMIT_SLAB
 
+  if (gpu_fatal && out_gpu_fatal) *out_gpu_fatal = true;
   if (owned_tmp) {
-    vkUnmapMemory(w->device, xfer_mem);
-    vkDestroyBuffer(w->device, xfer_buf, NULL);
-    vkFreeMemory(w->device, xfer_mem, NULL);
+    if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+      vkUnmapMemory(w->device, xfer_mem);
+      vkDestroyBuffer(w->device, xfer_buf, NULL);
+      vkFreeMemory(w->device, xfer_mem, NULL);
+    }
   }
   return ok;
 }
@@ -373,13 +399,15 @@ static bool ckpt_upload_subimg_chunked(worker_t *w,
                                        uint32_t slice,
                                        uint32_t mip,
                                        const ckpt_subimg_t *si,
-                                       const uint8_t *raw) {
+                                       const uint8_t *raw,
+                                       bool *out_gpu_fatal) {
   uint32_t abs_slice = (mtl_tex_type == 7u) ? 0u : slice;
   VkBuffer xfer_buf = w->xfer_staging_buf;
   VkDeviceMemory xfer_mem = VK_NULL_HANDLE;
   uint8_t *xfer_ptr = w->xfer_staging_ptr;
   uint64_t slab_bytes = w->slot_staging_bytes;
   bool owned_tmp = false;
+  bool gpu_fatal = false;
 
   if (si->bpr > slab_bytes) {
     uint64_t row_alloc = align_up(si->bpr, 4096u);
@@ -400,7 +428,8 @@ static bool ckpt_upload_subimg_chunked(worker_t *w,
   bool ok = true;
   if (si->total_bytes <= slab_bytes) {
     if (raw) memcpy(xfer_ptr, raw, (size_t)si->total_bytes);
-    ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, 0u, si->d, si->w, xfer_buf, true);
+    ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, 0u, si->d, si->w, xfer_buf, true,
+                            &gpu_fatal);
   } else if (si->bpi <= slab_bytes) {
     uint32_t max_z = (uint32_t)(slab_bytes / si->bpi);
     if (max_z == 0) max_z = 1u;
@@ -410,7 +439,8 @@ static bool ckpt_upload_subimg_chunked(worker_t *w,
       if (cz > max_z) cz = max_z;
       uint64_t chunk_bytes = (uint64_t)cz * si->bpi;
       if (raw) memcpy(xfer_ptr, raw + src_off, (size_t)chunk_bytes);
-      ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, z, cz, si->w, xfer_buf, true);
+      ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, 0u, si->h, z, cz, si->w, xfer_buf, true,
+                              &gpu_fatal);
       src_off += chunk_bytes;
       z += cz;
     }
@@ -428,17 +458,21 @@ static bool ckpt_upload_subimg_chunked(worker_t *w,
         uint32_t y_ext = (uint32_t)(y_end - y_off);
         uint64_t chunk_bytes = cb * si->bpr;
         if (raw) memcpy(xfer_ptr, raw + src_off, (size_t)chunk_bytes);
-        ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, y_off, y_ext, z, 1u, si->w, xfer_buf, true);
+        ok = ckpt_tex_xfer_slab(w, bk, abs_slice, mip, si->vk_aspect, y_off, y_ext, z, 1u, si->w, xfer_buf, true,
+                                &gpu_fatal);
         src_off += chunk_bytes;
         brow += cb;
       }
     }
   }
 
+  if (gpu_fatal && out_gpu_fatal) *out_gpu_fatal = true;
   if (owned_tmp) {
-    vkUnmapMemory(w->device, xfer_mem);
-    vkDestroyBuffer(w->device, xfer_buf, NULL);
-    vkFreeMemory(w->device, xfer_mem, NULL);
+    if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+      vkUnmapMemory(w->device, xfer_mem);
+      vkDestroyBuffer(w->device, xfer_buf, NULL);
+      vkFreeMemory(w->device, xfer_mem, NULL);
+    }
   }
   return ok;
 }
@@ -446,7 +480,8 @@ static bool ckpt_upload_subimg_chunked(worker_t *w,
 static bool ckpt_emit_tex_pixels(worker_t *w,
                                  kmst_sink_t *sink,
                                  vk_image_backing_t *bk,
-                                 const struct kmtl_texture_desc *td) {
+                                 const struct kmtl_texture_desc *td,
+                                 bool *out_gpu_fatal) {
   if (!bk || !bk->image || td->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS || bk->sample_count > 1u) {
     return kmst_sink_w_u32(sink, 0u);
   }
@@ -476,7 +511,7 @@ static bool ckpt_emit_tex_pixels(worker_t *w,
           if (!kmst_sink_w_u8(sink, (uint8_t)KMST_DATA_NONE) || !kmst_sink_w_u64(sink, 0ULL)) return false;
           continue;
         }
-        if (!ckpt_stream_subimg_out(w, sink, bk, td->texture_type, s, m, &si)) {
+        if (!ckpt_stream_subimg_out(w, sink, bk, td->texture_type, s, m, &si, out_gpu_fatal)) {
           return false;
         }
       }
@@ -535,7 +570,16 @@ static bool ckpt_quiesce_worker(worker_t *w,
                                 uint32_t out_cap,
                                 bool *out_keep_alive) {
   *out_keep_alive = false;
-  uint64_t timeout_ms = (req->handle > 0) ? req->handle : w->drain_timeout_ms;
+  uint64_t timeout_ms = 0;
+  if (req->handle == UINT64_MAX) {
+    timeout_ms = 0;
+  } else if (req->handle > 0) {
+    timeout_ms = req->handle;
+  } else if (w->drain_timeout_explicit) {
+    timeout_ms = w->drain_timeout_ms;
+  } else {
+    timeout_ms = 0;
+  }
   bool timed_out = false;
   if (!drain_all_inflight_timeout(w, timeout_ms, &timed_out)) {
     if (timed_out) {
@@ -556,7 +600,8 @@ static bool ckpt_quiesce_worker(worker_t *w,
 
 static bool ckpt_serialize_to_sink(worker_t *w,
                                    const struct kmtl_req_hdr *req,
-                                   kmst_sink_t *sink) {
+                                   kmst_sink_t *sink,
+                                   bool *out_gpu_fatal) {
   uint32_t slot_id = (uint32_t)req->arg0;
   uint32_t slot_gen = (uint32_t)(req->arg1 >> 32);
   if (slot_gen == 0u) slot_gen = 1u;
@@ -832,7 +877,7 @@ static bool ckpt_serialize_to_sink(worker_t *w,
            kmst_sink_w_u32(sink, dets[i].owner_cid) &&
            kmst_sink_w_u32(sink, (uint32_t)KMST_TEX_FLAG_DETACH) &&
            kmst_sink_write(sink, &td, sizeof(td)) &&
-           ckpt_emit_tex_pixels(w, sink, dets[i].bk, &td);
+           ckpt_emit_tex_pixels(w, sink, dets[i].bk, &td, out_gpu_fatal);
       cnt++;
     }
 
@@ -859,7 +904,7 @@ static bool ckpt_serialize_to_sink(worker_t *w,
           if (t->is_view) {
             ok = kmst_sink_w_u32(sink, 0u);
           } else {
-            ok = ckpt_emit_tex_pixels(w, sink, t->backing, &td);
+            ok = ckpt_emit_tex_pixels(w, sink, t->backing, &td, out_gpu_fatal);
           }
         }
         cnt++;
@@ -948,14 +993,24 @@ static bool handle_vmm_checkpoint(worker_t *w, const struct kmtl_req_hdr *req, u
     return keep_alive;
   }
 
+  uint32_t max_legacy = (out_cap > 0 && out_cap < KMTL_MAX_IN_PAYLOAD) ? out_cap : KMTL_MAX_IN_PAYLOAD;
   kmst_buf_t out;
   kmst_buf_init(&out);
   kmst_sink_t sink;
-  kmst_sink_init_mem(&sink, &out);
+  kmst_sink_init_mem(&sink, &out, (uint64_t)max_legacy);
+  bool gpu_fatal = false;
 
-  if (!ckpt_serialize_to_sink(w, req, &sink) || out.oom || out.len > UINT32_MAX) {
+  bool ser_ok = ckpt_serialize_to_sink(w, req, &sink, &gpu_fatal);
+  if (gpu_fatal || w->aux_gpu_fault) {
     kmst_buf_free(&out);
-    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed to serialize worker GPU checkpoint", out_cap);
+    send_err(w->sock_fd, KMTL_ERR_GPU, "GPU transfer failed during checkpoint", out_cap);
+    return false;
+  }
+  if (!ser_ok || out.oom || sink.limit_hit || out.len > max_legacy) {
+    kmst_buf_free(&out);
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM,
+                    sink.limit_hit ? "checkpoint exceeds legacy response buffer" : "failed to serialize worker GPU checkpoint",
+                    out_cap);
   }
 
   struct kmtl_resp_hdr resp = {0};
@@ -989,7 +1044,7 @@ static bool handle_vmm_checkpoint_fd(worker_t *w,
     return keep_alive;
   }
 
-  if (ftruncate(fd, 0) != 0) {
+  if (!ftruncate_retry(fd, 0)) {
     close(fd);
     *passed_fd = -1;
     return send_err(w->sock_fd, KMTL_ERR_IO, "ftruncate(0) on checkpoint fd failed", out_cap);
@@ -997,13 +1052,18 @@ static bool handle_vmm_checkpoint_fd(worker_t *w,
 
   kmst_sink_t sink;
   kmst_sink_init_fd(&sink, fd);
-  bool ok = ckpt_serialize_to_sink(w, req, &sink);
-  if (ok && (sink.pos > (uint64_t)INT64_MAX || ftruncate(fd, (off_t)sink.pos) != 0)) {
+  bool gpu_fatal = false;
+  bool ok = ckpt_serialize_to_sink(w, req, &sink, &gpu_fatal);
+  if (ok && (sink.pos > (uint64_t)INT64_MAX || !ftruncate_retry(fd, (off_t)sink.pos))) {
     ok = false;
   }
   close(fd);
   *passed_fd = -1;
 
+  if (gpu_fatal || w->aux_gpu_fault) {
+    send_err(w->sock_fd, KMTL_ERR_GPU, "GPU transfer failed during checkpoint", out_cap);
+    return false;
+  }
   if (!ok) {
     return send_err(w->sock_fd, KMTL_ERR_IO, "failed streaming worker GPU checkpoint to fd", out_cap);
   }
@@ -1579,14 +1639,30 @@ static bool rst_create_image_backing(worker_t *w,
       !kido_vk_map_texture_type(td->texture_type, &img_type, &view_type)) {
     return false;
   }
+  if (td->width == 0 || td->width > 16384u ||
+      td->height == 0 || td->height > 16384u ||
+      td->depth == 0 || td->depth > 2048u ||
+      td->array_length == 0 || td->array_length > 2048u ||
+      td->mipmap_level_count == 0 || td->mipmap_level_count > 16u ||
+      td->sample_count == 0 || td->sample_count > 16u ||
+      td->storage_mode > KMTL_STORAGE_MODE_MEMORYLESS) {
+    return false;
+  }
   VkSampleCountFlagBits vk_samples = VK_SAMPLE_COUNT_1_BIT;
-  if (!kido_vk_map_sample_count(td->sample_count ? td->sample_count : 1u, &vk_samples)) return false;
+  if (!kido_vk_map_sample_count(td->sample_count, &vk_samples)) return false;
+  if (td->sample_count > 1u) {
+    VkSampleCountFlags allowed = (pf.is_depth || pf.is_stencil)
+                                     ? w->props.limits.framebufferDepthSampleCounts
+                                     : w->props.limits.framebufferColorSampleCounts;
+    if ((allowed & vk_samples) == 0 || td->mipmap_level_count != 1u) return false;
+  }
+  if (td->texture_type == 6u && !w->has_image_cube_array) return false;
 
   uint32_t width = td->width;
   uint32_t height = (td->texture_type == 0u || td->texture_type == 1u) ? 1u : td->height;
   uint32_t depth = (td->texture_type == 7u) ? td->depth : 1u;
-  uint32_t mip_levels = td->mipmap_level_count ? td->mipmap_level_count : 1u;
-  uint32_t sample_count = td->sample_count ? td->sample_count : 1u;
+  uint32_t mip_levels = td->mipmap_level_count;
+  uint32_t sample_count = td->sample_count;
   uint32_t total_slices = (td->texture_type == 5u || td->texture_type == 6u)
                               ? (td->array_length * 6u)
                               : td->array_length;
@@ -1698,7 +1774,8 @@ static bool rst_upload_tex_subimgs(worker_t *w,
                                    kmst_rd_t *r,
                                    vk_image_backing_t *bk,
                                    const struct kmtl_texture_desc *td,
-                                   bool apply) {
+                                   bool apply,
+                                   bool *out_gpu_fatal) {
   uint32_t nsub = 0;
   if (!kmst_r_u32(r, &nsub)) return false;
   if (nsub > KMST_MAX_TEX_SUBIMGS) return false;
@@ -1717,23 +1794,29 @@ static bool rst_upload_tex_subimgs(worker_t *w,
         !kmst_r_u8(r, &dkind) || !kmst_r_u64(r, &dlen)) {
       return false;
     }
+    if (dkind > (uint8_t)KMST_DATA_RAW) return false;
     const uint8_t *raw = NULL;
     if (dlen > 0) {
       if (dlen > (uint64_t)SIZE_MAX || !kmst_r_slice(r, (size_t)dlen, &raw)) return false;
     }
-    if (!apply || !bk || !td || dkind == KMST_DATA_NONE) continue;
+    if (!apply || !bk || !td) continue;
+    if (m >= bk->mip_levels || m >= 16u) return false;
+    if (td->texture_type == 7u ? (s != 0u) : (s >= bk->array_layers)) return false;
     uint32_t aidx = (pf.is_depth && pf.is_stencil && asp == 2u) ? 1u : 0u;
     ckpt_subimg_t si;
     if (!ckpt_compute_subimg(td->texture_type, bk->width, bk->height, bk->depth, &pf, m, aidx, &si)) {
       return false;
     }
+    if (asp != si.aspect_code || sw != si.w || sh != si.h || sd != si.d) return false;
+    if (dkind == KMST_DATA_NONE) continue;
     if (dkind == KMST_DATA_RAW) {
       if (!raw || dlen != si.total_bytes) return false;
-      if (!ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, raw)) {
+      if (!ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, raw, out_gpu_fatal)) {
         return false;
       }
     } else if (dkind == KMST_DATA_ZERO) {
-      if (!ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, NULL)) {
+      if (dlen != 0ULL) return false;
+      if (!ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, NULL, out_gpu_fatal)) {
         return false;
       }
     }
@@ -2155,6 +2238,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
   size_t det_cnt = 0, det_cap = 0;
 
   bool ok = true;
+  bool gpu_fatal = false;
   uint64_t restored_objs = 0;
   uint64_t spv_hits = 0;
   uint64_t max_handle = 0;
@@ -2263,8 +2347,12 @@ static bool handle_vmm_restore_buf(worker_t *w,
         break;
       }
       if (has_cp) {
+        uint64_t comp_align = (uint64_t)_Alignof(struct kmtl_queue_completion);
+        uint64_t min_comp = (uint64_t)comp_cnt * (uint64_t)sizeof(struct kmtl_queue_completion);
         if (comp_len == 0 || comp_off > w->shm_size || comp_len > w->shm_size - comp_off ||
-            comp_cnt > KMTL_MAX_COMPLETION_SLOTS || !kmtl_shm_reserve(&w->shm_alloc, comp_off, comp_len)) {
+            comp_cnt == 0 || comp_cnt > KMTL_MAX_COMPLETION_SLOTS ||
+            min_comp > comp_len || (comp_off & (comp_align - 1ULL)) != 0ULL ||
+            !kmtl_shm_reserve(&w->shm_alloc, comp_off, comp_len)) {
           snprintf(err_msg, sizeof(err_msg), "invalid completion page SHM range on restore");
           ok = false;
           break;
@@ -2547,15 +2635,17 @@ static bool handle_vmm_restore_buf(worker_t *w,
           }
           bool belongs = has_client(w, cid);
           if (!belongs) {
-            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false)) { ok = false; break; }
+            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false, &gpu_fatal)) { ok = false; break; }
             continue;
           }
           if ((tflags & KMST_TEX_FLAG_DETACH) != 0u) {
             vk_image_backing_t *bk = NULL;
             bool can_lin = false;
             if (!rst_create_image_backing(w, &td, &bk, NULL, NULL, &can_lin)) { ok = false; break; }
-            if (!rst_upload_tex_subimgs(w, &r, bk, &td, true)) {
-              backing_release(w, bk);
+            if (!rst_upload_tex_subimgs(w, &r, bk, &td, true, &gpu_fatal)) {
+              if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+                backing_release(w, bk);
+              }
               ok = false;
               break;
             }
@@ -2595,14 +2685,29 @@ static bool handle_vmm_restore_buf(worker_t *w,
               ok = false; break;
             }
             bk = par ? par->backing : dpar->bk;
+            uint32_t par_mips = par ? par->mip_levels : bk->mip_levels;
+            uint32_t par_slices = par ? par->total_slices : bk->array_layers;
+            uint32_t v_mips = td.level_count ? td.level_count : 1u;
+            uint32_t v_slices = td.slice_count ? td.slice_count : 1u;
+            if (td.base_level >= par_mips || v_mips > par_mips - td.base_level ||
+                td.base_slice >= par_slices || v_slices > par_slices - td.base_slice) {
+              ok = false; break;
+            }
+            if (view_type == VK_IMAGE_VIEW_TYPE_CUBE && v_slices != 6u) {
+              ok = false; break;
+            }
+            if (view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY &&
+                (!w->has_image_cube_array || (v_slices % 6u) != 0u)) {
+              ok = false; break;
+            }
             bk->ref_count++;
             uint32_t pw = par ? par->width : bk->width;
             uint32_t ph = par ? par->height : bk->height;
             uint32_t pd = par ? par->depth : bk->depth;
             base_lvl = (par ? par->base_level : 0u) + td.base_level;
             base_slc = (par ? par->base_slice : 0u) + td.base_slice;
-            mips = td.level_count ? td.level_count : 1u;
-            slices = td.slice_count ? td.slice_count : 1u;
+            mips = v_mips;
+            slices = v_slices;
             arr = (mtt == 5u || mtt == 6u) ? (slices / 6u) : slices;
             width = (pw >> td.base_level) ? (pw >> td.base_level) : 1u;
             height = (ph >> td.base_level) ? (ph >> td.base_level) : 1u;
@@ -2611,7 +2716,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
             smode = par ? par->storage_mode : dpar->desc.storage_mode;
             usage = par ? par->usage : dpar->desc.usage;
             can_lin = par ? par->can_linear_blit : dpar->can_linear_blit;
-            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false)) {
+            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false, &gpu_fatal)) {
               backing_release(w, bk);
               ok = false;
               break;
@@ -2627,8 +2732,10 @@ static bool handle_vmm_restore_buf(worker_t *w,
             slices = bk->array_layers;
             arr = td.array_length ? td.array_length : 1u;
             samples = bk->sample_count;
-            if (!rst_upload_tex_subimgs(w, &r, bk, &td, true)) {
-              backing_release(w, bk);
+            if (!rst_upload_tex_subimgs(w, &r, bk, &td, true, &gpu_fatal)) {
+              if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+                backing_release(w, bk);
+              }
               ok = false;
               break;
             }
@@ -2793,7 +2900,9 @@ static bool handle_vmm_restore_buf(worker_t *w,
     }
   }
 
-  for (size_t i = 0; i < det_cnt; i++) backing_release(w, dets[i].bk);
+  if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+    for (size_t i = 0; i < det_cnt; i++) backing_release(w, dets[i].bk);
+  }
   free(dets);
   for (size_t i = 0; i < fn_spec_cnt; i++) fn_spec_release(fn_specs[i]);
   free(fn_specs);
@@ -2803,6 +2912,10 @@ static bool handle_vmm_restore_buf(worker_t *w,
   free(spv_cache);
 
   if (!ok) {
+    if (gpu_fatal || w->aux_gpu_fault) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "GPU transfer failed during restore", out_cap);
+      return false;
+    }
     (void)reset_all(w);
     return send_err(w->sock_fd, KMTL_ERR_IO, err_msg, out_cap);
   }
