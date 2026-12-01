@@ -747,8 +747,9 @@ pub struct SnapshotContext {
     pub control_sock: Option<PathBuf>,
     pub allow_snapshot: bool,
     pub mem: Arc<GuestMemory>,
+    pub parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
     pub ecam: EcamLayout,
-    pub guest_mac: [u8; 6],
+    pub net_pause: Arc<crate::net::NetPauseControl>,
     pub disk_sizes: Vec<u64>,
     pub root_blk: Option<Arc<VirtioBlk>>,
     pub spi_mux: Arc<SpiMux>,
@@ -1617,7 +1618,7 @@ impl KvmVm {
             *is_paused = false;
         };
 
-        let do_snapshot = |dir_str: &str, is_paused: bool| -> Result<(), String> {
+        let do_snapshot = |cmd_arg: &str, is_paused: bool| -> Result<(), String> {
             if !snap_ctx.allow_snapshot {
                 return Err("cannot snapshot VM with live virtio-fs shares".to_string());
             }
@@ -1627,6 +1628,7 @@ impl KvmVm {
             if shutdown.load(Ordering::Acquire) {
                 return Err("VM is shutting down".to_string());
             }
+            let (dir_str, explicit_parent) = crate::parse_snapshot_cmd(cmd_arg)?;
             let dir = validate_snapshot_dir(dir_str)?;
             if let Some(ref metal) = snap_ctx.metal {
                 metal.drain_prewarmed_pool();
@@ -1678,7 +1680,21 @@ impl KvmVm {
             let hot_extents = snap_ctx
                 .mem
                 .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
-            let nonzero_pages = snap_ctx.mem.save_sparse(&ram_path)?;
+            let parent_ref = match explicit_parent {
+                Some(p) => {
+                    let id = snap_ctx
+                        .parent_ram
+                        .as_ref()
+                        .filter(|(known, _)| known.as_path() == p)
+                        .and_then(|(_, id)| *id);
+                    Some((p, id))
+                }
+                None => snap_ctx
+                    .parent_ram
+                    .as_ref()
+                    .map(|(p, id)| (p.as_path(), *id)),
+            };
+            let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
 
             if let Some(ref blk) = snap_ctx.root_blk {
                 if blk.is_ephemeral() {
@@ -1722,7 +1738,7 @@ impl KvmVm {
                     ram_size: snap_ctx.mem.len() as u64,
                     ram_nonzero_pages: nonzero_pages,
                     num_cpus: num_vcpus as u32,
-                    guest_mac: snap_ctx.guest_mac,
+                    guest_mac: snap_ctx.net_pause.guest_mac(),
                     disk_sizes: snap_ctx.disk_sizes.clone(),
                 },
                 vcpus: vcpu_snaps,
@@ -1935,6 +1951,7 @@ fn handle_control_client<FP, FR, FS, FD>(
     if !check_peer_uid(&stream) {
         return;
     }
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(reader_stream) = stream.try_clone() else {

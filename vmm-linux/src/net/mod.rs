@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant as StdInstant};
@@ -198,14 +198,35 @@ struct NetPauseState {
     stopped: bool,
 }
 
+fn pack_mac(mac: [u8; 6]) -> u64 {
+    ((mac[0] as u64) << 40)
+        | ((mac[1] as u64) << 32)
+        | ((mac[2] as u64) << 24)
+        | ((mac[3] as u64) << 16)
+        | ((mac[4] as u64) << 8)
+        | (mac[5] as u64)
+}
+
+fn unpack_mac(v: u64) -> [u8; 6] {
+    [
+        (v >> 40) as u8,
+        (v >> 32) as u8,
+        (v >> 24) as u8,
+        (v >> 16) as u8,
+        (v >> 8) as u8,
+        v as u8,
+    ]
+}
+
 pub struct NetPauseControl {
     state: Mutex<NetPauseState>,
     cv: Condvar,
     waker: Waker,
+    guest_mac: AtomicU64,
 }
 
 impl NetPauseControl {
-    fn new(waker: Waker) -> Arc<Self> {
+    fn new(waker: Waker, initial_mac: [u8; 6]) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(NetPauseState {
                 pause_requested: false,
@@ -214,7 +235,16 @@ impl NetPauseControl {
             }),
             cv: Condvar::new(),
             waker,
+            guest_mac: AtomicU64::new(pack_mac(initial_mac)),
         })
+    }
+
+    pub fn guest_mac(&self) -> [u8; 6] {
+        unpack_mac(self.guest_mac.load(Ordering::Acquire))
+    }
+
+    fn set_guest_mac(&self, mac: [u8; 6]) {
+        self.guest_mac.store(pack_mac(mac), Ordering::Release);
     }
 
     pub fn pause(&self) {
@@ -377,6 +407,7 @@ struct UdpOutboundSession {
 pub struct NetEngine {
     channel: Arc<NetChannel>,
     guest_mac: [u8; 6],
+    pause_ctrl: Option<Arc<NetPauseControl>>,
     restrict: bool,
     dns_upstreams: Vec<Ipv4Addr>,
     start_instant: StdInstant,
@@ -504,6 +535,7 @@ impl NetEngine {
         let mut eng = Self {
             channel,
             guest_mac,
+            pause_ctrl: None,
             restrict,
             dns_upstreams: read_resolv_conf_ipv4(),
             start_instant,
@@ -596,7 +628,8 @@ impl NetEngine {
         mut self,
         shutdown: Arc<AtomicBool>,
     ) -> Result<(Arc<NetPauseControl>, JoinHandle<()>), String> {
-        let pause_ctrl = NetPauseControl::new(self.wakeup.waker());
+        let pause_ctrl = NetPauseControl::new(self.wakeup.waker(), self.guest_mac);
+        self.pause_ctrl = Some(Arc::clone(&pause_ctrl));
         let pause_thread = Arc::clone(&pause_ctrl);
         let handle = thread::Builder::new()
             .name("virtio-net".to_string())
@@ -742,8 +775,15 @@ impl NetEngine {
             return;
         };
         let src_mac = eth.src_addr().0;
-        if src_mac != [0; 6] && (src_mac[0] & 1) == 0 && src_mac != ROUTER_MAC {
+        if src_mac != [0; 6]
+            && (src_mac[0] & 1) == 0
+            && src_mac != ROUTER_MAC
+            && self.guest_mac != src_mac
+        {
             self.guest_mac = src_mac;
+            if let Some(ref ctrl) = self.pause_ctrl {
+                ctrl.set_guest_mac(src_mac);
+            }
         }
 
         match eth.ethertype() {
@@ -2637,5 +2677,27 @@ mod tests {
         );
         assert_eq!(got.len(), expected.len());
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn net_pause_control_tracks_learned_guest_mac() {
+        let initial = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+        let learned = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        assert_eq!(unpack_mac(pack_mac(initial)), initial);
+        assert_eq!(unpack_mac(pack_mac(learned)), learned);
+
+        let ch = NetChannel::new();
+        let mut eng = NetEngine::bind(Arc::clone(&ch), initial, &[], false).unwrap();
+        let ctrl = NetPauseControl::new(eng.wakeup.waker(), initial);
+        eng.pause_ctrl = Some(Arc::clone(&ctrl));
+        assert_eq!(ctrl.guest_mac(), initial);
+
+        let mut frame = vec![0u8; 60];
+        frame[0..6].copy_from_slice(&ROUTER_MAC);
+        frame[6..12].copy_from_slice(&learned);
+        frame[12..14].copy_from_slice(&[0x08, 0x06]);
+        eng.ingest_guest_frame(frame);
+        assert_eq!(eng.guest_mac, learned);
+        assert_eq!(ctrl.guest_mac(), learned);
     }
 }

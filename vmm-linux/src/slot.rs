@@ -43,6 +43,7 @@ pub struct SlotClaim {
     pub hugepages: bool,
     pub isolation: IsolationProfile,
     pub has_hotset: bool,
+    pub parent_ram: Option<PathBuf>,
 }
 
 pub struct ReceivedClaim {
@@ -137,6 +138,7 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         hugepages: false,
         isolation: IsolationProfile::Standard,
         has_hotset: false,
+        parent_ram: None,
     };
 
     let mut saw_end = false;
@@ -203,6 +205,7 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             "hugepages" => claim.hugepages = parse_bool01(k, v)?,
             "isolation" => claim.isolation = IsolationProfile::parse(v)?,
             "has_hotset" => claim.has_hotset = parse_bool01(k, v)?,
+            "parent_ram" => claim.parent_ram = Some(PathBuf::from(v)),
             other => return Err(format!("unknown slot claim key '{other}'")),
         }
     }
@@ -387,7 +390,7 @@ mod tests {
         let sf = File::open(&state_p).unwrap();
         let hf = File::open(&hot_p).unwrap();
 
-        let body = "CLAIM\ndisk_mode=ephemeral\ndisk_base=/tmp/base.img\ndisk_ram_budget=67108864\ndisk_quota=1073741824\nmac=02:dc:72:11:22:33\nisolation=strict\nhugepages=1\nhas_hotset=1\nEND\n";
+        let body = "CLAIM\ndisk_mode=ephemeral\ndisk_base=/tmp/base.img\ndisk_ram_budget=67108864\ndisk_quota=1073741824\nmac=02:dc:72:11:22:33\nisolation=strict\nhugepages=1\nhas_hotset=1\nparent_ram=/tmp/snap/ram.bin\nEND\n";
         send_slot_claim(
             a.as_raw_fd(),
             body,
@@ -402,6 +405,7 @@ mod tests {
         assert_eq!(got.claim.isolation, IsolationProfile::Strict);
         assert!(got.claim.hugepages);
         assert_eq!(got.claim.mac, Some([0x02, 0xdc, 0x72, 0x11, 0x22, 0x33]));
+        assert_eq!(got.claim.parent_ram, Some(PathBuf::from("/tmp/snap/ram.bin")));
 
         let mut s = String::new();
         got.ram_file.read_to_string(&mut s).unwrap();

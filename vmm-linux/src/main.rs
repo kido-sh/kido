@@ -8,6 +8,7 @@ mod affinity;
 mod arm64_decode;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod boot;
+mod hardening;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -54,6 +55,34 @@ use crate::virtio::metal::{
 };
 
 pub(crate) const PCI_SLOT_VIRTIO_RNG: u8 = 31;
+
+/// Returns `Strict` if either the pre-warmed slot or the incoming claim requires strict isolation.
+#[cfg_attr(not(any(
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "macos", target_arch = "aarch64"),
+)), allow(dead_code))]
+pub(crate) fn effective_isolation(
+    slot_iso: IsolationProfile,
+    claim_iso: IsolationProfile,
+) -> IsolationProfile {
+    if slot_iso == IsolationProfile::Strict || claim_iso == IsolationProfile::Strict {
+        IsolationProfile::Strict
+    } else {
+        IsolationProfile::Standard
+    }
+}
+
+/// Parses `SNAPSHOT <dir>` or `SNAPSHOT <dir>\t<parent_ram>` control payloads.
+pub(crate) fn parse_snapshot_cmd(arg: &str) -> Result<(&str, Option<&Path>), String> {
+    if let Some((dir, rest)) = arg.split_once('\t') {
+        if dir.is_empty() || rest.is_empty() || rest.contains('\t') {
+            return Err("invalid SNAPSHOT command arguments".to_string());
+        }
+        Ok((dir, Some(Path::new(rest))))
+    } else {
+        Ok((arg, None))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct DiskSpec {
@@ -694,12 +723,16 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits, GicVersion};
+    use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
     use crate::kvm::{setup_control_signalfd, KvmVm};
-    use crate::memory::{MemoryMappingOptions, ReservedMemory, RAM_BASE};
+    use crate::memory::{file_identity_of_file, MemoryMappingOptions, ReservedMemory, RAM_BASE};
     use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
     use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_AARCH64};
 
     raise_nofile_limit();
+    if cfg.isolation == IsolationProfile::Strict {
+        apply_early_slot_strict_hardening()?;
+    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
@@ -739,6 +772,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     };
 
     let claim = received.claim;
+    let eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
     // Apply claim configuration into CliConfig before setup so state_file is available if chdir succeeds.
     cfg.disk_mode = claim.disk_mode;
     cfg.root_disk = claim.root_disk;
@@ -768,7 +802,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     cfg.control_sock = claim.control_sock;
     cfg.pin_cpus = claim.pin_cpus;
     cfg.hugepages = claim.hugepages;
-    cfg.isolation = claim.isolation;
+    cfg.isolation = eff_isolation;
 
     let mut chdir_done = claim.work_dir.is_none();
     let setup = (|| -> Result<_, String> {
@@ -822,7 +856,15 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
             ));
         }
 
-        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, claim.isolation);
+        if eff_isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
+
+        let parent_ram = claim
+            .parent_ram
+            .clone()
+            .map(|p| (p, file_identity_of_file(&received.ram_file)));
+        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, eff_isolation);
         let mem = Arc::new(reserved.map_private_fixed(
             received.ram_file.as_raw_fd(),
             ram_size,
@@ -840,10 +882,10 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
                 parsed.state.meta.ecam_base, parsed.state.meta.ecam_size, ecam.base, ecam.size
             ));
         }
-        Ok((sig_fd, mem, ecam, pa_bits, parsed))
+        Ok((sig_fd, mem, ecam, pa_bits, parsed, parent_ram))
     })();
 
-    let (sig_fd, mem, ecam, pa_bits, parsed) = match setup {
+    let (sig_fd, mem, ecam, pa_bits, parsed, parent_ram) = match setup {
         Ok(v) => v,
         Err(e) => {
             let state_path = if chdir_done {
@@ -864,6 +906,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         ecam,
         pa_bits,
         Some(parsed),
+        parent_ram,
         ctrl_fd,
         "CLAIMED ok\n",
     )
@@ -877,8 +920,9 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         build_fdt, decode_pa_bits, ecam_layout_for_pa_bits, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
+    use crate::hardening::apply_strict_hardening;
     use crate::kvm::{setup_control_signalfd, KvmVm};
-    use crate::memory::{GuestMemory, MemoryMappingOptions, RAM_BASE};
+    use crate::memory::{file_identity_of_file, GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
         current_host_page_size, ParsedSnapshot, SnapshotDir, ARCH_AARCH64, RAM_FILE_NAME,
     };
@@ -897,9 +941,14 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     write_state(cfg.state_file.as_deref(), "starting");
     let setup = (|| -> Result<_, String> {
+        if cfg.isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
         let sig_fd = setup_control_signalfd()?;
 
-        let (mem, vm, ecam, pa_bits, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
+        let (mem, vm, ecam, pa_bits, parsed_snap, parent_ram) = if let Some(ref snap_dir_path) =
+            cfg.restore
+        {
             // Mandatory baseline: open snapshot directory strictly read-only with O_NOFOLLOW | O_CLOEXEC.
             let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
             let parsed = ParsedSnapshot::load_from_dir(&snap_dir)?;
@@ -921,6 +970,10 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let ram_file = snap_dir
                 .open_file_ro(RAM_FILE_NAME)
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
+            let parent_ram = Some((
+                snap_dir_path.join(RAM_FILE_NAME),
+                file_identity_of_file(&ram_file),
+            ));
             let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
             let mem = Arc::new(GuestMemory::map_private_opened_file(
                 parsed.state.meta.ram_base,
@@ -945,7 +998,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                     parsed.state.meta.ecam_base, parsed.state.meta.ecam_size, ecam.base, ecam.size
                 ));
             }
-            (mem, vm, ecam, pa_bits, Some(parsed))
+            (mem, vm, ecam, pa_bits, Some(parsed), parent_ram)
         } else {
             let mut boot_args = resolve_boot_args(&cfg)?;
             let ram_size = cfg.memory_mib * 1024 * 1024;
@@ -1001,12 +1054,12 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             fdt_res?;
 
             vm.configure_vcpu0_boot(loaded.kernel_gpa)?;
-            (mem, vm, ecam, pa_bits, None)
+            (mem, vm, ecam, pa_bits, None, None)
         };
-        Ok((sig_fd, mem, vm, ecam, pa_bits, parsed_snap))
+        Ok((sig_fd, mem, vm, ecam, pa_bits, parsed_snap, parent_ram))
     })();
 
-    let (sig_fd, mem, vm, ecam, pa_bits, parsed_snap) = match setup {
+    let (sig_fd, mem, vm, ecam, pa_bits, parsed_snap, parent_ram) = match setup {
         Ok(v) => v,
         Err(e) => return Err(report_startup_err(&mut ready_fd, cfg.state_file.as_deref(), e)),
     };
@@ -1019,6 +1072,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         ecam,
         pa_bits,
         parsed_snap,
+        parent_ram,
         ready_fd,
         "READY\n",
     )
@@ -1034,6 +1088,7 @@ fn run_prepared_vm(
     ecam: crate::boot::EcamLayout,
     pa_bits: u32,
     parsed_snap: Option<crate::snapshot::ParsedSnapshot>,
+    parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
     mut ready_fd: Option<std::os::unix::io::OwnedFd>,
     ready_msg: &'static str,
 ) -> Result<(), String> {
@@ -1325,7 +1380,6 @@ fn run_prepared_vm(
 
         Ok((
             pin_cpus,
-            device_mac,
             disk_sizes,
             root_blk_arc,
             spi_mux,
@@ -1342,7 +1396,6 @@ fn run_prepared_vm(
 
     let (
         pin_cpus,
-        device_mac,
         disk_sizes,
         root_blk_arc,
         spi_mux,
@@ -1386,8 +1439,9 @@ fn run_prepared_vm(
         control_sock: cfg.control_sock.clone(),
         allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
+        parent_ram,
         ecam,
-        guest_mac: device_mac,
+        net_pause: Arc::clone(&net_pause),
         disk_sizes,
         root_blk: root_blk_arc,
         spi_mux: Arc::clone(&spi_mux),
@@ -1452,14 +1506,18 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits};
+    use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
     use crate::hvf::{
         setup_control_signal_pipe, wait_hvf_slot_ctrl_or_signal, HvfVm, SlotWaitEvent,
     };
-    use crate::memory::{MemoryMappingOptions, ReservedMemory, RAM_BASE};
+    use crate::memory::{file_identity_of_file, MemoryMappingOptions, ReservedMemory, RAM_BASE};
     use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
     use crate::snapshot::{current_host_page_size, ParsedSnapshot, ARCH_HVF_AARCH64};
 
     raise_nofile_limit();
+    if cfg.isolation == IsolationProfile::Strict {
+        apply_early_slot_strict_hardening()?;
+    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -1497,6 +1555,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     };
 
     let claim = received.claim;
+    let eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
     // Apply claim configuration into CliConfig before setup so state_file is available if chdir succeeds.
     cfg.disk_mode = claim.disk_mode;
     cfg.root_disk = claim.root_disk;
@@ -1526,7 +1585,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     cfg.control_sock = claim.control_sock;
     cfg.pin_cpus = claim.pin_cpus;
     cfg.hugepages = claim.hugepages;
-    cfg.isolation = claim.isolation;
+    cfg.isolation = eff_isolation;
 
     let mut chdir_done = claim.work_dir.is_none();
     let setup = (|| -> Result<_, String> {
@@ -1583,7 +1642,15 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
             ));
         }
 
-        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, claim.isolation);
+        if eff_isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
+
+        let parent_ram = claim
+            .parent_ram
+            .clone()
+            .map(|p| (p, file_identity_of_file(&received.ram_file)));
+        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, eff_isolation);
         let mem = Arc::new(reserved.map_private_fixed(
             received.ram_file.as_raw_fd(),
             ram_size,
@@ -1614,10 +1681,10 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         }
 
         vm.attach_memory(Arc::clone(&mem))?;
-        Ok((mem, ecam, parsed))
+        Ok((mem, ecam, parsed, parent_ram))
     })();
 
-    let (mem, ecam, parsed) = match setup {
+    let (mem, ecam, parsed, parent_ram) = match setup {
         Ok(v) => v,
         Err(e) => {
             let state_path = if chdir_done {
@@ -1637,6 +1704,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         vm,
         ecam,
         Some(parsed),
+        parent_ram,
         &mut ctrl_fd,
         "CLAIMED ok\n",
     ) {
@@ -1653,8 +1721,9 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         build_fdt, decode_pa_bits, ecam_layout_for_pa_bits, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
+    use crate::hardening::apply_strict_hardening;
     use crate::hvf::{setup_control_signal_pipe, HvfVm};
-    use crate::memory::{GuestMemory, MemoryMappingOptions, RAM_BASE};
+    use crate::memory::{file_identity_of_file, GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
         current_host_page_size, ParsedSnapshot, SnapshotDir, ARCH_HVF_AARCH64, RAM_FILE_NAME,
     };
@@ -1681,9 +1750,12 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     write_state(state_file.as_deref(), "starting");
     let res = (|| -> Result<(), String> {
+        if cfg.isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
         let sig_pipe = setup_control_signal_pipe()?;
 
-        let (mem, vm, ecam, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
+        let (mem, vm, ecam, parsed_snap, parent_ram) = if let Some(ref snap_dir_path) = cfg.restore {
             let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
             let parsed = ParsedSnapshot::load_from_dir(&snap_dir)?;
             if parsed.state.meta.arch_id != ARCH_HVF_AARCH64 {
@@ -1704,6 +1776,10 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let ram_file = snap_dir
                 .open_file_ro(RAM_FILE_NAME)
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
+            let parent_ram = Some((
+                snap_dir_path.join(RAM_FILE_NAME),
+                file_identity_of_file(&ram_file),
+            ));
             let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
             let mem = Arc::new(GuestMemory::map_private_opened_file(
                 parsed.state.meta.ram_base,
@@ -1740,7 +1816,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 ));
             }
             vm.attach_memory(Arc::clone(&mem))?;
-            (mem, vm, ecam, Some(parsed))
+            (mem, vm, ecam, Some(parsed), parent_ram)
         } else {
             let mut boot_args = resolve_boot_args(&cfg)?;
             let ram_size = cfg.memory_mib * 1024 * 1024;
@@ -1796,7 +1872,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             fdt_res?;
 
             vm.configure_vcpu0_boot(loaded.kernel_gpa)?;
-            (mem, vm, ecam, None)
+            (mem, vm, ecam, None, None)
         };
 
         run_prepared_hvf_vm(
@@ -1806,6 +1882,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             vm,
             ecam,
             parsed_snap,
+            parent_ram,
             &mut ready_fd,
             "READY\n",
         )
@@ -1825,6 +1902,7 @@ fn run_prepared_hvf_vm(
     vm: crate::hvf::HvfVm,
     ecam: crate::boot::EcamLayout,
     parsed_snap: Option<crate::snapshot::ParsedSnapshot>,
+    parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
     ready_fd: &mut Option<std::os::unix::io::OwnedFd>,
     ready_msg: &'static str,
 ) -> Result<(), String> {
@@ -2023,8 +2101,9 @@ fn run_prepared_hvf_vm(
         control_listener,
         allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
+        parent_ram,
         ecam,
-        guest_mac: device_mac,
+        net_pause: Arc::clone(&net_pause),
         disk_sizes,
         root_blk: root_blk_arc,
         spi_mux: Arc::clone(&spi_mux),
@@ -2754,5 +2833,37 @@ mod tests {
         assert!(buf2.starts_with("ERR "));
         assert!(buf2.ends_with("...\n"));
         assert!(buf2.len() <= 4096);
+    }
+
+    #[test]
+    fn snapshot_cmd_parser_and_strict_non_downgrade() {
+        assert_eq!(
+            parse_snapshot_cmd("/tmp/snap dir").unwrap(),
+            ("/tmp/snap dir", None)
+        );
+        assert_eq!(
+            parse_snapshot_cmd("/tmp/snap dir\t/tmp/parent/ram.bin").unwrap(),
+            ("/tmp/snap dir", Some(Path::new("/tmp/parent/ram.bin")))
+        );
+        assert!(parse_snapshot_cmd("\t/tmp/parent/ram.bin").is_err());
+        assert!(parse_snapshot_cmd("/tmp/snap\t").is_err());
+        assert!(parse_snapshot_cmd("/tmp/a\t/tmp/b\t/tmp/c").is_err());
+
+        assert_eq!(
+            effective_isolation(IsolationProfile::Standard, IsolationProfile::Standard),
+            IsolationProfile::Standard
+        );
+        assert_eq!(
+            effective_isolation(IsolationProfile::Standard, IsolationProfile::Strict),
+            IsolationProfile::Strict
+        );
+        assert_eq!(
+            effective_isolation(IsolationProfile::Strict, IsolationProfile::Standard),
+            IsolationProfile::Strict
+        );
+        assert_eq!(
+            effective_isolation(IsolationProfile::Strict, IsolationProfile::Strict),
+            IsolationProfile::Strict
+        );
     }
 }

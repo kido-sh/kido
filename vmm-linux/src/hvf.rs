@@ -340,8 +340,9 @@ pub struct HvfSnapshotContext {
     pub control_listener: Option<UnixListener>,
     pub allow_snapshot: bool,
     pub mem: Arc<GuestMemory>,
+    pub parent_ram: Option<(std::path::PathBuf, Option<crate::memory::FileIdentity>)>,
     pub ecam: EcamLayout,
-    pub guest_mac: [u8; 6],
+    pub net_pause: Arc<crate::net::NetPauseControl>,
     pub disk_sizes: Vec<u64>,
     pub root_blk: Option<Arc<VirtioBlk>>,
     pub spi_mux: Arc<SpiMux>,
@@ -870,7 +871,7 @@ impl HvfVm {
             *is_paused = false;
         };
 
-        let do_snapshot = |dir_str: &str, is_paused: bool| -> Result<(), String> {
+        let do_snapshot = |cmd_arg: &str, is_paused: bool| -> Result<(), String> {
             if !snap_ctx.allow_snapshot {
                 return Err("cannot snapshot VM with live virtio-fs shares".to_string());
             }
@@ -880,6 +881,7 @@ impl HvfVm {
             if self.shutdown.load(Ordering::Acquire) {
                 return Err("VM is shutting down".to_string());
             }
+            let (dir_str, explicit_parent) = crate::parse_snapshot_cmd(cmd_arg)?;
             let dir = validate_snapshot_dir(dir_str)?;
 
             // Capture all vCPUs on their owning threads using one synchronized timestamp.
@@ -940,7 +942,21 @@ impl HvfVm {
             let hot_extents = snap_ctx
                 .mem
                 .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
-            let nonzero_pages = snap_ctx.mem.save_sparse(&ram_path)?;
+            let parent_ref = match explicit_parent {
+                Some(p) => {
+                    let id = snap_ctx
+                        .parent_ram
+                        .as_ref()
+                        .filter(|(known, _)| known.as_path() == p)
+                        .and_then(|(_, id)| *id);
+                    Some((p, id))
+                }
+                None => snap_ctx
+                    .parent_ram
+                    .as_ref()
+                    .map(|(p, id)| (p.as_path(), *id)),
+            };
+            let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
 
             if let Some(ref blk) = snap_ctx.root_blk {
                 if blk.is_ephemeral() {
@@ -975,7 +991,7 @@ impl HvfVm {
                     ram_size: snap_ctx.mem.len() as u64,
                     ram_nonzero_pages: nonzero_pages,
                     num_cpus: num_vcpus as u32,
-                    guest_mac: snap_ctx.guest_mac,
+                    guest_mac: snap_ctx.net_pause.guest_mac(),
                     disk_sizes: snap_ctx.disk_sizes.clone(),
                 },
                 vcpus: vcpu_snaps,
@@ -2514,6 +2530,8 @@ fn handle_control_client<FP, FR, FS, FD>(
     if !check_peer_uid(&stream) {
         return;
     }
+    // macOS/BSD accept() inherits O_NONBLOCK from the non-blocking UnixListener.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(reader_stream) = stream.try_clone() else {
@@ -3064,5 +3082,145 @@ mod tests {
             assert_eq!(got_x0, Some(want_ctx), "vcpu1 X0 must reflect PSCI_CPU_ON ctx_id");
         }
         drop(vm);
+    }
+
+    #[test]
+    fn hvf_stage2_write_visible_to_incremental_ram_snapshot() {
+        use std::fs::File;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use crate::memory::{
+            file_identity_of_file, host_page_size, MemoryMappingOptions,
+        };
+        use crate::virtio::cow::IsolationProfile;
+
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+
+        let page = host_page_size();
+        let ram_len = page * 64; // 1 MiB on 16 KiB Apple Silicon
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kido-hvf-s2-delta-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s0_path = dir.join("s0.bin");
+        let s1_path = dir.join("s1.bin");
+
+        // Build s0.bin: page 0 = guest code, page 1 = untouched, page 2 = RO read, page 3 = RW write.
+        {
+            let seed = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
+            let code: [u32; 4] = [
+                0xf940_0002, // ldr x2, [x0]
+                0x9100_0442, // add x2, x2, #1
+                0xf900_0022, // str x2, [x1]
+                0xd400_0002, // hvc #0
+            ];
+            for (i, insn) in code.iter().enumerate() {
+                seed.write_slice(RAM_BASE + (i as u64) * 4, &insn.to_le_bytes())
+                    .unwrap();
+            }
+            seed.write_slice(RAM_BASE + page as u64, b"UNTOUCHED_PG1")
+                .unwrap();
+            seed.write_slice(
+                RAM_BASE + (page * 2) as u64,
+                &0x1122_3344_5566_7788u64.to_le_bytes(),
+            )
+            .unwrap();
+            seed.write_slice(
+                RAM_BASE + (page * 3) as u64,
+                &0xaaaa_aaaa_aaaa_aaaau64.to_le_bytes(),
+            )
+            .unwrap();
+            seed.save_sparse(&s0_path).unwrap();
+        }
+        let s0_bytes_before = std::fs::read(&s0_path).unwrap();
+
+        let s0_file = File::open(&s0_path).unwrap();
+        let s0_id = file_identity_of_file(&s0_file).unwrap();
+        let mem = Arc::new(
+            GuestMemory::map_private_opened_file(
+                RAM_BASE,
+                &s0_file,
+                ram_len,
+                MemoryMappingOptions::fork_restore(false, IsolationProfile::Standard),
+            )
+            .unwrap(),
+        );
+        drop(s0_file);
+
+        // Execute guest STR via real HVF Stage-2 translation.
+        hv_check(unsafe { hv_vm_create(std::ptr::null_mut()) }, "hv_vm_create").unwrap();
+        hv_check(
+            unsafe {
+                hv_vm_map(
+                    mem.host_ptr().cast::<libc::c_void>(),
+                    RAM_BASE,
+                    ram_len,
+                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+                )
+            },
+            "hv_vm_map",
+        )
+        .unwrap();
+
+        let mut vcpu: HvVcpu = 0;
+        let mut exit_ptr: *const HvVcpuExit = std::ptr::null();
+        hv_check(
+            unsafe { hv_vcpu_create(&mut vcpu, &mut exit_ptr, std::ptr::null_mut()) },
+            "hv_vcpu_create",
+        )
+        .unwrap();
+        unsafe {
+            hv_check(hv_vcpu_set_reg(vcpu, HV_REG_PC, RAM_BASE), "set PC").unwrap();
+            hv_check(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3c5), "set CPSR").unwrap();
+            hv_check(
+                hv_vcpu_set_reg(vcpu, HV_REG_X0, RAM_BASE + (page * 2) as u64),
+                "set X0",
+            )
+            .unwrap();
+            hv_check(
+                hv_vcpu_set_reg(vcpu, HV_REG_X0 + 1, RAM_BASE + (page * 3) as u64),
+                "set X1",
+            )
+            .unwrap();
+            hv_check(hv_vcpu_run(vcpu), "hv_vcpu_run").unwrap();
+            let reason = (*exit_ptr).reason;
+            assert_eq!(reason, HV_EXIT_EXCEPTION);
+            let _ = hv_vcpu_destroy(vcpu);
+            let _ = hv_vm_unmap(RAM_BASE, ram_len);
+            let _ = hv_vm_destroy();
+        }
+
+        // Save incrementally and verify Stage-2 write was captured bit-exact with minimal delta!
+        let stats = mem
+            .save_snapshot_ram_stats(&s1_path, Some((&s0_path, Some(s0_id))))
+            .unwrap();
+        assert!(stats.used_reflink, "expected APFS reflink on HVF snapshot");
+        assert_eq!(
+            stats.pages_written, 1,
+            "only the single Stage-2 written page (page 3) should be written in delta"
+        );
+        let s1_bytes = std::fs::read(&s1_path).unwrap();
+        let got_pg3 = u64::from_le_bytes(
+            s1_bytes[page * 3..page * 3 + 8].try_into().unwrap(),
+        );
+        assert_eq!(
+            got_pg3, 0x1122_3344_5566_7789u64,
+            "Stage-2 guest STR result missing from incremental snapshot"
+        );
+        assert_eq!(
+            std::fs::read(&s0_path).unwrap(),
+            s0_bytes_before,
+            "parent snapshot s0.bin must remain immutable"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

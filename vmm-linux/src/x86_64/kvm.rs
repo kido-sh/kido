@@ -20,8 +20,11 @@ use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
 use crate::affinity::{pin_current_thread, resolve_and_pin_process};
 use crate::boot::zeroize_bytes;
+use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
 use crate::irq::{SpiBackend, SpiMux};
-use crate::memory::{GuestMemory, MemoryMappingOptions, ReservedMemory};
+use crate::memory::{
+    file_identity_of_file, FileIdentity, GuestMemory, MemoryMappingOptions, ReservedMemory,
+};
 use crate::net::NetEngine;
 use crate::notify::{close_raw_fd, NotifyHandle};
 use crate::pci::{PciBus, PCI_DEVICE_VIRTIO_RNG};
@@ -32,6 +35,7 @@ use crate::snapshot::{
     HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME, STATE_FILE_NAME,
 };
 use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
+use crate::virtio::cow::IsolationProfile;
 use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
 use crate::virtio::net::{NetChannel, VirtioNet};
 use crate::virtio::pci::VirtioPciDevice;
@@ -50,8 +54,8 @@ use crate::x86_64::snapshot::{
     X86VmStateSnapshot,
 };
 use crate::{
-    open_root_disk, raise_nofile_limit, resolve_boot_args, write_state, CliConfig, DiskSpec,
-    FsShutdownGuard, PCI_SLOT_VIRTIO_RNG,
+    effective_isolation, open_root_disk, parse_snapshot_cmd, raise_nofile_limit, resolve_boot_args,
+    write_state, CliConfig, DiskSpec, FsShutdownGuard, PCI_SLOT_VIRTIO_RNG,
 };
 
 const KVM_API_VERSION: i32 = 12;
@@ -1060,11 +1064,14 @@ struct PauseState {
     vcpu_snaps: Vec<Option<Result<X86VcpuSnapshot, String>>>,
 }
 
+type ParentRamRef = Option<(PathBuf, Option<FileIdentity>)>;
+
 struct X86SnapCtx {
     control_sock: Option<PathBuf>,
     allow_snapshot: bool,
     mem: Arc<GuestMemory>,
-    guest_mac: [u8; 6],
+    parent_ram: ParentRamRef,
+    net_pause: Arc<crate::net::NetPauseControl>,
     disk_sizes: Vec<u64>,
     root_blk: Option<Arc<VirtioBlk>>,
     irq_mux: Arc<SpiMux>,
@@ -1254,6 +1261,7 @@ fn handle_control_client<FP, FR, FS, FD>(
     if !check_peer_uid(&stream) {
         return;
     }
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(reader_stream) = stream.try_clone() else {
@@ -1646,7 +1654,7 @@ impl X86KvmVm {
             })
         };
 
-        let do_snapshot = |dir_str: &str, is_paused: bool| -> Result<(), String> {
+        let do_snapshot = |cmd_arg: &str, is_paused: bool| -> Result<(), String> {
             if !snap_ctx.allow_snapshot {
                 return Err("cannot snapshot VM with live virtio-fs shares".to_string());
             }
@@ -1656,6 +1664,7 @@ impl X86KvmVm {
             if shutdown.load(Ordering::Acquire) {
                 return Err("VM is shutting down".to_string());
             }
+            let (dir_str, explicit_parent) = parse_snapshot_cmd(cmd_arg)?;
             let dir = validate_snapshot_dir(dir_str)?;
             let expected_alive = *alive.0.lock().unwrap();
             if expected_alive != num_vcpus {
@@ -1703,7 +1712,21 @@ impl X86KvmVm {
             let hot_extents = snap_ctx
                 .mem
                 .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
-            let nonzero_pages = snap_ctx.mem.save_sparse(&ram_path)?;
+            let parent_ref = match explicit_parent {
+                Some(p) => {
+                    let id = snap_ctx
+                        .parent_ram
+                        .as_ref()
+                        .filter(|(known, _)| known.as_path() == p)
+                        .and_then(|(_, id)| *id);
+                    Some((p, id))
+                }
+                None => snap_ctx
+                    .parent_ram
+                    .as_ref()
+                    .map(|(p, id)| (p.as_path(), *id)),
+            };
+            let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
 
             if let Some(ref blk) = snap_ctx.root_blk {
                 if blk.is_ephemeral() {
@@ -1736,7 +1759,7 @@ impl X86KvmVm {
                     ram_size: snap_ctx.mem.len() as u64,
                     ram_nonzero_pages: nonzero_pages,
                     num_cpus: num_vcpus as u32,
-                    guest_mac: snap_ctx.guest_mac,
+                    guest_mac: snap_ctx.net_pause.guest_mac(),
                     disk_sizes: snap_ctx.disk_sizes.clone(),
                 },
                 vm: vm_state,
@@ -1892,6 +1915,9 @@ use crate::{report_startup_err, take_passed_fd};
 
 fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     raise_nofile_limit();
+    if cfg.isolation == IsolationProfile::Strict {
+        apply_early_slot_strict_hardening()?;
+    }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
@@ -1942,17 +1968,21 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     cfg.console_max = claim.console_max;
     cfg.state_file = claim.state_file;
     cfg.control_sock = claim.control_sock;
+    let eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
     cfg.pin_cpus = claim.pin_cpus;
     cfg.hugepages = claim.hugepages;
-    cfg.isolation = claim.isolation;
+    cfg.isolation = eff_isolation;
 
     let mut chdir_done = claim.work_dir.is_none();
-    let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, ParsedX86Snapshot), String> {
+    let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, ParsedX86Snapshot, ParentRamRef), String> {
         let sig_fd = setup_control_signalfd()?;
         if let Some(ref work_dir) = claim.work_dir {
             std::env::set_current_dir(work_dir)
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
+        }
+        if eff_isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
         }
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
@@ -1985,7 +2015,11 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
             ));
         }
 
-        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, claim.isolation);
+        let parent_ram = claim
+            .parent_ram
+            .clone()
+            .map(|p| (p, file_identity_of_file(&received.ram_file)));
+        let map_opts = MemoryMappingOptions::fork_restore(claim.hugepages, eff_isolation);
         let mem = Arc::new(
             reserved
                 .map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts)?
@@ -1994,10 +2028,10 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         drop(received.ram_file);
 
         vm.attach_memory(Arc::clone(&mem))?;
-        Ok((sig_fd, mem, parsed))
+        Ok((sig_fd, mem, parsed, parent_ram))
     })();
 
-    let (sig_fd, mem, parsed) = match setup {
+    let (sig_fd, mem, parsed, parent_ram) = match setup {
         Ok(v) => v,
         Err(e) => {
             let state_path = if chdir_done {
@@ -2015,6 +2049,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         mem,
         vm,
         Some(parsed),
+        parent_ram,
         ctrl_fd,
         "CLAIMED ok\n",
     )
@@ -2043,10 +2078,20 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
 
+    struct X86VmSetup {
+        sig_fd: OwnedFd,
+        mem: Arc<GuestMemory>,
+        vm: X86KvmVm,
+        parsed_snap: Option<ParsedX86Snapshot>,
+        parent_ram: ParentRamRef,
+    }
     write_state(cfg.state_file.as_deref(), "starting");
-    let setup = (|| -> Result<(OwnedFd, Arc<GuestMemory>, X86KvmVm, Option<ParsedX86Snapshot>), String> {
+    let setup = (|| -> Result<X86VmSetup, String> {
+        if cfg.isolation == IsolationProfile::Strict {
+            apply_strict_hardening()?;
+        }
         let sig_fd = setup_control_signalfd()?;
-        let (mem, vm, parsed_snap) = if let Some(ref snap_dir_path) = cfg.restore {
+        let (mem, vm, parsed_snap, parent_ram) = if let Some(ref snap_dir_path) = cfg.restore {
             let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
             let parsed = ParsedX86Snapshot::load_from_dir(&snap_dir)?;
             let cur_page = current_host_page_size();
@@ -2061,6 +2106,10 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let ram_file = snap_dir
                 .open_file_ro(RAM_FILE_NAME)
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
+            let parent_ram = Some((
+                snap_dir_path.join(RAM_FILE_NAME),
+                file_identity_of_file(&ram_file),
+            ));
             let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
             let mem = Arc::new(
                 GuestMemory::map_private_opened_file(X86_RAM_BASE, &ram_file, ram_size, map_opts)?
@@ -2071,7 +2120,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
             let mut vm = X86KvmVm::create_empty(parsed.state.meta.num_cpus as usize)?;
             vm.attach_memory(Arc::clone(&mem))?;
-            (mem, vm, Some(parsed))
+            (mem, vm, Some(parsed), parent_ram)
         } else {
             let mut boot_args = resolve_boot_args(&cfg)?;
             let ram_size = cfg.memory_mib * 1024 * 1024;
@@ -2096,25 +2145,48 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let mut vm = X86KvmVm::create_empty(cfg.cpus)?;
             vm.attach_memory(Arc::clone(&mem))?;
             vm.configure_vcpu0_boot(loaded)?;
-            (mem, vm, None)
+            (mem, vm, None, None)
         };
-        Ok((sig_fd, mem, vm, parsed_snap))
+        Ok(X86VmSetup {
+            sig_fd,
+            mem,
+            vm,
+            parsed_snap,
+            parent_ram,
+        })
     })();
 
-    let (sig_fd, mem, vm, parsed_snap) = match setup {
+    let X86VmSetup {
+        sig_fd,
+        mem,
+        vm,
+        parsed_snap,
+        parent_ram,
+    } = match setup {
         Ok(v) => v,
         Err(e) => return Err(report_startup_err(&mut ready_fd, cfg.state_file.as_deref(), e)),
     };
 
-    run_prepared_vm(cfg, sig_fd, mem, vm, parsed_snap, ready_fd, "READY\n")
+    run_prepared_vm(
+        cfg,
+        sig_fd,
+        mem,
+        vm,
+        parsed_snap,
+        parent_ram,
+        ready_fd,
+        "READY\n",
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_prepared_vm(
     cfg: CliConfig,
     sig_fd: OwnedFd,
     mem: Arc<GuestMemory>,
     vm: X86KvmVm,
     parsed_snap: Option<ParsedX86Snapshot>,
+    parent_ram: ParentRamRef,
     mut ready_fd: Option<OwnedFd>,
     ready_msg: &'static str,
 ) -> Result<(), String> {
@@ -2294,7 +2366,6 @@ fn run_prepared_vm(
 
         Ok((
             pin_cpus,
-            device_mac,
             disk_sizes,
             root_blk_arc,
             irq_mux,
@@ -2310,7 +2381,6 @@ fn run_prepared_vm(
 
     let (
         pin_cpus,
-        device_mac,
         disk_sizes,
         root_blk_arc,
         irq_mux,
@@ -2350,7 +2420,8 @@ fn run_prepared_vm(
         control_sock: cfg.control_sock.clone(),
         allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
-        guest_mac: device_mac,
+        parent_ram,
+        net_pause: Arc::clone(&net_pause),
         disk_sizes,
         root_blk: root_blk_arc,
         irq_mux: Arc::clone(&irq_mux),

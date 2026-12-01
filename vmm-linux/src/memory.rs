@@ -1,13 +1,15 @@
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, RawFd};
-use std::path::Path;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Component, Path, PathBuf};
 use std::ptr::{self, NonNull};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64 as TestAtomicU64;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::snapshot::HotPageExtent;
 use crate::virtio::cow::IsolationProfile;
@@ -18,6 +20,304 @@ pub const MAX_RAM_SIZE: usize = (crate::boot::PCIE_ECAM_HIGH_BASE - RAM_BASE) as
 pub const DEFAULT_SLOT_MAX_RAM_MIB: usize = 8192;
 pub const MIN_HOST_PAGE_SIZE: usize = 4096;
 pub const MAX_HOST_PAGE_SIZE: usize = 65536;
+
+const SPARSE_IO_BUF_BYTES: usize = 256 * 1024;
+const MAX_WRITE_BATCH: usize = 2 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const LINUX_MADV_POPULATE_READ: libc::c_int = 22;
+#[cfg(target_os = "linux")]
+const LINUX_MADV_WIPEONFORK: libc::c_int = 18;
+#[cfg(target_os = "linux")]
+const LINUX_FICLONE: libc::c_ulong = 0x4004_9409;
+#[cfg(target_os = "linux")]
+const PM_PRESENT: u64 = 1u64 << 63;
+#[cfg(target_os = "linux")]
+const PM_SWAPPED: u64 = 1u64 << 62;
+#[cfg(target_os = "linux")]
+const PM_FILE_SHARED: u64 = 1u64 << 61;
+
+#[cfg(target_os = "macos")]
+const MAC_F_NOCACHE: libc::c_int = 48;
+#[cfg(target_os = "macos")]
+const MAC_F_PUNCHHOLE: libc::c_int = 99;
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW_OWNER: u32 = 0x0001 | 0x0002;
+#[cfg(target_os = "macos")]
+const VM_PAGE_PRESENT: i32 = 0x0001;
+#[cfg(target_os = "macos")]
+const VM_PAGE_DIRTY: i32 = 0x0008;
+#[cfg(target_os = "macos")]
+const VM_PAGE_PAGED_OUT: i32 = 0x0010;
+#[cfg(target_os = "macos")]
+const VM_PAGE_EXTERNAL: i32 = 0x0080;
+#[cfg(target_os = "macos")]
+const VM_QUERY_BATCH: usize = 4096;
+
+/// Stable inode identity for a regular file descriptor, used to verify backing
+/// snapshot immutability before and after incremental delta RAM snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveRamStats {
+    pub nonzero_pages: u64,
+    pub used_reflink: bool,
+    pub pages_written: u64,
+    pub pages_punched: u64,
+}
+
+fn zeroize_volatile(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+struct ZeroizeBuf(Vec<u8>);
+
+impl ZeroizeBuf {
+    fn new(len: usize) -> Self {
+        Self(vec![0u8; len])
+    }
+}
+
+impl Drop for ZeroizeBuf {
+    fn drop(&mut self) {
+        zeroize_volatile(&mut self.0);
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_raw_fd(fd: RawFd) -> Result<(FileIdentity, u32, bool), String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(format!("fstat fd {fd}: {err}"));
+    }
+    let is_regular = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    let len = u64::try_from(st.st_size).map_err(|_| "negative file length".to_string())?;
+    let id = FileIdentity {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        len,
+        mtime: st.st_mtime as i64,
+        mtime_nsec: st.st_mtime_nsec as i64,
+    };
+    Ok((id, st.st_uid as u32, is_regular))
+}
+
+pub fn file_identity_of_file(file: &File) -> Option<FileIdentity> {
+    stat_raw_fd(file.as_raw_fd()).ok().map(|(id, _, _)| id)
+}
+
+#[inline]
+fn advise_file_nocache(fd: RawFd) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let _ = libc::fcntl(fd, MAC_F_NOCACHE, 1);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+    }
+}
+
+#[inline]
+fn advise_file_dontneed(fd: RawFd) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+    }
+}
+
+fn pread_exact_fd(fd: RawFd, mut dst: &mut [u8], mut off: u64) -> Result<(), String> {
+    while !dst.is_empty() {
+        let off_t = libc::off_t::try_from(off)
+            .map_err(|_| format!("snapshot RAM offset {off:#x} overflows off_t"))?;
+        let n = unsafe { libc::pread(fd, dst.as_mut_ptr().cast::<libc::c_void>(), dst.len(), off_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("pread snapshot RAM at {off:#x}: {err}"));
+        }
+        if n == 0 {
+            return Err(format!(
+                "unexpected EOF reading snapshot RAM at offset {off:#x}"
+            ));
+        }
+        let n = n as usize;
+        dst = &mut dst[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+fn copy_nonzero_pages_from_scratch(
+    scratch: &[u8],
+    dst_base: *mut u8,
+    base_off: usize,
+    page: usize,
+) {
+    let mut rel = 0usize;
+    while rel + page <= scratch.len() {
+        let chunk = &scratch[rel..rel + page];
+        let words = unsafe {
+            std::slice::from_raw_parts(chunk.as_ptr().cast::<u64>(), page / 8)
+        };
+        if words.iter().any(|&w| w != 0) {
+            unsafe {
+                ptr::copy_nonoverlapping(chunk.as_ptr(), dst_base.add(base_off + rel), page);
+            }
+        }
+        rel += page;
+    }
+}
+
+fn pread_skip_zeros(
+    fd: RawFd,
+    dst: *mut u8,
+    len: usize,
+    start_off: usize,
+    page: usize,
+    scratch: &mut [u8],
+) -> Result<(), String> {
+    let mut off = start_off & !(page - 1);
+    let step = (scratch.len() / page).max(1) * page;
+    while off < len {
+        let chunk = (len - off).min(step);
+        pread_exact_fd(fd, &mut scratch[..chunk], off as u64)?;
+        copy_nonzero_pages_from_scratch(&scratch[..chunk], dst, off, page);
+        off += chunk;
+    }
+    Ok(())
+}
+
+/// Copies only allocated non-zero host pages from `fd` into freshly mapped
+/// anonymous private memory at `dst..dst+len`, skipping sparse holes via
+/// `SEEK_DATA`/`SEEK_HOLE` and skipping zero pages inside data extents so
+/// untouched RAM pages never fault into RSS.
+fn load_sparse_fd_into_anon(fd: RawFd, dst: *mut u8, len: usize) -> Result<(), String> {
+    let page = host_page_size();
+    let (id, _, is_regular) = stat_raw_fd(fd)?;
+    if !is_regular {
+        return Err("snapshot RAM is not a regular file".to_string());
+    }
+    if id.len != len as u64 {
+        return Err(format!(
+            "snapshot RAM length {} does not match expected {len}",
+            id.len
+        ));
+    }
+
+    advise_file_nocache(fd);
+
+    let buf_len = SPARSE_IO_BUF_BYTES.max(page).next_multiple_of(page);
+    let mut scratch = ZeroizeBuf::new(buf_len);
+    let total = len as u64;
+    let mut pos = 0u64;
+
+    while pos < total {
+        let pos_off = libc::off_t::try_from(pos)
+            .map_err(|_| format!("snapshot RAM offset {pos:#x} overflows off_t"))?;
+        let data_start = unsafe { libc::lseek(fd, pos_off, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::ENXIO {
+                break;
+            }
+            if matches!(err, libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) {
+                pread_skip_zeros(fd, dst, len, pos as usize, page, &mut scratch.0)?;
+                break;
+            }
+            return Err(format!("lseek(SEEK_DATA) snapshot RAM at {pos:#x}: errno={err}"));
+        }
+        let data_start = data_start as u64;
+        if data_start >= total {
+            break;
+        }
+        let hole_start = unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+        let data_end = if hole_start < 0 {
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::ENXIO {
+                total
+            } else if matches!(err, libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) {
+                pread_skip_zeros(fd, dst, len, data_start as usize, page, &mut scratch.0)?;
+                break;
+            } else {
+                return Err(format!(
+                    "lseek(SEEK_HOLE) snapshot RAM at {data_start:#x}: errno={err}"
+                ));
+            }
+        } else {
+            (hole_start as u64).min(total)
+        };
+        if data_end <= data_start {
+            pread_skip_zeros(fd, dst, len, data_start as usize, page, &mut scratch.0)?;
+            break;
+        }
+
+        // Align [data_start, data_end) outward to host page boundaries so 4 KiB
+        // filesystem clusters work cleanly on 16 KiB / 64 KiB host page sizes.
+        let copy_start = (data_start as usize) & !(page - 1);
+        let copy_end = ((data_end as usize)
+            .saturating_add(page - 1)
+            & !(page - 1))
+            .min(len);
+        let mut off = copy_start;
+        while off < copy_end {
+            let chunk = (copy_end - off).min(scratch.0.len());
+            pread_exact_fd(fd, &mut scratch.0[..chunk], off as u64)?;
+            copy_nonzero_pages_from_scratch(&scratch.0[..chunk], dst, off, page);
+            off += chunk;
+        }
+        pos = copy_end as u64;
+    }
+
+    advise_file_dontneed(fd);
+    Ok(())
+}
+
+/// Scrubs only resident pages of a strict guest RAM mapping via `mincore` before
+/// releasing the pages back to the host OS, avoiding faulting untouched pages.
+unsafe fn zeroize_resident_pages(ptr: *mut u8, len: usize) {
+    let page = host_page_size();
+    if len < page {
+        return;
+    }
+    let total_pages = len / page;
+    let mut res = vec![0u8; total_pages];
+    let rc = libc::mincore(
+        ptr.cast::<libc::c_void>(),
+        total_pages * page,
+        res.as_mut_ptr().cast(),
+    );
+    if rc == 0 {
+        for (i, &state) in res.iter().enumerate() {
+            if (state & 1) != 0 {
+                let slice = std::slice::from_raw_parts_mut(ptr.add(i * page), page);
+                zeroize_volatile(slice);
+            }
+        }
+    }
+    let _ = libc::madvise(ptr.cast::<libc::c_void>(), len, libc::MADV_DONTNEED);
+}
 
 /// Returns the active host OS page size (`sysconf(_SC_PAGESIZE)`), falling back
 /// to 4 KiB if the query fails or returns an invalid value.
@@ -48,9 +348,6 @@ pub fn validate_ram_region(base: u64, size: usize, page_size: usize) -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_MADV_POPULATE_READ: libc::c_int = 22;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryMappingOptions {
     pub hugepages: bool,
@@ -60,7 +357,7 @@ pub struct MemoryMappingOptions {
 impl MemoryMappingOptions {
     pub fn cold_boot(isolation: IsolationProfile) -> Self {
         Self {
-            hugepages: true,
+            hugepages: isolation != IsolationProfile::Strict,
             isolation,
         }
     }
@@ -76,13 +373,15 @@ impl MemoryMappingOptions {
 fn apply_memory_madvise(raw: *mut libc::c_void, size: usize, opts: MemoryMappingOptions) {
     #[cfg(target_os = "linux")]
     unsafe {
-        if opts.hugepages {
+        if opts.isolation == IsolationProfile::Strict {
+            libc::madvise(raw, size, libc::MADV_NOHUGEPAGE);
+            libc::madvise(raw, size, libc::MADV_UNMERGEABLE);
+            libc::madvise(raw, size, libc::MADV_DONTDUMP);
+            libc::madvise(raw, size, LINUX_MADV_WIPEONFORK);
+        } else if opts.hugepages {
             libc::madvise(raw, size, libc::MADV_HUGEPAGE);
         } else {
             libc::madvise(raw, size, libc::MADV_NOHUGEPAGE);
-        }
-        if opts.isolation == IsolationProfile::Strict {
-            libc::madvise(raw, size, libc::MADV_UNMERGEABLE);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -132,6 +431,7 @@ impl ReservedMemory {
     }
 
     /// Atomically maps `ram_fd` into the reserved hole with `MAP_FIXED | MAP_PRIVATE`
+    /// (or anonymous private memory + sparse `SEEK_DATA` copy in `IsolationProfile::Strict`)
     /// and releases any unused trailing virtual address space.
     pub fn map_private_fixed(
         self,
@@ -151,24 +451,68 @@ impl ReservedMemory {
                 self.len
             ));
         }
-        let target = self.ptr.as_ptr().cast::<libc::c_void>();
-        let raw = unsafe {
-            libc::mmap(
-                target,
-                ram_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_FIXED,
-                ram_fd,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            let err = io::Error::last_os_error();
+        let (file_id, _, is_regular) = stat_raw_fd(ram_fd)?;
+        if !is_regular {
+            return Err("snapshot RAM is not a regular file".to_string());
+        }
+        if file_id.len != ram_size as u64 {
             return Err(format!(
-                "mmap(MAP_FIXED|MAP_PRIVATE) snapshot RAM ({ram_size} bytes): {err}"
+                "snapshot RAM length {} does not match expected {ram_size}",
+                file_id.len
             ));
         }
-        apply_memory_madvise(raw, ram_size, opts);
+
+        let target = self.ptr.as_ptr().cast::<libc::c_void>();
+        let strict = opts.isolation == IsolationProfile::Strict;
+        let backing_file = if strict {
+            #[cfg(target_os = "linux")]
+            let flags = libc::MAP_PRIVATE
+                | libc::MAP_ANONYMOUS
+                | libc::MAP_FIXED
+                | libc::MAP_NORESERVE;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+
+            let raw = unsafe {
+                libc::mmap(
+                    target,
+                    ram_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    flags,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                let err = io::Error::last_os_error();
+                return Err(format!(
+                    "mmap(MAP_FIXED|MAP_ANONYMOUS) strict snapshot RAM ({ram_size} bytes): {err}"
+                ));
+            }
+            apply_memory_madvise(raw, ram_size, opts);
+            // If loading fails, `self` is NOT forgotten so Drop cleanly unmaps the entire hole.
+            load_sparse_fd_into_anon(ram_fd, raw.cast::<u8>(), ram_size)?;
+            None
+        } else {
+            let raw = unsafe {
+                libc::mmap(
+                    target,
+                    ram_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED,
+                    ram_fd,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                let err = io::Error::last_os_error();
+                return Err(format!(
+                    "mmap(MAP_FIXED|MAP_PRIVATE) snapshot RAM ({ram_size} bytes): {err}"
+                ));
+            }
+            apply_memory_madvise(raw, ram_size, opts);
+            Some(file_id)
+        };
 
         let base = self.base;
         let ptr = self.ptr;
@@ -188,6 +532,8 @@ impl ReservedMemory {
             ptr,
             len: ram_size,
             hole: None,
+            strict,
+            backing_file,
         })
     }
 }
@@ -234,6 +580,8 @@ pub struct GuestMemory {
     ptr: NonNull<u8>,
     len: usize,
     hole: Option<(u64, u64)>,
+    strict: bool,
+    backing_file: Option<FileIdentity>,
 }
 
 unsafe impl Send for GuestMemory {}
@@ -286,6 +634,8 @@ impl GuestMemory {
             ptr,
             len: size,
             hole: None,
+            strict: opts.isolation == IsolationProfile::Strict,
+            backing_file: None,
         })
     }
 
@@ -331,17 +681,53 @@ impl GuestMemory {
                 _ => format!("guest memory size {expected_size:#x} at {base:#x} is invalid"),
             });
         }
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("stat snapshot RAM: {e}"))?;
-        if !meta.is_file() {
+        let (file_id, _, is_regular) = stat_raw_fd(file.as_raw_fd())?;
+        if !is_regular {
             return Err("snapshot RAM is not a regular file".to_string());
         }
-        if meta.len() != expected_size as u64 {
+        if file_id.len != expected_size as u64 {
             return Err(format!(
                 "snapshot RAM length {} does not match expected {expected_size}",
-                meta.len()
+                file_id.len
             ));
+        }
+
+        if opts.isolation == IsolationProfile::Strict {
+            #[cfg(target_os = "linux")]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+
+            let raw = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    expected_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    flags,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                let err = io::Error::last_os_error();
+                return Err(format!(
+                    "mmap(MAP_ANONYMOUS) strict snapshot RAM ({expected_size} bytes): {err}"
+                ));
+            }
+            apply_memory_madvise(raw, expected_size, opts);
+            let ptr = NonNull::new(raw.cast::<u8>())
+                .ok_or_else(|| "mmap strict snapshot RAM returned null".to_string())?;
+            // Wrap in GuestMemory before copying so Drop cleans up cleanly on I/O failure.
+            let mem = Self {
+                base,
+                ptr,
+                len: expected_size,
+                hole: None,
+                strict: true,
+                backing_file: None,
+            };
+            load_sparse_fd_into_anon(file.as_raw_fd(), mem.ptr.as_ptr(), expected_size)?;
+            return Ok(mem);
         }
 
         let raw = unsafe {
@@ -366,12 +752,28 @@ impl GuestMemory {
             ptr,
             len: expected_size,
             hole: None,
+            strict: false,
+            backing_file: Some(file_id),
         })
     }
 
+    #[cfg(test)]
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    #[cfg(test)]
+    pub fn backing_file_id(&self) -> Option<FileIdentity> {
+        self.backing_file
+    }
+
     /// Prefetches hot working-set extents into host page tables via `MADV_POPULATE_READ`
-    /// (Linux 5.14+). Silently ignores `EINVAL` on older kernels.
+    /// (Linux 5.14+). Skipped in `Strict` mode (non-zero pages are already privately
+    /// populated) and silently ignores `EINVAL` on older kernels.
     pub fn prefetch_hot_extents(&self, extents: &[HotPageExtent]) {
+        if self.strict {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
             let host_ps = host_page_size();
@@ -505,11 +907,16 @@ impl GuestMemory {
     }
 
     /// Saves guest RAM as a sparse file, skipping all-zero host pages.
+    /// Writes to a sibling `.tmp` file, `fsync`s, and atomically renames into `path`.
     /// Caller must ensure all vCPUs and DMA writers are paused.
     /// Returns the number of non-zero host pages written.
     pub fn save_sparse(&self, path: &Path) -> Result<u64, String> {
         let page = host_page_size();
-        const MAX_BATCH: usize = 2 * 1024 * 1024;
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(format!("snapshot RAM '{}' already exists", path.display()));
+        }
+        let tmp_path = sibling_tmp_path(path)?;
+        let mut tmp_guard = TmpFileGuard::new(tmp_path.clone());
 
         let file = OpenOptions::new()
             .read(true)
@@ -517,21 +924,16 @@ impl GuestMemory {
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("create snapshot RAM '{}': {e}", path.display()))?;
+            .open(&tmp_path)
+            .map_err(|e| format!("create snapshot RAM '{}': {e}", tmp_path.display()))?;
 
-        let cleanup = |err: String| -> String {
-            let _ = std::fs::remove_file(path);
-            err
-        };
-
-        if let Err(e) = file.set_len(self.len as u64) {
-            return Err(cleanup(format!(
+        file.set_len(self.len as u64).map_err(|e| {
+            format!(
                 "truncate snapshot RAM '{}' to {}: {e}",
-                path.display(),
+                tmp_path.display(),
                 self.len
-            )));
-        }
+            )
+        })?;
 
         let total_pages = self.len / page;
         let base_ptr = self.ptr.as_ptr();
@@ -539,75 +941,259 @@ impl GuestMemory {
         let mut run_start: Option<usize> = None;
         let mut page_idx = 0usize;
 
-        let write_run = |start_page: usize, end_page: usize| -> Result<(), String> {
-            let mut off = start_page * page;
-            let end = end_page * page;
-            while off < end {
-                let chunk = (end - off).min(MAX_BATCH);
-                let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), chunk) };
-                let mut written = 0usize;
-                while written < slice.len() {
-                    match file.write_at(&slice[written..], (off + written) as u64) {
-                        Ok(0) => {
-                            return Err(format!(
-                                "short write to snapshot RAM '{}' at offset {:#x}",
-                                path.display(),
-                                off + written
-                            ));
-                        }
-                        Ok(n) => written += n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            return Err(format!(
-                                "write snapshot RAM '{}' at offset {:#x}: {e}",
-                                path.display(),
-                                off + written
-                            ));
-                        }
-                    }
-                }
-                off += chunk;
-            }
-            Ok(())
-        };
-
         while page_idx < total_pages {
             let off = page_idx * page;
-            let words = unsafe {
-                std::slice::from_raw_parts(base_ptr.add(off).cast::<u64>(), page / 8)
-            };
-            let is_zero = words.iter().all(|&w| w == 0);
-            if !is_zero {
+            let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), page) };
+            if !page_is_all_zero(slice) {
                 nonzero_pages += 1;
                 if run_start.is_none() {
                     run_start = Some(page_idx);
                 } else if let Some(s) = run_start {
-                    if (page_idx - s) * page >= MAX_BATCH {
-                        if let Err(e) = write_run(s, page_idx) {
-                            return Err(cleanup(e));
-                        }
+                    if (page_idx - s) * page >= MAX_WRITE_BATCH {
+                        write_mem_run(&file, base_ptr, s, page_idx, page, &tmp_path)?;
                         run_start = Some(page_idx);
                     }
                 }
             } else if let Some(s) = run_start.take() {
-                if let Err(e) = write_run(s, page_idx) {
-                    return Err(cleanup(e));
-                }
+                write_mem_run(&file, base_ptr, s, page_idx, page, &tmp_path)?;
             }
             page_idx += 1;
         }
         if let Some(s) = run_start {
-            if let Err(e) = write_run(s, total_pages) {
-                return Err(cleanup(e));
+            write_mem_run(&file, base_ptr, s, total_pages, page, &tmp_path)?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("sync snapshot RAM '{}': {e}", tmp_path.display()))?;
+        drop(file);
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(format!("snapshot RAM '{}' already exists", path.display()));
+        }
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename snapshot RAM '{}': {e}", path.display()))?;
+        tmp_guard.disarm();
+        Ok(nonzero_pages)
+    }
+
+    /// Saves guest RAM to `dst_path`, using zero-copy reflink (`fclonefileat` on
+    /// macOS APFS / `FICLONE` on Linux XFS/Btrfs) + dirty-page delta overwrite
+    /// when `parent_ram` is a valid immutable parent snapshot on a reflink
+    /// filesystem, and falling back transparently to `save_sparse` otherwise.
+    pub fn save_snapshot_ram(
+        &self,
+        dst_path: &Path,
+        parent_ram: Option<(&Path, Option<FileIdentity>)>,
+    ) -> Result<u64, String> {
+        Ok(self
+            .save_snapshot_ram_stats(dst_path, parent_ram)?
+            .nonzero_pages)
+    }
+
+    pub fn save_snapshot_ram_stats(
+        &self,
+        dst_path: &Path,
+        parent_ram: Option<(&Path, Option<FileIdentity>)>,
+    ) -> Result<SaveRamStats, String> {
+        if let Some((parent_path, expected_id)) = parent_ram {
+            if let Some(stats) =
+                self.try_save_incremental(dst_path, parent_path, expected_id)?
+            {
+                return Ok(stats);
             }
         }
-        if let Err(e) = file.sync_all() {
-            return Err(cleanup(format!(
-                "sync snapshot RAM '{}': {e}",
-                path.display()
-            )));
+        let nonzero_pages = self.save_sparse(dst_path)?;
+        Ok(SaveRamStats {
+            nonzero_pages,
+            used_reflink: false,
+            pages_written: nonzero_pages,
+            pages_punched: 0,
+        })
+    }
+
+    fn try_save_incremental(
+        &self,
+        dst_path: &Path,
+        parent_path: &Path,
+        expected_id: Option<FileIdentity>,
+    ) -> Result<Option<SaveRamStats>, String> {
+        if !is_valid_parent_ram_path(parent_path) {
+            return Ok(None);
         }
-        Ok(nonzero_pages)
+        if std::fs::symlink_metadata(dst_path).is_ok() {
+            return Err(format!("snapshot RAM '{}' already exists", dst_path.display()));
+        }
+
+        let parent_file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(parent_path)
+        {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        let (parent_id, parent_uid, is_regular) = match stat_raw_fd(parent_file.as_raw_fd()) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let my_uid = unsafe { libc::geteuid() } as u32;
+        if !is_regular || parent_uid != my_uid || parent_id.len != self.len as u64 {
+            return Ok(None);
+        }
+        if let Some(exp) = expected_id {
+            if parent_id.dev != exp.dev || parent_id.ino != exp.ino {
+                return Ok(None);
+            }
+        }
+
+        let Some((tmp_file, tmp_path)) =
+            reflink_clone_to_tmp(&parent_file, dst_path, parent_id)?
+        else {
+            return Ok(None);
+        };
+        let mut tmp_guard = TmpFileGuard::new(tmp_path.clone());
+
+        let page = host_page_size();
+        let total_pages = self.len / page;
+        let (parent_bitmap, parent_data_pages) =
+            build_data_page_bitmap(parent_file.as_raw_fd(), self.len, page);
+        let page_states = query_page_states(self.ptr.as_ptr(), total_pages, page);
+
+        let same_backing = self.backing_file == Some(parent_id);
+        let is_anon = self.backing_file.is_none();
+        if self.strict {
+            advise_file_nocache(parent_file.as_raw_fd());
+        }
+
+        let base_ptr = self.ptr.as_ptr();
+        let mut parent_page_buf = ZeroizeBuf::new(page);
+        let mut run_start: Option<usize> = None;
+        let mut pages_written = 0u64;
+        let mut pages_punched = 0u64;
+        let mut delta_nonzero = 0i64;
+
+        for page_idx in 0..total_pages {
+            let state = page_states
+                .as_ref()
+                .map(|v| v[page_idx])
+                .unwrap_or(PageState::PrivateOrDirty);
+            let parent_has_data = bitmap_get(&parent_bitmap, page_idx);
+
+            if same_backing
+                && matches!(state, PageState::Untouched | PageState::CleanExternal)
+            {
+                if let Some(s) = run_start.take() {
+                    write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                }
+                continue;
+            }
+            if is_anon && state == PageState::Untouched && !parent_has_data {
+                if let Some(s) = run_start.take() {
+                    write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                }
+                continue;
+            }
+
+            let off = page_idx * page;
+            if is_anon && state == PageState::Untouched && parent_has_data {
+                // Untouched anonymous page is guaranteed all-zero; avoid faulting a PTE.
+                pread_exact_fd(parent_file.as_raw_fd(), &mut parent_page_buf.0, off as u64)?;
+                if !page_is_all_zero(&parent_page_buf.0) {
+                    if let Some(s) = run_start.take() {
+                        write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                    }
+                    punch_or_zero_page(&tmp_file, off as u64, page, &tmp_path)?;
+                    pages_punched += 1;
+                    delta_nonzero -= 1;
+                } else if let Some(s) = run_start.take() {
+                    write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                }
+                continue;
+            }
+
+            let mem_slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), page) };
+            let mem_is_zero = page_is_all_zero(mem_slice);
+
+            if !parent_has_data {
+                if !mem_is_zero {
+                    pages_written += 1;
+                    delta_nonzero += 1;
+                    if run_start.is_none() {
+                        run_start = Some(page_idx);
+                    } else if let Some(s) = run_start {
+                        if (page_idx - s) * page >= MAX_WRITE_BATCH {
+                            write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                            run_start = Some(page_idx);
+                        }
+                    }
+                } else if let Some(s) = run_start.take() {
+                    write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                }
+            } else {
+                pread_exact_fd(parent_file.as_raw_fd(), &mut parent_page_buf.0, off as u64)?;
+                if mem_slice == parent_page_buf.0.as_slice() {
+                    if let Some(s) = run_start.take() {
+                        write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                    }
+                } else if mem_is_zero {
+                    if let Some(s) = run_start.take() {
+                        write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                    }
+                    punch_or_zero_page(&tmp_file, off as u64, page, &tmp_path)?;
+                    pages_punched += 1;
+                    delta_nonzero -= 1;
+                } else {
+                    if page_is_all_zero(&parent_page_buf.0) {
+                        delta_nonzero += 1;
+                    }
+                    pages_written += 1;
+                    if run_start.is_none() {
+                        run_start = Some(page_idx);
+                    } else if let Some(s) = run_start {
+                        if (page_idx - s) * page >= MAX_WRITE_BATCH {
+                            write_mem_run(&tmp_file, base_ptr, s, page_idx, page, &tmp_path)?;
+                            run_start = Some(page_idx);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(s) = run_start {
+            write_mem_run(&tmp_file, base_ptr, s, total_pages, page, &tmp_path)?;
+        }
+        if self.strict {
+            advise_file_dontneed(parent_file.as_raw_fd());
+        }
+
+        // Re-verify parent snapshot immutability before committing the delta file.
+        let (after_id, _, after_reg) = match stat_raw_fd(parent_file.as_raw_fd()) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        if !after_reg || after_id != parent_id {
+            return Ok(None);
+        }
+
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("sync snapshot RAM '{}': {e}", tmp_path.display()))?;
+        drop(tmp_file);
+        if std::fs::symlink_metadata(dst_path).is_ok() {
+            return Err(format!(
+                "snapshot RAM '{}' already exists",
+                dst_path.display()
+            ));
+        }
+        std::fs::rename(&tmp_path, dst_path)
+            .map_err(|e| format!("rename snapshot RAM '{}': {e}", dst_path.display()))?;
+        tmp_guard.disarm();
+
+        let nonzero_pages = ((parent_data_pages as i64).saturating_add(delta_nonzero))
+            .clamp(0, total_pages as i64) as u64;
+        Ok(Some(SaveRamStats {
+            nonzero_pages,
+            used_reflink: true,
+            pages_written,
+            pages_punched,
+        }))
     }
 
     #[cfg(test)]
@@ -986,8 +1572,521 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
+            if self.strict {
+                zeroize_resident_pages(self.ptr.as_ptr(), self.len);
+            }
             libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
         }
+    }
+}
+
+struct TmpFileGuard(Option<PathBuf>);
+
+impl TmpFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn sibling_tmp_path(dst_path: &Path) -> Result<PathBuf, String> {
+    let fname = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid snapshot RAM path '{}'", dst_path.display()))?;
+    let parent = dst_path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Ok(dir.join(format!("{fname}.tmp")))
+}
+
+fn is_valid_parent_ram_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty()
+        || bytes
+            .iter()
+            .any(|&b| matches!(b, 0 | b'\r' | b'\n' | b'\t'))
+    {
+        return false;
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn page_is_all_zero(slice: &[u8]) -> bool {
+    let words = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u64>(), slice.len() / 8) };
+    words.iter().all(|&w| w == 0)
+}
+
+fn write_all_at_file(file: &File, slice: &[u8], off: u64, path: &Path) -> Result<(), String> {
+    let mut written = 0usize;
+    while written < slice.len() {
+        match file.write_at(&slice[written..], off + written as u64) {
+            Ok(0) => {
+                return Err(format!(
+                    "short write to snapshot RAM '{}' at offset {:#x}",
+                    path.display(),
+                    off + written as u64
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "write snapshot RAM '{}' at offset {:#x}: {e}",
+                    path.display(),
+                    off + written as u64
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_mem_run(
+    file: &File,
+    base_ptr: *const u8,
+    start_page: usize,
+    end_page: usize,
+    page: usize,
+    path: &Path,
+) -> Result<(), String> {
+    let mut off = start_page * page;
+    let end = end_page * page;
+    while off < end {
+        let chunk = (end - off).min(MAX_WRITE_BATCH);
+        let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(off), chunk) };
+        write_all_at_file(file, slice, off as u64, path)?;
+        off += chunk;
+    }
+    Ok(())
+}
+
+fn punch_or_zero_page(file: &File, off: u64, page: usize, path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(off_t), Ok(len_t)) = (libc::off_t::try_from(off), libc::off_t::try_from(page)) {
+            loop {
+                let rc = unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        off_t,
+                        len_t,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(());
+                }
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct Fpunchhole {
+            fp_flags: libc::c_uint,
+            reserved: libc::c_uint,
+            fp_offset: libc::off_t,
+            fp_length: libc::off_t,
+        }
+        if let (Ok(off_t), Ok(len_t)) = (libc::off_t::try_from(off), libc::off_t::try_from(page)) {
+            let mut ph = Fpunchhole {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: off_t,
+                fp_length: len_t,
+            };
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), MAC_F_PUNCHHOLE, &mut ph) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+    }
+    let zeros = vec![0u8; page];
+    write_all_at_file(file, &zeros, off, path)
+}
+
+fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, String> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("invalid snapshot directory '{}'", dir.display()))?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(format!("open snapshot directory '{}': {err}", dir.display()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn reflink_clone_to_tmp(
+    parent_file: &File,
+    dst_path: &Path,
+    parent_id: FileIdentity,
+) -> Result<Option<(File, PathBuf)>, String> {
+    let tmp_path = sibling_tmp_path(dst_path)?;
+    let dst_dir = tmp_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = tmp_path
+        .file_name()
+        .ok_or_else(|| format!("invalid tmp RAM path '{}'", tmp_path.display()))?;
+    let c_tmp_name = CString::new(tmp_name.as_bytes())
+        .map_err(|_| format!("invalid tmp RAM name '{}'", tmp_path.display()))?;
+    let dir_fd = open_dir_nofollow(dst_dir)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn fclonefileat(
+                srcfd: libc::c_int,
+                dst_dirfd: libc::c_int,
+                dst: *const libc::c_char,
+                flags: u32,
+            ) -> libc::c_int;
+        }
+        let rc = unsafe {
+            fclonefileat(
+                parent_file.as_raw_fd(),
+                dir_fd.as_raw_fd(),
+                c_tmp_name.as_ptr(),
+                CLONE_NOFOLLOW_OWNER,
+            )
+        };
+        if rc != 0 {
+            let errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if matches!(
+                errno,
+                libc::ENOTSUP
+                    | libc::EOPNOTSUPP
+                    | libc::EXDEV
+                    | libc::EINVAL
+                    | libc::ENOSYS
+                    | libc::EPERM
+                    | libc::EACCES
+                    | libc::ENOTTY
+            ) {
+                return Ok(None);
+            }
+            return Err(format!(
+                "fclonefileat snapshot RAM '{}': errno={errno}",
+                tmp_path.display()
+            ));
+        }
+        let mut guard = TmpFileGuard::new(tmp_path.clone());
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_tmp_name.as_ptr(),
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "open cloned snapshot RAM '{}': {err}",
+                tmp_path.display()
+            ));
+        }
+        let tmp_file = unsafe { File::from_raw_fd(fd) };
+        if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "fchmod cloned snapshot RAM '{}': {err}",
+                tmp_path.display()
+            ));
+        }
+        let (tmp_id, _, is_reg) = stat_raw_fd(tmp_file.as_raw_fd())?;
+        if !is_reg
+            || tmp_id.len != parent_id.len
+            || (tmp_id.dev == parent_id.dev && tmp_id.ino == parent_id.ino)
+        {
+            return Ok(None);
+        }
+        guard.disarm();
+        Ok(Some((tmp_file, tmp_path)))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_tmp_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "create snapshot RAM '{}': {err}",
+                tmp_path.display()
+            ));
+        }
+        let mut guard = TmpFileGuard::new(tmp_path.clone());
+        let tmp_file = unsafe { File::from_raw_fd(fd) };
+        let rc = unsafe {
+            libc::ioctl(
+                tmp_file.as_raw_fd(),
+                LINUX_FICLONE as _,
+                parent_file.as_raw_fd(),
+            )
+        };
+        if rc != 0 {
+            let errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if matches!(
+                errno,
+                libc::EOPNOTSUPP
+                    | libc::EINVAL
+                    | libc::ENOSYS
+                    | libc::ENOTTY
+                    | libc::EXDEV
+                    | libc::EPERM
+                    | libc::EACCES
+            ) {
+                return Ok(None);
+            }
+            return Err(format!(
+                "ioctl(FICLONE) snapshot RAM '{}': errno={errno}",
+                tmp_path.display()
+            ));
+        }
+        let (tmp_id, _, is_reg) = stat_raw_fd(tmp_file.as_raw_fd())?;
+        if !is_reg
+            || tmp_id.len != parent_id.len
+            || (tmp_id.dev == parent_id.dev && tmp_id.ino == parent_id.ino)
+        {
+            return Ok(None);
+        }
+        guard.disarm();
+        Ok(Some((tmp_file, tmp_path)))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (parent_file, dir_fd, c_tmp_name, parent_id);
+        Ok(None)
+    }
+}
+
+#[inline]
+fn bitmap_get(bitmap: &[u8], idx: usize) -> bool {
+    (bitmap[idx / 8] & (1u8 << (idx & 7))) != 0
+}
+
+#[inline]
+fn bitmap_set(bitmap: &mut [u8], idx: usize) {
+    bitmap[idx / 8] |= 1u8 << (idx & 7);
+}
+
+fn mark_bitmap_range(bitmap: &mut [u8], start_page: usize, end_page: usize, count: &mut u64) {
+    for p in start_page..end_page {
+        if !bitmap_get(bitmap, p) {
+            bitmap_set(bitmap, p);
+            *count += 1;
+        }
+    }
+}
+
+fn build_data_page_bitmap(fd: RawFd, len: usize, page: usize) -> (Vec<u8>, u64) {
+    let total_pages = len / page;
+    let mut bitmap = vec![0u8; total_pages.div_ceil(8)];
+    let mut set_pages = 0u64;
+    let total = len as u64;
+    let mut pos = 0u64;
+
+    while pos < total {
+        let Ok(pos_off) = libc::off_t::try_from(pos) else {
+            mark_bitmap_range(&mut bitmap, (pos as usize) / page, total_pages, &mut set_pages);
+            break;
+        };
+        let data_start = unsafe { libc::lseek(fd, pos_off, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::ENXIO {
+                break;
+            }
+            mark_bitmap_range(&mut bitmap, (pos as usize) / page, total_pages, &mut set_pages);
+            break;
+        }
+        let data_start = data_start as u64;
+        if data_start >= total {
+            break;
+        }
+        let hole_start = unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+        let data_end = if hole_start < 0 {
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if err == libc::ENXIO {
+                total
+            } else {
+                mark_bitmap_range(
+                    &mut bitmap,
+                    (data_start as usize) / page,
+                    total_pages,
+                    &mut set_pages,
+                );
+                break;
+            }
+        } else {
+            (hole_start as u64).min(total)
+        };
+        if data_end <= data_start {
+            mark_bitmap_range(
+                &mut bitmap,
+                (data_start as usize) / page,
+                total_pages,
+                &mut set_pages,
+            );
+            break;
+        }
+        let p_start = (data_start as usize) / page;
+        let p_end = ((data_end as usize).saturating_add(page - 1) / page).min(total_pages);
+        mark_bitmap_range(&mut bitmap, p_start, p_end, &mut set_pages);
+        pos = (p_end * page) as u64;
+    }
+
+    (bitmap, set_pages)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageState {
+    Untouched,
+    CleanExternal,
+    PrivateOrDirty,
+}
+
+fn query_page_states(ptr: *const u8, total_pages: usize, page: usize) -> Option<Vec<PageState>> {
+    if total_pages == 0 {
+        return Some(Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open("/proc/self/pagemap")
+            .ok()?;
+        let base_vpn = (ptr as usize as u64) / (page as u64);
+        let mut states = Vec::with_capacity(total_pages);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done_pages = 0usize;
+        while done_pages < total_pages {
+            let batch_pages = (total_pages - done_pages).min(buf.len() / 8);
+            let want_bytes = batch_pages * 8;
+            let file_off = base_vpn.checked_add(done_pages as u64)?.checked_mul(8)?;
+            pread_exact_fd(file.as_raw_fd(), &mut buf[..want_bytes], file_off).ok()?;
+            for chunk in buf[..want_bytes].chunks_exact(8) {
+                let entry = u64::from_ne_bytes(chunk.try_into().unwrap());
+                let present = (entry & PM_PRESENT) != 0;
+                let swapped = (entry & PM_SWAPPED) != 0;
+                let file_shared = (entry & PM_FILE_SHARED) != 0;
+                let st = if !present && !swapped {
+                    PageState::Untouched
+                } else if present && !swapped && file_shared {
+                    PageState::CleanExternal
+                } else {
+                    PageState::PrivateOrDirty
+                };
+                states.push(st);
+            }
+            done_pages += batch_pages;
+        }
+        Some(states)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_page_range_query(
+                target_map: u32,
+                address: u64,
+                size: u64,
+                dispositions: u64,
+                dispositions_count: *mut u64,
+            ) -> libc::c_int;
+        }
+        let task = unsafe { mach_task_self_ };
+        let mut states = Vec::with_capacity(total_pages);
+        let mut disps = vec![0i32; VM_QUERY_BATCH];
+        let mut done_pages = 0usize;
+        while done_pages < total_pages {
+            let batch = (total_pages - done_pages).min(VM_QUERY_BATCH);
+            let cur_addr = (ptr as usize as u64).checked_add((done_pages * page) as u64)?;
+            let cur_size = (batch * page) as u64;
+            let mut count = batch as u64;
+            let rc = unsafe {
+                mach_vm_page_range_query(
+                    task,
+                    cur_addr,
+                    cur_size,
+                    disps.as_mut_ptr() as u64,
+                    &mut count,
+                )
+            };
+            if rc != 0 || count == 0 || (count as usize) > batch {
+                return None;
+            }
+            for &d in &disps[..count as usize] {
+                let st = if d == 0 {
+                    PageState::Untouched
+                } else if (d & VM_PAGE_EXTERNAL) != 0
+                    && (d & (VM_PAGE_DIRTY | VM_PAGE_PAGED_OUT)) == 0
+                {
+                    PageState::CleanExternal
+                } else if (d & (VM_PAGE_PRESENT | VM_PAGE_PAGED_OUT | VM_PAGE_DIRTY)) == 0 {
+                    PageState::Untouched
+                } else {
+                    PageState::PrivateOrDirty
+                };
+                states.push(st);
+            }
+            done_pages += count as usize;
+        }
+        Some(states)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (ptr, total_pages, page);
+        None
     }
 }
 
@@ -1178,5 +2277,366 @@ mod tests {
         assert!(mem.read_slice(128 * 1024, &mut out).is_err());
         assert!(mem.read_slice(128 * 1024 - 2, &mut out).is_err());
         assert!(mem.read_slice(192 * 1024 - 2, &mut out).is_err());
+    }
+
+    #[test]
+    fn strict_map_private_and_reserved_fixed_use_anonymous_ram_and_preserve_hole() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let page = host_page_size();
+        let ram_len = page * 32;
+        let hole_start = (page * 16) as u64;
+        let hole_size = (page * 8) as u64;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ram_path = std::env::temp_dir().join(format!(
+            "kido-mem-strict-{}-{nanos}.bin",
+            std::process::id()
+        ));
+
+        let src = GuestMemory::allocate_with_options(
+            0,
+            ram_len,
+            MemoryMappingOptions::cold_boot(IsolationProfile::Strict),
+        )
+        .unwrap()
+        .with_hole(hole_start, hole_size);
+        src.write_slice(page as u64, b"STRICT_LOW_PAGE").unwrap();
+        src.write_slice(hole_start + hole_size + (page as u64) * 2, b"STRICT_HIGH_PG")
+            .unwrap();
+        src.save_sparse(&ram_path).unwrap();
+
+        let f_direct = File::open(&ram_path).unwrap();
+        let f_fixed = File::open(&ram_path).unwrap();
+        let f_std = File::open(&ram_path).unwrap();
+
+        let direct_strict = GuestMemory::map_private_opened_file(
+            0,
+            &f_direct,
+            ram_len,
+            MemoryMappingOptions::fork_restore(true, IsolationProfile::Strict),
+        )
+        .unwrap()
+        .with_hole(hole_start, hole_size);
+
+        let hole = ReservedMemory::reserve(0, ram_len * 2).unwrap();
+        let fixed_strict = hole
+            .map_private_fixed(
+                f_fixed.as_raw_fd(),
+                ram_len,
+                MemoryMappingOptions::fork_restore(true, IsolationProfile::Strict),
+            )
+            .unwrap()
+            .with_hole(hole_start, hole_size);
+
+        let std_mem = GuestMemory::map_private_opened_file(
+            0,
+            &f_std,
+            ram_len,
+            MemoryMappingOptions::fork_restore(false, IsolationProfile::Standard),
+        )
+        .unwrap()
+        .with_hole(hole_start, hole_size);
+
+        assert!(direct_strict.is_strict());
+        assert!(direct_strict.backing_file_id().is_none());
+        assert!(fixed_strict.is_strict());
+        assert!(fixed_strict.backing_file_id().is_none());
+        assert!(!std_mem.is_strict());
+        assert!(std_mem.backing_file_id().is_some());
+
+        // Bit-for-bit identical across low and high RAM around the MMIO hole.
+        for mem in [&direct_strict, &fixed_strict] {
+            let mut low = [0u8; 15];
+            let mut high = [0u8; 14];
+            mem.read_slice(page as u64, &mut low).unwrap();
+            mem.read_slice(hole_start + hole_size + (page as u64) * 2, &mut high)
+                .unwrap();
+            assert_eq!(&low, b"STRICT_LOW_PAGE");
+            assert_eq!(&high, b"STRICT_HIGH_PG");
+            let mut zero_chk = [0xffu8; 16];
+            mem.read_slice((page * 5) as u64, &mut zero_chk).unwrap();
+            assert!(zero_chk.iter().all(|&b| b == 0));
+            assert!(mem.read_slice(hole_start, &mut low).is_err());
+        }
+
+        // Empirical kernel-level proof that strict mappings have zero file backing.
+        #[cfg(target_os = "linux")]
+        {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            for mem in [&direct_strict, &fixed_strict] {
+                let target_addr = mem.host_ptr() as usize;
+                let mut found = false;
+                let mut header = String::new();
+                let mut vm_flags = String::new();
+                for line in smaps.lines() {
+                    if let Some((range, _rest)) = line.split_once(' ') {
+                        if let Some((s, e)) = range.split_once('-') {
+                            if let (Ok(sa), Ok(ea)) =
+                                (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+                            {
+                                if found {
+                                    break;
+                                }
+                                if target_addr >= sa && target_addr < ea {
+                                    found = true;
+                                    header = line.to_string();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if found && line.starts_with("VmFlags:") {
+                        vm_flags = line.to_string();
+                    }
+                }
+                assert!(found, "failed to locate strict GuestMemory VMA in /proc/self/smaps");
+                assert!(
+                    !header.contains("kido-mem-strict-"),
+                    "strict VMA must be anonymous, not file-backed: {header}"
+                );
+                let flags: Vec<&str> = vm_flags.split_whitespace().collect();
+                assert!(
+                    !flags.contains(&"mg"),
+                    "strict VMA must not enable KSM (mg): {vm_flags}"
+                );
+                assert!(
+                    !flags.contains(&"hg"),
+                    "strict VMA must not enable THP (hg): {vm_flags}"
+                );
+                if Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
+                    assert!(
+                        flags.contains(&"nh"),
+                        "strict VMA must force MADV_NOHUGEPAGE (nh) when kernel supports THP: {vm_flags}"
+                    );
+                }
+                assert!(
+                    flags.contains(&"dd"),
+                    "strict VMA must set MADV_DONTDUMP (dd): {vm_flags}"
+                );
+                assert!(
+                    flags.contains(&"wf"),
+                    "strict VMA must set MADV_WIPEONFORK (wf): {vm_flags}"
+                );
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // Touch page 1 in std_mem read-only so it faults in as an external file page.
+            let mut tmp = [0u8; 4];
+            std_mem.read_slice(page as u64, &mut tmp).unwrap();
+            let std_states = query_page_states(std_mem.host_ptr(), 32, page).unwrap();
+            assert_eq!(
+                std_states[1],
+                PageState::CleanExternal,
+                "standard mode read-only page should stay clean external"
+            );
+            for mem in [&direct_strict, &fixed_strict] {
+                let st = query_page_states(mem.host_ptr(), 32, page).unwrap();
+                assert_eq!(
+                    st[1],
+                    PageState::PrivateOrDirty,
+                    "strict mode loaded page must be private anonymous, not external"
+                );
+                assert_eq!(
+                    st[18],
+                    PageState::PrivateOrDirty,
+                    "strict mode high RAM page must be private anonymous"
+                );
+                assert_eq!(
+                    st[10],
+                    PageState::Untouched,
+                    "strict mode sparse hole must stay untouched (0 RSS)"
+                );
+            }
+        }
+
+        // Verify mutations never leak across strict forks.
+        direct_strict
+            .write_slice(page as u64, b"MUTATED_STRICT1")
+            .unwrap();
+        let mut check = [0u8; 15];
+        fixed_strict.read_slice(page as u64, &mut check).unwrap();
+        assert_eq!(&check, b"STRICT_LOW_PAGE");
+
+        let _ = std::fs::remove_file(&ram_path);
+    }
+
+    #[test]
+    fn incremental_ram_snapshot_10_deep_chain_and_punch_hole_and_fallback() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let page = host_page_size();
+        let num_pages = 48usize;
+        let ram_len = page * num_pages;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kido-mem-chain-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Seed generation 0 with 16 non-zero pages (pages 0..16).
+        let s0_path = dir.join("s0.bin");
+        let base_mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
+        for p in 0..16usize {
+            let tag = format!("GEN0_PAGE_{p:02}");
+            base_mem
+                .write_slice(RAM_BASE + (p * page) as u64, tag.as_bytes())
+                .unwrap();
+        }
+        let s0_nz = base_mem.save_sparse(&s0_path).unwrap();
+        assert_eq!(s0_nz, 16);
+        let mut expected_images: Vec<(PathBuf, Vec<u8>)> =
+            vec![(s0_path.clone(), std::fs::read(&s0_path).unwrap())];
+
+        // Build a 10-deep nested chain: each step maps parent MAP_PRIVATE, mutates 2 pages,
+        // zeroes 1 previously non-zero page (testing hole punch), and saves incrementally.
+        let mut prev_path = s0_path.clone();
+        let mut saw_reflink = false;
+        for gen in 1..=10usize {
+            let parent_file = File::open(&prev_path).unwrap();
+            let parent_id = file_identity_of_file(&parent_file).unwrap();
+            let mem = GuestMemory::map_private_opened_file(
+                RAM_BASE,
+                &parent_file,
+                ram_len,
+                MemoryMappingOptions::fork_restore(false, IsolationProfile::Standard),
+            )
+            .unwrap();
+            drop(parent_file);
+
+            // Dirty one existing page (page 2) and one previously sparse page (16 + gen).
+            let p_mod = 2usize;
+            let p_new = 16 + gen;
+            let p_zero = 4 + gen; // previously non-zero in gen 0 (4..15)
+            let tag_mod = format!("GEN{gen:02}_MOD_PAGE2");
+            let tag_new = format!("GEN{gen:02}_NEW_PAGE{p_new:02}");
+            mem.write_slice(RAM_BASE + (p_mod * page) as u64, tag_mod.as_bytes())
+                .unwrap();
+            mem.write_slice(RAM_BASE + (p_new * page) as u64, tag_new.as_bytes())
+                .unwrap();
+            mem.zero_range(RAM_BASE + (p_zero * page) as u64, page)
+                .unwrap();
+
+            let mut expected = vec![0u8; ram_len];
+            mem.read_slice(RAM_BASE, &mut expected).unwrap();
+
+            let dst_path = dir.join(format!("s{gen}.bin"));
+            let stats = mem
+                .save_snapshot_ram_stats(&dst_path, Some((&prev_path, Some(parent_id))))
+                .unwrap();
+            if stats.used_reflink {
+                saw_reflink = true;
+                assert_eq!(
+                    stats.pages_written, 2,
+                    "gen {gen}: expected exactly 2 dirty pages written"
+                );
+                assert_eq!(
+                    stats.pages_punched, 1,
+                    "gen {gen}: expected exactly 1 zeroed page punched"
+                );
+            }
+            let actual = std::fs::read(&dst_path).unwrap();
+            assert_eq!(
+                actual, expected,
+                "gen {gen}: incremental RAM snapshot must be bit-for-bit identical"
+            );
+            expected_images.push((dst_path.clone(), expected));
+            prev_path = dst_path;
+        }
+
+        // Verify ALL 11 generations (s0..s10) remain completely immutable and byte-exact.
+        for (idx, (path, want)) in expected_images.iter().enumerate() {
+            let got = std::fs::read(path).unwrap();
+            assert_eq!(
+                &got, want,
+                "ancestor snapshot s{idx} was mutated or corrupted"
+            );
+        }
+
+        // On macOS APFS, verify physical extent sharing via F_LOG2PHYS_EXT!
+        #[cfg(target_os = "macos")]
+        {
+            assert!(saw_reflink, "expected APFS fclonefileat reflink on macOS");
+            #[repr(C, packed(4))]
+            struct Log2Phys {
+                l2p_flags: u32,
+                l2p_contigbytes: libc::off_t,
+                l2p_devoffset: libc::off_t,
+            }
+            const F_LOG2PHYS_EXT: libc::c_int = 65;
+            let phys_off = |p: &Path, file_off: usize| -> i64 {
+                let f = File::open(p).unwrap();
+                let mut l2p = Log2Phys {
+                    l2p_flags: 0,
+                    l2p_contigbytes: page as libc::off_t,
+                    l2p_devoffset: file_off as libc::off_t,
+                };
+                let rc = unsafe { libc::fcntl(f.as_raw_fd(), F_LOG2PHYS_EXT, &mut l2p) };
+                assert_eq!(rc, 0, "F_LOG2PHYS_EXT failed on {}", p.display());
+                l2p.l2p_devoffset
+            };
+            // Page 0 was never modified across all 10 generations: must share physical block!
+            assert_eq!(
+                phys_off(&s0_path, 0),
+                phys_off(&prev_path, 0),
+                "unmodified page 0 in s10 must share physical APFS extent with s0"
+            );
+            // Page 2 was modified in s10: must occupy a distinct physical block from s0!
+            assert_ne!(
+                phys_off(&s0_path, 2 * page),
+                phys_off(&prev_path, 2 * page),
+                "modified page 2 in s10 must allocate a distinct APFS extent from s0"
+            );
+        }
+        let _ = saw_reflink;
+
+        // Verify strict anonymous VM saving incrementally over parent is also bit-exact.
+        let strict_f = File::open(&prev_path).unwrap();
+        let strict_mem = GuestMemory::map_private_opened_file(
+            RAM_BASE,
+            &strict_f,
+            ram_len,
+            MemoryMappingOptions::fork_restore(false, IsolationProfile::Strict),
+        )
+        .unwrap();
+        drop(strict_f);
+        strict_mem
+            .write_slice(RAM_BASE + (3 * page) as u64, b"STRICT_INC_DELTA")
+            .unwrap();
+        let mut strict_want = vec![0u8; ram_len];
+        strict_mem.read_slice(RAM_BASE, &mut strict_want).unwrap();
+        let strict_dst = dir.join("s_strict.bin");
+        let strict_stats = strict_mem
+            .save_snapshot_ram_stats(&strict_dst, Some((&prev_path, None)))
+            .unwrap();
+        assert_eq!(std::fs::read(&strict_dst).unwrap(), strict_want);
+        if strict_stats.used_reflink {
+            assert_eq!(strict_stats.pages_written, 1);
+        }
+
+        // Verify fallback when expected inode does not match or parent is missing.
+        let bad_id = FileIdentity {
+            dev: 0,
+            ino: u64::MAX,
+            len: ram_len as u64,
+            mtime: 0,
+            mtime_nsec: 0,
+        };
+        let fb_dst = dir.join("s_fallback.bin");
+        let fb_stats = strict_mem
+            .save_snapshot_ram_stats(&fb_dst, Some((&prev_path, Some(bad_id))))
+            .unwrap();
+        assert!(!fb_stats.used_reflink);
+        assert_eq!(std::fs::read(&fb_dst).unwrap(), strict_want);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

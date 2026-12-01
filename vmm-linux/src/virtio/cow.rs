@@ -624,9 +624,39 @@ fn sha256_cache_key(file: &File) -> Result<Sha256CacheKey, String> {
     })
 }
 
+#[cfg(target_os = "macos")]
+const MAC_F_NOCACHE: libc::c_int = 48;
+
+#[inline]
+fn advise_nocache_strict(file: &File) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let _ = libc::fcntl(file.as_raw_fd(), MAC_F_NOCACHE, 1);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+    }
+}
+
+#[inline]
+fn advise_dontneed_strict(file: &File) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+    }
+}
+
 pub fn sha256_file_cached(file: &File, use_cache: bool) -> Result<[u8; 32], String> {
     if !use_cache {
-        return sha256_file(file);
+        advise_nocache_strict(file);
+        let res = sha256_file(file);
+        advise_dontneed_strict(file);
+        return res;
     }
     let key = sha256_cache_key(file)?;
     let cache_dir = sha256_cache_dir();
@@ -699,7 +729,10 @@ fn cow2_layer_digest(
         return sha256_file_cached(file, use_cache);
     }
     if !use_cache {
-        return cow2_sparse_digest(file, raw_hdr, hdr.disk_bytes, hdr.data_offset, state_table);
+        advise_nocache_strict(file);
+        let res = cow2_sparse_digest(file, raw_hdr, hdr.disk_bytes, hdr.data_offset, state_table);
+        advise_dontneed_strict(file);
+        return res;
     }
     let key = sha256_cache_key(file)?;
     let cache_dir = sha256_cache_dir();
@@ -1091,6 +1124,9 @@ pub fn open_regular_nofollow(
     if writable {
         acquire_exclusive_flock(&file, path, label)?;
     }
+    if direct {
+        advise_nocache_strict(&file);
+    }
     Ok((file, len))
 }
 
@@ -1275,7 +1311,11 @@ impl BaseDiskReader {
         let direct = self.isolation == IsolationProfile::Strict;
         let use_cache = self.isolation != IsolationProfile::Strict;
         let digest = if direct {
-            let (hash_file, _) = open_regular_nofollow(&self.path, false, false, "disk base")?;
+            #[cfg(target_os = "macos")]
+            let hash_direct = true;
+            #[cfg(not(target_os = "macos"))]
+            let hash_direct = false;
+            let (hash_file, _) = open_regular_nofollow(&self.path, false, hash_direct, "disk base")?;
             sha256_file_cached(&hash_file, use_cache)?
         } else {
             sha256_file_cached(&self.file, use_cache)?
@@ -1589,7 +1629,11 @@ impl RoCow2Layer {
         compute_digest: bool,
         use_cache: bool,
     ) -> Result<OpenedRoLayer, String> {
-        let (file, file_len) = open_regular_nofollow(path, false, false, "KIDOCOW2 layer")?;
+        #[cfg(target_os = "macos")]
+        let layer_direct = !use_cache;
+        #[cfg(not(target_os = "macos"))]
+        let layer_direct = false;
+        let (file, file_len) = open_regular_nofollow(path, false, layer_direct, "KIDOCOW2 layer")?;
         let open_key = sha256_cache_key(&file)?;
         let dev_ino = (open_key.dev, open_key.ino);
         if file_len < COW2_HEADER_SIZE {
