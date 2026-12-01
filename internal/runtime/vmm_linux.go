@@ -422,6 +422,9 @@ func appendKVMGPUArgs(args []string, info *Info) []string {
 	if info.GPUMaxFamily != "" {
 		args = append(args, "--gpu-max-family", info.GPUMaxFamily)
 	}
+	if info.GPUDrainTimeoutMs != nil {
+		args = append(args, "--gpu-drain-timeout", strconv.FormatInt(*info.GPUDrainTimeoutMs, 10))
+	}
 	return args
 }
 

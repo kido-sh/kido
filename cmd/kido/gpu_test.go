@@ -172,3 +172,32 @@ func TestGPUCommandRegistrationAndCompletion(t *testing.T) {
 		t.Errorf("formatBytesIEC(4TiB) = %q, want TiB suffix", got)
 	}
 }
+
+func TestGPUDrainTimeoutCLIFlags(t *testing.T) {
+	if got, err := ctrGPUDrainTimeout(""); err != nil || got != nil {
+		t.Fatalf("ctrGPUDrainTimeout(\"\") = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := ctrGPUDrainTimeout("0"); err != nil || got == nil || *got != 0 {
+		t.Fatalf("ctrGPUDrainTimeout(\"0\") = (%v, %v), want (0, nil)", got, err)
+	}
+	if got, err := ctrGPUDrainTimeout("30000"); err != nil || got == nil || *got != 30000 {
+		t.Fatalf("ctrGPUDrainTimeout(\"30000\") = (%v, %v), want (30000, nil)", got, err)
+	}
+	if got, err := ctrGPUDrainTimeout("5s"); err != nil || got == nil || *got != 5000 {
+		t.Fatalf("ctrGPUDrainTimeout(\"5s\") = (%v, %v), want (5000, nil)", got, err)
+	}
+	if got, err := ctrGPUDrainTimeout("250ms"); err != nil || got == nil || *got != 250 {
+		t.Fatalf("ctrGPUDrainTimeout(\"250ms\") = (%v, %v), want (250, nil)", got, err)
+	}
+	for _, bad := range []string{"-1", "-5s", "500us", "invalid"} {
+		if _, err := ctrGPUDrainTimeout(bad); err == nil {
+			t.Errorf("ctrGPUDrainTimeout(%q) unexpectedly succeeded", bad)
+		}
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu-drain-timeout", "5000", "darwin"}); code != 125 {
+		t.Errorf("run --gpu-drain-timeout without --gpu = %d, want 125", code)
+	}
+	if code := ctrRun(context.Background(), []string{"--gpu", "--gpu-drain-timeout", "-10", "darwin"}); code != 125 {
+		t.Errorf("run --gpu-drain-timeout negative = %d, want 125", code)
+	}
+}

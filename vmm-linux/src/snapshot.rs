@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use crate::boot::GicVersion;
 use crate::irq::MAX_SPIS;
 use crate::memory::{
-    MAX_HOST_PAGE_SIZE, MAX_RAM_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE, RAM_BASE,
+    arm64_max_ram_for_ipa_bits, MAX_HOST_PAGE_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE, RAM_BASE,
 };
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
 use crate::pl011::Pl011Snapshot;
@@ -37,16 +37,25 @@ pub const HOTSET_FILE_NAME: &str = "hotset.bin";
 
 const HEADER_BYTES: usize = 20;
 const MAX_STATE_PAYLOAD: usize = 16 * 1024 * 1024;
-const MAX_VCPUS: usize = 32;
+/// Parser anti-OOM sanity bound on snapshot vCPU count; live host
+/// hardware limits are enforced on restore via `KVM_CAP_MAX_VCPUS` / `hv_vm_get_max_vcpu_count`.
+pub const MAX_SNAP_VCPUS: usize = 4096;
 const MAX_REGS_PER_VCPU: usize = 4096;
 const MAX_REG_BYTES: usize = 256;
-const MAX_VGIC_ENTRIES: usize = 8192;
+const VGIC_BASE_ENTRIES: usize = 2048;
+const VGIC_PER_VCPU_ENTRIES: usize = 64;
 pub const MAX_HVF_GIC_BLOB: usize = 4 * 1024 * 1024;
 const MAX_PCI_SLOTS: usize = 32;
 const MAX_QUEUES_PER_DEV: usize = 8;
 const MAX_DISKS: usize = 32;
 const MAX_PL011_RX_FIFO: usize = 256;
 const HOTSET_PAGE_MASK: u64 = (MIN_HOST_PAGE_SIZE as u64) - 1;
+
+/// Dynamic VGIC entry decoder bound scaled by vCPU count so large GICv3
+/// snapshots decode cleanly while tiny malformed snapshots stay tightly bounded.
+pub fn vgic_max_entries(num_cpus: usize) -> usize {
+    VGIC_BASE_ENTRIES.saturating_add(num_cpus.saturating_mul(VGIC_PER_VCPU_ENTRIES))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotMeta {
@@ -134,10 +143,11 @@ pub fn current_host_page_size() -> u32 {
     }
 }
 
-pub fn validate_snapshot_ram_pages(
+pub fn validate_snapshot_ram_pages_with_max(
     ram_size: u64,
     ram_nonzero_pages: u64,
     host_page_size: u32,
+    max_ram_size: usize,
 ) -> Result<(), String> {
     if !(MIN_HOST_PAGE_SIZE as u32..=MAX_HOST_PAGE_SIZE as u32).contains(&host_page_size)
         || !host_page_size.is_power_of_two()
@@ -147,15 +157,29 @@ pub fn validate_snapshot_ram_pages(
     let ram_usize = usize::try_from(ram_size)
         .map_err(|_| format!("snapshot RAM size {ram_size} overflows usize"))?;
     let page = host_page_size as usize;
-    if !(MIN_RAM_SIZE..=MAX_RAM_SIZE).contains(&ram_usize) || (ram_usize & (page - 1)) != 0 {
+    if !(MIN_RAM_SIZE..=max_ram_size).contains(&ram_usize) || (ram_usize & (page - 1)) != 0 {
         return Err(format!(
-            "invalid snapshot RAM size {ram_size:#x} (must be {page}-byte aligned in {MIN_RAM_SIZE:#x}..={MAX_RAM_SIZE:#x})"
+            "invalid snapshot RAM size {ram_size:#x} (must be {page}-byte aligned in {MIN_RAM_SIZE:#x}..={max_ram_size:#x})"
         ));
     }
     if ram_nonzero_pages > ram_size / u64::from(host_page_size) {
         return Err("snapshot ram_nonzero_pages exceeds total RAM pages".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub fn validate_snapshot_ram_pages(
+    ram_size: u64,
+    ram_nonzero_pages: u64,
+    host_page_size: u32,
+) -> Result<(), String> {
+    validate_snapshot_ram_pages_with_max(
+        ram_size,
+        ram_nonzero_pages,
+        host_page_size,
+        arm64_max_ram_for_ipa_bits(48),
+    )
 }
 
 fn valid_reg_byte_len(len: usize) -> bool {
@@ -229,6 +253,10 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -313,7 +341,8 @@ impl VmSnapshot {
         }
 
         // vCPUs
-        w.push_len(self.vcpus.len(), MAX_VCPUS, "vcpus")?;
+        let vgic_limit = vgic_max_entries(self.vcpus.len().max(self.meta.num_cpus as usize));
+        w.push_len(self.vcpus.len(), MAX_SNAP_VCPUS, "vcpus")?;
         for vcpu in &self.vcpus {
             w.push_u32(vcpu.mp_state);
             w.push_u64(vcpu.mpidr);
@@ -335,41 +364,29 @@ impl VmSnapshot {
         // vGIC
         w.push_u8(encode_gic_version(self.vgic.gic_version));
         w.push_u32(self.vgic.nr_irqs);
-        w.push_len(self.vgic.dist_u32.len(), MAX_VGIC_ENTRIES, "vgic_dist_u32")?;
+        w.push_len(self.vgic.dist_u32.len(), vgic_limit, "vgic_dist_u32")?;
         for &(off, val) in &self.vgic.dist_u32 {
             w.push_u32(off);
             w.push_u32(val);
         }
-        w.push_len(self.vgic.dist_u64.len(), MAX_VGIC_ENTRIES, "vgic_dist_u64")?;
+        w.push_len(self.vgic.dist_u64.len(), vgic_limit, "vgic_dist_u64")?;
         for &(off, val) in &self.vgic.dist_u64 {
             w.push_u32(off);
             w.push_u64(val);
         }
-        w.push_len(
-            self.vgic.redist_u32.len(),
-            MAX_VGIC_ENTRIES,
-            "vgic_redist_u32",
-        )?;
+        w.push_len(self.vgic.redist_u32.len(), vgic_limit, "vgic_redist_u32")?;
         for &(cpu, off, val) in &self.vgic.redist_u32 {
             w.push_u32(cpu);
             w.push_u32(off);
             w.push_u32(val);
         }
-        w.push_len(
-            self.vgic.redist_u64.len(),
-            MAX_VGIC_ENTRIES,
-            "vgic_redist_u64",
-        )?;
+        w.push_len(self.vgic.redist_u64.len(), vgic_limit, "vgic_redist_u64")?;
         for &(cpu, off, val) in &self.vgic.redist_u64 {
             w.push_u32(cpu);
             w.push_u32(off);
             w.push_u64(val);
         }
-        w.push_len(
-            self.vgic.cpu_sysregs.len(),
-            MAX_VGIC_ENTRIES,
-            "vgic_cpu_sysregs",
-        )?;
+        w.push_len(self.vgic.cpu_sysregs.len(), vgic_limit, "vgic_cpu_sysregs")?;
         for &(cpu, enc, val) in &self.vgic.cpu_sysregs {
             w.push_u32(cpu);
             w.push_u32(enc);
@@ -377,7 +394,7 @@ impl VmSnapshot {
         }
         w.push_len(
             self.vgic.gicv2_banked_dist.len(),
-            MAX_VGIC_ENTRIES,
+            vgic_limit,
             "vgic_v2_banked_dist",
         )?;
         for &(cpu, off, val) in &self.vgic.gicv2_banked_dist {
@@ -387,7 +404,7 @@ impl VmSnapshot {
         }
         w.push_len(
             self.vgic.gicv2_cpu_regs.len(),
-            MAX_VGIC_ENTRIES,
+            vgic_limit,
             "vgic_v2_cpu_regs",
         )?;
         for &(cpu, off, val) in &self.vgic.gicv2_cpu_regs {
@@ -395,12 +412,12 @@ impl VmSnapshot {
             w.push_u32(off);
             w.push_u32(val);
         }
-        w.push_len(self.vgic.level_ppi.len(), MAX_VCPUS, "vgic_level_ppi")?;
+        w.push_len(self.vgic.level_ppi.len(), MAX_SNAP_VCPUS, "vgic_level_ppi")?;
         for &(cpu, val) in &self.vgic.level_ppi {
             w.push_u32(cpu);
             w.push_u32(val);
         }
-        w.push_len(self.vgic.level_spi.len(), MAX_VGIC_ENTRIES, "vgic_level_spi")?;
+        w.push_len(self.vgic.level_spi.len(), vgic_limit, "vgic_level_spi")?;
         for &(base, val) in &self.vgic.level_spi {
             w.push_u32(base);
             w.push_u32(val);
@@ -565,8 +582,13 @@ impl VmSnapshot {
                 "unsupported snapshot RAM base {ram_base:#x} (expected {RAM_BASE:#x})"
             ));
         }
-        validate_snapshot_ram_pages(ram_size, ram_nonzero_pages, host_page_size)?;
-        if num_cpus == 0 || num_cpus as usize > MAX_VCPUS {
+        validate_snapshot_ram_pages_with_max(
+            ram_size,
+            ram_nonzero_pages,
+            host_page_size,
+            arm64_max_ram_for_ipa_bits(ipa_bits),
+        )?;
+        if num_cpus == 0 || num_cpus as usize > MAX_SNAP_VCPUS {
             return Err(format!("invalid snapshot vCPU count {num_cpus}"));
         }
         let mut guest_mac = [0u8; 6];
@@ -595,18 +617,18 @@ impl VmSnapshot {
         };
 
         // vCPUs
-        let vcpu_count = r.read_len(MAX_VCPUS, "vcpus")?;
+        let vcpu_count = r.read_len(MAX_SNAP_VCPUS, "vcpus")?;
         if vcpu_count != num_cpus as usize {
             return Err(format!(
                 "snapshot vCPU list length {vcpu_count} does not match header num_cpus {num_cpus}"
             ));
         }
-        let mut vcpus = Vec::with_capacity(vcpu_count);
+        let mut vcpus = Vec::with_capacity(vcpu_count.min(r.remaining() / 16));
         for _ in 0..vcpu_count {
             let mp_state = r.read_u32()?;
             let mpidr = r.read_u64()?;
             let reg_count = r.read_len(MAX_REGS_PER_VCPU, "vcpu_regs")?;
-            let mut regs = Vec::with_capacity(reg_count);
+            let mut regs = Vec::with_capacity(reg_count.min(r.remaining() / 10));
             for _ in 0..reg_count {
                 let id = r.read_u64()?;
                 let dlen = r.read_u16()? as usize;
@@ -634,9 +656,10 @@ impl VmSnapshot {
         if !(64..=1020).contains(&nr_irqs) || (nr_irqs % 32) != 0 {
             return Err(format!("invalid snapshot vGIC nr_irqs {nr_irqs}"));
         }
+        let vgic_limit = vgic_max_entries(num_cpus as usize);
         let read_u32_pairs = |r: &mut Reader<'_>, max: usize, label: &str| -> Result<Vec<(u32, u32)>, String> {
             let n = r.read_len(max, label)?;
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(r.remaining() / 8));
             for _ in 0..n {
                 v.push((r.read_u32()?, r.read_u32()?));
             }
@@ -644,7 +667,7 @@ impl VmSnapshot {
         };
         let read_u32_u64_pairs = |r: &mut Reader<'_>, max: usize, label: &str| -> Result<Vec<(u32, u64)>, String> {
             let n = r.read_len(max, label)?;
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(r.remaining() / 12));
             for _ in 0..n {
                 v.push((r.read_u32()?, r.read_u64()?));
             }
@@ -652,7 +675,7 @@ impl VmSnapshot {
         };
         let read_u32_triples = |r: &mut Reader<'_>, max: usize, label: &str| -> Result<Vec<(u32, u32, u32)>, String> {
             let n = r.read_len(max, label)?;
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(r.remaining() / 12));
             for _ in 0..n {
                 let cpu = r.read_u32()?;
                 if cpu >= num_cpus {
@@ -664,7 +687,7 @@ impl VmSnapshot {
         };
         let read_u32_u32_u64 = |r: &mut Reader<'_>, max: usize, label: &str| -> Result<Vec<(u32, u32, u64)>, String> {
             let n = r.read_len(max, label)?;
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(r.remaining() / 16));
             for _ in 0..n {
                 let cpu = r.read_u32()?;
                 if cpu >= num_cpus {
@@ -675,20 +698,20 @@ impl VmSnapshot {
             Ok(v)
         };
 
-        let dist_u32 = read_u32_pairs(&mut r, MAX_VGIC_ENTRIES, "vgic_dist_u32")?;
-        let dist_u64 = read_u32_u64_pairs(&mut r, MAX_VGIC_ENTRIES, "vgic_dist_u64")?;
-        let redist_u32 = read_u32_triples(&mut r, MAX_VGIC_ENTRIES, "vgic_redist_u32")?;
-        let redist_u64 = read_u32_u32_u64(&mut r, MAX_VGIC_ENTRIES, "vgic_redist_u64")?;
-        let cpu_sysregs = read_u32_u32_u64(&mut r, MAX_VGIC_ENTRIES, "vgic_cpu_sysregs")?;
-        let gicv2_banked_dist = read_u32_triples(&mut r, MAX_VGIC_ENTRIES, "vgic_v2_banked_dist")?;
-        let gicv2_cpu_regs = read_u32_triples(&mut r, MAX_VGIC_ENTRIES, "vgic_v2_cpu_regs")?;
-        let level_ppi = read_u32_pairs(&mut r, MAX_VCPUS, "vgic_level_ppi")?;
+        let dist_u32 = read_u32_pairs(&mut r, vgic_limit, "vgic_dist_u32")?;
+        let dist_u64 = read_u32_u64_pairs(&mut r, vgic_limit, "vgic_dist_u64")?;
+        let redist_u32 = read_u32_triples(&mut r, vgic_limit, "vgic_redist_u32")?;
+        let redist_u64 = read_u32_u32_u64(&mut r, vgic_limit, "vgic_redist_u64")?;
+        let cpu_sysregs = read_u32_u32_u64(&mut r, vgic_limit, "vgic_cpu_sysregs")?;
+        let gicv2_banked_dist = read_u32_triples(&mut r, vgic_limit, "vgic_v2_banked_dist")?;
+        let gicv2_cpu_regs = read_u32_triples(&mut r, vgic_limit, "vgic_v2_cpu_regs")?;
+        let level_ppi = read_u32_pairs(&mut r, num_cpus as usize, "vgic_level_ppi")?;
         for &(cpu, _) in &level_ppi {
             if cpu >= num_cpus {
                 return Err(format!("snapshot vgic_level_ppi vCPU index {cpu} >= {num_cpus}"));
             }
         }
-        let level_spi = read_u32_pairs(&mut r, MAX_VGIC_ENTRIES, "vgic_level_spi")?;
+        let level_spi = read_u32_pairs(&mut r, vgic_limit, "vgic_level_spi")?;
         let hvf_gic_state = if arch_id == ARCH_HVF_AARCH64 {
             let len = r.read_len(MAX_HVF_GIC_BLOB, "hvf_gic_state")?;
             r.read_exact(len)?.to_vec()
@@ -1472,10 +1495,10 @@ mod tests {
         forged_ecam.extend_from_slice(&bad_ecam);
         assert!(VmSnapshot::decode(&forged_ecam).is_err());
 
-        // Forged valid CRC with vCPU count > MAX_VCPUS
+        // Forged valid CRC with vCPU count > MAX_SNAP_VCPUS
         let mut bad_cpu = bytes[HEADER_BYTES..].to_vec();
         // arch(4)+gic(1)+page(4)+ipa(4)+ecam(16)+ram(24) = offset 53
-        bad_cpu[53..57].copy_from_slice(&999u32.to_le_bytes());
+        bad_cpu[53..57].copy_from_slice(&((MAX_SNAP_VCPUS as u32) + 1).to_le_bytes());
         let mut forged_cpu = Vec::new();
         forged_cpu.extend_from_slice(&SNAPSHOT_MAGIC);
         forged_cpu.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
@@ -1900,5 +1923,95 @@ mod tests {
         assert!(validate_snapshot_ram_pages(base_ram, 1, 2048).is_err());
         assert!(validate_snapshot_ram_pages(base_ram, 1, 12288).is_err());
         assert!(validate_snapshot_ram_pages(base_ram, 1, 131072).is_err());
+    }
+
+    #[test]
+    fn vgic_max_entries_scales_with_vcpus_and_rejects_overflow() {
+        assert_eq!(vgic_max_entries(1), 2112);
+        assert_eq!(vgic_max_entries(32), 4096);
+        assert_eq!(vgic_max_entries(128), 10240);
+        assert_eq!(vgic_max_entries(256), 18432);
+        assert_eq!(vgic_max_entries(512), 34816);
+        assert_eq!(vgic_max_entries(usize::MAX), usize::MAX);
+
+        // 256-vCPU GICv3 snapshot roundtrips cleanly with realistic per-vCPU redistributor + ICC regs.
+        let mut snap256 = sample_snapshot();
+        snap256.meta.num_cpus = 256;
+        snap256.vcpus = (0..256)
+            .map(|i| VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 0x8000_0000 | (i as u64),
+                regs: vec![VcpuReg {
+                    id: 0x6030_0000_0010_0000,
+                    data: (i as u64).to_le_bytes().to_vec(),
+                }],
+            })
+            .collect();
+        snap256.vgic.redist_u32 = (0..256u32)
+            .flat_map(|c| (0..17u32).map(move |r| (c, r * 4, r)))
+            .collect();
+        snap256.vgic.redist_u64 = (0..256u32)
+            .flat_map(|c| (0..2u32).map(move |r| (c, 0x70 + r * 8, r as u64)))
+            .collect();
+        snap256.vgic.cpu_sysregs = (0..256u32)
+            .flat_map(|c| (0..15u32).map(move |r| (c, 0xc600 + r, r as u64)))
+            .collect();
+        snap256.vgic.level_ppi = (0..256u32).map(|c| (c, 0u32)).collect();
+        let raw256 = snap256.encode().unwrap();
+        let dec256 = VmSnapshot::decode(&raw256).unwrap();
+        assert_eq!(dec256.meta.num_cpus, 256);
+        assert_eq!(dec256.vgic.redist_u32.len(), 256 * 17);
+        assert_eq!(dec256.vgic.cpu_sysregs.len(), 256 * 15);
+
+        // Tiny-vCPU snapshot stays tightly bounded against forged huge VGIC arrays on both encode and decode.
+        let mut bad_vgic = sample_snapshot();
+        bad_vgic.meta.num_cpus = 1;
+        bad_vgic.vcpus.truncate(1);
+        bad_vgic.vgic.level_ppi = vec![(0, 0)];
+        bad_vgic.vgic.redist_u32 = vec![(0, 0, 0); vgic_max_entries(1) + 1];
+        let enc_err = bad_vgic.encode().unwrap_err();
+        assert!(enc_err.contains("vgic_redist_u32"), "unexpected enc err: {enc_err}");
+
+        // Also test decoder directly against a raw snapshot with forged redist_u32 count > vgic_max_entries(1).
+        let mut small = sample_snapshot();
+        small.meta.num_cpus = 1;
+        small.vcpus.truncate(1);
+        small.vgic.dist_u32.clear();
+        small.vgic.dist_u64.clear();
+        small.vgic.redist_u32 = vec![(0, 0, 0xdead_beef)];
+        small.vgic.redist_u64.clear();
+        small.vgic.cpu_sysregs.clear();
+        small.vgic.level_ppi = vec![(0, 0)];
+        let mut raw_forged = small.encode().unwrap();
+        // Locate the marker value 0xdead_beef in redist_u32 (count u32 precedes (cpu:u32, off:u32, val:u32)).
+        let marker = 0xdead_beefu32.to_le_bytes();
+        let pos = raw_forged
+            .windows(4)
+            .position(|w| w == marker)
+            .expect("marker present");
+        let count_off = pos - 12;
+        assert_eq!(
+            u32::from_le_bytes(raw_forged[count_off..count_off + 4].try_into().unwrap()),
+            1
+        );
+        let forged_cnt = (vgic_max_entries(1) + 1) as u32;
+        raw_forged[count_off..count_off + 4].copy_from_slice(&forged_cnt.to_le_bytes());
+        let crc = crc32c(&raw_forged[HEADER_BYTES..]);
+        raw_forged[16..20].copy_from_slice(&crc.to_le_bytes());
+        let dec_err = VmSnapshot::decode(&raw_forged).unwrap_err();
+        assert!(dec_err.contains("vgic_redist_u32"), "unexpected dec err: {dec_err}");
+
+        // 42-bit IPA ARM64 snapshot supports >255.25 GiB RAM (e.g. 1 TiB), while 40-bit rejects 256 GiB.
+        let mut snap42 = sample_snapshot();
+        snap42.meta.ipa_bits = 42;
+        snap42.meta.ram_size = 1u64 << 40; // 1 TiB
+        snap42.meta.ecam_base = 0x101_0000_0000;
+        let dec42 = VmSnapshot::decode(&snap42.encode().unwrap()).unwrap();
+        assert_eq!(dec42.meta.ram_size, 1u64 << 40);
+
+        let mut bad40 = sample_snapshot();
+        bad40.meta.ipa_bits = 40;
+        bad40.meta.ram_size = 256u64 << 30;
+        assert!(VmSnapshot::decode(&bad40.encode().unwrap()).is_err());
     }
 }

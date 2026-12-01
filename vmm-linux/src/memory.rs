@@ -16,10 +16,146 @@ use crate::virtio::cow::IsolationProfile;
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const MIN_RAM_SIZE: usize = 256 * 1024 * 1024;
-pub const MAX_RAM_SIZE: usize = (crate::boot::PCIE_ECAM_HIGH_BASE - RAM_BASE) as usize;
-pub const DEFAULT_SLOT_MAX_RAM_MIB: usize = 8192;
+pub const ARM64_40B_MAX_RAM: usize = (crate::boot::PCIE_ECAM_HIGH_BASE - RAM_BASE) as usize;
+pub const DEFAULT_SLOT_MAX_RAM_MIB: usize = 65_536;
 pub const MIN_HOST_PAGE_SIZE: usize = 4096;
 pub const MAX_HOST_PAGE_SIZE: usize = 65536;
+
+#[cfg(target_arch = "x86_64")]
+const X86_DEF_PHYS_BITS: u32 = 39;
+const X86_PCI_HOLE_START: u64 = 0xc000_0000;
+const X86_PCI_HOLE_SIZE: u64 = 0x4000_0000;
+const X86_HIGH_RAM_BASE: u64 = X86_PCI_HOLE_START + X86_PCI_HOLE_SIZE;
+
+/// Computes the maximum ARM64 guest RAM size in bytes for a given IPA width.
+/// Preserves the legacy 255.25 GiB ceiling on 40-bit IPA hosts and expands
+/// up to full IPA headroom (minus ECAM + 512 GiB MMIO64 + low 1 GiB MMIO) on 42..=48-bit hosts.
+pub fn arm64_max_ram_for_ipa_bits(ipa_bits: u32) -> usize {
+    if ipa_bits < 32 {
+        return 0;
+    }
+    if ipa_bits < 40 {
+        let ipa_limit = 1u64 << ipa_bits;
+        return usize::try_from(ipa_limit.saturating_sub(RAM_BASE)).unwrap_or(usize::MAX);
+    }
+    if ipa_bits < 42 {
+        return ARM64_40B_MAX_RAM;
+    }
+    let eff = ipa_bits.min(48);
+    let ipa_limit = 1u64 << eff;
+    let reserved = crate::boot::PCIE_MMIO64_FULL + crate::boot::PCIE_ECAM_HIGH_SIZE + RAM_BASE;
+    usize::try_from(ipa_limit.saturating_sub(reserved)).unwrap_or(usize::MAX)
+}
+
+/// Computes the maximum x86_64 guest RAM size in bytes for a given physical address width,
+/// accounting for the 1 GiB PCI/MMIO hole at 3 GiB..4 GiB.
+pub fn x86_max_ram_for_phys_bits(phys_bits: u32) -> usize {
+    if phys_bits < 32 {
+        return 0;
+    }
+    let bits = phys_bits.min(52);
+    let max_gpa = 1u64.checked_shl(bits).unwrap_or(u64::MAX);
+    let max_bytes = if max_gpa <= X86_PCI_HOLE_START {
+        max_gpa
+    } else if max_gpa <= X86_HIGH_RAM_BASE {
+        X86_PCI_HOLE_START
+    } else {
+        max_gpa - X86_PCI_HOLE_SIZE
+    };
+    usize::try_from(max_bytes).unwrap_or(usize::MAX)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn probe_x86_phys_bits() -> u32 {
+    let max_ext = unsafe { std::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+    if max_ext >= 0x8000_0008 {
+        let bits = unsafe { std::arch::x86_64::__cpuid(0x8000_0008) }.eax & 0xff;
+        if (36..=52).contains(&bits) {
+            return bits;
+        }
+    }
+    X86_DEF_PHYS_BITS
+}
+
+/// Probes total physical RAM on the host OS in bytes.
+pub fn probe_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mem: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut mem as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && mem > 0 {
+            Some(mem)
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let psize = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages > 0 && psize > 0 {
+            (pages as u64).checked_mul(psize as u64)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Returns the architecture- and hardware-probed maximum guest RAM size in bytes.
+pub fn probe_max_ram_bytes() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86_max_ram_for_phys_bits(probe_x86_phys_bits())
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        arm64_max_ram_for_ipa_bits(crate::hvf::max_ipa_bits())
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        arm64_max_ram_for_ipa_bits(crate::kvm::max_ipa_bits())
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        ARM64_40B_MAX_RAM
+    }
+}
+
+/// Computes the default zero-RSS `PROT_NONE` VA reservation ceiling for `--slot-wait`.
+pub fn default_slot_max_ram_mib_for(
+    host_ram_bytes: Option<u64>,
+    arch_max_ram_bytes: usize,
+) -> usize {
+    let min_mib = MIN_RAM_SIZE >> 20;
+    let arch_max_mib = (arch_max_ram_bytes >> 20).max(min_mib);
+    let host_mib = host_ram_bytes
+        .map(|b| usize::try_from(b >> 20).unwrap_or(usize::MAX))
+        .unwrap_or(0);
+    DEFAULT_SLOT_MAX_RAM_MIB
+        .max(host_mib)
+        .clamp(min_mib, arch_max_mib)
+}
+
+pub fn default_slot_max_ram_mib() -> usize {
+    default_slot_max_ram_mib_for(probe_host_ram_bytes(), probe_max_ram_bytes())
+}
 
 const SPARSE_IO_BUF_BYTES: usize = 256 * 1024;
 const MAX_WRITE_BATCH: usize = 2 * 1024 * 1024;
@@ -2253,7 +2389,7 @@ mod tests {
         assert!(mem.validate_range(RAM_BASE + page as u64 - 96, 100).is_err());
         assert!(mem.validate_range(u64::MAX, 16).is_err());
         assert!(GuestMemory::allocate(RAM_BASE + 1, page).is_err());
-        assert!(RAM_BASE + MAX_RAM_SIZE as u64 <= crate::boot::PCIE_ECAM_HIGH_BASE);
+        assert!(RAM_BASE + ARM64_40B_MAX_RAM as u64 <= crate::boot::PCIE_ECAM_HIGH_BASE);
     }
 
     #[test]
@@ -2819,5 +2955,65 @@ mod tests {
         assert_eq!(std::fs::read(&fb_dst).unwrap(), std2_want);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arch_split_max_ram_and_dynamic_slot_va_defaults() {
+        // ARM64 IPA RAM limits: 36-bit -> 63 GiB, 40-bit -> 255.25 GiB, 42/44/48-bit expand cleanly.
+        assert_eq!(arm64_max_ram_for_ipa_bits(31), 0);
+        assert_eq!(arm64_max_ram_for_ipa_bits(36), 63usize << 30);
+        assert_eq!(arm64_max_ram_for_ipa_bits(40), ARM64_40B_MAX_RAM);
+        assert_eq!(
+            arm64_max_ram_for_ipa_bits(42),
+            (4096usize << 30) - (512usize << 30) - (256usize << 20) - (1usize << 30)
+        );
+        assert_eq!(
+            arm64_max_ram_for_ipa_bits(44),
+            (16384usize << 30) - (512usize << 30) - (256usize << 20) - (1usize << 30)
+        );
+        assert_eq!(
+            arm64_max_ram_for_ipa_bits(48),
+            (262144usize << 30) - (512usize << 30) - (256usize << 20) - (1usize << 30)
+        );
+
+        // x86_64 phys_bits RAM limits account for the 1 GiB PCI hole (3..4 GiB), independent of ARM64 ECAM!
+        assert_eq!(x86_max_ram_for_phys_bits(31), 0);
+        assert_eq!(x86_max_ram_for_phys_bits(32), 3usize << 30);
+        assert_eq!(x86_max_ram_for_phys_bits(36), 63usize << 30);
+        assert_eq!(x86_max_ram_for_phys_bits(39), 511usize << 30);
+        assert_eq!(x86_max_ram_for_phys_bits(46), 65535usize << 30);
+        assert_eq!(x86_max_ram_for_phys_bits(48), 262143usize << 30);
+        assert!(x86_max_ram_for_phys_bits(39) > ARM64_40B_MAX_RAM);
+
+        // Zero-RSS slot VA hole reservation scales with host RAM and clamps to arch max.
+        assert_eq!(
+            default_slot_max_ram_mib_for(Some(16u64 << 30), ARM64_40B_MAX_RAM),
+            65_536
+        );
+        assert_eq!(
+            default_slot_max_ram_mib_for(Some(48u64 << 30), ARM64_40B_MAX_RAM),
+            65_536
+        );
+        assert_eq!(
+            default_slot_max_ram_mib_for(Some(128u64 << 30), ARM64_40B_MAX_RAM),
+            131_072
+        );
+        assert_eq!(
+            default_slot_max_ram_mib_for(Some(512u64 << 30), ARM64_40B_MAX_RAM),
+            ARM64_40B_MAX_RAM >> 20
+        );
+        assert_eq!(
+            default_slot_max_ram_mib_for(Some(512u64 << 30), x86_max_ram_for_phys_bits(46)),
+            524_288
+        );
+        assert_eq!(
+            default_slot_max_ram_mib_for(Some(4u64 << 30), arm64_max_ram_for_ipa_bits(36)),
+            64_512
+        );
+        assert_eq!(
+            default_slot_max_ram_mib_for(None, ARM64_40B_MAX_RAM),
+            DEFAULT_SLOT_MAX_RAM_MIB
+        );
+        assert!(probe_host_ram_bytes().is_some());
     }
 }

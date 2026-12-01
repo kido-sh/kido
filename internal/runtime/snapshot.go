@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,9 +34,24 @@ const (
 	snapshotControlTimeout = 15 * time.Second
 	snapshotSaveTimeout    = 120 * time.Second
 	forkReadyTimeout       = 30 * time.Second
-	MaxForkCount           = 256
-	maxForkWorkers         = 16
+	// MaxSafeForkCount is the anti-OOM ceiling for ForkMany (matching internal/mcp).
+	// OSS default imposes no artificial 256-fork cap; control planes may set ForkManyOptions.MaxForkCount.
+	MaxSafeForkCount = 65536
 )
+
+func defaultForkWorkers(ncpu int) int {
+	return max(8, ncpu)
+}
+
+func maxForkWorkersForCPUs(ncpu int) int {
+	if ncpu <= 0 {
+		return 64
+	}
+	if ncpu > math.MaxInt/4 {
+		return math.MaxInt
+	}
+	return max(64, ncpu*4)
+}
 
 // ErrNoSnapshot is returned when a snapshot name does not exist.
 var ErrNoSnapshot = errors.New("no such snapshot")
@@ -48,39 +65,40 @@ type SnapshotDisk struct {
 
 // Snapshot is snapshots/<name>/snapshot.json: metadata for a saved VM memory snapshot.
 type Snapshot struct {
-	Name           string            `json:"name"`
-	SourceID       string            `json:"sourceID"`
-	SourceName     string            `json:"sourceName"`
-	Image          string            `json:"image"`
-	OS             string            `json:"os,omitempty"`
-	Arch           string            `json:"arch,omitempty"`
-	RootUUID       string            `json:"rootUUID"`
-	Backend        string            `json:"backend"`
-	DiskFormat     string            `json:"diskFormat"` // "cow" or "raw"
-	DiskLayers     []string          `json:"diskLayers,omitempty"`
-	CPUs           int               `json:"cpus"`
-	MemoryMB       int               `json:"memoryMB"`
-	GPU            bool              `json:"gpu,omitempty"`
-	GPUMemoryMB    int               `json:"gpuMemoryMB,omitempty"`
-	GPUWorker      string            `json:"gpuWorker,omitempty"`
-	GPUMode        string            `json:"gpuMode,omitempty"`
-	GPUMinMetal    string            `json:"gpuMinMetal,omitempty"`
-	GPUMaxMetal    string            `json:"gpuMaxMetal,omitempty"`
-	GPUMinFamily   string            `json:"gpuMinFamily,omitempty"`
-	GPUMaxFamily   string            `json:"gpuMaxFamily,omitempty"`
-	Display        bool              `json:"display,omitempty"`
-	DisplaySize    string            `json:"displaySize,omitempty"`
-	DisplayTitle   string            `json:"displayTitle,omitempty"`
-	DisplayCapture string            `json:"displayCapture,omitempty"`
-	Network        string            `json:"network,omitempty"`
-	GuestIP        string            `json:"guestIP,omitempty"`
-	GuestGW        string            `json:"guestGW,omitempty"`
-	GuestMask      string            `json:"guestMask,omitempty"`
-	GuestMAC       string            `json:"guestMAC,omitempty"`
-	ExtraDisks     []SnapshotDisk    `json:"extraDisks,omitempty"`
-	Labels         map[string]string `json:"labels,omitempty"`
-	Created        time.Time         `json:"created"`
-	SizeBytes      int64             `json:"sizeBytes"`
+	Name              string            `json:"name"`
+	SourceID          string            `json:"sourceID"`
+	SourceName        string            `json:"sourceName"`
+	Image             string            `json:"image"`
+	OS                string            `json:"os,omitempty"`
+	Arch              string            `json:"arch,omitempty"`
+	RootUUID          string            `json:"rootUUID"`
+	Backend           string            `json:"backend"`
+	DiskFormat        string            `json:"diskFormat"` // "cow" or "raw"
+	DiskLayers        []string          `json:"diskLayers,omitempty"`
+	CPUs              int               `json:"cpus"`
+	MemoryMB          int               `json:"memoryMB"`
+	GPU               bool              `json:"gpu,omitempty"`
+	GPUMemoryMB       int               `json:"gpuMemoryMB,omitempty"`
+	GPUWorker         string            `json:"gpuWorker,omitempty"`
+	GPUMode           string            `json:"gpuMode,omitempty"`
+	GPUMinMetal       string            `json:"gpuMinMetal,omitempty"`
+	GPUMaxMetal       string            `json:"gpuMaxMetal,omitempty"`
+	GPUMinFamily      string            `json:"gpuMinFamily,omitempty"`
+	GPUMaxFamily      string            `json:"gpuMaxFamily,omitempty"`
+	GPUDrainTimeoutMs *int64            `json:"gpuDrainTimeoutMs,omitempty"`
+	Display           bool              `json:"display,omitempty"`
+	DisplaySize       string            `json:"displaySize,omitempty"`
+	DisplayTitle      string            `json:"displayTitle,omitempty"`
+	DisplayCapture    string            `json:"displayCapture,omitempty"`
+	Network           string            `json:"network,omitempty"`
+	GuestIP           string            `json:"guestIP,omitempty"`
+	GuestGW           string            `json:"guestGW,omitempty"`
+	GuestMask         string            `json:"guestMask,omitempty"`
+	GuestMAC          string            `json:"guestMAC,omitempty"`
+	ExtraDisks        []SnapshotDisk    `json:"extraDisks,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+	Created           time.Time         `json:"created"`
+	SizeBytes         int64             `json:"sizeBytes"`
 }
 
 // SnapshotOptions controls CreateSnapshot.
@@ -97,7 +115,7 @@ type ForkOptions struct {
 	NoDaemon         bool   // --no-daemon: Mode A cold-process kido-vmm --restore
 	DiskMode         string // auto, ephemeral, or persistent
 	DiskRAMBudget    string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota        string // hard write quota for ephemeral MemCowDisk (default 2G)
+	DiskQuota        string // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
 	Hugepages        bool   // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
 	Isolation        string // standard or strict
 	Headless         bool   // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
@@ -109,7 +127,9 @@ type ForkOptions struct {
 // ForkManyOptions controls ForkMany.
 type ForkManyOptions struct {
 	ForkOptions
-	NamePrefix string
+	NamePrefix   string
+	MaxForkCount int // optional control-plane quota (0 = unlimited up to MaxSafeForkCount)
+	Workers      int // optional worker concurrency override (0 = auto-scaled from runtime.NumCPU())
 }
 
 // RollbackOptions controls Rollback.
@@ -698,38 +718,39 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	}
 
 	snap := &Snapshot{
-		Name:           snapName,
-		SourceID:       info.ID,
-		SourceName:     info.Name,
-		Image:          info.Image,
-		OS:             info.OS,
-		Arch:           info.Arch,
-		RootUUID:       info.RootUUID,
-		Backend:        info.Backend,
-		DiskFormat:     diskFormat,
-		DiskLayers:     snapDiskLayers,
-		CPUs:           info.CPUs,
-		MemoryMB:       info.MemoryMB,
-		GPU:            info.GPU || hasKVMGPUCheckpoint,
-		GPUMemoryMB:    info.GPUMemoryMB,
-		GPUWorker:      info.GPUWorker,
-		GPUMode:        info.GPUMode,
-		GPUMinMetal:    info.GPUMinMetal,
-		GPUMaxMetal:    info.GPUMaxMetal,
-		GPUMinFamily:   info.GPUMinFamily,
-		GPUMaxFamily:   info.GPUMaxFamily,
-		Display:        info.Display,
-		DisplaySize:    info.DisplaySize,
-		DisplayTitle:   info.DisplayTitle,
-		DisplayCapture: info.DisplayCapture,
-		Network:        info.Network,
-		GuestIP:        guestIP,
-		GuestGW:        guestGW,
-		GuestMask:      guestMask,
-		GuestMAC:       guestMAC,
-		ExtraDisks:     snapExtras,
-		Labels:         labels,
-		Created:        time.Now().UTC(),
+		Name:              snapName,
+		SourceID:          info.ID,
+		SourceName:        info.Name,
+		Image:             info.Image,
+		OS:                info.OS,
+		Arch:              info.Arch,
+		RootUUID:          info.RootUUID,
+		Backend:           info.Backend,
+		DiskFormat:        diskFormat,
+		DiskLayers:        snapDiskLayers,
+		CPUs:              info.CPUs,
+		MemoryMB:          info.MemoryMB,
+		GPU:               info.GPU || hasKVMGPUCheckpoint,
+		GPUMemoryMB:       info.GPUMemoryMB,
+		GPUWorker:         info.GPUWorker,
+		GPUMode:           info.GPUMode,
+		GPUMinMetal:       info.GPUMinMetal,
+		GPUMaxMetal:       info.GPUMaxMetal,
+		GPUMinFamily:      info.GPUMinFamily,
+		GPUMaxFamily:      info.GPUMaxFamily,
+		GPUDrainTimeoutMs: cloneInt64Ptr(info.GPUDrainTimeoutMs),
+		Display:           info.Display,
+		DisplaySize:       info.DisplaySize,
+		DisplayTitle:      info.DisplayTitle,
+		DisplayCapture:    info.DisplayCapture,
+		Network:           info.Network,
+		GuestIP:           guestIP,
+		GuestGW:           guestGW,
+		GuestMask:         guestMask,
+		GuestMAC:          guestMAC,
+		ExtraDisks:        snapExtras,
+		Labels:            labels,
+		Created:           time.Now().UTC(),
 	}
 	snap.SizeBytes = dirAllocatedBytes(tmpDir)
 	if err := writeJSON(filepath.Join(tmpDir, "snapshot.json"), snap); err != nil {
@@ -1042,8 +1063,15 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if sourceRef == "" {
 		return nil, errors.New("fork source must not be empty")
 	}
-	if count < 1 || count > MaxForkCount {
-		return nil, fmt.Errorf("--count %d: must be between 1 and %d", count, MaxForkCount)
+	if opts.MaxForkCount < 0 {
+		return nil, fmt.Errorf("max fork count %d: must be >= 0", opts.MaxForkCount)
+	}
+	limit := MaxSafeForkCount
+	if opts.MaxForkCount > 0 && opts.MaxForkCount < limit {
+		limit = opts.MaxForkCount
+	}
+	if count < 1 || count > limit {
+		return nil, fmt.Errorf("--count %d: must be between 1 and %d", count, limit)
 	}
 	if opts.Name != "" && opts.NamePrefix != "" {
 		return nil, errors.New("--name cannot be combined with --name-prefix")
@@ -1114,19 +1142,19 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 		return nil, err
 	}
 
-	workers := min(count, max(4, stdruntime.NumCPU()))
-	if workers > maxForkWorkers {
-		workers = maxForkWorkers
+	ncpu := stdruntime.NumCPU()
+	maxW := maxForkWorkersForCPUs(ncpu)
+	workers := defaultForkWorkers(ncpu)
+	if opts.Workers > 0 {
+		workers = min(opts.Workers, maxW)
+	}
+	if workers > count {
+		workers = count
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	jobs := make(chan int, count)
-	for i := range count {
-		jobs <- i
-	}
-	close(jobs)
-
+	var nextIdx atomic.Int64
 	results := make([]*engine.Container, count)
 	errs := make([]error, count)
 	var triggerOnce sync.Once
@@ -1137,10 +1165,14 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobs {
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= count {
+					return
+				}
 				if workerCtx.Err() != nil {
 					errs[idx] = workerCtx.Err()
-					continue
+					return
 				}
 				perOpts := opts.ForkOptions
 				if opts.NamePrefix != "" {
@@ -1501,6 +1533,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		info.GPUMaxMetal = snap.GPUMaxMetal
 		info.GPUMinFamily = snap.GPUMinFamily
 		info.GPUMaxFamily = snap.GPUMaxFamily
+		info.GPUDrainTimeoutMs = cloneInt64Ptr(snap.GPUDrainTimeoutMs)
 		if snap.Display {
 			info.Display = opts.Display && !opts.Headless
 			info.DisplaySize = snap.DisplaySize
@@ -1866,6 +1899,9 @@ func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, sna
 		}
 		if snap.GPUMaxFamily != "" {
 			args = append(args, "--gpu-max-family", snap.GPUMaxFamily)
+		}
+		if snap.GPUDrainTimeoutMs != nil {
+			args = append(args, "--gpu-drain-timeout", strconv.FormatInt(*snap.GPUDrainTimeoutMs, 10))
 		}
 		if snap.Display || opts.Headless || opts.Display {
 			if opts.Display && !opts.Headless {

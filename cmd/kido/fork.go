@@ -28,7 +28,7 @@ func ctrFork(ctx context.Context, args []string) int {
 	fs := ctrFlags("fork", "[OPTIONS] SNAPSHOT|CONTAINER")
 	name := fs.String("name", "", "name for the new forked container")
 	namePrefix := fs.String("name-prefix", "", "name prefix when using --count N (creates PREFIX-1..PREFIX-N)")
-	count := fs.Int("count", 1, "number of isolated containers to fork concurrently (1..256)")
+	count := fs.Int("count", 1, fmt.Sprintf("number of isolated containers to fork concurrently (1..%d)", runtime.MaxSafeForkCount))
 	jsonOut := fs.Bool("json", false, "output forked container metadata as a JSON array")
 	var ports ctrList
 	fs.Var(&ports, "p", "publish a port: [IP:]HOST:GUEST[/tcp|udp] (host IP defaults to 127.0.0.1)")
@@ -38,7 +38,7 @@ func ctrFork(ctx context.Context, args []string) int {
 	noDaemon := fs.Bool("no-daemon", false, "bypass the kido-d slot pool and launch kido-vmm directly")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
-	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 2G)")
+	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 0 = unlimited)")
 	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages for forked VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	headless := fs.Bool("headless", false, "rebind forked GPU display surfaces to headless Black-Hole offscreen mode")
@@ -52,8 +52,8 @@ func ctrFork(ctx context.Context, args []string) int {
 		fs.Usage()
 		return 125
 	}
-	if *count < 1 || *count > runtime.MaxForkCount {
-		return ctrFail(fmt.Errorf("--count %d: must be between 1 and %d", *count, runtime.MaxForkCount))
+	if *count < 1 || *count > runtime.MaxSafeForkCount {
+		return ctrFail(fmt.Errorf("--count %d: must be between 1 and %d", *count, runtime.MaxSafeForkCount))
 	}
 	if *name != "" && *namePrefix != "" {
 		return ctrFail(errors.New("--name cannot be combined with --name-prefix"))

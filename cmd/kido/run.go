@@ -92,6 +92,30 @@ func ctrMemoryFlag(flag, s string) (int, error) {
 	return n * mult, nil
 }
 
+// ctrGPUDrainTimeout parses --gpu-drain-timeout as integer milliseconds (0 = unlimited)
+// or a Go duration string such as "30s" or "500ms".
+func ctrGPUDrainTimeout(s string) (*int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ms < 0 {
+			return nil, fmt.Errorf("invalid --gpu-drain-timeout %q (must be >= 0 ms, 0 = unlimited)", s)
+		}
+		return &ms, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return nil, fmt.Errorf("invalid --gpu-drain-timeout %q (milliseconds, Go duration like 30s, or 0 for unlimited)", s)
+	}
+	if d > 0 && d < time.Millisecond {
+		return nil, fmt.Errorf("invalid --gpu-drain-timeout %q (use >= 1ms or 0 for unlimited)", s)
+	}
+	ms := d.Milliseconds()
+	return &ms, nil
+}
+
 func ctrRun(ctx context.Context, args []string) int { return ctrRunOrCreate(ctx, "run", args) }
 
 // ctrRunOrCreate is kido run, or with cmdName "create" kido create, which makes the container without
@@ -132,6 +156,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuMaxMetal := fs.String("gpu-max-metal", "", "maximum Metal API level cap: 2, 3, or 4 (requires --gpu)")
 	gpuMinFamily := fs.String("gpu-min-family", "", "minimum GPU family: apple1..apple10, common1..common3, mac2 (requires --gpu)")
 	gpuMaxFamily := fs.String("gpu-max-family", "", "maximum GPU family cap: apple1..apple10, common1..common3, mac2 (requires --gpu)")
+	gpuDrainTimeout := fs.String("gpu-drain-timeout", "", "GPU hot-unplug drain timeout in ms or duration (default 30000, 0 = unlimited, requires --gpu)")
 	display := fs.Bool("display", false, "open a live native macOS Metal display window (requires --gpu)")
 	displaySize := fs.String("display-size", "", "initial display window size as WxH, e.g. 1280x720 (requires --display)")
 	displayTitle := fs.String("display-title", "", "display window title (requires --display)")
@@ -140,11 +165,11 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	restart := fs.String("restart", "no", "restart the main process when it exits: no, on-failure[:max-retries], always or unless-stopped (needs -d)")
 	diskMode := fs.String("disk-mode", runtime.DiskModeAuto, "root disk CoW mode: auto, ephemeral, or persistent")
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
-	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 2G)")
+	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 0 = unlimited)")
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -177,6 +202,10 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	if err != nil {
 		return ctrFail(err)
 	}
+	gpuDrainMs, err := ctrGPUDrainTimeout(*gpuDrainTimeout)
+	if err != nil {
+		return ctrFail(err)
+	}
 	workerPath := *gpuWorker
 	if workerPath != "" {
 		workerPath, err = filepath.Abs(workerPath)
@@ -206,6 +235,9 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 		}
 		if *gpuMaxFamily != "" {
 			return ctrFail(errors.New("--gpu-max-family requires --gpu"))
+		}
+		if gpuDrainMs != nil {
+			return ctrFail(errors.New("--gpu-drain-timeout requires --gpu"))
 		}
 		if *display {
 			return ctrFail(errors.New("--display requires --gpu"))
@@ -243,7 +275,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
 		GPUWorker: workerPath, GPUTrace: tracePath, GPUMode: *gpuMode, GPUMinMetal: *gpuMinMetal, GPUMaxMetal: *gpuMaxMetal,
-		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, Display: *display, DisplaySize: normDisplaySize,
+		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, GPUDrainTimeoutMs: gpuDrainMs, Display: *display, DisplaySize: normDisplaySize,
 		DisplayTitle: *displayTitle, DisplayCapture: capturePath, Network: *network, CopyMounts: mounts.copyDirs,
 		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota,
 		Hugepages: *hugepages, Isolation: *isolation}

@@ -251,16 +251,18 @@ func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
 		t.Errorf("kvmRestoreArgs(hasGPU=false) should omit --gpu: %v", pArgs)
 	}
 
+	drainMs := int64(0)
 	gpuInfo := &Info{
-		ID:          "a1b2c3d4e5f6",
-		CPUs:        4,
-		MemoryMB:    1024,
-		GPU:         true,
-		GPUMemoryMB: 256,
-		GPUWorker:   "/opt/kido/kido-vk-worker",
-		GPUMode:     "graphics",
-		DiskMode:    DiskModePersistent,
-		Isolation:   IsolationStandard,
+		ID:                "a1b2c3d4e5f6",
+		CPUs:              4,
+		MemoryMB:          1024,
+		GPU:               true,
+		GPUMemoryMB:       256,
+		GPUWorker:         "/opt/kido/kido-vk-worker",
+		GPUMode:           "graphics",
+		GPUDrainTimeoutMs: &drainMs,
+		DiskMode:          DiskModePersistent,
+		Isolation:         IsolationStandard,
 	}
 	gArgs := kvmRestoreArgs(gpuInfo, "/var/lib/kido/snapshots/gpu-live", "02:dc:72:a1:b2:c3", 41236, nil, nil, true, true, 3)
 	for _, want := range []string{
@@ -269,6 +271,7 @@ func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
 		"--gpu-memory", "256",
 		"--gpu-worker", "/opt/kido/kido-vk-worker",
 		"--gpu-mode", "graphics",
+		"--gpu-drain-timeout", "0",
 	} {
 		if !slices.Contains(gArgs, want) {
 			t.Errorf("kvmRestoreArgs(hasGPU=true) missing %q in %v", want, gArgs)

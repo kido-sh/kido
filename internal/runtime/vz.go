@@ -376,6 +376,9 @@ func (r *Runtime) vzBoot(ctx context.Context, info *Info) error {
 		if info.GPUMaxFamily != "" {
 			args = append(args, "--gpu-max-family", info.GPUMaxFamily)
 		}
+		if info.GPUDrainTimeoutMs != nil {
+			args = append(args, "--gpu-drain-timeout", strconv.FormatInt(*info.GPUDrainTimeoutMs, 10))
+		}
 		if info.Display {
 			args = append(args, "--display")
 			if info.DisplaySize != "" {

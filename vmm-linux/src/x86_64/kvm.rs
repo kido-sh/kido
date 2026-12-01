@@ -40,7 +40,7 @@ use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
 use crate::virtio::net::{NetChannel, VirtioNet};
 use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::rng::VirtioRng;
-use crate::x86_64::acpi::ACPI_RESET_VALUE;
+use crate::x86_64::acpi::{ACPI_RESET_VALUE, X86_MAX_VCPUS};
 use crate::x86_64::boot::{
     load_x86_boot_state, pci_cf8_ecam_offset, pci_intx_gsi, X86LoadedKernel, X86_ACPI_RESET_PORT,
     X86_ACPI_SLEEP_PORT, X86_ACPI_STAT_PORT, X86_BOOT_STACK, X86_COM1_IRQ, X86_CR0_LONG,
@@ -60,6 +60,8 @@ use crate::{
 
 const KVM_API_VERSION: i32 = 12;
 const KVM_SET_SIGNAL_MASK: libc::c_ulong = 0x4004_ae8b;
+const KVM_CAP_NR_VCPUS: libc::c_ulong = 9;
+const KVM_CAP_MAX_VCPUS: libc::c_ulong = 66;
 const KVM_CAP_PRE_FAULT_MEM: libc::c_ulong = 236;
 const KVM_CHECK_EXTENSION: libc::Ioctl = 0x0000_ae03u32 as libc::Ioctl;
 const KVM_PRE_FAULT_MEM: libc::Ioctl = 0xc040_aed5u32 as libc::Ioctl;
@@ -412,8 +414,8 @@ fn configure_vcpu_cpuid(base: &CpuId, cpu_idx: usize, num_cpus: usize) -> CpuId 
             0x0000_0001 => {
                 entry.ebx = (entry.ebx & 0x0000_00ff)
                     | (8u32 << 8)
-                    | ((num_cpus as u32) << 16)
-                    | ((cpu_idx as u32) << 24);
+                    | (((num_cpus.min(255) as u32) & 0xff) << 16)
+                    | (((cpu_idx as u32) & 0xff) << 24);
                 entry.ecx = (entry.ecx | (1u32 << 31)) & !(1u32 << 5);
                 if num_cpus > 1 {
                     entry.edx |= 1u32 << 28;
@@ -732,6 +734,30 @@ fn restore_vcpu_state(
     Ok(())
 }
 
+fn kvm_max_vcpus(kvm: &Kvm) -> usize {
+    let max = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_MAX_VCPUS) };
+    let probed = if max > 0 {
+        max as usize
+    } else {
+        let nr = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_NR_VCPUS) };
+        if nr > 0 {
+            nr as usize
+        } else {
+            X86_MAX_VCPUS
+        }
+    };
+    probed.clamp(1, X86_MAX_VCPUS)
+}
+
+/// Probes the maximum vCPU count supported by host x86_64 KVM (`KVM_CAP_MAX_VCPUS`,
+/// falling back to `KVM_CAP_NR_VCPUS`), clamped by 8-bit xAPIC (`X86_MAX_VCPUS = 254`).
+pub fn max_vcpus() -> usize {
+    match Kvm::new() {
+        Ok(kvm) => kvm_max_vcpus(&kvm),
+        Err(_) => X86_MAX_VCPUS,
+    }
+}
+
 struct X86KvmVm {
     _kvm: Kvm,
     vm: Arc<VmFd>,
@@ -744,13 +770,16 @@ struct X86KvmVm {
 
 impl X86KvmVm {
     fn create_empty(num_cpus: usize) -> Result<Self, String> {
-        if num_cpus == 0 || num_cpus > 32 {
-            return Err(format!("invalid vCPU count {num_cpus}"));
-        }
         let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
         let ver = kvm.get_api_version();
         if ver != KVM_API_VERSION {
             return Err(format!("/dev/kvm API version {ver}, want {KVM_API_VERSION}"));
+        }
+        let hw_max = kvm_max_vcpus(&kvm);
+        if num_cpus == 0 || num_cpus > hw_max {
+            return Err(format!(
+                "invalid vCPU count {num_cpus} (host x86_64 KVM supports 1..={hw_max})"
+            ));
         }
         let vm = Arc::new(
             kvm.create_vm()

@@ -185,8 +185,10 @@ func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*Warm
 	args := []string{
 		"--slot-wait", "3",
 		"--cpus", strconv.Itoa(cpus),
-		"--max-ram-mib", strconv.Itoa(cfg.MaxRAMMiB),
 		"--isolation", cfg.Isolation,
+	}
+	if cfg.MaxRAMMiB > 0 {
+		args = append(args, "--max-ram-mib", strconv.Itoa(cfg.MaxRAMMiB))
 	}
 	cmd := exec.Command(vmm, args...)
 	cmd.ExtraFiles = []*os.File{childFile}
@@ -239,4 +241,51 @@ func spawnEmptyKVMSlot(ctx context.Context, cfg SlotPoolConfig, cpus int) (*Warm
 		CtrlFD:    parentFD,
 		CreatedAt: time.Now().UTC(),
 	}, nil
+}
+
+func hostTotalRAMBytes() uint64 {
+	v, err := unix.SysctlUint64("hw.memsize")
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func probeNofileLimit() uint64 {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+		return 0
+	}
+	return rl.Cur
+}
+
+// RaiseSlotDaemonNofile raises RLIMIT_NOFILE soft limit so kido-d can cache more
+// snapshot directory FDs without hitting macOS's 256 default or EINVAL on RLIM_INFINITY.
+func RaiseSlotDaemonNofile() {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+		return
+	}
+	target := uint64(65536)
+	if maxProc, err := unix.SysctlUint32("kern.maxfilesperproc"); err == nil && maxProc > 0 {
+		target = min(target, uint64(maxProc))
+	} else {
+		target = 10240
+	}
+	if rl.Max != unix.RLIM_INFINITY && target > rl.Max {
+		target = rl.Max
+	}
+	if target <= rl.Cur {
+		return
+	}
+	for _, cand := range []uint64{target, 10240} {
+		if cand <= rl.Cur {
+			continue
+		}
+		next := rl
+		next.Cur = cand
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &next); err == nil {
+			return
+		}
+	}
 }

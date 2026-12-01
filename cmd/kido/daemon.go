@@ -32,7 +32,8 @@ func ctrDaemonStart(ctx context.Context, args []string) int {
 	sock := fs.String("socket", "", "unix socket path (default <home>/kido-d.sock)")
 	poolSize := fs.Int("pool-size", runtime.DefaultSlotPoolSize, "pre-warmed empty slots kept per vCPU shape")
 	shapesRaw := fs.String("shapes", "2,4", "comma-separated vCPU shapes to pre-warm")
-	maxRAM := fs.Int("max-ram-mib", runtime.DefaultSlotMaxRAMMiB, "reserved VA hole ceiling per empty slot in MiB")
+	maxRAM := fs.Int("max-ram-mib", 0, "reserved VA hole ceiling per empty slot in MiB (0 = auto)")
+	maxCached := fs.Int("max-cached-snapshots", 0, "maximum cached snapshot directory FDs (0 = auto-scaled from RLIMIT_NOFILE)")
 	idleRaw := fs.String("idle-timeout", "0", "auto-exit after idle duration (0 disables auto-exit)")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
 	vmm := fs.String("vmm", "", "path to kido-vmm binary (default auto-detected)")
@@ -54,19 +55,24 @@ func ctrDaemonStart(ctx context.Context, args []string) int {
 			return ctrFail(fmt.Errorf("invalid --idle-timeout %q", *idleRaw))
 		}
 	}
+	if *maxCached < 0 {
+		return ctrFail(fmt.Errorf("invalid --max-cached-snapshots %d (must be >= 0)", *maxCached))
+	}
+	runtime.RaiseSlotDaemonNofile()
 	h := *home
 	if h == "" {
 		h = runtime.DefaultHome()
 	}
 	d, err := runtime.NewSlotPoolDaemon(runtime.SlotPoolConfig{
-		Home:        h,
-		SocketPath:  *sock,
-		VMMPath:     *vmm,
-		PoolSize:    *poolSize,
-		Shapes:      shapes,
-		MaxRAMMiB:   *maxRAM,
-		IdleTimeout: idle,
-		Isolation:   *isolation,
+		Home:               h,
+		SocketPath:         *sock,
+		VMMPath:            *vmm,
+		PoolSize:           *poolSize,
+		Shapes:             shapes,
+		MaxRAMMiB:          *maxRAM,
+		MaxCachedSnapshots: *maxCached,
+		IdleTimeout:        idle,
+		Isolation:          *isolation,
 	})
 	if err != nil {
 		return ctrFail(err)
@@ -108,7 +114,11 @@ func ctrDaemonStatus(ctx context.Context, args []string) int {
 	fmt.Printf("Isolation:        %s\n", st.Isolation)
 	fmt.Printf("Claims Served:    %d\n", st.ClaimsServed)
 	fmt.Printf("Forks Served:     %d\n", st.ForksServed)
-	fmt.Printf("Snapshot Cache:   %d entries (hits=%d, misses=%d)\n", st.CachedSnapshots, st.CacheHits, st.CacheMisses)
+	if st.MaxCachedSnapshots > 0 {
+		fmt.Printf("Snapshot Cache:   %d/%d entries (hits=%d, misses=%d)\n", st.CachedSnapshots, st.MaxCachedSnapshots, st.CacheHits, st.CacheMisses)
+	} else {
+		fmt.Printf("Snapshot Cache:   %d entries (hits=%d, misses=%d)\n", st.CachedSnapshots, st.CacheHits, st.CacheMisses)
+	}
 	var keys []int
 	for k := range st.WarmSlots {
 		keys = append(keys, k)

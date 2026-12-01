@@ -14,7 +14,7 @@ const (
 	kvmGuestIP   = "10.0.2.15"
 	kvmGatewayIP = "10.0.2.2"
 	kvmDNSIP     = "10.0.2.3"
-	kvmMaxCPUs   = 32
+	kvmMaxCPUs   = 4096 // Parser sanity bound; VMM hardware probe enforces host ceiling
 	vmmHVFComm   = "kido-vmm-hvf"
 )
 

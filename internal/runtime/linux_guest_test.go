@@ -219,8 +219,14 @@ func TestForkManyAndRollbackValidation(t *testing.T) {
 	if _, err := rt.ForkMany(context.Background(), "snap1", 0, ForkManyOptions{}); err == nil {
 		t.Fatal("expected error for count=0")
 	}
-	if _, err := rt.ForkMany(context.Background(), "snap1", MaxForkCount+1, ForkManyOptions{}); err == nil {
-		t.Fatal("expected error for count > MaxForkCount")
+	if _, err := rt.ForkMany(context.Background(), "snap1", MaxSafeForkCount+1, ForkManyOptions{}); err == nil {
+		t.Fatal("expected error for count > MaxSafeForkCount")
+	}
+	if _, err := rt.ForkMany(context.Background(), "snap1", 11, ForkManyOptions{MaxForkCount: 10}); err == nil {
+		t.Fatal("expected error for count > explicit MaxForkCount quota")
+	}
+	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{MaxForkCount: -1}); err == nil {
+		t.Fatal("expected error for negative MaxForkCount quota")
 	}
 	if _, err := rt.ForkMany(context.Background(), "snap1", 2, ForkManyOptions{
 		ForkOptions: ForkOptions{Name: "fixed"},
@@ -954,5 +960,54 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 	}
 	if gotImg.OS != GuestOSLinux || gotImg.Arch != GuestArchAMD64 {
 		t.Fatalf("loaded amd64 image = %+v, want OS=linux Arch=amd64", gotImg)
+	}
+}
+
+func TestForkManyUncappedCountAndDynamicWorkers(t *testing.T) {
+	if MaxSafeForkCount != 65536 {
+		t.Fatalf("MaxSafeForkCount = %d, want 65536", MaxSafeForkCount)
+	}
+	if got := defaultForkWorkers(1); got != 8 {
+		t.Errorf("defaultForkWorkers(1) = %d, want 8", got)
+	}
+	if got := defaultForkWorkers(4); got != 8 {
+		t.Errorf("defaultForkWorkers(4) = %d, want 8", got)
+	}
+	if got := defaultForkWorkers(32); got != 32 {
+		t.Errorf("defaultForkWorkers(32) = %d, want 32", got)
+	}
+	if got := maxForkWorkersForCPUs(0); got != 64 {
+		t.Errorf("maxForkWorkersForCPUs(0) = %d, want 64", got)
+	}
+	if got := maxForkWorkersForCPUs(4); got != 64 {
+		t.Errorf("maxForkWorkersForCPUs(4) = %d, want 64", got)
+	}
+	if got := maxForkWorkersForCPUs(32); got != 128 {
+		t.Errorf("maxForkWorkersForCPUs(32) = %d, want 128", got)
+	}
+	if got := maxForkWorkersForCPUs(128); got != 512 {
+		t.Errorf("maxForkWorkersForCPUs(128) = %d, want 512", got)
+	}
+	if got := maxForkWorkersForCPUs(math.MaxInt); got != math.MaxInt {
+		t.Errorf("maxForkWorkersForCPUs(MaxInt) = %d, want MaxInt", got)
+	}
+
+	rt, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// count=300 must bypass the old 256 cap and reach snapshot lookup (missing snapshot error).
+	_, err = rt.ForkMany(context.Background(), "missing-snap-300", 300, ForkManyOptions{})
+	if err == nil || strings.Contains(err.Error(), "must be between") {
+		t.Fatalf("ForkMany(count=300) err = %v, want missing-snapshot error rather than count-cap rejection", err)
+	}
+	// Explicit control-plane quota enforces tighter bound while count == quota passes validation.
+	_, err = rt.ForkMany(context.Background(), "missing-snap-q", 11, ForkManyOptions{MaxForkCount: 10})
+	if err == nil || !strings.Contains(err.Error(), "must be between 1 and 10") {
+		t.Fatalf("ForkMany(count=11, MaxForkCount=10) err = %v, want quota error", err)
+	}
+	_, err = rt.ForkMany(context.Background(), "missing-snap-q", 10, ForkManyOptions{MaxForkCount: 10})
+	if err == nil || strings.Contains(err.Error(), "must be between") {
+		t.Fatalf("ForkMany(count=10, MaxForkCount=10) err = %v, want missing-snapshot error", err)
 	}
 }

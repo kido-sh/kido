@@ -30,7 +30,7 @@ import (
 const (
 	DefaultSlotPoolSize    = 2
 	DefaultSlotIdleTimeout = 10 * time.Minute
-	DefaultSlotMaxRAMMiB   = 4096
+	DefaultSlotMaxRAMMiB   = 65536
 
 	snapshotStateMagic      = "KIDOSNP1"
 	snapshotStateVersion    = 1
@@ -43,8 +43,18 @@ const (
 	snapshotRAMBase         = 0x4000_0000
 	snapshotX86RAMBase      = 0
 	snapshotMinRAMBytes     = 64 << 20
-	snapshotMaxRAMBytes     = 64 << 30
-	snapshotMaxCPUs         = 32
+	snapshotMaxRAMBytes     = 256 << 40
+	snapshotMaxCPUs         = 4096
+
+	arm64EcamHighBase  = 0x40_1000_0000
+	arm64EcamHighSize  = 0x1000_0000
+	arm64MMIO64Full    = 0x80_0000_0000
+	arm6440BitMaxRAM   = arm64EcamHighBase - snapshotRAMBase
+	arm64AutoMaxRAMMiB = int(arm6440BitMaxRAM >> 20)
+	x86PCIHoleStart    = 0xc000_0000
+	x86PCIHoleSize     = 0x4000_0000
+	x86HighRAMBase     = x86PCIHoleStart + x86PCIHoleSize
+	x86AutoMaxRAMMiB   = int(((1 << 39) - x86PCIHoleSize) >> 20)
 
 	hotsetMagic            = "KIDOHOT1"
 	hotsetVersion          = 1
@@ -52,10 +62,93 @@ const (
 	hotsetMaxExtents       = 4096
 	hotsetMaxPrefaultBytes = 64 << 20
 
-	maxCachedSnapshots = 32
+	minCachedSnapshots = 32
+	maxSafeCachedSnaps = 16384
+	cacheFDReserve     = 128
 	maxSlotClaimRPC    = 64 << 10
 	slotPollSliceMS    = 50
 )
+
+func defaultSlotMaxRAMMiBFor(hostBytes uint64, goarch string) int {
+	archCap := arm64AutoMaxRAMMiB
+	if goarch == GuestArchAMD64 {
+		archCap = x86AutoMaxRAMMiB
+	}
+	want := DefaultSlotMaxRAMMiB
+	if hostMiB := hostBytes >> 20; hostMiB > uint64(want) {
+		if hostMiB > uint64(archCap) {
+			want = archCap
+		} else {
+			want = int(hostMiB)
+		}
+	}
+	if want > archCap {
+		want = archCap
+	}
+	return want
+}
+
+// ProbeDefaultSlotMaxRAMMiB derives a zero-RSS MAP_NORESERVE VA hole ceiling
+// from host physical RAM, clamped to the arch-safe baseline IPA/phys width.
+func ProbeDefaultSlotMaxRAMMiB() int {
+	return defaultSlotMaxRAMMiBFor(hostTotalRAMBytes(), goruntime.GOARCH)
+}
+
+func maxCachedSnapshotsForNofile(nofile uint64) int {
+	if nofile == 0 {
+		return minCachedSnapshots
+	}
+	if nofile <= cacheFDReserve {
+		return max(8, int(nofile/4))
+	}
+	avail := (nofile - cacheFDReserve) / 4
+	if avail > maxSafeCachedSnaps {
+		return maxSafeCachedSnaps
+	}
+	if avail < minCachedSnapshots {
+		return minCachedSnapshots
+	}
+	return int(avail)
+}
+
+// DefaultMaxCachedSnapshots returns the default snapshot cache capacity scaled from RLIMIT_NOFILE.
+func DefaultMaxCachedSnapshots() int {
+	return maxCachedSnapshotsForNofile(probeNofileLimit())
+}
+
+func snapshotMaxRAMForMeta(archID uint32, ipaBits uint32) uint64 {
+	if ipaBits < 32 {
+		return 0
+	}
+	switch archID {
+	case snapshotArchAArch64, snapshotArchHVFAArch64:
+		if ipaBits < 40 {
+			return (uint64(1) << ipaBits) - snapshotRAMBase
+		}
+		if ipaBits < 42 {
+			return arm6440BitMaxRAM
+		}
+		eff := min(ipaBits, uint32(48))
+		limit := uint64(1) << eff
+		reserved := uint64(arm64MMIO64Full) + uint64(arm64EcamHighSize) + uint64(snapshotRAMBase)
+		if limit <= reserved {
+			return 0
+		}
+		return min(limit-reserved, snapshotMaxRAMBytes)
+	case snapshotArchX86_64:
+		bits := min(ipaBits, uint32(52))
+		maxGPA := uint64(1) << bits
+		if maxGPA <= x86PCIHoleStart {
+			return maxGPA
+		}
+		if maxGPA <= x86HighRAMBase {
+			return x86PCIHoleStart
+		}
+		return min(maxGPA-x86PCIHoleSize, snapshotMaxRAMBytes)
+	default:
+		return 0
+	}
+}
 
 func expectedHostSnapshotArch(goos, goarch string) (uint32, error) {
 	switch goos {
@@ -183,18 +276,19 @@ type SlotClaimResponse struct {
 
 // SlotDaemonStatus summarizes live kido-d slot pool and snapshot cache state.
 type SlotDaemonStatus struct {
-	PID             int         `json:"pid"`
-	Socket          string      `json:"socket"`
-	PoolSize        int         `json:"poolSize"`
-	MaxRAMMiB       int         `json:"maxRamMiB"`
-	Isolation       string      `json:"isolation"`
-	WarmSlots       map[int]int `json:"warmSlots"`
-	CachedSnapshots int         `json:"cachedSnapshots"`
-	CacheHits       uint64      `json:"cacheHits"`
-	CacheMisses     uint64      `json:"cacheMisses"`
-	ClaimsServed    uint64      `json:"claimsServed"`
-	ForksServed     uint64      `json:"forksServed"`
-	StartedAt       time.Time   `json:"startedAt"`
+	PID                int         `json:"pid"`
+	Socket             string      `json:"socket"`
+	PoolSize           int         `json:"poolSize"`
+	MaxRAMMiB          int         `json:"maxRamMiB"`
+	MaxCachedSnapshots int         `json:"maxCachedSnapshots,omitempty"`
+	Isolation          string      `json:"isolation"`
+	WarmSlots          map[int]int `json:"warmSlots"`
+	CachedSnapshots    int         `json:"cachedSnapshots"`
+	CacheHits          uint64      `json:"cacheHits"`
+	CacheMisses        uint64      `json:"cacheMisses"`
+	ClaimsServed       uint64      `json:"claimsServed"`
+	ForksServed        uint64      `json:"forksServed"`
+	StartedAt          time.Time   `json:"startedAt"`
 }
 
 // WarmSlot represents a single pre-warmed, empty, one-shot KVM VM process waiting on CtrlFD.
@@ -259,16 +353,17 @@ type ForkRPCHandler func(ctx context.Context, req *ForkRPCRequest) (*ForkRPCResu
 
 // SlotPoolConfig configures SlotPoolDaemon.
 type SlotPoolConfig struct {
-	Home        string
-	SocketPath  string
-	VMMPath     string
-	PoolSize    int
-	Shapes      []int
-	MaxRAMMiB   int
-	IdleTimeout time.Duration
-	Isolation   string
-	Spawner     SlotSpawner
-	ForkHandler ForkRPCHandler
+	Home               string
+	SocketPath         string
+	VMMPath            string
+	PoolSize           int
+	Shapes             []int
+	MaxRAMMiB          int
+	MaxCachedSnapshots int
+	IdleTimeout        time.Duration
+	Isolation          string
+	Spawner            SlotSpawner
+	ForkHandler        ForkRPCHandler
 }
 
 // CachedSnapshot holds immutable validated metadata and a pinned read-only directory fd for a snapshot.
@@ -378,14 +473,23 @@ type SnapshotPoolCache struct {
 }
 
 // NewSnapshotPoolCache constructs a bounded immutable snapshot cache.
+// When maxEntries <= 0, capacity scales dynamically from RLIMIT_NOFILE.
 func NewSnapshotPoolCache(maxEntries int) *SnapshotPoolCache {
 	if maxEntries <= 0 {
-		maxEntries = maxCachedSnapshots
+		maxEntries = DefaultMaxCachedSnapshots()
+	}
+	if maxEntries > maxSafeCachedSnaps {
+		maxEntries = maxSafeCachedSnaps
 	}
 	return &SnapshotPoolCache{
 		max:     maxEntries,
-		entries: make(map[string]*CachedSnapshot, maxEntries),
+		entries: make(map[string]*CachedSnapshot, min(maxEntries, 64)),
 	}
+}
+
+// Cap returns the configured maximum cached snapshot entries.
+func (c *SnapshotPoolCache) Cap() int {
+	return c.max
 }
 
 // Close releases all pinned snapshot directory fds after waiting for in-flight OpenClaimFDs callers.
@@ -759,8 +863,9 @@ func validateSnapshotStateHeaderAndMetaForHost(raw []byte, hostOS, hostArch stri
 	if ramBase != wantRAMBase {
 		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot ram_base %#x", ramBase)
 	}
-	if ramSize < snapshotMinRAMBytes || ramSize > snapshotMaxRAMBytes || ramSize&0xfff != 0 {
-		return parsedSnapMeta{}, fmt.Errorf("invalid snapshot ram_size %#x", ramSize)
+	maxRAM := snapshotMaxRAMForMeta(archID, ipaBits)
+	if ramSize < snapshotMinRAMBytes || ramSize > maxRAM || ramSize&0xfff != 0 {
+		return parsedSnapMeta{}, fmt.Errorf("invalid snapshot ram_size %#x (max %#x for arch %d ipa_bits %d)", ramSize, maxRAM, archID, ipaBits)
 	}
 	if numCPUs == 0 || numCPUs > snapshotMaxCPUs {
 		return parsedSnapMeta{}, fmt.Errorf("invalid snapshot num_cpus %d", numCPUs)
@@ -1021,7 +1126,7 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 		cfg.PoolSize = DefaultSlotPoolSize
 	}
 	if cfg.MaxRAMMiB <= 0 {
-		cfg.MaxRAMMiB = DefaultSlotMaxRAMMiB
+		cfg.MaxRAMMiB = ProbeDefaultSlotMaxRAMMiB()
 	}
 	if len(cfg.Shapes) == 0 {
 		cfg.Shapes = DefaultSlotPoolShapes()
@@ -1053,7 +1158,7 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 	d := &SlotPoolDaemon{
 		cfg:       cfg,
 		spawner:   spawner,
-		cache:     NewSnapshotPoolCache(maxCachedSnapshots),
+		cache:     NewSnapshotPoolCache(cfg.MaxCachedSnapshots),
 		startedAt: time.Now().UTC(),
 		pools:     make(map[int][]*WarmSlot),
 		inFill:    make(map[int]int),
@@ -1620,18 +1725,19 @@ func (d *SlotPoolDaemon) status() *SlotDaemonStatus {
 	d.mu.Unlock()
 	cached, hits, misses := d.cache.Stats()
 	return &SlotDaemonStatus{
-		PID:             os.Getpid(),
-		Socket:          d.cfg.SocketPath,
-		PoolSize:        d.cfg.PoolSize,
-		MaxRAMMiB:       d.cfg.MaxRAMMiB,
-		Isolation:       d.cfg.Isolation,
-		WarmSlots:       warm,
-		CachedSnapshots: cached,
-		CacheHits:       hits,
-		CacheMisses:     misses,
-		ClaimsServed:    d.claimsServed.Load(),
-		ForksServed:     d.forksServed.Load(),
-		StartedAt:       d.startedAt,
+		PID:                os.Getpid(),
+		Socket:             d.cfg.SocketPath,
+		PoolSize:           d.cfg.PoolSize,
+		MaxRAMMiB:          d.cfg.MaxRAMMiB,
+		MaxCachedSnapshots: d.cache.Cap(),
+		Isolation:          d.cfg.Isolation,
+		WarmSlots:          warm,
+		CachedSnapshots:    cached,
+		CacheHits:          hits,
+		CacheMisses:        misses,
+		ClaimsServed:       d.claimsServed.Load(),
+		ForksServed:        d.forksServed.Load(),
+		StartedAt:          d.startedAt,
 	}
 }
 

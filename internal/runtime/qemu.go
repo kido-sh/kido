@@ -112,6 +112,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.GPUMaxFamily != "" && !opts.GPU {
 		return nil, errors.New("--gpu-max-family requires --gpu")
 	}
+	if opts.GPUDrainTimeoutMs != nil && !opts.GPU {
+		return nil, errors.New("--gpu-drain-timeout requires --gpu")
+	}
 	if opts.Display && !opts.GPU {
 		return nil, errors.New("--display requires --gpu")
 	}
@@ -181,6 +184,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 			if int64(opts.GPUMemoryMB) > maxMemoryMB {
 				return nil, fmt.Errorf("--gpu-memory %d: exceeds byte-size range", opts.GPUMemoryMB)
 			}
+		}
+		if opts.GPUDrainTimeoutMs != nil && *opts.GPUDrainTimeoutMs < 0 {
+			return nil, fmt.Errorf("--gpu-drain-timeout %d: must be >= 0", *opts.GPUDrainTimeoutMs)
 		}
 		if opts.GPUTrace != "" {
 			absTrace, err := filepath.Abs(opts.GPUTrace)
@@ -262,6 +268,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.GPUMaxMetal = opts.GPUMaxMetal
 		info.GPUMinFamily = opts.GPUMinFamily
 		info.GPUMaxFamily = opts.GPUMaxFamily
+		info.GPUDrainTimeoutMs = cloneInt64Ptr(opts.GPUDrainTimeoutMs)
 		info.Display = opts.Display
 		info.DisplaySize = opts.DisplaySize
 		info.DisplayTitle = opts.DisplayTitle

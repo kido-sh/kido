@@ -23,34 +23,35 @@ type Mount struct {
 }
 
 type CreateOptions struct {
-	Name           string // optional; generated when empty
-	Image          string // local image name, e.g. "darwin" or "darwin:latest"
-	Ports          []PortMapping
-	CPUs           int // default 2
-	MemoryMB       int // default 1024
-	GPU            bool
-	GPUMemoryMB    int
-	GPUWorker      string
-	GPUTrace       string
-	GPUMode        string
-	GPUMinMetal    string
-	GPUMaxMetal    string
-	GPUMinFamily   string
-	GPUMaxFamily   string
-	Display        bool
-	DisplaySize    string
-	DisplayTitle   string
-	DisplayCapture string
-	Labels         map[string]string
-	Mounts         []Mount
-	CopyMounts     bool   // copy directories in and back even where they could be mounted live
-	Network        string // "": user-mode NAT; "none": the guest reaches neither the host nor the outside
-	AutoRemove     bool   // true when --rm is passed; routes --disk-mode=auto to ephemeral
-	DiskMode       string // auto, ephemeral, or persistent
-	DiskRAMBudget  string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota      string // hard write quota for ephemeral MemCowDisk (default 2G)
-	Hugepages      bool   // opt-in MADV_HUGEPAGE (cold boot defaults enabled; fork defaults disabled)
-	Isolation      string // standard or strict
+	Name              string // optional; generated when empty
+	Image             string // local image name, e.g. "darwin" or "darwin:latest"
+	Ports             []PortMapping
+	CPUs              int // default 2
+	MemoryMB          int // default 1024
+	GPU               bool
+	GPUMemoryMB       int
+	GPUWorker         string
+	GPUTrace          string
+	GPUMode           string
+	GPUMinMetal       string
+	GPUMaxMetal       string
+	GPUMinFamily      string
+	GPUMaxFamily      string
+	GPUDrainTimeoutMs *int64 // nil: default 30000 ms; 0: unlimited
+	Display           bool
+	DisplaySize       string
+	DisplayTitle      string
+	DisplayCapture    string
+	Labels            map[string]string
+	Mounts            []Mount
+	CopyMounts        bool   // copy directories in and back even where they could be mounted live
+	Network           string // "": user-mode NAT; "none": the guest reaches neither the host nor the outside
+	AutoRemove        bool   // true when --rm is passed; routes --disk-mode=auto to ephemeral
+	DiskMode          string // auto, ephemeral, or persistent
+	DiskRAMBudget     string // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota         string // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
+	Hugepages         bool   // opt-in MADV_HUGEPAGE (cold boot defaults enabled; fork defaults disabled)
+	Isolation         string // standard or strict
 }
 
 type ProcessSpec struct {
@@ -80,30 +81,31 @@ const (
 )
 
 type Container struct {
-	ID             string
-	Name           string
-	Image          string
-	OS             string `json:"os,omitempty"`
-	Arch           string `json:"arch,omitempty"`
-	State          State
-	Created        time.Time
-	Ports          []PortMapping
-	CPUs           int
-	MemoryMB       int
-	GPU            bool
-	GPUMemoryMB    int
-	GPUWorker      string
-	GPUTrace       string
-	GPUMode        string
-	GPUMinMetal    string
-	GPUMaxMetal    string
-	GPUMinFamily   string
-	GPUMaxFamily   string
-	Display        bool
-	DisplaySize    string
-	DisplayTitle   string
-	DisplayCapture string
-	Labels         map[string]string
+	ID                string
+	Name              string
+	Image             string
+	OS                string `json:"os,omitempty"`
+	Arch              string `json:"arch,omitempty"`
+	State             State
+	Created           time.Time
+	Ports             []PortMapping
+	CPUs              int
+	MemoryMB          int
+	GPU               bool
+	GPUMemoryMB       int
+	GPUWorker         string
+	GPUTrace          string
+	GPUMode           string
+	GPUMinMetal       string
+	GPUMaxMetal       string
+	GPUMinFamily      string
+	GPUMaxFamily      string
+	GPUDrainTimeoutMs *int64 `json:"gpuDrainTimeoutMs,omitempty"`
+	Display           bool
+	DisplaySize       string
+	DisplayTitle      string
+	DisplayCapture    string
+	Labels            map[string]string
 }
 
 type ImageConfig struct {

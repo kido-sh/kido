@@ -38,11 +38,13 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::memory::{DEFAULT_SLOT_MAX_RAM_MIB, MAX_RAM_SIZE, MIN_RAM_SIZE};
+use crate::memory::{default_slot_max_ram_mib, probe_max_ram_bytes, MIN_RAM_SIZE};
 use crate::net::{parse_forward, parse_mac, ForwardSpec, DEFAULT_GUEST_MAC};
 use crate::notify::validate_notify_fd;
 use crate::pl011::DEFAULT_CONSOLE_MAX_BYTES;
+use crate::snapshot::MAX_SNAP_VCPUS;
 use crate::virtio::blk::DiskSyncMode;
 use crate::virtio::cow::{
     parse_byte_size, DiskMode, IsolationProfile, DEFAULT_DISK_QUOTA, DEFAULT_DISK_RAM_BUDGET,
@@ -50,11 +52,28 @@ use crate::virtio::cow::{
 };
 use crate::virtio::fs::{parse_share_spec, ShareConfig};
 use crate::virtio::metal::{
-    parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile,
+    parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile, HotplugPolicy,
     DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
 };
 
 pub(crate) const PCI_SLOT_VIRTIO_RNG: u8 = 31;
+
+/// Probes the host hardware maximum vCPU count via Hypervisor.framework / KVM,
+/// bounded by the parser sanity guard `MAX_SNAP_VCPUS`.
+pub(crate) fn probe_max_vcpus() -> usize {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let hw = crate::hvf::max_vcpus();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let hw = crate::kvm::max_vcpus();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let hw = crate::x86_64::kvm::max_vcpus();
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    )))]
+    let hw = MAX_SNAP_VCPUS;
+    hw.clamp(1, MAX_SNAP_VCPUS)
+}
 
 /// Returns `Strict` if either the pre-warmed slot or the incoming claim requires strict isolation.
 #[cfg_attr(not(any(
@@ -130,9 +149,13 @@ pub(crate) struct CliConfig {
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_memory_mib: usize,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_memory_explicit: bool,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_bar_size: Option<u64>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_max_slots: u32,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) gpu_drain_timeout: Option<Duration>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_worker: Option<(&'static str, PathBuf)>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
@@ -141,12 +164,29 @@ pub(crate) struct CliConfig {
     pub(crate) gpu_profile: GpuProfile,
 }
 
-fn default_linux_gpu_mib(memory_mib: usize) -> usize {
-    if memory_mib >= 2048 {
-        (memory_mib / 2).min(1024)
-    } else {
-        DEFAULT_LINUX_GPU_MIB
+/// Derives the default Linux GPU shared memory size in MiB proportionally from
+/// guest RAM, optional probed host RAM, and BAR4 aperture (no artificial 1 GiB cap).
+fn default_linux_gpu_mib_for(
+    memory_mib: usize,
+    host_ram_mib: Option<usize>,
+    bar4_bytes: Option<u64>,
+) -> usize {
+    let mut mib = (memory_mib / 2).max(DEFAULT_LINUX_GPU_MIB);
+    if let Some(host_mib) = host_ram_mib.filter(|&h| h > 0) {
+        let host_cap = (host_mib.saturating_mul(3) / 4).max(MIN_GPU_MIB);
+        mib = mib.min(host_cap);
     }
+    if let Some(bar_bytes) = bar4_bytes.filter(|&b| b > 0) {
+        let bar_mib = usize::try_from(bar_bytes >> 20).unwrap_or(MAX_GPU_MIB);
+        if bar_mib >= MIN_GPU_MIB {
+            mib = mib.min(bar_mib);
+        }
+    }
+    mib.clamp(MIN_GPU_MIB, MAX_GPU_MIB)
+}
+
+fn default_linux_gpu_mib(memory_mib: usize, bar4_bytes: Option<u64>) -> usize {
+    default_linux_gpu_mib_for(memory_mib, None, bar4_bytes)
 }
 
 fn usage() -> ! {
@@ -162,7 +202,7 @@ fn usage() -> ! {
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
          [--restrict] [--hugepages] [--isolation standard|strict] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
-         [--gpu-worker PATH] [--gpu-trace PATH] \
+         [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
          [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] [--version]"
     );
@@ -184,7 +224,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut initrd: Option<PathBuf> = None;
     let mut restore: Option<PathBuf> = None;
     let mut slot_wait_fd: Option<RawFd> = None;
-    let mut max_ram_mib: usize = DEFAULT_SLOT_MAX_RAM_MIB;
+    let mut max_ram_mib: usize = default_slot_max_ram_mib();
     let mut ready_fd: Option<RawFd> = None;
     let mut control_sock: Option<PathBuf> = None;
     let mut root_disk: Option<PathBuf> = None;
@@ -218,6 +258,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut gpu_memory_mib: usize = 0;
     let mut gpu_bar_size: Option<u64> = None;
     let mut gpu_max_slots: u32 = DEFAULT_MAX_GPU_SLOTS;
+    let mut gpu_drain_timeout: Option<Duration> = HotplugPolicy::default().gpu_drain_timeout;
     let mut gpu_worker_flag: Option<PathBuf> = None;
     let mut vk_worker_flag: Option<PathBuf> = None;
     let mut gpu_trace: Option<PathBuf> = None;
@@ -367,6 +408,16 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 }
                 gpu_max_slots = n;
             }
+            "--gpu-drain-timeout" => {
+                let ms = val.parse::<u64>().map_err(|_| {
+                    format!("invalid --gpu-drain-timeout '{val}' (expected ms, 0 = unlimited)")
+                })?;
+                gpu_drain_timeout = if ms == 0 {
+                    None
+                } else {
+                    Some(Duration::from_millis(ms))
+                };
+            }
             "--gpu-worker" => gpu_worker_flag = Some(PathBuf::from(val)),
             "--vk-worker" => vk_worker_flag = Some(PathBuf::from(val)),
             "--gpu-trace" => gpu_trace = Some(PathBuf::from(val)),
@@ -402,6 +453,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         }
     }
 
+    let max_ram_limit = probe_max_ram_bytes();
     if slot_wait_fd.is_some() {
         if restore.is_some() || kernel.is_some() || initrd.is_some() {
             return Err(
@@ -411,11 +463,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         let max_ram_bytes = max_ram_mib
             .checked_mul(1024 * 1024)
             .ok_or_else(|| format!("--max-ram-mib {max_ram_mib} overflows"))?;
-        if !(MIN_RAM_SIZE..=MAX_RAM_SIZE).contains(&max_ram_bytes) {
+        if !(MIN_RAM_SIZE..=max_ram_limit).contains(&max_ram_bytes) {
             return Err(format!(
                 "--max-ram-mib {max_ram_mib} MiB out of range ({}..={} MiB)",
                 MIN_RAM_SIZE >> 20,
-                MAX_RAM_SIZE >> 20
+                max_ram_limit >> 20
             ));
         }
     } else if restore.is_some() {
@@ -427,17 +479,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     } else if kernel.is_none() {
         return Err("--kernel is required".to_string());
     }
-    if cpus == 0 || cpus > 32 {
-        return Err(format!("--cpus {cpus} out of range 1..=32"));
+    let max_cpus = probe_max_vcpus();
+    if cpus == 0 || cpus > max_cpus {
+        return Err(format!("--cpus {cpus} out of range 1..={max_cpus}"));
     }
     let ram_bytes = memory_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| format!("--memory {memory_mib} overflows"))?;
-    if !(MIN_RAM_SIZE..=MAX_RAM_SIZE).contains(&ram_bytes) {
+    if !(MIN_RAM_SIZE..=max_ram_limit).contains(&ram_bytes) {
         return Err(format!(
             "--memory {memory_mib} MiB out of range ({}..={} MiB)",
             MIN_RAM_SIZE >> 20,
-            MAX_RAM_SIZE >> 20
+            max_ram_limit >> 20
         ));
     }
     let gpu_worker = match (gpu_worker_flag, vk_worker_flag) {
@@ -461,9 +514,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         );
     }
     gpu_profile.validate_config()?;
+    let gpu_memory_explicit = gpu_memory_mib != 0;
     if gpu {
-        if gpu_memory_mib == 0 {
-            gpu_memory_mib = default_linux_gpu_mib(memory_mib);
+        if !gpu_memory_explicit {
+            gpu_memory_mib = default_linux_gpu_mib(memory_mib, gpu_bar_size);
         }
         if !(MIN_GPU_MIB..=MAX_GPU_MIB).contains(&gpu_memory_mib) {
             return Err(format!(
@@ -533,8 +587,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         isolation,
         gpu,
         gpu_memory_mib,
+        gpu_memory_explicit,
         gpu_bar_size,
         gpu_max_slots,
+        gpu_drain_timeout,
         gpu_worker,
         gpu_trace,
         gpu_profile,
@@ -722,7 +778,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     use std::os::unix::io::AsRawFd;
     use std::sync::Arc;
 
-    use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits, GicVersion};
+    use crate::boot::{decode_pa_bits, ecam_layout_for_ram, GicVersion};
     use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{file_identity_of_file, MemoryMappingOptions, ReservedMemory, RAM_BASE};
@@ -846,6 +902,13 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
                 parsed.state.meta.gic_version
             ));
         }
+        if parsed.state.meta.ipa_bits > vm.ipa_bits() {
+            return Err(format!(
+                "snapshot requires {}-bit IPA, slot has {}-bit IPA",
+                parsed.state.meta.ipa_bits,
+                vm.ipa_bits()
+            ));
+        }
 
         let ram_size = usize::try_from(parsed.state.meta.ram_size)
             .map_err(|_| "snapshot RAM size overflows usize".to_string())?;
@@ -875,7 +938,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         vm.attach_memory(Arc::clone(&mem))?;
 
         let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-        let ecam = ecam_layout_for_pa_bits(pa_bits);
+        let ecam = ecam_layout_for_ram(pa_bits, mem.end())?;
         if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
             return Err(format!(
                 "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
@@ -917,7 +980,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     use std::sync::Arc;
 
     use crate::boot::{
-        build_fdt, decode_pa_bits, ecam_layout_for_pa_bits, load_kernel_and_initrd,
+        build_fdt, decode_pa_bits, ecam_layout_for_ram, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
     use crate::hardening::apply_strict_hardening;
@@ -991,7 +1054,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 parsed.state.meta.ipa_bits,
             )?;
             let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            let ecam = ecam_layout_for_ram(pa_bits, mem.end())?;
             if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
                 return Err(format!(
                     "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
@@ -1015,7 +1078,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
             let vm = KvmVm::create(Arc::clone(&mem), cfg.cpus)?;
             let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            let ecam = ecam_layout_for_ram(pa_bits, mem.end())?;
             let ecam_end = ecam
                 .base
                 .checked_add(ecam.size)
@@ -1036,8 +1099,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 ram_size: ram_size as u64,
                 cpu_mpidrs: vm.mpidrs(),
                 gic_version: vm.gic_version(),
-                gicr_base: crate::boot::GICR_BASE,
-                gicr_size: crate::boot::GICR_SIZE,
+                gicr_base: vm.gicr_base(),
+                gicr_size: vm.gicr_size(),
                 ecam,
                 boot_args: &boot_args,
                 initrd_start: loaded.initrd_gpa,
@@ -1237,6 +1300,7 @@ fn run_prepared_vm(
             let bar4_mapper = vm.bar4_mapper();
             let policy = HotplugPolicy {
                 max_slots: cfg.gpu_max_slots,
+                gpu_drain_timeout: cfg.gpu_drain_timeout,
                 ..Default::default()
             };
             let metal = VirtioMetal::new_dormant(
@@ -1271,7 +1335,14 @@ fn run_prepared_vm(
                     }
                 }
             } else if cfg.gpu {
-                let shm_bytes = (cfg.gpu_memory_mib as u64) << 20;
+                let effective_gpu_mib = if cfg.gpu_memory_explicit {
+                    cfg.gpu_memory_mib
+                } else {
+                    let host_ram_mib = crate::memory::probe_host_ram_bytes()
+                        .map(|b| usize::try_from(b >> 20).unwrap_or(usize::MAX));
+                    default_linux_gpu_mib_for(cfg.memory_mib, host_ram_mib, Some(bar_size))
+                };
+                let shm_bytes = (effective_gpu_mib as u64) << 20;
                 metal.attach_initial_slot(AttachRequest {
                     spec: "auto".to_string(),
                     slot_id: Some(0),
@@ -1505,7 +1576,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     use std::os::unix::io::AsRawFd;
     use std::sync::Arc;
 
-    use crate::boot::{decode_pa_bits, ecam_layout_for_pa_bits};
+    use crate::boot::{decode_pa_bits, ecam_layout_for_ram};
     use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
     use crate::hvf::{
         setup_control_signal_pipe, wait_hvf_slot_ctrl_or_signal, HvfVm, SlotWaitEvent,
@@ -1659,7 +1730,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         drop(received.ram_file);
 
         let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-        let ecam = ecam_layout_for_pa_bits(pa_bits);
+        let ecam = ecam_layout_for_ram(pa_bits, mem.end())?;
         if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
             return Err(format!(
                 "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
@@ -1718,7 +1789,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     use std::sync::Arc;
 
     use crate::boot::{
-        build_fdt, decode_pa_bits, ecam_layout_for_pa_bits, load_kernel_and_initrd,
+        build_fdt, decode_pa_bits, ecam_layout_for_ram, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
     use crate::hardening::apply_strict_hardening;
@@ -1795,7 +1866,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 parsed.state.meta.ipa_bits,
             )?;
             let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            let ecam = ecam_layout_for_ram(pa_bits, mem.end())?;
             if ecam.base != parsed.state.meta.ecam_base || ecam.size != parsed.state.meta.ecam_size {
                 return Err(format!(
                     "snapshot ECAM {:#x}+{:#x} does not match host ECAM {:#x}+{:#x}",
@@ -1833,7 +1904,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
             let vm = HvfVm::create(Arc::clone(&mem), cfg.cpus)?;
             let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
-            let ecam = ecam_layout_for_pa_bits(pa_bits);
+            let ecam = ecam_layout_for_ram(pa_bits, mem.end())?;
             let ecam_end = ecam
                 .base
                 .checked_add(ecam.size)
@@ -2433,7 +2504,7 @@ mod tests {
                 .map(String::from),
         )
         .unwrap();
-        assert_eq!(large.gpu_memory_mib, 1024);
+        assert_eq!(large.gpu_memory_mib, 2048);
 
         let explicit = parse_args(
             [
@@ -2865,5 +2936,81 @@ mod tests {
             effective_isolation(IsolationProfile::Strict, IsolationProfile::Strict),
             IsolationProfile::Strict
         );
+    }
+
+    #[test]
+    fn uncapped_linux_gpu_memory_default_and_bar4_clamping() {
+        assert_eq!(default_linux_gpu_mib_for(512, None, None), 512);
+        assert_eq!(default_linux_gpu_mib_for(4096, None, None), 2048);
+        assert_eq!(default_linux_gpu_mib_for(16384, None, None), 8192);
+        assert_eq!(
+            default_linux_gpu_mib_for(65536, Some(65536), None),
+            32768
+        );
+        // Host RAM 75% soft clamp avoids oversubscribing smaller hosts.
+        assert_eq!(
+            default_linux_gpu_mib_for(65536, Some(16384), None),
+            12288
+        );
+        // BAR4 aperture ceiling is always respected.
+        assert_eq!(
+            default_linux_gpu_mib_for(16384, Some(65536), Some(2u64 << 30)),
+            2048
+        );
+        assert_eq!(
+            default_linux_gpu_mib_for(64, Some(64), Some(64u64 << 20)),
+            64
+        );
+    }
+
+    #[test]
+    fn gpu_drain_timeout_cli_and_oss_hotplug_defaults() {
+        let base = vec![
+            "kido-vmm".to_string(),
+            "--kernel".to_string(),
+            "/tmp/k".to_string(),
+            "--disk".to_string(),
+            "/tmp/d".to_string(),
+        ];
+        let def_cfg = parse_args(base.clone()).unwrap();
+        assert_eq!(
+            def_cfg.gpu_drain_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+
+        let mut unlimited_args = base.clone();
+        unlimited_args.extend(["--gpu-drain-timeout".to_string(), "0".to_string()]);
+        assert_eq!(parse_args(unlimited_args).unwrap().gpu_drain_timeout, None);
+
+        let mut custom_args = base.clone();
+        custom_args.extend(["--gpu-drain-timeout".to_string(), "5000".to_string()]);
+        assert_eq!(
+            parse_args(custom_args).unwrap().gpu_drain_timeout,
+            Some(std::time::Duration::from_millis(5000))
+        );
+
+        let mut bad_args = base.clone();
+        bad_args.extend(["--gpu-drain-timeout".to_string(), "nope".to_string()]);
+        assert!(parse_args(bad_args).is_err());
+
+        // Verify OSS HotplugPolicy defaults inherited by main.rs are unrestricted.
+        let policy = virtio::metal::HotplugPolicy::default();
+        assert_eq!(policy.max_slots, u32::MAX);
+        assert_eq!(policy.rate_per_sec, 0.0);
+        assert_eq!(policy.rate_burst, 0.0);
+        assert_eq!(policy.prewarm_pool_cap, usize::MAX);
+        assert_eq!(policy.gpu_drain_timeout, Some(std::time::Duration::from_secs(30)));
+
+        // Verify hardware-probed vCPU limit accepts >32 vCPUs whenever the host supports it.
+        let hw_max = probe_max_vcpus();
+        assert!(hw_max >= 1);
+        if hw_max >= 48 {
+            let mut big_cpu_args = base.clone();
+            big_cpu_args.extend(["--cpus".to_string(), hw_max.to_string()]);
+            assert_eq!(parse_args(big_cpu_args).unwrap().cpus, hw_max);
+        }
+        let mut over_cpu_args = base;
+        over_cpu_args.extend(["--cpus".to_string(), (hw_max + 1).to_string()]);
+        assert!(parse_args(over_cpu_args).is_err());
     }
 }

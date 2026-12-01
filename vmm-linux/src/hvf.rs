@@ -15,7 +15,7 @@ use crate::arm64_decode::{
 };
 use crate::boot::{
     mpidr_to_dt_affinity, read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICD_BASE, GICD_SIZE,
-    HVF_GICR_BASE, HVF_GICR_SIZE, PCIE_MMIO32_BASE,
+    GICR_FRAME_SIZE, HVF_GICR_BASE, HVF_GICR_SIZE, PCIE_MMIO32_BASE,
 };
 use crate::hvf_sys::{
     hv_check, hv_gic_config_create, hv_gic_config_set_distributor_base,
@@ -30,7 +30,8 @@ use crate::hvf_sys::{
     hv_vcpu_set_simd_fp_reg, hv_vcpu_set_sys_reg, hv_vcpu_set_vtimer_mask,
     hv_vcpu_set_vtimer_offset, hv_vcpus_exit, hv_vm_config_create,
     hv_vm_config_get_default_ipa_size, hv_vm_config_get_max_ipa_size, hv_vm_config_set_ipa_size,
-    hv_vm_create, hv_vm_destroy, hv_vm_map, hv_vm_unmap, mach_absolute_time, os_release, HvVcpu,
+    hv_vm_create, hv_vm_destroy, hv_vm_get_max_vcpu_count, hv_vm_map, hv_vm_unmap,
+    mach_absolute_time, os_release, HvVcpu,
     HvVcpuExit, HV_EXIT_CANCELED, HV_EXIT_EXCEPTION, HV_EXIT_VTIMER, HV_GIC_ICC_AP0R0,
     HV_GIC_ICC_AP1R0, HV_GIC_ICC_BPR0, HV_GIC_ICC_BPR1, HV_GIC_ICC_CTLR, HV_GIC_ICC_IGRPEN0,
     HV_GIC_ICC_IGRPEN1, HV_GIC_ICC_PMR, HV_GIC_ICC_SRE, HV_MEMORY_EXEC, HV_MEMORY_READ,
@@ -417,6 +418,71 @@ pub struct HvfVm {
     vm_created: bool,
 }
 
+const HVF_MAX_GICR_CPUS: usize = (HVF_GICR_SIZE / GICR_FRAME_SIZE) as usize;
+const HVF_MAX_IPA_BITS: u32 = 48;
+
+/// Probes the maximum vCPU count supported by macOS Hypervisor.framework on this host,
+/// clamped only by the hardware GICv3 redistributor window (`HVF_GICR_SIZE / GICR_FRAME_SIZE`).
+pub fn max_vcpus() -> usize {
+    let mut max = 0u32;
+    let rc = unsafe { hv_vm_get_max_vcpu_count(&mut max) };
+    let hw = if rc == HV_SUCCESS && max > 0 {
+        max as usize
+    } else {
+        HVF_MAX_GICR_CPUS
+    };
+    hw.clamp(1, HVF_MAX_GICR_CPUS)
+}
+
+/// Probes the maximum IPA bit width supported by macOS Hypervisor.framework on this host,
+/// clamped only to the 48-bit ARM64 Stage-2 / BAR4 compatibility ceiling.
+pub fn max_ipa_bits() -> u32 {
+    let mut max_ipa = 0u32;
+    if unsafe { hv_vm_config_get_max_ipa_size(&mut max_ipa) } == HV_SUCCESS && max_ipa > 0 {
+        return max_ipa.min(HVF_MAX_IPA_BITS);
+    }
+    let mut def_ipa = 0u32;
+    if unsafe { hv_vm_config_get_default_ipa_size(&mut def_ipa) } == HV_SUCCESS && def_ipa > 0 {
+        return def_ipa.min(HVF_MAX_IPA_BITS);
+    }
+    40
+}
+
+fn select_hvf_ipa_bits(max_ipa: u32, def_ipa: u32, expected_ipa: Option<u32>) -> Result<u32, String> {
+    match expected_ipa {
+        Some(bits) => {
+            if bits == 0 || bits > max_ipa {
+                return Err(format!(
+                    "snapshot requires {bits}-bit IPA, host HVF max is {max_ipa}-bit"
+                ));
+            }
+            Ok(bits)
+        }
+        None => {
+            let best = if max_ipa > 0 { max_ipa } else { def_ipa };
+            if best == 0 {
+                return Err("hv_vm_config_get_max_ipa_size returned 0".to_string());
+            }
+            Ok(best.min(HVF_MAX_IPA_BITS))
+        }
+    }
+}
+
+fn create_hv_vm_with_ipa(ipa_bits: u32) -> Result<(), String> {
+    let vm_cfg = unsafe { hv_vm_config_create() };
+    if vm_cfg.is_null() {
+        return Err("hv_vm_config_create returned null".to_string());
+    }
+    let ipa_rc = unsafe { hv_vm_config_set_ipa_size(vm_cfg, ipa_bits) };
+    if ipa_rc != HV_SUCCESS {
+        unsafe { os_release(vm_cfg) };
+        return hv_check(ipa_rc, "hv_vm_config_set_ipa_size");
+    }
+    let create_rc = unsafe { hv_vm_create(vm_cfg) };
+    unsafe { os_release(vm_cfg) };
+    hv_check(create_rc, "hv_vm_create")
+}
+
 impl HvfVm {
     pub fn create(mem: Arc<GuestMemory>, num_cpus: usize) -> Result<Self, String> {
         let mut vm = Self::create_empty(num_cpus, None)?;
@@ -436,8 +502,11 @@ impl HvfVm {
     }
 
     fn create_empty(num_cpus: usize, expected_ipa: Option<u32>) -> Result<Self, String> {
-        if num_cpus == 0 || num_cpus > 32 {
-            return Err(format!("invalid vCPU count {num_cpus}"));
+        let hw_max = max_vcpus();
+        if num_cpus == 0 || num_cpus > hw_max {
+            return Err(format!(
+                "invalid vCPU count {num_cpus} (host HVF supports 1..={hw_max})"
+            ));
         }
 
         let mut max_ipa = 0u32;
@@ -447,38 +516,15 @@ impl HvfVm {
             "hv_vm_config_get_max_ipa_size",
         )?;
         let _ = unsafe { hv_vm_config_get_default_ipa_size(&mut def_ipa) };
-        let desired_ipa = match expected_ipa {
-            Some(bits) => {
-                if bits > max_ipa {
-                    return Err(format!(
-                        "snapshot requires {bits}-bit IPA, host HVF max is {max_ipa}-bit"
-                    ));
-                }
-                bits
+        let desired_ipa = select_hvf_ipa_bits(max_ipa, def_ipa, expected_ipa)?;
+        let actual_ipa = match create_hv_vm_with_ipa(desired_ipa) {
+            Ok(()) => desired_ipa,
+            Err(_) if expected_ipa.is_none() && desired_ipa > 40 => {
+                create_hv_vm_with_ipa(40)?;
+                40
             }
-            None => {
-                if max_ipa >= 40 {
-                    40
-                } else if def_ipa > 0 {
-                    def_ipa
-                } else {
-                    max_ipa
-                }
-            }
+            Err(e) => return Err(e),
         };
-
-        let vm_cfg = unsafe { hv_vm_config_create() };
-        if vm_cfg.is_null() {
-            return Err("hv_vm_config_create returned null".to_string());
-        }
-        let ipa_rc = unsafe { hv_vm_config_set_ipa_size(vm_cfg, desired_ipa) };
-        if ipa_rc != HV_SUCCESS {
-            unsafe { os_release(vm_cfg) };
-            return hv_check(ipa_rc, "hv_vm_config_set_ipa_size").map(|_| unreachable!());
-        }
-        let create_rc = unsafe { hv_vm_create(vm_cfg) };
-        unsafe { os_release(vm_cfg) };
-        hv_check(create_rc, "hv_vm_create")?;
 
         // RAII guard ensures hv_vm_destroy() runs on ANY error path after hv_vm_create().
         struct VmCreateGuard(bool);
@@ -636,7 +682,7 @@ impl HvfVm {
         vm_guard.0 = false;
         Ok(Self {
             num_cpus,
-            ipa_bits: desired_ipa,
+            ipa_bits: actual_ipa,
             gicr_base: HVF_GICR_BASE,
             gicr_size,
             mpidrs,
@@ -652,6 +698,14 @@ impl HvfVm {
     pub fn attach_memory(&mut self, mem: Arc<GuestMemory>) -> Result<(), String> {
         if self.mem.is_some() {
             return Err("HVF guest RAM is already attached".to_string());
+        }
+        let max_ipa = 1u64.checked_shl(self.ipa_bits).unwrap_or(u64::MAX);
+        if mem.end() > max_ipa {
+            return Err(format!(
+                "guest RAM end {:#x} exceeds HVF IPA limit {max_ipa:#x} ({}-bit)",
+                mem.end(),
+                self.ipa_bits
+            ));
         }
         hv_check(
             unsafe {
@@ -3222,5 +3276,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hvf_probes_live_max_vcpus_and_max_ipa_without_hardcoded_caps() {
+        let mut raw_max_vcpus: u32 = 0;
+        let rc = unsafe { hv_vm_get_max_vcpu_count(&mut raw_max_vcpus) };
+        assert_eq!(rc, HV_SUCCESS, "hv_vm_get_max_vcpu_count should succeed");
+        assert!(raw_max_vcpus >= 1);
+        let probed_cpus = max_vcpus();
+        assert_eq!(
+            probed_cpus,
+            (raw_max_vcpus as usize).clamp(1, HVF_MAX_GICR_CPUS)
+        );
+        assert!(probed_cpus <= HVF_MAX_GICR_CPUS);
+
+        let probed_ipa = max_ipa_bits();
+        assert!((36..=HVF_MAX_IPA_BITS).contains(&probed_ipa));
+
+        // Verify select_hvf_ipa_bits no longer clamps 42/44/48-bit hosts down to 40-bit.
+        assert_eq!(select_hvf_ipa_bits(40, 36, None).unwrap(), 40);
+        assert_eq!(select_hvf_ipa_bits(42, 36, None).unwrap(), 42);
+        assert_eq!(select_hvf_ipa_bits(44, 36, None).unwrap(), 44);
+        assert_eq!(select_hvf_ipa_bits(48, 36, None).unwrap(), 48);
+        assert_eq!(select_hvf_ipa_bits(52, 36, None).unwrap(), 48);
+        assert_eq!(select_hvf_ipa_bits(44, 36, Some(42)).unwrap(), 42);
+        assert!(select_hvf_ipa_bits(40, 36, Some(44)).is_err());
     }
 }

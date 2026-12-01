@@ -101,65 +101,74 @@ type Process struct {
 
 // Info is container.json: everything kido knows about a container.
 type Info struct {
-	ID             string               `json:"id"`
-	Name           string               `json:"name"`
-	Image          string               `json:"image"`
-	OS             string               `json:"os,omitempty"`
-	Arch           string               `json:"arch,omitempty"`
-	Created        time.Time            `json:"created"`
-	Ports          []engine.PortMapping `json:"ports,omitempty"`
-	Network        string               `json:"network,omitempty"`
-	IP             string               `json:"ip,omitempty"`     // vz on a network: the container's address
-	Subnet         string               `json:"subnet,omitempty"` // vz with --network none: its private subnet
-	CPUs           int                  `json:"cpus"`
-	MemoryMB       int                  `json:"memoryMB"`
-	GPU            bool                 `json:"gpu,omitempty"`
-	GPUMemoryMB    int                  `json:"gpuMemoryMB,omitempty"`
-	GPUWorker      string               `json:"gpuWorker,omitempty"`
-	GPUTrace       string               `json:"gpuTrace,omitempty"`
-	GPUMode        string               `json:"gpuMode,omitempty"`
-	GPUMinMetal    string               `json:"gpuMinMetal,omitempty"`
-	GPUMaxMetal    string               `json:"gpuMaxMetal,omitempty"`
-	GPUMinFamily   string               `json:"gpuMinFamily,omitempty"`
-	GPUMaxFamily   string               `json:"gpuMaxFamily,omitempty"`
-	Display        bool                 `json:"display,omitempty"`
-	DisplaySize    string               `json:"displaySize,omitempty"`
-	DisplayTitle   string               `json:"displayTitle,omitempty"`
-	DisplayCapture string               `json:"displayCapture,omitempty"`
-	Labels         map[string]string    `json:"labels,omitempty"`
-	RootUUID       string               `json:"rootUUID"`
-	Main           *Process             `json:"main,omitempty"`
-	Detached       bool                 `json:"detached,omitempty"`
-	AutoRemove     bool                 `json:"autoRemove,omitempty"`
-	Restart        string               `json:"restart,omitempty"` // policy: always, unless-stopped or on-failure[:N]
-	Restarts       int                  `json:"restartCount,omitempty"`
-	UserStop       bool                 `json:"userStopped,omitempty"` // kido stop or kill: no restart until a kido start
-	Backend        string               `json:"backend,omitempty"`
-	DiskMode       string               `json:"diskMode,omitempty"`
-	DiskRAMBudget  string               `json:"diskRamBudget,omitempty"`
-	DiskQuota      string               `json:"diskQuota,omitempty"`
-	Hugepages      bool                 `json:"hugepages,omitempty"`
-	Isolation      string               `json:"isolation,omitempty"`
-	DiskBase       string               `json:"diskBase,omitempty"`
-	DiskLayers     []string             `json:"diskLayers,omitempty"`
-	ParentSnapshot string               `json:"parentSnapshot,omitempty"`
-	ParentRAMDev   uint64               `json:"parentRamDev,omitempty"`
-	ParentRAMIno   uint64               `json:"parentRamIno,omitempty"`
-	AgentPort      int                  `json:"agentPort,omitempty"`
-	GuestIP        string               `json:"guestIP,omitempty"`
-	GuestGW        string               `json:"guestGW,omitempty"`
-	GuestMask      string               `json:"guestMask,omitempty"`
-	GuestMAC       string               `json:"guestMAC,omitempty"`
-	ExtraDisks     []SnapshotDisk       `json:"extraDisks,omitempty"`
-	PID            int                  `json:"pid,omitempty"`
-	PIDStart       int64                `json:"pidStart,omitempty"`
-	StartedAt      time.Time            `json:"startedAt,omitzero"`
-	FinishedAt     time.Time            `json:"finishedAt,omitzero"`
-	ExitCode       *int                 `json:"exitCode,omitempty"`
-	Stopping       bool                 `json:"stopping,omitempty"`
-	Error          string               `json:"error,omitempty"`
+	ID                string               `json:"id"`
+	Name              string               `json:"name"`
+	Image             string               `json:"image"`
+	OS                string               `json:"os,omitempty"`
+	Arch              string               `json:"arch,omitempty"`
+	Created           time.Time            `json:"created"`
+	Ports             []engine.PortMapping `json:"ports,omitempty"`
+	Network           string               `json:"network,omitempty"`
+	IP                string               `json:"ip,omitempty"`     // vz on a network: the container's address
+	Subnet            string               `json:"subnet,omitempty"` // vz with --network none: its private subnet
+	CPUs              int                  `json:"cpus"`
+	MemoryMB          int                  `json:"memoryMB"`
+	GPU               bool                 `json:"gpu,omitempty"`
+	GPUMemoryMB       int                  `json:"gpuMemoryMB,omitempty"`
+	GPUWorker         string               `json:"gpuWorker,omitempty"`
+	GPUTrace          string               `json:"gpuTrace,omitempty"`
+	GPUMode           string               `json:"gpuMode,omitempty"`
+	GPUMinMetal       string               `json:"gpuMinMetal,omitempty"`
+	GPUMaxMetal       string               `json:"gpuMaxMetal,omitempty"`
+	GPUMinFamily      string               `json:"gpuMinFamily,omitempty"`
+	GPUMaxFamily      string               `json:"gpuMaxFamily,omitempty"`
+	GPUDrainTimeoutMs *int64               `json:"gpuDrainTimeoutMs,omitempty"`
+	Display           bool                 `json:"display,omitempty"`
+	DisplaySize       string               `json:"displaySize,omitempty"`
+	DisplayTitle      string               `json:"displayTitle,omitempty"`
+	DisplayCapture    string               `json:"displayCapture,omitempty"`
+	Labels            map[string]string    `json:"labels,omitempty"`
+	RootUUID          string               `json:"rootUUID"`
+	Main              *Process             `json:"main,omitempty"`
+	Detached          bool                 `json:"detached,omitempty"`
+	AutoRemove        bool                 `json:"autoRemove,omitempty"`
+	Restart           string               `json:"restart,omitempty"` // policy: always, unless-stopped or on-failure[:N]
+	Restarts          int                  `json:"restartCount,omitempty"`
+	UserStop          bool                 `json:"userStopped,omitempty"` // kido stop or kill: no restart until a kido start
+	Backend           string               `json:"backend,omitempty"`
+	DiskMode          string               `json:"diskMode,omitempty"`
+	DiskRAMBudget     string               `json:"diskRamBudget,omitempty"`
+	DiskQuota         string               `json:"diskQuota,omitempty"`
+	Hugepages         bool                 `json:"hugepages,omitempty"`
+	Isolation         string               `json:"isolation,omitempty"`
+	DiskBase          string               `json:"diskBase,omitempty"`
+	DiskLayers        []string             `json:"diskLayers,omitempty"`
+	ParentSnapshot    string               `json:"parentSnapshot,omitempty"`
+	ParentRAMDev      uint64               `json:"parentRamDev,omitempty"`
+	ParentRAMIno      uint64               `json:"parentRamIno,omitempty"`
+	AgentPort         int                  `json:"agentPort,omitempty"`
+	GuestIP           string               `json:"guestIP,omitempty"`
+	GuestGW           string               `json:"guestGW,omitempty"`
+	GuestMask         string               `json:"guestMask,omitempty"`
+	GuestMAC          string               `json:"guestMAC,omitempty"`
+	ExtraDisks        []SnapshotDisk       `json:"extraDisks,omitempty"`
+	PID               int                  `json:"pid,omitempty"`
+	PIDStart          int64                `json:"pidStart,omitempty"`
+	StartedAt         time.Time            `json:"startedAt,omitzero"`
+	FinishedAt        time.Time            `json:"finishedAt,omitzero"`
+	ExitCode          *int                 `json:"exitCode,omitempty"`
+	Stopping          bool                 `json:"stopping,omitempty"`
+	Error             string               `json:"error,omitempty"`
 
 	State engine.State `json:"state"`
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func (i *Info) container() *engine.Container {
@@ -168,7 +177,8 @@ func (i *Info) container() *engine.Container {
 		Ports: i.Ports, CPUs: i.CPUs, MemoryMB: i.MemoryMB, GPU: i.GPU, GPUMemoryMB: i.GPUMemoryMB,
 		GPUWorker: i.GPUWorker, GPUTrace: i.GPUTrace, GPUMode: i.GPUMode, GPUMinMetal: i.GPUMinMetal,
 		GPUMaxMetal: i.GPUMaxMetal, GPUMinFamily: i.GPUMinFamily, GPUMaxFamily: i.GPUMaxFamily,
-		Display: i.Display, DisplaySize: i.DisplaySize, DisplayTitle: i.DisplayTitle,
+		GPUDrainTimeoutMs: cloneInt64Ptr(i.GPUDrainTimeoutMs),
+		Display:           i.Display, DisplaySize: i.DisplaySize, DisplayTitle: i.DisplayTitle,
 		DisplayCapture: i.DisplayCapture, Labels: i.Labels,
 	}
 }

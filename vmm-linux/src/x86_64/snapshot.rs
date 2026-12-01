@@ -4,11 +4,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::irq::MAX_SPIS;
-use crate::memory::{MAX_HOST_PAGE_SIZE, MAX_RAM_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE};
+use crate::memory::{
+    x86_max_ram_for_phys_bits, MAX_HOST_PAGE_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE,
+};
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
 use crate::snapshot::{
-    crc32c, HotSet, SnapshotDir, HOTSET_FILE_NAME, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
-    STATE_FILE_NAME,
+    crc32c, HotSet, SnapshotDir, HOTSET_FILE_NAME, MAX_SNAP_VCPUS, SNAPSHOT_MAGIC,
+    SNAPSHOT_VERSION, STATE_FILE_NAME,
 };
 use crate::virtio::pci::VirtioPciSnapshot;
 use crate::virtio::queue::VirtQueueSnapshot;
@@ -20,7 +22,6 @@ pub const IRQCHIP_X86_APIC: u8 = 4;
 
 const HEADER_BYTES: usize = 20;
 const MAX_STATE_PAYLOAD: usize = 16 * 1024 * 1024;
-const MAX_VCPUS: usize = 32;
 const MAX_DISKS: usize = 32;
 const MAX_PCI_SLOTS: usize = 32;
 const MAX_QUEUES_PER_DEV: usize = 8;
@@ -138,6 +139,9 @@ impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
             .pos
@@ -225,7 +229,7 @@ impl X86VmSnapshot {
         w.push_blob(&self.vm.pit2, MAX_BLOB_BYTES, "pit2")?;
 
         // Per-vCPU state
-        w.push_len(self.vcpus.len(), MAX_VCPUS, "vcpus")?;
+        w.push_len(self.vcpus.len(), MAX_SNAP_VCPUS, "vcpus")?;
         for vcpu in &self.vcpus {
             w.push_u32(vcpu.mp_state);
             w.push_blob(&vcpu.regs, MAX_BLOB_BYTES, "vcpu_regs")?;
@@ -380,17 +384,20 @@ impl X86VmSnapshot {
         let ram_size = r.read_u64()?;
         let ram_usize = usize::try_from(ram_size)
             .map_err(|_| format!("snapshot ram_size {ram_size} overflows usize"))?;
-        if !(MIN_RAM_SIZE..=MAX_RAM_SIZE).contains(&ram_usize)
+        let max_ram = x86_max_ram_for_phys_bits(phys_bits);
+        if !(MIN_RAM_SIZE..=max_ram).contains(&ram_usize)
             || (ram_usize & (host_page_size as usize - 1)) != 0
         {
-            return Err(format!("invalid snapshot ram_size {ram_size:#x}"));
+            return Err(format!(
+                "invalid snapshot ram_size {ram_size:#x} (phys_bits={phys_bits}, max={max_ram:#x})"
+            ));
         }
         let ram_nonzero_pages = r.read_u64()?;
         if ram_nonzero_pages > ram_size / u64::from(host_page_size) {
             return Err("snapshot ram_nonzero_pages exceeds total RAM pages".to_string());
         }
         let num_cpus = r.read_u32()?;
-        if num_cpus == 0 || num_cpus as usize > MAX_VCPUS {
+        if num_cpus == 0 || num_cpus as usize > MAX_SNAP_VCPUS {
             return Err(format!("invalid snapshot num_cpus {num_cpus}"));
         }
 
@@ -426,13 +433,13 @@ impl X86VmSnapshot {
             pit2: r.read_blob(MAX_BLOB_BYTES, "pit2")?,
         };
 
-        let vcpu_count = r.read_len(MAX_VCPUS, "vcpus")?;
+        let vcpu_count = r.read_len(MAX_SNAP_VCPUS, "vcpus")?;
         if vcpu_count != num_cpus as usize {
             return Err(format!(
                 "snapshot vcpu count {vcpu_count} != meta.num_cpus {num_cpus}"
             ));
         }
-        let mut vcpus = Vec::with_capacity(vcpu_count);
+        let mut vcpus = Vec::with_capacity(vcpu_count.min(r.remaining() / 36));
         for _ in 0..vcpu_count {
             let mp_state = r.read_u32()?;
             let regs = r.read_blob(MAX_BLOB_BYTES, "vcpu_regs")?;
@@ -444,7 +451,7 @@ impl X86VmSnapshot {
             let events = r.read_blob(MAX_BLOB_BYTES, "vcpu_events")?;
             let debugregs = r.read_blob(MAX_BLOB_BYTES, "vcpu_debugregs")?;
             let msr_count = r.read_len(MAX_MSRS_PER_VCPU, "vcpu_msrs")?;
-            let mut msrs = Vec::with_capacity(msr_count);
+            let mut msrs = Vec::with_capacity(msr_count.min(r.remaining() / 12));
             for _ in 0..msr_count {
                 msrs.push((r.read_u32()?, r.read_u64()?));
             }
@@ -733,10 +740,32 @@ mod tests {
         ok_irq.devices.irq_sources[17] = 1 << 1;
         assert!(X86VmSnapshot::decode(&ok_irq.encode().unwrap()).is_ok());
 
-        let mut bad_irq = snap;
+        let mut bad_irq = snap.clone();
         bad_irq.devices.irq_sources[4] = 1;
         assert!(X86VmSnapshot::decode(&bad_irq.encode().unwrap())
             .unwrap_err()
             .contains("irq_sources"));
+
+        // Verify x86_64 supports >255.25 GiB RAM (512 GiB at 46-bit phys_bits) and >32 vCPUs.
+        let mut big = snap.clone();
+        big.meta.phys_bits = 46;
+        big.meta.ram_size = 512u64 << 30;
+        big.meta.num_cpus = 64;
+        let template_vcpu = big.vcpus[0].clone();
+        big.vcpus = vec![template_vcpu; 64];
+        let dec_big = X86VmSnapshot::decode(&big.encode().unwrap()).unwrap();
+        assert_eq!(dec_big.meta.ram_size, 512u64 << 30);
+        assert_eq!(dec_big.meta.num_cpus, 64);
+
+        // 39-bit phys_bits max RAM is 511 GiB (due to 1 GiB PCI hole 3..4 GiB).
+        let mut bad_phys = snap.clone();
+        bad_phys.meta.phys_bits = 39;
+        bad_phys.meta.ram_size = 512u64 << 30;
+        assert!(X86VmSnapshot::decode(&bad_phys.encode().unwrap()).is_err());
+
+        // Exceeding MAX_SNAP_VCPUS must be rejected cleanly.
+        let mut forged_cpus = snap;
+        forged_cpus.meta.num_cpus = (MAX_SNAP_VCPUS + 1) as u32;
+        assert!(X86VmSnapshot::decode(&forged_cpus.encode().unwrap()).is_err());
     }
 }

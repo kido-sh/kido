@@ -261,3 +261,44 @@ func TestDisplayValidationAndJSONRoundTrip(t *testing.T) {
 		t.Fatalf("display JSON round-trip mismatch: %+v", out)
 	}
 }
+
+func TestGPUDrainTimeoutValidationAndJSONRoundTrip(t *testing.T) {
+	ms := int64(5000)
+	info := Info{
+		ID:                "a1b2c3d4e5f6",
+		Name:              "gpu-drain-test",
+		GPU:               true,
+		GPUDrainTimeoutMs: &ms,
+	}
+	b, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Info
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.GPUDrainTimeoutMs == nil || *out.GPUDrainTimeoutMs != 5000 {
+		t.Fatalf("GPUDrainTimeoutMs round-trip = %v, want 5000", out.GPUDrainTimeoutMs)
+	}
+	// Mutating original pointer must not alias container() copy.
+	c := info.container()
+	ms = 999
+	if c.GPUDrainTimeoutMs == nil || *c.GPUDrainTimeoutMs != 5000 {
+		t.Fatalf("container().GPUDrainTimeoutMs aliased source pointer: %v", c.GPUDrainTimeoutMs)
+	}
+	// Zero value (unlimited) must be preserved distinct from nil (default 30s).
+	zero := int64(0)
+	snap := Snapshot{Name: "s1", GPU: true, GPUDrainTimeoutMs: &zero}
+	sb, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sout Snapshot
+	if err := json.Unmarshal(sb, &sout); err != nil {
+		t.Fatal(err)
+	}
+	if sout.GPUDrainTimeoutMs == nil || *sout.GPUDrainTimeoutMs != 0 {
+		t.Fatalf("Snapshot zero GPUDrainTimeoutMs round-trip = %v, want non-nil 0", sout.GPUDrainTimeoutMs)
+	}
+}

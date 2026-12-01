@@ -53,8 +53,8 @@ use crate::arm64_decode::{
 };
 #[cfg(target_os = "linux")]
 use crate::boot::{
-    read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE,
-    GICR_BASE, GICR_SIZE,
+    kvm_gicr_layout, read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICC_BASE, GICC_SIZE,
+    GICD_BASE, GICD_SIZE, GICR_FRAME_SIZE, GICR_MAX_HIGH_CPUS,
 };
 #[cfg(target_os = "linux")]
 use crate::irq::{SpiBackend, SpiMux};
@@ -91,6 +91,10 @@ const PSTATE_EL1H_MASKED: u64 = 0x3c5;
 const KVM_SET_SIGNAL_MASK: libc::c_ulong = 0x4004_ae8b;
 #[cfg(target_os = "linux")]
 const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
+#[cfg(target_os = "linux")]
+const KVM_CAP_NR_VCPUS: libc::c_ulong = 9;
+#[cfg(target_os = "linux")]
+const KVM_CAP_MAX_VCPUS: libc::c_ulong = 66;
 #[cfg(target_os = "linux")]
 const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: libc::c_ulong = 168;
 #[cfg(target_os = "linux")]
@@ -771,10 +775,50 @@ struct PauseState {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn kvm_max_vcpus(kvm: &Kvm) -> usize {
+    let max = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_MAX_VCPUS) };
+    let probed = if max > 0 {
+        max as usize
+    } else {
+        let nr = unsafe { libc::ioctl(kvm.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_NR_VCPUS) };
+        if nr > 0 {
+            nr as usize
+        } else {
+            GICR_MAX_HIGH_CPUS
+        }
+    };
+    probed.clamp(1, GICR_MAX_HIGH_CPUS)
+}
+
+/// Probes the maximum vCPU count supported by host ARM64 KVM (`KVM_CAP_MAX_VCPUS`,
+/// falling back to `KVM_CAP_NR_VCPUS`), clamped by the GICv3 redistributor window.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn max_vcpus() -> usize {
+    match Kvm::new() {
+        Ok(kvm) => kvm_max_vcpus(&kvm),
+        Err(_) => GICR_MAX_HIGH_CPUS,
+    }
+}
+
+/// Probes the maximum IPA bit width supported by host ARM64 KVM (`<= 48`), falling back to 40.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn max_ipa_bits() -> u32 {
+    if let Ok(kvm) = Kvm::new() {
+        let host_ipa = kvm.get_host_ipa_limit();
+        if host_ipa > 0 {
+            return (host_ipa as u32).min(48);
+        }
+    }
+    40
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub struct KvmVm {
     vcpus: Vec<VcpuFd>,
     gic: DeviceFd,
     gic_version: GicVersion,
+    gicr_base: u64,
+    gicr_size: u64,
     vm: Arc<VmFd>,
     _kvm: Kvm,
     _mem: Option<Arc<GuestMemory>>,
@@ -910,15 +954,17 @@ impl KvmVm {
         expected_gic: Option<GicVersion>,
         expected_ipa_bits: Option<u32>,
     ) -> Result<Self, String> {
-        if num_cpus == 0 || num_cpus > 32 {
-            return Err(format!("invalid vCPU count {num_cpus} (must be 1..=32)"));
-        }
-
         let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
         let api = kvm.get_api_version();
         if api != KVM_API_VERSION {
             return Err(format!(
                 "unsupported KVM API version {api} (expected {KVM_API_VERSION})"
+            ));
+        }
+        let hw_max = kvm_max_vcpus(&kvm);
+        if num_cpus == 0 || num_cpus > hw_max {
+            return Err(format!(
+                "invalid vCPU count {num_cpus} (host KVM supports 1..={hw_max})"
             ));
         }
 
@@ -1046,7 +1092,8 @@ impl KvmVm {
             vcpus.push(vcpu);
         }
 
-        let (gic, gic_version) = Self::init_vgic(&vm, num_cpus)?;
+        let (gicr_base, gicr_size) = kvm_gicr_layout(num_cpus);
+        let (gic, gic_version) = Self::init_vgic(&vm, num_cpus, gicr_base)?;
         if let Some(want) = expected_gic {
             if gic_version != want {
                 return Err(format!(
@@ -1059,6 +1106,8 @@ impl KvmVm {
             vcpus,
             gic,
             gic_version,
+            gicr_base,
+            gicr_size,
             vm,
             _kvm: kvm,
             _mem: mem,
@@ -1069,7 +1118,7 @@ impl KvmVm {
         })
     }
 
-    fn init_vgic(vm: &VmFd, num_cpus: usize) -> Result<(DeviceFd, GicVersion), String> {
+    fn init_vgic(vm: &VmFd, num_cpus: usize, gicr_base: u64) -> Result<(DeviceFd, GicVersion), String> {
         let mut dev_v3 = kvm_create_device {
             type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
             fd: 0,
@@ -1077,7 +1126,7 @@ impl KvmVm {
         };
         match vm.create_device(&mut dev_v3) {
             Ok(gic) => {
-                Self::configure_vgic_v3(&gic)?;
+                Self::configure_vgic_v3(&gic, gicr_base)?;
                 Ok((gic, GicVersion::V3))
             }
             Err(e)
@@ -1106,7 +1155,7 @@ impl KvmVm {
         }
     }
 
-    fn configure_vgic_v3(gic: &DeviceFd) -> Result<(), String> {
+    fn configure_vgic_v3(gic: &DeviceFd, redist_addr: u64) -> Result<(), String> {
         let nr_irqs = VGIC_NR_IRQS;
         gic.set_device_attr(&kvm_device_attr {
             flags: 0,
@@ -1125,7 +1174,6 @@ impl KvmVm {
         })
         .map_err(|e| format!("VGIC_V3 DIST={dist_addr:#x}: {e}"))?;
 
-        let redist_addr = GICR_BASE;
         gic.set_device_attr(&kvm_device_attr {
             flags: 0,
             group: KVM_DEV_ARM_VGIC_GRP_ADDR,
@@ -1243,6 +1291,14 @@ impl KvmVm {
 
     pub fn ipa_bits(&self) -> u32 {
         self.ipa_bits
+    }
+
+    pub fn gicr_base(&self) -> u64 {
+        self.gicr_base
+    }
+
+    pub fn gicr_size(&self) -> u64 {
+        self.gicr_size
     }
 
     pub fn configure_vcpu0_boot(&self, kernel_gpa: u64) -> Result<(), String> {
@@ -2965,8 +3021,6 @@ struct NisvRuntimeCtx<'a> {
 }
 
 #[cfg(target_os = "linux")]
-const GICR_FRAME_SIZE: u64 = 0x20000;
-#[cfg(target_os = "linux")]
 const GICD_IGROUPR_END: u32 = 0x0100;
 #[cfg(target_os = "linux")]
 const GICD_IROUTER_END: u32 = 0x8000;
@@ -3072,10 +3126,12 @@ fn vgic_nisv_mmio(
         let aligned = off & !3;
         let attr = ((ctx.cpu_idx as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (aligned as u64);
         (KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr, false, off)
-    } else if ctx.gic_version == GicVersion::V3
-        && (GICR_BASE..GICR_BASE + GICR_SIZE).contains(&ipa)
-    {
-        let rel = ipa - GICR_BASE;
+    } else if ctx.gic_version == GicVersion::V3 {
+        let (gicr_base, gicr_size) = kvm_gicr_layout(ctx.mpidrs.len());
+        if !(gicr_base..gicr_base + gicr_size).contains(&ipa) {
+            return Ok(false);
+        }
+        let rel = ipa - gicr_base;
         let frame_idx = (rel / GICR_FRAME_SIZE) as usize;
         let off = (rel % GICR_FRAME_SIZE) as u32;
         let Some(&mpidr) = ctx.mpidrs.get(frame_idx) else {

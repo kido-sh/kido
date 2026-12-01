@@ -44,3 +44,10 @@ func readLineFromFD(_ context.Context, _ int, _ time.Duration) (string, error) {
 func spawnEmptyKVMSlot(_ context.Context, _ SlotPoolConfig, _ int) (*WarmSlot, error) {
 	return nil, errors.New("pre-warmed KVM slot pool requires ARM64 Linux")
 }
+
+func hostTotalRAMBytes() uint64 { return 0 }
+
+func probeNofileLimit() uint64 { return 0 }
+
+// RaiseSlotDaemonNofile is a no-op on unsupported platforms.
+func RaiseSlotDaemonNofile() {}

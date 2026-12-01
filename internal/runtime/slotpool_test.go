@@ -1219,3 +1219,121 @@ func TestSlotPoolStrictDaemonRefusesDowngradeAndSetsParentRAM(t *testing.T) {
 		t.Fatalf("ephemeral claim must not pass parent_ram:\n%s", payloads[2])
 	}
 }
+
+func makeSnapshotStateBytesWithArchIPA(archID uint32, ipaBits uint32, ramSize uint64, numCPUs uint32) []byte {
+	raw := makeSnapshotStateBytesWithArch(archID, ramSize, numCPUs)
+	payload := raw[snapshotStateHeaderSize:]
+	binary.LittleEndian.PutUint32(payload[9:13], ipaBits)
+	crc := crc32.Checksum(payload, castagnoliTable)
+	binary.LittleEndian.PutUint32(raw[16:20], crc)
+	return raw
+}
+
+func TestUncappedSnapshotMetaAndSlotPoolScaling(t *testing.T) {
+	// Snapshot metadata accepts >32 CPUs and >64 GiB RAM per arch + IPA/phys width.
+	rawHVF128 := makeSnapshotStateBytesWithArchIPA(snapshotArchHVFAArch64, 40, 128<<30, 64)
+	meta, err := validateSnapshotStateHeaderAndMetaForHost(rawHVF128, "darwin", GuestArchARM64)
+	if err != nil {
+		t.Fatalf("40-bit HVF 128GiB/64vCPU rejected: %v", err)
+	}
+	if meta.numCPUs != 64 || meta.ramSize != 128<<30 {
+		t.Fatalf("meta = %+v, want 64 CPUs and 128GiB", meta)
+	}
+
+	// 40-bit ARM64 rejects 256 GiB (>255.25 GiB), while 42-bit ARM64 accepts 1 TiB and 256 vCPUs.
+	raw40Bad := makeSnapshotStateBytesWithArchIPA(snapshotArchAArch64, 40, 256<<30, 64)
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(raw40Bad, "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected 40-bit ARM64 snapshot with 256GiB RAM to fail")
+	}
+	raw42Big := makeSnapshotStateBytesWithArchIPA(snapshotArchAArch64, 42, 1<<40, 256)
+	meta42, err := validateSnapshotStateHeaderAndMetaForHost(raw42Big, "linux", GuestArchARM64)
+	if err != nil {
+		t.Fatalf("42-bit ARM64 1TiB/256vCPU rejected: %v", err)
+	}
+	if meta42.numCPUs != 256 || meta42.ramSize != 1<<40 {
+		t.Fatalf("meta42 = %+v, want 256 CPUs and 1TiB", meta42)
+	}
+
+	// x86_64 46-bit accepts 512 GiB RAM and 254 vCPUs; 39-bit rejects 512 GiB (>511 GiB PCI hole).
+	rawX86Big := makeSnapshotStateBytesWithArchIPA(snapshotArchX86_64, 46, 512<<30, 254)
+	metaX86, err := validateSnapshotStateHeaderAndMetaForHost(rawX86Big, "linux", GuestArchAMD64)
+	if err != nil {
+		t.Fatalf("46-bit x86_64 512GiB/254vCPU rejected: %v", err)
+	}
+	if metaX86.numCPUs != 254 || metaX86.ramSize != 512<<30 {
+		t.Fatalf("metaX86 = %+v, want 254 CPUs and 512GiB", metaX86)
+	}
+	rawX8639Bad := makeSnapshotStateBytesWithArchIPA(snapshotArchX86_64, 39, 512<<30, 64)
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(rawX8639Bad, "linux", GuestArchAMD64); err == nil {
+		t.Fatal("expected 39-bit x86_64 snapshot with 512GiB RAM to fail")
+	}
+
+	// Anti-OOM CPU bound remains enforced at snapshotMaxCPUs (4096).
+	rawForgedCPUs := makeSnapshotStateBytesWithArchIPA(snapshotArchAArch64, 40, 1<<30, snapshotMaxCPUs+1)
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(rawForgedCPUs, "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected forged numCPUs > snapshotMaxCPUs to fail")
+	}
+
+	// ParseSlotShapes accepts shapes > 32 and enforces snapshotMaxCPUs ceiling.
+	shapes, err := ParseSlotShapes("2,64,128,256")
+	if err != nil || len(shapes) != 4 || shapes[3] != 256 {
+		t.Fatalf("ParseSlotShapes(2,64,128,256) = (%v, %v)", shapes, err)
+	}
+	if _, err := ParseSlotShapes(strconv.Itoa(snapshotMaxCPUs + 1)); err == nil {
+		t.Fatal("expected ParseSlotShapes above snapshotMaxCPUs to fail")
+	}
+
+	// Dynamic RLIMIT_NOFILE scaling for SnapshotPoolCache.
+	cases := []struct {
+		nofile uint64
+		want   int
+	}{
+		{0, minCachedSnapshots},
+		{64, 16},
+		{256, 32},
+		{1024, 224},
+		{10240, 2528},
+		{65536, 16352},
+		{1048576, maxSafeCachedSnaps},
+	}
+	for _, tc := range cases {
+		if got := maxCachedSnapshotsForNofile(tc.nofile); got != tc.want {
+			t.Errorf("maxCachedSnapshotsForNofile(%d) = %d, want %d", tc.nofile, got, tc.want)
+		}
+	}
+	autoCache := NewSnapshotPoolCache(0)
+	if autoCache.Cap() < 8 || autoCache.Cap() > maxSafeCachedSnaps {
+		t.Fatalf("NewSnapshotPoolCache(0).Cap() = %d out of range", autoCache.Cap())
+	}
+	customCache := NewSnapshotPoolCache(500)
+	if customCache.Cap() != 500 {
+		t.Fatalf("NewSnapshotPoolCache(500).Cap() = %d, want 500", customCache.Cap())
+	}
+	cappedCache := NewSnapshotPoolCache(maxSafeCachedSnaps + 999)
+	if cappedCache.Cap() != maxSafeCachedSnaps {
+		t.Fatalf("NewSnapshotPoolCache(over).Cap() = %d, want %d", cappedCache.Cap(), maxSafeCachedSnaps)
+	}
+
+	// Raised zero-RSS MAP_NORESERVE VA hole defaults scale with host RAM and stay arch-safe.
+	if DefaultSlotMaxRAMMiB != 65536 {
+		t.Fatalf("DefaultSlotMaxRAMMiB = %d, want 65536", DefaultSlotMaxRAMMiB)
+	}
+	if got := defaultSlotMaxRAMMiBFor(16<<30, GuestArchARM64); got != 65536 {
+		t.Errorf("16GiB ARM64 auto max RAM = %d, want 65536", got)
+	}
+	if got := defaultSlotMaxRAMMiBFor(48<<30, GuestArchARM64); got != 65536 {
+		t.Errorf("48GiB ARM64 auto max RAM = %d, want 65536", got)
+	}
+	if got := defaultSlotMaxRAMMiBFor(128<<30, GuestArchARM64); got != 131072 {
+		t.Errorf("128GiB ARM64 auto max RAM = %d, want 131072", got)
+	}
+	if got := defaultSlotMaxRAMMiBFor(512<<30, GuestArchARM64); got != arm64AutoMaxRAMMiB {
+		t.Errorf("512GiB ARM64 auto max RAM = %d, want %d", got, arm64AutoMaxRAMMiB)
+	}
+	if got := defaultSlotMaxRAMMiBFor(512<<30, GuestArchAMD64); got != x86AutoMaxRAMMiB {
+		t.Errorf("512GiB AMD64 auto max RAM = %d, want %d", got, x86AutoMaxRAMMiB)
+	}
+	if got := ProbeDefaultSlotMaxRAMMiB(); got < DefaultSlotMaxRAMMiB {
+		t.Errorf("ProbeDefaultSlotMaxRAMMiB() = %d, want >= %d", got, DefaultSlotMaxRAMMiB)
+	}
+}

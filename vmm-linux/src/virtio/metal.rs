@@ -3021,15 +3021,43 @@ impl VirtioMetal {
         drop(workers);
     }
 
+    /// Returns `--gpu-drain-timeout <ms>` CLI arguments to forward when spawning
+    /// `kido-vk-worker`, leaving third-party workers untouched.
+    #[allow(dead_code)]
+    pub(crate) fn worker_drain_timeout_args(
+        worker_path: &Path,
+        drain_timeout: Option<Duration>,
+    ) -> Vec<String> {
+        let is_vk = worker_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "kido-vk-worker" || n.starts_with("kido-vk-worker-"));
+        if !is_vk {
+            return Vec::new();
+        }
+        let ms: u64 = match drain_timeout.filter(|d| !d.is_zero()) {
+            Some(d) => d.as_millis().clamp(1, (u64::MAX - 1) as u128) as u64,
+            None => 0,
+        };
+        vec!["--gpu-drain-timeout".to_string(), ms.to_string()]
+    }
+
     #[cfg(target_os = "linux")]
     fn spawn_external_worker(
         worker_path: &Path,
         subspec: Option<&str>,
         shm_bytes: u64,
         handshake_timeout: Duration,
+        drain_timeout: Option<Duration>,
     ) -> Result<SpawnedWorker, String> {
         let shm = ShmBacking::new_memfd(shm_bytes)?;
-        Self::spawn_external_worker_with_shm(worker_path, subspec, shm, handshake_timeout)
+        Self::spawn_external_worker_with_shm(
+            worker_path,
+            subspec,
+            shm,
+            handshake_timeout,
+            drain_timeout,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -3038,6 +3066,7 @@ impl VirtioMetal {
         subspec: Option<&str>,
         shm: Arc<ShmBacking>,
         handshake_timeout: Duration,
+        drain_timeout: Option<Duration>,
     ) -> Result<SpawnedWorker, String> {
         use std::os::unix::io::FromRawFd;
 
@@ -3070,6 +3099,10 @@ impl VirtioMetal {
             "--shm-bytes",
             &shm_bytes.to_string(),
         ]);
+        let drain_args = Self::worker_drain_timeout_args(worker_path, drain_timeout);
+        if !drain_args.is_empty() {
+            cmd.args(&drain_args);
+        }
         if let Some(sub) = subspec.filter(|s| !s.is_empty()) {
             cmd.env("KIDO_GPU_SPEC", sub);
         }
@@ -3177,6 +3210,7 @@ impl VirtioMetal {
             subspec.as_deref(),
             req.memory_bytes,
             req.timeout,
+            self.policy.effective_drain_timeout(),
         )?;
         self.attach_slot_internal(
             req,
@@ -3232,6 +3266,7 @@ impl VirtioMetal {
             subspec.as_deref(),
             req.memory_bytes,
             req.timeout,
+            self.policy.effective_drain_timeout(),
         )?;
         self.attach_slot_internal(
             req,
@@ -3801,7 +3836,7 @@ impl VirtioMetal {
         let drain_timeout_ms = self
             .policy
             .effective_drain_timeout()
-            .map(|d| d.as_millis().clamp(1, u64::MAX as u128) as u64)
+            .map(|d| d.as_millis().clamp(1, (u64::MAX - 1) as u128) as u64)
             .unwrap_or(0);
         let mut temp_guard = TempFilesGuard::default();
 
@@ -4107,6 +4142,7 @@ impl VirtioMetal {
                 subspec.as_deref(),
                 shm,
                 Duration::from_secs(10),
+                self.policy.effective_drain_timeout(),
             )?;
             Ok(RestoredWorker {
                 sock: spawned.sock,
@@ -9352,5 +9388,29 @@ mod tests {
             "rejection should happen before looping over 2M records"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn worker_drain_timeout_args_only_for_kido_vk_worker() {
+        let vk = Path::new("/usr/local/libexec/kido/kido-vk-worker");
+        let vk_arch = Path::new("/opt/bin/kido-vk-worker-aarch64");
+        let third_party = Path::new("/usr/local/bin/custom-metal-worker");
+
+        assert_eq!(
+            VirtioMetal::worker_drain_timeout_args(vk, Some(Duration::from_secs(30))),
+            vec!["--gpu-drain-timeout".to_string(), "30000".to_string()]
+        );
+        assert_eq!(
+            VirtioMetal::worker_drain_timeout_args(vk, None),
+            vec!["--gpu-drain-timeout".to_string(), "0".to_string()]
+        );
+        assert_eq!(
+            VirtioMetal::worker_drain_timeout_args(vk_arch, Some(Duration::from_millis(4500))),
+            vec!["--gpu-drain-timeout".to_string(), "4500".to_string()]
+        );
+        assert!(
+            VirtioMetal::worker_drain_timeout_args(third_party, Some(Duration::from_secs(30)))
+                .is_empty()
+        );
     }
 }

@@ -21,12 +21,29 @@ pub const GICC_BASE: u64 = 0x0801_0000;
 pub const GICC_SIZE: u64 = 0x0001_0000;
 pub const GICR_BASE: u64 = 0x080a_0000;
 pub const GICR_SIZE: u64 = 0x00f6_0000;
+pub const GICR_FRAME_SIZE: u64 = 0x0002_0000;
+pub const GICR_MAX_LOW_CPUS: usize = (GICR_SIZE / GICR_FRAME_SIZE) as usize;
+// Enlarged Linux KVM GICv3 redistributor window (64 MiB = 512 vCPUs) below PCIe MMIO32.
+pub const GICR_HIGH_BASE: u64 = 0x0a00_0000;
+pub const GICR_HIGH_SIZE: u64 = 0x0400_0000;
+pub const GICR_MAX_HIGH_CPUS: usize = (GICR_HIGH_SIZE / GICR_FRAME_SIZE) as usize;
 // macOS HVF requires a 32 MiB GICR region; place at 0x0a00_0000..0x0c00_0000
 // so it never overlaps PL011 (0x0900_0000) or PL031 (0x0901_0000).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const HVF_GICR_BASE: u64 = 0x0a00_0000;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const HVF_GICR_SIZE: u64 = 0x0200_0000;
+
+/// Returns the deterministic Linux KVM GICv3 redistributor `(base, size)` window
+/// for `num_cpus`, preserving `GICR_BASE..GICR_BASE+GICR_SIZE` for `<= 123` vCPUs.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub fn kvm_gicr_layout(num_cpus: usize) -> (u64, u64) {
+    if num_cpus <= GICR_MAX_LOW_CPUS {
+        (GICR_BASE, GICR_SIZE)
+    } else {
+        (GICR_HIGH_BASE, GICR_HIGH_SIZE)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GicVersion {
@@ -151,6 +168,54 @@ pub fn ecam_layout_for_pa_bits(pa_bits: u32) -> EcamLayout {
             mmio64_size: PCIE_MMIO64_FULL,
         }
     }
+}
+
+/// Computes the ARM64 PCIe ECAM + 64-bit MMIO layout for `(pa_bits, ram_end)`.
+/// Preserves the exact legacy layout (`ECAM = 0x40_1000_0000`, `MMIO64 = 0x80_0000_0000`)
+/// whenever `ram_end <= PCIE_ECAM_HIGH_BASE`, and cleanly relocates high ECAM +
+/// 512 GiB MMIO64 above `ram_end` on 42/44/48-bit IPA hosts when RAM exceeds 255.25 GiB.
+pub fn ecam_layout_for_ram(pa_bits: u32, ram_end: u64) -> Result<EcamLayout, String> {
+    if pa_bits < 32 {
+        return Err(format!("unsupported ARM64 IPA width {pa_bits}-bit"));
+    }
+    let eff_bits = pa_bits.min(48);
+    let ipa_limit = 1u64.checked_shl(eff_bits).unwrap_or(u64::MAX);
+    if ram_end > ipa_limit {
+        return Err(format!(
+            "guest RAM end {ram_end:#x} exceeds {eff_bits}-bit IPA limit {ipa_limit:#x}"
+        ));
+    }
+    if pa_bits < 40 {
+        return Ok(ecam_layout_for_pa_bits(pa_bits));
+    }
+    if ram_end <= PCIE_ECAM_HIGH_BASE {
+        return Ok(ecam_layout_for_pa_bits(pa_bits));
+    }
+    if pa_bits < 42 {
+        return Err(format!(
+            "guest RAM end {ram_end:#x} exceeds {pa_bits}-bit IPA RAM ceiling {PCIE_ECAM_HIGH_BASE:#x}"
+        ));
+    }
+    let ecam_base = align_up(ram_end, PCIE_ECAM_HIGH_SIZE)?;
+    let ecam_end = ecam_base
+        .checked_add(PCIE_ECAM_HIGH_SIZE)
+        .ok_or_else(|| "ECAM address overflow".to_string())?;
+    let mmio64_base = align_up(ecam_end, PCIE_MMIO64_FULL)?;
+    let mmio64_end = mmio64_base
+        .checked_add(PCIE_MMIO64_FULL)
+        .ok_or_else(|| "MMIO64 address overflow".to_string())?;
+    if mmio64_end > ipa_limit {
+        return Err(format!(
+            "guest RAM end {ram_end:#x} leaves insufficient {eff_bits}-bit IPA headroom for ECAM+MMIO64 (need {mmio64_end:#x} <= {ipa_limit:#x})"
+        ));
+    }
+    Ok(EcamLayout {
+        base: ecam_base,
+        size: PCIE_ECAM_HIGH_SIZE,
+        max_bus: 255,
+        mmio64_base,
+        mmio64_size: PCIE_MMIO64_FULL,
+    })
 }
 
 pub fn mpidr_to_dt_affinity(mpidr: u64) -> u64 {
@@ -1052,5 +1117,91 @@ mod tests {
         assert_eq!(u64::from_be_bytes(gic_reg[8..16].try_into().unwrap()), GICD_SIZE);
         assert_eq!(u64::from_be_bytes(gic_reg[16..24].try_into().unwrap()), HVF_GICR_BASE);
         assert_eq!(u64::from_be_bytes(gic_reg[24..32].try_into().unwrap()), HVF_GICR_SIZE);
+    }
+
+    #[test]
+    fn ecam_layout_for_ram_preserves_40bit_and_relocates_high_ipa() {
+        // Legacy 40-bit compat: <= 255.25 GiB keeps exact historical ECAM + MMIO64 layout.
+        let legacy = ecam_layout_for_ram(40, PCIE_ECAM_HIGH_BASE).unwrap();
+        assert_eq!(legacy, ecam_layout_for_pa_bits(40));
+        assert!(ecam_layout_for_ram(40, PCIE_ECAM_HIGH_BASE + 0x1000).is_err());
+
+        // 42-bit host with 512 GiB RAM relocates ECAM (256 MiB aligned) + 512 GiB MMIO64 above ram_end.
+        let ram512_end = RAM_BASE + (512u64 << 30);
+        let l42 = ecam_layout_for_ram(42, ram512_end).unwrap();
+        assert!(l42.base >= ram512_end);
+        assert_eq!(l42.base % PCIE_ECAM_HIGH_SIZE, 0);
+        assert!(l42.mmio64_base >= l42.base + l42.size);
+        assert_eq!(l42.mmio64_base % PCIE_MMIO64_FULL, 0);
+        assert_eq!(l42.mmio64_size, PCIE_MMIO64_FULL);
+        assert!(l42.mmio64_base + l42.mmio64_size <= (1u64 << 42));
+
+        // 44-bit with 4 TiB RAM and 48-bit with 64 TiB RAM both fit cleanly inside IPA.
+        let l44 = ecam_layout_for_ram(44, RAM_BASE + (4u64 << 40)).unwrap();
+        assert!(l44.base >= RAM_BASE + (4u64 << 40));
+        assert!(l44.mmio64_base + l44.mmio64_size <= (1u64 << 44));
+
+        let l48 = ecam_layout_for_ram(48, RAM_BASE + (64u64 << 40)).unwrap();
+        assert!(l48.base >= RAM_BASE + (64u64 << 40));
+        assert!(l48.mmio64_base + l48.mmio64_size <= (1u64 << 48));
+
+        // Verify FDT encodes the relocated ECAM + MMIO64 ranges without overlap.
+        let dtb = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: 512u64 << 30,
+            cpu_mpidrs: &[0x8000_0000],
+            gic_version: GicVersion::V3,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
+            ecam: l42,
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: 0,
+            initrd_end: 0,
+            rng_seed: [0x55; 32],
+        })
+        .unwrap();
+        let props = collect_fdt_paths_and_props(&dtb);
+        let pcie_reg = props
+            .iter()
+            .find(|(p, n, _)| p == "/pcie@10000000" && n == "reg")
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(
+            u64::from_be_bytes(pcie_reg[0..8].try_into().unwrap()),
+            l42.base
+        );
+        assert_eq!(
+            u64::from_be_bytes(pcie_reg[8..16].try_into().unwrap()),
+            l42.size
+        );
+        let pcie_ranges = props
+            .iter()
+            .find(|(p, n, _)| p == "/pcie@10000000" && n == "ranges")
+            .unwrap()
+            .2
+            .clone();
+        // Second 28-byte ranges entry is 64-bit MMIO: phys(4..12), cpu(12..20), size(20..28).
+        assert_eq!(
+            u64::from_be_bytes(pcie_ranges[28 + 12..28 + 20].try_into().unwrap()),
+            l42.mmio64_base
+        );
+        assert_eq!(
+            u64::from_be_bytes(pcie_ranges[28 + 20..28 + 28].try_into().unwrap()),
+            l42.mmio64_size
+        );
+
+        // KVM GICv3 redistributor window switches cleanly for >123 CPUs without overlapping MMIO32.
+        assert_eq!(kvm_gicr_layout(1), (GICR_BASE, GICR_SIZE));
+        assert_eq!(kvm_gicr_layout(GICR_MAX_LOW_CPUS), (GICR_BASE, GICR_SIZE));
+        assert_eq!(
+            kvm_gicr_layout(GICR_MAX_LOW_CPUS + 1),
+            (GICR_HIGH_BASE, GICR_HIGH_SIZE)
+        );
+        assert_eq!(
+            kvm_gicr_layout(GICR_MAX_HIGH_CPUS),
+            (GICR_HIGH_BASE, GICR_HIGH_SIZE)
+        );
+        const _: () = assert!(GICR_HIGH_BASE + GICR_HIGH_SIZE <= PCIE_MMIO32_BASE);
     }
 }

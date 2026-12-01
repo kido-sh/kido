@@ -8,9 +8,12 @@ use crate::x86_64::boot::{
 pub const ACPI_XSDT_GPA: u64 = X86_RSDP_GPA + 0x0100;
 pub const ACPI_FADT_GPA: u64 = X86_RSDP_GPA + 0x0200;
 pub const ACPI_MADT_GPA: u64 = X86_RSDP_GPA + 0x0400;
-pub const ACPI_MCFG_GPA: u64 = X86_RSDP_GPA + 0x0600;
-pub const ACPI_DSDT_GPA: u64 = X86_RSDP_GPA + 0x0800;
+pub const ACPI_MCFG_GPA: u64 = X86_RSDP_GPA + 0x1400;
+pub const ACPI_DSDT_GPA: u64 = X86_RSDP_GPA + 0x1600;
 const ACPI_TABLE_LIMIT: u64 = X86_RSDP_GPA + 0x10000;
+
+/// Architectural 8-bit xAPIC ID ceiling (`0..=253`; `0xfe` IOAPIC/MSI, `0xff` broadcast).
+pub const X86_MAX_VCPUS: usize = 254;
 
 const ACPI_OEM_ID: &[u8; 6] = b"KIDO  ";
 const ACPI_CREATOR_ID: &[u8; 4] = b"KIDO";
@@ -107,8 +110,10 @@ pub fn build_fadt(dsdt_gpa: u64) -> Vec<u8> {
 }
 
 pub fn build_madt(num_cpus: usize) -> Result<Vec<u8>, String> {
-    if num_cpus == 0 || num_cpus > 32 {
-        return Err(format!("invalid MADT CPU count {num_cpus}"));
+    if num_cpus == 0 || num_cpus > X86_MAX_VCPUS {
+        return Err(format!(
+            "invalid MADT CPU count {num_cpus} (xAPIC supports 1..={X86_MAX_VCPUS})"
+        ));
     }
     let mut buf = vec![0u8; 44];
     buf[36..40].copy_from_slice(&(X86_LAPIC_BASE as u32).to_le_bytes());
@@ -451,5 +456,43 @@ mod tests {
                 ((4097 >> 12) & 0xff) as u8
             ]
         );
+    }
+
+    #[test]
+    fn acpi_madt_supports_up_to_254_vcpus_without_overlap() {
+        assert!(build_madt(0).is_err());
+        assert!(build_madt(X86_MAX_VCPUS + 1).is_err());
+
+        let madt64 = build_madt(64).unwrap();
+        assert_eq!(sum8(&madt64), 0);
+        assert_eq!(madt64.len(), 44 + 64 * 8 + 12 + 10);
+
+        let madt254 = build_madt(X86_MAX_VCPUS).unwrap();
+        assert_eq!(sum8(&madt254), 0);
+        assert_eq!(madt254.len(), 44 + 254 * 8 + 12 + 10);
+        assert!(
+            ACPI_MADT_GPA + madt254.len() as u64 <= ACPI_MCFG_GPA,
+            "254-vCPU MADT must not overlap MCFG"
+        );
+        for cpu in 0..X86_MAX_VCPUS {
+            let off = 44 + cpu * 8;
+            assert_eq!(madt254[off], 0);
+            assert_eq!(madt254[off + 1], 8);
+            assert_eq!(madt254[off + 2], cpu as u8);
+            assert_eq!(madt254[off + 3], cpu as u8);
+            assert_eq!(
+                u32::from_le_bytes(madt254[off + 4..off + 8].try_into().unwrap()),
+                1
+            );
+        }
+
+        let mem = GuestMemory::from_vec(0, vec![0u8; 2 * 1024 * 1024]);
+        write_acpi_tables(&mem, X86_MAX_VCPUS).unwrap();
+        let mut mcfg_sig = [0u8; 4];
+        mem.read_slice(ACPI_MCFG_GPA, &mut mcfg_sig).unwrap();
+        assert_eq!(&mcfg_sig, b"MCFG");
+        let mut dsdt_sig = [0u8; 4];
+        mem.read_slice(ACPI_DSDT_GPA, &mut dsdt_sig).unwrap();
+        assert_eq!(&dsdt_sig, b"DSDT");
     }
 }
