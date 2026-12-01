@@ -15,9 +15,10 @@ func init() {
 func ctrImportOCI(ctx context.Context, args []string) int {
 	fs := ctrFlags("import-oci", "[OPTIONS] SOURCE [TARGET_IMAGE[:TAG]]")
 	platform := fs.String("platform", "", "OCI platform to select (default: linux/<host-arch>)")
-	kernel := fs.String("kernel", "", "path to Linux kernel image (auto-discovered if omitted)")
+	kernel := fs.String("kernel", "", "path to Linux kernel image (auto-discovered or downloaded if omitted)")
 	initrd := fs.String("initrd", "", "optional path to Linux initramfs cpio (auto-discovered if omitted)")
 	agent := fs.String("agent", "", "path to static musl kido-agent binary (auto-discovered if omitted)")
+	noKernelDownload := fs.Bool("no-kernel-download", false, "do not automatically download a Linux kernel if none is found locally")
 	sizeStr := fs.String("size", "", "ext4 rootfs disk size, e.g. 2G or 512M (default: auto)")
 	scanISA := fs.Bool("scan-isa", false, "opt-in bounded ELF/Mach-O scan to verify CPU ISA/ABI (default: zero binary scanning)")
 	isa := fs.String("isa", "", "explicit required CPU ISA override (e.g. armv8.2-a, x86-64-v3)")
@@ -45,18 +46,19 @@ func ctrImportOCI(ctx context.Context, args []string) int {
 		return ctrFail(err)
 	}
 	res, err := rt.ImportOCI(ctx, runtime.OCIImportOptions{
-		Source:          fs.Arg(0),
-		TargetRef:       targetRef,
-		Platform:        *platform,
-		KernelPath:      *kernel,
-		InitrdPath:      *initrd,
-		AgentPath:       *agent,
-		DiskSizeBytes:   diskBytes,
-		ScanISA:         *scanISA,
-		ExplicitISA:     *isa,
-		RequireFeatures: reqFeatures,
-		Force:           *force,
-		Progress:        os.Stderr,
+		Source:           fs.Arg(0),
+		TargetRef:        targetRef,
+		Platform:         *platform,
+		KernelPath:       *kernel,
+		InitrdPath:       *initrd,
+		AgentPath:        *agent,
+		DiskSizeBytes:    diskBytes,
+		ScanISA:          *scanISA,
+		ExplicitISA:      *isa,
+		RequireFeatures:  reqFeatures,
+		NoKernelDownload: *noKernelDownload,
+		Force:            *force,
+		Progress:         os.Stderr,
 	})
 	if err != nil {
 		return ctrFail(err)

@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,18 +20,19 @@ import (
 
 // OCIImportOptions configures Runtime.ImportOCI.
 type OCIImportOptions struct {
-	Source          string    // local OCI dir, OCI/docker-save tar, or remote OCI registry ref
-	TargetRef       string    // destination local image NAME[:TAG]; empty derives from Source
-	Platform        string    // os/arch[/variant]; empty defaults to linux/<host-arch>
-	KernelPath      string    // Linux kernel path (auto-discovered when empty)
-	InitrdPath      string    // optional initramfs cpio path (auto-discovered when empty)
-	AgentPath       string    // static musl kido-agent binary path (auto-discovered when empty)
-	DiskSizeBytes   int64     // logical ext4 size in bytes (0 = auto)
-	ScanISA         bool      // opt-in bounded ELF/Mach-O scan (default false = zero scan)
-	ExplicitISA     string    // explicit --isa override (e.g., armv8.2-a, x86-64-v3)
-	RequireFeatures []string  // explicit --require-feature entries
-	Force           bool      // overwrite existing local image if unused
-	Progress        io.Writer // optional status/progress stream
+	Source           string    // local OCI dir, OCI/docker-save tar, or remote OCI registry ref
+	TargetRef        string    // destination local image NAME[:TAG]; empty derives from Source
+	Platform         string    // os/arch[/variant]; empty defaults to linux/<host-arch>
+	KernelPath       string    // Linux kernel path (auto-discovered or downloaded when empty)
+	InitrdPath       string    // optional initramfs cpio path (auto-discovered when empty)
+	AgentPath        string    // static musl kido-agent binary path (auto-discovered when empty)
+	DiskSizeBytes    int64     // logical ext4 size in bytes (0 = auto)
+	ScanISA          bool      // opt-in bounded ELF/Mach-O scan (default false = zero scan)
+	ExplicitISA      string    // explicit --isa override (e.g., armv8.2-a, x86-64-v3)
+	RequireFeatures  []string  // explicit --require-feature entries
+	NoKernelDownload bool      // disable automatic Linux kernel download when none exists locally
+	Force            bool      // overwrite existing local image if unused
+	Progress         io.Writer // optional status/progress stream
 }
 
 // OCIImportResult summarizes a completed OCI-to-microVM image import.
@@ -85,6 +88,9 @@ func (r *Runtime) ImportOCI(ctx context.Context, opts OCIImportOptions) (*OCIImp
 	} else if looksLikeLocalPath(opts.Source) {
 		return nil, fmt.Errorf("local OCI source %q: %w", opts.Source, statErr)
 	} else {
+		if isOfflineEnv() {
+			return nil, fmt.Errorf("cannot pull remote OCI image %q while KIDO_OFFLINE is set: pass a local OCI layout directory or tarball instead", opts.Source)
+		}
 		pulled, perr := registry.PullStandardOCI(ctx, registry.OCIPullOptions{
 			Remote:   opts.Source,
 			Platform: opts.Platform,
@@ -136,7 +142,7 @@ func (r *Runtime) ImportOCI(ctx context.Context, opts OCIImportOptions) (*OCIImp
 	}
 
 	// Resolve and validate Linux kernel, optional initrd, and static musl kido-agent.
-	kernelPath, initrdPath, err := r.resolveLinuxBootAssets(normArch, opts.KernelPath, opts.InitrdPath)
+	kernelPath, initrdPath, err := r.resolveLinuxBootAssets(ctx, normArch, opts.KernelPath, opts.InitrdPath, opts.NoKernelDownload, opts.Progress)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +309,7 @@ func injectLinuxGuestRuntime(tree *vfsTree, agentPath string) error {
 	return nil
 }
 
-func (r *Runtime) resolveLinuxBootAssets(arch, explicitKernel, explicitInitrd string) (kernelPath, initrdPath string, err error) {
+func (r *Runtime) resolveLinuxBootAssets(ctx context.Context, arch, explicitKernel, explicitInitrd string, noKernelDownload bool, progress io.Writer) (kernelPath, initrdPath string, err error) {
 	if explicitKernel != "" {
 		kp, err := resolveRegularFile(explicitKernel)
 		if err != nil {
@@ -346,21 +352,39 @@ func (r *Runtime) resolveLinuxBootAssets(arch, explicitKernel, explicitInitrd st
 			}
 		}
 	}
+	if kernelPath != "" {
+		if initrdPath == "" {
+			if sib := filepath.Join(filepath.Dir(kernelPath), "initrd.cpio"); isRegularFile(sib) {
+				initrdPath = sib
+			}
+		}
+		return kernelPath, initrdPath, nil
+	}
 
 	// Check cached kernel directories ($KIDO_HOME/kernels/linux-<arch>/kernel and installed libexec/share).
 	if kernelPath == "" {
-		var dirs []string
-		dirs = append(dirs, filepath.Join(r.Home, "kernels", "linux-"+arch))
-		if exe, eerr := os.Executable(); eerr == nil {
-			if real, serr := filepath.EvalSymlinks(exe); serr == nil {
-				exe = real
+		homeKernelsRoot := filepath.Join(r.Home, "kernels")
+		homeKernelDir := filepath.Join(homeKernelsRoot, "linux-"+arch)
+		if _, lerr := os.Lstat(homeKernelsRoot); lerr == nil {
+			if perr := checkPrivateDir(homeKernelsRoot, false); perr != nil {
+				return "", "", perr
 			}
-			exeDir := filepath.Dir(exe)
-			dirs = append(dirs,
-				filepath.Join(exeDir, "kernels", "linux-"+arch),
-				filepath.Join(exeDir, "..", "libexec", "kido", "kernels", "linux-"+arch),
-				filepath.Join(exeDir, "..", "share", "kido", "kernels", "linux-"+arch),
-			)
+		}
+		if _, lerr := os.Lstat(homeKernelDir); lerr == nil {
+			if perr := checkPrivateDir(homeKernelDir, false); perr != nil {
+				return "", "", perr
+			}
+		}
+		var dirs []string
+		dirs = append(dirs, homeKernelDir)
+		if exe, eerr := os.Executable(); eerr == nil {
+			for _, exeDir := range uniqueExeDirs(exe) {
+				dirs = append(dirs,
+					filepath.Join(exeDir, "kernels", "linux-"+arch),
+					filepath.Join(exeDir, "..", "libexec", "kido", "kernels", "linux-"+arch),
+					filepath.Join(exeDir, "..", "share", "kido", "kernels", "linux-"+arch),
+				)
+			}
 		}
 		for _, d := range dirs {
 			kp := filepath.Join(d, "kernel")
@@ -380,7 +404,7 @@ func (r *Runtime) resolveLinuxBootAssets(arch, explicitKernel, explicitInitrd st
 
 	// Fallback: reuse verified kernel + initrd from an existing local Linux image of matching arch.
 	if kernelPath == "" {
-		if imgs, ierr := r.Images(context.Background()); ierr == nil {
+		if imgs, ierr := r.Images(ctx); ierr == nil {
 			for _, img := range imgs {
 				if !IsLinuxGuest(img.OS) {
 					continue
@@ -405,13 +429,41 @@ func (r *Runtime) resolveLinuxBootAssets(arch, explicitKernel, explicitInitrd st
 		}
 	}
 
+	// Auto-provision verified minimal Linux kernel + initrd into $KIDO_HOME/kernels/linux-<arch>/.
 	if kernelPath == "" {
-		return "", "", fmt.Errorf(
-			"no Linux %s kernel found: pass --kernel PATH, place a kernel at %s, or load a base Linux kido image first",
-			arch, filepath.Join(r.Home, "kernels", "linux-"+arch, "kernel"),
-		)
+		if noKernelDownload || isOfflineEnv() {
+			return "", "", fmt.Errorf(
+				"no Linux %s kernel found (automatic download disabled via --no-kernel-download or KIDO_OFFLINE): pass --kernel PATH, set KIDO_LINUX_KERNEL, or place a kernel at %s",
+				arch, filepath.Join(r.Home, "kernels", "linux-"+arch, "kernel"),
+			)
+		}
+		kp, ip, ferr := r.ensureLinuxKernel(ctx, arch, progress)
+		if ferr != nil {
+			return "", "", fmt.Errorf(
+				"auto-provision Linux %s kernel failed: %w (pass --kernel PATH or set KIDO_LINUX_KERNEL to supply a local kernel)",
+				arch, ferr,
+			)
+		}
+		kernelPath = kp
+		if initrdPath == "" {
+			initrdPath = ip
+		}
 	}
 	return kernelPath, initrdPath, nil
+}
+
+func uniqueExeDirs(exePath string) []string {
+	if exePath == "" {
+		return nil
+	}
+	dirs := []string{filepath.Dir(exePath)}
+	if real, err := filepath.EvalSymlinks(exePath); err == nil {
+		realDir := filepath.Dir(real)
+		if realDir != dirs[0] {
+			dirs = append(dirs, realDir)
+		}
+	}
+	return dirs
 }
 
 func (r *Runtime) resolveLinuxAgentAsset(arch, explicitAgent string) (string, error) {
@@ -422,6 +474,11 @@ func (r *Runtime) resolveLinuxAgentAsset(arch, explicitAgent string) (string, er
 		}
 		return p, nil
 	}
+	exe, _ := os.Executable()
+	return findLinuxAgentBinary(r.Home, exe, arch)
+}
+
+func findLinuxAgentBinary(home, exePath, arch string) (string, error) {
 	var cands []string
 	for _, envKey := range []string{"KIDO_AGENT_LINUX_" + strings.ToUpper(arch), "KIDO_AGENT_LINUX"} {
 		if p := strings.TrimSpace(os.Getenv(envKey)); p != "" {
@@ -429,26 +486,18 @@ func (r *Runtime) resolveLinuxAgentAsset(arch, explicitAgent string) (string, er
 		}
 	}
 	cands = append(cands,
-		filepath.Join(r.Home, "kernels", "linux-"+arch, "kido-agent"),
-		filepath.Join(r.Home, "bin", "kido-agent-linux-"+arch),
+		filepath.Join(home, "kernels", "linux-"+arch, "kido-agent"),
+		filepath.Join(home, "bin", "kido-agent-linux-"+arch),
+		filepath.Join(home, "bin", "kido-agent-linux"),
 	)
-	if arch == GuestArchARM64 {
-		cands = append(cands, filepath.Join(r.Home, "bin", "kido-agent-linux"))
-	}
-	if exe, err := os.Executable(); err == nil {
-		if real, serr := filepath.EvalSymlinks(exe); serr == nil {
-			exe = real
-		}
-		exeDir := filepath.Dir(exe)
-		names := []string{"kido-agent-linux-" + arch}
-		if arch == GuestArchARM64 {
-			names = append(names, "kido-agent-linux")
-		}
-		for _, base := range []string{exeDir, filepath.Join(exeDir, "..", "libexec", "kido")} {
-			for _, n := range names {
-				cands = append(cands, filepath.Join(base, n))
-			}
-		}
+	for _, exeDir := range uniqueExeDirs(exePath) {
+		libexecDir := filepath.Join(exeDir, "..", "libexec", "kido")
+		cands = append(cands,
+			filepath.Join(libexecDir, "kido-agent-linux-"+arch),
+			filepath.Join(exeDir, "kido-agent-linux-"+arch),
+			filepath.Join(libexecDir, "kido-agent-linux"),
+			filepath.Join(exeDir, "kido-agent-linux"),
+		)
 	}
 	for _, c := range cands {
 		if !isRegularFile(c) {
@@ -464,7 +513,7 @@ func (r *Runtime) resolveLinuxAgentAsset(arch, explicitAgent string) (string, er
 	}
 	return "", fmt.Errorf(
 		"no static Linux %s kido-agent binary found: pass --agent PATH, build with 'make %s', or place it at %s",
-		arch, makeTarget, filepath.Join(r.Home, "kernels", "linux-"+arch, "kido-agent"),
+		arch, makeTarget, filepath.Join(home, "kernels", "linux-"+arch, "kido-agent"),
 	)
 }
 
@@ -478,6 +527,27 @@ func validateLinuxAgentBinary(path, wantArch string) error {
 	if err != nil {
 		return fmt.Errorf("agent %s is not a Linux ELF binary: %w", path, err)
 	}
+	return validateStaticELF(ef, "agent "+path, wantArch)
+}
+
+func validateStaticELFBytes(data []byte, wantArch, label string) error {
+	ef, err := elf.NewFile(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("%s is not a Linux ELF binary: %w", label, err)
+	}
+	return validateStaticELF(ef, label, wantArch)
+}
+
+func validateStaticELF(ef *elf.File, label, wantArch string) error {
+	if ef.Class != elf.ELFCLASS64 {
+		return fmt.Errorf("%s must be a 64-bit ELF binary (got %v)", label, ef.Class)
+	}
+	if ef.Data != elf.ELFDATA2LSB {
+		return fmt.Errorf("%s must be little-endian ELF", label)
+	}
+	if ef.Type != elf.ET_EXEC && ef.Type != elf.ET_DYN {
+		return fmt.Errorf("%s must be an executable or static-PIE ELF (got %v)", label, ef.Type)
+	}
 	var gotArch string
 	switch ef.Machine {
 	case elf.EM_AARCH64:
@@ -485,20 +555,53 @@ func validateLinuxAgentBinary(path, wantArch string) error {
 	case elf.EM_X86_64:
 		gotArch = GuestArchAMD64
 	default:
-		return fmt.Errorf("agent %s has unsupported ELF machine %v", path, ef.Machine)
+		return fmt.Errorf("%s has unsupported ELF machine %v", label, ef.Machine)
 	}
 	if gotArch != wantArch {
-		return fmt.Errorf("agent %s is %s ELF, want %s", path, gotArch, wantArch)
+		return fmt.Errorf("%s is %s ELF, want %s", label, gotArch, wantArch)
 	}
-	if ef.Data != elf.ELFDATA2LSB {
-		return fmt.Errorf("agent %s must be little-endian ELF", path)
-	}
+	hasLoad := false
 	for _, p := range ef.Progs {
-		if p.Type == elf.PT_INTERP {
-			return fmt.Errorf("agent %s is dynamically linked (PT_INTERP present); static musl kido-agent is required", path)
+		switch p.Type {
+		case elf.PT_INTERP:
+			return fmt.Errorf("%s is dynamically linked (PT_INTERP present); static binary is required", label)
+		case elf.PT_LOAD:
+			hasLoad = true
+		case elf.PT_DYNAMIC:
+			if hasDynamicNeeded(p) {
+				return fmt.Errorf("%s declares DT_NEEDED shared library dependencies; static binary is required", label)
+			}
 		}
 	}
+	if !hasLoad {
+		return fmt.Errorf("%s has no PT_LOAD segment", label)
+	}
+	if libs, err := ef.ImportedLibraries(); err == nil && len(libs) > 0 {
+		return fmt.Errorf("%s requires dynamic shared libraries (%s); static binary is required", label, libs[0])
+	}
 	return nil
+}
+
+func hasDynamicNeeded(p *elf.Prog) bool {
+	if p == nil || p.Filesz == 0 {
+		return false
+	}
+	const maxDynEntries = 4096
+	const entryBytes = 16 // Elf64_Dyn: int64 d_tag + uint64 d_val
+	r := io.LimitReader(p.Open(), maxDynEntries*entryBytes)
+	var ent [entryBytes]byte
+	for {
+		if _, err := io.ReadFull(r, ent[:]); err != nil {
+			return false
+		}
+		tag := elf.DynTag(int64(binary.LittleEndian.Uint64(ent[0:8])))
+		if tag == elf.DT_NULL {
+			return false
+		}
+		if tag == elf.DT_NEEDED {
+			return true
+		}
+	}
 }
 
 func resolveRegularFile(p string) (string, error) {
