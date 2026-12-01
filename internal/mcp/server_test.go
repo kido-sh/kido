@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -1127,5 +1128,178 @@ func TestRuntimeBackendRollbackFailClosedAndNoDaemon(t *testing.T) {
 	}
 	if accepted.Load() != before {
 		t.Fatalf("NoDaemon rollback dialed daemon socket (accepted=%d -> %d)", before, accepted.Load())
+	}
+}
+
+func TestOSSDefaultsUnrestrictedAndQuotasEnforced(t *testing.T) {
+	// 1. Dynamic worker scaling from CPU count (no hardcoded 16 ceiling).
+	if got := defaultForkWorkers(4); got != 8 {
+		t.Fatalf("defaultForkWorkers(4) = %d, want 8", got)
+	}
+	if got := defaultForkWorkers(64); got != 64 {
+		t.Fatalf("defaultForkWorkers(64) = %d, want 64", got)
+	}
+	if got := maxForkWorkers(4); got != 64 {
+		t.Fatalf("maxForkWorkers(4) = %d, want 64", got)
+	}
+	if got := maxForkWorkers(64); got != 256 {
+		t.Fatalf("maxForkWorkers(64) = %d, want 256", got)
+	}
+	if got := maxForkWorkers(128); got != 512 {
+		t.Fatalf("maxForkWorkers(128) = %d, want 512", got)
+	}
+
+	// 2. OSS defaults (zero Config): unrestricted sandboxes, fork count (>64), CPUs (>32), RAM (>64 GiB), workers (>16).
+	fb := newFakeBackend()
+	srv := NewServer(fb, Config{})
+
+	rTools := mustCall(t, srv, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	tl := rTools.Result.(ToolsListResult)
+	for _, td := range tl.Tools {
+		props := td.InputSchema["properties"].(map[string]any)
+		switch td.Name {
+		case "sandbox_create":
+			if _, has := props["cpus"].(map[string]any)["maximum"]; has {
+				t.Fatalf("unrestricted sandbox_create schema unexpectedly set cpus.maximum")
+			}
+			if _, has := props["memory_mb"].(map[string]any)["maximum"]; has {
+				t.Fatalf("unrestricted sandbox_create schema unexpectedly set memory_mb.maximum")
+			}
+		case "sandbox_fork_many":
+			if _, has := props["count"].(map[string]any)["maximum"]; has {
+				t.Fatalf("unrestricted sandbox_fork_many schema unexpectedly set count.maximum")
+			}
+			if got := props["concurrency"].(map[string]any)["maximum"]; got != MaxForkWorkers() {
+				t.Fatalf("concurrency.maximum = %v, want %d", got, MaxForkWorkers())
+			}
+		}
+	}
+
+	rBig := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name": "sandbox_create",
+			"arguments": map[string]any{
+				"image":     "linux-alpine:latest",
+				"name":      "big-vm",
+				"cpus":      64,
+				"memory_mb": 131072,
+			},
+		},
+	})
+	big := decodeToolPayload[SandboxInfo](t, rBig)
+	if big.CPUs != 64 || big.MemoryMB != 131072 {
+		t.Fatalf("unexpected big sandbox: %+v", big)
+	}
+
+	// Lower bounds and overflow checks still reject invalid inputs cleanly.
+	for _, badArgs := range []map[string]any{
+		{"image": "linux-alpine:latest", "cpus": 0},
+		{"image": "linux-alpine:latest", "cpus": -4},
+		{"image": "linux-alpine:latest", "memory_mb": 128},
+		{"image": "linux-alpine:latest", "memory_mb": math.MaxInt},
+	} {
+		r := mustCall(t, srv, map[string]any{
+			"jsonrpc": "2.0", "id": "bad-create", "method": "tools/call",
+			"params": map[string]any{"name": "sandbox_create", "arguments": badArgs},
+		})
+		if r.Error == nil || r.Error.Code != ErrInvalidParam {
+			t.Fatalf("sandbox_create(%v): expected -32602, got %+v", badArgs, r)
+		}
+	}
+
+	mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_snapshot", "arguments": map[string]any{"id": big.ID, "name": "s-big"}},
+	})
+	rMany := mustCall(t, srv, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "sandbox_fork_many",
+			"arguments": map[string]any{"source": "s-big", "count": 80, "concurrency": 32},
+		},
+	})
+	many := decodeToolPayload[forkManyRes](t, rMany)
+	if many.Count != 80 || len(many.IDs) != 80 {
+		t.Fatalf("unrestricted fork_many(80): got %+v", many)
+	}
+
+	// 3. Explicit control-plane quotas are enforced strictly while allowing values above old caps.
+	fbQ := newFakeBackend()
+	fbQ.snapshots["s-q"] = &SnapshotInfo{Name: "s-q", Image: "linux-alpine:latest"}
+	srvQ := NewServer(fbQ, Config{
+		MaxSandboxes:   100,
+		MaxForkCount:   70,
+		MaxForkWorkers: 24,
+		MaxCPUs:        48,
+		MaxMemoryMB:    98304,
+	})
+
+	rToolsQ := mustCall(t, srvQ, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+	tlQ := rToolsQ.Result.(ToolsListResult)
+	for _, td := range tlQ.Tools {
+		props := td.InputSchema["properties"].(map[string]any)
+		switch td.Name {
+		case "sandbox_create":
+			if props["cpus"].(map[string]any)["maximum"] != 48 {
+				t.Fatalf("cpus.maximum = %v, want 48", props["cpus"].(map[string]any)["maximum"])
+			}
+			if props["memory_mb"].(map[string]any)["maximum"] != 98304 {
+				t.Fatalf("memory_mb.maximum = %v, want 98304", props["memory_mb"].(map[string]any)["maximum"])
+			}
+		case "sandbox_fork_many":
+			if props["count"].(map[string]any)["maximum"] != 70 {
+				t.Fatalf("count.maximum = %v, want 70", props["count"].(map[string]any)["maximum"])
+			}
+			if props["concurrency"].(map[string]any)["maximum"] != 24 {
+				t.Fatalf("concurrency.maximum = %v, want 24", props["concurrency"].(map[string]any)["maximum"])
+			}
+		}
+	}
+
+	// Within configured quotas (> old 32/64G/64/16 caps) succeeds.
+	rOkCreate := mustCall(t, srvQ, map[string]any{
+		"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "sandbox_create",
+			"arguments": map[string]any{"image": "linux-alpine:latest", "cpus": 48, "memory_mb": 98304},
+		},
+	})
+	_ = decodeToolPayload[SandboxInfo](t, rOkCreate)
+
+	// Exceeding configured quotas fails with -32602.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"sandbox_create", map[string]any{"image": "linux-alpine:latest", "cpus": 49}},
+		{"sandbox_create", map[string]any{"image": "linux-alpine:latest", "memory_mb": 98305}},
+		{"sandbox_fork_many", map[string]any{"source": "s-q", "count": 71}},
+		{"sandbox_fork_many", map[string]any{"source": "s-q", "count": 2, "concurrency": 25}},
+	} {
+		r := mustCall(t, srvQ, map[string]any{
+			"jsonrpc": "2.0", "id": "over-quota", "method": "tools/call",
+			"params": map[string]any{"name": tc.tool, "arguments": tc.args},
+		})
+		if r.Error == nil || r.Error.Code != ErrInvalidParam {
+			t.Fatalf("over-quota %s(%v): expected -32602, got %+v", tc.tool, tc.args, r)
+		}
+	}
+
+	// Fork 70 succeeds (1 + 70 = 71 <= 100); next 30 exceeds MaxSandboxes=100 (71 + 30 = 101 > 100).
+	r70 := mustCall(t, srvQ, map[string]any{
+		"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_fork_many", "arguments": map[string]any{"source": "s-q", "count": 70, "concurrency": 24}},
+	})
+	res70 := decodeToolPayload[forkManyRes](t, r70)
+	if res70.Count != 70 {
+		t.Fatalf("quota fork_many(70): got %+v", res70)
+	}
+	r30 := mustCall(t, srvQ, map[string]any{
+		"jsonrpc": "2.0", "id": 13, "method": "tools/call",
+		"params": map[string]any{"name": "sandbox_fork_many", "arguments": map[string]any{"source": "s-q", "count": 30}},
+	})
+	if r30.Error == nil || r30.Error.Code != ErrInvalidParam || !strings.Contains(r30.Error.Message, "session sandbox quota exceeded") {
+		t.Fatalf("expected session sandbox quota exceeded, got %+v", r30)
 	}
 }

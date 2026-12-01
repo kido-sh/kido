@@ -39,7 +39,8 @@ from kido_fork import (  # noqa: E402
     ValidationError,
     daemon_socket_path,
 )
-from kido_fork.client import parse_rollback_json  # noqa: E402
+from kido_fork.async_client import DEF_ASYNC_CONC  # noqa: E402
+from kido_fork.client import DEF_DAEMON_POOL, DEF_WORKERS, parse_rollback_json  # noqa: E402
 
 
 class MockKidoDaemon:
@@ -689,6 +690,72 @@ class TestSyncSDK(unittest.TestCase):
         self.assertEqual(good.name, "")
         self.assertEqual(good.pid, 0)
 
+    def test_uncapped_sync_batch_pool_cpus_memory_and_optional_quota(self) -> None:
+        self.assertGreaterEqual(DEF_WORKERS, 8)
+        self.assertGreaterEqual(DEF_DAEMON_POOL, 32)
+        self.assertGreaterEqual(DEF_ASYNC_CONC, 16)
+
+        daemon = MockKidoDaemon()
+        self.addCleanup(daemon.close)
+        # Arbitrary positive pool size > 32 and unlimited default max_fork_batch.
+        client = KidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=daemon.socket_path,
+            max_daemon_pool=128,
+        )
+        self.addCleanup(client.close)
+        self.assertEqual(client.max_daemon_pool, 128)
+        self.assertIsNone(client.max_fork_batch)
+
+        # cpus > 32 and memory_mb > 65536 pass validation cleanly.
+        with client.start("linux-alpine:latest", cpus=64, memory_mb=131072) as sb:
+            self.assertTrue(sb.id.startswith("run"))
+        calls = read_cli_calls(self.home)
+        run_args = next(c for c in calls if c[0] == "run")
+        self.assertIn("64", run_args)
+        self.assertIn("131072", run_args)
+
+        # > 64 branches succeed by default (no hardcoded 64 cap).
+        with client.fork_many("warm-state", 72, max_workers=16) as batch:
+            self.assertEqual(len(batch), 72)
+
+        # Explicit max_fork_batch quota on client and per-call is enforced; 0/None is unlimited.
+        quoted = KidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=daemon.socket_path,
+            max_fork_batch=10,
+        )
+        self.addCleanup(quoted.close)
+        with self.assertRaises(ValidationError):
+            quoted.fork_many("warm-state", 11)
+        with quoted.fork_many("warm-state", 10) as b10:
+            self.assertEqual(len(b10), 10)
+        with self.assertRaises(ValidationError):
+            client.fork_many("warm-state", 5, max_fork_batch=4)
+
+        unlimited0 = KidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=daemon.socket_path,
+            max_fork_batch=0,
+        )
+        self.addCleanup(unlimited0.close)
+        self.assertIsNone(unlimited0.max_fork_batch)
+
+        # Invalid lower bounds / pool sizes still fail validation.
+        for bad in [
+            lambda: KidoClient(max_daemon_pool=0),
+            lambda: KidoClient(max_daemon_pool=True),  # type: ignore[arg-type]
+            lambda: KidoClient(max_fork_batch=-1),
+            lambda: client.start("linux-alpine:latest", cpus=0),
+            lambda: client.start("linux-alpine:latest", memory_mb=128),
+            lambda: client.fork_many("warm-state", 0),
+        ]:
+            with self.assertRaises(ValidationError):
+                bad()
+
 
 class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -792,6 +859,36 @@ class TestAsyncSDK(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.assertRaises(ValidationError):
                 await bad_coro
+
+    async def test_uncapped_async_batch_cpus_memory_and_optional_quota(self) -> None:
+        daemon = MockKidoDaemon()
+        self.addCleanup(daemon.close)
+        client = AsyncKidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=daemon.socket_path,
+        )
+        async with AsyncSandbox.start("linux-alpine:latest", cpus=96, memory_mb=262144, client=client) as sb:
+            self.assertTrue(sb.id.startswith("run"))
+
+        # > 64 branches succeed asynchronously without artificial 64 ceiling.
+        async with await client.fork_many("warm-async", 80, max_concurrency=32) as branches:
+            self.assertEqual(len(branches), 80)
+
+        quoted = AsyncKidoClient(
+            kido_bin=self.fake_bin,
+            home=self.home,
+            socket_path=daemon.socket_path,
+            max_fork_batch=12,
+        )
+        with self.assertRaises(ValidationError):
+            await quoted.fork_many("warm-async", 13)
+        with self.assertRaises(ValidationError):
+            await client.fork_many("warm-async", 5, max_fork_batch=3)
+        with self.assertRaises(ValidationError):
+            await client.start("linux-alpine:latest", cpus=0)
+        with self.assertRaises(ValidationError):
+            await client.start("linux-alpine:latest", memory_mb=128)
 
 
 if __name__ == "__main__":

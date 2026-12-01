@@ -43,9 +43,10 @@ BYTE_SIZE_RE = re.compile(r"\A[0-9]+[kKmMgGtT]?\Z")
 
 VALID_DISK_MODES = frozenset({"auto", "ephemeral", "persistent"})
 VALID_ISOLATIONS = frozenset({"standard", "strict"})
-DEF_WORKERS = 8
-MAX_FORK_BATCH = 64
-MAX_DAEMON_POOL = 32
+DEF_WORKERS = max(8, os.cpu_count() or 8)
+DEF_DAEMON_POOL = max(32, DEF_WORKERS * 4)
+MIN_MEM_MB = 256
+MAX_SAFE_MEM_MB = ((1 << 63) - 1) >> 20
 CLEANUP_TIMEOUT_SEC = 15.0
 
 READ_FILE_PY = (
@@ -62,6 +63,21 @@ WRITE_FILE_PY = (
 
 def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_max_fork_batch(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if not _is_strict_int(value) or value < 0:
+        raise ValidationError("max_fork_batch must be a non-negative integer or None")
+    return value if value > 0 else None
+
+
+def resolve_fork_batch_limit(client_limit: int | None, call_limit: int | None) -> int | None:
+    eff_call = validate_max_fork_batch(call_limit)
+    if client_limit is not None and eff_call is not None:
+        return min(client_limit, eff_call)
+    return eff_call if eff_call is not None else client_limit
 
 
 def validate_ref(label: str, value: str) -> str:
@@ -265,16 +281,25 @@ class KidoClient:
         socket_path: str | None = None,
         use_daemon: bool = True,
         default_timeout: float = 60.0,
-        max_daemon_pool: int = MAX_DAEMON_POOL,
+        max_daemon_pool: int | None = None,
+        max_fork_batch: int | None = None,
     ) -> None:
+        if max_daemon_pool is None:
+            pool_size = DEF_DAEMON_POOL
+        else:
+            if not _is_strict_int(max_daemon_pool) or max_daemon_pool < 1:
+                raise ValidationError("max_daemon_pool must be a positive integer")
+            pool_size = max_daemon_pool
         self.kido_bin = kido_bin or os.environ.get("KIDO_BIN") or shutil.which("kido") or "kido"
         self.home = home or default_home()
         self.socket_path = socket_path or daemon_socket_path(self.home)
         self.use_daemon = use_daemon
         self.default_timeout = default_timeout
+        self.max_daemon_pool = pool_size
+        self.max_fork_batch = validate_max_fork_batch(max_fork_batch)
         self._pool_lock = threading.Lock()
         self._closed = False
-        self._pool: queue.LifoQueue[DaemonClient] = queue.LifoQueue(maxsize=max(1, max_daemon_pool))
+        self._pool: queue.LifoQueue[DaemonClient] = queue.LifoQueue(maxsize=pool_size)
         self._live_daemons: set[DaemonClient] = set()
 
     def __enter__(self) -> KidoClient:
@@ -392,10 +417,12 @@ class KidoClient:
         validate_network(network)
         validate_disk_mode(disk_mode)
         validate_isolation(isolation)
-        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1 or cpus > 32):
-            raise ValidationError("cpus must be an integer between 1 and 32")
-        if memory_mb is not None and (not _is_strict_int(memory_mb) or memory_mb < 256 or memory_mb > 65536):
-            raise ValidationError("memory_mb must be an integer between 256 and 65536")
+        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1):
+            raise ValidationError("cpus must be a positive integer")
+        if memory_mb is not None and (
+            not _is_strict_int(memory_mb) or memory_mb < MIN_MEM_MB or memory_mb > MAX_SAFE_MEM_MB
+        ):
+            raise ValidationError(f"memory_mb must be an integer >= {MIN_MEM_MB}")
 
         args: list[str] = ["run", "-d", "--entrypoint", ""]
         if name:
@@ -580,6 +607,7 @@ class KidoClient:
         count: int,
         *,
         max_workers: int = DEF_WORKERS,
+        max_fork_batch: int | None = None,
         name_prefix: str | None = None,
         network: str | None = None,
         rm: bool = True,
@@ -594,8 +622,13 @@ class KidoClient:
     ) -> ForkBatch:
         """Concurrently fork count isolated sandboxes from source."""
         validate_ref("source", source)
-        if not _is_strict_int(count) or count < 1 or count > MAX_FORK_BATCH:
-            raise ValidationError(f"count must be an integer between 1 and {MAX_FORK_BATCH}")
+        if not _is_strict_int(count) or count < 1:
+            raise ValidationError("count must be a positive integer")
+        eff_batch = resolve_fork_batch_limit(self.max_fork_batch, max_fork_batch)
+        if eff_batch is not None and count > eff_batch:
+            raise ValidationError(f"count must be between 1 and {eff_batch}")
+        if not _is_strict_int(max_workers) or max_workers < 1:
+            raise ValidationError("max_workers must be a positive integer")
         if name_prefix is not None:
             validate_ref("name_prefix", name_prefix)
             validate_ref("name_prefix", f"{name_prefix}-{count}")
@@ -949,6 +982,7 @@ class Sandbox:
         count: int,
         *,
         max_workers: int = DEF_WORKERS,
+        max_fork_batch: int | None = None,
         name_prefix: str | None = None,
         network: str | None = None,
         rm: bool = True,
@@ -965,6 +999,7 @@ class Sandbox:
             self.id,
             count,
             max_workers=max_workers,
+            max_fork_batch=max_fork_batch,
             name_prefix=name_prefix,
             network=network,
             rm=rm,
@@ -1061,6 +1096,7 @@ class Snapshot:
         count: int,
         *,
         max_workers: int = DEF_WORKERS,
+        max_fork_batch: int | None = None,
         name_prefix: str | None = None,
         network: str | None = None,
         rm: bool = True,
@@ -1077,6 +1113,7 @@ class Snapshot:
             self.name,
             count,
             max_workers=max_workers,
+            max_fork_batch=max_fork_batch,
             name_prefix=name_prefix,
             network=network,
             rm=rm,

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -18,11 +19,15 @@ import (
 )
 
 // Config controls security limits and session lifecycle for the MCP server.
+// Zero values for MaxSandboxes, MaxForkCount, MaxCPUs, and MaxMemoryMB mean unlimited (OSS default).
 type Config struct {
 	ServerVersion  string
 	MaxSandboxes   int
 	MaxExecMS      int
 	MaxForkCount   int
+	MaxForkWorkers int
+	MaxCPUs        int
+	MaxMemoryMB    int
 	MaxOutputBytes int
 	MaxLineBytes   int
 	AllowImages    []string
@@ -33,17 +38,26 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.ServerVersion == "" {
 		cfg.ServerVersion = DefServerVer
 	}
-	if cfg.MaxSandboxes <= 0 {
-		cfg.MaxSandboxes = DefMaxSandboxes
+	if cfg.MaxSandboxes < 0 {
+		cfg.MaxSandboxes = 0
 	}
 	if cfg.MaxExecMS <= 0 {
 		cfg.MaxExecMS = DefMaxExecMS
 	}
-	if cfg.MaxForkCount <= 0 {
-		cfg.MaxForkCount = MaxForkCount
+	if cfg.MaxForkCount < 0 {
+		cfg.MaxForkCount = 0
 	}
-	if cfg.MaxForkCount > cfg.MaxSandboxes {
+	if cfg.MaxSandboxes > 0 && cfg.MaxForkCount > 0 && cfg.MaxForkCount > cfg.MaxSandboxes {
 		cfg.MaxForkCount = cfg.MaxSandboxes
+	}
+	if cfg.MaxForkWorkers < 0 {
+		cfg.MaxForkWorkers = 0
+	}
+	if cfg.MaxCPUs < 0 {
+		cfg.MaxCPUs = 0
+	}
+	if cfg.MaxMemoryMB < 0 {
+		cfg.MaxMemoryMB = 0
 	}
 	if cfg.MaxOutputBytes <= 0 {
 		cfg.MaxOutputBytes = DefMaxOutBytes
@@ -192,7 +206,7 @@ func (s *Server) Cleanup(ctx context.Context) {
 		return
 	}
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, DefForkWorkers)
+	sem := make(chan struct{}, DefaultForkWorkers())
 	for _, id := range ids {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -450,13 +464,27 @@ func (s *Server) checkSourceImageAllowed(ctx context.Context, source string) (*R
 	return nil, nil
 }
 
+func (s *Server) maxForkWorkers() int {
+	if s.cfg.MaxForkWorkers > 0 {
+		return s.cfg.MaxForkWorkers
+	}
+	return MaxForkWorkers()
+}
+
 func (s *Server) reserveSlots(n int) error {
+	if n < 0 {
+		return errors.New("invalid slot reservation count")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("mcp session is closing")
 	}
-	if len(s.owned)+s.reserved+n > s.cfg.MaxSandboxes {
+	used := len(s.owned) + s.reserved
+	if n > math.MaxInt-used {
+		return errors.New("session sandbox reservation overflow")
+	}
+	if s.cfg.MaxSandboxes > 0 && used+n > s.cfg.MaxSandboxes {
 		return fmt.Errorf("session sandbox quota exceeded: active=%d reserved=%d requested=%d max=%d",
 			len(s.owned), s.reserved, n, s.cfg.MaxSandboxes)
 	}
@@ -585,15 +613,24 @@ func (s *Server) callCreate(ctx context.Context, raw json.RawMessage) (any, *RPC
 	}
 	var cpus int
 	if a.CPUs != nil {
-		if *a.CPUs < 1 || *a.CPUs > 32 {
-			return nil, &RPCError{Code: ErrInvalidParam, Message: "cpus must be between 1 and 32"}, nil
+		if *a.CPUs < 1 {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: "cpus must be at least 1"}, nil
+		}
+		if s.cfg.MaxCPUs > 0 && *a.CPUs > s.cfg.MaxCPUs {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("cpus must be between 1 and %d", s.cfg.MaxCPUs)}, nil
 		}
 		cpus = *a.CPUs
 	}
 	var memMB int
 	if a.MemoryMB != nil {
-		if *a.MemoryMB < 256 || *a.MemoryMB > 65536 {
-			return nil, &RPCError{Code: ErrInvalidParam, Message: "memory_mb must be between 256 and 65536"}, nil
+		if *a.MemoryMB < MinSandboxMemMB {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("memory_mb must be at least %d", MinSandboxMemMB)}, nil
+		}
+		if int64(*a.MemoryMB) > MaxSafeMemMB {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: "memory_mb exceeds byte-size range"}, nil
+		}
+		if s.cfg.MaxMemoryMB > 0 && *a.MemoryMB > s.cfg.MaxMemoryMB {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("memory_mb must be between %d and %d", MinSandboxMemMB, s.cfg.MaxMemoryMB)}, nil
 		}
 		memMB = *a.MemoryMB
 	}
@@ -813,7 +850,10 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 	if err := ValidateRef("source", a.Source); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: err.Error()}, nil
 	}
-	if a.Count < 1 || a.Count > s.cfg.MaxForkCount {
+	if a.Count < 1 {
+		return nil, &RPCError{Code: ErrInvalidParam, Message: "count must be at least 1"}, nil
+	}
+	if s.cfg.MaxForkCount > 0 && a.Count > s.cfg.MaxForkCount {
 		return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("count must be between 1 and %d", s.cfg.MaxForkCount)}, nil
 	}
 	if err := ValidateOptRef("name_prefix", a.NamePrefix); err != nil {
@@ -835,10 +875,11 @@ func (s *Server) callForkMany(ctx context.Context, raw json.RawMessage) (any, *R
 	if a.Atomic != nil {
 		atomic = *a.Atomic
 	}
-	workers := DefForkWorkers
+	maxW := s.maxForkWorkers()
+	workers := min(DefaultForkWorkers(), maxW)
 	if a.Concurrency != nil {
-		if *a.Concurrency < 1 || *a.Concurrency > MaxForkWorkers {
-			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("concurrency must be between 1 and %d", MaxForkWorkers)}, nil
+		if *a.Concurrency < 1 || *a.Concurrency > maxW {
+			return nil, &RPCError{Code: ErrInvalidParam, Message: fmt.Sprintf("concurrency must be between 1 and %d", maxW)}, nil
 		}
 		workers = *a.Concurrency
 	}
@@ -1110,6 +1151,20 @@ func (s *Server) callDestroy(ctx context.Context, raw json.RawMessage) (any, *RP
 }
 
 func (s *Server) toolDefs() []Tool {
+	cpusProp := map[string]any{"type": "integer", "minimum": 1, "description": "Virtual CPU count."}
+	if s.cfg.MaxCPUs > 0 {
+		cpusProp["maximum"] = s.cfg.MaxCPUs
+	}
+	memProp := map[string]any{"type": "integer", "minimum": MinSandboxMemMB, "description": "Guest RAM in MiB."}
+	if s.cfg.MaxMemoryMB > 0 {
+		memProp["maximum"] = s.cfg.MaxMemoryMB
+	}
+	countProp := map[string]any{"type": "integer", "minimum": 1, "description": "Number of isolated forks to launch."}
+	if s.cfg.MaxForkCount > 0 {
+		countProp["maximum"] = s.cfg.MaxForkCount
+	} else if s.cfg.MaxSandboxes > 0 {
+		countProp["maximum"] = s.cfg.MaxSandboxes
+	}
 	return []Tool{
 		{
 			Name:        "sandbox_create",
@@ -1121,8 +1176,8 @@ func (s *Server) toolDefs() []Tool {
 				"properties": map[string]any{
 					"image":     map[string]any{"type": "string", "description": "Local image reference (e.g. linux-alpine:latest or darwin:latest)."},
 					"name":      map[string]any{"type": "string", "description": "Optional unique sandbox name."},
-					"cpus":      map[string]any{"type": "integer", "minimum": 1, "maximum": 32, "description": "Virtual CPU count."},
-					"memory_mb": map[string]any{"type": "integer", "minimum": 256, "maximum": 65536, "description": "Guest RAM in MiB."},
+					"cpus":      cpusProp,
+					"memory_mb": memProp,
 					"gpu":       map[string]any{"type": "boolean", "description": "Enable VirtioMetal GPU passthrough."},
 					"network":   map[string]any{"type": "string", "description": "Network mode: default, none, or a named vz network."},
 					"disk_mode": map[string]any{"type": "string", "enum": []string{"auto", "ephemeral", "persistent"}, "description": "Root disk CoW mode."},
@@ -1188,14 +1243,14 @@ func (s *Server) toolDefs() []Tool {
 				"required":             []string{"source", "count"},
 				"properties": map[string]any{
 					"source":      map[string]any{"type": "string", "description": "Snapshot name or running sandbox ID/name."},
-					"count":       map[string]any{"type": "integer", "minimum": 1, "maximum": s.cfg.MaxForkCount, "description": "Number of isolated forks to launch."},
+					"count":       countProp,
 					"name_prefix": map[string]any{"type": "string", "description": "Optional prefix naming children <prefix>-1..<prefix>-N."},
 					"rm":          map[string]any{"type": "boolean", "description": "Mark forked sandboxes ephemeral/auto-remove."},
 					"disk_mode":   map[string]any{"type": "string", "enum": []string{"auto", "ephemeral", "persistent"}},
 					"isolation":   map[string]any{"type": "string", "enum": []string{"standard", "strict"}},
 					"headless":    map[string]any{"type": "boolean"},
 					"atomic":      map[string]any{"type": "boolean", "default": true, "description": "Destroy already-forked children if any fork in the batch fails."},
-					"concurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": MaxForkWorkers, "description": "Max concurrent fork workers."},
+					"concurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": s.maxForkWorkers(), "description": "Max concurrent fork workers."},
 				},
 			},
 		},

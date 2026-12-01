@@ -104,10 +104,16 @@ func TestPrepareGPUValidation(t *testing.T) {
 	// Range checks on host's native GPU backend (only run if host supports GPU).
 	if gpuSupported(nativeBackend, "") == nil {
 		rNative := &Runtime{Home: home, Backend: nativeBackend}
-		for _, badMem := range []int{32, 131073} {
-			if _, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: badMem}); err == nil || !strings.Contains(err.Error(), "between 64 and 131072") {
-				t.Fatalf("expected range error for GPUMemoryMB=%d, got %v", badMem, err)
+		for _, badMem := range []int{-1, 32, 63} {
+			if _, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: badMem}); err == nil || !strings.Contains(err.Error(), "at least 64 MB") {
+				t.Fatalf("expected min-bound error for GPUMemoryMB=%d, got %v", badMem, err)
 			}
+		}
+		// > 128 GiB GPU memory (e.g. 192 GiB B200 / 256 GiB M3 Ultra) must be accepted.
+		if infoBig, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMemoryMB: 196608}); err != nil {
+			t.Fatalf("prepare --gpu-memory 196608 failed: %v", err)
+		} else if infoBig.GPUMemoryMB != 196608 {
+			t.Fatalf("GPUMemoryMB = %d, want 196608", infoBig.GPUMemoryMB)
 		}
 		if _, err := rNative.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUTrace: filepath.Join(home, "no-such-dir", "trace.json")}); err == nil || !strings.Contains(err.Error(), "parent directory") {
 			t.Fatalf("expected missing parent dir error for GPUTrace, got %v", err)
@@ -179,7 +185,10 @@ func TestDisplayValidationAndJSONRoundTrip(t *testing.T) {
 	if got, err := ParseDisplaySize("960X640"); err != nil || got != "960x640" {
 		t.Fatalf("ParseDisplaySize(960X640) = (%q, %v), want (960x640, nil)", got, err)
 	}
-	for _, bad := range []string{"63x64", "7681x720", "1280", "1280x", "x720", "axb"} {
+	if got, err := ParseDisplaySize("16384x16384"); err != nil || got != "16384x16384" {
+		t.Fatalf("ParseDisplaySize(16384x16384) = (%q, %v), want (16384x16384, nil)", got, err)
+	}
+	for _, bad := range []string{"63x64", "16385x720", "1280", "1280x", "x720", "axb"} {
 		if _, err := ParseDisplaySize(bad); err == nil {
 			t.Errorf("ParseDisplaySize(%q) succeeded, want error", bad)
 		}

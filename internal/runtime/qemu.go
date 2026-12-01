@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,10 +26,13 @@ import (
 )
 
 const (
-	readyTimeout  = 30 * time.Second
-	defaultStop   = 10 * time.Second
-	defaultCPUs   = 2
-	defaultMemory = 1024
+	readyTimeout   = 30 * time.Second
+	defaultStop    = 10 * time.Second
+	defaultCPUs    = 2
+	defaultMemory  = 1024
+	minMemoryMB    = 256
+	minGPUMemoryMB = 64
+	maxMemoryMB    = math.MaxInt64 >> 20
 )
 
 type qemuLaunch struct {
@@ -77,8 +82,11 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.MemoryMB == 0 {
 		opts.MemoryMB = defaultMemory
 	}
-	if opts.MemoryMB < 256 || opts.MemoryMB > 65536 {
-		return nil, fmt.Errorf("--memory %d: must be between 256 and 65536 MB", opts.MemoryMB)
+	if opts.MemoryMB < minMemoryMB {
+		return nil, fmt.Errorf("--memory %d: must be at least %d MB", opts.MemoryMB, minMemoryMB)
+	}
+	if int64(opts.MemoryMB) > maxMemoryMB {
+		return nil, fmt.Errorf("--memory %d: exceeds byte-size range", opts.MemoryMB)
 	}
 	if opts.GPUMemoryMB != 0 && !opts.GPU {
 		return nil, errors.New("--gpu-memory requires --gpu")
@@ -166,8 +174,13 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		if err := gpuSupported(backend, opts.GPUWorker); err != nil {
 			return nil, err
 		}
-		if opts.GPUMemoryMB != 0 && (opts.GPUMemoryMB < 64 || opts.GPUMemoryMB > 131072) {
-			return nil, fmt.Errorf("--gpu-memory %d: must be between 64 and 131072 MB", opts.GPUMemoryMB)
+		if opts.GPUMemoryMB != 0 {
+			if opts.GPUMemoryMB < minGPUMemoryMB {
+				return nil, fmt.Errorf("--gpu-memory %d: must be at least %d MB", opts.GPUMemoryMB, minGPUMemoryMB)
+			}
+			if int64(opts.GPUMemoryMB) > maxMemoryMB {
+				return nil, fmt.Errorf("--gpu-memory %d: exceeds byte-size range", opts.GPUMemoryMB)
+			}
 		}
 		if opts.GPUTrace != "" {
 			absTrace, err := filepath.Abs(opts.GPUTrace)
@@ -386,9 +399,10 @@ func resolvePorts(in []engine.PortMapping) ([]engine.PortMapping, error) {
 }
 
 const (
-	portLeaseTTL   = 5 * time.Second
-	portAllocTries = 16
-	portLeaseMax   = 4096
+	portLeaseTTL      = 5 * time.Second
+	portAllocTries    = 16
+	portLeaseMax      = 65536
+	portLeasePruneMin = 64
 )
 
 type portLeaseKey struct {
@@ -397,44 +411,97 @@ type portLeaseKey struct {
 }
 
 var (
-	portLeaseMu sync.Mutex
-	portLeases  = make(map[portLeaseKey]time.Time)
+	portLeaseMu        sync.Mutex
+	portLeases         = make(map[portLeaseKey]time.Time)
+	portLeaseNextPrune time.Time
+	portLeaseCap       = portLeaseMax
 )
 
 func pruneExpiredPortLeasesLocked(now time.Time) {
+	var nextExp time.Time
 	for k, exp := range portLeases {
 		if !now.Before(exp) {
 			delete(portLeases, k)
+		} else if nextExp.IsZero() || exp.Before(nextExp) {
+			nextExp = exp
 		}
+	}
+	portLeaseNextPrune = nextExp
+}
+
+func evictOldestPortLeasesLocked(evictCount int) {
+	if evictCount <= 0 || len(portLeases) == 0 {
+		return
+	}
+	type leaseEntry struct {
+		key portLeaseKey
+		exp time.Time
+	}
+	all := make([]leaseEntry, 0, len(portLeases))
+	for k, exp := range portLeases {
+		all = append(all, leaseEntry{key: k, exp: exp})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].exp.Equal(all[j].exp) {
+			if all[i].key.proto != all[j].key.proto {
+				return all[i].key.proto < all[j].key.proto
+			}
+			return all[i].key.port < all[j].key.port
+		}
+		return all[i].exp.Before(all[j].exp)
+	})
+	if evictCount > len(all) {
+		evictCount = len(all)
+	}
+	for _, e := range all[:evictCount] {
+		delete(portLeases, e.key)
+	}
+	if evictCount < len(all) {
+		portLeaseNextPrune = all[evictCount].exp
+	} else {
+		portLeaseNextPrune = time.Time{}
+	}
+}
+
+func setPortLeaseLocked(key portLeaseKey, now time.Time) {
+	if len(portLeases) >= portLeasePruneMin && (portLeaseNextPrune.IsZero() || !now.Before(portLeaseNextPrune)) {
+		pruneExpiredPortLeasesLocked(now)
+	}
+	capLimit := portLeaseCap
+	if capLimit < 1 {
+		capLimit = portLeaseMax
+	}
+	if _, exists := portLeases[key]; !exists && len(portLeases) >= capLimit {
+		pruneExpiredPortLeasesLocked(now)
+		if len(portLeases) >= capLimit {
+			evictCount := max(1, capLimit/16)
+			if excess := len(portLeases) - capLimit + 1; excess > evictCount {
+				evictCount = excess
+			}
+			evictOldestPortLeasesLocked(evictCount)
+		}
+	}
+	exp := now.Add(portLeaseTTL)
+	portLeases[key] = exp
+	if portLeaseNextPrune.IsZero() || exp.Before(portLeaseNextPrune) {
+		portLeaseNextPrune = exp
 	}
 }
 
 func reservePortLease(proto string, port int, now time.Time) bool {
 	portLeaseMu.Lock()
 	defer portLeaseMu.Unlock()
-	if len(portLeases) >= 64 {
-		pruneExpiredPortLeasesLocked(now)
-	}
 	key := portLeaseKey{proto: proto, port: port}
 	if exp, ok := portLeases[key]; ok && now.Before(exp) {
 		return false
 	}
-	if len(portLeases) >= portLeaseMax {
-		clear(portLeases)
-	}
-	portLeases[key] = now.Add(portLeaseTTL)
+	setPortLeaseLocked(key, now)
 	return true
 }
 
 func forcePortLease(proto string, port int, now time.Time) {
 	portLeaseMu.Lock()
-	if len(portLeases) >= portLeaseMax {
-		pruneExpiredPortLeasesLocked(now)
-		if len(portLeases) >= portLeaseMax {
-			clear(portLeases)
-		}
-	}
-	portLeases[portLeaseKey{proto: proto, port: port}] = now.Add(portLeaseTTL)
+	setPortLeaseLocked(portLeaseKey{proto: proto, port: port}, now)
 	portLeaseMu.Unlock()
 }
 

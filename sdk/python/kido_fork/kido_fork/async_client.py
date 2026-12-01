@@ -16,7 +16,8 @@ from typing import Any, Generator, Iterator, Sequence, overload
 
 from .client import (
     CLEANUP_TIMEOUT_SEC,
-    MAX_FORK_BATCH,
+    MAX_SAFE_MEM_MB,
+    MIN_MEM_MB,
     READ_FILE_PY,
     WRITE_FILE_PY,
     ExecResult,
@@ -24,6 +25,7 @@ from .client import (
     _is_strict_int,
     decode_b64_strict,
     parse_rollback_json,
+    resolve_fork_batch_limit,
     validate_argv,
     validate_byte_size,
     validate_disk_mode,
@@ -31,6 +33,7 @@ from .client import (
     validate_guest_path,
     validate_image,
     validate_isolation,
+    validate_max_fork_batch,
     validate_network,
     validate_ref,
     validate_user,
@@ -56,7 +59,7 @@ from .errors import (
     ValidationError,
 )
 
-DEF_ASYNC_CONC = 16
+DEF_ASYNC_CONC = max(16, (os.cpu_count() or 8) * 2)
 
 
 async def _kill_and_wait(proc: asyncio.subprocess.Process) -> None:
@@ -239,12 +242,14 @@ class AsyncKidoClient:
         socket_path: str | None = None,
         use_daemon: bool = True,
         default_timeout: float = 60.0,
+        max_fork_batch: int | None = None,
     ) -> None:
         self.kido_bin = kido_bin or os.environ.get("KIDO_BIN") or shutil.which("kido") or "kido"
         self.home = home or default_home()
         self.socket_path = socket_path or daemon_socket_path(self.home)
         self.use_daemon = use_daemon
         self.default_timeout = default_timeout
+        self.max_fork_batch = validate_max_fork_batch(max_fork_batch)
         self.daemon = AsyncDaemonClient(self.socket_path)
 
     def _cli_env(self) -> dict[str, str]:
@@ -320,10 +325,12 @@ class AsyncKidoClient:
         validate_network(network)
         validate_disk_mode(disk_mode)
         validate_isolation(isolation)
-        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1 or cpus > 32):
-            raise ValidationError("cpus must be an integer between 1 and 32")
-        if memory_mb is not None and (not _is_strict_int(memory_mb) or memory_mb < 256 or memory_mb > 65536):
-            raise ValidationError("memory_mb must be an integer between 256 and 65536")
+        if cpus is not None and (not _is_strict_int(cpus) or cpus < 1):
+            raise ValidationError("cpus must be a positive integer")
+        if memory_mb is not None and (
+            not _is_strict_int(memory_mb) or memory_mb < MIN_MEM_MB or memory_mb > MAX_SAFE_MEM_MB
+        ):
+            raise ValidationError(f"memory_mb must be an integer >= {MIN_MEM_MB}")
 
         args: list[str] = ["run", "-d", "--entrypoint", ""]
         if name:
@@ -510,6 +517,7 @@ class AsyncKidoClient:
         count: int,
         *,
         max_concurrency: int = DEF_ASYNC_CONC,
+        max_fork_batch: int | None = None,
         name_prefix: str | None = None,
         network: str | None = None,
         rm: bool = True,
@@ -523,8 +531,13 @@ class AsyncKidoClient:
         timeout: float | None = None,
     ) -> AsyncForkBatch:
         validate_ref("source", source)
-        if not _is_strict_int(count) or count < 1 or count > MAX_FORK_BATCH:
-            raise ValidationError(f"count must be an integer between 1 and {MAX_FORK_BATCH}")
+        if not _is_strict_int(count) or count < 1:
+            raise ValidationError("count must be a positive integer")
+        eff_batch = resolve_fork_batch_limit(self.max_fork_batch, max_fork_batch)
+        if eff_batch is not None and count > eff_batch:
+            raise ValidationError(f"count must be between 1 and {eff_batch}")
+        if not _is_strict_int(max_concurrency) or max_concurrency < 1:
+            raise ValidationError("max_concurrency must be a positive integer")
         if name_prefix is not None:
             validate_ref("name_prefix", name_prefix)
             validate_ref("name_prefix", f"{name_prefix}-{count}")
@@ -882,6 +895,7 @@ class AsyncSandbox:
         count: int,
         *,
         max_concurrency: int = DEF_ASYNC_CONC,
+        max_fork_batch: int | None = None,
         name_prefix: str | None = None,
         network: str | None = None,
         rm: bool = True,
@@ -898,6 +912,7 @@ class AsyncSandbox:
             self.id,
             count,
             max_concurrency=max_concurrency,
+            max_fork_batch=max_fork_batch,
             name_prefix=name_prefix,
             network=network,
             rm=rm,
@@ -993,6 +1008,7 @@ class AsyncSnapshot:
         count: int,
         *,
         max_concurrency: int = DEF_ASYNC_CONC,
+        max_fork_batch: int | None = None,
         name_prefix: str | None = None,
         network: str | None = None,
         rm: bool = True,
@@ -1009,6 +1025,7 @@ class AsyncSnapshot:
             self.name,
             count,
             max_concurrency=max_concurrency,
+            max_fork_batch=max_fork_batch,
             name_prefix=name_prefix,
             network=network,
             rm=rm,

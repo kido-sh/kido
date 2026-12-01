@@ -36,9 +36,11 @@ const NetworkNone = "none"
 var (
 	ErrNoNetwork     = errors.New("no such network")
 	reservedNetworks = map[string]bool{NetworkNone: true, "default": true, "bridge": true, "host": true}
-	// Automatic subnets: 192.168.128.0/24 to 192.168.254.0/24, away from vmnet's default
-	// 192.168.64.0/24.
+	// Automatic subnets: 192.168.128.0/24..192.168.254.0/24 (away from vmnet's default
+	// 192.168.64.0/24), then spilling into 172.16-31.x.0/24 and 10.x.y.0/24
+	// (skipping 10.0.2.0/24 used by user-mode NetEngine).
 	poolFirst, poolLast = 128, 254
+	netEngineSubnetKey  = [3]byte{10, 0, 2}
 )
 
 // Network is networks/NAME.json.
@@ -102,20 +104,58 @@ func (r *Runtime) takenSubnets(nets []*Network, all []*Info) ([]netip.Prefix, er
 }
 
 func freeSubnet(taken []netip.Prefix) (netip.Prefix, error) {
-	for third := poolFirst; third <= poolLast; third++ {
-		p := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, byte(third), 0}), 24)
-		free := true
-		for _, t := range taken {
+	taken24 := make(map[[3]byte]bool, len(taken)+1)
+	taken24[netEngineSubnetKey] = true
+	var takenBroad []netip.Prefix
+	for _, t := range taken {
+		if !t.IsValid() || !t.Addr().Is4() {
+			continue
+		}
+		m := t.Masked()
+		if m.Bits() >= 24 {
+			a := m.Addr().As4()
+			taken24[[3]byte{a[0], a[1], a[2]}] = true
+		} else {
+			takenBroad = append(takenBroad, m)
+		}
+	}
+
+	isFree := func(a, b, c byte) (netip.Prefix, bool) {
+		if taken24[[3]byte{a, b, c}] {
+			return netip.Prefix{}, false
+		}
+		p := netip.PrefixFrom(netip.AddrFrom4([4]byte{a, b, c, 0}), 24)
+		for _, t := range takenBroad {
 			if p.Overlaps(t) {
-				free = false
-				break
+				return netip.Prefix{}, false
 			}
 		}
-		if free {
+		return p, true
+	}
+
+	// Range 1 (primary): 192.168.128.0/24..192.168.254.0/24 (127 subnets, backward-compatible).
+	for third := poolFirst; third <= poolLast; third++ {
+		if p, ok := isFree(192, 168, byte(third)); ok {
 			return p, nil
 		}
 	}
-	return netip.Prefix{}, fmt.Errorf("no free subnet left in 192.168.%d.0/24-192.168.%d.0/24; pass --subnet", poolFirst, poolLast)
+	// Range 2 (RFC 1918 /12): 172.16.0.0/24..172.31.255.0/24 (4,096 subnets).
+	for second := 16; second <= 31; second++ {
+		for third := range 256 {
+			if p, ok := isFree(172, byte(second), byte(third)); ok {
+				return p, nil
+			}
+		}
+	}
+	// Range 3 (RFC 1918 /8): 10.0.0.0/24..10.255.255.0/24 excluding 10.0.2.0/24 (65,535 subnets).
+	for second := range 256 {
+		for third := range 256 {
+			if p, ok := isFree(10, byte(second), byte(third)); ok {
+				return p, nil
+			}
+		}
+	}
+	return netip.Prefix{}, errors.New("no free subnet left in automatic private /24 pool; pass --subnet")
 }
 
 // parseSubnet checks a --subnet: an IPv4 network address from /16 to /29.

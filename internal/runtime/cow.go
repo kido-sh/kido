@@ -46,7 +46,7 @@ const (
 	IsolationStrict   = "strict"
 
 	DefaultDiskRAMBudgetBytes = 128 << 20
-	DefaultDiskQuotaBytes     = 2 << 30
+	DefaultDiskQuotaBytes     = 0 // 0 = unlimited (OSS default)
 )
 
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kido-sh/kido/internal/proto"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -416,6 +417,35 @@ func TestLookupUser(t *testing.T) {
 	for _, bad := range []string{"", ":", "bob", "alice:", "alice:nogroup", "../x", "-1"} {
 		if _, err := lookupUser(bad); err == nil {
 			t.Errorf("%q: no error", bad)
+		}
+	}
+}
+
+func TestComputeMaxConnsScalingAndPreAuthGuard(t *testing.T) {
+	if maxPreAuth != 256 {
+		t.Fatalf("maxPreAuth = %d, want 256", maxPreAuth)
+	}
+	cases := []struct {
+		nofile   uint64
+		hasLimit bool
+		envVal   string
+		want     int
+	}{
+		{0, false, "", 256},
+		{0, true, "", 256},
+		{512, true, "", 256},
+		{1024, true, "", 256},
+		{10240, true, "", 2560},
+		{65536, true, "", 16384},
+		{unix.RLIM_INFINITY, true, "", 16384},
+		{10240, true, "0", 2560},
+		{10240, true, "bogus", 2560},
+		{10240, true, "1024", 1024},
+		{512, true, "4096", 4096},
+	}
+	for _, tc := range cases {
+		if got := computeMaxConns(tc.nofile, tc.hasLimit, tc.envVal); got != tc.want {
+			t.Errorf("computeMaxConns(%d, %v, %q) = %d, want %d", tc.nofile, tc.hasLimit, tc.envVal, got, tc.want)
 		}
 	}
 }

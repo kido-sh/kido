@@ -505,6 +505,15 @@ func TestDiskModeIsolationAndByteSizeParsing(t *testing.T) {
 		t.Fatal("expected invalid isolation to fail")
 	}
 
+	if DefaultDiskQuotaBytes != 0 {
+		t.Fatalf("DefaultDiskQuotaBytes = %d, want 0 (unlimited)", DefaultDiskQuotaBytes)
+	}
+	if got, err := ParseByteSize("", DefaultDiskQuotaBytes); err != nil || got != 0 {
+		t.Fatalf("ParseByteSize('', DefaultDiskQuotaBytes) = %d, %v", got, err)
+	}
+	if got, err := ParseByteSize("0", DefaultDiskQuotaBytes); err != nil || got != 0 {
+		t.Fatalf("ParseByteSize('0', DefaultDiskQuotaBytes) = %d, %v", got, err)
+	}
 	if got, err := ParseByteSize("", DefaultDiskRAMBudgetBytes); err != nil || got != DefaultDiskRAMBudgetBytes {
 		t.Fatalf("ParseByteSize default = %d, %v", got, err)
 	}

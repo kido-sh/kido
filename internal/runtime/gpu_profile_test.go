@@ -214,3 +214,28 @@ func TestGPUProfileHardwareMatchingAndMonotonicCapping(t *testing.T) {
 			FormatEffectiveMode(linuxFeats), FormatEffectiveMetalAPI(linuxFam), FormatEffectiveFamily(linuxFam))
 	}
 }
+
+func TestParseDisplaySize16K(t *testing.T) {
+	if DisplayMaxDim != 16384 {
+		t.Fatalf("DisplayMaxDim = %d, want 16384", DisplayMaxDim)
+	}
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"64x64", "64x64"},
+		{"7680x4320", "7680x4320"},
+		{"15360x8640", "15360x8640"},
+		{"16384X16384", "16384x16384"},
+	} {
+		got, err := ParseDisplaySize(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseDisplaySize(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"63x64", "64x63", "16385x1080", "1080x16385", "0x0"} {
+		if _, err := ParseDisplaySize(bad); err == nil {
+			t.Fatalf("ParseDisplaySize(%q) unexpectedly succeeded", bad)
+		}
+	}
+}

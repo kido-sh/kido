@@ -379,7 +379,7 @@ func FormatEffectiveFamily(effFamilyMask uint64) string {
 
 const (
 	DisplayMinDim = 64
-	DisplayMaxDim = 7680
+	DisplayMaxDim = 16384
 )
 
 // ParseDisplaySize validates and normalizes a WxH display size string (e.g. "1280x720").

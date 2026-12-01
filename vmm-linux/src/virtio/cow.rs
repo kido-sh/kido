@@ -25,10 +25,20 @@ const COW2_SPARSE_DOMAIN: &[u8; 16] = b"KIDOCOW2-SPARSE1";
 pub const MAX_COW_DISK_BYTES: u64 = 1u64 << 40;
 pub const MAX_COW_CHAIN_DEPTH: usize = 8;
 pub const DEFAULT_DISK_RAM_BUDGET: u64 = 128 * 1024 * 1024;
-pub const DEFAULT_DISK_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_DISK_QUOTA: u64 = 0; // 0 = unlimited (OSS default)
 
 const STATE_TABLE_PAGE_SIZE: usize = 4096;
-const STRICT_BASE_CACHE_BLOCKS: usize = 1024; // 4 MiB per-VM read cache under strict isolation
+pub const DEF_BASE_CACHE_BLKS: usize = 4096; // 16 MiB default per-VM read cache under strict isolation
+
+fn parse_base_cache_blocks(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEF_BASE_CACHE_BLKS)
+}
+
+fn default_base_cache_blocks() -> usize {
+    parse_base_cache_blocks(std::env::var("KIDO_BASE_CACHE_BLOCKS").ok().as_deref())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskMode {
@@ -1257,6 +1267,7 @@ pub struct BaseDiskReader {
     len: u64,
     sha256: Option<[u8; 32]>,
     isolation: IsolationProfile,
+    base_cache_blocks: usize,
     cache: HashMap<u64, Box<[u8; COW_BLOCK_SIZE_USIZE]>>,
     cache_order: VecDeque<u64>,
     aligned_scratch: Box<AlignedBlock>,
@@ -1279,6 +1290,7 @@ impl BaseDiskReader {
             len,
             sha256: None,
             isolation,
+            base_cache_blocks: default_base_cache_blocks(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             aligned_scratch: AlignedBlock::new_zeroed(),
@@ -1287,6 +1299,29 @@ impl BaseDiskReader {
             let _ = reader.sha256()?;
         }
         Ok(reader)
+    }
+
+    #[allow(dead_code)]
+    pub fn base_cache_blocks(&self) -> usize {
+        self.base_cache_blocks
+    }
+
+    #[allow(dead_code)]
+    pub fn set_base_cache_blocks(&mut self, blocks: usize) {
+        self.base_cache_blocks = if blocks == 0 {
+            DEF_BASE_CACHE_BLKS
+        } else {
+            blocks
+        };
+        while self.cache.len() > self.base_cache_blocks {
+            if let Some(evict) = self.cache_order.pop_front() {
+                if let Some(mut old) = self.cache.remove(&evict) {
+                    zeroize_bytes(old.as_mut_slice());
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn open(path: &Path, isolation: IsolationProfile) -> Result<Self, String> {
@@ -1364,11 +1399,13 @@ impl BaseDiskReader {
             dst[..valid_len].copy_from_slice(&self.aligned_scratch.0[..valid_len]);
             dst[valid_len..].fill(0);
 
-            if self.cache.len() >= STRICT_BASE_CACHE_BLOCKS {
+            while self.cache.len() >= self.base_cache_blocks {
                 if let Some(evict) = self.cache_order.pop_front() {
                     if let Some(mut old) = self.cache.remove(&evict) {
                         zeroize_bytes(old.as_mut_slice());
                     }
+                } else {
+                    break;
                 }
             }
             let mut copy = Box::new([0u8; COW_BLOCK_SIZE_USIZE]);
@@ -1858,6 +1895,16 @@ impl BackingChain {
     /// When `reserved_active_depth == 0` (ephemeral RAM overlay on top), the newest RO layer's own
     /// digest is computed lazily on demand (e.g. if later promoted to a nested snapshot) after its
     /// `parent_sha256`, inode uniqueness, header CRC, and state table have been verified.
+    #[allow(dead_code)]
+    pub fn base_cache_blocks(&self) -> usize {
+        self.base.base_cache_blocks()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_base_cache_blocks(&mut self, blocks: usize) {
+        self.base.set_base_cache_blocks(blocks);
+    }
+
     pub fn open_explicit(
         base_path: &Path,
         ro_layer_paths: &[PathBuf],
@@ -2316,6 +2363,16 @@ impl Cow2Disk {
         self.disk_bytes
     }
 
+    #[allow(dead_code)]
+    pub fn base_cache_blocks(&self) -> usize {
+        self.chain.base_cache_blocks()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_base_cache_blocks(&mut self, blocks: usize) {
+        self.chain.set_base_cache_blocks(blocks);
+    }
+
     pub fn block_state(&self, block: u64) -> Result<BlockState, CowError> {
         if block >= self.num_blocks {
             return Err(CowError::Io(libc::EINVAL));
@@ -2722,6 +2779,16 @@ impl MemCowDisk {
         self.disk_bytes
     }
 
+    #[allow(dead_code)]
+    pub fn base_cache_blocks(&self) -> usize {
+        self.chain.base_cache_blocks()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_base_cache_blocks(&mut self, blocks: usize) {
+        self.chain.set_base_cache_blocks(blocks);
+    }
+
     #[cfg(test)]
     pub fn ram_used_bytes(&self) -> u64 {
         self.ram_used_bytes
@@ -2826,7 +2893,7 @@ impl MemCowDisk {
                 .allocated_bytes
                 .checked_add(COW_BLOCK_SIZE)
                 .ok_or(CowError::NoSpace)?;
-            if next_alloc > self.disk_quota {
+            if self.disk_quota > 0 && next_alloc > self.disk_quota {
                 return Err(CowError::NoSpace);
             }
         }
@@ -3820,5 +3887,71 @@ mod tests {
             let _ = std::fs::remove_file(&p);
         }
         let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn mem_cow_zero_quota_unlimited_and_strict_base_cache_configurable() {
+        assert_eq!(DEFAULT_DISK_QUOTA, 0);
+        assert_eq!(MAX_COW_CHAIN_DEPTH, 8);
+        assert_eq!(MemCowConfig::default().disk_quota, 0);
+        assert_eq!(parse_base_cache_blocks(None), DEF_BASE_CACHE_BLKS);
+        assert_eq!(parse_base_cache_blocks(Some("0")), DEF_BASE_CACHE_BLKS);
+        assert_eq!(parse_base_cache_blocks(Some("bad")), DEF_BASE_CACHE_BLKS);
+        assert_eq!(parse_base_cache_blocks(Some("8192")), 8192);
+
+        let base_path = unique_tmp("unlimited-quota-base.img");
+        let disk_size = 64 * 1024u64; // 16 blocks
+        let mut base_data = vec![0u8; disk_size as usize];
+        for blk in 0..16usize {
+            base_data[blk * 4096..(blk + 1) * 4096].fill((blk as u8) + 0x20);
+        }
+        std::fs::write(&base_path, &base_data).unwrap();
+
+        // 1. disk_quota == 0 means unlimited (writes + spill beyond ram_budget never hit ENOSPC).
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]);
+        let chain = BackingChain::open_raw(&base_path, IsolationProfile::Strict).unwrap();
+        assert_eq!(chain.base_cache_blocks(), DEF_BASE_CACHE_BLKS);
+
+        let mut disk = MemCowDisk::new(
+            chain,
+            false,
+            MemCowConfig {
+                ram_budget: 8 * 1024, // force spill after 2 blocks
+                disk_quota: 0,        // unlimited OSS default
+                isolation: IsolationProfile::Strict,
+                spill_dir: std::env::temp_dir(),
+            },
+        );
+        for blk in 0..12u64 {
+            let pat = vec![0xB0u8 + blk as u8; 4096];
+            mem.write_slice(RAM_BASE, &pat).unwrap();
+            disk.write_from_guest(blk * 4096, RAM_BASE, 4096, &mem).unwrap();
+        }
+        assert!(disk.has_spill_file());
+        assert_eq!(disk.allocated_bytes(), 12 * 4096);
+        for blk in 0..12u64 {
+            disk.read_into_guest(blk * 4096, RAM_BASE, 4096, &mem).unwrap();
+            let mut got = vec![0u8; 4096];
+            mem.read_slice(RAM_BASE, &mut got).unwrap();
+            assert!(got.iter().all(|&b| b == 0xB0 + blk as u8));
+        }
+
+        // 2. Strict BaseDiskReader cache capacity is configurable (0 = default, N = custom, shrinking evicts).
+        let mut reader = BaseDiskReader::open(&base_path, IsolationProfile::Strict).unwrap();
+        assert_eq!(reader.base_cache_blocks(), DEF_BASE_CACHE_BLKS);
+        reader.set_base_cache_blocks(4);
+        assert_eq!(reader.base_cache_blocks(), 4);
+        let mut buf = [0u8; 4096];
+        for blk in 0..6u64 {
+            reader.read_block(blk, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == (blk as u8) + 0x20));
+        }
+        assert_eq!(reader.cache.len(), 4);
+        reader.set_base_cache_blocks(2);
+        assert_eq!(reader.cache.len(), 2);
+        reader.set_base_cache_blocks(0);
+        assert_eq!(reader.base_cache_blocks(), DEF_BASE_CACHE_BLKS);
+
+        let _ = std::fs::remove_file(&base_path);
     }
 }

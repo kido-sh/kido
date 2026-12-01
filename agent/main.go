@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -28,8 +29,10 @@ import (
 )
 
 const (
-	maxConns = 256
-	rbHalt   = 0x08 // RB_HALT from <sys/reboot.h>
+	minMaxConns    = 256
+	nofileFallback = 65536
+	darwinDefMaxFD = 10240
+	rbHalt         = 0x08 // RB_HALT from <sys/reboot.h>
 )
 
 type pendingForkTx struct {
@@ -65,6 +68,54 @@ func (p *pendingForkTx) matches(req *proto.Request, authHostKey ed25519.PublicKe
 	return (txOK & newHostOK & prevHostOK) == 1
 }
 
+func raiseNofileLimit() {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+		return
+	}
+	maxPerProc := uint64(darwinDefMaxFD)
+	if v, err := unix.SysctlUint32("kern.maxfilesperproc"); err == nil && v > 0 {
+		maxPerProc = uint64(v)
+	}
+	target := rl.Max
+	if target == unix.RLIM_INFINITY || target > maxPerProc {
+		target = maxPerProc
+	}
+	if target > rl.Cur {
+		rl.Cur = target
+		_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &rl)
+	}
+}
+
+func computeMaxConns(nofile uint64, hasLimit bool, envVal string) int {
+	if s := strings.TrimSpace(envVal); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return min(n, math.MaxInt32)
+		}
+	}
+	if !hasLimit || nofile == 0 {
+		return minMaxConns
+	}
+	eff := nofile
+	if eff == unix.RLIM_INFINITY {
+		eff = nofileFallback
+	}
+	scaled := eff / 4
+	if scaled < minMaxConns {
+		return minMaxConns
+	}
+	if scaled > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int(scaled)
+}
+
+func probeMaxConns() int {
+	var rl unix.Rlimit
+	hasLimit := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl) == nil
+	return computeMaxConns(rl.Cur, hasLimit, os.Getenv("KIDO_AGENT_MAX_CONNS"))
+}
+
 type server struct {
 	forkInitMu     sync.Mutex // serializes fork_init & pending-fork confirmation; always acquire before credMu
 	credMu         sync.RWMutex
@@ -95,6 +146,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.SetPrefix("kido-agent: ")
 
+	raiseNofileLimit()
 	ba := bootArgs()
 	if *key == "" {
 		*key = ba.key
@@ -103,7 +155,7 @@ func main() {
 		*secret = ba.secret
 	}
 	s := &server{
-		conns:    make(chan struct{}, maxConns),
+		conns:    make(chan struct{}, probeMaxConns()),
 		poweroff: poweroff,
 		mounts:   sysMounts{},
 	}
@@ -213,7 +265,7 @@ func bootArgs() bootConfig {
 }
 
 // serve authenticates conn within preAuthTimeout (unless newer connections evict it first), then
-// runs its request as one of at most maxConns sessions.
+// runs its request as one of at most cap(s.conns) sessions.
 func (s *server) serve(conn net.Conn) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(preAuthTimeout))
@@ -238,7 +290,7 @@ func (s *server) serve(conn net.Conn) {
 		clear(req.Entropy)
 		clear(req.AuthToken)
 		clear(req.ForkTxID)
-		s.refusals.printf("refusing %s: %d sessions open", conn.RemoteAddr(), maxConns)
+		s.refusals.printf("refusing %s: %d sessions open", conn.RemoteAddr(), cap(s.conns))
 		respond(proto.Response{Error: "too many sessions"})
 		return
 	}

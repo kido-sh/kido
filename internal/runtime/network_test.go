@@ -181,3 +181,72 @@ func TestGetNetworkNameBeforePrefix(t *testing.T) {
 		t.Fatalf("a definition with a bad ID was used: %v", err)
 	}
 }
+
+func TestFreeSubnetSpillsBeyond127AndSkipsNetEngine(t *testing.T) {
+	// 1. Allocate 300 sequential subnets: first 127 stay in 192.168.128..254.0/24,
+	// 128th spills cleanly into 172.16.0.0/24, with zero overlaps.
+	const total = 300
+	var taken []netip.Prefix
+	seen := make(map[netip.Prefix]bool, total)
+	for i := range total {
+		p, err := freeSubnet(taken)
+		if err != nil {
+			t.Fatalf("freeSubnet #%d failed: %v", i, err)
+		}
+		if p.Bits() != 24 {
+			t.Fatalf("freeSubnet #%d = %s, want /24", i, p)
+		}
+		if seen[p] {
+			t.Fatalf("freeSubnet #%d returned duplicate %s", i, p)
+		}
+		for _, prev := range taken {
+			if p.Overlaps(prev) {
+				t.Fatalf("freeSubnet #%d = %s overlaps existing %s", i, p, prev)
+			}
+		}
+		if i < 127 {
+			want := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, byte(poolFirst + i), 0}), 24)
+			if p != want {
+				t.Fatalf("subnet #%d = %s, want backward-compatible %s", i, p, want)
+			}
+		} else if i == 127 {
+			want := netip.MustParsePrefix("172.16.0.0/24")
+			if p != want {
+				t.Fatalf("subnet #127 = %s, want 172.16.0.0/12 spill %s", p, want)
+			}
+		}
+		seen[p] = true
+		taken = append(taken, p)
+	}
+
+	// 2. When 192.168.128.0/17 and 172.16.0.0/12 are exhausted, spill into 10.x.y.0/24
+	// and MUST skip 10.0.2.0/24 (reserved for user-mode NetEngine).
+	spillTaken := []netip.Prefix{
+		netip.MustParsePrefix("192.168.128.0/17"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+	}
+	want10 := []string{"10.0.0.0/24", "10.0.1.0/24", "10.0.3.0/24", "10.0.4.0/24"}
+	for idx, want := range want10 {
+		p, err := freeSubnet(spillTaken)
+		if err != nil {
+			t.Fatalf("10.0.0.0/8 freeSubnet #%d failed: %v", idx, err)
+		}
+		if p.String() != want {
+			t.Fatalf("10.0.0.0/8 subnet #%d = %s, want %s", idx, p, want)
+		}
+		spillTaken = append(spillTaken, p)
+	}
+
+	// 3. Broad taken prefix in 172.16.0.0/12 (172.16.0.0/16) is skipped cleanly.
+	broadTaken := []netip.Prefix{
+		netip.MustParsePrefix("192.168.128.0/17"),
+		netip.MustParsePrefix("172.16.0.0/16"),
+	}
+	p, err := freeSubnet(broadTaken)
+	if err != nil {
+		t.Fatalf("broad-skip freeSubnet failed: %v", err)
+	}
+	if p.String() != "172.17.0.0/24" {
+		t.Fatalf("broad-skip subnet = %s, want 172.17.0.0/24", p)
+	}
+}

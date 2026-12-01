@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	goruntime "runtime"
 	"strconv"
 )
 
@@ -26,11 +28,11 @@ const (
 	MaxLineBytes    = 4 << 20
 	DefMaxOutBytes  = 1 << 20
 	MaxOutBytesCap  = 4 << 20
-	DefMaxSandboxes = 64
+	DefMaxSandboxes = 0 // 0 = unlimited (OSS default)
+	DefMaxForkCount = 0 // 0 = unlimited (OSS default)
 	DefMaxExecMS    = 60000
-	MaxForkCount    = 64
-	DefForkWorkers  = 8
-	MaxForkWorkers  = 16
+	MinSandboxMemMB = 256
+	MaxSafeMemMB    = math.MaxInt64 >> 20
 	StopWaitSec     = 5
 
 	ErrParse        = -32700
@@ -41,6 +43,30 @@ const (
 
 	TruncMarker = "\n[truncated]"
 )
+
+// DefaultForkWorkers returns the default concurrent fork worker count scaled from host CPUs.
+func DefaultForkWorkers() int {
+	return defaultForkWorkers(goruntime.NumCPU())
+}
+
+func defaultForkWorkers(ncpu int) int {
+	if ncpu < 1 {
+		return 8
+	}
+	return max(8, ncpu)
+}
+
+// MaxForkWorkers returns the dynamic per-call concurrency upper bound scaled from host CPUs.
+func MaxForkWorkers() int {
+	return maxForkWorkers(goruntime.NumCPU())
+}
+
+func maxForkWorkers(ncpu int) int {
+	if ncpu < 1 {
+		return 64
+	}
+	return max(64, ncpu*4)
+}
 
 var errFrameTooLarge = errors.New("request exceeds maximum frame size")
 

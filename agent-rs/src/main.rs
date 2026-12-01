@@ -33,7 +33,8 @@ use crate::proto::{
     Response, VERSION,
 };
 
-const MAX_CONNS: usize = 256;
+const MIN_MAX_CONNS: usize = 256;
+const NOFILE_INF_FALLBACK: u64 = 65_536;
 const MAX_PRE_AUTH_WORKERS: usize = MAX_PRE_AUTH * 2;
 #[cfg(target_os = "macos")]
 const RB_HALT: libc::c_int = 0x08;
@@ -380,6 +381,7 @@ struct Server {
     pending: Pending,
     live_pre_auth: AtomicUsize,
     active_conns: AtomicUsize,
+    max_conns: usize,
     refusals: RateLog,
     halt: Once,
     mounts: Arc<dyn MountTable>,
@@ -525,12 +527,13 @@ impl Server {
             self.confirm_pending_fork(auth_info.snap_gen);
         }
 
-        let Some(_permit) = CounterPermit::try_acquire(&self.active_conns, MAX_CONNS) else {
+        let limit = self.max_conns.max(1);
+        let Some(_permit) = CounterPermit::try_acquire(&self.active_conns, limit) else {
             req.entropy.zeroize();
             req.auth_token.zeroize();
             req.fork_tx_id.zeroize();
             self.refusals
-                .log(&format!("refusing {peer}: {MAX_CONNS} sessions open"));
+                .log(&format!("refusing {peer}: {limit} sessions open"));
             let _ = cw.write_message(FRAME_RESPONSE, &Response::err("too many sessions"));
             let _ = stream.shutdown(Shutdown::Both);
             return;
@@ -937,6 +940,38 @@ fn raise_nofile_limit() {
     }
 }
 
+fn compute_max_conns(nofile: Option<u64>, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    let inf = libc::RLIM_INFINITY;
+    let eff_nofile = match nofile {
+        Some(v) if v == inf => NOFILE_INF_FALLBACK,
+        Some(v) if v > 0 => v,
+        _ => return MIN_MAX_CONNS,
+    };
+    usize::try_from(eff_nofile / 4)
+        .unwrap_or(usize::MAX)
+        .max(MIN_MAX_CONNS)
+}
+
+fn probe_max_conns() -> usize {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let nofile = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+        Some(rl.rlim_cur)
+    } else {
+        None
+    };
+    let env_val = env::var("KIDO_AGENT_MAX_CONNS").ok();
+    compute_max_conns(nofile, env_val.as_deref())
+}
+
 fn main() {
     let mut flags = parse_flags();
     #[cfg(target_os = "linux")]
@@ -996,6 +1031,7 @@ fn main() {
         "listening on {addr} (protocol {VERSION}, key authentication, sealed channel)"
     ));
 
+    let max_conns = probe_max_conns();
     let server = Arc::new(Server {
         creds: RwLock::new(AgentCreds {
             host_key,
@@ -1009,6 +1045,7 @@ fn main() {
         pending: Pending::default(),
         live_pre_auth: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
+        max_conns,
         refusals: RateLog::default(),
         halt: Once::new(),
         mounts: Arc::new(SysMounts),
@@ -1157,6 +1194,7 @@ mod tests {
                 pending: Pending::default(),
                 live_pre_auth: AtomicUsize::new(0),
                 active_conns: AtomicUsize::new(0),
+                max_conns: MIN_MAX_CONNS,
                 refusals: RateLog::default(),
                 halt: Once::new(),
                 mounts: Arc::new(SysMounts),
@@ -1764,5 +1802,27 @@ mod tests {
             std::env::remove_var("KIDO_AGENT_TEST_MAIN");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_conns_scales_from_nofile_and_keeps_pre_auth_guards() {
+        // Pre-auth DoS guards must remain unchanged.
+        assert_eq!(MAX_PRE_AUTH, 256);
+        assert_eq!(MAX_PRE_AUTH_WORKERS, 512);
+
+        // Dynamic scaling from guest RLIMIT_NOFILE.
+        assert_eq!(compute_max_conns(None, None), 256);
+        assert_eq!(compute_max_conns(Some(0), None), 256);
+        assert_eq!(compute_max_conns(Some(512), None), 256);
+        assert_eq!(compute_max_conns(Some(1024), None), 256);
+        assert_eq!(compute_max_conns(Some(10_240), None), 2560);
+        assert_eq!(compute_max_conns(Some(65_536), None), 16_384);
+        assert_eq!(compute_max_conns(Some(libc::RLIM_INFINITY), None), 16_384);
+
+        // KIDO_AGENT_MAX_CONNS override: positive enforces explicit limit; 0/invalid uses dynamic.
+        assert_eq!(compute_max_conns(Some(10_240), Some("0")), 2560);
+        assert_eq!(compute_max_conns(Some(10_240), Some("invalid")), 2560);
+        assert_eq!(compute_max_conns(Some(10_240), Some("1024")), 1024);
+        assert_eq!(compute_max_conns(Some(512), Some("4096")), 4096);
     }
 }
