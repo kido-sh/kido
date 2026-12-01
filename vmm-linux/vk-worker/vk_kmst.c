@@ -32,10 +32,6 @@ bool kmst_buf_reserve(kmst_buf_t *b, size_t extra) {
   }
   size_t need = b->len + extra;
   if (need <= b->cap) return true;
-  if (need > KMST_MAX_WORKER_BLOB) {
-    b->oom = true;
-    return false;
-  }
   size_t ncap = b->cap ? b->cap : 4096u;
   while (ncap < need) {
     if (ncap > SIZE_MAX / 2u) {
@@ -44,7 +40,6 @@ bool kmst_buf_reserve(kmst_buf_t *b, size_t extra) {
     }
     ncap *= 2u;
   }
-  if (ncap > KMST_MAX_WORKER_BLOB) ncap = KMST_MAX_WORKER_BLOB;
   uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
   if (!nd) {
     b->oom = true;

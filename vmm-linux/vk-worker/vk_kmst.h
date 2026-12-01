@@ -19,8 +19,6 @@ extern "C" {
 #define KMST_MAGIC            0x54534D4Bu /* "KMST" */
 #define KMST_VERSION          1u
 #define KMST_SHA256_LEN       32u
-#define KMST_MAX_FILE_BYTES   (2ULL << 30)
-#define KMST_MAX_WORKER_BLOB  (256u << 20)
 #define KMST_MAX_SECTIONS     256u
 #define KMST_MAX_STR_LEN      65536u
 

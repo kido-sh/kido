@@ -173,5 +173,8 @@ air2_bridge_test: air2_bridge_test.c air2_bridge.c air2_bridge.h
 vk_graphics_test: vk_graphics_test.c vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
 	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(KMTL_CFLAGS) -o $@ vk_graphics_test.c vk_gfx_util.c -lm
 
+vk_uncap_test: vk_uncap_test.c vk_kmst.c vk_kmst.h $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(KMTL_CFLAGS) -o $@ vk_uncap_test.c vk_kmst.c
+
 clean:
-	rm -rf kido-vk-worker air2_bridge_test vk_graphics_test *.o *.dSYM
+	rm -rf kido-vk-worker air2_bridge_test vk_graphics_test vk_uncap_test *.o *.dSYM

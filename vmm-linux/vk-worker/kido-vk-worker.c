@@ -44,22 +44,13 @@ extern char **environ;
 #define KMTL_FRAME_GUEST_RPC_PREFLUSHED 2u
 #define KMTL_FRAME_CHECKPOINT 3u
 #define KMTL_FRAME_RESTORE 4u
-#define KMTL_FLUSH_HELPERS 3u
+#define KMTL_FRAME_CHECKPOINT_FD 5u
+#define KMTL_FRAME_RESTORE_FD 6u
+#define KMTL_FLUSH_MAX_HELPERS 32u
 #define KMTL_FLUSH_PAR_MIN_BYTES (1u << 20)
-#define KMTL_MAX_CLIENTS 256u
-#define KMTL_MAX_PSO_SPECS 16u
-#define KMTL_MAX_RPSO_VARIANTS 16u
-#define KMTL_MAX_DEFERRED_PIPES 256u
-#define KMTL_MAX_DEFERRED_VIEWS 128u
-#define KMTL_MAX_INFLIGHT_CMDS 4u
-#define KMTL_MAX_TOUCHED_BUFS 256u
-#define KMTL_MAX_USED_PSOS 256u
-#define KMTL_MAX_USED_GFX 256u
-#define KMTL_CHUNK_MAX_DISPATCHES 256u
-#define KMTL_CHUNK_MAX_DISPATCHES_SMALL 64u
-#define KMTL_CHUNK_MAX_WORKGROUPS 262144ULL
-#define KMTL_CHUNK_MAX_WORKGROUPS_SMALL 32768ULL
-#define KMTL_CHUNK_MAX_DESC_SETS 512u
+#define KMTL_INIT_CMD_SLOTS 8u
+#define KMTL_CHUNK_MAX_DISP_SM 64u
+#define KMTL_CHUNK_MAX_WG_SM 32768ULL
 #define KMTL_INDIRECT_WG_ESTIMATE 1024ULL
 #define KMTL_STAGING_BYTES (4u * 1024u * 1024u)
 #define KMTL_STAGING_FALLBACK_BYTES (1u * 1024u * 1024u)
@@ -69,8 +60,10 @@ extern char **environ;
 #define KMTL_MAX_TOTAL_LIB_BINARY_BYTES (512u * 1024u * 1024u)
 #define KMTL_MAX_TOTAL_FN_SPIRV_BYTES (256u * 1024u * 1024u)
 #define KMTL_MAX_FN_NAME_LEN 512u
-#define KMTL_MAX_SHM_BYTES (128ULL << 30)
-#define KMTL_COMPILE_TIMEOUT_MS 15000
+#define KMTL_MAX_SHM_BYTES (16ULL << 40)
+#define KMTL_DEF_DRAIN_MS 30000ULL
+#define KMTL_DEF_FENCE_MS 0ULL
+#define KMTL_DEF_COMPILE_MS 0ULL
 #define KMTL_PTR_TAG_BYTES 0x80000000u
 #define PCI_VID_BROADCOM 0x14e4u
 #define PCI_VID_APPLE 0x106bu
@@ -139,6 +132,8 @@ typedef struct {
   int dmabuf_fd;
   uint32_t inflight_refs;
   uint32_t inflight_write_refs;
+  uint64_t last_touch_gen;
+  size_t last_touch_pos;
   VkBuffer buffer;
   VkDeviceMemory memory;
   void *mapped;
@@ -206,8 +201,10 @@ typedef struct {
   bool is_binary;
   vk_func_const_t *consts;
   uint32_t num_consts;
-  vk_pso_spec_t specs[KMTL_MAX_PSO_SPECS];
-  uint32_t num_specs;
+  vk_pso_spec_t *specs;
+  size_t num_specs;
+  size_t specs_cap;
+  uint64_t last_touch_gen;
   vk_fn_spec_t *fn_spec;
 } vk_pipeline_t;
 
@@ -255,6 +252,7 @@ typedef struct {
   VkComponentMapping swizzle;
   bool is_view;
   bool can_linear_blit;
+  uint64_t last_touch_gen;
   struct kmtl_texture_desc desc;
 } vk_texture_t;
 
@@ -264,6 +262,7 @@ typedef struct {
   uint64_t handle;
   uint32_t client_id;
   uint32_t inflight_refs;
+  uint64_t last_touch_gen;
   VkSampler sampler;
   struct kmtl_sampler_desc desc;
 } vk_sampler_t;
@@ -327,8 +326,10 @@ typedef struct {
   struct kmtl_vertex_layout_desc vtx_layouts[KMTL_MAX_VERTEX_LAYOUTS];
   uint32_t vtx_input_buf_mask;
 
-  vk_rpso_variant_t variants[KMTL_MAX_RPSO_VARIANTS];
-  uint32_t num_variants;
+  vk_rpso_variant_t *variants;
+  size_t num_variants;
+  size_t variants_cap;
+  uint64_t last_touch_gen;
   vk_fn_spec_t *vtx_spec;
   vk_fn_spec_t *frag_spec;
   uint8_t *desc_payload;
@@ -336,11 +337,21 @@ typedef struct {
 } vk_render_pipeline_t;
 
 typedef struct {
+  VkDescriptorPool pool;
+  uint32_t sets_used;
+} vk_desc_pool_chunk_t;
+
+typedef struct {
   VkCommandBuffer cmd_buf;
   VkFence fence;
-  VkDescriptorPool desc_pool;
+  vk_desc_pool_chunk_t *desc_pools;
+  size_t n_desc_pools;
+  size_t cap_desc_pools;
+  size_t cur_desc_pool;
   VkQueryPool query_pool;
-  uint64_t staging_base;
+  VkBuffer staging_buf;
+  VkDeviceMemory staging_mem;
+  uint8_t *staging_ptr;
 
   bool in_flight;
   bool has_gpu_cmd;
@@ -350,27 +361,34 @@ typedef struct {
   uint64_t queue_seq;
   uint64_t submit_ns;
 
-  size_t touched_idx[KMTL_MAX_TOUCHED_BUFS];
-  bool touched_written[KMTL_MAX_TOUCHED_BUFS];
+  size_t *touched_idx;
+  bool *touched_written;
   size_t n_touched;
+  size_t cap_touched;
 
-  size_t used_pso_idx[KMTL_MAX_USED_PSOS];
+  size_t *used_pso_idx;
   size_t n_used_psos;
+  size_t cap_used_psos;
 
-  size_t used_tex_idx[KMTL_MAX_USED_GFX];
+  size_t *used_tex_idx;
   size_t n_used_texs;
+  size_t cap_used_texs;
 
-  size_t used_samp_idx[KMTL_MAX_USED_GFX];
+  size_t *used_samp_idx;
   size_t n_used_samps;
+  size_t cap_used_samps;
 
-  size_t used_rpso_idx[KMTL_MAX_USED_GFX];
+  size_t *used_rpso_idx;
   size_t n_used_rpsos;
+  size_t cap_used_rpsos;
 
-  VkPipeline deferred_pipes[KMTL_MAX_DEFERRED_PIPES];
+  VkPipeline *deferred_pipes;
   size_t n_deferred_pipes;
+  size_t cap_deferred_pipes;
 
-  VkImageView deferred_views[KMTL_MAX_DEFERRED_VIEWS];
+  VkImageView *deferred_views;
   size_t n_deferred_views;
+  size_t cap_deferred_views;
 } vk_cmd_slot_t;
 
 typedef struct {
@@ -399,7 +417,7 @@ typedef struct {
   pthread_mutex_t mu;
   pthread_cond_t cv_start;
   pthread_cond_t cv_done;
-  pthread_t threads[KMTL_FLUSH_HELPERS];
+  pthread_t *threads;
   uint32_t n_threads;
   bool initialized;
   bool init_failed;
@@ -426,6 +444,7 @@ typedef struct {
   size_t total_lib_binary_bytes;
   size_t total_fn_spirv_bytes;
   uint64_t next_handle;
+  uint64_t commit_gen;
   char self_exe[4096];
   char glslang_path[4096];
   int air_sb_fd;
@@ -435,23 +454,53 @@ typedef struct {
   flush_pool_t flush_pool;
 #endif
 
+  /* Control-plane configurable quotas (0 = unlimited OSS default) & timeouts. */
+  uint32_t max_inflight_cmds;
+  uint32_t max_clients;
+  uint32_t max_buffers_per_client;
+  uint32_t max_libs_per_client;
+  uint32_t max_fns_per_client;
+  uint32_t max_psos_per_client;
+  uint32_t max_queues_per_client;
+  uint32_t max_textures_per_client;
+  uint32_t max_samplers_per_client;
+  uint32_t max_ds_per_client;
+  uint32_t max_rpsos_per_client;
+  uint32_t cfg_chunk_dispatches;
+  uint64_t cfg_chunk_workgroups;
+  uint64_t max_shm_bytes;
+  uint64_t drain_timeout_ms;
+  uint64_t fence_timeout_ms;
+  uint64_t compile_timeout_ms;
+
   VkInstance instance;
   VkPhysicalDevice phys_dev;
   VkDevice device;
   uint32_t queue_family;
   VkQueue queue;
   VkCommandPool cmd_pool;
-  vk_cmd_slot_t slots[KMTL_MAX_INFLIGHT_CMDS];
-  uint32_t slot_head;
-  uint32_t slot_tail;
-  uint32_t slots_in_flight;
+
+  vk_cmd_slot_t **all_slots;
+  size_t all_slots_len;
+  size_t all_slots_cap;
+  vk_cmd_slot_t **free_slots;
+  size_t free_slots_len;
+  size_t free_slots_cap;
+  vk_cmd_slot_t **inflight;
+  size_t inflight_cap;
+  size_t slot_head;
+  size_t slot_tail;
+  size_t slots_in_flight;
+
   uint32_t deferred_flush_count;
   uint32_t gpu_dirty_count;
   uint64_t last_submit_ns;
 
-  VkBuffer staging_buf;
-  VkDeviceMemory staging_mem;
-  uint8_t *staging_ptr;
+  VkCommandBuffer aux_cmd_buf;
+  VkFence aux_fence;
+  VkBuffer xfer_staging_buf;
+  VkDeviceMemory xfer_staging_mem;
+  uint8_t *xfer_staging_ptr;
   uint64_t slot_staging_bytes;
   uint64_t staging_align;
 
@@ -459,6 +508,7 @@ typedef struct {
   VkPhysicalDeviceMemoryProperties mem_props;
   uint32_t subgroup_size;
   uint32_t subgroup_ops;
+  bool small_gpu;
   uint32_t max_chunk_dispatches;
   uint64_t max_chunk_workgroups;
   uint64_t buf_extra_pad;
@@ -525,7 +575,9 @@ typedef struct {
   PFN_vkCmdSetStencilOp pfn_cmd_set_stencil_op;
   PFN_vkCmdSetDepthBiasEnable pfn_cmd_set_depth_bias_enable;
 
-  vk_client_t clients[KMTL_MAX_CLIENTS];
+  vk_client_t *clients;
+  size_t clients_cap;
+  size_t active_clients;
   vk_buffer_t *buffers;
   size_t buffers_cap;
   vk_library_t *libraries;
@@ -589,6 +641,82 @@ static bool write_full(int fd, const void *buf, size_t n) {
   return true;
 }
 
+static bool pwrite_full(int fd, const void *buf, size_t n, uint64_t off) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t done = 0;
+  while (done < n) {
+    if (off > (uint64_t)INT64_MAX - done) return false;
+    ssize_t w = pwrite(fd, p + done, n - done, (off_t)(off + done));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (w == 0) return false;
+    done += (size_t)w;
+  }
+  return true;
+}
+
+static bool recv_frame_header(int fd, void *buf, size_t len, int *out_fd) {
+  uint8_t *p = (uint8_t *)buf;
+  size_t done = 0;
+  int got_fd = -1;
+  bool cmsg_trunc = false;
+  while (done < len) {
+    struct iovec iov = {.iov_base = p + done, .iov_len = len - done};
+    union {
+      struct cmsghdr align;
+      uint8_t raw[CMSG_SPACE(sizeof(int) * 8u)];
+    } cbuf;
+    memset(&cbuf, 0, sizeof(cbuf));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.raw;
+    msg.msg_controllen = sizeof(cbuf.raw);
+    ssize_t r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      if (got_fd >= 0) close(got_fd);
+      return false;
+    }
+    if ((msg.msg_flags & MSG_CTRUNC) != 0) cmsg_trunc = true;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        size_t payload = (cmsg->cmsg_len >= CMSG_LEN(0)) ? (size_t)(cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+        size_t nfds = payload / sizeof(int);
+        const uint8_t *fd_bytes = (const uint8_t *)CMSG_DATA(cmsg);
+        for (size_t i = 0; i < nfds; i++) {
+          int f = -1;
+          memcpy(&f, fd_bytes + i * sizeof(int), sizeof(int));
+          if (f < 0) continue;
+          if (got_fd < 0 && !cmsg_trunc) {
+            got_fd = f;
+          } else {
+            close(f);
+          }
+        }
+      }
+    }
+    if (cmsg_trunc && got_fd >= 0) {
+      close(got_fd);
+      got_fd = -1;
+    }
+    if (r == 0) {
+      if (got_fd >= 0) close(got_fd);
+      return false;
+    }
+    done += (size_t)r;
+  }
+  if (out_fd) {
+    *out_fd = got_fd;
+  } else if (got_fd >= 0) {
+    close(got_fd);
+  }
+  return true;
+}
+
 static bool send_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint32_t extra_len, uint32_t out_cap) {
   if (extra_len > out_cap) extra_len = out_cap;
   if (extra_len > KMTL_MAX_OUT_PAYLOAD) extra_len = KMTL_MAX_OUT_PAYLOAD;
@@ -601,7 +729,6 @@ static bool send_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint
 static bool send_vmm_blob_resp(int fd, struct kmtl_resp_hdr resp, const void *extra, uint32_t extra_len,
                                uint32_t out_cap) {
   if (out_cap > 0 && extra_len > out_cap) extra_len = out_cap;
-  if (extra_len > KMST_MAX_WORKER_BLOB) extra_len = KMST_MAX_WORKER_BLOB;
   resp.extra_len = extra ? extra_len : 0;
   if (!write_full(fd, &resp, sizeof(resp))) return false;
   if (resp.extra_len > 0 && !write_full(fd, extra, resp.extra_len)) return false;
@@ -786,6 +913,7 @@ static bool try_alloc_host_ptr_vk_buffer(worker_t *w,
                                          uint64_t shm_len,
                                          VkBuffer *out_buf,
                                          VkDeviceMemory *out_mem);
+static bool drain_all_inflight_timeout(worker_t *w, uint64_t timeout_ms, bool *out_timed_out);
 static bool drain_all_inflight(worker_t *w);
 static bool drain_client_inflight(worker_t *w, uint32_t cid);
 static bool poll_retire_completed(worker_t *w);
@@ -794,6 +922,480 @@ static bool probe_gpu_dma_coherency(worker_t *w);
 #if defined(__aarch64__)
 static void arm64_clean_inv_dcache_poc(const void *ptr, size_t len);
 #endif
+
+static uint64_t worker_fence_timeout_ns(const worker_t *w) {
+  if (!w || w->fence_timeout_ms == 0) return UINT64_MAX;
+  if (w->fence_timeout_ms > UINT64_MAX / 1000000ULL) return UINT64_MAX;
+  return w->fence_timeout_ms * 1000000ULL;
+}
+
+static bool alloc_staging_vk_buffer(worker_t *w,
+                                    uint64_t bytes,
+                                    VkBuffer *out_buf,
+                                    VkDeviceMemory *out_mem,
+                                    uint8_t **out_ptr) {
+  *out_buf = VK_NULL_HANDLE;
+  *out_mem = VK_NULL_HANDLE;
+  *out_ptr = NULL;
+  VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = bytes,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+  };
+  VkBuffer buf = VK_NULL_HANDLE;
+  if (vkCreateBuffer(w->device, &bci, NULL, &buf) != VK_SUCCESS) return false;
+  VkMemoryRequirements mr;
+  vkGetBufferMemoryRequirements(w->device, buf, &mr);
+  int mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  if (mtype < 0) {
+    vkDestroyBuffer(w->device, buf, NULL);
+    return false;
+  }
+  VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = (uint32_t)mtype,
+  };
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  if (vkAllocateMemory(w->device, &mai, NULL, &mem) != VK_SUCCESS) {
+    vkDestroyBuffer(w->device, buf, NULL);
+    return false;
+  }
+  void *mapped = NULL;
+  if (vkBindBufferMemory(w->device, buf, mem, 0) != VK_SUCCESS ||
+      vkMapMemory(w->device, mem, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+    vkFreeMemory(w->device, mem, NULL);
+    vkDestroyBuffer(w->device, buf, NULL);
+    return false;
+  }
+  *out_buf = buf;
+  *out_mem = mem;
+  *out_ptr = (uint8_t *)mapped;
+  return true;
+}
+
+static bool slot_ensure_staging(worker_t *w, vk_cmd_slot_t *s) {
+  if (s->staging_ptr) return true;
+  return alloc_staging_vk_buffer(w, w->slot_staging_bytes, &s->staging_buf, &s->staging_mem, &s->staging_ptr);
+}
+
+static bool create_vk_desc_pool(worker_t *w, VkDescriptorPool *out_pool) {
+  VkDescriptorPoolSize pool_szs[6] = {
+      {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = VK_POOL_SSBO_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = VK_POOL_UBO_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = VK_POOL_TEX_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_POOL_IMG_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = VK_POOL_SAMP_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_POOL_COMB_CAP},
+  };
+  VkDescriptorPoolCreateInfo dpci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = VK_POOL_MAX_SETS,
+      .poolSizeCount = 6,
+      .pPoolSizes = pool_szs,
+  };
+  return vkCreateDescriptorPool(w->device, &dpci, NULL, out_pool) == VK_SUCCESS;
+}
+
+static bool slot_append_desc_pool(worker_t *w, vk_cmd_slot_t *s) {
+  if (s->n_desc_pools == s->cap_desc_pools) {
+    if (s->cap_desc_pools > SIZE_MAX / 2u) return false;
+    size_t ncap = s->cap_desc_pools ? s->cap_desc_pools * 2u : 4u;
+    if (ncap > SIZE_MAX / sizeof(*s->desc_pools)) return false;
+    vk_desc_pool_chunk_t *np = realloc(s->desc_pools, ncap * sizeof(*np));
+    if (!np) return false;
+    s->desc_pools = np;
+    s->cap_desc_pools = ncap;
+  }
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  if (!create_vk_desc_pool(w, &pool)) return false;
+  s->desc_pools[s->n_desc_pools++] = (vk_desc_pool_chunk_t){.pool = pool, .sets_used = 0u};
+  return true;
+}
+
+static void slot_reset_desc_pools(worker_t *w, vk_cmd_slot_t *s) {
+  for (size_t i = 0; i < s->n_desc_pools; i++) {
+    if (s->desc_pools[i].pool) vkResetDescriptorPool(w->device, s->desc_pools[i].pool, 0);
+    s->desc_pools[i].sets_used = 0u;
+  }
+  s->cur_desc_pool = 0;
+}
+
+static void slot_trim_desc_pools(worker_t *w, vk_cmd_slot_t *s) {
+  if (s->n_desc_pools > 1u) {
+    for (size_t i = 1u; i < s->n_desc_pools; i++) {
+      if (s->desc_pools[i].pool) vkDestroyDescriptorPool(w->device, s->desc_pools[i].pool, NULL);
+    }
+    s->n_desc_pools = 1u;
+  }
+  if (s->n_desc_pools > 0 && s->desc_pools[0].pool) {
+    vkResetDescriptorPool(w->device, s->desc_pools[0].pool, 0);
+    s->desc_pools[0].sets_used = 0u;
+  }
+  s->cur_desc_pool = 0;
+}
+
+static bool slot_alloc_desc_set(worker_t *w,
+                                vk_cmd_slot_t *s,
+                                VkDescriptorSetLayout ds_layout,
+                                VkDescriptorSet *out_set) {
+  if (s->n_desc_pools == 0) {
+    if (!slot_append_desc_pool(w, s)) return false;
+    s->cur_desc_pool = 0;
+  }
+  bool created_fresh = false;
+  for (;;) {
+    vk_desc_pool_chunk_t *cur = &s->desc_pools[s->cur_desc_pool];
+    if (cur->sets_used < VK_POOL_MAX_SETS) {
+      VkDescriptorSetAllocateInfo dsai = {
+          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+          .descriptorPool = cur->pool,
+          .descriptorSetCount = 1,
+          .pSetLayouts = &ds_layout,
+      };
+      VkResult vr = vkAllocateDescriptorSets(w->device, &dsai, out_set);
+      if (vr == VK_SUCCESS) {
+        cur->sets_used++;
+        return true;
+      }
+      if (vr != VK_ERROR_OUT_OF_POOL_MEMORY && vr != VK_ERROR_FRAGMENTED_POOL) {
+        return false;
+      }
+    }
+    if (s->cur_desc_pool + 1u < s->n_desc_pools) {
+      s->cur_desc_pool++;
+      continue;
+    }
+    if (created_fresh) return false;
+    if (!slot_append_desc_pool(w, s)) return false;
+    s->cur_desc_pool = s->n_desc_pools - 1u;
+    created_fresh = true;
+  }
+}
+
+static bool slot_push_touched_buf(vk_cmd_slot_t *s, size_t bidx, bool written, size_t *out_pos) {
+  if (s->n_touched == s->cap_touched) {
+    if (s->cap_touched > SIZE_MAX / 2u) return false;
+    size_t ncap = s->cap_touched ? s->cap_touched * 2u : 32u;
+    if (ncap > SIZE_MAX / sizeof(*s->touched_idx)) return false;
+    size_t *nidx = realloc(s->touched_idx, ncap * sizeof(*nidx));
+    if (!nidx) return false;
+    s->touched_idx = nidx;
+    bool *nwr = realloc(s->touched_written, ncap * sizeof(*nwr));
+    if (!nwr) return false;
+    s->touched_written = nwr;
+    s->cap_touched = ncap;
+  }
+  size_t pos = s->n_touched++;
+  s->touched_idx[pos] = bidx;
+  s->touched_written[pos] = written;
+  if (out_pos) *out_pos = pos;
+  return true;
+}
+
+static bool slot_push_size(size_t **arr, size_t *len, size_t *cap, size_t val) {
+  if (*len == *cap) {
+    if (*cap > SIZE_MAX / 2u) return false;
+    size_t ncap = *cap ? *cap * 2u : 32u;
+    if (ncap > SIZE_MAX / sizeof(**arr)) return false;
+    size_t *na = realloc(*arr, ncap * sizeof(*na));
+    if (!na) return false;
+    *arr = na;
+    *cap = ncap;
+  }
+  (*arr)[(*len)++] = val;
+  return true;
+}
+
+static bool slot_push_deferred_pipe(vk_cmd_slot_t *s, VkPipeline pipe) {
+  if (s->n_deferred_pipes == s->cap_deferred_pipes) {
+    if (s->cap_deferred_pipes > SIZE_MAX / 2u) return false;
+    size_t ncap = s->cap_deferred_pipes ? s->cap_deferred_pipes * 2u : 16u;
+    if (ncap > SIZE_MAX / sizeof(*s->deferred_pipes)) return false;
+    VkPipeline *np = realloc(s->deferred_pipes, ncap * sizeof(*np));
+    if (!np) return false;
+    s->deferred_pipes = np;
+    s->cap_deferred_pipes = ncap;
+  }
+  s->deferred_pipes[s->n_deferred_pipes++] = pipe;
+  return true;
+}
+
+static bool slot_push_deferred_view(vk_cmd_slot_t *s, VkImageView view) {
+  if (s->n_deferred_views == s->cap_deferred_views) {
+    if (s->cap_deferred_views > SIZE_MAX / 2u) return false;
+    size_t ncap = s->cap_deferred_views ? s->cap_deferred_views * 2u : 16u;
+    if (ncap > SIZE_MAX / sizeof(*s->deferred_views)) return false;
+    VkImageView *nv = realloc(s->deferred_views, ncap * sizeof(*nv));
+    if (!nv) return false;
+    s->deferred_views = nv;
+    s->cap_deferred_views = ncap;
+  }
+  s->deferred_views[s->n_deferred_views++] = view;
+  return true;
+}
+
+static void slot_clear_tracking(vk_cmd_slot_t *s) {
+  s->n_touched = 0;
+  s->n_used_psos = 0;
+  s->n_used_texs = 0;
+  s->n_used_samps = 0;
+  s->n_used_rpsos = 0;
+}
+
+static void slot_destroy_deferred(worker_t *w, vk_cmd_slot_t *s) {
+  for (size_t i = 0; i < s->n_deferred_pipes; i++) {
+    vkDestroyPipeline(w->device, s->deferred_pipes[i], NULL);
+  }
+  s->n_deferred_pipes = 0;
+  for (size_t i = 0; i < s->n_deferred_views; i++) {
+    vkDestroyImageView(w->device, s->deferred_views[i], NULL);
+  }
+  s->n_deferred_views = 0;
+}
+
+static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
+  if (!s) return;
+  if (w->device) {
+    slot_destroy_deferred(w, s);
+    if (s->staging_ptr && s->staging_mem) {
+      vkUnmapMemory(w->device, s->staging_mem);
+      s->staging_ptr = NULL;
+    }
+    if (s->staging_buf) vkDestroyBuffer(w->device, s->staging_buf, NULL);
+    if (s->staging_mem) vkFreeMemory(w->device, s->staging_mem, NULL);
+    if (s->query_pool) vkDestroyQueryPool(w->device, s->query_pool, NULL);
+    for (size_t i = 0; i < s->n_desc_pools; i++) {
+      if (s->desc_pools[i].pool) vkDestroyDescriptorPool(w->device, s->desc_pools[i].pool, NULL);
+    }
+    if (s->fence) vkDestroyFence(w->device, s->fence, NULL);
+    if (s->cmd_buf && w->cmd_pool) vkFreeCommandBuffers(w->device, w->cmd_pool, 1, &s->cmd_buf);
+  }
+  free(s->desc_pools);
+  free(s->touched_idx);
+  free(s->touched_written);
+  free(s->used_pso_idx);
+  free(s->used_tex_idx);
+  free(s->used_samp_idx);
+  free(s->used_rpso_idx);
+  free(s->deferred_pipes);
+  free(s->deferred_views);
+  free(s);
+}
+
+static bool inflight_reserve(worker_t *w, size_t need) {
+  if (need <= w->inflight_cap) return true;
+  size_t ncap = w->inflight_cap ? w->inflight_cap : KMTL_INIT_CMD_SLOTS;
+  while (ncap < need) {
+    if (ncap > SIZE_MAX / 2u) return false;
+    ncap *= 2u;
+  }
+  if (ncap > SIZE_MAX / sizeof(*w->inflight)) return false;
+  vk_cmd_slot_t **nr = malloc(ncap * sizeof(*nr));
+  if (!nr) return false;
+  for (size_t k = 0; k < w->slots_in_flight; k++) {
+    nr[k] = w->inflight[(w->slot_head + k) % w->inflight_cap];
+  }
+  free(w->inflight);
+  w->inflight = nr;
+  w->inflight_cap = ncap;
+  w->slot_head = 0;
+  w->slot_tail = w->slots_in_flight;
+  return true;
+}
+
+static vk_cmd_slot_t *cmd_slot_create(worker_t *w, bool disable_ts_on_fail) {
+  if (w->all_slots_len == w->all_slots_cap) {
+    if (w->all_slots_cap > SIZE_MAX / 2u) return NULL;
+    size_t ncap = w->all_slots_cap ? w->all_slots_cap * 2u : KMTL_INIT_CMD_SLOTS;
+    if (ncap > SIZE_MAX / sizeof(*w->all_slots)) return NULL;
+    vk_cmd_slot_t **na = realloc(w->all_slots, ncap * sizeof(*na));
+    if (!na) return NULL;
+    w->all_slots = na;
+    w->all_slots_cap = ncap;
+  }
+  if (w->free_slots_cap < w->all_slots_len + 1u) {
+    size_t ncap = w->free_slots_cap ? w->free_slots_cap : KMTL_INIT_CMD_SLOTS;
+    while (ncap < w->all_slots_len + 1u) {
+      if (ncap > SIZE_MAX / 2u) return NULL;
+      ncap *= 2u;
+    }
+    if (ncap > SIZE_MAX / sizeof(*w->free_slots)) return NULL;
+    vk_cmd_slot_t **nf = realloc(w->free_slots, ncap * sizeof(*nf));
+    if (!nf) return NULL;
+    w->free_slots = nf;
+    w->free_slots_cap = ncap;
+  }
+
+  vk_cmd_slot_t *s = calloc(1, sizeof(*s));
+  if (!s) return NULL;
+  VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = w->cmd_pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+  };
+  if (vkAllocateCommandBuffers(w->device, &cbai, &s->cmd_buf) != VK_SUCCESS) {
+    cmd_slot_destroy(w, s);
+    return NULL;
+  }
+  VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  if (vkCreateFence(w->device, &fci, NULL, &s->fence) != VK_SUCCESS) {
+    cmd_slot_destroy(w, s);
+    return NULL;
+  }
+  if (!slot_append_desc_pool(w, s)) {
+    cmd_slot_destroy(w, s);
+    return NULL;
+  }
+  if (w->has_timestamps) {
+    VkQueryPoolCreateInfo qpci = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    if (vkCreateQueryPool(w->device, &qpci, NULL, &s->query_pool) != VK_SUCCESS) {
+      s->query_pool = VK_NULL_HANDLE;
+      if (disable_ts_on_fail) {
+        w->has_timestamps = false;
+        for (size_t j = 0; j < w->all_slots_len; j++) {
+          if (w->all_slots[j]->query_pool) {
+            vkDestroyQueryPool(w->device, w->all_slots[j]->query_pool, NULL);
+            w->all_slots[j]->query_pool = VK_NULL_HANDLE;
+          }
+        }
+      }
+    }
+  }
+  w->all_slots[w->all_slots_len++] = s;
+  return s;
+}
+
+static void cmd_slot_release_idle(worker_t *w, vk_cmd_slot_t *s) {
+  if (!s) return;
+  slot_clear_tracking(s);
+  s->in_flight = false;
+  s->has_gpu_cmd = false;
+  s->had_timestamps = false;
+  w->free_slots[w->free_slots_len++] = s;
+}
+
+static vk_cmd_slot_t *cmd_slot_acquire(worker_t *w) {
+  if (!inflight_reserve(w, w->slots_in_flight + 1u)) return NULL;
+  if (w->free_slots_len > 0) {
+    return w->free_slots[--w->free_slots_len];
+  }
+  return cmd_slot_create(w, false);
+}
+
+static void inflight_push(worker_t *w, vk_cmd_slot_t *s) {
+  w->inflight[w->slot_tail] = s;
+  w->slot_tail = (w->slot_tail + 1u) % w->inflight_cap;
+  w->slots_in_flight++;
+}
+
+static vk_cmd_slot_t *inflight_pop(worker_t *w) {
+  vk_cmd_slot_t *s = w->inflight[w->slot_head];
+  w->inflight[w->slot_head] = NULL;
+  w->slot_head = (w->slot_head + 1u) % w->inflight_cap;
+  w->slots_in_flight--;
+  return s;
+}
+
+static void cmd_slot_trim_idle(worker_t *w, size_t keep_max) {
+  if (w->slots_in_flight != 0) return;
+  size_t keep = (w->all_slots_len < keep_max) ? w->all_slots_len : keep_max;
+  for (size_t i = keep; i < w->all_slots_len; i++) {
+    cmd_slot_destroy(w, w->all_slots[i]);
+    w->all_slots[i] = NULL;
+  }
+  w->all_slots_len = keep;
+  w->free_slots_len = 0;
+  for (size_t i = 0; i < keep; i++) {
+    vk_cmd_slot_t *s = w->all_slots[i];
+    slot_destroy_deferred(w, s);
+    slot_clear_tracking(s);
+    slot_trim_desc_pools(w, s);
+    s->in_flight = false;
+    s->has_gpu_cmd = false;
+    s->had_timestamps = false;
+    w->free_slots[w->free_slots_len++] = s;
+  }
+  w->slot_head = 0;
+  w->slot_tail = 0;
+}
+
+static bool pso_push_spec(vk_pipeline_t *p, uint32_t tx, uint32_t ty, uint32_t tz, VkPipeline pipe) {
+  if (p->num_specs == p->specs_cap) {
+    if (p->specs_cap > SIZE_MAX / 2u) return false;
+    size_t ncap = p->specs_cap ? p->specs_cap * 2u : 8u;
+    if (ncap > SIZE_MAX / sizeof(*p->specs)) return false;
+    vk_pso_spec_t *ns = realloc(p->specs, ncap * sizeof(*ns));
+    if (!ns) return false;
+    p->specs = ns;
+    p->specs_cap = ncap;
+  }
+  p->specs[p->num_specs++] = (vk_pso_spec_t){.tx = tx, .ty = ty, .tz = tz, .pipeline = pipe};
+  return true;
+}
+
+static bool rpso_push_variant(vk_render_pipeline_t *rp,
+                              uint32_t topo_class,
+                              uint32_t fill_mode,
+                              uint32_t depth_clamp,
+                              VkPipeline pipe) {
+  if (rp->num_variants == rp->variants_cap) {
+    if (rp->variants_cap > SIZE_MAX / 2u) return false;
+    size_t ncap = rp->variants_cap ? rp->variants_cap * 2u : 8u;
+    if (ncap > SIZE_MAX / sizeof(*rp->variants)) return false;
+    vk_rpso_variant_t *nv = realloc(rp->variants, ncap * sizeof(*nv));
+    if (!nv) return false;
+    rp->variants = nv;
+    rp->variants_cap = ncap;
+  }
+  rp->variants[rp->num_variants++] = (vk_rpso_variant_t){
+      .topo_class = topo_class,
+      .fill_mode = fill_mode,
+      .depth_clamp = depth_clamp,
+      .pipeline = pipe,
+  };
+  return true;
+}
+
+static vk_client_t *alloc_client_slot(worker_t *w, uint32_t cid, bool *out_quota_hit) {
+  if (out_quota_hit) *out_quota_hit = false;
+  if (w->max_clients > 0 && w->active_clients >= w->max_clients) {
+    if (out_quota_hit) *out_quota_hit = true;
+    return NULL;
+  }
+  size_t idx = w->clients_cap;
+  for (size_t i = 0; i < w->clients_cap; i++) {
+    if (!w->clients[i].active) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx == w->clients_cap) {
+    if (w->clients_cap > SIZE_MAX / 2u) return NULL;
+    size_t ncap = w->clients_cap ? w->clients_cap * 2u : 32u;
+    if (ncap > SIZE_MAX / sizeof(*w->clients)) return NULL;
+    vk_client_t *nc = realloc(w->clients, ncap * sizeof(*nc));
+    if (!nc) return NULL;
+    memset(nc + w->clients_cap, 0, (ncap - w->clients_cap) * sizeof(*nc));
+    w->clients = nc;
+    w->clients_cap = ncap;
+  }
+  vk_client_t *c = &w->clients[idx];
+  memset(c, 0, sizeof(*c));
+  c->active = true;
+  c->client_id = cid;
+  w->active_clients++;
+  return c;
+}
 
 static bool vk_init(worker_t *w) {
   VkApplicationInfo app = {
@@ -1369,97 +1971,40 @@ static bool vk_init(worker_t *w) {
   };
   if (vkCreateCommandPool(w->device, &cpci, NULL, &w->cmd_pool) != VK_SUCCESS) return false;
 
-  VkCommandBuffer cmd_bufs[KMTL_MAX_INFLIGHT_CMDS] = {0};
-  VkCommandBufferAllocateInfo cbai = {
+  VkCommandBufferAllocateInfo aux_cbai = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = w->cmd_pool,
       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-      .commandBufferCount = KMTL_MAX_INFLIGHT_CMDS,
+      .commandBufferCount = 1,
   };
-  if (vkAllocateCommandBuffers(w->device, &cbai, cmd_bufs) != VK_SUCCESS) return false;
-
+  if (vkAllocateCommandBuffers(w->device, &aux_cbai, &w->aux_cmd_buf) != VK_SUCCESS) return false;
   VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  VkDescriptorPoolSize pool_szs[6] = {
-      {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = VK_POOL_SSBO_CAP},
-      {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = VK_POOL_UBO_CAP},
-      {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = VK_POOL_TEX_CAP},
-      {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_POOL_IMG_CAP},
-      {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = VK_POOL_SAMP_CAP},
-      {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_POOL_COMB_CAP},
-  };
-  VkDescriptorPoolCreateInfo dpci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = VK_POOL_MAX_SETS,
-      .poolSizeCount = 6,
-      .pPoolSizes = pool_szs,
-  };
-  VkQueryPoolCreateInfo qpci = {
-      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-      .queryType = VK_QUERY_TYPE_TIMESTAMP,
-      .queryCount = 2,
-  };
-
-  for (uint32_t i = 0; i < KMTL_MAX_INFLIGHT_CMDS; i++) {
-    w->slots[i].cmd_buf = cmd_bufs[i];
-    if (vkCreateFence(w->device, &fci, NULL, &w->slots[i].fence) != VK_SUCCESS) return false;
-    if (vkCreateDescriptorPool(w->device, &dpci, NULL, &w->slots[i].desc_pool) != VK_SUCCESS) return false;
-    if (w->has_timestamps) {
-      if (vkCreateQueryPool(w->device, &qpci, NULL, &w->slots[i].query_pool) != VK_SUCCESS) {
-        w->has_timestamps = false;
-        for (uint32_t j = 0; j < i; j++) {
-          if (w->slots[j].query_pool) {
-            vkDestroyQueryPool(w->device, w->slots[j].query_pool, NULL);
-            w->slots[j].query_pool = VK_NULL_HANDLE;
-          }
-        }
-      }
-    }
-  }
+  if (vkCreateFence(w->device, &fci, NULL, &w->aux_fence) != VK_SUCCESS) return false;
 
   w->staging_align = w->props.limits.minStorageBufferOffsetAlignment;
   if (w->staging_align < 16) w->staging_align = 16;
 
   uint64_t slot_staging = KMTL_STAGING_BYTES;
   for (int attempt = 0; attempt < 2; attempt++) {
-    uint64_t total_staging = slot_staging * KMTL_MAX_INFLIGHT_CMDS;
-    VkBufferCreateInfo bci = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = total_staging,
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-    };
-    if (vkCreateBuffer(w->device, &bci, NULL, &w->staging_buf) == VK_SUCCESS) {
-      VkMemoryRequirements mr;
-      vkGetBufferMemoryRequirements(w->device, w->staging_buf, &mr);
-      int mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-      if (mtype >= 0) {
-        VkMemoryAllocateInfo mai = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = mr.size,
-            .memoryTypeIndex = (uint32_t)mtype,
-        };
-        if (vkAllocateMemory(w->device, &mai, NULL, &w->staging_mem) == VK_SUCCESS) {
-          if (vkBindBufferMemory(w->device, w->staging_buf, w->staging_mem, 0) == VK_SUCCESS &&
-              vkMapMemory(w->device, w->staging_mem, 0, total_staging, 0, (void **)&w->staging_ptr) == VK_SUCCESS) {
-            w->slot_staging_bytes = slot_staging;
-            for (uint32_t i = 0; i < KMTL_MAX_INFLIGHT_CMDS; i++) {
-              w->slots[i].staging_base = (uint64_t)i * slot_staging;
-            }
-            break;
-          }
-          vkFreeMemory(w->device, w->staging_mem, NULL);
-          w->staging_mem = VK_NULL_HANDLE;
-        }
-      }
-      vkDestroyBuffer(w->device, w->staging_buf, NULL);
-      w->staging_buf = VK_NULL_HANDLE;
+    if (alloc_staging_vk_buffer(w, slot_staging, &w->xfer_staging_buf, &w->xfer_staging_mem,
+                                &w->xfer_staging_ptr)) {
+      w->slot_staging_bytes = slot_staging;
+      break;
     }
     slot_staging = KMTL_STAGING_FALLBACK_BYTES;
   }
-  if (!w->staging_ptr) return false;
+  if (!w->xfer_staging_ptr) return false;
+
+  uint32_t init_slots = KMTL_INIT_CMD_SLOTS;
+  if (w->max_inflight_cmds > 0 && w->max_inflight_cmds < init_slots) {
+    init_slots = w->max_inflight_cmds;
+  }
+  if (!inflight_reserve(w, init_slots)) return false;
+  for (uint32_t i = 0; i < init_slots; i++) {
+    vk_cmd_slot_t *s = cmd_slot_create(w, true);
+    if (!s) return false;
+    cmd_slot_release_idle(w, s);
+  }
 
   w->udmabuf_fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
   if (w->has_dmabuf_ext || w->has_host_ptr_ext) {
@@ -1505,22 +2050,25 @@ static bool vk_init(worker_t *w) {
     return false;
   }
 
-  /* Broadcom V3DV (vendorID 0x14e4) and tiny mobile/SBC GPUs hit per-CB memory or
-     DRM job-timeout limits earlier than desktop/integrated-class GPUs; split chunks tightly. */
-  bool small_gpu = vk_is_small_gpu(&w->props, &w->mem_props);
-  w->max_chunk_dispatches = small_gpu ? KMTL_CHUNK_MAX_DISPATCHES_SMALL : KMTL_CHUNK_MAX_DISPATCHES;
-  w->max_chunk_workgroups = small_gpu ? KMTL_CHUNK_MAX_WORKGROUPS_SMALL : KMTL_CHUNK_MAX_WORKGROUPS;
+  /* Split compute/gfx chunks only on probed non-preemptive small GPUs (e.g. Broadcom V3D)
+     or when an explicit control-plane quota flag is configured; preemptive GPUs run uncapped. */
+  w->small_gpu = vk_is_small_gpu(&w->props, &w->mem_props);
+  w->max_chunk_dispatches =
+      w->cfg_chunk_dispatches > 0 ? w->cfg_chunk_dispatches : (w->small_gpu ? KMTL_CHUNK_MAX_DISP_SM : 0u);
+  w->max_chunk_workgroups =
+      w->cfg_chunk_workgroups > 0 ? w->cfg_chunk_workgroups : (w->small_gpu ? KMTL_CHUNK_MAX_WG_SM : 0ULL);
 
   const char *tier_name = (w->buf_tier == KMTL_BUF_TIER_DMABUF)     ? "dmabuf"
                           : (w->buf_tier == KMTL_BUF_TIER_HOST_PTR) ? "host_ptr"
                                                                     : "staging";
   fprintf(stderr,
-          "kido-vk-worker: GPU=%s (graphics=%d subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d tier=%s dma_coherent=%d vmm_coherent=%d small_gpu=%d timestamps=%d slots=%u pad=%llu)\n",
+          "kido-vk-worker: GPU=%s (graphics=%d subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d tier=%s dma_coherent=%d vmm_coherent=%d small_gpu=%d timestamps=%d init_slots=%u max_inflight=%u chunk_disp=%u chunk_wg=%llu pad=%llu)\n",
           w->props.deviceName, w->has_graphics ? 1 : 0, w->subgroup_size, w->has_fp16 ? 1 : 0,
           w->has_bf16 ? 1 : 0, w->has_coop_matrix_fp16_8x8 ? 1 : 0,
           w->has_coop_matrix_fp32_8x8 ? 1 : 0, tier_name, w->dma_coherent ? 1 : 0,
-          w->vmm_dma_coherent ? 1 : 0, small_gpu ? 1 : 0, w->has_timestamps ? 1 : 0,
-          KMTL_MAX_INFLIGHT_CMDS, (unsigned long long)w->buf_extra_pad);
+          w->vmm_dma_coherent ? 1 : 0, w->small_gpu ? 1 : 0, w->has_timestamps ? 1 : 0,
+          init_slots, w->max_inflight_cmds, w->max_chunk_dispatches,
+          (unsigned long long)w->max_chunk_workgroups, (unsigned long long)w->buf_extra_pad);
   return true;
 }
 
@@ -1528,18 +2076,47 @@ static void vk_destroy_device_objects(worker_t *w) {
   if (w->device) {
     if (w->slots_in_flight > 0) drain_all_inflight(w);
     vkDeviceWaitIdle(w->device);
-    if (w->staging_ptr && w->staging_mem) {
-      vkUnmapMemory(w->device, w->staging_mem);
-      w->staging_ptr = NULL;
+    if (w->xfer_staging_ptr && w->xfer_staging_mem) {
+      vkUnmapMemory(w->device, w->xfer_staging_mem);
+      w->xfer_staging_ptr = NULL;
     }
-    if (w->staging_buf) vkDestroyBuffer(w->device, w->staging_buf, NULL);
-    if (w->staging_mem) vkFreeMemory(w->device, w->staging_mem, NULL);
-    for (uint32_t i = 0; i < KMTL_MAX_INFLIGHT_CMDS; i++) {
-      if (w->slots[i].query_pool) vkDestroyQueryPool(w->device, w->slots[i].query_pool, NULL);
-      if (w->slots[i].desc_pool) vkDestroyDescriptorPool(w->device, w->slots[i].desc_pool, NULL);
-      if (w->slots[i].fence) vkDestroyFence(w->device, w->slots[i].fence, NULL);
+    if (w->xfer_staging_buf) {
+      vkDestroyBuffer(w->device, w->xfer_staging_buf, NULL);
+      w->xfer_staging_buf = VK_NULL_HANDLE;
     }
-    if (w->cmd_pool) vkDestroyCommandPool(w->device, w->cmd_pool, NULL);
+    if (w->xfer_staging_mem) {
+      vkFreeMemory(w->device, w->xfer_staging_mem, NULL);
+      w->xfer_staging_mem = VK_NULL_HANDLE;
+    }
+    for (size_t i = 0; i < w->all_slots_len; i++) {
+      cmd_slot_destroy(w, w->all_slots[i]);
+    }
+    free(w->all_slots);
+    free(w->free_slots);
+    free(w->inflight);
+    w->all_slots = NULL;
+    w->all_slots_len = 0;
+    w->all_slots_cap = 0;
+    w->free_slots = NULL;
+    w->free_slots_len = 0;
+    w->free_slots_cap = 0;
+    w->inflight = NULL;
+    w->inflight_cap = 0;
+    w->slot_head = 0;
+    w->slot_tail = 0;
+    w->slots_in_flight = 0;
+    if (w->aux_fence) {
+      vkDestroyFence(w->device, w->aux_fence, NULL);
+      w->aux_fence = VK_NULL_HANDLE;
+    }
+    if (w->aux_cmd_buf && w->cmd_pool) {
+      vkFreeCommandBuffers(w->device, w->cmd_pool, 1, &w->aux_cmd_buf);
+      w->aux_cmd_buf = VK_NULL_HANDLE;
+    }
+    if (w->cmd_pool) {
+      vkDestroyCommandPool(w->device, w->cmd_pool, NULL);
+      w->cmd_pool = VK_NULL_HANDLE;
+    }
     vkDestroyDevice(w->device, NULL);
     w->device = VK_NULL_HANDLE;
   }
@@ -1551,7 +2128,7 @@ static void vk_destroy_device_objects(worker_t *w) {
 
 static vk_client_t *find_client(worker_t *w, uint32_t cid) {
   if (cid == 0) return NULL;
-  for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
+  for (size_t i = 0; i < w->clients_cap; i++) {
     if (w->clients[i].active && w->clients[i].client_id == cid) return &w->clients[i];
   }
   return NULL;
@@ -1725,9 +2302,10 @@ static void destroy_function_slot(worker_t *w, vk_function_t *f) {
 
 static void destroy_pipeline_slot_now(worker_t *w, vk_pipeline_t *p) {
   if (!p->active) return;
-  for (uint32_t i = 0; i < p->num_specs; i++) {
+  for (size_t i = 0; i < p->num_specs; i++) {
     if (p->specs[i].pipeline) vkDestroyPipeline(w->device, p->specs[i].pipeline, NULL);
   }
+  free(p->specs);
   if (p->pipe_layout) vkDestroyPipelineLayout(w->device, p->pipe_layout, NULL);
   if (p->ds_layout) vkDestroyDescriptorSetLayout(w->device, p->ds_layout, NULL);
   if (p->shader) vkDestroyShaderModule(w->device, p->shader, NULL);
@@ -1803,9 +2381,10 @@ static void destroy_depth_stencil_slot(vk_depth_stencil_t *d) {
 
 static void destroy_render_pipeline_slot_now(worker_t *w, vk_render_pipeline_t *rp) {
   if (!rp->active) return;
-  for (uint32_t i = 0; i < rp->num_variants; i++) {
+  for (size_t i = 0; i < rp->num_variants; i++) {
     if (rp->variants[i].pipeline) vkDestroyPipeline(w->device, rp->variants[i].pipeline, NULL);
   }
+  free(rp->variants);
   if (rp->pipe_layout) vkDestroyPipelineLayout(w->device, rp->pipe_layout, NULL);
   for (uint32_t i = 0; i < 2; i++) {
     if (rp->ds_layouts[i]) vkDestroyDescriptorSetLayout(w->device, rp->ds_layouts[i], NULL);
@@ -1840,10 +2419,11 @@ static bool close_client(worker_t *w, uint32_t cid, bool already_drained) {
       memset(&w->queues[i], 0, sizeof(w->queues[i]));
     }
   }
-  for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
+  for (size_t i = 0; i < w->clients_cap; i++) {
     if (w->clients[i].active && w->clients[i].client_id == cid) {
       release_client_comp_page(w, &w->clients[i]);
       memset(&w->clients[i], 0, sizeof(w->clients[i]));
+      if (w->active_clients > 0) w->active_clients--;
     }
   }
   for (size_t i = 0; i < w->render_pipelines_cap; i++) {
@@ -1889,32 +2469,16 @@ static bool reset_all(worker_t *w) {
   }
   if (!drained && idle_ok) {
     /* GPU is confirmed idle after vkDeviceWaitIdle; safely reclaim orphaned slots. */
-    for (uint32_t i = 0; i < KMTL_MAX_INFLIGHT_CMDS; i++) {
-      vk_cmd_slot_t *s = &w->slots[i];
-      for (size_t k = 0; k < s->n_deferred_pipes; k++) {
-        vkDestroyPipeline(w->device, s->deferred_pipes[k], NULL);
-      }
-      for (size_t k = 0; k < s->n_deferred_views; k++) {
-        vkDestroyImageView(w->device, s->deferred_views[k], NULL);
-      }
-      s->n_deferred_pipes = 0;
-      s->n_deferred_views = 0;
-      s->n_used_psos = 0;
-      s->n_used_texs = 0;
-      s->n_used_samps = 0;
-      s->n_used_rpsos = 0;
-      s->n_touched = 0;
-      s->in_flight = false;
-      s->has_gpu_cmd = false;
-      s->had_timestamps = false;
-    }
     w->slot_head = 0;
     w->slot_tail = 0;
     w->slots_in_flight = 0;
     w->deferred_flush_count = 0;
     w->gpu_dirty_count = 0;
   }
-  for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
+  if (idle_ok && w->device) {
+    cmd_slot_trim_idle(w, KMTL_INIT_CMD_SLOTS);
+  }
+  for (size_t i = 0; i < w->clients_cap; i++) {
     if (w->clients[i].active) close_client(w, w->clients[i].client_id, true);
   }
   for (size_t i = 0; i < w->render_pipelines_cap; i++) {
@@ -2499,8 +3063,8 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   volatile uint32_t *src = (volatile uint32_t *)(w->shm_base);
   volatile uint32_t *dst = (volatile uint32_t *)(w->shm_base + 32768u);
   const size_t nwords = 32768u / sizeof(uint32_t);
-  VkCommandBuffer cb = w->slots[0].cmd_buf;
-  VkFence fence = w->slots[0].fence;
+  VkCommandBuffer cb = w->aux_cmd_buf;
+  VkFence fence = w->aux_fence;
 
   for (uint32_t r = 0; r < 4 && all_ok; r++) {
     uint32_t sentinel = 0xDEADBEE0u ^ (r * 0x11111111u);
@@ -2709,14 +3273,18 @@ static void air_sandbox_kill(worker_t *w) {
   }
 }
 
-static bool sb_send_all_deadline(int fd, const void *buf, size_t len, uint64_t deadline) {
+static bool sb_send_all_deadline(int fd, const void *buf, size_t len, bool has_deadline, uint64_t deadline) {
   const uint8_t *p = (const uint8_t *)buf;
   size_t done = 0;
   while (done < len) {
-    uint64_t now = monotonic_ns();
-    if (now >= deadline) return false;
-    int rem_ms = (int)((deadline - now) / 1000000ULL);
-    if (rem_ms < 1) rem_ms = 1;
+    int rem_ms = -1;
+    if (has_deadline) {
+      uint64_t now = monotonic_ns();
+      if (now >= deadline) return false;
+      uint64_t diff_ms = (deadline - now) / 1000000ULL;
+      rem_ms = (diff_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)diff_ms;
+      if (rem_ms < 1) rem_ms = 1;
+    }
     struct pollfd pfd = {.fd = fd, .events = POLLOUT};
     int pr = poll(&pfd, 1, rem_ms);
     if (pr < 0) {
@@ -2735,14 +3303,18 @@ static bool sb_send_all_deadline(int fd, const void *buf, size_t len, uint64_t d
   return true;
 }
 
-static bool sb_recv_all_deadline(int fd, void *buf, size_t len, uint64_t deadline) {
+static bool sb_recv_all_deadline(int fd, void *buf, size_t len, bool has_deadline, uint64_t deadline) {
   uint8_t *p = (uint8_t *)buf;
   size_t done = 0;
   while (done < len) {
-    uint64_t now = monotonic_ns();
-    if (now >= deadline) return false;
-    int rem_ms = (int)((deadline - now) / 1000000ULL);
-    if (rem_ms < 1) rem_ms = 1;
+    int rem_ms = -1;
+    if (has_deadline) {
+      uint64_t now = monotonic_ns();
+      if (now >= deadline) return false;
+      uint64_t diff_ms = (deadline - now) / 1000000ULL;
+      rem_ms = (diff_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)diff_ms;
+      if (rem_ms < 1) rem_ms = 1;
+    }
     struct pollfd pfd = {.fd = fd, .events = POLLIN};
     int pr = poll(&pfd, 1, rem_ms);
     if (pr < 0) {
@@ -2833,10 +3405,16 @@ static bool compile_metallib_sandboxed(worker_t *w,
   req.mlib_len = (uint32_t)mlib_len;
   req.name_len = (uint32_t)name_len;
 
-  uint64_t deadline = monotonic_ns() + (uint64_t)KMTL_COMPILE_TIMEOUT_MS * 1000000ULL;
-  if (!sb_send_all_deadline(w->air_sb_fd, &req, sizeof(req), deadline) ||
-      !sb_send_all_deadline(w->air_sb_fd, mlib, mlib_len, deadline) ||
-      !sb_send_all_deadline(w->air_sb_fd, fn_name, name_len, deadline)) {
+  bool has_deadline = (w->compile_timeout_ms > 0);
+  uint64_t deadline = 0;
+  if (has_deadline) {
+    uint64_t now = monotonic_ns();
+    uint64_t add = (w->compile_timeout_ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (w->compile_timeout_ms * 1000000ULL);
+    deadline = (add > UINT64_MAX - now) ? UINT64_MAX : (now + add);
+  }
+  if (!sb_send_all_deadline(w->air_sb_fd, &req, sizeof(req), has_deadline, deadline) ||
+      !sb_send_all_deadline(w->air_sb_fd, mlib, mlib_len, has_deadline, deadline) ||
+      !sb_send_all_deadline(w->air_sb_fd, fn_name, name_len, has_deadline, deadline)) {
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox timed out or crashed while sending input");
     return false;
@@ -2844,7 +3422,7 @@ static bool compile_metallib_sandboxed(worker_t *w,
 
   air_sb_resp_t resp;
   memset(&resp, 0, sizeof(resp));
-  if (!sb_recv_all_deadline(w->air_sb_fd, &resp, sizeof(resp), deadline)) {
+  if (!sb_recv_all_deadline(w->air_sb_fd, &resp, sizeof(resp), has_deadline, deadline)) {
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox crashed, exceeded memory limit, or timed out");
     return false;
@@ -2858,7 +3436,7 @@ static bool compile_metallib_sandboxed(worker_t *w,
       return false;
     }
     char tmp[4097];
-    if (elen > 0 && !sb_recv_all_deadline(w->air_sb_fd, tmp, elen, deadline)) {
+    if (elen > 0 && !sb_recv_all_deadline(w->air_sb_fd, tmp, elen, has_deadline, deadline)) {
       air_sandbox_kill(w);
       snprintf(err_buf, err_cap, "AIR compiler sandbox truncated error");
       return false;
@@ -2879,7 +3457,7 @@ static bool compile_metallib_sandboxed(worker_t *w,
     snprintf(err_buf, err_cap, "host OOM receiving SPIR-V from AIR sandbox");
     return false;
   }
-  if (!sb_recv_all_deadline(w->air_sb_fd, words, resp.payload_len, deadline)) {
+  if (!sb_recv_all_deadline(w->air_sb_fd, words, resp.payload_len, has_deadline, deadline)) {
     free(words);
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox truncated SPIR-V payload");
@@ -2984,6 +3562,7 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
                                   const char *glsl,
                                   size_t glsl_len,
                                   uint32_t fn_type,
+                                  uint64_t compile_timeout_ms,
                                   uint32_t **out_words,
                                   size_t *out_bytes,
                                   char *err_buf,
@@ -3064,10 +3643,14 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     dup2(pfd[1], STDERR_FILENO);
     if (pfd[1] > 2) close(pfd[1]);
     close_fds_from(3);
-    struct rlimit rl_cpu = {15, 15};
+    if (compile_timeout_ms > 0) {
+      rlim_t cpu_s = (rlim_t)((compile_timeout_ms + 999ULL) / 1000ULL);
+      if (cpu_s < 1) cpu_s = 1;
+      struct rlimit rl_cpu = {cpu_s, cpu_s};
+      setrlimit(RLIMIT_CPU, &rl_cpu);
+    }
     struct rlimit rl_as = {512ULL << 20, 512ULL << 20};
     struct rlimit rl_fsize = {32ULL << 20, 32ULL << 20};
-    setrlimit(RLIMIT_CPU, &rl_cpu);
     setrlimit(RLIMIT_AS, &rl_as);
     setrlimit(RLIMIT_FSIZE, &rl_fsize);
     char *argv[] = {(char *)glslang_path, "-V", "--target-env", "vulkan1.3", "-S", (char *)stage_flag, "-o", spv_path,
@@ -3079,23 +3662,33 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
   close(pfd[1]);
   char log_buf[2048];
   size_t log_len = 0;
-  uint64_t deadline = monotonic_ns() + (uint64_t)KMTL_COMPILE_TIMEOUT_MS * 1000000ULL;
+  bool has_deadline = (compile_timeout_ms > 0);
+  uint64_t deadline = 0;
+  if (has_deadline) {
+    uint64_t now = monotonic_ns();
+    uint64_t add = (compile_timeout_ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (compile_timeout_ms * 1000000ULL);
+    deadline = (add > UINT64_MAX - now) ? UINT64_MAX : (now + add);
+  }
   bool timed_out = false;
   for (;;) {
-    uint64_t now = monotonic_ns();
-    if (now >= deadline) {
-      timed_out = true;
-      break;
+    int rem_ms = -1;
+    if (has_deadline) {
+      uint64_t now = monotonic_ns();
+      if (now >= deadline) {
+        timed_out = true;
+        break;
+      }
+      uint64_t diff_ms = (deadline - now) / 1000000ULL;
+      rem_ms = (diff_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)diff_ms;
+      if (rem_ms < 1) rem_ms = 1;
     }
-    int rem_ms = (int)((deadline - now) / 1000000ULL);
-    if (rem_ms < 1) rem_ms = 1;
     struct pollfd p = {.fd = pfd[0], .events = POLLIN};
     int pr = poll(&p, 1, rem_ms);
     if (pr < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if (pr == 0) {
+    if (pr == 0 && has_deadline) {
       timed_out = true;
       break;
     }
@@ -3164,16 +3757,11 @@ static VkPipeline get_or_create_vk_pipeline(worker_t *w,
                                             vk_pipeline_t *p,
                                             uint32_t tx,
                                             uint32_t ty,
-                                            uint32_t tz,
-                                            VkPipeline *deferred,
-                                            size_t *num_deferred) {
-  for (uint32_t i = 0; i < p->num_specs; i++) {
+                                            uint32_t tz) {
+  for (size_t i = 0; i < p->num_specs; i++) {
     if (p->specs[i].tx == tx && p->specs[i].ty == ty && p->specs[i].tz == tz) {
       return p->specs[i].pipeline;
     }
-  }
-  if (p->num_specs >= KMTL_MAX_PSO_SPECS && *num_deferred >= KMTL_MAX_DEFERRED_PIPES) {
-    return VK_NULL_HANDLE;
   }
 
   uint32_t n_entries = 3 + p->num_consts;
@@ -3233,20 +3821,9 @@ static VkPipeline get_or_create_vk_pipeline(worker_t *w,
   free(sdata);
   if (vr != VK_SUCCESS) return VK_NULL_HANDLE;
 
-  if (p->num_specs < KMTL_MAX_PSO_SPECS) {
-    p->specs[p->num_specs].tx = tx;
-    p->specs[p->num_specs].ty = ty;
-    p->specs[p->num_specs].tz = tz;
-    p->specs[p->num_specs].pipeline = pipe;
-    p->num_specs++;
-  } else {
-    /* Defer destroying evicted pipeline until after vkWaitForFences so in-flight cmd_buf never UAFs. */
-    deferred[(*num_deferred)++] = p->specs[0].pipeline;
-    memmove(&p->specs[0], &p->specs[1], (KMTL_MAX_PSO_SPECS - 1) * sizeof(vk_pso_spec_t));
-    p->specs[KMTL_MAX_PSO_SPECS - 1].tx = tx;
-    p->specs[KMTL_MAX_PSO_SPECS - 1].ty = ty;
-    p->specs[KMTL_MAX_PSO_SPECS - 1].tz = tz;
-    p->specs[KMTL_MAX_PSO_SPECS - 1].pipeline = pipe;
+  if (!pso_push_spec(p, tx, ty, tz, pipe)) {
+    vkDestroyPipeline(w->device, pipe, NULL);
+    return VK_NULL_HANDLE;
   }
   return pipe;
 }
@@ -3408,7 +3985,15 @@ static void flush_pool_ensure_init(worker_t *w) {
   }
   p->initialized = true;
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-  uint32_t want = (ncpu >= 4) ? KMTL_FLUSH_HELPERS : (ncpu > 1 ? (uint32_t)(ncpu - 1) : 0u);
+  uint32_t want = 0u;
+  if (ncpu > 1) {
+    want = (uint32_t)(ncpu - 1);
+    if (want > KMTL_FLUSH_MAX_HELPERS) want = KMTL_FLUSH_MAX_HELPERS;
+  }
+  if (want > 0) {
+    p->threads = calloc(want, sizeof(*p->threads));
+    if (!p->threads) want = 0u;
+  }
   for (uint32_t i = 0; i < want; i++) {
     flush_helper_arg_t *arg = malloc(sizeof(*arg));
     if (!arg) break;
@@ -3435,6 +4020,8 @@ static void flush_pool_destroy(worker_t *w) {
     }
     p->n_threads = 0;
   }
+  free(p->threads);
+  p->threads = NULL;
   pthread_cond_destroy(&p->cv_done);
   pthread_cond_destroy(&p->cv_start);
   pthread_mutex_destroy(&p->mu);
@@ -3654,8 +4241,7 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
                                                  uint32_t slice,
                                                  uint32_t depth_plane,
                                                  VkImageAspectFlags aspect,
-                                                 VkImageView *deferred_views,
-                                                 size_t *n_deferred_views) {
+                                                 vk_cmd_slot_t *slot) {
   if (!tex || !tex->backing) return VK_NULL_HANDLE;
   uint32_t abs_mip = tex->base_level + level;
   uint32_t abs_layer = tex->base_slice + slice + depth_plane;
@@ -3674,7 +4260,6 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
     return tex->attach_view;
   }
 
-  if (*n_deferred_views >= KMTL_MAX_DEFERRED_VIEWS) return VK_NULL_HANDLE;
   VkImageViewCreateInfo ivci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = tex->backing->image,
@@ -3691,7 +4276,10 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
   };
   VkImageView view = VK_NULL_HANDLE;
   if (vkCreateImageView(w->device, &ivci, NULL, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
-  deferred_views[(*n_deferred_views)++] = view;
+  if (!slot_push_deferred_view(slot, view)) {
+    vkDestroyImageView(w->device, view, NULL);
+    return VK_NULL_HANDLE;
+  }
   return view;
 }
 
@@ -3926,37 +4514,19 @@ static VkPipeline get_or_create_render_variant(worker_t *w,
                                                vk_render_pipeline_t *rp,
                                                uint32_t topo_class,
                                                uint32_t fill_mode,
-                                               uint32_t depth_clamp,
-                                               VkPipeline *deferred,
-                                               size_t *num_deferred) {
-  for (uint32_t i = 0; i < rp->num_variants; i++) {
+                                               uint32_t depth_clamp) {
+  for (size_t i = 0; i < rp->num_variants; i++) {
     if (rp->variants[i].topo_class == topo_class &&
         rp->variants[i].fill_mode == fill_mode &&
         rp->variants[i].depth_clamp == depth_clamp) {
       return rp->variants[i].pipeline;
     }
   }
-  if (rp->num_variants >= KMTL_MAX_RPSO_VARIANTS && *num_deferred >= KMTL_MAX_DEFERRED_PIPES) {
-    return VK_NULL_HANDLE;
-  }
   VkPipeline pipe = create_vk_render_pipeline_variant(w, rp, topo_class, fill_mode, depth_clamp);
   if (pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-  if (rp->num_variants < KMTL_MAX_RPSO_VARIANTS) {
-    rp->variants[rp->num_variants++] = (vk_rpso_variant_t){
-        .topo_class = topo_class,
-        .fill_mode = fill_mode,
-        .depth_clamp = depth_clamp,
-        .pipeline = pipe,
-    };
-  } else {
-    deferred[(*num_deferred)++] = rp->variants[0].pipeline;
-    memmove(&rp->variants[0], &rp->variants[1], (KMTL_MAX_RPSO_VARIANTS - 1u) * sizeof(vk_rpso_variant_t));
-    rp->variants[KMTL_MAX_RPSO_VARIANTS - 1u] = (vk_rpso_variant_t){
-        .topo_class = topo_class,
-        .fill_mode = fill_mode,
-        .depth_clamp = depth_clamp,
-        .pipeline = pipe,
-    };
+  if (!rpso_push_variant(rp, topo_class, fill_mode, depth_clamp, pipe)) {
+    vkDestroyPipeline(w->device, pipe, NULL);
+    return VK_NULL_HANDLE;
   }
   return pipe;
 }
@@ -3974,17 +4544,41 @@ static bool validate_tg_dims(const worker_t *w, const vk_pipeline_t *pso, uint64
   return true;
 }
 
-static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
+static bool retire_oldest_slot_deadline(worker_t *w,
+                                        bool *out_had_deferred_flush,
+                                        bool has_deadline,
+                                        uint64_t deadline_ns,
+                                        bool *out_timed_out) {
+  if (out_timed_out) *out_timed_out = false;
   if (w->slots_in_flight == 0) return true;
-  vk_cmd_slot_t *s = &w->slots[w->slot_head];
+  vk_cmd_slot_t *s = w->inflight[w->slot_head];
 
   if (s->has_gpu_cmd) {
-    VkResult vr = vkWaitForFences(w->device, 1, &s->fence, VK_TRUE, 30000000000ULL);
-    if (vr != VK_SUCCESS) {
-      /* Never reuse or destroy Vulkan objects while GPU execution may still be in flight. */
-      vk_queue_t *eq = find_queue(w, s->queue_handle, s->client_id);
-      if (eq) publish_queue_error(w, eq, s->queue_seq, KMTL_ERR_GPU);
-      return false;
+    uint64_t wait_ns = worker_fence_timeout_ns(w);
+    if (has_deadline) {
+      uint64_t now = monotonic_ns();
+      if (now >= deadline_ns) {
+        if (vkGetFenceStatus(w->device, s->fence) != VK_SUCCESS) {
+          if (out_timed_out) *out_timed_out = true;
+          return false;
+        }
+        wait_ns = 0;
+      } else {
+        wait_ns = deadline_ns - now;
+      }
+    }
+    if (wait_ns > 0 || !has_deadline) {
+      VkResult vr = vkWaitForFences(w->device, 1, &s->fence, VK_TRUE, wait_ns);
+      if (vr == VK_TIMEOUT && has_deadline) {
+        if (out_timed_out) *out_timed_out = true;
+        return false;
+      }
+      if (vr != VK_SUCCESS) {
+        /* Never reuse or destroy Vulkan objects while GPU execution may still be in flight. */
+        vk_queue_t *eq = find_queue(w, s->queue_handle, s->client_id);
+        if (eq) publish_queue_error(w, eq, s->queue_seq, KMTL_ERR_GPU);
+        return false;
+      }
     }
   }
 
@@ -4007,15 +4601,8 @@ static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
     }
   }
 
-  for (size_t i = 0; i < s->n_deferred_pipes; i++) {
-    vkDestroyPipeline(w->device, s->deferred_pipes[i], NULL);
-  }
-  s->n_deferred_pipes = 0;
-
-  for (size_t i = 0; i < s->n_deferred_views; i++) {
-    vkDestroyImageView(w->device, s->deferred_views[i], NULL);
-  }
-  s->n_deferred_views = 0;
+  slot_destroy_deferred(w, s);
+  slot_reset_desc_pools(w, s);
 
   for (size_t i = 0; i < s->n_used_psos; i++) {
     size_t pidx = s->used_pso_idx[i];
@@ -4137,19 +4724,20 @@ static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
     q->timings[s->queue_seq & 63u].gpu_end_ns = t1;
   }
 
-  s->in_flight = false;
-  s->has_gpu_cmd = false;
-  s->had_timestamps = false;
-  w->slot_head = (w->slot_head + 1u) % KMTL_MAX_INFLIGHT_CMDS;
-  w->slots_in_flight--;
+  vk_cmd_slot_t *popped = inflight_pop(w);
+  cmd_slot_release_idle(w, popped);
   if (w->slots_in_flight == 0) w->deferred_flush_count = 0;
   publish_all_pending_completions(w);
   return true;
 }
 
+static bool retire_oldest_slot(worker_t *w, bool *out_had_deferred_flush) {
+  return retire_oldest_slot_deadline(w, out_had_deferred_flush, false, 0, NULL);
+}
+
 static bool poll_retire_completed(worker_t *w) {
   while (w->slots_in_flight > 0) {
-    vk_cmd_slot_t *s = &w->slots[w->slot_head];
+    vk_cmd_slot_t *s = w->inflight[w->slot_head];
     if (!s->has_gpu_cmd || vkGetFenceStatus(w->device, s->fence) == VK_SUCCESS) {
       if (!retire_oldest_slot(w, NULL)) return false;
     } else {
@@ -4159,20 +4747,35 @@ static bool poll_retire_completed(worker_t *w) {
   return true;
 }
 
-static bool drain_all_inflight(worker_t *w) {
+static bool drain_all_inflight_timeout(worker_t *w, uint64_t timeout_ms, bool *out_timed_out) {
+  if (out_timed_out) *out_timed_out = false;
+  if (w->slots_in_flight == 0) return true;
+  bool has_deadline = (timeout_ms > 0);
+  uint64_t deadline_ns = 0;
+  if (has_deadline) {
+    uint64_t now = monotonic_ns();
+    uint64_t add = (timeout_ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (timeout_ms * 1000000ULL);
+    deadline_ns = (add > UINT64_MAX - now) ? UINT64_MAX : (now + add);
+  }
   while (w->slots_in_flight > 0) {
-    if (!retire_oldest_slot(w, NULL)) return false;
+    if (!retire_oldest_slot_deadline(w, NULL, has_deadline, deadline_ns, out_timed_out)) {
+      return false;
+    }
   }
   return true;
 }
 
+static bool drain_all_inflight(worker_t *w) {
+  return drain_all_inflight_timeout(w, 0, NULL);
+}
+
 static bool drain_client_inflight(worker_t *w, uint32_t cid) {
   /* Retire FIFO slots up to the last in-flight slot belonging to cid. */
-  uint32_t last_rel = 0;
+  size_t last_rel = 0;
   bool found = false;
-  for (uint32_t k = 0; k < w->slots_in_flight; k++) {
-    uint32_t idx = (w->slot_head + k) % KMTL_MAX_INFLIGHT_CMDS;
-    if (w->slots[idx].client_id == cid) {
+  for (size_t k = 0; k < w->slots_in_flight; k++) {
+    size_t idx = (w->slot_head + k) % w->inflight_cap;
+    if (w->inflight[idx]->client_id == cid) {
       last_rel = k + 1u;
       found = true;
     }
@@ -4182,7 +4785,7 @@ static bool drain_client_inflight(worker_t *w, uint32_t cid) {
     return true;
   }
   bool had_def = false;
-  for (uint32_t k = 0; k < last_rel; k++) {
+  for (size_t k = 0; k < last_rel; k++) {
     if (!retire_oldest_slot(w, &had_def)) return false;
   }
   if ((had_def || w->deferred_flush_count > 0) && w->slots_in_flight > 0) return drain_all_inflight(w);
@@ -4243,12 +4846,13 @@ static bool repack_active_set_bytes(worker_t *w,
   *staging_cursor = 0;
   for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
     if (!bound_is_bytes[s]) continue;
+    if (!slot_ensure_staging(w, slot)) return false;
     uint64_t off = align_up(*staging_cursor, w->staging_align);
     uint64_t end = off + bound_bytes_len[s];
     if (end > w->slot_staging_bytes) return false;
-    memcpy(w->staging_ptr + slot->staging_base + off, bound_bytes_src[s], bound_bytes_len[s]);
+    memcpy(slot->staging_ptr + off, bound_bytes_src[s], bound_bytes_len[s]);
     *staging_cursor = end;
-    bound_bytes_off[s] = slot->staging_base + off;
+    bound_bytes_off[s] = off;
   }
   return true;
 }
@@ -4426,8 +5030,7 @@ static bool stage_has_bindings(const kido_spv_info_t *spv, uint32_t target_set, 
 }
 
 static bool bind_stage_descriptor_set(worker_t *w,
-                                      VkCommandBuffer cmd_buf,
-                                      VkDescriptorPool desc_pool,
+                                      vk_cmd_slot_t *slot,
                                       VkPipelineBindPoint bind_point,
                                       VkPipelineLayout pipe_layout,
                                       VkDescriptorSetLayout ds_layout,
@@ -4441,19 +5044,11 @@ static bool bind_stage_descriptor_set(worker_t *w,
                                       const uint64_t *bytes_off,
                                       const uint32_t *bytes_len,
                                       const ptrdiff_t *tex_idx,
-                                      const ptrdiff_t *samp_idx,
-                                      uint32_t *chunk_desc_sets) {
+                                      const ptrdiff_t *samp_idx) {
   if (!stage_has_bindings(spv, target_set, extra_ssbo_mask)) return true;
 
-  VkDescriptorSetAllocateInfo dsai = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-      .descriptorPool = desc_pool,
-      .descriptorSetCount = 1,
-      .pSetLayouts = &ds_layout,
-  };
   VkDescriptorSet dset = VK_NULL_HANDLE;
-  if (vkAllocateDescriptorSets(w->device, &dsai, &dset) != VK_SUCCESS) return false;
-  (*chunk_desc_sets)++;
+  if (!slot_alloc_desc_set(w, slot, ds_layout, &dset)) return false;
 
   VkDescriptorBufferInfo dbis[KMTL_VK_MAX_SPV_BINDINGS];
   VkDescriptorImageInfo diis[KMTL_VK_MAX_SPV_BINDINGS];
@@ -4467,7 +5062,8 @@ static bool bind_stage_descriptor_set(worker_t *w,
   for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS && nw < KMTL_VK_MAX_SPV_BINDINGS; s++) {
     if (!(extra_ssbo_mask & (1u << s))) continue;
     if (is_bytes[s]) {
-      dbis[nbi] = (VkDescriptorBufferInfo){w->staging_buf, bytes_off[s], bytes_len[s]};
+      if (!slot->staging_buf) return false;
+      dbis[nbi] = (VkDescriptorBufferInfo){slot->staging_buf, bytes_off[s], bytes_len[s]};
     } else {
       if (buf_idx[s] < 0) return false;
       uint64_t desc_off = buf_off[s];
@@ -4501,7 +5097,8 @@ static bool bind_stage_descriptor_set(worker_t *w,
         if (bd->binding >= KMTL_MAX_BUFFER_SLOTS) return false;
         uint32_t s = bd->binding;
         if (is_bytes[s]) {
-          dbis[nbi] = (VkDescriptorBufferInfo){w->staging_buf, bytes_off[s], bytes_len[s]};
+          if (!slot->staging_buf) return false;
+          dbis[nbi] = (VkDescriptorBufferInfo){slot->staging_buf, bytes_off[s], bytes_len[s]};
         } else {
           if (buf_idx[s] < 0) return false;
           uint64_t desc_off = buf_off[s];
@@ -4598,20 +5195,17 @@ static bool bind_stage_descriptor_set(worker_t *w,
 
   if (nw > 0) {
     vkUpdateDescriptorSets(w->device, nw, writes, 0, NULL);
-    vkCmdBindDescriptorSets(cmd_buf, bind_point, pipe_layout, target_set, 1, &dset, 0, NULL);
+    vkCmdBindDescriptorSets(slot->cmd_buf, bind_point, pipe_layout, target_set, 1, &dset, 0, NULL);
   }
   return true;
 }
 
 static bool prepare_draw_call(worker_t *w,
-                              VkCommandBuffer cmd_buf,
-                              VkDescriptorPool desc_pool,
+                              vk_cmd_slot_t *slot,
                               vk_render_enc_state_t *rs,
                               uint32_t primitive_type,
-                              VkPipeline *deferred_pipes,
-                              size_t *n_deferred_pipes,
-                              uint32_t *chunk_desc_sets,
                               const char **out_err) {
+  VkCommandBuffer cmd_buf = slot->cmd_buf;
   vk_render_pipeline_t *rpso = &w->render_pipelines[rs->cur_rpso_idx];
   VkPrimitiveTopology vk_topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   if (!kido_vk_map_primitive_type(primitive_type, &vk_topo)) {
@@ -4619,8 +5213,7 @@ static bool prepare_draw_call(worker_t *w,
     return false;
   }
   uint32_t topo_class = kido_vk_topology_class(vk_topo);
-  VkPipeline pipe = get_or_create_render_variant(w, rpso, topo_class, rs->fill_mode, rs->depth_clip_mode,
-                                                 deferred_pipes, n_deferred_pipes);
+  VkPipeline pipe = get_or_create_render_variant(w, rpso, topo_class, rs->fill_mode, rs->depth_clip_mode);
   if (pipe == VK_NULL_HANDLE) {
     *out_err = "vkCreateGraphicsPipelines failed";
     return false;
@@ -4701,7 +5294,11 @@ static bool prepare_draw_call(worker_t *w,
     VkBuffer vb = VK_NULL_HANDLE;
     VkDeviceSize voff = 0;
     if (rs->is_bytes[0][bslot]) {
-      vb = w->staging_buf;
+      if (!slot->staging_buf) {
+        *out_err = "missing staging buffer for vertex bytes";
+        return false;
+      }
+      vb = slot->staging_buf;
       voff = rs->bytes_off[0][bslot];
     } else if (rs->buf_idx[0][bslot] >= 0) {
       vb = w->buffers[rs->buf_idx[0][bslot]].buffer;
@@ -4714,18 +5311,18 @@ static bool prepare_draw_call(worker_t *w,
   }
 
   /* Bind descriptor set 0 (vertex) and set 1 (fragment). */
-  if (!bind_stage_descriptor_set(w, cmd_buf, desc_pool, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
+  if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[0], 0u, &rpso->vtx_spv, 0u, rpso->vtx_is_binary,
                                  rs->buf_idx[0], rs->buf_off[0], rs->is_bytes[0], rs->bytes_off[0],
-                                 rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0], chunk_desc_sets)) {
+                                 rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0])) {
     *out_err = "failed to bind vertex descriptor set";
     return false;
   }
   if (rpso->has_frag &&
-      !bind_stage_descriptor_set(w, cmd_buf, desc_pool, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
+      !bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[1], 1u, &rpso->frag_spv, 0u, rpso->frag_is_binary,
                                  rs->buf_idx[1], rs->buf_off[1], rs->is_bytes[1], rs->bytes_off[1],
-                                 rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1], chunk_desc_sets)) {
+                                 rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1])) {
     *out_err = "failed to bind fragment descriptor set";
     return false;
   }
@@ -4749,17 +5346,12 @@ static bool prepare_draw_call(worker_t *w,
 
 static bool flush_commit_chunk(worker_t *w,
                                vk_cmd_slot_t *slot,
-                               VkPipeline *deferred_pipes,
-                               size_t *n_deferred_pipes,
-                               VkImageView *deferred_views,
-                               size_t *n_deferred_views,
                                bool *bound_is_bytes,
                                const uint8_t **bound_bytes_src,
                                uint64_t *bound_bytes_off,
                                const uint32_t *bound_bytes_len,
                                uint64_t *staging_cursor,
                                uint32_t *chunk_dispatches,
-                               uint32_t *chunk_desc_sets,
                                uint64_t *chunk_workgroups,
                                bool *any_gpu_cmd,
                                bool *did_intermediate_flush,
@@ -4777,24 +5369,19 @@ static bool flush_commit_chunk(worker_t *w,
   };
   if (vkQueueSubmit(w->queue, 1, &si, slot->fence) != VK_SUCCESS) return false;
   *submitted_pending = true;
-  if (vkWaitForFences(w->device, 1, &slot->fence, VK_TRUE, 30000000000ULL) != VK_SUCCESS) return false;
+  if (vkWaitForFences(w->device, 1, &slot->fence, VK_TRUE, worker_fence_timeout_ns(w)) != VK_SUCCESS) {
+    return false;
+  }
   *submitted_pending = false;
 
   /* Retire any earlier FIFO slots that completed ahead of this chunk before freeing deferred objects. */
   if (w->slots_in_flight > 0 && !poll_retire_completed(w)) return false;
 
   if (w->slots_in_flight == 0) {
-    for (size_t i = 0; i < *n_deferred_pipes; i++) {
-      vkDestroyPipeline(w->device, deferred_pipes[i], NULL);
-    }
-    *n_deferred_pipes = 0;
-    for (size_t i = 0; i < *n_deferred_views; i++) {
-      vkDestroyImageView(w->device, deferred_views[i], NULL);
-    }
-    *n_deferred_views = 0;
+    slot_destroy_deferred(w, slot);
   }
 
-  vkResetDescriptorPool(w->device, slot->desc_pool, 0);
+  slot_reset_desc_pools(w, slot);
   vkResetCommandBuffer(cmd_buf, 0);
   VkCommandBufferBeginInfo cbbi = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -4803,7 +5390,6 @@ static bool flush_commit_chunk(worker_t *w,
   if (vkBeginCommandBuffer(cmd_buf, &cbbi) != VK_SUCCESS) return false;
 
   *chunk_dispatches = 0;
-  *chunk_desc_sets = 0;
   *chunk_workgroups = 0;
   *any_gpu_cmd = false;
   *did_intermediate_flush = true;
@@ -4833,29 +5419,39 @@ static bool handle_commit(worker_t *w,
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "command stream exceeds limit", out_cap);
   }
 
-  /* Opportunistically retire completed slots, and apply bounded backpressure when ring is full. */
+  /* Opportunistically retire completed slots, and enforce optional control-plane quota. */
   if (!poll_retire_completed(w)) {
     send_err(w->sock_fd, KMTL_ERR_GPU, "previous GPU command buffer failed or timed out", out_cap);
     return false;
   }
-  if (w->slots_in_flight >= KMTL_MAX_INFLIGHT_CMDS) {
+  if (w->max_inflight_cmds > 0 && w->slots_in_flight >= w->max_inflight_cmds) {
     if (!retire_oldest_slot(w, NULL)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "previous GPU command buffer failed or timed out", out_cap);
       return false;
     }
   }
+  vk_cmd_slot_t *slot = cmd_slot_acquire(w);
+  if (!slot && w->slots_in_flight > 0) {
+    if (!retire_oldest_slot(w, NULL)) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "previous GPU command buffer failed or timed out", out_cap);
+      return false;
+    }
+    slot = cmd_slot_acquire(w);
+  }
+  if (!slot) {
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed to allocate command buffer slot", out_cap);
+  }
+  slot_clear_tracking(slot);
 
-  size_t touched_idx[KMTL_MAX_TOUCHED_BUFS];
-  bool touched_written[KMTL_MAX_TOUCHED_BUFS];
-  size_t n_touched = 0;
-  size_t used_pso_idx[KMTL_MAX_USED_PSOS];
-  size_t n_used_psos = 0;
-  size_t used_tex_idx[KMTL_MAX_USED_GFX];
-  size_t n_used_texs = 0;
-  size_t used_samp_idx[KMTL_MAX_USED_GFX];
-  size_t n_used_samps = 0;
-  size_t used_rpso_idx[KMTL_MAX_USED_GFX];
-  size_t n_used_rpsos = 0;
+  uint64_t touch_gen = ++w->commit_gen;
+  if (touch_gen == 0) {
+    for (size_t i = 0; i < w->buffers_cap; i++) w->buffers[i].last_touch_gen = 0;
+    for (size_t i = 0; i < w->pipelines_cap; i++) w->pipelines[i].last_touch_gen = 0;
+    for (size_t i = 0; i < w->textures_cap; i++) w->textures[i].last_touch_gen = 0;
+    for (size_t i = 0; i < w->samplers_cap; i++) w->samplers[i].last_touch_gen = 0;
+    for (size_t i = 0; i < w->render_pipelines_cap; i++) w->render_pipelines[i].last_touch_gen = 0;
+    touch_gen = ++w->commit_gen;
+  }
 
   bool bad = false;
   int32_t bad_status = KMTL_ERR_INVAL;
@@ -4864,86 +5460,83 @@ static bool handle_commit(worker_t *w,
 
   #define TOUCH_BUF_IDX(BIDX, WR)                                           \
     do {                                                                    \
-      bool seen_ = false;                                                   \
-      for (size_t ti_ = 0; ti_ < n_touched; ti_++) {                        \
-        if (touched_idx[ti_] == (BIDX)) {                                   \
-          if (WR) touched_written[ti_] = true;                              \
-          seen_ = true;                                                     \
-          break;                                                            \
-        }                                                                   \
-      }                                                                     \
-      if (!seen_) {                                                         \
-        if (n_touched >= KMTL_MAX_TOUCHED_BUFS) {                           \
+      size_t bidx_ = (BIDX);                                                \
+      vk_buffer_t *tb_ = &w->buffers[bidx_];                                \
+      if (tb_->last_touch_gen == touch_gen) {                               \
+        if (WR) slot->touched_written[tb_->last_touch_pos] = true;          \
+      } else {                                                              \
+        size_t pos_ = 0;                                                    \
+        if (!slot_push_touched_buf(slot, bidx_, (WR), &pos_)) {             \
           bad = true;                                                       \
-          bad_reason = "too many distinct buffers in command buffer";       \
+          bad_status = KMTL_ERR_NOMEM;                                      \
+          bad_reason = "host OOM tracking command buffer buffers";          \
         } else {                                                            \
-          touched_idx[n_touched] = (BIDX);                                  \
-          touched_written[n_touched] = (WR);                                \
-          n_touched++;                                                      \
+          tb_->last_touch_gen = touch_gen;                                  \
+          tb_->last_touch_pos = pos_;                                       \
         }                                                                   \
       }                                                                     \
     } while (0)
 
   #define TOUCH_PSO_IDX(PIDX)                                               \
     do {                                                                    \
-      bool seen_ = false;                                                   \
-      for (size_t pi_ = 0; pi_ < n_used_psos; pi_++) {                      \
-        if (used_pso_idx[pi_] == (PIDX)) { seen_ = true; break; }           \
-      }                                                                     \
-      if (!seen_) {                                                         \
-        if (n_used_psos >= KMTL_MAX_USED_PSOS) {                            \
+      size_t pidx_ = (PIDX);                                                \
+      vk_pipeline_t *tp_ = &w->pipelines[pidx_];                            \
+      if (tp_->last_touch_gen != touch_gen) {                               \
+        if (!slot_push_size(&slot->used_pso_idx, &slot->n_used_psos,        \
+                            &slot->cap_used_psos, pidx_)) {                 \
           bad = true;                                                       \
-          bad_reason = "too many distinct pipelines in command buffer";     \
+          bad_status = KMTL_ERR_NOMEM;                                      \
+          bad_reason = "host OOM tracking command buffer pipelines";        \
         } else {                                                            \
-          used_pso_idx[n_used_psos++] = (PIDX);                             \
+          tp_->last_touch_gen = touch_gen;                                  \
         }                                                                   \
       }                                                                     \
     } while (0)
 
   #define TOUCH_TEX_IDX(TIDX)                                               \
     do {                                                                    \
-      bool seen_ = false;                                                   \
-      for (size_t ti_ = 0; ti_ < n_used_texs; ti_++) {                      \
-        if (used_tex_idx[ti_] == (TIDX)) { seen_ = true; break; }           \
-      }                                                                     \
-      if (!seen_) {                                                         \
-        if (n_used_texs >= KMTL_MAX_USED_GFX) {                             \
+      size_t tidx_ = (TIDX);                                                \
+      vk_texture_t *tt_ = &w->textures[tidx_];                              \
+      if (tt_->last_touch_gen != touch_gen) {                               \
+        if (!slot_push_size(&slot->used_tex_idx, &slot->n_used_texs,        \
+                            &slot->cap_used_texs, tidx_)) {                 \
           bad = true;                                                       \
-          bad_reason = "too many distinct textures in command buffer";      \
+          bad_status = KMTL_ERR_NOMEM;                                      \
+          bad_reason = "host OOM tracking command buffer textures";         \
         } else {                                                            \
-          used_tex_idx[n_used_texs++] = (TIDX);                             \
+          tt_->last_touch_gen = touch_gen;                                  \
         }                                                                   \
       }                                                                     \
     } while (0)
 
   #define TOUCH_SAMP_IDX(SIDX)                                              \
     do {                                                                    \
-      bool seen_ = false;                                                   \
-      for (size_t si_ = 0; si_ < n_used_samps; si_++) {                     \
-        if (used_samp_idx[si_] == (SIDX)) { seen_ = true; break; }          \
-      }                                                                     \
-      if (!seen_) {                                                         \
-        if (n_used_samps >= KMTL_MAX_USED_GFX) {                            \
+      size_t sidx_ = (SIDX);                                                \
+      vk_sampler_t *ts_ = &w->samplers[sidx_];                              \
+      if (ts_->last_touch_gen != touch_gen) {                               \
+        if (!slot_push_size(&slot->used_samp_idx, &slot->n_used_samps,      \
+                            &slot->cap_used_samps, sidx_)) {                \
           bad = true;                                                       \
-          bad_reason = "too many distinct samplers in command buffer";      \
+          bad_status = KMTL_ERR_NOMEM;                                      \
+          bad_reason = "host OOM tracking command buffer samplers";         \
         } else {                                                            \
-          used_samp_idx[n_used_samps++] = (SIDX);                           \
+          ts_->last_touch_gen = touch_gen;                                  \
         }                                                                   \
       }                                                                     \
     } while (0)
 
   #define TOUCH_RPSO_IDX(RIDX)                                              \
     do {                                                                    \
-      bool seen_ = false;                                                   \
-      for (size_t ri_ = 0; ri_ < n_used_rpsos; ri_++) {                     \
-        if (used_rpso_idx[ri_] == (RIDX)) { seen_ = true; break; }          \
-      }                                                                     \
-      if (!seen_) {                                                         \
-        if (n_used_rpsos >= KMTL_MAX_USED_GFX) {                            \
+      size_t ridx_ = (RIDX);                                                \
+      vk_render_pipeline_t *tr_ = &w->render_pipelines[ridx_];              \
+      if (tr_->last_touch_gen != touch_gen) {                               \
+        if (!slot_push_size(&slot->used_rpso_idx, &slot->n_used_rpsos,      \
+                            &slot->cap_used_rpsos, ridx_)) {                \
           bad = true;                                                       \
-          bad_reason = "too many distinct render pipelines in command buffer"; \
+          bad_status = KMTL_ERR_NOMEM;                                      \
+          bad_reason = "host OOM tracking command buffer render pipelines"; \
         } else {                                                            \
-          used_rpso_idx[n_used_rpsos++] = (RIDX);                           \
+          tr_->last_touch_gen = touch_gen;                                  \
         }                                                                   \
       }                                                                     \
     } while (0)
@@ -5870,26 +6463,29 @@ static bool handle_commit(worker_t *w,
   #undef TOUCH_RPSO_IDX
 
   if (bad) {
+    cmd_slot_release_idle(w, slot);
     return send_err(w->sock_fd, bad_status, bad_reason, out_cap);
   }
 
   /* Phase 2: Pre-submit CPU->GPU coherency sync once over all touched buffers. */
-  for (size_t i = 0; i < n_touched; i++) {
-    vk_buffer_t *b = &w->buffers[touched_idx[i]];
+  for (size_t i = 0; i < slot->n_touched; i++) {
+    vk_buffer_t *b = &w->buffers[slot->touched_idx[i]];
     if (b->is_dmabuf || b->is_host_ptr) {
       if (!w->dma_coherent && !host_preflushed) {
 #if defined(__aarch64__)
         if (b->inflight_write_refs > 0) {
           /* Do not race CPU cache clean/invalidate against an in-flight GPU DMA write. */
           if (!drain_all_inflight(w)) {
+            cmd_slot_release_idle(w, slot);
             send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
             return false;
           }
-          b = &w->buffers[touched_idx[i]];
+          b = &w->buffers[slot->touched_idx[i]];
         }
         if (w->shm_base) {
-          arm64_flush_poc_parallel(w, w->shm_base + b->shm_offset, (size_t)b->aligned_len, touched_written[i]);
-          if (touched_written[i] && b->gpu_dirty) {
+          arm64_flush_poc_parallel(w, w->shm_base + b->shm_offset, (size_t)b->aligned_len,
+                                   slot->touched_written[i]);
+          if (slot->touched_written[i] && b->gpu_dirty) {
             b->gpu_dirty = false;
             if (w->gpu_dirty_count > 0) w->gpu_dirty_count--;
           }
@@ -5898,10 +6494,11 @@ static bool handle_commit(worker_t *w,
         if (b->is_dmabuf) {
           if (b->inflight_refs > 0) {
             if (!drain_all_inflight(w)) {
+              cmd_slot_release_idle(w, slot);
               send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
               return false;
             }
-            b = &w->buffers[touched_idx[i]];
+            b = &w->buffers[slot->touched_idx[i]];
           }
           dmabuf_sync(b->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
         }
@@ -5911,11 +6508,12 @@ static bool handle_commit(worker_t *w,
       /* Staging memcpy must not race with an earlier in-flight GPU slot touching this buffer. */
       if (b->inflight_refs > 0) {
         if (!drain_all_inflight(w)) {
+          cmd_slot_release_idle(w, slot);
           send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
           return false;
         }
         /* Re-fetch pointer after drain (w->buffers does not realloc during drain). */
-        b = &w->buffers[touched_idx[i]];
+        b = &w->buffers[slot->touched_idx[i]];
       }
       memcpy(b->mapped, w->shm_base + b->shm_offset, (size_t)b->aligned_len);
     }
@@ -5940,24 +6538,23 @@ static bool handle_commit(worker_t *w,
     resp.status = KMTL_OK;
     resp.arg0 = seq;
     if (!send_resp(w->sock_fd, resp, NULL, 0, out_cap)) {
+      cmd_slot_release_idle(w, slot);
       return false;
     }
     early_replied = true;
   }
 
-  /* Phase 3: Record Vulkan command buffer(s), transparently splitting oversized CBs into chunks. */
-  vk_cmd_slot_t *slot = &w->slots[w->slot_tail];
+  /* Pass 3: Record Vulkan command buffer(s), splitting only on small GPUs or staging wrap. */
   VkCommandBuffer cmd_buf = slot->cmd_buf;
-  VkDescriptorPool desc_pool = slot->desc_pool;
-  uint64_t staging_base = slot->staging_base;
 
-  vkResetDescriptorPool(w->device, desc_pool, 0);
+  slot_reset_desc_pools(w, slot);
   vkResetCommandBuffer(cmd_buf, 0);
   VkCommandBufferBeginInfo cbbi = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
   if (vkBeginCommandBuffer(cmd_buf, &cbbi) != VK_SUCCESS) {
+    cmd_slot_release_idle(w, slot);
     if (early_replied) {
       q->last_error = KMTL_ERR_GPU;
       q->completed_seq = seq;
@@ -5972,11 +6569,6 @@ static bool handle_commit(worker_t *w,
     vkCmdResetQueryPool(cmd_buf, slot->query_pool, 0, 2);
     vkCmdWriteTimestamp(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot->query_pool, 0);
   }
-
-  VkPipeline deferred_pipes[KMTL_MAX_DEFERRED_PIPES];
-  size_t n_deferred_pipes = 0;
-  VkImageView deferred_views[KMTL_MAX_DEFERRED_VIEWS];
-  size_t n_deferred_views = 0;
 
   ptrdiff_t cur_pso_idx = -1;
   bool in_comp_concurrent = false;
@@ -5998,7 +6590,6 @@ static bool handle_commit(worker_t *w,
 
   uint64_t staging_cursor = 0;
   uint32_t chunk_dispatches = 0;
-  uint32_t chunk_desc_sets = 0;
   uint64_t chunk_workgroups = 0;
   bool any_gpu_cmd = false;
   bool did_intermediate_flush = false;
@@ -6079,6 +6670,13 @@ static bool handle_commit(worker_t *w,
     case KMTL_CMD_SET_BYTES: {
       struct kmtl_cmd_set_bytes c;
       memcpy(&c, rec, sizeof(c));
+      if (!slot_ensure_staging(w, slot)) {
+        bad = true;
+        bad_status = KMTL_ERR_NOMEM;
+        gpu_fatal = did_intermediate_flush;
+        bad_reason = "failed to allocate slot staging buffer";
+        break;
+      }
       uint64_t off = align_up(staging_cursor, w->staging_align);
       if (off + c.length > w->slot_staging_bytes) {
         bound_is_bytes[c.index] = false;
@@ -6092,10 +6690,9 @@ static bool handle_commit(worker_t *w,
             bad_reason = "staging buffer exhausted for setBytes";
             break;
           }
-        } else if (!flush_commit_chunk(w, slot, deferred_pipes, &n_deferred_pipes,
-                                       deferred_views, &n_deferred_views,
+        } else if (!flush_commit_chunk(w, slot,
                                        bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
-                                       &staging_cursor, &chunk_dispatches, &chunk_desc_sets, &chunk_workgroups,
+                                       &staging_cursor, &chunk_dispatches, &chunk_workgroups,
                                        &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
                                        &submitted_pending)) {
           bad = true;
@@ -6111,12 +6708,12 @@ static bool handle_commit(worker_t *w,
           break;
         }
       }
-      memcpy(w->staging_ptr + staging_base + off, rec + sizeof(c), c.length);
+      memcpy(slot->staging_ptr + off, rec + sizeof(c), c.length);
       staging_cursor = off + c.length;
       bound_buf_idx[c.index] = -1;
       bound_is_bytes[c.index] = true;
       bound_bytes_src[c.index] = rec + sizeof(c);
-      bound_bytes_off[c.index] = staging_base + off;
+      bound_bytes_off[c.index] = off;
       bound_bytes_len[c.index] = c.length;
       break;
     }
@@ -6158,15 +6755,15 @@ static bool handle_commit(worker_t *w,
       else disp_wgs = UINT64_MAX;
       if (ngz > 0 && disp_wgs <= UINT64_MAX / ngz) disp_wgs *= ngz;
       else disp_wgs = UINT64_MAX;
-      if (any_gpu_cmd &&
-          (chunk_dispatches >= w->max_chunk_dispatches ||
-           chunk_desc_sets >= KMTL_CHUNK_MAX_DESC_SETS ||
-           chunk_workgroups >= w->max_chunk_workgroups ||
-           (disp_wgs <= w->max_chunk_workgroups && chunk_workgroups > w->max_chunk_workgroups - disp_wgs))) {
-        if (!flush_commit_chunk(w, slot, deferred_pipes, &n_deferred_pipes,
-                                deferred_views, &n_deferred_views,
+      bool split_disp = (w->max_chunk_dispatches > 0 && chunk_dispatches >= w->max_chunk_dispatches);
+      bool split_wg = (w->max_chunk_workgroups > 0 &&
+                       (chunk_workgroups >= w->max_chunk_workgroups ||
+                        (disp_wgs <= w->max_chunk_workgroups &&
+                         chunk_workgroups > w->max_chunk_workgroups - disp_wgs)));
+      if (any_gpu_cmd && (split_disp || split_wg)) {
+        if (!flush_commit_chunk(w, slot,
                                 bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
-                                &staging_cursor, &chunk_dispatches, &chunk_desc_sets, &chunk_workgroups,
+                                &staging_cursor, &chunk_dispatches, &chunk_workgroups,
                                 &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
                                 &submitted_pending)) {
           bad = true;
@@ -6175,8 +6772,7 @@ static bool handle_commit(worker_t *w,
           break;
         }
       }
-      VkPipeline pipe = get_or_create_vk_pipeline(w, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz,
-                                                  deferred_pipes, &n_deferred_pipes);
+      VkPipeline pipe = get_or_create_vk_pipeline(w, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz);
       if (!pipe) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
@@ -6194,11 +6790,10 @@ static bool handle_commit(worker_t *w,
         cmd_transition_image(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, want);
       }
 
-      if (!bind_stage_descriptor_set(w, cmd_buf, desc_pool, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
+      if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
-                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
-                                     &chunk_desc_sets)) {
+                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = "vkAllocateDescriptorSets failed";
@@ -6229,14 +6824,12 @@ static bool handle_commit(worker_t *w,
     }
 
     case KMTL_CMD_DISPATCH_INDIRECT: {
-      if (any_gpu_cmd &&
-          (chunk_dispatches >= w->max_chunk_dispatches ||
-           chunk_desc_sets >= KMTL_CHUNK_MAX_DESC_SETS ||
-           chunk_workgroups >= w->max_chunk_workgroups)) {
-        if (!flush_commit_chunk(w, slot, deferred_pipes, &n_deferred_pipes,
-                                deferred_views, &n_deferred_views,
+      bool split_disp = (w->max_chunk_dispatches > 0 && chunk_dispatches >= w->max_chunk_dispatches);
+      bool split_wg = (w->max_chunk_workgroups > 0 && chunk_workgroups >= w->max_chunk_workgroups);
+      if (any_gpu_cmd && (split_disp || split_wg)) {
+        if (!flush_commit_chunk(w, slot,
                                 bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
-                                &staging_cursor, &chunk_dispatches, &chunk_desc_sets, &chunk_workgroups,
+                                &staging_cursor, &chunk_dispatches, &chunk_workgroups,
                                 &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
                                 &submitted_pending)) {
           bad = true;
@@ -6249,8 +6842,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_dispatch_indirect c;
       memcpy(&c, rec, sizeof(c));
       ptrdiff_t ibidx = find_buffer_idx(w, c.buf_handle, req->client_id);
-      VkPipeline pipe = get_or_create_vk_pipeline(w, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz,
-                                                  deferred_pipes, &n_deferred_pipes);
+      VkPipeline pipe = get_or_create_vk_pipeline(w, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz);
       if (!pipe) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
@@ -6265,11 +6857,10 @@ static bool handle_commit(worker_t *w,
                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         cmd_transition_image(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, want);
       }
-      if (!bind_stage_descriptor_set(w, cmd_buf, desc_pool, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
+      if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
-                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
-                                     &chunk_desc_sets)) {
+                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = "vkAllocateDescriptorSets failed";
@@ -6330,6 +6921,13 @@ static bool handle_commit(worker_t *w,
           emit_full_barrier(w, cmd_buf);
           any_gpu_cmd = true;
         } else {
+          if (!slot_ensure_staging(w, slot)) {
+            bad = true;
+            bad_status = KMTL_ERR_NOMEM;
+            gpu_fatal = did_intermediate_flush;
+            bad_reason = "failed to allocate slot staging buffer";
+            break;
+          }
           uint64_t remaining = c.size;
           uint64_t dst_off = c.offset;
           while (remaining > 0) {
@@ -6337,10 +6935,9 @@ static bool handle_commit(worker_t *w,
             if (off >= w->slot_staging_bytes) {
               if (!any_gpu_cmd) {
                 staging_cursor = 0;
-              } else if (!flush_commit_chunk(w, slot, deferred_pipes, &n_deferred_pipes,
-                                             deferred_views, &n_deferred_views,
+              } else if (!flush_commit_chunk(w, slot,
                                              bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
-                                             &staging_cursor, &chunk_dispatches, &chunk_desc_sets, &chunk_workgroups,
+                                             &staging_cursor, &chunk_dispatches, &chunk_workgroups,
                                              &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
                                              &submitted_pending)) {
                 bad = true;
@@ -6358,9 +6955,9 @@ static bool handle_commit(worker_t *w,
             }
             uint64_t chunk = w->slot_staging_bytes - off;
             if (chunk > remaining) chunk = remaining;
-            memset(w->staging_ptr + staging_base + off, c.value, (size_t)chunk);
-            VkBufferCopy r = {.srcOffset = staging_base + off, .dstOffset = dst_off, .size = chunk};
-            vkCmdCopyBuffer(cmd_buf, w->staging_buf, w->buffers[didx].buffer, 1, &r);
+            memset(slot->staging_ptr + off, c.value, (size_t)chunk);
+            VkBufferCopy r = {.srcOffset = off, .dstOffset = dst_off, .size = chunk};
+            vkCmdCopyBuffer(cmd_buf, slot->staging_buf, w->buffers[didx].buffer, 1, &r);
             staging_cursor = off + chunk;
             dst_off += chunk;
             remaining -= chunk;
@@ -6487,14 +7084,13 @@ static bool handle_commit(worker_t *w,
     }
 
     case KMTL_CMD_BEGIN_RENDER_PASS: {
-      /* Flush before starting a render pass if descriptor/staging budget is half consumed. */
-      if (any_gpu_cmd &&
-          (chunk_desc_sets >= KMTL_CHUNK_MAX_DESC_SETS / 2u ||
-           staging_cursor >= w->slot_staging_bytes / 2u)) {
-        if (!flush_commit_chunk(w, slot, deferred_pipes, &n_deferred_pipes,
-                                deferred_views, &n_deferred_views,
+      /* Flush before starting a render pass if staging budget is half consumed or small-GPU chunk cap reached. */
+      bool split_rp = (staging_cursor >= w->slot_staging_bytes / 2u) ||
+                      (w->max_chunk_dispatches > 0 && chunk_dispatches >= w->max_chunk_dispatches);
+      if (any_gpu_cmd && split_rp) {
+        if (!flush_commit_chunk(w, slot,
                                 bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
-                                &staging_cursor, &chunk_dispatches, &chunk_desc_sets, &chunk_workgroups,
+                                &staging_cursor, &chunk_dispatches, &chunk_workgroups,
                                 &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
                                 &submitted_pending)) {
           bad = true;
@@ -6643,8 +7239,7 @@ static bool handle_commit(worker_t *w,
         uint32_t amip = t->base_level + cas[i].level;
         cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkImageView view = get_or_create_attachment_view(w, t, cas[i].level, cas[i].slice, cas[i].depth_plane,
-                                                         VK_IMAGE_ASPECT_COLOR_BIT, deferred_views,
-                                                         &n_deferred_views);
+                                                         VK_IMAGE_ASPECT_COLOR_BIT, slot);
         if (view == VK_NULL_HANDLE) {
           bad = true;
           gpu_fatal = did_intermediate_flush;
@@ -6683,7 +7278,7 @@ static bool handle_commit(worker_t *w,
           cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
           VkImageView rview = get_or_create_attachment_view(w, rt, cas[i].resolve_level, cas[i].resolve_slice,
                                                             cas[i].resolve_depth_plane, VK_IMAGE_ASPECT_COLOR_BIT,
-                                                            deferred_views, &n_deferred_views);
+                                                            slot);
           if (rview == VK_NULL_HANDLE) {
             bad = true;
             gpu_fatal = did_intermediate_flush;
@@ -6709,8 +7304,7 @@ static bool handle_commit(worker_t *w,
         uint32_t amip = dt->base_level + rp.depth.level;
         cmd_transition_image(w, cmd_buf, dt->backing, amip, 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkImageView dview = get_or_create_attachment_view(w, dt, rp.depth.level, rp.depth.slice,
-                                                          rp.depth.depth_plane, dt->pixfmt.aspect_mask,
-                                                          deferred_views, &n_deferred_views);
+                                                          rp.depth.depth_plane, dt->pixfmt.aspect_mask, slot);
         if (dview == VK_NULL_HANDLE) {
           bad = true;
           gpu_fatal = did_intermediate_flush;
@@ -6736,7 +7330,7 @@ static bool handle_commit(worker_t *w,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
           VkImageView rview = get_or_create_attachment_view(
               w, rt, rp.depth.resolve_level, rp.depth.resolve_slice, rp.depth.resolve_depth_plane,
-              rt->pixfmt.aspect_mask, deferred_views, &n_deferred_views);
+              rt->pixfmt.aspect_mask, slot);
           if (rview == VK_NULL_HANDLE) {
             bad = true;
             gpu_fatal = did_intermediate_flush;
@@ -6761,8 +7355,7 @@ static bool handle_commit(worker_t *w,
           cmd_transition_image(w, cmd_buf, st->backing, amip, 1u,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
           sview = get_or_create_attachment_view(w, st, rp.stencil.level, rp.stencil.slice,
-                                                rp.stencil.depth_plane, st->pixfmt.aspect_mask,
-                                                deferred_views, &n_deferred_views);
+                                                rp.stencil.depth_plane, st->pixfmt.aspect_mask, slot);
           if (sview == VK_NULL_HANDLE) {
             bad = true;
             gpu_fatal = did_intermediate_flush;
@@ -6794,8 +7387,7 @@ static bool handle_commit(worker_t *w,
             cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u,
                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             rview = get_or_create_attachment_view(w, rt, rp.stencil.resolve_level, rp.stencil.resolve_slice,
-                                                  rp.stencil.resolve_depth_plane, rt->pixfmt.aspect_mask,
-                                                  deferred_views, &n_deferred_views);
+                                                  rp.stencil.resolve_depth_plane, rt->pixfmt.aspect_mask, slot);
             if (rview == VK_NULL_HANDLE) {
               bad = true;
               gpu_fatal = did_intermediate_flush;
@@ -6961,6 +7553,13 @@ static bool handle_commit(worker_t *w,
       uint32_t st = (hdr.op == KMTL_CMD_SET_FRAGMENT_BYTES) ? 1u : 0u;
       struct kmtl_cmd_set_bytes c;
       memcpy(&c, rec, sizeof(c));
+      if (!slot_ensure_staging(w, slot)) {
+        bad = true;
+        bad_status = KMTL_ERR_NOMEM;
+        gpu_fatal = did_intermediate_flush;
+        bad_reason = "failed to allocate slot staging buffer";
+        break;
+      }
       uint64_t off = align_up(staging_cursor, g_bytes_align);
       if (off + c.length > w->slot_staging_bytes) {
         bad = true;
@@ -6968,11 +7567,11 @@ static bool handle_commit(worker_t *w,
         bad_reason = "staging buffer exhausted inside render pass";
         break;
       }
-      memcpy(w->staging_ptr + staging_base + off, rec + sizeof(c), c.length);
+      memcpy(slot->staging_ptr + off, rec + sizeof(c), c.length);
       staging_cursor = off + c.length;
       rs.buf_idx[st][c.index] = -1;
       rs.is_bytes[st][c.index] = true;
-      rs.bytes_off[st][c.index] = staging_base + off;
+      rs.bytes_off[st][c.index] = off;
       rs.bytes_len[st][c.index] = c.length;
       break;
     }
@@ -7003,8 +7602,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_primitives c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, cmd_buf, desc_pool, &rs, c.primitive_type, deferred_pipes, &n_deferred_pipes,
-                             &chunk_desc_sets, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawPrimitives failed";
@@ -7022,8 +7620,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_indexed c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, cmd_buf, desc_pool, &rs, c.primitive_type, deferred_pipes, &n_deferred_pipes,
-                             &chunk_desc_sets, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawIndexedPrimitives failed";
@@ -7044,8 +7641,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_indirect c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, cmd_buf, desc_pool, &rs, c.primitive_type, deferred_pipes, &n_deferred_pipes,
-                             &chunk_desc_sets, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawPrimitives indirect failed";
@@ -7061,8 +7657,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_indexed_indirect c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, cmd_buf, desc_pool, &rs, c.primitive_type, deferred_pipes, &n_deferred_pipes,
-                             &chunk_desc_sets, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawIndexedPrimitives indirect failed";
@@ -7107,7 +7702,7 @@ static bool handle_commit(worker_t *w,
       return false;
     }
     vkResetCommandBuffer(cmd_buf, 0);
-    if ((n_deferred_pipes > 0 || n_deferred_views > 0) && w->slots_in_flight > 0) {
+    if ((slot->n_deferred_pipes > 0 || slot->n_deferred_views > 0) && w->slots_in_flight > 0) {
       if (!drain_all_inflight(w)) {
         if (early_replied) {
           q->last_error = KMTL_ERR_GPU;
@@ -7119,12 +7714,9 @@ static bool handle_commit(worker_t *w,
         return false;
       }
     }
-    for (size_t i = 0; i < n_deferred_pipes; i++) {
-      vkDestroyPipeline(w->device, deferred_pipes[i], NULL);
-    }
-    for (size_t i = 0; i < n_deferred_views; i++) {
-      vkDestroyImageView(w->device, deferred_views[i], NULL);
-    }
+    slot_destroy_deferred(w, slot);
+    slot_reset_desc_pools(w, slot);
+    cmd_slot_release_idle(w, slot);
     if (early_replied) {
       int32_t err_code = gpu_fatal ? KMTL_ERR_GPU : bad_status;
       q->last_error = err_code;
@@ -7149,15 +7741,12 @@ static bool handle_commit(worker_t *w,
     };
     VkResult vr = vkQueueSubmit(w->queue, 1, &si, slot->fence);
     if (vr != VK_SUCCESS) {
-      bool safe_destroy = ((n_deferred_pipes == 0 && n_deferred_views == 0) ||
+      bool safe_destroy = ((slot->n_deferred_pipes == 0 && slot->n_deferred_views == 0) ||
                            w->slots_in_flight == 0 || drain_all_inflight(w));
       if (safe_destroy) {
-        for (size_t i = 0; i < n_deferred_pipes; i++) {
-          vkDestroyPipeline(w->device, deferred_pipes[i], NULL);
-        }
-        for (size_t i = 0; i < n_deferred_views; i++) {
-          vkDestroyImageView(w->device, deferred_views[i], NULL);
-        }
+        slot_destroy_deferred(w, slot);
+        slot_reset_desc_pools(w, slot);
+        cmd_slot_release_idle(w, slot);
       }
       if (early_replied) {
         q->last_error = KMTL_ERR_GPU;
@@ -7175,12 +7764,9 @@ static bool handle_commit(worker_t *w,
   }
   w->last_submit_ns = submit_ns;
   if (!any_gpu_cmd && !did_intermediate_flush && w->slots_in_flight == 0) {
-    for (size_t i = 0; i < n_deferred_pipes; i++) {
-      vkDestroyPipeline(w->device, deferred_pipes[i], NULL);
-    }
-    for (size_t i = 0; i < n_deferred_views; i++) {
-      vkDestroyImageView(w->device, deferred_views[i], NULL);
-    }
+    slot_destroy_deferred(w, slot);
+    slot_reset_desc_pools(w, slot);
+    cmd_slot_release_idle(w, slot);
     q->completed_seq = seq;
     q->last_start_ns = submit_ns;
     q->last_end_ns = submit_ns;
@@ -7196,43 +7782,24 @@ static bool handle_commit(worker_t *w,
     slot->client_id = req->client_id;
     slot->queue_seq = seq;
     slot->submit_ns = submit_ns;
-    slot->n_touched = n_touched;
-    for (size_t i = 0; i < n_touched; i++) {
-      slot->touched_idx[i] = touched_idx[i];
-      slot->touched_written[i] = touched_written[i];
-      w->buffers[touched_idx[i]].inflight_refs++;
-      if (touched_written[i]) w->buffers[touched_idx[i]].inflight_write_refs++;
+    for (size_t i = 0; i < slot->n_touched; i++) {
+      size_t bidx = slot->touched_idx[i];
+      w->buffers[bidx].inflight_refs++;
+      if (slot->touched_written[i]) w->buffers[bidx].inflight_write_refs++;
     }
-    slot->n_used_psos = n_used_psos;
-    for (size_t i = 0; i < n_used_psos; i++) {
-      slot->used_pso_idx[i] = used_pso_idx[i];
-      w->pipelines[used_pso_idx[i]].inflight_refs++;
+    for (size_t i = 0; i < slot->n_used_psos; i++) {
+      w->pipelines[slot->used_pso_idx[i]].inflight_refs++;
     }
-    slot->n_used_texs = n_used_texs;
-    for (size_t i = 0; i < n_used_texs; i++) {
-      slot->used_tex_idx[i] = used_tex_idx[i];
-      w->textures[used_tex_idx[i]].inflight_refs++;
+    for (size_t i = 0; i < slot->n_used_texs; i++) {
+      w->textures[slot->used_tex_idx[i]].inflight_refs++;
     }
-    slot->n_used_samps = n_used_samps;
-    for (size_t i = 0; i < n_used_samps; i++) {
-      slot->used_samp_idx[i] = used_samp_idx[i];
-      w->samplers[used_samp_idx[i]].inflight_refs++;
+    for (size_t i = 0; i < slot->n_used_samps; i++) {
+      w->samplers[slot->used_samp_idx[i]].inflight_refs++;
     }
-    slot->n_used_rpsos = n_used_rpsos;
-    for (size_t i = 0; i < n_used_rpsos; i++) {
-      slot->used_rpso_idx[i] = used_rpso_idx[i];
-      w->render_pipelines[used_rpso_idx[i]].inflight_refs++;
+    for (size_t i = 0; i < slot->n_used_rpsos; i++) {
+      w->render_pipelines[slot->used_rpso_idx[i]].inflight_refs++;
     }
-    slot->n_deferred_pipes = n_deferred_pipes;
-    for (size_t i = 0; i < n_deferred_pipes; i++) {
-      slot->deferred_pipes[i] = deferred_pipes[i];
-    }
-    slot->n_deferred_views = n_deferred_views;
-    for (size_t i = 0; i < n_deferred_views; i++) {
-      slot->deferred_views[i] = deferred_views[i];
-    }
-    w->slot_tail = (w->slot_tail + 1u) % KMTL_MAX_INFLIGHT_CMDS;
-    w->slots_in_flight++;
+    inflight_push(w, slot);
   }
 
   if (req->arg0 & KMTL_COMMIT_WAIT_COMPLETED) {
@@ -7269,7 +7836,7 @@ static bool submit_oneshot_sync_cmd(worker_t *w, VkCommandBuffer cb, VkFence fen
       .pCommandBuffers = &cb,
   };
   if (vkQueueSubmit(w->queue, 1, &si, fence) != VK_SUCCESS) return false;
-  return vkWaitForFences(w->device, 1, &fence, VK_TRUE, 30000000000ULL) == VK_SUCCESS;
+  return vkWaitForFences(w->device, 1, &fence, VK_TRUE, worker_fence_timeout_ns(w)) == VK_SUCCESS;
 }
 
 static bool handle_create_texture(worker_t *w,
@@ -7284,14 +7851,16 @@ static bool handle_create_texture(worker_t *w,
     send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
     return false;
   }
-  if (count_client_textures(w, req->client_id) >= KMTL_MAX_TEXTURES_PER_CLIENT && w->slots_in_flight > 0) {
-    if (!drain_all_inflight(w)) {
-      send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
-      return false;
+  if (w->max_textures_per_client > 0) {
+    if (count_client_textures(w, req->client_id) >= w->max_textures_per_client && w->slots_in_flight > 0) {
+      if (!drain_all_inflight(w)) {
+        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        return false;
+      }
     }
-  }
-  if (count_client_textures(w, req->client_id) >= KMTL_MAX_TEXTURES_PER_CLIENT) {
-    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture limit reached", out_cap);
+    if (count_client_textures(w, req->client_id) >= w->max_textures_per_client) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture limit reached", out_cap);
+    }
   }
   if (in_len != sizeof(struct kmtl_texture_desc)) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid texture descriptor size", out_cap);
@@ -7680,9 +8249,9 @@ static bool handle_texture_transfer(worker_t *w,
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid texture transfer size", out_cap);
   }
 
-  VkBuffer xfer_buf = w->staging_buf;
+  VkBuffer xfer_buf = w->xfer_staging_buf;
   VkDeviceMemory xfer_mem = VK_NULL_HANDLE;
-  uint8_t *xfer_ptr = w->staging_ptr;
+  uint8_t *xfer_ptr = w->xfer_staging_ptr;
   bool owned_tmp = false;
   if (packed_bytes > w->slot_staging_bytes) {
     void *mapped = NULL;
@@ -7714,8 +8283,8 @@ static bool handle_texture_transfer(worker_t *w,
   uint32_t abs_mip = t->base_level + rr.mipmap_level;
   uint32_t abs_slice = (t->mtl_texture_type == 7u) ? 0u : (t->base_slice + rr.slice);
 
-  VkCommandBuffer cb = w->slots[0].cmd_buf;
-  VkFence fence = w->slots[0].fence;
+  VkCommandBuffer cb = w->aux_cmd_buf;
+  VkFence fence = w->aux_fence;
   vkResetCommandBuffer(cb, 0);
   VkCommandBufferBeginInfo cbbi = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -7807,7 +8376,7 @@ static bool handle_create_sampler(worker_t *w,
     send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
     return false;
   }
-  if (count_client_samplers(w, req->client_id) >= KMTL_MAX_SAMPLERS_PER_CLIENT) {
+  if (w->max_samplers_per_client > 0 && count_client_samplers(w, req->client_id) >= w->max_samplers_per_client) {
     return send_err(w->sock_fd, KMTL_ERR_NOMEM, "sampler limit reached", out_cap);
   }
   if (in_len != sizeof(struct kmtl_sampler_desc)) {
@@ -7946,7 +8515,7 @@ static bool handle_create_depth_stencil(worker_t *w,
                                         uint32_t in_len,
                                         uint32_t out_cap) {
   if (!has_client(w, req->client_id)) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
-  if (count_client_depth_stencils(w, req->client_id) >= KMTL_MAX_DEPTH_STENCILS_PER_CLIENT) {
+  if (w->max_ds_per_client > 0 && count_client_depth_stencils(w, req->client_id) >= w->max_ds_per_client) {
     return send_err(w->sock_fd, KMTL_ERR_NOMEM, "depth-stencil state limit reached", out_cap);
   }
   if (in_len != sizeof(struct kmtl_depth_stencil_desc)) {
@@ -8058,14 +8627,16 @@ static bool handle_create_render_pipeline(worker_t *w,
     send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
     return false;
   }
-  if (count_client_render_pipelines(w, req->client_id) >= KMTL_MAX_RENDER_PSOS_PER_CLIENT && w->slots_in_flight > 0) {
-    if (!drain_all_inflight(w)) {
-      send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
-      return false;
+  if (w->max_rpsos_per_client > 0) {
+    if (count_client_render_pipelines(w, req->client_id) >= w->max_rpsos_per_client && w->slots_in_flight > 0) {
+      if (!drain_all_inflight(w)) {
+        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        return false;
+      }
     }
-  }
-  if (count_client_render_pipelines(w, req->client_id) >= KMTL_MAX_RENDER_PSOS_PER_CLIENT) {
-    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "render pipeline limit reached", out_cap);
+    if (count_client_render_pipelines(w, req->client_id) >= w->max_rpsos_per_client) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "render pipeline limit reached", out_cap);
+    }
   }
   if (in_len < sizeof(struct kmtl_render_pipeline_desc) || in_len > 65536u) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid render pipeline descriptor size", out_cap);
@@ -8288,13 +8859,10 @@ static bool handle_create_render_pipeline(worker_t *w,
     vkDestroyShaderModule(w->device, tmp.vtx_shader, NULL);
     return send_err(w->sock_fd, KMTL_ERR_COMPILE, "vkCreateGraphicsPipelines failed", out_cap);
   }
-  tmp.variants[0] = (vk_rpso_variant_t){
-      .topo_class = tmp.default_topo_class,
-      .fill_mode = 0u,
-      .depth_clamp = 0u,
-      .pipeline = init_pipe,
-  };
-  tmp.num_variants = 1u;
+  if (!rpso_push_variant(&tmp, tmp.default_topo_class, 0u, 0u, init_pipe)) {
+    vkDestroyPipeline(w->device, init_pipe, NULL);
+    goto rpso_oom;
+  }
 
   size_t idx = w->render_pipelines_cap;
   for (size_t i = 0; i < w->render_pipelines_cap; i++) {
@@ -8304,7 +8872,6 @@ static bool handle_create_render_pipeline(worker_t *w,
     size_t ncap = w->render_pipelines_cap ? w->render_pipelines_cap * 2 : 32;
     vk_render_pipeline_t *nrp = realloc(w->render_pipelines, ncap * sizeof(*nrp));
     if (!nrp) {
-      vkDestroyPipeline(w->device, init_pipe, NULL);
       goto rpso_oom;
     }
     memset(nrp + w->render_pipelines_cap, 0, (ncap - w->render_pipelines_cap) * sizeof(*nrp));
@@ -8331,6 +8898,10 @@ static bool handle_create_render_pipeline(worker_t *w,
   return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
 
 rpso_oom:
+  for (size_t vi = 0; vi < tmp.num_variants; vi++) {
+    if (tmp.variants[vi].pipeline) vkDestroyPipeline(w->device, tmp.variants[vi].pipeline, NULL);
+  }
+  free(tmp.variants);
   free(tmp.vtx_consts);
   free(tmp.frag_consts);
   vkDestroyPipelineLayout(w->device, tmp.pipe_layout, NULL);
@@ -8356,7 +8927,8 @@ static bool handle_rpc(worker_t *w,
                        const struct kmtl_req_hdr *req,
                        const uint8_t *in_payload,
                        uint32_t in_len,
-                       uint32_t out_cap) {
+                       uint32_t out_cap,
+                       int *passed_fd) {
   if (frame_kind == KMTL_FRAME_VMM_RESET) {
     if (!reset_all(w)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "GPU reset failed", out_cap);
@@ -8370,6 +8942,12 @@ static bool handle_rpc(worker_t *w,
   }
   if (frame_kind == KMTL_FRAME_RESTORE) {
     return handle_vmm_restore(w, req, in_payload, in_len, out_cap);
+  }
+  if (frame_kind == KMTL_FRAME_CHECKPOINT_FD) {
+    return handle_vmm_checkpoint_fd(w, req, out_cap, passed_fd);
+  }
+  if (frame_kind == KMTL_FRAME_RESTORE_FD) {
+    return handle_vmm_restore_fd(w, req, out_cap, passed_fd);
   }
   if (frame_kind != KMTL_FRAME_GUEST_RPC && frame_kind != KMTL_FRAME_GUEST_RPC_PREFLUSHED) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "unknown frame kind", out_cap);
@@ -8479,15 +9057,14 @@ static bool handle_rpc(worker_t *w,
         return false;
       }
     }
-    for (size_t i = 0; i < KMTL_MAX_CLIENTS; i++) {
-      if (!w->clients[i].active) {
-        w->clients[i].active = true;
-        w->clients[i].client_id = req->client_id;
-        struct kmtl_resp_hdr resp = {0};
-        return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
-      }
+    bool quota_hit = false;
+    vk_client_t *slot = alloc_client_slot(w, req->client_id, &quota_hit);
+    if (!slot) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM,
+                      quota_hit ? "client limit reached" : "host OOM allocating client slot", out_cap);
     }
-    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "client limit reached", out_cap);
+    struct kmtl_resp_hdr resp = {0};
+    return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
   }
 
   case KMTL_OP_CLIENT_CLOSE: {
@@ -8505,14 +9082,16 @@ static bool handle_rpc(worker_t *w,
       send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
       return false;
     }
-    if (count_client_buffers(w, req->client_id) >= KMTL_MAX_BUFFERS_PER_CLIENT && w->slots_in_flight > 0) {
-      if (!drain_all_inflight(w)) {
-        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
-        return false;
+    if (w->max_buffers_per_client > 0) {
+      if (count_client_buffers(w, req->client_id) >= w->max_buffers_per_client && w->slots_in_flight > 0) {
+        if (!drain_all_inflight(w)) {
+          send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+          return false;
+        }
       }
-    }
-    if (count_client_buffers(w, req->client_id) >= KMTL_MAX_BUFFERS_PER_CLIENT) {
-      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "buffer handle limit reached", out_cap);
+      if (count_client_buffers(w, req->client_id) >= w->max_buffers_per_client) {
+        return send_err(w->sock_fd, KMTL_ERR_NOMEM, "buffer handle limit reached", out_cap);
+      }
     }
     if (w->next_handle > 0xFFFFFFFFULL) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "buffer handle space exhausted", out_cap);
@@ -8687,7 +9266,7 @@ static bool handle_rpc(worker_t *w,
 
   case KMTL_OP_CREATE_LIBRARY_SOURCE: {
     if (!has_client(w, req->client_id)) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
-    if (count_client_libraries(w, req->client_id) >= KMTL_MAX_LIBS_PER_CLIENT) {
+    if (w->max_libs_per_client > 0 && count_client_libraries(w, req->client_id) >= w->max_libs_per_client) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "library limit reached", out_cap);
     }
     if (in_len < sizeof(struct kmtl_compile_opts)) {
@@ -8812,7 +9391,7 @@ static bool handle_rpc(worker_t *w,
       return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "Vulkan backend missing libair2 support", out_cap);
     }
     if (!has_client(w, req->client_id)) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
-    if (count_client_libraries(w, req->client_id) >= KMTL_MAX_LIBS_PER_CLIENT) {
+    if (w->max_libs_per_client > 0 && count_client_libraries(w, req->client_id) >= w->max_libs_per_client) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "library limit reached", out_cap);
     }
     if (!in_payload || in_len == 0 || in_len > KIDO_METALLIB_MAX_BYTES) {
@@ -8886,7 +9465,7 @@ static bool handle_rpc(worker_t *w,
     if (!has_client(w, req->client_id) || !lib) {
       return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown library handle", out_cap);
     }
-    if (count_client_functions(w, req->client_id) >= KMTL_MAX_FNS_PER_CLIENT) {
+    if (w->max_fns_per_client > 0 && count_client_functions(w, req->client_id) >= w->max_fns_per_client) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "function limit reached", out_cap);
     }
     if (in_len < sizeof(struct kmtl_function_req)) {
@@ -8992,7 +9571,8 @@ static bool handle_rpc(worker_t *w,
         return send_err(w->sock_fd, code, err, out_cap);
       }
       fn_type = tr.mtl_fn_type ? tr.mtl_fn_type : KMTL_FN_TYPE_KERNEL;
-      if (!compile_glsl_to_spirv(w->glslang_path, tr.glsl, tr.bytes, fn_type, &spirv, &spirv_bytes, err, sizeof(err))) {
+      if (!compile_glsl_to_spirv(w->glslang_path, tr.glsl, tr.bytes, fn_type, w->compile_timeout_ms,
+                                 &spirv, &spirv_bytes, err, sizeof(err))) {
         fprintf(stderr, "kido-vk-worker: GLSL compile error for %s: %.512s\n", fn_name, err);
         if (getenv("KIDO_VK_DEBUG_SHADER") != NULL) {
           fprintf(stderr, "--- GLSL ---\n%.4096s\n", tr.glsl);
@@ -9092,14 +9672,16 @@ static bool handle_rpc(worker_t *w,
       send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
       return false;
     }
-    if (count_client_pipelines(w, req->client_id) >= KMTL_MAX_PSOS_PER_CLIENT && w->slots_in_flight > 0) {
-      if (!drain_all_inflight(w)) {
-        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
-        return false;
+    if (w->max_psos_per_client > 0) {
+      if (count_client_pipelines(w, req->client_id) >= w->max_psos_per_client && w->slots_in_flight > 0) {
+        if (!drain_all_inflight(w)) {
+          send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+          return false;
+        }
       }
-    }
-    if (count_client_pipelines(w, req->client_id) >= KMTL_MAX_PSOS_PER_CLIENT) {
-      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "pipeline limit reached", out_cap);
+      if (count_client_pipelines(w, req->client_id) >= w->max_psos_per_client) {
+        return send_err(w->sock_fd, KMTL_ERR_NOMEM, "pipeline limit reached", out_cap);
+      }
     }
     uint32_t dev_max_tg = w->props.limits.maxComputeWorkGroupInvocations;
     if (req->arg0 > dev_max_tg) {
@@ -9202,6 +9784,7 @@ static bool handle_rpc(worker_t *w,
 
     uint64_t handle = w->next_handle++;
     vk_pipeline_t *p = &w->pipelines[idx];
+    memset(p, 0, sizeof(*p));
     p->active = true;
     p->pending_destroy = false;
     p->inflight_refs = 0;
@@ -9218,7 +9801,6 @@ static bool handle_rpc(worker_t *w,
     p->is_binary = fn->is_binary;
     p->consts = consts_copy;
     p->num_consts = fn->num_consts;
-    p->num_specs = 0;
     p->fn_spec = fn_spec_retain(fn->spec);
 
     uint32_t eff_sg = (fn->is_binary && w->subgroup_size == 16u) ? 32u : w->subgroup_size;
@@ -9241,7 +9823,7 @@ static bool handle_rpc(worker_t *w,
   case KMTL_OP_CREATE_QUEUE: {
     vk_client_t *c = find_client(w, req->client_id);
     if (!c) return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
-    if (count_client_queues(w, req->client_id) >= KMTL_MAX_QUEUES_PER_CLIENT) {
+    if (w->max_queues_per_client > 0 && count_client_queues(w, req->client_id) >= w->max_queues_per_client) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "queue limit reached", out_cap);
     }
     size_t idx = w->queues_cap;
@@ -9480,16 +10062,128 @@ static bool selftest_gpu_heuristics(void) {
   return true;
 }
 
+static bool selftest_uncapped_structures(void) {
+  if (KMTL_MAX_SHM_BYTES != (16ULL << 40)) return false;
+
+  /* 1. Dynamic client table > 256 clients + configurable quota enforcement. */
+  worker_t tw;
+  memset(&tw, 0, sizeof(tw));
+  for (uint32_t i = 1; i <= 320u; i++) {
+    bool qhit = false;
+    if (!alloc_client_slot(&tw, i, &qhit) || qhit) {
+      free(tw.clients);
+      return false;
+    }
+  }
+  if (tw.active_clients != 320u || tw.clients_cap < 320u) {
+    free(tw.clients);
+    return false;
+  }
+  for (uint32_t i = 1; i <= 320u; i++) {
+    if (!find_client(&tw, i)) {
+      free(tw.clients);
+      return false;
+    }
+  }
+  tw.max_clients = 320u;
+  bool qhit = false;
+  if (alloc_client_slot(&tw, 321u, &qhit) != NULL || !qhit) {
+    free(tw.clients);
+    return false;
+  }
+  free(tw.clients);
+  tw.clients = NULL;
+
+  /* 2. Dynamic touched_bufs (>256), used_* (>256), deferred_pipes (>256), deferred_views (>128). */
+  vk_cmd_slot_t ts;
+  memset(&ts, 0, sizeof(ts));
+  for (size_t i = 0; i < 512u; i++) {
+    size_t pos = 0;
+    if (!slot_push_touched_buf(&ts, i, (i & 1u) != 0, &pos) || pos != i) return false;
+    if (!slot_push_size(&ts.used_pso_idx, &ts.n_used_psos, &ts.cap_used_psos, i)) return false;
+    if (!slot_push_size(&ts.used_tex_idx, &ts.n_used_texs, &ts.cap_used_texs, i)) return false;
+    if (!slot_push_size(&ts.used_samp_idx, &ts.n_used_samps, &ts.cap_used_samps, i)) return false;
+    if (!slot_push_size(&ts.used_rpso_idx, &ts.n_used_rpsos, &ts.cap_used_rpsos, i)) return false;
+  }
+  for (size_t i = 0; i < 300u; i++) {
+    if (!slot_push_deferred_pipe(&ts, VK_NULL_HANDLE)) return false;
+    if (!slot_push_deferred_view(&ts, VK_NULL_HANDLE)) return false;
+  }
+  if (ts.n_touched != 512u || ts.n_used_psos != 512u || ts.n_deferred_pipes != 300u ||
+      ts.n_deferred_views != 300u) {
+    return false;
+  }
+  free(ts.touched_idx);
+  free(ts.touched_written);
+  free(ts.used_pso_idx);
+  free(ts.used_tex_idx);
+  free(ts.used_samp_idx);
+  free(ts.used_rpso_idx);
+  free(ts.deferred_pipes);
+  free(ts.deferred_views);
+
+  /* 3. Dynamic PSO specs (>16) and RPSO variants (>16). */
+  vk_pipeline_t tp;
+  memset(&tp, 0, sizeof(tp));
+  for (uint32_t i = 1; i <= 40u; i++) {
+    if (!pso_push_spec(&tp, i, 1u, 1u, VK_NULL_HANDLE)) { free(tp.specs); return false; }
+  }
+  bool pso_ok = (tp.num_specs == 40u && tp.specs[39].tx == 40u);
+  free(tp.specs);
+  if (!pso_ok) return false;
+
+  vk_render_pipeline_t trp;
+  memset(&trp, 0, sizeof(trp));
+  for (uint32_t i = 0; i < 32u; i++) {
+    if (!rpso_push_variant(&trp, i, i & 1u, (i >> 1) & 1u, VK_NULL_HANDLE)) {
+      free(trp.variants);
+      return false;
+    }
+  }
+  bool rpso_ok = (trp.num_variants == 32u && trp.variants[31].topo_class == 31u);
+  free(trp.variants);
+  if (!rpso_ok) return false;
+
+  /* 4. Dynamic inflight ring wrap-around & growth > 4. */
+  memset(&tw, 0, sizeof(tw));
+  vk_cmd_slot_t dummy[32];
+  memset(dummy, 0, sizeof(dummy));
+  if (!inflight_reserve(&tw, 4u)) return false;
+  for (size_t i = 0; i < 4u; i++) inflight_push(&tw, &dummy[i]);
+  if (inflight_pop(&tw) != &dummy[0] || inflight_pop(&tw) != &dummy[1]) {
+    free(tw.inflight);
+    return false;
+  }
+  for (size_t i = 4u; i < 20u; i++) {
+    if (!inflight_reserve(&tw, tw.slots_in_flight + 1u)) { free(tw.inflight); return false; }
+    inflight_push(&tw, &dummy[i]);
+  }
+  bool ring_ok = (tw.slots_in_flight == 18u);
+  for (size_t i = 2u; i < 20u && ring_ok; i++) {
+    if (inflight_pop(&tw) != &dummy[i]) ring_ok = false;
+  }
+  free(tw.inflight);
+  return ring_ok && tw.slots_in_flight == 0u;
+}
+
 static int run_selftest(void) {
   if (!selftest_gpu_heuristics()) {
     fprintf(stderr, "selftest: UMA coherency / small_gpu heuristics failed\n");
     return 1;
   }
   printf("selftest: UMA coherency + small_gpu heuristics PASS\n");
+  if (!selftest_uncapped_structures()) {
+    fprintf(stderr, "selftest: uncapped dynamic data structures failed\n");
+    return 1;
+  }
+  printf("selftest: uncapped dynamic vectors/clients/specs/ring PASS\n");
   worker_t w;
   memset(&w, 0, sizeof(w));
   w.sock_fd = -1;
   w.udmabuf_fd = -1;
+  w.drain_timeout_ms = KMTL_DEF_DRAIN_MS;
+  w.fence_timeout_ms = KMTL_DEF_FENCE_MS;
+  w.compile_timeout_ms = KMTL_DEF_COMPILE_MS;
   w.host_page_size = KMTL_DARWIN_PAGE_SIZE;
   w.shm_size = 16u * 1024u * 1024u;
   w.shm_fd = memfd_create("kido-vk-selftest", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -9508,12 +10202,65 @@ static int run_selftest(void) {
   const char *zc_str = (w.buf_tier == KMTL_BUF_TIER_DMABUF)     ? "YES (dmabuf)"
                        : (w.buf_tier == KMTL_BUF_TIER_HOST_PTR) ? "YES (host_ptr)"
                                                                 : "NO (staging)";
-  printf("selftest: GPU=%s zero_copy=%s dma_coherent=%s timestamps=%s inflight_slots=%u pad=%llu\n",
+  printf("selftest: GPU=%s zero_copy=%s dma_coherent=%s timestamps=%s init_slots=%zu small_gpu=%d chunk_disp=%u pad=%llu\n",
          w.props.deviceName, zc_str,
          w.dma_coherent ? "YES" : "NO",
          w.has_timestamps ? "YES" : "NO",
-         KMTL_MAX_INFLIGHT_CMDS,
+         w.all_slots_len,
+         w.small_gpu ? 1 : 0,
+         w.max_chunk_dispatches,
          (unsigned long long)w.buf_extra_pad);
+
+  /* Verify dynamic command slot growth (> 8 initial / > 4 old cap) and chained VkDescriptorPool (> 2048 sets). */
+  {
+    vk_cmd_slot_t *held[12] = {0};
+    for (size_t i = 0; i < 12u; i++) {
+      held[i] = cmd_slot_acquire(&w);
+      if (!held[i]) {
+        fprintf(stderr, "selftest: dynamic cmd_slot_acquire failed at %zu\n", i);
+        return 1;
+      }
+    }
+    if (w.all_slots_len < 12u) {
+      fprintf(stderr, "selftest: expected >=12 dynamic slots, got %zu\n", w.all_slots_len);
+      return 1;
+    }
+    VkDescriptorSetLayoutBinding bnd = {
+        .binding = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 1,
+        .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+    };
+    VkDescriptorSetLayoutCreateInfo dslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1,
+        .pBindings = &bnd,
+    };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorSetLayout(w.device, &dslci, NULL, &dsl) != VK_SUCCESS) {
+      fprintf(stderr, "selftest: vkCreateDescriptorSetLayout failed\n");
+      return 1;
+    }
+    for (uint32_t i = 0; i < VK_POOL_MAX_SETS + 128u; i++) {
+      VkDescriptorSet ds = VK_NULL_HANDLE;
+      if (!slot_alloc_desc_set(&w, held[0], dsl, &ds)) {
+        fprintf(stderr, "selftest: chained descriptor pool alloc failed at %u\n", i);
+        vkDestroyDescriptorSetLayout(w.device, dsl, NULL);
+        return 1;
+      }
+    }
+    if (held[0]->n_desc_pools < 2u) {
+      fprintf(stderr, "selftest: expected >=2 chained desc pools, got %zu\n", held[0]->n_desc_pools);
+      vkDestroyDescriptorSetLayout(w.device, dsl, NULL);
+      return 1;
+    }
+    slot_reset_desc_pools(&w, held[0]);
+    vkDestroyDescriptorSetLayout(w.device, dsl, NULL);
+    for (size_t i = 0; i < 12u; i++) cmd_slot_release_idle(&w, held[i]);
+    cmd_slot_trim_idle(&w, KMTL_INIT_CMD_SLOTS);
+    printf("selftest: dynamic >4 cmd slots (12) + chained VkDescriptorPool (%u sets) PASS\n",
+           VK_POOL_MAX_SETS + 128u);
+  }
 
   if (w.buf_tier == KMTL_BUF_TIER_DMABUF) {
     /* Verify exact page-multiple buffers (64 KiB and 1 MiB) stay 100% zero-copy udmabuf
@@ -9545,8 +10292,12 @@ static int run_selftest(void) {
   kido_air2_glsl_t tr;
   char err[512];
   if (!kido_air2_available()) {
-    fprintf(stderr, "selftest: libair2 is unavailable\n");
-    return 1;
+    printf("selftest: libair2 unavailable; skipping MSL -> SPIR-V test\n");
+    vk_destroy_device_objects(&w);
+    munmap(w.shm_base, w.shm_size);
+    close(w.shm_fd);
+    if (w.udmabuf_fd >= 0) close(w.udmabuf_fd);
+    return 0;
   }
   air2_target_caps_t caps;
   if (!build_worker_air2_caps(&w, &caps)) {
@@ -9567,7 +10318,8 @@ static int run_selftest(void) {
   uint32_t *spv = NULL;
   size_t spv_len = 0;
   resolve_executable_in_path("glslangValidator", w.glslang_path, sizeof(w.glslang_path));
-  if (!compile_glsl_to_spirv(w.glslang_path, tr.glsl, tr.bytes, KMTL_FN_TYPE_KERNEL, &spv, &spv_len, err, sizeof(err))) {
+  if (!compile_glsl_to_spirv(w.glslang_path, tr.glsl, tr.bytes, KMTL_FN_TYPE_KERNEL, w.compile_timeout_ms,
+                             &spv, &spv_len, err, sizeof(err))) {
     fprintf(stderr, "selftest spirv failed: %s\n", err);
     kido_air2_glsl_free(&tr);
     kido_air2_session_destroy(&sess);
@@ -9669,6 +10421,52 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
   return true;
 }
 
+static bool match_flag_val(int argc, char **argv, int *idx, const char *flag, const char **out_val) {
+  const char *arg = argv[*idx];
+  size_t flen = strlen(flag);
+  if (strcmp(arg, flag) == 0) {
+    if (*idx + 1 >= argc) return false;
+    *out_val = argv[++(*idx)];
+    return true;
+  }
+  if (strncmp(arg, flag, flen) == 0 && arg[flen] == '=') {
+    *out_val = arg + flen + 1;
+    return true;
+  }
+  return false;
+}
+
+static bool parse_u64_arg(const char *s, uint64_t *out) {
+  if (!s || s[0] == '\0' || s[0] == '-') return false;
+  errno = 0;
+  char *end = NULL;
+  unsigned long long v = strtoull(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0') return false;
+  *out = (uint64_t)v;
+  return true;
+}
+
+static bool parse_u32_arg(const char *s, uint32_t *out) {
+  uint64_t v = 0;
+  if (!parse_u64_arg(s, &v) || v > UINT32_MAX) return false;
+  *out = (uint32_t)v;
+  return true;
+}
+
+static void print_usage(void) {
+  fprintf(stderr,
+          "usage: kido-vk-worker --sock-fd FD --shm-fd FD --shm-bytes N [options] | --probe | --selftest\n"
+          "options (0 = unlimited OSS default unless noted):\n"
+          "  --max-inflight-cmds N        --max-clients N             --max-shm-bytes N\n"
+          "  --max-buffers-per-client N   --max-libs-per-client N     --max-fns-per-client N\n"
+          "  --max-psos-per-client N      --max-queues-per-client N   --max-textures-per-client N\n"
+          "  --max-samplers-per-client N  --max-ds-per-client N       --max-rpsos-per-client N\n"
+          "  --max-chunk-dispatches N     --max-chunk-workgroups N\n"
+          "  --gpu-drain-timeout MS (default 30000; 0=unlimited)\n"
+          "  --gpu-fence-timeout MS (default 0=unlimited)\n"
+          "  --gpu-compile-timeout MS (default 0=unlimited)\n");
+}
+
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   for (int i = 1; i < argc; i++) {
@@ -9681,19 +10479,74 @@ int main(int argc, char **argv) {
     }
   }
 
+  worker_t w;
+  memset(&w, 0, sizeof(w));
+  w.sock_fd = -1;
+  w.shm_fd = -1;
+  w.udmabuf_fd = -1;
+  w.air_sb_fd = -1;
+  w.air_sb_pid = -1;
+  w.drain_timeout_ms = KMTL_DEF_DRAIN_MS;
+  w.fence_timeout_ms = KMTL_DEF_FENCE_MS;
+  w.compile_timeout_ms = KMTL_DEF_COMPILE_MS;
+
   int sock_fd = -1;
   int shm_fd = -1;
   uint64_t shm_bytes = 0;
   for (int i = 1; i < argc; i++) {
+    const char *val = NULL;
     if (strcmp(argv[i], "--probe") == 0) return run_probe();
     if (strcmp(argv[i], "--selftest") == 0) return run_selftest();
-    if (strcmp(argv[i], "--sock-fd") == 0 && i + 1 < argc) sock_fd = atoi(argv[++i]);
-    else if (strcmp(argv[i], "--shm-fd") == 0 && i + 1 < argc) shm_fd = atoi(argv[++i]);
-    else if (strcmp(argv[i], "--shm-bytes") == 0 && i + 1 < argc) shm_bytes = strtoull(argv[++i], NULL, 10);
+    if (match_flag_val(argc, argv, &i, "--sock-fd", &val)) {
+      sock_fd = atoi(val);
+    } else if (match_flag_val(argc, argv, &i, "--shm-fd", &val)) {
+      shm_fd = atoi(val);
+    } else if (match_flag_val(argc, argv, &i, "--shm-bytes", &val)) {
+      if (!parse_u64_arg(val, &shm_bytes)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-inflight-cmds", &val)) {
+      if (!parse_u32_arg(val, &w.max_inflight_cmds)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-clients", &val)) {
+      if (!parse_u32_arg(val, &w.max_clients)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-buffers-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_buffers_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-libs-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_libs_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-fns-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_fns_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-psos-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_psos_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-queues-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_queues_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-textures-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_textures_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-samplers-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_samplers_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-ds-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_ds_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-rpsos-per-client", &val)) {
+      if (!parse_u32_arg(val, &w.max_rpsos_per_client)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-chunk-dispatches", &val)) {
+      if (!parse_u32_arg(val, &w.cfg_chunk_dispatches)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-chunk-workgroups", &val)) {
+      if (!parse_u64_arg(val, &w.cfg_chunk_workgroups)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-shm-bytes", &val)) {
+      if (!parse_u64_arg(val, &w.max_shm_bytes)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--gpu-drain-timeout", &val)) {
+      if (!parse_u64_arg(val, &w.drain_timeout_ms)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--gpu-fence-timeout", &val)) {
+      if (!parse_u64_arg(val, &w.fence_timeout_ms)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--gpu-compile-timeout", &val)) {
+      if (!parse_u64_arg(val, &w.compile_timeout_ms)) { print_usage(); return 2; }
+    } else {
+      print_usage();
+      return 2;
+    }
   }
+  uint64_t eff_max_shm = KMTL_MAX_SHM_BYTES;
+  if (w.max_shm_bytes > 0 && w.max_shm_bytes < eff_max_shm) eff_max_shm = w.max_shm_bytes;
   if (sock_fd < 0 || shm_fd < 0 || shm_bytes < (64ULL << 20) ||
-      shm_bytes > KMTL_MAX_SHM_BYTES || (shm_bytes & (KMTL_DARWIN_PAGE_SIZE - 1)) != 0) {
-    fprintf(stderr, "usage: kido-vk-worker --sock-fd FD --shm-fd FD --shm-bytes N | --probe | --selftest\n");
+      shm_bytes > eff_max_shm || (shm_bytes & (KMTL_DARWIN_PAGE_SIZE - 1)) != 0) {
+    print_usage();
     return 2;
   }
 
@@ -9709,13 +10562,8 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  worker_t w;
-  memset(&w, 0, sizeof(w));
   w.sock_fd = sock_fd;
   w.shm_fd = shm_fd;
-  w.udmabuf_fd = -1;
-  w.air_sb_fd = -1;
-  w.air_sb_pid = -1;
   (void)kido_air2_session_init(&w.air_sess);
   w.shm_size = shm_bytes;
   w.host_page_size = (uint32_t)getpagesize();
@@ -9740,15 +10588,21 @@ int main(int argc, char **argv) {
   for (;;) {
     if (w.slots_in_flight > 0 && !wait_for_rpc_or_retire(&w)) break;
     uint8_t frame_hdr[1 + sizeof(struct kmtl_req_hdr) + 8];
-    if (!read_full(sock_fd, frame_hdr, sizeof(frame_hdr))) break;
+    int passed_fd = -1;
+    if (!recv_frame_header(sock_fd, frame_hdr, sizeof(frame_hdr), &passed_fd)) break;
     uint8_t frame_kind = frame_hdr[0];
+    if (frame_kind != KMTL_FRAME_CHECKPOINT_FD && frame_kind != KMTL_FRAME_RESTORE_FD && passed_fd >= 0) {
+      close(passed_fd);
+      passed_fd = -1;
+    }
     struct kmtl_req_hdr req;
     uint32_t in_len = 0, out_cap = 0;
     memcpy(&req, frame_hdr + 1, sizeof(req));
     memcpy(&in_len, frame_hdr + 1 + sizeof(req), 4);
     memcpy(&out_cap, frame_hdr + 1 + sizeof(req) + 4, 4);
-    uint32_t max_in = (frame_kind == KMTL_FRAME_RESTORE) ? KMST_MAX_WORKER_BLOB : KMTL_MAX_IN_PAYLOAD;
+    uint32_t max_in = (frame_kind == KMTL_FRAME_RESTORE) ? UINT32_MAX : KMTL_MAX_IN_PAYLOAD;
     if (in_len > max_in) {
+      if (passed_fd >= 0) close(passed_fd);
       fprintf(stderr, "kido-vk-worker: oversized in_len %u\n", in_len);
       break;
     }
@@ -9757,11 +10611,13 @@ int main(int argc, char **argv) {
       in_buf = malloc(in_len);
       if (!in_buf || !read_full(sock_fd, in_buf, in_len)) {
         free(in_buf);
+        if (passed_fd >= 0) close(passed_fd);
         break;
       }
     }
-    bool ok = handle_rpc(&w, frame_kind, &req, in_buf, in_len, out_cap);
+    bool ok = handle_rpc(&w, frame_kind, &req, in_buf, in_len, out_cap, &passed_fd);
     free(in_buf);
+    if (passed_fd >= 0) close(passed_fd);
     if (!ok) break;
   }
 
@@ -9774,6 +10630,7 @@ int main(int argc, char **argv) {
   if (clean_reset) {
     vk_destroy_device_objects(&w);
   }
+  free(w.clients);
   free(w.buffers);
   free(w.libraries);
   free(w.functions);
