@@ -116,6 +116,84 @@ func (r *Runtime) waitAgentTimeout(ctx context.Context, id string, port int, exi
 	return writeFileAtomic(r.file(id, "agent.pub"), cred.agent)
 }
 
+const (
+	vmmRestoreAttempts = 3
+	vmmRetryBaseDelay  = 10 * time.Millisecond
+	readyDrainGrace    = 250 * time.Millisecond
+)
+
+// vmmReadyErr marks a failure reported before the VMM signaled READY, so restore
+// paths can safely retry transient port-bind/handshake races without risking
+// duplicate guest execution.
+type vmmReadyErr struct {
+	err error
+}
+
+func (e *vmmReadyErr) Error() string { return e.err.Error() }
+func (e *vmmReadyErr) Unwrap() error { return e.err }
+
+func containsExactHostPort(msg, ip string, port int) bool {
+	needle := fmt.Sprintf("%s:%d", ip, port)
+	off := 0
+	for {
+		idx := strings.Index(msg[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		end := off + idx + len(needle)
+		if end == len(msg) || msg[end] < '0' || msg[end] > '9' {
+			return true
+		}
+		off = end
+	}
+}
+
+func isRetryableAgentBindErr(err error, agentPort int) bool {
+	if err == nil || agentPort <= 0 {
+		return false
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, "address already in use") &&
+		!strings.Contains(lower, "address in use") &&
+		!strings.Contains(lower, "eaddrinuse") {
+		return false
+	}
+	return containsExactHostPort(msg, "127.0.0.1", agentPort)
+}
+
+func isRetryablePreReadyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "slot closed control socket before replying") ||
+		strings.Contains(lower, "read slot claim ack: eof") ||
+		strings.Contains(lower, "vmm closed readiness pipe before signaling ready") ||
+		strings.Contains(lower, "send claim to slot: broken pipe") ||
+		strings.Contains(lower, "send claim to slot: connection reset by peer")
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // waitReadyPipe blocks until kido-vmm writes "READY\n" (or "ERR ...\n") to its --ready-fd pipe,
 // avoiding polling sleep backoff on the hot fork path.
 func waitReadyPipe(ctx context.Context, r *os.File, exited <-chan struct{}, timeout time.Duration) error {
@@ -133,6 +211,10 @@ func waitReadyPipe(ctx context.Context, r *os.File, exited <-chan struct{}, time
 			return
 		}
 		if err != nil {
+			if line == "" && errors.Is(err, io.EOF) {
+				ch <- fmt.Errorf("VMM closed readiness pipe before signaling READY: %w", io.EOF)
+				return
+			}
 			ch <- err
 			return
 		}
@@ -142,10 +224,25 @@ func waitReadyPipe(ctx context.Context, r *os.File, exited <-chan struct{}, time
 	defer timer.Stop()
 	select {
 	case err := <-ch:
-		return err
+		if err == nil {
+			return nil
+		}
+		return &vmmReadyErr{err: err}
 	case <-exited:
-		r.Close()
-		return errors.New("the VM exited before signaling readiness")
+		// Give the pipe reader a brief grace window to drain any buffered ERR line
+		// written right before process exit so we do not lose diagnostics to a select race.
+		drain := time.NewTimer(readyDrainGrace)
+		defer drain.Stop()
+		select {
+		case err := <-ch:
+			if err == nil {
+				return nil
+			}
+			return &vmmReadyErr{err: err}
+		case <-drain.C:
+			r.Close()
+			return &vmmReadyErr{err: errors.New("the VM exited before signaling readiness")}
+		}
 	case <-ctx.Done():
 		r.Close()
 		return ctx.Err()
@@ -223,6 +320,15 @@ func (r *Runtime) waitAgentForkUnique(
 				return err
 			}
 		case <-exited:
+			drain := time.NewTimer(readyDrainGrace)
+			defer drain.Stop()
+			select {
+			case err := <-readyCh:
+				if err != nil {
+					return err
+				}
+			case <-drain.C:
+			}
 			return errors.New("the VM exited during restore")
 		case <-ctx.Done():
 			return ctx.Err()
@@ -341,6 +447,15 @@ func (r *Runtime) waitAgentPinnedWithReady(ctx context.Context, id string, port 
 				return err
 			}
 		case <-exited:
+			drain := time.NewTimer(readyDrainGrace)
+			defer drain.Stop()
+			select {
+			case err := <-readyCh:
+				if err != nil {
+					return err
+				}
+			case <-drain.C:
+			}
 			return errors.New("the VM exited during restore")
 		case <-ctx.Done():
 			return ctx.Err()

@@ -1899,14 +1899,7 @@ impl X86KvmVm {
     }
 }
 
-fn report_startup_err(ready_fd: &mut Option<OwnedFd>, state_file: Option<&Path>, msg: String) -> String {
-    let sanitized = msg.replace(['\r', '\n'], " ");
-    if let Some(fd) = ready_fd.take() {
-        signal_ready_fd(Some(fd), &format!("ERR {sanitized}\n"));
-    }
-    write_state(state_file, "error");
-    msg
-}
+use crate::report_startup_err;
 
 fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     raise_nofile_limit();

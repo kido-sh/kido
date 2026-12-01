@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -384,22 +385,93 @@ func resolvePorts(in []engine.PortMapping) ([]engine.PortMapping, error) {
 	return out, nil
 }
 
+const (
+	portLeaseTTL   = 5 * time.Second
+	portAllocTries = 16
+	portLeaseMax   = 4096
+)
+
+type portLeaseKey struct {
+	proto string
+	port  int
+}
+
+var (
+	portLeaseMu sync.Mutex
+	portLeases  = make(map[portLeaseKey]time.Time)
+)
+
+func reservePortLease(proto string, port int, now time.Time) bool {
+	portLeaseMu.Lock()
+	defer portLeaseMu.Unlock()
+	if len(portLeases) >= 64 {
+		for k, exp := range portLeases {
+			if !now.Before(exp) {
+				delete(portLeases, k)
+			}
+		}
+	}
+	key := portLeaseKey{proto: proto, port: port}
+	if exp, ok := portLeases[key]; ok && now.Before(exp) {
+		return false
+	}
+	if len(portLeases) >= portLeaseMax {
+		for k, exp := range portLeases {
+			if !now.Before(exp) {
+				delete(portLeases, k)
+			}
+		}
+		if len(portLeases) >= portLeaseMax {
+			clear(portLeases)
+		}
+	}
+	portLeases[key] = now.Add(portLeaseTTL)
+	return true
+}
+
+func forcePortLease(proto string, port int, now time.Time) {
+	portLeaseMu.Lock()
+	portLeases[portLeaseKey{proto: proto, port: port}] = now.Add(portLeaseTTL)
+	portLeaseMu.Unlock()
+}
+
 func freePort(ip, protocol string) (int, error) {
 	addr := net.JoinHostPort(ip, "0")
+	proto := "tcp"
 	if protocol == "udp" {
-		c, err := net.ListenPacket("udp", addr)
-		if err != nil {
-			return 0, err
+		proto = "udp"
+	}
+	held := make([]io.Closer, 0, portAllocTries)
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
 		}
-		defer c.Close()
-		return c.LocalAddr().(*net.UDPAddr).Port, nil
+	}()
+	lastPort := 0
+	for range portAllocTries {
+		var port int
+		if proto == "udp" {
+			c, err := net.ListenPacket("udp", addr)
+			if err != nil {
+				return 0, err
+			}
+			held = append(held, c)
+			port = c.LocalAddr().(*net.UDPAddr).Port
+		} else {
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				return 0, err
+			}
+			held = append(held, l)
+			port = l.Addr().(*net.TCPAddr).Port
+		}
+		lastPort = port
+		if reservePortLease(proto, port, time.Now()) {
+			return port, nil
+		}
 	}
-	l, err := net.Listen("tcp", addr)
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	forcePortLease(proto, lastPort, time.Now())
+	return lastPort, nil
 }
 
 func (r *Runtime) Start(ctx context.Context, ref string) error {

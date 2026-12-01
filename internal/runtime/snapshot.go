@@ -1002,6 +1002,8 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 
 	results := make([]*engine.Container, count)
 	errs := make([]error, count)
+	var triggerOnce sync.Once
+	var triggerErr error
 
 	var wg sync.WaitGroup
 	for range workers {
@@ -1020,6 +1022,11 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 				c, ferr := r.forkFromSnapshot(workerCtx, snap, snapDir, ephemDir != "", perOpts)
 				if ferr != nil {
 					errs[idx] = ferr
+					if ctx.Err() == nil && !errors.Is(ferr, context.Canceled) {
+						triggerOnce.Do(func() {
+							triggerErr = fmt.Errorf("fork %d/%d: %w", idx+1, count, ferr)
+						})
+					}
 					cancel()
 					continue
 				}
@@ -1029,10 +1036,13 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	}
 	wg.Wait()
 
-	var firstErr error
-	for i, ferr := range errs {
-		if ferr != nil && firstErr == nil {
-			firstErr = fmt.Errorf("fork %d/%d: %w", i+1, count, ferr)
+	firstErr := triggerErr
+	if firstErr == nil {
+		for i, ferr := range errs {
+			if ferr != nil {
+				firstErr = fmt.Errorf("fork %d/%d: %w", i+1, count, ferr)
+				break
+			}
 		}
 	}
 	if firstErr != nil {

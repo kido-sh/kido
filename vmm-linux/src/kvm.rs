@@ -1311,10 +1311,16 @@ impl KvmVm {
         FR: Fn(),
     {
         install_kick_signal_handler();
-        let wake_fd = Arc::new(create_eventfd()?);
         let mut ready_fd = snap_ctx.ready_fd;
+        let wake_fd = match create_eventfd() {
+            Ok(fd) => Arc::new(fd),
+            Err(e) => return Err(crate::report_startup_err(&mut ready_fd, None, e)),
+        };
         let ctrl_listener = match snap_ctx.control_sock {
-            Some(ref p) => Some(bind_control_socket(p)?),
+            Some(ref p) => match bind_control_socket(p) {
+                Ok(l) => Some(l),
+                Err(e) => return Err(crate::report_startup_err(&mut ready_fd, None, e)),
+            },
             None => None,
         };
         struct SockCleanup(Option<PathBuf>);
@@ -1546,7 +1552,11 @@ impl KvmVm {
             match spawn_res {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    signal_ready_fd(ready_fd.take(), &format!("ERR spawn vcpu-{cpu_idx}: {e}\n"));
+                    let err_msg = crate::report_startup_err(
+                        &mut ready_fd,
+                        None,
+                        format!("spawn vcpu-{cpu_idx}: {e}"),
+                    );
                     *alive.0.lock().unwrap() -= 1;
                     shutdown.store(true, Ordering::Release);
                     let mut count = alive.0.lock().unwrap();
@@ -1562,7 +1572,7 @@ impl KvmVm {
                     for h in handles {
                         let _ = h.join();
                     }
-                    return Err(format!("spawn vcpu-{cpu_idx}: {e}"));
+                    return Err(err_msg);
                 }
             }
         }

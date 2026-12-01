@@ -231,16 +231,6 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		return fmt.Errorf("snapshot state.bin: %w", err)
 	}
 
-	agentPort, err := freePort("127.0.0.1", "tcp")
-	if err != nil {
-		return err
-	}
-	for _, f := range []string{"console.log", "vmm.log"} {
-		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
-			return err
-		}
-	}
-
 	cow := false
 	if info.DiskMode != DiskModeEphemeral {
 		if _, err := os.Lstat(filepath.Join(dir, "disk.cow")); err == nil {
@@ -251,164 +241,201 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	}
 
 	forkMAC := kvmMAC(info.ID)
-	forwards := make([]string, 0, 1+len(info.Ports))
-	forwards = append(forwards, fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
-	for _, p := range info.Ports {
-		forwards = append(forwards, fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, kvmGuestIP, p.GuestPort))
-	}
+	tryDaemon := !opts.NoDaemon
 
-	var (
-		pid      int
-		pidStart int64
-		readyCh  chan error
-		exited   chan struct{}
-		killFn   func()
-	)
-
-	// Mode B (Default): claim a pre-warmed one-shot empty HVF slot from kido-d.
-	claimedViaDaemon := false
-	if !opts.NoDaemon {
-		ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
-		diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
-		claimReq := SlotClaimRPC{
-			Op:            "claim",
-			SnapDir:       snapDir,
-			WorkDir:       dir,
-			CPUs:          info.CPUs,
-			DiskMode:      info.DiskMode,
-			DiskRAMBudget: ramBudget,
-			DiskQuota:     diskQuota,
-			MAC:           forkMAC,
-			Forwards:      forwards,
-			Restrict:      info.Network == NetworkNone,
-			ConsoleLog:    "console.log",
-			StateFile:     "vmm.state",
-			ControlSock:   "control.sock",
-			Hugepages:     info.Hugepages,
-			Isolation:     info.Isolation,
-			ExtraDisks:    info.ExtraDisks,
-		}
-		if info.DiskMode == DiskModeEphemeral {
-			claimReq.DiskBase = info.DiskBase
-			claimReq.DiskLayers = info.DiskLayers
-		} else if cow {
-			claimReq.DiskBase = "base.img"
-			claimReq.DiskPath = "disk.cow"
-			claimReq.DiskLayers = info.DiskLayers
-		} else {
-			claimReq.DiskPath = "disk.img"
-		}
-		if resp, derr := r.claimSlotViaDaemon(ctx, claimReq); derr == nil {
-			claimedViaDaemon = true
-			pid = resp.PID
-			pidStart = resp.PIDStart
-			if pidStart == 0 {
-				pidStart = procStart(pid)
+	for attempt := 0; attempt < vmmRestoreAttempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepCtx(ctx, vmmRetryBaseDelay*time.Duration(attempt)); err != nil {
+				return fmt.Errorf("fork interrupted: %w", err)
 			}
-			readyCh = make(chan error, 1)
-			readyCh <- nil
-			exited = make(chan struct{})
-			killFn = func() {
-				if processAlive(pid, pidStart) {
-					_ = syscall.Kill(pid, syscall.SIGKILL)
-				}
-				info.PID = 0
-			}
-		} else if ctx.Err() != nil || errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
-			return derr
 		}
-	}
 
-	// Mode A (--no-daemon or daemon fallback): direct kido-vmm-hvf --restore with --ready-fd (zero lsof!).
-	if !claimedViaDaemon {
-		vlog, err := os.OpenFile(filepath.Join(dir, "vmm.log"), os.O_WRONLY|os.O_APPEND, 0o600)
+		agentPort, err := freePort("127.0.0.1", "tcp")
 		if err != nil {
 			return err
 		}
-		defer vlog.Close()
-
-		readyR, readyW, err := os.Pipe()
-		if err != nil {
-			return fmt.Errorf("create readiness pipe: %w", err)
-		}
-
-		args := rustVMMRestoreArgs(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, nil, 3)
-		cmd := exec.Command(vmm, args...)
-		cmd.Dir = dir
-		cmd.Stdout = vlog
-		cmd.Stderr = vlog
-		cmd.ExtraFiles = []*os.File{readyW}
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := cmd.Start(); err != nil {
-			readyR.Close()
-			readyW.Close()
-			return fmt.Errorf("start %s: %w", vmm, err)
-		}
-		readyW.Close()
-
-		exited = make(chan struct{})
-		go func() {
-			cmd.Wait()
-			close(exited)
-		}()
-		readyCh = make(chan error, 1)
-		go func() {
-			readyCh <- waitReadyPipe(ctx, readyR, exited, forkReadyTimeout)
-		}()
-
-		pid = cmd.Process.Pid
-		pidStart = procStart(pid)
-		killFn = func() {
-			cmd.Process.Kill()
-			select {
-			case <-exited:
-			case <-time.After(5 * time.Second):
+		for _, f := range []string{"console.log", "vmm.log"} {
+			if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
+				return err
 			}
-			info.PID = 0
 		}
-	}
 
-	info.PID = pid
-	info.PIDStart = pidStart
-	info.AgentPort = agentPort
-	info.GuestIP = kvmGuestIP
-	info.GuestGW = kvmGatewayIP
-	info.GuestMask = "255.255.255.0"
-	info.GuestMAC = forkMAC
-	info.StartedAt = time.Now().UTC()
-	info.FinishedAt = time.Time{}
-	info.ExitCode = nil
-	info.Error = ""
-	info.Stopping = false
+		forwards := make([]string, 0, 1+len(info.Ports))
+		forwards = append(forwards, fmt.Sprintf("tcp:127.0.0.1:%d:%s:%d", agentPort, kvmGuestIP, proto.DefaultPort))
+		for _, p := range info.Ports {
+			forwards = append(forwards, fmt.Sprintf("%s:%s:%d:%s:%d", p.Protocol, p.HostIP, p.HostPort, kvmGuestIP, p.GuestPort))
+		}
 
-	if err := os.WriteFile(filepath.Join(dir, "agent.port"), []byte(strconv.Itoa(agentPort)), 0o600); err != nil {
+		var (
+			pid      int
+			pidStart int64
+			readyCh  chan error
+			exited   chan struct{}
+			killFn   func()
+		)
+
+		// Mode B (Default): claim a pre-warmed one-shot empty HVF slot from kido-d.
+		claimedViaDaemon := false
+		if tryDaemon {
+			ramBudget, _ := ParseByteSize(info.DiskRAMBudget, DefaultDiskRAMBudgetBytes)
+			diskQuota, _ := ParseByteSize(info.DiskQuota, DefaultDiskQuotaBytes)
+			claimReq := SlotClaimRPC{
+				Op:            "claim",
+				SnapDir:       snapDir,
+				WorkDir:       dir,
+				CPUs:          info.CPUs,
+				DiskMode:      info.DiskMode,
+				DiskRAMBudget: ramBudget,
+				DiskQuota:     diskQuota,
+				MAC:           forkMAC,
+				Forwards:      forwards,
+				Restrict:      info.Network == NetworkNone,
+				ConsoleLog:    "console.log",
+				StateFile:     "vmm.state",
+				ControlSock:   "control.sock",
+				Hugepages:     info.Hugepages,
+				Isolation:     info.Isolation,
+				ExtraDisks:    info.ExtraDisks,
+			}
+			if info.DiskMode == DiskModeEphemeral {
+				claimReq.DiskBase = info.DiskBase
+				claimReq.DiskLayers = info.DiskLayers
+			} else if cow {
+				claimReq.DiskBase = "base.img"
+				claimReq.DiskPath = "disk.cow"
+				claimReq.DiskLayers = info.DiskLayers
+			} else {
+				claimReq.DiskPath = "disk.img"
+			}
+			if resp, derr := r.claimSlotViaDaemon(ctx, claimReq); derr == nil {
+				claimedViaDaemon = true
+				pid = resp.PID
+				pidStart = resp.PIDStart
+				if pidStart == 0 {
+					pidStart = procStart(pid)
+				}
+				readyCh = make(chan error, 1)
+				readyCh <- nil
+				exited = make(chan struct{})
+				killFn = func() {
+					if processAlive(pid, pidStart) {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+					}
+					info.PID = 0
+				}
+			} else if ctx.Err() != nil || errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
+				return derr
+			} else if isRetryableAgentBindErr(derr, agentPort) || isRetryablePreReadyErr(derr) {
+				if attempt+1 < vmmRestoreAttempts {
+					continue
+				}
+				if freshPort, perr := freePort("127.0.0.1", "tcp"); perr == nil {
+					agentPort = freshPort
+				}
+			} else {
+				tryDaemon = false
+			}
+		}
+
+		// Mode A (--no-daemon or daemon fallback): direct kido-vmm-hvf --restore with --ready-fd (zero lsof!).
+		if !claimedViaDaemon {
+			vlog, err := os.OpenFile(filepath.Join(dir, "vmm.log"), os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				return err
+			}
+
+			readyR, readyW, err := os.Pipe()
+			if err != nil {
+				vlog.Close()
+				return fmt.Errorf("create readiness pipe: %w", err)
+			}
+
+			args := rustVMMRestoreArgs(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, nil, 3)
+			cmd := exec.Command(vmm, args...)
+			cmd.Dir = dir
+			cmd.Stdout = vlog
+			cmd.Stderr = vlog
+			cmd.ExtraFiles = []*os.File{readyW}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if err := cmd.Start(); err != nil {
+				vlog.Close()
+				readyR.Close()
+				readyW.Close()
+				return fmt.Errorf("start %s: %w", vmm, err)
+			}
+			vlog.Close()
+			readyW.Close()
+
+			exited = make(chan struct{})
+			go func() {
+				cmd.Wait()
+				close(exited)
+			}()
+			readyCh = make(chan error, 1)
+			go func() {
+				readyCh <- waitReadyPipe(ctx, readyR, exited, forkReadyTimeout)
+			}()
+
+			pid = cmd.Process.Pid
+			pidStart = procStart(pid)
+			killFn = func() {
+				cmd.Process.Kill()
+				select {
+				case <-exited:
+				case <-time.After(5 * time.Second):
+				}
+				info.PID = 0
+			}
+		}
+
+		info.PID = pid
+		info.PIDStart = pidStart
+		info.AgentPort = agentPort
+		info.GuestIP = kvmGuestIP
+		info.GuestGW = kvmGatewayIP
+		info.GuestMask = "255.255.255.0"
+		info.GuestMAC = forkMAC
+		info.StartedAt = time.Now().UTC()
+		info.FinishedAt = time.Time{}
+		info.ExitCode = nil
+		info.Error = ""
+		info.Stopping = false
+
+		if err := os.WriteFile(filepath.Join(dir, "agent.port"), []byte(strconv.Itoa(agentPort)), 0o600); err != nil {
+			killFn()
+			return err
+		}
+		if err := r.save(info); err != nil {
+			killFn()
+			return err
+		}
+
+		forkHostname := info.Name
+		if opts.hostnameOverride != "" {
+			forkHostname = opts.hostnameOverride
+		}
+		err = r.waitAgentForkUnique(ctx, info.ID, snapDir, agentPort, forkUniqueParams{
+			Hostname: forkHostname,
+			GuestIP:  info.GuestIP,
+			GuestMAC: info.GuestMAC,
+		}, readyCh, exited, forkReadyTimeout)
+		if err == nil {
+			return nil
+		}
 		killFn()
-		return err
+		if ctx.Err() != nil {
+			return fmt.Errorf("fork interrupted: %w", ctx.Err())
+		}
+		var readyErr *vmmReadyErr
+		if attempt+1 < vmmRestoreAttempts && errors.As(err, &readyErr) &&
+			(isRetryableAgentBindErr(readyErr.err, agentPort) || isRetryablePreReadyErr(readyErr.err)) {
+			continue
+		}
+		msg := err.Error()
+		if t := tail(filepath.Join(dir, "console.log"), 20); t != "" {
+			msg += "\nconsole.log (last lines):\n" + t
+		}
+		return vzFailure(vmm, dir, msg)
 	}
-	if err := r.save(info); err != nil {
-		killFn()
-		return err
-	}
-
-	forkHostname := info.Name
-	if opts.hostnameOverride != "" {
-		forkHostname = opts.hostnameOverride
-	}
-	err = r.waitAgentForkUnique(ctx, info.ID, snapDir, agentPort, forkUniqueParams{
-		Hostname: forkHostname,
-		GuestIP:  info.GuestIP,
-		GuestMAC: info.GuestMAC,
-	}, readyCh, exited, forkReadyTimeout)
-	if err == nil {
-		return nil
-	}
-	killFn()
-	if ctx.Err() != nil {
-		return fmt.Errorf("fork interrupted: %w", ctx.Err())
-	}
-	msg := err.Error()
-	if t := tail(filepath.Join(dir, "console.log"), 20); t != "" {
-		msg += "\nconsole.log (last lines):\n" + t
-	}
-	return vzFailure(vmm, dir, msg)
+	return errors.New("VMM restore exhausted retry attempts")
 }
