@@ -285,12 +285,12 @@ pub struct GpuProfile {
 impl GpuProfile {
     pub fn validate_config(&self) -> Result<(), String> {
         if let Some(min_m) = self.min_metal {
-            if !matches!(min_m, 2 | 3 | 4) {
+            if !matches!(min_m, 2..=4) {
                 return Err(format!("invalid min_metal {min_m} (expected 2, 3, or 4)"));
             }
         }
         if let Some(max_m) = self.max_metal {
-            if !matches!(max_m, 2 | 3 | 4) {
+            if !matches!(max_m, 2..=4) {
                 return Err(format!("invalid max_metal {max_m} (expected 2, 3, or 4)"));
             }
         }
@@ -2177,7 +2177,7 @@ pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
                         let v = parser.parse_u64()?;
                         req.profile.min_metal = match v {
                             0 => None,
-                            2 | 3 | 4 => Some(v as u8),
+                            2..=4 => Some(v as u8),
                             _ => {
                                 return Err(format!(
                                     "invalid min_metal {v} (expected 2, 3, or 4)"
@@ -2196,7 +2196,7 @@ pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
                         let v = parser.parse_u64()?;
                         req.profile.max_metal = match v {
                             0 => None,
-                            2 | 3 | 4 => Some(v as u8),
+                            2..=4 => Some(v as u8),
                             _ => {
                                 return Err(format!(
                                     "invalid max_metal {v} (expected 2, 3, or 4)"

@@ -439,7 +439,7 @@ impl Aes256 {
         for (b, &k) in block.iter_mut().zip(&self.rk[0]) {
             *b ^= k;
         }
-        for round in 1..=14 {
+        for (round, rk) in self.rk.iter().enumerate().skip(1) {
             for b in block.iter_mut() {
                 *b = AES_SBOX[*b as usize];
             }
@@ -474,7 +474,7 @@ impl Aes256 {
                     block[i + 3] = a3 ^ x ^ xtime(a3 ^ a0);
                 }
             }
-            for (b, &k) in block.iter_mut().zip(&self.rk[round]) {
+            for (b, &k) in block.iter_mut().zip(rk) {
                 *b ^= k;
             }
         }
@@ -598,16 +598,14 @@ impl Aes256Xts {
     pub fn encrypt_unit(&self, unit_num: u64, buf: &mut [u8]) {
         assert_eq!(buf.len() % 16, 0, "XTS unit must be a multiple of 16 bytes");
         let mut tweak = self.init_tweak(unit_num);
-        for chunk in buf.chunks_exact_mut(16) {
-            let mut blk: [u8; 16] = chunk.try_into().unwrap();
+        for chunk in buf.as_chunks_mut::<16>().0 {
             for i in 0..16 {
-                blk[i] ^= tweak[i];
+                chunk[i] ^= tweak[i];
             }
-            self.key_data.encrypt_block(&mut blk);
+            self.key_data.encrypt_block(chunk);
             for i in 0..16 {
-                blk[i] ^= tweak[i];
+                chunk[i] ^= tweak[i];
             }
-            chunk.copy_from_slice(&blk);
             Self::gf128_mul_alpha(&mut tweak);
         }
         zeroize_bytes(&mut tweak);
@@ -616,16 +614,14 @@ impl Aes256Xts {
     pub fn decrypt_unit(&self, unit_num: u64, buf: &mut [u8]) {
         assert_eq!(buf.len() % 16, 0, "XTS unit must be a multiple of 16 bytes");
         let mut tweak = self.init_tweak(unit_num);
-        for chunk in buf.chunks_exact_mut(16) {
-            let mut blk: [u8; 16] = chunk.try_into().unwrap();
+        for chunk in buf.as_chunks_mut::<16>().0 {
             for i in 0..16 {
-                blk[i] ^= tweak[i];
+                chunk[i] ^= tweak[i];
             }
-            self.key_data.decrypt_block(&mut blk);
+            self.key_data.decrypt_block(chunk);
             for i in 0..16 {
-                blk[i] ^= tweak[i];
+                chunk[i] ^= tweak[i];
             }
-            chunk.copy_from_slice(&blk);
             Self::gf128_mul_alpha(&mut tweak);
         }
         zeroize_bytes(&mut tweak);
