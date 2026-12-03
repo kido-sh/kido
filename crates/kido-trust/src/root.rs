@@ -1,3 +1,4 @@
+pub use crate::{MAX_ROOT_HOPS, base64_decode_strict, base64_encode, root_path};
 use crate::{
     Error, RepoTarget, Timestamp, check_kl_version, parse_ed25519_public_key, sha256_hex,
     valid_sha256, verify_timestamp_body,
@@ -11,7 +12,6 @@ use time::format_description::well_known::Rfc3339;
 pub const ROOT_ENVELOPE_SCHEMA: &str = "kido-kl-root-envelope-v1";
 pub const ROOT_METADATA_SCHEMA: &str = "kido-kl-root-v1";
 pub const ROOT_SSHSIG_NAMESPACE: &str = "kido-kl-root-v1";
-pub const MAX_ROOT_HOPS: u64 = 64;
 pub const MAX_ROOT_BYTES: u64 = 256 * 1024;
 pub const MAX_ROOT_KEYS: usize = 32;
 pub const MAX_ROOT_SIGNATURES: usize = 64;
@@ -98,6 +98,25 @@ impl VerifiedRoot {
     #[must_use]
     pub fn has_timestamp_key(&self, key_id: &str) -> bool {
         self.timestamp_keys.contains_key(key_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_timestamp_with_policy(
+        &self,
+        policy: crate::TrustPolicy,
+        namespace: &str,
+        bytes: &[u8],
+        sig_pem: &[u8],
+        want_target: &RepoTarget,
+        now: OffsetDateTime,
+        seen: u64,
+    ) -> Result<Timestamp, Error> {
+        if policy == crate::TrustPolicy::Cnsa2Max {
+            return Err(Error::ClassicalAlgorithmRejected {
+                algorithm: "ssh-ed25519".to_owned(),
+            });
+        }
+        self.verify_timestamp(namespace, bytes, sig_pem, want_target, now, seen)
     }
 
     pub fn verify_timestamp(
@@ -190,16 +209,6 @@ pub fn parse_root_key_openssh(
         public_key: normalized,
         comment,
     })
-}
-
-pub fn root_path(kl_version: &str, version: u64) -> Result<String, Error> {
-    check_kl_version(kl_version)?;
-    if version == 0 {
-        return Err(Error::InvalidRoot(
-            "root version must be at least 1".to_owned(),
-        ));
-    }
-    Ok(format!("{kl_version}/root.{version}.json"))
 }
 
 pub fn build_root_envelope(
@@ -662,100 +671,6 @@ pub fn split_sshsig_pems(sig_pem: &[u8]) -> Result<Vec<SshSig>, Error> {
         return Err(Error::BadSignature("no SSHSIG blocks found".to_owned()));
     }
     Ok(blocks)
-}
-
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-#[must_use]
-pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(B64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64_TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-pub fn base64_decode_strict(input: &str) -> Result<Vec<u8>, Error> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if bytes.len() % 4 != 0 {
-        return Err(Error::Parse(
-            "invalid base64 payload length (must be a multiple of 4)".to_owned(),
-        ));
-    }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let num_quads = bytes.len() / 4;
-    for (idx, quad) in bytes.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == num_quads;
-        let v0 = b64_val(quad[0])?;
-        let v1 = b64_val(quad[1])?;
-        if quad[2] == b'=' {
-            if !is_last || quad[3] != b'=' {
-                return Err(Error::Parse("invalid base64 padding".to_owned()));
-            }
-            if (v1 & 0x0f) != 0 {
-                return Err(Error::Parse(
-                    "non-canonical trailing bits in base64 payload".to_owned(),
-                ));
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-        } else if quad[3] == b'=' {
-            if !is_last {
-                return Err(Error::Parse("invalid base64 padding".to_owned()));
-            }
-            let v2 = b64_val(quad[2])?;
-            if (v2 & 0x03) != 0 {
-                return Err(Error::Parse(
-                    "non-canonical trailing bits in base64 payload".to_owned(),
-                ));
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-        } else {
-            let v2 = b64_val(quad[2])?;
-            let v3 = b64_val(quad[3])?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push((v1 << 4) | (v2 >> 2));
-            out.push((v2 << 6) | v3);
-        }
-    }
-    Ok(out)
-}
-
-fn b64_val(b: u8) -> Result<u8, Error> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(Error::Parse(format!("invalid base64 byte 0x{b:02x}"))),
-    }
 }
 
 #[cfg(test)]

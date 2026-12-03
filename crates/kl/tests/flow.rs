@@ -1,4 +1,6 @@
-use kido_trust::{OsVersion, RepoTarget};
+use kido_trust::{
+    DualBlobRef, OsVersion, PQ_TIMESTAMP_SCHEMA, PqTimestamp, RepoTarget, sha3_512_hex, sha512_hex,
+};
 use kl::db::{Db, Installed};
 use kl::install::{Journal, Op};
 use kl::manifest::{FileEntry, Kind, Manifest};
@@ -9,13 +11,93 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 const DEFAULT_OS: &str = "26.1.1";
 const DEFAULT_BUILD: &str = "24B56";
 const DEFAULT_ARCH: &str = "arm64e";
+
+struct SharedKeys {
+    _dir: tempfile::TempDir,
+    signer_key: PathBuf,
+    stranger_key: PathBuf,
+    root1_bytes: Vec<u8>,
+}
+
+fn shared_keys() -> &'static SharedKeys {
+    static KEYS: OnceLock<SharedKeys> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root_key = dir.path().join("cold-root.key");
+        let signer_key = dir.path().join("signer.key");
+        let stranger_key = dir.path().join("stranger.key");
+        let root1 = dir.path().join("root.1.json");
+
+        for (alg, path, comment) in [
+            ("slh-dsa-sha2-256s", &root_key, "shared-root"),
+            ("ml-dsa-87", &signer_key, "shared-signer"),
+            ("ml-dsa-87", &stranger_key, "shared-stranger"),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_kl-repo"))
+                .args([
+                    "keygen",
+                    "--alg",
+                    alg,
+                    "--comment",
+                    comment,
+                    "--no-passphrase",
+                    "-o",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "kl-repo keygen failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let root_pub = format!("{}.pub", root_key.display());
+        let signer_pub = format!("{}.pub", signer_key.display());
+        let out = Command::new(env!("CARGO_BIN_EXE_kl-repo"))
+            .args([
+                "root-init",
+                "--kl-version",
+                "v2",
+                "--expires-days",
+                "365",
+                "--root-threshold",
+                "1",
+                "--root-key",
+                &root_pub,
+                "--timestamp-threshold",
+                "1",
+                "--timestamp-key",
+                &signer_pub,
+                "--sign-key",
+                root_key.to_str().unwrap(),
+                "-o",
+                root1.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "kl-repo root-init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let root1_bytes = fs::read(&root1).unwrap();
+        SharedKeys {
+            _dir: dir,
+            signer_key,
+            stranger_key,
+            root1_bytes,
+        }
+    })
+}
 
 struct World {
     dir: tempfile::TempDir,
@@ -26,7 +108,11 @@ impl World {
         let w = World {
             dir: tempfile::tempdir().unwrap(),
         };
-        w.keygen("signer");
+        let keys = shared_keys();
+        fs::write(w.path("root.1.json"), &keys.root1_bytes).unwrap();
+        let repo_v2 = w.path("repo/v2");
+        fs::create_dir_all(&repo_v2).unwrap();
+        fs::write(repo_v2.join("root.1.json"), &keys.root1_bytes).unwrap();
         w
     }
 
@@ -34,16 +120,13 @@ impl World {
         self.dir.path().join(rel)
     }
 
-    fn keygen(&self, name: &str) -> PathBuf {
-        let key = self.path(name);
-        let ok = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
-            .arg(&key)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "ssh-keygen failed");
-        key
+    fn key_path(&self, name: &str) -> PathBuf {
+        let keys = shared_keys();
+        match name {
+            "signer" => keys.signer_key.clone(),
+            "stranger" => keys.stranger_key.clone(),
+            other => self.path(other),
+        }
     }
 
     fn repo_in(repo_dir: &Path, os_ver: &str, build: &str, channel: &str, args: &[&str]) -> Output {
@@ -86,7 +169,7 @@ impl World {
             .unwrap()
     }
 
-    fn kl_with(&self, keys: &str, args: &[&str]) -> Output {
+    fn kl_with_bootstrap(&self, bootstrap: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_kl"))
             .arg("--root")
             .arg(self.path("root"))
@@ -98,15 +181,15 @@ impl World {
             .arg(DEFAULT_BUILD)
             .arg("--arch")
             .arg(DEFAULT_ARCH)
-            .arg("--keys")
-            .arg(self.path(keys))
+            .arg("--root-bootstrap")
+            .arg(bootstrap)
             .args(args)
             .output()
             .unwrap()
     }
 
     fn kl(&self, args: &[&str]) -> Output {
-        self.kl_with("signer.pub", args)
+        self.kl_with_bootstrap(&self.path("root.1.json"), args)
     }
 
     fn tree(&self) -> PathBuf {
@@ -146,7 +229,7 @@ impl World {
             ts.extend(["--expires", e]);
         }
         Self::repo_in(repo_dir, os_ver, build, channel, &ts);
-        let key_path = self.path(key);
+        let key_path = self.key_path(key);
         Self::repo_in(
             repo_dir,
             os_ver,
@@ -474,7 +557,7 @@ fn refuses_a_tampered_package() {
     let w = World::new();
     w.pack_both();
     w.publish(1, None, "signer");
-    let blobs = w.path("repo/v1/blobs/sha256");
+    let blobs = w.path("repo/v2/blobs/sha512");
     for entry in fs::read_dir(&blobs).unwrap() {
         let path = entry.unwrap().path();
         let mut bytes = fs::read(&path).unwrap();
@@ -492,17 +575,17 @@ fn refuses_a_package_that_unpacks_cleanly_but_has_another_hash() {
     let w = World::new();
     w.pack_both();
     w.publish(1, None, "signer");
-    let entry = w.path("repo/v1/26/1/1/24B56/latest/arm64e/packages.d/foo.json");
+    let entry = w.path("repo/v2/26/1/1/24B56/latest/arm64e/packages.d/foo.json");
     let mut package: kl::index::Package =
         serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
-    let blob = w.path("repo/v1/blobs/sha256").join(&package.blob.sha256);
+    let blob = w.path("repo/v2/blobs/sha512").join(&package.blob.sha512);
     let plain = zstd::decode_all(fs::read(&blob).unwrap().as_slice()).unwrap();
     let other = zstd::encode_all(plain.as_slice(), 1).unwrap();
     package.blob.size = other.len() as u64;
     fs::write(&blob, other).unwrap();
     fs::write(&entry, serde_json::to_vec(&package).unwrap()).unwrap();
 
-    // kl-repo index itself refuses to publish a corrupted blob!
+    // kl-repo index itself refuses to publish a corrupted blob.
     let bad_index = Command::new(env!("CARGO_BIN_EXE_kl-repo"))
         .args([
             "--repo",
@@ -525,9 +608,9 @@ fn refuses_a_package_that_unpacks_cleanly_but_has_another_hash() {
     );
 
     // Craft a signed index pointing to the recompressed blob (different hash) to test kl client.
-    let target_dir = w.path("repo/v1/26/1/1/24B56/latest/arm64e");
+    let target_dir = w.path("repo/v2/26/1/1/24B56/latest/arm64e");
     let target = RepoTarget::new(
-        "v1",
+        "v2",
         OsVersion::parse(DEFAULT_OS).unwrap(),
         DEFAULT_BUILD,
         "latest",
@@ -540,9 +623,9 @@ fn refuses_a_package_that_unpacks_cleanly_but_has_another_hash() {
         packages: vec![package],
     };
     let idx_bytes = serde_json::to_vec_pretty(&idx).unwrap();
-    let idx_ref = kido_trust::BlobRef::of(&idx_bytes);
+    let idx_ref = DualBlobRef::of(&idx_bytes);
     fs::write(
-        target_dir.join(format!("index.{}.json", idx_ref.sha256)),
+        target_dir.join(format!("index.{}.json", idx_ref.sha512)),
         &idx_bytes,
     )
     .unwrap();
@@ -552,11 +635,86 @@ fn refuses_a_package_that_unpacks_cleanly_but_has_another_hash() {
     )
     .unwrap();
     w.repo(&["timestamp", "--version", "2"]);
-    let key = w.path("signer");
+    let key = w.key_path("signer");
     w.repo(&["sign", "--key", key.to_str().unwrap()]);
 
     fails_with(&w.kl(&["add", "foo"]), "does not match");
     nothing_installed(&w.path("root"));
+}
+
+#[test]
+fn refuses_tampered_sha3_512_even_when_sha512_matches_and_rejects_sha256_only_metadata() {
+    let w = World::new();
+    w.pack_both();
+    w.publish(1, None, "signer");
+
+    // Mutate ONLY sha3_512 in the signed index while keeping sha512 and size intact.
+    let entry = w.path("repo/v2/26/1/1/24B56/latest/arm64e/packages.d/foo.json");
+    let mut package: kl::index::Package =
+        serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+    package.blob.sha3_512 = "0".repeat(128);
+    let target_dir = w.path("repo/v2/26/1/1/24B56/latest/arm64e");
+    let target = RepoTarget::new(
+        "v2",
+        OsVersion::parse(DEFAULT_OS).unwrap(),
+        DEFAULT_BUILD,
+        "latest",
+    )
+    .unwrap();
+    let idx = kl::index::Index {
+        version: 2,
+        target: target.clone(),
+        arch: DEFAULT_ARCH.into(),
+        packages: vec![package],
+    };
+    let idx_bytes = serde_json::to_vec_pretty(&idx).unwrap();
+    let idx_ref = DualBlobRef::of(&idx_bytes);
+    fs::write(
+        target_dir.join(format!("index.{}.json", idx_ref.sha512)),
+        &idx_bytes,
+    )
+    .unwrap();
+    fs::write(
+        target_dir.join("CURRENT"),
+        serde_json::to_vec(&idx_ref).unwrap(),
+    )
+    .unwrap();
+    w.repo(&["timestamp", "--version", "2"]);
+    let key = w.key_path("signer");
+    w.repo(&["sign", "--key", key.to_str().unwrap()]);
+
+    fails_with(&w.kl(&["add", "foo"]), "does not match");
+    nothing_installed(&w.path("root"));
+
+    // Classical SHA-256-only timestamp JSON signed by valid ML-DSA-87 key is rejected fail-closed!
+    let legacy_ts = serde_json::json!({
+        "version": 3,
+        "expires": "2099-01-01T00:00:00Z",
+        "target": target,
+        "indexes": {
+            "arm64e": {
+                "sha256": "a".repeat(64),
+                "size": 10
+            }
+        }
+    });
+    let ts_path = w.path("repo/v2/26/1/1/24B56/latest/timestamp.json");
+    let ts_bytes = serde_json::to_vec_pretty(&legacy_ts).unwrap();
+    fs::write(&ts_path, &ts_bytes).unwrap();
+    // Sign directly with ML-DSA-87 so signature passes and timestamp body parser must reject sha256!
+    let sk = kl::keyfile::load_signing_key_file(
+        &key,
+        kido_trust::PqSignatureAlgorithm::MlDsa87,
+        kl::keyfile::PassphraseSource::NoPassphrase,
+    )
+    .unwrap();
+    let sig = kido_trust::PqSignatureBundle::new(vec![sk.sign(kl::NAMESPACE, &ts_bytes).unwrap()])
+        .unwrap()
+        .to_json_pretty()
+        .unwrap();
+    fs::write(w.path("repo/v2/26/1/1/24B56/latest/timestamp.json.sig"), sig).unwrap();
+
+    fails_with(&w.kl(&["update"]), "classical-only algorithm");
 }
 
 fn pack_big(w: &World) -> kl::index::Package {
@@ -587,7 +745,7 @@ fn pack_big(w: &World) -> kl::index::Package {
         "usr/share/big",
     ]);
     serde_json::from_slice(
-        &fs::read(w.path("repo/v1/26/1/1/24B56/latest/arm64e/packages.d/big.json")).unwrap(),
+        &fs::read(w.path("repo/v2/26/1/1/24B56/latest/arm64e/packages.d/big.json")).unwrap(),
     )
     .unwrap()
 }
@@ -616,7 +774,7 @@ fn stops_at_the_first_tampered_chunk() {
     let w = World::new();
     let entry = pack_big(&w);
     w.publish(1, None, "signer");
-    let blob = w.path("repo/v1/blobs/sha256").join(&entry.blob.sha256);
+    let blob = w.path("repo/v2/blobs/sha512").join(&entry.blob.sha512);
     let mut bytes = fs::read(&blob).unwrap();
     bytes[usize::try_from(kido_trust::CHUNK_SIZE).unwrap() + 10] ^= 1;
     fs::write(&blob, bytes).unwrap();
@@ -629,7 +787,7 @@ fn refuses_a_large_package_without_chunk_hashes() {
     let w = World::new();
     let mut entry = pack_big(&w);
     entry.chunks = None;
-    let path = w.path("repo/v1/26/1/1/24B56/latest/arm64e/packages.d/big.json");
+    let path = w.path("repo/v2/26/1/1/24B56/latest/arm64e/packages.d/big.json");
     fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
     w.publish(1, None, "signer");
     fails_with(&w.kl(&["add", "big"]), "lists no chunk hashes");
@@ -639,7 +797,6 @@ fn refuses_a_large_package_without_chunk_hashes() {
 #[test]
 fn refuses_a_signature_from_another_key() {
     let w = World::new();
-    w.keygen("stranger");
     w.pack_both();
     w.publish(1, None, "stranger");
     fails_with(&w.kl(&["add", "foo"]), "not from a trusted key");
@@ -707,9 +864,9 @@ fn evil_blob(manifest: &Manifest, extra: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn publish_evil(w: &World, manifest: &Manifest, blob: &[u8]) {
-    let blob_ref = kido_trust::BlobRef::of(blob);
-    fs::create_dir_all(w.path("repo/v1/blobs/sha256")).unwrap();
-    fs::write(w.path("repo/v1/blobs/sha256").join(&blob_ref.sha256), blob).unwrap();
+    let blob_ref = DualBlobRef::of(blob);
+    fs::create_dir_all(w.path("repo/v2/blobs/sha512")).unwrap();
+    fs::write(w.path("repo/v2/blobs/sha512").join(&blob_ref.sha512), blob).unwrap();
     let files: Vec<String> = manifest
         .files
         .iter()
@@ -728,10 +885,10 @@ fn publish_evil(w: &World, manifest: &Manifest, blob: &[u8]) {
         depends: vec![],
         files,
     };
-    let target_dir = w.path("repo/v1/26/1/1/24B56/latest/arm64e");
+    let target_dir = w.path("repo/v2/26/1/1/24B56/latest/arm64e");
     fs::create_dir_all(&target_dir).unwrap();
     let target = RepoTarget::new(
-        "v1",
+        "v2",
         OsVersion::parse(DEFAULT_OS).unwrap(),
         DEFAULT_BUILD,
         "latest",
@@ -744,21 +901,22 @@ fn publish_evil(w: &World, manifest: &Manifest, blob: &[u8]) {
         packages: vec![package],
     };
     let idx_bytes = serde_json::to_vec_pretty(&idx).unwrap();
-    let idx_ref = kido_trust::BlobRef::of(&idx_bytes);
+    let idx_ref = DualBlobRef::of(&idx_bytes);
     fs::write(
-        target_dir.join(format!("index.{}.json", idx_ref.sha256)),
+        target_dir.join(format!("index.{}.json", idx_ref.sha512)),
         &idx_bytes,
     )
     .unwrap();
-    let ts = kido_trust::Timestamp {
+    let ts = PqTimestamp {
+        schema: PQ_TIMESTAMP_SCHEMA.to_owned(),
         version: 1,
         expires: "2099-01-01T00:00:00Z".into(),
         target,
         indexes: [(DEFAULT_ARCH.to_owned(), idx_ref)].into(),
     };
-    let stamp = w.path("repo/v1/26/1/1/24B56/latest/timestamp.json");
+    let stamp = w.path("repo/v2/26/1/1/24B56/latest/timestamp.json");
     fs::write(&stamp, serde_json::to_vec_pretty(&ts).unwrap()).unwrap();
-    let key = w.path("signer");
+    let key = w.key_path("signer");
     w.repo(&["sign", "--key", key.to_str().unwrap()]);
 }
 
@@ -784,7 +942,8 @@ fn refuses_a_package_that_writes_outside_its_manifest() {
         kind: Kind::File,
         mode: 0o644,
         size: Some(data.len() as u64),
-        sha256: Some(kido_trust::sha256_hex(data)),
+        sha512: Some(sha512_hex(data)),
+        sha3_512: Some(sha3_512_hex(data)),
         target: None,
     }]);
     let blob = evil_blob(&manifest, &[("usr/lib/../../etc/evil", data)]);
@@ -803,7 +962,8 @@ fn refuses_a_manifest_with_a_path_outside_the_managed_directories() {
         kind: Kind::File,
         mode: 0o644,
         size: Some(data.len() as u64),
-        sha256: Some(kido_trust::sha256_hex(data)),
+        sha512: Some(sha512_hex(data)),
+        sha3_512: Some(sha3_512_hex(data)),
         target: None,
     }]);
     let blob = evil_blob(&manifest, &[("etc/sudoers", data)]);
@@ -823,7 +983,8 @@ fn refuses_a_symlink_that_escapes() {
         kind: Kind::Symlink,
         mode: 0o777,
         size: None,
-        sha256: None,
+        sha512: None,
+        sha3_512: None,
         target: Some("../../etc".into()),
     }]);
     let blob = evil_blob(&manifest, &[]);
@@ -856,7 +1017,8 @@ fn finishes_an_interrupted_transaction() {
             kind: Kind::File,
             mode: 0o644,
             size: Some(3),
-            sha256: Some(kido_trust::sha256_hex(b"foo")),
+            sha512: Some(sha512_hex(b"foo")),
+            sha3_512: Some(sha3_512_hex(b"foo")),
             target: None,
         }],
     };
@@ -867,7 +1029,7 @@ fn finishes_an_interrupted_transaction() {
         }],
         put: vec![Installed {
             manifest,
-            blob: kido_trust::BlobRef::of(b"blob"),
+            blob: DualBlobRef::of(b"blob"),
         }],
         world: ["foo".to_owned()].into(),
         ..Journal::default()
@@ -890,15 +1052,13 @@ fn finishes_an_interrupted_transaction() {
 fn refuses_cross_build_timestamp_replay_attack() {
     let w = World::new();
     let repo = w.path("repo");
-    // Publish legitimately signed metadata for beta build 24B52 AND release build 24B56.
     w.pack_both_in(&repo, "26.1.1", "24B52", "latest");
     w.publish_in(&repo, ("26.1.1", "24B52", "latest"), 1, None, "signer");
     w.pack_both_in(&repo, "26.1.1", "24B56", "latest");
     w.publish_in(&repo, ("26.1.1", "24B56", "latest"), 1, None, "signer");
 
-    // Attacker replaces 24B56's timestamp.json and .sig with 24B52's legitimately signed files.
-    let src_dir = repo.join("v1/26/1/1/24B52/latest");
-    let dst_dir = repo.join("v1/26/1/1/24B56/latest");
+    let src_dir = repo.join("v2/26/1/1/24B52/latest");
+    let dst_dir = repo.join("v2/26/1/1/24B56/latest");
     fs::copy(
         src_dir.join("timestamp.json"),
         dst_dir.join("timestamp.json"),
@@ -910,25 +1070,28 @@ fn refuses_cross_build_timestamp_replay_attack() {
     )
     .unwrap();
 
-    // Client targeting 24B56 MUST cryptographically reject 24B52's signed timestamp!
     fails_with(
         &w.kl(&["add", "foo"]),
-        "signed metadata is for target v1/26/1/1/24B52/latest, not v1/26/1/1/24B56/latest",
+        "signed metadata is for target v2/26/1/1/24B52/latest, not v2/26/1/1/24B56/latest",
     );
     nothing_installed(&w.path("root"));
 }
 
 #[test]
-fn rejects_path_traversal_and_malformed_target_cli_flags() {
+fn rejects_path_traversal_and_malformed_target_cli_flags_and_legacy_keys_flag() {
     let w = World::new();
     let repo_url = format!("file://{}", w.path("repo").display());
-    let keys = w.path("signer.pub");
-    let keys = keys.to_str().unwrap();
+    let bootstrap = w.path("root.1.json");
+    let bootstrap = bootstrap.to_str().unwrap();
+
+    // Legacy --keys flag must no longer exist on kl CLI.
+    let legacy_flag = w.kl_raw(&["--keys", bootstrap, "key", "status"]);
+    assert!(!legacy_flag.status.success());
 
     for extra in [
         vec![
             "--kl-version",
-            "../v1",
+            "../v2",
             "--os-version",
             "26.1.1",
             "--os-build",
@@ -962,7 +1125,14 @@ fn rejects_path_traversal_and_malformed_target_cli_flags() {
         ],
         vec!["--os-version", "26", "--os-build", "24B56"],
     ] {
-        let mut args = vec!["--repo", &repo_url, "--keys", keys, "--arch", DEFAULT_ARCH];
+        let mut args = vec![
+            "--repo",
+            &repo_url,
+            "--root-bootstrap",
+            bootstrap,
+            "--arch",
+            DEFAULT_ARCH,
+        ];
         args.extend(extra);
         args.push("update");
         let out = w.kl_raw(&args);
@@ -978,7 +1148,6 @@ fn rejects_path_traversal_and_malformed_target_cli_flags() {
 fn deduplicates_shared_blobs_across_multiple_os_builds() {
     let w = World::new();
     let repo = w.path("repo");
-    // Publish identical packages for 26.1.1/24B52, 26.1.1/24B56, and 27.0/26B118.
     w.pack_both_in(&repo, "26.1.1", "24B52", "latest");
     w.publish_in(&repo, ("26.1.1", "24B52", "latest"), 1, None, "signer");
     w.pack_both_in(&repo, "26.1.1", "24B56", "latest");
@@ -986,28 +1155,26 @@ fn deduplicates_shared_blobs_across_multiple_os_builds() {
     w.pack_both_in(&repo, "27.0", "26B118", "latest");
     w.publish_in(&repo, ("27.0", "26B118", "latest"), 1, None, "signer");
 
-    // Only 2 blobs total (foo + bar) should exist in v1/blobs/sha256 across all 3 builds!
-    let blob_count = fs::read_dir(repo.join("v1/blobs/sha256")).unwrap().count();
+    let blob_count = fs::read_dir(repo.join("v2/blobs/sha512")).unwrap().count();
     assert_eq!(
         blob_count, 2,
         "expected exactly 2 deduplicated blobs across 3 OS builds"
     );
     assert!(
-        repo.join("v1/26/1/1/24B52/latest/timestamp.json.sig")
+        repo.join("v2/26/1/1/24B52/latest/timestamp.json.sig")
             .is_file()
     );
     assert!(
-        repo.join("v1/26/1/1/24B56/latest/timestamp.json.sig")
+        repo.join("v2/26/1/1/24B56/latest/timestamp.json.sig")
             .is_file()
     );
     assert!(
-        repo.join("v1/27/0/0/26B118/latest/timestamp.json.sig")
+        repo.join("v2/27/0/0/26B118/latest/timestamp.json.sig")
             .is_file()
     );
 
-    // Install from 27.0/26B118 (padded to 27/0/0) into a fresh root!
     let repo_url = format!("file://{}", repo.display());
-    let keys = w.path("signer.pub");
+    let bootstrap = w.path("root.1.json");
     ok(&w.kl_raw(&[
         "--repo",
         &repo_url,
@@ -1017,8 +1184,8 @@ fn deduplicates_shared_blobs_across_multiple_os_builds() {
         "26B118",
         "--arch",
         DEFAULT_ARCH,
-        "--keys",
-        keys.to_str().unwrap(),
+        "--root-bootstrap",
+        bootstrap.to_str().unwrap(),
         "add",
         "bar",
     ]));
@@ -1041,16 +1208,14 @@ fn incrementally_indexes_new_package_without_repacking_existing_ones() {
         "signer",
     );
 
-    // Simulate a synced repo where packages.d/ is absent and only published index + blobs remain.
-    let pkg_d = repo.join("v1/26/1/1/24B56/latest/arm64e/packages.d");
+    let pkg_d = repo.join("v2/26/1/1/24B56/latest/arm64e/packages.d");
     fs::remove_dir_all(&pkg_d).unwrap();
-    let blobs_before: Vec<_> = fs::read_dir(repo.join("v1/blobs/sha256"))
+    let blobs_before: Vec<_> = fs::read_dir(repo.join("v2/blobs/sha512"))
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(blobs_before.len(), 2);
 
-    // Pack ONLY a new package C ("py") and run kl-repo index + timestamp + sign.
     let from = w.path("tree");
     World::repo_in(
         &repo,
@@ -1082,7 +1247,6 @@ fn incrementally_indexes_new_package_without_repacking_existing_ones() {
         "signer",
     );
 
-    // Existing A ("foo") and B ("bar") plus new C ("py") are all in the index and installable!
     let search_out = w.kl(&["search", ""]);
     ok(&search_out);
     let listing = String::from_utf8(search_out.stdout).unwrap();
@@ -1102,10 +1266,9 @@ fn incrementally_indexes_new_package_without_repacking_existing_ones() {
 }
 
 #[test]
-fn auto_detects_system_version_plist_and_respects_kl_conf() {
+fn auto_detects_system_version_plist_and_default_etc_kl_root_json() {
     let w = World::new();
     let repo = w.path("repo");
-    // Publish for 26.5 / 25F79 / latest (padded to 26/5/0).
     w.pack_both_in(&repo, "26.5", "25F79", "latest");
     w.publish_in(&repo, ("26.5", "25F79", "latest"), 1, None, "signer");
 
@@ -1127,47 +1290,34 @@ fn auto_detects_system_version_plist_and_respects_kl_conf() {
 </plist>"#,
     )
     .unwrap();
-    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("etc/kl")).unwrap();
+    fs::copy(w.path("root.1.json"), root.join("etc/kl/root.json")).unwrap();
     fs::write(
         root.join("etc/kl.conf"),
         format!(
-            "repo = file://{}\nkl_version = v1\nchannel = latest\narch = arm64e\n",
+            "repo = file://{}\nkl_version = v2\nchannel = latest\narch = arm64e\n",
             repo.display()
         ),
     )
     .unwrap();
 
-    // Run kl with NO --repo, --os-version, --os-build, --channel, or --arch flags!
-    let keys = w.path("signer.pub");
-    ok(&w.kl_raw(&["--keys", keys.to_str().unwrap(), "add", "foo"]));
+    // Run kl with NO --repo, --os-version, --os-build, --channel, --arch, or --root-bootstrap flags!
+    ok(&w.kl_raw(&["add", "foo"]));
     assert_eq!(
         fs::read(root.join("usr/lib/libfoo.dylib")).unwrap(),
         b"not really a dylib"
     );
 
-    // Rollback state is keyed per target (v1/26/5/0/25F79/latest).
+    // Rollback state is keyed per target (v2/26/5/0/25F79/latest vs nightly).
     w.pack_both_in(&repo, "26.5", "25F79", "nightly");
     w.publish_in(&repo, ("26.5", "25F79", "nightly"), 2, None, "signer");
-    ok(&w.kl_raw(&[
-        "--keys",
-        keys.to_str().unwrap(),
-        "--channel",
-        "nightly",
-        "update",
-    ]));
+    ok(&w.kl_raw(&["--channel", "nightly", "update"]));
     w.publish_in(&repo, ("26.5", "25F79", "nightly"), 1, None, "signer");
     fails_with(
-        &w.kl_raw(&[
-            "--keys",
-            keys.to_str().unwrap(),
-            "--channel",
-            "nightly",
-            "update",
-        ]),
+        &w.kl_raw(&["--channel", "nightly", "update"]),
         "older than version 2",
     );
-    // Latest channel still works at version 1 (independent rollback counter per target/channel).
-    ok(&w.kl_raw(&["--keys", keys.to_str().unwrap(), "update"]));
+    ok(&w.kl_raw(&["update"]));
 }
 
 #[test]
@@ -1218,7 +1368,6 @@ fn which_answers_for_both_dylibs_and_non_dylib_binaries() {
     );
     w.publish(1, None, "signer");
 
-    // Before installation: both dylib AND non-dylib binary are found via the signed index!
     let py_before = w.kl(&["which", "/usr/bin/python3"]);
     ok(&py_before);
     assert_eq!(
@@ -1232,7 +1381,6 @@ fn which_answers_for_both_dylibs_and_non_dylib_binaries() {
         "/usr/lib/libfoo.dylib: not installed; it comes with foo (kl add foo)\n"
     );
 
-    // After installation: reported directly from installed database!
     ok(&w.kl(&["add", "python3"]));
     let py_after = w.kl(&["which", "/usr/bin/python3"]);
     ok(&py_after);
@@ -1243,15 +1391,15 @@ fn which_answers_for_both_dylibs_and_non_dylib_binaries() {
 }
 
 #[test]
-fn end_to_end_http_server_verifies_exact_v1_wire_urls() {
+fn end_to_end_http_server_verifies_exact_v2_wire_urls() {
     let w = World::new();
     let repo = w.path("repo");
     w.pack_both_in(&repo, "27.0", "26B118", "latest");
     w.publish_in(&repo, ("27.0", "26B118", "latest"), 1, None, "signer");
 
     let server = HttpRepoServer::start(repo);
-    let keys = w.path("signer.pub");
-    let keys = keys.to_str().unwrap();
+    let bootstrap = w.path("root.1.json");
+    let bootstrap = bootstrap.to_str().unwrap();
 
     ok(&w.kl_raw(&[
         "--repo",
@@ -1262,8 +1410,8 @@ fn end_to_end_http_server_verifies_exact_v1_wire_urls() {
         "26B118",
         "--arch",
         DEFAULT_ARCH,
-        "--keys",
-        keys,
+        "--root-bootstrap",
+        bootstrap,
         "add",
         "bar",
     ]));
@@ -1271,20 +1419,24 @@ fn end_to_end_http_server_verifies_exact_v1_wire_urls() {
 
     let paths = server.recorded_paths();
     assert!(
-        paths
-            .iter()
-            .any(|p| p == "/v1/27/0/0/26B118/latest/timestamp.json"),
-        "expected padded v1/27/0/0 timestamp URL in {paths:?}"
+        paths.iter().any(|p| p == "/v2/root.2.json"),
+        "expected root probe /v2/root.2.json in {paths:?}"
     );
     assert!(
         paths
             .iter()
-            .any(|p| p == "/v1/27/0/0/26B118/latest/timestamp.json.sig"),
+            .any(|p| p == "/v2/27/0/0/26B118/latest/timestamp.json"),
+        "expected padded v2/27/0/0 timestamp URL in {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|p| p == "/v2/27/0/0/26B118/latest/timestamp.json.sig"),
         "expected timestamp.json.sig URL in {paths:?}"
     );
     assert!(
         paths.iter().any(|p| {
-            p.starts_with("/v1/27/0/0/26B118/latest/arm64e/index.")
+            p.starts_with("/v2/27/0/0/26B118/latest/arm64e/index.")
                 && Path::new(p)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -1292,8 +1444,8 @@ fn end_to_end_http_server_verifies_exact_v1_wire_urls() {
         "expected hash-addressed index URL in {paths:?}"
     );
     assert!(
-        paths.iter().any(|p| p.starts_with("/v1/blobs/sha256/")),
-        "expected shared v1/blobs/sha256 URL in {paths:?}"
+        paths.iter().any(|p| p.starts_with("/v2/blobs/sha512/")),
+        "expected shared v2/blobs/sha512 URL in {paths:?}"
     );
 
     ok(&w.kl_raw(&["--arch", DEFAULT_ARCH, "rm", "bar"]));
@@ -1314,13 +1466,12 @@ fn zero_trust_mirror_installs_and_falls_back_on_down_redirect_or_corrupt_chunk()
     w.pack_both();
     w.publish(2, None, "signer");
 
-    // 1. Primary anchors freshness via tiny timestamp.json; mirror serves index and blobs.
     let good_mirror_dir = w.path("mirror-good");
     copy_dir_all(&primary_dir, &good_mirror_dir);
     let good_mirror = HttpRepoServer::start(good_mirror_dir);
     let primary_srv = HttpRepoServer::start(primary_dir.clone());
-    let keys = w.path("signer.pub");
-    let keys = keys.to_str().unwrap();
+    let bootstrap = w.path("root.1.json");
+    let bootstrap = bootstrap.to_str().unwrap();
 
     ok(&w.kl_raw(&[
         "--repo",
@@ -1333,8 +1484,8 @@ fn zero_trust_mirror_installs_and_falls_back_on_down_redirect_or_corrupt_chunk()
         DEFAULT_BUILD,
         "--arch",
         DEFAULT_ARCH,
-        "--keys",
-        keys,
+        "--root-bootstrap",
+        bootstrap,
         "add",
         "foo",
     ]));
@@ -1342,27 +1493,27 @@ fn zero_trust_mirror_installs_and_falls_back_on_down_redirect_or_corrupt_chunk()
         good_mirror
             .recorded_paths()
             .iter()
-            .any(|p| p.starts_with("/v1/blobs/sha256/")),
+            .any(|p| p.starts_with("/v2/blobs/sha512/")),
         "mirror should have served the package blob"
     );
     assert!(
-        primary_srv
-            .recorded_paths()
-            .iter()
-            .all(|p| p.ends_with("/timestamp.json") || p.ends_with("/timestamp.json.sig")),
-        "primary should only serve timestamp metadata when mirror is healthy: {:?}",
+        primary_srv.recorded_paths().iter().all(|p| {
+            p.ends_with("/root.2.json")
+                || p.ends_with("/timestamp.json")
+                || p.ends_with("/timestamp.json.sig")
+        }),
+        "primary should only serve root/timestamp metadata when mirror is healthy: {:?}",
         primary_srv.recorded_paths()
     );
     ok(&w.kl_raw(&["verify"]));
 
-    // 2. Fallback when mirror 1 returns 503, mirror 2 returns 302 redirect, and mirror 3 corrupts chunk 1!
     let down_mirror = HttpRepoServer::start_error();
     let redirect_mirror = HttpRepoServer::start_redirect();
     let bad_chunk_mirror_dir = w.path("mirror-bad-chunk");
     copy_dir_all(&primary_dir, &bad_chunk_mirror_dir);
     let bad_blob = bad_chunk_mirror_dir
-        .join("v1/blobs/sha256")
-        .join(&big_entry.blob.sha256);
+        .join("v2/blobs/sha512")
+        .join(&big_entry.blob.sha512);
     let mut bytes = fs::read(&bad_blob).unwrap();
     bytes[usize::try_from(kido_trust::CHUNK_SIZE).unwrap() + 17] ^= 0xff;
     fs::write(&bad_blob, bytes).unwrap();
@@ -1383,8 +1534,8 @@ fn zero_trust_mirror_installs_and_falls_back_on_down_redirect_or_corrupt_chunk()
         DEFAULT_BUILD,
         "--arch",
         DEFAULT_ARCH,
-        "--keys",
-        keys,
+        "--root-bootstrap",
+        bootstrap,
         "add",
         "big",
     ]);
@@ -1403,7 +1554,7 @@ fn zero_trust_mirror_installs_and_falls_back_on_down_redirect_or_corrupt_chunk()
         primary_srv
             .recorded_paths()
             .iter()
-            .any(|p| p.starts_with("/v1/blobs/sha256/"))
+            .any(|p| p.starts_with("/v2/blobs/sha512/"))
     );
     ok(&w.kl_raw(&["verify"]));
 }
@@ -1415,8 +1566,8 @@ fn zero_trust_mirror_falls_back_on_stale_or_wrong_build_metadata() {
     w.pack_both();
     w.publish(2, None, "signer");
     let primary_srv = HttpRepoServer::start(primary_dir);
-    let keys = w.path("signer.pub");
-    let keys = keys.to_str().unwrap();
+    let bootstrap = w.path("root.1.json");
+    let bootstrap = bootstrap.to_str().unwrap();
 
     // Advance client's seen timestamp version to 2 first.
     ok(&w.kl_raw(&[
@@ -1428,13 +1579,16 @@ fn zero_trust_mirror_falls_back_on_stale_or_wrong_build_metadata() {
         DEFAULT_BUILD,
         "--arch",
         DEFAULT_ARCH,
-        "--keys",
-        keys,
+        "--root-bootstrap",
+        bootstrap,
         "update",
     ]));
 
-    // Simulate primary outage (503) so mirrors' timestamps are evaluated directly.
-    let down_primary = HttpRepoServer::start_error();
+    // Primary returns 404 for root.2.json (no root rotation), 503 for timestamp.json so mirrors'
+    // timestamps are evaluated directly while primary root check succeeds cleanly!
+    let primary_ts_down_dir = w.path("primary-ts-down");
+    fs::create_dir_all(primary_ts_down_dir.join("v2")).unwrap();
+    let primary_ts_down = HttpRepoServer::start(primary_ts_down_dir);
 
     let stale_mirror_dir = w.path("mirror-stale");
     w.pack_both_in(&stale_mirror_dir, DEFAULT_OS, DEFAULT_BUILD, "latest");
@@ -1456,21 +1610,20 @@ fn zero_trust_mirror_falls_back_on_stale_or_wrong_build_metadata() {
         None,
         "signer",
     );
-    let evil_dst = wrong_build_dir.join("v1/26/1/1/24B56/latest");
+    let evil_dst = wrong_build_dir.join("v2/26/1/1/24B56/latest");
     fs::create_dir_all(&evil_dst).unwrap();
     fs::copy(
-        wrong_build_dir.join("v1/26/1/1/24B52/latest/timestamp.json"),
+        wrong_build_dir.join("v2/26/1/1/24B52/latest/timestamp.json"),
         evil_dst.join("timestamp.json"),
     )
     .unwrap();
     fs::copy(
-        wrong_build_dir.join("v1/26/1/1/24B52/latest/timestamp.json.sig"),
+        wrong_build_dir.join("v2/26/1/1/24B52/latest/timestamp.json.sig"),
         evil_dst.join("timestamp.json.sig"),
     )
     .unwrap();
     let wrong_build_mirror = HttpRepoServer::start(wrong_build_dir);
 
-    // Fresh mirror at version 3 (higher than seen=2 and stale=1).
     let fresh_mirror_dir = w.path("mirror-fresh");
     w.pack_both_in(&fresh_mirror_dir, DEFAULT_OS, DEFAULT_BUILD, "latest");
     w.publish_in(
@@ -1488,23 +1641,23 @@ fn zero_trust_mirror_falls_back_on_stale_or_wrong_build_metadata() {
         root.join("etc/kl.conf"),
         format!(
             "repo = {}\nmirror = {}\nmirror = {}\nmirror = {}\nos_version = {DEFAULT_OS}\nos_build = {DEFAULT_BUILD}\narch = {DEFAULT_ARCH}\n",
-            down_primary.url, stale_mirror.url, wrong_build_mirror.url, fresh_mirror.url
+            primary_ts_down.url, stale_mirror.url, wrong_build_mirror.url, fresh_mirror.url
         ),
     )
     .unwrap();
 
-    let out = w.kl_raw(&["--keys", keys, "add", "bar"]);
+    let out = w.kl_raw(&["add", "bar"]);
     ok(&out);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("older than version 2"), "{stderr}");
     assert!(
-        stderr.contains("24B52/latest, not v1/26/1/1/24B56/latest"),
+        stderr.contains("24B52/latest, not v2/26/1/1/24B56/latest"),
         "{stderr}"
     );
     assert_eq!(fs::read(root.join("usr/lib/libbar.dylib")).unwrap(), b"bar");
     ok(&w.kl_raw(&["verify"]));
 
-    // Also test permission tampering detection by `kl verify` (e.g. chmod 0777).
+    // Permission tampering detection by `kl verify`.
     fs::set_permissions(
         root.join("usr/lib/libbar.dylib"),
         fs::Permissions::from_mode(0o777),

@@ -7,8 +7,8 @@ use crate::manifest::{
 use crate::repo::Repo;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kido_trust::{
-    BlobRef, CHUNK_SIZE, ChunkList, ChunkReader, DEFAULT_CHANNEL, DEFAULT_KL_VERSION,
-    HashingReader, RepoTarget, valid_sha256,
+    CHUNK_SIZE, DEFAULT_CHANNEL, DEFAULT_KL_VERSION, DualBlobRef, DualChunkList, DualChunkReader,
+    DualHashingReader, RepoTarget,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{
@@ -17,7 +17,8 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
+use sha3::Sha3_512;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Cursor, ErrorKind, Read};
@@ -246,9 +247,9 @@ pub fn stage(
     let dir = staging.join(&pkg.name);
     let _ = open_dir_chain_create(staging, &pkg.name)?;
     let chunks = chunk_list(repo, target, pkg)?;
-    let blob_rel = target.blob_path(&pkg.blob.sha256)?;
+    let blob_rel = target.pq_blob_path(&pkg.blob.sha512)?;
     let raw = repo.open(&blob_rel)?;
-    let mut blob = ChunkReader::new(raw, chunks, &pkg.blob)?;
+    let mut blob = DualChunkReader::new(raw, chunks, &pkg.blob)?;
     let manifest =
         unpack(&mut blob, pkg, arch, &dir).with_context(|| format!("unpack {}", pkg.name))?;
     blob.finish(&pkg.blob)
@@ -256,24 +257,24 @@ pub fn stage(
     Ok(manifest)
 }
 
-fn chunk_list(repo: &Repo, target: &RepoTarget, pkg: &Package) -> Result<ChunkList> {
+fn chunk_list(repo: &Repo, target: &RepoTarget, pkg: &Package) -> Result<DualChunkList> {
     let Some(list_ref) = &pkg.chunks else {
         ensure!(
             pkg.blob.size <= CHUNK_SIZE,
             "{} is larger than one chunk but lists no chunk hashes",
             pkg.name
         );
-        return Ok(ChunkList::whole(&pkg.blob));
+        return Ok(DualChunkList::whole(&pkg.blob));
     };
     ensure!(
         list_ref.size <= MAX_CHUNK_LIST_SIZE,
         "{} chunk list is larger than {MAX_CHUNK_LIST_SIZE} bytes",
         pkg.name
     );
-    let rel_path = target.blob_path(&list_ref.sha256)?;
+    let rel_path = target.pq_blob_path(&list_ref.sha512)?;
     let bytes = repo.read(&rel_path, list_ref.size)?;
     list_ref.check(&bytes)?;
-    let list: ChunkList = serde_json::from_slice(&bytes)?;
+    let list = DualChunkList::parse_json(&bytes)?;
     list.validate(&pkg.blob)?;
     Ok(list)
 }
@@ -431,7 +432,7 @@ fn unpack(blob: &mut impl Read, pkg: &Package, arch: &str, dir: &Path) -> Result
         "the manifest is too large"
     );
     drop(first);
-    let manifest: Manifest = serde_json::from_slice(&json)?;
+    let manifest = Manifest::parse(&json)?;
     manifest.validate(&pkg.name, &pkg.version, arch)?;
     ensure!(
         manifest.provides == pkg.provides && manifest.depends == pkg.depends,
@@ -485,8 +486,9 @@ fn unpack_entry<R: Read>(
         }
         Kind::File => {
             ensure!(ty.is_file(), "{path} should be a file");
-            let want = BlobRef {
-                sha256: f.sha256.clone().unwrap_or_default(),
+            let want = DualBlobRef {
+                sha512: f.sha512.clone().unwrap_or_default(),
+                sha3_512: f.sha3_512.clone().unwrap_or_default(),
                 size: f.size.unwrap_or_default(),
             };
             ensure!(
@@ -505,7 +507,7 @@ fn unpack_entry<R: Read>(
             let mut out = File::from(fd);
             out.set_permissions(Permissions::from_mode(mode))
                 .with_context(|| format!("chmod {}", dir.join(path).display()))?;
-            let mut hashed = HashingReader::new(entry, want.size);
+            let mut hashed = DualHashingReader::new(entry, want.size);
             io::copy(&mut hashed, &mut out)?;
             hashed.finish(&want).with_context(|| path.to_owned())?;
         }
@@ -697,11 +699,9 @@ fn validate_journal(journal: &Journal) -> Result<()> {
     for i in &journal.put {
         i.manifest
             .validate(&i.manifest.name, &i.manifest.version, &i.manifest.arch)?;
-        ensure!(
-            valid_sha256(&i.blob.sha256),
-            "journal blob {} has bad sha256",
-            i.manifest.name
-        );
+        i.blob
+            .validate()
+            .with_context(|| format!("journal blob {} has invalid dual 512-bit digest", i.manifest.name))?;
     }
     for name in &journal.delete {
         check_name(name)?;
@@ -943,15 +943,25 @@ fn unchanged(root: &Path, f: &FileEntry) -> bool {
             if actual_mode != sanitize_file_mode(f.mode) {
                 return false;
             }
-            hash_open_file(&mut file).is_ok_and(|s| Some(s) == f.sha256)
+            hash_open_file_dual(&mut file)
+                .is_ok_and(|(s512, s3)| Some(s512) == f.sha512 && Some(s3) == f.sha3_512)
         }
     }
 }
 
-fn hash_open_file(file: &mut File) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    io::copy(file, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
+fn hash_open_file_dual(file: &mut File) -> io::Result<(String, String)> {
+    let mut sha512 = Sha512::new();
+    let mut sha3 = Sha3_512::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha512.update(&buf[..n]);
+        sha3.update(&buf[..n]);
+    }
+    Ok((hex::encode(sha512.finalize()), hex::encode(sha3.finalize())))
 }
 
 fn open_dir_chain_create(root: &Path, rel_dir: &str) -> Result<OwnedFd> {

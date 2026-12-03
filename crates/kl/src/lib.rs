@@ -2,6 +2,8 @@ pub mod config;
 pub mod db;
 pub mod index;
 pub mod install;
+#[cfg(feature = "publisher")]
+pub mod keyfile;
 pub mod manifest;
 pub mod repo;
 pub mod trust;

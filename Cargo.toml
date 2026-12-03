@@ -11,12 +11,16 @@ rust-version = "1.85"
 repository = "https://github.com/kido-sh/kido"
 
 [workspace.dependencies]
-kido-trust = { path = "crates/kido-trust" }
+kido-trust = { path = "crates/kido-trust", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sha3 = "0.10"
 hex = "0.4"
 time = { version = "0.3", features = ["parsing", "formatting"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-87", "default-rng"] }
+fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2-256s", "default-rng"] }
+zeroize = { version = "1", features = ["zeroize_derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -26,6 +30,33 @@ pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+[profile.dev.package.fips204]
+opt-level = 3
+
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
 
 [profile.release]
 lto = true

@@ -1,11 +1,14 @@
 use kido_trust::{
-    ROOT_METADATA_SCHEMA, ROOT_SSHSIG_NAMESPACE, RootEnvelope, RootMetadata, RootSignature,
-    base64_decode_strict, build_root_envelope, parse_root_key_openssh,
+    MAX_PQ_ROOT_BYTES, MAX_ROOT_HOPS, PQ_ROOT_ENVELOPE_SCHEMA, PQ_ROOT_METADATA_SCHEMA,
+    PQ_ROOT_NAMESPACE, PqRootEnvelope, PqRootKey, PqRootMetadata, PqSignatureAlgorithm,
+    PqSigningKey, TrustPolicy, base64_decode_strict, base64_encode, build_pq_root_envelope,
 };
+use kl::keyfile::{PassphraseSource, load_signing_key_file};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,15 +37,26 @@ impl Harness {
         self.dir.path().join(rel)
     }
 
-    fn keygen(&self, name: &str) -> PathBuf {
+    fn keygen_root(&self, name: &str) -> PathBuf {
+        self.keygen(name, "slh-dsa-sha2-256s")
+    }
+
+    fn keygen_ts(&self, name: &str) -> PathBuf {
+        self.keygen(name, "ml-dsa-87")
+    }
+
+    fn keygen(&self, name: &str, alg: &str) -> PathBuf {
         let key = self.path(name);
-        let ok = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"])
-            .arg(&key)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "ssh-keygen failed for {name}");
+        Self::kl_repo_ok(&[
+            "keygen",
+            "--alg",
+            alg,
+            "--comment",
+            name,
+            "--no-passphrase",
+            "-o",
+            key.to_str().unwrap(),
+        ]);
         key
     }
 
@@ -50,25 +64,35 @@ impl Harness {
         self.path(&format!("{name}.pub"))
     }
 
-    fn ssh_sign_raw(&self, key_name: &str, namespace: &str, file: &Path) -> PathBuf {
-        let default_sig = PathBuf::from(format!("{}.sig", file.display()));
-        let _ = fs::remove_file(&default_sig);
-        let ok = Command::new("ssh-keygen")
-            .args(["-q", "-Y", "sign", "-n", namespace, "-f"])
-            .arg(self.path(key_name))
-            .arg("--")
-            .arg(file)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "ssh-keygen -Y sign failed for {key_name}");
-        let unique_sig = PathBuf::from(format!("{}.{key_name}.{namespace}.sig", file.display()));
-        fs::rename(&default_sig, &unique_sig).unwrap();
+    fn load_root_sk(&self, name: &str) -> PqSigningKey {
+        load_signing_key_file(
+            &self.path(name),
+            PqSignatureAlgorithm::SlhDsaSha2_256s,
+            PassphraseSource::NoPassphrase,
+        )
+        .unwrap()
+    }
+
+    fn pq_sign_payload_raw(&self, key_name: &str, namespace: &str, payload_file: &Path) -> PathBuf {
+        let sk = self.load_root_sk(key_name);
+        let payload = fs::read(payload_file).unwrap();
+        let sig = sk.sign(namespace, &payload).unwrap();
+        let unique_sig =
+            PathBuf::from(format!("{}.{key_name}.{namespace}.sig", payload_file.display()));
+        fs::write(&unique_sig, sig.to_json_pretty().unwrap()).unwrap();
         unique_sig
     }
 
     fn kl_repo(args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_kl-repo"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn kl_repo_env(args: &[&str], env_key: &str, env_val: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_kl-repo"))
+            .env(env_key, env_val)
             .args(args)
             .output()
             .unwrap()
@@ -195,47 +219,47 @@ impl Harness {
             .root_keys
             .iter()
             .map(|n| {
-                parse_root_key_openssh(&fs::read_to_string(self.pub_path(n)).unwrap(), None)
-                    .unwrap()
+                PqRootKey::parse_encoded(
+                    &fs::read_to_string(self.pub_path(n)).unwrap(),
+                    None,
+                    TrustPolicy::Cnsa2Max,
+                )
+                .unwrap()
             })
             .collect();
-        let timestamp_keys = spec
+        let operational_keys = spec
             .ts_keys
             .iter()
             .map(|n| {
-                parse_root_key_openssh(&fs::read_to_string(self.pub_path(n)).unwrap(), None)
-                    .unwrap()
+                PqRootKey::parse_encoded(
+                    &fs::read_to_string(self.pub_path(n)).unwrap(),
+                    None,
+                    TrustPolicy::Cnsa2Max,
+                )
+                .unwrap()
             })
             .collect();
-        let meta = RootMetadata {
-            schema: ROOT_METADATA_SCHEMA.to_owned(),
-            kl_version: "v1".to_owned(),
+        let meta = PqRootMetadata {
+            schema: PQ_ROOT_METADATA_SCHEMA.to_owned(),
+            kl_version: "v2".to_owned(),
             version: spec.version,
             expires: spec.expires.to_owned(),
             root_threshold: spec.root_threshold,
             root_keys,
-            timestamp_threshold: spec.ts_threshold,
-            timestamp_keys,
+            operational_threshold: spec.ts_threshold,
+            operational_keys,
         };
-        let unsigned = build_root_envelope(&meta, Vec::new()).unwrap();
+        let unsigned_bytes = build_pq_root_envelope(&meta, &[]).unwrap();
+        let unsigned: PqRootEnvelope = serde_json::from_slice(&unsigned_bytes).unwrap();
         let payload_bytes = base64_decode_strict(&unsigned.payload).unwrap();
-        let payload_file = self.path(&format!("craft-payload-v{}.json", spec.version));
-        fs::write(&payload_file, &payload_bytes).unwrap();
         let mut signatures = Vec::new();
         for signer in spec.signers {
-            let sig_path = self.ssh_sign_raw(signer, spec.namespace, &payload_file);
-            let sshsig = fs::read_to_string(&sig_path).unwrap();
-            let rk =
-                parse_root_key_openssh(&fs::read_to_string(self.pub_path(signer)).unwrap(), None)
-                    .unwrap();
-            signatures.push(RootSignature {
-                key_id: rk.id,
-                sshsig,
-            });
+            let sk = self.load_root_sk(signer);
+            signatures.push(sk.sign(spec.namespace, &payload_bytes).unwrap());
         }
-        let env = RootEnvelope {
-            schema: unsigned.schema,
-            payload: unsigned.payload,
+        let env = PqRootEnvelope {
+            schema: PQ_ROOT_ENVELOPE_SCHEMA.to_owned(),
+            payload: base64_encode(&payload_bytes),
             signatures,
         };
         serde_json::to_vec_pretty(&env).unwrap()
@@ -435,20 +459,352 @@ fn copy_dir_all(src: &Path, dst: &Path) {
     }
 }
 
+fn generate_encrypted_test_keys(h: &Harness) -> (PathBuf, [PathBuf; 3], PathBuf) {
+    for bad_alg in ["ed25519", "ssh-ed25519", "rsa", "ecdsa-sha2-nistp256"] {
+        assert_err_contains(
+            &Harness::kl_repo(&[
+                "keygen",
+                "--alg",
+                bad_alg,
+                "--no-passphrase",
+                "-o",
+                h.path("bad.key").to_str().unwrap(),
+            ]),
+            "classical-only algorithm",
+        );
+    }
+
+    let pw_file = h.path("root.pass");
+    fs::write(&pw_file, "offline-vault-passphrase-2026\n").unwrap();
+
+    let roots = [
+        h.path("offline-root-1.key"),
+        h.path("offline-root-2.key"),
+        h.path("offline-root-3.key"),
+    ];
+    for (idx, key_path) in roots.iter().enumerate() {
+        let num = idx + 1;
+        let out = Harness::kl_repo_env(
+            &[
+                "keygen",
+                "--alg",
+                "slh-dsa-sha2-256s",
+                "--comment",
+                &format!("offline-root-{num}"),
+                "--passphrase-env",
+                "KL_TEST_PW",
+                "-o",
+                key_path.to_str().unwrap(),
+            ],
+            "KL_TEST_PW",
+            "offline-vault-passphrase-2026",
+        );
+        assert_ok(&out);
+        let mode = fs::symlink_metadata(key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private key must be 0600");
+        let raw_key = fs::read_to_string(key_path).unwrap();
+        assert!(raw_key.contains("\"argon2id-aes256gcm\""));
+        assert!(!raw_key.contains("secret_key"));
+        let pub_text = fs::read_to_string(format!("{}.pub", key_path.display())).unwrap();
+        assert!(pub_text.starts_with("slh-dsa-sha2-256s:"));
+    }
+
+    let ts_key = h.path("online-ts.key");
+    let ts_out = Harness::kl_repo(&[
+        "keygen",
+        "--alg",
+        "ml-dsa-87",
+        "--comment",
+        "online-ts-1",
+        "--passphrase-file",
+        pw_file.to_str().unwrap(),
+        "-o",
+        ts_key.to_str().unwrap(),
+    ]);
+    assert_ok(&ts_out);
+    assert_eq!(
+        fs::symlink_metadata(&ts_key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let ts_pub_text = fs::read_to_string(format!("{}.pub", ts_key.display())).unwrap();
+    assert!(ts_pub_text.starts_with("ml-dsa-87:"));
+    (pw_file, roots, ts_key)
+}
+
+fn assert_root_init_rejects_bad_passphrase_and_wrong_algorithms(
+    r1: &Path,
+    r2: &Path,
+    r1_pub: &str,
+    r2_pub: &str,
+    r3_pub: &str,
+    ts_pub: &str,
+    root1: &Path,
+) {
+    assert_err_contains(
+        &Harness::kl_repo_env(
+            &[
+                "root-init",
+                "--kl-version",
+                "v2",
+                "--root-threshold",
+                "2",
+                "--root-key",
+                r1_pub,
+                "--root-key",
+                r2_pub,
+                "--root-key",
+                r3_pub,
+                "--timestamp-threshold",
+                "1",
+                "--timestamp-key",
+                ts_pub,
+                "--sign-key",
+                r1.to_str().unwrap(),
+                "--sign-key",
+                r2.to_str().unwrap(),
+                "--passphrase-env",
+                "KL_TEST_PW",
+                "-o",
+                root1.to_str().unwrap(),
+            ],
+            "KL_TEST_PW",
+            "wrong-passphrase",
+        ),
+        "wrong passphrase",
+    );
+
+    assert_err_contains(
+        &Harness::kl_repo(&[
+            "root-init",
+            "--kl-version",
+            "v2",
+            "--root-threshold",
+            "1",
+            "--root-key",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILz5YT7jyCbPGi+HGUjjcYZR1ttoHPy+2RGqcAiIPiny old@kido.sh",
+            "--timestamp-threshold",
+            "1",
+            "--timestamp-key",
+            ts_pub,
+            "-o",
+            root1.to_str().unwrap(),
+        ]),
+        "classical-only algorithm",
+    );
+
+    assert_err_contains(
+        &Harness::kl_repo(&[
+            "root-init",
+            "--kl-version",
+            "v2",
+            "--root-threshold",
+            "1",
+            "--root-key",
+            ts_pub,
+            "--timestamp-threshold",
+            "1",
+            "--timestamp-key",
+            ts_pub,
+            "-o",
+            root1.to_str().unwrap(),
+        ]),
+        "must use slh-dsa-sha2-256s",
+    );
+    assert_err_contains(
+        &Harness::kl_repo(&[
+            "root-init",
+            "--kl-version",
+            "v2",
+            "--root-threshold",
+            "1",
+            "--root-key",
+            r1_pub,
+            "--timestamp-threshold",
+            "1",
+            "--timestamp-key",
+            r1_pub,
+            "-o",
+            root1.to_str().unwrap(),
+        ]),
+        "must use ml-dsa-87",
+    );
+}
+
+fn assert_kl_fails_closed_and_installs_demo(h: &Harness, repo_s: &str, root1: &Path) {
+    assert_err_contains(
+        &h.kl(
+            "empty_client",
+            &[
+                "--repo",
+                &format!("file://{repo_s}"),
+                "--os-version",
+                OS_VER,
+                "--os-build",
+                OS_BUILD,
+                "--arch",
+                ARCH,
+                "update",
+            ],
+        ),
+        if kl::trust::EMBEDDED_ROOT_JSON.trim().is_empty() {
+            "no post-quantum TUF bootstrap root configured"
+        } else {
+            "signature is not from a trusted key"
+        },
+    );
+
+    let fake_v1_root = h.path("legacy-v1-root.json");
+    fs::write(
+        &fake_v1_root,
+        r#"{"schema":"kido-kl-root-envelope-v1","payload":"e30=","signatures":[]}"#,
+    )
+    .unwrap();
+    assert_err_contains(
+        &h.kl(
+            "classical_client",
+            &[
+                "--root-bootstrap",
+                fake_v1_root.to_str().unwrap(),
+                "key",
+                "status",
+            ],
+        ),
+        "classical-only algorithm",
+    );
+
+    assert_ok(&h.kl(
+        "pq_client",
+        &[
+            "--repo",
+            &format!("file://{repo_s}"),
+            "--os-version",
+            OS_VER,
+            "--os-build",
+            OS_BUILD,
+            "--arch",
+            ARCH,
+            "--root-bootstrap",
+            root1.to_str().unwrap(),
+            "add",
+            "demo",
+        ],
+    ));
+    assert_eq!(
+        fs::read(h.path("pq_client/usr/lib/libdemo.dylib")).unwrap(),
+        b"demo dylib bytes"
+    );
+}
+
+#[test]
+fn keygen_encrypted_argon2id_aes256gcm_end_to_end_and_classical_rejection() {
+    let h = Harness::new();
+    let (pw_file, [r1, r2, r3], ts_key) = generate_encrypted_test_keys(&h);
+    let r1_pub = format!("{}.pub", r1.display());
+    let r2_pub = format!("{}.pub", r2.display());
+    let r3_pub = format!("{}.pub", r3.display());
+    let ts_pub = format!("{}.pub", ts_key.display());
+    let repo = h.path("repo");
+    let root1 = repo.join("v2/root.1.json");
+
+    assert_root_init_rejects_bad_passphrase_and_wrong_algorithms(
+        &r1, &r2, &r1_pub, &r2_pub, &r3_pub, &ts_pub, &root1,
+    );
+
+    assert_ok(&Harness::kl_repo(&[
+        "root-init",
+        "--kl-version",
+        "v2",
+        "--expires-days",
+        "365",
+        "--root-threshold",
+        "2",
+        "--root-key",
+        &r1_pub,
+        "--root-key",
+        &r2_pub,
+        "--root-key",
+        &r3_pub,
+        "--timestamp-threshold",
+        "1",
+        "--timestamp-key",
+        &ts_pub,
+        "--sign-key",
+        r1.to_str().unwrap(),
+        "--sign-key",
+        r2.to_str().unwrap(),
+        "--passphrase-file",
+        pw_file.to_str().unwrap(),
+        "-o",
+        root1.to_str().unwrap(),
+    ]));
+
+    h.pack_sample_repo(&repo);
+    let repo_s = repo.to_str().unwrap();
+    for sub in [
+        vec!["index", "--arch", ARCH, "--version", "1"],
+        vec!["timestamp", "--version", "1"],
+    ] {
+        let mut args = vec![
+            "--repo",
+            repo_s,
+            "--os-version",
+            OS_VER,
+            "--os-build",
+            OS_BUILD,
+        ];
+        args.extend(sub);
+        Harness::kl_repo_ok(&args);
+    }
+    assert_err_contains(
+        &Harness::kl_repo_env(
+            &[
+                "--repo",
+                repo_s,
+                "--os-version",
+                OS_VER,
+                "--os-build",
+                OS_BUILD,
+                "sign",
+                "--key",
+                ts_key.to_str().unwrap(),
+                "--passphrase-env",
+                "KL_TS_PW",
+            ],
+            "KL_TS_PW",
+            "not-the-passphrase",
+        ),
+        "wrong passphrase",
+    );
+    assert_ok(&Harness::kl_repo(&[
+        "--repo",
+        repo_s,
+        "--os-version",
+        OS_VER,
+        "--os-build",
+        OS_BUILD,
+        "sign",
+        "--key",
+        ts_key.to_str().unwrap(),
+        "--passphrase-file",
+        pw_file.to_str().unwrap(),
+    ]));
+    assert_kl_fails_closed_and_installs_demo(&h, repo_s, &root1);
+}
+
 fn setup_revocation_fixture(h: &Harness) -> (PathBuf, PathBuf, PathBuf, HttpServer) {
-    h.keygen("cold_root");
-    h.keygen("release_a");
-    h.keygen("release_b");
+    h.keygen_root("cold_root");
+    h.keygen_ts("release_a");
+    h.keygen_ts("release_b");
 
     let repo = h.path("repo");
     h.pack_sample_repo(&repo);
     h.publish_timestamp(&repo, 1, &["release_a"]);
 
-    let root1 = repo.join("v1/root.1.json");
+    let root1 = repo.join("v2/root.1.json");
     Harness::kl_repo_ok(&[
         "root-init",
         "--kl-version",
-        "v1",
+        "v2",
         "--expires-days",
         "365",
         "--root-threshold",
@@ -472,7 +828,7 @@ fn setup_revocation_fixture(h: &Harness) -> (PathBuf, PathBuf, PathBuf, HttpServ
     fs::write(
         client_root.join("etc/kl.conf"),
         format!(
-            "repo = {}\nkl_version = v1\nos_version = {OS_VER}\nos_build = {OS_BUILD}\nchannel = latest\narch = {ARCH}\nroot_bootstrap = /etc/kl/root.1.json\n",
+            "repo = {}\nkl_version = v2\nos_version = {OS_VER}\nos_build = {OS_BUILD}\nchannel = latest\narch = {ARCH}\nroot_bootstrap = /etc/kl/root.1.json\n",
             srv.url
         ),
     )
@@ -483,34 +839,43 @@ fn setup_revocation_fixture(h: &Harness) -> (PathBuf, PathBuf, PathBuf, HttpServ
 #[test]
 fn compromised_release_key_revocation_and_key_status_end_to_end() {
     let h = Harness::new();
-    let (repo, root1, client_root, _srv) = setup_revocation_fixture(&h);
+    let (repo, root1, client_root, srv) = setup_revocation_fixture(&h);
 
     let status_before = h.kl("client", &["key", "status"]);
     assert_ok(&status_before);
     let sb = String::from_utf8(status_before.stdout).unwrap();
-    assert!(sb.contains("mode: tuf-two-tier-root"), "{sb}");
+    assert!(sb.contains("mode: pq-tuf-v2"), "{sb}");
+    assert!(sb.contains("slh-dsa-sha2-256s"), "{sb}");
+    assert!(sb.contains("ml-dsa-87"), "{sb}");
     assert!(sb.contains("root_version: 1"), "{sb}");
     assert!(sb.contains("(not cached yet)"), "{sb}");
 
-    // Fail-closed: cannot combine legacy --keys with configured TUF root_bootstrap.
-    assert_err_contains(
-        &h.kl(
-            "client",
-            &[
-                "--keys",
-                h.pub_path("release_a").to_str().unwrap(),
-                "update",
-            ],
-        ),
-        "cannot use legacy --keys",
-    );
-
-    // 1. Initial `kl update` succeeds under root.1 + release_a.
+    // 1. Initial `kl update` succeeds under root.1 + ML-DSA-87 release_a.
     assert_ok(&h.kl("client", &["update"]));
     assert!(client_root.join("var/db/kl/root.json").is_file());
 
+    // Tampered ML-DSA-87 timestamp signature is rejected!
+    let sig_path = repo.join(format!("v2/26/5/0/{OS_BUILD}/latest/timestamp.json.sig"));
+    let orig_sig = fs::read(&sig_path).unwrap();
+    let mut sig_json: serde_json::Value = serde_json::from_slice(&orig_sig).unwrap();
+    let mut raw_sig =
+        base64_decode_strict(sig_json["signatures"][0]["signature"].as_str().unwrap()).unwrap();
+    raw_sig[42] ^= 0x01;
+    sig_json["signatures"][0]["signature"] = serde_json::Value::String(base64_encode(&raw_sig));
+    fs::write(&sig_path, serde_json::to_vec(&sig_json).unwrap()).unwrap();
+    assert_err_contains(&h.kl("client", &["update"]), "not from a trusted key");
+
+    // Classical OpenSSH PEM signature in timestamp.json.sig is rejected fail-closed!
+    fs::write(
+        &sig_path,
+        "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n",
+    )
+    .unwrap();
+    assert_err_contains(&h.kl("client", &["update"]), "classical-only algorithm");
+    fs::write(&sig_path, &orig_sig).unwrap();
+
     // 2. Publish root.2 revoking release_a and authorizing release_b.
-    let root2 = repo.join("v1/root.2.json");
+    let root2 = repo.join("v2/root.2.json");
     Harness::kl_repo_ok(&[
         "root-rotate",
         "--prev",
@@ -536,13 +901,41 @@ fn compromised_release_key_revocation_and_key_status_end_to_end() {
     assert!(sa.contains("root_version: 2"), "{sa}");
     assert!(sa.contains("(present)"), "{sa}");
 
-    // 3. Re-sign timestamp v2 with new release_b -> SUCCEEDS and installs demo!
+    // 3. Re-sign timestamp v2 with new ML-DSA-87 release_b -> SUCCEEDS and installs demo!
     h.publish_timestamp(&repo, 2, &["release_b"]);
     assert_ok(&h.kl("client", &["update"]));
     assert_ok(&h.kl("client", &["add", "demo"]));
     assert_eq!(
         fs::read(client_root.join("usr/lib/libdemo.dylib")).unwrap(),
         b"demo dylib bytes"
+    );
+
+    // Tampered SLH-DSA-SHA2-256s signature in root.3.json MUST BE REJECTED!
+    let root3 = repo.join("v2/root.3.json");
+    Harness::kl_repo_ok(&[
+        "root-rotate",
+        "--prev",
+        root2.to_str().unwrap(),
+        "--expires-days",
+        "365",
+        "--sign-key",
+        h.path("cold_root").to_str().unwrap(),
+        "-o",
+        root3.to_str().unwrap(),
+    ]);
+    let mut r3_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&root3).unwrap()).unwrap();
+    let mut r3_sig =
+        base64_decode_strict(r3_json["signatures"][0]["signature"].as_str().unwrap()).unwrap();
+    r3_sig[100] ^= 0x80;
+    r3_json["signatures"][0]["signature"] = serde_json::Value::String(base64_encode(&r3_sig));
+    srv.set_override(
+        "/v2/root.3.json",
+        OverrideReply::Body(serde_json::to_vec(&r3_json).unwrap()),
+    );
+    assert_err_contains(
+        &h.kl("client", &["update"]),
+        "insufficient previous root signatures",
     );
 }
 
@@ -551,7 +944,7 @@ fn rollback_and_primary_503_fail_closed_end_to_end() {
     let h = Harness::new();
     let (repo, root1, client_root, srv) = setup_revocation_fixture(&h);
 
-    let root2 = repo.join("v1/root.2.json");
+    let root2 = repo.join("v2/root.2.json");
     Harness::kl_repo_ok(&[
         "root-rotate",
         "--prev",
@@ -575,10 +968,10 @@ fn rollback_and_primary_503_fail_closed_end_to_end() {
         "older than root version 2 seen before",
     );
 
-    // Server serving root.1 at /v1/root.3.json MUST be rejected as rollback!
+    // Server serving root.1 at /v2/root.3.json MUST be rejected as rollback!
     fs::copy(&root2, client_root.join("var/db/kl/root.json")).unwrap();
     srv.set_override(
-        "/v1/root.3.json",
+        "/v2/root.3.json",
         OverrideReply::Body(fs::read(&root1).unwrap()),
     );
     assert_err_contains(
@@ -587,7 +980,7 @@ fn rollback_and_primary_503_fail_closed_end_to_end() {
     );
 
     // Fail-closed on primary 503 during root update check!
-    srv.set_override("/v1/root.3.json", OverrideReply::Status(503));
+    srv.set_override("/v2/root.3.json", OverrideReply::Status(503));
     assert_err_contains(&h.kl("client", &["update"]), "503");
 
     srv.clear_overrides();
@@ -598,7 +991,7 @@ fn airgap_sign_root1(h: &Harness, root1: &Path) {
     Harness::kl_repo_ok(&[
         "root-init",
         "--kl-version",
-        "v1",
+        "v2",
         "--expires-days",
         "365",
         "--root-threshold",
@@ -625,7 +1018,7 @@ fn airgap_sign_root1(h: &Harness, root1: &Path) {
         payload1.to_str().unwrap(),
     ]);
     // Wrong namespace signature MUST be refused by root-attach-sig!
-    let wrong_ns_sig = h.ssh_sign_raw("r1", kl::NAMESPACE, &payload1);
+    let wrong_ns_sig = h.pq_sign_payload_raw("r1", kl::NAMESPACE, &payload1);
     assert_err_contains(
         &Harness::kl_repo(&[
             "root-attach-sig",
@@ -634,10 +1027,48 @@ fn airgap_sign_root1(h: &Harness, root1: &Path) {
             "--sig",
             wrong_ns_sig.to_str().unwrap(),
         ]),
-        "wrong SSHSIG namespace",
+        "wrong PQ root namespace",
     );
-    let sig1_r1 = h.ssh_sign_raw("r1", ROOT_SSHSIG_NAMESPACE, &payload1);
-    let sig1_r2 = h.ssh_sign_raw("r2", ROOT_SSHSIG_NAMESPACE, &payload1);
+    // Classical SSHSIG PEM MUST be refused by root-attach-sig!
+    let fake_ssh_sig = h.path("fake.sshsig");
+    fs::write(
+        &fake_ssh_sig,
+        "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n",
+    )
+    .unwrap();
+    assert_err_contains(
+        &Harness::kl_repo(&[
+            "root-attach-sig",
+            "--root",
+            root1.to_str().unwrap(),
+            "--sig",
+            fake_ssh_sig.to_str().unwrap(),
+        ]),
+        "classical-only algorithm",
+    );
+
+    // Offline sign with native `kl-repo root-sign-payload`!
+    let sig1_r1 = h.path("root1.r1.sig");
+    let sig1_r2 = h.path("root1.r2.sig");
+    Harness::kl_repo_ok(&[
+        "root-sign-payload",
+        "--key",
+        h.path("r1").to_str().unwrap(),
+        "--payload",
+        payload1.to_str().unwrap(),
+        "-o",
+        sig1_r1.to_str().unwrap(),
+    ]);
+    Harness::kl_repo_ok(&[
+        "root-sign-payload",
+        "--key",
+        h.path("r2").to_str().unwrap(),
+        "--payload",
+        payload1.to_str().unwrap(),
+        "-o",
+        sig1_r2.to_str().unwrap(),
+    ]);
+
     Harness::kl_repo_ok(&[
         "root-attach-sig",
         "--root",
@@ -695,7 +1126,16 @@ fn airgap_rotate_root2(h: &Harness, root1: &Path, root2: &Path) {
         payload2.to_str().unwrap(),
     ]);
     for signer in ["r1", "r3", "r4"] {
-        let sig_file = h.ssh_sign_raw(signer, ROOT_SSHSIG_NAMESPACE, &payload2);
+        let sig_file = h.path(&format!("root2.{signer}.sig"));
+        Harness::kl_repo_ok(&[
+            "root-sign-payload",
+            "--key",
+            h.path(signer).to_str().unwrap(),
+            "--payload",
+            payload2.to_str().unwrap(),
+            "-o",
+            sig_file.to_str().unwrap(),
+        ]);
         Harness::kl_repo_ok(&[
             "root-attach-sig",
             "--root",
@@ -711,23 +1151,26 @@ fn airgap_rotate_root2(h: &Harness, root1: &Path, root2: &Path) {
 #[test]
 fn two_of_three_threshold_rotation_chain_and_airgapped_signing_roundtrip() {
     let h = Harness::new();
-    for k in ["r1", "r2", "r3", "r4", "r5", "ts1", "ts2", "ts3"] {
-        h.keygen(k);
+    for k in ["r1", "r2", "r3", "r4", "r5"] {
+        h.keygen_root(k);
+    }
+    for k in ["ts1", "ts2", "ts3"] {
+        h.keygen_ts(k);
     }
 
     let repo = h.path("repo");
     h.pack_sample_repo(&repo);
 
-    // Step 1: Air-gapped 2-of-3 root.1 (r1, r2, r3; ts1).
-    let root1 = repo.join("v1/root.1.json");
+    // Air-gapped 2-of-3 SLH-DSA-SHA2-256s root.1 (r1, r2, r3; ts1).
+    let root1 = repo.join("v2/root.1.json");
     airgap_sign_root1(&h, &root1);
 
-    // Step 2: Air-gapped rotate root.1 -> root.2 (root {r3, r4, r5}, ts2).
-    let root2 = repo.join("v1/root.2.json");
+    // Air-gapped rotate root.1 -> root.2 (root {r3, r4, r5}, ts2).
+    let root2 = repo.join("v2/root.2.json");
     airgap_rotate_root2(&h, &root1, &root2);
 
-    // Step 3: Inline rotate root.2 -> root.3 upgrading timestamp to 2-of-2 (ts2, ts3).
-    let root3 = repo.join("v1/root.3.json");
+    // Inline rotate root.2 -> root.3 upgrading timestamp to 2-of-2 ML-DSA-87 (ts2, ts3).
+    let root3 = repo.join("v2/root.3.json");
     Harness::kl_repo_ok(&[
         "root-rotate",
         "--prev",
@@ -749,10 +1192,12 @@ fn two_of_three_threshold_rotation_chain_and_airgapped_signing_roundtrip() {
     ]);
 
     h.publish_timestamp(&repo, 1, &["ts2", "ts3"]);
-    let ts_path = repo.join(format!("v1/26/5/0/{OS_BUILD}/latest/timestamp.json"));
+    let ts_path = repo.join(format!("v2/26/5/0/{OS_BUILD}/latest/timestamp.json"));
 
     let verify_out = Harness::kl_repo_ok(&[
         "root-verify",
+        "--kl-version",
+        "v2",
         root1.to_str().unwrap(),
         root2.to_str().unwrap(),
         root3.to_str().unwrap(),
@@ -762,11 +1207,13 @@ fn two_of_three_threshold_rotation_chain_and_airgapped_signing_roundtrip() {
     assert!(
         String::from_utf8(verify_out.stdout)
             .unwrap()
-            .contains("verified root chain v1 -> v3")
+            .contains("verified PQ root chain v1 -> v3")
     );
     assert_err_contains(
         &Harness::kl_repo(&[
             "root-verify",
+            "--kl-version",
+            "v2",
             root1.to_str().unwrap(),
             root3.to_str().unwrap(),
         ]),
@@ -794,6 +1241,7 @@ fn two_of_three_threshold_rotation_chain_and_airgapped_signing_roundtrip() {
     let status = h.kl("client", &["key", "status"]);
     assert_ok(&status);
     let st = String::from_utf8(status.stdout).unwrap();
+    assert!(st.contains("mode: pq-tuf-v2"), "{st}");
     assert!(st.contains("root_version: 3"), "{st}");
     assert!(st.contains("root_threshold: 2/3"), "{st}");
     assert!(st.contains("timestamp_threshold: 2/2"), "{st}");
@@ -802,19 +1250,19 @@ fn two_of_three_threshold_rotation_chain_and_airgapped_signing_roundtrip() {
 #[test]
 fn mirror_withholding_attack_is_defeated_by_primary_only_root_fetching() {
     let h = Harness::new();
-    h.keygen("cold_root");
-    h.keygen("release_a");
-    h.keygen("release_b");
+    h.keygen_root("cold_root");
+    h.keygen_ts("release_a");
+    h.keygen_ts("release_b");
 
     let primary_dir = h.path("primary");
     h.pack_sample_repo(&primary_dir);
     h.publish_timestamp(&primary_dir, 1, &["release_a"]);
 
-    let root1 = primary_dir.join("v1/root.1.json");
+    let root1 = primary_dir.join("v2/root.1.json");
     Harness::kl_repo_ok(&[
         "root-init",
         "--kl-version",
-        "v1",
+        "v2",
         "--expires-days",
         "365",
         "--root-threshold",
@@ -831,12 +1279,11 @@ fn mirror_withholding_attack_is_defeated_by_primary_only_root_fetching() {
         root1.to_str().unwrap(),
     ]);
 
-    // Malicious mirror withholds root.2 (404) and serves timestamp v2 signed by revoked release_a!
     let evil_mirror_dir = h.path("evil-mirror");
     copy_dir_all(&primary_dir, &evil_mirror_dir);
     h.publish_timestamp(&evil_mirror_dir, 2, &["release_a"]);
 
-    let root2 = primary_dir.join("v1/root.2.json");
+    let root2 = primary_dir.join("v2/root.2.json");
     Harness::kl_repo_ok(&[
         "root-rotate",
         "--prev",
@@ -854,7 +1301,7 @@ fn mirror_withholding_attack_is_defeated_by_primary_only_root_fetching() {
     let primary_srv = HttpServer::start(primary_dir);
     let mirror_srv = HttpServer::start(evil_mirror_dir);
     primary_srv.set_override(
-        &format!("/v1/26/5/0/{OS_BUILD}/latest/timestamp.json"),
+        &format!("/v2/26/5/0/{OS_BUILD}/latest/timestamp.json"),
         OverrideReply::Status(503),
     );
 
@@ -897,16 +1344,17 @@ fn mirror_withholding_attack_is_defeated_by_primary_only_root_fetching() {
         primary_srv
             .recorded_paths()
             .iter()
-            .any(|p| p == "/v1/root.2.json"),
-        "primary must have been queried for /v1/root.2.json: {:?}",
+            .any(|p| p == "/v2/root.2.json"),
+        "primary must have been queried for /v2/root.2.json: {:?}",
         primary_srv.recorded_paths()
     );
 }
 
 fn adversarial_fixture(h: &Harness) -> (HttpServer, PathBuf, String, String) {
-    for k in ["r1", "r2", "r3", "r4", "ts1"] {
-        h.keygen(k);
+    for k in ["r1", "r2", "r3", "r4"] {
+        h.keygen_root(k);
     }
+    h.keygen_ts("ts1");
     let now = OffsetDateTime::now_utc();
     let future = (now + time::Duration::days(30)).format(&Rfc3339).unwrap();
     let past = (now - time::Duration::days(10)).format(&Rfc3339).unwrap();
@@ -923,7 +1371,7 @@ fn adversarial_fixture(h: &Harness) -> (HttpServer, PathBuf, String, String) {
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r2"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
     let root1 = h.path("root.1.json");
     fs::write(&root1, &root1_bytes).unwrap();
@@ -969,9 +1417,9 @@ fn rejects_threshold_bypass_missing_cross_sigs_gap_and_namespace_replay_over_htt
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r1", "r4"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(dup_sig_v2));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(dup_sig_v2));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_dup", &root1),
         "insufficient previous root signatures",
@@ -986,9 +1434,9 @@ fn rejects_threshold_bypass_missing_cross_sigs_gap_and_namespace_replay_over_htt
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r4"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(no_old_v2));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(no_old_v2));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_no_old", &root1),
         "insufficient previous root signatures",
@@ -1003,15 +1451,15 @@ fn rejects_threshold_bypass_missing_cross_sigs_gap_and_namespace_replay_over_htt
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r2"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(no_new_v2));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(no_new_v2));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_no_new", &root1),
         "insufficient new root signatures",
     );
 
-    // 4. Version gap: root.3 served at /v1/root.2.json.
+    // 4. Version gap: root.3 served at /v2/root.2.json.
     let gap_v3 = h.craft_signed_envelope(&CraftSpec {
         version: 3,
         expires: &future,
@@ -1020,9 +1468,9 @@ fn rejects_threshold_bypass_missing_cross_sigs_gap_and_namespace_replay_over_htt
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r2"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(gap_v3));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(gap_v3));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_gap", &root1),
         "expected root version 2, got 3",
@@ -1039,11 +1487,101 @@ fn rejects_threshold_bypass_missing_cross_sigs_gap_and_namespace_replay_over_htt
         signers: &["r1", "r2"],
         namespace: kl::NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(bad_ns_v2));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(bad_ns_v2));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_ns", &root1),
         "insufficient previous root signatures",
     );
+
+    // 6. Classical downgrade envelope served at /v2/root.2.json is rejected fail-closed!
+    srv.set_override(
+        "/v2/root.2.json",
+        OverrideReply::Body(
+            br#"{"schema":"kido-kl-root-envelope-v1","payload":"e30=","signatures":[]}"#.to_vec(),
+        ),
+    );
+    assert_err_contains(
+        &kl_update_with_bootstrap(&h, &srv, "c_classical", &root1),
+        "classical-only algorithm",
+    );
+}
+
+fn populate_parallel_chain_dos(h: &Harness, srv: &HttpServer, future: &str) -> PathBuf {
+    let simple_v1 = h.craft_signed_envelope(&CraftSpec {
+        version: 1,
+        expires: future,
+        root_threshold: 1,
+        root_keys: &["r1"],
+        ts_threshold: 1,
+        ts_keys: &["ts1"],
+        signers: &["r1"],
+        namespace: PQ_ROOT_NAMESPACE,
+    });
+    let simple_v1_path = h.path("simple.root.1.json");
+    fs::write(&simple_v1_path, &simple_v1).unwrap();
+
+    let root_pub = PqRootKey::parse_encoded(
+        &fs::read_to_string(h.pub_path("r1")).unwrap(),
+        None,
+        TrustPolicy::Cnsa2Max,
+    )
+    .unwrap();
+    let ts_pub = PqRootKey::parse_encoded(
+        &fs::read_to_string(h.pub_path("ts1")).unwrap(),
+        None,
+        TrustPolicy::Cnsa2Max,
+    )
+    .unwrap();
+    let signer_bytes = h.load_root_sk("r1").to_bytes();
+
+    let total_hops = usize::try_from(MAX_ROOT_HOPS + 1).unwrap();
+    let workers = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(16);
+    let versions: Vec<u64> = (2..=(MAX_ROOT_HOPS + 2)).collect();
+    let chunk_len = total_hops.div_ceil(workers);
+    let signed_hops: Vec<(u64, Vec<u8>)> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in versions.chunks(chunk_len) {
+            let root_pub = root_pub.clone();
+            let ts_pub = ts_pub.clone();
+            let expires = future.to_owned();
+            let sk_bytes = signer_bytes.clone();
+            handles.push(scope.spawn(move || {
+                let sk = PqSigningKey::from_bytes(
+                    PqSignatureAlgorithm::SlhDsaSha2_256s,
+                    sk_bytes.as_slice(),
+                )
+                .unwrap();
+                chunk
+                    .iter()
+                    .map(|&ver| {
+                        let meta = PqRootMetadata {
+                            schema: PQ_ROOT_METADATA_SCHEMA.to_owned(),
+                            kl_version: "v2".to_owned(),
+                            version: ver,
+                            expires: expires.clone(),
+                            root_threshold: 1,
+                            root_keys: vec![root_pub.clone()],
+                            operational_threshold: 1,
+                            operational_keys: vec![ts_pub.clone()],
+                        };
+                        (ver, build_pq_root_envelope(&meta, &[&sk]).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut all = Vec::with_capacity(total_hops);
+        for hnd in handles {
+            all.extend(hnd.join().unwrap());
+        }
+        all
+    });
+    for (ver, env) in signed_hops {
+        srv.set_override(&format!("/v2/root.{ver}.json"), OverrideReply::Body(env));
+    }
+    simple_v1_path
 }
 
 #[test]
@@ -1060,9 +1598,9 @@ fn handles_expired_roots_oversized_payload_and_chain_dos_over_http() {
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r2"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(expired_v2));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(expired_v2));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_exp_final", &root1),
         "root metadata version 2 expired",
@@ -1077,7 +1615,7 @@ fn handles_expired_roots_oversized_payload_and_chain_dos_over_http() {
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r2"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
     let exp_root1_path = h.path("expired.root.1.json");
     fs::write(&exp_root1_path, &expired_v1).unwrap();
@@ -1089,9 +1627,9 @@ fn handles_expired_roots_oversized_payload_and_chain_dos_over_http() {
         ts_threshold: 1,
         ts_keys: &["ts1"],
         signers: &["r1", "r2"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
+        namespace: PQ_ROOT_NAMESPACE,
     });
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(valid_v2));
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(valid_v2));
     assert_ok(&kl_update_with_bootstrap(
         &h,
         &srv,
@@ -1099,62 +1637,19 @@ fn handles_expired_roots_oversized_payload_and_chain_dos_over_http() {
         &exp_root1_path,
     ));
 
-    // 3. Oversized root payload (> 256 KiB) -> REJECTED cleanly!
-    let huge = vec![b' '; usize::try_from(kido_trust::MAX_ROOT_BYTES).unwrap() + 16];
-    srv.set_override("/v1/root.2.json", OverrideReply::Body(huge));
+    // 3. Oversized root payload (> MAX_PQ_ROOT_BYTES) -> REJECTED cleanly!
+    let huge = vec![b' '; usize::try_from(MAX_PQ_ROOT_BYTES).unwrap() + 16];
+    srv.set_override("/v2/root.2.json", OverrideReply::Body(huge));
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_huge", &root1),
         "is larger than",
     );
 
-    // 4. Chain DoS (> 64 hops) -> REJECTED cleanly!
+    // 4. Chain DoS (> MAX_ROOT_HOPS = 64) -> REJECTED cleanly!
     srv.clear_overrides();
-    let simple_v1 = h.craft_signed_envelope(&CraftSpec {
-        version: 1,
-        expires: &future,
-        root_threshold: 1,
-        root_keys: &["r1"],
-        ts_threshold: 1,
-        ts_keys: &["ts1"],
-        signers: &["r1"],
-        namespace: ROOT_SSHSIG_NAMESPACE,
-    });
-    let simple_v1_path = h.path("simple.root.1.json");
-    fs::write(&simple_v1_path, &simple_v1).unwrap();
-    for ver in 2..=(kido_trust::MAX_ROOT_HOPS + 2) {
-        let env = h.craft_signed_envelope(&CraftSpec {
-            version: ver,
-            expires: &future,
-            root_threshold: 1,
-            root_keys: &["r1"],
-            ts_threshold: 1,
-            ts_keys: &["ts1"],
-            signers: &["r1"],
-            namespace: ROOT_SSHSIG_NAMESPACE,
-        });
-        srv.set_override(&format!("/v1/root.{ver}.json"), OverrideReply::Body(env));
-    }
+    let simple_v1_path = populate_parallel_chain_dos(&h, &srv, &future);
     assert_err_contains(
         &kl_update_with_bootstrap(&h, &srv, "c_dos", &simple_v1_path),
         "exceeds maximum of 64 hops",
     );
-}
-
-#[test]
-fn key_status_works_in_legacy_single_key_mode() {
-    let h = Harness::new();
-    h.keygen("legacy");
-    let out = h.kl(
-        "legacy_client",
-        &[
-            "--keys",
-            h.pub_path("legacy").to_str().unwrap(),
-            "key",
-            "status",
-        ],
-    );
-    assert_ok(&out);
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("mode: legacy-single-key"), "{text}");
-    assert!(text.contains("trusted_keys:"), "{text}");
 }

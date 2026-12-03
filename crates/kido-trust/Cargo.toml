@@ -7,14 +7,22 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+default = ["legacy-v1"]
+legacy-v1 = ["dep:ssh-key", "dep:ed25519-dalek"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha3.workspace = true
 hex.workspace = true
 time.workspace = true
-ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519"] }
-ed25519-dalek = { version = "2", default-features = false }
+fips204.workspace = true
+fips205.workspace = true
+zeroize.workspace = true
+ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519"], optional = true }
+ed25519-dalek = { version = "2", default-features = false, optional = true }
 
 [lints]
 workspace = true

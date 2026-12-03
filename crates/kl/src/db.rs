@@ -1,12 +1,13 @@
 use crate::manifest::{Manifest, check_name, fold_path};
 use anyhow::{Context, Result, bail, ensure};
-use kido_trust::{BlobRef, MAX_ROOT_BYTES, VerifiedRoot, decode_root_envelope};
+use kido_trust::{DualBlobRef, MAX_PQ_ROOT_BYTES, VerifiedPqRoot, decode_pq_root_envelope};
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, flock, mkdirat, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,9 +16,10 @@ const DB_MANIFEST_LIMIT: u64 = 16 << 20;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Installed {
     pub manifest: Manifest,
-    pub blob: BlobRef,
+    pub blob: DualBlobRef,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -211,10 +213,10 @@ impl Db {
     }
 
     pub fn read_root(&self) -> Result<Option<Vec<u8>>> {
-        read_file_nofollow(&self.root_path(), MAX_ROOT_BYTES)
+        read_file_nofollow(&self.root_path(), MAX_PQ_ROOT_BYTES)
     }
 
-    pub fn put_root(&self, root: &VerifiedRoot) -> Result<()> {
+    pub fn put_root(&self, root: &VerifiedPqRoot) -> Result<()> {
         let mut state = self.state()?;
         let seen = state.root_seen.get(root.kl_version()).copied().unwrap_or(0);
         if root.version() < seen {
@@ -225,7 +227,7 @@ impl Db {
             .into());
         }
         if let Some(existing) = self.read_root()? {
-            let (_, _, existing_meta) = decode_root_envelope(&existing)
+            let (_, _, existing_meta) = decode_pq_root_envelope(&existing)
                 .with_context(|| format!("decode cached {}", self.root_path().display()))?;
             if existing_meta.kl_version == root.kl_version()
                 && root.version() < existing_meta.version
@@ -296,6 +298,15 @@ pub fn read_file_nofollow(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_mode(path, bytes, 0o644)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn raw_mode(mode: u32) -> rustix::fs::RawMode {
+    mode as rustix::fs::RawMode
+}
+
+pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let raw_parent = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
@@ -322,10 +333,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             &parent_fd,
             tmp_name.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
+            Mode::from_raw_mode(raw_mode(mode)),
         )
         .with_context(|| format!("create {}", parent.join(&tmp_name).display()))?;
         let mut f = File::from(fd);
+        // Enforce exact mode regardless of process umask before writing any bytes.
+        f.set_permissions(Permissions::from_mode(mode))
+            .with_context(|| format!("chmod {}", parent.join(&tmp_name).display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);

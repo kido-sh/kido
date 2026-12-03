@@ -1,28 +1,60 @@
+pub mod pq;
+#[cfg(feature = "legacy-v1")]
 pub mod root;
 
+pub use pq::{
+    DigestAlgorithm, DualBlobRef, DualChunkDigest, DualChunkList, DualChunkReader,
+    DualHashingReader, MAX_PQ_NAMESPACE_LEN, MAX_PQ_ROOT_BYTES, MAX_PQ_ROOT_KEYS,
+    MAX_PQ_ROOT_SIGNATURES, MAX_PQ_SIG_BUNDLE_BYTES, ML_DSA_87_ALG, ML_DSA_87_PK_LEN,
+    ML_DSA_87_SIG_LEN, ML_DSA_87_SK_LEN, PQ_ROOT_ENVELOPE_SCHEMA, PQ_ROOT_METADATA_SCHEMA,
+    PQ_ROOT_NAMESPACE, PQ_SIG_BUNDLE_SCHEMA, PQ_SIG_SCHEMA, PQ_TIMESTAMP_SCHEMA, PqBlobRef,
+    PqDigest, PqHashingReader, PqRootEnvelope, PqRootKey, PqRootMetadata, PqSignature,
+    PqSignatureAlgorithm, PqSignatureBundle, PqSigningKey, PqTimestamp, PqTrustedKeySet,
+    PqVerifyingKey, SHA3_512_PREFIX, SHA512_PREFIX, SLH_DSA_SHA2_256S_ALG,
+    SLH_DSA_SHA2_256S_PK_LEN, SLH_DSA_SHA2_256S_SIG_LEN, SLH_DSA_SHA2_256S_SK_LEN, TrustPolicy,
+    VerifiedPqRoot, attach_pq_root_signature, build_pq_root_envelope, decode_pq_root_envelope,
+    parse_and_verify_pq_bootstrap_root, parse_pq_signatures, parse_pq_timestamp, pq_key_id,
+    reject_classical_digest_json, sha3_512_hex, sha512_hex, valid_sha3_512, valid_sha512,
+    verify_pq_bootstrap_root, verify_pq_digest, verify_pq_root_chain, verify_pq_root_not_expired,
+    verify_pq_root_update, verify_pq_timestamp_body,
+};
+#[cfg(feature = "legacy-v1")]
 pub use root::{
-    MAX_ROOT_BYTES, MAX_ROOT_HOPS, MAX_ROOT_KEYS, MAX_ROOT_SIGNATURES, ROOT_ENVELOPE_SCHEMA,
+    MAX_ROOT_BYTES, MAX_ROOT_KEYS, MAX_ROOT_SIGNATURES, ROOT_ENVELOPE_SCHEMA,
     ROOT_METADATA_SCHEMA, ROOT_SSHSIG_NAMESPACE, RootEnvelope, RootKey, RootMetadata,
-    RootSignature, VerifiedRoot, attach_root_signature, base64_decode_strict, base64_encode,
-    build_root_envelope, decode_root_envelope, ed25519_key_id, parse_and_verify_bootstrap_root,
-    parse_root_key_openssh, public_key_id, root_path, split_sshsig_pems, verify_root_chain,
-    verify_root_not_expired, verify_root_signature_pem, verify_root_update,
+    RootSignature, VerifiedRoot, attach_root_signature, build_root_envelope, decode_root_envelope,
+    ed25519_key_id, parse_and_verify_bootstrap_root, parse_root_key_openssh, public_key_id,
+    split_sshsig_pems, verify_root_chain, verify_root_not_expired, verify_root_signature_pem,
+    verify_root_update,
 };
 
+pub type TrustError = Error;
+
+#[cfg(feature = "legacy-v1")]
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "legacy-v1")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "legacy-v1")]
 use ssh_key::{Algorithm, PublicKey, SshSig};
+#[cfg(feature = "legacy-v1")]
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(feature = "legacy-v1")]
 use std::io::{self, Read};
+#[cfg(feature = "legacy-v1")]
 use time::OffsetDateTime;
+#[cfg(feature = "legacy-v1")]
 use time::format_description::well_known::Rfc3339;
 
-pub const DEFAULT_KL_VERSION: &str = "v1";
+pub const DEFAULT_KL_VERSION: &str = "v2";
 pub const DEFAULT_CHANNEL: &str = "latest";
 pub const CHANNELS: &[&str] = &["latest", "nightly"];
 pub const ARCHES: &[&str] = &["arm64", "arm64e"];
+pub const MAX_ROOT_HOPS: u64 = 64;
+pub const CHUNK_SIZE: u64 = 4 << 20;
+pub(crate) const CHUNK_MIN: u64 = 64 << 10;
+pub(crate) const CHUNK_MAX: u64 = 16 << 20;
 
 #[derive(Debug)]
 pub enum Error {
@@ -80,6 +112,9 @@ pub enum Error {
         limit: u64,
         got: u64,
     },
+    ClassicalAlgorithmRejected {
+        algorithm: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -100,7 +135,13 @@ impl fmt::Display for Error {
                 write!(f, "signed metadata is for target {got}, not {want}")
             }
             Error::InvalidTarget(e) => write!(f, "invalid repository target: {e}"),
-            Error::Hash { want, got } => write!(f, "sha256 {got} does not match {want}"),
+            Error::Hash { want, got } => {
+                if want.contains(':') {
+                    write!(f, "digest {got} does not match {want}")
+                } else {
+                    write!(f, "sha256 {got} does not match {want}")
+                }
+            }
             Error::Size { want, got } => write!(f, "size {got} does not match {want}"),
             Error::Parse(e) => write!(f, "cannot parse signed metadata: {e}"),
             Error::InvalidRoot(e) => write!(f, "invalid root metadata: {e}"),
@@ -132,6 +173,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "root metadata size {got} bytes exceeds maximum {limit} bytes"
+                )
+            }
+            Error::ClassicalAlgorithmRejected { algorithm } => {
+                write!(
+                    f,
+                    "classical-only algorithm {algorithm:?} rejected by post-quantum trust policy"
                 )
             }
         }
@@ -307,6 +354,30 @@ impl RepoTarget {
         Ok(format!("{}/timestamp.json.sig", self.metadata_prefix()?))
     }
 
+    pub fn pq_index_path(&self, arch: &str, sha512: &str) -> Result<String, Error> {
+        check_arch(arch)?;
+        if !valid_sha512(sha512) {
+            return Err(Error::Parse(format!("bad sha512 {sha512}")));
+        }
+        Ok(format!(
+            "{}/{arch}/index.{sha512}.json",
+            self.metadata_prefix()?
+        ))
+    }
+
+    pub fn pq_blobs_prefix(&self) -> Result<String, Error> {
+        check_kl_version(&self.kl_version)?;
+        Ok(format!("{}/blobs/sha512", self.kl_version))
+    }
+
+    pub fn pq_blob_path(&self, sha512: &str) -> Result<String, Error> {
+        if !valid_sha512(sha512) {
+            return Err(Error::Parse(format!("bad sha512 {sha512}")));
+        }
+        Ok(format!("{}/{sha512}", self.pq_blobs_prefix()?))
+    }
+
+    #[cfg(feature = "legacy-v1")]
     pub fn index_path(&self, arch: &str, sha256: &str) -> Result<String, Error> {
         check_arch(arch)?;
         if !valid_sha256(sha256) {
@@ -318,11 +389,13 @@ impl RepoTarget {
         ))
     }
 
+    #[cfg(feature = "legacy-v1")]
     pub fn blobs_prefix(&self) -> Result<String, Error> {
         check_kl_version(&self.kl_version)?;
         Ok(format!("{}/blobs/sha256", self.kl_version))
     }
 
+    #[cfg(feature = "legacy-v1")]
     pub fn blob_path(&self, sha256: &str) -> Result<String, Error> {
         if !valid_sha256(sha256) {
             return Err(Error::Parse(format!("bad sha256 {sha256}")));
@@ -339,6 +412,110 @@ impl RepoTarget {
     }
 }
 
+pub fn root_path(kl_version: &str, version: u64) -> Result<String, Error> {
+    check_kl_version(kl_version)?;
+    if version == 0 {
+        return Err(Error::InvalidRoot(
+            "root version must be at least 1".to_owned(),
+        ));
+    }
+    Ok(format!("{kl_version}/root.{version}.json"))
+}
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[must_use]
+pub fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn base64_decode_strict(input: &str) -> Result<Vec<u8>, Error> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(Error::Parse(
+            "invalid base64 payload length (must be a multiple of 4)".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let num_quads = bytes.len() / 4;
+    for (idx, quad) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == num_quads;
+        let v0 = b64_val(quad[0])?;
+        let v1 = b64_val(quad[1])?;
+        if quad[2] == b'=' {
+            if !is_last || quad[3] != b'=' {
+                return Err(Error::Parse("invalid base64 padding".to_owned()));
+            }
+            if (v1 & 0x0f) != 0 {
+                return Err(Error::Parse(
+                    "non-canonical trailing bits in base64 payload".to_owned(),
+                ));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if quad[3] == b'=' {
+            if !is_last {
+                return Err(Error::Parse("invalid base64 padding".to_owned()));
+            }
+            let v2 = b64_val(quad[2])?;
+            if (v2 & 0x03) != 0 {
+                return Err(Error::Parse(
+                    "non-canonical trailing bits in base64 payload".to_owned(),
+                ));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let v2 = b64_val(quad[2])?;
+            let v3 = b64_val(quad[3])?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(b: u8) -> Result<u8, Error> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(Error::Parse(format!("invalid base64 byte 0x{b:02x}"))),
+    }
+}
+
 impl fmt::Display for RepoTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -348,6 +525,22 @@ impl fmt::Display for RepoTarget {
         )
     }
 }
+
+#[cfg(feature = "legacy-v1")]
+pub use legacy_v1::{
+    BlobRef, ChunkList, ChunkReader, HashingReader, Timestamp, TrustedKeys, sha256_hex,
+    valid_sha256, verify_timestamp, verify_timestamp_with_policy,
+};
+#[cfg(feature = "legacy-v1")]
+pub(crate) use legacy_v1::{parse_ed25519_public_key, verify_timestamp_body};
+
+#[cfg(feature = "legacy-v1")]
+mod legacy_v1 {
+    use super::{
+        Algorithm, BTreeMap, CHUNK_MAX, CHUNK_MIN, Deserialize, Digest, Error, OffsetDateTime,
+        PublicKey, Read, RepoTarget, Rfc3339, Serialize, Sha256, SshSig, TrustPolicy, VerifyingKey,
+        check_arch, ed25519_key_id, io,
+    };
 
 pub(crate) fn parse_ed25519_public_key(line: &str) -> Result<(PublicKey, [u8; 32]), Error> {
     let key = PublicKey::from_openssh(line).map_err(|e| Error::BadKey(e.to_string()))?;
@@ -403,6 +596,21 @@ impl TrustedKeys {
                 Some((id, openssh))
             })
             .collect()
+    }
+
+    pub fn verify_with_policy(
+        &self,
+        policy: TrustPolicy,
+        namespace: &str,
+        msg: &[u8],
+        sig_pem: &[u8],
+    ) -> Result<(), Error> {
+        if policy == TrustPolicy::Cnsa2Max {
+            return Err(Error::ClassicalAlgorithmRejected {
+                algorithm: "ssh-ed25519".to_owned(),
+            });
+        }
+        self.verify(namespace, msg, sig_pem)
     }
 
     pub fn verify(&self, namespace: &str, msg: &[u8], sig_pem: &[u8]) -> Result<(), Error> {
@@ -479,6 +687,25 @@ pub struct Timestamp {
     pub expires: String,
     pub target: RepoTarget,
     pub indexes: BTreeMap<String, BlobRef>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_timestamp_with_policy(
+    policy: TrustPolicy,
+    keys: &TrustedKeys,
+    namespace: &str,
+    bytes: &[u8],
+    sig: &[u8],
+    want_target: &RepoTarget,
+    now: OffsetDateTime,
+    seen: u64,
+) -> Result<Timestamp, Error> {
+    if policy == TrustPolicy::Cnsa2Max {
+        return Err(Error::ClassicalAlgorithmRejected {
+            algorithm: "ssh-ed25519".to_owned(),
+        });
+    }
+    verify_timestamp(keys, namespace, bytes, sig, want_target, now, seen)
 }
 
 pub fn verify_timestamp(
@@ -606,10 +833,6 @@ impl<R: Read> Read for HashingReader<R> {
         Ok(n)
     }
 }
-
-pub const CHUNK_SIZE: u64 = 4 << 20;
-const CHUNK_MIN: u64 = 64 << 10;
-const CHUNK_MAX: u64 = 16 << 20;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChunkList {
@@ -792,8 +1015,9 @@ impl<R: Read> Read for ChunkReader<R> {
         Ok(n)
     }
 }
+} // mod legacy_v1
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1"))]
 mod tests {
     use super::*;
     use std::process::Command;

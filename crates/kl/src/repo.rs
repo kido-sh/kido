@@ -526,8 +526,8 @@ mod tests {
 
     #[test]
     fn rejects_traversal_in_repo_rel_paths() {
-        check_repo_rel("v1/26/1/1/24B56/latest/timestamp.json").unwrap();
-        check_repo_rel("v1/blobs/sha256/aaaa").unwrap();
+        check_repo_rel("v2/26/1/1/24B56/latest/timestamp.json").unwrap();
+        check_repo_rel("v2/blobs/sha512/aaaa").unwrap();
         for bad in [
             "",
             "/v1/timestamp.json",

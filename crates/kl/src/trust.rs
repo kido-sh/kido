@@ -1,175 +1,140 @@
 use crate::config::{EffectiveConfig, RootBootstrap, read_confined_bytes};
 use crate::db::{Db, read_file_nofollow};
 use crate::repo::Repo;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use kido_trust::{
-    MAX_ROOT_BYTES, MAX_ROOT_HOPS, RepoTarget, Timestamp, TrustedKeys, VerifiedRoot,
-    parse_and_verify_bootstrap_root, root_path, verify_root_not_expired, verify_root_update,
-    verify_timestamp,
+    MAX_PQ_ROOT_BYTES, MAX_ROOT_HOPS, VerifiedPqRoot, parse_and_verify_pq_bootstrap_root,
+    root_path, verify_pq_root_not_expired, verify_pq_root_update,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use time::OffsetDateTime;
 
-pub const EMBEDDED_KEYS: &str = include_str!("../keys/trusted.pub");
-const MAX_KEYS_FILE_SIZE: u64 = 64 << 10;
+/// Optional compile-time embedded post-quantum TUF v2 bootstrap root (`root.1.json`).
+/// Left empty in source control until the offline-signed production root is provisioned.
+pub const EMBEDDED_ROOT_JSON: &str = include_str!("../keys/root.json");
+pub const DEFAULT_CONFINED_ROOT_PATH: &str = "etc/kl/root.json";
 
-pub enum TrustMode {
-    Tuf {
-        bootstrap_source: Option<String>,
-        cached_path: PathBuf,
-        cached_present: bool,
-        root: Box<VerifiedRoot>,
-    },
-    Legacy {
-        keys_source: String,
-        cached_path: PathBuf,
-        keys: TrustedKeys,
-    },
+pub struct ResolvedTrust {
+    pub bootstrap_source: Option<String>,
+    pub cached_path: PathBuf,
+    pub cached_present: bool,
+    pub root: Box<VerifiedPqRoot>,
 }
 
-pub enum TimestampVerifier {
-    Tuf(Box<VerifiedRoot>),
-    Legacy(TrustedKeys),
-}
-
-impl TimestampVerifier {
-    pub fn verify_timestamp(
-        &self,
-        namespace: &str,
-        bytes: &[u8],
-        sig: &[u8],
-        target: &RepoTarget,
-        now: OffsetDateTime,
-        seen: u64,
-    ) -> Result<Timestamp> {
-        match self {
-            TimestampVerifier::Tuf(root) => {
-                Ok(root.verify_timestamp(namespace, bytes, sig, target, now, seen)?)
-            }
-            TimestampVerifier::Legacy(keys) => Ok(verify_timestamp(
-                keys, namespace, bytes, sig, target, now, seen,
-            )?),
-        }
-    }
-}
-
-/// Resolves the active trust mode (TUF two-tier root vs legacy single-key) fail-closed.
+/// Resolves the active post-quantum TUF v2 root fail-closed.
 ///
-/// Once a TUF root is configured (via `--root-bootstrap` or `root_bootstrap` in `/etc/kl.conf`)
-/// or cached in `<root>/var/db/kl/root.json`, legacy `--keys` and embedded single-key mode are
-/// refused so trust can never silently downgrade.
-pub fn resolve_trust_mode(
-    cli_keys: Option<&Path>,
+/// Classical Ed25519 / single-key trust modes are strictly unsupported. A verified
+/// `SLH-DSA-SHA2-256s` bootstrap or cached root must be available from one of:
+/// `--root-bootstrap`, `root_bootstrap` in `/etc/kl.conf`, `/etc/kl/root.json`,
+/// cached `<root>/var/db/kl/root.json`, or a non-empty embedded `crates/kl/keys/root.json`.
+pub fn resolve_trust(
     cfg: &EffectiveConfig,
     db: &Db,
     expected_kl_version: &str,
-) -> Result<TrustMode> {
+) -> Result<ResolvedTrust> {
     let cached_path = db.root_path();
     let cached_bytes = db.read_root()?;
     let cached_present = cached_bytes.is_some();
-    let has_tuf = cfg.root_bootstrap.is_some() || cached_present;
 
-    if cli_keys.is_some() && has_tuf {
-        bail!(
-            "cannot use legacy --keys when TUF root trust is configured or cached; pass --root-bootstrap or remove --keys"
-        );
-    }
-
-    if has_tuf {
-        let (bootstrap_source, bootstrap_root) = match &cfg.root_bootstrap {
-            Some(RootBootstrap::HostPath(path)) => {
-                let bytes = read_file_nofollow(path, MAX_ROOT_BYTES)?
-                    .ok_or_else(|| anyhow!("TUF bootstrap root {} not found", path.display()))?;
-                let verified = parse_and_verify_bootstrap_root(&bytes, expected_kl_version)
-                    .with_context(|| format!("verify TUF bootstrap root {}", path.display()))?;
-                (Some(path.display().to_string()), Some(verified))
-            }
-            Some(RootBootstrap::ConfinedPath(rel)) => {
-                let display = db.root.join(rel);
-                let bytes = read_confined_bytes(&db.root, rel, MAX_ROOT_BYTES)?
-                    .ok_or_else(|| anyhow!("TUF bootstrap root {} not found", display.display()))?;
-                let verified = parse_and_verify_bootstrap_root(&bytes, expected_kl_version)
-                    .with_context(|| format!("verify TUF bootstrap root {}", display.display()))?;
-                (Some(format!("/{rel}")), Some(verified))
-            }
-            None => (None, None),
-        };
-
-        let cached_root = match cached_bytes {
-            Some(bytes) => Some(
-                parse_and_verify_bootstrap_root(&bytes, expected_kl_version)
-                    .with_context(|| format!("verify cached TUF root {}", cached_path.display()))?,
-            ),
-            None => None,
-        };
-
-        let active = match (bootstrap_root, cached_root) {
-            (Some(b), Some(c)) => {
-                if c.version() >= b.version() {
-                    c
-                } else {
-                    b
-                }
-            }
-            (Some(b), None) => b,
-            (None, Some(c)) => c,
-            (None, None) => unreachable!("has_tuf implies bootstrap or cached root exists"),
-        };
-
-        let seen_root = db
-            .state()?
-            .root_seen
-            .get(expected_kl_version)
-            .copied()
-            .unwrap_or(0);
-        if active.version() < seen_root {
-            return Err(kido_trust::Error::RootRollback {
-                seen: seen_root,
-                got: active.version(),
-            }
-            .into());
+    let (bootstrap_source, bootstrap_root) = match &cfg.root_bootstrap {
+        Some(RootBootstrap::HostPath(path)) => {
+            let bytes = read_file_nofollow(path, MAX_PQ_ROOT_BYTES)?
+                .ok_or_else(|| anyhow!("PQ TUF bootstrap root {} not found", path.display()))?;
+            let verified = parse_and_verify_pq_bootstrap_root(&bytes, expected_kl_version)
+                .with_context(|| format!("verify PQ TUF bootstrap root {}", path.display()))?;
+            (Some(path.display().to_string()), Some(verified))
         }
-
-        return Ok(TrustMode::Tuf {
-            bootstrap_source,
-            cached_path,
-            cached_present,
-            root: Box::new(active),
-        });
-    }
-
-    let (keys_source, keys) = match cli_keys {
-        Some(path) => {
-            let bytes = read_file_nofollow(path, MAX_KEYS_FILE_SIZE)?
-                .ok_or_else(|| anyhow!("keys file {} not found", path.display()))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| anyhow!("keys file {} is not UTF-8", path.display()))?;
-            (path.display().to_string(), TrustedKeys::parse(&text)?)
+        Some(RootBootstrap::ConfinedPath(rel)) => {
+            let display = db.root.join(rel);
+            let bytes = read_confined_bytes(&db.root, rel, MAX_PQ_ROOT_BYTES)?
+                .ok_or_else(|| anyhow!("PQ TUF bootstrap root {} not found", display.display()))?;
+            let verified = parse_and_verify_pq_bootstrap_root(&bytes, expected_kl_version)
+                .with_context(|| format!("verify PQ TUF bootstrap root {}", display.display()))?;
+            (Some(format!("/{rel}")), Some(verified))
         }
-        None => ("embedded".to_owned(), TrustedKeys::parse(EMBEDDED_KEYS)?),
+        None => {
+            if let Some(bytes) =
+                read_confined_bytes(&db.root, DEFAULT_CONFINED_ROOT_PATH, MAX_PQ_ROOT_BYTES)?
+            {
+                let display = db.root.join(DEFAULT_CONFINED_ROOT_PATH);
+                let verified = parse_and_verify_pq_bootstrap_root(&bytes, expected_kl_version)
+                    .with_context(|| {
+                        format!("verify PQ TUF bootstrap root {}", display.display())
+                    })?;
+                (
+                    Some(format!("/{DEFAULT_CONFINED_ROOT_PATH}")),
+                    Some(verified),
+                )
+            } else if !EMBEDDED_ROOT_JSON.trim().is_empty() {
+                let verified = parse_and_verify_pq_bootstrap_root(
+                    EMBEDDED_ROOT_JSON.as_bytes(),
+                    expected_kl_version,
+                )
+                .context("verify embedded PQ TUF bootstrap root")?;
+                (Some("embedded".to_owned()), Some(verified))
+            } else {
+                (None, None)
+            }
+        }
     };
-    ensure!(
-        !keys.is_empty(),
-        "this kl has no trusted keys built in; pass --keys or --root-bootstrap"
-    );
 
-    Ok(TrustMode::Legacy {
-        keys_source,
+    let cached_root = match cached_bytes {
+        Some(bytes) => Some(
+            parse_and_verify_pq_bootstrap_root(&bytes, expected_kl_version)
+                .with_context(|| format!("verify cached PQ TUF root {}", cached_path.display()))?,
+        ),
+        None => None,
+    };
+
+    let active = match (bootstrap_root, cached_root) {
+        (Some(b), Some(c)) => {
+            if c.version() >= b.version() {
+                c
+            } else {
+                b
+            }
+        }
+        (Some(b), None) => b,
+        (None, Some(c)) => c,
+        (None, None) => {
+            bail!(
+                "no post-quantum TUF bootstrap root configured (no embedded root.json, no /{DEFAULT_CONFINED_ROOT_PATH}, and no cached root); pass --root-bootstrap <root.1.json> or set root_bootstrap in /etc/kl.conf"
+            );
+        }
+    };
+
+    let seen_root = db
+        .state()?
+        .root_seen
+        .get(expected_kl_version)
+        .copied()
+        .unwrap_or(0);
+    if active.version() < seen_root {
+        return Err(kido_trust::Error::RootRollback {
+            seen: seen_root,
+            got: active.version(),
+        }
+        .into());
+    }
+
+    Ok(ResolvedTrust {
+        bootstrap_source,
         cached_path,
-        keys,
+        cached_present,
+        root: Box::new(active),
     })
 }
 
 /// Fetches sequential `root.<N+1>.json` updates strictly from the primary origin repository,
 /// stopping cleanly ONLY on HTTP 404 (or local `NotFound`). Any 5xx, TLS, network, redirect,
-/// oversized, corrupt, or invalid-signature response fails closed.
+/// oversized, classical, corrupt, or invalid-signature response fails closed.
 pub fn refresh_tuf_root(
     primary: &Repo,
     db: &Db,
-    initial: VerifiedRoot,
+    initial: VerifiedPqRoot,
     now: OffsetDateTime,
     persist: bool,
-) -> Result<VerifiedRoot> {
+) -> Result<VerifiedPqRoot> {
     let seen_root = db
         .state()?
         .root_seen
@@ -193,7 +158,7 @@ pub fn refresh_tuf_root(
             .ok_or_else(|| anyhow!("root version overflow"))?;
         let rel = root_path(current.kl_version(), next_ver)?;
         let Some(next_bytes) = primary
-            .read_optional(&rel, MAX_ROOT_BYTES)
+            .read_optional(&rel, MAX_PQ_ROOT_BYTES)
             .with_context(|| format!("fetch {rel} from primary {}", primary.url()))?
         else {
             break;
@@ -205,11 +170,11 @@ pub fn refresh_tuf_root(
             }
             .into());
         }
-        current = verify_root_update(&current, &next_bytes)
+        current = verify_pq_root_update(&current, &next_bytes)
             .with_context(|| format!("verify {rel} from primary {}", primary.url()))?;
     }
 
-    verify_root_not_expired(&current, now)?;
+    verify_pq_root_not_expired(&current, now)?;
     if persist {
         db.put_root(&current)?;
     }

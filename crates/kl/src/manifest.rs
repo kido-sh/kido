@@ -26,6 +26,7 @@ pub enum Kind {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FileEntry {
     pub path: String,
     pub kind: Kind,
@@ -33,12 +34,15 @@ pub struct FileEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
+    pub sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha3_512: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub name: String,
     pub version: String,
@@ -137,6 +141,11 @@ pub fn fold_path(path: &str) -> String {
 }
 
 impl Manifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        kido_trust::reject_classical_digest_json(bytes)?;
+        Ok(serde_json::from_slice(bytes)?)
+    }
+
     pub fn validate(&self, name: &str, version: &str, arch: &str) -> Result<()> {
         crate::check_arch(arch)?;
         ensure!(
@@ -199,19 +208,25 @@ impl Manifest {
             match f.kind {
                 Kind::File => ensure!(
                     f.size.is_some()
-                        && f.sha256.as_deref().is_some_and(kido_trust::valid_sha256)
+                        && f.sha512.as_deref().is_some_and(kido_trust::valid_sha512)
+                        && f.sha3_512
+                            .as_deref()
+                            .is_some_and(kido_trust::valid_sha3_512)
                         && f.target.is_none(),
-                    "file {} needs a size and a sha256",
+                    "file {} needs a size, sha512, and sha3_512",
                     f.path
                 ),
                 Kind::Dir => ensure!(
-                    f.size.is_none() && f.sha256.is_none() && f.target.is_none(),
+                    f.size.is_none()
+                        && f.sha512.is_none()
+                        && f.sha3_512.is_none()
+                        && f.target.is_none(),
                     "directory {} carries file fields",
                     f.path
                 ),
                 Kind::Symlink => {
                     ensure!(
-                        f.size.is_none() && f.sha256.is_none(),
+                        f.size.is_none() && f.sha512.is_none() && f.sha3_512.is_none(),
                         "symlink {} carries file fields",
                         f.path
                     );
@@ -311,7 +326,8 @@ mod tests {
                     kind: Kind::Symlink,
                     mode: 0o755,
                     size: None,
-                    sha256: None,
+                    sha512: None,
+                    sha3_512: None,
                     target: Some("bar".into()),
                 },
                 FileEntry {
@@ -319,7 +335,8 @@ mod tests {
                     kind: Kind::File,
                     mode: 0o644,
                     size: Some(1),
-                    sha256: Some("a".repeat(64)),
+                    sha512: Some("a".repeat(128)),
+                    sha3_512: Some("b".repeat(128)),
                     target: None,
                 },
             ],
@@ -340,7 +357,8 @@ mod tests {
                     kind: Kind::File,
                     mode: 0o644,
                     size: Some(u64::MAX),
-                    sha256: Some("a".repeat(64)),
+                    sha512: Some("a".repeat(128)),
+                    sha3_512: Some("c".repeat(128)),
                     target: None,
                 },
                 FileEntry {
@@ -348,12 +366,23 @@ mod tests {
                     kind: Kind::File,
                     mode: 0o644,
                     size: Some(1),
-                    sha256: Some("b".repeat(64)),
+                    sha512: Some("b".repeat(128)),
+                    sha3_512: Some("d".repeat(128)),
                     target: None,
                 },
             ],
         };
         assert!(overflow.validate("big", "1", "arm64e").is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_classical_sha256_only_json() {
+        let legacy = format!(
+            r#"{{"name":"old","version":"1","arch":"arm64e","license":"MIT","summary":"","files":[{{"path":"usr/lib/a","kind":"file","mode":420,"size":1,"sha256":"{}"}}]}}"#,
+            "a".repeat(64)
+        );
+        let err = Manifest::parse(legacy.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("classical-only algorithm"), "{err}");
     }
 
     #[test]

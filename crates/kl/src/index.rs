@@ -1,6 +1,6 @@
 use crate::manifest::{ENTRY_LIMIT, check_meta_text, check_name, check_path, fold_path};
-use anyhow::{Result, ensure};
-use kido_trust::{BlobRef, RepoTarget, valid_sha256};
+use anyhow::{Context, Result, ensure};
+use kido_trust::{DualBlobRef, RepoTarget, reject_classical_digest_json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -8,15 +8,16 @@ const META_FIELD_LIMIT: usize = 1024;
 const META_LIST_LIMIT: usize = 10_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Package {
     pub name: String,
     pub version: String,
     pub summary: String,
     pub license: String,
-    pub blob: BlobRef,
+    pub blob: DualBlobRef,
     pub installed_size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chunks: Option<BlobRef>,
+    pub chunks: Option<DualBlobRef>,
     #[serde(default)]
     pub provides: Vec<String>,
     #[serde(default)]
@@ -26,6 +27,7 @@ pub struct Package {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Index {
     pub version: u64,
     pub target: RepoTarget,
@@ -36,6 +38,7 @@ pub struct Index {
 impl Index {
     pub fn parse(bytes: &[u8], want_target: &RepoTarget, arch: &str) -> Result<Self> {
         crate::check_arch(arch)?;
+        reject_classical_digest_json(bytes)?;
         let index: Index = serde_json::from_slice(bytes)?;
         index.target.validate()?;
         ensure!(index.version >= 1, "index version must be at least 1");
@@ -67,12 +70,14 @@ impl Index {
             for dep in &p.depends {
                 check_meta_text("depends", dep, META_FIELD_LIMIT)?;
             }
-            ensure!(valid_sha256(&p.blob.sha256), "{} has a bad sha256", p.name);
-            ensure!(
-                p.chunks.as_ref().is_none_or(|c| valid_sha256(&c.sha256)),
-                "{} has a bad chunk list sha256",
-                p.name
-            );
+            p.blob
+                .validate()
+                .with_context(|| format!("{} has invalid dual 512-bit blob digest", p.name))?;
+            if let Some(chunks) = &p.chunks {
+                chunks.validate().with_context(|| {
+                    format!("{} has invalid dual 512-bit chunk list digest", p.name)
+                })?;
+            }
             ensure!(
                 p.files.len() <= ENTRY_LIMIT,
                 "{} lists too many files in the index",

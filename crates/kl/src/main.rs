@@ -1,13 +1,13 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
-use kido_trust::{RepoTarget, Timestamp};
+use kido_trust::{MAX_PQ_SIG_BUNDLE_BYTES, PqTimestamp, RepoTarget, VerifiedPqRoot};
 use kl::config::{EffectiveConfig, Overrides};
 use kl::db::Db;
 use kl::index::Index;
 use kl::install::{self, closure, installed_index};
 use kl::manifest::Kind;
 use kl::repo::{Repo, RepoSet};
-use kl::trust::{TimestampVerifier, TrustMode, refresh_tuf_root, resolve_trust_mode};
+use kl::trust::{refresh_tuf_root, resolve_trust};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -34,7 +34,7 @@ struct Cli {
         help = "Untrusted mirror URL tried before --repo (repeatable)"
     )]
     mirrors: Vec<String>,
-    #[arg(long, global = true, help = "Repository schema version (default: v1)")]
+    #[arg(long, global = true, help = "Repository schema version (default: v2)")]
     kl_version: Option<String>,
     #[arg(
         long,
@@ -56,12 +56,10 @@ struct Cli {
     channel: Option<String>,
     #[arg(long, global = true, help = "Target architecture: arm64 or arm64e")]
     arch: Option<String>,
-    #[arg(long, global = true)]
-    keys: Option<PathBuf>,
     #[arg(
         long,
         global = true,
-        help = "Pinned TUF bootstrap root envelope (root.<N>.json)"
+        help = "Pinned post-quantum TUF v2 bootstrap root envelope (root.<N>.json)"
     )]
     root_bootstrap: Option<PathBuf>,
     #[command(subcommand)]
@@ -141,17 +139,17 @@ fn run() -> Result<ExitCode> {
     let cfg = EffectiveConfig::resolve(&cli.root, &overrides, host_arch)?;
     let db = open_db_and_recover(&cli.root, cli.cmd.is_mutating())?;
     match &cli.cmd {
-        Cmd::Add { names } => add(&cli, &cfg, &db, names),
+        Cmd::Add { names } => add(&cfg, &db, names),
         Cmd::Rm { names } => rm(&cfg.arch, &db, names),
         Cmd::List => list(&db),
-        Cmd::Search { term } => search(&cli, &cfg, &db, term),
-        Cmd::Info { name } => info(&cli, &cfg, &db, name),
-        Cmd::Which { path } => which(&cli, &cfg, &db, path),
+        Cmd::Search { term } => search(&cfg, &db, term),
+        Cmd::Info { name } => info(&cfg, &db, name),
+        Cmd::Which { path } => which(&cfg, &db, path),
         Cmd::Verify { name } => verify(&db, name.as_deref()),
-        Cmd::Update => update(&cli, &cfg, &db),
+        Cmd::Update => update(&cfg, &db),
         Cmd::Key {
             cmd: KeyCmd::Status,
-        } => key_status(&cli, &cfg, &db),
+        } => key_status(&cfg, &db),
     }
 }
 
@@ -187,8 +185,8 @@ fn open_db_and_recover(root: &std::path::Path, mutating: bool) -> Result<Db> {
     Ok(db)
 }
 
-fn add(cli: &Cli, cfg: &EffectiveConfig, db: &Db, names: &[String]) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db, true)?;
+fn add(cfg: &EffectiveConfig, db: &Db, names: &[String]) -> Result<ExitCode> {
+    let fetched = fetch(cfg, db, true)?;
     let mut world = db.world()?;
     for n in names {
         ensure!(fetched.index.find(n).is_some(), "no package named {n}");
@@ -242,8 +240,8 @@ fn list(db: &Db) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn search(cli: &Cli, cfg: &EffectiveConfig, db: &Db, term: &str) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db, false)?;
+fn search(cfg: &EffectiveConfig, db: &Db, term: &str) -> Result<ExitCode> {
+    let fetched = fetch(cfg, db, false)?;
     let term = term.to_lowercase();
     for p in fetched.index.packages.iter().filter(|p| {
         p.name.to_lowercase().contains(&term) || p.summary.to_lowercase().contains(&term)
@@ -253,8 +251,8 @@ fn search(cli: &Cli, cfg: &EffectiveConfig, db: &Db, term: &str) -> Result<ExitC
     Ok(ExitCode::SUCCESS)
 }
 
-fn info(cli: &Cli, cfg: &EffectiveConfig, db: &Db, name: &str) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db, false)?;
+fn info(cfg: &EffectiveConfig, db: &Db, name: &str) -> Result<ExitCode> {
+    let fetched = fetch(cfg, db, false)?;
     let p = fetched
         .index
         .find(name)
@@ -302,8 +300,8 @@ fn verify(db: &Db, name: Option<&str>) -> Result<ExitCode> {
     })
 }
 
-fn update(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
-    let fetched = fetch(cli, cfg, db, true)?;
+fn update(cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
+    let fetched = fetch(cfg, db, true)?;
     let mut state = db.state()?;
     let seen = state.seen.entry(fetched.target.state_key()?).or_default();
     *seen = (*seen).max(fetched.version);
@@ -318,95 +316,73 @@ fn update(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn key_status(cli: &Cli, cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
+fn key_status(cfg: &EffectiveConfig, db: &Db) -> Result<ExitCode> {
     let now = time::OffsetDateTime::now_utc();
-    match resolve_trust_mode(cli.keys.as_deref(), cfg, db, &cfg.kl_version)? {
-        TrustMode::Tuf {
-            bootstrap_source,
-            cached_path,
-            cached_present,
-            root,
-        } => {
-            let meta = &root.metadata;
-            let cache_state = if cached_present {
-                "present"
-            } else {
-                "not cached yet"
-            };
-            let expiry_state = if root.is_expired(now) {
-                "EXPIRED"
-            } else {
-                "valid"
-            };
-            println!("mode: tuf-two-tier-root");
-            println!("kl_version: {}", meta.kl_version);
-            println!(
-                "bootstrap_root: {}",
-                bootstrap_source.as_deref().unwrap_or("none")
-            );
-            println!("cached_root: {} ({cache_state})", cached_path.display());
-            println!("root_version: {}", meta.version);
-            println!("expires: {} ({expiry_state})", meta.expires);
-            println!(
-                "root_threshold: {}/{}",
-                meta.root_threshold,
-                meta.root_keys.len()
-            );
-            println!("root_keys:");
-            for rk in &meta.root_keys {
-                if let Some(comment) = &rk.comment {
-                    println!("  {} {} ({comment})", rk.id, rk.public_key);
-                } else {
-                    println!("  {} {}", rk.id, rk.public_key);
-                }
-            }
-            println!(
-                "timestamp_threshold: {}/{}",
-                meta.timestamp_threshold,
-                meta.timestamp_keys.len()
-            );
-            println!("timestamp_keys:");
-            for tk in &meta.timestamp_keys {
-                if let Some(comment) = &tk.comment {
-                    println!("  {} {} ({comment})", tk.id, tk.public_key);
-                } else {
-                    println!("  {} {}", tk.id, tk.public_key);
-                }
-            }
+    let resolved = resolve_trust(cfg, db, &cfg.kl_version)?;
+    let meta = &resolved.root.metadata;
+    let cache_state = if resolved.cached_present {
+        "present"
+    } else {
+        "not cached yet"
+    };
+    let expiry_state = if resolved.root.is_expired(now) {
+        "EXPIRED"
+    } else {
+        "valid"
+    };
+    println!("mode: pq-tuf-v2");
+    println!("policy: cnsa-2.0-max (SLH-DSA-SHA2-256s root, ML-DSA-87 timestamp, SHA-512 + SHA3-512)");
+    println!("kl_version: {}", meta.kl_version);
+    println!(
+        "bootstrap_root: {}",
+        resolved.bootstrap_source.as_deref().unwrap_or("none")
+    );
+    println!(
+        "cached_root: {} ({cache_state})",
+        resolved.cached_path.display()
+    );
+    println!("root_version: {}", meta.version);
+    println!("expires: {} ({expiry_state})", meta.expires);
+    println!(
+        "root_threshold: {}/{}",
+        meta.root_threshold,
+        meta.root_keys.len()
+    );
+    println!("root_keys:");
+    for rk in &meta.root_keys {
+        if let Some(comment) = &rk.comment {
+            println!("  {} {} ({comment})", rk.id, rk.algorithm);
+        } else {
+            println!("  {} {}", rk.id, rk.algorithm);
         }
-        TrustMode::Legacy {
-            keys_source,
-            cached_path,
-            keys,
-        } => {
-            println!("mode: legacy-single-key");
-            println!("keys_source: {keys_source}");
-            println!("cached_root: {} (not configured)", cached_path.display());
-            println!("trusted_keys:");
-            for (id, openssh) in keys.key_entries() {
-                println!("  {id} {openssh}");
-            }
+    }
+    println!(
+        "timestamp_threshold: {}/{}",
+        meta.operational_threshold,
+        meta.operational_keys.len()
+    );
+    println!("timestamp_keys:");
+    for tk in &meta.operational_keys {
+        if let Some(comment) = &tk.comment {
+            println!("  {} {} ({comment})", tk.id, tk.algorithm);
+        } else {
+            println!("  {} {}", tk.id, tk.algorithm);
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn fetch(cli: &Cli, cfg: &EffectiveConfig, db: &Db, persist_root: bool) -> Result<Fetched> {
+fn fetch(cfg: &EffectiveConfig, db: &Db, persist_root: bool) -> Result<Fetched> {
     let target = cfg.resolve_target(&db.root)?;
     let repos = RepoSet::new(&cfg.mirrors, &cfg.repo)?;
     let state_key = target.state_key()?;
     let seen = db.state()?.seen.get(&state_key).copied().unwrap_or(0);
     let now = time::OffsetDateTime::now_utc();
 
-    let verifier = match resolve_trust_mode(cli.keys.as_deref(), cfg, db, &target.kl_version)? {
-        TrustMode::Tuf { root, .. } => {
-            let active = refresh_tuf_root(repos.primary(), db, *root, now, persist_root)?;
-            TimestampVerifier::Tuf(Box::new(active))
-        }
-        TrustMode::Legacy { keys, .. } => TimestampVerifier::Legacy(keys),
-    };
+    let resolved = resolve_trust(cfg, db, &target.kl_version)?;
+    let active_root = refresh_tuf_root(repos.primary(), db, *resolved.root, now, persist_root)?;
 
-    let ts = fetch_authoritative_timestamp(&repos, &verifier, &target, now, seen)?;
+    let ts = fetch_authoritative_timestamp(&repos, &active_root, &target, now, seen)?;
     let blob = ts
         .indexes
         .get(&cfg.arch)
@@ -417,7 +393,7 @@ fn fetch(cli: &Cli, cfg: &EffectiveConfig, db: &Db, persist_root: bool) -> Resul
         cfg.arch,
         blob.size
     );
-    let index_rel = target.index_path(&cfg.arch, &blob.sha256)?;
+    let index_rel = target.pq_index_path(&cfg.arch, &blob.sha512)?;
 
     // Fetch content-addressed index from mirrors first, falling back to primary repo.
     let sources = repos.mirrors_then_primary();
@@ -452,18 +428,18 @@ fn fetch(cli: &Cli, cfg: &EffectiveConfig, db: &Db, persist_root: bool) -> Resul
     bail!("no repository source available")
 }
 
-/// Anchors freshness to the primary repository's tiny `timestamp.json` when reachable so a
+/// Anchors freshness to the primary repository's `timestamp.json` when reachable so a
 /// malicious mirror cannot freeze or downgrade a fresh client. If the primary repository is
 /// unreachable, falls back to untrusted mirrors and selects the highest cryptographically
-/// verified timestamp version across all reachable mirrors.
+/// verified ML-DSA-87 timestamp version across all reachable mirrors.
 fn fetch_authoritative_timestamp(
     repos: &RepoSet,
-    verifier: &TimestampVerifier,
+    root: &VerifiedPqRoot,
     target: &RepoTarget,
     now: time::OffsetDateTime,
     seen: u64,
-) -> Result<Timestamp> {
-    let primary_err = match fetch_timestamp_from(repos.primary(), verifier, target, now, seen) {
+) -> Result<PqTimestamp> {
+    let primary_err = match fetch_timestamp_from(repos.primary(), root, target, now, seen) {
         Ok(ts) => return Ok(ts),
         Err(e) => e,
     };
@@ -477,9 +453,9 @@ fn fetch_authoritative_timestamp(
         repos.primary().url()
     );
 
-    let mut best: Option<Timestamp> = None;
+    let mut best: Option<PqTimestamp> = None;
     for mirror in repos.mirrors() {
-        match fetch_timestamp_from(mirror, verifier, target, now, seen) {
+        match fetch_timestamp_from(mirror, root, target, now, seen) {
             Ok(ts) => {
                 if best.as_ref().is_none_or(|b| ts.version > b.version) {
                     best = Some(ts);
@@ -498,17 +474,17 @@ fn fetch_authoritative_timestamp(
 
 fn fetch_timestamp_from(
     repo: &Repo,
-    verifier: &TimestampVerifier,
+    root: &VerifiedPqRoot,
     target: &RepoTarget,
     now: time::OffsetDateTime,
     seen: u64,
-) -> Result<Timestamp> {
+) -> Result<PqTimestamp> {
     let stamp = repo.read(&target.timestamp_path()?, 1 << 20)?;
-    let sig = repo.read(&target.timestamp_sig_path()?, 64 << 10)?;
-    verifier.verify_timestamp(kl::NAMESPACE, &stamp, &sig, target, now, seen)
+    let sig = repo.read(&target.timestamp_sig_path()?, MAX_PQ_SIG_BUNDLE_BYTES)?;
+    Ok(root.verify_pq_timestamp(kl::NAMESPACE, &stamp, &sig, target, now, seen)?)
 }
 
-fn which(cli: &Cli, cfg: &EffectiveConfig, db: &Db, path: &str) -> Result<ExitCode> {
+fn which(cfg: &EffectiveConfig, db: &Db, path: &str) -> Result<ExitCode> {
     let rel = path.trim_start_matches('/').trim_end_matches('/');
     ensure!(!rel.is_empty(), "bad path {path:?}");
     let dylib_key = format!("dylib:/{rel}");
@@ -531,7 +507,7 @@ fn which(cli: &Cli, cfg: &EffectiveConfig, db: &Db, path: &str) -> Result<ExitCo
             return Ok(ExitCode::SUCCESS);
         }
     }
-    let fetched = fetch(cli, cfg, db, false)?;
+    let fetched = fetch(cfg, db, false)?;
     if let Some(p) = fetched
         .index
         .owner_of(rel)
@@ -565,12 +541,28 @@ fn host_arch() -> String {
 
 #[cfg(test)]
 mod tests {
-    use kido_trust::TrustedKeys;
-    use kl::trust::EMBEDDED_KEYS;
+    use kido_trust::{DEFAULT_KL_VERSION, parse_and_verify_pq_bootstrap_root};
+    use kl::config::{EffectiveConfig, Overrides};
+    use kl::db::Db;
+    use kl::trust::{EMBEDDED_ROOT_JSON, resolve_trust};
 
     #[test]
-    fn embedded_trusted_keys_parse() {
-        let keys = TrustedKeys::parse(EMBEDDED_KEYS).expect("embedded trusted.pub must parse");
-        assert!(!keys.is_empty(), "embedded trusted.pub must not be empty");
+    fn embedded_root_is_either_empty_fail_closed_or_valid_pq_root() {
+        if EMBEDDED_ROOT_JSON.trim().is_empty() {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg =
+                EffectiveConfig::resolve(dir.path(), &Overrides::default(), || "arm64e".into())
+                    .unwrap();
+            let db = Db::open_readonly(dir.path()).unwrap();
+            let err = resolve_trust(&cfg, &db, DEFAULT_KL_VERSION).err().unwrap();
+            assert!(
+                err.to_string()
+                    .contains("no post-quantum TUF bootstrap root configured"),
+                "{err}"
+            );
+        } else {
+            parse_and_verify_pq_bootstrap_root(EMBEDDED_ROOT_JSON.as_bytes(), DEFAULT_KL_VERSION)
+                .expect("embedded root.json must be a valid PQ TUF v2 root");
+        }
     }
 }

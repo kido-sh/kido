@@ -991,7 +991,7 @@ mod tests {
         assert_eq!(eff.channel, "nightly");
         assert_eq!(eff.mirrors, vec!["https://m1.example/kl"]);
         let target = eff.resolve_target(root).unwrap();
-        assert_eq!(target.to_string(), "v1/26/5/0/25F74/nightly");
+        assert_eq!(target.to_string(), "v2/26/5/0/25F74/nightly");
 
         let cli = Overrides {
             os_version: Some("26.1.1".into()),
@@ -1003,7 +1003,7 @@ mod tests {
         let eff2 = EffectiveConfig::resolve(root, &cli, || "arm64e".into()).unwrap();
         assert_eq!(eff2.mirrors, vec!["http://127.0.0.1:9999"]);
         let target2 = eff2.resolve_target(root).unwrap();
-        assert_eq!(target2.to_string(), "v1/26/1/1/24B56/latest");
+        assert_eq!(target2.to_string(), "v2/26/1/1/24B56/latest");
     }
 
     #[test]
