@@ -1273,18 +1273,22 @@ fn check_peer_uid(stream: &UnixStream) -> bool {
         && cred.uid == unsafe { libc::geteuid() }
 }
 
-fn handle_control_client<FP, FR, FS, FD>(
+#[allow(clippy::too_many_arguments)]
+fn handle_control_client<FP, FR, FS, FD, FM>(
     mut stream: UnixStream,
     is_paused: &mut bool,
+    vm_clock: &mut crate::metrics::VmRuntimeClock,
     do_pause: &FP,
     do_resume: &FR,
     do_snapshot: &FS,
     do_promote_disk: &FD,
+    do_metrics: &FM,
 ) where
-    FP: Fn(&mut bool),
-    FR: Fn(&mut bool),
+    FP: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
+    FR: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
     FS: Fn(&str, bool) -> Result<(), String>,
     FD: Fn(&str, bool) -> Result<(), String>,
+    FM: Fn(&crate::metrics::VmRuntimeClock) -> String,
 {
     if !check_peer_uid(&stream) {
         return;
@@ -1310,14 +1314,14 @@ fn handle_control_client<FP, FR, FS, FD>(
     } else {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed == "PAUSE" {
-            do_pause(is_paused);
+            do_pause(is_paused, vm_clock);
             if *is_paused {
                 "OK\n".to_string()
             } else {
                 "ERR failed to pause VM\n".to_string()
             }
         } else if trimmed == "RESUME" {
-            do_resume(is_paused);
+            do_resume(is_paused, vm_clock);
             "OK\n".to_string()
         } else if trimmed == "STATUS" {
             if *is_paused {
@@ -1325,6 +1329,8 @@ fn handle_control_client<FP, FR, FS, FD>(
             } else {
                 "OK running\n".to_string()
             }
+        } else if trimmed == "METRICS" {
+            format!("OK {}\n", do_metrics(vm_clock))
         } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
             match do_snapshot(dir, *is_paused) {
                 Ok(()) => "OK\n".to_string(),
@@ -1607,7 +1613,9 @@ impl X86KvmVm {
         signal_ready_fd(ready_fd.take(), ready_msg);
 
         let mut is_paused = false;
-        let do_pause = |is_paused: &mut bool| {
+        let mut vm_clock = crate::metrics::VmRuntimeClock::new();
+        let net_metrics = snap_ctx.net_pause.metrics();
+        let do_pause = |is_paused: &mut bool, clock: &mut crate::metrics::VmRuntimeClock| {
             if *is_paused {
                 return;
             }
@@ -1627,9 +1635,10 @@ impl X86KvmVm {
             if !shutdown.load(Ordering::Acquire) {
                 on_pause();
                 *is_paused = true;
+                clock.on_pause();
             }
         };
-        let do_resume = |is_paused: &mut bool| {
+        let do_resume = |is_paused: &mut bool, clock: &mut crate::metrics::VmRuntimeClock| {
             if !*is_paused {
                 return;
             }
@@ -1643,6 +1652,26 @@ impl X86KvmVm {
             cv.notify_all();
             drop(st);
             *is_paused = false;
+            clock.on_resume();
+        };
+        let do_metrics = |clock: &crate::metrics::VmRuntimeClock| -> String {
+            let (uptime_ns, paused_ns, paused_now) = clock.snapshot();
+            let net_snap = net_metrics.snapshot();
+            let blk_snap = snap_ctx
+                .root_blk
+                .as_ref()
+                .map_or_else(crate::virtio::blk::BlkMetricsSnapshot::default, |b| {
+                    b.metrics_snapshot()
+                });
+            crate::metrics::format_vmm_metrics_json(
+                uptime_ns,
+                paused_ns,
+                paused_now,
+                num_vcpus as u32,
+                snap_ctx.mem.len() as u64,
+                &net_snap,
+                &blk_snap,
+            )
         };
 
         let capture_vm_state = || -> Result<X86VmStateSnapshot, String> {
@@ -1897,8 +1926,8 @@ impl X86KvmVm {
                 let mut should_stop = false;
                 while let Some(sig) = read_signalfd_sig(sig_fd.as_raw_fd()) {
                     match sig {
-                        libc::SIGUSR1 => do_pause(&mut is_paused),
-                        libc::SIGUSR2 => do_resume(&mut is_paused),
+                        libc::SIGUSR1 => do_pause(&mut is_paused, &mut vm_clock),
+                        libc::SIGUSR2 => do_resume(&mut is_paused, &mut vm_clock),
                         _ => {
                             should_stop = true;
                         }
@@ -1917,10 +1946,12 @@ impl X86KvmVm {
                                 handle_control_client(
                                     stream,
                                     &mut is_paused,
+                                    &mut vm_clock,
                                     &do_pause,
                                     &do_resume,
                                     &do_snapshot,
                                     &do_promote_disk,
+                                    &do_metrics,
                                 );
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,

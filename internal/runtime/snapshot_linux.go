@@ -248,9 +248,16 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 					claimIso = maxIsolation(claimIso, eIso)
 				}
 			}
+			claimCgroupLimits := opts.CgroupLimits
+			if claimCgroupLimits == nil {
+				defLimits := DefaultCgroupLimits(info.CPUs, info.MemoryMB)
+				claimCgroupLimits = &defLimits
+			}
 			claimReq := SlotClaimRPC{
 				Op:               "claim",
 				TenantID:         r.tenantID,
+				VMID:             info.ID,
+				CgroupLimits:     claimCgroupLimits,
 				SnapDir:          snapDir,
 				WorkDir:          dir,
 				CPUs:             info.CPUs,

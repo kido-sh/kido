@@ -24,10 +24,12 @@ func TestNetEgressSpecValidationAndResolution(t *testing.T) {
 	}{
 		{"standard", egressModeStandard},
 		{"public-only", egressModePublicOnly},
-		{"public-only,allow=10.50.0.0/16,dns=10.50.0.53,max-conns=64,max-conn-rate=20,max-conn-burst=5", egressModePublicOnly},
+		{"public-only,allow=10.50.0.0/16,internal=198.51.100.0/24,dns=10.50.0.53,max-conns=64,max-conn-rate=20,max-conn-burst=5", egressModePublicOnly},
+		{"standard,internal=203.0.113.0/24", egressModeStandard},
 		{"allowlist,allow=1.1.1.1/32,dns=1.1.1.1", egressModeAllowlist},
 		{"allowlist,allow=::ffff:10.1.2.0/120,dns=10.1.2.53", egressModeAllowlist},
 		{"none", egressModeNone},
+		{"none,internal=198.51.100.0/24", egressModeNone},
 		// Deduplicated dns= overrides match Rust/C parser semantics.
 		{"public-only" + strings.Repeat(",dns=1.1.1.1", 20), egressModePublicOnly},
 	}
@@ -48,6 +50,8 @@ func TestNetEgressSpecValidationAndResolution(t *testing.T) {
 		"bogus",
 		"public-only,",
 		"public-only,allow=10.0.0.1/33",
+		"public-only,internal=10.0.0.1/33",
+		"public-only,internal=",
 		"public-only,dns=127.0.0.1",
 		"public-only,dns=192.168.1.1",
 		"allowlist,allow=93.184.216.34/32,dns=1.1.1.1",
@@ -65,6 +69,12 @@ func TestNetEgressSpecValidationAndResolution(t *testing.T) {
 	// Backend-aware validation catches VZ and Rust VMM limits upfront.
 	if err := ValidateNetEgressForBackend("public-only,max-conns=64", backendVZ); err == nil {
 		t.Fatal("ValidateNetEgressForBackend(vz, max-conns=64) succeeded, want error")
+	}
+	if err := ValidateNetEgressForBackend("public-only,internal=198.51.100.0/24", backendVZ); err == nil {
+		t.Fatal("ValidateNetEgressForBackend(vz, internal=...) succeeded, want error")
+	}
+	if err := ValidateNetEgressForBackend("public-only,internal=198.51.100.0/24", backendKVM); err != nil {
+		t.Fatalf("ValidateNetEgressForBackend(kvm, internal=...) err = %v", err)
 	}
 	if err := ValidateNetEgressForBackend("public-only,max-conns=64", backendHVF); err != nil {
 		t.Fatalf("ValidateNetEgressForBackend(hvf, max-conns=64) err = %v", err)

@@ -192,6 +192,7 @@ type ForkRPCRequest struct {
 	Hugepages      bool                 `json:"hugepages,omitempty"`
 	Isolation      string               `json:"isolation,omitempty"`
 	TenantID       string               `json:"tenantId,omitempty"`
+	CgroupLimits   *CgroupLimits        `json:"cgroupLimits,omitempty"`
 	Headless       bool                 `json:"headless,omitempty"`
 	Display        bool                 `json:"display,omitempty"`
 	DisplayCapture string               `json:"displayCapture,omitempty"`
@@ -252,6 +253,8 @@ type RollbackRPCResult struct {
 type SlotClaimRPC struct {
 	Op                string              `json:"op"`
 	TenantID          string              `json:"tenantId,omitempty"`
+	VMID              string              `json:"vmId,omitempty"`
+	CgroupLimits      *CgroupLimits       `json:"cgroupLimits,omitempty"`
 	Source            string              `json:"source,omitempty"`
 	SnapDir           string              `json:"snapDir,omitempty"`
 	WorkDir           string              `json:"workDir,omitempty"`
@@ -387,6 +390,7 @@ type SlotPoolConfig struct {
 	MaxCachedSnapshots int
 	IdleTimeout        time.Duration
 	Isolation          string
+	CgroupManager      *CgroupManager
 	Spawner            SlotSpawner
 	ForkHandler        ForkRPCHandler
 }
@@ -1185,6 +1189,7 @@ type SlotPoolDaemon struct {
 	cfg         SlotPoolConfig
 	spawner     SlotSpawner
 	cache       *SnapshotPoolCache
+	cgroup      *CgroupManager
 	startedAt   time.Time
 	isProcAlive func(pid int, start int64) bool
 
@@ -1250,10 +1255,15 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 	if spawner == nil {
 		spawner = spawnEmptyKVMSlot
 	}
+	cgroupMgr := cfg.CgroupManager
+	if cgroupMgr == nil {
+		cgroupMgr = DetectDefaultCgroupManager()
+	}
 	d := &SlotPoolDaemon{
 		cfg:           cfg,
 		spawner:       spawner,
 		cache:         NewSnapshotPoolCache(cfg.MaxCachedSnapshots),
+		cgroup:        cgroupMgr,
 		startedAt:     time.Now().UTC(),
 		isProcAlive:   processAlive,
 		pools:         make(map[int][]*WarmSlot),
@@ -1636,6 +1646,7 @@ func (d *SlotPoolDaemon) daemonRuntimeLocked() (*Runtime, error) {
 	rt.vmmPath = d.cfg.VMMPath
 	rt.minIsolation = d.cfg.Isolation
 	rt.enforceStrictIsolation = (d.cfg.Isolation == IsolationStrict)
+	rt.cgroup = d.cgroup
 	rt.slotClaimer = func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
 		resp := d.handleClaim(ctx, req)
 		if !resp.OK {
@@ -2068,6 +2079,7 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		Hugepages:      fReq.Hugepages,
 		Isolation:      fReq.Isolation,
 		TenantID:       tenantID,
+		CgroupLimits:   fReq.CgroupLimits,
 		Headless:       fReq.Headless,
 		Display:        fReq.Display,
 		DisplayCapture: fReq.DisplayCapture,
@@ -2373,23 +2385,53 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 		}
 	}
 
+	var cgroupTenant, cgroupVM string
+	if d.cgroup != nil && d.cgroup.Enabled() && slot.PID > 0 {
+		cgroupTenant = tenantID
+		if cgroupTenant == "" {
+			cgroupTenant = cgroupDefaultTenant
+		}
+		cgroupVM = strings.TrimSpace(req.VMID)
+		if cgroupVM == "" {
+			cgroupVM = filepath.Base(filepath.Clean(req.WorkDir))
+		}
+		limits := DefaultCgroupLimits(cpus, int(cached.RAMSize>>20))
+		if req.CgroupLimits != nil {
+			limits = *req.CgroupLimits
+		}
+		if cerr := d.cgroup.CreateAndAttach(cgroupTenant, cgroupVM, slot.PID, limits); cerr != nil {
+			slot.CloseAndDiscard()
+			_ = d.cgroup.Remove(cgroupTenant, cgroupVM)
+			return SlotClaimResponse{OK: false, Error: "attach cgroup: " + cerr.Error()}
+		}
+	}
+
 	fds := []int{ramFD, stateFD}
 	if hotsetFD >= 0 {
 		fds = append(fds, hotsetFD)
 	}
 	if err := sendSlotClaimFDs(slot.CtrlFD, []byte(payload), fds); err != nil {
 		slot.CloseAndDiscard()
+		if cgroupVM != "" {
+			_ = d.cgroup.Remove(cgroupTenant, cgroupVM)
+		}
 		return SlotClaimResponse{OK: false, Error: "send claim to slot: " + err.Error()}
 	}
 
 	reply, err := readLineFromFD(ctx, slot.CtrlFD, 15*time.Second)
 	if err != nil {
 		slot.CloseAndDiscard()
+		if cgroupVM != "" {
+			_ = d.cgroup.Remove(cgroupTenant, cgroupVM)
+		}
 		return SlotClaimResponse{OK: false, Error: "read slot claim ack: " + err.Error()}
 	}
 	reply = strings.TrimSpace(reply)
 	if reply != "CLAIMED ok" {
 		slot.CloseAndDiscard()
+		if cgroupVM != "" {
+			_ = d.cgroup.Remove(cgroupTenant, cgroupVM)
+		}
 		msg := strings.TrimPrefix(reply, "ERR ")
 		if msg == "" {
 			msg = "slot claim failed"

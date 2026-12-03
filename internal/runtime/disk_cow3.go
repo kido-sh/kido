@@ -78,10 +78,11 @@ type Cow3DeleteResult struct {
 
 // Cow3SnapSummary describes one live snapshot inside a KIDOCOW3 arena.
 type Cow3SnapSummary struct {
-	SnapID     uint64 `json:"snap_id"`
-	ParentID   uint64 `json:"parent_id"`
-	Epoch      uint64 `json:"epoch"`
-	MerkleRoot string `json:"merkle_root"`
+	SnapID            uint64 `json:"snap_id"`
+	ParentID          uint64 `json:"parent_id"`
+	Epoch             uint64 `json:"epoch"`
+	DeltaBytesWritten uint64 `json:"delta_bytes_written"`
+	MerkleRoot        string `json:"merkle_root"`
 }
 
 // Cow3InspectResult is the JSON payload returned by `kido-vmm cow3 inspect --json`.

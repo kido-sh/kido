@@ -5,6 +5,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SERVICE="$SCRIPT_DIR/kido-d.service"
 SOCKET="$SCRIPT_DIR/kido-d.socket"
+SLICE="$SCRIPT_DIR/kido-vms.slice"
 
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
@@ -31,12 +32,15 @@ forbid_line() {
 
 [ -f "$SERVICE" ] || fail "missing $SERVICE"
 [ -f "$SOCKET" ] || fail "missing $SOCKET"
+[ -f "$SLICE" ] || fail "missing $SLICE"
 
 # 1. Verify required sections and directives in kido-d.service.
 require_line "$SERVICE" '^\[Unit\]$' '[Unit] section'
 require_line "$SERVICE" '^\[Service\]$' '[Service] section'
 require_line "$SERVICE" '^\[Install\]$' '[Install] section'
 require_line "$SERVICE" '^Type=notify$' 'Type=notify'
+require_line "$SERVICE" '^Slice=kido-vms\.slice$' 'Slice=kido-vms.slice'
+require_line "$SERVICE" '^Delegate=yes$' 'Delegate=yes'
 require_line "$SERVICE" '^User=kido$' 'User=kido'
 require_line "$SERVICE" '^Group=kvm$' 'Group=kvm'
 require_line "$SERVICE" '^SupplementaryGroups=render$' 'SupplementaryGroups=render'
@@ -60,7 +64,16 @@ require_line "$SERVICE" '^DeviceAllow=/dev/kvm rw$' 'DeviceAllow=/dev/kvm rw'
 require_line "$SERVICE" '^DeviceAllow=char-drm rw$' 'DeviceAllow=char-drm rw'
 require_line "$SERVICE" '^UMask=0077$' 'UMask=0077'
 forbid_line "$SERVICE" '^PrivateDevices=yes$' 'PrivateDevices=yes blocks /dev/kvm'
+forbid_line "$SERVICE" '^ProtectControlGroups=yes$' 'ProtectControlGroups=yes conflicts with Delegate=yes'
 forbid_line "$SERVICE" '^KillMode=(control-group|mixed)$' 'KillMode must not SIGKILL live tenant microVMs on daemon restart'
+
+# 1b. Verify required sections and accounting directives in kido-vms.slice.
+require_line "$SLICE" '^\[Unit\]$' '[Unit] section'
+require_line "$SLICE" '^\[Slice\]$' '[Slice] section'
+require_line "$SLICE" '^CPUAccounting=yes$' 'CPUAccounting=yes'
+require_line "$SLICE" '^MemoryAccounting=yes$' 'MemoryAccounting=yes'
+require_line "$SLICE" '^IOAccounting=yes$' 'IOAccounting=yes'
+require_line "$SLICE" '^TasksAccounting=yes$' 'TasksAccounting=yes'
 
 # 2. Verify required sections and directives in kido-d.socket.
 require_line "$SOCKET" '^\[Unit\]$' '[Unit] section'
@@ -96,6 +109,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     for slc in -.slice system.slice; do
         printf '[Unit]\nDescription=%s\n' "$slc" > "$stage/usr/lib/systemd/system/$slc"
     done
+    cp "$SLICE" "$stage/etc/systemd/system/kido-vms.slice"
     cp "$SERVICE" "$stage/etc/systemd/system/kido-d.service"
     cp "$SOCKET" "$stage/etc/systemd/system/kido-d.socket"
     # Provide an executable placeholder for offline ExecStart path verification.
@@ -103,7 +117,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     chmod 0755 "$stage/usr/local/bin/kido-d"
 
     out=$(systemd-analyze --root="$stage" --man=no verify \
-        kido-d.socket kido-d.service 2>&1) || {
+        kido-vms.slice kido-d.socket kido-d.service 2>&1) || {
         printf '%s\n' "$out" >&2
         fail "systemd-analyze verify returned non-zero"
     }

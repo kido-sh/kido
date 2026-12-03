@@ -18,6 +18,8 @@ const REC_CREATE_SNAP: u8 = 1;
 const REC_DELETE_SNAP: u8 = 2;
 const REC_GC_COMMIT: u8 = 3;
 const REC_CHECKPOINT: u8 = 4;
+const REC_CREATE_SNAP_V2: u8 = 5;
+const REC_CHECKPOINT_V2: u8 = 6;
 
 const REC_HDR_BYTES: usize = 12;
 const REC_CRC_BYTES: usize = 4;
@@ -36,6 +38,7 @@ pub struct SnapRecord {
     pub parent_id: u64,
     pub epoch: u64,
     pub disk_bytes: u64,
+    pub delta_bytes_written: u64,
     pub merkle_root: [u8; 32],
     pub l0_ptrs: Vec<u64>,
 }
@@ -215,7 +218,7 @@ impl ManifestLog {
             return Err(CowError::InvalidFormat);
         }
         let next_snap_id = snap.snap_id.checked_add(1).ok_or(CowError::NoSpace)?;
-        let mut payload = Vec::with_capacity(84 + snap.l0_ptrs.len() * 8);
+        let mut payload = Vec::with_capacity(92 + snap.l0_ptrs.len() * 8);
         payload.extend_from_slice(&snap.snap_id.to_le_bytes());
         payload.extend_from_slice(&snap.parent_id.to_le_bytes());
         payload.extend_from_slice(&snap.epoch.to_le_bytes());
@@ -228,7 +231,8 @@ impl ManifestLog {
         for &ptr in &snap.l0_ptrs {
             payload.extend_from_slice(&ptr.to_le_bytes());
         }
-        self.commit_or_compact(REC_CREATE_SNAP, &payload, sync, move |st| {
+        payload.extend_from_slice(&snap.delta_bytes_written.to_le_bytes());
+        self.commit_or_compact(REC_CREATE_SNAP_V2, &payload, sync, move |st| {
             st.epoch = snap.epoch;
             st.next_snap_id = st.next_snap_id.max(next_snap_id);
             st.next_seg_id = st.next_seg_id.max(next_seg_id);
@@ -393,12 +397,13 @@ impl ManifestLog {
             for &p in &snap.l0_ptrs {
                 payload.extend_from_slice(&p.to_le_bytes());
             }
+            payload.extend_from_slice(&snap.delta_bytes_written.to_le_bytes());
         }
         for (&seg_id, &dead_epoch) in &st.quarantined {
             payload.extend_from_slice(&seg_id.to_le_bytes());
             payload.extend_from_slice(&dead_epoch.to_le_bytes());
         }
-        let framed = encode_framed_record(REC_CHECKPOINT, &payload)?;
+        let framed = encode_framed_record(REC_CHECKPOINT_V2, &payload)?;
         if framed.len() as u64 > MAX_MANIFEST_FILE_BYTES {
             return Err(CowError::NoSpace);
         }
@@ -462,7 +467,7 @@ fn encode_framed_record(rec_type: u8, payload: &[u8]) -> Result<Vec<u8>, CowErro
         .checked_add(payload.len())
         .and_then(|v| v.checked_add(REC_CRC_BYTES))
         .ok_or(CowError::InvalidFormat)?;
-    if rec_type == REC_CHECKPOINT {
+    if matches!(rec_type, REC_CHECKPOINT | REC_CHECKPOINT_V2) {
         if total as u64 > MAX_MANIFEST_FILE_BYTES {
             return Err(CowError::NoSpace);
         }
@@ -564,8 +569,10 @@ fn has_later_valid_frame(tail: &[u8]) -> bool {
             let rec_len = u32::from_le_bytes(tail[i + 4..i + 8].try_into().unwrap()) as usize;
             let rec_type = tail[i + 8];
             let max_len = match rec_type {
-                REC_CREATE_SNAP | REC_DELETE_SNAP | REC_GC_COMMIT => Some(MAX_MAN_REC_BYTES),
-                REC_CHECKPOINT => Some(MAX_MANIFEST_FILE_BYTES as usize),
+                REC_CREATE_SNAP | REC_CREATE_SNAP_V2 | REC_DELETE_SNAP | REC_GC_COMMIT => {
+                    Some(MAX_MAN_REC_BYTES)
+                }
+                REC_CHECKPOINT | REC_CHECKPOINT_V2 => Some(MAX_MANIFEST_FILE_BYTES as usize),
                 _ => None,
             };
             if let Some(max_rec) = max_len {
@@ -629,9 +636,9 @@ fn replay_manifest_bytes(
         let rec_len = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let rec_type = raw[pos + 8];
 
-        // REC_CHECKPOINT is written atomically via temp+fsync+rename and can NEVER
-        // be an in-place torn append; any corruption fails closed unconditionally.
-        let is_checkpoint = rec_type == REC_CHECKPOINT;
+        // REC_CHECKPOINT / REC_CHECKPOINT_V2 is written atomically via temp+fsync+rename and can
+        // NEVER be an in-place torn append; any corruption fails closed unconditionally.
+        let is_checkpoint = matches!(rec_type, REC_CHECKPOINT | REC_CHECKPOINT_V2);
         let max_len = if is_checkpoint {
             MAX_MANIFEST_FILE_BYTES as usize
         } else {
@@ -689,7 +696,7 @@ fn replay_manifest_bytes(
         let payload = &raw[pos + REC_HDR_BYTES..crc_off];
         let mut cur = Cursor::new(payload);
         match rec_type {
-            REC_CREATE_SNAP => {
+            REC_CREATE_SNAP | REC_CREATE_SNAP_V2 => {
                 let snap_id = cur.read_u64()?;
                 let parent_id = cur.read_u64()?;
                 let epoch = cur.read_u64()?;
@@ -708,6 +715,11 @@ fn replay_manifest_bytes(
                 for _ in 0..l0_cnt {
                     l0_ptrs.push(cur.read_u64()?);
                 }
+                let delta_bytes_written = if rec_type == REC_CREATE_SNAP_V2 {
+                    cur.read_u64()?
+                } else {
+                    0
+                };
                 cur.ensure_eof()?;
                 validate_l0_ptrs(&l0_ptrs, expected_l0_slots)?;
                 if snap_id == 0 || state.snapshots.contains_key(&snap_id) {
@@ -739,6 +751,7 @@ fn replay_manifest_bytes(
                         parent_id,
                         epoch,
                         disk_bytes,
+                        delta_bytes_written,
                         merkle_root,
                         l0_ptrs,
                     },
@@ -832,7 +845,7 @@ fn replay_manifest_bytes(
                     state.quarantined.remove(&seg_id);
                 }
             }
-            REC_CHECKPOINT => {
+            REC_CHECKPOINT | REC_CHECKPOINT_V2 => {
                 let next_snap_id = cur.read_u64()?;
                 let epoch = cur.read_u64()?;
                 let next_seg_id = cur.read_u32()?;
@@ -859,6 +872,11 @@ fn replay_manifest_bytes(
                     for _ in 0..l0_cnt {
                         l0_ptrs.push(cur.read_u64()?);
                     }
+                    let delta_bytes_written = if rec_type == REC_CHECKPOINT_V2 {
+                        cur.read_u64()?
+                    } else {
+                        0
+                    };
                     validate_l0_ptrs(&l0_ptrs, expected_l0_slots)?;
                     if snap_id == 0 || snaps.contains_key(&snap_id) {
                         return Err(format!("invalid or duplicate checkpoint snap_id {snap_id}"));
@@ -880,6 +898,7 @@ fn replay_manifest_bytes(
                             parent_id,
                             epoch: snap_epoch,
                             disk_bytes,
+                            delta_bytes_written,
                             merkle_root,
                             l0_ptrs,
                         },

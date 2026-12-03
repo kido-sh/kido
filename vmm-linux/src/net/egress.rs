@@ -243,6 +243,10 @@ pub struct EgressPolicy {
     pub mode: EgressMode,
     pub allow_v4: Vec<CidrV4>,
     pub allow_v6: Vec<CidrV6>,
+    /// Optional CIDRs classified as zero-ratable internal traffic for network metering
+    /// (in addition to all private/RFC1918/reserved ranges). Does not alter allow/deny rules.
+    pub internal_v4: Vec<CidrV4>,
+    pub internal_v6: Vec<CidrV6>,
     pub dns_overrides: Vec<Ipv4Addr>,
     /// Maximum concurrent outbound connections (TCP + UDP). `0` = unlimited.
     pub max_active_conns: usize,
@@ -264,6 +268,8 @@ impl EgressPolicy {
             mode: EgressMode::Standard,
             allow_v4: Vec::new(),
             allow_v6: Vec::new(),
+            internal_v4: Vec::new(),
+            internal_v6: Vec::new(),
             dns_overrides: Vec::new(),
             max_active_conns: 0,
             max_conn_rate_per_sec: 0,
@@ -295,6 +301,7 @@ impl EgressPolicy {
     ///
     /// Supported options:
     /// - `allow=<ip>[/<prefix>]` (IPv4 or IPv6 CIDR allowlist override; repeatable)
+    /// - `internal=<ip>[/<prefix>]` (IPv4 or IPv6 CIDR classified as internal for metering; repeatable)
     /// - `dns=<ipv4>` (explicit upstream DNS resolver override; repeatable)
     /// - `max-conns=<N>` (concurrent outbound TCP+UDP ceiling; 0 = unlimited)
     /// - `max-conn-rate=<N>` (new outbound connections/sec; 0 = unlimited)
@@ -307,6 +314,8 @@ impl EgressPolicy {
         let mut mode: Option<EgressMode> = None;
         let mut allow_v4: Vec<CidrV4> = Vec::new();
         let mut allow_v6: Vec<CidrV6> = Vec::new();
+        let mut internal_v4: Vec<CidrV4> = Vec::new();
+        let mut internal_v6: Vec<CidrV6> = Vec::new();
         let mut dns_overrides: Vec<Ipv4Addr> = Vec::new();
         let mut max_active_conns = 0usize;
         let mut max_conn_rate_per_sec = 0u32;
@@ -331,6 +340,14 @@ impl EgressPolicy {
                             ));
                         }
                         parse_allow_cidr(val, &mut allow_v4, &mut allow_v6)?;
+                    }
+                    "internal" => {
+                        if internal_v4.len() + internal_v6.len() >= MAX_ALLOW_CIDRS {
+                            return Err(format!(
+                                "egress policy exceeds maximum of {MAX_ALLOW_CIDRS} internal CIDRs"
+                            ));
+                        }
+                        parse_allow_cidr(val, &mut internal_v4, &mut internal_v6)?;
                     }
                     "dns" => {
                         if dns_overrides.len() >= MAX_DNS_OVERRIDES {
@@ -429,6 +446,8 @@ impl EgressPolicy {
             mode,
             allow_v4,
             allow_v6,
+            internal_v4,
+            internal_v6,
             dns_overrides,
             max_active_conns,
             max_conn_rate_per_sec,
@@ -514,6 +533,41 @@ impl EgressPolicy {
     #[inline]
     fn matches_allow_v6(&self, ip: Ipv6Addr) -> bool {
         self.allow_v6.iter().any(|c| c.contains(ip))
+    }
+
+    #[allow(dead_code)]
+    pub fn add_internal_cidr(&mut self, val: &str) -> Result<(), String> {
+        if self.internal_v4.len() + self.internal_v6.len() >= MAX_ALLOW_CIDRS {
+            return Err(format!(
+                "egress policy exceeds maximum of {MAX_ALLOW_CIDRS} internal CIDRs"
+            ));
+        }
+        parse_allow_cidr(val.trim(), &mut self.internal_v4, &mut self.internal_v6)
+    }
+
+    #[allow(dead_code)]
+    pub fn with_internal_cidrs(mut self, cidrs: &[&str]) -> Result<Self, String> {
+        for &c in cidrs {
+            self.add_internal_cidr(c)?;
+        }
+        Ok(self)
+    }
+
+    /// Returns true if outbound IPv4 traffic to `ip` should be classified as internal
+    /// (non-public/RFC1918/reserved or explicitly matched by configured `internal=` CIDRs).
+    #[inline]
+    pub fn is_internal_ipv4(&self, ip: Ipv4Addr) -> bool {
+        is_private_or_reserved_v4(ip) || self.internal_v4.iter().any(|c| c.contains(ip))
+    }
+
+    /// Returns true if outbound IPv6 traffic to `ip` should be classified as internal.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_internal_ipv6(&self, ip: Ipv6Addr) -> bool {
+        if let Some((EmbeddedV4Kind::Mapped, v4)) = unwrap_embedded_v4(ip) {
+            return self.is_internal_ipv4(v4);
+        }
+        is_private_or_reserved_v6(ip) || self.internal_v6.iter().any(|c| c.contains(ip))
     }
 
     /// Returns true if an outbound IPv4 connection/datagram to `ip` is permitted.
@@ -1353,5 +1407,36 @@ mod tests {
         assert!(!rl.try_acquire_at(t0));
         assert!(rl.try_acquire_at(t0 + Duration::from_millis(100)));
         assert!(!rl.try_acquire_at(t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn internal_cidrs_classify_non_public_and_configured_prefixes() {
+        let pol = EgressPolicy::from_spec(
+            "public-only,internal=198.51.100.0/24,internal=203.0.113.10,internal=93.184.216.0/24,internal=2606:4700::/32",
+        )
+        .unwrap();
+        assert_eq!(pol.mode, EgressMode::PublicOnly);
+        // RFC1918, CGNAT, loopback, link-local are always internal.
+        assert!(pol.is_internal_ipv4(Ipv4Addr::new(10, 1, 2, 3)));
+        assert!(pol.is_internal_ipv4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(pol.is_internal_ipv4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(pol.is_internal_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(pol.is_internal_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        // Configured public prefix is classified as internal (zero-ratable) without bypassing egress mode.
+        assert!(pol.is_internal_ipv4(Ipv4Addr::new(93, 184, 216, 34)));
+        assert!(!pol.is_internal_ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!pol.is_internal_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        // IPv6 internal CIDR and ULA classification.
+        assert!(pol.is_internal_ipv6("2606:4700::1".parse().unwrap()));
+        assert!(pol.is_internal_ipv6("fd00::1".parse().unwrap()));
+        assert!(!pol.is_internal_ipv6("2001:4860:4860::8888".parse().unwrap()));
+
+        // internal= is also permitted alongside mode=none and rejected when malformed.
+        let none_pol = EgressPolicy::from_spec("none,internal=93.184.216.0/24").unwrap();
+        assert!(none_pol.denies_all());
+        assert!(none_pol.is_internal_ipv4(Ipv4Addr::new(93, 184, 216, 34)));
+        assert!(EgressPolicy::from_spec("public-only,internal=").is_err());
+        assert!(EgressPolicy::from_spec("public-only,internal=10.0.0.1/33").is_err());
+        assert!(EgressPolicy::from_spec("public-only,internal=not-an-ip").is_err());
     }
 }

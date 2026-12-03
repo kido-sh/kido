@@ -123,22 +123,23 @@ type ForkOptions struct {
 	Ports            []engine.PortMapping
 	Network          string
 	NetEgress        string
-	EnvNetEgress     string   // caller KIDO_NET_EGRESS fallback used only when NetEgress and snap.NetEgress are empty
-	AutoRemove       bool     // --rm: routes --disk-mode=auto deterministically to ephemeral
-	NoDaemon         bool     // --no-daemon: Mode A cold-process kido-vmm --restore
-	DiskMode         string   // auto, ephemeral, or persistent
-	DiskPreset       string   // balanced, large-blob, or ephemeral
-	DiskConf         string   // optional path to kido-disk.conf
-	DiskOpts         []string // repeatable KEY=VAL overrides for KIDOCOW3
-	DiskRAMBudget    string   // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota        string   // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
-	Hugepages        bool     // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
-	Isolation        string   // standard, tenant, or strict
-	TenantID         string   // optional tenant scope forwarded to kido-d
-	Headless         bool     // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
-	Display          bool     // --display: open a fresh host window when forking a display-enabled GPU VM
-	DisplayCapture   string   // --display-capture: optional PNG capture path for a forked display GPU VM
-	hostnameOverride string   // internal: logical hostname injected via OpForkInit during Rollback
+	EnvNetEgress     string        // caller KIDO_NET_EGRESS fallback used only when NetEgress and snap.NetEgress are empty
+	AutoRemove       bool          // --rm: routes --disk-mode=auto deterministically to ephemeral
+	NoDaemon         bool          // --no-daemon: Mode A cold-process kido-vmm --restore
+	DiskMode         string        // auto, ephemeral, or persistent
+	DiskPreset       string        // balanced, large-blob, or ephemeral
+	DiskConf         string        // optional path to kido-disk.conf
+	DiskOpts         []string      // repeatable KEY=VAL overrides for KIDOCOW3
+	DiskRAMBudget    string        // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota        string        // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
+	Hugepages        bool          // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
+	Isolation        string        // standard, tenant, or strict
+	TenantID         string        // optional tenant scope forwarded to kido-d and cgroup subtree
+	CgroupLimits     *CgroupLimits // optional per-VM cgroup v2 limits enforced before vCPU resume
+	Headless         bool          // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
+	Display          bool          // --display: open a fresh host window when forking a display-enabled GPU VM
+	DisplayCapture   string        // --display-capture: optional PNG capture path for a forked display GPU VM
+	hostnameOverride string        // internal: logical hostname injected via OpForkInit during Rollback
 }
 
 // ForkManyOptions controls ForkMany.
@@ -1867,6 +1868,16 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	}
 
 	labels := maps.Clone(snap.Labels)
+	tid := r.tenantID
+	if tid == "" {
+		tid = strings.TrimSpace(opts.TenantID)
+	}
+	if tid != "" {
+		if labels == nil {
+			labels = make(map[string]string, 1)
+		}
+		labels[TenantLabel] = tid
+	}
 	info, err := r.allocate(opts.Name, func(info *Info) error {
 		info.Image = snap.Image
 		info.OS = snap.OS

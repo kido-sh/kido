@@ -29,6 +29,7 @@ type parsedNetEgress struct {
 	allowV4          []netip.Prefix
 	allowV4Count     int
 	allowV6Count     int
+	internalCount    int
 	maxAllowTokenLen int
 	dnsList          []netip.Addr
 	maxConns         uint64
@@ -112,6 +113,9 @@ func ValidateNetEgressForBackend(spec, backend string) error {
 	case backendVZ:
 		if parsed.maxConns > 0 {
 			return fmt.Errorf("--net-egress %q: max-conns is not supported on the vz backend", spec)
+		}
+		if parsed.internalCount > 0 {
+			return fmt.Errorf("--net-egress %q: internal= CIDRs are not supported on the vz backend", spec)
 		}
 		if parsed.allowV4Count > maxVZEgressAllowCIDRs || parsed.allowV6Count > maxVZEgressAllowCIDRs {
 			return fmt.Errorf("--net-egress %q: vz supports at most %d IPv4 and %d IPv6 allow= entries", spec, maxVZEgressAllowCIDRs, maxVZEgressAllowCIDRs)
@@ -336,6 +340,14 @@ func parseNetEgressSpec(spec string) (parsedNetEgress, error) {
 				} else {
 					out.allowV6Count++
 				}
+			case "internal":
+				if out.internalCount >= maxEgressAllowCIDRs {
+					return parsedNetEgress{}, fmt.Errorf("exceeds maximum of %d internal CIDRs", maxEgressAllowCIDRs)
+				}
+				if _, _, err := parseEgressAllowCIDR(val); err != nil {
+					return parsedNetEgress{}, err
+				}
+				out.internalCount++
 			case "dns":
 				ip, err := netip.ParseAddr(val)
 				if err != nil || !ip.Is4() || ip.Zone() != "" {

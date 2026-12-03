@@ -1,0 +1,10 @@
+[Unit]
+Description=Kido microVM tenant workloads slice
+Documentation=https://kido.sh
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes

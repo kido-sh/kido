@@ -4,6 +4,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::boot::zeroize_bytes;
@@ -578,6 +579,54 @@ impl VirtioDevice for VirtioBlkAdapter {
     }
 }
 
+/// Lock-free, cache-line-aligned block I/O and KIDOCOW3 telemetry counters.
+#[repr(C, align(64))]
+#[derive(Debug, Default)]
+pub struct BlkMetrics {
+    pub read_bytes: AtomicU64,
+    pub write_bytes: AtomicU64,
+    pub cow3_allocated_bytes: AtomicU64,
+    pub cow3_ram_bytes: AtomicU64,
+    pub cow3_dirty_blocks: AtomicU64,
+    pub cow3_disk_quota: AtomicU64,
+}
+
+/// Point-in-time non-blocking snapshot of [`BlkMetrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlkMetricsSnapshot {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub cow3_allocated_bytes: u64,
+    pub cow3_ram_bytes: u64,
+    pub cow3_dirty_blocks: u64,
+    pub cow3_disk_quota: u64,
+}
+
+impl BlkMetrics {
+    pub fn snapshot(&self) -> BlkMetricsSnapshot {
+        BlkMetricsSnapshot {
+            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            write_bytes: self.write_bytes.load(Ordering::Relaxed),
+            cow3_allocated_bytes: self.cow3_allocated_bytes.load(Ordering::Relaxed),
+            cow3_ram_bytes: self.cow3_ram_bytes.load(Ordering::Relaxed),
+            cow3_dirty_blocks: self.cow3_dirty_blocks.load(Ordering::Relaxed),
+            cow3_disk_quota: self.cow3_disk_quota.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn sync_cow3(&self, cow3: &Cow3Disk) {
+        self.cow3_allocated_bytes
+            .store(cow3.allocated_bytes(), Ordering::Relaxed);
+        self.cow3_ram_bytes
+            .store(cow3.ram_used_bytes(), Ordering::Relaxed);
+        self.cow3_dirty_blocks
+            .store(cow3.dirty_block_count() as u64, Ordering::Relaxed);
+        self.cow3_disk_quota
+            .store(cow3.disk_quota(), Ordering::Relaxed);
+    }
+}
+
 pub struct VirtioBlk {
     backend: DiskBackend,
     disk_bytes: u64,
@@ -585,6 +634,7 @@ pub struct VirtioBlk {
     sync_mode: DiskSyncMode,
     disk_id: [u8; 20],
     config: [u8; 64],
+    metrics: Arc<BlkMetrics>,
 }
 
 impl VirtioBlk {
@@ -885,10 +935,14 @@ impl VirtioBlk {
 
     pub fn commit_cow3_snapshot(&self) -> Result<u64, String> {
         match &self.backend {
-            DiskBackend::Cow3(cow3) => cow3
-                .lock()
-                .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
-                .commit_snapshot(),
+            DiskBackend::Cow3(cow3) => {
+                let mut g = cow3
+                    .lock()
+                    .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?;
+                let res = g.commit_snapshot();
+                self.metrics.sync_cow3(&g);
+                res
+            }
             _ => Err("KIDOCOW3 snapshot commit requires a KIDOCOW3 disk backend".to_string()),
         }
     }
@@ -970,6 +1024,13 @@ impl VirtioBlk {
         config[40..44].copy_from_slice(&(MAX_DISCARD_SEGS as u32).to_le_bytes());
         config[44..48].copy_from_slice(&DISCARD_SECTOR_ALIGN.to_le_bytes());
 
+        let metrics = Arc::new(BlkMetrics::default());
+        if let DiskBackend::Cow3(ref cow3) = backend {
+            if let Ok(g) = cow3.lock() {
+                metrics.sync_cow3(&g);
+            }
+        }
+
         Self {
             backend,
             disk_bytes,
@@ -977,7 +1038,17 @@ impl VirtioBlk {
             sync_mode,
             disk_id,
             config,
+            metrics,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn metrics(&self) -> Arc<BlkMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    pub fn metrics_snapshot(&self) -> BlkMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     pub fn disk_bytes(&self) -> u64 {
@@ -1070,6 +1141,7 @@ impl VirtioBlk {
             if !ok {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
+            self.metrics.read_bytes.fetch_add(len, Ordering::Relaxed);
             file_off = end_off;
             written = written.saturating_add(d.len);
         }
@@ -1114,7 +1186,11 @@ impl VirtioBlk {
                 DiskBackend::Cow3(cow3) => cow3
                     .lock()
                     .map(|mut g| {
-                        cow3_write_from_guest(&mut g, file_off, d.addr, d.len as usize, mem).is_ok()
+                        let res =
+                            cow3_write_from_guest(&mut g, file_off, d.addr, d.len as usize, mem)
+                                .is_ok();
+                        self.metrics.sync_cow3(&g);
+                        res
                     })
                     .unwrap_or(false),
                 DiskBackend::MemCow(mcow) => mcow
@@ -1125,6 +1201,7 @@ impl VirtioBlk {
             if !ok {
                 return (VIRTIO_BLK_S_IOERR, 0);
             }
+            self.metrics.write_bytes.fetch_add(len, Ordering::Relaxed);
             file_off = end_off;
         }
         (VIRTIO_BLK_S_OK, 0)
@@ -1141,9 +1218,14 @@ impl VirtioBlk {
             DiskBackend::Cow2(cow2) => {
                 cow2.lock().map(|mut g| g.flush(sync).is_ok()).unwrap_or(false)
             }
-            DiskBackend::Cow3(cow3) => {
-                cow3.lock().map(|mut g| g.flush(sync).is_ok()).unwrap_or(false)
-            }
+            DiskBackend::Cow3(cow3) => cow3
+                .lock()
+                .map(|mut g| {
+                    let res = g.flush(sync).is_ok();
+                    self.metrics.sync_cow3(&g);
+                    res
+                })
+                .unwrap_or(false),
             DiskBackend::MemCow(_) => true,
         };
         if ok {
@@ -1250,10 +1332,12 @@ impl VirtioBlk {
                         .lock()
                         .map_err(|_| DiscardErr::Io)
                         .and_then(|mut g| {
-                            g.discard_range(off, bytes).map_err(|e| match e {
+                            let res = g.discard_range(off, bytes).map_err(|e| match e {
                                 CowError::Unsupported => DiscardErr::Unsupported,
                                 _ => DiscardErr::Io,
-                            })
+                            });
+                            self.metrics.sync_cow3(&g);
+                            res
                         }),
                     DiskBackend::MemCow(mcow) => mcow
                         .lock()
@@ -1368,6 +1452,7 @@ impl VirtioDevice for VirtioBlk {
                     if let Err(e) = g.flush(sync) {
                         eprintln!("kido-vmm: KIDOCOW3 disk flush failed: {e}");
                     }
+                    self.metrics.sync_cow3(&g);
                 }
             }
             DiskBackend::MemCow(_) => {}
@@ -1912,6 +1997,91 @@ mod tests {
         .unwrap();
         assert_eq!(blk_unsync.sync_mode, DiskSyncMode::None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtio_blk_lock_free_metrics_track_raw_and_cow3_io_and_dirty_state() {
+        let dir = unique_tmp("blk-metrics");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw_path = dir.join("raw.img");
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        let disk_size = 64 * 1024usize;
+        std::fs::write(&raw_path, vec![0x11u8; disk_size]).unwrap();
+        std::fs::write(&base_path, vec![0x22u8; disk_size]).unwrap();
+
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 128 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x14000;
+
+        // 1. Raw disk read/write metrics (cow3_* fields stay 0).
+        let raw_blk = VirtioBlk::open(&raw_path, false, DiskSyncMode::None, 0).unwrap();
+        let read_chain = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, 4096, true, status_gpa);
+        assert_eq!(raw_blk.execute_chain(&read_chain, &mem).0, VIRTIO_BLK_S_OK);
+        mem.write_slice(data_gpa, &[0x5au8; 2048]).unwrap();
+        let write_chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 2, data_gpa, 2048, false, status_gpa);
+        assert_eq!(raw_blk.execute_chain(&write_chain, &mem).0, VIRTIO_BLK_S_OK);
+        let raw_m = raw_blk.metrics_snapshot();
+        assert_eq!(raw_m.read_bytes, 4096);
+        assert_eq!(raw_m.write_bytes, 2048);
+        assert_eq!(raw_m.cow3_allocated_bytes, 0);
+        assert_eq!(raw_m.cow3_ram_bytes, 0);
+        assert_eq!(raw_m.cow3_dirty_blocks, 0);
+        assert_eq!(raw_m.cow3_disk_quota, 0);
+        drop(raw_blk);
+
+        // 2. KIDOCOW3 disk metrics track read/write bytes, dirty blocks, RAM/allocated bytes, and quota.
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        cfg.disk_quota = 32 * 1024;
+        cfg.ram_budget = 64 * 1024;
+        {
+            let _arena = crate::virtio::cow3::Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None)
+                .unwrap();
+        }
+        let hdr_path = arena_dir.join(crate::virtio::cow3::HEADER_FILE_NAME);
+        let cow3_blk = VirtioBlk::open_cow3(
+            &hdr_path,
+            &base_path,
+            Some(&cfg),
+            false,
+            DiskSyncMode::None,
+            None,
+            0,
+        )
+        .unwrap();
+        let init_m = cow3_blk.metrics_snapshot();
+        assert_eq!(init_m.cow3_disk_quota, 32 * 1024);
+        assert_eq!(init_m.cow3_dirty_blocks, 0);
+        assert_eq!(init_m.cow3_allocated_bytes, 0);
+
+        let rchain = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, 4096, true, status_gpa);
+        assert_eq!(cow3_blk.execute_chain(&rchain, &mem).0, VIRTIO_BLK_S_OK);
+        mem.write_slice(data_gpa, &[0x7bu8; 8192]).unwrap();
+        let wchain = make_chain(&mem, VIRTIO_BLK_T_OUT, 0, data_gpa, 8192, false, status_gpa);
+        assert_eq!(cow3_blk.execute_chain(&wchain, &mem).0, VIRTIO_BLK_S_OK);
+
+        let dirty_m = cow3_blk.metrics_snapshot();
+        assert_eq!(dirty_m.read_bytes, 4096);
+        assert_eq!(dirty_m.write_bytes, 8192);
+        assert_eq!(dirty_m.cow3_dirty_blocks, 2);
+        assert_eq!(dirty_m.cow3_allocated_bytes, 8192);
+        assert_eq!(dirty_m.cow3_ram_bytes, 8192);
+        assert_eq!(dirty_m.cow3_disk_quota, 32 * 1024);
+
+        // Committing clears in-RAM dirty blocks while preserving cumulative read/write counters & quota.
+        let snap_id = cow3_blk.commit_cow3_snapshot().unwrap();
+        assert_eq!(snap_id, 1);
+        let post_m = cow3_blk.metrics_snapshot();
+        assert_eq!(post_m.read_bytes, 4096);
+        assert_eq!(post_m.write_bytes, 8192);
+        assert_eq!(post_m.cow3_dirty_blocks, 0);
+        assert_eq!(post_m.cow3_allocated_bytes, 0);
+        assert_eq!(post_m.cow3_ram_bytes, 0);
+        assert_eq!(post_m.cow3_disk_quota, 32 * 1024);
+
+        drop(cow3_blk);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

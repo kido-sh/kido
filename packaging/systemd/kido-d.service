@@ -8,6 +8,8 @@ StartLimitBurst=5
 
 [Service]
 Type=notify
+Slice=kido-vms.slice
+Delegate=yes
 User=kido
 Group=kvm
 SupplementaryGroups=render
@@ -54,7 +56,8 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=yes
+# ProtectControlGroups=yes conflicts with Delegate=yes; kido-d manages per-VM child
+# cgroups strictly under its delegated Slice=kido-vms.slice subtree.
 ProtectClock=yes
 ProtectHostname=yes
 

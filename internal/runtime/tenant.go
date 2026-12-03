@@ -115,6 +115,7 @@ func (r *Runtime) ForTenant(tenantID string) (*Runtime, error) {
 		vmmPath:                r.vmmPath,
 		enforceStrictIsolation: r.enforceStrictIsolation,
 		minIsolation:           r.minIsolation,
+		cgroup:                 r.cgroup,
 		tenantID:               tenantID,
 		stateDir:               tenantDir,
 	}

@@ -17,6 +17,7 @@ mod irq;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod kvm;
 mod memory;
+mod metrics;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod mmio;
 mod net;

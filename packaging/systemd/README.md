@@ -5,13 +5,17 @@ KVM microVM slot pool daemon) on Linux hosts.
 
 ## Files
 
+- `kido-vms.slice`: Dedicated cgroup v2 slice with CPU, memory, I/O, and tasks
+  accounting enabled (`CPUAccounting=yes`, `MemoryAccounting=yes`,
+  `IOAccounting=yes`, `TasksAccounting=yes`).
 - `kido-d.socket`: Socket-activation unit listening on `/run/kido/kido-d.sock`
   (`0600`, owned by `kido:kvm`, directory `0700`). `kido-d` adopts FD 3 via
   `LISTEN_PID`/`LISTEN_FDS` (`sd_listen_fds(3)`), preserves the socket path on
   shutdown, and reports readiness via `sd_notify(3)` (`READY=1`, `STOPPING=1`).
-- `kido-d.service`: Hardened `Type=notify` unit running `kido-d` under dedicated
-  service user `kido` with `Group=kvm`, `SupplementaryGroups=render`, private
-  `0700` `RuntimeDirectory`, `StateDirectory`, and `CacheDirectory`, zero Linux
+- `kido-d.service`: Hardened `Type=notify` unit running `kido-d` in
+  `Slice=kido-vms.slice` with `Delegate=yes` under dedicated service user `kido`
+  with `Group=kvm`, `SupplementaryGroups=render`, private `0700`
+  `RuntimeDirectory`, `StateDirectory`, and `CacheDirectory`, zero Linux
   capabilities, `NoNewPrivileges=yes`, `ProtectSystem=strict`, explicit
   `DevicePolicy=closed` allowlist (`/dev/kvm`, `char-drm`, `/dev/udmabuf`),
   `LimitNOFILE=1048576`, `LimitMEMLOCK=infinity`, `LimitCORE=0`, and
@@ -32,6 +36,7 @@ KVM microVM slot pool daemon) on Linux hosts.
 2. Install the unit files and reload `systemd`:
 
    ```sh
+   sudo install -m 0644 packaging/systemd/kido-vms.slice /etc/systemd/system/kido-vms.slice
    sudo install -m 0644 packaging/systemd/kido-d.socket /etc/systemd/system/kido-d.socket
    sudo install -m 0644 packaging/systemd/kido-d.service /etc/systemd/system/kido-d.service
    sudo systemctl daemon-reload
@@ -57,6 +62,11 @@ KVM microVM slot pool daemon) on Linux hosts.
 
 ## Security and Lifecycle Notes
 
+- `Delegate=yes` paired with `Slice=kido-vms.slice` delegates cgroup v2 subtree
+  ownership under `kido-d.service` to the `kido` service user so `kido-d` can
+  create per-tenant/per-VM leaf cgroups (`t-<tenant>/vm-<id>`) and enforce
+  `cpu.max`, `memory.max`, `io.max`, and `pids.max` without root privileges.
+  `ProtectControlGroups=yes` is omitted because it conflicts with `Delegate=yes`.
 - `KillMode=process` ensures stopping, restarting, or upgrading `kido-d.service`
   only signals `kido-d` itself and never `SIGKILL`s live running tenant microVMs
   whose `kido-vmm` workers remain in the service cgroup. Unclaimed idle warm

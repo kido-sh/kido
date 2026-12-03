@@ -56,10 +56,21 @@ type Runtime struct {
 	vmmPath                string
 	enforceStrictIsolation bool
 	minIsolation           string
+	cgroup                 *CgroupManager
 
 	tenantID string
 	stateDir string
 	index    atomic.Pointer[ContainerIndex]
+}
+
+// SetCgroupManager configures an optional per-VM cgroup v2 manager for container lifecycle cleanup.
+func (r *Runtime) SetCgroupManager(mgr *CgroupManager) {
+	r.cgroup = mgr
+}
+
+// CgroupManager returns the runtime's configured cgroup v2 manager (nil when disabled).
+func (r *Runtime) CgroupManager() *CgroupManager {
+	return r.cgroup
 }
 
 var _ engine.Engine = (*Runtime)(nil)
@@ -586,6 +597,16 @@ func (r *Runtime) Remove(ctx context.Context, ref string, force bool) error {
 		} else if tipSnap, err := readCow3SnapFile(filepath.Join(tomb, cow3TipFileName)); err == nil && tipSnap > 0 {
 			r.cleanupCow3ContainerTip(ctx, info.Backend, info.DiskArena, tipSnap)
 		}
+	}
+	if r.cgroup != nil && r.cgroup.Enabled() {
+		tenantID := r.tenantID
+		if tenantID == "" {
+			tenantID = strings.TrimSpace(info.Labels[TenantLabel])
+		}
+		if tenantID == "" {
+			tenantID = cgroupDefaultTenant
+		}
+		_ = r.cgroup.Remove(tenantID, info.ID)
 	}
 	return os.RemoveAll(tomb)
 }

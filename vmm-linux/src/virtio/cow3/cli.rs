@@ -609,10 +609,11 @@ fn format_inspect_json(info: &Cow3InspectInfo) -> String {
             snaps.push(',');
         }
         snaps.push_str(&format!(
-            "{{\"snap_id\":{},\"parent_id\":{},\"epoch\":{},\"merkle_root\":{}}}",
+            "{{\"snap_id\":{},\"parent_id\":{},\"epoch\":{},\"delta_bytes_written\":{},\"merkle_root\":{}}}",
             s.snap_id,
             s.parent_id,
             s.epoch,
+            s.delta_bytes_written,
             json_escape(&sha256_hex(&s.merkle_root)),
         ));
     }

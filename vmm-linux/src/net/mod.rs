@@ -34,7 +34,151 @@ pub const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+pub const AGENT_PORT: u16 = 1023;
 const SUBNET_BCAST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 255);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrafficClass {
+    /// Outbound public internet traffic (billable egress/ingress).
+    OutboundPublic,
+    /// Outbound non-public or configured internal CIDR traffic (zero-ratable).
+    OutboundInternal,
+    /// Inbound port-forward traffic (excluding host-to-guest loopback agent channel).
+    InboundForward,
+    /// Host-to-guest loopback agent control-plane channel (excluded from billing bytes).
+    AgentLoopback,
+}
+
+#[inline]
+fn classify_inbound_forward(spec: ForwardSpec) -> TrafficClass {
+    if spec.host_ip.is_loopback() && spec.guest_port == AGENT_PORT {
+        TrafficClass::AgentLoopback
+    } else {
+        TrafficClass::InboundForward
+    }
+}
+
+/// Lock-free, cache-line-aligned network telemetry counters updated on the NetEngine fast path.
+#[repr(C, align(64))]
+#[derive(Debug, Default)]
+pub struct NetMetrics {
+    pub tx_bytes_public: AtomicU64,
+    pub rx_bytes_public: AtomicU64,
+    pub tx_bytes_internal: AtomicU64,
+    pub rx_bytes_internal: AtomicU64,
+    pub inbound_tx_bytes: AtomicU64,
+    pub inbound_rx_bytes: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub rx_packets: AtomicU64,
+    pub blocked_conns: AtomicU64,
+    pub dns_refused: AtomicU64,
+    pub active_tcp: AtomicU64,
+    pub active_udp: AtomicU64,
+}
+
+/// Point-in-time non-blocking snapshot of [`NetMetrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetMetricsSnapshot {
+    pub tx_bytes_public: u64,
+    pub rx_bytes_public: u64,
+    pub tx_bytes_internal: u64,
+    pub rx_bytes_internal: u64,
+    pub inbound_tx_bytes: u64,
+    pub inbound_rx_bytes: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub blocked_conns: u64,
+    pub dns_refused: u64,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+}
+
+impl NetMetrics {
+    pub fn snapshot(&self) -> NetMetricsSnapshot {
+        NetMetricsSnapshot {
+            tx_bytes_public: self.tx_bytes_public.load(Ordering::Relaxed),
+            rx_bytes_public: self.rx_bytes_public.load(Ordering::Relaxed),
+            tx_bytes_internal: self.tx_bytes_internal.load(Ordering::Relaxed),
+            rx_bytes_internal: self.rx_bytes_internal.load(Ordering::Relaxed),
+            inbound_tx_bytes: self.inbound_tx_bytes.load(Ordering::Relaxed),
+            inbound_rx_bytes: self.inbound_rx_bytes.load(Ordering::Relaxed),
+            tx_packets: self.tx_packets.load(Ordering::Relaxed),
+            rx_packets: self.rx_packets.load(Ordering::Relaxed),
+            blocked_conns: self.blocked_conns.load(Ordering::Relaxed),
+            dns_refused: self.dns_refused.load(Ordering::Relaxed),
+            active_tcp: self.active_tcp.load(Ordering::Relaxed),
+            active_udp: self.active_udp.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn record_tx(&self, class: TrafficClass, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        match class {
+            TrafficClass::OutboundPublic => {
+                self.tx_bytes_public.fetch_add(bytes, Ordering::Relaxed);
+            }
+            TrafficClass::OutboundInternal => {
+                self.tx_bytes_internal.fetch_add(bytes, Ordering::Relaxed);
+            }
+            TrafficClass::InboundForward => {
+                self.inbound_tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            TrafficClass::AgentLoopback => {}
+        }
+    }
+
+    #[inline]
+    fn record_rx(&self, class: TrafficClass, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        match class {
+            TrafficClass::OutboundPublic => {
+                self.rx_bytes_public.fetch_add(bytes, Ordering::Relaxed);
+            }
+            TrafficClass::OutboundInternal => {
+                self.rx_bytes_internal.fetch_add(bytes, Ordering::Relaxed);
+            }
+            TrafficClass::InboundForward => {
+                self.inbound_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            TrafficClass::AgentLoopback => {}
+        }
+    }
+
+    #[inline]
+    fn inc_tx_packet(&self) {
+        self.tx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_rx_packet(&self) {
+        self.rx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_blocked_conn(&self) {
+        self.blocked_conns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inc_dns_refused(&self) {
+        self.dns_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_active_tcp(&self, count: usize) {
+        self.active_tcp.store(count as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_active_udp(&self, count: usize) {
+        self.active_udp.store(count as u64, Ordering::Relaxed);
+    }
+}
 
 const NET_FD_HEADROOM: usize = 128;
 const NET_FD_CEILING: usize = 262_144;
@@ -311,10 +455,11 @@ pub struct NetPauseControl {
     cv: Condvar,
     waker: Waker,
     guest_mac: AtomicU64,
+    metrics: Arc<NetMetrics>,
 }
 
 impl NetPauseControl {
-    fn new(waker: Waker, initial_mac: [u8; 6]) -> Arc<Self> {
+    fn new(waker: Waker, initial_mac: [u8; 6], metrics: Arc<NetMetrics>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(NetPauseState {
                 pause_requested: false,
@@ -324,7 +469,12 @@ impl NetPauseControl {
             cv: Condvar::new(),
             waker,
             guest_mac: AtomicU64::new(pack_mac(initial_mac)),
+            metrics,
         })
+    }
+
+    pub fn metrics(&self) -> Arc<NetMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     pub fn guest_mac(&self) -> [u8; 6] {
@@ -461,6 +611,7 @@ struct TcpSession {
     buf_bytes: usize,
     local_ephem_port: Option<u16>,
     is_inbound: bool,
+    traffic_class: TrafficClass,
     dns_inspect: bool,
     dns_rx_buf: Vec<u8>,
     dns_tx_buf: VecDeque<u8>,
@@ -485,6 +636,7 @@ struct UdpInboundSession {
     host_peer: SocketAddrV4,
     guest_ip: Ipv4Addr,
     guest_port: u16,
+    traffic_class: TrafficClass,
     last_active: StdInstant,
 }
 
@@ -494,6 +646,7 @@ struct UdpOutboundSession {
     virtual_dst_ip: Ipv4Addr,
     virtual_dst_port: u16,
     expected_peer: SocketAddrV4,
+    traffic_class: TrafficClass,
     is_dns: bool,
     socket: UdpSocket,
     last_active: StdInstant,
@@ -506,6 +659,7 @@ pub struct NetEngine {
     channel: Arc<NetChannel>,
     guest_mac: [u8; 6],
     pause_ctrl: Option<Arc<NetPauseControl>>,
+    metrics: Arc<NetMetrics>,
     egress: EgressPolicy,
     conn_rate_limiter: ConnRateLimiter,
     limits: NetLimits,
@@ -673,6 +827,7 @@ impl NetEngine {
             channel,
             guest_mac,
             pause_ctrl: None,
+            metrics: Arc::new(NetMetrics::default()),
             egress,
             conn_rate_limiter,
             limits,
@@ -740,6 +895,31 @@ impl NetEngine {
         self.limits
     }
 
+    #[allow(dead_code)]
+    pub fn metrics(&self) -> Arc<NetMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    #[inline]
+    fn classify_outbound_ip(&self, ip: Ipv4Addr) -> TrafficClass {
+        if self.egress.is_internal_ipv4(ip) {
+            TrafficClass::OutboundInternal
+        } else {
+            TrafficClass::OutboundPublic
+        }
+    }
+
+    #[inline]
+    fn sync_active_tcp(&self) {
+        self.metrics.set_active_tcp(self.tcp_sessions.len());
+    }
+
+    #[inline]
+    fn sync_active_udp(&self) {
+        self.metrics
+            .set_active_udp(self.udp_outbound_by_token.len() + self.udp_inbound_by_ephem.len());
+    }
+
     fn active_host_fds(&self) -> usize {
         self.tcp_forwards.len()
             + self.udp_forwards.len()
@@ -789,6 +969,7 @@ impl NetEngine {
             if let Some(handle) = sess.handle {
                 self.sockets.remove(handle);
             }
+            self.sync_active_tcp();
         }
     }
 
@@ -862,7 +1043,8 @@ impl NetEngine {
         mut self,
         shutdown: Arc<AtomicBool>,
     ) -> Result<(Arc<NetPauseControl>, JoinHandle<()>), String> {
-        let pause_ctrl = NetPauseControl::new(self.wakeup.waker(), self.guest_mac);
+        let pause_ctrl =
+            NetPauseControl::new(self.wakeup.waker(), self.guest_mac, Arc::clone(&self.metrics));
         self.pause_ctrl = Some(Arc::clone(&pause_ctrl));
         let pause_thread = Arc::clone(&pause_ctrl);
         let handle = thread::Builder::new()
@@ -994,6 +1176,7 @@ impl NetEngine {
         while let Some(frame) = self.phy.egress.pop_front() {
             if frame.len() <= VIRTIO_NET_MAX_FRAME {
                 self.channel.push_rx_to_guest(frame);
+                self.metrics.inc_rx_packet();
             }
         }
     }
@@ -1002,6 +1185,7 @@ impl NetEngine {
         let Ok(eth) = EthernetFrame::new_checked(&frame) else {
             return;
         };
+        self.metrics.inc_tx_packet();
         let src_mac = eth.src_addr().0;
         if src_mac != [0; 6]
             && (src_mac[0] & 1) == 0
@@ -1082,6 +1266,7 @@ impl NetEngine {
                                 }
                             }
                             if self.egress.denies_all() {
+                                self.metrics.inc_blocked_conn();
                                 self.emit_tcp_rst(
                                     dst_ip,
                                     dst_port,
@@ -1099,6 +1284,7 @@ impl NetEngine {
                                 Some((dst_ip, dst_port))
                             };
                             let Some((host_ip, host_port)) = connect_target else {
+                                self.metrics.inc_blocked_conn();
                                 self.emit_tcp_rst(
                                     dst_ip,
                                     dst_port,
@@ -1251,6 +1437,7 @@ impl NetEngine {
             let buf_bytes = buf_sz * 2;
             self.tcp_buf_bytes_used += buf_bytes;
             let session_tuple = (spec.guest_ip, spec.guest_port, GATEWAY_IP, local_port);
+            let traffic_class = classify_inbound_forward(spec);
             self.tcp_by_tuple.insert(session_tuple, token);
             self.tcp_sessions.insert(
                 token,
@@ -1260,6 +1447,7 @@ impl NetEngine {
                     buf_bytes,
                     local_ephem_port: Some(local_port),
                     is_inbound: true,
+                    traffic_class,
                     dns_inspect: false,
                     dns_rx_buf: Vec::new(),
                     dns_tx_buf: VecDeque::new(),
@@ -1279,6 +1467,7 @@ impl NetEngine {
                     closing_drain_since: None,
                 },
             );
+            self.sync_active_tcp();
         }
     }
 
@@ -1302,19 +1491,54 @@ impl NetEngine {
         if self.egress.max_active_conns > 0
             && self.active_outbound_conns() >= self.egress.max_active_conns
         {
+            self.metrics.inc_blocked_conn();
             return false;
         }
         if !self.conn_rate_limiter.try_acquire() {
+            self.metrics.inc_blocked_conn();
             return false;
         }
         let Ok((stream, connecting)) = connect_nonblocking_tcp(connect_ip, connect_port) else {
             return false;
         };
-        self.register_outbound_tcp(
+        let traffic_class = self.classify_outbound_ip(connect_ip);
+        self.register_outbound_tcp_classified(
             src_ip,
             src_port,
             dst_ip,
             dst_port,
+            traffic_class,
+            stream,
+            connecting,
+            rst_ack,
+            syn_frame,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    fn register_outbound_tcp(
+        &mut self,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        stream: TcpStream,
+        connecting: bool,
+        rst_ack: i32,
+        syn_frame: Vec<u8>,
+    ) -> bool {
+        let target_ip = if dst_ip == DNS_IP && dst_port == 53 {
+            self.dns_upstreams.first().copied().unwrap_or(dst_ip)
+        } else {
+            dst_ip
+        };
+        let traffic_class = self.classify_outbound_ip(target_ip);
+        self.register_outbound_tcp_classified(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            traffic_class,
             stream,
             connecting,
             rst_ack,
@@ -1323,12 +1547,13 @@ impl NetEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn register_outbound_tcp(
+    fn register_outbound_tcp_classified(
         &mut self,
         src_ip: Ipv4Addr,
         src_port: u16,
         dst_ip: Ipv4Addr,
         dst_port: u16,
+        traffic_class: TrafficClass,
         stream: TcpStream,
         connecting: bool,
         rst_ack: i32,
@@ -1389,6 +1614,7 @@ impl NetEngine {
                 buf_bytes,
                 local_ephem_port: None,
                 is_inbound: false,
+                traffic_class,
                 dns_inspect,
                 dns_rx_buf: Vec::new(),
                 dns_tx_buf: VecDeque::new(),
@@ -1412,6 +1638,7 @@ impl NetEngine {
                 closing_drain_since: None,
             },
         );
+        self.sync_active_tcp();
         true
     }
 
@@ -1510,6 +1737,7 @@ impl NetEngine {
                                 return;
                             }
                             Ok(n) => {
+                                self.metrics.record_tx(sess.traffic_class, n as u64);
                                 sess.pending_to_host.drain(..n);
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1615,6 +1843,7 @@ impl NetEngine {
                                 break;
                             }
                             Ok(n) => {
+                                self.metrics.record_tx(sess.traffic_class, n as u64);
                                 sess.pending_to_host.drain(..n);
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1648,6 +1877,7 @@ impl NetEngine {
                                 break;
                             }
                             Ok(n) => {
+                                self.metrics.record_tx(sess.traffic_class, n as u64);
                                 sess.pending_to_host.drain(..n);
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1685,7 +1915,10 @@ impl NetEngine {
                                 failed = true;
                                 break;
                             }
-                            Ok(w) => written += w,
+                            Ok(w) => {
+                                self.metrics.record_tx(sess.traffic_class, w as u64);
+                                written += w;
+                            }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                                 sess.pending_to_host.extend(&rx_buf[written..n]);
@@ -1797,6 +2030,7 @@ impl NetEngine {
                                                 .extend(&sess.dns_rx_buf[..2 + msg_len]);
                                         }
                                         DnsFilterDecision::Refuse(refused) => {
+                                            self.metrics.inc_dns_refused();
                                             if refused.len() > u16::MAX as usize {
                                                 malformed = true;
                                             } else {
@@ -1806,6 +2040,7 @@ impl NetEngine {
                                             }
                                         }
                                         DnsFilterDecision::Drop => {
+                                            self.metrics.inc_dns_refused();
                                             malformed = true;
                                         }
                                     }
@@ -1835,6 +2070,7 @@ impl NetEngine {
                                         break;
                                     }
                                     Ok(n) => {
+                                        self.metrics.record_rx(sess.traffic_class, n as u64);
                                         sess.dns_rx_buf.extend_from_slice(&rx_buf[..n]);
                                         continue;
                                     }
@@ -1879,6 +2115,7 @@ impl NetEngine {
                                     break;
                                 }
                                 Ok(n) => {
+                                    self.metrics.record_rx(sess.traffic_class, n as u64);
                                     if sock.send_slice(&rx_buf[..n]).is_err() {
                                         sock.abort();
                                         dead.push(token);
@@ -1955,6 +2192,7 @@ impl NetEngine {
         let Some(spec) = self.udp_forwards.get(fwd_idx).map(|f| f.spec) else {
             return;
         };
+        let traffic_class = classify_inbound_forward(spec);
         let mut buf = [0u8; 2048];
         for _ in 0..MAX_UDP_RECV_TICK {
             let res = self.udp_forwards[fwd_idx].socket.recv_from(&mut buf);
@@ -1965,6 +2203,7 @@ impl NetEngine {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             };
+            self.metrics.record_rx(traffic_class, n as u64);
             let ephem = if let Some(&port) = self.udp_inbound_by_peer.get(&(fwd_idx, peer)) {
                 if let Some(sess) = self.udp_inbound_by_ephem.get_mut(&port) {
                     sess.last_active = StdInstant::now();
@@ -1984,10 +2223,12 @@ impl NetEngine {
                         host_peer: peer,
                         guest_ip: spec.guest_ip,
                         guest_port: spec.guest_port,
+                        traffic_class,
                         last_active: StdInstant::now(),
                     },
                 );
                 self.udp_inbound_by_peer.insert((fwd_idx, peer), port);
+                self.sync_active_udp();
                 port
             };
             self.emit_udp_frame(GATEWAY_IP, ephem, spec.guest_ip, spec.guest_port, &buf[..n]);
@@ -2024,9 +2265,14 @@ impl NetEngine {
                     sess.last_active = StdInstant::now();
                     let fwd_idx = sess.fwd_idx;
                     let peer = sess.host_peer;
+                    let traffic_class = sess.traffic_class;
                     if let Some(fwd) = self.udp_forwards.get(fwd_idx) {
                         loop {
                             match fwd.socket.send_to(payload, peer) {
+                                Ok(n) => {
+                                    self.metrics.record_tx(traffic_class, n as u64);
+                                    break;
+                                }
                                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                 _ => break,
                             }
@@ -2037,7 +2283,11 @@ impl NetEngine {
             return;
         }
 
-        if self.egress.denies_all() || src_ip.is_unspecified() {
+        if src_ip.is_unspecified() {
+            return;
+        }
+        if self.egress.denies_all() {
+            self.metrics.inc_blocked_conn();
             return;
         }
 
@@ -2049,11 +2299,13 @@ impl NetEngine {
                 .collect()
         } else {
             if !self.egress.allows_ipv4(dst_ip) {
+                self.metrics.inc_blocked_conn();
                 return;
             }
             vec![SocketAddrV4::new(dst_ip, dst_port)]
         };
         if targets.is_empty() {
+            self.metrics.inc_blocked_conn();
             return;
         }
 
@@ -2063,7 +2315,10 @@ impl NetEngine {
                 sess.last_active = StdInstant::now();
                 let sent_ok = loop {
                     match sess.socket.send(payload) {
-                        Ok(_) => break true,
+                        Ok(n) => {
+                            self.metrics.record_tx(sess.traffic_class, n as u64);
+                            break true;
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break true,
                         Err(_) => break false,
@@ -2077,14 +2332,17 @@ impl NetEngine {
                 self.poller.deregister(old.socket.as_raw_fd());
             }
             self.udp_outbound_by_key.remove(&key);
+            self.sync_active_udp();
         }
 
         if self.egress.max_active_conns > 0
             && self.active_outbound_conns() >= self.egress.max_active_conns
         {
+            self.metrics.inc_blocked_conn();
             return;
         }
         if !self.conn_rate_limiter.try_acquire() {
+            self.metrics.inc_blocked_conn();
             return;
         }
 
@@ -2108,9 +2366,13 @@ impl NetEngine {
             if sock.set_nonblocking(true).is_err() || sock.connect(target_addr).is_err() {
                 continue;
             }
+            let traffic_class = self.classify_outbound_ip(*target_addr.ip());
             let send_ok = loop {
                 match sock.send(payload) {
-                    Ok(_) => break true,
+                    Ok(n) => {
+                        self.metrics.record_tx(traffic_class, n as u64);
+                        break true;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break true,
                     Err(_) => break false,
@@ -2132,11 +2394,13 @@ impl NetEngine {
                     virtual_dst_ip: dst_ip,
                     virtual_dst_port: dst_port,
                     expected_peer: target_addr,
+                    traffic_class,
                     is_dns: is_dns || dst_port == 53,
                     socket: sock,
                     last_active: StdInstant::now(),
                 },
             );
+            self.sync_active_udp();
             return;
         }
     }
@@ -2152,12 +2416,19 @@ impl NetEngine {
                         if peer != sess.expected_peer {
                             continue;
                         }
+                        self.metrics.record_rx(sess.traffic_class, n as u64);
                         sess.last_active = StdInstant::now();
                         let payload = if sess.is_dns && filter_dns {
                             match filter_dns_reply(&buf[..n], &self.egress) {
                                 DnsFilterDecision::Allow => buf[..n].to_vec(),
-                                DnsFilterDecision::Refuse(refused) => refused,
-                                DnsFilterDecision::Drop => continue,
+                                DnsFilterDecision::Refuse(refused) => {
+                                    self.metrics.inc_dns_refused();
+                                    refused
+                                }
+                                DnsFilterDecision::Drop => {
+                                    self.metrics.inc_dns_refused();
+                                    continue;
+                                }
                             }
                         } else {
                             buf[..n].to_vec()
@@ -2191,6 +2462,7 @@ impl NetEngine {
             if let Some(s) = self.udp_inbound_by_ephem.remove(&oldest_port) {
                 self.used_ephem_ports.remove(&oldest_port);
                 self.udp_inbound_by_peer.remove(&(s.fwd_idx, s.host_peer));
+                self.sync_active_udp();
             }
         }
     }
@@ -2209,6 +2481,7 @@ impl NetEngine {
                     s.virtual_dst_ip,
                     s.virtual_dst_port,
                 ));
+                self.sync_active_udp();
             }
         }
     }
@@ -2221,10 +2494,12 @@ impl NetEngine {
             .filter(|(_, s)| now.duration_since(s.last_active) > UDP_IDLE_TIMEOUT)
             .map(|(&p, _)| p)
             .collect();
+        let mut removed_any = false;
         for p in expired_in {
             if let Some(s) = self.udp_inbound_by_ephem.remove(&p) {
                 self.used_ephem_ports.remove(&p);
                 self.udp_inbound_by_peer.remove(&(s.fwd_idx, s.host_peer));
+                removed_any = true;
             }
         }
 
@@ -2243,7 +2518,11 @@ impl NetEngine {
                     s.virtual_dst_ip,
                     s.virtual_dst_port,
                 ));
+                removed_any = true;
             }
+        }
+        if removed_any {
+            self.sync_active_udp();
         }
     }
 
@@ -2883,6 +3162,7 @@ mod tests {
                 virtual_dst_ip: DNS_IP,
                 virtual_dst_port: 53,
                 expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, genuine_port),
+                traffic_class: TrafficClass::OutboundInternal,
                 is_dns: true,
                 socket: sock,
                 last_active: StdInstant::now(),
@@ -3239,7 +3519,7 @@ mod tests {
 
         let ch = NetChannel::new();
         let mut eng = NetEngine::bind(Arc::clone(&ch), initial, &[], false).unwrap();
-        let ctrl = NetPauseControl::new(eng.wakeup.waker(), initial);
+        let ctrl = NetPauseControl::new(eng.wakeup.waker(), initial, eng.metrics());
         eng.pause_ctrl = Some(Arc::clone(&ctrl));
         assert_eq!(ctrl.guest_mac(), initial);
 
@@ -3974,11 +4254,13 @@ mod tests {
                 virtual_dst_ip: DNS_IP,
                 virtual_dst_port: 53,
                 expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, fake_dns_port),
+                traffic_class: TrafficClass::OutboundPublic,
                 is_dns: true,
                 socket: sock,
                 last_active: StdInstant::now(),
             },
         );
+        eng.sync_active_udp();
 
         let build_a_reply = |id: u16, ip: Ipv4Addr| -> Vec<u8> {
             let mut p = Vec::new();
@@ -4204,7 +4486,364 @@ mod tests {
         assert_eq!(&dns[0..2], &0x7777u16.to_be_bytes());
         assert_eq!(u16::from_be_bytes([dns[2], dns[3]]) & 0x000f, 5);
         assert_eq!(u16::from_be_bytes([dns[6], dns[7]]), 0);
+        let snap = eng.metrics().snapshot();
+        assert_eq!(snap.blocked_conns, 1, "expected 1 blocked conn from max-conns=1");
+        assert_eq!(snap.dns_refused, 1, "expected 1 refused TCP DNS reply");
+        assert!(snap.tx_packets > 0 && snap.rx_packets > 0);
         drop(eng);
         let _ = srv_thread.join();
+    }
+
+    #[test]
+    fn net_metrics_classifies_public_internal_inbound_and_excludes_agent_loopback() {
+        let ch = NetChannel::new();
+        let agent_fwd = ForwardSpec {
+            proto: ForwardProto::Tcp,
+            host_ip: Ipv4Addr::LOCALHOST,
+            host_port: 0,
+            guest_ip: GUEST_IP,
+            guest_port: AGENT_PORT,
+        };
+        let app_fwd = ForwardSpec {
+            proto: ForwardProto::Tcp,
+            host_ip: Ipv4Addr::LOCALHOST,
+            host_port: 0,
+            guest_ip: GUEST_IP,
+            guest_port: 8080,
+        };
+        let udp_fwd = ForwardSpec {
+            proto: ForwardProto::Udp,
+            host_ip: Ipv4Addr::LOCALHOST,
+            host_port: 0,
+            guest_ip: GUEST_IP,
+            guest_port: 9090,
+        };
+        // Mark 93.184.216.0/24 as configured internal CIDR while 1.1.1.1 stays public.
+        let pol = EgressPolicy::from_spec("public-only,internal=93.184.216.0/24").unwrap();
+        let mut eng = NetEngine::bind_with_policy(
+            Arc::clone(&ch),
+            DEFAULT_GUEST_MAC,
+            &[agent_fwd, app_fwd, udp_fwd],
+            NetQuotaConfig::default(),
+            pol,
+        )
+        .unwrap();
+        let metrics = eng.metrics();
+        let agent_host_port = eng.bound_tcp_port(0).unwrap();
+        let app_host_port = eng.bound_tcp_port(1).unwrap();
+        let udp_host_port = eng.bound_udp_port(0).unwrap();
+
+        // Build a guest smoltcp stack so TCP handshakes + payloads are 100% real.
+        let mut guest_phy = VirtioPhy::new();
+        let mut gcfg =
+            IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(DEFAULT_GUEST_MAC)));
+        gcfg.random_seed = 0x5151;
+        let mut guest_iface = Interface::new(gcfg, &mut guest_phy, SmolInstant::from_millis(0));
+        guest_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(smol_ipv4(GUEST_IP)), 24));
+        });
+        let _ = guest_iface
+            .routes_mut()
+            .add_default_ipv4_route(smol_ipv4(GATEWAY_IP));
+        let mut guest_socks = SocketSet::new(vec![]);
+
+        let mut agent_listen = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        agent_listen.listen(AGENT_PORT).unwrap();
+        let agent_h = guest_socks.add(agent_listen);
+
+        let mut app_listen = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        app_listen.listen(8080).unwrap();
+        let app_h = guest_socks.add(app_listen);
+
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+        let mut tick = 1i64;
+
+        let pump_both = |eng: &mut NetEngine,
+                         ch: &NetChannel,
+                         guest_iface: &mut Interface,
+                         guest_phy: &mut VirtioPhy,
+                         guest_socks: &mut SocketSet<'static>,
+                         ev: &mut Vec<PollEvent>,
+                         tx: &mut Vec<Vec<u8>>,
+                         gc: &mut StdInstant,
+                         tick: &mut i64| {
+            eng.step(ev, tx, gc, false);
+            while let Some(f) = ch.pop_rx_for_guest() {
+                guest_phy.ingress.push_back(f);
+            }
+            guest_iface.poll(SmolInstant::from_millis(*tick), guest_phy, guest_socks);
+            *tick += 1;
+            while let Some(f) = guest_phy.egress.pop_front() {
+                ch.push_tx_from_guest(f);
+            }
+            eng.step(ev, tx, gc, false);
+            while let Some(f) = ch.pop_rx_for_guest() {
+                guest_phy.ingress.push_back(f);
+            }
+        };
+
+        // 1. Inbound loopback agent port 1023 must NOT bill to inbound or public/internal byte counters.
+        let mut agent_client = TcpStream::connect((Ipv4Addr::LOCALHOST, agent_host_port)).unwrap();
+        agent_client.set_nonblocking(true).unwrap();
+        let agent_req = b"AGENT_EXEC_REQ_PAYLOAD_32_BYTES!";
+        let agent_rsp = b"AGENT_EXEC_RSP_PAYLOAD_28B!!";
+        let mut agent_sent = false;
+        let mut agent_guest_replied = false;
+        let mut agent_got = Vec::new();
+        let deadline = StdInstant::now() + Duration::from_secs(2);
+        while StdInstant::now() < deadline && agent_got.len() < agent_rsp.len() {
+            if !agent_sent && agent_client.write_all(agent_req).is_ok() {
+                agent_sent = true;
+            }
+            pump_both(
+                &mut eng,
+                &ch,
+                &mut guest_iface,
+                &mut guest_phy,
+                &mut guest_socks,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+                &mut tick,
+            );
+            let gs = guest_socks.get_mut::<TcpSocket>(agent_h);
+            if gs.can_recv() && !agent_guest_replied {
+                let mut tmp = [0u8; 64];
+                if let Ok(n) = gs.recv_slice(&mut tmp) {
+                    if n >= agent_req.len() {
+                        gs.send_slice(agent_rsp).unwrap();
+                        agent_guest_replied = true;
+                    }
+                }
+            }
+            let mut rbuf = [0u8; 64];
+            if let Ok(n) = agent_client.read(&mut rbuf) {
+                agent_got.extend_from_slice(&rbuf[..n]);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(agent_got, agent_rsp);
+        let snap_after_agent = metrics.snapshot();
+        assert_eq!(snap_after_agent.inbound_tx_bytes, 0);
+        assert_eq!(snap_after_agent.inbound_rx_bytes, 0);
+        assert_eq!(snap_after_agent.tx_bytes_public, 0);
+        assert_eq!(snap_after_agent.rx_bytes_public, 0);
+        assert_eq!(snap_after_agent.tx_bytes_internal, 0);
+        assert_eq!(snap_after_agent.rx_bytes_internal, 0);
+        assert_eq!(snap_after_agent.active_tcp, 1);
+        drop(agent_client);
+
+        // 2. Normal inbound TCP port forward (guest port 8080) MUST record inbound_rx/tx_bytes.
+        let mut app_client = TcpStream::connect((Ipv4Addr::LOCALHOST, app_host_port)).unwrap();
+        app_client.set_nonblocking(true).unwrap();
+        let app_req = b"GET /health HTTP/1.1\r\n\r\n"; // 24 bytes host -> guest
+        let app_rsp = b"HTTP/1.1 200 OK\r\n\r\n"; // 19 bytes guest -> host
+        app_client.write_all(app_req).unwrap();
+        let mut app_replied = false;
+        let mut app_got = Vec::new();
+        let deadline = StdInstant::now() + Duration::from_secs(2);
+        while StdInstant::now() < deadline && app_got.len() < app_rsp.len() {
+            pump_both(
+                &mut eng,
+                &ch,
+                &mut guest_iface,
+                &mut guest_phy,
+                &mut guest_socks,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+                &mut tick,
+            );
+            let gs = guest_socks.get_mut::<TcpSocket>(app_h);
+            if gs.can_recv() && !app_replied {
+                let mut tmp = [0u8; 64];
+                if let Ok(n) = gs.recv_slice(&mut tmp) {
+                    if n >= app_req.len() {
+                        gs.send_slice(app_rsp).unwrap();
+                        app_replied = true;
+                    }
+                }
+            }
+            let mut rbuf = [0u8; 64];
+            if let Ok(n) = app_client.read(&mut rbuf) {
+                app_got.extend_from_slice(&rbuf[..n]);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app_got, app_rsp);
+        let snap_after_app = metrics.snapshot();
+        assert_eq!(snap_after_app.inbound_rx_bytes, app_req.len() as u64);
+        assert_eq!(snap_after_app.inbound_tx_bytes, app_rsp.len() as u64);
+        assert_eq!(snap_after_app.tx_bytes_public, 0);
+        assert_eq!(snap_after_app.rx_bytes_public, 0);
+        drop(app_client);
+
+        // 3. Outbound public vs configured internal TCP traffic classification.
+        let run_outbound_tcp = |eng: &mut NetEngine,
+                                ch: &NetChannel,
+                                guest_iface: &mut Interface,
+                                guest_phy: &mut VirtioPhy,
+                                guest_socks: &mut SocketSet<'static>,
+                                ev: &mut Vec<PollEvent>,
+                                tx: &mut Vec<Vec<u8>>,
+                                gc: &mut StdInstant,
+                                tick: &mut i64,
+                                dst_ip: Ipv4Addr,
+                                guest_port: u16,
+                                req: &[u8],
+                                rsp: &[u8]| {
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let srv_port = srv.local_addr().unwrap().port();
+            let req_len = req.len();
+            let rsp_vec = rsp.to_vec();
+            let th = thread::spawn(move || {
+                let (mut s, _) = srv.accept().unwrap();
+                let mut got = vec![0u8; req_len];
+                s.read_exact(&mut got).unwrap();
+                s.write_all(&rsp_vec).unwrap();
+                let _ = s.shutdown(Shutdown::Write);
+                thread::sleep(Duration::from_millis(30));
+            });
+            let (stream, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
+            let mut gsock = TcpSocket::new(
+                TcpSocketBuffer::new(vec![0u8; 4096]),
+                TcpSocketBuffer::new(vec![0u8; 4096]),
+            );
+            gsock
+                .connect(
+                    guest_iface.context(),
+                    IpEndpoint::new(IpAddress::Ipv4(smol_ipv4(dst_ip)), 443),
+                    guest_port,
+                )
+                .unwrap();
+            let gh = guest_socks.add(gsock);
+            let mut syn_frame = None;
+            for _ in 0..20 {
+                guest_iface.poll(SmolInstant::from_millis(*tick), guest_phy, guest_socks);
+                *tick += 1;
+                while let Some(f) = guest_phy.egress.pop_front() {
+                    if EthernetFrame::new_checked(&f)
+                        .is_ok_and(|e| e.ethertype() == EthernetProtocol::Ipv4)
+                    {
+                        syn_frame = Some(f);
+                        break;
+                    }
+                    ch.push_tx_from_guest(f);
+                }
+                if syn_frame.is_some() {
+                    break;
+                }
+                eng.step(ev, tx, gc, false);
+                while let Some(f) = ch.pop_rx_for_guest() {
+                    guest_phy.ingress.push_back(f);
+                }
+            }
+            assert!(eng.register_outbound_tcp(
+                GUEST_IP,
+                guest_port,
+                dst_ip,
+                443,
+                stream,
+                true,
+                1,
+                syn_frame.expect("guest outbound SYN"),
+            ));
+            let mut sent = false;
+            let mut got = Vec::new();
+            let dl = StdInstant::now() + Duration::from_secs(2);
+            while StdInstant::now() < dl && got.len() < rsp.len() {
+                pump_both(eng, ch, guest_iface, guest_phy, guest_socks, ev, tx, gc, tick);
+                let s = guest_socks.get_mut::<TcpSocket>(gh);
+                if !sent && s.can_send() {
+                    s.send_slice(req).unwrap();
+                    sent = true;
+                }
+                let mut tmp = [0u8; 128];
+                if s.can_recv() {
+                    if let Ok(n) = s.recv_slice(&mut tmp) {
+                        got.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(got, rsp);
+            guest_socks.remove(gh);
+            let _ = th.join();
+        };
+
+        // Public destination (1.1.1.1) -> tx_bytes_public / rx_bytes_public.
+        run_outbound_tcp(
+            &mut eng,
+            &ch,
+            &mut guest_iface,
+            &mut guest_phy,
+            &mut guest_socks,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+            &mut tick,
+            Ipv4Addr::new(1, 1, 1, 1),
+            57001,
+            b"PUBLIC_TX_17BYTES",
+            b"PUBLIC_RX_21_BYTES!!!",
+        );
+        let snap_pub = metrics.snapshot();
+        assert_eq!(snap_pub.tx_bytes_public, 17);
+        assert_eq!(snap_pub.rx_bytes_public, 21);
+        assert_eq!(snap_pub.tx_bytes_internal, 0);
+        assert_eq!(snap_pub.rx_bytes_internal, 0);
+
+        // Configured internal CIDR (93.184.216.34 in internal=93.184.216.0/24) -> tx/rx_bytes_internal.
+        run_outbound_tcp(
+            &mut eng,
+            &ch,
+            &mut guest_iface,
+            &mut guest_phy,
+            &mut guest_socks,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+            &mut tick,
+            Ipv4Addr::new(93, 184, 216, 34),
+            57002,
+            b"INTERNAL_TX_19BYTES",
+            b"INTERNAL_RX_23_BYTES!!!",
+        );
+        let snap_int = metrics.snapshot();
+        assert_eq!(snap_int.tx_bytes_public, 17);
+        assert_eq!(snap_int.rx_bytes_public, 21);
+        assert_eq!(snap_int.tx_bytes_internal, 19);
+        assert_eq!(snap_int.rx_bytes_internal, 23);
+
+        // 4. Inbound UDP forward updates inbound_rx_bytes and active_udp.
+        let udp_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_sender
+            .send_to(b"UDP_INBOUND_16B!", (Ipv4Addr::LOCALHOST, udp_host_port))
+            .unwrap();
+        let dl = StdInstant::now() + Duration::from_secs(1);
+        while StdInstant::now() < dl && metrics.snapshot().active_udp == 0 {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let snap_udp = metrics.snapshot();
+        assert_eq!(snap_udp.inbound_rx_bytes, app_req.len() as u64 + 16);
+        assert_eq!(snap_udp.active_udp, 1);
+
+        // 5. Blocked private TCP SYN and blocked private UDP datagram increment blocked_conns.
+        let blocked_syn = make_tcp_syn_eth(GUEST_IP, 57100, Ipv4Addr::new(10, 20, 30, 40), 80, 1);
+        ch.push_tx_from_guest(blocked_syn);
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        eng.handle_guest_udp(GUEST_IP, 57101, Ipv4Addr::new(192, 168, 1, 5), 5353, b"hi");
+        let snap_final = metrics.snapshot();
+        assert_eq!(snap_final.blocked_conns, 2);
+        assert!(snap_final.tx_packets > 0 && snap_final.rx_packets > 0);
     }
 }

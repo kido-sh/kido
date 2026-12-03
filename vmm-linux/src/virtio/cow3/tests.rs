@@ -1895,3 +1895,121 @@ fn tenant_isolation_encrypts_buffered_segments_and_enforces_monotonic_upgrade() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snap_record_delta_bytes_written_persists_and_replays_legacy_v1_manifests() {
+    let dir = unique_tmp_dir("delta-bytes");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let arena_dir = dir.join("arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+
+    let (s1, s2, s3) = {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        // s1: 3 dirty 4 KiB blocks written.
+        disk.write_at(0, &[0x11u8; 4096]).unwrap();
+        disk.write_at(4096, &[0x22u8; 4096]).unwrap();
+        disk.write_at(8192, &[0x33u8; 4096]).unwrap();
+        let s1 = disk.commit_snapshot().unwrap();
+        // s2: empty zero-delta snapshot.
+        let s2 = disk.commit_snapshot().unwrap();
+        // s3: 1 dirty 4 KiB block written.
+        disk.write_at(12 * 4096, &[0x44u8; 4096]).unwrap();
+        let s3 = disk.commit_snapshot().unwrap();
+        (s1, s2, s3)
+    };
+
+    let info1 = Cow3Arena::inspect(&arena_dir, None, None).unwrap();
+    let find_delta = |info: &crate::cow3::Cow3InspectInfo, sid: u64| -> u64 {
+        info.snapshots
+            .iter()
+            .find(|s| s.snap_id == sid)
+            .expect("snapshot present")
+            .delta_bytes_written
+    };
+    let d1 = find_delta(&info1, s1);
+    let d2 = find_delta(&info1, s2);
+    let d3 = find_delta(&info1, s3);
+    assert!(d1 >= 3 * 4096, "s1 delta_bytes_written={d1} must include 3 data blocks");
+    assert_eq!(d2, 0, "empty snapshot must have delta_bytes_written == 0");
+    assert!(d3 >= 4096, "s3 delta_bytes_written={d3} must include 1 data block");
+
+    // Verify delta_bytes_written survives checkpoint_manifest() and GC.
+    {
+        let mut arena = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        arena.checkpoint_manifest().unwrap();
+        let _ = arena.run_gc().unwrap();
+    }
+    let info2 = Cow3Arena::inspect(&arena_dir, None, None).unwrap();
+    assert_eq!(find_delta(&info2, s1), d1);
+    assert_eq!(find_delta(&info2, s2), 0);
+    assert_eq!(find_delta(&info2, s3), d3);
+
+    // Backwards compatibility: encode a legacy v1 REC_CREATE_SNAP (type 1) and REC_CHECKPOINT
+    // (type 4) without trailing delta_bytes_written and confirm clean replay with delta == 0.
+    let rec1 = {
+        let arena = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+        arena.snapshot_record(s1).unwrap().clone()
+    };
+    let encode_legacy_frame = |rec_type: u8, payload: &[u8]| -> Vec<u8> {
+        let total = (12 + payload.len() + 4) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.push(rec_type);
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(payload);
+        let crc = crate::crypto::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    };
+
+    // Legacy REC_CREATE_SNAP (rec_type = 1, no delta_bytes_written).
+    let mut create_v1 = Vec::new();
+    create_v1.extend_from_slice(&rec1.snap_id.to_le_bytes());
+    create_v1.extend_from_slice(&rec1.parent_id.to_le_bytes());
+    create_v1.extend_from_slice(&rec1.epoch.to_le_bytes());
+    create_v1.extend_from_slice(&rec1.disk_bytes.to_le_bytes());
+    create_v1.extend_from_slice(&2u32.to_le_bytes()); // next_seg_id
+    create_v1.extend_from_slice(&1u32.to_le_bytes()); // active_seg_id
+    create_v1.extend_from_slice(&4096u64.to_le_bytes()); // active_seg_tail
+    create_v1.extend_from_slice(&rec1.merkle_root);
+    create_v1.extend_from_slice(&(rec1.l0_ptrs.len() as u32).to_le_bytes());
+    for &p in &rec1.l0_ptrs {
+        create_v1.extend_from_slice(&p.to_le_bytes());
+    }
+    let manifest_path = arena_dir.join(MANIFEST_FILE_NAME);
+    std::fs::write(&manifest_path, encode_legacy_frame(1, &create_v1)).unwrap();
+    let legacy_create_info = Cow3Arena::inspect(&arena_dir, None, None).unwrap();
+    assert_eq!(legacy_create_info.snapshot_count, 1);
+    assert_eq!(find_delta(&legacy_create_info, s1), 0);
+
+    // Legacy REC_CHECKPOINT (rec_type = 4, no delta_bytes_written).
+    let mut ckpt_v1 = Vec::new();
+    ckpt_v1.extend_from_slice(&2u64.to_le_bytes()); // next_snap_id
+    ckpt_v1.extend_from_slice(&rec1.epoch.to_le_bytes());
+    ckpt_v1.extend_from_slice(&2u32.to_le_bytes()); // next_seg_id
+    ckpt_v1.extend_from_slice(&1u32.to_le_bytes()); // active_seg_id
+    ckpt_v1.extend_from_slice(&4096u64.to_le_bytes()); // active_seg_tail
+    ckpt_v1.extend_from_slice(&rec1.snap_id.to_le_bytes()); // latest_snap_id
+    ckpt_v1.extend_from_slice(&1u32.to_le_bytes()); // snap_cnt
+    ckpt_v1.extend_from_slice(&0u32.to_le_bytes()); // quar_cnt
+    ckpt_v1.extend_from_slice(&rec1.snap_id.to_le_bytes());
+    ckpt_v1.extend_from_slice(&rec1.parent_id.to_le_bytes());
+    ckpt_v1.extend_from_slice(&rec1.epoch.to_le_bytes());
+    ckpt_v1.extend_from_slice(&rec1.disk_bytes.to_le_bytes());
+    ckpt_v1.extend_from_slice(&rec1.merkle_root);
+    ckpt_v1.extend_from_slice(&(rec1.l0_ptrs.len() as u32).to_le_bytes());
+    for &p in &rec1.l0_ptrs {
+        ckpt_v1.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(&manifest_path, encode_legacy_frame(4, &ckpt_v1)).unwrap();
+    let legacy_ckpt_info = Cow3Arena::inspect(&arena_dir, None, None).unwrap();
+    assert_eq!(legacy_ckpt_info.snapshot_count, 1);
+    assert_eq!(find_delta(&legacy_ckpt_info, s1), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

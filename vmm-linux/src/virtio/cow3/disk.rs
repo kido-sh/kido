@@ -71,6 +71,7 @@ pub struct Cow3SnapSummary {
     pub snap_id: u64,
     pub parent_id: u64,
     pub epoch: u64,
+    pub delta_bytes_written: u64,
     pub merkle_root: [u8; 32],
 }
 
@@ -1048,6 +1049,7 @@ impl Cow3Arena {
                 snap_id: r.snap_id,
                 parent_id: r.parent_id,
                 epoch: r.epoch,
+                delta_bytes_written: r.delta_bytes_written,
                 merkle_root: r.merkle_root,
             })
             .collect();
@@ -1790,6 +1792,7 @@ impl Cow3Arena {
         if self.read_only {
             return Err("cannot commit snapshot on read-only KIDOCOW3 arena".to_string());
         }
+        let seg_written_before = self.segments.phys_bytes_written();
         let new_l0 = if sorted_entries.is_empty() {
             parent_l0
         } else if self.geom.is_subcluster() {
@@ -1802,6 +1805,10 @@ impl Cow3Arena {
             self.commit_cluster_rmw_mode(&parent_l0, sorted_entries, &mut load_block)
                 .map_err(|e| format!("commit cluster snapshot: {e}"))?
         };
+        let delta_bytes_written = self
+            .segments
+            .phys_bytes_written()
+            .saturating_sub(seg_written_before);
 
         let effective_sync = force_sync || self.cfg.sync_on_commit;
         if effective_sync {
@@ -1828,6 +1835,7 @@ impl Cow3Arena {
             parent_id: parent_snap_id,
             epoch,
             disk_bytes: self.hdr.disk_bytes,
+            delta_bytes_written,
             merkle_root,
             l0_ptrs: new_l0.clone(),
         };
@@ -2988,6 +2996,10 @@ impl Cow3Disk {
 
     pub fn allocated_bytes(&self) -> u64 {
         self.allocated_bytes
+    }
+
+    pub fn disk_quota(&self) -> u64 {
+        self.disk_quota
     }
 
     pub fn lru_len(&self) -> usize {
