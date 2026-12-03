@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -218,9 +219,10 @@ func (f *frameWriter) finish(status int32) error {
 }
 
 type session struct {
-	conn net.Conn
-	cmd  *exec.Cmd
-	out  *frameWriter
+	conn     net.Conn
+	cmd      *exec.Cmd
+	out      *frameWriter
+	exitedCh chan struct{}
 
 	mu      sync.Mutex
 	ptmx    *os.File // nil without a TTY
@@ -245,7 +247,7 @@ func (s *server) exec(conn net.Conn, ch *proto.Channel, req *proto.Request) {
 		Dir:         spec.dir,
 		SysProcAttr: &syscall.SysProcAttr{Credential: spec.cred},
 	}
-	sess := &session{conn: conn, cmd: cmd, out: &frameWriter{ch: ch}}
+	sess := &session{conn: conn, cmd: cmd, out: &frameWriter{ch: ch}, exitedCh: make(chan struct{})}
 
 	var outputs []*os.File
 	var stdin io.WriteCloser
@@ -307,7 +309,17 @@ func (s *server) exec(conn net.Conn, ch *proto.Channel, req *proto.Request) {
 	pid := cmd.Process.Pid
 	log.Printf("exec pid %d: %s (tty %v, user %q)", pid, req.Args[0], req.TTY, req.User)
 	if err := respond(proto.Response{OK: true, PID: pid}); err != nil {
-		sess.signal(syscall.SIGKILL)
+		sess.killGroup(syscall.SIGKILL)
+	}
+
+	if req.TimeoutMs > 0 {
+		const maxTimeoutMs = uint64(math.MaxInt64 / int64(time.Millisecond))
+		if req.TimeoutMs <= maxTimeoutMs {
+			timer := time.AfterFunc(time.Duration(req.TimeoutMs)*time.Millisecond, func() {
+				sess.killGroup(syscall.SIGKILL)
+			})
+			defer timer.Stop()
+		}
 	}
 
 	var pumps sync.WaitGroup
@@ -325,12 +337,10 @@ func (s *server) exec(conn net.Conn, ch *proto.Channel, req *proto.Request) {
 	} else {
 		go stdinWriter(sess.stdinCh, stdin, stdin)
 	}
-	go sess.readFrames(ch, req.TTY)
+	go sess.readFrames(ch)
 
 	cmd.Wait()
-	sess.mu.Lock()
-	sess.exited = true
-	sess.mu.Unlock()
+	sess.markExited()
 	status := exitStatus(cmd.ProcessState)
 
 	drained := make(chan struct{})
@@ -417,10 +427,10 @@ func stdinWriter(ch <-chan []byte, w io.Writer, c io.Closer) {
 }
 
 // readFrames handles the client's frames until the connection ends. Closing stdin on a TTY only
-// stops forwarding, as -t without -i does. A connection that ends while stdin is still
-// open (or on a TTY) hangs the session up like a closed terminal: the input may have been cut short
-// on the way, so a process without a terminal is killed rather than ever reading it as complete.
-func (s *session) readFrames(ch *proto.Channel, tty bool) {
+// stops forwarding, as -t without -i does. Any connection end before the process exits hangs the
+// session up and escalates to SIGKILL after hangupGrace, keeping stdin open until after escalation
+// so a truncated pipe stream is never observed as a clean EOF.
+func (s *session) readFrames(ch *proto.Channel) {
 	stdinOpen := true
 	closeStdin := func() {
 		if stdinOpen {
@@ -432,10 +442,8 @@ func (s *session) readFrames(ch *proto.Channel, tty bool) {
 	for {
 		typ, p, err := ch.ReadFrame()
 		if err != nil {
-			if stdinOpen || tty || !errors.Is(err, io.EOF) {
+			if !s.isExited() {
 				s.hangup()
-			}
-			if stdinOpen && !tty {
 				s.killAfter(hangupGrace)
 			}
 			return
@@ -449,7 +457,12 @@ func (s *session) readFrames(ch *proto.Channel, tty bool) {
 			closeStdin()
 		case proto.FrameSignal:
 			if len(p) == 1 && p[0] >= 1 && p[0] <= maxSignal {
-				s.signal(syscall.Signal(p[0]))
+				sig := syscall.Signal(p[0])
+				if sig == syscall.SIGKILL {
+					s.killGroup(sig)
+				} else {
+					s.signal(sig)
+				}
 			}
 		case proto.FrameResize:
 			if rows, cols, err := proto.ParseResize(p); err == nil {
@@ -459,6 +472,22 @@ func (s *session) readFrames(ch *proto.Channel, tty bool) {
 			log.Printf("pid %d: ignoring frame type %d", s.cmd.Process.Pid, typ)
 		}
 	}
+}
+
+func (s *session) isExited() bool {
+	s.mu.Lock()
+	exited := s.exited
+	s.mu.Unlock()
+	return exited
+}
+
+func (s *session) markExited() {
+	s.mu.Lock()
+	if !s.exited {
+		s.exited = true
+		close(s.exitedCh)
+	}
+	s.mu.Unlock()
 }
 
 // signal delivers sig to the terminal's foreground process group, or to the process group the
@@ -482,17 +511,39 @@ func (s *session) signal(sig syscall.Signal) {
 	}
 }
 
-// killAfter gives the process d to exit after a hangup, then kills its process group.
-func (s *session) killAfter(d time.Duration) {
-	for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		s.mu.Lock()
-		exited := s.exited
-		s.mu.Unlock()
-		if exited {
-			return
+// killGroup delivers sig to both the active TTY foreground process group (when present) and the
+// command's own process group so neither session leaders nor descendants survive.
+func (s *session) killGroup(sig syscall.Signal) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.exited {
+		return
+	}
+	pid := s.cmd.Process.Pid
+	var fgPgrp int
+	if s.ptmx != nil {
+		if pgrp, err := unix.IoctlGetInt(s.ptmxFd, unix.TIOCGPGRP); err == nil && pgrp > 0 {
+			fgPgrp = pgrp
+			_ = unix.Kill(-pgrp, sig)
 		}
 	}
-	s.signal(syscall.SIGKILL)
+	if fgPgrp != pid {
+		if unix.Kill(-pid, sig) != nil {
+			unix.Kill(pid, sig)
+		}
+	}
+}
+
+// killAfter gives the process d to exit after a hangup, then kills its process group.
+func (s *session) killAfter(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-s.exitedCh:
+		return
+	case <-t.C:
+		s.killGroup(syscall.SIGKILL)
+	}
 }
 
 func (s *session) resize(rows, cols uint16) {

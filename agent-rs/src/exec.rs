@@ -387,9 +387,51 @@ struct Session {
     tty: bool,
     out: Arc<FrameWriter>,
     state: Mutex<SessionState>,
+    exit_cvar: Condvar,
 }
 
 impl Session {
+    fn is_exited(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).exited
+    }
+
+    fn mark_exited(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.exited = true;
+        self.exit_cvar.notify_all();
+    }
+
+    fn wait_exit_timeout(&self, timeout: Duration) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.exited {
+            return true;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            while !g.exited {
+                g = self.exit_cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            return true;
+        };
+        while !g.exited {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, res) = self
+                .exit_cvar
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if g.exited {
+                return true;
+            }
+            if res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn signal(&self, sig: libc::c_int) {
         let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if g.exited {
@@ -405,6 +447,29 @@ impl Session {
             }
         }
         if unsafe { libc::kill(-self.pid, sig) } != 0 {
+            unsafe {
+                libc::kill(self.pid, sig);
+            }
+        }
+    }
+
+    fn kill_group(&self, sig: libc::c_int) {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.exited {
+            return;
+        }
+        let mut fg_pgrp: libc::c_int = 0;
+        if let Some(ref ptmx) = g.ptmx {
+            let rc = unsafe {
+                libc::ioctl(ptmx.as_raw_fd(), libc::TIOCGPGRP as _, &mut fg_pgrp)
+            };
+            if rc == 0 && fg_pgrp > 0 {
+                unsafe {
+                    libc::kill(-fg_pgrp, sig);
+                }
+            }
+        }
+        if fg_pgrp != self.pid && unsafe { libc::kill(-self.pid, sig) } != 0 {
             unsafe {
                 libc::kill(self.pid, sig);
             }
@@ -448,14 +513,9 @@ impl Session {
     }
 
     fn kill_after(&self, d: Duration) {
-        let deadline = Instant::now() + d;
-        while Instant::now() < deadline {
-            if self.state.lock().unwrap_or_else(|e| e.into_inner()).exited {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
+        if !self.wait_exit_timeout(d) {
+            self.kill_group(libc::SIGKILL);
         }
-        self.signal(libc::SIGKILL);
     }
 }
 
@@ -661,7 +721,6 @@ fn pump_fd(
 fn read_frames_loop(
     sess: Arc<Session>,
     mut cr: ChannelReader<BufReader<DeadlineStream>>,
-    tty: bool,
     stdin_tx: SyncSender<Vec<u8>>,
 ) {
     let mut stdin_tx = Some(stdin_tx);
@@ -681,7 +740,12 @@ fn read_frames_loop(
                 }
                 FRAME_SIGNAL => {
                     if payload.len() == 1 && (1..=MAX_SIGNAL).contains(&payload[0]) {
-                        sess.signal(payload[0] as libc::c_int);
+                        let sig = payload[0] as libc::c_int;
+                        if sig == libc::SIGKILL {
+                            sess.kill_group(sig);
+                        } else {
+                            sess.signal(sig);
+                        }
                     }
                 }
                 FRAME_RESIZE => {
@@ -693,13 +757,12 @@ fn read_frames_loop(
                     crate::log_line(&format!("pid {}: ignoring frame type {}", sess.pid, other));
                 }
             },
-            Err(err) => {
-                let stdin_open = stdin_tx.is_some();
-                let clean_eof = matches!(err, FrameError::Eof);
-                if stdin_open || tty || !clean_eof {
+            Err(_err) => {
+                if !sess.is_exited() {
                     sess.hangup();
-                }
-                if stdin_open && !tty {
+                    if sess.tty {
+                        stdin_tx = None;
+                    }
                     sess.kill_after(HANGUP_GRACE);
                 }
                 drop(stdin_tx);
@@ -975,10 +1038,11 @@ pub fn handle_exec(
             exited: false,
             hung_up: false,
         }),
+        exit_cvar: Condvar::new(),
     });
 
     if out.response(&Response::ok_pid(pid)).is_err() {
-        sess.signal(libc::SIGKILL);
+        sess.kill_group(libc::SIGKILL);
     }
 
     let abort_spawn = |sess: &Session,
@@ -987,7 +1051,7 @@ pub fn handle_exec(
                        child: &mut std::process::Child| {
         sess.out.mark_closed();
         let _ = stream.shutdown(Shutdown::Both);
-        sess.signal(libc::SIGKILL);
+        sess.kill_group(libc::SIGKILL);
         sess.stop_io();
         sess.clear_ptmx();
         sess.out.close();
@@ -995,6 +1059,7 @@ pub fn handle_exec(
             let _ = h.join();
         }
         let _ = child.wait();
+        sess.mark_exited();
     };
 
     let tracker = Arc::new(PumpTracker::new(outputs.len()));
@@ -1024,17 +1089,36 @@ pub fn handle_exec(
 
     {
         let s = Arc::clone(&sess);
-        if let Err(e) = spawn_helper(move || read_frames_loop(s, cr, tty, stdin_tx)) {
+        if let Err(e) = spawn_helper(move || read_frames_loop(s, cr, stdin_tx)) {
             crate::log_line(&format!("exec pid {pid}: spawn frame reader: {e}"));
             abort_spawn(&sess, &stream, pump_handles, &mut child);
             return;
         }
     }
 
+    let timeout_handle = if req.timeout_ms > 0 {
+        let s = Arc::clone(&sess);
+        let timeout = Duration::from_millis(req.timeout_ms);
+        match spawn_helper(move || {
+            if !s.wait_exit_timeout(timeout) {
+                s.kill_group(libc::SIGKILL);
+            }
+        }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                crate::log_line(&format!("exec pid {pid}: spawn timeout watcher: {e}"));
+                abort_spawn(&sess, &stream, pump_handles, &mut child);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let status = exit_status(child.wait());
-    {
-        let mut g = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-        g.exited = true;
+    sess.mark_exited();
+    if let Some(h) = timeout_handle {
+        let _ = h.join();
     }
 
     if !tracker.wait_timeout(DRAIN_TIMEOUT) {
@@ -1167,6 +1251,7 @@ mod tests {
                 exited: true,
                 hung_up: false,
             }),
+            exit_cvar: Condvar::new(),
         });
 
         let out_writer = Arc::clone(&out);
@@ -1296,6 +1381,284 @@ mod tests {
         );
 
         let _ = srv_handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pid_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    fn wait_pid_dead(pid: i32, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if !pid_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        !pid_alive(pid)
+    }
+
+    struct CleanupPgrp(i32);
+    impl Drop for CleanupPgrp {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    struct ExecPair {
+        server: Arc<TcpStream>,
+        srv_w: ChannelWriter<DeadlineStream>,
+        srv_r: ChannelReader<BufReader<DeadlineStream>>,
+        client: Arc<TcpStream>,
+        cli_w: ChannelWriter<DeadlineStream>,
+        cli_r: ChannelReader<BufReader<DeadlineStream>>,
+    }
+
+    fn setup_exec_pair() -> ExecPair {
+        let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let client = Arc::new(TcpStream::connect(addr).unwrap());
+        let (server, _) = ln.accept().unwrap();
+        let server = Arc::new(server);
+        let secret = [0x37u8; 32];
+        let tr = [0x48u8; 32];
+        let (srv_w, srv_r) = proto::new_channel_pair(
+            &secret,
+            tr,
+            false,
+            DeadlineStream::new(Arc::clone(&server), None),
+            BufReader::new(DeadlineStream::new(Arc::clone(&server), None)),
+        );
+        let (cli_w, cli_r) = proto::new_channel_pair(
+            &secret,
+            tr,
+            true,
+            DeadlineStream::new(Arc::clone(&client), None),
+            BufReader::new(DeadlineStream::new(Arc::clone(&client), None)),
+        );
+        ExecPair {
+            server,
+            srv_w,
+            srv_r,
+            client,
+            cli_w,
+            cli_r,
+        }
+    }
+
+    #[test]
+    fn timeout_ms_kills_child_and_grandchild_process_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-agent-timeout-pgrp-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gc_pid_file = dir.join("grandchild.pid");
+
+        let ExecPair {
+            server,
+            srv_w,
+            srv_r,
+            client: _client,
+            mut cli_w,
+            mut cli_r,
+        } = setup_exec_pair();
+        let script = format!(
+            "trap '' TERM; /bin/sleep 60 & echo $! > {p}; echo READY; wait",
+            p = gc_pid_file.display()
+        );
+        let req = Request {
+            op: proto::OP_EXEC.into(),
+            args: vec!["/bin/sh".into(), "-c".into(), script],
+            timeout_ms: 250,
+            ..Default::default()
+        };
+
+        let start = Instant::now();
+        let srv_handle = thread::spawn(move || handle_exec(server, srv_w, srv_r, &req));
+
+        let (typ, resp_bytes) = cli_r.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let resp: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["ok"], true);
+        let leader_pid = resp["pid"].as_i64().unwrap() as i32;
+        let _cleanup_leader = CleanupPgrp(leader_pid);
+
+        cli_w.write_frame(FRAME_CLOSE_STDIN, &[]).unwrap();
+
+        let mut acc = String::new();
+        let mut exit_code = None;
+        while exit_code.is_none() {
+            let (t, data) = cli_r.read_frame().unwrap();
+            match t {
+                FRAME_STDOUT => acc.push_str(&String::from_utf8_lossy(&data)),
+                FRAME_EXIT => {
+                    assert_eq!(data.len(), 4);
+                    exit_code = Some(i32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                }
+                _ => {}
+            }
+        }
+        assert!(acc.contains("READY"), "expected READY output, got {acc:?}");
+        assert_eq!(
+            exit_code,
+            Some(128 + libc::SIGKILL),
+            "expected SIGKILL exit status (137) after timeout_ms"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout_ms took too long: {:?}",
+            start.elapsed()
+        );
+
+        let gc_pid: i32 = fs::read_to_string(&gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup_gc = CleanupPgrp(gc_pid);
+
+        let _ = srv_handle.join();
+        assert!(
+            wait_pid_dead(leader_pid, Duration::from_secs(2)),
+            "leader process {leader_pid} survived timeout_ms"
+        );
+        assert!(
+            wait_pid_dead(gc_pid, Duration::from_secs(2)),
+            "grandchild process {gc_pid} survived timeout_ms"
+        );
+
+        // Verify a fast command with a long timeout_ms finishes immediately without waiting.
+        let ExecPair {
+            server: server2,
+            srv_w: srv_w2,
+            srv_r: srv_r2,
+            client: _client2,
+            cli_w: mut cli_w2,
+            cli_r: mut cli_r2,
+        } = setup_exec_pair();
+        let fast_req = Request {
+            op: proto::OP_EXEC.into(),
+            args: vec!["/bin/sh".into(), "-c".into(), "echo fast".into()],
+            timeout_ms: 10_000,
+            ..Default::default()
+        };
+        let fast_start = Instant::now();
+        let fast_srv = thread::spawn(move || handle_exec(server2, srv_w2, srv_r2, &fast_req));
+        let (typ, _) = cli_r2.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        cli_w2.write_frame(FRAME_CLOSE_STDIN, &[]).unwrap();
+        let mut fast_exit = None;
+        while fast_exit.is_none() {
+            let (t, data) = cli_r2.read_frame().unwrap();
+            if t == FRAME_EXIT {
+                fast_exit = Some(i32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+            }
+        }
+        let _ = fast_srv.join();
+        assert_eq!(fast_exit, Some(0));
+        assert!(
+            fast_start.elapsed() < Duration::from_secs(2),
+            "fast command waited on timeout_ms: {:?}",
+            fast_start.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eof_before_exit_with_closed_stdin_kills_process_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-agent-eof-closed-stdin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gc_pid_file = dir.join("grandchild.pid");
+
+        let ExecPair {
+            server,
+            srv_w,
+            srv_r,
+            client,
+            mut cli_w,
+            mut cli_r,
+        } = setup_exec_pair();
+        let script = format!(
+            "trap '' HUP; /bin/sleep 60 & echo $! > {p}; echo READY; wait",
+            p = gc_pid_file.display()
+        );
+        let req = Request {
+            op: proto::OP_EXEC.into(),
+            args: vec!["/bin/sh".into(), "-c".into(), script],
+            ..Default::default()
+        };
+
+        let srv_handle = thread::spawn(move || handle_exec(server, srv_w, srv_r, &req));
+
+        let (typ, resp_bytes) = cli_r.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let resp: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["ok"], true);
+        let leader_pid = resp["pid"].as_i64().unwrap() as i32;
+        let _cleanup_leader = CleanupPgrp(leader_pid);
+
+        // Close stdin first, matching non-interactive exec where Stdin == nil.
+        cli_w.write_frame(FRAME_CLOSE_STDIN, &[]).unwrap();
+
+        let mut acc = String::new();
+        let wait_ready = Instant::now();
+        while !acc.contains("READY") && wait_ready.elapsed() < Duration::from_secs(5) {
+            let (t, data) = cli_r.read_frame().unwrap();
+            if t == FRAME_STDOUT {
+                acc.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(acc.contains("READY"), "never saw READY output: {acc:?}");
+
+        let gc_pid: i32 = fs::read_to_string(&gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup_gc = CleanupPgrp(gc_pid);
+        assert!(pid_alive(leader_pid), "leader should be alive before EOF");
+        assert!(pid_alive(gc_pid), "grandchild should be alive before EOF");
+
+        // Disconnect client cleanly without sending FRAME_SIGNAL.
+        let _ = client.shutdown(Shutdown::Both);
+        drop(cli_w);
+        drop(cli_r);
+        drop(client);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = srv_handle.join();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(HANGUP_GRACE + Duration::from_secs(3))
+            .expect("handle_exec leaked process after closed-stdin EOF");
+
+        assert!(
+            wait_pid_dead(leader_pid, Duration::from_secs(2)),
+            "leader process {leader_pid} survived closed-stdin EOF"
+        );
+        assert!(
+            wait_pid_dead(gc_pid, Duration::from_secs(2)),
+            "grandchild process {gc_pid} survived closed-stdin EOF"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

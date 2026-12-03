@@ -10,6 +10,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,7 +30,32 @@ func (e *ExecError) Error() string { return e.Msg }
 
 func agentAddr(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
 
-const connectAttempts = 5
+const (
+	connectAttempts          = 5
+	cancelSignalWriteTimeout = 200 * time.Millisecond
+	cancelCloseGrace         = 100 * time.Millisecond
+)
+
+// timeoutMsFromContext derives the guest-side exec timeout in milliseconds from
+// ctx.Deadline(), rounding up so any positive remaining duration maps to at least 1 ms.
+func timeoutMsFromContext(ctx context.Context) (uint64, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, nil
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return 0, context.DeadlineExceeded
+	}
+	ms := uint64(rem / time.Millisecond)
+	if rem%time.Millisecond != 0 {
+		ms++
+	}
+	return ms, nil
+}
 
 func effectiveDeadline(ctx context.Context, timeout time.Duration) time.Time {
 	d := time.Now().Add(timeout)
@@ -185,7 +212,19 @@ func execAt(ctx context.Context, port int, cred *agentCred, p engine.ProcessSpec
 	if len(p.Args) == 0 {
 		return 125, errors.New("no command specified")
 	}
-	req := proto.Request{Op: proto.OpExec, Args: p.Args, Env: p.Env, Dir: p.Dir, User: p.User, TTY: p.TTY}
+	timeoutMs, err := timeoutMsFromContext(ctx)
+	if err != nil {
+		return 125, err
+	}
+	req := proto.Request{
+		Op:        proto.OpExec,
+		Args:      p.Args,
+		Env:       p.Env,
+		Dir:       p.Dir,
+		User:      p.User,
+		TTY:       p.TTY,
+		TimeoutMs: timeoutMs,
+	}
 	if p.TTY && stdio.Resize != nil {
 		select {
 		case s := <-stdio.Resize:
@@ -205,9 +244,48 @@ func execAt(ctx context.Context, port int, cred *agentCred, p engine.ProcessSpec
 		started(resp.PID)
 	}
 
-	write := ch.WriteFrame
 	done := make(chan struct{})
 	defer close(done)
+
+	var (
+		canceled    atomic.Bool
+		writeMu     sync.Mutex
+		writeClosed bool
+	)
+	write := func(typ byte, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if writeClosed {
+			return net.ErrClosed
+		}
+		return ch.WriteFrame(typ, payload)
+	}
+	cancelSession := func() {
+		canceled.Store(true)
+		// Bound any stalled write so cancelSession acquires writeMu and returns promptly.
+		_ = conn.SetWriteDeadline(time.Now().Add(cancelSignalWriteTimeout))
+		writeMu.Lock()
+		var err error
+		if !writeClosed {
+			writeClosed = true
+			err = ch.WriteFrame(proto.FrameSignal, []byte{byte(syscall.SIGKILL)})
+			if err == nil {
+				if tc, ok := conn.(interface{ CloseWrite() error }); ok {
+					_ = tc.CloseWrite()
+				}
+			}
+		}
+		writeMu.Unlock()
+		if err == nil {
+			t := time.NewTimer(cancelCloseGrace)
+			select {
+			case <-done:
+				t.Stop()
+			case <-t.C:
+			}
+		}
+		conn.Close()
+	}
 
 	go func() {
 		if stdio.Stdin == nil {
@@ -234,7 +312,12 @@ func execAt(ctx context.Context, port int, cred *agentCred, p engine.ProcessSpec
 			case <-done:
 				return
 			case <-ctx.Done():
-				conn.Close()
+				select {
+				case <-done:
+					return
+				default:
+				}
+				cancelSession()
 				return
 			case s, ok := <-stdio.Resize:
 				if !ok {
@@ -264,17 +347,24 @@ func execAt(ctx context.Context, port int, cred *agentCred, p engine.ProcessSpec
 	for {
 		typ, payload, err := ch.ReadFrame()
 		if err != nil {
-			if ctx.Err() != nil {
-				return 125, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return 125, err
 			}
 			return 125, fmt.Errorf("connection to the guest agent lost: %w", err)
 		}
 		switch typ {
 		case proto.FrameStdout:
-			stdout.Write(payload)
+			if !canceled.Load() {
+				stdout.Write(payload)
+			}
 		case proto.FrameStderr:
-			stderr.Write(payload)
+			if !canceled.Load() {
+				stderr.Write(payload)
+			}
 		case proto.FrameExit:
+			if err := ctx.Err(); err != nil {
+				return 125, err
+			}
 			status, err := proto.ParseExit(payload)
 			if err != nil {
 				return 125, err

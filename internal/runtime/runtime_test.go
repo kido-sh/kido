@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -102,6 +103,49 @@ func TestExecHostAgent(t *testing.T) {
 		engine.Stdio{Stdout: &out, Resize: resize}, nil)
 	if err != nil || status != 0 || !strings.Contains(out.String(), "/dev/tty") || !strings.Contains(out.String(), "33 101") {
 		t.Fatalf("tty: %d %q %v", status, out.String(), err)
+	}
+
+	// Verify closed-stdin exec timeout kills both leader and grandchild in the process group.
+	dir := t.TempDir()
+	gcPidFile := filepath.Join(dir, "gc.pid")
+	script := "trap '' TERM HUP; /bin/sleep 60 & echo $! > " + gcPidFile + "; echo READY; wait"
+	var leaderPID int
+	tCtx, tCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer tCancel()
+	out.Reset()
+	status, err = execAt(tCtx, port, cred, engine.ProcessSpec{Args: []string{"/bin/sh", "-c", script}},
+		engine.Stdio{Stdin: nil, Stdout: &out}, func(pid int) { leaderPID = pid })
+	if status != 125 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout exec: status=%d err=%v, want (125, DeadlineExceeded)", status, err)
+	}
+	if leaderPID <= 0 {
+		t.Fatal("leader PID was not reported")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-leaderPID, syscall.SIGKILL) })
+	rawGC, rerr := os.ReadFile(gcPidFile)
+	if rerr != nil {
+		t.Fatalf("read grandchild pid: %v", rerr)
+	}
+	gcPID, perr := strconv.Atoi(strings.TrimSpace(string(rawGC)))
+	if perr != nil || gcPID <= 0 {
+		t.Fatalf("parse grandchild pid %q: %v", string(rawGC), perr)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-gcPID, syscall.SIGKILL); _ = syscall.Kill(gcPID, syscall.SIGKILL) })
+	waitDead := func(pid int) bool {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+				return true
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	}
+	if !waitDead(leaderPID) {
+		t.Fatalf("leader pid %d survived host exec timeout", leaderPID)
+	}
+	if !waitDead(gcPID) {
+		t.Fatalf("grandchild pid %d survived host exec timeout", gcPID)
 	}
 }
 

@@ -108,6 +108,10 @@ fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Hello {
     #[serde(default, deserialize_with = "de_null_default")]
@@ -163,6 +167,8 @@ pub struct Request {
     pub rows: u16,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_u16")]
     pub cols: u16,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_u64")]
+    pub timeout_ms: u64,
     #[serde(
         default,
         deserialize_with = "de_opt_b64",
@@ -212,6 +218,7 @@ impl fmt::Debug for Request {
             .field("tty", &self.tty)
             .field("rows", &self.rows)
             .field("cols", &self.cols)
+            .field("timeout_ms", &self.timeout_ms)
             .field("has_entropy", &(!self.entropy.is_empty()))
             .field("has_fork_tx_id", &(!self.fork_tx_id.is_empty()))
             .field("hostname", &self.hostname)
@@ -933,6 +940,30 @@ mod tests {
         assert!(ct_eq(b"hello", b"hello"));
         assert!(!ct_eq(b"hello", b"hellp"));
         assert!(!ct_eq(b"hello", b"hell"));
+    }
+
+    #[test]
+    fn request_timeout_ms_defaults_and_roundtrips() {
+        let omitted: Request = serde_json::from_str(r#"{"op":"exec","args":["true"]}"#).unwrap();
+        assert_eq!(omitted.timeout_ms, 0);
+        let omitted_json = serde_json::to_string(&omitted).unwrap();
+        assert!(
+            !omitted_json.contains("timeout_ms"),
+            "zero timeout_ms should be omitted for wire compatibility: {omitted_json}"
+        );
+
+        let null_val: Request =
+            serde_json::from_str(r#"{"op":"exec","args":["true"],"timeout_ms":null}"#).unwrap();
+        assert_eq!(null_val.timeout_ms, 0);
+
+        let explicit: Request =
+            serde_json::from_str(r#"{"op":"exec","args":["true"],"timeout_ms":1500}"#).unwrap();
+        assert_eq!(explicit.timeout_ms, 1500);
+        let explicit_json = serde_json::to_string(&explicit).unwrap();
+        assert!(
+            explicit_json.contains(r#""timeout_ms":1500"#),
+            "non-zero timeout_ms missing from serialized request: {explicit_json}"
+        );
     }
 
     #[test]

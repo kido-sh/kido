@@ -1,3 +1,6 @@
+[workspace]
+exclude = ["crates/kido-aead"]
+
 [package]
 name = "kido-agent"
 version = "0.1.0"

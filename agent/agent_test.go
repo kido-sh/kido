@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -380,6 +382,89 @@ func TestClientGoneHangsUp(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("the session was not hung up after the client went away")
+}
+
+func waitPidDead(pid int, timeout time.Duration) bool {
+	if pid <= 0 {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		err := unix.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return true
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return errors.Is(unix.Kill(pid, 0), syscall.ESRCH)
+}
+
+func TestExecTimeoutMsKillsProcessGroup(t *testing.T) {
+	localOnly(t)
+	dir := t.TempDir()
+	gcPidFile := filepath.Join(dir, "gc.pid")
+	script := fmt.Sprintf("trap '' TERM; /bin/sleep 60 & echo $! > %s; echo READY; wait", gcPidFile)
+	start := time.Now()
+	stdout, _, status := run(t, proto.Request{
+		Args:      []string{"/bin/sh", "-c", script},
+		TimeoutMs: 250,
+	}, "")
+	if !strings.Contains(stdout, "READY") {
+		t.Fatalf("expected READY output, got %q", stdout)
+	}
+	if status != 128+int32(syscall.SIGKILL) {
+		t.Fatalf("status = %d, want %d (SIGKILL)", status, 128+int32(syscall.SIGKILL))
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("timeout_ms took too long: %v", time.Since(start))
+	}
+	raw, err := os.ReadFile(gcPidFile)
+	if err != nil {
+		t.Fatalf("read grandchild pid: %v", err)
+	}
+	gcPid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse grandchild pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = unix.Kill(-gcPid, syscall.SIGKILL); _ = unix.Kill(gcPid, syscall.SIGKILL) })
+	if !waitPidDead(gcPid, 2*time.Second) {
+		t.Fatalf("grandchild pid %d survived timeout_ms", gcPid)
+	}
+}
+
+func TestExecClosedStdinEOFBeforeExitKillsProcessGroup(t *testing.T) {
+	localOnly(t)
+	dir := t.TempDir()
+	gcPidFile := filepath.Join(dir, "gc.pid")
+	script := fmt.Sprintf("trap '' HUP; /bin/sleep 60 & echo $! > %s; echo READY; wait", gcPidFile)
+	s := dialAgent(t, proto.Request{Op: proto.OpExec, Args: []string{"/bin/sh", "-c", script}})
+	if !s.resp.OK || s.resp.PID <= 0 {
+		t.Fatalf("exec: %+v", s.resp)
+	}
+	leaderPid := s.resp.PID
+	t.Cleanup(func() { _ = unix.Kill(-leaderPid, syscall.SIGKILL) })
+
+	s.send(proto.FrameCloseStdin, nil)
+	s.waitOutput(`READY`)
+
+	raw, err := os.ReadFile(gcPidFile)
+	if err != nil {
+		t.Fatalf("read grandchild pid: %v", err)
+	}
+	gcPid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse grandchild pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() { _ = unix.Kill(-gcPid, syscall.SIGKILL); _ = unix.Kill(gcPid, syscall.SIGKILL) })
+
+	s.conn.Close()
+
+	if !waitPidDead(leaderPid, hangupGrace+3*time.Second) {
+		t.Fatalf("leader pid %d survived closed-stdin EOF", leaderPid)
+	}
+	if !waitPidDead(gcPid, 2*time.Second) {
+		t.Fatalf("grandchild pid %d survived closed-stdin EOF", gcPid)
+	}
 }
 
 func TestLookupUser(t *testing.T) {

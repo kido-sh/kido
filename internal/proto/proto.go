@@ -43,6 +43,7 @@ type Request struct {
 	TTY        bool     `json:"tty,omitempty"`
 	Rows       uint16   `json:"rows,omitempty"`
 	Cols       uint16   `json:"cols,omitempty"`
+	TimeoutMs  uint64   `json:"timeout_ms,omitempty"`
 	Entropy    []byte   `json:"entropy,omitempty"`
 	NewHostKey []byte   `json:"new_host_key,omitempty"`
 	AuthToken  []byte   `json:"auth_token,omitempty"`
