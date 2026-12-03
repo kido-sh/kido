@@ -47,18 +47,32 @@ func hasDisallowedEgressChars(s string) bool {
 	return false
 }
 
+func envIsolation() string {
+	raw := strings.TrimSpace(os.Getenv("KIDO_ISOLATION"))
+	switch {
+	case strings.EqualFold(raw, IsolationStrict):
+		return IsolationStrict
+	case strings.EqualFold(raw, IsolationTenant):
+		return IsolationTenant
+	default:
+		return ""
+	}
+}
+
 func envStrictIsolation() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("KIDO_ISOLATION")), IsolationStrict)
+	return envIsolation() == IsolationStrict
+}
+
+func envHardenedIsolation() bool {
+	return isHardenedIsolation(envIsolation())
 }
 
 func effectiveVZIsolation(info *Info) string {
-	if (info != nil && info.Isolation == IsolationStrict) || envStrictIsolation() {
-		return IsolationStrict
-	}
+	iso := IsolationStandard
 	if info != nil && info.Isolation != "" {
-		return info.Isolation
+		iso = info.Isolation
 	}
-	return IsolationStandard
+	return maxIsolation(iso, envIsolation())
 }
 
 // NormalizeNetEgress validates an outbound egress policy specification against the
@@ -128,8 +142,9 @@ func CheckQEMUEgressSupported(isolation, network, netEgress string) error {
 			return fmt.Errorf("KIDO_NET_EGRESS is not supported on the qemu backend; use hvf, kvm, or vz")
 		}
 	}
-	if (isolation == IsolationStrict || envStrictIsolation()) && network != NetworkNone {
-		return fmt.Errorf("--isolation=strict with outbound networking is not supported on the qemu backend; use --network none or the hvf, kvm, or vz backend")
+	if (isHardenedIsolation(isolation) || envHardenedIsolation()) && network != NetworkNone {
+		eff := maxIsolation(isolation, envIsolation())
+		return fmt.Errorf("--isolation=%s with outbound networking is not supported on the qemu backend; use --network none or the hvf, kvm, or vz backend", eff)
 	}
 	return nil
 }
@@ -175,7 +190,7 @@ func ResolveNetEgress(explicit, inherited, sourceIsolation, targetIsolation, net
 		}
 		return "", nil
 	}
-	if targetIsolation == IsolationStrict && sourceIsolation != IsolationStrict && NetEgressMode(inh) == egressModeStandard {
+	if isHardenedIsolation(targetIsolation) && !isHardenedIsolation(sourceIsolation) && NetEgressMode(inh) == egressModeStandard {
 		return "", nil
 	}
 	return inh, nil
@@ -194,7 +209,7 @@ func resolveRollbackNetEgress(oldInfo *Info, targetIsolation, explicitNetEgress 
 		}
 		return ""
 	}
-	if targetIsolation == IsolationStrict && oldInfo.Isolation != IsolationStrict && NetEgressMode(oldInfo.NetEgress) == egressModeStandard {
+	if isHardenedIsolation(targetIsolation) && !isHardenedIsolation(oldInfo.Isolation) && NetEgressMode(oldInfo.NetEgress) == egressModeStandard {
 		return ""
 	}
 	return oldInfo.NetEgress
@@ -212,7 +227,7 @@ func ResolveVZNetEgress(info *Info) string {
 	if s := trimASCIIEgressSpace(info.NetEgress); s != "" {
 		return s
 	}
-	if info.Isolation == IsolationStrict && strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")) == "" {
+	if isHardenedIsolation(info.Isolation) && strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")) == "" {
 		return egressModePublicOnly
 	}
 	return ""
@@ -225,7 +240,7 @@ func ResolveVZGuestDNS(info *Info, defaultGW string) string {
 	if spec == "" {
 		if envSpec := strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")); envSpec != "" {
 			spec = envSpec
-		} else if effectiveVZIsolation(info) == IsolationStrict {
+		} else if isHardenedIsolation(effectiveVZIsolation(info)) {
 			spec = egressModePublicOnly
 		} else {
 			return defaultGW
@@ -255,13 +270,13 @@ func VZNeedsNetProxy(info *Info, shareCount, devCount int) bool {
 	if shareCount == 0 && devCount == 0 {
 		return true
 	}
-	if info != nil && (info.Network == NetworkNone || trimASCIIEgressSpace(info.NetEgress) != "" || info.Isolation == IsolationStrict) {
+	if info != nil && (info.Network == NetworkNone || trimASCIIEgressSpace(info.NetEgress) != "" || isHardenedIsolation(info.Isolation)) {
 		return true
 	}
 	if strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")) != "" {
 		return true
 	}
-	return envStrictIsolation()
+	return envHardenedIsolation()
 }
 
 func gpuCacheTenantID(labels map[string]string) string {

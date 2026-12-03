@@ -13,7 +13,7 @@ const removedExitTTL = 10 * time.Minute
 
 // exitsDir keeps the exit status of --rm containers after their removal, so a kido wait that polls
 // after the removal still reports it.
-func (r *Runtime) exitsDir() string { return filepath.Join(r.Home, "exits") }
+func (r *Runtime) exitsDir() string { return filepath.Join(r.StateRoot(), "exits") }
 
 // recordRemovedExit stores the exit status of container id before it is removed, and drops
 // statuses older than removedExitTTL.

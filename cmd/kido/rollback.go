@@ -39,7 +39,7 @@ func ctrRollback(ctx context.Context, args []string) int {
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default: inherit)")
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default: inherit)")
 	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages")
-	isolation := fs.String("isolation", "", "host isolation profile: standard or strict (default: inherit)")
+	isolation := fs.String("isolation", "", "host isolation profile: standard, tenant, or strict (default: inherit)")
 	headless := fs.Bool("headless", false, "rebind rolled-back GPU display surfaces to headless offscreen mode")
 	display := fs.Bool("display", false, "open a host display window on a display-enabled GPU snapshot")
 	displayCapture := fs.String("display-capture", "", "write PNG snapshots of rolled-back display output to PATH")

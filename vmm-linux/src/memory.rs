@@ -531,7 +531,7 @@ pub struct MemoryMappingOptions {
 impl MemoryMappingOptions {
     pub fn cold_boot(isolation: IsolationProfile) -> Self {
         Self {
-            hugepages: isolation != IsolationProfile::Strict,
+            hugepages: !isolation.is_hardened(),
             isolation,
         }
     }
@@ -547,7 +547,7 @@ impl MemoryMappingOptions {
 fn apply_memory_madvise(raw: *mut libc::c_void, size: usize, opts: MemoryMappingOptions) {
     #[cfg(target_os = "linux")]
     unsafe {
-        if opts.isolation == IsolationProfile::Strict {
+        if opts.isolation.is_hardened() {
             libc::madvise(raw, size, libc::MADV_NOHUGEPAGE);
             libc::madvise(raw, size, libc::MADV_UNMERGEABLE);
             libc::madvise(raw, size, libc::MADV_DONTDUMP);
@@ -638,7 +638,7 @@ impl ReservedMemory {
         }
 
         let target = self.ptr.as_ptr().cast::<libc::c_void>();
-        let strict = opts.isolation == IsolationProfile::Strict;
+        let strict = opts.isolation.forces_anonymous_ram();
         let backing_file = if strict {
             #[cfg(target_os = "linux")]
             let flags = libc::MAP_PRIVATE
@@ -814,7 +814,7 @@ impl GuestMemory {
             ptr,
             len: size,
             hole: None,
-            strict: opts.isolation == IsolationProfile::Strict,
+            strict: opts.isolation.forces_anonymous_ram(),
             backing_file: None,
         })
     }
@@ -873,7 +873,7 @@ impl GuestMemory {
             ));
         }
 
-        if opts.isolation == IsolationProfile::Strict {
+        if opts.isolation.forces_anonymous_ram() {
             #[cfg(target_os = "linux")]
             let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
             #[cfg(not(target_os = "linux"))]
@@ -3015,5 +3015,81 @@ mod tests {
             DEFAULT_SLOT_MAX_RAM_MIB
         );
         assert!(probe_host_ram_bytes().is_some());
+    }
+
+    #[test]
+    fn tenant_isolation_preserves_cow_ram_mapping_while_strict_forces_anonymous() {
+        let page = host_page_size();
+        let ram_len = page * 4;
+        let dir = std::env::temp_dir().join(format!(
+            "kido-mem-tenant-cow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ram_path = dir.join("ram.bin");
+        let mut init = vec![0x3Cu8; ram_len];
+        init[0..12].copy_from_slice(b"TENANT_BASE!");
+        std::fs::write(&ram_path, &init).unwrap();
+
+        // Cold boot disables THP under both Tenant and Strict, while keeping it for Standard.
+        assert!(MemoryMappingOptions::cold_boot(IsolationProfile::Standard).hugepages);
+        assert!(!MemoryMappingOptions::cold_boot(IsolationProfile::Tenant).hugepages);
+        assert!(!MemoryMappingOptions::cold_boot(IsolationProfile::Strict).hugepages);
+
+        // Two sibling Tenant mappings share file-backed MAP_PRIVATE CoW without leaking writes.
+        let f1 = File::open(&ram_path).unwrap();
+        let f2 = File::open(&ram_path).unwrap();
+        let t1 = GuestMemory::map_private_opened_file(
+            RAM_BASE,
+            &f1,
+            ram_len,
+            MemoryMappingOptions::fork_restore(false, IsolationProfile::Tenant),
+        )
+        .unwrap();
+        let t2 = ReservedMemory::reserve(RAM_BASE, ram_len * 2)
+            .unwrap()
+            .map_private_fixed(
+                f2.as_raw_fd(),
+                ram_len,
+                MemoryMappingOptions::fork_restore(false, IsolationProfile::Tenant),
+            )
+            .unwrap();
+        assert!(!t1.is_strict(), "tenant mode must preserve MAP_PRIVATE CoW");
+        assert!(
+            t1.backing_file_id().is_some(),
+            "tenant MAP_PRIVATE mapping must retain backing file identity"
+        );
+        assert!(!t2.is_strict(), "tenant slot claim must preserve MAP_PRIVATE CoW");
+
+        t1.write_slice(RAM_BASE, b"SIBLING_1_WR").unwrap();
+        let mut buf2 = [0u8; 12];
+        t2.read_slice(RAM_BASE, &mut buf2).unwrap();
+        assert_eq!(&buf2, b"TENANT_BASE!", "CoW write must not leak to sibling");
+        assert_eq!(&std::fs::read(&ram_path).unwrap()[..12], b"TENANT_BASE!");
+
+        // Strict mode forces anonymous private copy (no backing file identity).
+        let f3 = File::open(&ram_path).unwrap();
+        let strict_mem = ReservedMemory::reserve(RAM_BASE, ram_len)
+            .unwrap()
+            .map_private_fixed(
+                f3.as_raw_fd(),
+                ram_len,
+                MemoryMappingOptions::fork_restore(false, IsolationProfile::Strict),
+            )
+            .unwrap();
+        assert!(strict_mem.is_strict());
+        assert!(strict_mem.backing_file_id().is_none());
+
+        drop(t1);
+        drop(t2);
+        drop(strict_mem);
+        drop(f1);
+        drop(f2);
+        drop(f3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

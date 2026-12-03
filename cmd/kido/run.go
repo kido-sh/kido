@@ -173,7 +173,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 0 = unlimited)")
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
-	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
+	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard, tenant, or strict")
 	mounts := ctrMountFlags(fs)
 	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "net-egress", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-preset", "disk-profile", "disk-conf", "disk-opt", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {

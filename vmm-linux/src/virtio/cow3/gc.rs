@@ -216,7 +216,7 @@ pub fn run_gc_pass(
                 let new_l1 = rewrite_l1(
                     old_l1,
                     geom,
-                    cfg.isolation == IsolationProfile::Strict,
+                    cfg.isolation.is_hardened(),
                     &compact_candidates,
                     segments,
                     cache,

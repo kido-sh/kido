@@ -241,10 +241,11 @@ impl Cow3Config {
                 self.gc_grace_epochs, MAX_GRACE_EPOCHS
             ));
         }
-        if self.isolation == IsolationProfile::Strict && self.dedup_offline {
-            return Err(
-                "dedup_offline is forbidden under --isolation=strict".to_string()
-            );
+        if self.isolation.is_hardened() && self.dedup_offline {
+            return Err(format!(
+                "dedup_offline is forbidden under --isolation={}",
+                self.isolation.as_str()
+            ));
         }
         Ok(())
     }
@@ -337,8 +338,8 @@ impl Cow3Config {
                 let prof = Cow3Profile::parse(&val)?;
                 let iso = self.isolation;
                 *self = Self::for_profile(prof);
-                if iso == IsolationProfile::Strict {
-                    self.isolation = IsolationProfile::Strict;
+                if iso.is_hardened() {
+                    self.isolation = iso;
                     self.dedup_offline = false;
                 }
             } else {
@@ -398,11 +399,12 @@ impl Cow3Config {
             }
             "isolation" => {
                 let parsed = IsolationProfile::parse(val)?;
-                if self.isolation == IsolationProfile::Strict && parsed != IsolationProfile::Strict
-                {
-                    return Err(
-                        "cannot downgrade isolation from strict to standard".to_string(),
-                    );
+                if parsed < self.isolation {
+                    return Err(format!(
+                        "cannot downgrade isolation from {} to {}",
+                        self.isolation.as_str(),
+                        parsed.as_str()
+                    ));
                 }
                 self.isolation = parsed;
             }
@@ -495,8 +497,8 @@ impl Cow3ConfigPatch {
         self.disk_quota = Some(base.disk_quota);
         self.sync_on_commit = Some(base.sync_on_commit);
         self.dedup_offline = Some(base.dedup_offline);
-        if prev_iso == Some(IsolationProfile::Strict) {
-            self.isolation = Some(IsolationProfile::Strict);
+        if let Some(iso) = prev_iso.filter(|i| i.is_hardened()) {
+            self.isolation = Some(iso);
             self.dedup_offline = Some(false);
         }
     }
@@ -669,12 +671,14 @@ impl Cow3ConfigPatch {
             }
             "isolation" => {
                 let parsed = IsolationProfile::parse(val)?;
-                if self.isolation == Some(IsolationProfile::Strict)
-                    && parsed != IsolationProfile::Strict
-                {
-                    return Err(
-                        "cannot downgrade isolation from strict to standard".to_string(),
-                    );
+                if let Some(prev) = self.isolation {
+                    if parsed < prev {
+                        return Err(format!(
+                            "cannot downgrade isolation from {} to {}",
+                            prev.as_str(),
+                            parsed.as_str()
+                        ));
+                    }
                 }
                 self.isolation = Some(parsed);
             }
@@ -698,10 +702,12 @@ impl Cow3ConfigPatch {
     /// preserving any header tunables that were not explicitly overridden.
     pub fn apply_to_runtime(&self, cfg: &mut Cow3Config) -> Result<(), String> {
         if let Some(iso) = self.isolation {
-            if cfg.isolation == IsolationProfile::Strict && iso != IsolationProfile::Strict {
-                return Err(
-                    "cannot downgrade isolation from strict to standard".to_string(),
-                );
+            if iso < cfg.isolation {
+                return Err(format!(
+                    "cannot downgrade isolation from {} to {}",
+                    cfg.isolation.as_str(),
+                    iso.as_str()
+                ));
             }
             cfg.isolation = iso;
         }
@@ -733,14 +739,15 @@ impl Cow3ConfigPatch {
             cfg.sync_on_commit = v;
         }
         if let Some(v) = self.dedup_offline {
-            if cfg.isolation == IsolationProfile::Strict && v {
-                return Err(
-                    "dedup_offline is forbidden under --isolation=strict".to_string(),
-                );
+            if cfg.isolation.is_hardened() && v {
+                return Err(format!(
+                    "dedup_offline is forbidden under --isolation={}",
+                    cfg.isolation.as_str()
+                ));
             }
             cfg.dedup_offline = v;
         }
-        if cfg.isolation == IsolationProfile::Strict {
+        if cfg.isolation.is_hardened() {
             cfg.dedup_offline = false;
         }
         cfg.validate()

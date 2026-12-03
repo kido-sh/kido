@@ -55,7 +55,7 @@ type CreateOptions struct {
 	DiskRAMBudget     string   // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
 	DiskQuota         string   // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
 	Hugepages         bool     // opt-in MADV_HUGEPAGE (cold boot defaults enabled; fork defaults disabled)
-	Isolation         string   // standard or strict
+	Isolation         string   // standard, tenant, or strict
 }
 
 type ProcessSpec struct {

@@ -687,16 +687,22 @@ impl Cow3Arena {
         let (key_check, cipher) = match cfg.isolation {
             IsolationProfile::Standard => {
                 if strict_key.is_some() {
-                    return Err("strict_key is only valid under --isolation=strict".to_string());
+                    return Err(
+                        "master key is only valid under --isolation=tenant or --isolation=strict"
+                            .to_string(),
+                    );
                 }
                 ([0u8; 32], None)
             }
-            IsolationProfile::Strict => {
+            IsolationProfile::Tenant | IsolationProfile::Strict => {
                 let key = strict_key.ok_or_else(|| {
-                    "strict KIDOCOW3 arena requires a 32-byte per-tenant master key".to_string()
+                    format!(
+                        "{} KIDOCOW3 arena requires a 32-byte per-tenant master key",
+                        cfg.isolation.as_str()
+                    )
                 })?;
                 if key.0 == [0u8; 32] {
-                    return Err("strict KIDOCOW3 master key must be non-zero".to_string());
+                    return Err("KIDOCOW3 master key must be non-zero".to_string());
                 }
                 let kc = compute_key_check(&key.0, &arena_uuid);
                 let xts = Aes256Xts::from_ephemeral_master_key(key.0);
@@ -949,12 +955,12 @@ impl Cow3Arena {
 
         let hdr = Cow3VolumeHeader::decode(&raw_hdr)?;
         if let Some(key) = strict_key {
-            if hdr.isolation != IsolationProfile::Strict {
-                return Err("strict key supplied for non-strict KIDOCOW3 arena".to_string());
+            if !hdr.isolation.is_hardened() {
+                return Err("strict key supplied for non-encrypted KIDOCOW3 arena".to_string());
             }
             let actual_check = compute_key_check(&key.0, &hdr.arena_uuid);
             if !constant_time_eq32(&actual_check, &hdr.key_check) {
-                return Err("strict KIDOCOW3 master key authentication failed".to_string());
+                return Err("KIDOCOW3 master key authentication failed".to_string());
             }
         }
         if let Some(bp) = verify_base {
@@ -1181,16 +1187,16 @@ impl Cow3Arena {
         let mut cfg = hdr.to_config()?;
         let mut strict_ro_over_std = false;
         if let Some(patch) = runtime_patch {
-            if patch.isolation == Some(IsolationProfile::Strict)
-                && cfg.isolation != IsolationProfile::Strict
-            {
-                if read_only && allow_strict_ro_standard {
-                    strict_ro_over_std = true;
-                } else {
-                    return Err(
-                        "refusing to open standard KIDOCOW3 arena under --isolation=strict"
-                            .to_string(),
-                    );
+            if let Some(req_iso) = patch.isolation {
+                if req_iso.is_hardened() && !cfg.isolation.is_hardened() {
+                    if read_only && allow_strict_ro_standard {
+                        strict_ro_over_std = true;
+                    } else {
+                        return Err(format!(
+                            "refusing to open standard KIDOCOW3 arena under --isolation={}",
+                            req_iso.as_str()
+                        ));
+                    }
                 }
             }
             patch.apply_to_runtime(&mut cfg)?;
@@ -1199,17 +1205,20 @@ impl Cow3Arena {
         let cipher = match hdr.isolation {
             IsolationProfile::Standard => {
                 if strict_key.is_some() {
-                    return Err("strict key supplied for non-strict KIDOCOW3 arena".to_string());
+                    return Err("strict key supplied for non-encrypted KIDOCOW3 arena".to_string());
                 }
                 None
             }
-            IsolationProfile::Strict => {
+            IsolationProfile::Tenant | IsolationProfile::Strict => {
                 let key = strict_key.ok_or_else(|| {
-                    "strict KIDOCOW3 arena requires its 32-byte master key".to_string()
+                    format!(
+                        "{} KIDOCOW3 arena requires its 32-byte master key",
+                        hdr.isolation.as_str()
+                    )
                 })?;
                 let actual_check = compute_key_check(&key.0, &hdr.arena_uuid);
                 if !constant_time_eq32(&actual_check, &hdr.key_check) {
-                    return Err("strict KIDOCOW3 master key authentication failed".to_string());
+                    return Err("KIDOCOW3 master key authentication failed".to_string());
                 }
                 Some(Aes256Xts::from_ephemeral_master_key(key.0))
             }
@@ -1280,6 +1289,7 @@ impl Cow3Arena {
                 hdr.arena_uuid,
                 hdr.segment_max_bytes,
                 cfg.fd_lru_cap,
+                cfg.isolation,
                 manifest.state.next_seg_id,
                 manifest.state.active_seg_id,
                 manifest.state.active_seg_tail,
@@ -2608,9 +2618,12 @@ impl Cow3Arena {
         )?;
         let cipher = match self.hdr.isolation {
             IsolationProfile::Standard => None,
-            IsolationProfile::Strict => {
+            IsolationProfile::Tenant | IsolationProfile::Strict => {
                 let key = strict_key.ok_or_else(|| {
-                    "strict KIDOCOW3 commit requires verified 32-byte master key".to_string()
+                    format!(
+                        "{} KIDOCOW3 commit requires verified 32-byte master key",
+                        self.hdr.isolation.as_str()
+                    )
                 })?;
                 Some(Aes256Xts::from_ephemeral_master_key(key.0))
             }
@@ -2622,7 +2635,7 @@ impl Cow3Arena {
             self.hdr.arena_uuid,
             self.hdr.segment_max_bytes,
             self.cfg.fd_lru_cap,
-            self.hdr.isolation,
+            self.cfg.isolation,
             false,
             cipher,
             rw_manifest.state.next_seg_id,
@@ -2794,8 +2807,8 @@ impl Cow3Disk {
             strict_key.as_ref(),
         )?;
         let strict_ephemeral_over_standard = ephemeral_overlay
-            && arena.config().isolation == IsolationProfile::Strict
-            && arena.header().isolation != IsolationProfile::Strict;
+            && arena.config().isolation.is_hardened()
+            && !arena.header().isolation.is_hardened();
         if snap_id != 0 && arena.snapshot_record(snap_id).is_none() {
             return Err(format!("KIDOCOW3 snapshot {snap_id} does not exist"));
         }

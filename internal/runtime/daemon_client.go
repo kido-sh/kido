@@ -193,6 +193,9 @@ func (c *DaemonClient) roundTrip(ctx context.Context, req SlotClaimRPC, timeout 
 				if strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
 					return &resp, fmt.Errorf("%w", ErrStrictIsolationRequired)
 				}
+				if strings.Contains(resp.Error, tenantDaemonDowngradeMsg) {
+					return &resp, fmt.Errorf("%w", ErrTenantIsolationRequired)
+				}
 				return &resp, errors.New(resp.Error)
 			}
 			return &resp, errors.New("kido-d request failed")
@@ -231,9 +234,16 @@ func (c *DaemonClient) Prewarm(ctx context.Context, snapDir string, cpus int) (*
 // PrewarmSnapshot validates a named snapshot under kido-d's home into the snapshot cache
 // and ensures pre-warmed slots are scheduled for its vCPU shape.
 func (c *DaemonClient) PrewarmSnapshot(ctx context.Context, snapName string) (*SlotDaemonStatus, error) {
+	return c.PrewarmSnapshotForTenant(ctx, "", snapName)
+}
+
+// PrewarmSnapshotForTenant validates a named snapshot inside tenantID's snapshot namespace
+// (or root snapshots/ when tenantID is empty) into kido-d's cache.
+func (c *DaemonClient) PrewarmSnapshotForTenant(ctx context.Context, tenantID, snapName string) (*SlotDaemonStatus, error) {
 	resp, err := c.roundTrip(ctx, SlotClaimRPC{
-		Op:     "prewarm",
-		Source: snapName,
+		Op:       "prewarm",
+		TenantID: tenantID,
+		Source:   snapName,
 	}, 15*time.Second, true)
 	if err != nil {
 		return nil, err
@@ -249,11 +259,14 @@ func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions
 		envNetEgress = strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS"))
 	}
 	isolation := opts.Isolation
-	if strings.TrimSpace(isolation) == "" && envStrictIsolation() {
-		isolation = IsolationStrict
+	if strings.TrimSpace(isolation) == "" {
+		if eIso := envIsolation(); eIso != "" {
+			isolation = eIso
+		}
 	}
 	resp, err := c.roundTrip(ctx, SlotClaimRPC{
-		Op: "fork",
+		Op:       "fork",
+		TenantID: opts.TenantID,
 		Fork: &ForkRPCRequest{
 			Source:         source,
 			Name:           opts.Name,
@@ -271,6 +284,7 @@ func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions
 			DiskQuota:      opts.DiskQuota,
 			Hugepages:      opts.Hugepages,
 			Isolation:      isolation,
+			TenantID:       opts.TenantID,
 			Headless:       opts.Headless,
 			Display:        opts.Display,
 			DisplayCapture: opts.DisplayCapture,
@@ -292,11 +306,14 @@ func (c *DaemonClient) Rollback(ctx context.Context, containerRef, snapshotName 
 		envNetEgress = strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS"))
 	}
 	isolation := opts.Isolation
-	if strings.TrimSpace(isolation) == "" && envStrictIsolation() {
-		isolation = IsolationStrict
+	if strings.TrimSpace(isolation) == "" {
+		if eIso := envIsolation(); eIso != "" {
+			isolation = eIso
+		}
 	}
 	resp, err := c.roundTrip(ctx, SlotClaimRPC{
-		Op: "rollback",
+		Op:       "rollback",
+		TenantID: opts.TenantID,
 		Rollback: &RollbackRPCRequest{
 			Container:      containerRef,
 			Snapshot:       snapshotName,
@@ -311,6 +328,7 @@ func (c *DaemonClient) Rollback(ctx context.Context, containerRef, snapshotName 
 			DiskQuota:      opts.DiskQuota,
 			Hugepages:      opts.Hugepages,
 			Isolation:      isolation,
+			TenantID:       opts.TenantID,
 			Headless:       opts.Headless,
 			Display:        opts.Display,
 			DisplayCapture: opts.DisplayCapture,

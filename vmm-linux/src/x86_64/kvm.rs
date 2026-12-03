@@ -20,7 +20,7 @@ use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
 use crate::affinity::{pin_current_thread, resolve_and_pin_process};
 use crate::boot::zeroize_bytes;
-use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
+use crate::hardening::{apply_early_slot_strict_hardening, apply_isolation_hardening};
 use crate::irq::{SpiBackend, SpiMux};
 use crate::memory::{
     file_identity_of_file, FileIdentity, GuestMemory, MemoryMappingOptions, ReservedMemory,
@@ -35,7 +35,6 @@ use crate::snapshot::{
     HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME, STATE_FILE_NAME,
 };
 use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
-use crate::virtio::cow::IsolationProfile;
 use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
 use crate::virtio::net::{NetChannel, VirtioNet};
 use crate::virtio::pci::VirtioPciDevice;
@@ -1970,7 +1969,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
-    if cfg.isolation == IsolationProfile::Strict {
+    if cfg.isolation.is_hardened() {
         apply_early_slot_strict_hardening()
             .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
     }
@@ -2007,8 +2006,8 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
         }
-        if eff_isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
+        if eff_isolation.is_hardened() {
+            apply_isolation_hardening(eff_isolation, cfg.core_sched_share_pid)?;
         }
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
@@ -2112,8 +2111,8 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
     }
     write_state(cfg.state_file.as_deref(), "starting");
     let setup = (|| -> Result<X86VmSetup, String> {
-        if cfg.isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
+        if cfg.isolation.is_hardened() {
+            apply_isolation_hardening(cfg.isolation, cfg.core_sched_share_pid)?;
         }
         let sig_fd = setup_control_signalfd()?;
         let (mem, vm, parsed_snap, parent_ram) = if let Some(ref snap_dir_path) = cfg.restore {

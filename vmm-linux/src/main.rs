@@ -76,7 +76,7 @@ pub(crate) fn probe_max_vcpus() -> usize {
     hw.clamp(1, MAX_SNAP_VCPUS)
 }
 
-/// Returns `Strict` if either the pre-warmed slot or the incoming claim requires strict isolation.
+/// Returns the stricter of the pre-warmed slot and incoming claim isolation profiles.
 #[cfg_attr(not(any(
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
@@ -85,11 +85,7 @@ pub(crate) fn effective_isolation(
     slot_iso: IsolationProfile,
     claim_iso: IsolationProfile,
 ) -> IsolationProfile {
-    if slot_iso == IsolationProfile::Strict || claim_iso == IsolationProfile::Strict {
-        IsolationProfile::Strict
-    } else {
-        IsolationProfile::Standard
-    }
+    slot_iso.max(claim_iso)
 }
 
 /// Parses `SNAPSHOT <dir>` or `SNAPSHOT <dir>\t<parent_ram>` control payloads.
@@ -155,6 +151,7 @@ pub(crate) struct CliConfig {
     pub(crate) net_egress: Option<String>,
     pub(crate) hugepages: bool,
     pub(crate) isolation: IsolationProfile,
+    pub(crate) core_sched_share_pid: Option<u32>,
     pub(crate) gpu: bool,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_memory_mib: usize,
@@ -212,7 +209,7 @@ fn usage() -> ! {
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
          [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--net-egress SPEC] [--hugepages] [--isolation standard|strict] \
+         [--restrict] [--net-egress SPEC] [--hugepages] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
@@ -277,6 +274,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut net_egress: Option<String> = None;
     let mut hugepages = false;
     let mut isolation = IsolationProfile::Standard;
+    let mut core_sched_share_pid: Option<u32> = None;
     let mut gpu = false;
     let mut gpu_memory_mib: usize = 0;
     let mut gpu_bar_size: Option<u64> = None;
@@ -370,12 +368,25 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--isolation" => {
                 let parsed = IsolationProfile::parse(&val)?;
-                if isolation == IsolationProfile::Strict && parsed != IsolationProfile::Strict {
-                    return Err(
-                        "--isolation cannot downgrade isolation from strict to standard".to_string(),
-                    );
+                if parsed < isolation {
+                    return Err(format!(
+                        "--isolation cannot downgrade isolation from {} to {}",
+                        isolation.as_str(),
+                        parsed.as_str()
+                    ));
                 }
                 isolation = parsed;
+            }
+            "--core-sched-share-pid" => {
+                let pid = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --core-sched-share-pid '{val}'"))?;
+                if pid > i32::MAX as u32 {
+                    return Err(format!(
+                        "--core-sched-share-pid '{val}' exceeds pid_t range"
+                    ));
+                }
+                core_sched_share_pid = (pid > 0).then_some(pid);
             }
             "--extra-disk" => extra_disks.push(DiskSpec {
                 path: PathBuf::from(val),
@@ -607,7 +618,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         || disk_profile.is_some()
         || !disk_opts.is_empty()
     {
-        let base_iso = (isolation == IsolationProfile::Strict).then_some(IsolationProfile::Strict);
+        let base_iso = isolation.is_hardened().then_some(isolation);
         let (mut patch, eff_iso) = crate::virtio::cow3::resolve_cow3_cli_patch(
             disk_profile,
             disk_conf_path.as_deref(),
@@ -668,18 +679,29 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         );
     }
 
+    crate::hardening::validate_isolation_hardening_args(isolation, core_sched_share_pid)?;
+    if slot_wait_fd.is_some() && core_sched_share_pid.is_some() {
+        return Err(
+            "--core-sched-share-pid cannot be combined with --slot-wait; pass core_sched_share_pid in slot claim"
+                .to_string(),
+        );
+    }
+
     let parsed_egress = crate::net::EgressPolicy::from_cli_and_env(
         net_egress.as_deref(),
         None,
         false,
         restrict,
-        isolation == IsolationProfile::Strict,
+        isolation.is_hardened(),
     )?;
     if slot_wait_fd.is_some()
-        && isolation == IsolationProfile::Strict
+        && isolation.is_hardened()
         && parsed_egress.mode == crate::net::EgressMode::Standard
     {
-        return Err("--slot-wait --isolation strict cannot use standard egress policy".to_string());
+        return Err(format!(
+            "--slot-wait --isolation {} cannot use standard egress policy",
+            isolation.as_str()
+        ));
     }
 
     Ok(CliConfig {
@@ -726,6 +748,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         net_egress,
         hugepages,
         isolation,
+        core_sched_share_pid,
         gpu,
         gpu_memory_mib,
         gpu_memory_explicit,
@@ -856,8 +879,11 @@ pub(crate) fn open_root_disk(cfg: &CliConfig, disk_idx: usize) -> Result<Option<
         if cfg.disk_quota_explicit {
             c3_patch.disk_quota = Some(cfg.disk_quota);
         }
-        if cfg.isolation == IsolationProfile::Strict {
-            c3_patch.isolation = Some(IsolationProfile::Strict);
+        if cfg.isolation.is_hardened() {
+            c3_patch.isolation = Some(match c3_patch.isolation {
+                Some(prev) => prev.max(cfg.isolation),
+                None => cfg.isolation,
+            });
         }
         let patch_opt = (!c3_patch.is_empty()).then_some(&c3_patch);
         let blk = VirtioBlk::open_cow3_shared(
@@ -945,14 +971,16 @@ pub(crate) fn resolve_egress_policy_with_env(
         env_spec,
         env_strict,
         cfg.restrict,
-        cfg.isolation == IsolationProfile::Strict,
+        cfg.isolation.is_hardened(),
     )
 }
 
 pub(crate) fn resolve_egress_policy(cfg: &CliConfig) -> Result<crate::net::EgressPolicy, String> {
     let env_spec = std::env::var("KIDO_NET_EGRESS").ok();
-    let env_strict = std::env::var("KIDO_ISOLATION")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    let env_strict = std::env::var("KIDO_ISOLATION").is_ok_and(|v| {
+        let trimmed = v.trim();
+        trimmed.eq_ignore_ascii_case("strict") || trimmed.eq_ignore_ascii_case("tenant")
+    });
     resolve_egress_policy_with_env(cfg, env_spec.as_deref(), env_strict)
 }
 
@@ -961,13 +989,13 @@ pub(crate) fn build_hotplug_policy(cfg: &CliConfig) -> HotplugPolicy {
     HotplugPolicy {
         max_slots: cfg.gpu_max_slots,
         gpu_drain_timeout: cfg.gpu_drain_timeout,
-        strict_isolation: cfg.isolation == IsolationProfile::Strict,
+        strict_isolation: cfg.isolation.is_hardened(),
         ..Default::default()
     }
 }
 
 /// Applies a validated `SlotClaim` onto `CliConfig`, resolving any `KIDOCOW3` preset/conf/opts
-/// while monotonically enforcing `--isolation=strict`.
+/// while monotonically enforcing isolation profiles (`standard < tenant < strict`).
 #[cfg_attr(not(any(
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64"),
@@ -977,8 +1005,10 @@ pub(crate) fn apply_slot_claim(
     claim: crate::slot::SlotClaim,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, IsolationProfile), String> {
     let env_spec = std::env::var("KIDO_NET_EGRESS").ok();
-    let env_strict = std::env::var("KIDO_ISOLATION")
-        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+    let env_strict = std::env::var("KIDO_ISOLATION").is_ok_and(|v| {
+        let trimmed = v.trim();
+        trimmed.eq_ignore_ascii_case("strict") || trimmed.eq_ignore_ascii_case("tenant")
+    });
     apply_slot_claim_with_env(cfg, claim, env_spec.as_deref(), env_strict)
 }
 
@@ -992,6 +1022,13 @@ pub(crate) fn apply_slot_claim_with_env(
     env_spec: Option<&str>,
     env_strict: bool,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>, IsolationProfile), String> {
+    if claim.isolation_explicit && claim.isolation < cfg.isolation {
+        return Err(format!(
+            "slot claim cannot downgrade isolation from {} to {}",
+            cfg.isolation.as_str(),
+            claim.isolation.as_str()
+        ));
+    }
     let mut eff_isolation = effective_isolation(cfg.isolation, claim.isolation);
     let resolved_conf = claim.disk_conf.as_ref().map(|p| {
         if !p.is_absolute() {
@@ -1005,8 +1042,7 @@ pub(crate) fn apply_slot_claim_with_env(
         || claim.disk_preset.is_some()
         || !claim.disk_opts.is_empty()
     {
-        let base_iso = (eff_isolation == IsolationProfile::Strict)
-            .then_some(IsolationProfile::Strict);
+        let base_iso = eff_isolation.is_hardened().then_some(eff_isolation);
         let (mut patch, iso) = crate::virtio::cow3::resolve_cow3_cli_patch(
             claim.disk_preset,
             resolved_conf.as_deref(),
@@ -1028,6 +1064,11 @@ pub(crate) fn apply_slot_claim_with_env(
     } else {
         None
     };
+
+    crate::hardening::validate_isolation_hardening_args(
+        eff_isolation,
+        claim.core_sched_share_pid,
+    )?;
 
     let cow3_ephemeral = disk_cow3_patch
         .as_ref()
@@ -1051,23 +1092,24 @@ pub(crate) fn apply_slot_claim_with_env(
 
     let next_net_egress = if let Some(spec) = claim.net_egress {
         let parsed = crate::net::EgressPolicy::from_spec(&spec)?;
-        if cfg.isolation == IsolationProfile::Strict
+        if cfg.isolation.is_hardened()
             && parsed.mode == crate::net::EgressMode::Standard
         {
-            return Err(
-                "slot claim cannot downgrade strict egress policy to standard".to_string(),
-            );
+            return Err(format!(
+                "slot claim cannot downgrade {} egress policy to standard",
+                cfg.isolation.as_str()
+            ));
         }
         Some(spec)
-    } else if eff_isolation == IsolationProfile::Strict
-        && cfg.isolation != IsolationProfile::Strict
+    } else if eff_isolation.is_hardened()
+        && !cfg.isolation.is_hardened()
         && cfg
             .net_egress
             .as_deref()
             .and_then(|s| crate::net::EgressPolicy::from_spec(s).ok())
             .is_some_and(|p| p.mode == crate::net::EgressMode::Standard)
     {
-        // Upgrading a standard slot to strict clears any inherited standard egress policy.
+        // Upgrading a standard slot to tenant/strict clears any inherited standard egress policy.
         None
     } else {
         cfg.net_egress.clone()
@@ -1077,12 +1119,15 @@ pub(crate) fn apply_slot_claim_with_env(
         env_spec,
         env_strict,
         claim.restrict,
-        eff_isolation == IsolationProfile::Strict,
+        eff_isolation.is_hardened(),
     )?;
-    if cfg.isolation == IsolationProfile::Strict
+    if cfg.isolation.is_hardened()
         && resolved_egress.mode == crate::net::EgressMode::Standard
     {
-        return Err("strict slot cannot run with standard egress policy".to_string());
+        return Err(format!(
+            "{} slot cannot run with standard egress policy",
+            cfg.isolation.as_str()
+        ));
     }
 
     if let Some(ref patch) = disk_cow3_patch {
@@ -1148,6 +1193,7 @@ pub(crate) fn apply_slot_claim_with_env(
     cfg.pin_cpus = claim.pin_cpus;
     cfg.hugepages = claim.hugepages;
     cfg.isolation = eff_isolation;
+    cfg.core_sched_share_pid = claim.core_sched_share_pid;
     Ok((claim.work_dir, claim.parent_ram, eff_isolation))
 }
 
@@ -1195,7 +1241,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_ram, GicVersion};
-    use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
+    use crate::hardening::{apply_early_slot_strict_hardening, apply_isolation_hardening};
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{file_identity_of_file, MemoryMappingOptions, ReservedMemory, RAM_BASE};
     use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
@@ -1207,7 +1253,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
-    if cfg.isolation == IsolationProfile::Strict {
+    if cfg.isolation.is_hardened() {
         apply_early_slot_strict_hardening()
             .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
     }
@@ -1262,8 +1308,8 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"kido-vmm".as_ptr(), 0, 0, 0);
         }
-        if eff_isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
+        if eff_isolation.is_hardened() {
+            apply_isolation_hardening(eff_isolation, cfg.core_sched_share_pid)?;
         }
 
         let parsed = ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file)?;
@@ -1372,7 +1418,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         build_fdt, decode_pa_bits, ecam_layout_for_ram, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
-    use crate::hardening::apply_strict_hardening;
+    use crate::hardening::apply_isolation_hardening;
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{file_identity_of_file, GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
@@ -1393,8 +1439,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     write_state(cfg.state_file.as_deref(), "starting");
     let setup = (|| -> Result<_, String> {
-        if cfg.isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
+        if cfg.isolation.is_hardened() {
+            apply_isolation_hardening(cfg.isolation, cfg.core_sched_share_pid)?;
         }
         let sig_fd = setup_control_signalfd()?;
 
@@ -1963,7 +2009,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_ram};
-    use crate::hardening::{apply_early_slot_strict_hardening, apply_strict_hardening};
+    use crate::hardening::{apply_early_slot_strict_hardening, apply_isolation_hardening};
     use crate::hvf::{
         setup_control_signal_pipe, wait_hvf_slot_ctrl_or_signal, HvfVm, SlotWaitEvent,
     };
@@ -1976,7 +2022,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
-    if cfg.isolation == IsolationProfile::Strict {
+    if cfg.isolation.is_hardened() {
         apply_early_slot_strict_hardening()
             .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
     }
@@ -2026,8 +2072,8 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
             chdir_done = true;
         }
-        if eff_isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
+        if eff_isolation.is_hardened() {
+            apply_isolation_hardening(eff_isolation, cfg.core_sched_share_pid)?;
         }
 
         let parsed = ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file)?;
@@ -2151,7 +2197,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         build_fdt, decode_pa_bits, ecam_layout_for_ram, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
-    use crate::hardening::apply_strict_hardening;
+    use crate::hardening::apply_isolation_hardening;
     use crate::hvf::{setup_control_signal_pipe, HvfVm};
     use crate::memory::{file_identity_of_file, GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
@@ -2180,8 +2226,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     write_state(state_file.as_deref(), "starting");
     let res = (|| -> Result<(), String> {
-        if cfg.isolation == IsolationProfile::Strict {
-            apply_strict_hardening()?;
+        if cfg.isolation.is_hardened() {
+            apply_isolation_hardening(cfg.isolation, cfg.core_sched_share_pid)?;
         }
         let sig_pipe = setup_control_signal_pipe()?;
 
@@ -2621,10 +2667,13 @@ fn main() {
     match resolve_egress_policy(&cfg) {
         Ok(pol)
             if cfg.slot_wait_fd.is_some()
-                && cfg.isolation == IsolationProfile::Strict
+                && cfg.isolation.is_hardened()
                 && pol.mode == crate::net::EgressMode::Standard =>
         {
-            eprintln!("kido-vmm: --slot-wait --isolation strict cannot use standard egress policy");
+            eprintln!(
+                "kido-vmm: --slot-wait --isolation {} cannot use standard egress policy",
+                cfg.isolation.as_str()
+            );
             std::process::exit(1);
         }
         Err(e) => {
@@ -3725,6 +3774,140 @@ mod tests {
         .unwrap();
         let strict_upgrade = crate::slot::parse_slot_claim("CLAIM\nisolation=strict\nEND\n", 1024).unwrap();
         apply_slot_claim_with_env(&mut std_slot, strict_upgrade, None, false).unwrap();
+        assert_eq!(std_slot.net_egress, None);
+        assert_eq!(
+            resolve_egress_policy_with_env(&std_slot, None, false)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::PublicOnly
+        );
+    }
+
+    #[test]
+    fn parse_args_and_slot_claim_tenant_isolation_and_core_sched_share() {
+        // --isolation=tenant defaults egress to PublicOnly and enables strict GPU hotplug policy.
+        let tenant_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "tenant",
+                "--core-sched-share-pid",
+                "4242",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(tenant_cfg.isolation, IsolationProfile::Tenant);
+        assert_eq!(tenant_cfg.core_sched_share_pid, Some(4242));
+        assert_eq!(
+            resolve_egress_policy_with_env(&tenant_cfg, None, false)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::PublicOnly
+        );
+        assert!(build_hotplug_policy(&tenant_cfg).strict_isolation);
+
+        // --core-sched-share-pid 0 explicitly creates a fresh cookie (None).
+        let tenant_zero = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "tenant",
+                "--core-sched-share-pid",
+                "0",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(tenant_zero.core_sched_share_pid, None);
+
+        // --core-sched-share-pid is forbidden in strict, standard, out-of-range, and --slot-wait modes.
+        for bad in [
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--isolation", "strict", "--core-sched-share-pid", "4242"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--isolation", "standard", "--core-sched-share-pid", "4242"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--isolation", "tenant", "--core-sched-share-pid", "3000000000"],
+            vec!["kido-vmm", "--slot-wait", "3", "--isolation", "tenant", "--core-sched-share-pid", "4242"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--isolation", "strict", "--isolation", "tenant"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--isolation", "tenant", "--isolation", "standard"],
+            vec!["kido-vmm", "--slot-wait", "3", "--isolation", "tenant", "--net-egress", "standard"],
+        ] {
+            assert!(
+                parse_args(bad.iter().copied().map(String::from)).is_err(),
+                "expected parse_args error for {bad:?}"
+            );
+        }
+
+        // Tenant slot-wait enforces monotonic isolation, fail-closed egress, and core_sched_share_pid rules.
+        let mut tenant_slot = parse_args(
+            ["kido-vmm", "--slot-wait", "3", "--isolation", "tenant"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        let std_downgrade =
+            crate::slot::parse_slot_claim("CLAIM\nisolation=standard\nEND\n", 1024).unwrap();
+        assert!(apply_slot_claim_with_env(&mut tenant_slot, std_downgrade, None, false).is_err());
+
+        let egress_downgrade = crate::slot::parse_slot_claim(
+            "CLAIM\nisolation=tenant\nnet_egress=standard\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert!(
+            apply_slot_claim_with_env(&mut tenant_slot, egress_downgrade, None, false).is_err()
+        );
+
+        let strict_with_share = crate::slot::parse_slot_claim(
+            "CLAIM\nisolation=strict\ncore_sched_share_pid=9999\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert!(
+            apply_slot_claim_with_env(&mut tenant_slot, strict_with_share, None, false).is_err()
+        );
+
+        let tenant_share = crate::slot::parse_slot_claim(
+            "CLAIM\nisolation=tenant\ncore_sched_share_pid=9999\nEND\n",
+            1024,
+        )
+        .unwrap();
+        apply_slot_claim_with_env(&mut tenant_slot, tenant_share, None, false).unwrap();
+        assert_eq!(tenant_slot.isolation, IsolationProfile::Tenant);
+        assert_eq!(tenant_slot.core_sched_share_pid, Some(9999));
+        assert_eq!(
+            resolve_egress_policy_with_env(&tenant_slot, None, false)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::PublicOnly
+        );
+
+        // Upgrading a standard slot with net_egress=standard to tenant clears standard egress.
+        let mut std_slot = parse_args(
+            [
+                "kido-vmm",
+                "--slot-wait",
+                "3",
+                "--net-egress",
+                "standard",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let to_tenant = crate::slot::parse_slot_claim(
+            "CLAIM\nisolation=tenant\ncore_sched_share_pid=5555\nEND\n",
+            1024,
+        )
+        .unwrap();
+        apply_slot_claim_with_env(&mut std_slot, to_tenant, None, false).unwrap();
+        assert_eq!(std_slot.isolation, IsolationProfile::Tenant);
+        assert_eq!(std_slot.core_sched_share_pid, Some(5555));
         assert_eq!(std_slot.net_egress, None);
         assert_eq!(
             resolve_egress_policy_with_env(&std_slot, None, false)

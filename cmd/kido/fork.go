@@ -47,7 +47,7 @@ func ctrFork(ctx context.Context, args []string) int {
 	diskRAMBudget := fs.String("disk-ram-budget", "", "soft RAM ceiling for ephemeral disk overlay (default 128M)")
 	diskQuota := fs.String("disk-quota", "", "hard write quota for ephemeral disk overlay (default 0 = unlimited)")
 	hugepages := fs.Bool("hugepages", false, "opt in to MADV_HUGEPAGE transparent hugepages for forked VM memory")
-	isolation := fs.String("isolation", "", "host isolation profile: standard or strict (default: inherit)")
+	isolation := fs.String("isolation", "", "host isolation profile: standard, tenant, or strict (default: inherit)")
 	headless := fs.Bool("headless", false, "rebind forked GPU display surfaces to headless Black-Hole offscreen mode")
 	horizon := fs.Bool("horizon", false, "alias for --headless (Black-Hole offscreen GPU surface rebind)")
 	display := fs.Bool("display", false, "open a host display window when forking a display-enabled GPU container")

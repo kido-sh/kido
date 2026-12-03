@@ -32,6 +32,7 @@ func (r *Runtime) hvfPrepareDisk(info *Info, backing string) (*Info, error) {
 	cleanup := func() {
 		if idRE.MatchString(info.ID) {
 			os.RemoveAll(r.dir(info.ID))
+			r.containerIndex().Delete(info.ID)
 		}
 	}
 	handled, err := r.prepareCow3ContainerDisk(info, backing)
@@ -142,6 +143,7 @@ func (r *Runtime) hvfBoot(ctx context.Context, info *Info) error {
 	}
 	mac := kvmMAC(info.ID)
 	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, nil, margs, cow, cow3DiskArgs, nil)
+	args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		os.Remove(filepath.Join(dir, "boot-args"))
@@ -335,7 +337,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				diskQuotaSet = info.DiskQuota != ""
 			}
 			claimNetEgress := info.NetEgress
-			if claimNetEgress == "" && info.Network != NetworkNone && !r.enforceStrictIsolation {
+			if claimNetEgress == "" && info.Network != NetworkNone && !isHardenedIsolation(r.enforcedMinIsolation()) {
 				if envSpec := strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")); envSpec != "" {
 					if _, eerr := NormalizeNetEgress(envSpec); eerr != nil {
 						return eerr
@@ -344,11 +346,14 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				}
 			}
 			claimIso := info.Isolation
-			if claimIso != IsolationStrict && !r.enforceStrictIsolation && envStrictIsolation() {
-				claimIso = IsolationStrict
+			if !isHardenedIsolation(r.enforcedMinIsolation()) {
+				if eIso := envIsolation(); eIso != "" {
+					claimIso = maxIsolation(claimIso, eIso)
+				}
 			}
 			claimReq := SlotClaimRPC{
 				Op:               "claim",
+				TenantID:         r.tenantID,
 				SnapDir:          snapDir,
 				WorkDir:          dir,
 				CPUs:             info.CPUs,
@@ -405,7 +410,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				return fmt.Errorf("fork interrupted: %w", ctx.Err())
 			} else if errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
 				return derr
-			} else if errors.Is(derr, ErrStrictIsolationRequired) {
+			} else if errors.Is(derr, ErrStrictIsolationRequired) || errors.Is(derr, ErrTenantIsolationRequired) {
 				return derr
 			} else if isRetryableAgentBindErr(derr, agentPort) || isRetryablePreReadyErr(derr) {
 				if attempt+1 < vmmRestoreAttempts {
@@ -440,6 +445,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 			}
 
 			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, cow3DiskArgs, nil, 3)
+			args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 			cmd := exec.Command(vmm, args...)
 			cmd.Dir = dir
 			cmd.Stdout = vlog

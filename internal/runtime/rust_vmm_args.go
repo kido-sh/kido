@@ -54,6 +54,13 @@ func hvfVMMCandidates(exe string) []string {
 	return out
 }
 
+func appendCoreSchedShareArg(args []string, isolation string, sharePID int) []string {
+	if isolation == IsolationTenant && sharePID > 0 {
+		args = append(args, "--core-sched-share-pid", strconv.Itoa(sharePID))
+	}
+	return args
+}
+
 func kvmMAC(id string) string {
 	b, err := hex.DecodeString(id)
 	if err != nil || len(b) < 3 {

@@ -81,19 +81,21 @@ impl DiskMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IsolationProfile {
-    Standard,
-    Strict,
+    Standard = 0,
+    Tenant = 1,
+    Strict = 2,
 }
 
 impl IsolationProfile {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "standard" => Ok(Self::Standard),
+            "tenant" => Ok(Self::Tenant),
             "strict" => Ok(Self::Strict),
             _ => Err(format!(
-                "invalid --isolation '{s}' (expected standard|strict)"
+                "invalid --isolation '{s}' (expected standard|tenant|strict)"
             )),
         }
     }
@@ -101,8 +103,26 @@ impl IsolationProfile {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
+            Self::Tenant => "tenant",
             Self::Strict => "strict",
         }
+    }
+
+    /// True when cross-tenant hardware, crypto, process, and egress hardening is active
+    /// (`tenant` and `strict`).
+    pub fn is_hardened(self) -> bool {
+        self != Self::Standard
+    }
+
+    /// True when guest RAM must use anonymous private copies instead of file-backed CoW
+    /// (`strict` only).
+    pub fn forces_anonymous_ram(self) -> bool {
+        self == Self::Strict
+    }
+
+    /// True when disk I/O must bypass the host page cache (`O_DIRECT`/`F_NOCACHE`).
+    pub fn uses_direct_io(self) -> bool {
+        self == Self::Strict
     }
 }
 
@@ -1341,7 +1361,7 @@ impl BaseDiskReader {
         isolation: IsolationProfile,
         eager_hash: bool,
     ) -> Result<Self, String> {
-        let direct = isolation == IsolationProfile::Strict;
+        let direct = isolation.uses_direct_io();
         let (file, len) = open_regular_nofollow(path, false, direct, "disk base")?;
         if len < SECTOR_SIZE {
             return Err(format!("disk base '{}' too small ({len} bytes)", path.display()));
@@ -1431,8 +1451,8 @@ impl BaseDiskReader {
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
         }
-        let use_cache = self.isolation != IsolationProfile::Strict;
-        let digest = if self.isolation == IsolationProfile::Strict {
+        let use_cache = !self.isolation.is_hardened();
+        let digest = if self.isolation.uses_direct_io() {
             // Hash the already-opened FD directly with 4 KiB-aligned reads (zero path-reopen TOCTOU
             // and full O_DIRECT compatibility on Linux + F_NOCACHE on macOS).
             advise_nocache_strict(&self.file);
@@ -1458,7 +1478,7 @@ impl BaseDiskReader {
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
         }
-        let use_cache = self.isolation != IsolationProfile::Strict;
+        let use_cache = !self.isolation.is_hardened();
         let digest = sha256_file_sparse_root_cached(&self.file, self.len, use_cache)?;
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
@@ -1476,7 +1496,7 @@ impl BaseDiskReader {
             return Ok(());
         }
         let valid_len = ((self.len - blk_off).min(COW_BLOCK_SIZE) as usize).min(dst.len());
-        if self.isolation == IsolationProfile::Strict {
+        if self.isolation.uses_direct_io() {
             if let Some(cached) = self.cache.get(&block) {
                 dst[..valid_len].copy_from_slice(&cached[..valid_len]);
                 dst[valid_len..].fill(0);
@@ -1535,7 +1555,7 @@ impl BaseDiskReader {
             dst.fill(0);
             return Ok(());
         }
-        if self.isolation == IsolationProfile::Standard {
+        if !self.isolation.uses_direct_io() {
             let valid = ((self.len - offset) as usize).min(dst.len());
             read_exact_at_retry(&self.file, offset, &mut dst[..valid])?;
             dst[valid..].fill(0);
@@ -1640,7 +1660,7 @@ pub struct SpillStore {
 
 impl SpillStore {
     pub fn create(spill_dir: &Path, isolation: IsolationProfile) -> Result<Self, CowError> {
-        let cipher = if isolation == IsolationProfile::Strict {
+        let cipher = if isolation.is_hardened() {
             Some(Aes256Xts::generate_ephemeral().map_err(|_| CowError::Io(libc::EIO))?)
         } else {
             None

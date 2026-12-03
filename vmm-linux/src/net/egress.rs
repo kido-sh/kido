@@ -477,8 +477,10 @@ impl EgressPolicy {
         strict_isolation: bool,
     ) -> Result<Self, String> {
         let env_spec = std::env::var("KIDO_NET_EGRESS").ok();
-        let env_strict = std::env::var("KIDO_ISOLATION")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"));
+        let env_strict = std::env::var("KIDO_ISOLATION").is_ok_and(|v| {
+            let trimmed = v.trim();
+            trimmed.eq_ignore_ascii_case("strict") || trimmed.eq_ignore_ascii_case("tenant")
+        });
         Self::from_cli_and_env(
             cli_spec,
             env_spec.as_deref(),

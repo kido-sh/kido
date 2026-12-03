@@ -142,7 +142,7 @@ impl Cow3VolumeHeader {
         if cfg.dedup_offline && cfg.isolation == IsolationProfile::Standard {
             flags |= HDR_FLAG_DEDUP;
         }
-        if cfg.isolation == IsolationProfile::Strict {
+        if cfg.isolation.is_hardened() {
             flags |= HDR_FLAG_ENC;
         }
         Ok(Self {
@@ -196,6 +196,7 @@ impl Cow3VolumeHeader {
         raw[15] = match self.isolation {
             IsolationProfile::Standard => 0,
             IsolationProfile::Strict => 1,
+            IsolationProfile::Tenant => 2,
         };
         raw[16..20].copy_from_slice(&self.block_bytes.to_le_bytes());
         raw[20..24].copy_from_slice(&self.flags.to_le_bytes());
@@ -242,6 +243,7 @@ impl Cow3VolumeHeader {
         let isolation = match raw[15] {
             0 => IsolationProfile::Standard,
             1 => IsolationProfile::Strict,
+            2 => IsolationProfile::Tenant,
             other => return Err(format!("invalid KIDOCOW3 isolation code {other}")),
         };
         let block_bytes = u32::from_le_bytes(raw[16..20].try_into().unwrap());
@@ -249,15 +251,21 @@ impl Cow3VolumeHeader {
         if (flags & !HDR_FLAGS_MASK) != 0 {
             return Err(format!("unsupported KIDOCOW3 header flags {flags:#x}"));
         }
-        if isolation == IsolationProfile::Strict {
+        if isolation.is_hardened() {
             if (flags & HDR_FLAG_ENC) == 0 {
-                return Err("strict KIDOCOW3 header missing encryption flag".to_string());
+                return Err(format!(
+                    "{} KIDOCOW3 header missing encryption flag",
+                    isolation.as_str()
+                ));
             }
             if (flags & HDR_FLAG_DEDUP) != 0 {
-                return Err("strict KIDOCOW3 header cannot enable dedup".to_string());
+                return Err(format!(
+                    "{} KIDOCOW3 header cannot enable dedup",
+                    isolation.as_str()
+                ));
             }
         } else if (flags & HDR_FLAG_ENC) != 0 {
-            return Err("standard KIDOCOW3 header cannot set strict encryption flag".to_string());
+            return Err("standard KIDOCOW3 header cannot set encryption flag".to_string());
         }
         let fd_lru_cap = u32::from_le_bytes(raw[24..28].try_into().unwrap());
         let read_coalesce_bytes = u32::from_le_bytes(raw[28..32].try_into().unwrap());
@@ -281,10 +289,13 @@ impl Cow3VolumeHeader {
         }
         let mut key_check = [0u8; 32];
         key_check.copy_from_slice(&raw[96..128]);
-        if isolation == IsolationProfile::Strict && key_check == [0u8; 32] {
-            return Err("strict KIDOCOW3 volume header missing key_check".to_string());
+        if isolation.is_hardened() && key_check == [0u8; 32] {
+            return Err(format!(
+                "{} KIDOCOW3 volume header missing key_check",
+                isolation.as_str()
+            ));
         }
-        if isolation == IsolationProfile::Standard && key_check != [0u8; 32] {
+        if !isolation.is_hardened() && key_check != [0u8; 32] {
             return Err("standard KIDOCOW3 volume header has non-zero key_check".to_string());
         }
         let radix_cache_entries = u32::from_le_bytes(raw[128..132].try_into().unwrap());

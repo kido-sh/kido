@@ -191,6 +191,7 @@ type ForkRPCRequest struct {
 	DiskQuota      string               `json:"diskQuota,omitempty"`
 	Hugepages      bool                 `json:"hugepages,omitempty"`
 	Isolation      string               `json:"isolation,omitempty"`
+	TenantID       string               `json:"tenantId,omitempty"`
 	Headless       bool                 `json:"headless,omitempty"`
 	Display        bool                 `json:"display,omitempty"`
 	DisplayCapture string               `json:"displayCapture,omitempty"`
@@ -228,6 +229,7 @@ type RollbackRPCRequest struct {
 	DiskQuota      string   `json:"diskQuota,omitempty"`
 	Hugepages      bool     `json:"hugepages,omitempty"`
 	Isolation      string   `json:"isolation,omitempty"`
+	TenantID       string   `json:"tenantId,omitempty"`
 	Headless       bool     `json:"headless,omitempty"`
 	Display        bool     `json:"display,omitempty"`
 	DisplayCapture string   `json:"displayCapture,omitempty"`
@@ -248,40 +250,42 @@ type RollbackRPCResult struct {
 
 // SlotClaimRPC is the local JSON RPC request sent by kido CLI or DaemonClient to kido-d.
 type SlotClaimRPC struct {
-	Op               string              `json:"op"`
-	Source           string              `json:"source,omitempty"`
-	SnapDir          string              `json:"snapDir,omitempty"`
-	WorkDir          string              `json:"workDir,omitempty"`
-	CPUs             int                 `json:"cpus,omitempty"`
-	DiskMode         string              `json:"diskMode,omitempty"`
-	DiskPath         string              `json:"diskPath,omitempty"`
-	DiskBase         string              `json:"diskBase,omitempty"`
-	DiskLayers       []string            `json:"diskLayers,omitempty"`
-	CowStore         string              `json:"cowStore,omitempty"`
-	DiskPreset       string              `json:"diskPreset,omitempty"`
-	DiskConf         string              `json:"diskConf,omitempty"`
-	DiskOpts         []string            `json:"diskOpts,omitempty"`
-	DiskCow3Arena    string              `json:"diskCow3Arena,omitempty"`
-	DiskCow3Snap     uint64              `json:"diskCow3Snap,omitempty"`
-	DiskCow3TipFile  string              `json:"diskCow3TipFile,omitempty"`
-	DiskKeyFile      string              `json:"diskKeyFile,omitempty"`
-	DiskRAMBudget    int64               `json:"diskRamBudget,omitempty"`
-	DiskRAMBudgetSet bool                `json:"diskRamBudgetSet,omitempty"`
-	DiskQuota        int64               `json:"diskQuota,omitempty"`
-	DiskQuotaSet     bool                `json:"diskQuotaSet,omitempty"`
-	MAC              string              `json:"mac,omitempty"`
-	Forwards         []string            `json:"forwards,omitempty"`
-	Restrict         bool                `json:"restrict,omitempty"`
-	NetEgress        string              `json:"netEgress,omitempty"`
-	ConsoleLog       string              `json:"consoleLog,omitempty"`
-	StateFile        string              `json:"stateFile,omitempty"`
-	ControlSock      string              `json:"controlSock,omitempty"`
-	PinCPUs          string              `json:"pinCPUs,omitempty"`
-	Hugepages        bool                `json:"hugepages,omitempty"`
-	Isolation        string              `json:"isolation,omitempty"`
-	ExtraDisks       []SnapshotDisk      `json:"extraDisks,omitempty"`
-	Fork             *ForkRPCRequest     `json:"fork,omitempty"`
-	Rollback         *RollbackRPCRequest `json:"rollback,omitempty"`
+	Op                string              `json:"op"`
+	TenantID          string              `json:"tenantId,omitempty"`
+	Source            string              `json:"source,omitempty"`
+	SnapDir           string              `json:"snapDir,omitempty"`
+	WorkDir           string              `json:"workDir,omitempty"`
+	CPUs              int                 `json:"cpus,omitempty"`
+	DiskMode          string              `json:"diskMode,omitempty"`
+	DiskPath          string              `json:"diskPath,omitempty"`
+	DiskBase          string              `json:"diskBase,omitempty"`
+	DiskLayers        []string            `json:"diskLayers,omitempty"`
+	CowStore          string              `json:"cowStore,omitempty"`
+	DiskPreset        string              `json:"diskPreset,omitempty"`
+	DiskConf          string              `json:"diskConf,omitempty"`
+	DiskOpts          []string            `json:"diskOpts,omitempty"`
+	DiskCow3Arena     string              `json:"diskCow3Arena,omitempty"`
+	DiskCow3Snap      uint64              `json:"diskCow3Snap,omitempty"`
+	DiskCow3TipFile   string              `json:"diskCow3TipFile,omitempty"`
+	DiskKeyFile       string              `json:"diskKeyFile,omitempty"`
+	DiskRAMBudget     int64               `json:"diskRamBudget,omitempty"`
+	DiskRAMBudgetSet  bool                `json:"diskRamBudgetSet,omitempty"`
+	DiskQuota         int64               `json:"diskQuota,omitempty"`
+	DiskQuotaSet      bool                `json:"diskQuotaSet,omitempty"`
+	MAC               string              `json:"mac,omitempty"`
+	Forwards          []string            `json:"forwards,omitempty"`
+	Restrict          bool                `json:"restrict,omitempty"`
+	NetEgress         string              `json:"netEgress,omitempty"`
+	ConsoleLog        string              `json:"consoleLog,omitempty"`
+	StateFile         string              `json:"stateFile,omitempty"`
+	ControlSock       string              `json:"controlSock,omitempty"`
+	PinCPUs           string              `json:"pinCPUs,omitempty"`
+	Hugepages         bool                `json:"hugepages,omitempty"`
+	Isolation         string              `json:"isolation,omitempty"`
+	CoreSchedSharePID int                 `json:"coreSchedSharePid,omitempty"`
+	ExtraDisks        []SnapshotDisk      `json:"extraDisks,omitempty"`
+	Fork              *ForkRPCRequest     `json:"fork,omitempty"`
+	Rollback          *RollbackRPCRequest `json:"rollback,omitempty"`
 }
 
 // SlotClaimResponse is the reply from kido-d to kido CLI or DaemonClient.
@@ -1103,6 +1107,20 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) 
 	if err := writeKV("isolation", iso); err != nil {
 		return "", err
 	}
+	if req.CoreSchedSharePID < 0 {
+		return "", fmt.Errorf("invalid core_sched_share_pid %d", req.CoreSchedSharePID)
+	}
+	if req.CoreSchedSharePID > 0 {
+		if iso == IsolationStrict {
+			return "", errors.New("slot claim core_sched_share_pid is forbidden under --isolation=strict")
+		}
+		if iso != IsolationTenant {
+			return "", errors.New("slot claim core_sched_share_pid requires --isolation=tenant")
+		}
+		b.WriteString("core_sched_share_pid=")
+		b.WriteString(strconv.Itoa(req.CoreSchedSharePID))
+		b.WriteByte('\n')
+	}
 	if hasHotset {
 		b.WriteString("has_hotset=1\n")
 	} else {
@@ -1157,25 +1175,33 @@ func slotWaitVMMArgs(cpus int, cfg SlotPoolConfig) []string {
 	return args
 }
 
+type tenantCoreSchedAnchor struct {
+	pid      int
+	pidStart int64
+}
+
 // SlotPoolDaemon manages one-shot pre-warmed empty KVM slots and an immutable snapshot descriptor cache.
 type SlotPoolDaemon struct {
-	cfg       SlotPoolConfig
-	spawner   SlotSpawner
-	cache     *SnapshotPoolCache
-	startedAt time.Time
+	cfg         SlotPoolConfig
+	spawner     SlotSpawner
+	cache       *SnapshotPoolCache
+	startedAt   time.Time
+	isProcAlive func(pid int, start int64) bool
 
 	mu                 sync.Mutex
 	pools              map[int][]*WarmSlot
 	inFill             map[int]int
 	conns              map[*net.UnixConn]struct{}
+	tenantAnchors      map[string]tenantCoreSchedAnchor
 	closing            bool
 	ln                 *net.UnixListener
 	inheritedSocket    bool
 	notifySocket       string
 	observedAutoMaxRAM int
 
-	rtMu sync.Mutex
-	rt   *Runtime
+	rtMu      sync.Mutex
+	rt        *Runtime
+	tenantRts map[string]*Runtime
 
 	lastActivity atomic.Int64
 	claimsServed atomic.Uint64
@@ -1225,14 +1251,17 @@ func NewSlotPoolDaemon(cfg SlotPoolConfig) (*SlotPoolDaemon, error) {
 		spawner = spawnEmptyKVMSlot
 	}
 	d := &SlotPoolDaemon{
-		cfg:       cfg,
-		spawner:   spawner,
-		cache:     NewSnapshotPoolCache(cfg.MaxCachedSnapshots),
-		startedAt: time.Now().UTC(),
-		pools:     make(map[int][]*WarmSlot),
-		inFill:    make(map[int]int),
-		conns:     make(map[*net.UnixConn]struct{}),
-		stopCh:    make(chan struct{}),
+		cfg:           cfg,
+		spawner:       spawner,
+		cache:         NewSnapshotPoolCache(cfg.MaxCachedSnapshots),
+		startedAt:     time.Now().UTC(),
+		isProcAlive:   processAlive,
+		pools:         make(map[int][]*WarmSlot),
+		inFill:        make(map[int]int),
+		conns:         make(map[*net.UnixConn]struct{}),
+		tenantAnchors: make(map[string]tenantCoreSchedAnchor),
+		tenantRts:     make(map[string]*Runtime),
+		stopCh:        make(chan struct{}),
 	}
 	d.touchActivity()
 	return d, nil
@@ -1589,21 +1618,23 @@ func (d *SlotPoolDaemon) handleConn(ctx context.Context, conn *net.UnixConn) {
 	}
 }
 
-func (d *SlotPoolDaemon) daemonRuntime() (*Runtime, error) {
-	d.rtMu.Lock()
-	defer d.rtMu.Unlock()
+func (d *SlotPoolDaemon) daemonHome() string {
+	if d.cfg.Home != "" {
+		return d.cfg.Home
+	}
+	return DefaultHome()
+}
+
+func (d *SlotPoolDaemon) daemonRuntimeLocked() (*Runtime, error) {
 	if d.rt != nil {
 		return d.rt, nil
 	}
-	home := d.cfg.Home
-	if home == "" {
-		home = DefaultHome()
-	}
-	rt, err := New(home)
+	rt, err := New(d.daemonHome())
 	if err != nil {
 		return nil, err
 	}
 	rt.vmmPath = d.cfg.VMMPath
+	rt.minIsolation = d.cfg.Isolation
 	rt.enforceStrictIsolation = (d.cfg.Isolation == IsolationStrict)
 	rt.slotClaimer = func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
 		resp := d.handleClaim(ctx, req)
@@ -1611,6 +1642,9 @@ func (d *SlotPoolDaemon) daemonRuntime() (*Runtime, error) {
 			if resp.Error != "" {
 				if strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
 					return &resp, fmt.Errorf("%w", ErrStrictIsolationRequired)
+				}
+				if strings.Contains(resp.Error, tenantDaemonDowngradeMsg) {
+					return &resp, fmt.Errorf("%w", ErrTenantIsolationRequired)
 				}
 				return &resp, errors.New(resp.Error)
 			}
@@ -1622,17 +1656,234 @@ func (d *SlotPoolDaemon) daemonRuntime() (*Runtime, error) {
 	return rt, nil
 }
 
+func (d *SlotPoolDaemon) daemonRuntime() (*Runtime, error) {
+	d.rtMu.Lock()
+	defer d.rtMu.Unlock()
+	return d.daemonRuntimeLocked()
+}
+
+func (d *SlotPoolDaemon) daemonRuntimeForTenant(tenantID string) (*Runtime, error) {
+	if tenantID == "" {
+		return d.daemonRuntime()
+	}
+	if err := ValidateTenantID(tenantID); err != nil {
+		return nil, err
+	}
+	d.rtMu.Lock()
+	defer d.rtMu.Unlock()
+	if rt, ok := d.tenantRts[tenantID]; ok {
+		return rt, nil
+	}
+	base, err := d.daemonRuntimeLocked()
+	if err != nil {
+		return nil, err
+	}
+	scoped, err := base.ForTenant(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	d.tenantRts[tenantID] = scoped
+	return scoped, nil
+}
+
+func (d *SlotPoolDaemon) procAlive(pid int, start int64) bool {
+	if pid <= 0 {
+		return false
+	}
+	if d.isProcAlive != nil {
+		return d.isProcAlive(pid, start)
+	}
+	return processAlive(pid, start)
+}
+
+func (d *SlotPoolDaemon) liveTenantAnchorPID(tenantID string) int {
+	if tenantID == "" {
+		return 0
+	}
+	d.mu.Lock()
+	anchor, ok := d.tenantAnchors[tenantID]
+	d.mu.Unlock()
+	if !ok || anchor.pid <= 0 {
+		return 0
+	}
+	if d.procAlive(anchor.pid, anchor.pidStart) {
+		return anchor.pid
+	}
+	d.mu.Lock()
+	if cur, exists := d.tenantAnchors[tenantID]; exists && cur == anchor {
+		delete(d.tenantAnchors, tenantID)
+	}
+	d.mu.Unlock()
+	return 0
+}
+
+func (d *SlotPoolDaemon) recordTenantAnchorPID(tenantID string, pid int, pidStart int64) {
+	if tenantID == "" || pid <= 0 {
+		return
+	}
+	d.mu.Lock()
+	existing, ok := d.tenantAnchors[tenantID]
+	d.mu.Unlock()
+	if ok && existing.pid > 0 && d.procAlive(existing.pid, existing.pidStart) {
+		return
+	}
+	d.mu.Lock()
+	cur, stillExists := d.tenantAnchors[tenantID]
+	if !stillExists || cur == existing {
+		d.tenantAnchors[tenantID] = tenantCoreSchedAnchor{pid: pid, pidStart: pidStart}
+	}
+	d.mu.Unlock()
+}
+
+func resolveRPCTenantID(outer, inner string) (string, error) {
+	o := strings.TrimSpace(outer)
+	i := strings.TrimSpace(inner)
+	if o != "" && i != "" && o != i {
+		return "", fmt.Errorf("mismatched tenantId (%q vs %q)", o, i)
+	}
+	tid := o
+	if tid == "" {
+		tid = i
+	}
+	if tid != "" {
+		if err := ValidateTenantID(tid); err != nil {
+			return "", err
+		}
+	}
+	return tid, nil
+}
+
+func validateTenantClaimPaths(home, tenantID string, req SlotClaimRPC) error {
+	tState, err := tenantStateDir(home, tenantID)
+	if err != nil {
+		return err
+	}
+	snapsRoot := filepath.Join(tState, "snapshots")
+	ctrsRoot := filepath.Join(tState, "containers")
+	arenasRoot := filepath.Join(tState, "arenas")
+	keysRoot := filepath.Join(tState, keysDirName)
+	absHome, err := filepath.Abs(home)
+	if err != nil {
+		return err
+	}
+	imagesRoot := filepath.Join(absHome, "images")
+
+	if _, err := VerifyContainedDir(snapsRoot, req.SnapDir); err != nil {
+		return fmt.Errorf("tenant %q snapDir containment: %w", tenantID, err)
+	}
+	if _, err := VerifyContainedDir(ctrsRoot, req.WorkDir); err != nil {
+		return fmt.Errorf("tenant %q workDir containment: %w", tenantID, err)
+	}
+	if req.DiskCow3Arena != "" {
+		if _, err := VerifyContainedDir(arenasRoot, req.DiskCow3Arena); err != nil {
+			return fmt.Errorf("tenant %q diskCow3Arena containment: %w", tenantID, err)
+		}
+	}
+	if req.DiskKeyFile != "" {
+		if _, err := VerifyContainedFile(arenasRoot, req.DiskKeyFile); err != nil {
+			if _, kerr := VerifyContainedFile(keysRoot, req.DiskKeyFile); kerr != nil {
+				return fmt.Errorf("tenant %q diskKeyFile containment: %w", tenantID, err)
+			}
+		}
+	}
+	if req.DiskCow3TipFile != "" && filepath.IsAbs(req.DiskCow3TipFile) {
+		if _, err := VerifyContainedPathOrParent(ctrsRoot, req.DiskCow3TipFile); err != nil {
+			return fmt.Errorf("tenant %q diskCow3TipFile containment: %w", tenantID, err)
+		}
+	}
+	if req.DiskConf != "" {
+		if _, err := VerifyContainedFile(tState, req.DiskConf); err != nil {
+			return fmt.Errorf("tenant %q diskConf containment: %w", tenantID, err)
+		}
+	}
+	if req.DiskBase != "" && filepath.IsAbs(req.DiskBase) {
+		allowed := false
+		for _, root := range []string{arenasRoot, snapsRoot, ctrsRoot, imagesRoot} {
+			if _, err := VerifyContainedFile(root, req.DiskBase); err == nil {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("tenant %q diskBase %q escapes tenant storage and shared images", tenantID, req.DiskBase)
+		}
+	}
+	if req.DiskPath != "" && filepath.IsAbs(req.DiskPath) {
+		if _, err := VerifyContainedPathOrParent(ctrsRoot, req.DiskPath); err != nil {
+			return fmt.Errorf("tenant %q diskPath containment: %w", tenantID, err)
+		}
+	}
+	if req.CowStore != "" && filepath.IsAbs(req.CowStore) {
+		if _, err := VerifyContainedPathOrParent(ctrsRoot, req.CowStore); err != nil {
+			return fmt.Errorf("tenant %q cowStore containment: %w", tenantID, err)
+		}
+	}
+	if req.ConsoleLog != "" && filepath.IsAbs(req.ConsoleLog) {
+		if _, err := VerifyContainedPathOrParent(ctrsRoot, req.ConsoleLog); err != nil {
+			return fmt.Errorf("tenant %q consoleLog containment: %w", tenantID, err)
+		}
+	}
+	if req.StateFile != "" && filepath.IsAbs(req.StateFile) {
+		if _, err := VerifyContainedPathOrParent(ctrsRoot, req.StateFile); err != nil {
+			return fmt.Errorf("tenant %q stateFile containment: %w", tenantID, err)
+		}
+	}
+	if req.ControlSock != "" && filepath.IsAbs(req.ControlSock) {
+		if _, err := VerifyContainedPathOrParent(ctrsRoot, req.ControlSock); err != nil {
+			return fmt.Errorf("tenant %q controlSock containment: %w", tenantID, err)
+		}
+	}
+	for _, layer := range req.DiskLayers {
+		if layer != "" && filepath.IsAbs(layer) {
+			if _, err := VerifyContainedFile(tState, layer); err != nil {
+				return fmt.Errorf("tenant %q diskLayer containment: %w", tenantID, err)
+			}
+		}
+	}
+	for _, ed := range req.ExtraDisks {
+		if ed.File == "" || !filepath.IsAbs(ed.File) {
+			continue
+		}
+		allowed := false
+		for _, root := range []string{tState, imagesRoot} {
+			if _, err := VerifyContainedFile(root, ed.File); err == nil {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("tenant %q extraDisk %q escapes tenant storage and shared images", tenantID, ed.File)
+		}
+	}
+	return nil
+}
+
 func (d *SlotPoolDaemon) handlePrewarm(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
+	tenantID, err := resolveRPCTenantID(req.TenantID, "")
+	if err != nil {
+		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	home := d.daemonHome()
+	snapsRoot := filepath.Join(home, "snapshots")
+	if tenantID != "" {
+		tState, terr := tenantStateDir(home, tenantID)
+		if terr != nil {
+			return SlotClaimResponse{OK: false, Error: terr.Error()}
+		}
+		snapsRoot = filepath.Join(tState, "snapshots")
+	}
+
 	snapDir := req.SnapDir
 	if snapDir == "" && req.Source != "" {
 		if !ValidName(req.Source) {
 			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("invalid snapshot name %q", req.Source)}
 		}
-		home := d.cfg.Home
-		if home == "" {
-			home = DefaultHome()
+		snapDir = filepath.Join(snapsRoot, req.Source)
+	}
+	if tenantID != "" && snapDir != "" {
+		if _, cerr := VerifyContainedDir(snapsRoot, snapDir); cerr != nil {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("tenant %q prewarm snapshot containment: %v", tenantID, cerr)}
 		}
-		snapDir = filepath.Join(home, "snapshots", req.Source)
 	}
 
 	targetCPUs := req.CPUs
@@ -1661,12 +1912,27 @@ func (d *SlotPoolDaemon) handlePrewarm(ctx context.Context, req SlotClaimRPC) Sl
 	return SlotClaimResponse{OK: true, Status: d.status()}
 }
 
-const strictDaemonDowngradeMsg = "kido-d enforces --isolation=strict; cannot downgrade to standard"
+const (
+	strictDaemonDowngradeMsg = "kido-d enforces --isolation=strict; cannot downgrade to standard"
+	tenantDaemonDowngradeMsg = "kido-d enforces --isolation=tenant; cannot downgrade to standard"
+)
 
-// ErrStrictIsolationRequired is returned when a caller requests standard
-// isolation against a kido-d daemon enforcing --isolation=strict. Clients must
+// ErrStrictIsolationRequired is returned when a caller requests lower isolation or
+// standard egress against a kido-d daemon enforcing --isolation=strict. Clients must
 // fail closed rather than falling back to Mode A standard.
 var ErrStrictIsolationRequired = errors.New(strictDaemonDowngradeMsg)
+
+// ErrTenantIsolationRequired is returned when a caller requests standard isolation or
+// standard egress against a kido-d daemon enforcing --isolation=tenant. Clients must
+// fail closed rather than falling back to Mode A standard.
+var ErrTenantIsolationRequired = errors.New(tenantDaemonDowngradeMsg)
+
+func (d *SlotPoolDaemon) downgradeErr() error {
+	if d.cfg.Isolation == IsolationStrict {
+		return ErrStrictIsolationRequired
+	}
+	return ErrTenantIsolationRequired
+}
 
 func (d *SlotPoolDaemon) enforceDaemonIsolation(requested string) (string, error) {
 	if strings.TrimSpace(requested) == "" {
@@ -1676,8 +1942,8 @@ func (d *SlotPoolDaemon) enforceDaemonIsolation(requested string) (string, error
 	if err != nil {
 		return "", err
 	}
-	if d.cfg.Isolation == IsolationStrict && norm != IsolationStrict {
-		return "", ErrStrictIsolationRequired
+	if isolationRank(norm) < isolationRank(d.cfg.Isolation) {
+		return "", d.downgradeErr()
 	}
 	return norm, nil
 }
@@ -1694,8 +1960,8 @@ func (d *SlotPoolDaemon) enforceDaemonNetEgress(requested string, restrict bool)
 	if restrict && mode != egressModeNone {
 		return "", fmt.Errorf("--net-egress %q conflicts with --network none (requires none)", norm)
 	}
-	if d.cfg.Isolation == IsolationStrict && mode == egressModeStandard {
-		return "", ErrStrictIsolationRequired
+	if isHardenedIsolation(d.cfg.Isolation) && mode == egressModeStandard {
+		return "", d.downgradeErr()
 	}
 	return norm, nil
 }
@@ -1705,23 +1971,36 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		return SlotClaimResponse{OK: false, Error: "fork RPC requires fork parameters"}
 	}
 	fReq := req.Fork
+	tenantID, terr := resolveRPCTenantID(req.TenantID, fReq.TenantID)
+	if terr != nil {
+		return SlotClaimResponse{OK: false, Error: terr.Error()}
+	}
 	if strings.TrimSpace(fReq.Source) == "" {
 		return SlotClaimResponse{OK: false, Error: "fork source must not be empty"}
 	}
 	if strings.TrimSpace(fReq.DiskConf) != "" && !filepath.IsAbs(fReq.DiskConf) {
 		return SlotClaimResponse{OK: false, Error: "diskConf must be an absolute path"}
 	}
+	if tenantID != "" && strings.TrimSpace(fReq.DiskConf) != "" {
+		tState, serr := tenantStateDir(d.daemonHome(), tenantID)
+		if serr != nil {
+			return SlotClaimResponse{OK: false, Error: serr.Error()}
+		}
+		if _, cerr := VerifyContainedFile(tState, fReq.DiskConf); cerr != nil {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("tenant %q diskConf containment: %v", tenantID, cerr)}
+		}
+	}
 	effIso := strings.TrimSpace(fReq.Isolation)
-	if d.cfg.Isolation == IsolationStrict {
+	if isHardenedIsolation(d.cfg.Isolation) {
 		var ierr error
 		effIso, ierr = d.enforceDaemonIsolation(fReq.Isolation)
 		if ierr != nil {
 			return SlotClaimResponse{OK: false, Error: ierr.Error()}
 		}
 		if fReq.DiskConf != "" || len(fReq.DiskOpts) > 0 {
-			if _, _, _, _, _, cerr := ResolveCow3DiskSettings(IsolationStrict, effIso, fReq.DiskMode, fReq.DiskPreset, fReq.DiskConf, fReq.DiskOpts, fReq.AutoRemove); cerr != nil {
+			if _, _, _, _, _, cerr := ResolveCow3DiskSettings(d.cfg.Isolation, effIso, fReq.DiskMode, fReq.DiskPreset, fReq.DiskConf, fReq.DiskOpts, fReq.AutoRemove); cerr != nil {
 				if strings.Contains(cerr.Error(), "downgrade") {
-					return SlotClaimResponse{OK: false, Error: ErrStrictIsolationRequired.Error()}
+					return SlotClaimResponse{OK: false, Error: d.downgradeErr().Error()}
 				}
 				return SlotClaimResponse{OK: false, Error: cerr.Error()}
 			}
@@ -1745,6 +2024,7 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		}
 	}
 	fReqCopy := *fReq
+	fReqCopy.TenantID = tenantID
 	fReqCopy.Isolation = effIso
 	fReqCopy.NetEgress = normEgress
 	fReqCopy.EnvNetEgress = normEnvEgress
@@ -1767,7 +2047,7 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		return SlotClaimResponse{OK: true, PID: res.PID, Fork: res}
 	}
 
-	rt, err := d.daemonRuntime()
+	rt, err := d.daemonRuntimeForTenant(tenantID)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
 	}
@@ -1787,6 +2067,7 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 		DiskQuota:      fReq.DiskQuota,
 		Hugepages:      fReq.Hugepages,
 		Isolation:      fReq.Isolation,
+		TenantID:       tenantID,
 		Headless:       fReq.Headless,
 		Display:        fReq.Display,
 		DisplayCapture: fReq.DisplayCapture,
@@ -1827,23 +2108,36 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 		return SlotClaimResponse{OK: false, Error: "rollback RPC requires rollback parameters"}
 	}
 	rb := req.Rollback
+	tenantID, terr := resolveRPCTenantID(req.TenantID, rb.TenantID)
+	if terr != nil {
+		return SlotClaimResponse{OK: false, Error: terr.Error()}
+	}
 	if strings.TrimSpace(rb.Container) == "" || strings.TrimSpace(rb.Snapshot) == "" {
 		return SlotClaimResponse{OK: false, Error: "rollback requires container and snapshot"}
 	}
 	if strings.TrimSpace(rb.DiskConf) != "" && !filepath.IsAbs(rb.DiskConf) {
 		return SlotClaimResponse{OK: false, Error: "diskConf must be an absolute path"}
 	}
+	if tenantID != "" && strings.TrimSpace(rb.DiskConf) != "" {
+		tState, serr := tenantStateDir(d.daemonHome(), tenantID)
+		if serr != nil {
+			return SlotClaimResponse{OK: false, Error: serr.Error()}
+		}
+		if _, cerr := VerifyContainedFile(tState, rb.DiskConf); cerr != nil {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("tenant %q diskConf containment: %v", tenantID, cerr)}
+		}
+	}
 	effIso := rb.Isolation
-	if d.cfg.Isolation == IsolationStrict {
+	if isHardenedIsolation(d.cfg.Isolation) {
 		var ierr error
 		effIso, ierr = d.enforceDaemonIsolation(rb.Isolation)
 		if ierr != nil {
 			return SlotClaimResponse{OK: false, Error: ierr.Error()}
 		}
 		if rb.DiskConf != "" || len(rb.DiskOpts) > 0 {
-			if _, _, _, _, _, cerr := ResolveCow3DiskSettings(IsolationStrict, effIso, rb.DiskMode, rb.DiskPreset, rb.DiskConf, rb.DiskOpts, false); cerr != nil {
+			if _, _, _, _, _, cerr := ResolveCow3DiskSettings(d.cfg.Isolation, effIso, rb.DiskMode, rb.DiskPreset, rb.DiskConf, rb.DiskOpts, false); cerr != nil {
 				if strings.Contains(cerr.Error(), "downgrade") {
-					return SlotClaimResponse{OK: false, Error: ErrStrictIsolationRequired.Error()}
+					return SlotClaimResponse{OK: false, Error: d.downgradeErr().Error()}
 				}
 				return SlotClaimResponse{OK: false, Error: cerr.Error()}
 			}
@@ -1860,7 +2154,7 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 			return SlotClaimResponse{OK: false, Error: egErr.Error()}
 		}
 	}
-	rt, err := d.daemonRuntime()
+	rt, err := d.daemonRuntimeForTenant(tenantID)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: "init daemon runtime: " + err.Error()}
 	}
@@ -1876,6 +2170,7 @@ func (d *SlotPoolDaemon) handleRollback(ctx context.Context, req SlotClaimRPC) S
 		DiskQuota:      rb.DiskQuota,
 		Hugepages:      rb.Hugepages,
 		Isolation:      effIso,
+		TenantID:       tenantID,
 		Headless:       rb.Headless,
 		Display:        rb.Display,
 		DisplayCapture: rb.DisplayCapture,
@@ -1943,6 +2238,11 @@ func (d *SlotPoolDaemon) status() *SlotDaemonStatus {
 }
 
 func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) SlotClaimResponse {
+	tenantID, terr := resolveRPCTenantID(req.TenantID, "")
+	if terr != nil {
+		return SlotClaimResponse{OK: false, Error: terr.Error()}
+	}
+	req.TenantID = tenantID
 	if req.SnapDir == "" || !filepath.IsAbs(req.SnapDir) {
 		return SlotClaimResponse{OK: false, Error: "snapDir must be an absolute path"}
 	}
@@ -1951,6 +2251,11 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	}
 	if strings.TrimSpace(req.DiskConf) != "" && !filepath.IsAbs(req.DiskConf) {
 		return SlotClaimResponse{OK: false, Error: "diskConf must be an absolute path"}
+	}
+	if tenantID != "" {
+		if cerr := validateTenantClaimPaths(d.daemonHome(), tenantID, req); cerr != nil {
+			return SlotClaimResponse{OK: false, Error: cerr.Error()}
+		}
 	}
 	cached, ramFD, stateFD, hotsetFD, err := d.cache.OpenClaimFDs(req.SnapDir)
 	if err != nil {
@@ -1996,8 +2301,8 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	if req.DiskPreset != "" || req.DiskConf != "" || len(req.DiskOpts) > 0 {
 		_, _, absConf, cleanOpts, checkedIso, cerr := ResolveCow3DiskSettings(effIso, effIso, req.DiskMode, req.DiskPreset, req.DiskConf, req.DiskOpts, false)
 		if cerr != nil {
-			if d.cfg.Isolation == IsolationStrict && strings.Contains(cerr.Error(), "downgrade") {
-				return SlotClaimResponse{OK: false, Error: ErrStrictIsolationRequired.Error()}
+			if isHardenedIsolation(d.cfg.Isolation) && strings.Contains(cerr.Error(), "downgrade") {
+				return SlotClaimResponse{OK: false, Error: d.downgradeErr().Error()}
 			}
 			return SlotClaimResponse{OK: false, Error: cerr.Error()}
 		}
@@ -2006,6 +2311,18 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 		effIso = checkedIso
 	}
 	req.Isolation = effIso
+	if req.CoreSchedSharePID < 0 {
+		return SlotClaimResponse{OK: false, Error: fmt.Sprintf("invalid coreSchedSharePid %d", req.CoreSchedSharePID)}
+	}
+	if effIso == IsolationStrict && req.CoreSchedSharePID > 0 {
+		return SlotClaimResponse{OK: false, Error: "coreSchedSharePid is forbidden under --isolation=strict"}
+	}
+	if effIso == IsolationStandard && req.CoreSchedSharePID > 0 {
+		return SlotClaimResponse{OK: false, Error: "coreSchedSharePid requires --isolation=tenant"}
+	}
+	if effIso == IsolationTenant && req.CoreSchedSharePID == 0 && tenantID != "" {
+		req.CoreSchedSharePID = d.liveTenantAnchorPID(tenantID)
+	}
 
 	parentRAM := ""
 	if effIso != IsolationStrict && !isEphemeralSnapDir(cached.SnapDir) {
@@ -2084,6 +2401,9 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	pidStart := slot.PIDStart
 	// One-shot slot lifecycle: detach control fd and NEVER recycle this process.
 	slot.Detach()
+	if effIso == IsolationTenant && tenantID != "" {
+		d.recordTenantAnchorPID(tenantID, pid, pidStart)
+	}
 	d.claimsServed.Add(1)
 	d.touchActivity()
 
@@ -2172,6 +2492,9 @@ func SlotDaemonRPC(ctx context.Context, sockPath string, req SlotClaimRPC) (*Slo
 		if resp.Error != "" {
 			if strings.Contains(resp.Error, strictDaemonDowngradeMsg) {
 				return &resp, fmt.Errorf("%w", ErrStrictIsolationRequired)
+			}
+			if strings.Contains(resp.Error, tenantDaemonDowngradeMsg) {
+				return &resp, fmt.Errorf("%w", ErrTenantIsolationRequired)
 			}
 			return &resp, errors.New(resp.Error)
 		}

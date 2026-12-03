@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -46,11 +48,18 @@ type Runtime struct {
 	Backend string
 	// BackendExplicit records whether KIDO_BACKEND was explicitly set in the environment.
 	BackendExplicit bool
+	// StrictExactID restricts Resolve() to exact 12-hex container IDs (disabling name/prefix scans).
+	StrictExactID bool
 
 	// Optional in-process hooks set by SlotPoolDaemon for zero-hop direct FORK RPCs.
 	slotClaimer            func(ctx context.Context, req SlotClaimRPC) (*SlotClaimResponse, error)
 	vmmPath                string
 	enforceStrictIsolation bool
+	minIsolation           string
+
+	tenantID string
+	stateDir string
+	index    atomic.Pointer[ContainerIndex]
 }
 
 var _ engine.Engine = (*Runtime)(nil)
@@ -88,7 +97,17 @@ func New(home string) (*Runtime, error) {
 		return nil, err
 	}
 	q, qerr := setup.FindQEMU(abs)
-	return &Runtime{Home: abs, QEMU: q.Path, QEMUImg: q.Img, QEMUErr: qerr, Backend: backend, BackendExplicit: os.Getenv("KIDO_BACKEND") != ""}, nil
+	rt := &Runtime{
+		Home:            abs,
+		QEMU:            q.Path,
+		QEMUImg:         q.Img,
+		QEMUErr:         qerr,
+		Backend:         backend,
+		BackendExplicit: os.Getenv("KIDO_BACKEND") != "",
+		stateDir:        abs,
+	}
+	rt.index.Store(NewContainerIndex(rt.containersDir()))
+	return rt, nil
 }
 
 // Process is the container's main process, run by `kido run`.
@@ -191,12 +210,42 @@ func (i *Info) container() *engine.Container {
 	}
 }
 
-func (r *Runtime) containersDir() string    { return filepath.Join(r.Home, "containers") }
+func (r *Runtime) containersDir() string    { return filepath.Join(r.StateRoot(), "containers") }
 func (r *Runtime) dir(id string) string     { return filepath.Join(r.containersDir(), id) }
 func (r *Runtime) file(id, f string) string { return filepath.Join(r.dir(id), f) }
 
-// ContainerDir is containers/<id>, where console.log and main.log live.
+// ContainerDir is <StateRoot>/containers/<id>, where console.log and main.log live.
 func (r *Runtime) ContainerDir(id string) string { return r.dir(id) }
+
+func (r *Runtime) containerIndex() *ContainerIndex {
+	if idx := r.index.Load(); idx != nil {
+		return idx
+	}
+	fresh := NewContainerIndex(r.containersDir())
+	if r.index.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return r.index.Load()
+}
+
+// HydrateIndex eagerly loads the in-memory container index for this runtime.
+func (r *Runtime) HydrateIndex() error {
+	return r.containerIndex().Hydrate()
+}
+
+func (r *Runtime) enforcedMinIsolation() string {
+	if r.enforceStrictIsolation {
+		return IsolationStrict
+	}
+	return r.minIsolation
+}
+
+func (r *Runtime) findLiveTenantAnchorPID() int {
+	if r.tenantID == "" {
+		return 0
+	}
+	return r.containerIndex().FindLiveTenantAnchorPID()
+}
 
 func randomHex(n int) string {
 	b := make([]byte, n)
@@ -238,7 +287,19 @@ func writeJSON(path string, v any) error {
 }
 
 func (r *Runtime) load(id string) (*Info, error) {
-	b, err := os.ReadFile(r.file(id, "container.json"))
+	if !idRE.MatchString(id) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	path := r.file(id, "container.json")
+	if r.tenantID != "" {
+		if _, err := VerifyContainedFile(r.containersDir(), path); err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+				return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
+			}
+			return nil, fmt.Errorf("container %s: %w", id, err)
+		}
+	}
+	b, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, id)
@@ -255,12 +316,34 @@ func (r *Runtime) load(id string) (*Info, error) {
 	if !ValidName(info.Name) {
 		return nil, fmt.Errorf("container %s: container.json has an invalid name %q", id, info.Name)
 	}
+	if r.tenantID != "" {
+		if got := info.Labels[TenantLabel]; got != r.tenantID {
+			return nil, fmt.Errorf("container %s: tenant label %q does not match runtime tenant %q", id, got, r.tenantID)
+		}
+	}
 	info.State = r.state(&info)
 	return &info, nil
 }
 
 func (r *Runtime) save(info *Info) error {
-	return writeJSON(r.file(info.ID, "container.json"), info)
+	if r.tenantID != "" {
+		if got := info.Labels[TenantLabel]; got != "" && got != r.tenantID {
+			return fmt.Errorf("container %s: tenant label %q does not match runtime tenant %q", info.ID, got, r.tenantID)
+		}
+		if info.Labels == nil || info.Labels[TenantLabel] != r.tenantID {
+			cloned := maps.Clone(info.Labels)
+			if cloned == nil {
+				cloned = make(map[string]string, 1)
+			}
+			cloned[TenantLabel] = r.tenantID
+			info.Labels = cloned
+		}
+	}
+	if err := writeJSON(r.file(info.ID, "container.json"), info); err != nil {
+		return err
+	}
+	r.containerIndex().Upsert(info)
+	return nil
 }
 
 func (r *Runtime) state(info *Info) engine.State {
@@ -294,15 +377,69 @@ func (r *Runtime) all() ([]*Info, error) {
 }
 
 // Resolve finds a container by full ID, name, or unique ID prefix.
+// When StrictExactID is true, only exact 12-hex container IDs are accepted.
+// When scoped to a tenant, searches only that tenant's own container namespace,
+// disables ambiguous ID prefix scans, and enforces the tenant label invariant.
 func (r *Runtime) Resolve(ref string) (*Info, error) {
 	if ref == "" {
 		return nil, fmt.Errorf("%w: empty reference", ErrNotFound)
 	}
+	if r.StrictExactID {
+		if !idRE.MatchString(ref) {
+			return nil, fmt.Errorf("%w: %s", ErrNotFound, ref)
+		}
+		return r.load(ref)
+	}
 	if idRE.MatchString(ref) {
-		if info, err := r.load(ref); err == nil {
+		info, err := r.load(ref)
+		if err == nil {
 			return info, nil
 		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
 	}
+
+	// Fast O(1) exact name lookup via the in-memory container index.
+	idx := r.containerIndex()
+	if id, ok, err := idx.LookupName(ref); err == nil && ok {
+		info, lerr := r.load(id)
+		if lerr == nil && info.Name == ref {
+			return info, nil
+		}
+		if lerr != nil && !errors.Is(lerr, ErrNotFound) {
+			return nil, lerr
+		}
+		// Stale entry (deleted or renamed externally); reconcile on miss below.
+		_ = idx.Refresh()
+		if id2, ok2, err2 := idx.LookupName(ref); err2 == nil && ok2 {
+			info, lerr := r.load(id2)
+			if lerr == nil && info.Name == ref {
+				return info, nil
+			}
+			if lerr != nil && !errors.Is(lerr, ErrNotFound) {
+				return nil, lerr
+			}
+		}
+	}
+
+	if r.tenantID != "" {
+		// Tenant-scoped runtimes only search their own namespace by exact ID or exact name.
+		if err := idx.Refresh(); err != nil {
+			return nil, err
+		}
+		if id, ok, err := idx.LookupName(ref); err == nil && ok {
+			info, lerr := r.load(id)
+			if lerr == nil && info.Name == ref {
+				return info, nil
+			}
+			if lerr != nil && !errors.Is(lerr, ErrNotFound) {
+				return nil, lerr
+			}
+		}
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, ref)
+	}
+
 	all, err := r.all()
 	if err != nil {
 		return nil, err
@@ -441,6 +578,7 @@ func (r *Runtime) Remove(ctx context.Context, ref string, force bool) error {
 	if err := os.Rename(dir, tomb); err != nil {
 		return err
 	}
+	r.containerIndex().Delete(info.ID)
 	if info.DiskFormat == DiskFormatCow3 && info.DiskArena != "" {
 		if info.DiskMode != DiskModeEphemeral {
 			tipSnap := readCow3Tip(tomb, info.DiskSnapID)

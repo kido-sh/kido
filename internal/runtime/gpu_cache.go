@@ -104,7 +104,7 @@ func ResolveGPUCacheLayout(opts GPUCacheOptions) (GPUCacheLayout, error) {
 		if err != nil {
 			return GPUCacheLayout{}, err
 		}
-	case IsolationStrict:
+	case IsolationTenant, IsolationStrict:
 		if opts.TenantID != "" {
 			if err := ValidateGPUCacheTenantID(opts.TenantID); err != nil {
 				return GPUCacheLayout{}, err

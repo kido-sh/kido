@@ -23,7 +23,7 @@ func main() {
 	maxRAM := flag.Int("max-ram-mib", 0, "reserved VA hole ceiling per empty slot in MiB (0 = auto)")
 	maxCached := flag.Int("max-cached-snapshots", 0, "maximum cached snapshot directory FDs (0 = auto-scaled from RLIMIT_NOFILE)")
 	idleRaw := flag.String("idle-timeout", "0", "auto-exit after idle duration (0 disables auto-exit)")
-	isolation := flag.String("isolation", runtime.IsolationStandard, "host isolation profile: standard or strict")
+	isolation := flag.String("isolation", runtime.IsolationStandard, "host isolation profile: standard, tenant, or strict")
 	vmm := flag.String("vmm", "", "path to kido-vmm binary (default auto-detected)")
 	showVer := flag.Bool("version", false, "print version and exit")
 	flag.Parse()

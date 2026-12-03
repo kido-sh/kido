@@ -197,10 +197,10 @@ func ValidateDiskMode(mode string) error {
 // ValidateIsolation validates a host isolation profile.
 func ValidateIsolation(iso string) error {
 	switch iso {
-	case "", "standard", "strict":
+	case "", "standard", "tenant", "strict":
 		return nil
 	default:
-		return fmt.Errorf("invalid isolation %q: want standard or strict", iso)
+		return fmt.Errorf("invalid isolation %q: want standard, tenant, or strict", iso)
 	}
 }
 

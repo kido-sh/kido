@@ -78,7 +78,7 @@ func forkDiskFromSnapshot(snap *Snapshot, snapDir, dstDir, isolation string) ([]
 		st, serr := os.Lstat(basePath)
 		if serr == nil && st.Mode().IsRegular() && st.Size() >= cowSectorSize {
 			diskSize := (st.Size() / cowSectorSize) * cowSectorSize
-			if baseSHA, herr := sha256FileCached(basePath, isolation != IsolationStrict); herr == nil {
+			if baseSHA, herr := sha256FileCached(basePath, !isHardenedIsolation(isolation)); herr == nil {
 				if cerr := createCow2Overlay(filepath.Join(dstDir, "disk.cow"), diskSize, baseSHA); cerr == nil {
 					return nil, nil
 				}
@@ -234,7 +234,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				diskQuotaSet = info.DiskQuota != ""
 			}
 			claimNetEgress := info.NetEgress
-			if claimNetEgress == "" && info.Network != NetworkNone && !r.enforceStrictIsolation {
+			if claimNetEgress == "" && info.Network != NetworkNone && !isHardenedIsolation(r.enforcedMinIsolation()) {
 				if envSpec := strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")); envSpec != "" {
 					if _, eerr := NormalizeNetEgress(envSpec); eerr != nil {
 						return eerr
@@ -243,11 +243,14 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				}
 			}
 			claimIso := info.Isolation
-			if claimIso != IsolationStrict && !r.enforceStrictIsolation && envStrictIsolation() {
-				claimIso = IsolationStrict
+			if !isHardenedIsolation(r.enforcedMinIsolation()) {
+				if eIso := envIsolation(); eIso != "" {
+					claimIso = maxIsolation(claimIso, eIso)
+				}
 			}
 			claimReq := SlotClaimRPC{
 				Op:               "claim",
+				TenantID:         r.tenantID,
 				SnapDir:          snapDir,
 				WorkDir:          dir,
 				CPUs:             info.CPUs,
@@ -306,7 +309,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				return fmt.Errorf("fork interrupted: %w", ctx.Err())
 			} else if errors.Is(derr, context.Canceled) || errors.Is(derr, context.DeadlineExceeded) {
 				return derr
-			} else if errors.Is(derr, ErrStrictIsolationRequired) {
+			} else if errors.Is(derr, ErrStrictIsolationRequired) || errors.Is(derr, ErrTenantIsolationRequired) {
 				return derr
 			} else if isRetryableAgentBindErr(derr, agentPort) || isRetryablePreReadyErr(derr) {
 				if attempt+1 < vmmRestoreAttempts {
@@ -345,6 +348,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				gpuArgs = appendKVMGPUArgs(nil, info)
 			}
 			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, plan.PinCPUs, info.ExtraDisks, cow, cow3DiskArgs, gpuArgs, 3)
+			args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 			cmd := exec.Command(vmm, args...)
 			cmd.Dir = dir
 			cmd.Stdout = vlog

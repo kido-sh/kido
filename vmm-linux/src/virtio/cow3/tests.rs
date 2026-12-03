@@ -1789,3 +1789,109 @@ fn cow3_strict_sparse_base_hash_detects_tamper_and_rejects_flag_downgrade() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tenant_isolation_encrypts_buffered_segments_and_enforces_monotonic_upgrade() {
+    use super::format::Cow3VolumeHeader;
+    let dir = unique_tmp_dir("tenant-cow3-encrypted");
+    let base_path = dir.join("base.img");
+    let _base = write_pattern_base(&base_path, 512 * 1024);
+    let arena_dir = dir.join("tenant-arena");
+    let key_path = arena_dir.join("master.key");
+    let key = generate_strict_key_file(&key_path).unwrap();
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.isolation = IsolationProfile::Tenant;
+    cfg.dedup_offline = false;
+    cfg.sync_on_commit = false;
+
+    let marker = b"TENANT_SECRET_BLOCK_MARKER_4096!";
+    let snap1 = {
+        let mut arena =
+            Cow3Arena::create_with_key(&arena_dir, &base_path, cfg.clone(), Some(&key)).unwrap();
+        let mut blk = [0xA5u8; 4096];
+        blk[..marker.len()].copy_from_slice(marker);
+        let mut dirty = BTreeMap::new();
+        dirty.insert(0, DirtyBlock::Data(Box::new(blk)));
+        arena.commit_dirty_blocks(0, &dirty).unwrap()
+    };
+
+    // Header byte 15 encodes IsolationProfile::Tenant (2), and segment bytes on disk are ciphertext.
+    let hdr_raw = std::fs::read(arena_dir.join(HEADER_FILE_NAME)).unwrap();
+    assert_eq!(hdr_raw[15], 2);
+    let hdr_arr: [u8; super::format::COW3_HDR_BYTES] = hdr_raw.as_slice().try_into().unwrap();
+    let decoded = Cow3VolumeHeader::decode(&hdr_arr).unwrap();
+    assert_eq!(decoded.isolation, IsolationProfile::Tenant);
+
+    let segs_dir = arena_dir.join("segs");
+    let mut seg_count = 0usize;
+    for entry in std::fs::read_dir(&segs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            seg_count += 1;
+            let seg_bytes = std::fs::read(&p).unwrap();
+            assert!(
+                !seg_bytes.windows(marker.len()).any(|w| w == marker),
+                "plaintext marker leaked into tenant encrypted segment '{}'",
+                p.display()
+            );
+        }
+    }
+    assert!(seg_count > 0, "expected at least one segment file");
+
+    // Reopen and read via buffered (non-O_DIRECT) tenant path: AES-256-XTS decrypts accurately.
+    {
+        let mut ro =
+            Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, Some(&key)).unwrap();
+        let mut got = [0u8; 4096];
+        ro.read_snapshot_range(snap1, 0, &mut got).unwrap();
+        assert_eq!(&got[..marker.len()], marker);
+        assert!(got[marker.len()..].iter().all(|&b| b == 0xA5));
+    }
+
+    // Missing key or wrong key fails closed.
+    let wrong_key = ZeroizingKey([0x77u8; 32]);
+    assert!(Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, None).is_err());
+    assert!(
+        Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, Some(&wrong_key)).is_err()
+    );
+
+    // dedup_offline=true is forbidden in tenant mode (same cross-tenant side-channel guard as strict).
+    let (dedup_patch, _) = resolve_cow3_cli_patch(
+        None,
+        None,
+        &["dedup_offline=true".to_string()],
+        None,
+    )
+    .unwrap();
+    assert!(
+        Cow3Arena::open_with_patch(&arena_dir, &base_path, Some(&dedup_patch), true, Some(&key))
+            .is_err()
+    );
+
+    // Monotonic CLI patch rules: tenant -> strict allowed, tenant -> standard & strict -> tenant rejected.
+    let (_, iso_up) = resolve_cow3_cli_patch(
+        None,
+        None,
+        &["isolation=tenant,isolation=strict".to_string()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(iso_up, IsolationProfile::Strict);
+    assert!(resolve_cow3_cli_patch(
+        None,
+        None,
+        &["isolation=tenant,isolation=standard".to_string()],
+        None,
+    )
+    .is_err());
+    assert!(resolve_cow3_cli_patch(
+        None,
+        None,
+        &["isolation=strict,isolation=tenant".to_string()],
+        None,
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

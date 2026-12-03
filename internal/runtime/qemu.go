@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -325,6 +326,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err := mount.Save(dir, opts.Mounts, live); err != nil {
 		if idRE.MatchString(info.ID) {
 			os.RemoveAll(dir)
+			r.containerIndex().Delete(info.ID)
 		}
 		return nil, err
 	}
@@ -356,44 +358,61 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 }
 
 // allocate picks a unique ID and name and creates the container directory holding its container.json.
+// Uses the thread-safe in-memory ContainerIndex plus atomic os.Mkdir (O_EXCL semantics) to avoid
+// O(N) full-directory scans and global containers/.lock serialization.
 func (r *Runtime) allocate(name string, fill func(*Info) error) (*Info, error) {
-	unlock, err := lock(filepath.Join(r.containersDir(), ".lock"))
+	idx := r.containerIndex()
+	id, chosenName, err := idx.Reserve(name)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	all, err := r.all()
-	if err != nil {
-		return nil, err
-	}
-	taken := map[string]bool{}
-	for _, c := range all {
-		taken[c.Name] = true
-		taken[c.ID] = true
-	}
-	if name != "" && taken[name] {
-		return nil, fmt.Errorf("container name %q is already in use", name)
-	}
-	for name == "" || taken[name] {
-		name = generateName()
-	}
-	var id string
-	for {
-		id = randomHex(6)
-		if _, err := os.Stat(r.dir(id)); errors.Is(err, os.ErrNotExist) && !taken[id] {
+	const maxMkdirTries = 32
+	created := false
+	for range maxMkdirTries {
+		if err := os.Mkdir(r.dir(id), 0o700); err == nil {
+			created = true
 			break
+		} else if errors.Is(err, os.ErrExist) {
+			nextID, rerr := idx.ReassignID(id)
+			if rerr != nil {
+				idx.Delete(id)
+				return nil, rerr
+			}
+			id = nextID
+			continue
+		} else {
+			idx.Delete(id)
+			return nil, err
 		}
 	}
-	if err := os.Mkdir(r.dir(id), 0o700); err != nil {
+	if !created {
+		idx.Delete(id)
+		return nil, errors.New("failed to allocate unique container ID")
+	}
+
+	cleanup := func() {
+		os.RemoveAll(r.dir(id))
+		idx.Delete(id)
+	}
+	info := &Info{ID: id, Name: chosenName, Created: time.Now().UTC(), State: engine.StateCreated}
+	if err := fill(info); err != nil {
+		cleanup()
 		return nil, err
 	}
-	info := &Info{ID: id, Name: name, Created: time.Now().UTC(), State: engine.StateCreated}
-	if err := fill(info); err != nil {
-		os.RemoveAll(r.dir(id))
-		return nil, err
+	if r.tenantID != "" {
+		if existing := info.Labels[TenantLabel]; existing != "" && existing != r.tenantID {
+			cleanup()
+			return nil, fmt.Errorf("container tenant label %q does not match runtime tenant %q", existing, r.tenantID)
+		}
+		cloned := maps.Clone(info.Labels)
+		if cloned == nil {
+			cloned = make(map[string]string, 1)
+		}
+		cloned[TenantLabel] = r.tenantID
+		info.Labels = cloned
 	}
 	if err := r.save(info); err != nil {
-		os.RemoveAll(r.dir(id))
+		cleanup()
 		return nil, err
 	}
 	return info, nil

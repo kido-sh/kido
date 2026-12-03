@@ -309,6 +309,7 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 	cleanup := func() {
 		if idRE.MatchString(info.ID) {
 			os.RemoveAll(r.dir(info.ID))
+			r.containerIndex().Delete(info.ID)
 		}
 	}
 	handled, err := r.prepareCow3ContainerDisk(info, backing)
@@ -361,7 +362,7 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 			return r.vzPrepareDisk(info, backing)
 		}
 		diskSize := (bst.Size() / cowSectorSize) * cowSectorSize
-		baseSHA, herr := sha256FileCached(basePath, info.Isolation != IsolationStrict)
+		baseSHA, herr := sha256FileCached(basePath, !isHardenedIsolation(info.Isolation))
 		if herr != nil {
 			cleanup()
 			return nil, herr
@@ -546,6 +547,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		gpuArgs = appendKVMGPUArgs(nil, info)
 	}
 	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, gpuArgs)
+	args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		os.Remove(filepath.Join(dir, "boot-args"))

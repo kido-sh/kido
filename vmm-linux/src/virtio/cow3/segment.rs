@@ -125,6 +125,7 @@ impl SegmentStore {
         arena_uuid: [u8; 16],
         segment_max_bytes: u64,
         fd_lru_cap: usize,
+        isolation: IsolationProfile,
         manifest_next_seg_id: u32,
         manifest_active_seg_id: u32,
         manifest_active_tail: u64,
@@ -136,7 +137,7 @@ impl SegmentStore {
             arena_uuid,
             segment_max_bytes,
             fd_lru_cap,
-            IsolationProfile::Strict,
+            isolation,
             true,
             true,
             None,
@@ -162,11 +163,12 @@ impl SegmentStore {
         manifest_active_seg_id: u32,
         manifest_active_tail: u64,
     ) -> Result<Self, String> {
-        let valid_cipher = if allow_unencrypted_ro_strict && read_only && isolation == IsolationProfile::Strict {
-            cipher.is_none()
-        } else {
-            (isolation == IsolationProfile::Strict) == cipher.is_some()
-        };
+        let valid_cipher =
+            if allow_unencrypted_ro_strict && read_only && isolation.is_hardened() {
+                cipher.is_none()
+            } else {
+                isolation.is_hardened() == cipher.is_some()
+            };
         if !valid_cipher {
             return Err("KIDOCOW3 segment store cipher/isolation invariant mismatch".to_string());
         }
@@ -367,7 +369,7 @@ impl SegmentStore {
         }
         if let Some(prev) = self.active_file.take() {
             sync_data_retry(&prev)?;
-            if self.isolation == IsolationProfile::Strict {
+            if self.isolation.uses_direct_io() {
                 advise_dontneed_strict(&prev);
             }
         }
@@ -378,7 +380,7 @@ impl SegmentStore {
         self.next_seg_id = seg_id.checked_add(1).ok_or(CowError::NoSpace)?;
 
         let name = Self::segment_name(seg_id);
-        let direct = self.isolation == IsolationProfile::Strict;
+        let direct = self.isolation.uses_direct_io();
         let file = open_file_in_dir_nofollow(
             self.segs_dir_fd.as_raw_fd(),
             &name,
@@ -423,7 +425,7 @@ impl SegmentStore {
     pub fn seal_active(&mut self) -> Result<(), CowError> {
         if let Some(prev) = self.active_file.take() {
             sync_data_retry(&prev)?;
-            if self.isolation == IsolationProfile::Strict {
+            if self.isolation.uses_direct_io() {
                 advise_dontneed_strict(&prev);
             }
         }
@@ -478,7 +480,7 @@ impl SegmentStore {
             // Abandon this active segment immediately on partial/failed write so no
             // offset or AES-256-XTS tweak in this segment can ever be reused.
             if let Some(prev) = self.active_file.take() {
-                if self.isolation == IsolationProfile::Strict {
+                if self.isolation.uses_direct_io() {
                     advise_dontneed_strict(&prev);
                 }
             }
@@ -515,7 +517,7 @@ impl SegmentStore {
                     matches!(self.open_ro.get(&evict_id), Some((_, g)) if *g == evict_gen);
                 if is_live {
                     if let Some((f, _)) = self.open_ro.remove(&evict_id) {
-                        if self.isolation == IsolationProfile::Strict {
+                        if self.isolation.uses_direct_io() {
                             advise_dontneed_strict(&f);
                         }
                         self.counters.seg_evictions.fetch_add(1, Ordering::Relaxed);
@@ -527,7 +529,7 @@ impl SegmentStore {
         }
 
         let name = Self::segment_name(seg_id);
-        let direct = self.isolation == IsolationProfile::Strict;
+        let direct = self.isolation.uses_direct_io();
         let file = open_file_in_dir_nofollow(
             self.segs_dir_fd.as_raw_fd(),
             &name,
@@ -583,10 +585,10 @@ impl SegmentStore {
         {
             return Err(CowError::InvalidFormat);
         }
-        let strict = self.isolation == IsolationProfile::Strict;
+        let direct = self.isolation.uses_direct_io();
         let use_active = self.active_seg_id == seg_id && self.active_file.is_some();
 
-        if strict {
+        if direct {
             let num_pages = dst.len() / COW_BLOCK_SIZE_USIZE;
             let mut aligned = AlignedPageBuf::new(num_pages, true);
             if use_active {
@@ -603,12 +605,20 @@ impl SegmentStore {
                 }
             }
             dst.copy_from_slice(aligned.as_bytes());
-        } else if use_active {
-            let file = self.active_file.as_ref().unwrap();
-            read_exact_at_retry(file, byte_off, dst)?;
         } else {
-            let file = self.get_or_open_ro(seg_id)?;
-            read_exact_at_retry(file, byte_off, dst)?;
+            if use_active {
+                let file = self.active_file.as_ref().unwrap();
+                read_exact_at_retry(file, byte_off, dst)?;
+            } else {
+                let file = self.get_or_open_ro(seg_id)?;
+                read_exact_at_retry(file, byte_off, dst)?;
+            }
+            if let Some(ref cipher) = self.cipher {
+                for (i, page) in dst.chunks_exact_mut(COW_BLOCK_SIZE_USIZE).enumerate() {
+                    let page_off = byte_off + (i as u64) * COW_BLOCK_SIZE;
+                    cipher.decrypt_unit(Self::xts_tweak(seg_id, page_off), page);
+                }
+            }
         }
 
         self.counters
@@ -655,7 +665,7 @@ impl SegmentStore {
 
     pub fn evict_ro(&mut self, seg_id: u32) {
         if let Some((f, _)) = self.open_ro.remove(&seg_id) {
-            if self.isolation == IsolationProfile::Strict {
+            if self.isolation.uses_direct_io() {
                 advise_dontneed_strict(&f);
             }
         }
@@ -727,7 +737,7 @@ impl SegmentStore {
 
 impl Drop for SegmentStore {
     fn drop(&mut self) {
-        if self.isolation == IsolationProfile::Strict {
+        if self.isolation.uses_direct_io() {
             if let Some(ref f) = self.active_file {
                 advise_dontneed_strict(f);
             }

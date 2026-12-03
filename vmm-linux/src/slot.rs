@@ -68,6 +68,8 @@ pub struct SlotClaim {
     pub pin_cpus: Option<String>,
     pub hugepages: bool,
     pub isolation: IsolationProfile,
+    pub isolation_explicit: bool,
+    pub core_sched_share_pid: Option<u32>,
     pub has_hotset: bool,
     pub parent_ram: Option<PathBuf>,
 }
@@ -174,6 +176,8 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         pin_cpus: None,
         hugepages: false,
         isolation: IsolationProfile::Standard,
+        isolation_explicit: false,
+        core_sched_share_pid: None,
         has_hotset: false,
         parent_ram: None,
     };
@@ -281,14 +285,24 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             "hugepages" => claim.hugepages = parse_bool01(k, v)?,
             "isolation" => {
                 let parsed = IsolationProfile::parse(v)?;
-                if claim.isolation == IsolationProfile::Strict
-                    && parsed != IsolationProfile::Strict
-                {
-                    return Err(
-                        "slot claim cannot downgrade isolation from strict to standard".to_string(),
-                    );
+                if parsed < claim.isolation {
+                    return Err(format!(
+                        "slot claim cannot downgrade isolation from {} to {}",
+                        claim.isolation.as_str(),
+                        parsed.as_str()
+                    ));
                 }
                 claim.isolation = parsed;
+                claim.isolation_explicit = true;
+            }
+            "core_sched_share_pid" => {
+                let pid = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid core_sched_share_pid '{v}'"))?;
+                if pid > i32::MAX as u32 {
+                    return Err(format!("core_sched_share_pid '{v}' exceeds pid_t range"));
+                }
+                claim.core_sched_share_pid = (pid > 0).then_some(pid);
             }
             "has_hotset" => claim.has_hotset = parse_bool01(k, v)?,
             "parent_ram" => claim.parent_ram = Some(validate_claim_path("parent_ram", v)?),
@@ -576,5 +590,36 @@ mod tests {
             egress_claim.net_egress.as_deref(),
             Some("public-only,allow=10.50.0.0/16")
         );
+    }
+
+    #[test]
+    fn slot_claim_tenant_profile_and_core_sched_share_pid() {
+        let claim = parse_slot_claim(
+            "CLAIM\nisolation=tenant\ncore_sched_share_pid=4242\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert_eq!(claim.isolation, IsolationProfile::Tenant);
+        assert_eq!(claim.core_sched_share_pid, Some(4242));
+
+        // Monotonic upgrades standard -> tenant -> strict succeed.
+        let upgraded = parse_slot_claim(
+            "CLAIM\nisolation=standard\nisolation=tenant\nisolation=strict\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert_eq!(upgraded.isolation, IsolationProfile::Strict);
+
+        // core_sched_share_pid=0 explicitly means create a fresh cookie (None).
+        let zero = parse_slot_claim("CLAIM\nisolation=tenant\ncore_sched_share_pid=0\nEND\n", 1024)
+            .unwrap();
+        assert_eq!(zero.core_sched_share_pid, None);
+
+        // Downgrades and invalid core_sched_share_pid values fail closed.
+        assert!(parse_slot_claim("CLAIM\nisolation=tenant\nisolation=standard\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\nisolation=strict\nisolation=tenant\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ncore_sched_share_pid=-1\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ncore_sched_share_pid=3000000000\nEND\n", 1024).is_err());
+        assert!(parse_slot_claim("CLAIM\ncore_sched_share_pid=notapid\nEND\n", 1024).is_err());
     }
 }

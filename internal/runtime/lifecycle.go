@@ -56,7 +56,11 @@ func (r *Runtime) Rename(ref, name string) error {
 			return fmt.Errorf("container name %q is already in use by container %s", name, c.ID)
 		}
 	}
-	return r.Update(info.ID, func(i *Info) { i.Name = name })
+	if err := r.Update(info.ID, func(i *Info) { i.Name = name }); err != nil {
+		return err
+	}
+	r.containerIndex().Rename(info.ID, name)
+	return nil
 }
 
 // Owner is the host process that runs a container's main process (kido run in the foreground, or

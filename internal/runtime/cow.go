@@ -43,6 +43,7 @@ const (
 	DiskModePersistent = "persistent"
 
 	IsolationStandard = "standard"
+	IsolationTenant   = "tenant"
 	IsolationStrict   = "strict"
 
 	DefaultDiskRAMBudgetBytes = 128 << 20
@@ -86,11 +87,36 @@ func NormalizeIsolation(profile string) (string, error) {
 		return IsolationStandard, nil
 	}
 	switch profile {
-	case IsolationStandard, IsolationStrict:
+	case IsolationStandard, IsolationTenant, IsolationStrict:
 		return profile, nil
 	default:
-		return "", fmt.Errorf("invalid --isolation %q (expected standard or strict)", profile)
+		return "", fmt.Errorf("invalid --isolation %q (expected standard, tenant, or strict)", profile)
 	}
+}
+
+func isolationRank(profile string) int {
+	switch profile {
+	case IsolationStrict:
+		return 2
+	case IsolationTenant:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isHardenedIsolation(profile string) bool {
+	return profile == IsolationTenant || profile == IsolationStrict
+}
+
+func maxIsolation(a, b string) string {
+	if isolationRank(b) > isolationRank(a) {
+		return b
+	}
+	if a == "" {
+		return IsolationStandard
+	}
+	return a
 }
 
 // ParseByteSize parses a size flag such as "128M", "2G", "4096K", or raw bytes.

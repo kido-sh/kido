@@ -85,11 +85,7 @@ pub fn resolve_cow3_cli_config(
     disk_opts: &[String],
     isolation: IsolationProfile,
 ) -> Result<(Cow3Config, IsolationProfile), String> {
-    let base_iso = if isolation == IsolationProfile::Strict {
-        Some(IsolationProfile::Strict)
-    } else {
-        None
-    };
+    let base_iso = isolation.is_hardened().then_some(isolation);
     let (patch, eff_iso) = resolve_cow3_cli_patch(profile, conf_path, disk_opts, base_iso)?;
     let cfg = patch.to_full_config()?;
     Ok((cfg, eff_iso))
@@ -173,12 +169,14 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
             "--disk-opt" => disk_opts.push(next_val(flag, inline, &mut iter)?),
             "--isolation" => {
                 let parsed = IsolationProfile::parse(&next_val(flag, inline, &mut iter)?)?;
-                if isolation == Some(IsolationProfile::Strict)
-                    && parsed != IsolationProfile::Strict
-                {
-                    return Err(
-                        "cow3 init: cannot downgrade isolation from strict to standard".to_string(),
-                    );
+                if let Some(prev) = isolation {
+                    if parsed < prev {
+                        return Err(format!(
+                            "cow3 init: cannot downgrade isolation from {} to {}",
+                            prev.as_str(),
+                            parsed.as_str()
+                        ));
+                    }
                 }
                 isolation = Some(parsed);
             }
@@ -196,11 +194,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         return Err("cow3 init: --key-file and --gen-key-file cannot be combined".to_string());
     }
 
-    let base_iso = if isolation == Some(IsolationProfile::Strict) {
-        Some(IsolationProfile::Strict)
-    } else {
-        None
-    };
+    let base_iso = isolation.filter(|i| i.is_hardened());
     let (patch, eff_iso) =
         resolve_cow3_cli_patch(profile, conf_path.as_deref(), &disk_opts, base_iso)?;
     let cfg = patch.to_full_config()?;
@@ -209,12 +203,13 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         IsolationProfile::Standard => {
             if key_file.is_some() || gen_key_file.is_some() {
                 return Err(
-                    "cow3 init: --key-file/--gen-key-file requires --isolation=strict".to_string(),
+                    "cow3 init: --key-file/--gen-key-file requires --isolation=tenant or --isolation=strict"
+                        .to_string(),
                 );
             }
             None
         }
-        IsolationProfile::Strict => {
+        IsolationProfile::Tenant | IsolationProfile::Strict => {
             if let Some(ref kp) = gen_key_file {
                 let key = generate_strict_key_file(kp)?;
                 generated_key_path = Some(kp.clone());
@@ -222,10 +217,10 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
             } else if let Some(ref kp) = key_file {
                 Some(read_strict_key_file(kp)?)
             } else {
-                return Err(
-                    "cow3 init: --isolation=strict requires --key-file or --gen-key-file"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "cow3 init: --isolation={} requires --key-file or --gen-key-file",
+                    eff_iso.as_str()
+                ));
             }
         }
     };

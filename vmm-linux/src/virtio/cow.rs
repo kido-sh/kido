@@ -568,7 +568,7 @@ impl BackingChain {
             ro_layers: Vec::new(),
             disk_bytes,
             top_sha256,
-            use_cache: isolation != IsolationProfile::Strict,
+            use_cache: !isolation.is_hardened(),
         })
     }
 
@@ -594,7 +594,7 @@ impl BackingChain {
         isolation: IsolationProfile,
         reserved_active_depth: usize,
     ) -> Result<Self, String> {
-        let use_cache = isolation != IsolationProfile::Strict;
+        let use_cache = !isolation.is_hardened();
         if ro_layer_paths.len() + reserved_active_depth > MAX_COW_CHAIN_DEPTH {
             return Err(format!(
                 "KIDOCOW2 backing chain depth {} exceeds maximum {MAX_COW_CHAIN_DEPTH}",
@@ -741,7 +741,7 @@ impl BackingChain {
                         "circular KIDOCOW2 backing chain detected at layer {hex}"
                     ));
                 }
-                let use_cache = isolation != IsolationProfile::Strict;
+                let use_cache = !isolation.is_hardened();
                 let (layer, hdr, dev_ino, actual_sha_opt) = RoCow2Layer::open_checked(
                     &cow_cand,
                     Some(expected_disk_bytes),
@@ -805,7 +805,7 @@ impl BackingChain {
                     ro_layers: ro_layers_newest_first,
                     disk_bytes: expected_disk_bytes,
                     top_sha256: Some(top_sha256),
-                    use_cache: isolation != IsolationProfile::Strict,
+                    use_cache: !isolation.is_hardened(),
                 });
             }
 

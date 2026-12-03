@@ -133,7 +133,8 @@ type ForkOptions struct {
 	DiskRAMBudget    string   // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
 	DiskQuota        string   // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
 	Hugepages        bool     // opt-in MADV_HUGEPAGE for forked VMs (default MADV_NOHUGEPAGE)
-	Isolation        string   // standard or strict
+	Isolation        string   // standard, tenant, or strict
+	TenantID         string   // optional tenant scope forwarded to kido-d
 	Headless         bool     // --headless/--horizon: Black-Hole offscreen surface rebind for GPU forks
 	Display          bool     // --display: open a fresh host window when forking a display-enabled GPU VM
 	DisplayCapture   string   // --display-capture: optional PNG capture path for a forked display GPU VM
@@ -161,6 +162,7 @@ type RollbackOptions struct {
 	DiskQuota      string
 	Hugepages      bool
 	Isolation      string
+	TenantID       string
 	Headless       bool
 	Display        bool
 	DisplayCapture string
@@ -174,7 +176,7 @@ type RollbackResult struct {
 	Duration   time.Duration
 }
 
-func (r *Runtime) snapshotsDir() string           { return filepath.Join(r.Home, "snapshots") }
+func (r *Runtime) snapshotsDir() string           { return filepath.Join(r.StateRoot(), "snapshots") }
 func (r *Runtime) snapshotDir(name string) string { return filepath.Join(r.snapshotsDir(), name) }
 
 func safeSubpath(root, rel string) (string, error) {
@@ -226,6 +228,11 @@ func (r *Runtime) resolveParentRAMPath(info *Info) string {
 	}
 	if filepath.Dir(filepath.Dir(cand)) != filepath.Clean(r.snapshotsDir()) {
 		return ""
+	}
+	if r.tenantID != "" {
+		if _, err := VerifyContainedFile(r.snapshotsDir(), cand); err != nil {
+			return ""
+		}
 	}
 	dev, ino, uid, ok := regularFileIdentity(cand)
 	if !ok || int(uid) != os.Geteuid() {
@@ -690,18 +697,20 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		diskFormat = DiskFormatCow3
 		snapDiskArena = info.DiskArena
 		snapDiskSnapID = snapID
-		if snapIsolation == IsolationStrict && !cow3ArenaIsStrictID(info.DiskArena) {
-			// Explicit strict upgrade during snapshot creation: materialize into a fresh
-			// per-tenant AES-256-XTS encrypted arena and release the temporary standard snap.
-			tmpFlatPath := filepath.Join(tmpDir, ".cow3-strict-snap-"+randomHex(8)+".img")
+		needsSnapUpgrade := (snapIsolation == IsolationStrict && !cow3ArenaIsStrictID(info.DiskArena)) ||
+			(snapIsolation == IsolationTenant && !cow3ArenaIsEncryptedID(info.DiskArena))
+		if needsSnapUpgrade {
+			// Explicit tenant/strict upgrade during snapshot creation: materialize into a fresh
+			// per-tenant AES-256-XTS encrypted arena and release the temporary lower-isolation snap.
+			tmpFlatPath := filepath.Join(tmpDir, ".cow3-"+snapIsolation+"-snap-"+randomHex(8)+".img")
 			defer os.Remove(tmpFlatPath)
 
 			if _, ferr := r.Cow3Flatten(ctx, info.Backend, info.DiskArena, snapID, tmpFlatPath); ferr != nil {
-				return nil, fmt.Errorf("flatten KIDOCOW3 snapshot for strict upgrade: %w", ferr)
+				return nil, fmt.Errorf("flatten KIDOCOW3 snapshot for %s upgrade: %w", snapIsolation, ferr)
 			}
-			newArenaID, _, ierr := r.Cow3InitArena(ctx, info.Backend, tmpFlatPath, IsolationStrict, snapDiskPreset, snapDiskConf, snapDiskOpts)
+			newArenaID, _, ierr := r.Cow3InitArena(ctx, info.Backend, tmpFlatPath, snapIsolation, snapDiskPreset, snapDiskConf, snapDiskOpts)
 			if ierr != nil {
-				return nil, fmt.Errorf("init strict KIDOCOW3 snapshot arena: %w", ierr)
+				return nil, fmt.Errorf("init %s KIDOCOW3 snapshot arena: %w", snapIsolation, ierr)
 			}
 			newArenaDir, aerr := r.cow3ArenaDir(newArenaID)
 			if aerr != nil {
@@ -710,7 +719,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			createdStrictArenaDir = newArenaDir
 			newSnapID, berr := r.Cow3Branch(ctx, info.Backend, newArenaID, 0)
 			if berr != nil {
-				return nil, fmt.Errorf("branch strict KIDOCOW3 snapshot arena: %w", berr)
+				return nil, fmt.Errorf("branch %s KIDOCOW3 snapshot arena: %w", snapIsolation, berr)
 			}
 			r.cleanupCow3ContainerTip(context.Background(), info.Backend, info.DiskArena, snapID)
 			snapDiskArena = newArenaID
@@ -828,6 +837,12 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		guestMask = "255.255.255.0"
 	}
 
+	if r.tenantID != "" {
+		if labels == nil {
+			labels = make(map[string]string, 1)
+		}
+		labels[TenantLabel] = r.tenantID
+	}
 	snap := &Snapshot{
 		Name:              snapName,
 		SourceID:          info.ID,
@@ -957,6 +972,20 @@ func (r *Runtime) cloneVZBootFilesToSnapshot(info *Info, srcDir, tmpDir string) 
 }
 
 func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
+	if r.tenantID != "" {
+		if _, err := VerifyContainedDir(r.snapshotsDir(), dir); err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+				return nil, fmt.Errorf("%w: %s", ErrNoSnapshot, expectName)
+			}
+			return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
+		}
+		if _, err := VerifyContainedFile(r.snapshotsDir(), filepath.Join(dir, "snapshot.json")); err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+				return nil, fmt.Errorf("%w: %s", ErrNoSnapshot, expectName)
+			}
+			return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
+		}
+	}
 	if err := requireRealDir(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrNoSnapshot, expectName)
@@ -991,6 +1020,11 @@ func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
 	}
 	if snap.Name != "" && !ValidName(snap.Name) {
 		return nil, fmt.Errorf("snapshot %s: invalid name %q", expectName, snap.Name)
+	}
+	if r.tenantID != "" {
+		if got := snap.Labels[TenantLabel]; got != r.tenantID {
+			return nil, fmt.Errorf("snapshot %s: tenant label %q does not match runtime tenant %q", expectName, got, r.tenantID)
+		}
 	}
 	if _, err := NormalizeGuestOS(snap.OS); err != nil {
 		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
@@ -1163,6 +1197,19 @@ func (r *Runtime) resolveForkSource(ctx context.Context, sourceRef string) (snap
 // Fork creates and immediately resumes a new isolated container from either an existing snapshot
 // name or a running container reference.
 func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) (*engine.Container, error) {
+	if opts.TenantID != "" {
+		if r.tenantID != "" {
+			if opts.TenantID != r.tenantID {
+				return nil, fmt.Errorf("fork tenant %q does not match runtime tenant %q", opts.TenantID, r.tenantID)
+			}
+		} else {
+			scoped, err := r.ForTenant(opts.TenantID)
+			if err != nil {
+				return nil, err
+			}
+			return scoped.Fork(ctx, sourceRef, opts)
+		}
+	}
 	if sourceRef == "" {
 		return nil, errors.New("fork source must not be empty")
 	}
@@ -1207,6 +1254,19 @@ func (r *Runtime) Fork(ctx context.Context, sourceRef string, opts ForkOptions) 
 // When sourceRef is a running container, one ephemeral snapshot is captured once and shared across
 // all count forks. If any fork fails, partial containers are cleaned up cleanly.
 func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opts ForkManyOptions) ([]*engine.Container, error) {
+	if opts.TenantID != "" {
+		if r.tenantID != "" {
+			if opts.TenantID != r.tenantID {
+				return nil, fmt.Errorf("fork tenant %q does not match runtime tenant %q", opts.TenantID, r.tenantID)
+			}
+		} else {
+			scoped, err := r.ForTenant(opts.TenantID)
+			if err != nil {
+				return nil, err
+			}
+			return scoped.ForkMany(ctx, sourceRef, count, opts)
+		}
+	}
 	if sourceRef == "" {
 		return nil, errors.New("fork source must not be empty")
 	}
@@ -1244,18 +1304,13 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 		return nil, errors.New("--display-capture cannot be combined with --count > 1")
 	}
 	if opts.NamePrefix != "" {
-		existing, _ := r.all()
-		used := make(map[string]string, len(existing)*2)
-		for _, info := range existing {
-			used[info.Name] = info.ID
-			used[info.ID] = info.ID
-		}
+		idx := r.containerIndex()
 		for i := 1; i <= count; i++ {
 			cand := fmt.Sprintf("%s-%d", opts.NamePrefix, i)
 			if !ValidName(cand) {
 				return nil, fmt.Errorf("invalid container name %q from --name-prefix %q", cand, opts.NamePrefix)
 			}
-			if ownerID, dup := used[cand]; dup {
+			if ownerID, dup, cerr := idx.CheckNameAvailable(cand); cerr == nil && dup {
 				return nil, fmt.Errorf("container name %q is already in use by container %s", cand, ownerID)
 			}
 		}
@@ -1385,6 +1440,19 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 // from snapshotName first (leaving the existing container untouched on any fork error or cancel),
 // then atomically swaps out the old container and rebinds its logical name under canonical locking.
 func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName string, opts RollbackOptions) (*RollbackResult, error) {
+	if opts.TenantID != "" {
+		if r.tenantID != "" {
+			if opts.TenantID != r.tenantID {
+				return nil, fmt.Errorf("rollback tenant %q does not match runtime tenant %q", opts.TenantID, r.tenantID)
+			}
+		} else {
+			scoped, err := r.ForTenant(opts.TenantID)
+			if err != nil {
+				return nil, err
+			}
+			return scoped.Rollback(ctx, containerRef, snapshotName, opts)
+		}
+	}
 	if containerRef == "" {
 		return nil, errors.New("container reference must not be empty")
 	}
@@ -1452,13 +1520,13 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		if ierr != nil {
 			return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, ierr)
 		}
-		if oldInfo.Isolation == IsolationStrict && normIso != IsolationStrict {
-			return nil, fmt.Errorf("rollback %s: cannot downgrade --isolation from strict to standard", oldInfo.Name)
+		if isolationRank(normIso) < isolationRank(oldInfo.Isolation) {
+			return nil, fmt.Errorf("rollback %s: cannot downgrade --isolation from %s to %s", oldInfo.Name, oldInfo.Isolation, normIso)
 		}
 		isolation = normIso
 	}
-	if oldInfo.Isolation == IsolationStrict {
-		isolation = IsolationStrict
+	if isHardenedIsolation(oldInfo.Isolation) {
+		isolation = maxIsolation(oldInfo.Isolation, isolation)
 	}
 	diskPreset := opts.DiskPreset
 	if diskPreset == "" {
@@ -1521,9 +1589,12 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		return nil, fmt.Errorf("rollback %s: %w", oldInfo.Name, err)
 	}
 	rbNetEgress := resolveRollbackNetEgress(oldInfo, targetIso, explicitNetEgress)
-	if r.enforceStrictIsolation {
-		if targetIso != IsolationStrict || NetEgressMode(rbNetEgress) == egressModeStandard {
-			return nil, ErrStrictIsolationRequired
+	if minIso := r.enforcedMinIsolation(); isHardenedIsolation(minIso) {
+		if isolationRank(targetIso) < isolationRank(minIso) || NetEgressMode(rbNetEgress) == egressModeStandard {
+			if minIso == IsolationStrict {
+				return nil, ErrStrictIsolationRequired
+			}
+			return nil, ErrTenantIsolationRequired
 		}
 	}
 
@@ -1676,6 +1747,8 @@ func (r *Runtime) commitRollbackCutover(ctx context.Context, oldInfo *Info, newC
 	ctr := newInfo.container()
 	unlockNew()
 	unlockAll()
+	r.containerIndex().Delete(curOld.ID)
+	r.containerIndex().Upsert(newInfo)
 
 	if curOld.DiskFormat == DiskFormatCow3 && curOld.DiskArena != "" {
 		if curOld.DiskMode != DiskModeEphemeral {
@@ -1777,9 +1850,12 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		}
 		netEgress = envNorm
 	}
-	if r.enforceStrictIsolation {
-		if isolation != IsolationStrict || NetEgressMode(netEgress) == egressModeStandard {
-			return nil, ErrStrictIsolationRequired
+	if minIso := r.enforcedMinIsolation(); isHardenedIsolation(minIso) {
+		if isolationRank(isolation) < isolationRank(minIso) || NetEgressMode(netEgress) == egressModeStandard {
+			if minIso == IsolationStrict {
+				return nil, ErrStrictIsolationRequired
+			}
+			return nil, ErrTenantIsolationRequired
 		}
 	}
 	if snap.Backend == backendQEMU {
@@ -1859,6 +1935,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		}
 		if idRE.MatchString(info.ID) {
 			os.RemoveAll(dstDir)
+			r.containerIndex().Delete(info.ID)
 		}
 	}
 

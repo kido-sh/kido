@@ -42,7 +42,7 @@ const (
 	cow3CommandTimeout = 120 * time.Second
 )
 
-var cow3ArenaIDRE = regexp.MustCompile(`^(std|strict)-[0-9a-f]{12,32}$`)
+var cow3ArenaIDRE = regexp.MustCompile(`^(std|tenant|strict)-[0-9a-f]{12,32}$`)
 
 // Cow3InitResult is the JSON payload returned by `kido-vmm cow3 init --json`.
 type Cow3InitResult struct {
@@ -340,8 +340,8 @@ func scanCow3ConfHints(confPath string) (preset string, iso string, err error) {
 			if ierr != nil {
 				return "", "", fmt.Errorf("--disk-conf %q line %d: %w", confPath, lineNo+1, ierr)
 			}
-			if iso == IsolationStrict && norm != IsolationStrict {
-				return "", "", fmt.Errorf("--disk-conf %q line %d: cannot downgrade isolation from strict to standard", confPath, lineNo+1)
+			if iso != "" && isolationRank(norm) < isolationRank(iso) {
+				return "", "", fmt.Errorf("--disk-conf %q line %d: cannot downgrade isolation from %s to %s", confPath, lineNo+1, iso, norm)
 			}
 			iso = norm
 		}
@@ -350,7 +350,7 @@ func scanCow3ConfHints(confPath string) (preset string, iso string, err error) {
 }
 
 // ResolveCow3DiskSettings validates and resolves effective (diskMode, preset, absConf, opts, isolation)
-// matching the Rust resolve_cow3_cli_patch precedence and monotonic strict isolation invariant.
+// matching the Rust resolve_cow3_cli_patch precedence and monotonic isolation invariant.
 func ResolveCow3DiskSettings(baseIso, requestedIso, diskMode, diskPreset, diskConf string, diskOpts []string, autoRemove bool) (effMode, effPreset, absConf string, cleanOpts []string, effIso string, err error) {
 	if baseIso != "" {
 		baseIso, err = NormalizeIsolation(baseIso)
@@ -363,16 +363,16 @@ func ResolveCow3DiskSettings(baseIso, requestedIso, diskMode, diskPreset, diskCo
 		if err != nil {
 			return "", "", "", nil, "", err
 		}
-		if baseIso == IsolationStrict && requestedIso != IsolationStrict {
-			return "", "", "", nil, "", errors.New("cannot downgrade --isolation from strict to standard")
+		if baseIso != "" && isolationRank(requestedIso) < isolationRank(baseIso) {
+			return "", "", "", nil, "", fmt.Errorf("cannot downgrade --isolation from %s to %s", baseIso, requestedIso)
 		}
 	}
 	effIso = baseIso
 	if effIso == "" {
 		effIso = IsolationStandard
 	}
-	if requestedIso == IsolationStrict {
-		effIso = IsolationStrict
+	if requestedIso != "" {
+		effIso = maxIsolation(effIso, requestedIso)
 	}
 
 	normPreset, err := NormalizeDiskPreset(diskPreset)
@@ -393,12 +393,10 @@ func ResolveCow3DiskSettings(baseIso, requestedIso, diskMode, diskPreset, diskCo
 		return "", "", "", nil, "", err
 	}
 	if confIso != "" {
-		if effIso == IsolationStrict && confIso != IsolationStrict {
-			return "", "", "", nil, "", errors.New("--disk-conf cannot downgrade isolation from strict to standard")
+		if isolationRank(confIso) < isolationRank(effIso) {
+			return "", "", "", nil, "", fmt.Errorf("--disk-conf cannot downgrade isolation from %s to %s", effIso, confIso)
 		}
-		if confIso == IsolationStrict {
-			effIso = IsolationStrict
-		}
+		effIso = maxIsolation(effIso, confIso)
 	}
 	effPreset = confPreset
 	if normPreset != "" {
@@ -419,10 +417,10 @@ func ResolveCow3DiskSettings(baseIso, requestedIso, diskMode, diskPreset, diskCo
 			if ierr != nil {
 				return "", "", "", nil, "", ierr
 			}
-			if effIso == IsolationStrict && norm != IsolationStrict {
-				return "", "", "", nil, "", errors.New("--disk-opt cannot downgrade isolation from strict to standard")
+			if isolationRank(norm) < isolationRank(effIso) {
+				return "", "", "", nil, "", fmt.Errorf("--disk-opt cannot downgrade isolation from %s to %s", effIso, norm)
 			}
-			effIso = norm
+			effIso = maxIsolation(effIso, norm)
 		}
 	}
 
@@ -442,7 +440,7 @@ func ResolveCow3DiskSettings(baseIso, requestedIso, diskMode, diskPreset, diskCo
 }
 
 func (r *Runtime) arenasDir() string {
-	return filepath.Join(r.Home, "arenas")
+	return filepath.Join(r.StateRoot(), "arenas")
 }
 
 func validCow3ArenaID(id string) bool {
@@ -453,6 +451,10 @@ func cow3ArenaIsStrictID(id string) bool {
 	return strings.HasPrefix(id, "strict-")
 }
 
+func cow3ArenaIsEncryptedID(id string) bool {
+	return strings.HasPrefix(id, "strict-") || strings.HasPrefix(id, "tenant-")
+}
+
 func (r *Runtime) cow3ArenaDir(arenaID string) (string, error) {
 	if !validCow3ArenaID(arenaID) {
 		return "", fmt.Errorf("invalid KIDOCOW3 arena ID %q", arenaID)
@@ -460,6 +462,11 @@ func (r *Runtime) cow3ArenaDir(arenaID string) (string, error) {
 	dir := filepath.Join(r.arenasDir(), arenaID)
 	if filepath.Dir(filepath.Clean(dir)) != filepath.Clean(r.arenasDir()) {
 		return "", fmt.Errorf("invalid KIDOCOW3 arena path %q", arenaID)
+	}
+	if r.tenantID != "" {
+		if _, err := VerifyContainedPathOrParent(r.arenasDir(), dir); err != nil {
+			return "", fmt.Errorf("invalid KIDOCOW3 arena path %q: %w", arenaID, err)
+		}
 	}
 	return dir, nil
 }
@@ -476,8 +483,8 @@ func cow3ArenaKeyFile(arenaDir string, arenaID string) (string, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	if cow3ArenaIsStrictID(arenaID) {
-		return "", fmt.Errorf("strict KIDOCOW3 arena %s is missing %s", arenaID, cow3KeyFileName)
+	if cow3ArenaIsEncryptedID(arenaID) {
+		return "", fmt.Errorf("encrypted KIDOCOW3 arena %s is missing %s", arenaID, cow3KeyFileName)
 	}
 	return "", nil
 }
@@ -610,8 +617,11 @@ func (r *Runtime) Cow3InitArena(ctx context.Context, backend, backing, isolation
 		return "", nil, err
 	}
 	prefix := "std-"
-	if iso == IsolationStrict {
+	switch iso {
+	case IsolationStrict:
 		prefix = "strict-"
+	case IsolationTenant:
+		prefix = "tenant-"
 	}
 	var arenaID, arenaDir string
 	for range 8 {
@@ -653,7 +663,7 @@ func (r *Runtime) Cow3InitArena(ctx context.Context, backend, backing, isolation
 	for _, opt := range opts {
 		args = append(args, "--disk-opt", opt)
 	}
-	if iso == IsolationStrict {
+	if isHardenedIsolation(iso) {
 		args = append(args, "--gen-key-file", filepath.Join(arenaDir, cow3KeyFileName))
 	}
 
@@ -1016,8 +1026,8 @@ func (r *Runtime) prepareCow3ContainerDisk(info *Info, backing string) (bool, er
 	vmm := r.cow3VMMBinary(info.Backend)
 	explicitCow3 := info.DiskPreset != "" || info.DiskConf != "" || len(info.DiskOpts) > 0
 	if vmm == "" {
-		if info.Isolation == IsolationStrict || explicitCow3 {
-			return false, fmt.Errorf("persistent KIDOCOW3 / --isolation=strict requires %s binary", info.Backend)
+		if isHardenedIsolation(info.Isolation) || explicitCow3 {
+			return false, fmt.Errorf("persistent KIDOCOW3 / --isolation=%s requires %s binary", info.Isolation, info.Backend)
 		}
 		return false, nil
 	}
@@ -1072,18 +1082,22 @@ func (r *Runtime) forkCow3FromSnapshot(ctx context.Context, info *Info, snap *Sn
 		return nil, err
 	}
 
-	// Persistent strict fork from a standard KIDOCOW3 snapshot materializes into a fresh
-	// per-tenant AES-256-XTS encrypted arena so strict writes never land in a standard arena.
-	if info.DiskMode == DiskModePersistent && info.Isolation == IsolationStrict && !cow3ArenaIsStrictID(snap.DiskArena) {
-		tmpFlatPath := filepath.Join(dstDir, ".cow3-strict-base-"+randomHex(8)+".img")
+	// Persistent strict/tenant fork upgrading out of a lower-isolation KIDOCOW3 arena
+	// materializes into a fresh per-tenant AES-256-XTS encrypted arena so hardened writes
+	// never land in an unencrypted (or weaker) arena.
+	needsEncryptedUpgrade := info.DiskMode == DiskModePersistent &&
+		((info.Isolation == IsolationStrict && !cow3ArenaIsStrictID(snap.DiskArena)) ||
+			(info.Isolation == IsolationTenant && !cow3ArenaIsEncryptedID(snap.DiskArena)))
+	if needsEncryptedUpgrade {
+		tmpFlatPath := filepath.Join(dstDir, ".cow3-"+info.Isolation+"-base-"+randomHex(8)+".img")
 		defer os.Remove(tmpFlatPath)
 
 		if _, err := r.Cow3Flatten(ctx, snap.Backend, snap.DiskArena, snap.DiskSnapID, tmpFlatPath); err != nil {
-			return nil, fmt.Errorf("flatten snapshot for strict arena upgrade: %w", err)
+			return nil, fmt.Errorf("flatten snapshot for %s arena upgrade: %w", info.Isolation, err)
 		}
-		newArenaID, _, err := r.Cow3InitArena(ctx, snap.Backend, tmpFlatPath, IsolationStrict, info.DiskPreset, info.DiskConf, info.DiskOpts)
+		newArenaID, _, err := r.Cow3InitArena(ctx, snap.Backend, tmpFlatPath, info.Isolation, info.DiskPreset, info.DiskConf, info.DiskOpts)
 		if err != nil {
-			return nil, fmt.Errorf("init strict KIDOCOW3 arena: %w", err)
+			return nil, fmt.Errorf("init %s KIDOCOW3 arena: %w", info.Isolation, err)
 		}
 		newArenaDir, err := r.cow3ArenaDir(newArenaID)
 		if err != nil {
@@ -1092,7 +1106,7 @@ func (r *Runtime) forkCow3FromSnapshot(ctx context.Context, info *Info, snap *Sn
 		tipSnapID, err := r.Cow3Branch(ctx, snap.Backend, newArenaID, 0)
 		if err != nil {
 			removeArenaDirSecure(newArenaDir)
-			return nil, fmt.Errorf("branch strict KIDOCOW3 arena: %w", err)
+			return nil, fmt.Errorf("branch %s KIDOCOW3 arena: %w", info.Isolation, err)
 		}
 		if err := writeCow3Tip(dstDir, tipSnapID); err != nil {
 			removeArenaDirSecure(newArenaDir)

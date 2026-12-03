@@ -53,7 +53,7 @@ type Network struct {
 	Created  time.Time `json:"created"`
 }
 
-func (r *Runtime) networksDir() string { return filepath.Join(r.Home, "networks") }
+func (r *Runtime) networksDir() string { return filepath.Join(r.StateRoot(), "networks") }
 
 // networkBase is the path prefix of a network's files: NAME.json, .vmnet, .users, .lock, .pid, .log.
 func (r *Runtime) networkBase(name string) string { return filepath.Join(r.networksDir(), name) }
