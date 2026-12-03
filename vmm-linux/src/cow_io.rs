@@ -1403,6 +1403,10 @@ impl BaseDiskReader {
         &self.file
     }
 
+    pub fn open_key(&self) -> Sha256CacheKey {
+        self.open_key
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }

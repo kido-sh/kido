@@ -352,6 +352,13 @@ func (t *TargetDescriptor) Arch() string {
 			return NormalizeTargetArch(s)
 		}
 	}
+	if t != nil && t.SnapshotPinned != nil {
+		if v, ok := t.SnapshotPinned["cpu.arch"]; ok {
+			if s, ok := asString(v); ok && s != "" {
+				return NormalizeTargetArch(s)
+			}
+		}
+	}
 	return "arm64"
 }
 

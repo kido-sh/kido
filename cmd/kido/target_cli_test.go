@@ -162,4 +162,44 @@ func TestImagesTargetColumnAndLegacyFormatCompat(t *testing.T) {
 	if goruntime.GOARCH == "amd64" && (strings.Contains(hostOut, "sme_svl") || strings.Contains(hostOut, "tag_bits")) {
 		t.Fatalf("amd64 host caps leaked arm64 fields:\n%s", hostOut)
 	}
+
+	// `kido snapshot inspect` surfaces TargetPinned and filters cross-arch fields.
+	snapDir := filepath.Join(home, "snapshots", "snap-pinned-cli")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapJSON, err := json.Marshal(&runtime.Snapshot{
+		Name:       "snap-pinned-cli",
+		Backend:    "kvm",
+		OS:         "linux",
+		Arch:       "amd64",
+		DiskFormat: "cow3",
+		TargetPinned: &engine.TargetDescriptor{
+			Schema: engine.TargetSchemaV1,
+			SnapshotPinned: map[string]any{
+				"cpu.arch":          "amd64",
+				"mem.page_size":     int64(4096),
+				"machine.irqchip":   "x86-apic",
+				"cpu.xsave_mask":    int64(0x2e7),
+				"cpu.sme_svl_exact": int64(512),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "snapshot.json"), snapJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapInspOut := captureCLIOut(t, func() {
+		if rc := ctrSnapshotInspect(context.Background(), []string{"snap-pinned-cli"}); rc != 0 {
+			t.Fatalf("ctrSnapshotInspect exited %d", rc)
+		}
+	})
+	if !strings.Contains(snapInspOut, `"targetPinned"`) || !strings.Contains(snapInspOut, `"x86-apic"`) || !strings.Contains(snapInspOut, `"cpu.xsave_mask"`) {
+		t.Fatalf("kido snapshot inspect missing targetPinned fields:\n%s", snapInspOut)
+	}
+	if strings.Contains(snapInspOut, "sme_svl") {
+		t.Fatalf("kido snapshot inspect leaked arm64 sme_svl field on amd64 snapshot:\n%s", snapInspOut)
+	}
 }

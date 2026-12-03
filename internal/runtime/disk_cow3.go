@@ -1164,6 +1164,125 @@ func (r *Runtime) cleanupCow3ContainerTip(ctx context.Context, backend, arenaID 
 	_, _ = r.Cow3DeleteWithPrune(ctx, backend, arenaID, snapID, true)
 }
 
+// promoteEphemeralContainerToCow3 promotes a paused ephemeral Rust-VMM container directly from
+// its in-memory MemCowDisk over a raw base image into a fresh KIDOCOW3 arena (with
+// KIDOBLK-SPARSE01 base digest and per-tenant AES-256-XTS encryption in tenant/strict modes).
+// On success, the live VMM has switched cleanly onto Cow3Disk and info is updated and saved on disk.
+func (r *Runtime) promoteEphemeralContainerToCow3(info *Info, srcDir, isolation, preset, conf string, opts []string) error {
+	basePath := info.DiskBase
+	if basePath == "" {
+		basePath = filepath.Join(srcDir, cow3BaseFileName)
+	}
+	if err := requireRegularFile(basePath); err != nil {
+		return fmt.Errorf("ephemeral base disk: %w", err)
+	}
+	iso, err := NormalizeIsolation(isolation)
+	if err != nil {
+		return err
+	}
+	if info.Isolation != "" {
+		baseIso, berr := NormalizeIsolation(info.Isolation)
+		if berr != nil {
+			return berr
+		}
+		if isolationRank(iso) < isolationRank(baseIso) {
+			return fmt.Errorf("cannot downgrade %s ephemeral disk to %s KIDOCOW3 arena", baseIso, iso)
+		}
+	}
+	if err := os.MkdirAll(r.arenasDir(), 0o700); err != nil {
+		return fmt.Errorf("create arenas dir: %w", err)
+	}
+	prefix := "std-"
+	switch iso {
+	case IsolationStrict:
+		prefix = "strict-"
+	case IsolationTenant:
+		prefix = "tenant-"
+	}
+	var arenaID, arenaDir string
+	for range 8 {
+		cand := prefix + randomHex(6)
+		dir := filepath.Join(r.arenasDir(), cand)
+		if err := os.Mkdir(dir, 0o700); err == nil {
+			arenaID, arenaDir = cand, dir
+			break
+		} else if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("create arena dir: %w", err)
+		}
+	}
+	if arenaID == "" {
+		return errors.New("failed to allocate unique KIDOCOW3 arena ID")
+	}
+	cleanupArena := func() {
+		removeArenaDirSecure(arenaDir)
+	}
+
+	arenaBase := filepath.Join(arenaDir, cow3BaseFileName)
+	if err := hardlinkOrClone(basePath, arenaBase); err != nil {
+		cleanupArena()
+		return fmt.Errorf("stage KIDOCOW3 base disk: %w", err)
+	}
+	tipPath := filepath.Join(srcDir, cow3TipFileName)
+
+	parts := []string{
+		"COW3",
+		"arena=" + arenaDir,
+		"base=" + arenaBase,
+		"tip=" + tipPath,
+		"isolation=" + iso,
+	}
+	keyPath := ""
+	if isHardenedIsolation(iso) {
+		keyPath = filepath.Join(arenaDir, cow3KeyFileName)
+		parts = append(parts, "key="+keyPath)
+	}
+	if preset != "" {
+		parts = append(parts, "preset="+preset)
+	}
+	if conf != "" {
+		parts = append(parts, "conf="+conf)
+	}
+	for _, opt := range opts {
+		parts = append(parts, "opt="+opt)
+	}
+	for _, part := range parts[1:] {
+		if strings.ContainsAny(part, "\t\r\n\x00") {
+			cleanupArena()
+			return errors.New("KIDOCOW3 promotion argument contains invalid control characters")
+		}
+	}
+
+	if _, err := vmmControl(srcDir, "PROMOTE_DISK "+strings.Join(parts, "\t"), snapshotSaveTimeout); err != nil {
+		cleanupArena()
+		_ = os.Remove(tipPath)
+		return err
+	}
+
+	promotedTipID, err := readCow3SnapFile(tipPath)
+	if err != nil {
+		return fmt.Errorf("read promoted KIDOCOW3 tip: %w", err)
+	}
+	if promotedTipID == 0 {
+		return errors.New("promoted KIDOCOW3 tip returned invalid snap_id 0")
+	}
+	if keyPath != "" {
+		if err := requireRegularFile(keyPath); err != nil {
+			return fmt.Errorf("%s KIDOCOW3 key file missing after promotion: %w", iso, err)
+		}
+	}
+
+	info.DiskFormat = DiskFormatCow3
+	info.DiskArena = arenaID
+	info.DiskSnapID = promotedTipID
+	info.DiskBase = arenaBase
+	info.DiskLayers = nil
+	info.Isolation = iso
+	if err := r.save(info); err != nil {
+		return fmt.Errorf("save promoted KIDOCOW3 metadata: %w", err)
+	}
+	return nil
+}
+
 func (r *Runtime) cow3VMMDiskConfig(info *Info, dir string) (arenaDir, basePath string, snapID uint64, tipFile, keyFile string, err error) {
 	arenaDir, err = r.cow3ArenaDir(info.DiskArena)
 	if err != nil {

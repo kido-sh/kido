@@ -1859,27 +1859,10 @@ impl KvmVm {
             if !is_paused {
                 return Err("VM must be paused before PROMOTE_DISK".to_string());
             }
-            if dst_str.is_empty() || dst_str.contains('\0') || dst_str.contains('\n') || dst_str.contains('\r') {
-                return Err("invalid promote disk destination path".to_string());
-            }
-            let p = Path::new(dst_str);
-            if !p.is_absolute() {
-                return Err("promote disk destination must be absolute".to_string());
-            }
-            for comp in p.components() {
-                if matches!(comp, std::path::Component::ParentDir) {
-                    return Err("promote disk destination must not contain '..'".to_string());
-                }
-            }
             let Some(ref blk) = snap_ctx.root_blk else {
                 return Err("VM has no root disk attached".to_string());
             };
-            if blk.is_cow3() {
-                blk.commit_cow3_snapshot_to_file(p)?;
-            } else {
-                blk.promote_to_cow2(p)?;
-            }
-            Ok(())
+            blk.handle_promote_disk_cmd(dst_str)
         };
 
         let mut fds = vec![

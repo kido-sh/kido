@@ -1421,6 +1421,10 @@ impl Cow3Arena {
         self.hdr.disk_bytes
     }
 
+    pub fn base(&self) -> Option<&BaseDiskReader> {
+        self.base.as_ref()
+    }
+
     pub fn latest_snap_id(&self) -> u64 {
         self.manifest.state.latest_snap_id
     }
@@ -1750,6 +1754,20 @@ impl Cow3Arena {
         F: FnMut(u64, &mut [u8; COW_BLOCK_SIZE_USIZE]) -> Result<(), CowError>,
     {
         self.commit_streaming_inner(parent_snap_id, sorted_entries, load_block, false)
+    }
+
+    /// Streams sorted `(blk, is_tombstone)` updates into segments with mandatory durable sync
+    /// (`sync_active` before manifest append and manifest `fsync`), regardless of `sync_on_commit`.
+    pub fn commit_streaming_sync<F>(
+        &mut self,
+        parent_snap_id: u64,
+        sorted_entries: &[(u64, bool)],
+        load_block: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut(u64, &mut [u8; COW_BLOCK_SIZE_USIZE]) -> Result<(), CowError>,
+    {
+        self.commit_streaming_inner(parent_snap_id, sorted_entries, load_block, true)
     }
 
     fn commit_streaming_inner<F>(

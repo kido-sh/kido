@@ -375,3 +375,47 @@ func TestValidateAndParseRequirementFlag(t *testing.T) {
 		t.Fatalf("ParseRequirementFlag(mem.va_bits_min) = %+v, %v", r4, err)
 	}
 }
+
+func TestFilterForArchPinnedOnlyDescriptor(t *testing.T) {
+	amd64Pinned := &TargetDescriptor{
+		Schema: TargetSchemaV1,
+		SnapshotPinned: map[string]any{
+			"cpu.arch":          "amd64",
+			"cpu.xsave_mask":    int64(0x2e7),
+			"cpu.sme_svl_exact": int64(512),
+			"mem.tag_bits":      int64(4),
+			"mem.page_size":     int64(4096),
+			"machine.irqchip":   "x86-apic",
+		},
+	}
+	if got := amd64Pinned.Arch(); got != "amd64" {
+		t.Fatalf("pinned-only amd64 Arch() = %q, want amd64", got)
+	}
+	fAMD := amd64Pinned.FilterForArch()
+	if _, ok := fAMD.SnapshotPinned["cpu.xsave_mask"]; !ok {
+		t.Fatal("amd64 pinned-only FilterForArch must preserve cpu.xsave_mask")
+	}
+	for _, banned := range []string{"cpu.sme_svl_exact", "mem.tag_bits"} {
+		if _, ok := fAMD.SnapshotPinned[banned]; ok {
+			t.Errorf("amd64 pinned-only FilterForArch leaked %s", banned)
+		}
+	}
+
+	arm64Pinned := &TargetDescriptor{
+		Schema: TargetSchemaV1,
+		SnapshotPinned: map[string]any{
+			"cpu.arch":          "arm64",
+			"cpu.xsave_mask":    int64(0xe7),
+			"cpu.sme_svl_exact": int64(512),
+			"mem.page_size":     int64(16384),
+			"machine.irqchip":   "gicv3",
+		},
+	}
+	fARM := arm64Pinned.FilterForArch()
+	if _, ok := fARM.SnapshotPinned["cpu.xsave_mask"]; ok {
+		t.Error("arm64 pinned-only FilterForArch leaked cpu.xsave_mask")
+	}
+	if _, ok := fARM.SnapshotPinned["cpu.sme_svl_exact"]; !ok {
+		t.Error("arm64 pinned-only FilterForArch must preserve cpu.sme_svl_exact")
+	}
+}

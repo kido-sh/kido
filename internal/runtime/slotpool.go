@@ -397,23 +397,25 @@ type SlotPoolConfig struct {
 
 // CachedSnapshot holds immutable validated metadata and a pinned read-only directory fd for a snapshot.
 type CachedSnapshot struct {
-	SnapDir    string
-	DirFD      int
-	DirDev     uint64
-	DirIno     uint64
-	StateIno   uint64
-	StateSize  int64
-	StateMtime int64
-	RAMIno     uint64
-	RAMSize    uint64
-	ArchID     uint32
-	NumCPUs    int
-	GICVersion string
-	IPABits    uint32
-	PageSize   uint32
-	HasHotset  bool
-	HotsetIno  uint64
-	HotsetSize int64
+	SnapDir      string
+	DirFD        int
+	DirDev       uint64
+	DirIno       uint64
+	StateIno     uint64
+	StateSize    int64
+	StateMtime   int64
+	RAMIno       uint64
+	RAMSize      uint64
+	ArchID       uint32
+	NumCPUs      int
+	GICVersion   string
+	IPABits      uint32
+	PageSize     uint32
+	HasHotset    bool
+	HotsetIno    uint64
+	HotsetSize   int64
+	TargetPinned *engine.TargetDescriptor
+	TenantLabel  string
 
 	fdMu   sync.RWMutex
 	closed bool
@@ -783,6 +785,30 @@ func loadAndValidateSnapshotDir(clean string, dirFD int, dirSt unix.Stat_t) (*Ca
 		entry.HotsetSize = hotSt.Size
 	} else if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("open snapshot hotset.bin: %w", err)
+	}
+
+	snapJSONFD, _, err := openAtNoFollowRO(dirFD, "snapshot.json")
+	if err == nil {
+		snapRaw, sErr := readFDAllBounded(snapJSONFD, 1<<20)
+		_ = unix.Close(snapJSONFD)
+		if sErr != nil {
+			return nil, fmt.Errorf("read snapshot snapshot.json: %w", sErr)
+		}
+		var snapMeta Snapshot
+		if jErr := decodeSnapshotJSON(snapRaw, &snapMeta); jErr != nil {
+			return nil, fmt.Errorf("decode snapshot snapshot.json: %w", jErr)
+		}
+		if snapMeta.Labels != nil {
+			entry.TenantLabel = strings.TrimSpace(snapMeta.Labels[TenantLabel])
+		}
+		if snapMeta.TargetPinned != nil {
+			if tErr := checkSnapshotTarget(&snapMeta); tErr != nil {
+				return nil, tErr
+			}
+			entry.TargetPinned = snapMeta.TargetPinned.Clone()
+		}
+	} else if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("open snapshot snapshot.json: %w", err)
 	}
 
 	return entry, nil
@@ -1903,6 +1929,17 @@ func (d *SlotPoolDaemon) handlePrewarm(ctx context.Context, req SlotClaimRPC) Sl
 		if err != nil {
 			return SlotClaimResponse{OK: false, Error: err.Error()}
 		}
+		if cached.TargetPinned != nil {
+			if tErr := checkSnapshotTarget(&Snapshot{TargetPinned: cached.TargetPinned}); tErr != nil {
+				return SlotClaimResponse{OK: false, Error: tErr.Error()}
+			}
+		}
+		if tenantID != "" && cached.TenantLabel != "" && cached.TenantLabel != tenantID {
+			return SlotClaimResponse{
+				OK:    false,
+				Error: fmt.Sprintf("tenant %q prewarm snapshot label %q mismatch", tenantID, cached.TenantLabel),
+			}
+		}
 		if targetCPUs == 0 {
 			targetCPUs = cached.NumCPUs
 		}
@@ -2280,6 +2317,17 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 			_ = unix.Close(hotsetFD)
 		}
 	}()
+	if cached.TargetPinned != nil {
+		if tErr := checkSnapshotTarget(&Snapshot{TargetPinned: cached.TargetPinned}); tErr != nil {
+			return SlotClaimResponse{OK: false, Error: tErr.Error()}
+		}
+	}
+	if tenantID != "" && cached.TenantLabel != "" && cached.TenantLabel != tenantID {
+		return SlotClaimResponse{
+			OK:    false,
+			Error: fmt.Sprintf("tenant %q claim snapshot label %q mismatch", tenantID, cached.TenantLabel),
+		}
+	}
 	wantArch, aerr := expectedHostSnapshotArch(goruntime.GOOS, goruntime.GOARCH)
 	if aerr != nil {
 		return SlotClaimResponse{OK: false, Error: aerr.Error()}

@@ -3,9 +3,18 @@ package runtime
 import (
 	"encoding/binary"
 	"sort"
+	"sync"
 	"unsafe"
 
 	"github.com/kido-sh/kido/internal/engine"
+)
+
+var (
+	cachedHostTargetOnce sync.Once
+	cachedHostTargetVal  *engine.TargetDescriptor
+	// hostTargetForSnapshot returns the current host's capabilities for snapshot
+	// pinning and restore validation. Tests may replace this hook.
+	hostTargetForSnapshot = cachedHostTarget
 )
 
 // ProbeHostTarget dynamically probes the running host's hardware, OS, memory, and virtualization
@@ -16,6 +25,29 @@ func ProbeHostTarget() *engine.TargetDescriptor {
 		return nil
 	}
 	return desc.FilterForArch()
+}
+
+func cachedHostTarget() *engine.TargetDescriptor {
+	cachedHostTargetOnce.Do(func() {
+		cachedHostTargetVal = ProbeHostTarget()
+	})
+	return cachedHostTargetVal
+}
+
+// snapshotPinnedTarget extracts a compact, arch-filtered sh.kido.target.v1 descriptor
+// containing only SnapshotPinned invariants for persistence in snapshot.json.
+func snapshotPinnedTarget(host *engine.TargetDescriptor) *engine.TargetDescriptor {
+	if host == nil {
+		return nil
+	}
+	filtered := host.FilterForArch()
+	if filtered == nil || len(filtered.SnapshotPinned) == 0 {
+		return nil
+	}
+	return &engine.TargetDescriptor{
+		Schema:         engine.TargetSchemaV1,
+		SnapshotPinned: filtered.Clone().SnapshotPinned,
+	}
 }
 
 func hostEndianness() string {

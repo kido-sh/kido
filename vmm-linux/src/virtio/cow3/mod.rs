@@ -13,11 +13,13 @@ pub use crate::crypto::ZeroizingKey;
 pub use cli::{resolve_cow3_cli_config, resolve_cow3_cli_patch, run_cow3_cli};
 pub use config::{Cow3Config, Cow3ConfigPatch, Cow3Profile};
 pub use disk::{
-    generate_strict_key_file, read_strict_key_file, write_tip_file_atomic, CompactStats, Cow3Arena,
-    Cow3Disk, Cow3InspectInfo, Cow3SnapSummary, DirtyBlock, EpochLease, HEADER_FILE_NAME,
-    MANIFEST_FILE_NAME,
+    generate_strict_key_file, read_strict_key_file, write_tip_file_atomic,
+    zeroize_and_unlink_key_file, CompactStats, Cow3Arena, Cow3Disk, Cow3InspectInfo,
+    Cow3SnapSummary, DirtyBlock, EpochLease, HEADER_FILE_NAME, MANIFEST_FILE_NAME,
 };
-pub use format::{Cow3Descriptor, Cow3VolumeHeader, PhysAddr, COW3_HDR_BYTES, COW3_MAGIC};
+pub use format::{
+    constant_time_eq32, Cow3Descriptor, Cow3VolumeHeader, PhysAddr, COW3_HDR_BYTES, COW3_MAGIC,
+};
 pub use gc::GcStats;
 pub use manifest::SnapRecord;
 pub use radix::{Leaf16Entry, RadixGeometry};

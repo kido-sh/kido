@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -66,47 +67,48 @@ type SnapshotDisk struct {
 
 // Snapshot is snapshots/<name>/snapshot.json: metadata for a saved VM memory snapshot.
 type Snapshot struct {
-	Name              string            `json:"name"`
-	SourceID          string            `json:"sourceID"`
-	SourceName        string            `json:"sourceName"`
-	Image             string            `json:"image"`
-	OS                string            `json:"os,omitempty"`
-	Arch              string            `json:"arch,omitempty"`
-	RootUUID          string            `json:"rootUUID"`
-	Backend           string            `json:"backend"`
-	DiskFormat        string            `json:"diskFormat"` // "cow3", "cow", or "raw"
-	DiskArena         string            `json:"diskArena,omitempty"`
-	DiskSnapID        uint64            `json:"diskSnapID,omitempty"`
-	DiskLayers        []string          `json:"diskLayers,omitempty"`
-	Isolation         string            `json:"isolation,omitempty"`
-	DiskPreset        string            `json:"diskPreset,omitempty"`
-	DiskConf          string            `json:"diskConf,omitempty"`
-	DiskOpts          []string          `json:"diskOpts,omitempty"`
-	CPUs              int               `json:"cpus"`
-	MemoryMB          int               `json:"memoryMB"`
-	GPU               bool              `json:"gpu,omitempty"`
-	GPUMemoryMB       int               `json:"gpuMemoryMB,omitempty"`
-	GPUWorker         string            `json:"gpuWorker,omitempty"`
-	GPUMode           string            `json:"gpuMode,omitempty"`
-	GPUMinMetal       string            `json:"gpuMinMetal,omitempty"`
-	GPUMaxMetal       string            `json:"gpuMaxMetal,omitempty"`
-	GPUMinFamily      string            `json:"gpuMinFamily,omitempty"`
-	GPUMaxFamily      string            `json:"gpuMaxFamily,omitempty"`
-	GPUDrainTimeoutMs *int64            `json:"gpuDrainTimeoutMs,omitempty"`
-	Display           bool              `json:"display,omitempty"`
-	DisplaySize       string            `json:"displaySize,omitempty"`
-	DisplayTitle      string            `json:"displayTitle,omitempty"`
-	DisplayCapture    string            `json:"displayCapture,omitempty"`
-	Network           string            `json:"network,omitempty"`
-	NetEgress         string            `json:"netEgress,omitempty"`
-	GuestIP           string            `json:"guestIP,omitempty"`
-	GuestGW           string            `json:"guestGW,omitempty"`
-	GuestMask         string            `json:"guestMask,omitempty"`
-	GuestMAC          string            `json:"guestMAC,omitempty"`
-	ExtraDisks        []SnapshotDisk    `json:"extraDisks,omitempty"`
-	Labels            map[string]string `json:"labels,omitempty"`
-	Created           time.Time         `json:"created"`
-	SizeBytes         int64             `json:"sizeBytes"`
+	Name              string                   `json:"name"`
+	SourceID          string                   `json:"sourceID"`
+	SourceName        string                   `json:"sourceName"`
+	Image             string                   `json:"image"`
+	OS                string                   `json:"os,omitempty"`
+	Arch              string                   `json:"arch,omitempty"`
+	TargetPinned      *engine.TargetDescriptor `json:"targetPinned,omitempty"`
+	RootUUID          string                   `json:"rootUUID"`
+	Backend           string                   `json:"backend"`
+	DiskFormat        string                   `json:"diskFormat"` // "cow3", "cow", or "raw"
+	DiskArena         string                   `json:"diskArena,omitempty"`
+	DiskSnapID        uint64                   `json:"diskSnapID,omitempty"`
+	DiskLayers        []string                 `json:"diskLayers,omitempty"`
+	Isolation         string                   `json:"isolation,omitempty"`
+	DiskPreset        string                   `json:"diskPreset,omitempty"`
+	DiskConf          string                   `json:"diskConf,omitempty"`
+	DiskOpts          []string                 `json:"diskOpts,omitempty"`
+	CPUs              int                      `json:"cpus"`
+	MemoryMB          int                      `json:"memoryMB"`
+	GPU               bool                     `json:"gpu,omitempty"`
+	GPUMemoryMB       int                      `json:"gpuMemoryMB,omitempty"`
+	GPUWorker         string                   `json:"gpuWorker,omitempty"`
+	GPUMode           string                   `json:"gpuMode,omitempty"`
+	GPUMinMetal       string                   `json:"gpuMinMetal,omitempty"`
+	GPUMaxMetal       string                   `json:"gpuMaxMetal,omitempty"`
+	GPUMinFamily      string                   `json:"gpuMinFamily,omitempty"`
+	GPUMaxFamily      string                   `json:"gpuMaxFamily,omitempty"`
+	GPUDrainTimeoutMs *int64                   `json:"gpuDrainTimeoutMs,omitempty"`
+	Display           bool                     `json:"display,omitempty"`
+	DisplaySize       string                   `json:"displaySize,omitempty"`
+	DisplayTitle      string                   `json:"displayTitle,omitempty"`
+	DisplayCapture    string                   `json:"displayCapture,omitempty"`
+	Network           string                   `json:"network,omitempty"`
+	NetEgress         string                   `json:"netEgress,omitempty"`
+	GuestIP           string                   `json:"guestIP,omitempty"`
+	GuestGW           string                   `json:"guestGW,omitempty"`
+	GuestMask         string                   `json:"guestMask,omitempty"`
+	GuestMAC          string                   `json:"guestMAC,omitempty"`
+	ExtraDisks        []SnapshotDisk           `json:"extraDisks,omitempty"`
+	Labels            map[string]string        `json:"labels,omitempty"`
+	Created           time.Time                `json:"created"`
+	SizeBytes         int64                    `json:"sizeBytes"`
 }
 
 // SnapshotOptions controls CreateSnapshot.
@@ -578,8 +580,14 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 	if len(effOpts) == 0 {
 		effOpts = info.DiskOpts
 	}
+	effBaseIso := info.Isolation
+	if cow3ArenaIsStrictID(info.DiskArena) {
+		effBaseIso = IsolationStrict
+	} else if cow3ArenaIsEncryptedID(info.DiskArena) && isolationRank(effBaseIso) < isolationRank(IsolationTenant) {
+		effBaseIso = IsolationTenant
+	}
 	_, snapDiskPreset, snapDiskConf, snapDiskOpts, snapIsolation, err := ResolveCow3DiskSettings(
-		info.Isolation,
+		effBaseIso,
 		"",
 		info.DiskMode,
 		effPreset,
@@ -604,6 +612,15 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 			_, _ = vmmControl(srcDir, "RESUME", snapshotControlTimeout)
 		}
 	}()
+
+	// Promote ephemeral Rust-VMM containers backed by a raw base image directly into a fresh
+	// KIDOCOW3 arena (with KIDOBLK-SPARSE01 digest and AES-256-XTS encryption in tenant/strict
+	// modes) before saving the snapshot so ephemeral snapshots never fall back to legacy KIDOCOW2.
+	if info.DiskMode == DiskModeEphemeral && info.DiskFormat != DiskFormatCow3 && len(info.DiskLayers) == 0 && isRustVMMBackend(info.Backend) {
+		if err := r.promoteEphemeralContainerToCow3(info, srcDir, snapIsolation, snapDiskPreset, snapDiskConf, snapDiskOpts); err != nil {
+			return nil, fmt.Errorf("promote ephemeral container %s to KIDOCOW3: %w", info.Name, err)
+		}
+	}
 
 	diskFormat := "raw"
 	var snapDiskArena string
@@ -851,6 +868,7 @@ func (r *Runtime) createSnapshotToDir(ctx context.Context, containerID, snapName
 		Image:             info.Image,
 		OS:                info.OS,
 		Arch:              info.Arch,
+		TargetPinned:      snapshotPinnedTarget(hostTargetForSnapshot()),
 		RootUUID:          info.RootUUID,
 		Backend:           info.Backend,
 		DiskFormat:        diskFormat,
@@ -972,6 +990,19 @@ func (r *Runtime) cloneVZBootFilesToSnapshot(info *Info, srcDir, tmpDir string) 
 	return nil
 }
 
+func decodeSnapshotJSON(b []byte, dst *Snapshot) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing data in snapshot.json")
+	}
+	return nil
+}
+
 func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
 	if r.tenantID != "" {
 		if _, err := VerifyContainedDir(r.snapshotsDir(), dir); err != nil {
@@ -1013,7 +1044,7 @@ func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
 		return nil, err
 	}
 	var snap Snapshot
-	if err := json.Unmarshal(b, &snap); err != nil {
+	if err := decodeSnapshotJSON(b, &snap); err != nil {
 		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
 	}
 	if expectName != "" && snap.Name != expectName {
@@ -1031,6 +1062,9 @@ func (r *Runtime) loadSnapshotDir(dir, expectName string) (*Snapshot, error) {
 		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
 	}
 	if _, err := NormalizeGuestArch(snap.Arch); err != nil {
+		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
+	}
+	if err := engine.ValidateTargetDescriptor(snap.TargetPinned); err != nil {
 		return nil, fmt.Errorf("snapshot %s: %w", expectName, err)
 	}
 	return &snap, nil
@@ -1157,6 +1191,35 @@ func checkSnapshotPlatformForHost(backend, guestArch, hostOS, hostArch string) e
 	default:
 		return fmt.Errorf("snapshot backend %q cannot be forked", backend)
 	}
+}
+
+// checkSnapshotTarget enforces sh.kido.target.v1 snapshotPinned compatibility against the
+// current host before launching or claiming a VMM process. Legacy snapshots with TargetPinned == nil
+// remain backwards-compatible and rely on existing backend/arch checks.
+func checkSnapshotTarget(snap *Snapshot) error {
+	if snap == nil || snap.TargetPinned == nil {
+		return nil
+	}
+	return checkSnapshotTargetForHost(hostTargetForSnapshot(), snap)
+}
+
+func checkSnapshotTargetForHost(hostTarget *engine.TargetDescriptor, snap *Snapshot) error {
+	if snap == nil || snap.TargetPinned == nil {
+		return nil
+	}
+	if err := engine.ValidateTargetDescriptor(snap.TargetPinned); err != nil {
+		return fmt.Errorf("snapshot targetPinned invalid: %w", err)
+	}
+	if snap.TargetPinned.Schema != engine.TargetSchemaV1 {
+		return fmt.Errorf("unsupported snapshot target schema %q: upgrade kido to restore this snapshot", Sanitize(snap.TargetPinned.Schema))
+	}
+	if len(snap.TargetPinned.SnapshotPinned) == 0 {
+		return errors.New("snapshot targetPinned descriptor has no pinned capabilities")
+	}
+	if err := engine.MatchSnapshotTarget(hostTarget, snap.TargetPinned.SnapshotPinned); err != nil {
+		return fmt.Errorf("snapshot target incompatible with host: %w", err)
+	}
+	return nil
 }
 
 func (r *Runtime) resolveForkSource(ctx context.Context, sourceRef string) (snap *Snapshot, snapDir string, ephemDir string, err error) {
@@ -1355,6 +1418,9 @@ func (r *Runtime) ForkMany(ctx context.Context, sourceRef string, count int, opt
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return nil, err
 	}
+	if err := checkSnapshotTarget(snap); err != nil {
+		return nil, err
+	}
 
 	ncpu := stdruntime.NumCPU()
 	maxW := maxForkWorkersForCPUs(ncpu)
@@ -1471,6 +1537,9 @@ func (r *Runtime) Rollback(ctx context.Context, containerRef, snapshotName strin
 		return nil, err
 	}
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
+		return nil, err
+	}
+	if err := checkSnapshotTarget(snap); err != nil {
 		return nil, err
 	}
 	if oldInfo.Backend != "" && snap.Backend != "" && oldInfo.Backend != snap.Backend {
@@ -1805,8 +1874,11 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 		return nil, fmt.Errorf("--disk-quota: %w", err)
 	}
 
-	// Verify backend matches the current platform.
+	// Verify backend and pinned host target invariants match the current host.
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
+		return nil, err
+	}
+	if err := checkSnapshotTarget(snap); err != nil {
 		return nil, err
 	}
 
@@ -2119,6 +2191,9 @@ func extraDiskVMMArgs(disks []SnapshotDisk) []string {
 // so N simultaneous forks keep the frozen guest IP/MAC inside the VM without colliding on vmnet.
 func (r *Runtime) vzRestore(ctx context.Context, info *Info, snap *Snapshot, snapDir string, opts ForkOptions) error {
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
+		return err
+	}
+	if err := checkSnapshotTarget(snap); err != nil {
 		return err
 	}
 	if snap.GuestIP == "" || snap.GuestGW == "" || snap.GuestMAC == "" {

@@ -151,6 +151,9 @@ func ctrSnapshotInspect(ctx context.Context, args []string) int {
 			code = ctrFail(err)
 			continue
 		}
+		if s.TargetPinned != nil {
+			s.TargetPinned = s.TargetPinned.FilterForArch()
+		}
 		out = append(out, s)
 	}
 	if *format != "" {

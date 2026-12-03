@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::io;
@@ -845,6 +845,62 @@ impl BackingChain {
         self.ro_layers.len()
     }
 
+    pub fn base_open_key(&self) -> Sha256CacheKey {
+        self.base.open_key()
+    }
+
+    pub fn base_file(&self) -> &File {
+        self.base.file()
+    }
+
+    pub fn base_sparse_sha256(&mut self) -> Result<[u8; 32], String> {
+        self.base.sparse_sha256()
+    }
+
+    /// Returns `(blk_idx, is_tombstone)` for every block modified in any read-only `KIDOCOW2`
+    /// layer above the raw base disk. O(1) empty when `ro_layers` is empty.
+    pub fn ro_layer_modified_blocks(&self) -> Result<Vec<(u64, bool)>, String> {
+        if self.ro_layers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let num_blocks = self.disk_bytes.div_ceil(COW_BLOCK_SIZE);
+        let mut out = Vec::new();
+        for blk in 0..num_blocks {
+            for layer in &self.ro_layers {
+                match layer
+                    .state_of(blk)
+                    .map_err(|e| format!("inspect backing layer block {blk}: {e}"))?
+                {
+                    BlockState::Unallocated => continue,
+                    BlockState::Allocated => {
+                        out.push((blk, false));
+                        break;
+                    }
+                    BlockState::Tombstone => {
+                        out.push((blk, true));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn read_ro_layer_block(
+        &mut self,
+        block: u64,
+        dst: &mut [u8; COW_BLOCK_SIZE_USIZE],
+    ) -> Result<(), CowError> {
+        for layer in &mut self.ro_layers {
+            match layer.state_of(block)? {
+                BlockState::Unallocated => continue,
+                BlockState::Allocated => return layer.read_block(block, dst),
+                BlockState::Tombstone => return Err(CowError::InvalidFormat),
+            }
+        }
+        Err(CowError::InvalidFormat)
+    }
+
     pub fn read_block(&mut self, block: u64, dst: &mut [u8]) -> Result<(), CowError> {
         for layer in &mut self.ro_layers {
             match layer.state_of(block)? {
@@ -1359,6 +1415,83 @@ impl MemCowDisk {
 
     pub fn disk_bytes(&self) -> u64 {
         self.disk_bytes
+    }
+
+    pub fn isolation(&self) -> IsolationProfile {
+        self.isolation
+    }
+
+    pub fn ram_budget(&self) -> u64 {
+        self.ram_budget
+    }
+
+    pub fn disk_quota(&self) -> u64 {
+        self.disk_quota
+    }
+
+    pub fn spill_dir(&self) -> &Path {
+        &self.spill_dir
+    }
+
+    pub fn base_open_key(&self) -> Sha256CacheKey {
+        self.chain.base_open_key()
+    }
+
+    pub fn verify_base_file_unchanged(&self) -> Result<(), String> {
+        let cur = sha256_cache_key(self.chain.base_file())?;
+        if cur != self.chain.base_open_key() {
+            return Err("ephemeral base disk was modified after open".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn base_sparse_sha256(&mut self) -> Result<[u8; 32], String> {
+        self.chain.base_sparse_sha256()
+    }
+
+    /// Returns sorted `(blk_idx, is_tombstone)` entries representing all live modifications
+    /// relative to the raw base image (including any read-only `KIDOCOW2` layers plus live
+    /// in-RAM and spilled writes/tombstones).
+    pub fn sorted_promoted_entries(&self) -> Result<Vec<(u64, bool)>, String> {
+        if self.chain.depth() == 0 {
+            let mut entries: Vec<(u64, bool)> = self
+                .blocks
+                .iter()
+                .map(|(&blk, e)| (blk, matches!(e, MemBlockEntry::Tombstone)))
+                .collect();
+            entries.sort_unstable_by_key(|&(b, _)| b);
+            return Ok(entries);
+        }
+        let mut merged: BTreeMap<u64, bool> = BTreeMap::new();
+        for (blk, is_tomb) in self.chain.ro_layer_modified_blocks()? {
+            merged.insert(blk, is_tomb);
+        }
+        for (&blk, entry) in &self.blocks {
+            merged.insert(blk, matches!(entry, MemBlockEntry::Tombstone));
+        }
+        Ok(merged.into_iter().collect())
+    }
+
+    /// Loads one non-tombstone promoted 4 KiB block (from live RAM, AES-256-XTS spill, or
+    /// read-only `KIDOCOW2` backing layer) into `dst`.
+    pub fn read_promoted_block(
+        &mut self,
+        blk: u64,
+        dst: &mut [u8; COW_BLOCK_SIZE_USIZE],
+    ) -> Result<(), CowError> {
+        match self.blocks.get(&blk) {
+            Some(MemBlockEntry::InRam { data, .. }) => {
+                dst.copy_from_slice(data.as_slice());
+                Ok(())
+            }
+            Some(MemBlockEntry::Spilled { slot }) => {
+                let slot = *slot;
+                let store = self.spill.as_ref().ok_or(CowError::Io(libc::EIO))?;
+                store.read_slot(slot, blk, dst)
+            }
+            Some(MemBlockEntry::Tombstone) => Err(CowError::InvalidFormat),
+            None => self.chain.read_ro_layer_block(blk, dst),
+        }
     }
 
     #[allow(dead_code)]

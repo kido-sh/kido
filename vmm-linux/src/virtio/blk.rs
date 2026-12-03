@@ -3,18 +3,22 @@ use std::io;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::boot::zeroize_bytes;
 use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_BLK;
 use crate::virtio::cow::{
-    open_regular_nofollow, BackingChain, Cow2Disk, CowError, IsolationProfile, MemCowConfig,
-    MemCowDisk, COW2_MAGIC,
+    open_regular_nofollow, BackingChain, BaseDiskReader, Cow2Disk, CowError, IsolationProfile,
+    MemCowConfig, MemCowDisk, COW2_MAGIC,
 };
-use crate::virtio::cow3::{Cow3Config, Cow3ConfigPatch, Cow3Disk, ZeroizingKey, COW3_MAGIC};
+use crate::virtio::cow3::{
+    constant_time_eq32, generate_strict_key_file, resolve_cow3_cli_patch, write_tip_file_atomic,
+    zeroize_and_unlink_key_file, Cow3Arena, Cow3Config, Cow3ConfigPatch, Cow3Disk, Cow3Profile,
+    ZeroizingKey, COW3_MAGIC,
+};
 use crate::virtio::queue::{DescriptorChain, QueueError, VirtQueue};
 use crate::virtio::{QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1};
 
@@ -534,6 +538,22 @@ fn cow3_write_from_guest(
     Ok(())
 }
 
+fn validate_abs_control_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err(format!("invalid {label} path"));
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err(format!("{label} must be absolute"));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!("{label} must not contain '..'"));
+        }
+    }
+    Ok(p)
+}
+
 pub struct VirtioBlkAdapter(pub Arc<VirtioBlk>);
 
 impl VirtioDevice for VirtioBlkAdapter {
@@ -628,7 +648,7 @@ impl BlkMetrics {
 }
 
 pub struct VirtioBlk {
-    backend: DiskBackend,
+    backend: RwLock<DiskBackend>,
     disk_bytes: u64,
     read_only: bool,
     sync_mode: DiskSyncMode,
@@ -785,8 +805,12 @@ impl VirtioBlk {
                 "KIDOCOW3 disk requires --disk-base".to_string()
             })?;
             let mut runtime_patch = cow3_patch.cloned().unwrap_or_default();
-            if isolation == IsolationProfile::Strict {
-                runtime_patch.isolation = Some(IsolationProfile::Strict);
+            if isolation.is_hardened() {
+                let eff = match runtime_patch.isolation {
+                    Some(cur) if cur > isolation => cur,
+                    _ => isolation,
+                };
+                runtime_patch.isolation = Some(eff);
             }
             if sync_explicit {
                 runtime_patch.sync_on_commit = Some(sync_mode != DiskSyncMode::None);
@@ -896,8 +920,12 @@ impl VirtioBlk {
         index: usize,
     ) -> Result<Self, String> {
         let mut runtime_patch = cfg_patch.cloned().unwrap_or_default();
-        if isolation == IsolationProfile::Strict {
-            runtime_patch.isolation = Some(IsolationProfile::Strict);
+        if isolation.is_hardened() {
+            let eff = match runtime_patch.isolation {
+                Some(cur) if cur > isolation => cur,
+                _ => isolation,
+            };
+            runtime_patch.isolation = Some(eff);
         }
         if sync_explicit {
             runtime_patch.sync_on_commit = Some(sync_mode != DiskSyncMode::None);
@@ -930,11 +958,18 @@ impl VirtioBlk {
     }
 
     pub fn is_cow3(&self) -> bool {
-        matches!(self.backend, DiskBackend::Cow3(_))
+        self.backend
+            .read()
+            .map(|g| matches!(*g, DiskBackend::Cow3(_)))
+            .unwrap_or(false)
     }
 
     pub fn commit_cow3_snapshot(&self) -> Result<u64, String> {
-        match &self.backend {
+        let guard = self
+            .backend
+            .read()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        match &*guard {
             DiskBackend::Cow3(cow3) => {
                 let mut g = cow3
                     .lock()
@@ -948,7 +983,11 @@ impl VirtioBlk {
     }
 
     pub fn delete_cow3_snapshot(&self, snap_id: u64) -> Result<(), String> {
-        match &self.backend {
+        let guard = self
+            .backend
+            .read()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        match &*guard {
             DiskBackend::Cow3(cow3) => cow3
                 .lock()
                 .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
@@ -988,18 +1027,393 @@ impl VirtioBlk {
     }
 
     pub fn is_ephemeral(&self) -> bool {
-        matches!(self.backend, DiskBackend::MemCow(_))
+        self.backend
+            .read()
+            .map(|g| matches!(*g, DiskBackend::MemCow(_)))
+            .unwrap_or(false)
     }
 
     /// Promotes an ephemeral `MemCowDisk` overlay into an immutable `KIDOCOW2` layer file.
     pub fn promote_to_cow2(&self, dst_path: &Path) -> Result<u64, String> {
-        match &self.backend {
+        let guard = self
+            .backend
+            .read()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        match &*guard {
             DiskBackend::MemCow(mem_cow) => mem_cow
                 .lock()
                 .map_err(|_| "ephemeral disk backend lock poisoned".to_string())?
                 .promote_to_cow2(dst_path),
             _ => Err("disk promotion is only applicable to ephemeral in-memory disks".to_string()),
         }
+    }
+
+    /// Promotes a live ephemeral `MemCowDisk` directly into a fresh `KIDOCOW3` arena backed by
+    /// `base_path` (with `KIDOBLK-SPARSE01` Merkle base digest and optional AES-256-XTS
+    /// encryption), commits all live dirty blocks and tombstones into an initial durable
+    /// `KIDOCOW3` snapshot, optionally writes `<snap_id>\n` atomically to `tip_file`, and
+    /// switches this `VirtioBlk` cleanly onto a shared-arena `Cow3Disk` overlay.
+    ///
+    /// On any error before the final swap, the live `MemCowDisk` remains untouched.
+    pub fn promote_ephemeral_to_cow3(
+        &self,
+        arena_dir: &Path,
+        base_path: &Path,
+        cfg: Cow3Config,
+        live_patch: Option<&Cow3ConfigPatch>,
+        strict_key: Option<ZeroizingKey>,
+        tip_file: Option<&Path>,
+    ) -> Result<u64, String> {
+        cfg.validate()?;
+        let mut backend_guard = self
+            .backend
+            .write()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        let mem_mutex = match &*backend_guard {
+            DiskBackend::MemCow(m) => m,
+            DiskBackend::Cow3(_) => {
+                return Err("disk is already KIDOCOW3; cannot promote ephemeral disk".to_string());
+            }
+            _ => {
+                return Err(
+                    "KIDOCOW3 disk promotion is only applicable to ephemeral in-memory disks"
+                        .to_string(),
+                );
+            }
+        };
+        let mut mem_cow = mem_mutex
+            .lock()
+            .map_err(|_| "ephemeral disk backend lock poisoned".to_string())?;
+
+        if cfg.isolation < mem_cow.isolation() {
+            return Err(format!(
+                "cannot downgrade {} ephemeral disk to {} KIDOCOW3 arena",
+                mem_cow.isolation().as_str(),
+                cfg.isolation.as_str()
+            ));
+        }
+        match cfg.isolation {
+            IsolationProfile::Standard => {
+                if strict_key.is_some() {
+                    return Err(
+                        "strict_key is only valid under --isolation=tenant or --isolation=strict"
+                            .to_string(),
+                    );
+                }
+            }
+            IsolationProfile::Tenant | IsolationProfile::Strict => {
+                let Some(ref k) = strict_key else {
+                    return Err(format!(
+                        "{} KIDOCOW3 promotion requires a 32-byte per-tenant master key",
+                        cfg.isolation.as_str()
+                    ));
+                };
+                if k.0 == [0u8; 32] {
+                    return Err(format!(
+                        "{} KIDOCOW3 master key must be non-zero",
+                        cfg.isolation.as_str()
+                    ));
+                }
+            }
+        }
+
+        // Verify candidate base_path matches the live ephemeral disk's backing base BEFORE
+        // creating any arena files (fast O(1) open_key check for hardlinks; KIDOBLK-SPARSE01
+        // constant-time digest match for cross-device clones).
+        mem_cow.verify_base_file_unchanged()?;
+        let expected_disk_bytes = mem_cow.disk_bytes();
+        let orig_open_key = mem_cow.base_open_key();
+        let mut expected_sparse_sha: Option<[u8; 32]> = None;
+        {
+            let mut cand = BaseDiskReader::open_lazy(base_path, cfg.isolation)?;
+            let cand_disk_bytes = (cand.len() / SECTOR_SIZE) * SECTOR_SIZE;
+            if cand_disk_bytes != expected_disk_bytes {
+                return Err(format!(
+                    "promoted KIDOCOW3 base '{}' disk size ({cand_disk_bytes} B) does not match live ephemeral disk ({expected_disk_bytes} B)",
+                    base_path.display()
+                ));
+            }
+            if cand.open_key() != orig_open_key {
+                let orig_sha = mem_cow.base_sparse_sha256()?;
+                let cand_sha = cand.sparse_sha256()?;
+                if !constant_time_eq32(&orig_sha, &cand_sha) {
+                    return Err(format!(
+                        "promoted KIDOCOW3 base '{}' does not match live ephemeral base image",
+                        base_path.display()
+                    ));
+                }
+                expected_sparse_sha = Some(orig_sha);
+            }
+        }
+
+        let mut arena =
+            Cow3Arena::create_with_key(arena_dir, base_path, cfg.clone(), strict_key.as_ref())?;
+        if arena.disk_bytes() != expected_disk_bytes {
+            return Err(format!(
+                "created KIDOCOW3 arena disk_bytes ({}) does not match live ephemeral disk ({expected_disk_bytes})",
+                arena.disk_bytes()
+            ));
+        }
+        let arena_base_key = arena
+            .base()
+            .ok_or_else(|| "newly created KIDOCOW3 arena missing base reader".to_string())?
+            .open_key();
+        if arena_base_key != orig_open_key {
+            let orig_sha = match expected_sparse_sha {
+                Some(s) => s,
+                None => mem_cow.base_sparse_sha256()?,
+            };
+            if !constant_time_eq32(&orig_sha, &arena.header().base_sha256) {
+                return Err(format!(
+                    "promoted KIDOCOW3 base '{}' changed during arena initialization",
+                    base_path.display()
+                ));
+            }
+        }
+
+        let sorted_entries = mem_cow.sorted_promoted_entries()?;
+        let snap_id = arena.commit_streaming_sync(0, &sorted_entries, |blk, dst| {
+            mem_cow.read_promoted_block(blk, dst)
+        })?;
+
+        let mut runtime_patch = live_patch.cloned().unwrap_or_default();
+        if runtime_patch.ram_budget.is_none() {
+            runtime_patch.ram_budget = Some(mem_cow.ram_budget());
+        }
+        // Preserve any non-zero live write quota so promotion never relaxes a container's quota.
+        let live_quota = match (mem_cow.disk_quota(), runtime_patch.disk_quota.unwrap_or(0)) {
+            (0, q) => q,
+            (q, 0) => q,
+            (a, b) => a.min(b),
+        };
+        runtime_patch.disk_quota = Some(live_quota);
+        if cfg.isolation.is_hardened() {
+            let eff = match runtime_patch.isolation {
+                Some(cur) if cur > cfg.isolation => cur,
+                _ => cfg.isolation,
+            };
+            runtime_patch.isolation = Some(eff);
+        }
+        let spill_dir = mem_cow.spill_dir().to_path_buf();
+        // Release the exclusive arena writer lock so shared open and concurrent forks/inspects
+        // can access the arena immediately.
+        drop(arena);
+
+        let cow3 = Cow3Disk::open_shared_arena(
+            arena_dir,
+            base_path,
+            snap_id,
+            Some(&runtime_patch),
+            self.read_only,
+            true,
+            strict_key,
+            spill_dir,
+            None,
+        )?;
+
+        if let Some(tf) = tip_file {
+            write_tip_file_atomic(tf, snap_id)?;
+        }
+
+        drop(mem_cow);
+        self.metrics.sync_cow3(&cow3);
+        *backend_guard = DiskBackend::Cow3(Box::new(Mutex::new(cow3)));
+        Ok(snap_id)
+    }
+
+    /// Executes a `PROMOTE_DISK <arg>` control socket command for a paused VM.
+    ///
+    /// Supports both:
+    /// - `COW3\tarena=<abs>\tbase=<abs>\ttip=<abs>[\tisolation=...][\tkey=<abs>][\tpreset=...][\tconf=<abs>][\topt=K=V]...`
+    ///   to promote a live ephemeral `MemCowDisk` directly into a `KIDOCOW3` arena.
+    /// - `<abs_path>` (legacy single-path form): commits a `KIDOCOW3` snapshot metadata file when
+    ///   already on `KIDOCOW3`, or promotes to legacy `KIDOCOW2` otherwise.
+    pub fn handle_promote_disk_cmd(&self, arg: &str) -> Result<(), String> {
+        if let Some(rest) = arg.strip_prefix("COW3\t") {
+            return self.handle_promote_disk_cow3_cmd(rest);
+        }
+        let p = validate_abs_control_path(arg, "promote disk destination")?;
+        if self.is_cow3() {
+            self.commit_cow3_snapshot_to_file(p)?;
+        } else {
+            self.promote_to_cow2(p)?;
+        }
+        Ok(())
+    }
+
+    fn handle_promote_disk_cow3_cmd(&self, rest: &str) -> Result<(), String> {
+        const MAX_DISK_OPTS: usize = 64;
+        let mut arena_dir: Option<&Path> = None;
+        let mut base_path: Option<&Path> = None;
+        let mut tip_path: Option<&Path> = None;
+        let mut key_path: Option<&Path> = None;
+        let mut conf_path: Option<&Path> = None;
+        let mut preset: Option<Cow3Profile> = None;
+        let mut req_iso: Option<IsolationProfile> = None;
+        let mut disk_opts: Vec<String> = Vec::new();
+        let mut explicit_ram_budget = false;
+
+        for part in rest.split('\t') {
+            if part.is_empty() {
+                return Err("PROMOTE_DISK COW3: empty argument token".to_string());
+            }
+            let Some((k, v)) = part.split_once('=') else {
+                return Err(format!("PROMOTE_DISK COW3: invalid argument '{part}'"));
+            };
+            match k {
+                "arena" => {
+                    if arena_dir.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate arena".to_string());
+                    }
+                    arena_dir = Some(validate_abs_control_path(v, "PROMOTE_DISK COW3 arena")?);
+                }
+                "base" => {
+                    if base_path.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate base".to_string());
+                    }
+                    base_path = Some(validate_abs_control_path(v, "PROMOTE_DISK COW3 base")?);
+                }
+                "tip" => {
+                    if tip_path.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate tip".to_string());
+                    }
+                    tip_path = Some(validate_abs_control_path(v, "PROMOTE_DISK COW3 tip")?);
+                }
+                "key" => {
+                    if key_path.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate key".to_string());
+                    }
+                    key_path = Some(validate_abs_control_path(v, "PROMOTE_DISK COW3 key")?);
+                }
+                "conf" => {
+                    if conf_path.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate conf".to_string());
+                    }
+                    conf_path = Some(validate_abs_control_path(v, "PROMOTE_DISK COW3 conf")?);
+                }
+                "preset" => {
+                    if preset.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate preset".to_string());
+                    }
+                    preset = Some(Cow3Profile::parse(v)?);
+                }
+                "isolation" => {
+                    if req_iso.is_some() {
+                        return Err("PROMOTE_DISK COW3: duplicate isolation".to_string());
+                    }
+                    req_iso = Some(IsolationProfile::parse(v)?);
+                }
+                "opt" => {
+                    if disk_opts.len() >= MAX_DISK_OPTS {
+                        return Err(format!(
+                            "PROMOTE_DISK COW3: too many opt entries (max {MAX_DISK_OPTS})"
+                        ));
+                    }
+                    if let Some((ok, _)) = v.split_once('=') {
+                        if ok.trim().eq_ignore_ascii_case("ram_budget") {
+                            explicit_ram_budget = true;
+                        }
+                    }
+                    disk_opts.push(v.to_string());
+                }
+                other => {
+                    return Err(format!("PROMOTE_DISK COW3: unknown field '{other}'"));
+                }
+            }
+        }
+
+        let arena_dir =
+            arena_dir.ok_or_else(|| "PROMOTE_DISK COW3: arena is required".to_string())?;
+        let base_path =
+            base_path.ok_or_else(|| "PROMOTE_DISK COW3: base is required".to_string())?;
+        let tip_path =
+            tip_path.ok_or_else(|| "PROMOTE_DISK COW3: tip is required".to_string())?;
+
+        let (live_iso, live_ram_budget) = {
+            let guard = self
+                .backend
+                .read()
+                .map_err(|_| "disk backend lock poisoned".to_string())?;
+            match &*guard {
+                DiskBackend::MemCow(m) => {
+                    let g = m
+                        .lock()
+                        .map_err(|_| "ephemeral disk backend lock poisoned".to_string())?;
+                    (g.isolation(), g.ram_budget())
+                }
+                DiskBackend::Cow3(_) => {
+                    return Err(
+                        "PROMOTE_DISK COW3: disk is already KIDOCOW3".to_string(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "PROMOTE_DISK COW3 requires an ephemeral in-memory disk".to_string(),
+                    );
+                }
+            }
+        };
+
+        if let Some(ri) = req_iso {
+            if ri < live_iso {
+                return Err(format!(
+                    "PROMOTE_DISK COW3: cannot downgrade isolation from {} to {}",
+                    live_iso.as_str(),
+                    ri.as_str()
+                ));
+            }
+        }
+        let base_iso = match req_iso {
+            Some(ri) => Some(ri.max(live_iso)),
+            None if live_iso != IsolationProfile::Standard => Some(live_iso),
+            None => None,
+        };
+        let (mut patch, eff_iso) =
+            resolve_cow3_cli_patch(preset, conf_path, &disk_opts, base_iso)?;
+        let cfg = patch.to_full_config()?;
+        if !explicit_ram_budget {
+            patch.ram_budget = Some(live_ram_budget);
+        }
+
+        let mut generated_key: Option<&Path> = None;
+        let strict_key = match eff_iso {
+            IsolationProfile::Standard => {
+                if key_path.is_some() {
+                    return Err(
+                        "PROMOTE_DISK COW3: key is only valid under --isolation=tenant or --isolation=strict"
+                            .to_string(),
+                    );
+                }
+                None
+            }
+            IsolationProfile::Tenant | IsolationProfile::Strict => {
+                let kp = key_path.ok_or_else(|| {
+                    format!(
+                        "PROMOTE_DISK COW3: --isolation={} requires key path",
+                        eff_iso.as_str()
+                    )
+                })?;
+                let key = generate_strict_key_file(kp)?;
+                generated_key = Some(kp);
+                Some(key)
+            }
+        };
+
+        let res = self.promote_ephemeral_to_cow3(
+            arena_dir,
+            base_path,
+            cfg,
+            Some(&patch),
+            strict_key,
+            Some(tip_path),
+        );
+        if let Err(e) = res {
+            if let Some(kp) = generated_key {
+                zeroize_and_unlink_key_file(kp);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn from_backend(
@@ -1032,7 +1446,7 @@ impl VirtioBlk {
         }
 
         Self {
-            backend,
+            backend: RwLock::new(backend),
             disk_bytes,
             read_only,
             sync_mode,
@@ -1103,6 +1517,9 @@ impl VirtioBlk {
         let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
+        let Ok(backend) = self.backend.read() else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
         let mut written: u32 = 0;
         for d in descs {
             if !d.is_write() {
@@ -1115,7 +1532,7 @@ impl VirtioBlk {
             if end_off > self.disk_bytes {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
-            let ok = match &self.backend {
+            let ok = match &*backend {
                 DiskBackend::Raw(file) => mem
                     .pread_into_guest(file, file_off, d.addr, d.len as usize)
                     .is_ok(),
@@ -1160,6 +1577,9 @@ impl VirtioBlk {
         let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
+        let Ok(backend) = self.backend.read() else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
         for d in descs {
             if d.is_write() {
                 return (VIRTIO_BLK_S_IOERR, 0);
@@ -1171,7 +1591,7 @@ impl VirtioBlk {
             if end_off > self.disk_bytes {
                 return (VIRTIO_BLK_S_IOERR, 0);
             }
-            let ok = match &self.backend {
+            let ok = match &*backend {
                 DiskBackend::Raw(file) => mem
                     .pwrite_from_guest(file, file_off, d.addr, d.len as usize)
                     .is_ok(),
@@ -1211,8 +1631,11 @@ impl VirtioBlk {
         if self.read_only {
             return (VIRTIO_BLK_S_OK, 0);
         }
+        let Ok(backend) = self.backend.read() else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
         let sync = self.sync_mode != DiskSyncMode::None;
-        let ok = match &self.backend {
+        let ok = match &*backend {
             DiskBackend::Raw(file) => !sync || sync_data_retry(file).is_ok(),
             DiskBackend::Cow(cow) => cow.lock().map(|mut g| g.flush(sync).is_ok()).unwrap_or(false),
             DiskBackend::Cow2(cow2) => {
@@ -1311,9 +1734,12 @@ impl VirtioBlk {
                 pos += 16;
             }
         }
+        let Ok(backend) = self.backend.read() else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
         for (off, bytes) in ranges {
             if bytes > 0 {
-                let res = match &self.backend {
+                let res = match &*backend {
                     DiskBackend::Raw(file) => punch_hole_range(file, off, bytes),
                     DiskBackend::Cow(cow) => cow
                         .lock()
@@ -1430,8 +1856,11 @@ impl VirtioDevice for VirtioBlk {
         if self.read_only {
             return;
         }
+        let Ok(backend) = self.backend.read() else {
+            return;
+        };
         let sync = self.sync_mode != DiskSyncMode::None;
-        match &self.backend {
+        match &*backend {
             DiskBackend::Raw(file) => {
                 if sync {
                     let _ = sync_data_retry(file);
@@ -2082,6 +2511,685 @@ mod tests {
         assert_eq!(post_m.cow3_disk_quota, 32 * 1024);
 
         drop(cow3_blk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_promote_to_cow3_standard_preserves_dirty_spilled_tombstones_and_isolates_branch() {
+        use crate::virtio::cow3::{Cow3Arena, Cow3Config, Cow3Disk};
+
+        let dir = unique_tmp("eph-cow3-std");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        let arena_base = arena_dir.join("base.img");
+        let tip_path = dir.join("cow3.tip");
+        std::fs::create_dir_all(&arena_dir).unwrap();
+
+        let disk_size = 64 * 1024usize;
+        let mut base_data = vec![0u8; disk_size];
+        for (i, b) in base_data.iter_mut().enumerate() {
+            *b = ((i / 512) as u8).wrapping_add(0x11);
+        }
+        std::fs::write(&base_path, &base_data).unwrap();
+        std::fs::hard_link(&base_path, &arena_base).unwrap();
+
+        let expected_sparse_sha = BaseDiskReader::open_lazy(&base_path, IsolationProfile::Standard)
+            .unwrap()
+            .sparse_sha256()
+            .unwrap();
+
+        let blk = VirtioBlk::open_ephemeral(
+            &base_path,
+            &[],
+            false,
+            DiskSyncMode::Full,
+            MemCowConfig {
+                ram_budget: 8 * 1024, // force spilling to SpillStore after 2 dirty 4K blocks
+                disk_quota: 32 * 1024,
+                isolation: IsolationProfile::Standard,
+                spill_dir: dir.clone(),
+            },
+            0,
+        )
+        .unwrap();
+        assert!(blk.is_ephemeral());
+        assert!(!blk.is_cow3());
+
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x30000;
+
+        let mut expected_pre = base_data.clone();
+        // Write 4 full 4 KiB blocks (blocks 0, 2, 4, 6) so blocks 0 and 2 spill to SpillStore.
+        for &(blk_idx, fill) in &[(0usize, 0xA1u8), (2, 0xB2), (4, 0xC3), (6, 0xD4)] {
+            let page = vec![fill; 4096];
+            mem.write_slice(data_gpa, &page).unwrap();
+            let chain = make_chain(
+                &mem,
+                VIRTIO_BLK_T_OUT,
+                (blk_idx * 8) as u64,
+                data_gpa,
+                4096,
+                false,
+                status_gpa,
+            );
+            assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+            expected_pre[blk_idx * 4096..(blk_idx + 1) * 4096].fill(fill);
+        }
+        // Partial 512B sector write inside block 8 (sector 65).
+        let partial = vec![0xE5u8; 512];
+        mem.write_slice(data_gpa, &partial).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 8 * 8 + 1, data_gpa, 512, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        expected_pre[8 * 4096 + 512..8 * 4096 + 1024].fill(0xE5);
+
+        // Discard block 10 (tombstone -> reads back as zeros even though base was non-zero).
+        let mut disc = [0u8; 16];
+        disc[0..8].copy_from_slice(&(10u64 * 8).to_le_bytes());
+        disc[8..12].copy_from_slice(&8u32.to_le_bytes());
+        mem.write_slice(data_gpa, &disc).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_DISCARD, 0, data_gpa, 16, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        expected_pre[10 * 4096..11 * 4096].fill(0);
+
+        // Promote directly into KIDOCOW3 arena.
+        let snap1 = blk
+            .promote_ephemeral_to_cow3(
+                &arena_dir,
+                &arena_base,
+                Cow3Config::layout_4k(),
+                None,
+                None,
+                Some(&tip_path),
+            )
+            .unwrap();
+        assert_eq!(snap1, 1);
+        assert!(blk.is_cow3());
+        assert!(!blk.is_ephemeral());
+        assert_eq!(std::fs::read_to_string(&tip_path).unwrap().trim(), "1");
+
+        // Verify live VirtioBlk reads match pre-promotion state byte-for-byte.
+        let chain = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, disk_size as u32, true, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        let mut live_after = vec![0u8; disk_size];
+        mem.read_slice(data_gpa, &mut live_after).unwrap();
+        assert_eq!(live_after, expected_pre);
+
+        // Perform subsequent writes on the live promoted Cow3Disk branch (overwrite block 0 and
+        // modify untouched block 12) without mutating snap1 or base.img.
+        let mut expected_post = expected_pre.clone();
+        for &(blk_idx, fill) in &[(0usize, 0x5Au8), (12, 0x6B)] {
+            let page = vec![fill; 4096];
+            mem.write_slice(data_gpa, &page).unwrap();
+            let chain = make_chain(
+                &mem,
+                VIRTIO_BLK_T_OUT,
+                (blk_idx * 8) as u64,
+                data_gpa,
+                4096,
+                false,
+                status_gpa,
+            );
+            assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+            expected_post[blk_idx * 4096..(blk_idx + 1) * 4096].fill(fill);
+        }
+        let chain = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, disk_size as u32, true, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        let mut live_post = vec![0u8; disk_size];
+        mem.read_slice(data_gpa, &mut live_post).unwrap();
+        assert_eq!(live_post, expected_post);
+
+        let snap2 = blk.commit_cow3_snapshot().unwrap();
+        assert_eq!(snap2, 2);
+
+        // Resulting arena passes Cow3Arena::inspect with KIDOBLK-SPARSE01 digest.
+        let info = Cow3Arena::inspect(&arena_dir, Some(&arena_base), None).unwrap();
+        assert!(info.base_sparse_hash);
+        assert_eq!(info.base_sha256, expected_sparse_sha);
+        assert!(!info.encrypted);
+        assert_eq!(info.snapshot_count, 2);
+
+        // Verify snap1 is unmutated, snap2 has post-promotion writes, and base.img is untouched.
+        let ro_arena = Cow3Arena::open(&arena_dir, &arena_base, None, true, None).unwrap();
+        assert_eq!(ro_arena.snapshot_record(snap2).unwrap().parent_id, snap1);
+        let mut d1 = Cow3Disk::from_arena(ro_arena, Some(snap1), true).unwrap();
+        let mut snap1_bytes = vec![0u8; disk_size];
+        d1.read_at(0, &mut snap1_bytes).unwrap();
+        assert_eq!(snap1_bytes, expected_pre);
+        d1.checkout_snapshot(snap2).unwrap();
+        let mut snap2_bytes = vec![0u8; disk_size];
+        d1.read_at(0, &mut snap2_bytes).unwrap();
+        assert_eq!(snap2_bytes, expected_post);
+        assert_eq!(std::fs::read(&base_path).unwrap(), base_data);
+
+        // Verify preserved disk_quota (32 KiB = 8 blocks) is still enforced after promotion.
+        let mut quota_hit = false;
+        for blk_idx in 1..15usize {
+            let page = vec![0x99u8; 4096];
+            mem.write_slice(data_gpa, &page).unwrap();
+            let chain = make_chain(
+                &mem,
+                VIRTIO_BLK_T_OUT,
+                (blk_idx * 8) as u64,
+                data_gpa,
+                4096,
+                false,
+                status_gpa,
+            );
+            if blk.execute_chain(&chain, &mem).0 == VIRTIO_BLK_S_IOERR {
+                quota_hit = true;
+                break;
+            }
+        }
+        assert!(quota_hit, "preserved disk_quota must still enforce write ceiling after promotion");
+
+        drop(d1);
+        drop(blk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_promote_to_cow3_strict_aes256_xts_encrypts_and_fails_closed() {
+        use crate::virtio::cow3::{read_strict_key_file, Cow3Arena, Cow3Config, Cow3Disk};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_tmp("eph-cow3-strict");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let tampered_base = dir.join("tampered.img");
+        let arena_dir = dir.join("strict-arena");
+        let arena_base = arena_dir.join("base.img");
+        let key_path = arena_dir.join("master.key");
+        let tip_path = dir.join("cow3.tip");
+        std::fs::create_dir_all(&arena_dir).unwrap();
+
+        let disk_size = 64 * 1024usize;
+        let mut base_data = vec![0u8; disk_size];
+        for (i, b) in base_data.iter_mut().enumerate() {
+            *b = ((i / 512) as u8).wrapping_add(0x21);
+        }
+        std::fs::write(&base_path, &base_data).unwrap();
+        // Cross-device clone case (different inode, identical bytes) exercises sparse digest match.
+        std::fs::write(&arena_base, &base_data).unwrap();
+        let mut bad_data = base_data.clone();
+        bad_data[4096] ^= 0xFF;
+        std::fs::write(&tampered_base, &bad_data).unwrap();
+
+        let blk = VirtioBlk::open_ephemeral(
+            &base_path,
+            &[],
+            false,
+            DiskSyncMode::Full,
+            MemCowConfig {
+                ram_budget: 4 * 1024, // force encrypted spill after 1 block
+                disk_quota: 0,
+                isolation: IsolationProfile::Strict,
+                spill_dir: dir.clone(),
+            },
+            0,
+        )
+        .unwrap();
+
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x30000;
+
+        let secret1 = b"STRICT_SECRET_PAYLOAD_BLOCK_0123456789";
+        let secret2 = b"STRICT_SPILLED_PAYLOAD_BLOCK_987654321";
+        let mut expected_pre = base_data.clone();
+        let mut page_one = vec![0x41u8; 4096];
+        page_one[..secret1.len()].copy_from_slice(secret1);
+        mem.write_slice(data_gpa, &page_one).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 8, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        expected_pre[4096..8192].copy_from_slice(&page_one);
+
+        let mut page_three = vec![0x42u8; 4096];
+        page_three[..secret2.len()].copy_from_slice(secret2);
+        mem.write_slice(data_gpa, &page_three).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 24, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        expected_pre[3 * 4096..4 * 4096].copy_from_slice(&page_three);
+
+        // Fail-closed checks BEFORE promotion must all fail without damaging live MemCowDisk.
+        assert!(blk
+            .promote_ephemeral_to_cow3(&arena_dir, &arena_base, Cow3Config::layout_4k(), None, None, None)
+            .unwrap_err()
+            .contains("downgrade"));
+
+        let mut strict_cfg = Cow3Config::layout_4k();
+        strict_cfg.isolation = IsolationProfile::Strict;
+        assert!(blk
+            .promote_ephemeral_to_cow3(&arena_dir, &arena_base, strict_cfg.clone(), None, None, None)
+            .is_err());
+        assert!(blk
+            .promote_ephemeral_to_cow3(
+                &arena_dir,
+                &arena_base,
+                strict_cfg.clone(),
+                None,
+                Some(ZeroizingKey([0u8; 32])),
+                None,
+            )
+            .is_err());
+        assert!(blk
+            .promote_ephemeral_to_cow3(
+                &arena_dir,
+                &tampered_base,
+                strict_cfg,
+                None,
+                Some(ZeroizingKey([0x77u8; 32])),
+                None,
+            )
+            .unwrap_err()
+            .contains("does not match"));
+        // Control command rejecting missing key, downgrade, and cleaning up key on bad base.
+        let bad_key = dir.join("ephem-orphan.key");
+        let cmd_bad_base = format!(
+            "COW3\tarena={}\tbase={}\ttip={}\tisolation=strict\tkey={}",
+            arena_dir.display(),
+            tampered_base.display(),
+            tip_path.display(),
+            bad_key.display()
+        );
+        assert!(blk.handle_promote_disk_cmd(&cmd_bad_base).is_err());
+        assert!(!bad_key.exists(), "failed strict promotion must unlink generated key file");
+        assert!(blk.is_ephemeral(), "failed promotion must leave live MemCowDisk intact");
+
+        // Valid strict promotion via control command.
+        let cmd_ok = format!(
+            "COW3\tarena={}\tbase={}\ttip={}\tisolation=strict\tkey={}",
+            arena_dir.display(),
+            arena_base.display(),
+            tip_path.display(),
+            key_path.display()
+        );
+        blk.handle_promote_disk_cmd(&cmd_ok).unwrap();
+        assert!(blk.is_cow3());
+        assert!(!blk.is_ephemeral());
+        let key_meta = std::fs::metadata(&key_path).unwrap();
+        assert_eq!(key_meta.len(), 32);
+        assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+        let key = read_strict_key_file(&key_path).unwrap();
+
+        // Live reads after strict promotion match pre-promotion plaintext byte-for-byte.
+        let chain = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, disk_size as u32, true, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        let mut live_pre = vec![0u8; disk_size];
+        mem.read_slice(data_gpa, &mut live_pre).unwrap();
+        assert_eq!(live_pre, expected_pre);
+
+        // Verify AES-256-XTS encryption at rest: raw segment files must not contain plaintext.
+        let mut seg_bytes = Vec::new();
+        for ent in std::fs::read_dir(arena_dir.join("segs")).unwrap() {
+            let p = ent.unwrap().path();
+            if p.is_file() {
+                seg_bytes.extend_from_slice(&std::fs::read(&p).unwrap());
+            }
+        }
+        assert!(!seg_bytes.is_empty());
+        assert!(
+            !seg_bytes.windows(secret1.len()).any(|w| w == secret1),
+            "plaintext secret1 leaked into encrypted KIDOCOW3 segment"
+        );
+        assert!(
+            !seg_bytes.windows(secret2.len()).any(|w| w == secret2),
+            "plaintext secret2 leaked into encrypted KIDOCOW3 segment"
+        );
+
+        // Write post-promotion secret and commit snap2 via control command.
+        let secret_post = b"POST_PROMOTE_STRICT_SECRET_XYZ";
+        let mut p_post = vec![0x55u8; 4096];
+        p_post[..secret_post.len()].copy_from_slice(secret_post);
+        mem.write_slice(data_gpa, &p_post).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 8, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        let mut expected_post = expected_pre.clone();
+        expected_post[4096..8192].copy_from_slice(&p_post);
+
+        let snap2_meta = dir.join("snap2.cow3");
+        blk.handle_promote_disk_cmd(snap2_meta.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&snap2_meta).unwrap().trim(), "2");
+        // Calling COW3 promotion a second time on an already-Cow3 disk must fail cleanly.
+        assert!(blk.handle_promote_disk_cmd(&cmd_ok).is_err());
+
+        // Inspect passes with valid key and reports encrypted + KIDOBLK-SPARSE01; wrong key fails
+        // inspect, and opening without a key or with a wrong key fails closed.
+        let info = Cow3Arena::inspect(&arena_dir, Some(&arena_base), Some(&key)).unwrap();
+        assert!(info.encrypted);
+        assert!(info.base_sparse_hash);
+        assert_eq!(info.snapshot_count, 2);
+        let wrong_key = ZeroizingKey([key.0[0] ^ 0xFF; 32]);
+        assert!(Cow3Arena::inspect(&arena_dir, Some(&arena_base), Some(&wrong_key)).is_err());
+        assert!(Cow3Arena::open(&arena_dir, &arena_base, None, true, None).is_err());
+        assert!(Cow3Arena::open(&arena_dir, &arena_base, None, true, Some(wrong_key.0)).is_err());
+
+        // Verify snap1 and snap2 decrypt independently with zero cross-mutation.
+        let ro_arena = Cow3Arena::open(&arena_dir, &arena_base, None, true, Some(key.0)).unwrap();
+        let mut d = Cow3Disk::from_arena(ro_arena, Some(1), true).unwrap();
+        let mut b1 = vec![0u8; disk_size];
+        d.read_at(0, &mut b1).unwrap();
+        assert_eq!(b1, expected_pre);
+        d.checkout_snapshot(2).unwrap();
+        let mut b2 = vec![0u8; disk_size];
+        d.read_at(0, &mut b2).unwrap();
+        assert_eq!(b2, expected_post);
+
+        drop(d);
+        drop(blk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_promote_disk_cmd_rejects_invalid_args_and_handles_cow2_layers() {
+        use crate::virtio::cow3::{Cow3Arena, Cow3Config, Cow3Disk};
+
+        let dir = unique_tmp("eph-cow3-cmd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let layer1_path = dir.join("layer1.cow");
+        let arena_dir = dir.join("arena");
+        let arena_base = arena_dir.join("base.img");
+        let tip_path = dir.join("cow3.tip");
+        std::fs::create_dir_all(&arena_dir).unwrap();
+
+        let disk_size = 32 * 1024usize;
+        let base_data = vec![0x33u8; disk_size];
+        std::fs::write(&base_path, &base_data).unwrap();
+        std::fs::hard_link(&base_path, &arena_base).unwrap();
+
+        // Create a legacy KIDOCOW2 RO layer by promoting an ephemeral disk once via legacy path.
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 128 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x10000;
+        {
+            let first = VirtioBlk::open_ephemeral(
+                &base_path,
+                &[],
+                false,
+                DiskSyncMode::None,
+                MemCowConfig {
+                    ram_budget: 64 * 1024,
+                    disk_quota: 0,
+                    isolation: IsolationProfile::Standard,
+                    spill_dir: dir.clone(),
+                },
+                0,
+            )
+            .unwrap();
+            mem.write_slice(data_gpa, &vec![0x77u8; 4096]).unwrap();
+            let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 0, data_gpa, 4096, false, status_gpa);
+            assert_eq!(first.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+            first.handle_promote_disk_cmd(layer1_path.to_str().unwrap()).unwrap();
+        }
+
+        // Open a second ephemeral VM layered over [base_path, layer1_path], write block 2, then
+        // validate control-command rejections and promote directly to KIDOCOW3.
+        let blk = VirtioBlk::open_ephemeral(
+            &base_path,
+            std::slice::from_ref(&layer1_path),
+            false,
+            DiskSyncMode::None,
+            MemCowConfig {
+                ram_budget: 64 * 1024,
+                disk_quota: 0,
+                isolation: IsolationProfile::Standard,
+                spill_dir: dir.clone(),
+            },
+            0,
+        )
+        .unwrap();
+        mem.write_slice(data_gpa, &vec![0x88u8; 4096]).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 16, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+
+        // Reject malformed control commands.
+        for bad in [
+            "relative/path.cow",
+            "/tmp/../escape.cow",
+            "COW3\tarena=rel\tbase=/abs\ttip=/abs",
+            "COW3\tarena=/tmp/a\tbase=/tmp/b\ttip=/tmp/c\tunknown=1",
+            "COW3\tarena=/tmp/a\tbase=/tmp/b\ttip=/tmp/c\tisolation=standard\tkey=/tmp/k",
+            "COW3\tarena=/tmp/a\tbase=/tmp/b\ttip=/tmp/c\tisolation=strict",
+        ] {
+            assert!(
+                blk.handle_promote_disk_cmd(bad).is_err(),
+                "expected invalid PROMOTE_DISK arg '{bad}' to be rejected"
+            );
+        }
+
+        let snap1 = blk
+            .promote_ephemeral_to_cow3(
+                &arena_dir,
+                &arena_base,
+                Cow3Config::layout_4k(),
+                None,
+                None,
+                Some(&tip_path),
+            )
+            .unwrap();
+        let mut expected = base_data.clone();
+        expected[0..4096].fill(0x77);
+        expected[2 * 4096..3 * 4096].fill(0x88);
+
+        let ro_arena = Cow3Arena::open(&arena_dir, &arena_base, None, true, None).unwrap();
+        let mut d = Cow3Disk::from_arena(ro_arena, Some(snap1), true).unwrap();
+        let mut got = vec![0u8; disk_size];
+        d.read_at(0, &mut got).unwrap();
+        assert_eq!(got, expected);
+
+        drop(d);
+        drop(blk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_promote_to_cow3_tenant_aes256_xts_encrypts_and_syncs_metrics() {
+        use crate::virtio::cow3::{
+            read_strict_key_file, Cow3Arena, Cow3Config, Cow3Disk, HEADER_FILE_NAME,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_tmp("eph-cow3-tenant");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("tenant-arena");
+        let arena_base = arena_dir.join("base.img");
+        let key_path = arena_dir.join("master.key");
+        let tip_path = dir.join("cow3.tip");
+        std::fs::create_dir_all(&arena_dir).unwrap();
+
+        let disk_size = 64 * 1024usize;
+        let mut base_data = vec![0u8; disk_size];
+        for (i, b) in base_data.iter_mut().enumerate() {
+            *b = ((i / 512) as u8).wrapping_add(0x31);
+        }
+        std::fs::write(&base_path, &base_data).unwrap();
+        std::fs::hard_link(&base_path, &arena_base).unwrap();
+
+        let quota_bytes = 32 * 1024u64;
+        let blk = VirtioBlk::open_ephemeral(
+            &base_path,
+            &[],
+            false,
+            DiskSyncMode::Full,
+            MemCowConfig {
+                ram_budget: 4 * 1024, // force encrypted spill after 1 block
+                disk_quota: quota_bytes,
+                isolation: IsolationProfile::Tenant,
+                spill_dir: dir.clone(),
+            },
+            0,
+        )
+        .unwrap();
+
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x30000;
+
+        let secret1 = b"TENANT_SECRET_BLOCK_ALPHA_0123456789";
+        let secret2 = b"TENANT_SPILLED_BLOCK_OMEGA_987654321";
+        let mut expected_pre = base_data.clone();
+        let mut page1 = vec![0x51u8; 4096];
+        page1[..secret1.len()].copy_from_slice(secret1);
+        mem.write_slice(data_gpa, &page1).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 8, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        expected_pre[4096..8192].copy_from_slice(&page1);
+
+        let mut page2 = vec![0x52u8; 4096];
+        page2[..secret2.len()].copy_from_slice(secret2);
+        mem.write_slice(data_gpa, &page2).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 24, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        expected_pre[3 * 4096..4 * 4096].copy_from_slice(&page2);
+
+        // Before promotion, MemCow does not populate cow3_* metrics (quota is 0).
+        let pre_m = blk.metrics_snapshot();
+        assert_eq!(pre_m.write_bytes, 8192);
+        assert_eq!(pre_m.cow3_disk_quota, 0);
+
+        // Fail-closed checks: cannot downgrade tenant -> standard, missing/zero key rejected.
+        assert!(blk
+            .promote_ephemeral_to_cow3(&arena_dir, &arena_base, Cow3Config::layout_4k(), None, None, None)
+            .unwrap_err()
+            .contains("downgrade"));
+        let mut tenant_cfg = Cow3Config::layout_4k();
+        tenant_cfg.isolation = IsolationProfile::Tenant;
+        assert!(blk
+            .promote_ephemeral_to_cow3(&arena_dir, &arena_base, tenant_cfg.clone(), None, None, None)
+            .is_err());
+        assert!(blk
+            .promote_ephemeral_to_cow3(
+                &arena_dir,
+                &arena_base,
+                tenant_cfg,
+                None,
+                Some(ZeroizingKey([0u8; 32])),
+                None,
+            )
+            .is_err());
+        let cmd_missing_key = format!(
+            "COW3\tarena={}\tbase={}\ttip={}\tisolation=tenant",
+            arena_dir.display(),
+            arena_base.display(),
+            tip_path.display(),
+        );
+        assert!(blk.handle_promote_disk_cmd(&cmd_missing_key).is_err());
+        let cmd_downgrade = format!(
+            "COW3\tarena={}\tbase={}\ttip={}\tisolation=standard",
+            arena_dir.display(),
+            arena_base.display(),
+            tip_path.display(),
+        );
+        assert!(blk.handle_promote_disk_cmd(&cmd_downgrade).unwrap_err().contains("downgrade"));
+        assert!(blk.is_ephemeral(), "failed tenant promotion must leave MemCowDisk intact");
+
+        // Promote ephemeral tenant disk via control command with AES-256-XTS key generation.
+        let cmd_ok = format!(
+            "COW3\tarena={}\tbase={}\ttip={}\tisolation=tenant\tkey={}",
+            arena_dir.display(),
+            arena_base.display(),
+            tip_path.display(),
+            key_path.display(),
+        );
+        blk.handle_promote_disk_cmd(&cmd_ok).unwrap();
+        assert!(blk.is_cow3());
+        assert!(!blk.is_ephemeral());
+        let key_meta = std::fs::metadata(&key_path).unwrap();
+        assert_eq!(key_meta.len(), 32);
+        assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+        let key = read_strict_key_file(&key_path).unwrap();
+
+        // BlkMetrics must reflect promoted Cow3Disk quota/dirty state immediately without a write.
+        let promoted_m = blk.metrics_snapshot();
+        assert_eq!(promoted_m.write_bytes, 8192);
+        assert_eq!(promoted_m.cow3_disk_quota, quota_bytes);
+        assert_eq!(promoted_m.cow3_dirty_blocks, 0);
+        assert_eq!(promoted_m.cow3_allocated_bytes, 0);
+        assert_eq!(promoted_m.cow3_ram_bytes, 0);
+
+        // Verify header byte 15 encodes IsolationProfile::Tenant (2) and segments are ciphertext.
+        let hdr_raw = std::fs::read(arena_dir.join(HEADER_FILE_NAME)).unwrap();
+        assert_eq!(hdr_raw[15], 2);
+        let mut seg_bytes = Vec::new();
+        for ent in std::fs::read_dir(arena_dir.join("segs")).unwrap() {
+            let p = ent.unwrap().path();
+            if p.is_file() {
+                seg_bytes.extend_from_slice(&std::fs::read(&p).unwrap());
+            }
+        }
+        assert!(!seg_bytes.is_empty());
+        assert!(
+            !seg_bytes.windows(secret1.len()).any(|w| w == secret1),
+            "plaintext secret1 leaked into tenant encrypted KIDOCOW3 segment"
+        );
+        assert!(
+            !seg_bytes.windows(secret2.len()).any(|w| w == secret2),
+            "plaintext secret2 leaked into tenant encrypted KIDOCOW3 segment"
+        );
+
+        // Live buffered reads after tenant promotion decrypt accurately.
+        let chain = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, disk_size as u32, true, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        let mut live_pre = vec![0u8; disk_size];
+        mem.read_slice(data_gpa, &mut live_pre).unwrap();
+        assert_eq!(live_pre, expected_pre);
+
+        // Post-promotion write updates BlkMetrics lock-free, and commit resets dirty counters.
+        let secret_post = b"TENANT_POST_PROMOTE_SECRET_XYZ";
+        let mut p_post = vec![0x63u8; 4096];
+        p_post[..secret_post.len()].copy_from_slice(secret_post);
+        mem.write_slice(data_gpa, &p_post).unwrap();
+        let chain = make_chain(&mem, VIRTIO_BLK_T_OUT, 16, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&chain, &mem).0, VIRTIO_BLK_S_OK);
+        let dirty_m = blk.metrics_snapshot();
+        assert_eq!(dirty_m.write_bytes, 12288);
+        assert_eq!(dirty_m.cow3_dirty_blocks, 1);
+        assert_eq!(dirty_m.cow3_allocated_bytes, 4096);
+        assert_eq!(dirty_m.cow3_ram_bytes, 4096);
+        assert_eq!(dirty_m.cow3_disk_quota, quota_bytes);
+
+        // Detached ephemeral_overlay snapshot keeps live dirty overlay intact while persisting snap2.
+        let snap2 = blk.commit_cow3_snapshot().unwrap();
+        assert_eq!(snap2, 2);
+        let post_commit_m = blk.metrics_snapshot();
+        assert_eq!(post_commit_m.cow3_dirty_blocks, 1);
+        assert_eq!(post_commit_m.cow3_allocated_bytes, 4096);
+        assert_eq!(post_commit_m.cow3_ram_bytes, 4096);
+        assert_eq!(post_commit_m.cow3_disk_quota, quota_bytes);
+
+        // Inspect and reopen require valid AES-256-XTS key (fail closed on missing or wrong key).
+        let info = Cow3Arena::inspect(&arena_dir, Some(&arena_base), Some(&key)).unwrap();
+        assert!(info.encrypted);
+        assert!(info.base_sparse_hash);
+        assert_eq!(info.snapshot_count, 2);
+        let snap2_delta = info
+            .snapshots
+            .iter()
+            .find(|s| s.snap_id == snap2)
+            .expect("snap2 present")
+            .delta_bytes_written;
+        assert!(snap2_delta >= 4096, "snap2 delta_bytes_written={snap2_delta} < 4096");
+        let wrong_key = ZeroizingKey([key.0[0] ^ 0xFF; 32]);
+        assert!(Cow3Arena::open(&arena_dir, &arena_base, None, true, None).is_err());
+        assert!(Cow3Arena::open(&arena_dir, &arena_base, None, true, Some(wrong_key.0)).is_err());
+
+        let mut expected_post = expected_pre.clone();
+        expected_post[2 * 4096..3 * 4096].copy_from_slice(&p_post);
+        let ro_arena = Cow3Arena::open(&arena_dir, &arena_base, None, true, Some(key.0)).unwrap();
+        let mut d = Cow3Disk::from_arena(ro_arena, Some(1), true).unwrap();
+        let mut b1 = vec![0u8; disk_size];
+        d.read_at(0, &mut b1).unwrap();
+        assert_eq!(b1, expected_pre);
+        d.checkout_snapshot(2).unwrap();
+        let mut b2 = vec![0u8; disk_size];
+        d.read_at(0, &mut b2).unwrap();
+        assert_eq!(b2, expected_post);
+
+        drop(d);
+        drop(blk);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

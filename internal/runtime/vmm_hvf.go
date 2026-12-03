@@ -247,6 +247,9 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return err
 	}
+	if err := checkSnapshotTarget(snap); err != nil {
+		return err
+	}
 	vmm := r.vmmPath
 	if vmm == "" {
 		vmm = HVFVMMPath()

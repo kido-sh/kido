@@ -103,6 +103,9 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	if err := checkSnapshotPlatform(snap.Backend, snap.Arch); err != nil {
 		return err
 	}
+	if err := checkSnapshotTarget(snap); err != nil {
+		return err
+	}
 	mode, err := KVMModeFromEnv()
 	if err != nil {
 		return err
