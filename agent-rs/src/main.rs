@@ -19,8 +19,7 @@ use std::sync::{Arc, Mutex, Once, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand_core::OsRng;
+use ed25519_dalek::VerifyingKey;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{
@@ -28,9 +27,10 @@ use crate::auth::{
 };
 use crate::notify::{MountTable, SysMounts};
 use crate::proto::{
-    DEFAULT_PORT, ERR_UNAUTHORIZED, FORK_ENTROPY_SIZE, FORK_TOKEN_SIZE, FORK_TX_ID_SIZE,
-    FRAME_RESPONSE, Hello, OP_EXEC, OP_FORK_INIT, OP_NOTIFY, OP_PING, OP_SHUTDOWN, Request,
-    Response, VERSION,
+    AgentIdentity, DEFAULT_PORT, ERR_PQ_REQUIRED, ERR_UNAUTHORIZED, FORK_ENTROPY_SIZE,
+    FORK_TOKEN_SIZE, FORK_TX_ID_SIZE, FRAME_RESPONSE, Hello, HostKey, MLDSA87_PK_SIZE,
+    MlDsa87VerifyingKey, OP_EXEC, OP_FORK_INIT, OP_NOTIFY, OP_PING, OP_SHUTDOWN, RekeyPolicy,
+    Request, Response, VERSION, VERSION_V3,
 };
 
 const MIN_MAX_CONNS: usize = 256;
@@ -38,6 +38,8 @@ const FD_RESERVE: u64 = (MAX_PRE_AUTH as u64) + 64;
 const FDS_PER_SESSION: u64 = 8;
 const NOFILE_INF_FALLBACK: u64 = 65_536;
 const MAX_PRE_AUTH_WORKERS: usize = MAX_PRE_AUTH * 2;
+const SESSION_THREAD_STACK_BYTES: usize = 1024 * 1024;
+const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
 #[cfg(target_os = "macos")]
 const RB_HALT: libc::c_int = 0x08;
 #[cfg(target_os = "linux")]
@@ -77,6 +79,9 @@ fn fatal(msg: &str) -> ! {
 
 pub(crate) struct BootConfig {
     pub key: String,
+    pub key_pq: String,
+    pub key_pq_file: String,
+    pub require_pq: bool,
     pub secret: Zeroizing<String>,
     pub ip: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -177,9 +182,16 @@ fn unquote_value(v: &str) -> &str {
     }
 }
 
+fn parse_bool_flag(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
 fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
     let mut c = BootConfig {
         key: String::new(),
+        key_pq: String::new(),
+        key_pq_file: String::new(),
+        require_pq: false,
         secret: Zeroizing::new(String::new()),
         ip: String::new(),
         gw: String::new(),
@@ -198,6 +210,9 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
         let v = unquote_value(raw_v);
         match k {
             "kido_key" => c.key = v.to_string(),
+            "kido_key_pq" => c.key_pq = v.to_string(),
+            "kido_key_pq_file" => c.key_pq_file = v.to_string(),
+            "kido_require_pq" => c.require_pq = parse_bool_flag(v),
             "kido_secret" => {
                 c.secret.zeroize();
                 *c.secret = v.to_string();
@@ -291,6 +306,9 @@ fn accept_cloexec(ln_fd: RawFd) -> io::Result<Option<TcpStream>> {
 struct CliFlags {
     listen: String,
     key: String,
+    key_pq: String,
+    key_pq_file: String,
+    require_pq: bool,
     secret: Zeroizing<String>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     init: bool,
@@ -300,6 +318,9 @@ fn parse_flags() -> CliFlags {
     let mut flags = CliFlags {
         listen: String::new(),
         key: String::new(),
+        key_pq: String::new(),
+        key_pq_file: String::new(),
+        require_pq: false,
         secret: Zeroizing::new(String::new()),
         init: false,
     };
@@ -318,11 +339,15 @@ fn parse_flags() -> CliFlags {
             flags.init = true;
             continue;
         }
+        if stripped == "require-pq" {
+            flags.require_pq = true;
+            continue;
+        }
         let (name, val) = if let Some((n, v)) = stripped.split_once('=') {
             (n, v.to_string())
         } else {
             match stripped {
-                "listen" | "key" | "secret" => {
+                "listen" | "key" | "key-pq" | "key-pq-file" | "secret" => {
                     let v = args
                         .next()
                         .unwrap_or_else(|| fatal(&format!("flag -{stripped} needs an argument")));
@@ -335,11 +360,14 @@ fn parse_flags() -> CliFlags {
         match name {
             "listen" => flags.listen = val,
             "key" => flags.key = val,
+            "key-pq" => flags.key_pq = val,
+            "key-pq-file" => flags.key_pq_file = val,
+            "require-pq" => flags.require_pq = parse_bool_flag(&val),
             "secret" => {
                 flags.secret.zeroize();
                 *flags.secret = val;
             }
-            "init" => flags.init = matches!(val.as_str(), "1" | "true" | "yes"),
+            "init" => flags.init = parse_bool_flag(&val),
             _ if tolerant => {}
             _ => fatal(&format!("unknown flag: {arg}")),
         }
@@ -347,31 +375,85 @@ fn parse_flags() -> CliFlags {
     flags
 }
 
+fn read_bounded_key_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut buf = Vec::new();
+    f.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if buf.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(format!("key file {path} exceeds {MAX_KEY_FILE_BYTES} bytes"));
+    }
+    String::from_utf8(buf).map_err(|_| format!("key file {path} is not valid UTF-8"))
+}
+
+fn resolve_host_key(
+    key_pq: &str,
+    key_pq_file: &str,
+    legacy_key: &str,
+    require_pq_flag: bool,
+) -> Result<(HostKey, bool), String> {
+    if !key_pq.trim().is_empty() {
+        let host = HostKey::parse_pq(key_pq)?;
+        return Ok((host, true));
+    }
+    if !key_pq_file.trim().is_empty() {
+        let text = read_bounded_key_file(key_pq_file.trim())?;
+        let host = HostKey::parse_pq(&text)?;
+        return Ok((host, true));
+    }
+    if !legacy_key.trim().is_empty() {
+        let host = HostKey::parse_any(legacy_key)?;
+        if host.is_pq() {
+            return Ok((host, true));
+        }
+        if require_pq_flag {
+            return Err(ERR_PQ_REQUIRED.to_string());
+        }
+        return Ok((host, false));
+    }
+    if require_pq_flag {
+        return Err(format!(
+            "{ERR_PQ_REQUIRED} (provision --key-pq / --key-pq-file / kido_key_pq)"
+        ));
+    }
+    Err("not a base64url ML-DSA-87 or ed25519 public key".to_string())
+}
+
 struct PendingForkTx {
     tx_id: Zeroizing<[u8; FORK_TX_ID_SIZE]>,
-    prev_host_key: VerifyingKey,
-    prev_identity: SigningKey,
-    new_host_key: VerifyingKey,
-    new_agent_pub: Zeroizing<[u8; 32]>,
+    prev_host_key: HostKey,
+    prev_identity: AgentIdentity,
+    new_host_key: HostKey,
+    new_agent_pub: Zeroizing<Vec<u8>>,
     generation: u64,
 }
 
 impl PendingForkTx {
-    fn matches(&self, req: &Request, auth_host_key: &VerifyingKey) -> bool {
-        if req.fork_tx_id.len() != FORK_TX_ID_SIZE || req.new_host_key.len() != 32 {
+    fn matches(&self, req: &Request, auth_host_key: &HostKey) -> bool {
+        let new_host_bytes = self.new_host_key.as_bytes();
+        let prev_host_bytes = self.prev_host_key.as_bytes();
+        let auth_host_bytes = auth_host_key.as_bytes();
+        if req.fork_tx_id.len() != FORK_TX_ID_SIZE
+            || req.new_host_key.len() != new_host_bytes.len()
+            || auth_host_bytes.len() != prev_host_bytes.len()
+        {
             return false;
         }
         let tx_ok = proto::ct_eq(&req.fork_tx_id, &*self.tx_id);
-        let new_host_ok = proto::ct_eq(&req.new_host_key, self.new_host_key.as_bytes());
-        let prev_host_ok = proto::ct_eq(auth_host_key.as_bytes(), self.prev_host_key.as_bytes());
+        let new_host_ok = proto::ct_eq(&req.new_host_key, new_host_bytes);
+        let prev_host_ok = proto::ct_eq(auth_host_bytes, prev_host_bytes);
         tx_ok & new_host_ok & prev_host_ok
     }
 }
 
 struct AgentCreds {
-    host_key: VerifyingKey,
-    identity: SigningKey,
-    boot: Option<Zeroizing<[u8; 32]>>,
+    host_key: HostKey,
+    identity: AgentIdentity,
+    boot: Option<Zeroizing<Vec<u8>>>,
+    require_pq: bool,
+    rekey_policy: RekeyPolicy,
     generation: u64,
     pending_fork: Option<PendingForkTx>,
 }
@@ -455,30 +537,34 @@ impl Server {
 
     fn select_auth_creds(&self, h: &Hello) -> SelectedAuthCreds {
         let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref pf) = g.pending_fork
-            && h.agent_key.len() == 32
-        {
-            let cur_pub = g.identity.verifying_key().to_bytes();
-            let prev_pub = pf.prev_identity.verifying_key().to_bytes();
-            if !proto::ct_eq(&h.agent_key, &cur_pub) && proto::ct_eq(&h.agent_key, &prev_pub) {
-                let id_bytes = Zeroizing::new(pf.prev_identity.to_bytes());
+        let require_pq = g.require_pq || g.host_key.is_pq();
+        if let Some(ref pf) = g.pending_fork {
+            let cur_pub = g.identity.public_key_bytes();
+            let prev_pub = pf.prev_identity.public_key_bytes();
+            if h.agent_key.len() == prev_pub.len()
+                && !proto::ct_eq(&h.agent_key, &cur_pub)
+                && proto::ct_eq(&h.agent_key, &prev_pub)
+            {
                 return SelectedAuthCreds {
-                    identity: SigningKey::from_bytes(&id_bytes),
+                    identity: pf.prev_identity.clone_key(),
                     boot: None,
-                    host_key: pf.prev_host_key,
+                    host_key: pf.prev_host_key.clone(),
+                    require_pq: require_pq || pf.prev_host_key.is_pq(),
+                    rekey_policy: g.rekey_policy,
                     snap_gen: g.generation,
                     prev_retry: Some(PrevRetryExpect {
                         tx_id: Zeroizing::new(*pf.tx_id),
-                        new_host_key: pf.new_host_key,
+                        new_host_key: pf.new_host_key.clone(),
                     }),
                 };
             }
         }
-        let id_bytes = Zeroizing::new(g.identity.to_bytes());
         SelectedAuthCreds {
-            identity: SigningKey::from_bytes(&id_bytes),
-            boot: g.boot.as_ref().map(|b| Zeroizing::new(**b)),
-            host_key: g.host_key,
+            identity: g.identity.clone_key(),
+            boot: g.boot.as_ref().map(|b| Zeroizing::new((**b).clone())),
+            host_key: g.host_key.clone(),
+            require_pq,
+            rekey_policy: g.rekey_policy,
             snap_gen: g.generation,
             prev_retry: None,
         }
@@ -544,7 +630,7 @@ impl Server {
 
         match req.op.as_str() {
             OP_PING => {
-                let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version());
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version_for(auth_info.is_pq));
             }
             OP_FORK_INIT => {
                 let resp = self.handle_fork_init(&mut req, &auth_info);
@@ -567,7 +653,7 @@ impl Server {
             }
             OP_SHUTDOWN => {
                 log_line("shutdown requested");
-                let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version());
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version_for(auth_info.is_pq));
                 let _ = stream.shutdown(Shutdown::Both);
                 self.halt.call_once(|| {
                     let _ = thread::Builder::new()
@@ -588,14 +674,19 @@ impl Server {
     fn handle_fork_init(&self, req: &mut Request, auth_info: &AuthInfo) -> Response {
         let _fork_guard = self.fork_init_mu.lock().unwrap_or_else(|e| e.into_inner());
         let res = (|| -> Result<Response, String> {
+            let require_pq_fork: bool;
             {
                 let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+                require_pq_fork = g.require_pq || g.host_key.is_pq() || auth_info.is_pq;
                 if auth_info.used_prev_key {
                     if let Some(ref pf) = g.pending_fork
                         && pf.generation == auth_info.snap_gen
                         && pf.matches(req, &auth_info.auth_host_key)
                     {
-                        return Ok(Response::ok_fork_init(*pf.new_agent_pub));
+                        return Ok(Response::ok_fork_init_bytes(
+                            pf.new_host_key.is_pq(),
+                            (*pf.new_agent_pub).clone(),
+                        ));
                     }
                     return Err(ERR_UNAUTHORIZED.to_string());
                 }
@@ -605,7 +696,10 @@ impl Server {
                         && g.generation == auth_info.snap_gen.wrapping_add(1)
                         && pf.matches(req, &auth_info.auth_host_key)
                     {
-                        return Ok(Response::ok_fork_init(*pf.new_agent_pub));
+                        return Ok(Response::ok_fork_init_bytes(
+                            pf.new_host_key.is_pq(),
+                            (*pf.new_agent_pub).clone(),
+                        ));
                     }
                     return Err("stale fork_init: credentials already rotated".to_string());
                 }
@@ -615,18 +709,39 @@ impl Server {
                     "fork_init requires {FORK_ENTROPY_SIZE} bytes of entropy"
                 ));
             }
-            let host_arr: [u8; 32] = req
-                .new_host_key
-                .as_slice()
-                .try_into()
-                .map_err(|_| "fork_init requires 32-byte ed25519 new_host_key".to_string())?;
-            let new_host_key = VerifyingKey::from_bytes(&host_arr)
-                .map_err(|_| "fork_init invalid ed25519 new_host_key".to_string())?;
-            if req.auth_token.len() != FORK_TOKEN_SIZE {
-                return Err(format!("fork_init requires {FORK_TOKEN_SIZE}-byte auth_token"));
+            let new_host_key = if require_pq_fork {
+                if req.new_host_key.len() != MLDSA87_PK_SIZE {
+                    return Err(format!(
+                        "fork_init requires {MLDSA87_PK_SIZE}-byte ML-DSA-87 new_host_key ({ERR_PQ_REQUIRED})"
+                    ));
+                }
+                let vk = MlDsa87VerifyingKey::from_bytes(&req.new_host_key)
+                    .map_err(|_| "fork_init invalid ML-DSA-87 new_host_key".to_string())?;
+                HostKey::MlDsa87(Box::new(vk))
+            } else if req.new_host_key.len() == MLDSA87_PK_SIZE {
+                let vk = MlDsa87VerifyingKey::from_bytes(&req.new_host_key)
+                    .map_err(|_| "fork_init invalid ML-DSA-87 new_host_key".to_string())?;
+                HostKey::MlDsa87(Box::new(vk))
+            } else {
+                let host_arr: [u8; 32] = req
+                    .new_host_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "fork_init requires 32-byte ed25519 new_host_key".to_string())?;
+                let vk = VerifyingKey::from_bytes(&host_arr)
+                    .map_err(|_| "fork_init invalid ed25519 new_host_key".to_string())?;
+                HostKey::Ed25519(vk)
+            };
+            let expected_tok_ok = req.auth_token.len() == FORK_TOKEN_SIZE
+                || (new_host_key.is_pq()
+                    && req.auth_token.len() == kido_auth_pq::BOOT_SECRET_V3_SIZE);
+            if !expected_tok_ok {
+                return Err(format!(
+                    "fork_init requires {FORK_TOKEN_SIZE}-byte (or {}-byte v3) auth_token",
+                    kido_auth_pq::BOOT_SECRET_V3_SIZE
+                ));
             }
-            let mut token_arr = Zeroizing::new([0u8; FORK_TOKEN_SIZE]);
-            token_arr.copy_from_slice(&req.auth_token);
+            let token_vec = Zeroizing::new(req.auth_token.clone());
             let tx_id_opt: Option<Zeroizing<[u8; FORK_TX_ID_SIZE]>> = if req.fork_tx_id.is_empty() {
                 None
             } else {
@@ -642,8 +757,9 @@ impl Server {
             if linux_init::is_sane_unix_time(req.unix_time) {
                 set_guest_time(req.unix_time);
             }
-            let new_identity = SigningKey::generate(&mut OsRng);
-            let new_pub = new_identity.verifying_key().to_bytes();
+            let new_identity = AgentIdentity::generate_for_host_key(&new_host_key)?;
+            let new_pub = new_identity.public_key_bytes();
+            let new_is_pq = new_host_key.is_pq();
 
             if !req.hostname.is_empty() {
                 let bytes = req.hostname.as_bytes();
@@ -661,10 +777,10 @@ impl Server {
                 return Err("stale fork_init: credentials already rotated".to_string());
             }
             let next_gen = g.generation.wrapping_add(1);
-            let old_host_key = g.host_key;
+            let old_host_key = std::mem::replace(&mut g.host_key, new_host_key.clone());
             let old_identity = std::mem::replace(&mut g.identity, new_identity);
-            g.host_key = new_host_key;
-            g.boot = Some(token_arr);
+            g.require_pq = g.require_pq || new_is_pq;
+            g.boot = Some(token_vec);
             g.generation = next_gen;
             if let Some(tx_id) = tx_id_opt {
                 g.pending_fork = Some(PendingForkTx {
@@ -672,7 +788,7 @@ impl Server {
                     prev_host_key: old_host_key,
                     prev_identity: old_identity,
                     new_host_key,
-                    new_agent_pub: Zeroizing::new(new_pub),
+                    new_agent_pub: Zeroizing::new(new_pub.clone()),
                     generation: next_gen,
                 });
                 self.has_pending_fork.store(true, Ordering::Release);
@@ -681,7 +797,7 @@ impl Server {
                 g.pending_fork = None;
                 self.has_pending_fork.store(false, Ordering::Release);
             }
-            Ok(Response::ok_fork_init(new_pub))
+            Ok(Response::ok_fork_init_bytes(new_is_pq, new_pub))
         })();
 
         req.entropy.zeroize();
@@ -994,14 +1110,42 @@ fn main() {
     if flags.key.is_empty() {
         flags.key = ba.key;
     }
+    if flags.key_pq.is_empty() {
+        flags.key_pq = ba.key_pq;
+    }
+    if flags.key_pq.is_empty()
+        && let Ok(env_pq) = env::var("KIDO_AGENT_PQ_KEY")
+    {
+        flags.key_pq = env_pq;
+    }
+    if flags.key_pq_file.is_empty() {
+        flags.key_pq_file = ba.key_pq_file;
+    }
+    if flags.key_pq_file.is_empty()
+        && let Ok(env_file) = env::var("KIDO_AGENT_PQ_KEY_FILE")
+    {
+        flags.key_pq_file = env_file;
+    }
+    if !flags.require_pq {
+        flags.require_pq = ba.require_pq
+            || env::var("KIDO_AGENT_REQUIRE_PQ")
+                .map(|v| parse_bool_flag(&v))
+                .unwrap_or(false);
+    }
     if flags.secret.is_empty() {
         *flags.secret = std::mem::take(&mut *ba.secret);
     }
     ba.secret.zeroize();
 
-    let host_key = proto::parse_key(&flags.key).unwrap_or_else(|e| {
+    let (host_key, require_pq) = resolve_host_key(
+        &flags.key_pq,
+        &flags.key_pq_file,
+        &flags.key,
+        flags.require_pq,
+    )
+    .unwrap_or_else(|e| {
         fatal(&format!(
-            "kido_key: {e} (the host passes it in the boot-args; --key for tests)"
+            "host key: {e} (pass kido_key_pq / kido_key_pq_file / kido_key in boot-args; --key-pq / --key for tests)"
         ))
     });
     let boot = if flags.secret.is_empty() {
@@ -1010,13 +1154,14 @@ fn main() {
         );
         None
     } else {
-        let parsed = proto::parse_secret(&flags.secret)
+        let parsed = proto::parse_secret_bytes(&flags.secret)
             .unwrap_or_else(|e| fatal(&format!("kido_secret: {e}")));
-        Some(Zeroizing::new(parsed))
+        Some(parsed)
     };
     flags.secret.zeroize();
 
-    let identity = SigningKey::generate(&mut OsRng);
+    let identity = AgentIdentity::generate_for_host_key(&host_key)
+        .unwrap_or_else(|e| fatal(&format!("generate agent identity: {e}")));
     if flags.listen.is_empty() {
         if ba.port >= 1024 {
             fatal(&format!(
@@ -1032,9 +1177,15 @@ fn main() {
     ln.set_nonblocking(true)
         .unwrap_or_else(|e| fatal(&e.to_string()));
     let addr = ln.local_addr().unwrap_or_else(|e| fatal(&e.to_string()));
-    log_line(&format!(
-        "listening on {addr} (protocol {VERSION}, key authentication, sealed channel)"
-    ));
+    if require_pq {
+        log_line(&format!(
+            "listening on {addr} (protocol {VERSION_V3}, ML-KEM-1024+X25519, ML-DSA-87, HKDF-SHA512, AES-256-GCM+rekey, strict PQ)"
+        ));
+    } else {
+        log_line(&format!(
+            "listening on {addr} (protocol {VERSION}, key authentication, sealed channel)"
+        ));
+    }
 
     let max_conns = probe_max_conns();
     let server = Arc::new(Server {
@@ -1042,6 +1193,8 @@ fn main() {
             host_key,
             identity,
             boot,
+            require_pq,
+            rekey_policy: RekeyPolicy::default(),
             generation: 0,
             pending_fork: None,
         }),
@@ -1110,7 +1263,7 @@ fn main() {
             let srv = Arc::clone(&server);
             let st = Arc::clone(&stream);
             if let Err(e) = thread::Builder::new()
-                .stack_size(256 * 1024)
+                .stack_size(SESSION_THREAD_STACK_BYTES)
                 .spawn(move || srv.serve(id, st, pre_auth_permit))
             {
                 server.pending.remove(id);
@@ -1124,7 +1277,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::RngCore;
+    use crate::proto::MlDsa87SigningKey;
+    use ed25519_dalek::SigningKey;
+    use rand_core::{OsRng, RngCore};
     use std::collections::HashSet;
 
     #[test]
@@ -1188,9 +1343,13 @@ mod tests {
 
             let srv = Server {
                 creds: RwLock::new(AgentCreds {
-                    host_key: base_host.verifying_key(),
-                    identity: SigningKey::from_bytes(&base_ident.to_bytes()),
-                    boot: Some(Zeroizing::new([0x42u8; 32])),
+                    host_key: HostKey::Ed25519(base_host.verifying_key()),
+                    identity: AgentIdentity::Ed25519(Box::new(SigningKey::from_bytes(
+                        &base_ident.to_bytes(),
+                    ))),
+                    boot: Some(Zeroizing::new(vec![0x42u8; 32])),
+                    require_pq: false,
+                    rekey_policy: RekeyPolicy::default(),
                     generation: 0,
                     pending_fork: None,
                 }),
@@ -1210,7 +1369,8 @@ mod tests {
             let base_auth = AuthInfo {
                 snap_gen: 0,
                 used_prev_key: false,
-                auth_host_key: base_host.verifying_key(),
+                auth_host_key: HostKey::Ed25519(base_host.verifying_key()),
+                is_pq: false,
             };
 
             // Malformed entropy length must fail without mutating credentials or generation.
@@ -1225,8 +1385,8 @@ mod tests {
             assert!(!bad_resp.ok);
             assert_eq!(srv.creds.read().unwrap().generation, 0);
             assert_eq!(
-                srv.creds.read().unwrap().host_key.to_bytes(),
-                base_host.verifying_key().to_bytes()
+                srv.creds.read().unwrap().host_key.as_bytes(),
+                base_host.verifying_key().as_bytes()
             );
 
             // Valid fork_init with unique 64-byte CSPRNG entropy and new host key.
@@ -1271,11 +1431,8 @@ mod tests {
             // Credentials remain at generation 1 with new_host + new_identity intact.
             let g = srv.creds.read().unwrap();
             assert_eq!(g.generation, 1);
-            assert_eq!(g.host_key.to_bytes(), new_host.verifying_key().to_bytes());
-            assert_eq!(
-                g.identity.verifying_key().to_bytes().as_slice(),
-                new_key.as_slice()
-            );
+            assert_eq!(g.host_key.as_bytes(), new_host.verifying_key().as_bytes());
+            assert_eq!(g.identity.public_key_bytes().as_slice(), new_key.as_slice());
             assert_eq!(g.boot.as_ref().unwrap().as_slice(), &tok);
 
             // Entropy file received exact unique 64 bytes (untouched by stale replay).
@@ -1471,9 +1628,13 @@ mod tests {
 
         let srv = Arc::new(Server {
             creds: RwLock::new(AgentCreds {
-                host_key: old_host.verifying_key(),
-                identity: SigningKey::from_bytes(&old_ident.to_bytes()),
-                boot: Some(Zeroizing::new([0x33u8; 32])),
+                host_key: HostKey::Ed25519(old_host.verifying_key()),
+                identity: AgentIdentity::Ed25519(Box::new(SigningKey::from_bytes(
+                    &old_ident.to_bytes(),
+                ))),
+                boot: Some(Zeroizing::new(vec![0x33u8; 32])),
+                require_pq: false,
+                rekey_policy: RekeyPolicy::default(),
                 generation: 0,
                 pending_fork: None,
             }),
@@ -1553,7 +1714,14 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(srv.has_pending_fork.load(Ordering::Acquire));
-        let expected_new_agent_pub = srv.creds.read().unwrap().identity.verifying_key().to_bytes();
+        let expected_new_agent_pub: [u8; 32] = srv
+            .creds
+            .read()
+            .unwrap()
+            .identity
+            .public_key_bytes()
+            .try_into()
+            .unwrap();
         assert_ne!(expected_new_agent_pub, old_agent_pub);
         assert_eq!(std::fs::read(&ent_path).unwrap(), ent1);
 
@@ -1716,7 +1884,8 @@ mod tests {
         let stale_same_auth = AuthInfo {
             snap_gen: 0,
             used_prev_key: false,
-            auth_host_key: old_host.verifying_key(),
+            auth_host_key: HostKey::Ed25519(old_host.verifying_key()),
+            is_pq: false,
         };
         let mut same_req = retry_req.clone();
         let same_resp = srv.handle_fork_init(&mut same_req, &stale_same_auth);
@@ -1833,5 +2002,319 @@ mod tests {
         assert_eq!(compute_max_conns(Some(10_240), Some("1024")), 1024);
         assert_eq!(compute_max_conns(Some(10_240), Some("5000")), 1240);
         assert_eq!(compute_max_conns(Some(512), Some("4096")), 24);
+    }
+
+    #[test]
+    fn resolve_host_key_enforces_fail_closed_pq_policy() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+
+        let ed_host = SigningKey::generate(&mut OsRng);
+        let ed_b64 = B64_URL.encode(ed_host.verifying_key().as_bytes());
+        let pq_host = MlDsa87SigningKey::generate().unwrap();
+        let pq_pk = pq_host.verifying_key();
+        let pq_b64 = pq_pk.encode_b64url();
+        let pq_prefixed = pq_pk.encode_prefixed();
+
+        // Classical Ed25519 rejected when require_pq=true.
+        assert_eq!(
+            resolve_host_key("", "", &ed_b64, true).err().as_deref(),
+            Some(ERR_PQ_REQUIRED)
+        );
+        // Classical Ed25519 allowed only when require_pq=false and no PQ key provisioned.
+        let (hk, req_pq) = resolve_host_key("", "", &ed_b64, false).unwrap();
+        assert!(!hk.is_pq() && !req_pq);
+
+        // ML-DSA-87 via --key-pq or kido_key automatically enforces require_pq=true.
+        let (hk_pq, req_pq) = resolve_host_key(&pq_b64, "", "", false).unwrap();
+        assert!(hk_pq.is_pq() && req_pq);
+        let (hk_prefixed, req_pq) = resolve_host_key("", "", &pq_prefixed, false).unwrap();
+        assert!(hk_prefixed.is_pq() && req_pq);
+        let (hk_raw, req_pq) = resolve_host_key("", "", &pq_b64, false).unwrap();
+        assert!(hk_raw.is_pq() && req_pq);
+
+        // ML-DSA-87 via --key-pq-file enforces require_pq=true.
+        let dir = std::env::temp_dir().join(format!("kido-agent-pq-keyfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.mldsa87.pub");
+        std::fs::write(&path, format!("{pq_prefixed}\n")).unwrap();
+        let (hk_file, req_pq) =
+            resolve_host_key("", path.to_str().unwrap(), "", false).unwrap();
+        assert!(hk_file.is_pq() && req_pq);
+        assert_eq!(hk_file.as_bytes(), pq_pk.as_bytes().as_slice());
+
+        // Rejects classical Ed25519 placed inside --key-pq / --key-pq-file.
+        assert!(resolve_host_key(&ed_b64, "", "", false).is_err());
+        let bad_path = dir.join("ed.pub");
+        std::fs::write(&bad_path, &ed_b64).unwrap();
+        assert!(resolve_host_key("", bad_path.to_str().unwrap(), "", false).is_err());
+
+        // Bootargs extraction for kido_key_pq, kido_key_pq_file, and kido_require_pq.
+        let ba = parse_bootargs_bytes(
+            b"kido_key_pq_file=/run/kido/host.pub kido_require_pq=1 kido_key_pq=abc",
+        );
+        assert_eq!(ba.key_pq, "abc");
+        assert_eq!(ba.key_pq_file, "/run/kido/host.pub");
+        assert!(ba.require_pq);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kido_auth_v3_end_to_end_ping_fork_init_and_classical_downgrade_rejection() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use std::io::BufReader;
+
+        let _env_guard = TEST_ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "kido-agent-rs-v3-e2e-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ent_path = dir.join("entropy.bin");
+        std::fs::File::create(&ent_path).unwrap();
+        unsafe {
+            std::env::set_var("KIDO_AGENT_ENTROPY_PATH", &ent_path);
+            std::env::set_var("KIDO_AGENT_TEST_MAIN", "1");
+        }
+
+        let host_sk = MlDsa87SigningKey::generate().unwrap();
+        let agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let agent_pk = agent_sk.verifying_key();
+        let boot = host_sk.boot_secret();
+
+        let srv = Arc::new(Server {
+            creds: RwLock::new(AgentCreds {
+                host_key: HostKey::MlDsa87(Box::new(host_sk.verifying_key())),
+                identity: AgentIdentity::MlDsa87(Box::new(agent_sk)),
+                boot: Some(Zeroizing::new(boot.to_vec())),
+                require_pq: true,
+                rekey_policy: RekeyPolicy::new(4, 1024),
+                generation: 0,
+                pending_fork: None,
+            }),
+            fork_init_mu: Mutex::new(()),
+            has_pending_fork: AtomicBool::new(false),
+            pending: Pending::default(),
+            live_pre_auth: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            max_conns: MIN_MAX_CONNS,
+            refusals: RateLog::default(),
+            halt: Once::new(),
+            mounts: Arc::new(SysMounts),
+            notify_conn: Mutex::new(None),
+            notify_send: Mutex::new(()),
+            notify_log: RateLog::default(),
+        });
+
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        ln.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv_bg = Arc::clone(&srv);
+        let accept_thread = thread::spawn(move || {
+            let mut cid = 1u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                match ln.accept() {
+                    Ok((st, _)) => {
+                        let _ = st.set_nonblocking(false);
+                        let st = Arc::new(st);
+                        srv_bg.pending.add(cid, Arc::clone(&st));
+                        let permit = srv_bg.acquire_pre_auth_worker().unwrap();
+                        let s = Arc::clone(&srv_bg);
+                        let id = cid;
+                        cid += 1;
+                        thread::Builder::new()
+                            .stack_size(SESSION_THREAD_STACK_BYTES)
+                            .spawn(move || s.serve(id, st, permit))
+                            .unwrap();
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 1. Classical kido-auth-v2 hello is rejected immediately with ERR_PQ_REQUIRED.
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let mut br = BufReader::new(s.try_clone().unwrap());
+            let v2_hello = serde_json::json!({
+                "op": proto::OP_HELLO,
+                "nonce": B64.encode([0x41u8; proto::NONCE_SIZE]),
+                "eph": B64.encode([0x42u8; 32]),
+            });
+            proto::write_line(&mut s, &v2_hello).unwrap();
+            let line = proto::read_line_bounded(&mut br).unwrap();
+            let ch: proto::ChallengeV3 = serde_json::from_slice(&line).unwrap();
+            assert!(!ch.ok);
+            assert_eq!(ch.error.as_deref(), Some(ERR_PQ_REQUIRED));
+        }
+
+        // 2. First-contact kido-auth-v3 OP_PING verifies HMAC-SHA512 boot proof and returns version "3".
+        {
+            let s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let br = BufReader::new(s.try_clone().unwrap());
+            let ping = Request {
+                op: OP_PING.into(),
+                ..Default::default()
+            };
+            let (got_pk, _cw, mut cr) = kido_auth_pq::client_handshake_v3(
+                s,
+                br,
+                &host_sk,
+                Some(boot.as_slice()),
+                None,
+                &ping,
+                RekeyPolicy::new(4, 1024),
+            )
+            .unwrap();
+            assert_eq!(got_pk, agent_pk);
+            let (typ, payload) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_RESPONSE);
+            let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["version"], VERSION_V3);
+        }
+
+        // 3. OP_FORK_INIT attempting to downgrade to a 32-byte Ed25519 host key MUST fail closed.
+        {
+            let s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let br = BufReader::new(s.try_clone().unwrap());
+            let downgrade_req = Request {
+                op: OP_FORK_INIT.into(),
+                entropy: vec![0xAA; FORK_ENTROPY_SIZE],
+                new_host_key: SigningKey::generate(&mut OsRng)
+                    .verifying_key()
+                    .to_bytes()
+                    .to_vec(),
+                auth_token: vec![0xBB; FORK_TOKEN_SIZE],
+                ..Default::default()
+            };
+            let (_, _cw, mut cr) = kido_auth_pq::client_handshake_v3(
+                s,
+                br,
+                &host_sk,
+                None,
+                Some(&agent_pk),
+                &downgrade_req,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (typ, payload) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_RESPONSE);
+            let resp: WireResponse = serde_json::from_slice(&payload).unwrap();
+            assert!(!resp.ok);
+            assert!(resp.error.contains(ERR_PQ_REQUIRED));
+            assert_eq!(srv.creds.read().unwrap().generation, 0);
+        }
+
+        // 4. Valid PQ OP_FORK_INIT rotates to a new 2592-byte ML-DSA-87 host & agent key pair
+        //    with drop-before-reply idempotency and post-confirmation wipe.
+        let new_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let new_boot = new_host_sk.boot_secret();
+        let mut ent = [0u8; FORK_ENTROPY_SIZE];
+        let mut tx_id = [0u8; FORK_TX_ID_SIZE];
+        OsRng.fill_bytes(&mut ent);
+        OsRng.fill_bytes(&mut tx_id);
+        let pq_fork_req = Request {
+            op: OP_FORK_INIT.into(),
+            entropy: ent.to_vec(),
+            new_host_key: new_host_sk.verifying_key().as_bytes().to_vec(),
+            auth_token: new_boot.to_vec(),
+            fork_tx_id: tx_id.to_vec(),
+            ..Default::default()
+        };
+
+        // Drop before reading reply, then wait for generation == 1.
+        {
+            let s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let br = BufReader::new(s.try_clone().unwrap());
+            let _ = kido_auth_pq::client_handshake_v3(
+                s,
+                br,
+                &host_sk,
+                None,
+                Some(&agent_pk),
+                &pq_fork_req,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while srv.creds.read().unwrap().generation != 1 {
+            assert!(Instant::now() < deadline, "timed out waiting for PQ fork_init");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let expected_new_agent_bytes = srv.creds.read().unwrap().identity.public_key_bytes();
+        assert_eq!(expected_new_agent_bytes.len(), MLDSA87_PK_SIZE);
+        assert_ne!(expected_new_agent_bytes.as_slice(), agent_pk.as_bytes().as_slice());
+
+        // Idempotent retry with old host key + old pinned agent key + same fork_tx_id succeeds!
+        {
+            let s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (_, _cw, mut cr) = kido_auth_pq::client_handshake_v3(
+                s,
+                br,
+                &host_sk,
+                None,
+                Some(&agent_pk),
+                &pq_fork_req,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (typ, payload) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_RESPONSE);
+            let resp: WireResponse = serde_json::from_slice(&payload).unwrap();
+            assert!(resp.ok, "PQ fork_init retry failed: {}", resp.error);
+            let got_new_pk = B64.decode(resp.new_agent_key.as_deref().unwrap()).unwrap();
+            assert_eq!(got_new_pk, expected_new_agent_bytes);
+        }
+
+        // First OP_PING with new ML-DSA-87 host & agent keys confirms rotation and wipes pending_fork.
+        let new_agent_pk = MlDsa87VerifyingKey::from_bytes(&expected_new_agent_bytes).unwrap();
+        {
+            let s = TcpStream::connect(addr).unwrap();
+            let _ = s.set_nodelay(true);
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (_, _cw, mut cr) = kido_auth_pq::client_handshake_v3(
+                s,
+                br,
+                &new_host_sk,
+                None,
+                Some(&new_agent_pk),
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (typ, payload) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_RESPONSE);
+            let resp: WireResponse = serde_json::from_slice(&payload).unwrap();
+            assert!(resp.ok);
+        }
+        assert!(!srv.has_pending_fork.load(Ordering::Acquire));
+        assert!(srv.creds.read().unwrap().pending_fork.is_none());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = accept_thread.join();
+        unsafe {
+            std::env::remove_var("KIDO_AGENT_ENTROPY_PATH");
+            std::env::remove_var("KIDO_AGENT_TEST_MAIN");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

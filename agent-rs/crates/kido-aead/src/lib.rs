@@ -15,6 +15,7 @@ impl Cipher {
     }
 
     #[inline(never)]
+    #[allow(clippy::result_unit_err)]
     pub fn encrypt_in_place_detached(
         &self,
         nonce: &[u8; 12],
@@ -29,6 +30,7 @@ impl Cipher {
     }
 
     #[inline(never)]
+    #[allow(clippy::result_unit_err)]
     pub fn decrypt_in_place_detached(
         &self,
         nonce: &[u8; 12],

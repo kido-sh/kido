@@ -63,16 +63,17 @@ type Response struct {
 }
 
 const (
-	FrameStdin      byte = 0 // client -> agent: bytes for the process's stdin (or the PTY)
-	FrameStdout     byte = 1 // agent -> client
-	FrameStderr     byte = 2 // agent -> client (never sent for TTY sessions)
-	FrameExit       byte = 3 // agent -> client: int32 big-endian status, 128+N when killed by signal N
-	FrameCloseStdin byte = 4 // client -> agent: stdin reached EOF
-	FrameSignal     byte = 5 // client -> agent: one byte, the signal number
-	FrameResize     byte = 6 // client -> agent: uint16 rows, uint16 cols, big-endian
-	FrameRequest    byte = 7 // client -> agent, first sealed frame: SignedRequest JSON
-	FrameResponse   byte = 8 // agent -> client, first sealed frame: Response JSON
-	FrameNotify     byte = 9 // client -> agent: one share's batch (internal/notify), or empty to keep the session
+	FrameStdin      byte = 0  // client -> agent: bytes for the process's stdin (or the PTY)
+	FrameStdout     byte = 1  // agent -> client
+	FrameStderr     byte = 2  // agent -> client (never sent for TTY sessions)
+	FrameExit       byte = 3  // agent -> client: int32 big-endian status, 128+N when killed by signal N
+	FrameCloseStdin byte = 4  // client -> agent: stdin reached EOF
+	FrameSignal     byte = 5  // client -> agent: one byte, the signal number
+	FrameResize     byte = 6  // client -> agent: uint16 rows, uint16 cols, big-endian
+	FrameRequest    byte = 7  // client -> agent, first sealed frame: SignedRequest JSON
+	FrameResponse   byte = 8  // agent -> client, first sealed frame: Response JSON
+	FrameNotify     byte = 9  // client -> agent: one share's batch (internal/notify), or empty to keep the session
+	FrameRekey      byte = 10 // kido-auth-v3 directional HKDF-SHA512 AEAD key ratchet (big-endian u64 epoch)
 )
 
 var ErrFrameTooLarge = errors.New("proto: frame too large")

@@ -10,6 +10,14 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use kido_aead::Cipher;
+pub use kido_auth_pq::{
+    ChallengeV3, ERR_PQ_REQUIRED, FRAME_REKEY, HelloV3, MLDSA87_PK_SIZE, MlDsa87SigningKey,
+    MlDsa87VerifyingKey, PROTOCOL_VERSION_V3, RekeyPolicy, VERSION_V3,
+};
+use kido_auth_pq::{
+    DirectionKeyMaterial, MAX_CONSECUTIVE_REKEYS, REQUEST_V3_DOMAIN, TRANSCRIPT_V3_SIZE,
+    request_sig_digest_v3,
+};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -114,6 +122,8 @@ fn is_zero_u64(v: &u64) -> bool {
 
 #[derive(Debug, Deserialize)]
 pub struct Hello {
+    #[serde(default)]
+    pub v: u8,
     #[serde(default, deserialize_with = "de_null_default")]
     pub op: String,
     #[serde(default, deserialize_with = "de_opt_b64")]
@@ -121,7 +131,109 @@ pub struct Hello {
     #[serde(default, deserialize_with = "de_opt_b64")]
     pub eph: Vec<u8>,
     #[serde(default, deserialize_with = "de_opt_b64")]
+    pub x25519_eph: Vec<u8>,
+    #[serde(default, deserialize_with = "de_opt_b64")]
+    pub mlkem1024_ek: Vec<u8>,
+    #[serde(default, deserialize_with = "de_opt_b64")]
     pub agent_key: Vec<u8>,
+}
+
+impl Hello {
+    pub fn is_v3(&self) -> bool {
+        self.v == PROTOCOL_VERSION_V3
+    }
+
+    pub fn to_v3(&self) -> HelloV3 {
+        HelloV3 {
+            v: self.v,
+            op: self.op.clone(),
+            nonce: self.nonce.clone(),
+            x25519_eph: self.x25519_eph.clone(),
+            mlkem1024_ek: self.mlkem1024_ek.clone(),
+            agent_key: self.agent_key.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum HostKey {
+    MlDsa87(Box<MlDsa87VerifyingKey>),
+    Ed25519(VerifyingKey),
+}
+
+impl HostKey {
+    pub fn is_pq(&self) -> bool {
+        matches!(self, Self::MlDsa87(_))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::MlDsa87(k) => k.as_bytes().as_slice(),
+            Self::Ed25519(k) => k.as_bytes().as_slice(),
+        }
+    }
+
+    pub fn parse_pq(s: &str) -> Result<Self, String> {
+        MlDsa87VerifyingKey::parse_b64url(s).map(|k| Self::MlDsa87(Box::new(k)))
+    }
+
+    pub fn parse_any(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.starts_with(kido_auth_pq::MLDSA87_KEY_PREFIX) {
+            return Self::parse_pq(trimmed);
+        }
+        let raw = B64_URL
+            .decode(trimmed.as_bytes())
+            .map_err(|_| "not a base64url ML-DSA-87 or ed25519 public key".to_string())?;
+        if raw.len() == MLDSA87_PK_SIZE {
+            return MlDsa87VerifyingKey::from_bytes(&raw).map(|k| Self::MlDsa87(Box::new(k)));
+        }
+        if raw.len() == 32 {
+            let arr: [u8; 32] = raw.try_into().expect("32-byte key");
+            let vk = VerifyingKey::from_bytes(&arr)
+                .map_err(|_| "not a valid ed25519 public key".to_string())?;
+            return Ok(Self::Ed25519(vk));
+        }
+        Err(format!(
+            "unsupported public key length {} (expected {MLDSA87_PK_SIZE} for ML-DSA-87 or 32 for ed25519)",
+            raw.len()
+        ))
+    }
+}
+
+pub enum AgentIdentity {
+    MlDsa87(Box<MlDsa87SigningKey>),
+    Ed25519(Box<SigningKey>),
+}
+
+impl AgentIdentity {
+    pub fn is_pq(&self) -> bool {
+        matches!(self, Self::MlDsa87(_))
+    }
+
+    pub fn generate_for_host_key(host: &HostKey) -> Result<Self, String> {
+        match host {
+            HostKey::MlDsa87(_) => MlDsa87SigningKey::generate().map(|k| Self::MlDsa87(Box::new(k))),
+            HostKey::Ed25519(_) => Ok(Self::Ed25519(Box::new(SigningKey::generate(&mut OsRng)))),
+        }
+    }
+
+    pub fn clone_key(&self) -> Self {
+        match self {
+            Self::MlDsa87(k) => Self::MlDsa87(Box::new(k.clone_key())),
+            Self::Ed25519(k) => {
+                let bytes = Zeroizing::new(k.to_bytes());
+                Self::Ed25519(Box::new(SigningKey::from_bytes(&bytes)))
+            }
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::MlDsa87(k) => k.verifying_key().as_bytes().to_vec(),
+            Self::Ed25519(k) => k.verifying_key().to_bytes().to_vec(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -248,13 +360,35 @@ impl Response {
         }
     }
 
-    pub fn ok_fork_init(new_agent_key: [u8; 32]) -> Self {
+    pub fn ok_version_for(is_pq: bool) -> Self {
         Self {
             ok: true,
-            version: VERSION.to_string(),
-            new_agent_key: Some(new_agent_key.to_vec()),
+            version: if is_pq {
+                VERSION_V3.to_string()
+            } else {
+                VERSION.to_string()
+            },
             ..Default::default()
         }
+    }
+
+    pub fn ok_fork_init_bytes(is_pq: bool, new_agent_key: Vec<u8>) -> Self {
+        Self {
+            ok: true,
+            version: if is_pq {
+                VERSION_V3.to_string()
+            } else {
+                VERSION.to_string()
+            },
+            new_agent_key: Some(new_agent_key),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn ok_fork_init(new_agent_key: [u8; 32]) -> Self {
+        Self::ok_fork_init_bytes(false, new_agent_key.to_vec())
     }
 
     pub fn ok_pid(pid: i32) -> Self {
@@ -287,6 +421,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+#[allow(dead_code)]
 pub fn parse_key(s: &str) -> Result<VerifyingKey, String> {
     let raw = B64_URL
         .decode(s.as_bytes())
@@ -297,6 +432,11 @@ pub fn parse_key(s: &str) -> Result<VerifyingKey, String> {
     VerifyingKey::from_bytes(&arr).map_err(|_| "not a base64url ed25519 public key".to_string())
 }
 
+pub fn parse_secret_bytes(s: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    kido_auth_pq::parse_boot_secret_v3(s)
+}
+
+#[allow(dead_code)]
 pub fn parse_secret(s: &str) -> Result<[u8; 32], String> {
     let raw = Zeroizing::new(
         B64_URL
@@ -497,9 +637,30 @@ fn direction_aead(secret: &[u8], transcript: &[u8; 32], info: &[u8]) -> Cipher {
     cipher
 }
 
+enum WriterState {
+    V2 {
+        seal: Cipher,
+    },
+    V3 {
+        keys: DirectionKeyMaterial,
+        bytes_in_epoch: u64,
+        rekey_policy: RekeyPolicy,
+        rekey_count: u64,
+    },
+}
+
+impl WriterState {
+    fn cipher(&self) -> &Cipher {
+        match self {
+            Self::V2 { seal } => seal,
+            Self::V3 { keys, .. } => keys.cipher(),
+        }
+    }
+}
+
 pub struct ChannelWriter<W> {
     w: W,
-    seal: Cipher,
+    state: WriterState,
     wseq: u64,
     wbuf: Vec<u8>,
     werr: Option<FrameError>,
@@ -509,16 +670,37 @@ impl<W> ChannelWriter<W> {
     pub fn writer_mut(&mut self) -> &mut W {
         &mut self.w
     }
+
+    #[cfg(test)]
+    pub fn epoch(&self) -> u64 {
+        match &self.state {
+            WriterState::V2 { .. } => 0,
+            WriterState::V3 { keys, .. } => keys.epoch(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn rekey_count(&self) -> u64 {
+        match &self.state {
+            WriterState::V2 { .. } => 0,
+            WriterState::V3 { rekey_count, .. } => *rekey_count,
+        }
+    }
+}
+
+fn map_pq_frame_err(err: kido_auth_pq::PqFrameError) -> FrameError {
+    match err {
+        kido_auth_pq::PqFrameError::Eof => FrameError::Eof,
+        kido_auth_pq::PqFrameError::TooLarge => FrameError::TooLarge,
+        kido_auth_pq::PqFrameError::Auth => FrameError::Auth,
+        kido_auth_pq::PqFrameError::Sequence => FrameError::Sequence,
+        kido_auth_pq::PqFrameError::Protocol(s) => FrameError::Protocol(s),
+        kido_auth_pq::PqFrameError::Io(e) => FrameError::Io(e),
+    }
 }
 
 impl<W: Write> ChannelWriter<W> {
-    pub fn write_frame(&mut self, typ: u8, payload: &[u8]) -> Result<(), FrameError> {
-        if payload.len() > MAX_FRAME {
-            return Err(FrameError::TooLarge);
-        }
-        if let Some(ref err) = self.werr {
-            return Err(err.clone_sticky());
-        }
+    fn write_sealed_raw(&mut self, typ: u8, payload: &[u8]) -> Result<(), FrameError> {
         if self.wseq == u64::MAX {
             self.werr = Some(FrameError::Sequence);
             return Err(FrameError::Sequence);
@@ -535,9 +717,10 @@ impl<W: Write> ChannelWriter<W> {
 
         let nonce = seq_nonce(self.wseq);
         let tag = self
-            .seal
+            .state
+            .cipher()
             .encrypt_in_place_detached(&nonce, &hdr, &mut self.wbuf[FRAME_HEADER_SIZE..])
-            .map_err(|_| {
+            .map_err(|()| {
                 self.werr = Some(FrameError::Auth);
                 FrameError::Auth
             })?;
@@ -548,6 +731,70 @@ impl<W: Write> ChannelWriter<W> {
             let fe = FrameError::Io(e);
             self.werr = Some(fe.clone_sticky());
             return Err(fe);
+        }
+        Ok(())
+    }
+
+    pub fn rekey(&mut self) -> Result<u64, FrameError> {
+        if let Some(ref err) = self.werr {
+            return Err(err.clone_sticky());
+        }
+        let next_epoch = match &self.state {
+            WriterState::V2 { .. } => {
+                let err = FrameError::Protocol("proto: rekey requires kido-auth-v3".to_owned());
+                self.werr = Some(err.clone_sticky());
+                return Err(err);
+            }
+            WriterState::V3 { keys, .. } => keys.epoch().checked_add(1).ok_or_else(|| {
+                self.werr = Some(FrameError::Sequence);
+                FrameError::Sequence
+            })?,
+        };
+        self.write_sealed_raw(FRAME_REKEY, &next_epoch.to_be_bytes())?;
+        if let WriterState::V3 {
+            keys,
+            bytes_in_epoch,
+            rekey_count,
+            ..
+        } = &mut self.state
+        {
+            if let Err(e) = keys.ratchet_to(next_epoch).map_err(map_pq_frame_err) {
+                self.werr = Some(e.clone_sticky());
+                return Err(e);
+            }
+            *bytes_in_epoch = 0;
+            *rekey_count += 1;
+        }
+        self.wseq = 0;
+        Ok(next_epoch)
+    }
+
+    pub fn write_frame(&mut self, typ: u8, payload: &[u8]) -> Result<(), FrameError> {
+        if payload.len() > MAX_FRAME {
+            return Err(FrameError::TooLarge);
+        }
+        if typ == FRAME_REKEY {
+            return Err(FrameError::Protocol(
+                "proto: use rekey() to emit FRAME_REKEY".to_owned(),
+            ));
+        }
+        if let Some(ref err) = self.werr {
+            return Err(err.clone_sticky());
+        }
+        let should_rekey = match &self.state {
+            WriterState::V2 { .. } => false,
+            WriterState::V3 {
+                bytes_in_epoch,
+                rekey_policy,
+                ..
+            } => rekey_policy.should_rekey(self.wseq, *bytes_in_epoch, payload.len() as u64),
+        };
+        if should_rekey {
+            let _ = self.rekey()?;
+        }
+        self.write_sealed_raw(typ, payload)?;
+        if let WriterState::V3 { bytes_in_epoch, .. } = &mut self.state {
+            *bytes_in_epoch = bytes_in_epoch.saturating_add(payload.len() as u64);
         }
         Ok(())
     }
@@ -566,17 +813,54 @@ impl<W: Write> ChannelWriter<W> {
     }
 }
 
+pub(crate) enum ReaderState {
+    V2 {
+        open: Cipher,
+        transcript: [u8; 32],
+    },
+    V3 {
+        keys: DirectionKeyMaterial,
+        bytes_in_epoch: u64,
+        rekey_count: u64,
+        transcript: [u8; TRANSCRIPT_V3_SIZE],
+    },
+}
+
+impl ReaderState {
+    fn cipher(&self) -> &Cipher {
+        match self {
+            Self::V2 { open, .. } => open,
+            Self::V3 { keys, .. } => keys.cipher(),
+        }
+    }
+}
+
 pub struct ChannelReader<R> {
     r: R,
-    open: Cipher,
+    state: ReaderState,
     rseq: u64,
     rerr: Option<FrameError>,
-    transcript: [u8; 32],
 }
 
 impl<R> ChannelReader<R> {
     pub fn reader_mut(&mut self) -> &mut R {
         &mut self.r
+    }
+
+    #[cfg(test)]
+    pub fn epoch(&self) -> u64 {
+        match &self.state {
+            ReaderState::V2 { .. } => 0,
+            ReaderState::V3 { keys, .. } => keys.epoch(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn rekey_count(&self) -> u64 {
+        match &self.state {
+            ReaderState::V2 { .. } => 0,
+            ReaderState::V3 { rekey_count, .. } => *rekey_count,
+        }
     }
 }
 
@@ -610,11 +894,63 @@ impl<R: Read> ChannelReader<R> {
         if let Some(ref err) = self.rerr {
             return Err(err.clone_sticky());
         }
-        match self.open_next(max) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                self.rerr = Some(e.clone_sticky());
-                Err(e)
+        let mut consecutive_rekeys = 0u32;
+        loop {
+            match self.open_next(max) {
+                Ok((FRAME_REKEY, payload)) => {
+                    consecutive_rekeys += 1;
+                    if consecutive_rekeys > MAX_CONSECUTIVE_REKEYS {
+                        let err = FrameError::Protocol(
+                            "proto: too many consecutive rekey frames".to_owned(),
+                        );
+                        self.rerr = Some(err.clone_sticky());
+                        return Err(err);
+                    }
+                    match &mut self.state {
+                        ReaderState::V2 { .. } => {
+                            let err = FrameError::Protocol(
+                                "proto: FRAME_REKEY is not permitted on v2 channel".to_owned(),
+                            );
+                            self.rerr = Some(err.clone_sticky());
+                            return Err(err);
+                        }
+                        ReaderState::V3 {
+                            keys,
+                            bytes_in_epoch,
+                            rekey_count,
+                            ..
+                        } => {
+                            let epoch_bytes: [u8; 8] = match payload.try_into() {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    let err = FrameError::Protocol(
+                                        "proto: invalid FRAME_REKEY payload length".to_owned(),
+                                    );
+                                    self.rerr = Some(err.clone_sticky());
+                                    return Err(err);
+                                }
+                            };
+                            let next_epoch = u64::from_be_bytes(epoch_bytes);
+                            if let Err(e) = keys.ratchet_to(next_epoch).map_err(map_pq_frame_err) {
+                                self.rerr = Some(e.clone_sticky());
+                                return Err(e);
+                            }
+                            self.rseq = 0;
+                            *bytes_in_epoch = 0;
+                            *rekey_count += 1;
+                        }
+                    }
+                }
+                Ok((typ, payload)) => {
+                    if let ReaderState::V3 { bytes_in_epoch, .. } = &mut self.state {
+                        *bytes_in_epoch = bytes_in_epoch.saturating_add(payload.len() as u64);
+                    }
+                    return Ok((typ, payload));
+                }
+                Err(e) => {
+                    self.rerr = Some(e.clone_sticky());
+                    return Err(e);
+                }
             }
         }
     }
@@ -634,15 +970,16 @@ impl<R: Read> ChannelReader<R> {
         let (ct, tag_slice) = buf.split_at_mut(n);
         let tag: &[u8; 16] = (&*tag_slice).try_into().expect("16-byte GCM tag");
         let nonce = seq_nonce(self.rseq);
-        self.open
+        self.state
+            .cipher()
             .decrypt_in_place_detached(&nonce, &hdr, ct, tag)
-            .map_err(|_| FrameError::Auth)?;
+            .map_err(|()| FrameError::Auth)?;
         buf.truncate(n);
         self.rseq += 1;
         Ok((hdr[0], buf))
     }
 
-    pub fn read_request(&mut self, host: &VerifyingKey) -> Result<Request, ReadRequestError> {
+    pub fn read_request(&mut self, host: &HostKey) -> Result<Request, ReadRequestError> {
         let (typ, payload) = self
             .read_frame_max(MAX_LINE - 1)
             .map_err(ReadRequestError::Channel)?;
@@ -658,39 +995,52 @@ impl<R: Read> ChannelReader<R> {
             Some(r) if !r.get().is_empty() => r.get().as_bytes(),
             _ => return Err(ReadRequestError::Unauthorized),
         };
-        let sig_arr: [u8; 64] = match sr.sig.try_into() {
-            Ok(a) => a,
-            Err(_) => return Err(ReadRequestError::Unauthorized),
-        };
-        let sig = Signature::from_bytes(&sig_arr);
-        let mut msg = Zeroizing::new(Vec::with_capacity(REQUEST_DOMAIN.len() + 32 + raw_req.len()));
-        msg.extend_from_slice(REQUEST_DOMAIN);
-        msg.extend_from_slice(&self.transcript);
-        msg.extend_from_slice(raw_req);
-        if host.verify_strict(&msg, &sig).is_err() {
-            return Err(ReadRequestError::Unauthorized);
+        match (&self.state, host) {
+            (ReaderState::V3 { transcript, .. }, HostKey::MlDsa87(host_pk)) => {
+                if sr.sig.len() != kido_auth_pq::MLDSA87_SIG_SIZE {
+                    return Err(ReadRequestError::Unauthorized);
+                }
+                let digest = request_sig_digest_v3(transcript, raw_req);
+                if !host_pk.verify(&digest, &sr.sig, REQUEST_V3_DOMAIN) {
+                    return Err(ReadRequestError::Unauthorized);
+                }
+            }
+            (ReaderState::V2 { transcript, .. }, HostKey::Ed25519(host_pk)) => {
+                let sig_arr: [u8; 64] = match sr.sig.try_into() {
+                    Ok(a) => a,
+                    Err(_) => return Err(ReadRequestError::Unauthorized),
+                };
+                let sig = Signature::from_bytes(&sig_arr);
+                let mut msg =
+                    Zeroizing::new(Vec::with_capacity(REQUEST_DOMAIN.len() + 32 + raw_req.len()));
+                msg.extend_from_slice(REQUEST_DOMAIN);
+                msg.extend_from_slice(transcript);
+                msg.extend_from_slice(raw_req);
+                if host_pk.verify_strict(&msg, &sig).is_err() {
+                    return Err(ReadRequestError::Unauthorized);
+                }
+            }
+            _ => return Err(ReadRequestError::Unauthorized),
         }
         serde_json::from_slice::<Request>(raw_req)
             .map_err(|e| ReadRequestError::BadRequest(e.to_string()))
     }
 
-    pub fn into_reader(self) -> (R, Cipher, u64, Option<FrameError>, [u8; 32]) {
-        (self.r, self.open, self.rseq, self.rerr, self.transcript)
+    pub(crate) fn into_reader(self) -> (R, ReaderState, u64, Option<FrameError>) {
+        (self.r, self.state, self.rseq, self.rerr)
     }
 
-    pub fn from_parts(
+    pub(crate) fn from_parts(
         r: R,
-        open: Cipher,
+        state: ReaderState,
         rseq: u64,
         rerr: Option<FrameError>,
-        transcript: [u8; 32],
     ) -> Self {
         Self {
             r,
-            open,
+            state,
             rseq,
             rerr,
-            transcript,
         }
     }
 }
@@ -712,19 +1062,97 @@ pub fn new_channel_pair<W, R>(
     (
         ChannelWriter {
             w,
-            seal,
+            state: WriterState::V2 { seal },
             wseq: 0,
             wbuf: Vec::new(),
             werr: None,
         },
         ChannelReader {
             r,
-            open,
+            state: ReaderState::V2 { open, transcript },
             rseq: 0,
             rerr: None,
-            transcript,
         },
     )
+}
+
+#[cfg(test)]
+pub fn new_v3_channel_pair<W, R>(
+    ss_mlkem1024: &[u8; kido_auth_pq::MLKEM1024_SS_SIZE],
+    ss_x25519: &[u8; kido_auth_pq::X25519_KEY_SIZE],
+    transcript: [u8; TRANSCRIPT_V3_SIZE],
+    is_client: bool,
+    rekey_policy: RekeyPolicy,
+    w: W,
+    r: R,
+) -> (ChannelWriter<W>, ChannelReader<R>) {
+    let (to_agent, to_client) =
+        kido_auth_pq::derive_v3_channel_keys(ss_mlkem1024, ss_x25519, &transcript);
+    let (seal, open) = if is_client {
+        (to_agent, to_client)
+    } else {
+        (to_client, to_agent)
+    };
+    (
+        ChannelWriter {
+            w,
+            state: WriterState::V3 {
+                keys: seal,
+                bytes_in_epoch: 0,
+                rekey_policy,
+                rekey_count: 0,
+            },
+            wseq: 0,
+            wbuf: Vec::new(),
+            werr: None,
+        },
+        ChannelReader {
+            r,
+            state: ReaderState::V3 {
+                keys: open,
+                bytes_in_epoch: 0,
+                rekey_count: 0,
+                transcript,
+            },
+            rseq: 0,
+            rerr: None,
+        },
+    )
+}
+
+pub fn agent_challenge_v3<W, R>(
+    identity: &MlDsa87SigningKey,
+    boot: Option<&[u8]>,
+    h: &HelloV3,
+    rekey_policy: RekeyPolicy,
+    w: W,
+    r: R,
+) -> Result<(ChallengeV3, ChannelWriter<W>, ChannelReader<R>), String> {
+    let parts = kido_auth_pq::agent_challenge_v3_parts(identity, boot, h)?;
+    let cw = ChannelWriter {
+        w,
+        state: WriterState::V3 {
+            keys: parts.seal,
+            bytes_in_epoch: 0,
+            rekey_policy,
+            rekey_count: 0,
+        },
+        wseq: 0,
+        wbuf: Vec::new(),
+        werr: None,
+    };
+    let cr = ChannelReader {
+        r,
+        state: ReaderState::V3 {
+            keys: parts.open,
+            bytes_in_epoch: 0,
+            rekey_count: 0,
+            transcript: parts.transcript,
+        },
+        rseq: 0,
+        rerr: None,
+    };
+    Ok((parts.challenge, cw, cr))
 }
 
 pub fn agent_challenge<W, R>(
@@ -846,13 +1274,13 @@ pub fn upgrade_reader_if_empty(
     cr: ChannelReader<BufReader<DeadlineStream>>,
     cap: usize,
 ) -> ChannelReader<BufReader<DeadlineStream>> {
-    let (br, open, rseq, rerr, tr) = cr.into_reader();
+    let (br, state, rseq, rerr) = cr.into_reader();
     let br = if br.buffer().is_empty() {
         BufReader::with_capacity(cap, br.into_inner())
     } else {
         br
     };
-    ChannelReader::from_parts(br, open, rseq, rerr, tr)
+    ChannelReader::from_parts(br, state, rseq, rerr)
 }
 
 #[cfg(test)]
@@ -977,9 +1405,12 @@ mod tests {
         let mut cn = [0u8; 32];
         OsRng.fill_bytes(&mut cn);
         let hello = Hello {
+            v: 0,
             op: OP_HELLO.into(),
             nonce: cn.to_vec(),
             eph: ec.as_bytes().to_vec(),
+            x25519_eph: Vec::new(),
+            mlkem1024_ek: Vec::new(),
             agent_key: Vec::new(),
         };
 
@@ -1016,8 +1447,58 @@ mod tests {
 
         let (_, mut agt_r) =
             new_channel_pair(shared.as_bytes(), tr, false, io::sink(), Cursor::new(to_agt));
-        let req = agt_r.read_request(&host.verifying_key()).unwrap();
+        let req = agt_r
+            .read_request(&HostKey::Ed25519(host.verifying_key()))
+            .unwrap();
         assert_eq!(req.op, OP_PING);
+    }
+
+    #[test]
+    fn v3_channel_live_rekey_and_v2_rejects_rekey() {
+        let ss_kem = [0x12u8; kido_auth_pq::MLKEM1024_SS_SIZE];
+        let ss_x = [0x34u8; kido_auth_pq::X25519_KEY_SIZE];
+        let tr = [0x56u8; TRANSCRIPT_V3_SIZE];
+        let policy = RekeyPolicy::new(2, 128);
+
+        let mut wire = Vec::new();
+        let (mut cw, _) =
+            new_v3_channel_pair(&ss_kem, &ss_x, tr, true, policy, &mut wire, io::empty());
+        for i in 0..10u8 {
+            cw.write_frame(FRAME_STDIN, &[i; 80]).unwrap();
+        }
+        let w_epochs = cw.epoch();
+        let w_rekeys = cw.rekey_count();
+        assert!(w_epochs >= 4);
+        assert_eq!(w_epochs, w_rekeys);
+        drop(cw);
+
+        let (_, mut cr) = new_v3_channel_pair(
+            &ss_kem,
+            &ss_x,
+            tr,
+            false,
+            policy,
+            io::sink(),
+            Cursor::new(wire),
+        );
+        for i in 0..10u8 {
+            let (typ, data) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_STDIN);
+            assert_eq!(data, vec![i; 80]);
+        }
+        assert_eq!(cr.epoch(), w_epochs);
+        assert_eq!(cr.rekey_count(), w_rekeys);
+
+        // V2 channel must reject FRAME_REKEY cleanly.
+        let mut v2_wire = Vec::new();
+        let (mut v2_w, _) = new_channel_pair(&[0x11; 32], [0x22; 32], true, &mut v2_wire, io::empty());
+        assert!(matches!(v2_w.rekey(), Err(FrameError::Protocol(_))));
+        v2_w.werr = None;
+        v2_w.write_sealed_raw(FRAME_REKEY, &1u64.to_be_bytes()).unwrap();
+        drop(v2_w);
+        let (_, mut v2_r) =
+            new_channel_pair(&[0x11; 32], [0x22; 32], false, io::sink(), Cursor::new(v2_wire));
+        assert!(matches!(v2_r.read_frame(), Err(FrameError::Protocol(_))));
     }
 
     #[test]

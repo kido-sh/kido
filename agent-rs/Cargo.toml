@@ -1,4 +1,5 @@
 [workspace]
+members = [".", "crates/kido-auth-pq"]
 exclude = ["crates/kido-aead"]
 
 [package]
@@ -17,6 +18,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["rand_cor
 hkdf = "0.12"
 hmac = "0.12"
 kido-aead = { path = "crates/kido-aead" }
+kido-auth-pq = { path = "crates/kido-auth-pq" }
 libc = "0.2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +26,39 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["zeroize"] }
 zeroize = "1"
+
+[profile.dev.package.kido-aead]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.universal-hash]
+opt-level = 3
+
+[profile.dev.package.fips203]
+opt-level = 3
+
+[profile.dev.package.fips204]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"
@@ -33,6 +68,18 @@ strip = true
 panic = "abort"
 
 [profile.release.package.kido-aead]
+opt-level = 3
+
+[profile.release.package.kido-auth-pq]
+opt-level = 3
+
+[profile.release.package.fips203]
+opt-level = 3
+
+[profile.release.package.fips204]
+opt-level = 3
+
+[profile.release.package.sha3]
 opt-level = 3
 
 [profile.release.package.aes]
