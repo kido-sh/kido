@@ -1625,7 +1625,7 @@ fn run_prepared_vm(
     use crate::virtio::net::{NetChannel, VirtioNet};
     use crate::virtio::pci::VirtioPciDevice;
     use crate::virtio::rng::VirtioRng;
-    use crate::virtio::vsock::{VirtioVsock, VirtioVsockAdapter};
+    use crate::virtio::vsock::{VirtioVsock, VirtioVsockAdapter, VSOCK_EVENT_QUEUE};
 
     let mut notify_handle: Option<NotifyHandle> = match cfg.notify_fd {
         Some(fd) if cfg.watch_paths.is_empty() => {
@@ -1857,6 +1857,7 @@ fn run_prepared_vm(
                 "snapshot includes virtio-vsock; pass --vsock-cid <CID> to restore".to_string(),
             );
         }
+        let mut vsock_vpci: Option<Arc<VirtioPciDevice>> = None;
         if let Some(cid) = cfg.vsock_cid {
             let vsock = VirtioVsock::open_linux(cid, &mem)?;
             let vsock_spi = pci_intx_spi(PCI_SLOT_VIRTIO_VSOCK, 1);
@@ -1865,8 +1866,11 @@ fn run_prepared_vm(
                 Arc::clone(&mem),
                 spi_mux.line(vsock_spi, PCI_SLOT_VIRTIO_VSOCK as u32),
             ));
-            vsock.attach_vpci(&vpci);
-            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_VSOCK, vpci)?;
+            if parsed_snap.is_none() {
+                vsock.attach_vpci(&vpci);
+            }
+            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_VSOCK, Arc::clone(&vpci))?;
+            vsock_vpci = Some(vpci);
             vsock_dev = Some(vsock);
         }
 
@@ -1919,6 +1923,17 @@ fn run_prepared_vm(
             // Push fresh 64-byte CSPRNG entropy into any queued virtio-rng descriptor immediately.
             if let Some(ref vpci) = rng_vpci {
                 vpci.inject_queue(0);
+            }
+            // Inject VIRTIO_VSOCK_EVENT_TRANSPORT_RESET into event queue 2 after vGIC restore
+            // so the guest reloads guest_cid and resets stale pre-snapshot sockets.
+            if let (Some(ref vsock), Some(ref vpci)) = (&vsock_dev, &vsock_vpci) {
+                vpci.inject_queue(VSOCK_EVENT_QUEUE);
+                if vsock.has_pending_transport_reset() {
+                    eprintln!(
+                        "kido-vmm: virtio-vsock event queue has no available buffers at restore; deferring TRANSPORT_RESET"
+                    );
+                }
+                vsock.attach_vpci(vpci);
             }
         }
 

@@ -6,7 +6,6 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Mutex};
@@ -17,7 +16,7 @@ use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_VSOCK;
 #[cfg(any(target_os = "linux", test))]
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::queue::VirtQueue;
+use crate::virtio::queue::{QueueError, VirtQueue};
 #[cfg(any(target_os = "linux", test))]
 use crate::virtio::{VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC};
 use crate::virtio::{QueueOutcome, VirtioDevice};
@@ -29,6 +28,13 @@ pub const MAX_GUEST_VSOCK_CID: u64 = (u32::MAX as u64) - 1;
 
 pub const VIRTIO_SUBSYSTEM_VSOCK: u16 = 19;
 pub const PCI_CLASS_VSOCK: u32 = 0x028000;
+
+/// Event virtqueue index (`q2`) carrying device-to-driver transport events.
+pub const VSOCK_EVENT_QUEUE: u16 = 2;
+/// VirtIO 1.2 section 5.10.6.5 `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` (`id = 0`).
+pub const VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: u32 = 0;
+/// Byte size of `struct virtio_vsock_event { __le32 id; }`.
+const VIRTIO_VSOCK_EVENT_LEN: usize = std::mem::size_of::<u32>();
 
 const VSOCK_QUEUE_SIZES: &[u16] = &[128, 128, 16];
 
@@ -724,6 +730,7 @@ impl Drop for VhostVsockBackend {
 pub struct VirtioVsock {
     guest_cid: u64,
     offered_features: u64,
+    pending_transport_reset: AtomicBool,
     #[cfg(any(target_os = "linux", test))]
     backend: Option<Arc<VhostVsockBackend>>,
 }
@@ -737,6 +744,7 @@ impl VirtioVsock {
         Ok(Arc::new(Self {
             guest_cid: backend.guest_cid(),
             offered_features,
+            pending_transport_reset: AtomicBool::new(false),
             backend: Some(backend),
         }))
     }
@@ -746,6 +754,11 @@ impl VirtioVsock {
         if let Some(ref b) = self.backend {
             b.attach_vpci(vpci);
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn has_pending_transport_reset(&self) -> bool {
+        self.pending_transport_reset.load(Ordering::Acquire)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -769,12 +782,71 @@ impl VirtioVsock {
         }
     }
 
+    fn process_event_queue(&self, queue: &mut VirtQueue, mem: &GuestMemory) -> QueueOutcome {
+        let mut outcome = QueueOutcome::default();
+        if !self.pending_transport_reset.load(Ordering::Acquire) {
+            return outcome;
+        }
+        let payload = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
+        let budget = queue.size() as usize;
+        for _ in 0..budget {
+            let chain = match queue.pop_avail(mem) {
+                Ok(Some(c)) => c,
+                Ok(None) | Err(QueueError::NotReady) => break,
+                Err(_) => {
+                    outcome.needs_reset = true;
+                    break;
+                }
+            };
+            let writable_total = chain
+                .descriptors
+                .iter()
+                .filter(|d| d.is_write())
+                .fold(0usize, |acc, d| acc.saturating_add(d.len as usize));
+            let mut written = 0usize;
+            let mut ok = writable_total >= VIRTIO_VSOCK_EVENT_LEN;
+            if ok {
+                for d in &chain.descriptors {
+                    if !d.is_write() || d.len == 0 {
+                        continue;
+                    }
+                    if written >= payload.len() {
+                        break;
+                    }
+                    let chunk = (d.len as usize).min(payload.len() - written);
+                    if mem
+                        .write_slice(d.addr, &payload[written..written + chunk])
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    written += chunk;
+                }
+            }
+            let used_len = if ok && written == payload.len() {
+                self.pending_transport_reset.store(false, Ordering::Release);
+                payload.len() as u32
+            } else {
+                0
+            };
+            if queue.push_used(mem, chain.head_index, used_len) {
+                outcome.raise_irq = true;
+            }
+            if used_len == payload.len() as u32 {
+                break;
+            }
+        }
+        outcome
+    }
+
     #[cfg(test)]
     pub fn new_stub_for_test(guest_cid: u64) -> Result<Self, String> {
         let cid = validate_vsock_cid(guest_cid)?;
         Ok(Self {
             guest_cid: cid,
             offered_features: VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC,
+            pending_transport_reset: AtomicBool::new(false),
             backend: None,
         })
     }
@@ -790,6 +862,7 @@ impl VirtioVsock {
         Ok(Arc::new(Self {
             guest_cid: backend.guest_cid(),
             offered_features,
+            pending_transport_reset: AtomicBool::new(false),
             backend: Some(backend),
         }))
     }
@@ -887,12 +960,18 @@ impl VirtioDevice for VirtioVsock {
         mem: &GuestMemory,
         driver_ready: bool,
     ) -> Result<(), String> {
+        self.pending_transport_reset.store(false, Ordering::Release);
         #[cfg(any(target_os = "linux", test))]
         if let Some(ref b) = self.backend {
-            return b.restore_queues(queues, mem, driver_ready);
+            b.restore_queues(queues, mem, driver_ready)?;
         }
         #[cfg(not(any(target_os = "linux", test)))]
-        let _ = (queues, mem, driver_ready);
+        let _ = (queues, mem);
+        if driver_ready {
+            // Queue a VirtIO 1.2 section 5.10.6.5 TRANSPORT_RESET event so the restored
+            // guest reloads guest_cid from device config and resets stale sockets.
+            self.pending_transport_reset.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -902,10 +981,13 @@ impl VirtioDevice for VirtioVsock {
         queue: &mut VirtQueue,
         mem: &GuestMemory,
     ) -> QueueOutcome {
+        if queue_index == VSOCK_EVENT_QUEUE {
+            return self.process_event_queue(queue, mem);
+        }
         #[cfg(any(target_os = "linux", test))]
         {
             if let Some(ref b) = self.backend {
-                if queue_index < 2 {
+                if queue_index < VSOCK_EVENT_QUEUE {
                     let failed = b.notify_queue(queue_index, queue, mem);
                     return QueueOutcome {
                         raise_irq: false,
@@ -914,15 +996,11 @@ impl VirtioDevice for VirtioVsock {
                 }
             }
         }
-        #[cfg(not(any(target_os = "linux", test)))]
-        {
-            let _ = (queue_index, queue, mem);
-        }
-        // Queue 2 is the event virtqueue; host posts transport reset events when needed.
         QueueOutcome::default()
     }
 
     fn reset(&self) {
+        self.pending_transport_reset.store(false, Ordering::Release);
         #[cfg(any(target_os = "linux", test))]
         if let Some(ref b) = self.backend {
             b.reset_device();
@@ -935,12 +1013,13 @@ mod tests {
     use super::*;
     use crate::irq::{test_util::MockSpiBackend, SpiMux};
     use crate::memory::RAM_BASE;
-    use crate::pci::VIRTIO_NOTIFY_OFF;
+    use crate::pci::{VIRTIO_DEVICE_OFF, VIRTIO_ISR_OFF, VIRTIO_NOTIFY_MULT, VIRTIO_NOTIFY_OFF};
     use crate::virtio::pci::{
         COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT,
         COMMON_QUEUE_DESC, COMMON_QUEUE_DEVICE, COMMON_QUEUE_DRIVER, COMMON_QUEUE_ENABLE,
         COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
     };
+    use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
     use crate::virtio::{
         VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
         VIRTIO_STATUS_FEATURES_OK,
@@ -1012,20 +1091,85 @@ mod tests {
         }
     }
 
-    fn new_test_vsock_vpci(
+    fn new_test_vsock_vpci_with_irq(
         cid: u64,
         mem: Arc<GuestMemory>,
-    ) -> (Arc<VirtioVsock>, Arc<VirtioPciDevice>, Arc<Mutex<MockVhostState>>) {
+    ) -> (
+        Arc<VirtioVsock>,
+        Arc<VirtioPciDevice>,
+        Arc<Mutex<MockVhostState>>,
+        Arc<MockSpiBackend>,
+    ) {
         let (ops, state) = MockVhostOps::new();
         let vsock = VirtioVsock::new_with_ops_for_test(cid, Box::new(ops)).unwrap();
-        let mux = SpiMux::new(MockSpiBackend::new());
+        let irq_backend = MockSpiBackend::new();
+        let mux = SpiMux::new(irq_backend.clone());
         let vpci = Arc::new(VirtioPciDevice::new(
             Box::new(VirtioVsockAdapter(Arc::clone(&vsock))),
             mem,
             mux.line(4, 30),
         ));
         vsock.attach_vpci(&vpci);
+        (vsock, vpci, state, irq_backend)
+    }
+
+    fn new_test_vsock_vpci(
+        cid: u64,
+        mem: Arc<GuestMemory>,
+    ) -> (Arc<VirtioVsock>, Arc<VirtioPciDevice>, Arc<Mutex<MockVhostState>>) {
+        let (vsock, vpci, state, _) = new_test_vsock_vpci_with_irq(cid, mem);
         (vsock, vpci, state)
+    }
+
+    fn write_test_desc(
+        mem: &GuestMemory,
+        desc_table: u64,
+        idx: u16,
+        addr: u64,
+        len: u32,
+        flags: u16,
+        next: u16,
+    ) {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&addr.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        raw[12..14].copy_from_slice(&flags.to_le_bytes());
+        raw[14..16].copy_from_slice(&next.to_le_bytes());
+        mem.write_slice(desc_table + u64::from(idx) * 16, &raw)
+            .unwrap();
+    }
+
+    fn push_avail_head(mem: &GuestMemory, avail_ring: u64, qsize: u16, head: u16) -> u16 {
+        let idx = mem.load_u16_le(avail_ring + 2, Ordering::Acquire).unwrap();
+        let slot = u64::from(idx % qsize);
+        mem.store_u16_le(avail_ring + 4 + slot * 2, head, Ordering::Release)
+            .unwrap();
+        let next = idx.wrapping_add(1);
+        mem.store_u16_le(avail_ring + 2, next, Ordering::Release)
+            .unwrap();
+        next
+    }
+
+    fn read_used_entry(mem: &GuestMemory, used_ring: u64, qsize: u16, pos: u16) -> (u32, u32) {
+        let slot = u64::from(pos % qsize);
+        let base = used_ring + 4 + slot * 8;
+        let mut raw = [0u8; 8];
+        mem.read_slice(base, &mut raw).unwrap();
+        (
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        )
+    }
+
+    fn notify_queue(vpci: &VirtioPciDevice, q_idx: u16) {
+        let off = u64::from(VIRTIO_NOTIFY_OFF) + u64::from(q_idx) * u64::from(VIRTIO_NOTIFY_MULT);
+        vpci.bar_write(off, &q_idx.to_le_bytes());
+    }
+
+    fn read_guest_cid_from_bar(vpci: &VirtioPciDevice) -> u64 {
+        let mut cfg = [0u8; 8];
+        vpci.bar_read(u64::from(VIRTIO_DEVICE_OFF), &mut cfg);
+        u64::from_le_bytes(cfg)
     }
 
     fn negotiate_features_ok(vpci: &VirtioPciDevice) {
@@ -1281,5 +1425,233 @@ mod tests {
 
         restored_vsock.shutdown();
         assert_eq!(restored_state.lock().unwrap().irq_thread_shutdowns, 1);
+    }
+
+    #[test]
+    fn vsock_restore_changed_cid_injects_transport_reset_and_preserves_event_ring_indices() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, _state, irq) = new_test_vsock_vpci_with_irq(9, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        enable_vsock_queue(&vpci, VSOCK_EVENT_QUEUE, 16, 0x9000);
+        set_driver_ok(&vpci);
+
+        let q2_desc = RAM_BASE + 0x9000;
+        let q2_avail = RAM_BASE + 0xa000;
+        let q2_used = RAM_BASE + 0xb000;
+        let sentinel = 0xdead_beefu32.to_le_bytes();
+
+        // Pre-populate 4 event buffers just like Linux vmw_vsock_virtio_transport probe.
+        for i in 0..4u16 {
+            let buf_gpa = RAM_BASE + 0xc000 + u64::from(i) * 16;
+            mem.write_slice(buf_gpa, &sentinel).unwrap();
+            write_test_desc(&mem, q2_desc, i, buf_gpa, 4, VRING_DESC_F_WRITE, 0);
+            push_avail_head(&mem, q2_avail, 16, i);
+        }
+        notify_queue(&vpci, VSOCK_EVENT_QUEUE);
+
+        // Cold boot must not emit a spurious TRANSPORT_RESET event.
+        assert!(!vsock.has_pending_transport_reset());
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 0);
+        assert!(!irq.level(4));
+        let mut buf0 = [0u8; 4];
+        mem.read_slice(RAM_BASE + 0xc000, &mut buf0).unwrap();
+        assert_eq!(buf0, sentinel);
+
+        let snap1 = vpci.snapshot();
+        vsock.shutdown();
+
+        // Restore with changed CID (9 -> 10): config space exposes 10 immediately,
+        // restore arms pending_transport_reset without firing an early IRQ before
+        // interrupt controller restore, and inject_queue(2) delivers TRANSPORT_RESET.
+        let (restored_vsock, restored_vpci, restored_state, restored_irq) =
+            new_test_vsock_vpci_with_irq(10, Arc::clone(&mem));
+        assert_eq!(read_guest_cid_from_bar(&restored_vpci), 10);
+
+        restored_vpci.restore(&snap1).unwrap();
+        assert_eq!(restored_state.lock().unwrap().running_transitions, vec![true]);
+        assert!(restored_vsock.has_pending_transport_reset());
+        assert!(!restored_irq.level(4));
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 0);
+
+        restored_vpci.inject_queue(VSOCK_EVENT_QUEUE);
+        assert!(!restored_vsock.has_pending_transport_reset());
+        assert!(restored_irq.level(4));
+
+        mem.read_slice(RAM_BASE + 0xc000, &mut buf0).unwrap();
+        assert_eq!(buf0, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 1);
+        assert_eq!(read_used_entry(&mem, q2_used, 16, 0), (0, 4));
+
+        // Remaining posted event buffers stay untouched.
+        let mut buf1 = [0u8; 4];
+        mem.read_slice(RAM_BASE + 0xc010, &mut buf1).unwrap();
+        assert_eq!(buf1, sentinel);
+
+        // Reading ISR acknowledges and deasserts INTx; subsequent guest q2 refill kicks are no-ops.
+        let mut isr = [0u8; 1];
+        restored_vpci.bar_read(u64::from(VIRTIO_ISR_OFF), &mut isr);
+        assert_eq!(isr[0], 1);
+        assert!(!restored_irq.level(4));
+        notify_queue(&restored_vpci, VSOCK_EVENT_QUEUE);
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 1);
+        assert!(!restored_irq.level(4));
+
+        // Second snapshot/restore hop (10 -> 11) must preserve non-zero event ring indices
+        // (next_avail=1, next_used=1) and write into slot 1 rather than resetting to slot 0.
+        let snap2 = restored_vpci.snapshot();
+        assert_eq!(snap2.queues[VSOCK_EVENT_QUEUE as usize].next_avail, 1);
+        assert_eq!(snap2.queues[VSOCK_EVENT_QUEUE as usize].next_used, 1);
+        restored_vsock.shutdown();
+
+        let (hop2_vsock, hop2_vpci, _hop2_state, hop2_irq) =
+            new_test_vsock_vpci_with_irq(11, Arc::clone(&mem));
+        assert_eq!(read_guest_cid_from_bar(&hop2_vpci), 11);
+        hop2_vpci.restore(&snap2).unwrap();
+        hop2_vpci.inject_queue(VSOCK_EVENT_QUEUE);
+
+        assert!(!hop2_vsock.has_pending_transport_reset());
+        assert!(hop2_irq.level(4));
+        mem.read_slice(RAM_BASE + 0xc010, &mut buf1).unwrap();
+        assert_eq!(buf1, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 2);
+        assert_eq!(read_used_entry(&mem, q2_used, 16, 1), (1, 4));
+        hop2_vsock.shutdown();
+    }
+
+    #[test]
+    fn vsock_restore_defers_transport_reset_until_valid_event_buffer_is_posted() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, _state, _irq) = new_test_vsock_vpci_with_irq(9, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        enable_vsock_queue(&vpci, VSOCK_EVENT_QUEUE, 16, 0x9000);
+        set_driver_ok(&vpci);
+
+        // Snapshot with q2 enabled but zero buffers posted in avail ring.
+        let snap = vpci.snapshot();
+        vsock.shutdown();
+
+        let q2_desc = RAM_BASE + 0x9000;
+        let q2_avail = RAM_BASE + 0xa000;
+        let q2_used = RAM_BASE + 0xb000;
+
+        let (restored_vsock, restored_vpci, _restored_state, restored_irq) =
+            new_test_vsock_vpci_with_irq(10, Arc::clone(&mem));
+        restored_vpci.restore(&snap).unwrap();
+        restored_vpci.inject_queue(VSOCK_EVENT_QUEUE);
+
+        // No available buffer at restore time: stays pending cleanly without IRQ or corruption.
+        assert!(restored_vsock.has_pending_transport_reset());
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 0);
+        assert!(!restored_irq.level(4));
+
+        // A too-short (2-byte) writable buffer is completed with len=0 without dropping pending reset.
+        let short_gpa = RAM_BASE + 0xc000;
+        mem.write_slice(short_gpa, &[0xaa, 0xbb]).unwrap();
+        write_test_desc(&mem, q2_desc, 0, short_gpa, 2, VRING_DESC_F_WRITE, 0);
+        push_avail_head(&mem, q2_avail, 16, 0);
+        notify_queue(&restored_vpci, VSOCK_EVENT_QUEUE);
+
+        assert!(restored_vsock.has_pending_transport_reset());
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 1);
+        assert_eq!(read_used_entry(&mem, q2_used, 16, 0), (0, 0));
+        let mut short_check = [0u8; 2];
+        mem.read_slice(short_gpa, &mut short_check).unwrap();
+        assert_eq!(short_check, [0xaa, 0xbb]);
+
+        let mut isr = [0u8; 1];
+        restored_vpci.bar_read(u64::from(VIRTIO_ISR_OFF), &mut isr);
+        assert!(!restored_irq.level(4));
+
+        // Once the guest posts a valid 4-byte writable chain (split 2+2 bytes) and notifies q2,
+        // the deferred TRANSPORT_RESET event is delivered immediately.
+        let part0_gpa = RAM_BASE + 0xc100;
+        let part1_gpa = RAM_BASE + 0xc110;
+        mem.write_slice(part0_gpa, &[0xde, 0xad]).unwrap();
+        mem.write_slice(part1_gpa, &[0xbe, 0xef]).unwrap();
+        write_test_desc(
+            &mem,
+            q2_desc,
+            1,
+            part0_gpa,
+            2,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            2,
+        );
+        write_test_desc(&mem, q2_desc, 2, part1_gpa, 2, VRING_DESC_F_WRITE, 0);
+        push_avail_head(&mem, q2_avail, 16, 1);
+        notify_queue(&restored_vpci, VSOCK_EVENT_QUEUE);
+
+        assert!(!restored_vsock.has_pending_transport_reset());
+        assert!(restored_irq.level(4));
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 2);
+        assert_eq!(read_used_entry(&mem, q2_used, 16, 1), (1, 4));
+        let mut out = [0u8; 4];
+        mem.read_slice(part0_gpa, &mut out[0..2]).unwrap();
+        mem.read_slice(part1_gpa, &mut out[2..4]).unwrap();
+        assert_eq!(out, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
+
+        // Resetting the device while a transport reset is still pending clears the pending flag.
+        restored_vpci.restore(&snap).unwrap();
+        assert!(restored_vsock.has_pending_transport_reset());
+        restored_vpci.bar_write(COMMON_DEVICE_STATUS, &[0]);
+        assert!(!restored_vsock.has_pending_transport_reset());
+        restored_vsock.shutdown();
+    }
+
+    #[test]
+    fn vsock_restore_same_cid_injects_transport_reset_and_pre_driver_ok_skips_it() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, _state, _irq) = new_test_vsock_vpci_with_irq(9, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        enable_vsock_queue(&vpci, VSOCK_EVENT_QUEUE, 16, 0x9000);
+        let pre_driver_ok_snap = vpci.snapshot();
+
+        set_driver_ok(&vpci);
+        let q2_desc = RAM_BASE + 0x9000;
+        let q2_avail = RAM_BASE + 0xa000;
+        let q2_used = RAM_BASE + 0xb000;
+        let buf_gpa = RAM_BASE + 0xc000;
+        mem.write_slice(buf_gpa, &0xcafe_babeu32.to_le_bytes())
+            .unwrap();
+        write_test_desc(&mem, q2_desc, 0, buf_gpa, 4, VRING_DESC_F_WRITE, 0);
+        push_avail_head(&mem, q2_avail, 16, 0);
+        let live_snap = vpci.snapshot();
+        vsock.shutdown();
+
+        // Pre-DRIVER_OK snapshot must not arm or inject TRANSPORT_RESET.
+        let (idle_vsock, idle_vpci, _idle_state, idle_irq) =
+            new_test_vsock_vpci_with_irq(9, Arc::clone(&mem));
+        idle_vpci.restore(&pre_driver_ok_snap).unwrap();
+        assert!(!idle_vsock.has_pending_transport_reset());
+        idle_vpci.inject_queue(VSOCK_EVENT_QUEUE);
+        assert!(!idle_irq.level(4));
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 0);
+        idle_vsock.shutdown();
+
+        // Same-CID restore of a live snapshot must still emit TRANSPORT_RESET per VirtIO 1.2
+        // section 5.10.6.5 so the guest tears down stale pre-snapshot connections cleanly.
+        let (same_vsock, same_vpci, _same_state, same_irq) =
+            new_test_vsock_vpci_with_irq(9, Arc::clone(&mem));
+        same_vpci.restore(&live_snap).unwrap();
+        assert!(same_vsock.has_pending_transport_reset());
+        same_vpci.inject_queue(VSOCK_EVENT_QUEUE);
+
+        assert!(!same_vsock.has_pending_transport_reset());
+        assert!(same_irq.level(4));
+        assert_eq!(mem.load_u16_le(q2_used + 2, Ordering::Acquire).unwrap(), 1);
+        assert_eq!(read_used_entry(&mem, q2_used, 16, 0), (0, 4));
+        let mut out = [0u8; 4];
+        mem.read_slice(buf_gpa, &mut out).unwrap();
+        assert_eq!(out, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
+        same_vsock.shutdown();
     }
 }
