@@ -285,6 +285,9 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
     add_mod 12 kernel/fs/mbcache.ko.gz
     add_mod 13 kernel/fs/jbd2/jbd2.ko.gz
     add_mod 14 kernel/fs/ext4/ext4.ko.gz
+    add_mod 15 kernel/net/vmw_vsock/vsock.ko.gz
+    add_mod 16 kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz
+    add_mod 17 kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz
 
     cat > /tmp/initrd/init <<"INITEOF"
 #!/bin/sh

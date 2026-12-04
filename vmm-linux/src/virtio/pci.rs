@@ -143,7 +143,29 @@ impl VirtioPciDevice {
         s.intx_disabled = snap.intx_disabled;
         s.bus_master = snap.bus_master;
         s.queues = restored_queues;
+        let driver_ready = Self::is_driver_ready(&s);
+        self.device.on_restore(&s.queues, &self.mem, driver_ready)?;
         Ok(())
+    }
+
+    fn is_driver_ready(s: &TransportState) -> bool {
+        let ready_mask = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+        (s.device_status & ready_mask) == ready_mask
+            && (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) == 0
+            && s.bus_master
+    }
+
+    fn try_activate_queues_locked(&self, s: &mut TransportState) {
+        if !Self::is_driver_ready(s) {
+            return;
+        }
+        if let Err(e) = self.device.activate_queues(&s.queues, &self.mem) {
+            eprintln!(
+                "kido-vmm: virtio device {:#x} queue activation failed: {e}",
+                self.device.pci_device_id()
+            );
+            s.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+        }
     }
     pub fn new(device: Box<dyn VirtioDevice>, mem: Arc<GuestMemory>, irq: IrqLine) -> Self {
         let queues = device
@@ -282,7 +304,12 @@ impl VirtioPciDevice {
     }
 
     pub fn set_bus_master(&self, enabled: bool) {
-        self.state.lock().unwrap().bus_master = enabled;
+        let mut s = self.state.lock().unwrap();
+        let was_enabled = s.bus_master;
+        s.bus_master = enabled;
+        if enabled && !was_enabled {
+            self.try_activate_queues_locked(&mut s);
+        }
     }
 
     #[cfg(test)]
@@ -481,6 +508,7 @@ impl VirtioPciDevice {
                     status &= !VIRTIO_STATUS_DRIVER_OK;
                 }
                 s.device_status = status | needs_reset;
+                self.try_activate_queues_locked(&mut s);
             }
             (COMMON_QUEUE_SELECT, 2) => {
                 s.queue_select = u16::from_le_bytes(data.try_into().unwrap());
@@ -494,8 +522,12 @@ impl VirtioPciDevice {
             (COMMON_QUEUE_ENABLE, 2) => {
                 let val = u16::from_le_bytes(data.try_into().unwrap());
                 if val == 1 {
-                    if let Some(q) = s.queues.get_mut(q_sel) {
-                        q.enable(&self.mem);
+                    let enabled_now = s
+                        .queues
+                        .get_mut(q_sel)
+                        .is_some_and(|q| q.enable(&self.mem));
+                    if enabled_now {
+                        self.try_activate_queues_locked(&mut s);
                     }
                 }
             }
@@ -559,19 +591,21 @@ impl VirtioPciDevice {
 
     fn handle_notify(&self, queue_index: u16) {
         let mut s = self.state.lock().unwrap();
-        let ready_mask = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
-        if (s.device_status & ready_mask) != ready_mask
-            || (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0
-            || !s.bus_master
+        if !Self::is_driver_ready(&s) {
+            return;
+        }
+        if !s
+            .queues
+            .get(queue_index as usize)
+            .is_some_and(VirtQueue::enabled)
         {
             return;
         }
-        let Some(q) = s.queues.get_mut(queue_index as usize) else {
-            return;
-        };
-        if !q.enabled() {
+        self.try_activate_queues_locked(&mut s);
+        if (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0 {
             return;
         }
+        let q = &mut s.queues[queue_index as usize];
         let outcome = self.device.process_queue(queue_index, q, &self.mem);
         if outcome.needs_reset {
             s.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;

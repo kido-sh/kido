@@ -6,16 +6,16 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use std::thread;
 
 use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_VSOCK;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::queue::VirtQueue;
 #[cfg(any(target_os = "linux", test))]
@@ -204,35 +204,49 @@ fn ioctl_retry_ptr<T>(fd: RawFd, req: libc::Ioctl, arg: *mut T) -> Result<(), io
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VhostQueueConfig {
+    index: u32,
+    size: u16,
+    base: u16,
+    desc_hva: u64,
+    avail_hva: u64,
+    used_hva: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+trait VhostVsockOps: Send + Sync {
+    fn kernel_features(&self) -> u64;
+    fn set_features(&self, features: u64) -> Result<(), String>;
+    fn configure_vring(&self, cfg: VhostQueueConfig) -> Result<(), String>;
+    fn set_running(&self, running: bool) -> Result<(), String>;
+    fn kick(&self, queue_index: usize);
+    fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>);
+    fn ensure_irq_thread(&self);
+    fn shutdown_irq_thread(&self);
+}
+
 #[cfg(target_os = "linux")]
-struct VhostRuntime {
-    features_set: bool,
-    queue_ready: [bool; 2],
-    running: bool,
+struct KernelIrqState {
     vpci: Option<std::sync::Weak<VirtioPciDevice>>,
     irq_thread: Option<thread::JoinHandle<()>>,
 }
 
-/// Linux kernel `/dev/vhost-vsock` device handle and virtqueue wiring.
 #[cfg(target_os = "linux")]
-pub struct VhostVsockBackend {
+struct KernelVhostVsock {
     fd: OwnedFd,
-    guest_cid: u64,
     kernel_features: u64,
     kick_fds: [OwnedFd; 2],
     call_fds: [OwnedFd; 2],
     stop_fd: OwnedFd,
     stopped: Arc<AtomicBool>,
-    runtime: Mutex<VhostRuntime>,
+    irq: Mutex<KernelIrqState>,
 }
 
 #[cfg(target_os = "linux")]
-impl VhostVsockBackend {
-    /// Opens `/dev/vhost-vsock`, acquires ownership (`VHOST_SET_OWNER`), registers
-    /// guest RAM regions (`VHOST_SET_MEM_TABLE`), and binds `guest_cid` via
-    /// `VHOST_VSOCK_SET_GUEST_CID`.
-    pub fn open_and_configure(guest_cid: u64, mem: &GuestMemory) -> Result<Self, String> {
-        let cid = validate_vsock_cid(guest_cid)?;
+impl KernelVhostVsock {
+    fn open_and_configure(cid: u64, mem: &GuestMemory) -> Result<Self, String> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -282,34 +296,71 @@ impl VhostVsockBackend {
 
         Ok(Self {
             fd,
-            guest_cid: cid,
             kernel_features,
             kick_fds,
             call_fds,
             stop_fd,
             stopped: Arc::new(AtomicBool::new(false)),
-            runtime: Mutex::new(VhostRuntime {
-                features_set: false,
-                queue_ready: [false, false],
-                running: false,
+            irq: Mutex::new(KernelIrqState {
                 vpci: None,
                 irq_thread: None,
             }),
         })
     }
+}
 
-    pub fn guest_cid(&self) -> u64 {
-        self.guest_cid
+#[cfg(target_os = "linux")]
+impl VhostVsockOps for KernelVhostVsock {
+    fn kernel_features(&self) -> u64 {
+        self.kernel_features
     }
 
-    pub fn offered_features(&self) -> u64 {
-        let supported = VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC;
-        (self.kernel_features & supported) | VIRTIO_F_VERSION_1
+    fn set_features(&self, features: u64) -> Result<(), String> {
+        let mut feats = features;
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_FEATURES, &mut feats)
+            .map_err(|e| format!("VHOST_SET_FEATURES: {e}"))
     }
 
-    pub fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
-        let mut rt = self.runtime.lock().unwrap();
-        rt.vpci = Some(Arc::downgrade(vpci));
+    fn configure_vring(&self, cfg: VhostQueueConfig) -> Result<(), String> {
+        let q_idx = cfg.index as usize;
+        let mut num_st = VhostVringState {
+            index: cfg.index,
+            num: u32::from(cfg.size),
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_NUM, &mut num_st)
+            .map_err(|e| format!("VHOST_SET_VRING_NUM(q={q_idx}): {e}"))?;
+
+        let mut base_st = VhostVringState {
+            index: cfg.index,
+            num: u32::from(cfg.base),
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_BASE, &mut base_st)
+            .map_err(|e| format!("VHOST_SET_VRING_BASE(q={q_idx}): {e}"))?;
+
+        let mut addr = VhostVringAddr {
+            index: cfg.index,
+            flags: 0,
+            desc_user_addr: cfg.desc_hva,
+            used_user_addr: cfg.used_hva,
+            avail_user_addr: cfg.avail_hva,
+            log_guest_addr: 0,
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_ADDR, &mut addr)
+            .map_err(|e| format!("VHOST_SET_VRING_ADDR(q={q_idx}): {e}"))?;
+
+        let mut kick_file = VhostVringFile {
+            index: cfg.index,
+            fd: self.kick_fds[q_idx].as_raw_fd(),
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_KICK, &mut kick_file)
+            .map_err(|e| format!("VHOST_SET_VRING_KICK(q={q_idx}): {e}"))?;
+
+        let mut call_file = VhostVringFile {
+            index: cfg.index,
+            fd: self.call_fds[q_idx].as_raw_fd(),
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_CALL, &mut call_file)
+            .map_err(|e| format!("VHOST_SET_VRING_CALL(q={q_idx}): {e}"))
     }
 
     fn set_running(&self, running: bool) -> Result<(), String> {
@@ -318,11 +369,24 @@ impl VhostVsockBackend {
             .map_err(|e| format!("VHOST_VSOCK_SET_RUNNING({flag}): {e}"))
     }
 
-    fn ensure_irq_thread_locked(&self, rt: &mut VhostRuntime) {
-        if rt.irq_thread.is_some() {
+    fn kick(&self, queue_index: usize) {
+        signal_eventfd(self.kick_fds[queue_index].as_raw_fd());
+    }
+
+    fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
+        let mut irq = self.irq.lock().unwrap();
+        irq.vpci = Some(Arc::downgrade(vpci));
+    }
+
+    fn ensure_irq_thread(&self) {
+        if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        let Some(vpci_weak) = rt.vpci.clone() else {
+        let mut irq = self.irq.lock().unwrap();
+        if irq.irq_thread.is_some() {
+            return;
+        }
+        let Some(vpci_weak) = irq.vpci.clone() else {
             return;
         };
         let call0 = self.call_fds[0].as_raw_fd();
@@ -381,21 +445,100 @@ impl VhostVsockBackend {
                 }
             })
         {
-            rt.irq_thread = Some(handle);
+            irq.irq_thread = Some(handle);
         }
     }
 
-    fn activate_queue_locked(
+    fn shutdown_irq_thread(&self) {
+        self.stopped.store(true, Ordering::Release);
+        signal_eventfd(self.stop_fd.as_raw_fd());
+        let handle = self.irq.lock().unwrap().irq_thread.take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for KernelVhostVsock {
+    fn drop(&mut self) {
+        self.shutdown_irq_thread();
+        let _ = ioctl_retry_void(self.fd.as_raw_fd(), VHOST_RESET_OWNER);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct VhostRuntime {
+    features_set: bool,
+    queue_ready: [bool; 2],
+    running: bool,
+}
+
+/// Linux kernel `/dev/vhost-vsock` device handle and virtqueue wiring.
+#[cfg(any(target_os = "linux", test))]
+pub struct VhostVsockBackend {
+    guest_cid: u64,
+    ops: Box<dyn VhostVsockOps>,
+    running_fast: AtomicBool,
+    runtime: Mutex<VhostRuntime>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl VhostVsockBackend {
+    fn from_ops(cid: u64, ops: Box<dyn VhostVsockOps>) -> Self {
+        Self {
+            guest_cid: cid,
+            ops,
+            running_fast: AtomicBool::new(false),
+            runtime: Mutex::new(VhostRuntime {
+                features_set: false,
+                queue_ready: [false, false],
+                running: false,
+            }),
+        }
+    }
+
+    /// Opens `/dev/vhost-vsock`, acquires ownership (`VHOST_SET_OWNER`), registers
+    /// guest RAM regions (`VHOST_SET_MEM_TABLE`), and binds `guest_cid` via
+    /// `VHOST_VSOCK_SET_GUEST_CID`.
+    #[cfg(target_os = "linux")]
+    pub fn open_and_configure(guest_cid: u64, mem: &GuestMemory) -> Result<Self, String> {
+        let cid = validate_vsock_cid(guest_cid)?;
+        let kernel = KernelVhostVsock::open_and_configure(cid, mem)?;
+        Ok(Self::from_ops(cid, Box::new(kernel)))
+    }
+
+    pub fn guest_cid(&self) -> u64 {
+        self.guest_cid
+    }
+
+    pub fn offered_features(&self) -> u64 {
+        let supported = VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC;
+        (self.ops.kernel_features() & supported) | VIRTIO_F_VERSION_1
+    }
+
+    pub fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
+        let rt = self.runtime.lock().unwrap();
+        self.ops.attach_vpci(vpci);
+        if rt.queue_ready[0] || rt.queue_ready[1] || rt.running {
+            self.ops.ensure_irq_thread();
+        }
+    }
+
+    fn configure_queue_locked(
         &self,
         rt: &mut VhostRuntime,
         q_idx: usize,
         queue: &VirtQueue,
         mem: &GuestMemory,
     ) -> Result<(), String> {
+        if rt.queue_ready[q_idx] {
+            return Ok(());
+        }
         if !rt.features_set {
-            let mut feats = self.kernel_features & (VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC);
-            ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_FEATURES, &mut feats)
-                .map_err(|e| format!("VHOST_SET_FEATURES: {e}"))?;
+            let feats =
+                self.ops.kernel_features() & (VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC);
+            self.ops.set_features(feats)?;
             rt.features_set = true;
         }
 
@@ -416,51 +559,85 @@ impl VhostVsockBackend {
             .gpa_to_host_addr(queue.used_ring(), used_bytes)
             .map_err(|e| format!("vhost-vsock queue {q_idx} used GPA invalid: {e:?}"))?;
 
-        let mut num_st = VhostVringState {
-            index: q_idx as u32,
-            num: u32::from(qsz),
-        };
-        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_NUM, &mut num_st)
-            .map_err(|e| format!("VHOST_SET_VRING_NUM(q={q_idx}): {e}"))?;
+        let used_idx_gpa = queue
+            .used_ring()
+            .checked_add(2)
+            .ok_or_else(|| format!("vhost-vsock queue {q_idx} used_idx GPA overflow"))?;
+        let base = mem
+            .load_u16_le(used_idx_gpa, Ordering::Acquire)
+            .map_err(|e| format!("vhost-vsock queue {q_idx} used_idx read failed: {e:?}"))?;
 
-        let mut base_st = VhostVringState {
+        self.ops.configure_vring(VhostQueueConfig {
             index: q_idx as u32,
-            num: 0,
-        };
-        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_BASE, &mut base_st)
-            .map_err(|e| format!("VHOST_SET_VRING_BASE(q={q_idx}): {e}"))?;
-
-        let mut addr = VhostVringAddr {
-            index: q_idx as u32,
-            flags: 0,
-            desc_user_addr: desc_hva,
-            used_user_addr: used_hva,
-            avail_user_addr: avail_hva,
-            log_guest_addr: 0,
-        };
-        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_ADDR, &mut addr)
-            .map_err(|e| format!("VHOST_SET_VRING_ADDR(q={q_idx}): {e}"))?;
-
-        let mut kick_file = VhostVringFile {
-            index: q_idx as u32,
-            fd: self.kick_fds[q_idx].as_raw_fd(),
-        };
-        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_KICK, &mut kick_file)
-            .map_err(|e| format!("VHOST_SET_VRING_KICK(q={q_idx}): {e}"))?;
-
-        let mut call_file = VhostVringFile {
-            index: q_idx as u32,
-            fd: self.call_fds[q_idx].as_raw_fd(),
-        };
-        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_CALL, &mut call_file)
-            .map_err(|e| format!("VHOST_SET_VRING_CALL(q={q_idx}): {e}"))?;
+            size: qsz,
+            base,
+            desc_hva,
+            avail_hva,
+            used_hva,
+        })?;
 
         rt.queue_ready[q_idx] = true;
-        self.ensure_irq_thread_locked(rt);
+        self.ops.ensure_irq_thread();
+        Ok(())
+    }
 
+    fn start_if_ready_locked(&self, rt: &mut VhostRuntime) -> Result<(), String> {
         if rt.queue_ready[0] && rt.queue_ready[1] && !rt.running {
-            self.set_running(true)?;
+            self.ops.ensure_irq_thread();
+            self.ops.set_running(true)?;
             rt.running = true;
+            self.running_fast.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn activate_queues_locked(
+        &self,
+        rt: &mut VhostRuntime,
+        queues: &[VirtQueue],
+        mem: &GuestMemory,
+    ) -> Result<(), String> {
+        if rt.running {
+            return Ok(());
+        }
+        for (q_idx, queue) in queues.iter().enumerate().take(2) {
+            if queue.enabled() && !rt.queue_ready[q_idx] {
+                self.configure_queue_locked(rt, q_idx, queue, mem)?;
+            }
+        }
+        self.start_if_ready_locked(rt)
+    }
+
+    /// Configures all enabled RX/TX virtqueues (`0` and `1`) and calls
+    /// `VHOST_VSOCK_SET_RUNNING(1)` once both are ready, without waiting for
+    /// a guest kick on the TX virtqueue.
+    pub fn activate_queues(&self, queues: &[VirtQueue], mem: &GuestMemory) -> Result<(), String> {
+        if self.running_fast.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut rt = self.runtime.lock().unwrap();
+        self.activate_queues_locked(&mut rt, queues, mem)
+    }
+
+    /// Resets any prior vhost-vsock queue bindings and, if the restored VirtIO
+    /// transport is live (`driver_ready`), immediately reconfigures both RX/TX
+    /// queues and invokes `VHOST_VSOCK_SET_RUNNING(1)`.
+    pub fn restore_queues(
+        &self,
+        queues: &[VirtQueue],
+        mem: &GuestMemory,
+        driver_ready: bool,
+    ) -> Result<(), String> {
+        let mut rt = self.runtime.lock().unwrap();
+        if rt.running {
+            let _ = self.ops.set_running(false);
+            rt.running = false;
+            self.running_fast.store(false, Ordering::Release);
+        }
+        rt.queue_ready = [false, false];
+        rt.features_set = false;
+        if driver_ready {
+            self.activate_queues_locked(&mut rt, queues, mem)?;
         }
         Ok(())
     }
@@ -470,23 +647,29 @@ impl VhostVsockBackend {
         if idx >= 2 {
             return false;
         }
-        let mut rt = self.runtime.lock().unwrap();
-        if !rt.queue_ready[idx] {
-            if let Err(e) = self.activate_queue_locked(&mut rt, idx, queue, mem) {
-                eprintln!("kido-vmm: vhost-vsock queue {idx} setup failed: {e}");
+        if !self.running_fast.load(Ordering::Acquire) {
+            let mut rt = self.runtime.lock().unwrap();
+            if !rt.queue_ready[idx] {
+                if let Err(e) = self.configure_queue_locked(&mut rt, idx, queue, mem) {
+                    eprintln!("kido-vmm: vhost-vsock queue {idx} setup failed: {e}");
+                    return true;
+                }
+            }
+            if let Err(e) = self.start_if_ready_locked(&mut rt) {
+                eprintln!("kido-vmm: vhost-vsock start failed: {e}");
                 return true;
             }
         }
-        drop(rt);
-        signal_eventfd(self.kick_fds[idx].as_raw_fd());
+        self.ops.kick(idx);
         false
     }
 
     pub fn reset_device(&self) {
         let mut rt = self.runtime.lock().unwrap();
         if rt.running {
-            let _ = self.set_running(false);
+            let _ = self.ops.set_running(false);
             rt.running = false;
+            self.running_fast.store(false, Ordering::Release);
         }
         rt.queue_ready = [false, false];
         rt.features_set = false;
@@ -495,41 +678,40 @@ impl VhostVsockBackend {
     pub fn pause(&self) {
         let mut rt = self.runtime.lock().unwrap();
         if rt.running {
-            let _ = self.set_running(false);
+            let _ = self.ops.set_running(false);
             rt.running = false;
+            self.running_fast.store(false, Ordering::Release);
         }
     }
 
     pub fn resume(&self) {
         let mut rt = self.runtime.lock().unwrap();
-        if rt.queue_ready[0] && rt.queue_ready[1] && !rt.running && self.set_running(true).is_ok() {
+        if rt.queue_ready[0] && rt.queue_ready[1] && !rt.running && self.ops.set_running(true).is_ok()
+        {
             rt.running = true;
+            self.running_fast.store(true, Ordering::Release);
         }
     }
 
     pub fn shutdown(&self) {
-        self.stopped.store(true, Ordering::Release);
-        signal_eventfd(self.stop_fd.as_raw_fd());
-        let handle = {
+        {
             let mut rt = self.runtime.lock().unwrap();
             if rt.running {
-                let _ = self.set_running(false);
+                let _ = self.ops.set_running(false);
                 rt.running = false;
+                self.running_fast.store(false, Ordering::Release);
             }
             rt.queue_ready = [false, false];
-            rt.irq_thread.take()
-        };
-        if let Some(h) = handle {
-            let _ = h.join();
+            rt.features_set = false;
         }
+        self.ops.shutdown_irq_thread();
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl Drop for VhostVsockBackend {
     fn drop(&mut self) {
         self.shutdown();
-        let _ = ioctl_retry_void(self.fd.as_raw_fd(), VHOST_RESET_OWNER);
     }
 }
 
@@ -542,7 +724,7 @@ impl Drop for VhostVsockBackend {
 pub struct VirtioVsock {
     guest_cid: u64,
     offered_features: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     backend: Option<Arc<VhostVsockBackend>>,
 }
 
@@ -559,28 +741,28 @@ impl VirtioVsock {
         }))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
         if let Some(ref b) = self.backend {
             b.attach_vpci(vpci);
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn pause(&self) {
         if let Some(ref b) = self.backend {
             b.pause();
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn resume(&self) {
         if let Some(ref b) = self.backend {
             b.resume();
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn shutdown(&self) {
         if let Some(ref b) = self.backend {
             b.shutdown();
@@ -593,16 +775,30 @@ impl VirtioVsock {
         Ok(Self {
             guest_cid: cid,
             offered_features: VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC,
-            #[cfg(target_os = "linux")]
             backend: None,
         })
     }
+
+    #[cfg(test)]
+    fn new_with_ops_for_test(
+        guest_cid: u64,
+        ops: Box<dyn VhostVsockOps>,
+    ) -> Result<Arc<Self>, String> {
+        let cid = validate_vsock_cid(guest_cid)?;
+        let backend = Arc::new(VhostVsockBackend::from_ops(cid, ops));
+        let offered_features = backend.offered_features();
+        Ok(Arc::new(Self {
+            guest_cid: backend.guest_cid(),
+            offered_features,
+            backend: Some(backend),
+        }))
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub struct VirtioVsockAdapter(pub Arc<VirtioVsock>);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl VirtioDevice for VirtioVsockAdapter {
     fn pci_device_id(&self) -> u16 {
         self.0.pci_device_id()
@@ -629,6 +825,17 @@ impl VirtioDevice for VirtioVsockAdapter {
         mem: &GuestMemory,
     ) -> QueueOutcome {
         self.0.process_queue(queue_index, queue, mem)
+    }
+    fn activate_queues(&self, queues: &[VirtQueue], mem: &GuestMemory) -> Result<(), String> {
+        self.0.activate_queues(queues, mem)
+    }
+    fn on_restore(
+        &self,
+        queues: &[VirtQueue],
+        mem: &GuestMemory,
+        driver_ready: bool,
+    ) -> Result<(), String> {
+        self.0.on_restore(queues, mem, driver_ready)
     }
     fn reset(&self) {
         self.0.reset();
@@ -664,13 +871,38 @@ impl VirtioDevice for VirtioVsock {
         }
     }
 
+    fn activate_queues(&self, queues: &[VirtQueue], mem: &GuestMemory) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(ref b) = self.backend {
+            return b.activate_queues(queues, mem);
+        }
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = (queues, mem);
+        Ok(())
+    }
+
+    fn on_restore(
+        &self,
+        queues: &[VirtQueue],
+        mem: &GuestMemory,
+        driver_ready: bool,
+    ) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(ref b) = self.backend {
+            return b.restore_queues(queues, mem, driver_ready);
+        }
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = (queues, mem, driver_ready);
+        Ok(())
+    }
+
     fn process_queue(
         &self,
         queue_index: u16,
         queue: &mut VirtQueue,
         mem: &GuestMemory,
     ) -> QueueOutcome {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         {
             if let Some(ref b) = self.backend {
                 if queue_index < 2 {
@@ -682,7 +914,7 @@ impl VirtioDevice for VirtioVsock {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", test)))]
         {
             let _ = (queue_index, queue, mem);
         }
@@ -691,7 +923,7 @@ impl VirtioDevice for VirtioVsock {
     }
 
     fn reset(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         if let Some(ref b) = self.backend {
             b.reset_device();
         }
@@ -701,6 +933,140 @@ impl VirtioDevice for VirtioVsock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::irq::{test_util::MockSpiBackend, SpiMux};
+    use crate::memory::RAM_BASE;
+    use crate::pci::VIRTIO_NOTIFY_OFF;
+    use crate::virtio::pci::{
+        COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT,
+        COMMON_QUEUE_DESC, COMMON_QUEUE_DEVICE, COMMON_QUEUE_DRIVER, COMMON_QUEUE_ENABLE,
+        COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
+    };
+    use crate::virtio::{
+        VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+        VIRTIO_STATUS_FEATURES_OK,
+    };
+
+    #[derive(Default)]
+    struct MockVhostState {
+        features_set: Vec<u64>,
+        configured_vrings: Vec<VhostQueueConfig>,
+        running_transitions: Vec<bool>,
+        kicks: Vec<usize>,
+        vpci_attached: usize,
+        irq_thread_ensured: usize,
+        irq_thread_shutdowns: usize,
+    }
+
+    struct MockVhostOps {
+        kernel_features: u64,
+        state: Arc<Mutex<MockVhostState>>,
+    }
+
+    impl MockVhostOps {
+        fn new() -> (Self, Arc<Mutex<MockVhostState>>) {
+            let state = Arc::new(Mutex::new(MockVhostState::default()));
+            (
+                Self {
+                    kernel_features: VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC,
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl VhostVsockOps for MockVhostOps {
+        fn kernel_features(&self) -> u64 {
+            self.kernel_features
+        }
+
+        fn set_features(&self, features: u64) -> Result<(), String> {
+            self.state.lock().unwrap().features_set.push(features);
+            Ok(())
+        }
+
+        fn configure_vring(&self, cfg: VhostQueueConfig) -> Result<(), String> {
+            self.state.lock().unwrap().configured_vrings.push(cfg);
+            Ok(())
+        }
+
+        fn set_running(&self, running: bool) -> Result<(), String> {
+            self.state.lock().unwrap().running_transitions.push(running);
+            Ok(())
+        }
+
+        fn kick(&self, queue_index: usize) {
+            self.state.lock().unwrap().kicks.push(queue_index);
+        }
+
+        fn attach_vpci(&self, _vpci: &Arc<VirtioPciDevice>) {
+            self.state.lock().unwrap().vpci_attached += 1;
+        }
+
+        fn ensure_irq_thread(&self) {
+            self.state.lock().unwrap().irq_thread_ensured += 1;
+        }
+
+        fn shutdown_irq_thread(&self) {
+            self.state.lock().unwrap().irq_thread_shutdowns += 1;
+        }
+    }
+
+    fn new_test_vsock_vpci(
+        cid: u64,
+        mem: Arc<GuestMemory>,
+    ) -> (Arc<VirtioVsock>, Arc<VirtioPciDevice>, Arc<Mutex<MockVhostState>>) {
+        let (ops, state) = MockVhostOps::new();
+        let vsock = VirtioVsock::new_with_ops_for_test(cid, Box::new(ops)).unwrap();
+        let mux = SpiMux::new(MockSpiBackend::new());
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioVsockAdapter(Arc::clone(&vsock))),
+            mem,
+            mux.line(4, 30),
+        ));
+        vsock.attach_vpci(&vpci);
+        (vsock, vpci, state)
+    }
+
+    fn negotiate_features_ok(vpci: &VirtioPciDevice) {
+        vpci.bar_write(COMMON_DEVICE_STATUS, &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER]);
+        vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &0u32.to_le_bytes());
+        vpci.bar_write(
+            COMMON_DRIVER_FEATURE,
+            &(VIRTIO_RING_F_INDIRECT_DESC as u32).to_le_bytes(),
+        );
+        vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &1u32.to_le_bytes());
+        vpci.bar_write(
+            COMMON_DRIVER_FEATURE,
+            &((VIRTIO_F_VERSION_1 >> 32) as u32).to_le_bytes(),
+        );
+        vpci.bar_write(
+            COMMON_DEVICE_STATUS,
+            &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
+        );
+    }
+
+    fn enable_vsock_queue(vpci: &VirtioPciDevice, q_idx: u16, size: u16, base_off: u64) {
+        let desc = RAM_BASE + base_off;
+        let avail = RAM_BASE + base_off + 0x1000;
+        let used = RAM_BASE + base_off + 0x2000;
+        vpci.bar_write(COMMON_QUEUE_SELECT, &q_idx.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_SIZE, &size.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_DESC, &desc.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_DRIVER, &avail.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_DEVICE, &used.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_ENABLE, &1u16.to_le_bytes());
+    }
+
+    fn set_driver_ok(vpci: &VirtioPciDevice) {
+        vpci.bar_write(
+            COMMON_DEVICE_STATUS,
+            &[VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK],
+        );
+    }
 
     #[test]
     fn vsock_cid_validation_rejects_reserved_and_accepts_valid() {
@@ -741,5 +1107,179 @@ mod tests {
         let mut lo = [0u8; 4];
         dev.read_config(0, &mut lo);
         assert_eq!(u32::from_le_bytes(lo), 0x1234_5678);
+    }
+
+    #[test]
+    fn vsock_driver_ok_activates_rx_and_tx_queues_without_tx_kick() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (_vsock, vpci, state) = new_test_vsock_vpci(42, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        enable_vsock_queue(&vpci, 2, 16, 0x9000);
+
+        // Before DRIVER_OK, vhost-vsock must remain idle.
+        {
+            let st = state.lock().unwrap();
+            assert!(st.configured_vrings.is_empty());
+            assert!(st.running_transitions.is_empty());
+        }
+
+        // Setting DRIVER_OK immediately configures RX (q0) and TX (q1) and calls
+        // VHOST_VSOCK_SET_RUNNING(1) without waiting for any TX kick.
+        set_driver_ok(&vpci);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.vpci_attached, 1);
+            assert_eq!(st.features_set.len(), 1);
+            assert_eq!(st.configured_vrings.len(), 2);
+            assert_eq!(st.configured_vrings[0].index, 0);
+            assert_eq!(st.configured_vrings[0].size, 128);
+            assert_eq!(st.configured_vrings[0].base, 0);
+            assert_eq!(
+                st.configured_vrings[0].desc_hva,
+                mem.gpa_to_host_addr(RAM_BASE + 0x1000, 128 * 16).unwrap()
+            );
+            assert_eq!(st.configured_vrings[1].index, 1);
+            assert_eq!(st.configured_vrings[1].size, 128);
+            assert_eq!(st.configured_vrings[1].base, 0);
+            assert_eq!(
+                st.configured_vrings[1].desc_hva,
+                mem.gpa_to_host_addr(RAM_BASE + 0x5000, 128 * 16).unwrap()
+            );
+            assert!(st.irq_thread_ensured >= 1);
+            assert_eq!(st.running_transitions, vec![true]);
+            assert!(st.kicks.is_empty());
+        }
+
+        // A passive listening guest kicks RX (q0) only and never kicks TX (q1).
+        // Repeated DRIVER_OK writes and RX kicks must be idempotent.
+        set_driver_ok(&vpci);
+        vpci.bar_write(VIRTIO_NOTIFY_OFF as u64, &0u16.to_le_bytes());
+        vpci.bar_write(VIRTIO_NOTIFY_OFF as u64, &0u16.to_le_bytes());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.configured_vrings.len(), 2);
+            assert_eq!(st.running_transitions, vec![true]);
+            assert_eq!(st.kicks, vec![0, 0]);
+        }
+    }
+
+    #[test]
+    fn vsock_deferred_queue_enable_and_bus_master_activates_both_without_tx_kick() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (_vsock, vpci, state) = new_test_vsock_vpci(77, Arc::clone(&mem));
+
+        // Simulate PCI bus default where bus mastering is initially disabled.
+        vpci.set_bus_master(false);
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        set_driver_ok(&vpci);
+        assert!(state.lock().unwrap().running_transitions.is_empty());
+
+        // Enabling bus mastering activates q0, but waits until q1 is also enabled.
+        vpci.set_bus_master(true);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.configured_vrings.len(), 1);
+            assert_eq!(st.configured_vrings[0].index, 0);
+            assert!(st.running_transitions.is_empty());
+        }
+
+        // Enabling q1 while DRIVER_OK is already set immediately configures q1 and
+        // invokes SET_RUNNING(1) without any kick on q1.
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        vpci.bar_write(VIRTIO_NOTIFY_OFF as u64, &0u16.to_le_bytes());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.configured_vrings.len(), 2);
+            assert_eq!(st.configured_vrings[1].index, 1);
+            assert_eq!(st.running_transitions, vec![true]);
+            assert_eq!(st.kicks, vec![0]);
+        }
+    }
+
+    #[test]
+    fn vsock_reset_pause_resume_and_snapshot_restore_maintain_running_state() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, state) = new_test_vsock_vpci(100, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        set_driver_ok(&vpci);
+        assert_eq!(state.lock().unwrap().running_transitions, vec![true]);
+
+        // Pause and resume are idempotent.
+        vsock.pause();
+        vsock.pause();
+        vsock.resume();
+        vsock.resume();
+        assert_eq!(
+            state.lock().unwrap().running_transitions,
+            vec![true, false, true]
+        );
+
+        // Simulate prior RX/TX ring progress in guest RAM before taking a snapshot.
+        mem.store_u16_le(RAM_BASE + 0x3000 + 2, 17, Ordering::Release)
+            .unwrap();
+        mem.store_u16_le(RAM_BASE + 0x7000 + 2, 5, Ordering::Release)
+            .unwrap();
+        let live_snap = vpci.snapshot();
+
+        // Device reset stops vhost-vsock idempotently and re-init activates cleanly.
+        vpci.bar_write(COMMON_DEVICE_STATUS, &[0]);
+        vpci.bar_write(COMMON_DEVICE_STATUS, &[0]);
+        assert_eq!(
+            state.lock().unwrap().running_transitions,
+            vec![true, false, true, false]
+        );
+        let idle_snap = vpci.snapshot();
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        set_driver_ok(&vpci);
+        assert_eq!(
+            state.lock().unwrap().running_transitions,
+            vec![true, false, true, false, true]
+        );
+        vsock.shutdown();
+        assert_eq!(state.lock().unwrap().irq_thread_shutdowns, 1);
+
+        // Restoring a live snapshot into a fresh VirtioVsock/VirtioPciDevice must
+        // immediately configure both queues with guest used->idx bases and call
+        // SET_RUNNING(1) without waiting for any guest kick.
+        let (restored_vsock, restored_vpci, restored_state) =
+            new_test_vsock_vpci(101, Arc::clone(&mem));
+        restored_vpci.restore(&live_snap).unwrap();
+        {
+            let st = restored_state.lock().unwrap();
+            assert_eq!(st.configured_vrings.len(), 2);
+            assert_eq!(st.configured_vrings[0].index, 0);
+            assert_eq!(st.configured_vrings[0].base, 17);
+            assert_eq!(st.configured_vrings[1].index, 1);
+            assert_eq!(st.configured_vrings[1].base, 5);
+            assert_eq!(st.running_transitions, vec![true]);
+            assert!(st.kicks.is_empty());
+        }
+
+        // Repeating restore is idempotent (clean stop -> reconfigure -> start).
+        restored_vpci.restore(&live_snap).unwrap();
+        assert_eq!(
+            restored_state.lock().unwrap().running_transitions,
+            vec![true, false, true]
+        );
+
+        // Restoring a pre-DRIVER_OK snapshot stops the backend without starting it.
+        restored_vpci.restore(&idle_snap).unwrap();
+        assert_eq!(
+            restored_state.lock().unwrap().running_transitions,
+            vec![true, false, true, false]
+        );
+
+        restored_vsock.shutdown();
+        assert_eq!(restored_state.lock().unwrap().irq_thread_shutdowns, 1);
     }
 }

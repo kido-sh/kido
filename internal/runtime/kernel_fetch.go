@@ -140,7 +140,8 @@ htBqojBnThmjJQFgZXocHG8CAwEAAQ==
 }
 
 // Kernel modules required by Alpine linux-virt to mount virtio-blk ext4 rootfs
-// and enable virtio-net, virtio-rng, and virtiofs, in dependency load order.
+// and enable virtio-net, virtio-rng, virtiofs, and virtio-vsock, in dependency
+// load order.
 type initrdModuleSpec struct {
 	Order   string
 	RelPath string
@@ -163,6 +164,9 @@ var alpineInitrdModules = []initrdModuleSpec{
 	{"12", "kernel/fs/mbcache.ko"},
 	{"13", "kernel/fs/jbd2/jbd2.ko"},
 	{"14", "kernel/fs/ext4/ext4.ko"},
+	{"15", "kernel/net/vmw_vsock/vsock.ko"},
+	{"16", "kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko"},
+	{"17", "kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko"},
 }
 
 const alpineInitrdInitScript = `#!/bin/sh

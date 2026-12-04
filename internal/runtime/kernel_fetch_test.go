@@ -1122,3 +1122,108 @@ func TestAlpineInitrdStagesHostPubKeyBeforeSwitchRoot(t *testing.T) {
 		t.Fatalf("scripts/build-linux-image.sh initrd /init diverged from alpineInitrdInitScript")
 	}
 }
+
+func TestAlpineInitrdModulesIncludeVsockInDependencyOrder(t *testing.T) {
+	want := []struct {
+		relPath  string
+		fileName string
+	}{
+		{"kernel/net/vmw_vsock/vsock.ko", "15-vsock.ko"},
+		{"kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko", "16-vmw_vsock_virtio_transport_common.ko"},
+		{"kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko", "17-vmw_vsock_virtio_transport.ko"},
+	}
+
+	// Verify alpineInitrdModules lists the three virtio-vsock modules in strict
+	// dependency load order (both slice index and lexicographical insmod filename).
+	pos := make([]int, len(want))
+	names := make([]string, len(want))
+	for i, w := range want {
+		pos[i] = -1
+		for idx, spec := range alpineInitrdModules {
+			if spec.RelPath == w.relPath {
+				pos[i] = idx
+				names[i] = spec.Order + "-" + filepath.Base(spec.RelPath)
+				break
+			}
+		}
+		if pos[i] < 0 {
+			t.Fatalf("alpineInitrdModules missing %q", w.relPath)
+		}
+		if names[i] != w.fileName {
+			t.Fatalf("alpineInitrdModules[%d] initrd name = %q, want %q", pos[i], names[i], w.fileName)
+		}
+	}
+	if !(pos[0] < pos[1] && pos[1] < pos[2]) {
+		t.Fatalf("vsock modules out of slice dependency order: positions=%v", pos)
+	}
+	if !(names[0] < names[1] && names[1] < names[2]) {
+		t.Fatalf("vsock modules out of lexicographical insmod order: names=%v", names)
+	}
+
+	// Verify extractAlpineKernelDataTar + buildMinimalLinuxInitrd extracts all three
+	// compressed modules and writes them into /lib/modules in dependency load order.
+	dataTar := makeTarLayer(t, false,
+		struct {
+			hdr  *tar.Header
+			body []byte
+		}{&tar.Header{Name: "boot/vmlinuz-virt", Typeflag: tar.TypeReg, Mode: 0o644}, makeAMD64BzImageBytes()},
+		struct {
+			hdr  *tar.Header
+			body []byte
+		}{&tar.Header{Name: "lib/modules/6.12.119-0-virt/kernel/drivers/block/virtio_blk.ko.gz", Typeflag: tar.TypeReg, Mode: 0o644}, gzipBytes(t, []byte("blk-ko"))},
+		struct {
+			hdr  *tar.Header
+			body []byte
+		}{&tar.Header{Name: "lib/modules/6.12.119-0-virt/kernel/fs/ext4/ext4.ko.gz", Typeflag: tar.TypeReg, Mode: 0o644}, gzipBytes(t, []byte("ext4-ko"))},
+		// Deliberately place tar members in reverse order to verify initrd sorting.
+		struct {
+			hdr  *tar.Header
+			body []byte
+		}{&tar.Header{Name: "lib/modules/6.12.119-0-virt/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz", Typeflag: tar.TypeReg, Mode: 0o644}, gzipBytes(t, []byte("vsock-virtio-ko"))},
+		struct {
+			hdr  *tar.Header
+			body []byte
+		}{&tar.Header{Name: "lib/modules/6.12.119-0-virt/kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz", Typeflag: tar.TypeReg, Mode: 0o644}, gzipBytes(t, []byte("vsock-common-ko"))},
+		struct {
+			hdr  *tar.Header
+			body []byte
+		}{&tar.Header{Name: "lib/modules/6.12.119-0-virt/kernel/net/vmw_vsock/vsock.ko.gz", Typeflag: tar.TypeReg, Mode: 0o644}, gzipBytes(t, []byte("vsock-core-ko"))},
+	)
+	ext, err := extractAlpineKernelDataTar(dataTar)
+	if err != nil {
+		t.Fatalf("extractAlpineKernelDataTar: %v", err)
+	}
+	bb := makeMinimalStaticELF(elf.EM_X86_64, 0, 0)
+	initrdGz, err := buildMinimalLinuxInitrd(bb, ext.Modules)
+	if err != nil {
+		t.Fatalf("buildMinimalLinuxInitrd: %v", err)
+	}
+	files := parseNewcCpioNames(t, initrdGz)
+	wantPayloads := map[string]string{
+		"lib/modules/15-vsock.ko":                             "vsock-core-ko",
+		"lib/modules/16-vmw_vsock_virtio_transport_common.ko": "vsock-common-ko",
+		"lib/modules/17-vmw_vsock_virtio_transport.ko":        "vsock-virtio-ko",
+	}
+	for path, body := range wantPayloads {
+		got, ok := files[path]
+		if !ok {
+			t.Fatalf("initrd missing %q", path)
+		}
+		if string(got) != body {
+			t.Fatalf("initrd %q = %q, want %q", path, string(got), body)
+		}
+	}
+
+	// Verify scripts/build-linux-image.sh keeps the same vsock module load order.
+	shBytes, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-linux-image.sh"))
+	if err != nil {
+		t.Fatalf("read scripts/build-linux-image.sh: %v", err)
+	}
+	shText := string(shBytes)
+	shIdx0 := strings.Index(shText, "add_mod 15 kernel/net/vmw_vsock/vsock.ko.gz")
+	shIdx1 := strings.Index(shText, "add_mod 16 kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz")
+	shIdx2 := strings.Index(shText, "add_mod 17 kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz")
+	if shIdx0 < 0 || shIdx1 < 0 || shIdx2 < 0 || !(shIdx0 < shIdx1 && shIdx1 < shIdx2) {
+		t.Fatalf("scripts/build-linux-image.sh missing or misordered vsock modules: %d %d %d", shIdx0, shIdx1, shIdx2)
+	}
+}

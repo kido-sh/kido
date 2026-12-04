@@ -46,6 +46,17 @@ pub trait VirtioDevice: Send + Sync {
         queue: &mut VirtQueue,
         mem: &GuestMemory,
     ) -> QueueOutcome;
+    fn activate_queues(&self, _queues: &[VirtQueue], _mem: &GuestMemory) -> Result<(), String> {
+        Ok(())
+    }
+    fn on_restore(
+        &self,
+        _queues: &[VirtQueue],
+        _mem: &GuestMemory,
+        _driver_ready: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn reset(&self) {}
     fn flush(&self) {}
     fn is_dormant(&self) -> bool {
