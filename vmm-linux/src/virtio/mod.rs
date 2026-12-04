@@ -49,6 +49,7 @@ pub trait VirtioDevice: Send + Sync {
     fn activate_queues(&self, _queues: &[VirtQueue], _mem: &GuestMemory) -> Result<(), String> {
         Ok(())
     }
+    fn before_snapshot(&self, _queues: &mut [VirtQueue], _mem: &GuestMemory) {}
     fn on_restore(
         &self,
         _queues: &[VirtQueue],

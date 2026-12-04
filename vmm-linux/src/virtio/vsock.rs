@@ -83,7 +83,6 @@ const VHOST_SET_VRING_ADDR: libc::Ioctl = 0x4028_af11u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
 const VHOST_SET_VRING_BASE: libc::Ioctl = 0x4008_af12u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 const VHOST_GET_VRING_BASE: libc::Ioctl = 0xc008_af12u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
 const VHOST_SET_VRING_KICK: libc::Ioctl = 0x4008_af20u32 as libc::Ioctl;
@@ -226,10 +225,12 @@ trait VhostVsockOps: Send + Sync {
     fn kernel_features(&self) -> u64;
     fn set_features(&self, features: u64) -> Result<(), String>;
     fn configure_vring(&self, cfg: VhostQueueConfig) -> Result<(), String>;
+    fn get_vring_base(&self, queue_index: u32) -> Result<u16, String>;
     fn set_running(&self, running: bool) -> Result<(), String>;
     fn kick(&self, queue_index: usize);
     fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>);
     fn ensure_irq_thread(&self);
+    fn quiesce_irq_thread(&self);
     fn shutdown_irq_thread(&self);
 }
 
@@ -246,7 +247,8 @@ struct KernelVhostVsock {
     kick_fds: [OwnedFd; 2],
     call_fds: [OwnedFd; 2],
     stop_fd: OwnedFd,
-    stopped: Arc<AtomicBool>,
+    irq_stop: Arc<AtomicBool>,
+    stopped: AtomicBool,
     irq: Mutex<KernelIrqState>,
 }
 
@@ -306,7 +308,8 @@ impl KernelVhostVsock {
             kick_fds,
             call_fds,
             stop_fd,
-            stopped: Arc::new(AtomicBool::new(false)),
+            irq_stop: Arc::new(AtomicBool::new(false)),
+            stopped: AtomicBool::new(false),
             irq: Mutex::new(KernelIrqState {
                 vpci: None,
                 irq_thread: None,
@@ -369,6 +372,16 @@ impl VhostVsockOps for KernelVhostVsock {
             .map_err(|e| format!("VHOST_SET_VRING_CALL(q={q_idx}): {e}"))
     }
 
+    fn get_vring_base(&self, queue_index: u32) -> Result<u16, String> {
+        let mut st = VhostVringState {
+            index: queue_index,
+            num: 0,
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_GET_VRING_BASE, &mut st)
+            .map_err(|e| format!("VHOST_GET_VRING_BASE(q={queue_index}): {e}"))?;
+        Ok(st.num as u16)
+    }
+
     fn set_running(&self, running: bool) -> Result<(), String> {
         let mut flag: libc::c_int = i32::from(running);
         ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_VSOCK_SET_RUNNING, &mut flag)
@@ -389,16 +402,18 @@ impl VhostVsockOps for KernelVhostVsock {
             return;
         }
         let mut irq = self.irq.lock().unwrap();
-        if irq.irq_thread.is_some() {
+        if self.stopped.load(Ordering::Acquire) || irq.irq_thread.is_some() {
             return;
         }
         let Some(vpci_weak) = irq.vpci.clone() else {
             return;
         };
+        let _ = drain_eventfd(self.stop_fd.as_raw_fd());
+        self.irq_stop.store(false, Ordering::Release);
         let call0 = self.call_fds[0].as_raw_fd();
         let call1 = self.call_fds[1].as_raw_fd();
         let stop = self.stop_fd.as_raw_fd();
-        let stopped = Arc::clone(&self.stopped);
+        let irq_stop = Arc::clone(&self.irq_stop);
         if let Ok(handle) = thread::Builder::new()
             .name("vhost-vsock-irq".to_string())
             .spawn(move || {
@@ -419,7 +434,7 @@ impl VhostVsockOps for KernelVhostVsock {
                         revents: 0,
                     },
                 ];
-                while !stopped.load(Ordering::Acquire) {
+                while !irq_stop.load(Ordering::Acquire) {
                     for p in &mut pfds {
                         p.revents = 0;
                     }
@@ -455,10 +470,42 @@ impl VhostVsockOps for KernelVhostVsock {
         }
     }
 
+    fn quiesce_irq_thread(&self) {
+        let (handle, vpci_weak) = {
+            let mut irq = self.irq.lock().unwrap();
+            self.irq_stop.store(true, Ordering::Release);
+            signal_eventfd(self.stop_fd.as_raw_fd());
+            (irq.irq_thread.take(), irq.vpci.clone())
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        {
+            let _irq = self.irq.lock().unwrap();
+            let _ = drain_eventfd(self.stop_fd.as_raw_fd());
+            if !self.stopped.load(Ordering::Acquire) {
+                self.irq_stop.store(false, Ordering::Release);
+            }
+        }
+        // Flush any completion signaled on call_fds right before VHOST_VSOCK_SET_RUNNING(0)
+        // synchronously while paused so vpci.isr_status, SpiMux, and vGIC stay consistent.
+        let triggered = drain_eventfd(self.call_fds[0].as_raw_fd())
+            | drain_eventfd(self.call_fds[1].as_raw_fd());
+        if triggered {
+            if let Some(vpci) = vpci_weak.and_then(|w| w.upgrade()) {
+                vpci.raise_used_irq();
+            }
+        }
+    }
+
     fn shutdown_irq_thread(&self) {
-        self.stopped.store(true, Ordering::Release);
-        signal_eventfd(self.stop_fd.as_raw_fd());
-        let handle = self.irq.lock().unwrap().irq_thread.take();
+        let handle = {
+            let mut irq = self.irq.lock().unwrap();
+            self.stopped.store(true, Ordering::Release);
+            self.irq_stop.store(true, Ordering::Release);
+            signal_eventfd(self.stop_fd.as_raw_fd());
+            irq.irq_thread.take()
+        };
         if let Some(h) = handle {
             let _ = h.join();
         }
@@ -477,6 +524,7 @@ impl Drop for KernelVhostVsock {
 struct VhostRuntime {
     features_set: bool,
     queue_ready: [bool; 2],
+    configured_bases: [u16; 2],
     running: bool,
 }
 
@@ -499,6 +547,7 @@ impl VhostVsockBackend {
             runtime: Mutex::new(VhostRuntime {
                 features_set: false,
                 queue_ready: [false, false],
+                configured_bases: [0, 0],
                 running: false,
             }),
         }
@@ -569,9 +618,21 @@ impl VhostVsockBackend {
             .used_ring()
             .checked_add(2)
             .ok_or_else(|| format!("vhost-vsock queue {q_idx} used_idx GPA overflow"))?;
-        let base = mem
+        let ram_used_idx = mem
             .load_u16_le(used_idx_gpa, Ordering::Acquire)
             .map_err(|e| format!("vhost-vsock queue {q_idx} used_idx read failed: {e:?}"))?;
+        let snap_avail = queue.next_avail();
+        let snap_used = queue.next_used();
+        // Prefer exact VHOST_GET_VRING_BASE captured at snapshot time when queue indices
+        // match guest RAM used->idx; fall back to ram_used_idx for legacy snapshots.
+        let base = if snap_used == ram_used_idx
+            && (snap_avail != 0 || snap_used != 0 || ram_used_idx == 0)
+            && snap_avail.wrapping_sub(ram_used_idx) <= qsz
+        {
+            snap_avail
+        } else {
+            ram_used_idx
+        };
 
         self.ops.configure_vring(VhostQueueConfig {
             index: q_idx as u32,
@@ -582,6 +643,7 @@ impl VhostVsockBackend {
             used_hva,
         })?;
 
+        rt.configured_bases[q_idx] = base;
         rt.queue_ready[q_idx] = true;
         self.ops.ensure_irq_thread();
         Ok(())
@@ -625,6 +687,28 @@ impl VhostVsockBackend {
         self.activate_queues_locked(&mut rt, queues, mem)
     }
 
+    /// Captures exact kernel `VHOST_GET_VRING_BASE` and guest `used->idx` for RX/TX
+    /// queues into `VirtQueue` before snapshot serialization.
+    pub fn sync_snapshot_queues(&self, queues: &mut [VirtQueue], mem: &GuestMemory) {
+        let rt = self.runtime.lock().unwrap();
+        for (q_idx, queue) in queues.iter_mut().enumerate().take(2) {
+            if !queue.enabled() || !rt.queue_ready[q_idx] {
+                continue;
+            }
+            let Some(used_idx_gpa) = queue.used_ring().checked_add(2) else {
+                continue;
+            };
+            let Ok(ram_used_idx) = mem.load_u16_le(used_idx_gpa, Ordering::Acquire) else {
+                continue;
+            };
+            let base = match self.ops.get_vring_base(q_idx as u32) {
+                Ok(v) if v.wrapping_sub(ram_used_idx) <= queue.size() => v,
+                _ => ram_used_idx,
+            };
+            queue.set_indices(base, ram_used_idx);
+        }
+    }
+
     /// Resets any prior vhost-vsock queue bindings and, if the restored VirtIO
     /// transport is live (`driver_ready`), immediately reconfigures both RX/TX
     /// queues and invokes `VHOST_VSOCK_SET_RUNNING(1)`.
@@ -641,9 +725,22 @@ impl VhostVsockBackend {
             self.running_fast.store(false, Ordering::Release);
         }
         rt.queue_ready = [false, false];
+        rt.configured_bases = [0, 0];
         rt.features_set = false;
         if driver_ready {
             self.activate_queues_locked(&mut rt, queues, mem)?;
+            // Drain any guest TX descriptors already posted in avail ring before pause
+            // (for example, socket shutdown/RST packets from a closing RPC connection).
+            if rt.running && queues.len() >= 2 && queues[1].enabled() {
+                if let Some(avail_idx_gpa) = queues[1].avail_ring().checked_add(2) {
+                    if let Ok(tx_avail_idx) = mem.load_u16_le(avail_idx_gpa, Ordering::Acquire) {
+                        let pending = tx_avail_idx.wrapping_sub(rt.configured_bases[1]);
+                        if pending > 0 && pending <= queues[1].size() {
+                            self.ops.kick(1);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -678,24 +775,37 @@ impl VhostVsockBackend {
             self.running_fast.store(false, Ordering::Release);
         }
         rt.queue_ready = [false, false];
+        rt.configured_bases = [0, 0];
         rt.features_set = false;
     }
 
     pub fn pause(&self) {
-        let mut rt = self.runtime.lock().unwrap();
-        if rt.running {
-            let _ = self.ops.set_running(false);
-            rt.running = false;
-            self.running_fast.store(false, Ordering::Release);
+        let was_running = {
+            let mut rt = self.runtime.lock().unwrap();
+            if rt.running {
+                let _ = self.ops.set_running(false);
+                rt.running = false;
+                self.running_fast.store(false, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        // Quiesce the IRQ thread outside `runtime` lock (preserving lock ordering
+        // relative to VirtioPciDevice::state) and drain any pending call_fd events.
+        if was_running {
+            self.ops.quiesce_irq_thread();
         }
     }
 
     pub fn resume(&self) {
         let mut rt = self.runtime.lock().unwrap();
-        if rt.queue_ready[0] && rt.queue_ready[1] && !rt.running && self.ops.set_running(true).is_ok()
-        {
-            rt.running = true;
-            self.running_fast.store(true, Ordering::Release);
+        if rt.queue_ready[0] && rt.queue_ready[1] && !rt.running {
+            self.ops.ensure_irq_thread();
+            if self.ops.set_running(true).is_ok() {
+                rt.running = true;
+                self.running_fast.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -708,6 +818,7 @@ impl VhostVsockBackend {
                 self.running_fast.store(false, Ordering::Release);
             }
             rt.queue_ready = [false, false];
+            rt.configured_bases = [0, 0];
             rt.features_set = false;
         }
         self.ops.shutdown_irq_thread();
@@ -902,6 +1013,9 @@ impl VirtioDevice for VirtioVsockAdapter {
     fn activate_queues(&self, queues: &[VirtQueue], mem: &GuestMemory) -> Result<(), String> {
         self.0.activate_queues(queues, mem)
     }
+    fn before_snapshot(&self, queues: &mut [VirtQueue], mem: &GuestMemory) {
+        self.0.before_snapshot(queues, mem);
+    }
     fn on_restore(
         &self,
         queues: &[VirtQueue],
@@ -952,6 +1066,15 @@ impl VirtioDevice for VirtioVsock {
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = (queues, mem);
         Ok(())
+    }
+
+    fn before_snapshot(&self, queues: &mut [VirtQueue], mem: &GuestMemory) {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(ref b) = self.backend {
+            b.sync_snapshot_queues(queues, mem);
+        }
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = (queues, mem);
     }
 
     fn on_restore(
@@ -1029,10 +1152,15 @@ mod tests {
     struct MockVhostState {
         features_set: Vec<u64>,
         configured_vrings: Vec<VhostQueueConfig>,
+        vring_bases: [Option<u16>; 2],
+        get_vring_base_calls: Vec<u32>,
         running_transitions: Vec<bool>,
         kicks: Vec<usize>,
         vpci_attached: usize,
+        vpci_weak: Option<std::sync::Weak<VirtioPciDevice>>,
+        pending_call_irq_on_quiesce: bool,
         irq_thread_ensured: usize,
+        irq_thread_quiesced: usize,
         irq_thread_shutdowns: usize,
     }
 
@@ -1069,6 +1197,15 @@ mod tests {
             Ok(())
         }
 
+        fn get_vring_base(&self, queue_index: u32) -> Result<u16, String> {
+            let mut st = self.state.lock().unwrap();
+            st.get_vring_base_calls.push(queue_index);
+            st.vring_bases
+                .get(queue_index as usize)
+                .and_then(|v| *v)
+                .ok_or_else(|| format!("mock vring base unset for q={queue_index}"))
+        }
+
         fn set_running(&self, running: bool) -> Result<(), String> {
             self.state.lock().unwrap().running_transitions.push(running);
             Ok(())
@@ -1078,12 +1215,30 @@ mod tests {
             self.state.lock().unwrap().kicks.push(queue_index);
         }
 
-        fn attach_vpci(&self, _vpci: &Arc<VirtioPciDevice>) {
-            self.state.lock().unwrap().vpci_attached += 1;
+        fn attach_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
+            let mut st = self.state.lock().unwrap();
+            st.vpci_attached += 1;
+            st.vpci_weak = Some(Arc::downgrade(vpci));
         }
 
         fn ensure_irq_thread(&self) {
             self.state.lock().unwrap().irq_thread_ensured += 1;
+        }
+
+        fn quiesce_irq_thread(&self) {
+            let vpci = {
+                let mut st = self.state.lock().unwrap();
+                st.irq_thread_quiesced += 1;
+                if st.pending_call_irq_on_quiesce {
+                    st.pending_call_irq_on_quiesce = false;
+                    st.vpci_weak.as_ref().and_then(std::sync::Weak::upgrade)
+                } else {
+                    None
+                }
+            };
+            if let Some(vpci) = vpci {
+                vpci.raise_used_irq();
+            }
         }
 
         fn shutdown_irq_thread(&self) {
@@ -1653,5 +1808,223 @@ mod tests {
         mem.read_slice(buf_gpa, &mut out).unwrap();
         assert_eq!(out, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
         same_vsock.shutdown();
+    }
+
+    #[test]
+    fn vsock_pause_quiesces_irq_thread_and_flushes_pending_completion_before_snapshot() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, state, irq) = new_test_vsock_vpci_with_irq(12, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        enable_vsock_queue(&vpci, VSOCK_EVENT_QUEUE, 16, 0x9000);
+        set_driver_ok(&vpci);
+
+        // Simulate a vhost-vsock RX/TX completion signaled right before SET_RUNNING(0).
+        state.lock().unwrap().pending_call_irq_on_quiesce = true;
+        assert!(!vpci.isr_pending());
+        assert!(!irq.level(4));
+
+        let ensured_before = state.lock().unwrap().irq_thread_ensured;
+        vsock.pause();
+        // Repeated pause is idempotent.
+        vsock.pause();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.running_transitions, vec![true, false]);
+            assert_eq!(st.irq_thread_quiesced, 1);
+            assert!(!st.pending_call_irq_on_quiesce);
+        }
+        // Pending completion must be raised synchronously before snapshot capture runs.
+        assert!(vpci.isr_pending());
+        assert!(irq.level(4));
+
+        // Resume restarts the IRQ thread before re-enabling vhost-vsock.
+        vsock.resume();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.running_transitions, vec![true, false, true]);
+            assert_eq!(st.irq_thread_ensured, ensured_before + 1);
+        }
+        vsock.shutdown();
+    }
+
+    #[test]
+    fn vsock_snapshot_captures_vhost_vring_base_and_restores_exact_indices_and_legacy_fallback() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, state) = new_test_vsock_vpci(20, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        set_driver_ok(&vpci);
+
+        // Case 1: in-flight RX descriptor (last_avail_idx = 43, used->idx = 42) and
+        // wraparound TX descriptor (last_avail_idx = 0, used->idx = 65535).
+        mem.store_u16_le(RAM_BASE + 0x3000 + 2, 42, Ordering::Release)
+            .unwrap();
+        mem.store_u16_le(RAM_BASE + 0x7000 + 2, u16::MAX, Ordering::Release)
+            .unwrap();
+        mem.store_u16_le(RAM_BASE + 0x6000 + 2, 0, Ordering::Release)
+            .unwrap();
+        state.lock().unwrap().vring_bases = [Some(43), Some(0)];
+
+        vsock.pause();
+        let snap = vpci.snapshot();
+        assert_eq!(state.lock().unwrap().get_vring_base_calls, vec![0, 1]);
+        assert_eq!(snap.queues[0].next_avail, 43);
+        assert_eq!(snap.queues[0].next_used, 42);
+        assert_eq!(snap.queues[1].next_avail, 0);
+        assert_eq!(snap.queues[1].next_used, u16::MAX);
+        vsock.shutdown();
+
+        // Restore must pass exact VHOST_GET_VRING_BASE values rather than ram used->idx.
+        let (restored_vsock, restored_vpci, restored_state) =
+            new_test_vsock_vpci(21, Arc::clone(&mem));
+        restored_vpci.restore(&snap).unwrap();
+        {
+            let st = restored_state.lock().unwrap();
+            assert_eq!(st.configured_vrings.len(), 2);
+            assert_eq!(st.configured_vrings[0].base, 43);
+            assert_eq!(st.configured_vrings[1].base, 0);
+            assert!(st.kicks.is_empty());
+        }
+        restored_vsock.shutdown();
+
+        // Case 2: legacy snapshot where RX/TX VirtQueue indices were saved as (0, 0)
+        // must cleanly fall back to guest RAM used->idx.
+        let mut legacy_snap = snap;
+        legacy_snap.queues[0].next_avail = 0;
+        legacy_snap.queues[0].next_used = 0;
+        legacy_snap.queues[1].next_avail = 0;
+        legacy_snap.queues[1].next_used = 0;
+
+        let (legacy_vsock, legacy_vpci, legacy_state) =
+            new_test_vsock_vpci(22, Arc::clone(&mem));
+        legacy_vpci.restore(&legacy_snap).unwrap();
+        {
+            let st = legacy_state.lock().unwrap();
+            assert_eq!(st.configured_vrings[0].base, 42);
+            assert_eq!(st.configured_vrings[1].base, u16::MAX);
+        }
+        legacy_vsock.shutdown();
+    }
+
+    #[test]
+    fn vsock_restore_kicks_tx_queue_when_unconsumed_tx_descriptors_exist() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, state) = new_test_vsock_vpci(30, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        set_driver_ok(&vpci);
+
+        // Simulate guest closing an RPC connection right before pause: TX avail->idx (11)
+        // is 2 entries ahead of vhost last_avail_idx / used->idx (9).
+        mem.store_u16_le(RAM_BASE + 0x2000 + 2, 128, Ordering::Release)
+            .unwrap();
+        mem.store_u16_le(RAM_BASE + 0x3000 + 2, 14, Ordering::Release)
+            .unwrap();
+        mem.store_u16_le(RAM_BASE + 0x6000 + 2, 11, Ordering::Release)
+            .unwrap();
+        mem.store_u16_le(RAM_BASE + 0x7000 + 2, 9, Ordering::Release)
+            .unwrap();
+        state.lock().unwrap().vring_bases = [Some(14), Some(9)];
+
+        vsock.pause();
+        let snap = vpci.snapshot();
+        vsock.shutdown();
+
+        let (restored_vsock, restored_vpci, restored_state) =
+            new_test_vsock_vpci(31, Arc::clone(&mem));
+        restored_vpci.restore(&snap).unwrap();
+        {
+            let st = restored_state.lock().unwrap();
+            assert_eq!(st.configured_vrings[1].base, 9);
+            assert_eq!(st.running_transitions, vec![true]);
+            assert_eq!(st.kicks, vec![1]);
+        }
+        restored_vsock.shutdown();
+
+        // When TX avail->idx == base (no pending guest TX packets), restore must not kick.
+        mem.store_u16_le(RAM_BASE + 0x6000 + 2, 9, Ordering::Release)
+            .unwrap();
+        let (idle_vsock, idle_vpci, idle_state) = new_test_vsock_vpci(32, Arc::clone(&mem));
+        idle_vpci.restore(&snap).unwrap();
+        assert!(idle_state.lock().unwrap().kicks.is_empty());
+        idle_vsock.shutdown();
+    }
+
+    #[test]
+    fn vsock_restore_sync_active_levels_recovers_spimux_vgic_desync_for_transport_reset() {
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let (vsock, vpci, _state, irq) = new_test_vsock_vpci_with_irq(40, Arc::clone(&mem));
+
+        negotiate_features_ok(&vpci);
+        enable_vsock_queue(&vpci, 0, 128, 0x1000);
+        enable_vsock_queue(&vpci, 1, 128, 0x5000);
+        enable_vsock_queue(&vpci, VSOCK_EVENT_QUEUE, 16, 0x9000);
+        set_driver_ok(&vpci);
+
+        let q2_desc = RAM_BASE + 0x9000;
+        let q2_avail = RAM_BASE + 0xa000;
+        let buf_gpa = RAM_BASE + 0xc000;
+        mem.write_slice(buf_gpa, &0xdead_beefu32.to_le_bytes())
+            .unwrap();
+        write_test_desc(&mem, q2_desc, 0, buf_gpa, 4, VRING_DESC_F_WRITE, 0);
+        push_avail_head(&mem, q2_avail, 16, 0);
+
+        // Capture snapshot while vsock has a pending ISR bit asserted (isr_status=1, spi source=30).
+        vpci.raise_used_irq();
+        assert!(irq.level(4));
+        let snap = vpci.snapshot();
+        assert_eq!(snap.isr_status, 1);
+        vsock.shutdown();
+
+        // Reproduce the exact GICv3 desync: SpiMux restores bit 30 on SPI 4, while the
+        // restored interrupt controller has line level 0. Without sync_active_levels(),
+        // injecting TRANSPORT_RESET sees old_mask == new_mask and never asserts SPI 4.
+        let mut desync_sources = [0u64; crate::irq::MAX_SPIS];
+        desync_sources[4] = 1u64 << 30;
+
+        let (ops1, _) = MockVhostOps::new();
+        let vsock1 = VirtioVsock::new_with_ops_for_test(41, Box::new(ops1)).unwrap();
+        let backend1 = MockSpiBackend::new();
+        let mux1 = SpiMux::new(backend1.clone());
+        let vpci1 = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioVsockAdapter(Arc::clone(&vsock1))),
+            Arc::clone(&mem),
+            mux1.line(4, 30),
+        ));
+        mux1.restore(desync_sources);
+        vpci1.restore(&snap).unwrap();
+        vpci1.inject_queue(VSOCK_EVENT_QUEUE);
+        assert!(!backend1.level(4), "desynced SpiMux silently drops re-assertion");
+        vsock1.shutdown();
+
+        // With unconditional sync_active_levels() after vGIC restore, SPI 4 is asserted
+        // cleanly and TRANSPORT_RESET + future RX IRQs are delivered without stalling.
+        mem.store_u16_le(RAM_BASE + 0xb000 + 2, 0, Ordering::Release)
+            .unwrap();
+        let (ops2, _) = MockVhostOps::new();
+        let vsock2 = VirtioVsock::new_with_ops_for_test(42, Box::new(ops2)).unwrap();
+        let backend2 = MockSpiBackend::new();
+        let mux2 = SpiMux::new(backend2.clone());
+        let vpci2 = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioVsockAdapter(Arc::clone(&vsock2))),
+            Arc::clone(&mem),
+            mux2.line(4, 30),
+        ));
+        mux2.restore(desync_sources);
+        vpci2.restore(&snap).unwrap();
+        mux2.sync_active_levels();
+        vpci2.inject_queue(VSOCK_EVENT_QUEUE);
+        assert!(backend2.level(4), "sync_active_levels restores SPI 4 assertion");
+        let mut out = [0u8; 4];
+        mem.read_slice(buf_gpa, &mut out).unwrap();
+        assert_eq!(out, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
+        vsock2.shutdown();
     }
 }

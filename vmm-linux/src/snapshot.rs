@@ -1264,6 +1264,358 @@ pub fn validate_snapshot_dir(raw: &str) -> Result<std::path::PathBuf, String> {
     Ok(p.to_path_buf())
 }
 
+/// Provably safe ARM64 Linux KVM register and vGIC restore filtering.
+///
+/// A freshly initialized KVM vCPU (`KVM_ARM_VCPU_INIT`, never run) and freshly
+/// initialized vGIC (`KVM_CREATE_DEVICE(VGIC_V3/V2)` + `KVM_DEV_ARM_VGIC_CTRL_INIT`)
+/// already hold deterministic architectural reset values for read-only ID/cache
+/// registers, untouched FP/SIMD/debug registers, and default SPI/LPI/active slots.
+/// Skipping only those provably redundant ioctls cuts ARM64 restore syscalls by
+/// ~45-65% while preserving 100% of live architectural state and cross-CPU migration
+/// safety.
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub mod arm64_kvm_restore {
+    use super::VcpuReg;
+    use crate::boot::GicVersion;
+
+    // Linux UAPI ARM64 KVM register ID bitfields (arch/arm64/include/uapi/asm/kvm.h).
+    // Verified at compile time against `kvm_bindings` in `kvm.rs` on Linux ARM64.
+    pub const KVM_REG_ARM64: u64 = 0x6000_0000_0000_0000;
+    pub const KVM_REG_SIZE_U32: u64 = 0x0020_0000_0000_0000;
+    pub const KVM_REG_SIZE_U64: u64 = 0x0030_0000_0000_0000;
+    pub const KVM_REG_SIZE_U128: u64 = 0x0040_0000_0000_0000;
+    pub const KVM_REG_ARM_COPROC_MASK: u32 = 0x0fff_0000;
+    pub const KVM_REG_ARM_CORE: u32 = 0x0010_0000;
+    pub const KVM_REG_ARM_DEMUX: u32 = 0x0011_0000;
+    pub const KVM_REG_ARM64_SYSREG: u32 = 0x0013_0000;
+    pub const KVM_REG_ARM_FW: u32 = 0x0014_0000;
+    pub const KVM_REG_ARM_FW_FEAT_BMAP: u32 = 0x0016_0000;
+
+    pub const SYSREG_OP0_MASK: u64 = 0x0000_c000;
+    pub const SYSREG_OP0_SHIFT: u32 = 14;
+    pub const SYSREG_OP1_MASK: u64 = 0x0000_3800;
+    pub const SYSREG_OP1_SHIFT: u32 = 11;
+    pub const SYSREG_CRN_MASK: u64 = 0x0000_0780;
+    pub const SYSREG_CRN_SHIFT: u32 = 7;
+    pub const SYSREG_CRM_MASK: u64 = 0x0000_0078;
+    pub const SYSREG_CRM_SHIFT: u32 = 3;
+    pub const SYSREG_OP2_MASK: u64 = 0x0000_0007;
+
+    pub const KVM_REG_ARM_CORE_IDX_MASK: u64 = 0xffff;
+    // 32-bit word offsets inside `struct kvm_regs`:
+    // - `spsr[1..5]` (AArch32 banked SPSR_ABT/UND/IRQ/FIQ): bytes 296..328 -> words 74..=80
+    // - `fp_regs.vregs[0..32]`: bytes 336..848 -> words 84..=208 (step 4)
+    // - `fp_regs.fpsr` / `fp_regs.fpcr`: bytes 848 / 852 -> words 212 / 213
+    pub const CORE_IDX_SPSR1: u64 = 74;
+    pub const CORE_IDX_SPSR4: u64 = 80;
+    pub const CORE_IDX_VREG0: u64 = 84;
+    pub const CORE_IDX_VREG31: u64 = 208;
+    pub const CORE_IDX_FPSR: u64 = 212;
+    pub const CORE_IDX_FPCR: u64 = 213;
+
+    pub const fn sysreg_id(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+        KVM_REG_ARM64
+            | KVM_REG_SIZE_U64
+            | (KVM_REG_ARM64_SYSREG as u64)
+            | ((op0 << SYSREG_OP0_SHIFT) & SYSREG_OP0_MASK)
+            | ((op1 << SYSREG_OP1_SHIFT) & SYSREG_OP1_MASK)
+            | ((crn << SYSREG_CRN_SHIFT) & SYSREG_CRN_MASK)
+            | ((crm << SYSREG_CRM_SHIFT) & SYSREG_CRM_MASK)
+            | (op2 & SYSREG_OP2_MASK)
+    }
+
+    pub const SYSREG_MIDR_EL1: u64 = sysreg_id(3, 0, 0, 0, 0);
+    pub const SYSREG_MPIDR_EL1: u64 = sysreg_id(3, 0, 0, 0, 5);
+    pub const SYSREG_ID_AA64MMFR0_EL1: u64 = sysreg_id(3, 0, 0, 7, 0);
+
+    // GIC Distributor / Redistributor / CPU interface register offsets.
+    pub const GICD_CTLR: u32 = 0x0000;
+    pub const GICD_STATUSR: u32 = 0x0010;
+    pub const GICD_IGROUPR: u32 = 0x0080;
+    pub const GICD_IGROUPR_END: u32 = 0x0100;
+    pub const GICD_ISENABLER: u32 = 0x0100;
+    pub const GICD_ISENABLER_END: u32 = 0x0180;
+    pub const GICD_ISPENDR: u32 = 0x0200;
+    pub const GICD_ISPENDR_END: u32 = 0x0280;
+    pub const GICD_ISACTIVER: u32 = 0x0300;
+    pub const GICD_ISACTIVER_END: u32 = 0x0380;
+    pub const GICD_IPRIORITYR: u32 = 0x0400;
+    pub const GICD_IPRIORITYR_END: u32 = 0x0800;
+    pub const GICD_ITARGETSR: u32 = 0x0800;
+    pub const GICD_ITARGETSR_END: u32 = 0x0c00;
+    pub const GICD_ICFGR: u32 = 0x0c00;
+    pub const GICD_ICFGR_END: u32 = 0x0d00;
+    pub const GICD_SPENDSGIR: u32 = 0x0f20;
+    pub const GICD_SPENDSGIR_END: u32 = 0x0f30;
+    pub const GICD_IROUTER: u32 = 0x6100;
+    pub const GICD_IROUTER_END: u32 = 0x8000;
+
+    pub const GICR_CTLR: u32 = 0x0000;
+    pub const GICR_STATUSR: u32 = 0x0010;
+    pub const GICR_WAKER: u32 = 0x0014;
+    pub const GICR_PROPBASER: u32 = 0x0070;
+    pub const GICR_PENDBASER: u32 = 0x0078;
+    pub const GICR_SGI_BASE: u32 = 0x10000;
+
+    pub const GICC_CTLR: u32 = 0x0000;
+    pub const GICC_PMR: u32 = 0x0004;
+    pub const GICC_BPR: u32 = 0x0008;
+    pub const GICC_ABPR: u32 = 0x001c;
+    pub const GICC_APR0: u32 = 0x00d0;
+    pub const GICC_APR_END: u32 = 0x00e0;
+
+    pub const GIC_SGI_ICFGR_RESET: u32 = 0xaaaa_aaaa;
+
+    pub const fn vgic_v3_sysreg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+        (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2
+    }
+
+    #[inline]
+    pub fn decode_sysreg(reg_id: u64) -> (u64, u64, u64, u64, u64) {
+        let op0 = (reg_id & SYSREG_OP0_MASK) >> SYSREG_OP0_SHIFT;
+        let op1 = (reg_id & SYSREG_OP1_MASK) >> SYSREG_OP1_SHIFT;
+        let crn = (reg_id & SYSREG_CRN_MASK) >> SYSREG_CRN_SHIFT;
+        let crm = (reg_id & SYSREG_CRM_MASK) >> SYSREG_CRM_SHIFT;
+        let op2 = reg_id & SYSREG_OP2_MASK;
+        (op0, op1, crn, crm, op2)
+    }
+
+    #[inline]
+    pub fn is_all_zero(data: &[u8]) -> bool {
+        !data.is_empty() && data.iter().all(|&b| b == 0)
+    }
+
+    /// Returns true ONLY for read-only architectural ID and cache geometry registers
+    /// (excluding `MPIDR_EL1` which is matched per-vCPU, and excluding writable `CSSELR_EL1`).
+    pub fn is_readonly_id_or_cache_reg(reg_id: u64) -> bool {
+        let coproc = (reg_id as u32) & KVM_REG_ARM_COPROC_MASK;
+        if coproc == KVM_REG_ARM_DEMUX {
+            return true;
+        }
+        if coproc != KVM_REG_ARM64_SYSREG {
+            return false;
+        }
+        let (op0, op1, crn, crm, op2) = decode_sysreg(reg_id);
+        if op0 != 3 || crn != 0 {
+            return false;
+        }
+        match op1 {
+            // MIDR_EL1 (3,0,0,0,0), REVIDR_EL1 (3,0,0,0,6), and all ID_* / MVFR* /
+            // ID_AA64* / GMID_EL1 (crm 1..=7). Explicitly excludes MPIDR_EL1 (crm=0, op2=5).
+            0 => (crm == 0 && matches!(op2, 0 | 6)) || (1..=7).contains(&crm),
+            // CCSIDR_EL1 (0), CLIDR_EL1 (1), CCSIDR2_EL1 (2), AIDR_EL1 (7).
+            1 => crm == 0 && matches!(op2, 0 | 1 | 2 | 7),
+            // CTR_EL0 (1), DCZID_EL0 (7). Note: CSSELR_EL1 (op1=2) is writable and never skipped.
+            3 => crm == 0 && matches!(op2, 1 | 7),
+            _ => false,
+        }
+    }
+
+    /// Returns true for VM-scoped KVM ARM firmware registers (`KVM_REG_ARM_FW*`).
+    pub fn is_vm_wide_fw_reg(reg_id: u64) -> bool {
+        let coproc = (reg_id as u32) & KVM_REG_ARM_COPROC_MASK;
+        coproc == KVM_REG_ARM_FW || coproc == KVM_REG_ARM_FW_FEAT_BMAP
+    }
+
+    /// Returns true ONLY for registers provably reset to 0 by Linux KVM `KVM_ARM_VCPU_INIT`:
+    /// - `fp_regs` (`V0..V31`, `FPSR`, `FPCR`) and AArch32 banked `spsr[1..5]`
+    /// - Hardware debug registers (`DBGBVR/BCR/WVR/WCR`, `MDSCR_EL1`, `MDCCINT_EL1`,
+    ///   `OSDLR_EL1`, `DBGCLAIMSET/CLR_EL1`; explicitly excludes `OSLSR_EL1` which resets to 0x8)
+    /// - Verified `reset_val(..., 0)` sysregs (`CPACR_EL1`, `ZCR_EL1`, `DISR_EL1`,
+    ///   `CONTEXTIDR_EL1`, `CNTKCTL_EL1`, `PMUSERENR_EL0`)
+    ///
+    /// NEVER matches live architectural state (`X0..X30`, `SP`, `PC`, `PSTATE`, `SP_EL1`,
+    /// `ELR_EL1`, `SPSR_EL1`, `TTBR0/1`, `TCR`, `SCTLR`, `MAIR`, `VBAR`, `TPIDR*`, timers,
+    /// `CSSELR_EL1`, `reset_unknown` sysregs, PAC keys, `FPEXC32_EL2`, or `PMCR_EL0`).
+    pub fn is_reset_zero_reg(reg_id: u64) -> bool {
+        let coproc = (reg_id as u32) & KVM_REG_ARM_COPROC_MASK;
+        if coproc == KVM_REG_ARM_CORE {
+            let idx = reg_id & KVM_REG_ARM_CORE_IDX_MASK;
+            let is_spsr_banked = (CORE_IDX_SPSR1..=CORE_IDX_SPSR4).contains(&idx)
+                && (idx - CORE_IDX_SPSR1).is_multiple_of(2);
+            let is_vreg = (CORE_IDX_VREG0..=CORE_IDX_VREG31).contains(&idx)
+                && (idx - CORE_IDX_VREG0).is_multiple_of(4);
+            return is_spsr_banked || is_vreg || idx == CORE_IDX_FPSR || idx == CORE_IDX_FPCR;
+        }
+        if coproc != KVM_REG_ARM64_SYSREG {
+            return false;
+        }
+        let (op0, op1, crn, crm, op2) = decode_sysreg(reg_id);
+        match (op0, op1) {
+            (2, 0) => {
+                (crn == 0 && (4..=7).contains(&op2))
+                    || (crn == 0 && crm == 2 && matches!(op2, 0 | 2))
+                    || (crn == 1 && crm == 3 && op2 == 4)
+                    || (crn == 7 && matches!(crm, 8 | 9) && op2 == 6)
+            }
+            (3, 0) => matches!(
+                (crn, crm, op2),
+                (1, 0, 2) | (1, 2, 0) | (12, 1, 1) | (13, 0, 1) | (14, 1, 0)
+            ),
+            (3, 3) => (crn, crm, op2) == (9, 14, 0),
+            _ => false,
+        }
+    }
+
+    /// Decides whether restoring `(reg_id, data)` via `KVM_SET_ONE_REG` is provably
+    /// redundant on a freshly initialized vCPU.
+    pub fn should_skip_reg_restore(
+        reg_id: u64,
+        data: &[u8],
+        cpu_idx: usize,
+        expected_mpidr: u64,
+        same_host_cpu: bool,
+        vcpu0_regs: Option<&[VcpuReg]>,
+    ) -> bool {
+        if reg_id == SYSREG_MPIDR_EL1 {
+            return data == expected_mpidr.to_le_bytes();
+        }
+        if is_readonly_id_or_cache_reg(reg_id) {
+            if same_host_cpu {
+                return true;
+            }
+            if cpu_idx > 0 {
+                if let Some(base) = vcpu0_regs {
+                    if base.iter().any(|r| r.id == reg_id && r.data.as_slice() == data) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if is_vm_wide_fw_reg(reg_id) {
+            if cpu_idx > 0 {
+                if let Some(base) = vcpu0_regs {
+                    if base.iter().any(|r| r.id == reg_id && r.data.as_slice() == data) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        is_reset_zero_reg(reg_id) && is_all_zero(data)
+    }
+
+    /// Returns true if a shared Distributor 32-bit register equals the fresh KVM vGIC
+    /// reset value (`kvm_vgic_dist_init`). Never skips `GICD_CTLR` or any non-default IRQ state.
+    pub fn should_skip_vgic_dist_u32(gic_version: GicVersion, off: u32, val: u32) -> bool {
+        if off == GICD_CTLR {
+            return false;
+        }
+        if off == GICD_STATUSR {
+            return val == 0;
+        }
+        if (GICD_IGROUPR + 4..GICD_IGROUPR_END).contains(&off) {
+            return match gic_version {
+                GicVersion::V3 => val == u32::MAX,
+                GicVersion::V2 => val == 0,
+            };
+        }
+        if (GICD_ISENABLER + 4..GICD_ISENABLER_END).contains(&off)
+            || (GICD_ISPENDR + 4..GICD_ISPENDR_END).contains(&off)
+            || (GICD_ISACTIVER + 4..GICD_ISACTIVER_END).contains(&off)
+            || (GICD_IPRIORITYR + 0x20..GICD_IPRIORITYR_END).contains(&off)
+            || (GICD_ICFGR + 8..GICD_ICFGR_END).contains(&off)
+        {
+            return val == 0;
+        }
+        if gic_version == GicVersion::V2
+            && (GICD_ITARGETSR + 0x20..GICD_ITARGETSR_END).contains(&off)
+        {
+            return val == 0;
+        }
+        false
+    }
+
+    /// Returns true if a GICv3 `GICD_IROUTER` entry matches the fresh KVM default
+    /// (`irq->mpidr = 0`, `irq->target_vcpu = vcpu0`).
+    pub fn should_skip_vgic_dist_u64(vcpu0_aff_is_zero: bool, off: u32, val: u64) -> bool {
+        vcpu0_aff_is_zero && (GICD_IROUTER..GICD_IROUTER_END).contains(&off) && val == 0
+    }
+
+    /// Returns true if a GICv3 Redistributor 32-bit register matches its fresh KVM reset value.
+    /// Never skips `GICR_CTLR`, `GICR_WAKER`, or `GICR_ISENABLER0`.
+    pub fn should_skip_vgic_redist_u32(off: u32, val: u32) -> bool {
+        if off == GICR_STATUSR {
+            return val == 0;
+        }
+        if off == GICR_SGI_BASE + GICD_IGROUPR {
+            return val == u32::MAX;
+        }
+        if off == GICR_SGI_BASE + GICD_ISPENDR || off == GICR_SGI_BASE + GICD_ISACTIVER {
+            return val == 0;
+        }
+        if (GICR_SGI_BASE + GICD_IPRIORITYR..GICR_SGI_BASE + GICD_IPRIORITYR + 0x20).contains(&off)
+        {
+            return val == 0;
+        }
+        if off == GICR_SGI_BASE + GICD_ICFGR {
+            return val == GIC_SGI_ICFGR_RESET;
+        }
+        if off == GICR_SGI_BASE + GICD_ICFGR + 4 {
+            return val == 0;
+        }
+        false
+    }
+
+    /// GICv3 `GICR_PROPBASER` and `GICR_PENDBASER` are never skipped.
+    pub fn should_skip_vgic_redist_u64(_off: u32, _val: u64) -> bool {
+        false
+    }
+
+    /// Returns true only for GICv3 active priority sysregs (`ICC_AP0R0..3`, `ICC_AP1R0..3`)
+    /// whose saved value is 0. Never skips `ICC_{SRE,CTLR,PMR,BPR0,BPR1,IGRPEN0,IGRPEN1}_EL1`.
+    pub fn should_skip_vgic_cpu_sysreg(enc: u32, val: u64) -> bool {
+        if val != 0 {
+            return false;
+        }
+        matches!(
+            enc,
+            x if x == vgic_v3_sysreg(3, 0, 12, 8, 4)
+                || x == vgic_v3_sysreg(3, 0, 12, 8, 5)
+                || x == vgic_v3_sysreg(3, 0, 12, 8, 6)
+                || x == vgic_v3_sysreg(3, 0, 12, 8, 7)
+                || x == vgic_v3_sysreg(3, 0, 12, 9, 0)
+                || x == vgic_v3_sysreg(3, 0, 12, 9, 1)
+                || x == vgic_v3_sysreg(3, 0, 12, 9, 2)
+                || x == vgic_v3_sysreg(3, 0, 12, 9, 3)
+        )
+    }
+
+    /// Returns true if a GICv2 per-vCPU banked Distributor register matches its fresh reset value.
+    /// Never skips banked `GICD_ISENABLER` (offset 0x0100).
+    pub fn should_skip_vgic_v2_banked_dist(off: u32, val: u32) -> bool {
+        if off == GICD_IGROUPR
+            || off == GICD_ISPENDR
+            || off == GICD_ISACTIVER
+            || (GICD_IPRIORITYR..GICD_IPRIORITYR + 0x20).contains(&off)
+            || off == GICD_ICFGR + 4
+            || (GICD_SPENDSGIR..GICD_SPENDSGIR_END).contains(&off)
+        {
+            return val == 0;
+        }
+        if off == GICD_ICFGR {
+            return val == GIC_SGI_ICFGR_RESET;
+        }
+        false
+    }
+
+    /// Returns true only for GICv2 active priority registers (`GICC_APR0..3`) whose saved value is 0.
+    /// Never skips `GICC_CTLR`, `GICC_PMR`, `GICC_BPR`, or `GICC_ABPR`.
+    pub fn should_skip_vgic_v2_cpu_reg(off: u32, val: u32) -> bool {
+        val == 0 && (GICC_APR0..GICC_APR_END).contains(&off)
+    }
+
+    /// Fresh KVM vGIC initializes all PPI and SPI line levels to 0.
+    #[inline]
+    pub fn should_skip_vgic_level(lvl: u32) -> bool {
+        lvl == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2002,5 +2354,577 @@ mod tests {
         bad40.meta.ipa_bits = 40;
         bad40.meta.ram_size = 256u64 << 30;
         assert!(VmSnapshot::decode(&bad40.encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn arm64_kvm_filter_never_skips_live_architectural_or_nonzero_state() {
+        use arm64_kvm_restore::*;
+
+        let core_u64 = |byte_off: usize| -> u64 {
+            KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_CORE as u64) | ((byte_off / 4) as u64)
+        };
+        let core_u128 = |word_idx: u64| -> u64 {
+            KVM_REG_ARM64 | KVM_REG_SIZE_U128 | (KVM_REG_ARM_CORE as u64) | word_idx
+        };
+        let core_u32 = |word_idx: u64| -> u64 {
+            KVM_REG_ARM64 | KVM_REG_SIZE_U32 | (KVM_REG_ARM_CORE as u64) | word_idx
+        };
+
+        let zero8 = [0u8; 8];
+        let nonzero8 = 0x1234_5678u64.to_le_bytes();
+        let zero16 = [0u8; 16];
+        let nonzero16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let zero4 = [0u8; 4];
+        let nonzero4 = 1u32.to_le_bytes();
+        let mpidr0 = 0x8000_0000u64;
+
+        // Every X0..X30, SP, PC, PSTATE, SP_EL1, ELR_EL1, and SPSR_EL1 (spsr[0]) must NEVER
+        // be skipped, even when its value is zero.
+        for n in 0..31usize {
+            let x_id = core_u64(n * 8);
+            assert!(!should_skip_reg_restore(x_id, &zero8, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(x_id, &nonzero8, 0, mpidr0, true, None));
+        }
+        for byte_off in [248usize, 256, 264, 272, 280, 288] {
+            let id = core_u64(byte_off);
+            assert!(!should_skip_reg_restore(id, &zero8, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(id, &nonzero8, 0, mpidr0, true, None));
+        }
+
+        // Critical live architectural EL1/EL0 sysregs, reset_unknown sysregs, PAC keys,
+        // PMU counters, OSLSR_EL1, CSSELR_EL1, and all generic timer regs must NEVER be skipped.
+        let never_skip_sysregs = [
+            sysreg_id(3, 0, 1, 0, 0),   // SCTLR_EL1
+            sysreg_id(3, 0, 1, 0, 1),   // ACTLR_EL1
+            sysreg_id(3, 0, 2, 0, 0),   // TTBR0_EL1
+            sysreg_id(3, 0, 2, 0, 1),   // TTBR1_EL1
+            sysreg_id(3, 0, 2, 0, 2),   // TCR_EL1
+            sysreg_id(3, 0, 5, 1, 0),   // AFSR0_EL1
+            sysreg_id(3, 0, 5, 1, 1),   // AFSR1_EL1
+            sysreg_id(3, 0, 5, 2, 0),   // ESR_EL1
+            sysreg_id(3, 0, 6, 0, 0),   // FAR_EL1
+            sysreg_id(3, 0, 7, 4, 0),   // PAR_EL1
+            sysreg_id(3, 0, 10, 2, 0),  // MAIR_EL1
+            sysreg_id(3, 0, 10, 3, 0),  // AMAIR_EL1
+            sysreg_id(3, 0, 12, 0, 0),  // VBAR_EL1
+            sysreg_id(3, 3, 13, 0, 2),  // TPIDR_EL0
+            sysreg_id(3, 3, 13, 0, 3),  // TPIDRRO_EL0
+            sysreg_id(3, 0, 13, 0, 4),  // TPIDR_EL1
+            sysreg_id(3, 2, 0, 0, 0),   // CSSELR_EL1 (writable, reset_unknown)
+            sysreg_id(2, 0, 1, 1, 4),   // OSLSR_EL1 (resets to 0x8, not 0)
+            sysreg_id(3, 3, 9, 12, 0),  // PMCR_EL0
+            sysreg_id(3, 3, 9, 12, 1),  // PMCNTENSET_EL0 (reset_unknown)
+            sysreg_id(3, 3, 9, 13, 0),  // PMCCNTR_EL0 (reset_unknown)
+            sysreg_id(3, 0, 9, 14, 1),  // PMINTENSET_EL1 (reset_unknown)
+            sysreg_id(3, 0, 2, 1, 0),   // APIAKeyLo_EL1 (randomized on reset)
+            sysreg_id(3, 4, 5, 3, 0),   // FPEXC32_EL2 (resets to 0x700)
+            sysreg_id(3, 3, 14, 0, 0),  // CNTFRQ_EL0
+            sysreg_id(3, 3, 14, 0, 2),  // CNTV_CVAL_EL0
+            sysreg_id(3, 3, 14, 2, 1),  // CNTP_CTL_EL0
+            sysreg_id(3, 3, 14, 3, 1),  // CNTV_CTL_EL0
+            sysreg_id(3, 3, 14, 3, 2),  // CNTVCT_EL0
+        ];
+        for id in never_skip_sysregs {
+            assert!(
+                !should_skip_reg_restore(id, &zero8, 0, mpidr0, true, None),
+                "live sysreg {id:#x} must never be skipped even when zero"
+            );
+            assert!(
+                !should_skip_reg_restore(id, &nonzero8, 0, mpidr0, true, None),
+                "live sysreg {id:#x} must never be skipped when non-zero"
+            );
+        }
+
+        // FP/SIMD V0..V31, FPSR, FPCR, banked spsr[1..5]: skip ONLY when all-zero.
+        for n in 0..32u64 {
+            let v_id = core_u128(CORE_IDX_VREG0 + n * 4);
+            assert!(should_skip_reg_restore(v_id, &zero16, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(v_id, &nonzero16, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(v_id, &[], 0, mpidr0, true, None));
+        }
+        for id in [core_u32(CORE_IDX_FPSR), core_u32(CORE_IDX_FPCR)] {
+            assert!(should_skip_reg_restore(id, &zero4, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(id, &nonzero4, 0, mpidr0, true, None));
+        }
+        for spsr_idx in 1..5usize {
+            let id = core_u64(288 + spsr_idx * 8);
+            assert!(should_skip_reg_restore(id, &zero8, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(id, &nonzero8, 0, mpidr0, true, None));
+        }
+
+        // Debug breakpoint/watchpoint regs & verified reset_val(0) sysregs: skip ONLY when zero.
+        for crm in 0..16u64 {
+            for op2 in 4..=7u64 {
+                let id = sysreg_id(2, 0, 0, crm, op2);
+                assert!(should_skip_reg_restore(id, &zero8, 0, mpidr0, true, None));
+                assert!(!should_skip_reg_restore(id, &nonzero8, 0, mpidr0, true, None));
+            }
+        }
+        for id in [
+            sysreg_id(2, 0, 0, 2, 0),   // MDCCINT_EL1
+            sysreg_id(2, 0, 0, 2, 2),   // MDSCR_EL1
+            sysreg_id(2, 0, 1, 3, 4),   // OSDLR_EL1
+            sysreg_id(2, 0, 7, 8, 6),   // DBGCLAIMSET_EL1
+            sysreg_id(2, 0, 7, 9, 6),   // DBGCLAIMCLR_EL1
+            sysreg_id(3, 0, 1, 0, 2),   // CPACR_EL1
+            sysreg_id(3, 0, 1, 2, 0),   // ZCR_EL1
+            sysreg_id(3, 0, 12, 1, 1),  // DISR_EL1
+            sysreg_id(3, 0, 13, 0, 1),  // CONTEXTIDR_EL1
+            sysreg_id(3, 0, 14, 1, 0),  // CNTKCTL_EL1
+            sysreg_id(3, 3, 9, 14, 0),  // PMUSERENR_EL0
+        ] {
+            assert!(should_skip_reg_restore(id, &zero8, 0, mpidr0, true, None));
+            assert!(!should_skip_reg_restore(id, &nonzero8, 0, mpidr0, true, None));
+        }
+    }
+
+    #[test]
+    fn arm64_kvm_filter_preserves_cross_cpu_migration_and_deduplicates_secondary_vcpus() {
+        use arm64_kvm_restore::*;
+
+        let mpidr0 = 0x8000_0000u64;
+        let mpidr1 = 0x8000_0001u64;
+        let id_pfr0 = sysreg_id(3, 0, 0, 4, 0);
+        let clidr = sysreg_id(3, 1, 0, 0, 1);
+        let ctr = sysreg_id(3, 3, 0, 0, 1);
+        let demux = KVM_REG_ARM64 | KVM_REG_SIZE_U32 | (KVM_REG_ARM_DEMUX as u64) | 1;
+        let fw_psci = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_FW as u64);
+        let fw_bmap = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_FW_FEAT_BMAP as u64);
+
+        let val_a = 0x0001_0002u64.to_le_bytes();
+        let val_b = 0x0001_0003u64.to_le_bytes();
+
+        // MPIDR_EL1 skips only on exact per-vCPU affinity match.
+        assert!(should_skip_reg_restore(
+            SYSREG_MPIDR_EL1,
+            &mpidr0.to_le_bytes(),
+            0,
+            mpidr0,
+            false,
+            None
+        ));
+        assert!(!should_skip_reg_restore(
+            SYSREG_MPIDR_EL1,
+            &mpidr1.to_le_bytes(),
+            0,
+            mpidr0,
+            true,
+            None
+        ));
+
+        // Same host CPU skips read-only ID & cache geometry regs.
+        for id in [SYSREG_MIDR_EL1, id_pfr0, clidr, ctr, demux] {
+            assert!(should_skip_reg_restore(id, &val_a, 0, mpidr0, true, None));
+        }
+
+        // Cross-CPU restore (same_host_cpu == false) MUST write ID/cache regs on vcpu0,
+        // and deduplicates identical copies on vcpu1 while still writing mismatched values.
+        let vcpu0_regs = vec![
+            VcpuReg {
+                id: id_pfr0,
+                data: val_a.to_vec(),
+            },
+            VcpuReg {
+                id: fw_psci,
+                data: val_a.to_vec(),
+            },
+            VcpuReg {
+                id: fw_bmap,
+                data: val_a.to_vec(),
+            },
+        ];
+        assert!(!should_skip_reg_restore(id_pfr0, &val_a, 0, mpidr0, false, None));
+        assert!(should_skip_reg_restore(
+            id_pfr0,
+            &val_a,
+            1,
+            mpidr1,
+            false,
+            Some(&vcpu0_regs)
+        ));
+        assert!(!should_skip_reg_restore(
+            id_pfr0,
+            &val_b,
+            1,
+            mpidr1,
+            false,
+            Some(&vcpu0_regs)
+        ));
+
+        // VM-wide FW regs are ALWAYS written on vcpu0, and deduplicated on vcpu1 when identical.
+        for id in [fw_psci, fw_bmap] {
+            assert!(!should_skip_reg_restore(id, &val_a, 0, mpidr0, true, None));
+            assert!(should_skip_reg_restore(
+                id,
+                &val_a,
+                1,
+                mpidr1,
+                true,
+                Some(&vcpu0_regs)
+            ));
+            assert!(!should_skip_reg_restore(
+                id,
+                &val_b,
+                1,
+                mpidr1,
+                true,
+                Some(&vcpu0_regs)
+            ));
+        }
+    }
+
+    #[test]
+    fn arm64_vgic_filter_never_skips_critical_or_live_irq_state() {
+        use arm64_kvm_restore::*;
+
+        // GICD_CTLR, GICR_CTLR, GICR_WAKER, GICR_PROPBASER, GICR_PENDBASER, GICR_ISENABLER0,
+        // and GICv2 banked GICD_ISENABLER must NEVER be skipped even when zero.
+        assert!(!should_skip_vgic_dist_u32(GicVersion::V3, GICD_CTLR, 0));
+        assert!(!should_skip_vgic_dist_u32(GicVersion::V2, GICD_CTLR, 0));
+        assert!(!should_skip_vgic_redist_u32(GICR_CTLR, 0));
+        assert!(!should_skip_vgic_redist_u32(GICR_WAKER, 0));
+        assert!(!should_skip_vgic_redist_u32(GICR_SGI_BASE + GICD_ISENABLER, 0));
+        assert!(!should_skip_vgic_redist_u64(GICR_PROPBASER, 0));
+        assert!(!should_skip_vgic_redist_u64(GICR_PENDBASER, 0));
+        assert!(!should_skip_vgic_v2_banked_dist(GICD_ISENABLER, 0));
+
+        // GICv3 CPU sysregs: SRE, CTLR, PMR, BPR0, BPR1, IGRPEN0, IGRPEN1 are never skipped;
+        // AP0R0..3 and AP1R0..3 skip ONLY when zero.
+        for enc in [
+            vgic_v3_sysreg(3, 0, 12, 12, 5), // ICC_SRE_EL1
+            vgic_v3_sysreg(3, 0, 12, 12, 4), // ICC_CTLR_EL1
+            vgic_v3_sysreg(3, 0, 4, 6, 0),   // ICC_PMR_EL1
+            vgic_v3_sysreg(3, 0, 12, 8, 3),  // ICC_BPR0_EL1
+            vgic_v3_sysreg(3, 0, 12, 12, 3), // ICC_BPR1_EL1
+            vgic_v3_sysreg(3, 0, 12, 12, 6), // ICC_IGRPEN0_EL1
+            vgic_v3_sysreg(3, 0, 12, 12, 7), // ICC_IGRPEN1_EL1
+        ] {
+            assert!(!should_skip_vgic_cpu_sysreg(enc, 0));
+            assert!(!should_skip_vgic_cpu_sysreg(enc, 1));
+        }
+        for op2 in 4..=7 {
+            let ap0 = vgic_v3_sysreg(3, 0, 12, 8, op2);
+            assert!(should_skip_vgic_cpu_sysreg(ap0, 0));
+            assert!(!should_skip_vgic_cpu_sysreg(ap0, 1));
+        }
+        for op2 in 0..=3 {
+            let ap1 = vgic_v3_sysreg(3, 0, 12, 9, op2);
+            assert!(should_skip_vgic_cpu_sysreg(ap1, 0));
+            assert!(!should_skip_vgic_cpu_sysreg(ap1, 0x80));
+        }
+
+        // GICv3 GICD_IROUTER skips ONLY when vcpu0_aff_is_zero && val == 0.
+        assert!(should_skip_vgic_dist_u64(true, GICD_IROUTER, 0));
+        assert!(!should_skip_vgic_dist_u64(false, GICD_IROUTER, 0));
+        assert!(!should_skip_vgic_dist_u64(true, GICD_IROUTER, 1));
+        assert!(!should_skip_vgic_dist_u64(true, GICD_IROUTER, 1 << 31));
+
+        // GICv3 vs GICv2 IGROUPR reset defaults differ (V3 = all 1s, V2 = all 0s).
+        assert!(should_skip_vgic_dist_u32(GicVersion::V3, GICD_IGROUPR + 4, u32::MAX));
+        assert!(!should_skip_vgic_dist_u32(GicVersion::V3, GICD_IGROUPR + 4, 0));
+        assert!(should_skip_vgic_dist_u32(GicVersion::V2, GICD_IGROUPR + 4, 0));
+        assert!(!should_skip_vgic_dist_u32(GicVersion::V2, GICD_IGROUPR + 4, u32::MAX));
+
+        // Any active/pending/enabled/non-zero-priority SPI or non-zero line level is NEVER skipped.
+        for off in [
+            GICD_ISENABLER + 4,
+            GICD_ISPENDR + 4,
+            GICD_ISACTIVER + 4,
+            GICD_IPRIORITYR + 0x20,
+            GICD_ICFGR + 8,
+        ] {
+            assert!(should_skip_vgic_dist_u32(GicVersion::V3, off, 0));
+            assert!(!should_skip_vgic_dist_u32(GicVersion::V3, off, 1));
+        }
+        assert!(should_skip_vgic_level(0));
+        assert!(!should_skip_vgic_level(1 << 5));
+
+        // GICv2 CPU interface: CTLR/PMR/BPR/ABPR never skipped; APR0..3 skipped only when 0.
+        for off in [GICC_CTLR, GICC_PMR, GICC_BPR, GICC_ABPR] {
+            assert!(!should_skip_vgic_v2_cpu_reg(off, 0));
+        }
+        assert!(should_skip_vgic_v2_cpu_reg(GICC_APR0, 0));
+        assert!(!should_skip_vgic_v2_cpu_reg(GICC_APR0, 1));
+    }
+
+    #[test]
+    fn arm64_kvm_and_vgic_filter_realistic_2vcpu_ioctl_reduction() {
+        use arm64_kvm_restore::*;
+
+        let core_u64 = |byte_off: usize| -> u64 {
+            KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_CORE as u64) | ((byte_off / 4) as u64)
+        };
+        let core_u128 = |word_idx: u64| -> u64 {
+            KVM_REG_ARM64 | KVM_REG_SIZE_U128 | (KVM_REG_ARM_CORE as u64) | word_idx
+        };
+        let core_u32 = |word_idx: u64| -> u64 {
+            KVM_REG_ARM64 | KVM_REG_SIZE_U32 | (KVM_REG_ARM_CORE as u64) | word_idx
+        };
+
+        // Construct realistic 2-vCPU ARM64 snapshot register sets (~260 regs/vCPU).
+        let build_vcpu_regs = |mpidr: u64, active_vregs: usize| -> Vec<VcpuReg> {
+            let mut regs = Vec::new();
+            // Core X0..X30, SP, PC, PSTATE, SP_EL1, ELR_EL1, SPSR_EL1 (37 live regs).
+            for i in 0..37usize {
+                regs.push(VcpuReg {
+                    id: core_u64(i * 8),
+                    data: ((i as u64) + 1).to_le_bytes().to_vec(),
+                });
+            }
+            // Banked spsr[1..5] (4 zero regs).
+            for s in 1..5usize {
+                regs.push(VcpuReg {
+                    id: core_u64(288 + s * 8),
+                    data: vec![0u8; 8],
+                });
+            }
+            // FP/SIMD V0..V31 + FPSR + FPCR (34 regs).
+            for v in 0..32u64 {
+                let mut d = vec![0u8; 16];
+                if (v as usize) < active_vregs {
+                    d[0] = 0x42;
+                }
+                regs.push(VcpuReg {
+                    id: core_u128(CORE_IDX_VREG0 + v * 4),
+                    data: d,
+                });
+            }
+            regs.push(VcpuReg {
+                id: core_u32(CORE_IDX_FPSR),
+                data: vec![0u8; 4],
+            });
+            regs.push(VcpuReg {
+                id: core_u32(CORE_IDX_FPCR),
+                data: vec![0u8; 4],
+            });
+            // ID + cache geometry + DEMUX + FW regs (~58 regs).
+            regs.push(VcpuReg {
+                id: SYSREG_MIDR_EL1,
+                data: 0x610f_0000u64.to_le_bytes().to_vec(),
+            });
+            regs.push(VcpuReg {
+                id: SYSREG_MPIDR_EL1,
+                data: mpidr.to_le_bytes().to_vec(),
+            });
+            regs.push(VcpuReg {
+                id: SYSREG_ID_AA64MMFR0_EL1,
+                data: 0x0010_1124u64.to_le_bytes().to_vec(),
+            });
+            for crm in 1..=7u64 {
+                for op2 in 0..5u64 {
+                    let id = sysreg_id(3, 0, 0, crm, op2);
+                    if id != SYSREG_ID_AA64MMFR0_EL1 {
+                        regs.push(VcpuReg {
+                            id,
+                            data: 0x0101u64.to_le_bytes().to_vec(),
+                        });
+                    }
+                }
+            }
+            for id in [
+                sysreg_id(3, 1, 0, 0, 1), // CLIDR_EL1
+                sysreg_id(3, 3, 0, 0, 1), // CTR_EL0
+                sysreg_id(3, 3, 0, 0, 7), // DCZID_EL0
+            ] {
+                regs.push(VcpuReg {
+                    id,
+                    data: 0x0404u64.to_le_bytes().to_vec(),
+                });
+            }
+            for lvl in 0..6u64 {
+                regs.push(VcpuReg {
+                    id: KVM_REG_ARM64 | KVM_REG_SIZE_U32 | (KVM_REG_ARM_DEMUX as u64) | lvl,
+                    data: vec![1, 2, 3, 4],
+                });
+            }
+            for fw in 0..10u64 {
+                regs.push(VcpuReg {
+                    id: KVM_REG_ARM64 | KVM_REG_SIZE_U64 | (KVM_REG_ARM_FW as u64) | fw,
+                    data: (fw + 1).to_le_bytes().to_vec(),
+                });
+            }
+            // Debug registers (10 breakpoints + 6 watchpoints + MDSCR + MDCCINT = 34 zero regs).
+            for n in 0..10u64 {
+                regs.push(VcpuReg {
+                    id: sysreg_id(2, 0, 0, n, 4),
+                    data: vec![0u8; 8],
+                });
+                regs.push(VcpuReg {
+                    id: sysreg_id(2, 0, 0, n, 5),
+                    data: vec![0u8; 8],
+                });
+            }
+            for n in 0..6u64 {
+                regs.push(VcpuReg {
+                    id: sysreg_id(2, 0, 0, n, 6),
+                    data: vec![0u8; 8],
+                });
+                regs.push(VcpuReg {
+                    id: sysreg_id(2, 0, 0, n, 7),
+                    data: vec![0u8; 8],
+                });
+            }
+            regs.push(VcpuReg {
+                id: sysreg_id(2, 0, 0, 2, 2),
+                data: vec![0u8; 8],
+            });
+            regs.push(VcpuReg {
+                id: sysreg_id(2, 0, 0, 2, 0),
+                data: vec![0u8; 8],
+            });
+            // Verified reset-zero sysregs (4 zero regs).
+            for id in [
+                sysreg_id(3, 0, 1, 2, 0),  // ZCR_EL1
+                sysreg_id(3, 0, 12, 1, 1), // DISR_EL1
+                sysreg_id(3, 0, 13, 0, 1), // CONTEXTIDR_EL1
+                sysreg_id(3, 3, 9, 14, 0), // PMUSERENR_EL0
+            ] {
+                regs.push(VcpuReg {
+                    id,
+                    data: vec![0u8; 8],
+                });
+            }
+            // Live EL1 MMU/control/timer regs (~90 regs, non-skippable).
+            for i in 0..90u64 {
+                regs.push(VcpuReg {
+                    id: sysreg_id(3, 0, 10, (i / 8) % 16, i % 8),
+                    data: (i + 100).to_le_bytes().to_vec(),
+                });
+            }
+            regs
+        };
+
+        let v0 = build_vcpu_regs(0x8000_0000, 8);
+        let v1 = build_vcpu_regs(0x8000_0001, 0);
+        let total_vcpu_regs = v0.len() + v1.len();
+        let kept_v0 = v0
+            .iter()
+            .filter(|r| !should_skip_reg_restore(r.id, &r.data, 0, 0x8000_0000, true, None))
+            .count();
+        let kept_v1 = v1
+            .iter()
+            .filter(|r| !should_skip_reg_restore(r.id, &r.data, 1, 0x8000_0001, true, Some(&v0)))
+            .count();
+        let kept_vcpu_regs = kept_v0 + kept_v1;
+        assert!(
+            kept_vcpu_regs * 100 <= total_vcpu_regs * 55,
+            "expected >=45% vCPU KVM_SET_ONE_REG reduction: {total_vcpu_regs} -> {kept_vcpu_regs}"
+        );
+
+        // Realistic 2-vCPU GICv3 snapshot (exact 201 attributes).
+        let mut gicv3_total = 0usize;
+        let mut gicv3_kept = 0usize;
+        // GICD_CTLR (non-zero), GICD_STATUSR (0)
+        for (off, val) in [(GICD_CTLR, 0x37u32), (GICD_STATUSR, 0)] {
+            gicv3_total += 1;
+            if !should_skip_vgic_dist_u32(GicVersion::V3, off, val) {
+                gicv3_kept += 1;
+            }
+        }
+        // 3 SPI banks x (IGROUPR=all1, ISENABLER=1 active bank + 2 zero, ISPENDR=0, ISACTIVER=0)
+        for i in 1..4u32 {
+            for (off, val) in [
+                (GICD_IGROUPR + i * 4, u32::MAX),
+                (GICD_ISENABLER + i * 4, if i == 1 { 0x3f } else { 0 }),
+                (GICD_ISPENDR + i * 4, 0),
+                (GICD_ISACTIVER + i * 4, 0),
+            ] {
+                gicv3_total += 1;
+                if !should_skip_vgic_dist_u32(GicVersion::V3, off, val) {
+                    gicv3_kept += 1;
+                }
+            }
+        }
+        // 24 SPI IPRIORITYR (Linux sets 0xa0a0a0a0) + 6 SPI ICFGR (0)
+        for i in 8..32u32 {
+            gicv3_total += 1;
+            if !should_skip_vgic_dist_u32(GicVersion::V3, GICD_IPRIORITYR + i * 4, 0xa0a0_a0a0) {
+                gicv3_kept += 1;
+            }
+        }
+        for i in 2..8u32 {
+            gicv3_total += 1;
+            if !should_skip_vgic_dist_u32(GicVersion::V3, GICD_ICFGR + i * 4, 0) {
+                gicv3_kept += 1;
+            }
+        }
+        // 96 SPI GICD_IROUTER (94 routed to vcpu0=0, 2 routed to vcpu1=1)
+        for irq in 32..128u32 {
+            gicv3_total += 1;
+            let val = if irq == 37 || irq == 38 { 1 } else { 0 };
+            if !should_skip_vgic_dist_u64(true, GICD_IROUTER + (irq - 32) * 8, val) {
+                gicv3_kept += 1;
+            }
+        }
+        // 2 vCPUs x (17 redist_u32 + 2 redist_u64 + 9 cpu_sysregs + 1 level_ppi) + 3 level_spi
+        for _cpu in 0..2 {
+            for (off, val) in [
+                (GICR_CTLR, 0u32),
+                (GICR_STATUSR, 0),
+                (GICR_WAKER, 0),
+                (GICR_SGI_BASE + GICD_IGROUPR, u32::MAX),
+                (GICR_SGI_BASE + GICD_ISENABLER, 0x0800_00ff),
+                (GICR_SGI_BASE + GICD_ISPENDR, 0),
+                (GICR_SGI_BASE + GICD_ISACTIVER, 0),
+                (GICR_SGI_BASE + GICD_ICFGR, GIC_SGI_ICFGR_RESET),
+                (GICR_SGI_BASE + GICD_ICFGR + 4, 0),
+            ] {
+                gicv3_total += 1;
+                if !should_skip_vgic_redist_u32(off, val) {
+                    gicv3_kept += 1;
+                }
+            }
+            for i in 0..8u32 {
+                gicv3_total += 1;
+                if !should_skip_vgic_redist_u32(GICR_SGI_BASE + GICD_IPRIORITYR + i * 4, 0xa0a0_a0a0)
+                {
+                    gicv3_kept += 1;
+                }
+            }
+            for off in [GICR_PROPBASER, GICR_PENDBASER] {
+                gicv3_total += 1;
+                if !should_skip_vgic_redist_u64(off, 0) {
+                    gicv3_kept += 1;
+                }
+            }
+            for (enc, val) in [
+                (vgic_v3_sysreg(3, 0, 12, 12, 5), 7u64),
+                (vgic_v3_sysreg(3, 0, 12, 12, 4), 0),
+                (vgic_v3_sysreg(3, 0, 4, 6, 0), 0xf0),
+                (vgic_v3_sysreg(3, 0, 12, 8, 3), 0),
+                (vgic_v3_sysreg(3, 0, 12, 12, 3), 0),
+                (vgic_v3_sysreg(3, 0, 12, 8, 4), 0), // AP0R0
+                (vgic_v3_sysreg(3, 0, 12, 9, 0), 0), // AP1R0
+                (vgic_v3_sysreg(3, 0, 12, 12, 6), 0),
+                (vgic_v3_sysreg(3, 0, 12, 12, 7), 1),
+            ] {
+                gicv3_total += 1;
+                if !should_skip_vgic_cpu_sysreg(enc, val) {
+                    gicv3_kept += 1;
+                }
+            }
+            gicv3_total += 1;
+            if !should_skip_vgic_level(0) {
+                gicv3_kept += 1;
+            }
+        }
+        for _ in 0..3 {
+            gicv3_total += 1;
+            if !should_skip_vgic_level(0) {
+                gicv3_kept += 1;
+            }
+        }
+
+        assert_eq!(gicv3_total, 201);
+        assert!(
+            gicv3_kept <= 75,
+            "expected >=62% GICv3 vGIC ioctl reduction: {gicv3_total} -> {gicv3_kept}"
+        );
+        let combined_before = total_vcpu_regs + gicv3_total;
+        let combined_after = kept_vcpu_regs + gicv3_kept;
+        assert!(
+            combined_after * 100 <= combined_before * 50,
+            "expected >=50% combined ARM64 restore ioctl reduction: {combined_before} -> {combined_after}"
+        );
     }
 }

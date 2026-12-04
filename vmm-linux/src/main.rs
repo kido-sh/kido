@@ -1917,9 +1917,9 @@ fn run_prepared_vm(
             pl031.restore(&snap.devices.pl031);
             pci_bus.restore(&snap.devices.pci)?;
             vm.restore_state(snap)?;
-            if snap.vgic.level_spi.is_empty() {
-                spi_mux.sync_active_levels();
-            }
+            // Reconcile SpiMux asserted sources with KVM vGIC line levels unconditionally
+            // so SpiMux never stays out of sync with vGIC on GICv3 or GICv2 restores.
+            spi_mux.sync_active_levels();
             // Push fresh 64-byte CSPRNG entropy into any queued virtio-rng descriptor immediately.
             if let Some(ref vpci) = rng_vpci {
                 vpci.inject_queue(0);

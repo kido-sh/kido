@@ -92,7 +92,8 @@ pub struct VirtioPciSnapshot {
 
 impl VirtioPciDevice {
     pub fn snapshot(&self) -> VirtioPciSnapshot {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        self.device.before_snapshot(&mut s.queues, &self.mem);
         VirtioPciSnapshot {
             device_feature_select: s.device_feature_select,
             driver_feature_select: s.driver_feature_select,

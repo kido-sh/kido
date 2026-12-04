@@ -184,6 +184,22 @@ impl VirtQueue {
         self.used_ring
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub fn next_avail(&self) -> u16 {
+        self.next_avail
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn next_used(&self) -> u16 {
+        self.next_used
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn set_indices(&mut self, next_avail: u16, next_used: u16) {
+        self.next_avail = next_avail;
+        self.next_used = next_used;
+    }
+
     pub fn set_desc_table(&mut self, addr: u64) {
         if self.enabled {
             return;

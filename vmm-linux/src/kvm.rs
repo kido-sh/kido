@@ -25,11 +25,11 @@ use std::time::Duration;
 use kvm_bindings::{
     kvm_create_device, kvm_device_attr, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V2,
     kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3, kvm_mp_state, kvm_regs,
-    kvm_userspace_memory_region, kvm_vcpu_init, user_pt_regs, RegList, KVM_ARM_IRQ_NUM_MASK,
-    KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_PSCI_0_2,
-    KVM_DEV_ARM_VGIC_CPUID_SHIFT, KVM_DEV_ARM_VGIC_CTRL_INIT, KVM_DEV_ARM_VGIC_GRP_ADDR,
-    KVM_DEV_ARM_VGIC_GRP_CPU_REGS, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, KVM_DEV_ARM_VGIC_GRP_CTRL,
-    KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+    kvm_userspace_memory_region, kvm_vcpu_init, user_fpsimd_state, user_pt_regs, RegList,
+    KVM_ARM_IRQ_NUM_MASK, KVM_ARM_IRQ_TYPE_SHIFT, KVM_ARM_IRQ_TYPE_SPI, KVM_ARM_VCPU_POWER_OFF,
+    KVM_ARM_VCPU_PSCI_0_2, KVM_DEV_ARM_VGIC_CPUID_SHIFT, KVM_DEV_ARM_VGIC_CTRL_INIT,
+    KVM_DEV_ARM_VGIC_GRP_ADDR, KVM_DEV_ARM_VGIC_GRP_CPU_REGS, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS,
+    KVM_DEV_ARM_VGIC_GRP_CTRL, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
     KVM_DEV_ARM_VGIC_GRP_NR_IRQS, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
     KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES, KVM_DEV_ARM_VGIC_V3_MPIDR_SHIFT, KVM_REG_ARM64,
     KVM_REG_ARM64_SYSREG, KVM_REG_ARM64_SYSREG_CRM_MASK, KVM_REG_ARM64_SYSREG_CRM_SHIFT,
@@ -38,9 +38,9 @@ use kvm_bindings::{
     KVM_REG_ARM64_SYSREG_OP1_MASK, KVM_REG_ARM64_SYSREG_OP1_SHIFT,
     KVM_REG_ARM64_SYSREG_OP2_MASK, KVM_REG_ARM64_SYSREG_OP2_SHIFT, KVM_REG_ARM_COPROC_MASK,
     KVM_REG_ARM_CORE, KVM_REG_ARM_DEMUX, KVM_REG_ARM_FW, KVM_REG_ARM_FW_FEAT_BMAP,
-    KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT, KVM_REG_SIZE_U64, KVM_SYSTEM_EVENT_RESET,
-    KVM_SYSTEM_EVENT_SHUTDOWN, KVM_VGIC_V2_ADDR_TYPE_CPU, KVM_VGIC_V2_ADDR_TYPE_DIST,
-    KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
+    KVM_REG_SIZE_MASK, KVM_REG_SIZE_SHIFT, KVM_REG_SIZE_U32, KVM_REG_SIZE_U64, KVM_REG_SIZE_U128,
+    KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN, KVM_VGIC_V2_ADDR_TYPE_CPU,
+    KVM_VGIC_V2_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_DIST, KVM_VGIC_V3_ADDR_TYPE_REDIST,
 };
 #[cfg(target_os = "linux")]
 use kvm_ioctls::{DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
@@ -80,9 +80,10 @@ use crate::pl031::Pl031;
 use crate::slot::signal_ready_fd;
 #[cfg(target_os = "linux")]
 use crate::snapshot::{
-    compute_fork_cntvct, current_host_page_size, validate_snapshot_dir, DevicesSnapshot, HotSet,
-    SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot, VmSnapshot, ARCH_AARCH64,
-    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME, STATE_FILE_NAME,
+    arm64_kvm_restore, compute_fork_cntvct, current_host_page_size, validate_snapshot_dir,
+    DevicesSnapshot, HotSet, SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot, VmSnapshot,
+    ARCH_AARCH64, DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME,
+    STATE_FILE_NAME,
 };
 #[cfg(target_os = "linux")]
 use crate::virtio::blk::VirtioBlk;
@@ -218,9 +219,49 @@ const REG_PSTATE: u64 =
     arm64_core_reg(offset_of!(kvm_regs, regs) + offset_of!(user_pt_regs, pstate));
 
 #[cfg(target_os = "linux")]
+const SYSREG_MIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 0);
+#[cfg(target_os = "linux")]
 const SYSREG_MPIDR_EL1: u64 = arm64_sys_reg(3, 0, 0, 0, 5);
 #[cfg(target_os = "linux")]
 const SYSREG_ID_AA64MMFR0_EL1: u64 = arm64_sys_reg(3, 0, 0, 7, 0);
+
+// Compile-time ABI parity checks between pure-Rust `arm64_kvm_restore` UAPI constants
+// and Linux ARM64 `kvm_bindings`.
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(arm64_kvm_restore::KVM_REG_ARM64 == KVM_REG_ARM64);
+    assert!(arm64_kvm_restore::KVM_REG_SIZE_U32 == KVM_REG_SIZE_U32);
+    assert!(arm64_kvm_restore::KVM_REG_SIZE_U64 == KVM_REG_SIZE_U64);
+    assert!(arm64_kvm_restore::KVM_REG_SIZE_U128 == KVM_REG_SIZE_U128);
+    assert!(arm64_kvm_restore::KVM_REG_ARM_COPROC_MASK == KVM_REG_ARM_COPROC_MASK);
+    assert!(arm64_kvm_restore::KVM_REG_ARM_CORE == KVM_REG_ARM_CORE);
+    assert!(arm64_kvm_restore::KVM_REG_ARM_DEMUX == KVM_REG_ARM_DEMUX);
+    assert!(arm64_kvm_restore::KVM_REG_ARM64_SYSREG == KVM_REG_ARM64_SYSREG);
+    assert!(arm64_kvm_restore::KVM_REG_ARM_FW == KVM_REG_ARM_FW);
+    assert!(arm64_kvm_restore::KVM_REG_ARM_FW_FEAT_BMAP == KVM_REG_ARM_FW_FEAT_BMAP);
+    assert!(arm64_kvm_restore::SYSREG_MIDR_EL1 == SYSREG_MIDR_EL1);
+    assert!(arm64_kvm_restore::SYSREG_MPIDR_EL1 == SYSREG_MPIDR_EL1);
+    assert!(arm64_kvm_restore::SYSREG_ID_AA64MMFR0_EL1 == SYSREG_ID_AA64MMFR0_EL1);
+    assert!(arm64_kvm_restore::CORE_IDX_SPSR1 == ((offset_of!(kvm_regs, spsr) + 8) / 4) as u64);
+    assert!(arm64_kvm_restore::CORE_IDX_SPSR4 == ((offset_of!(kvm_regs, spsr) + 32) / 4) as u64);
+    assert!(
+        arm64_kvm_restore::CORE_IDX_VREG0
+            == ((offset_of!(kvm_regs, fp_regs) + offset_of!(user_fpsimd_state, vregs)) / 4) as u64
+    );
+    assert!(
+        arm64_kvm_restore::CORE_IDX_VREG31
+            == ((offset_of!(kvm_regs, fp_regs) + offset_of!(user_fpsimd_state, vregs) + 31 * 16)
+                / 4) as u64
+    );
+    assert!(
+        arm64_kvm_restore::CORE_IDX_FPSR
+            == ((offset_of!(kvm_regs, fp_regs) + offset_of!(user_fpsimd_state, fpsr)) / 4) as u64
+    );
+    assert!(
+        arm64_kvm_restore::CORE_IDX_FPCR
+            == ((offset_of!(kvm_regs, fp_regs) + offset_of!(user_fpsimd_state, fpcr)) / 4) as u64
+    );
+};
 #[cfg(target_os = "linux")]
 const SYSREG_SCTLR_EL1: u64 = arm64_sys_reg(3, 0, 1, 0, 0);
 #[cfg(target_os = "linux")]
@@ -1084,6 +1125,7 @@ pub struct KvmVm {
     _kvm: Kvm,
     _mem: Option<Arc<GuestMemory>>,
     mpidrs: Vec<u64>,
+    midr_el1: u64,
     id_aa64mmfr0_el1: u64,
     ipa_bits: u32,
     manual_dirty_clear: bool,
@@ -1364,6 +1406,7 @@ impl KvmVm {
 
         let mut vcpus = Vec::with_capacity(num_cpus);
         let mut mpidrs = Vec::with_capacity(num_cpus);
+        let mut midr_el1 = 0u64;
         let mut id_aa64mmfr0_el1 = 0u64;
 
         for idx in 0..num_cpus {
@@ -1383,6 +1426,8 @@ impl KvmVm {
             mpidrs.push(mpidr);
 
             if idx == 0 {
+                midr_el1 = get_reg_u64(&vcpu, SYSREG_MIDR_EL1)
+                    .map_err(|e| format!("read vcpu0 MIDR_EL1: {e}"))?;
                 id_aa64mmfr0_el1 = get_reg_u64(&vcpu, SYSREG_ID_AA64MMFR0_EL1)
                     .map_err(|e| format!("read vcpu0 ID_AA64MMFR0_EL1: {e}"))?;
             }
@@ -1417,6 +1462,7 @@ impl KvmVm {
             _kvm: kvm,
             _mem: mem,
             mpidrs,
+            midr_el1,
             id_aa64mmfr0_el1,
             ipa_bits,
             manual_dirty_clear,
@@ -1644,16 +1690,35 @@ impl KvmVm {
         }
         let seed = read_urandom_seed()?;
         let jitter = u64::from_le_bytes(seed[0..8].try_into().unwrap());
-        let vcpu0_timer_cnt = snap
-            .vcpus
-            .first()
+        let vcpu0_snap = snap.vcpus.first();
+        let vcpu0_timer_cnt = vcpu0_snap
             .and_then(|v| v.regs.iter().find(|r| r.id == REG_TIMER_CNTVCT_EL0))
             .and_then(|r| <[u8; 8]>::try_from(r.data.as_slice()).ok())
             .map(u64::from_le_bytes)
             .map(|saved| compute_fork_cntvct(saved, jitter));
 
+        let snap_midr = vcpu0_snap
+            .and_then(|v| v.regs.iter().find(|r| r.id == SYSREG_MIDR_EL1))
+            .and_then(|r| <[u8; 8]>::try_from(r.data.as_slice()).ok())
+            .map(u64::from_le_bytes);
+        let snap_mmfr0 = vcpu0_snap
+            .and_then(|v| v.regs.iter().find(|r| r.id == SYSREG_ID_AA64MMFR0_EL1))
+            .and_then(|r| <[u8; 8]>::try_from(r.data.as_slice()).ok())
+            .map(u64::from_le_bytes);
+        let same_host_cpu =
+            snap_midr == Some(self.midr_el1) && snap_mmfr0 == Some(self.id_aa64mmfr0_el1);
+        let vcpu0_regs = vcpu0_snap.map(|v| v.regs.as_slice());
+
         for (idx, (vcpu, v_snap)) in self.vcpus.iter().zip(snap.vcpus.iter()).enumerate() {
-            restore_vcpu_state(vcpu, v_snap, idx, vcpu0_timer_cnt)?;
+            restore_vcpu_state(
+                vcpu,
+                v_snap,
+                idx,
+                self.mpidrs[idx],
+                same_host_cpu,
+                if idx > 0 { vcpu0_regs } else { None },
+                vcpu0_timer_cnt,
+            )?;
         }
         restore_vgic_state(&self.gic, self.gic_version, &self.mpidrs, &snap.vgic)?;
         Ok(())
@@ -2907,15 +2972,29 @@ fn set_reg_or_verify_invariant(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn restore_vcpu_state(
     vcpu: &VcpuFd,
     snap: &VcpuSnapshot,
     cpu_idx: usize,
+    expected_mpidr: u64,
+    same_host_cpu: bool,
+    vcpu0_regs: Option<&[VcpuReg]>,
     vcpu0_timer_cnt: Option<u64>,
 ) -> Result<(), String> {
     // Pass 1: firmware, demux, and ID/invariant sysregs.
     for reg in &snap.regs {
         if is_id_or_fw_reg(reg.id) {
+            if arm64_kvm_restore::should_skip_reg_restore(
+                reg.id,
+                &reg.data,
+                cpu_idx,
+                expected_mpidr,
+                same_host_cpu,
+                vcpu0_regs,
+            ) {
+                continue;
+            }
             set_reg_or_verify_invariant(vcpu, reg.id, &reg.data, true)
                 .map_err(|e| format!("vcpu{cpu_idx} pass1: {e}"))?;
         }
@@ -2924,6 +3003,16 @@ fn restore_vcpu_state(
     // Pass 2: core, FP/SIMD, and general system registers (excluding timers).
     for reg in &snap.regs {
         if !is_id_or_fw_reg(reg.id) && !is_timer_reg(reg.id) {
+            if arm64_kvm_restore::should_skip_reg_restore(
+                reg.id,
+                &reg.data,
+                cpu_idx,
+                expected_mpidr,
+                same_host_cpu,
+                vcpu0_regs,
+            ) {
+                continue;
+            }
             set_reg_or_verify_invariant(vcpu, reg.id, &reg.data, true)
                 .map_err(|e| format!("vcpu{cpu_idx} pass2: {e}"))?;
         }
@@ -3120,6 +3209,34 @@ const GICC_BPR: u32 = 0x0008;
 const GICC_ABPR: u32 = 0x001c;
 #[cfg(target_os = "linux")]
 const GICC_APR0: u32 = 0x00d0;
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(arm64_kvm_restore::GICD_CTLR == GICD_CTLR);
+    assert!(arm64_kvm_restore::GICD_STATUSR == GICD_STATUSR);
+    assert!(arm64_kvm_restore::GICD_IGROUPR == GICD_IGROUPR);
+    assert!(arm64_kvm_restore::GICD_ISENABLER == GICD_ISENABLER);
+    assert!(arm64_kvm_restore::GICD_ISPENDR == GICD_ISPENDR);
+    assert!(arm64_kvm_restore::GICD_ISACTIVER == GICD_ISACTIVER);
+    assert!(arm64_kvm_restore::GICD_IPRIORITYR == GICD_IPRIORITYR);
+    assert!(arm64_kvm_restore::GICD_ITARGETSR == GICD_ITARGETSR);
+    assert!(arm64_kvm_restore::GICD_ICFGR == GICD_ICFGR);
+    assert!(arm64_kvm_restore::GICD_ICFGR_END == GICD_ICFGR_END);
+    assert!(arm64_kvm_restore::GICD_SPENDSGIR == GICD_SPENDSGIR);
+    assert!(arm64_kvm_restore::GICD_SPENDSGIR_END == GICD_SPENDSGIR_END);
+    assert!(arm64_kvm_restore::GICD_IROUTER == GICD_IROUTER);
+    assert!(arm64_kvm_restore::GICR_CTLR == GICR_CTLR);
+    assert!(arm64_kvm_restore::GICR_STATUSR == GICR_STATUSR);
+    assert!(arm64_kvm_restore::GICR_WAKER == GICR_WAKER);
+    assert!(arm64_kvm_restore::GICR_PROPBASER == GICR_PROPBASER);
+    assert!(arm64_kvm_restore::GICR_PENDBASER == GICR_PENDBASER);
+    assert!(arm64_kvm_restore::GICR_SGI_BASE == GICR_SGI_BASE);
+    assert!(arm64_kvm_restore::GICC_CTLR == GICC_CTLR);
+    assert!(arm64_kvm_restore::GICC_PMR == GICC_PMR);
+    assert!(arm64_kvm_restore::GICC_BPR == GICC_BPR);
+    assert!(arm64_kvm_restore::GICC_ABPR == GICC_ABPR);
+    assert!(arm64_kvm_restore::GICC_APR0 == GICC_APR0);
+};
 
 #[cfg(target_os = "linux")]
 fn capture_vgic_state(
@@ -3387,61 +3504,91 @@ fn restore_vgic_state(
             .copied()
             .ok_or_else(|| format!("snapshot vGIC references out-of-range vCPU {cpu}"))
     };
+    let vcpu0_aff_is_zero = mpidrs
+        .first()
+        .is_some_and(|&m| mpidr_to_vgic_v3_attr(m) == 0);
 
     match gic_version {
         GicVersion::V3 => {
             // 1. ICFGR first so edge vs level sensitivity is set before LEVEL_INFO / ISPENDR.
             for &(off, val) in &snap.dist_u32 {
-                if is_gic_icfgr(off) {
+                if is_gic_icfgr(off)
+                    && !arm64_kvm_restore::should_skip_vgic_dist_u32(GicVersion::V3, off, val)
+                {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
             for &(cpu, off, val) in &snap.redist_u32 {
                 if is_gic_icfgr(off) {
-                    let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                    let mpidr = mpidr_for(cpu)?;
+                    if !arm64_kvm_restore::should_skip_vgic_redist_u32(off, val) {
+                        let attr = mpidr_to_vgic_v3_attr(mpidr) | (off as u64);
+                        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                    }
                 }
             }
 
             // 2. General Distributor & Redistributor config (excluding GICD_CTLR and pend/active).
             for &(off, val) in &snap.dist_u32 {
-                if off != GICD_CTLR && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                if off != GICD_CTLR
+                    && !is_gic_icfgr(off)
+                    && !is_gic_pend_or_active(off)
+                    && !arm64_kvm_restore::should_skip_vgic_dist_u32(GicVersion::V3, off, val)
+                {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
             for &(off, val) in &snap.dist_u64 {
-                gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                if !arm64_kvm_restore::should_skip_vgic_dist_u64(vcpu0_aff_is_zero, off, val) {
+                    gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
+                }
             }
             for &(cpu, off, val) in &snap.redist_u64 {
-                let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
-                gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                let mpidr = mpidr_for(cpu)?;
+                if !arm64_kvm_restore::should_skip_vgic_redist_u64(off, val) {
+                    let attr = mpidr_to_vgic_v3_attr(mpidr) | (off as u64);
+                    gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                }
             }
             for &(cpu, off, val) in &snap.redist_u32 {
                 if !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
-                    let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                    let mpidr = mpidr_for(cpu)?;
+                    if !arm64_kvm_restore::should_skip_vgic_redist_u32(off, val) {
+                        let attr = mpidr_to_vgic_v3_attr(mpidr) | (off as u64);
+                        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                    }
                 }
             }
 
             // 3. Line levels (PPIs + SPIs).
             for &(cpu, lvl) in &snap.level_ppi {
-                let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?);
-                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, lvl)?;
+                let mpidr = mpidr_for(cpu)?;
+                if !arm64_kvm_restore::should_skip_vgic_level(lvl) {
+                    let attr = mpidr_to_vgic_v3_attr(mpidr);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, lvl)?;
+                }
             }
             for &(base, lvl) in &snap.level_spi {
-                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64, lvl)?;
+                if !arm64_kvm_restore::should_skip_vgic_level(lvl) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64, lvl)?;
+                }
             }
 
             // 4. Pending & active bits.
             for &(off, val) in &snap.dist_u32 {
-                if is_gic_pend_or_active(off) {
+                if is_gic_pend_or_active(off)
+                    && !arm64_kvm_restore::should_skip_vgic_dist_u32(GicVersion::V3, off, val)
+                {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
             for &(cpu, off, val) in &snap.redist_u32 {
                 if is_gic_pend_or_active(off) {
-                    let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (off as u64);
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                    let mpidr = mpidr_for(cpu)?;
+                    if !arm64_kvm_restore::should_skip_vgic_redist_u32(off, val) {
+                        let attr = mpidr_to_vgic_v3_attr(mpidr) | (off as u64);
+                        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, attr, val)?;
+                    }
                 }
             }
 
@@ -3454,56 +3601,81 @@ fn restore_vgic_state(
 
             // 6. CPU interface sysregs (stored in VGIC_V3_SYSREGS order: SRE, CTLR first).
             for &(cpu, enc, val) in &snap.cpu_sysregs {
-                let attr = mpidr_to_vgic_v3_attr(mpidr_for(cpu)?) | (enc as u64);
-                gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, attr, val)?;
+                let mpidr = mpidr_for(cpu)?;
+                if !arm64_kvm_restore::should_skip_vgic_cpu_sysreg(enc, val) {
+                    let attr = mpidr_to_vgic_v3_attr(mpidr) | (enc as u64);
+                    gic_set_u64(gic, KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS, attr, val)?;
+                }
             }
         }
         GicVersion::V2 => {
             // 1. ICFGR first.
             for &(off, val) in &snap.dist_u32 {
-                if is_gic_icfgr(off) {
+                if is_gic_icfgr(off)
+                    && !arm64_kvm_restore::should_skip_vgic_dist_u32(GicVersion::V2, off, val)
+                {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
             for &(cpu, off, val) in &snap.gicv2_banked_dist {
                 if is_gic_icfgr(off) {
-                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                    let _ = mpidr_for(cpu)?;
+                    if !arm64_kvm_restore::should_skip_vgic_v2_banked_dist(off, val) {
+                        let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                    }
                 }
             }
 
             // 2. General Distributor registers (excluding GICD_CTLR and pend/active/SGIR).
             for &(off, val) in &snap.dist_u32 {
-                if off != GICD_CTLR && !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
+                if off != GICD_CTLR
+                    && !is_gic_icfgr(off)
+                    && !is_gic_pend_or_active(off)
+                    && !arm64_kvm_restore::should_skip_vgic_dist_u32(GicVersion::V2, off, val)
+                {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
             for &(cpu, off, val) in &snap.gicv2_banked_dist {
                 if !is_gic_icfgr(off) && !is_gic_pend_or_active(off) {
-                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                    let _ = mpidr_for(cpu)?;
+                    if !arm64_kvm_restore::should_skip_vgic_v2_banked_dist(off, val) {
+                        let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                    }
                 }
             }
 
             // 3. Line levels.
             for &(cpu, lvl) in &snap.level_ppi {
-                let attr = (cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT;
-                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, lvl)?;
+                let _ = mpidr_for(cpu)?;
+                if !arm64_kvm_restore::should_skip_vgic_level(lvl) {
+                    let attr = (cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT;
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, attr, lvl)?;
+                }
             }
             for &(base, lvl) in &snap.level_spi {
-                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64, lvl)?;
+                if !arm64_kvm_restore::should_skip_vgic_level(lvl) {
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO, base as u64, lvl)?;
+                }
             }
 
             // 4. Pending, active, and SGI pending bits.
             for &(off, val) in &snap.dist_u32 {
-                if is_gic_pend_or_active(off) {
+                if is_gic_pend_or_active(off)
+                    && !arm64_kvm_restore::should_skip_vgic_dist_u32(GicVersion::V2, off, val)
+                {
                     gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off as u64, val)?;
                 }
             }
             for &(cpu, off, val) in &snap.gicv2_banked_dist {
                 if is_gic_pend_or_active(off) {
-                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
-                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                    let _ = mpidr_for(cpu)?;
+                    if !arm64_kvm_restore::should_skip_vgic_v2_banked_dist(off, val) {
+                        let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                        gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, attr, val)?;
+                    }
                 }
             }
 
@@ -3516,8 +3688,11 @@ fn restore_vgic_state(
 
             // 6. CPU interface registers.
             for &(cpu, off, val) in &snap.gicv2_cpu_regs {
-                let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
-                gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr, val)?;
+                let _ = mpidr_for(cpu)?;
+                if !arm64_kvm_restore::should_skip_vgic_v2_cpu_reg(off, val) {
+                    let attr = ((cpu as u64) << KVM_DEV_ARM_VGIC_CPUID_SHIFT) | (off as u64);
+                    gic_set_u32(gic, KVM_DEV_ARM_VGIC_GRP_CPU_REGS, attr, val)?;
+                }
             }
         }
     }
