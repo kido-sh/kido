@@ -9,7 +9,10 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{self, NonNull};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64 as TestAtomicU64;
-use std::sync::atomic::{compiler_fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
+use std::sync::{Mutex, OnceLock};
 
 use crate::snapshot::HotPageExtent;
 use crate::virtio::cow::IsolationProfile;
@@ -716,6 +719,7 @@ impl ReservedMemory {
             hole: None,
             strict,
             backing_file,
+            dma_dirty: DmaDirtyTracker::new(ram_size, page),
         })
     }
 }
@@ -724,6 +728,171 @@ impl Drop for ReservedMemory {
     fn drop(&mut self) {
         unsafe {
             libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+/// Lock-free host-DMA dirty page bitmap attached to `GuestMemory`.
+///
+/// KVM's `KVM_MEM_LOG_DIRTY_PAGES` only tracks guest vCPU EPT/Stage-2 writes and
+/// does not observe host-side VirtIO DMA writes into guest RAM. When tracking is
+/// disabled (the default), every write incurs only a single relaxed `AtomicBool`
+/// load with zero heap allocation. When enabled for live pre-copy migration,
+/// writes atomically set page bits with `Release` ordering after writing RAM, and
+/// `take_bitmap` atomically swaps words to zero with `AcqRel` ordering strictly
+/// before the caller reads guest RAM.
+pub struct DmaDirtyTracker {
+    enabled: AtomicBool,
+    ram_len: usize,
+    page_size: usize,
+    page_shift: u32,
+    num_pages: usize,
+    bits: OnceLock<Box<[AtomicU64]>>,
+    control_mu: Mutex<()>,
+}
+
+impl DmaDirtyTracker {
+    pub fn new(ram_len: usize, page_size: usize) -> Self {
+        let eff_page = if page_size >= MIN_HOST_PAGE_SIZE && page_size.is_power_of_two() {
+            page_size
+        } else {
+            host_page_size()
+        };
+        let num_pages = ram_len.div_ceil(eff_page);
+        Self {
+            enabled: AtomicBool::new(false),
+            ram_len,
+            page_size: eff_page,
+            page_shift: eff_page.trailing_zeros(),
+            num_pages,
+            bits: OnceLock::new(),
+            control_mu: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn num_pages(&self) -> usize {
+        self.num_pages
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn word_count(&self) -> usize {
+        self.num_pages.div_ceil(64)
+    }
+
+    #[cfg(test)]
+    pub fn is_allocated(&self) -> bool {
+        self.bits.get().is_some()
+    }
+
+    /// Enables host-DMA dirty page tracking. Lazily allocates the atomic bitmap on
+    /// first activation and clears any stale bits from prior disabled sessions.
+    /// Calling `enable()` while already enabled is an idempotent no-op.
+    #[allow(dead_code)]
+    pub fn enable(&self) {
+        let _guard = self.control_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let words = self.word_count();
+        let bits = self.bits.get_or_init(|| {
+            (0..words)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        for word in bits.iter() {
+            word.store(0, Ordering::Relaxed);
+        }
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Disables host-DMA dirty page tracking. Any already-recorded bits remain
+    /// drainable via `take_bitmap()` and are wiped on the next `enable()`.
+    #[allow(dead_code)]
+    pub fn disable(&self) {
+        let _guard = self.control_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.enabled.store(false, Ordering::Release);
+    }
+
+    /// Atomically swaps every bitmap word to zero (`AcqRel`) and returns the
+    /// snapshot of dirty page bits recorded since the previous call. Callers
+    /// must invoke this strictly BEFORE reading guest RAM pages.
+    #[allow(dead_code)]
+    pub fn take_bitmap(&self) -> Vec<u64> {
+        let words = self.word_count();
+        let Some(bits) = self.bits.get() else {
+            return vec![0u64; words];
+        };
+        let mut out = Vec::with_capacity(bits.len());
+        for word in bits.iter() {
+            out.push(word.swap(0, Ordering::AcqRel));
+        }
+        out
+    }
+
+    /// Marks the backing-RAM byte range `[offset, offset + len)` dirty when
+    /// tracking is enabled. Must be called AFTER the guest RAM write completes.
+    #[inline]
+    pub fn mark_range(&self, offset: usize, len: usize) {
+        if !self.enabled.load(Ordering::Relaxed) || len == 0 {
+            return;
+        }
+        self.mark_range_slow(offset, len);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_range_slow(&self, offset: usize, len: usize) {
+        let Some(bits) = self.bits.get() else {
+            return;
+        };
+        if offset >= self.ram_len || self.num_pages == 0 {
+            return;
+        }
+        let end = offset.saturating_add(len).min(self.ram_len);
+        if end <= offset {
+            return;
+        }
+        let first_page = offset >> self.page_shift;
+        let last_page = (end - 1) >> self.page_shift;
+        let first_word = first_page >> 6;
+        let last_word = last_page >> 6;
+        if first_word == last_word {
+            let count = (last_page - first_page) + 1;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << (first_page & 63)
+            };
+            bits[first_word].fetch_or(mask, Ordering::Release);
+        } else {
+            let head_mask = u64::MAX << (first_page & 63);
+            bits[first_word].fetch_or(head_mask, Ordering::Release);
+            for word in &bits[(first_word + 1)..last_word] {
+                word.fetch_or(u64::MAX, Ordering::Release);
+            }
+            let tail_bits = (last_page & 63) + 1;
+            let tail_mask = if tail_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << tail_bits) - 1
+            };
+            bits[last_word].fetch_or(tail_mask, Ordering::Release);
         }
     }
 }
@@ -764,6 +933,7 @@ pub struct GuestMemory {
     hole: Option<(u64, u64)>,
     strict: bool,
     backing_file: Option<FileIdentity>,
+    dma_dirty: DmaDirtyTracker,
 }
 
 unsafe impl Send for GuestMemory {}
@@ -818,6 +988,7 @@ impl GuestMemory {
             hole: None,
             strict: opts.isolation.forces_anonymous_ram(),
             backing_file: None,
+            dma_dirty: DmaDirtyTracker::new(size, host_page_size()),
         })
     }
 
@@ -908,6 +1079,7 @@ impl GuestMemory {
                 hole: None,
                 strict: true,
                 backing_file: None,
+                dma_dirty: DmaDirtyTracker::new(expected_size, page),
             };
             load_sparse_fd_into_anon(file.as_raw_fd(), mem.ptr.as_ptr(), expected_size)?;
             return Ok(mem);
@@ -937,6 +1109,7 @@ impl GuestMemory {
             hole: None,
             strict: false,
             backing_file: Some(file_id),
+            dma_dirty: DmaDirtyTracker::new(expected_size, page),
         })
     }
 
@@ -1492,9 +1665,53 @@ impl GuestMemory {
         self.base + self.len as u64
     }
 
+    /// Returns the raw base host virtual address of the guest RAM mapping.
+    ///
+    /// Intended for hypervisor memory-slot registration (`hv_vm_map`,
+    /// `KVM_SET_USER_MEMORY_REGION`) and read-only host inspection. Direct writes
+    /// through this pointer bypass `DmaDirtyTracker`; any host-side DMA writer
+    /// mutating guest RAM via a raw pointer MUST call `mark_dma_dirty_range(offset, len)`
+    /// after completing the write.
     #[inline]
     pub fn host_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
+    }
+
+    #[allow(dead_code)]
+    pub fn enable_dma_dirty_tracking(&self) {
+        self.dma_dirty.enable();
+    }
+
+    #[allow(dead_code)]
+    pub fn disable_dma_dirty_tracking(&self) {
+        self.dma_dirty.disable();
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_dma_dirty_tracking_enabled(&self) -> bool {
+        self.dma_dirty.is_enabled()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn dma_dirty_page_size(&self) -> usize {
+        self.dma_dirty.page_size()
+    }
+
+    /// Atomically swaps every host-DMA dirty bitmap word to zero (`AcqRel`) and
+    /// returns the dirty page bitmap indexed by backing-RAM host page offset.
+    /// Callers must invoke this strictly BEFORE reading RAM pages.
+    #[allow(dead_code)]
+    pub fn take_dma_dirty_bitmap(&self) -> Vec<u64> {
+        self.dma_dirty.take_bitmap()
+    }
+
+    /// Marks the backing-RAM byte range `[offset, offset + len)` dirty when
+    /// host-DMA dirty tracking is enabled. Must be called AFTER writing RAM.
+    #[inline]
+    pub fn mark_dma_dirty_range(&self, offset: usize, len: usize) {
+        self.dma_dirty.mark_range(offset, len);
     }
 
     #[inline]
@@ -1555,7 +1772,8 @@ impl GuestMemory {
     }
 
     pub fn write_slice(&self, gpa: u64, src: &[u8]) -> Result<(), MemError> {
-        let dst = self.ptr_at(gpa, src.len())?;
+        let off = self.offset_of(gpa, src.len())?;
+        let dst = unsafe { self.ptr.as_ptr().add(off) };
         let mut i = 0usize;
         let len = src.len();
         while i < len && (((dst as usize) + i) & 7) != 0 {
@@ -1577,6 +1795,7 @@ impl GuestMemory {
             }
             i += 1;
         }
+        self.mark_dma_dirty_range(off, len);
         Ok(())
     }
 
@@ -1601,7 +1820,8 @@ impl GuestMemory {
     }
 
     pub fn zero_range(&self, gpa: u64, len: usize) -> Result<(), MemError> {
-        let dst = self.ptr_at(gpa, len)?;
+        let off = self.offset_of(gpa, len)?;
+        let dst = unsafe { self.ptr.as_ptr().add(off) };
         let mut i = 0usize;
         while i < len && (((dst as usize) + i) & 7) != 0 {
             unsafe {
@@ -1621,6 +1841,7 @@ impl GuestMemory {
             }
             i += 1;
         }
+        self.mark_dma_dirty_range(off, len);
         Ok(())
     }
 
@@ -1633,8 +1854,10 @@ impl GuestMemory {
 
     #[inline]
     pub fn write_u8(&self, gpa: u64, val: u8) -> Result<(), MemError> {
-        let p = self.ptr_at(gpa, 1)? as *const AtomicU8;
+        let off = self.offset_of(gpa, 1)?;
+        let p = unsafe { self.ptr.as_ptr().add(off) } as *const AtomicU8;
         unsafe { (*p).store(val, Ordering::Relaxed) };
+        self.mark_dma_dirty_range(off, 1);
         Ok(())
     }
 
@@ -1656,12 +1879,14 @@ impl GuestMemory {
         if (gpa & 1) != 0 {
             return Err(MemError::Misaligned { gpa, align: 2 });
         }
-        let raw = self.ptr_at(gpa, 2)?;
+        let off = self.offset_of(gpa, 2)?;
+        let raw = unsafe { self.ptr.as_ptr().add(off) };
         if ((raw as usize) & 1) != 0 {
             return Err(MemError::Misaligned { gpa, align: 2 });
         }
         let p = raw as *const AtomicU16;
         unsafe { (*p).store(val.to_le(), order) };
+        self.mark_dma_dirty_range(off, 2);
         Ok(())
     }
 
@@ -1684,12 +1909,14 @@ impl GuestMemory {
         if (gpa & 3) != 0 {
             return Err(MemError::Misaligned { gpa, align: 4 });
         }
-        let raw = self.ptr_at(gpa, 4)?;
+        let off = self.offset_of(gpa, 4)?;
+        let raw = unsafe { self.ptr.as_ptr().add(off) };
         if ((raw as usize) & 3) != 0 {
             return Err(MemError::Misaligned { gpa, align: 4 });
         }
         let p = raw as *const AtomicU32;
         unsafe { (*p).store(val.to_le(), order) };
+        self.mark_dma_dirty_range(off, 4);
         Ok(())
     }
 
@@ -1714,17 +1941,22 @@ impl GuestMemory {
         gpa: u64,
         len: usize,
     ) -> Result<usize, MemError> {
-        let dst = self.ptr_at(gpa, len)?;
+        let mem_off = self.offset_of(gpa, len)?;
         if len == 0 {
             return Ok(0);
         }
+        let dst = unsafe { self.ptr.as_ptr().add(mem_off) };
         let fd = file.as_raw_fd();
         let mut done = 0usize;
+        let mut err_out: Option<MemError> = None;
         while done < len {
-            let off = file_offset
+            let Some(off) = file_offset
                 .checked_add(done as u64)
                 .and_then(|v| libc::off_t::try_from(v).ok())
-                .ok_or(MemError::OutOfBounds { gpa, len })?;
+            else {
+                err_out = Some(MemError::OutOfBounds { gpa, len });
+                break;
+            };
             let n = unsafe {
                 libc::pread(
                     fd,
@@ -1740,12 +1972,20 @@ impl GuestMemory {
                 if err == libc::EINTR {
                     continue;
                 }
-                return Err(MemError::Io(err));
+                err_out = Some(MemError::Io(err));
+                break;
             }
             if n == 0 {
-                return Err(MemError::Io(libc::EIO));
+                err_out = Some(MemError::Io(libc::EIO));
+                break;
             }
             done += n as usize;
+        }
+        if done > 0 {
+            self.mark_dma_dirty_range(mem_off, done);
+        }
+        if let Some(err) = err_out {
+            return Err(err);
         }
         Ok(done)
     }
@@ -3200,5 +3440,240 @@ mod tests {
         drop(f_tenant);
         drop(f_strict);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bitmap_bit(bitmap: &[u64], page_idx: usize) -> bool {
+        (bitmap[page_idx >> 6] & (1u64 << (page_idx & 63))) != 0
+    }
+
+    fn dirty_page_indices(bitmap: &[u64]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (w_idx, &word) in bitmap.iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                out.push((w_idx << 6) + bit);
+                rem &= rem - 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dma_dirty_tracker_disabled_fast_path_non_4k_pages_multi_word_and_oob() {
+        for page_size in [4096usize, 16384, 65536] {
+            let total_pages = 192usize; // 3 full u64 words
+            let ram_len = total_pages * page_size;
+            let tracker = DmaDirtyTracker::new(ram_len, page_size);
+
+            assert!(!tracker.is_enabled());
+            assert!(!tracker.is_allocated());
+            assert_eq!(tracker.page_size(), page_size);
+            assert_eq!(tracker.num_pages(), total_pages);
+            assert_eq!(tracker.word_count(), 3);
+
+            // Disabled fast path: writes do not allocate or mark any bits.
+            tracker.mark_range(0, page_size * 10);
+            tracker.mark_range(ram_len - 1, 1);
+            assert!(!tracker.is_allocated());
+            assert_eq!(tracker.take_bitmap(), vec![0u64; 3]);
+            assert!(!tracker.is_allocated());
+
+            // Enable allocates bitmap lazily and starts clean.
+            tracker.enable();
+            assert!(tracker.is_enabled());
+            assert!(tracker.is_allocated());
+            assert_eq!(tracker.take_bitmap(), vec![0u64; 3]);
+
+            // Zero-length and out-of-bounds / overflowing ranges are safely ignored.
+            tracker.mark_range(0, 0);
+            tracker.mark_range(ram_len, 16);
+            tracker.mark_range(ram_len + page_size, page_size);
+            tracker.mark_range(usize::MAX, 4096);
+            assert_eq!(tracker.take_bitmap(), vec![0u64; 3]);
+
+            // Exact single-page boundary write marks only page 0 (never spills into page 1).
+            tracker.mark_range(0, page_size);
+            assert_eq!(dirty_page_indices(&tracker.take_bitmap()), vec![0]);
+
+            // Cross-page write straddling page 1 and page 2.
+            tracker.mark_range(page_size * 2 - 1, 2);
+            assert_eq!(dirty_page_indices(&tracker.take_bitmap()), vec![1, 2]);
+
+            // Multi-word range spanning words 0, 1, and 2 (pages 62..=130).
+            tracker.mark_range(62 * page_size + 7, (130 - 62) * page_size + 1);
+            let expected: Vec<usize> = (62..=130).collect();
+            assert_eq!(dirty_page_indices(&tracker.take_bitmap()), expected);
+
+            // Clamped tail write with saturating length marks up to the final page without panic.
+            tracker.mark_range((total_pages - 2) * page_size + 3, usize::MAX);
+            assert_eq!(
+                dirty_page_indices(&tracker.take_bitmap()),
+                vec![total_pages - 2, total_pages - 1]
+            );
+
+            // Idempotent enable preserves already-dirty pages; disable + re-enable clears stale bits.
+            tracker.mark_range(5 * page_size, 16);
+            tracker.enable();
+            assert_eq!(dirty_page_indices(&tracker.take_bitmap()), vec![5]);
+
+            tracker.mark_range(7 * page_size, 16);
+            tracker.disable();
+            assert!(!tracker.is_enabled());
+            // New writes while disabled are ignored.
+            tracker.mark_range(9 * page_size, 16);
+            // Re-enable wipes undrained stale bits from previous disabled session.
+            tracker.enable();
+            assert_eq!(tracker.take_bitmap(), vec![0u64; 3]);
+        }
+    }
+
+    #[test]
+    fn guest_memory_dma_dirty_tracking_hooks_all_writes_hole_and_atomic_swap() {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let page = host_page_size();
+        let num_pages = 80usize; // > 64 pages so word 0 and word 1 are both exercised
+        let ram_len = num_pages * page;
+        let hole_start = (40 * page) as u64;
+        let hole_size = (16 * page) as u64;
+
+        let mem = GuestMemory::allocate(0, ram_len)
+            .unwrap()
+            .with_hole(hole_start, hole_size);
+        assert!(!mem.is_dma_dirty_tracking_enabled());
+        assert_eq!(mem.dma_dirty_page_size(), page);
+
+        // Disabled by default: writes leave bitmap completely clean.
+        mem.write_slice(0, b"PRE_ENABLE").unwrap();
+        mem.write_u8(page as u64, 0xAB).unwrap();
+        assert!(mem.take_dma_dirty_bitmap().iter().all(|&w| w == 0));
+
+        // Prepare backing file for pread_into_guest testing (including partial-read EOF).
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_path = std::env::temp_dir().join(format!(
+            "kido-dma-dirty-pread-{}-{nanos}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, vec![0x5Cu8; page + 64]).unwrap();
+        let src_file = File::open(&tmp_path).unwrap();
+
+        mem.enable_dma_dirty_tracking();
+        assert!(mem.is_dma_dirty_tracking_enabled());
+
+        // 1. write_slice (cross-page straddle across pages 2 and 3)
+        mem.write_slice((3 * page - 4) as u64, b"STRADDLE").unwrap();
+        // 2. zero_range (page 5)
+        mem.zero_range((5 * page + 16) as u64, 32).unwrap();
+        // 3. write_u8 (page 7)
+        mem.write_u8((7 * page + 3) as u64, 0x42).unwrap();
+        // 4. store_u16_le (page 9)
+        mem.store_u16_le((9 * page + 8) as u64, 0x1234, Ordering::Release)
+            .unwrap();
+        // 5. store_u32_le (page 11)
+        mem.store_u32_le((11 * page + 16) as u64, 0xdead_beef, Ordering::Release)
+            .unwrap();
+        // 6. pread_into_guest spanning pages 14 and 15
+        let n = mem
+            .pread_into_guest(&src_file, 0, (14 * page + 32) as u64, page + 32)
+            .unwrap();
+        assert_eq!(n, page + 32);
+        // 7. High-RAM write above PCI hole (backing offset page 66 -> word 1, bit 2)
+        let high_gpa = hole_start + hole_size + (26 * page) as u64;
+        mem.write_slice(high_gpa, b"ABOVE_HOLE").unwrap();
+        // 8. Reads must NOT mark pages dirty (page 20 remains clean)
+        let mut rbuf = [0u8; 16];
+        mem.read_slice((20 * page) as u64, &mut rbuf).unwrap();
+        let _ = mem.read_u8((21 * page) as u64).unwrap();
+        let _ = mem.load_u16_le((22 * page) as u64, Ordering::Acquire).unwrap();
+        let _ = mem.load_u32_le((23 * page) as u64, Ordering::Acquire).unwrap();
+
+        let bm = mem.take_dma_dirty_bitmap();
+        assert_eq!(bm.len(), num_pages.div_ceil(64));
+        assert_eq!(
+            dirty_page_indices(&bm),
+            vec![2, 3, 5, 7, 9, 11, 14, 15, 66]
+        );
+        assert!(!bitmap_bit(&bm, 20));
+        assert!(!bitmap_bit(&bm, 21));
+
+        // Second immediate take must be all zero (atomic swap cleared every word).
+        assert!(mem.take_dma_dirty_bitmap().iter().all(|&w| w == 0));
+
+        // Partial pread error after reading some bytes still marks written pages dirty.
+        let partial_err = mem.pread_into_guest(&src_file, 0, (30 * page) as u64, page * 3);
+        assert!(partial_err.is_err());
+        assert_eq!(
+            dirty_page_indices(&mem.take_dma_dirty_bitmap()),
+            vec![30, 31]
+        );
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Concurrent clear-before-read stress test: writers mutate distinct pages while a
+        // reader atomically swaps dirty bitmaps and snapshots those pages. After joining all
+        // writers and performing one final drain, the shadow copy MUST match guest RAM byte-for-byte.
+        let shared = Arc::new(GuestMemory::allocate(RAM_BASE, 64 * page).unwrap());
+        shared.enable_dma_dirty_tracking();
+        let mut shadow = vec![0u8; 64 * page];
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut writers = Vec::new();
+        for tid in 0..4usize {
+            let m = Arc::clone(&shared);
+            writers.push(thread::spawn(move || {
+                for iter in 1u64..=200 {
+                    let p = (tid * 16) + ((iter as usize) % 16);
+                    let val = ((tid as u64) << 48) | iter;
+                    m.write_slice(RAM_BASE + (p * page) as u64, &val.to_le_bytes())
+                        .unwrap();
+                }
+            }));
+        }
+
+        let reader_mem = Arc::clone(&shared);
+        let reader_stop = Arc::clone(&stop);
+        let reader = thread::spawn(move || {
+            let mut local = vec![0u8; 64 * page];
+            let mut page_buf = vec![0u8; page];
+            while !reader_stop.load(Ordering::Acquire) {
+                // Strictly clear bitmap BEFORE reading RAM pages.
+                let dirty = reader_mem.take_dma_dirty_bitmap();
+                for p in dirty_page_indices(&dirty) {
+                    reader_mem
+                        .read_slice(RAM_BASE + (p * page) as u64, &mut page_buf)
+                        .unwrap();
+                    local[p * page..(p + 1) * page].copy_from_slice(&page_buf);
+                }
+                thread::yield_now();
+            }
+            // Final post-pause drain guarantees convergence.
+            let final_dirty = reader_mem.take_dma_dirty_bitmap();
+            for p in dirty_page_indices(&final_dirty) {
+                reader_mem
+                    .read_slice(RAM_BASE + (p * page) as u64, &mut page_buf)
+                    .unwrap();
+                local[p * page..(p + 1) * page].copy_from_slice(&page_buf);
+            }
+            local
+        });
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        shadow.copy_from_slice(&reader.join().unwrap());
+
+        let mut actual = vec![0u8; 64 * page];
+        shared.read_slice(RAM_BASE, &mut actual).unwrap();
+        assert_eq!(
+            shadow, actual,
+            "clear-before-read DMA dirty tracking missed a concurrent write"
+        );
     }
 }

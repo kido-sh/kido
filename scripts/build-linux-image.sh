@@ -254,7 +254,7 @@ docker run --rm --platform "$DOCKER_PLATFORM" \
              /tmp/initrd/newroot /tmp/initrd/lib/modules
     cp /bin/busybox.static /tmp/initrd/bin/busybox
     chmod 0755 /tmp/initrd/bin/busybox
-    for app in sh mount umount switch_root insmod usleep sleep findfs blkid mkdir mknod cat; do
+    for app in sh mount umount switch_root insmod usleep sleep findfs blkid mkdir mknod cat cp chmod rm; do
       ln -sf busybox "/tmp/initrd/bin/$app"
     done
 
@@ -338,6 +338,17 @@ if [ -z "$ROOT_DEV" ]; then
 fi
 
 /bin/busybox mount -t ext4 -o rw "$ROOT_DEV" /newroot
+if [ -f /kido/host.pub ] && [ ! -L /kido/host.pub ]; then
+  [ -L /newroot/run ] && /bin/busybox rm -f /newroot/run
+  /bin/busybox mkdir -p /newroot/run
+  if /bin/busybox mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /newroot/run; then
+    /bin/busybox mkdir -p /newroot/run/kido
+    /bin/busybox chmod 0755 /newroot/run/kido
+    /bin/busybox cp /kido/host.pub /newroot/run/kido/host.pub
+    /bin/busybox chmod 0444 /newroot/run/kido/host.pub
+  fi
+  /bin/busybox rm -f /kido/host.pub
+fi
 /bin/busybox umount /dev 2>/dev/null || true
 /bin/busybox umount /sys 2>/dev/null || true
 /bin/busybox umount /proc 2>/dev/null || true

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
@@ -67,9 +68,44 @@ impl CidrV4 {
         (u32::from(ip) & self.mask) == self.net
     }
 
+    #[inline]
+    pub fn end(&self) -> u32 {
+        self.net | !self.mask
+    }
+
+    #[inline]
+    pub fn overlaps(&self, other: Self) -> bool {
+        self.net <= other.end() && other.net <= self.end()
+    }
+
+    #[inline]
+    pub fn contains_cidr(&self, other: Self) -> bool {
+        self.prefix <= other.prefix && (other.net & self.mask) == self.net
+    }
+
     #[allow(dead_code)]
     pub fn prefix_len(&self) -> u8 {
         self.prefix
+    }
+
+    const fn from_octets_unchecked(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> Self {
+        let mask = if prefix == 0 {
+            0u32
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        let raw = u32::from_be_bytes([a, b, c, d]);
+        Self {
+            net: raw & mask,
+            mask,
+            prefix,
+        }
+    }
+}
+
+impl fmt::Display for CidrV4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", Ipv4Addr::from(self.net), self.prefix)
     }
 }
 
@@ -102,9 +138,51 @@ impl CidrV6 {
         (u128::from(ip) & self.mask) == self.net
     }
 
+    #[inline]
+    pub fn end(&self) -> u128 {
+        self.net | !self.mask
+    }
+
+    #[inline]
+    pub fn overlaps(&self, other: Self) -> bool {
+        self.net <= other.end() && other.net <= self.end()
+    }
+
+    #[inline]
+    pub fn contains_cidr(&self, other: Self) -> bool {
+        self.prefix <= other.prefix && (other.net & self.mask) == self.net
+    }
+
     #[allow(dead_code)]
     pub fn prefix_len(&self) -> u8 {
         self.prefix
+    }
+
+    const fn from_segments_unchecked(segs: [u16; 8], prefix: u8) -> Self {
+        let mask = if prefix == 0 {
+            0u128
+        } else {
+            u128::MAX << (128 - prefix)
+        };
+        let raw = ((segs[0] as u128) << 112)
+            | ((segs[1] as u128) << 96)
+            | ((segs[2] as u128) << 80)
+            | ((segs[3] as u128) << 64)
+            | ((segs[4] as u128) << 48)
+            | ((segs[5] as u128) << 32)
+            | ((segs[6] as u128) << 16)
+            | (segs[7] as u128);
+        Self {
+            net: raw & mask,
+            mask,
+            prefix,
+        }
+    }
+}
+
+impl fmt::Display for CidrV6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", Ipv6Addr::from(self.net), self.prefix)
     }
 }
 
@@ -234,6 +312,129 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     }
 }
 
+const ALWAYS_FORBIDDEN_CIDRS_V4: [CidrV4; 6] = [
+    CidrV4::from_octets_unchecked(0, 0, 0, 0, 8),
+    CidrV4::from_octets_unchecked(127, 0, 0, 0, 8),
+    CidrV4::from_octets_unchecked(169, 254, 0, 0, 16),
+    CidrV4::from_octets_unchecked(10, 0, 2, 0, 24),
+    CidrV4::from_octets_unchecked(224, 0, 0, 0, 4),
+    CidrV4::from_octets_unchecked(240, 0, 0, 0, 4),
+];
+
+const PRIVATE_OR_RESERVED_EXTRA_CIDRS_V4: [CidrV4; 10] = [
+    CidrV4::from_octets_unchecked(10, 0, 0, 0, 8),
+    CidrV4::from_octets_unchecked(172, 16, 0, 0, 12),
+    CidrV4::from_octets_unchecked(192, 168, 0, 0, 16),
+    CidrV4::from_octets_unchecked(100, 64, 0, 0, 10),
+    CidrV4::from_octets_unchecked(192, 0, 0, 0, 24),
+    CidrV4::from_octets_unchecked(192, 0, 2, 0, 24),
+    CidrV4::from_octets_unchecked(192, 88, 99, 0, 24),
+    CidrV4::from_octets_unchecked(198, 18, 0, 0, 15),
+    CidrV4::from_octets_unchecked(198, 51, 100, 0, 24),
+    CidrV4::from_octets_unchecked(203, 0, 113, 0, 24),
+];
+
+const ALWAYS_FORBIDDEN_CIDRS_V6: [CidrV6; 4] = [
+    CidrV6::from_segments_unchecked([0, 0, 0, 0, 0, 0, 0, 0], 96),
+    CidrV6::from_segments_unchecked([0, 0, 0, 0, 0xffff, 0, 0, 0], 96),
+    CidrV6::from_segments_unchecked([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    CidrV6::from_segments_unchecked([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
+];
+
+const PRIVATE_OR_RESERVED_EXTRA_CIDRS_V6: [CidrV6; 8] = [
+    CidrV6::from_segments_unchecked([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),
+    CidrV6::from_segments_unchecked([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10),
+    CidrV6::from_segments_unchecked([0x0100, 0, 0, 0, 0, 0, 0, 0], 64),
+    CidrV6::from_segments_unchecked([0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0], 48),
+    CidrV6::from_segments_unchecked([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 32),
+    CidrV6::from_segments_unchecked([0x2001, 0x0002, 0, 0, 0, 0, 0, 0], 48),
+    CidrV6::from_segments_unchecked([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32),
+    CidrV6::from_segments_unchecked([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16),
+];
+
+const V6_IPV4_MAPPED_PREFIX: CidrV6 =
+    CidrV6::from_segments_unchecked([0, 0, 0, 0, 0, 0xffff, 0, 0], 96);
+const V6_NAT64_WELL_KNOWN_PREFIX: CidrV6 =
+    CidrV6::from_segments_unchecked([0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96);
+const V6_6TO4_PREFIX: CidrV6 =
+    CidrV6::from_segments_unchecked([0x2002, 0, 0, 0, 0, 0, 0, 0], 16);
+const V6_TEREDO_PREFIX: CidrV6 =
+    CidrV6::from_segments_unchecked([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 32);
+
+/// Returns true if `cidr` intersects any IPv4 range that is never safe to allow
+/// (unspecified, host loopback, link-local/IMDS, guest subnet, multicast, or reserved).
+pub fn cidr_overlaps_always_forbidden_v4(cidr: CidrV4) -> bool {
+    ALWAYS_FORBIDDEN_CIDRS_V4.iter().any(|&f| cidr.overlaps(f))
+}
+
+/// Returns true if `cidr` intersects any private, CGNAT, loopback, link-local/IMDS,
+/// unspecified, multicast, or RFC 6890 non-global IPv4 range.
+pub fn cidr_overlaps_private_or_reserved_v4(cidr: CidrV4) -> bool {
+    cidr_overlaps_always_forbidden_v4(cidr)
+        || PRIVATE_OR_RESERVED_EXTRA_CIDRS_V4
+            .iter()
+            .any(|&p| cidr.overlaps(p))
+}
+
+fn embedded_v4_cidr_in_v6(cidr: CidrV6) -> Option<CidrV4> {
+    if cidr.overlaps(V6_IPV4_MAPPED_PREFIX) || cidr.overlaps(V6_NAT64_WELL_KNOWN_PREFIX) {
+        if cidr.prefix <= 96 {
+            return Some(CidrV4::from_octets_unchecked(0, 0, 0, 0, 0));
+        }
+        return CidrV4::new(Ipv4Addr::from(cidr.net as u32), cidr.prefix - 96).ok();
+    }
+    if cidr.overlaps(V6_6TO4_PREFIX) {
+        if cidr.prefix <= 16 {
+            return Some(CidrV4::from_octets_unchecked(0, 0, 0, 0, 0));
+        }
+        let v4_prefix = (cidr.prefix - 16).min(32);
+        let raw_v4 = ((cidr.net >> 80) & 0xffff_ffff) as u32;
+        return CidrV4::new(Ipv4Addr::from(raw_v4), v4_prefix).ok();
+    }
+    if cidr.overlaps(V6_TEREDO_PREFIX) {
+        if cidr.prefix <= 96 {
+            return Some(CidrV4::from_octets_unchecked(0, 0, 0, 0, 0));
+        }
+        let inv_end = (!cidr.end()) as u32;
+        return CidrV4::new(Ipv4Addr::from(inv_end), cidr.prefix - 96).ok();
+    }
+    None
+}
+
+/// Returns true if `cidr` intersects any always-forbidden IPv6 range or embeds an
+/// always-forbidden IPv4 address via IPv4-mapped, NAT64, 6to4, or Teredo prefixes.
+pub fn cidr_overlaps_always_forbidden_v6(cidr: CidrV6) -> bool {
+    if ALWAYS_FORBIDDEN_CIDRS_V6.iter().any(|&f| cidr.overlaps(f)) {
+        return true;
+    }
+    if let Some(v4) = embedded_v4_cidr_in_v6(cidr) {
+        if cidr_overlaps_always_forbidden_v4(v4) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if `cidr` intersects any private/non-global IPv6 range (including ULA,
+/// site-local, Teredo, documentation/benchmarking, SRv6, or embedded private IPv4).
+pub fn cidr_overlaps_private_or_reserved_v6(cidr: CidrV6) -> bool {
+    if cidr_overlaps_always_forbidden_v6(cidr) {
+        return true;
+    }
+    if PRIVATE_OR_RESERVED_EXTRA_CIDRS_V6
+        .iter()
+        .any(|&p| cidr.overlaps(p))
+    {
+        return true;
+    }
+    if let Some(v4) = embedded_v4_cidr_in_v6(cidr) {
+        if cidr_overlaps_private_or_reserved_v4(v4) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fail-closed outbound egress policy for guest networking.
 ///
 /// Connection and rate ceilings default to `0` (unrestricted) so self-hosted OSS
@@ -244,7 +445,9 @@ pub struct EgressPolicy {
     pub allow_v4: Vec<CidrV4>,
     pub allow_v6: Vec<CidrV6>,
     /// Optional CIDRs classified as zero-ratable internal traffic for network metering
-    /// (in addition to all private/RFC1918/reserved ranges). Does not alter allow/deny rules.
+    /// (in addition to all private/RFC1918/reserved ranges) and used to explicitly authorize
+    /// non-forbidden private `allow=` CIDRs under hardened (`tenant`/`strict`) isolation.
+    /// Never grants outbound access by itself without a matching `allow=` rule.
     pub internal_v4: Vec<CidrV4>,
     pub internal_v6: Vec<CidrV6>,
     pub dns_overrides: Vec<Ipv4Addr>,
@@ -455,8 +658,52 @@ impl EgressPolicy {
         })
     }
 
+    /// Validates fail-closed egress invariants required under hardened (`tenant` or `strict`)
+    /// isolation:
+    /// - Rejects `EgressMode::Standard`.
+    /// - Rejects any `allow=` CIDR overlapping always-forbidden ranges (loopback, IMDS,
+    ///   guest subnet, unspecified, multicast, reserved), even if `internal=` is set.
+    /// - Rejects any `allow=` CIDR overlapping private/non-global ranges (RFC 1918, CGNAT,
+    ///   RFC 6890/2544/5737, ULA, Teredo, private NAT64/6to4) unless explicitly covered by an
+    ///   operator-configured `internal=` CIDR.
+    pub fn validate_for_hardened_isolation(&self) -> Result<(), String> {
+        if self.mode == EgressMode::Standard {
+            return Err("hardened isolation cannot use standard egress policy".to_string());
+        }
+        for &cidr in &self.allow_v4 {
+            if cidr_overlaps_always_forbidden_v4(cidr) {
+                return Err(format!(
+                    "allow CIDR '{cidr}' overlaps always-forbidden range under hardened isolation"
+                ));
+            }
+            if cidr_overlaps_private_or_reserved_v4(cidr)
+                && !self.internal_v4.iter().any(|i| i.contains_cidr(cidr))
+            {
+                return Err(format!(
+                    "private or reserved allow CIDR '{cidr}' requires matching internal= CIDR under hardened isolation"
+                ));
+            }
+        }
+        for &cidr in &self.allow_v6 {
+            if cidr_overlaps_always_forbidden_v6(cidr) {
+                return Err(format!(
+                    "allow CIDR '{cidr}' overlaps always-forbidden range under hardened isolation"
+                ));
+            }
+            if cidr_overlaps_private_or_reserved_v6(cidr)
+                && !self.internal_v6.iter().any(|i| i.contains_cidr(cidr))
+            {
+                return Err(format!(
+                    "private or reserved allow CIDR '{cidr}' requires matching internal= CIDR under hardened isolation"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves effective policy from explicit CLI/env inputs, `--restrict` flag, and strict
-    /// isolation mode. Always fails closed on malformed specs and never weakens `--restrict`.
+    /// isolation mode. Always fails closed on malformed specs, never weakens `--restrict`,
+    /// and enforces hardened isolation invariants whenever `strict_isolation || env_strict`.
     pub fn from_cli_and_env(
         cli_spec: Option<&str>,
         env_spec: Option<&str>,
@@ -464,6 +711,7 @@ impl EgressPolicy {
         restrict: bool,
         strict_isolation: bool,
     ) -> Result<Self, String> {
+        let hardened = strict_isolation || env_strict;
         if restrict {
             if let Some(spec) = cli_spec.filter(|s| !s.trim().is_empty()) {
                 let parsed = Self::from_spec(spec)?;
@@ -476,12 +724,20 @@ impl EgressPolicy {
             return Ok(Self::deny_all());
         }
         if let Some(spec) = cli_spec.filter(|s| !s.trim().is_empty()) {
-            return Self::from_spec(spec);
+            let parsed = Self::from_spec(spec)?;
+            if hardened {
+                parsed.validate_for_hardened_isolation()?;
+            }
+            return Ok(parsed);
         }
         if let Some(spec) = env_spec.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::from_spec(spec);
+            let parsed = Self::from_spec(spec)?;
+            if hardened {
+                parsed.validate_for_hardened_isolation()?;
+            }
+            return Ok(parsed);
         }
-        if strict_isolation || env_strict {
+        if hardened {
             return Ok(Self::public_only());
         }
         Ok(Self::standard())
@@ -1438,5 +1694,185 @@ mod tests {
         assert!(EgressPolicy::from_spec("public-only,internal=").is_err());
         assert!(EgressPolicy::from_spec("public-only,internal=10.0.0.1/33").is_err());
         assert!(EgressPolicy::from_spec("public-only,internal=not-an-ip").is_err());
+    }
+
+    #[test]
+    fn hardened_isolation_rejects_standard_and_ssrf_private_allow_cidrs() {
+        // Hardened isolation defaults to PublicOnly when no spec is provided.
+        let def_hard = EgressPolicy::from_cli_and_env(None, None, false, false, true).unwrap();
+        assert_eq!(def_hard.mode, EgressMode::PublicOnly);
+        let def_env = EgressPolicy::from_cli_and_env(None, None, true, false, false).unwrap();
+        assert_eq!(def_env.mode, EgressMode::PublicOnly);
+
+        // Standard mode aliases fail closed under hardened isolation via CLI or env.
+        for std_spec in ["standard", "default", "unrestricted"] {
+            assert!(
+                EgressPolicy::from_cli_and_env(Some(std_spec), None, false, false, true).is_err(),
+                "expected hardened CLI spec '{std_spec}' to fail closed"
+            );
+            assert!(
+                EgressPolicy::from_cli_and_env(None, Some(std_spec), false, false, true).is_err(),
+                "expected hardened env spec '{std_spec}' to fail closed"
+            );
+            assert!(
+                EgressPolicy::from_cli_and_env(Some(std_spec), None, true, false, false).is_err(),
+                "expected env_strict with CLI '{std_spec}' to fail closed"
+            );
+            // Non-hardened isolation still allows standard mode.
+            let ok = EgressPolicy::from_cli_and_env(Some(std_spec), None, false, false, false)
+                .unwrap();
+            assert_eq!(ok.mode, EgressMode::Standard);
+        }
+
+        // SSRF private/RFC1918/CGNAT/loopback/IMDS/ULA/Teredo/supernet allow= CIDRs fail closed
+        // under hardened isolation unless explicitly authorized via internal= (and always-forbidden
+        // ranges fail closed even when internal= is also supplied).
+        for private_spec in [
+            "public-only,allow=10.0.0.0/8",
+            "public-only,allow=10.50.0.0/16",
+            "public-only,allow=172.16.0.0/12",
+            "public-only,allow=192.168.1.0/24",
+            "public-only,allow=100.64.0.0/10",
+            "public-only,allow=198.18.0.0/15",
+            "public-only,allow=198.51.100.0/24",
+            "public-only,allow=203.0.113.0/24",
+            "allowlist,allow=8.0.0.0/5",
+            "allowlist,allow=172.0.0.0/11",
+            "allowlist,allow=100.0.0.0/8",
+            "allowlist,allow=169.0.0.0/8",
+            "allowlist,allow=192.0.0.0/8",
+            "allowlist,allow=0.0.0.0/0",
+            "public-only,allow=127.0.0.1/32",
+            "public-only,allow=169.254.169.254/32",
+            "public-only,allow=10.0.2.0/24",
+            "public-only,allow=::ffff:10.50.0.0/112",
+            "public-only,allow=::ffff:169.254.169.254/128",
+            "public-only,allow=fc00::/7",
+            "public-only,allow=fd00:abcd::/32",
+            "public-only,allow=fe80::/10",
+            "public-only,allow=::1/128",
+            "allowlist,allow=::/0",
+            "public-only,allow=64:ff9b::10.50.0.0/112",
+            "public-only,allow=64:ff9b::169.254.169.254/128",
+            "public-only,allow=64:ff9b::/96",
+            "public-only,allow=2002:0a32::/32",
+            "public-only,allow=2002:a9fe:a9fe::/48",
+            "public-only,allow=2002::/16",
+            "public-only,allow=2001:0000::/32",
+            "public-only,allow=2001:db8::/32",
+            "public-only,allow=5f00::/16",
+            // Partial internal= coverage does not authorize a broader allow= CIDR.
+            "public-only,allow=10.50.0.0/16,internal=10.50.1.0/24",
+            "public-only,allow=172.0.0.0/11,internal=172.16.0.0/12",
+            // Always-forbidden ranges remain rejected even if also listed in internal=.
+            "public-only,allow=127.0.0.1/32,internal=127.0.0.0/8",
+            "public-only,allow=169.254.169.254/32,internal=169.254.0.0/16",
+            "public-only,allow=10.0.2.0/24,internal=10.0.2.0/24",
+            "public-only,allow=10.0.0.0/8,internal=10.0.0.0/8",
+            "allowlist,allow=0.0.0.0/0,internal=0.0.0.0/0",
+            "public-only,allow=::1/128,internal=::/96",
+            "public-only,allow=fe80::/10,internal=fe80::/10",
+            "public-only,allow=64:ff9b::169.254.169.254/128,internal=64:ff9b::/96",
+            "public-only,allow=2002:a9fe:a9fe::/48,internal=2002:a9fe:a9fe::/48",
+            "public-only,allow=2001:0000::5601:5601/128,internal=2001:0000::5601:5601/128",
+        ] {
+            assert!(
+                EgressPolicy::from_cli_and_env(Some(private_spec), None, false, false, true)
+                    .is_err(),
+                "expected hardened isolation to reject '{private_spec}'"
+            );
+            assert!(
+                EgressPolicy::from_cli_and_env(None, Some(private_spec), false, false, true)
+                    .is_err(),
+                "expected hardened isolation env to reject '{private_spec}'"
+            );
+        }
+
+        // Pure public allow= CIDRs and explicitly internal-authorized non-forbidden private CIDRs pass.
+        for ok_spec in [
+            "public-only",
+            "none",
+            "allowlist",
+            "allowlist,allow=1.1.1.1/32,allow=93.184.216.0/24",
+            "allowlist,allow=2606:4700:4700::/48,allow=2001:4860:4860::8888/128",
+            "allowlist,allow=64:ff9b::93.184.216.0/120",
+            "allowlist,allow=2002:5db8:d822::/48",
+            "public-only,allow=10.50.0.0/16,internal=10.50.0.0/16",
+            "allowlist,allow=10.50.1.0/24,internal=10.50.0.0/16",
+            "public-only,allow=::ffff:10.50.0.0/112,internal=10.50.0.0/16",
+            "public-only,allow=fd00:abcd::/32,internal=fd00:abcd::/32",
+            "public-only,allow=100.64.1.0/24,internal=100.64.0.0/16",
+            "public-only,allow=64:ff9b::10.50.0.0/112,internal=64:ff9b::10.50.0.0/112",
+        ] {
+            let pol = EgressPolicy::from_cli_and_env(Some(ok_spec), None, false, false, true)
+                .unwrap_or_else(|e| panic!("expected hardened isolation to allow '{ok_spec}': {e}"));
+            assert!(pol.validate_for_hardened_isolation().is_ok());
+        }
+
+        // Verify /32 and /128 CIDR overlap predicates agree with per-IP helpers on boundaries.
+        for ip in [
+            Ipv4Addr::new(0, 0, 0, 1),
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(10, 0, 2, 2),
+            Ipv4Addr::new(10, 50, 0, 1),
+            Ipv4Addr::new(100, 63, 255, 255),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 32, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(240, 0, 0, 1),
+        ] {
+            let c = CidrV4::new(ip, 32).unwrap();
+            assert_eq!(
+                cidr_overlaps_always_forbidden_v4(c),
+                is_always_forbidden_v4(ip),
+                "always-forbidden mismatch for {ip}"
+            );
+            assert_eq!(
+                cidr_overlaps_private_or_reserved_v4(c),
+                is_private_or_reserved_v4(ip),
+                "private-or-reserved mismatch for {ip}"
+            );
+        }
+
+        for s in [
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "fc00::1",
+            "fd12::1",
+            "::ffff:10.50.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:1.1.1.1",
+            "64:ff9b::10.50.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::93.184.216.34",
+            "2002:0a32:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:5db8:d822::1",
+            "2001:0000::5601:5601",
+            "2001:0000::feff:ffff",
+            "2001:db8::1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            let c = CidrV6::new(ip, 128).unwrap();
+            assert_eq!(
+                cidr_overlaps_always_forbidden_v6(c),
+                is_always_forbidden_v6(ip),
+                "always-forbidden v6 mismatch for {ip}"
+            );
+            assert_eq!(
+                cidr_overlaps_private_or_reserved_v6(c),
+                is_private_or_reserved_v6(ip),
+                "private-or-reserved v6 mismatch for {ip}"
+            );
+        }
     }
 }

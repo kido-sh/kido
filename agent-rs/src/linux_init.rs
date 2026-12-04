@@ -128,6 +128,30 @@ pub(crate) fn write_file_atomic_no_follow(path: &Path, content: &[u8]) -> io::Re
     Err(last_err.unwrap_or_else(|| io::Error::from_raw_os_error(libc::EEXIST)))
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_distinct_device(target_dev: u64, parent_dev: u64) -> bool {
+    target_dev != parent_dev
+}
+
+/// Returns `Ok(true)` only when `path` is a real directory (not a symlink) whose
+/// `st_dev` differs from `parent`, indicating a pre-existing mountpoint such as an
+/// initrd-staged `tmpfs` at `/run` carrying `/run/kido/host.pub`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_distinct_mountpoint(path: &Path, parent: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let target_meta = fs::symlink_metadata(path)?;
+    if !target_meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let parent_meta = fs::metadata(parent)?;
+    Ok(is_distinct_device(target_meta.dev(), parent_meta.dev()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_preserve_existing_run_mount(run_path: &Path, root_path: &Path) -> bool {
+    is_distinct_mountpoint(run_path, root_path).unwrap_or(false)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -253,7 +277,20 @@ mod imp {
             let _ = std::os::unix::fs::symlink("/dev/pts/ptmx", "/dev/ptmx");
         }
         let _ = mount_fs("tmpfs", "/dev/shm", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777"));
-        let _ = mount_fs("tmpfs", "/run", "tmpfs", base_flags, Some("mode=0755"));
+        if should_preserve_existing_run_mount(Path::new("/run"), Path::new("/")) {
+            // Preserve pre-mounted /run (e.g. initrd tmpfs carrying /run/kido/host.pub)
+            // while enforcing safe mount flags and directory permissions.
+            if let Err(e) = mount_fs("tmpfs", "/run", "tmpfs", libc::MS_REMOUNT | base_flags, None) {
+                crate::log_line(&format!("init: remount /run: {e}"));
+            }
+            if let Ok(c_run) = CString::new("/run") {
+                unsafe {
+                    libc::chmod(c_run.as_ptr(), 0o755);
+                }
+            }
+        } else if let Err(e) = mount_fs("tmpfs", "/run", "tmpfs", base_flags, Some("mode=0755")) {
+            crate::log_line(&format!("init: mount /run: {e}"));
+        }
         let _ = mount_fs("tmpfs", "/tmp", "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=1777"));
     }
 
@@ -705,6 +742,50 @@ mod tests {
 
         let missing = dir.join("hosts");
         assert!(should_write_hosts(&missing));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_mountpoint_detection_preserves_premounted_run_and_ignores_same_dev_or_symlinks() {
+        let dir = std::env::temp_dir().join(format!("kido-init-run-mnt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        // Directory on the same filesystem as root must mount fresh tmpfs.
+        assert!(!is_distinct_mountpoint(&run_dir, &dir).unwrap());
+        assert!(!should_preserve_existing_run_mount(&run_dir, &dir));
+
+        // Missing path must mount fresh tmpfs without panicking.
+        let missing = dir.join("missing-run");
+        assert!(is_distinct_mountpoint(&missing, &dir).is_err());
+        assert!(!should_preserve_existing_run_mount(&missing, &dir));
+
+        // Regular file at target path is not a mountpoint directory.
+        let reg_file = dir.join("not-a-dir");
+        fs::write(&reg_file, b"x").unwrap();
+        assert!(!is_distinct_mountpoint(&reg_file, &dir).unwrap());
+        assert!(!should_preserve_existing_run_mount(&reg_file, &dir));
+
+        // Symlink pointing even to a distinct mountpoint (/dev) must NOT be treated as a mounted /run.
+        let sym_run = dir.join("sym-run");
+        symlink(Path::new("/dev"), &sym_run).unwrap();
+        assert!(!is_distinct_mountpoint(&sym_run, &dir).unwrap());
+        assert!(!should_preserve_existing_run_mount(&sym_run, &dir));
+
+        // Distinct st_dev triggers mount preservation.
+        assert!(is_distinct_device(42, 7));
+        assert!(!is_distinct_device(7, 7));
+
+        // On Unix hosts where /dev is a separate filesystem (devfs/devtmpfs), verify st_dev detection.
+        if let (Ok(dev_m), Ok(root_m)) = (fs::symlink_metadata("/dev"), fs::metadata("/")) {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                should_preserve_existing_run_mount(Path::new("/dev"), Path::new("/")),
+                dev_m.dev() != root_m.dev()
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

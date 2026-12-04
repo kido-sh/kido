@@ -1060,3 +1060,65 @@ func TestAlpineV321PinnedSpecsValid(t *testing.T) {
 		}
 	}
 }
+
+func TestAlpineInitrdStagesHostPubKeyBeforeSwitchRoot(t *testing.T) {
+	bb := makeMinimalStaticELF(elf.EM_AARCH64, 0, 0)
+	mods := map[string][]byte{
+		"01-virtio_blk.ko": []byte("blk"),
+		"14-ext4.ko":       []byte("ext4"),
+	}
+	cpioGz, err := buildMinimalLinuxInitrd(bb, mods)
+	if err != nil {
+		t.Fatalf("buildMinimalLinuxInitrd: %v", err)
+	}
+	files := parseNewcCpioNames(t, cpioGz)
+	for _, want := range []string{"init", "bin/busybox", "bin/cp", "bin/chmod", "bin/rm", "bin/mkdir", "bin/mount", "bin/switch_root"} {
+		if _, ok := files[want]; !ok {
+			t.Fatalf("initrd missing %q", want)
+		}
+	}
+	script := string(files["init"])
+	required := []string{
+		"if [ -f /kido/host.pub ] && [ ! -L /kido/host.pub ]; then",
+		"mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /newroot/run",
+		"mkdir -p /newroot/run/kido",
+		"cp /kido/host.pub /newroot/run/kido/host.pub",
+		"chmod 0444 /newroot/run/kido/host.pub",
+		"rm -f /kido/host.pub",
+	}
+	switchIdx := strings.Index(script, "switch_root /newroot")
+	if switchIdx < 0 {
+		t.Fatalf("initrd /init missing switch_root:\n%s", script)
+	}
+	for _, needle := range required {
+		idx := strings.Index(script, needle)
+		if idx < 0 {
+			t.Fatalf("initrd /init missing %q:\n%s", needle, script)
+		}
+		if idx > switchIdx {
+			t.Fatalf("initrd /init places %q after switch_root", needle)
+		}
+	}
+
+	// Verify scripts/build-linux-image.sh embeds the exact same initrd /init script.
+	shBytes, err := os.ReadFile(filepath.Join("..", "..", "scripts", "build-linux-image.sh"))
+	if err != nil {
+		t.Fatalf("read scripts/build-linux-image.sh: %v", err)
+	}
+	const startMarker = "cat > /tmp/initrd/init <<\"INITEOF\"\n"
+	const endMarker = "\nINITEOF\n"
+	shText := string(shBytes)
+	sIdx := strings.Index(shText, startMarker)
+	if sIdx < 0 {
+		t.Fatal("scripts/build-linux-image.sh missing INITEOF start marker")
+	}
+	rest := shText[sIdx+len(startMarker):]
+	eIdx := strings.Index(rest, endMarker)
+	if eIdx < 0 {
+		t.Fatal("scripts/build-linux-image.sh missing INITEOF end marker")
+	}
+	scriptFromShell := rest[:eIdx] + "\n"
+	if scriptFromShell != alpineInitrdInitScript {
+		t.Fatalf("scripts/build-linux-image.sh initrd /init diverged from alpineInitrdInitScript")
+	}
+}

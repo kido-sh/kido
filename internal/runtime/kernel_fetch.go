@@ -216,6 +216,17 @@ if [ -z "$ROOT_DEV" ]; then
 fi
 
 /bin/busybox mount -t ext4 -o rw "$ROOT_DEV" /newroot
+if [ -f /kido/host.pub ] && [ ! -L /kido/host.pub ]; then
+  [ -L /newroot/run ] && /bin/busybox rm -f /newroot/run
+  /bin/busybox mkdir -p /newroot/run
+  if /bin/busybox mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /newroot/run; then
+    /bin/busybox mkdir -p /newroot/run/kido
+    /bin/busybox chmod 0755 /newroot/run/kido
+    /bin/busybox cp /kido/host.pub /newroot/run/kido/host.pub
+    /bin/busybox chmod 0444 /newroot/run/kido/host.pub
+  fi
+  /bin/busybox rm -f /kido/host.pub
+fi
 /bin/busybox umount /dev 2>/dev/null || true
 /bin/busybox umount /sys 2>/dev/null || true
 /bin/busybox umount /proc 2>/dev/null || true
@@ -1179,7 +1190,7 @@ func buildMinimalLinuxInitrd(busybox []byte, modules map[string][]byte) ([]byte,
 		_ = gz.Close()
 		return nil, err
 	}
-	applets := []string{"blkid", "cat", "findfs", "insmod", "mkdir", "mknod", "mount", "sh", "sleep", "switch_root", "umount", "usleep"}
+	applets := []string{"blkid", "cat", "chmod", "cp", "findfs", "insmod", "mkdir", "mknod", "mount", "rm", "sh", "sleep", "switch_root", "umount", "usleep"}
 	for _, app := range applets {
 		if err := writeEntry("bin/"+app, cpioModeSymlink, 1, []byte("busybox")); err != nil {
 			_ = gz.Close()

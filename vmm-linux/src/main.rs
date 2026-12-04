@@ -688,22 +688,20 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         );
     }
 
-    let parsed_egress = crate::net::EgressPolicy::from_cli_and_env(
+    let _parsed_egress = crate::net::EgressPolicy::from_cli_and_env(
         net_egress.as_deref(),
         None,
         false,
         restrict,
         isolation.is_hardened(),
-    )?;
-    if slot_wait_fd.is_some()
-        && isolation.is_hardened()
-        && parsed_egress.mode == crate::net::EgressMode::Standard
-    {
-        return Err(format!(
-            "--slot-wait --isolation {} cannot use standard egress policy",
-            isolation.as_str()
-        ));
-    }
+    )
+    .map_err(|e| {
+        if isolation.is_hardened() {
+            format!("--isolation {}: {e}", isolation.as_str())
+        } else {
+            e
+        }
+    })?;
 
     Ok(CliConfig {
         kernel,
@@ -1093,13 +1091,13 @@ pub(crate) fn apply_slot_claim_with_env(
 
     let next_net_egress = if let Some(spec) = claim.net_egress {
         let parsed = crate::net::EgressPolicy::from_spec(&spec)?;
-        if cfg.isolation.is_hardened()
-            && parsed.mode == crate::net::EgressMode::Standard
-        {
-            return Err(format!(
-                "slot claim cannot downgrade {} egress policy to standard",
-                cfg.isolation.as_str()
-            ));
+        if eff_isolation.is_hardened() {
+            parsed.validate_for_hardened_isolation().map_err(|e| {
+                format!(
+                    "slot claim under {} isolation: {e}",
+                    eff_isolation.as_str()
+                )
+            })?;
         }
         Some(spec)
     } else if eff_isolation.is_hardened()
@@ -1115,21 +1113,20 @@ pub(crate) fn apply_slot_claim_with_env(
     } else {
         cfg.net_egress.clone()
     };
-    let resolved_egress = crate::net::EgressPolicy::from_cli_and_env(
+    let _resolved_egress = crate::net::EgressPolicy::from_cli_and_env(
         next_net_egress.as_deref(),
         env_spec,
         env_strict,
         claim.restrict,
         eff_isolation.is_hardened(),
-    )?;
-    if cfg.isolation.is_hardened()
-        && resolved_egress.mode == crate::net::EgressMode::Standard
-    {
-        return Err(format!(
-            "{} slot cannot run with standard egress policy",
-            cfg.isolation.as_str()
-        ));
-    }
+    )
+    .map_err(|e| {
+        if eff_isolation.is_hardened() {
+            format!("{} slot: {e}", eff_isolation.as_str())
+        } else {
+            e
+        }
+    })?;
 
     if let Some(ref patch) = disk_cow3_patch {
         cfg.disk_ram_budget = if claim.disk_ram_budget_explicit {
@@ -2672,23 +2669,9 @@ fn main() {
             usage();
         }
     };
-    match resolve_egress_policy(&cfg) {
-        Ok(pol)
-            if cfg.slot_wait_fd.is_some()
-                && cfg.isolation.is_hardened()
-                && pol.mode == crate::net::EgressMode::Standard =>
-        {
-            eprintln!(
-                "kido-vmm: --slot-wait --isolation {} cannot use standard egress policy",
-                cfg.isolation.as_str()
-            );
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("kido-vmm: {e}");
-            std::process::exit(1);
-        }
-        Ok(_) => {}
+    if let Err(e) = resolve_egress_policy(&cfg) {
+        eprintln!("kido-vmm: {e}");
+        std::process::exit(1);
     }
     if let Err(e) = run_vm(cfg) {
         eprintln!("kido-vmm: {e}");
@@ -3674,8 +3657,8 @@ mod tests {
         );
         assert!(!build_hotplug_policy(&std_cfg).strict_isolation);
 
-        // Explicit --net-egress overrides default and propagates allowlist rules.
-        let override_cfg = parse_args(
+        // Private allow= CIDR without explicit internal= fails closed under strict isolation.
+        assert!(parse_args(
             [
                 "kido-vmm",
                 "--kernel",
@@ -3684,6 +3667,22 @@ mod tests {
                 "strict",
                 "--net-egress",
                 "public-only,allow=10.50.0.0/16",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
+
+        // Explicit --net-egress with matching internal= authorizes the private subnet.
+        let override_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "strict",
+                "--net-egress",
+                "public-only,allow=10.50.0.0/16,internal=10.50.0.0/16",
             ]
             .into_iter()
             .map(String::from),
@@ -3923,5 +3922,164 @@ mod tests {
                 .mode,
             crate::net::EgressMode::PublicOnly
         );
+    }
+
+    #[test]
+    fn cold_boot_restore_and_slot_claim_enforce_egress_isolation_parity() {
+        // Cold --kernel and --restore reject standard egress and unauthorized private allow= CIDRs
+        // under both tenant and strict isolation, matching --slot-wait fail-closed rules.
+        for mode_args in [
+            vec!["--kernel", "/tmp/k"],
+            vec!["--restore", "/tmp/snap"],
+            vec!["--slot-wait", "3"],
+        ] {
+            for iso in ["tenant", "strict"] {
+                for bad_egress in [
+                    "standard",
+                    "default",
+                    "unrestricted",
+                    "public-only,allow=10.0.0.0/8",
+                    "public-only,allow=192.168.1.0/24",
+                    "allowlist,allow=169.254.169.254/32",
+                    "allowlist,allow=127.0.0.1/32",
+                    "allowlist,allow=100.64.0.0/10",
+                    "allowlist,allow=0.0.0.0/0",
+                    "public-only,allow=fc00::/7",
+                    "public-only,allow=10.0.2.0/24,internal=10.0.2.0/24",
+                ] {
+                    let mut argv = vec!["kido-vmm".to_string()];
+                    argv.extend(mode_args.iter().map(|s| s.to_string()));
+                    argv.extend([
+                        "--isolation".to_string(),
+                        iso.to_string(),
+                        "--net-egress".to_string(),
+                        bad_egress.to_string(),
+                    ]);
+                    assert!(
+                        parse_args(argv).is_err(),
+                        "expected {mode_args:?} --isolation {iso} --net-egress {bad_egress} to fail closed"
+                    );
+                }
+
+                // Omitted --net-egress defaults to PublicOnly and rejects ambient KIDO_NET_EGRESS=standard.
+                let mut default_argv = vec!["kido-vmm".to_string()];
+                default_argv.extend(mode_args.iter().map(|s| s.to_string()));
+                default_argv.extend(["--isolation".to_string(), iso.to_string()]);
+                let cfg = parse_args(default_argv).unwrap();
+                assert_eq!(
+                    resolve_egress_policy_with_env(&cfg, None, false)
+                        .unwrap()
+                        .mode,
+                    crate::net::EgressMode::PublicOnly
+                );
+                assert!(resolve_egress_policy_with_env(&cfg, Some("standard"), false).is_err());
+                assert!(
+                    resolve_egress_policy_with_env(
+                        &cfg,
+                        Some("public-only,allow=10.20.0.0/16"),
+                        false
+                    )
+                    .is_err()
+                );
+
+                // Pure public allowlist and explicit internal-authorized private allow pass.
+                for good_egress in [
+                    "public-only",
+                    "none",
+                    "allowlist,allow=93.184.216.0/24",
+                    "public-only,allow=10.50.0.0/16,internal=10.50.0.0/16",
+                ] {
+                    let mut ok_argv = vec!["kido-vmm".to_string()];
+                    ok_argv.extend(mode_args.iter().map(|s| s.to_string()));
+                    ok_argv.extend([
+                        "--isolation".to_string(),
+                        iso.to_string(),
+                        "--net-egress".to_string(),
+                        good_egress.to_string(),
+                    ]);
+                    let ok_cfg = parse_args(ok_argv).unwrap_or_else(|e| {
+                        panic!("expected {mode_args:?} --isolation {iso} --net-egress {good_egress} to pass: {e}")
+                    });
+                    assert!(resolve_egress_policy_with_env(&ok_cfg, None, false).is_ok());
+                }
+            }
+
+            // Standard isolation continues to permit standard mode and un-marked private allow=.
+            let mut std_argv = vec!["kido-vmm".to_string()];
+            std_argv.extend(mode_args.iter().map(|s| s.to_string()));
+            std_argv.extend([
+                "--isolation".to_string(),
+                "standard".to_string(),
+                "--net-egress".to_string(),
+                "standard".to_string(),
+            ]);
+            let std_cfg = parse_args(std_argv).unwrap();
+            assert_eq!(
+                resolve_egress_policy_with_env(&std_cfg, None, false)
+                    .unwrap()
+                    .mode,
+                crate::net::EgressMode::Standard
+            );
+            // Ambient KIDO_ISOLATION=strict/tenant still rejects standard egress.
+            assert!(resolve_egress_policy_with_env(&std_cfg, None, true).is_err());
+        }
+
+        // Upgrading a standard slot to tenant/strict rejects explicit net_egress=standard,
+        // ambient KIDO_NET_EGRESS=standard, and unauthorized private allow= CIDRs in claim.
+        for target_iso in ["tenant", "strict"] {
+            for bad_claim in [
+                format!("CLAIM\nisolation={target_iso}\nnet_egress=standard\nEND\n"),
+                format!("CLAIM\nisolation={target_iso}\nnet_egress=public-only,allow=10.0.0.0/8\nEND\n"),
+                format!("CLAIM\nisolation={target_iso}\nnet_egress=allowlist,allow=169.254.169.254/32\nEND\n"),
+            ] {
+                let mut std_slot = parse_args(
+                    ["kido-vmm", "--slot-wait", "3"]
+                        .into_iter()
+                        .map(String::from),
+                )
+                .unwrap();
+                let claim = crate::slot::parse_slot_claim(&bad_claim, 1024).unwrap();
+                assert!(
+                    apply_slot_claim_with_env(&mut std_slot, claim, None, false).is_err(),
+                    "expected upgrade claim '{bad_claim}' to fail closed"
+                );
+            }
+
+            let mut std_slot_env = parse_args(
+                ["kido-vmm", "--slot-wait", "3"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap();
+            let env_claim = crate::slot::parse_slot_claim(
+                &format!("CLAIM\nisolation={target_iso}\nEND\n"),
+                1024,
+            )
+            .unwrap();
+            assert!(
+                apply_slot_claim_with_env(&mut std_slot_env, env_claim, Some("standard"), false)
+                    .is_err(),
+                "expected upgrade to {target_iso} under ambient KIDO_NET_EGRESS=standard to fail"
+            );
+
+            // Explicit internal-authorized private allow= succeeds on hardened slot claim.
+            let mut std_slot_ok = parse_args(
+                ["kido-vmm", "--slot-wait", "3"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap();
+            let ok_claim = crate::slot::parse_slot_claim(
+                &format!(
+                    "CLAIM\nisolation={target_iso}\nnet_egress=public-only,allow=10.50.0.0/16,internal=10.50.0.0/16\nEND\n"
+                ),
+                1024,
+            )
+            .unwrap();
+            apply_slot_claim_with_env(&mut std_slot_ok, ok_claim, None, false).unwrap();
+            let pol = resolve_egress_policy_with_env(&std_slot_ok, None, false).unwrap();
+            assert_eq!(pol.mode, crate::net::EgressMode::PublicOnly);
+            assert!(pol.allows_ipv4(std::net::Ipv4Addr::new(10, 50, 1, 1)));
+        }
     }
 }

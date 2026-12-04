@@ -6,11 +6,12 @@ mod proto;
 mod user;
 
 use std::env;
-#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::ptr;
@@ -375,9 +376,91 @@ fn parse_flags() -> CliFlags {
     flags
 }
 
+fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String> {
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return Err(format!("invalid key file path {path:?}"));
+    }
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Err(format!("key file path {path:?} must be absolute"));
+    }
+    let mut components: Vec<CString> = Vec::new();
+    for comp in p.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => {
+                let c_seg = CString::new(seg.as_bytes())
+                    .map_err(|_| format!("invalid key file path component in {path:?}"))?;
+                components.push(c_seg);
+            }
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "key file path {path:?} must not contain traversal components"
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(format!("key file path {path:?} is a directory"));
+    }
+
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!("open /: {}", io::Error::last_os_error()));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for seg in &components[..components.len() - 1] {
+        let next_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return Err(format!(
+                "open key file directory for {path}: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+
+    let leaf = components.last().expect("non-empty components");
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!("open {path}: {}", io::Error::last_os_error()));
+    }
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("key file {path} is not a regular file"));
+    }
+    if meta.len() > MAX_KEY_FILE_BYTES {
+        return Err(format!(
+            "key file {path} exceeds {MAX_KEY_FILE_BYTES} bytes"
+        ));
+    }
+    Ok(file)
+}
+
 fn read_bounded_key_file(path: &str) -> Result<String, String> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let f = open_regular_key_file_no_symlinks(path)?;
     let mut buf = Vec::new();
     f.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -385,7 +468,12 @@ fn read_bounded_key_file(path: &str) -> Result<String, String> {
     if buf.len() as u64 > MAX_KEY_FILE_BYTES {
         return Err(format!("key file {path} exceeds {MAX_KEY_FILE_BYTES} bytes"));
     }
-    String::from_utf8(buf).map_err(|_| format!("key file {path} is not valid UTF-8"))
+    let text = String::from_utf8(buf).map_err(|_| format!("key file {path} is not valid UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("key file {path} is empty"));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn resolve_host_key(
@@ -2033,11 +2121,13 @@ mod tests {
         let (hk_raw, req_pq) = resolve_host_key("", "", &pq_b64, false).unwrap();
         assert!(hk_raw.is_pq() && req_pq);
 
-        // ML-DSA-87 via --key-pq-file enforces require_pq=true.
-        let dir = std::env::temp_dir().join(format!("kido-agent-pq-keyfile-{}", std::process::id()));
+        // ML-DSA-87 via --key-pq-file enforces require_pq=true and trims whitespace/newlines.
+        let base_tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = base_tmp.join(format!("kido-agent-pq-keyfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("host.mldsa87.pub");
-        std::fs::write(&path, format!("{pq_prefixed}\n")).unwrap();
+        std::fs::write(&path, format!("  {pq_prefixed}\r\n")).unwrap();
         let (hk_file, req_pq) =
             resolve_host_key("", path.to_str().unwrap(), "", false).unwrap();
         assert!(hk_file.is_pq() && req_pq);
@@ -2048,6 +2138,46 @@ mod tests {
         let bad_path = dir.join("ed.pub");
         std::fs::write(&bad_path, &ed_b64).unwrap();
         assert!(resolve_host_key("", bad_path.to_str().unwrap(), "", false).is_err());
+
+        // Rejects relative paths, traversal components, leaf symlinks, symlinked parent dirs,
+        // directories, FIFOs, oversized files, empty files, and invalid UTF-8.
+        assert!(resolve_host_key("", "run/kido/host.pub", "", false).is_err());
+        let trav = format!("{}/../{}/host.mldsa87.pub", dir.display(), dir.file_name().unwrap().to_str().unwrap());
+        assert!(resolve_host_key("", &trav, "", false).is_err());
+
+        let leaf_sym = dir.join("host.sym.pub");
+        std::os::unix::fs::symlink(&path, &leaf_sym).unwrap();
+        assert!(resolve_host_key("", leaf_sym.to_str().unwrap(), "", false).is_err());
+
+        let real_sub = dir.join("real_kido");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let real_pub = real_sub.join("host.pub");
+        std::fs::write(&real_pub, format!("{pq_prefixed}\n")).unwrap();
+        let sym_sub = dir.join("sym_kido");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        assert!(resolve_host_key("", sym_sub.join("host.pub").to_str().unwrap(), "", false).is_err());
+
+        // Directory path rejected.
+        assert!(resolve_host_key("", dir.to_str().unwrap(), "", false).is_err());
+
+        // FIFO (named pipe) rejected immediately without blocking.
+        let fifo_path = dir.join("host.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(resolve_host_key("", fifo_path.to_str().unwrap(), "", false).is_err());
+
+        // Oversized (> MAX_KEY_FILE_BYTES), empty/whitespace, and invalid UTF-8 rejected.
+        let big_path = dir.join("big.pub");
+        std::fs::write(&big_path, vec![b'A'; (MAX_KEY_FILE_BYTES as usize) + 1]).unwrap();
+        assert!(resolve_host_key("", big_path.to_str().unwrap(), "", false).is_err());
+
+        let empty_path = dir.join("empty.pub");
+        std::fs::write(&empty_path, "  \n\t  ").unwrap();
+        assert!(resolve_host_key("", empty_path.to_str().unwrap(), "", false).is_err());
+
+        let non_utf8 = dir.join("bin.pub");
+        std::fs::write(&non_utf8, [0xffu8, 0xfe, 0x00]).unwrap();
+        assert!(resolve_host_key("", non_utf8.to_str().unwrap(), "", false).is_err());
 
         // Bootargs extraction for kido_key_pq, kido_key_pq_file, and kido_require_pq.
         let ba = parse_bootargs_bytes(
