@@ -248,6 +248,19 @@ impl VirtioPciDevice {
         }
     }
 
+    /// Inject a VirtIO used-buffer notification IRQ (ISR bit 0) when the driver is ready.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn raise_used_irq(&self) {
+        let mut s = self.state.lock().unwrap();
+        let ready_mask = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+        if (s.device_status & ready_mask) == ready_mask
+            && (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) == 0
+        {
+            s.isr_status |= 1;
+            s.sync_irq(&self.irq);
+        }
+    }
+
     pub fn flush(&self) {
         self.device.flush();
     }

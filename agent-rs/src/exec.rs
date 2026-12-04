@@ -1,7 +1,9 @@
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, BufReader};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
+#[cfg(test)]
+use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -19,6 +21,8 @@ use crate::proto::{
     FRAME_RESIZE, FRAME_RESPONSE, FRAME_SIGNAL, FRAME_STDERR, FRAME_STDIN, FRAME_STDOUT,
     FrameError, Request, Response,
 };
+use crate::session::{self, ManagedSession, SessionRegistry};
+use crate::transport::AgentStream;
 use crate::user;
 
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -382,7 +386,7 @@ struct SessionState {
 }
 
 struct Session {
-    stream: Arc<TcpStream>,
+    stream: Arc<AgentStream>,
     pid: i32,
     tty: bool,
     out: Arc<FrameWriter>,
@@ -891,7 +895,7 @@ fn spawn_spec_command(
 }
 
 pub fn handle_exec(
-    stream: Arc<TcpStream>,
+    stream: Arc<AgentStream>,
     cw: ChannelWriter<DeadlineStream>,
     cr: ChannelReader<BufReader<DeadlineStream>>,
     req: &Request,
@@ -1046,7 +1050,7 @@ pub fn handle_exec(
     }
 
     let abort_spawn = |sess: &Session,
-                       stream: &TcpStream,
+                       stream: &AgentStream,
                        pump_handles: Vec<thread::JoinHandle<()>>,
                        child: &mut std::process::Child| {
         sess.out.mark_closed();
@@ -1145,6 +1149,385 @@ pub fn handle_exec(
     crate::log_line(&format!("exit pid {pid}: status {status}"));
 }
 
+fn pump_fd_resumable(
+    sess: Arc<ManagedSession>,
+    out_fd: Arc<OwnedFd>,
+    stop_r: Arc<OwnedFd>,
+    typ: u8,
+) {
+    struct DoneGuard(Arc<ManagedSession>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.pump_done();
+        }
+    }
+    let _guard = DoneGuard(Arc::clone(&sess));
+
+    let mut buf = vec![0u8; 32 << 10];
+    let mut fds = [
+        libc::pollfd {
+            fd: out_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[1].revents != 0 {
+            return;
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            let n = unsafe {
+                libc::read(
+                    out_fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                sess.push_output(typ, &buf[..n as usize]);
+            } else if n == 0 {
+                return;
+            } else {
+                let e = io::Error::last_os_error();
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+}
+
+pub fn handle_exec_with_sessions(
+    stream: Arc<AgentStream>,
+    cw: ChannelWriter<DeadlineStream>,
+    cr: ChannelReader<BufReader<DeadlineStream>>,
+    req: &Request,
+    sessions: Arc<SessionRegistry>,
+) {
+    if !req.resumable && req.session_id.is_empty() {
+        handle_exec(stream, cw, cr, req);
+        return;
+    }
+    handle_resumable_exec(stream, cw, cr, req, sessions);
+}
+
+fn handle_resumable_exec(
+    stream: Arc<AgentStream>,
+    mut cw: ChannelWriter<DeadlineStream>,
+    cr: ChannelReader<BufReader<DeadlineStream>>,
+    req: &Request,
+    sessions: Arc<SessionRegistry>,
+) {
+    let session_id = if req.session_id.is_empty() {
+        session::generate_session_id()
+    } else {
+        if let Err(e) = session::validate_session_id(&req.session_id) {
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(e));
+            return;
+        }
+        req.session_id.clone()
+    };
+
+    let spec = match prepare(req) {
+        Ok(s) => s,
+        Err(e) => {
+            let arg0 = req.args.first().map(String::as_str).unwrap_or("");
+            crate::log_line(&format!("exec {arg0:?}: {e}"));
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(e));
+            return;
+        }
+    };
+
+    let tty = req.tty;
+    let (outputs, stdin_target, ptmx_opt, stdin_stdio, stdout_stdio, stderr_stdio) = if tty {
+        let (ptmx, slave) = match open_pty() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pty: {e}")));
+                return;
+            }
+        };
+        if let Err(e) = set_nonblock(ptmx.as_raw_fd()) {
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pty: {e}")));
+            return;
+        }
+        if req.rows > 0 && req.cols > 0 {
+            set_winsize(ptmx.as_raw_fd(), req.rows, req.cols);
+        }
+        if let Some(ref c) = spec.cred {
+            unsafe {
+                libc::fchown(
+                    slave.as_raw_fd(),
+                    c.uid as libc::uid_t,
+                    u32::MAX as libc::gid_t,
+                );
+            }
+        }
+        let s_out = match dup_cloexec(slave.as_raw_fd()) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pty: {e}")));
+                return;
+            }
+        };
+        let s_err = match dup_cloexec(slave.as_raw_fd()) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pty: {e}")));
+                return;
+            }
+        };
+        let ptmx = Arc::new(ptmx);
+        (
+            vec![(FRAME_STDOUT, Arc::clone(&ptmx))],
+            StdinTarget::Pty(Arc::clone(&ptmx)),
+            Some(ptmx),
+            Stdio::from(slave),
+            Stdio::from(s_out),
+            Stdio::from(s_err),
+        )
+    } else {
+        let (in_r, in_w) = match pipe_cloexec() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pipe: {e}")));
+                return;
+            }
+        };
+        if let Err(e) = set_nonblock(in_w.as_raw_fd()) {
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pipe: {e}")));
+            return;
+        }
+        let (out_r, out_w) = match pipe_cloexec() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pipe: {e}")));
+                return;
+            }
+        };
+        let (err_r, err_w) = match pipe_cloexec() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("pipe: {e}")));
+                return;
+            }
+        };
+        (
+            vec![
+                (FRAME_STDOUT, Arc::new(out_r)),
+                (FRAME_STDERR, Arc::new(err_r)),
+            ],
+            StdinTarget::Pipe(in_w),
+            None,
+            Stdio::from(in_r),
+            Stdio::from(out_w),
+            Stdio::from(err_w),
+        )
+    };
+
+    let mut child = match spawn_spec_command(
+        &spec,
+        &req.args,
+        tty,
+        stdin_stdio,
+        stdout_stdio,
+        stderr_stdio,
+    ) {
+        Ok(c) => c,
+        Err(msg) => {
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(msg));
+            return;
+        }
+    };
+
+    let pid = child.id() as i32;
+    let (stop_r, stop_w) = match pipe_cloexec() {
+        Ok((r, w)) => (Arc::new(r), w),
+        Err(e) => {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(format!("stop pipe: {e}")));
+            return;
+        }
+    };
+
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+    let detach_timeout = session::detach_timeout_from_req(req);
+    let sess = Arc::new(ManagedSession::new(
+        session_id.clone(),
+        pid,
+        tty,
+        outputs.len(),
+        ptmx_opt,
+        stop_w,
+        stdin_tx,
+        detach_timeout,
+    ));
+
+    if let Err(e) = sessions.register(Arc::clone(&sess)) {
+        sess.kill_group(libc::SIGKILL);
+        sess.stop_io();
+        sess.clear_ptmx();
+        let _ = child.wait();
+        let _ = cw.write_message(FRAME_RESPONSE, &Response::err(e));
+        return;
+    }
+
+    let ticket = match sess.attach(Arc::clone(&stream), 0) {
+        Ok(t) => t,
+        Err(e) => {
+            sessions.remove(&session_id);
+            sess.kill_group(libc::SIGKILL);
+            sess.stop_io();
+            sess.clear_ptmx();
+            let _ = child.wait();
+            let _ = cw.write_message(FRAME_RESPONSE, &Response::err(e));
+            return;
+        }
+    };
+
+    crate::log_line(&format!(
+        "exec resumable session {} pid {}: {} (tty {}, user {:?})",
+        session_id, pid, req.args[0], tty, req.user
+    ));
+
+    let mut pump_handles = Vec::with_capacity(outputs.len());
+    for (typ, fd) in outputs {
+        let s = Arc::clone(&sess);
+        let sr = Arc::clone(&stop_r);
+        match spawn_helper(move || pump_fd_resumable(s, fd, sr, typ)) {
+            Ok(h) => pump_handles.push(h),
+            Err(e) => {
+                crate::log_line(&format!("session {session_id} pid {pid}: spawn pump: {e}"));
+                sess.kill_group(libc::SIGKILL);
+                sess.stop_io();
+                sess.clear_ptmx();
+                sess.mark_closed();
+                sessions.remove(&session_id);
+                for h in pump_handles {
+                    let _ = h.join();
+                }
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+
+    let stdin_stop = Arc::clone(&stop_r);
+    if let Err(e) = spawn_helper(move || stdin_writer_loop(stdin_rx, Some(stdin_target), stdin_stop))
+    {
+        crate::log_line(&format!("session {session_id} pid {pid}: spawn stdin writer: {e}"));
+        sess.kill_group(libc::SIGKILL);
+        sess.stop_io();
+        sess.clear_ptmx();
+        sess.mark_closed();
+        sessions.remove(&session_id);
+        for h in pump_handles {
+            let _ = h.join();
+        }
+        let _ = child.wait();
+        return;
+    }
+
+    let timeout_ms = req.timeout_ms;
+    let sess_reaper = Arc::clone(&sess);
+    let registry_reaper = Arc::clone(&sessions);
+    if let Err(e) = spawn_helper(move || {
+        let timeout_handle = if timeout_ms > 0 {
+            let s = Arc::clone(&sess_reaper);
+            let timeout = Duration::from_millis(timeout_ms);
+            spawn_helper(move || {
+                if !s.wait_exit_timeout(timeout) {
+                    s.kill_group(libc::SIGKILL);
+                }
+            })
+            .ok()
+        } else {
+            None
+        };
+
+        let detach_handle = {
+            let s = Arc::clone(&sess_reaper);
+            spawn_helper(move || {
+                if s.wait_detach_expired_or_process_exited() {
+                    s.signal(libc::SIGHUP);
+                    if !s.wait_exit_timeout(HANGUP_GRACE) {
+                        s.kill_group(libc::SIGKILL);
+                    }
+                }
+            })
+            .ok()
+        };
+
+        let status = exit_status(child.wait());
+        sess_reaper.mark_exited(status);
+        if let Some(h) = timeout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = detach_handle {
+            let _ = h.join();
+        }
+        if !sess_reaper.wait_pumps_timeout(DRAIN_TIMEOUT) {
+            sess_reaper.stop_io();
+        }
+        for h in pump_handles {
+            let _ = h.join();
+        }
+        sess_reaper.stop_io();
+        if sess_reaper.tty {
+            sess_reaper.clear_ptmx();
+        }
+        sess_reaper.wait_until_exit_delivered_or_expired();
+        sess_reaper.mark_closed();
+        registry_reaper.remove(&sess_reaper.id);
+        crate::log_line(&format!(
+            "exit resumable session {} pid {}: status {status}",
+            sess_reaper.id, sess_reaper.pid
+        ));
+    }) {
+        crate::log_line(&format!("session {session_id} pid {pid}: spawn reaper: {e}"));
+        sess.kill_group(libc::SIGKILL);
+        sess.stop_io();
+        sess.clear_ptmx();
+        sess.mark_closed();
+        sessions.remove(&session_id);
+        let mut st: libc::c_int = 0;
+        unsafe {
+            libc::waitpid(pid, &mut st, 0);
+        }
+        return;
+    }
+
+    session::serve_attached_session(
+        sess,
+        stream,
+        cw,
+        cr,
+        ticket,
+        Response::ok_pid_session(pid, session_id),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,7 +1614,7 @@ mod tests {
             );
         }
 
-        let server = Arc::new(server);
+        let server = Arc::new(AgentStream::Tcp(server));
         let (cw, _) = proto::new_channel_pair(
             &[0x11u8; 32],
             [0x22u8; 32],
@@ -1302,9 +1685,9 @@ mod tests {
 
         let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
-        let client = Arc::new(TcpStream::connect(addr).unwrap());
+        let client = Arc::new(AgentStream::Tcp(TcpStream::connect(addr).unwrap()));
         let (server, _) = ln.accept().unwrap();
-        let server = Arc::new(server);
+        let server = Arc::new(AgentStream::Tcp(server));
 
         let secret = [0x33u8; 32];
         let tr = [0x44u8; 32];
@@ -1416,10 +1799,10 @@ mod tests {
     }
 
     struct ExecPair {
-        server: Arc<TcpStream>,
+        server: Arc<AgentStream>,
         srv_w: ChannelWriter<DeadlineStream>,
         srv_r: ChannelReader<BufReader<DeadlineStream>>,
-        client: Arc<TcpStream>,
+        client: Arc<AgentStream>,
         cli_w: ChannelWriter<DeadlineStream>,
         cli_r: ChannelReader<BufReader<DeadlineStream>>,
     }
@@ -1427,9 +1810,9 @@ mod tests {
     fn setup_exec_pair() -> ExecPair {
         let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
-        let client = Arc::new(TcpStream::connect(addr).unwrap());
+        let client = Arc::new(AgentStream::Tcp(TcpStream::connect(addr).unwrap()));
         let (server, _) = ln.accept().unwrap();
-        let server = Arc::new(server);
+        let server = Arc::new(AgentStream::Tcp(server));
         let secret = [0x37u8; 32];
         let tr = [0x48u8; 32];
         let (srv_w, srv_r) = proto::new_channel_pair(
@@ -1660,5 +2043,109 @@ mod tests {
             "grandchild process {gc_pid} survived closed-stdin EOF"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumable_exec_survives_disconnect_and_replays_zero_drop() {
+        let registry = Arc::new(SessionRegistry::default());
+        let ExecPair {
+            server: srv1,
+            srv_w: srv_w1,
+            srv_r: srv_r1,
+            client: cli1,
+            cli_w: _cli_w1,
+            cli_r: mut cli_r1,
+        } = setup_exec_pair();
+
+        // Emit lines before, during, and after transport cutover; verify zero dropped characters.
+        let script = "i=1; while [ $i -le 120 ]; do printf 'LINE-%04d\\n' $i; if [ $i -eq 10 ]; then sleep 0.15; fi; i=$((i+1)); done";
+        let req = Request {
+            op: proto::OP_EXEC.into(),
+            args: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            resumable: true,
+            detach_timeout_ms: 10_000,
+            ..Default::default()
+        };
+
+        let reg1 = Arc::clone(&registry);
+        let h1 = thread::spawn(move || handle_exec_with_sessions(srv1, srv_w1, srv_r1, &req, reg1));
+
+        let (typ, resp_bytes) = cli_r1.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let resp: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["ok"], true);
+        let session_id = resp["session_id"].as_str().unwrap().to_owned();
+        assert!(session_id.starts_with("sess_"));
+
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("LINE-0010\n") {
+            let (t, data) = cli_r1.read_frame().unwrap();
+            if t == FRAME_STDOUT {
+                received.extend_from_slice(&data);
+            }
+        }
+        let acked_seq = received.len() as u64;
+
+        // Simulate abrupt transport cutover mid-stream while child continues writing.
+        let _ = cli1.shutdown(Shutdown::Both);
+        drop(cli_r1);
+        drop(cli1);
+        h1.join().unwrap();
+
+        // Wait briefly so child outputs while detached into the 256 KiB ring buffer.
+        thread::sleep(Duration::from_millis(250));
+
+        // Re-attach on a brand-new connection at exact `acked_seq`.
+        let ExecPair {
+            server: srv2,
+            srv_w: srv_w2,
+            srv_r: srv_r2,
+            client: _cli2,
+            cli_w: _cli_w2,
+            cli_r: mut cli_r2,
+        } = setup_exec_pair();
+        let attach_req = Request {
+            op: proto::OP_SESSION_ATTACH.into(),
+            session_id: session_id.clone(),
+            last_acked_seq: acked_seq,
+            ..Default::default()
+        };
+        let reg2 = Arc::clone(&registry);
+        let h2 = thread::spawn(move || {
+            session::handle_session_attach(&reg2, srv2, srv_w2, srv_r2, &attach_req, true);
+        });
+
+        let (typ, attach_resp_bytes) = cli_r2.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let attach_resp: serde_json::Value = serde_json::from_slice(&attach_resp_bytes).unwrap();
+        assert_eq!(attach_resp["ok"], true);
+        assert_eq!(attach_resp["session_id"], session_id);
+        assert_eq!(attach_resp["seq"], acked_seq);
+        assert!(attach_resp.get("truncated").is_none());
+
+        let mut exit_code = None;
+        while exit_code.is_none() {
+            let (t, data) = cli_r2.read_frame().unwrap();
+            match t {
+                FRAME_STDOUT => received.extend_from_slice(&data),
+                FRAME_EXIT => {
+                    exit_code = Some(i32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                }
+                _ => {}
+            }
+        }
+        h2.join().unwrap();
+        assert_eq!(exit_code, Some(0));
+
+        let mut expected = String::new();
+        for i in 1..=120 {
+            use std::fmt::Write as _;
+            let _ = writeln!(expected, "LINE-{i:04}");
+        }
+        assert_eq!(
+            String::from_utf8(received).unwrap(),
+            expected,
+            "zero-drop replay across cutover dropped or duplicated bytes"
+        );
     }
 }

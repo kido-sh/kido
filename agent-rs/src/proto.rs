@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -11,8 +11,10 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use kido_aead::Cipher;
 pub use kido_auth_pq::{
-    ChallengeV3, ERR_PQ_REQUIRED, FRAME_REKEY, HelloV3, MLDSA87_PK_SIZE, MlDsa87SigningKey,
-    MlDsa87VerifyingKey, PROTOCOL_VERSION_V3, RekeyPolicy, VERSION_V3,
+    ChallengeV3, ERR_PQ_REQUIRED, FORK_SALT_SIZE, FRAME_REKEY, HelloForkV3, HelloResumeV3, HelloV3,
+    MIGRATE_NONCE_SIZE, MLDSA87_PK_SIZE, MlDsa87SigningKey, MlDsa87VerifyingKey, OP_HELLO_FORK,
+    OP_HELLO_RESUME, PROTOCOL_VERSION_V3, RESUME_KEY_SIZE, RESUME_TICKET_ID_SIZE, RekeyPolicy,
+    ResumeError, ResumeKeyMaterial, ResumePolicy, ResumeSessionState, VERSION_V3,
 };
 use kido_auth_pq::{
     DirectionKeyMaterial, MAX_CONSECUTIVE_REKEYS, REQUEST_V3_DOMAIN, TRANSCRIPT_V3_SIZE,
@@ -24,6 +26,8 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::transport::AgentStream;
 
 pub const VERSION: &str = "2";
 pub const DEFAULT_PORT: u16 = 1023;
@@ -42,6 +46,9 @@ pub const OP_EXEC: &str = "exec";
 pub const OP_SHUTDOWN: &str = "shutdown";
 pub const OP_NOTIFY: &str = "notify";
 pub const OP_FORK_INIT: &str = "fork_init";
+pub const OP_TCP_TUNNEL: &str = "tcp_tunnel";
+pub const OP_SESSION_ATTACH: &str = "session_attach";
+pub const OP_MIGRATE_REKEY: &str = "migrate_rekey";
 
 pub const AGENT_DOMAIN: &[u8] = b"kido-auth-v2 agent\x00";
 pub const REQUEST_DOMAIN: &[u8] = b"kido-auth-v2 request\x00";
@@ -66,6 +73,8 @@ pub const FRAME_RESIZE: u8 = 6;
 pub const FRAME_REQUEST: u8 = 7;
 pub const FRAME_RESPONSE: u8 = 8;
 pub const FRAME_NOTIFY: u8 = 9;
+pub const FRAME_TUNNEL_DATA: u8 = 11;
+pub const FRAME_TUNNEL_EOF: u8 = 12;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -136,11 +145,29 @@ pub struct Hello {
     pub mlkem1024_ek: Vec<u8>,
     #[serde(default, deserialize_with = "de_opt_b64")]
     pub agent_key: Vec<u8>,
+    #[serde(default, deserialize_with = "de_opt_b64")]
+    pub ticket_id: Vec<u8>,
+    #[serde(default)]
+    pub counter: u64,
+    #[serde(default, deserialize_with = "de_opt_b64")]
+    pub fork_salt: Vec<u8>,
+    #[serde(default, deserialize_with = "de_opt_b64")]
+    pub guest_entropy: Vec<u8>,
+    #[serde(default, deserialize_with = "de_opt_b64")]
+    pub sealed_req: Vec<u8>,
 }
 
 impl Hello {
     pub fn is_v3(&self) -> bool {
         self.v == PROTOCOL_VERSION_V3
+    }
+
+    pub fn is_v3_resume(&self) -> bool {
+        self.v == PROTOCOL_VERSION_V3 && self.op == OP_HELLO_RESUME
+    }
+
+    pub fn is_v3_fork(&self) -> bool {
+        self.v == PROTOCOL_VERSION_V3 && self.op == OP_HELLO_FORK
     }
 
     pub fn to_v3(&self) -> HelloV3 {
@@ -151,6 +178,28 @@ impl Hello {
             x25519_eph: self.x25519_eph.clone(),
             mlkem1024_ek: self.mlkem1024_ek.clone(),
             agent_key: self.agent_key.clone(),
+        }
+    }
+
+    pub fn to_v3_resume(&self) -> HelloResumeV3 {
+        HelloResumeV3 {
+            v: self.v,
+            op: self.op.clone(),
+            ticket_id: self.ticket_id.clone(),
+            counter: self.counter,
+            nonce: self.nonce.clone(),
+            sealed_req: self.sealed_req.clone(),
+        }
+    }
+
+    pub fn to_v3_fork(&self) -> HelloForkV3 {
+        HelloForkV3 {
+            v: self.v,
+            op: self.op.clone(),
+            ticket_id: self.ticket_id.clone(),
+            fork_salt: self.fork_salt.clone(),
+            guest_entropy: self.guest_entropy.clone(),
+            sealed_req: self.sealed_req.clone(),
         }
     }
 }
@@ -317,6 +366,56 @@ pub struct Request {
     pub guest_mac: String,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_i64")]
     pub unix_time: i64,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "std::ops::Not::not")]
+    pub async_key_rotation: bool,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub child_resume_key: Vec<u8>,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_u16")]
+    pub tunnel_port: u16,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub tunnel_host: String,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "std::ops::Not::not")]
+    pub resumable: bool,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_u64")]
+    pub last_acked_seq: u64,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "is_zero_u64")]
+    pub detach_timeout_ms: u64,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub migrate_nonce: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub new_resume_key: Vec<u8>,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "std::ops::Not::not")]
+    pub rotate_agent_key: bool,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "std::ops::Not::not")]
+    pub fetch_agent_key: bool,
+}
+
+impl Request {
+    pub fn zeroize_secrets(&mut self) {
+        self.entropy.zeroize();
+        self.auth_token.zeroize();
+        self.fork_tx_id.zeroize();
+        self.child_resume_key.zeroize();
+        self.migrate_nonce.zeroize();
+        self.new_resume_key.zeroize();
+    }
 }
 
 impl fmt::Debug for Request {
@@ -333,6 +432,14 @@ impl fmt::Debug for Request {
             .field("timeout_ms", &self.timeout_ms)
             .field("has_entropy", &(!self.entropy.is_empty()))
             .field("has_fork_tx_id", &(!self.fork_tx_id.is_empty()))
+            .field("async_key_rotation", &self.async_key_rotation)
+            .field("has_child_resume_key", &(!self.child_resume_key.is_empty()))
+            .field("tunnel_port", &self.tunnel_port)
+            .field("resumable", &self.resumable)
+            .field("session_id", &self.session_id)
+            .field("last_acked_seq", &self.last_acked_seq)
+            .field("has_migrate_nonce", &(!self.migrate_nonce.is_empty()))
+            .field("has_new_resume_key", &(!self.new_resume_key.is_empty()))
             .field("hostname", &self.hostname)
             .finish()
     }
@@ -349,6 +456,26 @@ pub struct Response {
     pub pid: i32,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_b64")]
     pub new_agent_key: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub key_rotation_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_b64")]
+    pub resume_ticket_id: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub seq: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub base_seq: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<i32>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub rekey_epoch: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_sessions: Vec<String>,
 }
 
 impl Response {
@@ -372,6 +499,8 @@ impl Response {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn ok_fork_init_bytes(is_pq: bool, new_agent_key: Vec<u8>) -> Self {
         Self {
             ok: true,
@@ -381,6 +510,26 @@ impl Response {
                 VERSION.to_string()
             },
             new_agent_key: Some(new_agent_key),
+            ..Default::default()
+        }
+    }
+
+    pub fn ok_fork_init_fast(
+        is_pq: bool,
+        new_agent_key: Option<Vec<u8>>,
+        key_rotation_pending: bool,
+        resume_ticket_id: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            ok: true,
+            version: if is_pq {
+                VERSION_V3.to_string()
+            } else {
+                VERSION.to_string()
+            },
+            new_agent_key,
+            key_rotation_pending,
+            resume_ticket_id,
             ..Default::default()
         }
     }
@@ -395,6 +544,68 @@ impl Response {
         Self {
             ok: true,
             pid,
+            ..Default::default()
+        }
+    }
+
+    pub fn ok_pid_session(pid: i32, session_id: String) -> Self {
+        Self {
+            ok: true,
+            pid,
+            session_id,
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ok_session_attach(
+        is_pq: bool,
+        pid: i32,
+        session_id: String,
+        seq: u64,
+        base_seq: u64,
+        truncated: bool,
+        exited: bool,
+        exit_status: Option<i32>,
+    ) -> Self {
+        Self {
+            ok: true,
+            version: if is_pq {
+                VERSION_V3.to_string()
+            } else {
+                VERSION.to_string()
+            },
+            pid,
+            session_id,
+            seq,
+            base_seq,
+            truncated,
+            exited,
+            exit_status,
+            ..Default::default()
+        }
+    }
+
+    pub fn ok_migrate_rekey(
+        is_pq: bool,
+        new_agent_key: Option<Vec<u8>>,
+        key_rotation_pending: bool,
+        resume_ticket_id: Option<Vec<u8>>,
+        rekey_epoch: u64,
+        active_sessions: Vec<String>,
+    ) -> Self {
+        Self {
+            ok: true,
+            version: if is_pq {
+                VERSION_V3.to_string()
+            } else {
+                VERSION.to_string()
+            },
+            new_agent_key,
+            key_rotation_pending,
+            resume_ticket_id,
+            rekey_epoch,
+            active_sessions,
             ..Default::default()
         }
     }
@@ -646,6 +857,7 @@ enum WriterState {
         bytes_in_epoch: u64,
         rekey_policy: RekeyPolicy,
         rekey_count: u64,
+        byte_budget: Option<Arc<AtomicU64>>,
     },
 }
 
@@ -671,7 +883,6 @@ impl<W> ChannelWriter<W> {
         &mut self.w
     }
 
-    #[cfg(test)]
     pub fn epoch(&self) -> u64 {
         match &self.state {
             WriterState::V2 { .. } => 0,
@@ -793,8 +1004,16 @@ impl<W: Write> ChannelWriter<W> {
             let _ = self.rekey()?;
         }
         self.write_sealed_raw(typ, payload)?;
-        if let WriterState::V3 { bytes_in_epoch, .. } = &mut self.state {
+        if let WriterState::V3 {
+            bytes_in_epoch,
+            byte_budget,
+            ..
+        } = &mut self.state
+        {
             *bytes_in_epoch = bytes_in_epoch.saturating_add(payload.len() as u64);
+            if let Some(budget) = byte_budget {
+                budget.fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -822,6 +1041,7 @@ pub(crate) enum ReaderState {
         keys: DirectionKeyMaterial,
         bytes_in_epoch: u64,
         rekey_count: u64,
+        byte_budget: Option<Arc<AtomicU64>>,
         transcript: [u8; TRANSCRIPT_V3_SIZE],
     },
 }
@@ -942,8 +1162,16 @@ impl<R: Read> ChannelReader<R> {
                     }
                 }
                 Ok((typ, payload)) => {
-                    if let ReaderState::V3 { bytes_in_epoch, .. } = &mut self.state {
+                    if let ReaderState::V3 {
+                        bytes_in_epoch,
+                        byte_budget,
+                        ..
+                    } = &mut self.state
+                    {
                         *bytes_in_epoch = bytes_in_epoch.saturating_add(payload.len() as u64);
+                        if let Some(budget) = byte_budget {
+                            budget.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        }
                     }
                     return Ok((typ, payload));
                 }
@@ -1093,6 +1321,21 @@ pub fn new_v3_channel_pair<W, R>(
     } else {
         (to_client, to_agent)
     };
+    channel_pair_from_v3_keys(seal, open, transcript, 0, 0, rekey_policy, None, w, r)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn channel_pair_from_v3_keys<W, R>(
+    seal: DirectionKeyMaterial,
+    open: DirectionKeyMaterial,
+    transcript: [u8; TRANSCRIPT_V3_SIZE],
+    wseq: u64,
+    rseq: u64,
+    rekey_policy: RekeyPolicy,
+    byte_budget: Option<Arc<AtomicU64>>,
+    w: W,
+    r: R,
+) -> (ChannelWriter<W>, ChannelReader<R>) {
     (
         ChannelWriter {
             w,
@@ -1101,8 +1344,9 @@ pub fn new_v3_channel_pair<W, R>(
                 bytes_in_epoch: 0,
                 rekey_policy,
                 rekey_count: 0,
+                byte_budget: byte_budget.clone(),
             },
-            wseq: 0,
+            wseq,
             wbuf: Vec::new(),
             werr: None,
         },
@@ -1112,47 +1356,36 @@ pub fn new_v3_channel_pair<W, R>(
                 keys: open,
                 bytes_in_epoch: 0,
                 rekey_count: 0,
+                byte_budget,
                 transcript,
             },
-            rseq: 0,
+            rseq,
             rerr: None,
         },
     )
 }
 
-pub fn agent_challenge_v3<W, R>(
+pub fn agent_challenge_v3_with_resume<W, R>(
     identity: &MlDsa87SigningKey,
     boot: Option<&[u8]>,
     h: &HelloV3,
     rekey_policy: RekeyPolicy,
     w: W,
     r: R,
-) -> Result<(ChallengeV3, ChannelWriter<W>, ChannelReader<R>), String> {
+) -> Result<(ChallengeV3, ResumeKeyMaterial, ChannelWriter<W>, ChannelReader<R>), String> {
     let parts = kido_auth_pq::agent_challenge_v3_parts(identity, boot, h)?;
-    let cw = ChannelWriter {
+    let (cw, cr) = channel_pair_from_v3_keys(
+        parts.seal,
+        parts.open,
+        parts.transcript,
+        0,
+        0,
+        rekey_policy,
+        None,
         w,
-        state: WriterState::V3 {
-            keys: parts.seal,
-            bytes_in_epoch: 0,
-            rekey_policy,
-            rekey_count: 0,
-        },
-        wseq: 0,
-        wbuf: Vec::new(),
-        werr: None,
-    };
-    let cr = ChannelReader {
         r,
-        state: ReaderState::V3 {
-            keys: parts.open,
-            bytes_in_epoch: 0,
-            rekey_count: 0,
-            transcript: parts.transcript,
-        },
-        rseq: 0,
-        rerr: None,
-    };
-    Ok((parts.challenge, cw, cr))
+    );
+    Ok((parts.challenge, parts.resume_key, cw, cr))
 }
 
 pub fn agent_challenge<W, R>(
@@ -1206,12 +1439,12 @@ pub fn agent_challenge<W, R>(
 
 #[derive(Clone)]
 pub struct DeadlineStream {
-    stream: Arc<TcpStream>,
+    stream: Arc<AgentStream>,
     deadline: Option<Instant>,
 }
 
 impl DeadlineStream {
-    pub fn new(stream: Arc<TcpStream>, deadline: Option<Instant>) -> Self {
+    pub fn new(stream: Arc<AgentStream>, deadline: Option<Instant>) -> Self {
         Self { stream, deadline }
     }
 
@@ -1412,6 +1645,11 @@ mod tests {
             x25519_eph: Vec::new(),
             mlkem1024_ek: Vec::new(),
             agent_key: Vec::new(),
+            ticket_id: Vec::new(),
+            counter: 0,
+            fork_salt: Vec::new(),
+            guest_entropy: Vec::new(),
+            sealed_req: Vec::new(),
         };
 
         let mut to_cli: Vec<u8> = Vec::new();

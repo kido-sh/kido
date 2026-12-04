@@ -1006,6 +1006,47 @@ impl VirtioBlk {
         Ok(snap_id)
     }
 
+    /// Exports a portable logical `KC3DLT01` delta of a `KIDOCOW3` disk relative to
+    /// `parent_snap_id` (0 = base image) without modifying the local arena.
+    pub fn export_cow3_delta(
+        &self,
+        parent_snap_id: u64,
+        dst_path: &Path,
+    ) -> Result<crate::virtio::cow3::DeltaExportStats, String> {
+        let guard = self
+            .backend
+            .read()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        match &*guard {
+            DiskBackend::Cow3(cow3) => cow3
+                .lock()
+                .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
+                .export_delta_live(parent_snap_id, dst_path),
+            _ => Err("KC3DLT01 delta export requires a KIDOCOW3 disk backend".to_string()),
+        }
+    }
+
+    /// Handles control-socket `COW3_EXPORT_DELTA <out_path>[\t<parent_snap_id>]` commands.
+    #[allow(dead_code)]
+    pub fn handle_export_delta_cmd(
+        &self,
+        arg: &str,
+    ) -> Result<crate::virtio::cow3::DeltaExportStats, String> {
+        let (path_str, parent_snap_id) = if let Some((p, parent_s)) = arg.split_once('\t') {
+            if parent_s.contains('\t') {
+                return Err("invalid COW3_EXPORT_DELTA arguments".to_string());
+            }
+            let pid = parent_s
+                .parse::<u64>()
+                .map_err(|_| format!("invalid COW3_EXPORT_DELTA parent_snap_id '{parent_s}'"))?;
+            (p, pid)
+        } else {
+            (arg, 0)
+        };
+        let dst = validate_abs_control_path(path_str, "COW3_EXPORT_DELTA destination")?;
+        self.export_cow3_delta(parent_snap_id, dst)
+    }
+
     pub fn open_ephemeral(
         base_path: &Path,
         ro_layers: &[PathBuf],

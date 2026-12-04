@@ -23,6 +23,7 @@ pub const ARM64_40B_MAX_RAM: usize = (crate::boot::PCIE_ECAM_HIGH_BASE - RAM_BAS
 pub const DEFAULT_SLOT_MAX_RAM_MIB: usize = 65_536;
 pub const MIN_HOST_PAGE_SIZE: usize = 4096;
 pub const MAX_HOST_PAGE_SIZE: usize = 65536;
+pub const SYNC_HOTSET_PREFAULT_MAX_BYTES: usize = 1024 * 1024;
 
 #[cfg(target_arch = "x86_64")]
 const X86_DEF_PHYS_BITS: u32 = 39;
@@ -845,6 +846,12 @@ impl DmaDirtyTracker {
         out
     }
 
+    /// Alias for `take_bitmap` used by iterative pre-copy dirty harvest paths.
+    #[allow(dead_code)]
+    pub fn swap_dirty_pages(&self) -> Vec<u64> {
+        self.take_bitmap()
+    }
+
     /// Marks the backing-RAM byte range `[offset, offset + len)` dirty when
     /// tracking is enabled. Must be called AFTER the guest RAM write completes.
     #[inline]
@@ -1126,6 +1133,7 @@ impl GuestMemory {
     /// Prefetches hot working-set extents into host page tables via `MADV_POPULATE_READ`
     /// (Linux 5.14+). Skipped in `Strict` mode (non-zero pages are already privately
     /// populated) and silently ignores `EINVAL` on older kernels.
+    #[allow(dead_code)]
     pub fn prefetch_hot_extents(&self, extents: &[HotPageExtent]) {
         if self.strict {
             return;
@@ -1167,6 +1175,87 @@ impl GuestMemory {
         {
             let _ = extents;
         }
+    }
+
+    /// Synchronously prefaults at most `max_bytes` (typically `SYNC_HOTSET_PREFAULT_MAX_BYTES`,
+    /// 1 MiB) of `KIDOHOT1` extents into host page tables, while issuing non-blocking
+    /// `MADV_WILLNEED` hints for any remaining tail extents so early post-resume faults stay
+    /// minimized without stalling wake latency on multi-megabyte working sets.
+    ///
+    /// Skipped under `Strict` isolation (anonymous non-zero pages are already populated).
+    /// Returns the total number of bytes synchronously prefaulted (`<= max_bytes`).
+    pub fn prefault_hotset_sync_bounded(&self, extents: &[HotPageExtent], max_bytes: usize) -> usize {
+        if self.strict || extents.is_empty() || max_bytes == 0 {
+            return 0;
+        }
+        let page = host_page_size();
+        let (sync_extents, tail_extents) =
+            clamp_hot_extents(extents, max_bytes, self.len, page);
+
+        // Warm any tail beyond the synchronous budget asynchronously via MADV_WILLNEED.
+        for ext in &tail_extents {
+            let off = ext.offset as usize;
+            let len = ext.len as usize;
+            if len > 0 && off.checked_add(len).is_some_and(|e| e <= self.len) {
+                unsafe {
+                    let _ = libc::madvise(
+                        self.ptr.as_ptr().add(off).cast::<libc::c_void>(),
+                        len,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+        }
+
+        let mut prefaulted = 0usize;
+        #[cfg(target_os = "linux")]
+        let mut populate_read_supported = true;
+
+        for ext in &sync_extents {
+            let off = ext.offset as usize;
+            let len = ext.len as usize;
+            if len == 0 || off.checked_add(len).is_none_or(|e| e > self.len) {
+                continue;
+            }
+            let base = unsafe { self.ptr.as_ptr().add(off) };
+            unsafe {
+                let _ = libc::madvise(base.cast::<libc::c_void>(), len, libc::MADV_WILLNEED);
+            }
+
+            #[cfg(target_os = "linux")]
+            let mut populated = false;
+            #[cfg(target_os = "linux")]
+            if populate_read_supported {
+                let rc = unsafe {
+                    libc::madvise(base.cast::<libc::c_void>(), len, LINUX_MADV_POPULATE_READ)
+                };
+                if rc == 0 {
+                    populated = true;
+                } else {
+                    let err = io::Error::last_os_error().raw_os_error();
+                    if matches!(err, Some(libc::EINVAL | libc::ENOSYS)) {
+                        populate_read_supported = false;
+                    }
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            let need_touch = !populated;
+            #[cfg(not(target_os = "linux"))]
+            let need_touch = true;
+
+            if need_touch {
+                let mut cur = 0usize;
+                while cur < len {
+                    unsafe {
+                        let _ = ptr::read_volatile(base.add(cur));
+                    }
+                    cur += page;
+                }
+            }
+            prefaulted = prefaulted.saturating_add(len);
+        }
+        prefaulted
     }
 
     /// Issues macOS `fcntl(F_RDADVISE)` async clustered read-ahead hints for `hotset.bin`
@@ -1614,7 +1703,7 @@ impl GuestMemory {
     }
 
     /// Returns `(gpa, host_offset, byte_len)` segments for KVM memslot registration.
-    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn regions(&self) -> Vec<(u64, usize, usize)> {
         if let Some((hs, hsz)) = self.hole {
             let low_cap = (hs - self.base) as usize;
@@ -1707,6 +1796,12 @@ impl GuestMemory {
         self.dma_dirty.take_bitmap()
     }
 
+    /// Alias for `take_dma_dirty_bitmap` matching `DmaDirtyTracker::swap_dirty_pages`.
+    #[allow(dead_code)]
+    pub fn swap_dma_dirty_pages(&self) -> Vec<u64> {
+        self.dma_dirty.swap_dirty_pages()
+    }
+
     /// Marks the backing-RAM byte range `[offset, offset + len)` dirty when
     /// host-DMA dirty tracking is enabled. Must be called AFTER writing RAM.
     #[inline]
@@ -1763,6 +1858,12 @@ impl GuestMemory {
     #[inline]
     pub fn validate_range(&self, gpa: u64, len: usize) -> Result<(), MemError> {
         self.offset_of(gpa, len).map(|_| ())
+    }
+
+    #[inline]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn gpa_to_host_addr(&self, gpa: u64, len: usize) -> Result<u64, MemError> {
+        self.ptr_at(gpa, len).map(|p| p as u64)
     }
 
     #[inline]
@@ -2203,8 +2304,69 @@ fn is_valid_parent_ram_path(path: &Path) -> bool {
     true
 }
 
+/// Splits `extents` into a page-aligned synchronous prefix strictly bounded by `max_bytes`
+/// and any remaining asynchronous tail extents, clamping against `ram_len`.
+pub fn clamp_hot_extents(
+    extents: &[HotPageExtent],
+    max_bytes: usize,
+    ram_len: usize,
+    page_size: usize,
+) -> (Vec<HotPageExtent>, Vec<HotPageExtent>) {
+    if page_size < MIN_HOST_PAGE_SIZE || !page_size.is_power_of_two() || ram_len < page_size {
+        return (Vec::new(), Vec::new());
+    }
+    let mask = page_size - 1;
+    let budget_aligned = max_bytes & !mask;
+    let mut rem_budget = budget_aligned;
+    let mut sync_out = Vec::new();
+    let mut tail_out = Vec::new();
+
+    for ext in extents {
+        let Ok(raw_off) = usize::try_from(ext.offset) else {
+            continue;
+        };
+        let Ok(raw_len) = usize::try_from(ext.len) else {
+            continue;
+        };
+        if raw_len == 0 {
+            continue;
+        }
+        let Some(raw_end) = raw_off.checked_add(raw_len) else {
+            continue;
+        };
+        let aligned_off = raw_off & !mask;
+        let aligned_end = (raw_end.saturating_add(mask) & !mask).min(ram_len & !mask);
+        if aligned_end <= aligned_off {
+            continue;
+        }
+        let span = aligned_end - aligned_off;
+        if rem_budget == 0 {
+            tail_out.push(HotPageExtent {
+                offset: aligned_off as u64,
+                len: span as u64,
+            });
+            continue;
+        }
+        let take = span.min(rem_budget);
+        if take > 0 {
+            sync_out.push(HotPageExtent {
+                offset: aligned_off as u64,
+                len: take as u64,
+            });
+            rem_budget -= take;
+        }
+        if take < span {
+            tail_out.push(HotPageExtent {
+                offset: (aligned_off + take) as u64,
+                len: (span - take) as u64,
+            });
+        }
+    }
+    (sync_out, tail_out)
+}
+
 #[inline]
-fn page_is_all_zero(slice: &[u8]) -> bool {
+pub(crate) fn page_is_all_zero(slice: &[u8]) -> bool {
     let mut chunks = slice.chunks_exact(8);
     if chunks.any(|c| u64::from_ne_bytes(c.try_into().unwrap()) != 0) {
         return false;
@@ -3675,5 +3837,86 @@ mod tests {
             shadow, actual,
             "clear-before-read DMA dirty tracking missed a concurrent write"
         );
+    }
+
+    #[test]
+    fn hotset_prefault_bounds_clamp_and_strict_mode_skip() {
+        let page = host_page_size();
+        let ram_size = 4 * 1024 * 1024usize;
+        let max_sync = SYNC_HOTSET_PREFAULT_MAX_BYTES; // 1 MiB
+
+        // Extents totaling 2.5 MiB + out-of-bounds/unaligned entries.
+        let extents = vec![
+            HotPageExtent {
+                offset: 0,
+                len: 512 * 1024,
+            },
+            // Straddles the 1 MiB synchronous cap (512 KiB sync + 512 KiB async tail).
+            HotPageExtent {
+                offset: 1024 * 1024,
+                len: 1024 * 1024,
+            },
+            // Entirely in async tail.
+            HotPageExtent {
+                offset: 2 * 1024 * 1024,
+                len: 1024 * 1024,
+            },
+            // Unaligned extent safely aligns outward to page boundaries in tail (2 pages).
+            HotPageExtent {
+                offset: 123,
+                len: page as u64,
+            },
+            // Zero-length unaligned extent and out-of-bounds extent must be skipped.
+            HotPageExtent {
+                offset: 123,
+                len: 0,
+            },
+            HotPageExtent {
+                offset: ram_size as u64,
+                len: page as u64,
+            },
+        ];
+
+        let (sync_part, tail_part) = clamp_hot_extents(&extents, max_sync, ram_size, page);
+        let sync_bytes: u64 = sync_part.iter().map(|e| e.len).sum();
+        let tail_bytes: u64 = tail_part.iter().map(|e| e.len).sum();
+        assert_eq!(sync_bytes, max_sync as u64);
+        assert_eq!(sync_part.len(), 2);
+        assert_eq!(sync_part[1].offset, 1024 * 1024);
+        assert_eq!(sync_part[1].len, 512 * 1024);
+        assert_eq!(tail_bytes, 1536 * 1024 + (2 * page) as u64);
+        assert_eq!(tail_part.len(), 3);
+        assert_eq!(tail_part[0].offset, 1536 * 1024);
+        assert_eq!(tail_part[0].len, 512 * 1024);
+        assert_eq!(tail_part[2].offset, 0);
+        assert_eq!(tail_part[2].len, (2 * page) as u64);
+
+        // Standard mapping prefaults strictly <= 1 MiB synchronously.
+        let std_mem = GuestMemory::allocate(RAM_BASE, ram_size).unwrap();
+        let touched = std_mem.prefault_hotset_sync_bounded(&extents, max_sync);
+        assert_eq!(touched, max_sync);
+        assert_eq!(std_mem.prefault_hotset_sync_bounded(&extents, 0), 0);
+
+        // Strict isolation mapping skips prefaulting (anonymous RAM already populated).
+        let strict_mem = GuestMemory::allocate_with_options(
+            RAM_BASE,
+            ram_size,
+            MemoryMappingOptions::cold_boot(IsolationProfile::Strict),
+        )
+        .unwrap();
+        assert_eq!(strict_mem.prefault_hotset_sync_bounded(&extents, max_sync), 0);
+    }
+
+    #[test]
+    fn dma_dirty_tracker_swap_dirty_pages_alias_clears_atomically() {
+        let page = host_page_size();
+        let mem = GuestMemory::allocate(RAM_BASE, 8 * page).unwrap();
+        mem.enable_dma_dirty_tracking();
+        mem.write_slice(RAM_BASE + (3 * page) as u64, &[0x5Au8; 16])
+            .unwrap();
+        let first = mem.swap_dma_dirty_pages();
+        assert_eq!(dirty_page_indices(&first), vec![3]);
+        let second = mem.swap_dma_dirty_pages();
+        assert!(dirty_page_indices(&second).is_empty());
     }
 }

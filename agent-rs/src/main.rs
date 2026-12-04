@@ -3,6 +3,9 @@ mod exec;
 mod linux_init;
 mod notify;
 mod proto;
+mod session;
+mod transport;
+mod tunnel;
 mod user;
 
 use std::env;
@@ -16,23 +19,30 @@ use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
+use rand_core::{OsRng, RngCore};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{
-    AuthInfo, MAX_PRE_AUTH, PRE_AUTH_TIMEOUT, Pending, PrevRetryExpect, RateLog, SelectedAuthCreds,
+    AuthBackend, AuthInfo, ForkAuthOutcome, MAX_PRE_AUTH, PRE_AUTH_TIMEOUT, Pending,
+    PrevRetryExpect, RateLog, ResumeAuthOutcome, SelectedAuthCreds,
 };
 use crate::notify::{MountTable, SysMounts};
 use crate::proto::{
-    AgentIdentity, DEFAULT_PORT, ERR_PQ_REQUIRED, ERR_UNAUTHORIZED, FORK_ENTROPY_SIZE,
-    FORK_TOKEN_SIZE, FORK_TX_ID_SIZE, FRAME_RESPONSE, Hello, HostKey, MLDSA87_PK_SIZE,
-    MlDsa87VerifyingKey, OP_EXEC, OP_FORK_INIT, OP_NOTIFY, OP_PING, OP_SHUTDOWN, RekeyPolicy,
-    Request, Response, VERSION, VERSION_V3,
+    AgentIdentity, ChannelWriter, DEFAULT_PORT, DeadlineStream, ERR_PQ_REQUIRED, ERR_UNAUTHORIZED,
+    FORK_ENTROPY_SIZE, FORK_SALT_SIZE, FORK_TOKEN_SIZE, FORK_TX_ID_SIZE, FRAME_RESPONSE, Hello,
+    HelloForkV3, HelloResumeV3, HostKey, MIGRATE_NONCE_SIZE, MLDSA87_PK_SIZE, MlDsa87SigningKey,
+    MlDsa87VerifyingKey, OP_EXEC, OP_FORK_INIT, OP_MIGRATE_REKEY, OP_NOTIFY, OP_PING,
+    OP_SESSION_ATTACH, OP_SHUTDOWN, OP_TCP_TUNNEL, RESUME_KEY_SIZE, RESUME_TICKET_ID_SIZE,
+    RekeyPolicy, Request, Response, ResumeError, ResumeKeyMaterial, ResumePolicy,
+    ResumeSessionState, VERSION, VERSION_V3,
 };
+use crate::session::SessionRegistry;
+use crate::transport::{AgentStream, DEFAULT_VSOCK_PORT, VsockListener};
 
 const MIN_MAX_CONNS: usize = 256;
 const FD_RESERVE: u64 = (MAX_PRE_AUTH as u64) + 64;
@@ -40,6 +50,7 @@ const FDS_PER_SESSION: u64 = 8;
 const NOFILE_INF_FALLBACK: u64 = 65_536;
 const MAX_PRE_AUTH_WORKERS: usize = MAX_PRE_AUTH * 2;
 const SESSION_THREAD_STACK_BYTES: usize = 1024 * 1024;
+const ASYNC_KEYGEN_STACK_BYTES: usize = SESSION_THREAD_STACK_BYTES;
 const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
 #[cfg(target_os = "macos")]
 const RB_HALT: libc::c_int = 0x08;
@@ -83,6 +94,7 @@ pub(crate) struct BootConfig {
     pub key_pq: String,
     pub key_pq_file: String,
     pub require_pq: bool,
+    pub strict_isolation: bool,
     pub secret: Zeroizing<String>,
     pub ip: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -92,6 +104,7 @@ pub(crate) struct BootConfig {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub mask: String,
     pub port: u16,
+    pub vsock_port: u32,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub time: i64,
 }
@@ -193,12 +206,14 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
         key_pq: String::new(),
         key_pq_file: String::new(),
         require_pq: false,
+        strict_isolation: false,
         secret: Zeroizing::new(String::new()),
         ip: String::new(),
         gw: String::new(),
         dns: String::new(),
         mask: String::new(),
         port: DEFAULT_PORT,
+        vsock_port: DEFAULT_VSOCK_PORT,
         time: 0,
     };
     for tok in split_cmdline_bytes(raw) {
@@ -214,6 +229,12 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
             "kido_key_pq" => c.key_pq = v.to_string(),
             "kido_key_pq_file" => c.key_pq_file = v.to_string(),
             "kido_require_pq" => c.require_pq = parse_bool_flag(v),
+            "kido_strict" => c.strict_isolation = parse_bool_flag(v),
+            "kido_isolation" => {
+                if v.trim().eq_ignore_ascii_case("strict") {
+                    c.strict_isolation = true;
+                }
+            }
             "kido_secret" => {
                 c.secret.zeroize();
                 *c.secret = v.to_string();
@@ -227,6 +248,11 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
                     && p > 0
                 {
                     c.port = p;
+                }
+            }
+            "kido_vsock_port" => {
+                if let Ok(p) = v.parse::<u32>() {
+                    c.vsock_port = p;
                 }
             }
             "kido_time" => {
@@ -306,10 +332,12 @@ fn accept_cloexec(ln_fd: RawFd) -> io::Result<Option<TcpStream>> {
 
 struct CliFlags {
     listen: String,
+    vsock_port: Option<u32>,
     key: String,
     key_pq: String,
     key_pq_file: String,
     require_pq: bool,
+    strict_isolation: bool,
     secret: Zeroizing<String>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     init: bool,
@@ -318,10 +346,12 @@ struct CliFlags {
 fn parse_flags() -> CliFlags {
     let mut flags = CliFlags {
         listen: String::new(),
+        vsock_port: None,
         key: String::new(),
         key_pq: String::new(),
         key_pq_file: String::new(),
         require_pq: false,
+        strict_isolation: false,
         secret: Zeroizing::new(String::new()),
         init: false,
     };
@@ -344,11 +374,15 @@ fn parse_flags() -> CliFlags {
             flags.require_pq = true;
             continue;
         }
+        if stripped == "strict" {
+            flags.strict_isolation = true;
+            continue;
+        }
         let (name, val) = if let Some((n, v)) = stripped.split_once('=') {
             (n, v.to_string())
         } else {
             match stripped {
-                "listen" | "key" | "key-pq" | "key-pq-file" | "secret" => {
+                "listen" | "vsock-port" | "key" | "key-pq" | "key-pq-file" | "secret" => {
                     let v = args
                         .next()
                         .unwrap_or_else(|| fatal(&format!("flag -{stripped} needs an argument")));
@@ -360,10 +394,17 @@ fn parse_flags() -> CliFlags {
         };
         match name {
             "listen" => flags.listen = val,
+            "vsock-port" => {
+                flags.vsock_port = Some(
+                    val.parse::<u32>()
+                        .unwrap_or_else(|_| fatal(&format!("invalid --vsock-port value: {val:?}"))),
+                );
+            }
             "key" => flags.key = val,
             "key-pq" => flags.key_pq = val,
             "key-pq-file" => flags.key_pq_file = val,
             "require-pq" => flags.require_pq = parse_bool_flag(&val),
+            "strict" => flags.strict_isolation = parse_bool_flag(&val),
             "secret" => {
                 flags.secret.zeroize();
                 *flags.secret = val;
@@ -513,8 +554,12 @@ struct PendingForkTx {
     tx_id: Zeroizing<[u8; FORK_TX_ID_SIZE]>,
     prev_host_key: HostKey,
     prev_identity: AgentIdentity,
+    prev_resume: Option<ResumeKeyMaterial>,
+    fork_salt: Option<[u8; FORK_SALT_SIZE]>,
+    child_ticket_id: Option<[u8; RESUME_TICKET_ID_SIZE]>,
     new_host_key: HostKey,
     new_agent_pub: Zeroizing<Vec<u8>>,
+    key_rotation_pending: bool,
     generation: u64,
 }
 
@@ -534,6 +579,50 @@ impl PendingForkTx {
         let prev_host_ok = proto::ct_eq(auth_host_bytes, prev_host_bytes);
         tx_ok & new_host_ok & prev_host_ok
     }
+
+    fn cached_response(&self) -> Response {
+        let pub_opt = if self.new_agent_pub.is_empty() {
+            None
+        } else {
+            Some((*self.new_agent_pub).clone())
+        };
+        Response::ok_fork_init_fast(
+            self.new_host_key.is_pq(),
+            pub_opt,
+            self.key_rotation_pending,
+            self.child_ticket_id.map(|t| t.to_vec()),
+        )
+    }
+}
+
+struct AsyncKeygenWaiter {
+    generation: u64,
+    result: Mutex<Option<Result<(), String>>>,
+    cvar: Condvar,
+}
+
+impl AsyncKeygenWaiter {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            result: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        let mut g = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        while g.is_none() {
+            g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.as_ref().expect("result populated").clone()
+    }
+
+    fn complete(&self, res: Result<(), String>) {
+        let mut g = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(res);
+        self.cvar.notify_all();
+    }
 }
 
 struct AgentCreds {
@@ -541,25 +630,39 @@ struct AgentCreds {
     identity: AgentIdentity,
     boot: Option<Zeroizing<Vec<u8>>>,
     require_pq: bool,
+    strict_isolation: bool,
     rekey_policy: RekeyPolicy,
+    resume_policy: ResumePolicy,
     generation: u64,
     pending_fork: Option<PendingForkTx>,
+    async_keygen: Option<Arc<AsyncKeygenWaiter>>,
 }
 
 struct Server {
     creds: RwLock<AgentCreds>,
+    resume_state: Mutex<Option<ResumeSessionState>>,
     fork_init_mu: Mutex<()>,
     has_pending_fork: AtomicBool,
     pending: Pending,
     live_pre_auth: AtomicUsize,
     active_conns: AtomicUsize,
+    active_tunnels: AtomicUsize,
     max_conns: usize,
+    agent_tcp_port: u16,
     refusals: RateLog,
     halt: Once,
     mounts: Arc<dyn MountTable>,
-    notify_conn: Mutex<Option<Arc<TcpStream>>>,
+    sessions: Arc<SessionRegistry>,
+    notify_conn: Mutex<Option<Arc<AgentStream>>>,
     notify_send: Mutex<()>,
     notify_log: RateLog,
+}
+
+fn current_wall_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 struct CounterPermit<'a>(&'a AtomicUsize);
@@ -598,6 +701,176 @@ impl Drop for OwnedPreAuthPermit {
     }
 }
 
+impl AuthBackend for Server {
+    fn select_creds(&self, h: &Hello) -> Result<SelectedAuthCreds, String> {
+        loop {
+            let waiter_to_join = {
+                let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+                let require_pq = g.require_pq || g.host_key.is_pq();
+                if let Some(ref pf) = g.pending_fork {
+                    let cur_pub = g.identity.public_key_bytes();
+                    let prev_pub = pf.prev_identity.public_key_bytes();
+                    let is_prev_match = h.agent_key.len() == prev_pub.len()
+                        && (g.async_keygen.is_some() || !proto::ct_eq(&h.agent_key, &cur_pub))
+                        && proto::ct_eq(&h.agent_key, &prev_pub);
+                    if is_prev_match {
+                        return Ok(SelectedAuthCreds {
+                            identity: pf.prev_identity.clone_key(),
+                            boot: None,
+                            host_key: pf.prev_host_key.clone(),
+                            require_pq: require_pq || pf.prev_host_key.is_pq(),
+                            strict_isolation: g.strict_isolation,
+                            rekey_policy: g.rekey_policy,
+                            snap_gen: g.generation,
+                            prev_retry: Some(PrevRetryExpect {
+                                tx_id: Zeroizing::new(*pf.tx_id),
+                                new_host_key: pf.new_host_key.clone(),
+                            }),
+                        });
+                    }
+                }
+                if let Some(ref waiter) = g.async_keygen {
+                    Arc::clone(waiter)
+                } else {
+                    return Ok(SelectedAuthCreds {
+                        identity: g.identity.clone_key(),
+                        boot: g.boot.as_ref().map(|b| Zeroizing::new((**b).clone())),
+                        host_key: g.host_key.clone(),
+                        require_pq,
+                        strict_isolation: g.strict_isolation,
+                        rekey_policy: g.rekey_policy,
+                        snap_gen: g.generation,
+                        prev_retry: None,
+                    });
+                }
+            };
+            waiter_to_join
+                .wait()
+                .map_err(|e| format!("async guest ML-DSA-87 rotation failed: {e}"))?;
+        }
+    }
+
+    fn accept_v3_resume(&self, hello: &HelloResumeV3) -> Result<ResumeAuthOutcome, ResumeError> {
+        let (policy, rekey_policy, host_key, cur_gen) = {
+            let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+            if g.strict_isolation {
+                return Err(ResumeError::StrictRequired);
+            }
+            if !(g.require_pq || g.host_key.is_pq()) {
+                return Err(ResumeError::Protocol(ERR_PQ_REQUIRED.to_owned()));
+            }
+            (
+                g.resume_policy,
+                g.rekey_policy,
+                g.host_key.clone(),
+                g.generation,
+            )
+        };
+
+        let mut slot = self.resume_state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = slot.as_mut() else {
+            return Err(ResumeError::InvalidTicket);
+        };
+        if state.generation() != cur_gen {
+            *slot = None;
+            return Err(ResumeError::InvalidTicket);
+        }
+        match kido_auth_pq::agent_accept_resume_v3(
+            state,
+            policy,
+            hello,
+            Instant::now(),
+            current_wall_secs(),
+        ) {
+            Ok(parts) => Ok(ResumeAuthOutcome {
+                parts,
+                rekey_policy,
+                byte_budget: state.bytes_counter(),
+                snap_gen: state.generation(),
+                host_key,
+            }),
+            Err(ResumeError::ReKemRequired) => {
+                *slot = None;
+                Err(ResumeError::ReKemRequired)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn accept_v3_fork(&self, hello: &HelloForkV3) -> Result<ForkAuthOutcome, ResumeError> {
+        let (policy, rekey_policy, cur_gen, cur_host_key, prev_retry_match) = {
+            let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+            if g.strict_isolation {
+                return Err(ResumeError::StrictRequired);
+            }
+            if !(g.require_pq || g.host_key.is_pq()) {
+                return Err(ResumeError::Protocol(ERR_PQ_REQUIRED.to_owned()));
+            }
+            let retry = g.pending_fork.as_ref().and_then(|pf| {
+                let prev_res = pf.prev_resume.as_ref()?;
+                let prev_salt = pf.fork_salt.as_ref()?;
+                if hello.ticket_id.len() == RESUME_TICKET_ID_SIZE
+                    && hello.fork_salt.len() == FORK_SALT_SIZE
+                    && proto::ct_eq(&hello.ticket_id, &prev_res.ticket_id)
+                    && proto::ct_eq(&hello.fork_salt, prev_salt)
+                {
+                    Some((
+                        prev_res.clone(),
+                        pf.prev_host_key.clone(),
+                        PrevRetryExpect {
+                            tx_id: Zeroizing::new(*pf.tx_id),
+                            new_host_key: pf.new_host_key.clone(),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
+            (
+                g.resume_policy,
+                g.rekey_policy,
+                g.generation,
+                g.host_key.clone(),
+                retry,
+            )
+        };
+
+        if let Some((prev_res, prev_host, expect)) = prev_retry_match {
+            let parts = kido_auth_pq::agent_accept_fork_v3(&prev_res, hello)?;
+            return Ok(ForkAuthOutcome {
+                parts,
+                rekey_policy,
+                snap_gen: cur_gen,
+                host_key: prev_host,
+                used_prev_key: true,
+                prev_retry: Some(expect),
+            });
+        }
+
+        let mut slot = self.resume_state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = slot.as_ref() else {
+            return Err(ResumeError::InvalidTicket);
+        };
+        if state.generation() != cur_gen {
+            *slot = None;
+            return Err(ResumeError::InvalidTicket);
+        }
+        if state.is_rekem_required(policy, Instant::now(), current_wall_secs()) {
+            *slot = None;
+            return Err(ResumeError::ReKemRequired);
+        }
+        let parts = kido_auth_pq::agent_accept_fork_v3(state.ticket(), hello)?;
+        Ok(ForkAuthOutcome {
+            parts,
+            rekey_policy,
+            snap_gen: state.generation(),
+            host_key: cur_host_key,
+            used_prev_key: false,
+            prev_retry: None,
+        })
+    }
+}
+
 impl Server {
     fn acquire_pre_auth_worker(self: &Arc<Self>) -> Option<OwnedPreAuthPermit> {
         for attempt in 0..20 {
@@ -623,38 +896,68 @@ impl Server {
         None
     }
 
-    fn select_auth_creds(&self, h: &Hello) -> SelectedAuthCreds {
+    fn install_established_resume(&self, resume_key: ResumeKeyMaterial, snap_gen: u64) {
         let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
-        let require_pq = g.require_pq || g.host_key.is_pq();
-        if let Some(ref pf) = g.pending_fork {
-            let cur_pub = g.identity.public_key_bytes();
-            let prev_pub = pf.prev_identity.public_key_bytes();
-            if h.agent_key.len() == prev_pub.len()
-                && !proto::ct_eq(&h.agent_key, &cur_pub)
-                && proto::ct_eq(&h.agent_key, &prev_pub)
-            {
-                return SelectedAuthCreds {
-                    identity: pf.prev_identity.clone_key(),
-                    boot: None,
-                    host_key: pf.prev_host_key.clone(),
-                    require_pq: require_pq || pf.prev_host_key.is_pq(),
-                    rekey_policy: g.rekey_policy,
-                    snap_gen: g.generation,
-                    prev_retry: Some(PrevRetryExpect {
-                        tx_id: Zeroizing::new(*pf.tx_id),
-                        new_host_key: pf.new_host_key.clone(),
-                    }),
-                };
-            }
+        if g.strict_isolation || g.generation != snap_gen {
+            return;
         }
-        SelectedAuthCreds {
-            identity: g.identity.clone_key(),
-            boot: g.boot.as_ref().map(|b| Zeroizing::new((**b).clone())),
-            host_key: g.host_key.clone(),
-            require_pq,
-            rekey_policy: g.rekey_policy,
-            snap_gen: g.generation,
-            prev_retry: None,
+        let mut slot = self.resume_state.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(ResumeSessionState::new(resume_key, snap_gen));
+    }
+
+    fn spawn_async_mldsa87_rotation(
+        self: &Arc<Self>,
+        target_gen: u64,
+        waiter: Arc<AsyncKeygenWaiter>,
+    ) {
+        let srv = Arc::clone(self);
+        let waiter_bg = Arc::clone(&waiter);
+        let spawn_res = thread::Builder::new()
+            .stack_size(ASYNC_KEYGEN_STACK_BYTES)
+            .spawn(move || {
+                let res = match MlDsa87SigningKey::generate() {
+                    Ok(sk) => {
+                        let new_pub = sk.verifying_key().as_bytes().to_vec();
+                        let mut g = srv.creds.write().unwrap_or_else(|e| e.into_inner());
+                        if g.generation == target_gen {
+                            g.identity = AgentIdentity::MlDsa87(Box::new(sk));
+                            if let Some(ref mut pf) = g.pending_fork
+                                && pf.generation == target_gen
+                            {
+                                pf.new_agent_pub = Zeroizing::new(new_pub);
+                                pf.key_rotation_pending = false;
+                            }
+                            if let Some(ref cur_w) = g.async_keygen
+                                && cur_w.generation == target_gen
+                            {
+                                g.async_keygen = None;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let mut g = srv.creds.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref cur_w) = g.async_keygen
+                            && cur_w.generation == target_gen
+                        {
+                            g.async_keygen = None;
+                        }
+                        Err(e)
+                    }
+                };
+                waiter_bg.complete(res);
+            });
+        if let Err(e) = spawn_res {
+            let msg = format!("spawn async ML-DSA-87 rotation thread failed: {e}");
+            log_line(&msg);
+            let mut g = self.creds.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cur_w) = g.async_keygen
+                && cur_w.generation == target_gen
+            {
+                g.async_keygen = None;
+            }
+            drop(g);
+            waiter.complete(Err(msg));
         }
     }
 
@@ -672,16 +975,31 @@ impl Server {
         }
     }
 
-    fn serve(self: Arc<Self>, conn_id: u64, stream: Arc<TcpStream>, pre_auth_permit: OwnedPreAuthPermit) {
+    fn handle_ping(&self, req: &Request, is_pq: bool) -> Response {
+        let mut resp = Response::ok_version_for(is_pq);
+        if req.fetch_agent_key {
+            let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+            if g.async_keygen.is_some() {
+                resp.key_rotation_pending = true;
+            } else {
+                resp.new_agent_key = Some(g.identity.public_key_bytes());
+            }
+        }
+        resp
+    }
+
+    fn serve(
+        self: Arc<Self>,
+        conn_id: u64,
+        stream: Arc<AgentStream>,
+        pre_auth_permit: OwnedPreAuthPermit,
+    ) {
         let _ = stream.set_nodelay(true);
         let deadline = Instant::now() + PRE_AUTH_TIMEOUT;
 
-        let peer = stream
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| "unknown".into());
+        let peer = stream.peer_label();
         let auth_res = auth::authenticate(
-            |h| self.select_auth_creds(h),
+            self.as_ref(),
             &self.pending,
             conn_id,
             Arc::clone(&stream),
@@ -702,12 +1020,16 @@ impl Server {
         if !auth_info.used_prev_key && req.op != OP_FORK_INIT {
             self.confirm_pending_fork(auth_info.snap_gen);
         }
+        if let Some(ref rk) = auth_info.established_resume
+            && req.op != OP_FORK_INIT
+            && req.op != OP_MIGRATE_REKEY
+        {
+            self.install_established_resume(rk.clone(), auth_info.snap_gen);
+        }
 
         let limit = self.max_conns.max(1);
         let Some(_permit) = CounterPermit::try_acquire(&self.active_conns, limit) else {
-            req.entropy.zeroize();
-            req.auth_token.zeroize();
-            req.fork_tx_id.zeroize();
+            req.zeroize_secrets();
             self.refusals
                 .log(&format!("refusing {peer}: {limit} sessions open"));
             let _ = cw.write_message(FRAME_RESPONSE, &Response::err("too many sessions"));
@@ -718,14 +1040,46 @@ impl Server {
 
         match req.op.as_str() {
             OP_PING => {
-                let _ = cw.write_message(FRAME_RESPONSE, &Response::ok_version_for(auth_info.is_pq));
+                let resp = self.handle_ping(&req, auth_info.is_pq);
+                let _ = cw.write_message(FRAME_RESPONSE, &resp);
             }
             OP_FORK_INIT => {
                 let resp = self.handle_fork_init(&mut req, &auth_info);
                 let _ = cw.write_message(FRAME_RESPONSE, &resp);
             }
             OP_EXEC => {
-                exec::handle_exec(Arc::clone(&stream), cw, cr, &req);
+                exec::handle_exec_with_sessions(
+                    Arc::clone(&stream),
+                    cw,
+                    cr,
+                    &req,
+                    Arc::clone(&self.sessions),
+                );
+            }
+            OP_SESSION_ATTACH => {
+                session::handle_session_attach(
+                    &self.sessions,
+                    Arc::clone(&stream),
+                    cw,
+                    cr,
+                    &req,
+                    auth_info.is_pq,
+                );
+            }
+            OP_TCP_TUNNEL => {
+                tunnel::handle_tcp_tunnel(
+                    Arc::clone(&stream),
+                    cw,
+                    cr,
+                    &req,
+                    auth_info.is_pq,
+                    self.agent_tcp_port,
+                    &self.active_tunnels,
+                );
+            }
+            OP_MIGRATE_REKEY => {
+                let resp = self.handle_migrate_rekey(&mut req, &mut cw, &auth_info);
+                let _ = cw.write_message(FRAME_RESPONSE, &resp);
             }
             OP_NOTIFY => {
                 notify::handle_notify(
@@ -759,22 +1113,21 @@ impl Server {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
-    fn handle_fork_init(&self, req: &mut Request, auth_info: &AuthInfo) -> Response {
+    fn handle_fork_init(self: &Arc<Self>, req: &mut Request, auth_info: &AuthInfo) -> Response {
         let _fork_guard = self.fork_init_mu.lock().unwrap_or_else(|e| e.into_inner());
         let res = (|| -> Result<Response, String> {
             let require_pq_fork: bool;
+            let strict_isolation: bool;
             {
                 let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
                 require_pq_fork = g.require_pq || g.host_key.is_pq() || auth_info.is_pq;
+                strict_isolation = g.strict_isolation;
                 if auth_info.used_prev_key {
                     if let Some(ref pf) = g.pending_fork
                         && pf.generation == auth_info.snap_gen
                         && pf.matches(req, &auth_info.auth_host_key)
                     {
-                        return Ok(Response::ok_fork_init_bytes(
-                            pf.new_host_key.is_pq(),
-                            (*pf.new_agent_pub).clone(),
-                        ));
+                        return Ok(pf.cached_response());
                     }
                     return Err(ERR_UNAUTHORIZED.to_string());
                 }
@@ -784,10 +1137,7 @@ impl Server {
                         && g.generation == auth_info.snap_gen.wrapping_add(1)
                         && pf.matches(req, &auth_info.auth_host_key)
                     {
-                        return Ok(Response::ok_fork_init_bytes(
-                            pf.new_host_key.is_pq(),
-                            (*pf.new_agent_pub).clone(),
-                        ));
+                        return Ok(pf.cached_response());
                     }
                     return Err("stale fork_init: credentials already rotated".to_string());
                 }
@@ -829,6 +1179,19 @@ impl Server {
                     kido_auth_pq::BOOT_SECRET_V3_SIZE
                 ));
             }
+            let extra_child_resume: Option<Zeroizing<[u8; RESUME_KEY_SIZE]>> =
+                if req.child_resume_key.is_empty() {
+                    None
+                } else {
+                    let arr: [u8; RESUME_KEY_SIZE] = req
+                        .child_resume_key
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| {
+                            format!("fork_init child_resume_key must be {RESUME_KEY_SIZE} bytes")
+                        })?;
+                    Some(Zeroizing::new(arr))
+                };
             let token_vec = Zeroizing::new(req.auth_token.clone());
             let tx_id_opt: Option<Zeroizing<[u8; FORK_TX_ID_SIZE]>> = if req.fork_tx_id.is_empty() {
                 None
@@ -845,10 +1208,6 @@ impl Server {
             if linux_init::is_sane_unix_time(req.unix_time) {
                 set_guest_time(req.unix_time);
             }
-            let new_identity = AgentIdentity::generate_for_host_key(&new_host_key)?;
-            let new_pub = new_identity.public_key_bytes();
-            let new_is_pq = new_host_key.is_pq();
-
             if !req.hostname.is_empty() {
                 let bytes = req.hostname.as_bytes();
                 let rc = unsafe {
@@ -860,37 +1219,307 @@ impl Server {
                 }
             }
 
-            let mut g = self.creds.write().unwrap_or_else(|e| e.into_inner());
-            if g.generation != auth_info.snap_gen {
-                return Err("stale fork_init: credentials already rotated".to_string());
-            }
-            let next_gen = g.generation.wrapping_add(1);
-            let old_host_key = std::mem::replace(&mut g.host_key, new_host_key.clone());
-            let old_identity = std::mem::replace(&mut g.identity, new_identity);
-            g.require_pq = g.require_pq || new_is_pq;
-            g.boot = Some(token_vec);
-            g.generation = next_gen;
-            if let Some(tx_id) = tx_id_opt {
-                g.pending_fork = Some(PendingForkTx {
-                    tx_id,
-                    prev_host_key: old_host_key,
-                    prev_identity: old_identity,
-                    new_host_key,
-                    new_agent_pub: Zeroizing::new(new_pub.clone()),
-                    generation: next_gen,
-                });
-                self.has_pending_fork.store(true, Ordering::Release);
+            let new_is_pq = new_host_key.is_pq();
+            let do_async_rotation = !strict_isolation && req.async_key_rotation && new_is_pq;
+
+            let child_resume: Option<ResumeKeyMaterial> = if strict_isolation || !new_is_pq {
+                None
             } else {
-                drop(old_identity);
-                g.pending_fork = None;
-                self.has_pending_fork.store(false, Ordering::Release);
+                match (&auth_info.fork_derived_resume, &extra_child_resume) {
+                    (Some(derived), Some(extra)) => {
+                        Some(kido_auth_pq::mix_child_resume_key(derived, extra))
+                    }
+                    (Some(derived), None) => Some(derived.clone()),
+                    (None, Some(extra)) => {
+                        let mut nonce = [0u8; MIGRATE_NONCE_SIZE];
+                        nonce.copy_from_slice(&req.entropy[..MIGRATE_NONCE_SIZE]);
+                        Some(kido_auth_pq::derive_v3_migrate_resume_key(
+                            &**extra,
+                            &nonce,
+                            new_host_key.as_bytes(),
+                        ))
+                    }
+                    (None, None) => None,
+                }
+            };
+            let child_ticket_id = child_resume.as_ref().map(|r| r.ticket_id);
+
+            let sync_identity = if do_async_rotation {
+                None
+            } else {
+                Some(AgentIdentity::generate_for_host_key(&new_host_key)?)
+            };
+
+            let (spawn_waiter, resp) = {
+                let mut g = self.creds.write().unwrap_or_else(|e| e.into_inner());
+                if g.generation != auth_info.snap_gen {
+                    return Err("stale fork_init: credentials already rotated".to_string());
+                }
+                let next_gen = g.generation.wrapping_add(1);
+                let old_host_key = std::mem::replace(&mut g.host_key, new_host_key.clone());
+                let prev_resume = {
+                    let mut rslot = self.resume_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = rslot.take().map(|s| s.ticket().clone());
+                    if let Some(child_rk) = child_resume {
+                        *rslot = Some(ResumeSessionState::new(child_rk, next_gen));
+                    }
+                    prev
+                };
+
+                let (old_identity, new_pub_opt, key_pending, waiter_opt) =
+                    if let Some(new_id) = sync_identity {
+                        let new_pub = new_id.public_key_bytes();
+                        let old_id = std::mem::replace(&mut g.identity, new_id);
+                        g.async_keygen = None;
+                        (old_id, Some(new_pub), false, None)
+                    } else {
+                        let old_id = g.identity.clone_key();
+                        let waiter = Arc::new(AsyncKeygenWaiter::new(next_gen));
+                        g.async_keygen = Some(Arc::clone(&waiter));
+                        (old_id, None, true, Some((next_gen, waiter)))
+                    };
+
+                g.require_pq = g.require_pq || new_is_pq;
+                g.boot = Some(token_vec);
+                g.generation = next_gen;
+
+                if let Some(tx_id) = tx_id_opt {
+                    g.pending_fork = Some(PendingForkTx {
+                        tx_id,
+                        prev_host_key: old_host_key,
+                        prev_identity: old_identity,
+                        prev_resume,
+                        fork_salt: auth_info.fork_salt,
+                        child_ticket_id,
+                        new_host_key,
+                        new_agent_pub: Zeroizing::new(new_pub_opt.clone().unwrap_or_default()),
+                        key_rotation_pending: key_pending,
+                        generation: next_gen,
+                    });
+                    self.has_pending_fork.store(true, Ordering::Release);
+                } else {
+                    drop(old_identity);
+                    drop(prev_resume);
+                    g.pending_fork = None;
+                    self.has_pending_fork.store(false, Ordering::Release);
+                }
+
+                let resp = Response::ok_fork_init_fast(
+                    new_is_pq,
+                    new_pub_opt,
+                    key_pending,
+                    child_ticket_id.map(|t| t.to_vec()),
+                );
+                (waiter_opt, resp)
+            };
+
+            if let Some((target_gen, waiter)) = spawn_waiter {
+                self.spawn_async_mldsa87_rotation(target_gen, waiter);
             }
-            Ok(Response::ok_fork_init_bytes(new_is_pq, new_pub))
+            Ok(resp)
         })();
 
-        req.entropy.zeroize();
-        req.auth_token.zeroize();
-        req.fork_tx_id.zeroize();
+        req.zeroize_secrets();
+        match res {
+            Ok(r) => r,
+            Err(e) => Response::err(e),
+        }
+    }
+
+    fn handle_migrate_rekey(
+        self: &Arc<Self>,
+        req: &mut Request,
+        cw: &mut ChannelWriter<DeadlineStream>,
+        auth_info: &AuthInfo,
+    ) -> Response {
+        let _fork_guard = self.fork_init_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let res = (|| -> Result<Response, String> {
+            let migrate_nonce: [u8; MIGRATE_NONCE_SIZE] = req
+                .migrate_nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| {
+                    format!("migrate_rekey requires {MIGRATE_NONCE_SIZE}-byte migrate_nonce")
+                })?;
+            if migrate_nonce.iter().all(|&b| b == 0) {
+                return Err("migrate_rekey migrate_nonce must be non-zero".to_owned());
+            }
+
+            if !req.entropy.is_empty() {
+                if req.entropy.len() != FORK_ENTROPY_SIZE {
+                    return Err(format!(
+                        "migrate_rekey entropy must be {FORK_ENTROPY_SIZE} bytes when provided"
+                    ));
+                }
+                inject_guest_entropy(&req.entropy)?;
+            }
+            if linux_init::is_sane_unix_time(req.unix_time) {
+                set_guest_time(req.unix_time);
+            }
+
+            let explicit_resume_seed: Option<Zeroizing<[u8; RESUME_KEY_SIZE]>> =
+                if req.new_resume_key.is_empty() {
+                    None
+                } else {
+                    let arr: [u8; RESUME_KEY_SIZE] = req
+                        .new_resume_key
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| {
+                            format!(
+                                "migrate_rekey new_resume_key must be {RESUME_KEY_SIZE} bytes"
+                            )
+                        })?;
+                    Some(Zeroizing::new(arr))
+                };
+
+            let (require_pq, strict_isolation, cur_host_key) = {
+                let g = self.creds.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    g.require_pq || g.host_key.is_pq() || auth_info.is_pq,
+                    g.strict_isolation,
+                    g.host_key.clone(),
+                )
+            };
+
+            let dest_host_key = if req.new_host_key.is_empty() {
+                cur_host_key
+            } else if require_pq {
+                if req.new_host_key.len() != MLDSA87_PK_SIZE {
+                    return Err(format!(
+                        "migrate_rekey requires {MLDSA87_PK_SIZE}-byte ML-DSA-87 new_host_key ({ERR_PQ_REQUIRED})"
+                    ));
+                }
+                let vk = MlDsa87VerifyingKey::from_bytes(&req.new_host_key)
+                    .map_err(|_| "migrate_rekey invalid ML-DSA-87 new_host_key".to_string())?;
+                HostKey::MlDsa87(Box::new(vk))
+            } else if req.new_host_key.len() == MLDSA87_PK_SIZE {
+                let vk = MlDsa87VerifyingKey::from_bytes(&req.new_host_key)
+                    .map_err(|_| "migrate_rekey invalid ML-DSA-87 new_host_key".to_string())?;
+                HostKey::MlDsa87(Box::new(vk))
+            } else {
+                let arr: [u8; 32] = req
+                    .new_host_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "migrate_rekey requires 32-byte ed25519 new_host_key".to_string())?;
+                let vk = VerifyingKey::from_bytes(&arr)
+                    .map_err(|_| "migrate_rekey invalid ed25519 new_host_key".to_string())?;
+                HostKey::Ed25519(vk)
+            };
+
+            let new_boot: Option<Zeroizing<Vec<u8>>> = if req.auth_token.is_empty() {
+                None
+            } else {
+                let tok_ok = req.auth_token.len() == FORK_TOKEN_SIZE
+                    || (dest_host_key.is_pq()
+                        && req.auth_token.len() == kido_auth_pq::BOOT_SECRET_V3_SIZE);
+                if !tok_ok {
+                    return Err(format!(
+                        "migrate_rekey auth_token must be {FORK_TOKEN_SIZE} or {} bytes",
+                        kido_auth_pq::BOOT_SECRET_V3_SIZE
+                    ));
+                }
+                Some(Zeroizing::new(req.auth_token.clone()))
+            };
+
+            let rotate_agent = req.rotate_agent_key;
+            let do_async_rotation =
+                rotate_agent && !strict_isolation && req.async_key_rotation && dest_host_key.is_pq();
+            let sync_identity = if rotate_agent && !do_async_rotation {
+                Some(AgentIdentity::generate_for_host_key(&dest_host_key)?)
+            } else {
+                None
+            };
+
+            let (spawn_waiter, new_pub_opt, key_pending, next_ticket_id) = {
+                let mut g = self.creds.write().unwrap_or_else(|e| e.into_inner());
+                if g.generation != auth_info.snap_gen {
+                    return Err("stale migrate_rekey: credentials already rotated".to_string());
+                }
+                let next_gen = g.generation.wrapping_add(1);
+                g.host_key = dest_host_key.clone();
+                g.require_pq = g.require_pq || dest_host_key.is_pq();
+                if let Some(tok) = new_boot {
+                    g.boot = Some(tok);
+                } else if !req.new_host_key.is_empty() {
+                    g.boot = None;
+                }
+                g.pending_fork = None;
+                self.has_pending_fork.store(false, Ordering::Release);
+                g.generation = next_gen;
+
+                let (new_pub_opt, key_pending, waiter_opt) = if let Some(new_id) = sync_identity {
+                    let pub_bytes = new_id.public_key_bytes();
+                    g.identity = new_id;
+                    g.async_keygen = None;
+                    (Some(pub_bytes), false, None)
+                } else if do_async_rotation {
+                    let waiter = Arc::new(AsyncKeygenWaiter::new(next_gen));
+                    g.async_keygen = Some(Arc::clone(&waiter));
+                    (None, true, Some((next_gen, waiter)))
+                } else {
+                    (None, false, None)
+                };
+
+                let next_ticket_id = {
+                    let mut rslot = self.resume_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = rslot.take();
+                    if strict_isolation || !dest_host_key.is_pq() {
+                        None
+                    } else {
+                        let base_secret: Zeroizing<Vec<u8>> =
+                            if let Some(ref explicit) = explicit_resume_seed {
+                                Zeroizing::new(explicit.to_vec())
+                            } else if let Some(ref est) = auth_info.established_resume {
+                                Zeroizing::new(est.master_key.to_vec())
+                            } else if let Some(ref prev_st) = prev {
+                                Zeroizing::new(prev_st.master_key().to_vec())
+                            } else {
+                                let mut rnd = Zeroizing::new([0u8; RESUME_KEY_SIZE]);
+                                OsRng.fill_bytes(&mut *rnd);
+                                Zeroizing::new(rnd.to_vec())
+                            };
+                        let next_rk = kido_auth_pq::derive_v3_migrate_resume_key(
+                            &base_secret,
+                            &migrate_nonce,
+                            dest_host_key.as_bytes(),
+                        );
+                        let tid = next_rk.ticket_id;
+                        *rslot = Some(ResumeSessionState::new(next_rk, next_gen));
+                        Some(tid.to_vec())
+                    }
+                };
+                (waiter_opt, new_pub_opt, key_pending, next_ticket_id)
+            };
+
+            if let Some((target_gen, waiter)) = spawn_waiter {
+                self.spawn_async_mldsa87_rotation(target_gen, waiter);
+            }
+
+            // Fence all pre-cutover source-node session attachments while preserving every
+            // resumable PTY/exec process and its 256 KiB output ring buffer for destination attach.
+            let active_sessions = self.sessions.fence_all_attachments();
+
+            // Ratchet the active v3 channel AEAD key forward cleanly before sending response.
+            let rekey_epoch = if auth_info.is_pq {
+                cw.rekey()
+                    .map_err(|e| format!("migrate_rekey channel AEAD ratchet failed: {e}"))?
+            } else {
+                cw.epoch()
+            };
+
+            Ok(Response::ok_migrate_rekey(
+                dest_host_key.is_pq(),
+                new_pub_opt,
+                key_pending,
+                next_ticket_id,
+                rekey_epoch,
+                active_sessions,
+            ))
+        })();
+
+        req.zeroize_secrets();
         match res {
             Ok(r) => r,
             Err(e) => Response::err(e),
@@ -1181,6 +1810,35 @@ fn probe_max_conns() -> usize {
     compute_max_conns(nofile, env_val.as_deref())
 }
 
+fn dispatch_accepted(server: &Arc<Server>, next_id: &AtomicU64, stream: Arc<AgentStream>) {
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    if let Some(old) = server.pending.add(id, Arc::clone(&stream)) {
+        let old_peer = old.peer_label();
+        server.refusals.log(&format!(
+            "closing {old_peer}: {MAX_PRE_AUTH} newer connections are authenticating"
+        ));
+        auth::evict_stream(&old);
+    }
+    let Some(pre_auth_permit) = server.acquire_pre_auth_worker() else {
+        server.pending.remove(id);
+        auth::evict_stream(&stream);
+        server
+            .refusals
+            .log("refusing connection: pre-auth worker ceiling reached");
+        return;
+    };
+    let srv = Arc::clone(server);
+    let st = Arc::clone(&stream);
+    if let Err(e) = thread::Builder::new()
+        .stack_size(SESSION_THREAD_STACK_BYTES)
+        .spawn(move || srv.serve(id, st, pre_auth_permit))
+    {
+        server.pending.remove(id);
+        auth::evict_stream(&stream);
+        server.refusals.log(&format!("spawn pre-auth thread: {e}"));
+    }
+}
+
 fn main() {
     let mut flags = parse_flags();
     #[cfg(target_os = "linux")]
@@ -1220,6 +1878,18 @@ fn main() {
                 .map(|v| parse_bool_flag(&v))
                 .unwrap_or(false);
     }
+    if !flags.strict_isolation {
+        flags.strict_isolation = ba.strict_isolation
+            || env::var("KIDO_AGENT_STRICT")
+                .map(|v| parse_bool_flag(&v))
+                .unwrap_or(false);
+    }
+    let vsock_port = flags.vsock_port.unwrap_or_else(|| {
+        env::var("KIDO_AGENT_VSOCK_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(ba.vsock_port)
+    });
     if flags.secret.is_empty() {
         *flags.secret = std::mem::take(&mut *ba.secret);
     }
@@ -1265,9 +1935,31 @@ fn main() {
     ln.set_nonblocking(true)
         .unwrap_or_else(|e| fatal(&e.to_string()));
     let addr = ln.local_addr().unwrap_or_else(|e| fatal(&e.to_string()));
+    let vsock_ln = match VsockListener::bind(vsock_port) {
+        Ok(Some(vln)) => {
+            log_line(&format!(
+                "listening on vsock:cid=any:port={} (AF_VSOCK virtio-vsock)",
+                vln.port()
+            ));
+            Some(vln)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            log_line(&format!(
+                "vsock bind port {vsock_port} skipped: {e}; continuing with TCP"
+            ));
+            None
+        }
+    };
+
     if require_pq {
+        let mode_label = if flags.strict_isolation {
+            "strict isolation, full v3 mandatory"
+        } else {
+            "strict PQ, v3-resume/v3-fork enabled"
+        };
         log_line(&format!(
-            "listening on {addr} (protocol {VERSION_V3}, ML-KEM-1024+X25519, ML-DSA-87, HKDF-SHA512, AES-256-GCM+rekey, strict PQ)"
+            "listening on {addr} (protocol {VERSION_V3}, ML-KEM-1024+X25519, ML-DSA-87, HKDF-SHA512, AES-256-GCM+rekey, {mode_label})"
         ));
     } else {
         log_line(&format!(
@@ -1282,19 +1974,26 @@ fn main() {
             identity,
             boot,
             require_pq,
+            strict_isolation: flags.strict_isolation,
             rekey_policy: RekeyPolicy::default(),
+            resume_policy: ResumePolicy::default(),
             generation: 0,
             pending_fork: None,
+            async_keygen: None,
         }),
+        resume_state: Mutex::new(None),
         fork_init_mu: Mutex::new(()),
         has_pending_fork: AtomicBool::new(false),
         pending: Pending::default(),
         live_pre_auth: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
+        active_tunnels: AtomicUsize::new(0),
         max_conns,
+        agent_tcp_port: addr.port(),
         refusals: RateLog::default(),
         halt: Once::new(),
         mounts: Arc::new(SysMounts),
+        sessions: Arc::new(SessionRegistry::default()),
         notify_conn: Mutex::new(None),
         notify_send: Mutex::new(()),
         notify_log: RateLog::default(),
@@ -1302,14 +2001,24 @@ fn main() {
 
     let ln_fd = ln.as_raw_fd();
     let next_id = AtomicU64::new(1);
-    let mut pfd = libc::pollfd {
+    let mut pfds = Vec::with_capacity(2);
+    pfds.push(libc::pollfd {
         fd: ln_fd,
         events: libc::POLLIN,
         revents: 0,
-    };
+    });
+    if let Some(ref vln) = vsock_ln {
+        pfds.push(libc::pollfd {
+            fd: vln.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
     loop {
-        pfd.revents = 0;
-        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        for p in &mut pfds {
+            p.revents = 0;
+        }
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -1319,44 +2028,37 @@ fn main() {
             thread::sleep(Duration::from_millis(100));
             continue;
         }
-        loop {
-            let stream = match accept_cloexec(ln_fd) {
-                Ok(Some(s)) => Arc::new(s),
-                Ok(None) => break,
-                Err(e) => {
-                    log_line(&format!("accept: {e}"));
-                    thread::sleep(Duration::from_millis(100));
-                    break;
+        if pfds[0].revents & libc::POLLIN != 0 {
+            loop {
+                match accept_cloexec(ln_fd) {
+                    Ok(Some(s)) => {
+                        dispatch_accepted(&server, &next_id, Arc::new(AgentStream::Tcp(s)));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log_line(&format!("accept tcp: {e}"));
+                        thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
                 }
-            };
-            let id = next_id.fetch_add(1, Ordering::Relaxed);
-            if let Some(old) = server.pending.add(id, Arc::clone(&stream)) {
-                let old_peer = old
-                    .peer_addr()
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|_| "unknown".into());
-                server.refusals.log(&format!(
-                    "closing {old_peer}: {MAX_PRE_AUTH} newer connections are authenticating"
-                ));
-                auth::evict_stream(&old);
             }
-            let Some(pre_auth_permit) = server.acquire_pre_auth_worker() else {
-                server.pending.remove(id);
-                auth::evict_stream(&stream);
-                server
-                    .refusals
-                    .log("refusing connection: pre-auth worker ceiling reached");
-                continue;
-            };
-            let srv = Arc::clone(&server);
-            let st = Arc::clone(&stream);
-            if let Err(e) = thread::Builder::new()
-                .stack_size(SESSION_THREAD_STACK_BYTES)
-                .spawn(move || srv.serve(id, st, pre_auth_permit))
-            {
-                server.pending.remove(id);
-                auth::evict_stream(&stream);
-                server.refusals.log(&format!("spawn pre-auth thread: {e}"));
+        }
+        if let Some(ref vln) = vsock_ln
+            && pfds.len() > 1
+            && pfds[1].revents & libc::POLLIN != 0
+        {
+            loop {
+                match vln.accept_cloexec() {
+                    Ok(Some(s)) => {
+                        dispatch_accepted(&server, &next_id, Arc::new(AgentStream::Vsock(s)));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        log_line(&format!("accept vsock: {e}"));
+                        thread::sleep(Duration::from_millis(100));
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1429,7 +2131,7 @@ mod tests {
                 std::env::set_var("KIDO_AGENT_ENTROPY_PATH", &ent_path);
             }
 
-            let srv = Server {
+            let srv = Arc::new(Server {
                 creds: RwLock::new(AgentCreds {
                     host_key: HostKey::Ed25519(base_host.verifying_key()),
                     identity: AgentIdentity::Ed25519(Box::new(SigningKey::from_bytes(
@@ -1437,28 +2139,38 @@ mod tests {
                     ))),
                     boot: Some(Zeroizing::new(vec![0x42u8; 32])),
                     require_pq: false,
+                    strict_isolation: false,
                     rekey_policy: RekeyPolicy::default(),
+                    resume_policy: ResumePolicy::default(),
                     generation: 0,
                     pending_fork: None,
+                    async_keygen: None,
                 }),
+                resume_state: Mutex::new(None),
                 fork_init_mu: Mutex::new(()),
                 has_pending_fork: AtomicBool::new(false),
                 pending: Pending::default(),
                 live_pre_auth: AtomicUsize::new(0),
                 active_conns: AtomicUsize::new(0),
+                active_tunnels: AtomicUsize::new(0),
                 max_conns: MIN_MAX_CONNS,
+                agent_tcp_port: DEFAULT_PORT,
                 refusals: RateLog::default(),
                 halt: Once::new(),
                 mounts: Arc::new(SysMounts),
+                sessions: Arc::new(SessionRegistry::default()),
                 notify_conn: Mutex::new(None),
                 notify_send: Mutex::new(()),
                 notify_log: RateLog::default(),
-            };
+            });
             let base_auth = AuthInfo {
                 snap_gen: 0,
                 used_prev_key: false,
                 auth_host_key: HostKey::Ed25519(base_host.verifying_key()),
                 is_pq: false,
+                established_resume: None,
+                fork_derived_resume: None,
+                fork_salt: None,
             };
 
             // Malformed entropy length must fail without mutating credentials or generation.
@@ -1722,19 +2434,26 @@ mod tests {
                 ))),
                 boot: Some(Zeroizing::new(vec![0x33u8; 32])),
                 require_pq: false,
+                strict_isolation: false,
                 rekey_policy: RekeyPolicy::default(),
+                resume_policy: ResumePolicy::default(),
                 generation: 0,
                 pending_fork: None,
+                async_keygen: None,
             }),
+            resume_state: Mutex::new(None),
             fork_init_mu: Mutex::new(()),
             has_pending_fork: AtomicBool::new(false),
             pending: Pending::default(),
             live_pre_auth: AtomicUsize::new(0),
             active_conns: AtomicUsize::new(0),
+            active_tunnels: AtomicUsize::new(0),
             max_conns: MIN_MAX_CONNS,
+            agent_tcp_port: DEFAULT_PORT,
             refusals: RateLog::default(),
             halt: Once::new(),
             mounts: Arc::new(SysMounts),
+            sessions: Arc::new(SessionRegistry::default()),
             notify_conn: Mutex::new(None),
             notify_send: Mutex::new(()),
             notify_log: RateLog::default(),
@@ -1752,7 +2471,7 @@ mod tests {
                 match ln.accept() {
                     Ok((st, _)) => {
                         let _ = st.set_nonblocking(false);
-                        let st = Arc::new(st);
+                        let st = Arc::new(AgentStream::Tcp(st));
                         srv_bg.pending.add(cid, Arc::clone(&st));
                         let permit = srv_bg.acquire_pre_auth_worker().unwrap();
                         let s = Arc::clone(&srv_bg);
@@ -1974,6 +2693,9 @@ mod tests {
             used_prev_key: false,
             auth_host_key: HostKey::Ed25519(old_host.verifying_key()),
             is_pq: false,
+            established_resume: None,
+            fork_derived_resume: None,
+            fork_salt: None,
         };
         let mut same_req = retry_req.clone();
         let same_resp = srv.handle_fork_init(&mut same_req, &stale_same_auth);
@@ -2221,19 +2943,26 @@ mod tests {
                 identity: AgentIdentity::MlDsa87(Box::new(agent_sk)),
                 boot: Some(Zeroizing::new(boot.to_vec())),
                 require_pq: true,
+                strict_isolation: false,
                 rekey_policy: RekeyPolicy::new(4, 1024),
+                resume_policy: ResumePolicy::default(),
                 generation: 0,
                 pending_fork: None,
+                async_keygen: None,
             }),
+            resume_state: Mutex::new(None),
             fork_init_mu: Mutex::new(()),
             has_pending_fork: AtomicBool::new(false),
             pending: Pending::default(),
             live_pre_auth: AtomicUsize::new(0),
             active_conns: AtomicUsize::new(0),
+            active_tunnels: AtomicUsize::new(0),
             max_conns: MIN_MAX_CONNS,
+            agent_tcp_port: DEFAULT_PORT,
             refusals: RateLog::default(),
             halt: Once::new(),
             mounts: Arc::new(SysMounts),
+            sessions: Arc::new(SessionRegistry::default()),
             notify_conn: Mutex::new(None),
             notify_send: Mutex::new(()),
             notify_log: RateLog::default(),
@@ -2251,7 +2980,7 @@ mod tests {
                 match ln.accept() {
                     Ok((st, _)) => {
                         let _ = st.set_nonblocking(false);
-                        let st = Arc::new(st);
+                        let st = Arc::new(AgentStream::Tcp(st));
                         srv_bg.pending.add(cid, Arc::clone(&st));
                         let permit = srv_bg.acquire_pre_auth_worker().unwrap();
                         let s = Arc::clone(&srv_bg);
@@ -2446,5 +3175,815 @@ mod tests {
             std::env::remove_var("KIDO_AGENT_TEST_MAIN");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_test_v3_server(
+        host_sk: &MlDsa87SigningKey,
+        agent_sk: MlDsa87SigningKey,
+        strict_isolation: bool,
+        resume_policy: ResumePolicy,
+    ) -> (
+        Arc<Server>,
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let boot = host_sk.boot_secret();
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        ln.set_nonblocking(true).unwrap();
+
+        let srv = Arc::new(Server {
+            creds: RwLock::new(AgentCreds {
+                host_key: HostKey::MlDsa87(Box::new(host_sk.verifying_key())),
+                identity: AgentIdentity::MlDsa87(Box::new(agent_sk)),
+                boot: Some(Zeroizing::new(boot.to_vec())),
+                require_pq: true,
+                strict_isolation,
+                rekey_policy: RekeyPolicy::default(),
+                resume_policy,
+                generation: 0,
+                pending_fork: None,
+                async_keygen: None,
+            }),
+            resume_state: Mutex::new(None),
+            fork_init_mu: Mutex::new(()),
+            has_pending_fork: AtomicBool::new(false),
+            pending: Pending::default(),
+            live_pre_auth: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            active_tunnels: AtomicUsize::new(0),
+            max_conns: MIN_MAX_CONNS,
+            agent_tcp_port: addr.port(),
+            refusals: RateLog::default(),
+            halt: Once::new(),
+            mounts: Arc::new(SysMounts),
+            sessions: Arc::new(SessionRegistry::default()),
+            notify_conn: Mutex::new(None),
+            notify_send: Mutex::new(()),
+            notify_log: RateLog::default(),
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv_bg = Arc::clone(&srv);
+        let accept_thread = thread::spawn(move || {
+            let mut cid = 1u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                match ln.accept() {
+                    Ok((st, _)) => {
+                        let _ = st.set_nonblocking(false);
+                        let st = Arc::new(AgentStream::Tcp(st));
+                        srv_bg.pending.add(cid, Arc::clone(&st));
+                        let permit = srv_bg.acquire_pre_auth_worker().unwrap();
+                        let s = Arc::clone(&srv_bg);
+                        let id = cid;
+                        cid += 1;
+                        thread::Builder::new()
+                            .stack_size(SESSION_THREAD_STACK_BYTES)
+                            .spawn(move || s.serve(id, st, permit))
+                            .unwrap();
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (srv, addr, stop, accept_thread)
+    }
+
+    #[test]
+    fn bootargs_parses_vsock_port_and_strict_isolation() {
+        let ba = parse_bootargs_bytes(b"kido_isolation=strict kido_vsock_port=2048");
+        assert!(ba.strict_isolation);
+        assert_eq!(ba.vsock_port, 2048);
+
+        let ba_default = parse_bootargs_bytes(b"kido_port=1023");
+        assert!(!ba_default.strict_isolation);
+        assert_eq!(ba_default.vsock_port, DEFAULT_VSOCK_PORT);
+
+        let ba_off = parse_bootargs_bytes(b"kido_strict=1 kido_vsock_port=0");
+        assert!(ba_off.strict_isolation);
+        assert_eq!(ba_off.vsock_port, 0);
+    }
+
+    #[test]
+    fn v3_resume_end_to_end_strict_rejection_replay_and_rekem_budget() {
+        use std::io::BufReader;
+
+        let host_sk = MlDsa87SigningKey::generate().unwrap();
+        let boot = host_sk.boot_secret();
+
+        // 1. Strict isolation server MUST reject v3-resume fail-closed and never cache resume key.
+        {
+            let agent_sk = MlDsa87SigningKey::generate().unwrap();
+            let agent_pk = agent_sk.verifying_key();
+            let (srv, addr, stop, th) =
+                spawn_test_v3_server(&host_sk, agent_sk, true, ResumePolicy::default());
+
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (got_pk, derived_rk, _cw, mut cr) = kido_auth_pq::client_handshake_v3_with_resume(
+                s,
+                br,
+                &host_sk,
+                Some(boot.as_slice()),
+                None,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(got_pk, agent_pk);
+            let (typ, payload) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_RESPONSE);
+            let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(resp["ok"], true);
+            assert!(srv.resume_state.lock().unwrap().is_none());
+
+            // Attempting 0-RTT v3-resume on strict server MUST be refused with strict error.
+            let mut ticket =
+                kido_auth_pq::ResumeClientTicket::new(derived_rk, ResumePolicy::default());
+            let s2 = TcpStream::connect(addr).unwrap();
+            let br2 = BufReader::new(s2.try_clone().unwrap());
+            let err = kido_auth_pq::client_handshake_v3_resume(
+                s2,
+                br2,
+                &mut ticket,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string()
+                    .contains(kido_auth_pq::ERR_STRICT_FULL_V3_REQUIRED),
+                "unexpected strict error: {err}"
+            );
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = th.join();
+        }
+
+        // 2. Non-strict server: full v3 boot establishes resume key -> 0-RTT resume works ->
+        //    exact replay rejected -> exceeding byte budget forces full v3 re-KEM.
+        {
+            let agent_sk = MlDsa87SigningKey::generate().unwrap();
+            let agent_pk = agent_sk.verifying_key();
+            let tight_policy = ResumePolicy::new(Duration::from_secs(3600), 256);
+            let (_srv, addr, stop, th) =
+                spawn_test_v3_server(&host_sk, agent_sk, false, tight_policy);
+
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (got_pk, rk, _cw, mut cr) = kido_auth_pq::client_handshake_v3_with_resume(
+                s,
+                br,
+                &host_sk,
+                Some(boot.as_slice()),
+                None,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(got_pk, agent_pk);
+            let (_, payload) = cr.read_frame().unwrap();
+            let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(resp["ok"], true);
+
+            // Capture a valid HelloResumeV3 and execute it once (succeeds), then replay it (rejected).
+            let mut cli_ticket =
+                kido_auth_pq::ResumeClientTicket::new(rk, ResumePolicy::default());
+            let ping = Request {
+                op: OP_PING.into(),
+                ..Default::default()
+            };
+            let (hello1, st1) = cli_ticket.initiate(&ping).unwrap();
+            {
+                let mut s1 = TcpStream::connect(addr).unwrap();
+                let mut br1 = BufReader::new(s1.try_clone().unwrap());
+                proto::write_line(&mut s1, &hello1).unwrap();
+                let ch_line = proto::read_line_bounded(&mut br1).unwrap();
+                let ch: proto::ChallengeV3 = serde_json::from_slice(&ch_line).unwrap();
+                let (_cw, mut cr1) = st1.finish(&ch, RekeyPolicy::default(), s1, br1).unwrap();
+                let (t, p) = cr1.read_frame().unwrap();
+                assert_eq!(t, FRAME_RESPONSE);
+                let r: serde_json::Value = serde_json::from_slice(&p).unwrap();
+                assert_eq!(r["ok"], true);
+                assert_eq!(r["version"], VERSION_V3);
+            }
+            // Replay exact same HelloResumeV3 -> MUST be rejected with ERR_REPLAY_DETECTED.
+            {
+                let mut s_rep = TcpStream::connect(addr).unwrap();
+                let mut br_rep = BufReader::new(s_rep.try_clone().unwrap());
+                proto::write_line(&mut s_rep, &hello1).unwrap();
+                let ch_line = proto::read_line_bounded(&mut br_rep).unwrap();
+                let ch: proto::ChallengeV3 = serde_json::from_slice(&ch_line).unwrap();
+                assert!(!ch.ok);
+                assert_eq!(
+                    ch.error.as_deref(),
+                    Some(kido_auth_pq::ERR_REPLAY_DETECTED)
+                );
+            }
+
+            // Drive byte usage past tight 256-byte re-KEM ceiling -> agent forces full v3 re-KEM.
+            let mut hit_rekem = false;
+            for _ in 0..8 {
+                let s_n = TcpStream::connect(addr).unwrap();
+                let br_n = BufReader::new(s_n.try_clone().unwrap());
+                let big_ping = Request {
+                    op: OP_PING.into(),
+                    dir: "/".repeat(80),
+                    ..Default::default()
+                };
+                match kido_auth_pq::client_handshake_v3_resume(
+                    s_n,
+                    br_n,
+                    &mut cli_ticket,
+                    &big_ping,
+                    RekeyPolicy::default(),
+                ) {
+                    Ok((_cw, mut cr_n)) => {
+                        let _ = cr_n.read_frame();
+                    }
+                    Err(e) => {
+                        assert!(
+                            e.to_string().contains(kido_auth_pq::ERR_REKEM_REQUIRED),
+                            "expected re-KEM error, got: {e}"
+                        );
+                        hit_rekem = true;
+                        break;
+                    }
+                }
+            }
+            assert!(hit_rekem, "byte budget ceiling never triggered re-KEM");
+
+            // Full v3 re-KEM recovers cleanly and issues a brand-new working resume ticket.
+            let s_full = TcpStream::connect(addr).unwrap();
+            let br_full = BufReader::new(s_full.try_clone().unwrap());
+            let (_, rk_new, _cw, mut cr_full) = kido_auth_pq::client_handshake_v3_with_resume(
+                s_full,
+                br_full,
+                &host_sk,
+                None,
+                Some(&agent_pk),
+                &ping,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (_, p_full) = cr_full.read_frame().unwrap();
+            let r_full: serde_json::Value = serde_json::from_slice(&p_full).unwrap();
+            assert_eq!(r_full["ok"], true);
+
+            let mut cli_ticket_new =
+                kido_auth_pq::ResumeClientTicket::new(rk_new, ResumePolicy::default());
+            let s_after = TcpStream::connect(addr).unwrap();
+            let br_after = BufReader::new(s_after.try_clone().unwrap());
+            let (_cw, mut cr_after) = kido_auth_pq::client_handshake_v3_resume(
+                s_after,
+                br_after,
+                &mut cli_ticket_new,
+                &ping,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (_, p_after) = cr_after.read_frame().unwrap();
+            let r_after: serde_json::Value = serde_json::from_slice(&p_after).unwrap();
+            assert_eq!(r_after["ok"], true);
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = th.join();
+        }
+    }
+
+    #[test]
+    fn v3_fork_end_to_end_async_mldsa87_rotation_and_sibling_isolation() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use std::io::BufReader;
+
+        let _env_guard = TEST_ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "kido-agent-rs-v3-fork-async-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ent_path = dir.join("entropy.bin");
+        std::fs::File::create(&ent_path).unwrap();
+        unsafe {
+            std::env::set_var("KIDO_AGENT_ENTROPY_PATH", &ent_path);
+            std::env::set_var("KIDO_AGENT_TEST_MAIN", "1");
+        }
+
+        let parent_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let parent_agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let parent_agent_pk = parent_agent_sk.verifying_key();
+        let parent_boot = parent_host_sk.boot_secret();
+        let (srv, addr, stop, th) = spawn_test_v3_server(
+            &parent_host_sk,
+            parent_agent_sk,
+            false,
+            ResumePolicy::default(),
+        );
+
+        // Initial full v3 handshake establishes parent_resume_key.
+        let parent_resume = {
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (_, rk, _cw, mut cr) = kido_auth_pq::client_handshake_v3_with_resume(
+                s,
+                br,
+                &parent_host_sk,
+                Some(parent_boot.as_slice()),
+                None,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (_, p) = cr.read_frame().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&p).unwrap()["ok"], true);
+            rk
+        };
+
+        // Execute 0-RTT v3-fork OP_FORK_INIT with async_key_rotation=true (does NOT block on keygen).
+        let child_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let child_boot = child_host_sk.boot_secret();
+        let mut fork_salt = [0u8; FORK_SALT_SIZE];
+        let mut guest_entropy = [0u8; FORK_ENTROPY_SIZE];
+        let mut tx_id = [0u8; FORK_TX_ID_SIZE];
+        OsRng.fill_bytes(&mut fork_salt);
+        OsRng.fill_bytes(&mut guest_entropy);
+        OsRng.fill_bytes(&mut tx_id);
+
+        let fork_req = Request {
+            op: OP_FORK_INIT.into(),
+            entropy: guest_entropy.to_vec(),
+            new_host_key: child_host_sk.verifying_key().as_bytes().to_vec(),
+            auth_token: child_boot.to_vec(),
+            fork_tx_id: tx_id.to_vec(),
+            async_key_rotation: true,
+            ..Default::default()
+        };
+
+        let s_fork = TcpStream::connect(addr).unwrap();
+        let br_fork = BufReader::new(s_fork.try_clone().unwrap());
+        let (child_resume, _cw, mut cr_fork) = kido_auth_pq::client_handshake_v3_fork(
+            s_fork,
+            br_fork,
+            &parent_resume,
+            fork_salt,
+            guest_entropy,
+            &fork_req,
+            RekeyPolicy::default(),
+        )
+        .unwrap();
+        let (typ, payload) = cr_fork.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(resp["ok"], true, "fast v3-fork failed: {resp}");
+        assert_eq!(resp["key_rotation_pending"], true);
+        let got_tid = B64
+            .decode(resp["resume_ticket_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(got_tid.as_slice(), &child_resume.ticket_id);
+        assert_eq!(std::fs::read(&ent_path).unwrap().as_slice(), &guest_entropy);
+
+        // Immediately run 0-RTT v3-resume OP_PING with child_resume (works even while PQ keygen runs).
+        let mut child_ticket =
+            kido_auth_pq::ResumeClientTicket::new(child_resume.clone(), ResumePolicy::default());
+        {
+            let s_fast = TcpStream::connect(addr).unwrap();
+            let br_fast = BufReader::new(s_fast.try_clone().unwrap());
+            let (_cw, mut cr_fast) = kido_auth_pq::client_handshake_v3_resume(
+                s_fast,
+                br_fast,
+                &mut child_ticket,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (_, p) = cr_fast.read_frame().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&p).unwrap()["ok"], true);
+        }
+
+        // Parent's resume ticket MUST now be rejected on the forked child.
+        {
+            let mut parent_ticket =
+                kido_auth_pq::ResumeClientTicket::new(parent_resume, ResumePolicy::default());
+            let s_old = TcpStream::connect(addr).unwrap();
+            let br_old = BufReader::new(s_old.try_clone().unwrap());
+            let err = kido_auth_pq::client_handshake_v3_resume(
+                s_old,
+                br_old,
+                &mut parent_ticket,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            );
+            assert!(err.is_err(), "parent resume key must fail on child after fork");
+        }
+
+        // Full v3 handshake seamlessly awaits async ML-DSA-87 rotation and presents a brand-new key.
+        {
+            let s_full = TcpStream::connect(addr).unwrap();
+            let br_full = BufReader::new(s_full.try_clone().unwrap());
+            let (child_agent_pk, _cw, mut cr_full) = kido_auth_pq::client_handshake_v3(
+                s_full,
+                br_full,
+                &child_host_sk,
+                Some(child_boot.as_slice()),
+                None,
+                &Request {
+                    op: OP_PING.into(),
+                    fetch_agent_key: true,
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            assert_ne!(
+                child_agent_pk, parent_agent_pk,
+                "child must present a newly rotated ML-DSA-87 identity"
+            );
+            let (_, p) = cr_full.read_frame().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&p).unwrap();
+            assert_eq!(v["ok"], true);
+            assert!(v.get("key_rotation_pending").is_none());
+            let fetched = B64.decode(v["new_agent_key"].as_str().unwrap()).unwrap();
+            assert_eq!(fetched.as_slice(), child_agent_pk.as_bytes().as_slice());
+        }
+        assert!(srv.creds.read().unwrap().async_keygen.is_none());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = th.join();
+        unsafe {
+            std::env::remove_var("KIDO_AGENT_ENTROPY_PATH");
+            std::env::remove_var("KIDO_AGENT_TEST_MAIN");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_tunnel_end_to_end_over_v3_resume_and_ssrf_blocked() {
+        use std::io::{BufReader, Read};
+
+        let host_sk = MlDsa87SigningKey::generate().unwrap();
+        let agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let boot = host_sk.boot_secret();
+        let (_srv, addr, stop, th) =
+            spawn_test_v3_server(&host_sk, agent_sk, false, ResumePolicy::default());
+
+        // Establish v3 resume ticket.
+        let rk = {
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (_, rk, _cw, mut cr) = kido_auth_pq::client_handshake_v3_with_resume(
+                s,
+                br,
+                &host_sk,
+                Some(boot.as_slice()),
+                None,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let _ = cr.read_frame().unwrap();
+            rk
+        };
+        let mut ticket = kido_auth_pq::ResumeClientTicket::new(rk, ResumePolicy::default());
+
+        // SSRF attempts (non-loopback IP + reserved agent port) MUST be rejected over the wire.
+        for (bad_host, bad_port) in [
+            ("169.254.169.254", 80),
+            ("10.0.2.2", 8080),
+            ("127.0.0.1", DEFAULT_PORT),
+            ("127.0.0.1", addr.port()),
+            ("", 0),
+        ] {
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (_cw, mut cr) = kido_auth_pq::client_handshake_v3_resume(
+                s,
+                br,
+                &mut ticket,
+                &Request {
+                    op: OP_TCP_TUNNEL.into(),
+                    tunnel_host: bad_host.into(),
+                    tunnel_port: bad_port,
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (typ, payload) = cr.read_frame().unwrap();
+            assert_eq!(typ, FRAME_RESPONSE);
+            let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(
+                resp["ok"], false,
+                "SSRF target ({bad_host:?}:{bad_port}) unexpectedly succeeded"
+            );
+        }
+
+        // Valid loopback guest server succeeds full-duplex over v3-resume.
+        let guest_ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let guest_port = guest_ln.local_addr().unwrap().port();
+        let guest_srv = thread::spawn(move || {
+            let (mut conn, _) = guest_ln.accept().unwrap();
+            let mut req = Vec::new();
+            conn.read_to_end(&mut req).unwrap();
+            assert_eq!(req, b"GET /preview HTTP/1.1\r\n\r\n");
+            conn.write_all(b"HTTP/1.1 200 OK\r\n\r\npreview-body").unwrap();
+        });
+
+        let s = TcpStream::connect(addr).unwrap();
+        let br = BufReader::new(s.try_clone().unwrap());
+        let (mut cw, mut cr) = kido_auth_pq::client_handshake_v3_resume(
+            s,
+            br,
+            &mut ticket,
+            &Request {
+                op: OP_TCP_TUNNEL.into(),
+                tunnel_port: guest_port,
+                ..Default::default()
+            },
+            RekeyPolicy::default(),
+        )
+        .unwrap();
+        let (typ, payload) = cr.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["ok"],
+            true
+        );
+
+        cw.write_frame(proto::FRAME_TUNNEL_DATA, b"GET /preview HTTP/1.1\r\n\r\n")
+            .unwrap();
+        cw.write_frame(proto::FRAME_TUNNEL_EOF, &[]).unwrap();
+
+        let mut got = Vec::new();
+        loop {
+            let (t, data) = cr.read_frame().unwrap();
+            match t {
+                proto::FRAME_TUNNEL_DATA => got.extend_from_slice(&data),
+                proto::FRAME_TUNNEL_EOF => break,
+                other => panic!("unexpected tunnel frame {other}"),
+            }
+        }
+        assert_eq!(got, b"HTTP/1.1 200 OK\r\n\r\npreview-body");
+
+        guest_srv.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let _ = th.join();
+    }
+
+    #[test]
+    fn live_migration_resumable_exec_migrate_rekey_and_zero_drop_attach() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use std::io::BufReader;
+
+        let src_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let src_agent_pk = agent_sk.verifying_key();
+        let src_boot = src_host_sk.boot_secret();
+        let (_srv, addr, stop, th) =
+            spawn_test_v3_server(&src_host_sk, agent_sk, false, ResumePolicy::default());
+
+        // 1. Source node boots with full v3 and establishes resume ticket.
+        let src_rk = {
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let (_, rk, _cw, mut cr) = kido_auth_pq::client_handshake_v3_with_resume(
+                s,
+                br,
+                &src_host_sk,
+                Some(src_boot.as_slice()),
+                None,
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let _ = cr.read_frame().unwrap();
+            rk
+        };
+        let mut src_ticket =
+            kido_auth_pq::ResumeClientTicket::new(src_rk, ResumePolicy::default());
+
+        // 2. Source node starts a resumable exec emitting numbered lines across cutover.
+        let script = "i=1; while [ $i -le 80 ]; do printf 'MIG-%04d\\n' $i; if [ $i -eq 8 ]; then sleep 0.25; fi; i=$((i+1)); done";
+        let s_exec = TcpStream::connect(addr).unwrap();
+        let br_exec = BufReader::new(s_exec.try_clone().unwrap());
+        let (_cw_exec, mut cr_exec) = kido_auth_pq::client_handshake_v3_resume(
+            s_exec,
+            br_exec,
+            &mut src_ticket,
+            &Request {
+                op: OP_EXEC.into(),
+                args: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                resumable: true,
+                detach_timeout_ms: 15_000,
+                ..Default::default()
+            },
+            RekeyPolicy::default(),
+        )
+        .unwrap();
+
+        let (typ, p) = cr_exec.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let exec_resp: serde_json::Value = serde_json::from_slice(&p).unwrap();
+        assert_eq!(exec_resp["ok"], true);
+        let session_id = exec_resp["session_id"].as_str().unwrap().to_owned();
+
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("MIG-0008\n") {
+            let (t, data) = cr_exec.read_frame().unwrap();
+            if t == proto::FRAME_STDOUT {
+                received.extend_from_slice(&data);
+            }
+        }
+        let acked_seq = received.len() as u64;
+
+        // 3. Destination node takes over with OP_MIGRATE_REKEY (rotating host key, guest key,
+        //    resume AEAD key, channel AEAD epoch, and fencing source node's attachment).
+        let dest_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let dest_boot = dest_host_sk.boot_secret();
+        let mut migrate_nonce = [0u8; MIGRATE_NONCE_SIZE];
+        OsRng.fill_bytes(&mut migrate_nonce);
+
+        let (dest_rk, new_agent_pk) = {
+            let s_mig = TcpStream::connect(addr).unwrap();
+            let br_mig = BufReader::new(s_mig.try_clone().unwrap());
+            let (_, est_rk, _cw_mig, mut cr_mig) = kido_auth_pq::client_handshake_v3_with_resume(
+                s_mig,
+                br_mig,
+                &src_host_sk,
+                None,
+                Some(&src_agent_pk),
+                &Request {
+                    op: OP_MIGRATE_REKEY.into(),
+                    migrate_nonce: migrate_nonce.to_vec(),
+                    new_host_key: dest_host_sk.verifying_key().as_bytes().to_vec(),
+                    auth_token: dest_boot.to_vec(),
+                    rotate_agent_key: true,
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            let (t, p) = cr_mig.read_frame().unwrap();
+            assert_eq!(t, FRAME_RESPONSE);
+            // Verify channel AEAD key itself ratcheted via FRAME_REKEY before FRAME_RESPONSE!
+            assert_eq!(cr_mig.rekey_count(), 1);
+            assert_eq!(cr_mig.epoch(), 1);
+            let r: serde_json::Value = serde_json::from_slice(&p).unwrap();
+            assert_eq!(r["ok"], true, "migrate_rekey failed: {r}");
+            assert_eq!(r["rekey_epoch"], 1);
+            let active_list: Vec<&str> = r["active_sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap())
+                .collect();
+            assert!(active_list.contains(&session_id.as_str()));
+
+            let expected_dest_rk = kido_auth_pq::derive_v3_migrate_resume_key(
+                &*est_rk.master_key,
+                &migrate_nonce,
+                dest_host_sk.verifying_key().as_bytes(),
+            );
+            let wire_tid = B64
+                .decode(r["resume_ticket_id"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(wire_tid.as_slice(), &expected_dest_rk.ticket_id);
+
+            let new_pk_bytes = B64.decode(r["new_agent_key"].as_str().unwrap()).unwrap();
+            let new_pk = MlDsa87VerifyingKey::from_bytes(&new_pk_bytes).unwrap();
+            assert_ne!(new_pk, src_agent_pk);
+            (expected_dest_rk, new_pk)
+        };
+
+        // Source node's old attachment MUST be fenced (closed) and old resume ticket MUST fail!
+        assert!(
+            cr_exec.read_frame().is_err(),
+            "source node session attachment was not fenced by OP_MIGRATE_REKEY"
+        );
+        {
+            let s_stale = TcpStream::connect(addr).unwrap();
+            let br_stale = BufReader::new(s_stale.try_clone().unwrap());
+            assert!(
+                kido_auth_pq::client_handshake_v3_resume(
+                    s_stale,
+                    br_stale,
+                    &mut src_ticket,
+                    &Request {
+                        op: OP_PING.into(),
+                        ..Default::default()
+                    },
+                    RekeyPolicy::default(),
+                )
+                .is_err(),
+                "source node resume ticket must be invalidated after OP_MIGRATE_REKEY"
+            );
+        }
+
+        // Wait so child emits lines while detached into the 256 KiB ring buffer.
+        thread::sleep(Duration::from_millis(300));
+
+        // 4. Destination node attaches over v3-resume using newly rotated AEAD key at `acked_seq`.
+        let mut dest_ticket =
+            kido_auth_pq::ResumeClientTicket::new(dest_rk, ResumePolicy::default());
+        let s_att = TcpStream::connect(addr).unwrap();
+        let br_att = BufReader::new(s_att.try_clone().unwrap());
+        let (_cw_att, mut cr_att) = kido_auth_pq::client_handshake_v3_resume(
+            s_att,
+            br_att,
+            &mut dest_ticket,
+            &Request {
+                op: OP_SESSION_ATTACH.into(),
+                session_id: session_id.clone(),
+                last_acked_seq: acked_seq,
+                ..Default::default()
+            },
+            RekeyPolicy::default(),
+        )
+        .unwrap();
+        let (t, p) = cr_att.read_frame().unwrap();
+        assert_eq!(t, FRAME_RESPONSE);
+        let att_resp: serde_json::Value = serde_json::from_slice(&p).unwrap();
+        assert_eq!(att_resp["ok"], true, "session_attach failed: {att_resp}");
+        assert_eq!(att_resp["seq"], acked_seq);
+
+        let mut exit_code = None;
+        while exit_code.is_none() {
+            let (ft, data) = cr_att.read_frame().unwrap();
+            match ft {
+                proto::FRAME_STDOUT => received.extend_from_slice(&data),
+                proto::FRAME_EXIT => {
+                    exit_code = Some(i32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(exit_code, Some(0));
+
+        let mut expected = String::new();
+        for i in 1..=80 {
+            use std::fmt::Write as _;
+            let _ = writeln!(expected, "MIG-{i:04}");
+        }
+        assert_eq!(
+            String::from_utf8(received).unwrap(),
+            expected,
+            "destination OP_SESSION_ATTACH dropped or duplicated bytes across cutover"
+        );
+
+        // Verify destination node's rotated ML-DSA-87 host + agent keys authenticate cleanly.
+        {
+            let s_verify = TcpStream::connect(addr).unwrap();
+            let br_verify = BufReader::new(s_verify.try_clone().unwrap());
+            let (got_pk, _cw, mut cr_v) = kido_auth_pq::client_handshake_v3(
+                s_verify,
+                br_verify,
+                &dest_host_sk,
+                None,
+                Some(&new_agent_pk),
+                &Request {
+                    op: OP_PING.into(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+            assert_eq!(got_pk, new_agent_pk);
+            let (_, pv) = cr_v.read_frame().unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&pv).unwrap()["ok"], true);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = th.join();
     }
 }

@@ -1,23 +1,26 @@
 use std::io::BufReader;
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::proto::{
     self, AgentIdentity, ChallengeV3, ChannelReader, ChannelWriter, DeadlineStream,
-    ERR_BAD_REQUEST, ERR_PQ_REQUIRED, ERR_UNAUTHORIZED, FORK_TX_ID_SIZE, FRAME_RESPONSE, Hello,
-    HostKey, NEEDS_NEWER_CLI, NONCE_SIZE, OP_FORK_INIT, OP_HELLO, ReadRequestError, RekeyPolicy,
-    Request, Response,
+    ERR_BAD_REQUEST, ERR_PQ_REQUIRED, ERR_UNAUTHORIZED, FORK_SALT_SIZE, FORK_TX_ID_SIZE,
+    FRAME_RESPONSE, Hello, HelloForkV3, HelloResumeV3, HostKey, NEEDS_NEWER_CLI, NONCE_SIZE,
+    OP_FORK_INIT, OP_HELLO, OP_HELLO_FORK, OP_HELLO_RESUME, ReadRequestError, RekeyPolicy,
+    Request, Response, ResumeError, ResumeKeyMaterial,
 };
+use crate::transport::AgentStream;
 
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_PRE_AUTH: usize = 256;
 
 struct PendingConn {
     id: u64,
-    stream: Arc<TcpStream>,
+    stream: Arc<AgentStream>,
     hello: bool,
 }
 
@@ -27,7 +30,7 @@ pub struct Pending {
 }
 
 impl Pending {
-    pub fn add(&self, id: u64, stream: Arc<TcpStream>) -> Option<Arc<TcpStream>> {
+    pub fn add(&self, id: u64, stream: Arc<AgentStream>) -> Option<Arc<AgentStream>> {
         let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         let old = if conns.len() >= MAX_PRE_AUTH {
             let idx = conns.iter().position(|x| !x.hello).unwrap_or(0);
@@ -100,9 +103,33 @@ pub struct SelectedAuthCreds {
     pub boot: Option<Zeroizing<Vec<u8>>>,
     pub host_key: HostKey,
     pub require_pq: bool,
+    pub strict_isolation: bool,
     pub rekey_policy: RekeyPolicy,
     pub snap_gen: u64,
     pub prev_retry: Option<PrevRetryExpect>,
+}
+
+pub struct ResumeAuthOutcome {
+    pub parts: kido_auth_pq::AgentResumeV3Parts,
+    pub rekey_policy: RekeyPolicy,
+    pub byte_budget: Arc<AtomicU64>,
+    pub snap_gen: u64,
+    pub host_key: HostKey,
+}
+
+pub struct ForkAuthOutcome {
+    pub parts: kido_auth_pq::AgentForkV3Parts,
+    pub rekey_policy: RekeyPolicy,
+    pub snap_gen: u64,
+    pub host_key: HostKey,
+    pub used_prev_key: bool,
+    pub prev_retry: Option<PrevRetryExpect>,
+}
+
+pub trait AuthBackend {
+    fn select_creds(&self, hello: &Hello) -> Result<SelectedAuthCreds, String>;
+    fn accept_v3_resume(&self, hello: &HelloResumeV3) -> Result<ResumeAuthOutcome, ResumeError>;
+    fn accept_v3_fork(&self, hello: &HelloForkV3) -> Result<ForkAuthOutcome, ResumeError>;
 }
 
 pub struct AuthInfo {
@@ -110,6 +137,9 @@ pub struct AuthInfo {
     pub used_prev_key: bool,
     pub auth_host_key: HostKey,
     pub is_pq: bool,
+    pub established_resume: Option<ResumeKeyMaterial>,
+    pub fork_derived_resume: Option<ResumeKeyMaterial>,
+    pub fork_salt: Option<[u8; FORK_SALT_SIZE]>,
 }
 
 pub type AuthResult = Result<
@@ -122,22 +152,199 @@ pub type AuthResult = Result<
     String,
 >;
 
-pub fn authenticate<F>(
-    select_creds: F,
+fn verify_prev_retry(req: &mut Request, expect: &PrevRetryExpect) -> bool {
+    let tx_ok = req.fork_tx_id.len() == FORK_TX_ID_SIZE
+        && proto::ct_eq(&req.fork_tx_id, &*expect.tx_id);
+    let expect_host_bytes = expect.new_host_key.as_bytes();
+    let host_ok = req.new_host_key.len() == expect_host_bytes.len()
+        && proto::ct_eq(&req.new_host_key, expect_host_bytes);
+    if req.op != OP_FORK_INIT || !(tx_ok & host_ok) {
+        req.zeroize_secrets();
+        return false;
+    }
+    true
+}
+
+pub fn authenticate<B: AuthBackend>(
+    backend: &B,
     pending: &Pending,
     conn_id: u64,
-    stream: Arc<TcpStream>,
+    stream: Arc<AgentStream>,
     deadline: Instant,
-) -> AuthResult
-where
-    F: FnOnce(&Hello) -> SelectedAuthCreds,
-{
+) -> AuthResult {
     let mut br = BufReader::with_capacity(
         4 << 10,
         DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
     );
     let line = proto::read_line_bounded(&mut br).map_err(|e| format!("bad hello: {e}"))?;
     let h: Hello = serde_json::from_slice(&line).map_err(|e| format!("bad hello: {e}"))?;
+
+    if h.is_v3_resume() {
+        pending.hello_seen(conn_id);
+        let hr = h.to_v3_resume();
+        let ResumeAuthOutcome {
+            parts,
+            rekey_policy,
+            byte_budget,
+            snap_gen,
+            host_key,
+        } = match backend.accept_v3_resume(&hr) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = proto::write_line(
+                    DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                    &ChallengeV3::err(&msg),
+                );
+                return Err(msg);
+            }
+        };
+        let req: Request = match serde_json::from_slice(&parts.raw_req) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = proto::write_line(
+                    DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                    &ChallengeV3::err(ERR_BAD_REQUEST),
+                );
+                return Err(format!("{ERR_BAD_REQUEST}: {e}"));
+            }
+        };
+        proto::write_line(
+            DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+            &parts.challenge,
+        )
+        .map_err(|e| e.to_string())?;
+        pending.remove(conn_id);
+        let (cw, cr) = proto::channel_pair_from_v3_keys(
+            parts.seal,
+            parts.open,
+            parts.transcript,
+            0,
+            1,
+            rekey_policy,
+            Some(byte_budget),
+            DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+            br,
+        );
+        let mut cr = proto::upgrade_reader_if_empty(cr, 64 << 10);
+        cr.reader_mut().get_mut().set_deadline(None);
+        return Ok((
+            req,
+            cw,
+            cr,
+            AuthInfo {
+                snap_gen,
+                used_prev_key: false,
+                auth_host_key: host_key,
+                is_pq: true,
+                established_resume: None,
+                fork_derived_resume: None,
+                fork_salt: None,
+            },
+        ));
+    }
+
+    if h.is_v3_fork() {
+        pending.hello_seen(conn_id);
+        let hf = h.to_v3_fork();
+        let ForkAuthOutcome {
+            parts,
+            rekey_policy,
+            snap_gen,
+            host_key,
+            used_prev_key,
+            prev_retry,
+        } = match backend.accept_v3_fork(&hf) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = proto::write_line(
+                    DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                    &ChallengeV3::err(&msg),
+                );
+                return Err(msg);
+            }
+        };
+        let mut req: Request = match serde_json::from_slice(&parts.raw_req) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = proto::write_line(
+                    DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                    &ChallengeV3::err(ERR_BAD_REQUEST),
+                );
+                return Err(format!("{ERR_BAD_REQUEST}: {e}"));
+            }
+        };
+        if req.op != OP_FORK_INIT {
+            req.zeroize_secrets();
+            let _ = proto::write_line(
+                DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                &ChallengeV3::err(ERR_UNAUTHORIZED),
+            );
+            return Err(ERR_UNAUTHORIZED.into());
+        }
+        if req.entropy.is_empty() {
+            req.entropy = parts.guest_entropy.to_vec();
+        } else if !proto::ct_eq(&req.entropy, &parts.guest_entropy) {
+            req.zeroize_secrets();
+            let _ = proto::write_line(
+                DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                &ChallengeV3::err(ERR_UNAUTHORIZED),
+            );
+            return Err(ERR_UNAUTHORIZED.into());
+        }
+        if let Some(ref expect) = prev_retry
+            && !verify_prev_retry(&mut req, expect)
+        {
+            let _ = proto::write_line(
+                DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                &ChallengeV3::err(ERR_UNAUTHORIZED),
+            );
+            return Err(ERR_UNAUTHORIZED.into());
+        }
+        proto::write_line(
+            DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+            &parts.challenge,
+        )
+        .map_err(|e| e.to_string())?;
+        pending.remove(conn_id);
+        let (cw, cr) = proto::channel_pair_from_v3_keys(
+            parts.seal,
+            parts.open,
+            parts.transcript,
+            0,
+            1,
+            rekey_policy,
+            None,
+            DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+            br,
+        );
+        let mut cr = proto::upgrade_reader_if_empty(cr, 64 << 10);
+        cr.reader_mut().get_mut().set_deadline(None);
+        return Ok((
+            req,
+            cw,
+            cr,
+            AuthInfo {
+                snap_gen,
+                used_prev_key,
+                auth_host_key: host_key,
+                is_pq: true,
+                established_resume: None,
+                fork_derived_resume: Some(parts.child_resume),
+                fork_salt: Some(parts.fork_salt),
+            },
+        ));
+    }
+
+    if h.op == OP_HELLO_RESUME || h.op == OP_HELLO_FORK {
+        let _ = proto::write_line(
+            DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+            &ChallengeV3::err(ERR_PQ_REQUIRED),
+        );
+        return Err(ERR_PQ_REQUIRED.into());
+    }
+
     if h.op != OP_HELLO || h.nonce.len() != NONCE_SIZE {
         let _ = proto::write_line(
             DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
@@ -146,10 +353,19 @@ where
         return Err("client did not start with a valid hello".into());
     }
     pending.hello_seen(conn_id);
-    let sel = select_creds(&h);
+    let sel = match backend.select_creds(&h) {
+        Ok(s) => s,
+        Err(msg) => {
+            let _ = proto::write_line(
+                DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                &ChallengeV3::err(&msg),
+            );
+            return Err(msg);
+        }
+    };
     let enforce_pq = sel.require_pq || sel.host_key.is_pq() || sel.identity.is_pq();
 
-    let (mut cw, mut cr, is_pq) = if enforce_pq {
+    let (mut cw, mut cr, is_pq, candidate_resume) = if enforce_pq {
         if !h.is_v3() || h.x25519_eph.is_empty() || h.mlkem1024_ek.is_empty() {
             let _ = proto::write_line(
                 DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
@@ -172,7 +388,7 @@ where
             return Err(ERR_PQ_REQUIRED.into());
         }
         let h_v3 = h.to_v3();
-        let (challenge, cw, cr) = proto::agent_challenge_v3(
+        let (challenge, resume_key, cw, cr) = proto::agent_challenge_v3_with_resume(
             id,
             sel.boot.as_deref().map(Vec::as_slice),
             &h_v3,
@@ -185,7 +401,7 @@ where
             &challenge,
         )
         .map_err(|e| e.to_string())?;
-        (cw, cr, true)
+        (cw, cr, true, Some(resume_key))
     } else {
         if h.is_v3() {
             let msg = "agent booted without ML-DSA-87 host key; provision kido_key_pq for kido-auth-v3";
@@ -221,7 +437,7 @@ where
             &challenge,
         )
         .map_err(|e| e.to_string())?;
-        (cw, cr, false)
+        (cw, cr, false, None)
     };
 
     let mut req = match cr.read_request(&sel.host_key) {
@@ -240,21 +456,18 @@ where
         Err(e) => return Err(e.to_string()),
     };
     let used_prev_key = if let Some(ref expect) = sel.prev_retry {
-        let tx_ok = req.fork_tx_id.len() == FORK_TX_ID_SIZE
-            && proto::ct_eq(&req.fork_tx_id, &*expect.tx_id);
-        let expect_host_bytes = expect.new_host_key.as_bytes();
-        let host_ok = req.new_host_key.len() == expect_host_bytes.len()
-            && proto::ct_eq(&req.new_host_key, expect_host_bytes);
-        if req.op != OP_FORK_INIT || !(tx_ok & host_ok) {
-            req.entropy.zeroize();
-            req.auth_token.zeroize();
-            req.fork_tx_id.zeroize();
+        if !verify_prev_retry(&mut req, expect) {
             let _ = cw.write_message(FRAME_RESPONSE, &Response::err(ERR_UNAUTHORIZED));
             return Err(ERR_UNAUTHORIZED.into());
         }
         true
     } else {
         false
+    };
+    let established_resume = if !sel.strict_isolation && !used_prev_key {
+        candidate_resume
+    } else {
+        None
     };
     let mut cr = proto::upgrade_reader_if_empty(cr, 64 << 10);
     cr.reader_mut().get_mut().set_deadline(None);
@@ -267,11 +480,14 @@ where
             used_prev_key,
             auth_host_key: sel.host_key,
             is_pq,
+            established_resume,
+            fork_derived_resume: None,
+            fork_salt: None,
         },
     ))
 }
 
-pub fn evict_stream(stream: &TcpStream) {
+pub fn evict_stream(stream: &AgentStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -279,13 +495,29 @@ pub fn evict_stream(stream: &TcpStream) {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
     use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
+
+    struct StaticBackend<F: Fn(&Hello) -> SelectedAuthCreds>(F);
+
+    impl<F: Fn(&Hello) -> SelectedAuthCreds> AuthBackend for StaticBackend<F> {
+        fn select_creds(&self, hello: &Hello) -> Result<SelectedAuthCreds, String> {
+            Ok((self.0)(hello))
+        }
+
+        fn accept_v3_resume(&self, _hello: &HelloResumeV3) -> Result<ResumeAuthOutcome, ResumeError> {
+            Err(ResumeError::StrictRequired)
+        }
+
+        fn accept_v3_fork(&self, _hello: &HelloForkV3) -> Result<ForkAuthOutcome, ResumeError> {
+            Err(ResumeError::StrictRequired)
+        }
+    }
 
     #[test]
     fn slowloris_pre_auth_hits_wall_clock_deadline() {
@@ -307,27 +539,23 @@ mod tests {
         });
 
         let (stream, _) = ln.accept().unwrap();
-        let stream = Arc::new(stream);
+        let stream = Arc::new(AgentStream::Tcp(stream));
         pending.add(1, Arc::clone(&stream));
         let start = Instant::now();
         let deadline = start + Duration::from_millis(600);
-        let res = authenticate(
-            |_| SelectedAuthCreds {
-                identity: AgentIdentity::Ed25519(Box::new(SigningKey::from_bytes(
-                    &identity.to_bytes(),
-                ))),
-                boot: None,
-                host_key: HostKey::Ed25519(host.verifying_key()),
-                require_pq: false,
-                rekey_policy: RekeyPolicy::default(),
-                snap_gen: 0,
-                prev_retry: None,
-            },
-            &pending,
-            1,
-            stream,
-            deadline,
-        );
+        let backend = StaticBackend(|_| SelectedAuthCreds {
+            identity: AgentIdentity::Ed25519(Box::new(SigningKey::from_bytes(
+                &identity.to_bytes(),
+            ))),
+            boot: None,
+            host_key: HostKey::Ed25519(host.verifying_key()),
+            require_pq: false,
+            strict_isolation: false,
+            rekey_policy: RekeyPolicy::default(),
+            snap_gen: 0,
+            prev_retry: None,
+        });
+        let res = authenticate(&backend, &pending, 1, stream, deadline);
         let elapsed = start.elapsed();
         assert!(res.is_err());
         assert!(
@@ -362,18 +590,20 @@ mod tests {
         });
 
         let (stream, _) = ln.accept().unwrap();
-        let stream = Arc::new(stream);
+        let stream = Arc::new(AgentStream::Tcp(stream));
         pending.add(1, Arc::clone(&stream));
+        let backend = StaticBackend(|_| SelectedAuthCreds {
+            identity: AgentIdentity::MlDsa87(Box::new(pq_identity.clone_key())),
+            boot: None,
+            host_key: HostKey::MlDsa87(Box::new(pq_host.verifying_key())),
+            require_pq: true,
+            strict_isolation: true,
+            rekey_policy: RekeyPolicy::default(),
+            snap_gen: 0,
+            prev_retry: None,
+        });
         let res = authenticate(
-            |_| SelectedAuthCreds {
-                identity: AgentIdentity::MlDsa87(Box::new(pq_identity.clone_key())),
-                boot: None,
-                host_key: HostKey::MlDsa87(Box::new(pq_host.verifying_key())),
-                require_pq: true,
-                rekey_policy: RekeyPolicy::default(),
-                snap_gen: 0,
-                prev_retry: None,
-            },
+            &backend,
             &pending,
             1,
             stream,

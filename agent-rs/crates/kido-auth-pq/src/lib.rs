@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
@@ -48,6 +52,22 @@ pub const BOOT_SECRET_V3_SIZE: usize = 64;
 pub const BOOT_PROOF_V3_SIZE: usize = 64;
 
 pub const OP_HELLO: &str = "hello";
+pub const OP_HELLO_RESUME: &str = "hello_resume";
+pub const OP_HELLO_FORK: &str = "hello_fork";
+
+pub const RESUME_TICKET_ID_SIZE: usize = 16;
+pub const RESUME_KEY_SIZE: usize = 32;
+pub const RESUME_NONCE_SIZE: usize = 16;
+pub const RESUME_ACK_SIZE: usize = 32;
+pub const FORK_SALT_SIZE: usize = 32;
+pub const FORK_ENTROPY_SIZE: usize = 64;
+pub const MIGRATE_NONCE_SIZE: usize = 32;
+
+pub const RESUME_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+pub const RESUME_MAX_BYTES: u64 = 1 << 30;
+pub const RESUME_REPLAY_WINDOW_SIZE: u64 = 64;
+pub const RESUME_SEEN_NONCE_CAP: usize = 256;
+const MIN_WALL_SECS_FOR_TTL: u64 = 1_700_000_000;
 
 pub const FRAME_REQUEST: u8 = 7;
 pub const FRAME_RESPONSE: u8 = 8;
@@ -67,8 +87,36 @@ pub const KEY_V3_TO_CLIENT: &[u8] = b"kido-aead-v3 agent to client";
 pub const REKEY_V3_TO_AGENT: &[u8] = b"kido-aead-v3 rekey client to agent";
 pub const REKEY_V3_TO_CLIENT: &[u8] = b"kido-aead-v3 rekey agent to client";
 
+pub const KEY_V3_RESUME_MASTER: &[u8] = b"kido-auth-v3 resume master key";
+pub const KEY_V3_RESUME_TICKET_ID: &[u8] = b"kido-auth-v3 resume ticket id";
+pub const TRANSCRIPT_V3_RESUME_DOMAIN: &[u8] = b"kido-auth-v3 resume transcript\x00";
+pub const KEY_V3_RESUME_TO_AGENT: &[u8] = b"kido-aead-v3 resume client to agent";
+pub const KEY_V3_RESUME_TO_CLIENT: &[u8] = b"kido-aead-v3 resume agent to client";
+pub const REKEY_V3_RESUME_TO_AGENT: &[u8] = b"kido-aead-v3 resume rekey client to agent";
+pub const REKEY_V3_RESUME_TO_CLIENT: &[u8] = b"kido-aead-v3 resume rekey agent to client";
+pub const RESUME_EARLY_REQ_AAD_DOMAIN: &[u8] = b"kido-auth-v3 resume 0rtt req\x00";
+pub const RESUME_ACK_DOMAIN: &[u8] = b"kido-auth-v3 resume ack\x00";
+
+pub const TRANSCRIPT_V3_FORK_DOMAIN: &[u8] = b"kido-auth-v3 fork transcript\x00";
+pub const KEY_V3_FORK_TO_AGENT: &[u8] = b"kido-aead-v3 fork client to agent";
+pub const KEY_V3_FORK_TO_CLIENT: &[u8] = b"kido-aead-v3 fork agent to client";
+pub const REKEY_V3_FORK_TO_AGENT: &[u8] = b"kido-aead-v3 fork rekey client to agent";
+pub const REKEY_V3_FORK_TO_CLIENT: &[u8] = b"kido-aead-v3 fork rekey agent to client";
+pub const KEY_V3_FORK_CHILD_RESUME: &[u8] = b"kido-auth-v3 fork child resume master";
+pub const KEY_V3_FORK_CHILD_TICKET: &[u8] = b"kido-auth-v3 fork child ticket id";
+pub const FORK_EARLY_REQ_AAD_DOMAIN: &[u8] = b"kido-auth-v3 fork 0rtt req\x00";
+pub const FORK_ACK_DOMAIN: &[u8] = b"kido-auth-v3 fork ack\x00";
+pub const FORK_MIX_CHILD_RESUME_DOMAIN: &[u8] = b"kido-auth-v3 fork mix child resume";
+pub const FORK_MIX_CHILD_TICKET_DOMAIN: &[u8] = b"kido-auth-v3 fork mix child ticket";
+pub const MIGRATE_REKEY_RESUME_DOMAIN: &[u8] = b"kido-auth-v3 migrate resume key";
+pub const MIGRATE_REKEY_TICKET_DOMAIN: &[u8] = b"kido-auth-v3 migrate ticket id";
+
 pub const ERR_PQ_REQUIRED: &str =
     "post-quantum kido-auth-v3 required; classical kido-auth-v2 rejected";
+pub const ERR_REKEM_REQUIRED: &str = "kido-auth-v3 full re-KEM handshake required";
+pub const ERR_STRICT_FULL_V3_REQUIRED: &str =
+    "strict isolation requires full kido-auth-v3 handshake";
+pub const ERR_REPLAY_DETECTED: &str = "kido-auth-v3 replay or duplicate nonce rejected";
 pub const ERR_UNAUTHORIZED: &str = "unauthorized";
 pub const ERR_BAD_REQUEST: &str = "bad request";
 
@@ -385,6 +433,79 @@ impl ChallengeV3 {
             proof: None,
         }
     }
+
+    #[must_use]
+    pub fn ok_ack(proof: [u8; RESUME_ACK_SIZE]) -> Self {
+        Self {
+            v: PROTOCOL_VERSION_V3,
+            ok: true,
+            error: None,
+            nonce: None,
+            key: None,
+            x25519_eph: None,
+            mlkem1024_ct: None,
+            sig: None,
+            proof: Some(proof.to_vec()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HelloResumeV3 {
+    pub v: u8,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub op: String,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub ticket_id: Vec<u8>,
+    #[serde(default)]
+    pub counter: u64,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub nonce: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub sealed_req: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HelloForkV3 {
+    pub v: u8,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub op: String,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub ticket_id: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub fork_salt: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub guest_entropy: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub sealed_req: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -576,13 +697,503 @@ pub fn derive_v3_channel_keys(
     ss_x25519: &[u8; X25519_KEY_SIZE],
     transcript: &[u8; TRANSCRIPT_V3_SIZE],
 ) -> (DirectionKeyMaterial, DirectionKeyMaterial) {
+    let (to_agent, to_client, _) =
+        derive_v3_channel_and_resume_keys(ss_mlkem1024, ss_x25519, transcript);
+    (to_agent, to_client)
+}
+
+#[derive(Clone)]
+pub struct ResumeKeyMaterial {
+    pub ticket_id: [u8; RESUME_TICKET_ID_SIZE],
+    pub master_key: Zeroizing<[u8; RESUME_KEY_SIZE]>,
+}
+
+impl fmt::Debug for ResumeKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResumeKeyMaterial")
+            .field("ticket_id_len", &self.ticket_id.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResumeKeyMaterial {
+    #[must_use]
+    pub fn new(
+        ticket_id: [u8; RESUME_TICKET_ID_SIZE],
+        master_key: [u8; RESUME_KEY_SIZE],
+    ) -> Self {
+        Self {
+            ticket_id,
+            master_key: Zeroizing::new(master_key),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumePolicy {
+    pub max_age: Duration,
+    pub max_bytes: u64,
+}
+
+impl Default for ResumePolicy {
+    fn default() -> Self {
+        Self {
+            max_age: Duration::from_secs(RESUME_MAX_AGE_SECS),
+            max_bytes: RESUME_MAX_BYTES,
+        }
+    }
+}
+
+impl ResumePolicy {
+    #[must_use]
+    pub const fn new(max_age: Duration, max_bytes: u64) -> Self {
+        Self { max_age, max_bytes }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeError {
+    ReKemRequired,
+    StrictRequired,
+    ReplayDetected,
+    InvalidTicket,
+    AuthFailed,
+    Protocol(String),
+}
+
+impl fmt::Display for ResumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReKemRequired => write!(f, "{ERR_REKEM_REQUIRED}"),
+            Self::StrictRequired => write!(f, "{ERR_STRICT_FULL_V3_REQUIRED}"),
+            Self::ReplayDetected => write!(f, "{ERR_REPLAY_DETECTED}"),
+            Self::InvalidTicket => write!(f, "{ERR_UNAUTHORIZED}"),
+            Self::AuthFailed => write!(f, "{ERR_UNAUTHORIZED}"),
+            Self::Protocol(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for ResumeError {}
+
+fn current_wall_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Sliding replay counter window plus bounded nonce uniqueness tracker for `v3-resume`.
+#[derive(Debug, Clone)]
+pub struct ResumeReplayWindow {
+    max_counter: u64,
+    seen_mask: u64,
+    seen_nonces: VecDeque<[u8; RESUME_NONCE_SIZE]>,
+}
+
+impl Default for ResumeReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResumeReplayWindow {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            max_counter: 0,
+            seen_mask: 0,
+            seen_nonces: VecDeque::with_capacity(32),
+        }
+    }
+
+    #[must_use]
+    pub fn max_counter(&self) -> u64 {
+        self.max_counter
+    }
+
+    #[must_use]
+    pub fn would_accept(&self, counter: u64, nonce: &[u8; RESUME_NONCE_SIZE]) -> bool {
+        if counter == 0 || nonce.iter().all(|&b| b == 0) {
+            return false;
+        }
+        if self.seen_nonces.iter().any(|seen| ct_eq(seen, nonce)) {
+            return false;
+        }
+        if self.max_counter == 0 || counter > self.max_counter {
+            return true;
+        }
+        let delta = self.max_counter - counter;
+        if delta >= RESUME_REPLAY_WINDOW_SIZE {
+            return false;
+        }
+        (self.seen_mask & (1u64 << delta)) == 0
+    }
+
+    pub fn check_and_mark(&mut self, counter: u64, nonce: [u8; RESUME_NONCE_SIZE]) -> bool {
+        if !self.would_accept(counter, &nonce) {
+            return false;
+        }
+        if self.max_counter == 0 {
+            self.max_counter = counter;
+            self.seen_mask = 1;
+        } else if counter > self.max_counter {
+            let shift = counter - self.max_counter;
+            if shift >= RESUME_REPLAY_WINDOW_SIZE {
+                self.seen_mask = 1;
+            } else {
+                self.seen_mask = (self.seen_mask << shift) | 1;
+            }
+            self.max_counter = counter;
+        } else {
+            let delta = self.max_counter - counter;
+            self.seen_mask |= 1u64 << delta;
+        }
+        if self.seen_nonces.len() >= RESUME_SEEN_NONCE_CAP {
+            self.seen_nonces.pop_front();
+        }
+        self.seen_nonces.push_back(nonce);
+        true
+    }
+}
+
+/// Agent-side state for an established `v3` resumption master key, enforcing replay rejection
+/// and the mandatory 24h / 1 GiB re-KEM rotation ceiling.
+pub struct ResumeSessionState {
+    ticket: ResumeKeyMaterial,
+    created_mono: Instant,
+    created_wall_secs: u64,
+    bytes_used: Arc<AtomicU64>,
+    replay: ResumeReplayWindow,
+    generation: u64,
+}
+
+impl ResumeSessionState {
+    #[must_use]
+    pub fn new(ticket: ResumeKeyMaterial, generation: u64) -> Self {
+        Self::new_at(ticket, generation, Instant::now(), current_wall_secs())
+    }
+
+    #[must_use]
+    pub fn new_at(
+        ticket: ResumeKeyMaterial,
+        generation: u64,
+        created_mono: Instant,
+        created_wall_secs: u64,
+    ) -> Self {
+        Self {
+            ticket,
+            created_mono,
+            created_wall_secs,
+            bytes_used: Arc::new(AtomicU64::new(0)),
+            replay: ResumeReplayWindow::new(),
+            generation,
+        }
+    }
+
+    #[must_use]
+    pub fn ticket(&self) -> &ResumeKeyMaterial {
+        &self.ticket
+    }
+
+    #[must_use]
+    pub fn ticket_id(&self) -> &[u8; RESUME_TICKET_ID_SIZE] {
+        &self.ticket.ticket_id
+    }
+
+    #[must_use]
+    pub fn master_key(&self) -> &[u8; RESUME_KEY_SIZE] {
+        &self.ticket.master_key
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn bytes_used(&self) -> u64 {
+        self.bytes_used.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bytes_used)
+    }
+
+    pub fn record_bytes(&self, n: u64) -> u64 {
+        self.bytes_used.fetch_add(n, Ordering::AcqRel).saturating_add(n)
+    }
+
+    #[must_use]
+    pub fn is_rekem_required(
+        &self,
+        policy: ResumePolicy,
+        now_mono: Instant,
+        now_wall_secs: u64,
+    ) -> bool {
+        if now_mono.saturating_duration_since(self.created_mono) >= policy.max_age {
+            return true;
+        }
+        if self.created_wall_secs >= MIN_WALL_SECS_FOR_TTL
+            && now_wall_secs >= self.created_wall_secs
+            && now_wall_secs - self.created_wall_secs >= policy.max_age.as_secs()
+        {
+            return true;
+        }
+        if self.bytes_used.load(Ordering::Acquire) >= policy.max_bytes {
+            return true;
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn replay_window(&self) -> &ResumeReplayWindow {
+        &self.replay
+    }
+
+    pub fn replay_window_mut(&mut self) -> &mut ResumeReplayWindow {
+        &mut self.replay
+    }
+}
+
+/// Derives directional `(to_agent, to_client)` keys and the `v3` resumption master key/ticket ID
+/// from a completed hybrid `ML-KEM-1024 + X25519` handshake.
+#[must_use]
+pub fn derive_v3_channel_and_resume_keys(
+    ss_mlkem1024: &[u8; MLKEM1024_SS_SIZE],
+    ss_x25519: &[u8; X25519_KEY_SIZE],
+    transcript: &[u8; TRANSCRIPT_V3_SIZE],
+) -> (DirectionKeyMaterial, DirectionKeyMaterial, ResumeKeyMaterial) {
     let mut ikm = Zeroizing::new([0u8; MLKEM1024_SS_SIZE + X25519_KEY_SIZE]);
     ikm[..MLKEM1024_SS_SIZE].copy_from_slice(ss_mlkem1024);
     ikm[MLKEM1024_SS_SIZE..].copy_from_slice(ss_x25519);
     let hk = Hkdf::<Sha512>::new(Some(transcript), &*ikm);
     let to_agent = DirectionKeyMaterial::from_hkdf(&hk, KEY_V3_TO_AGENT, REKEY_V3_TO_AGENT);
     let to_client = DirectionKeyMaterial::from_hkdf(&hk, KEY_V3_TO_CLIENT, REKEY_V3_TO_CLIENT);
-    (to_agent, to_client)
+    let mut master_key = Zeroizing::new([0u8; RESUME_KEY_SIZE]);
+    hk.expand(KEY_V3_RESUME_MASTER, &mut *master_key)
+        .expect("32-byte HKDF-SHA512 resume key is valid");
+    let mut ticket_id = [0u8; RESUME_TICKET_ID_SIZE];
+    hk.expand(KEY_V3_RESUME_TICKET_ID, &mut ticket_id)
+        .expect("16-byte HKDF-SHA512 ticket id is valid");
+    (
+        to_agent,
+        to_client,
+        ResumeKeyMaterial {
+            ticket_id,
+            master_key,
+        },
+    )
+}
+
+#[must_use]
+pub fn resume_transcript_v3(
+    ticket_id: &[u8; RESUME_TICKET_ID_SIZE],
+    counter: u64,
+    client_nonce: &[u8; RESUME_NONCE_SIZE],
+) -> [u8; TRANSCRIPT_V3_SIZE] {
+    let mut h = Sha512::new();
+    h.update(TRANSCRIPT_V3_RESUME_DOMAIN);
+    h.update(VERSION_V3.as_bytes());
+    h.update(ticket_id);
+    h.update(counter.to_be_bytes());
+    h.update(client_nonce);
+    h.finalize().into()
+}
+
+/// Derives per-connection `(to_agent, to_client, ack)` key material for `v3-resume` (0-RTT)
+/// using `HKDF-SHA512(master_key, resume_transcript)`.
+#[must_use]
+pub fn derive_v3_resume_keys(
+    master_key: &[u8; RESUME_KEY_SIZE],
+    transcript: &[u8; TRANSCRIPT_V3_SIZE],
+) -> (DirectionKeyMaterial, DirectionKeyMaterial, [u8; RESUME_ACK_SIZE]) {
+    let hk = Hkdf::<Sha512>::new(Some(transcript), master_key);
+    let to_agent =
+        DirectionKeyMaterial::from_hkdf(&hk, KEY_V3_RESUME_TO_AGENT, REKEY_V3_RESUME_TO_AGENT);
+    let to_client =
+        DirectionKeyMaterial::from_hkdf(&hk, KEY_V3_RESUME_TO_CLIENT, REKEY_V3_RESUME_TO_CLIENT);
+    let mut ack = [0u8; RESUME_ACK_SIZE];
+    hk.expand(RESUME_ACK_DOMAIN, &mut ack)
+        .expect("32-byte HKDF-SHA512 resume ack is valid");
+    (to_agent, to_client, ack)
+}
+
+pub struct ForkDerivedKeys {
+    pub to_agent: DirectionKeyMaterial,
+    pub to_client: DirectionKeyMaterial,
+    pub child_resume: ResumeKeyMaterial,
+    pub ack: [u8; RESUME_ACK_SIZE],
+    pub transcript: [u8; TRANSCRIPT_V3_SIZE],
+}
+
+#[must_use]
+pub fn fork_transcript_v3(
+    parent_ticket_id: &[u8; RESUME_TICKET_ID_SIZE],
+    fork_salt: &[u8; FORK_SALT_SIZE],
+    guest_entropy: &[u8; FORK_ENTROPY_SIZE],
+) -> [u8; TRANSCRIPT_V3_SIZE] {
+    let mut h = Sha512::new();
+    h.update(TRANSCRIPT_V3_FORK_DOMAIN);
+    h.update(VERSION_V3.as_bytes());
+    h.update(parent_ticket_id);
+    h.update(fork_salt);
+    h.update(guest_entropy);
+    h.finalize().into()
+}
+
+/// Derives isolated per-fork directional channel keys and child resumption key material via
+/// `HKDF-SHA512(parent_resume_key, fork_salt || guest_entropy)` bound to `parent_ticket_id`.
+pub fn derive_v3_fork_keys(
+    parent_resume_key: &[u8; RESUME_KEY_SIZE],
+    parent_ticket_id: &[u8; RESUME_TICKET_ID_SIZE],
+    fork_salt: &[u8; FORK_SALT_SIZE],
+    guest_entropy: &[u8],
+) -> Result<ForkDerivedKeys, String> {
+    let entropy_arr: &[u8; FORK_ENTROPY_SIZE] = guest_entropy
+        .try_into()
+        .map_err(|_| format!("fork_entropy must be {FORK_ENTROPY_SIZE} bytes"))?;
+    let mut salt = Zeroizing::new([0u8; FORK_SALT_SIZE + FORK_ENTROPY_SIZE]);
+    salt[..FORK_SALT_SIZE].copy_from_slice(fork_salt);
+    salt[FORK_SALT_SIZE..].copy_from_slice(entropy_arr);
+    let hk = Hkdf::<Sha512>::new(Some(&*salt), parent_resume_key);
+    let transcript = fork_transcript_v3(parent_ticket_id, fork_salt, entropy_arr);
+
+    let mut info_agent = Vec::with_capacity(KEY_V3_FORK_TO_AGENT.len() + RESUME_TICKET_ID_SIZE);
+    info_agent.extend_from_slice(KEY_V3_FORK_TO_AGENT);
+    info_agent.extend_from_slice(parent_ticket_id);
+    let to_agent = DirectionKeyMaterial::from_hkdf(&hk, &info_agent, REKEY_V3_FORK_TO_AGENT);
+
+    let mut info_client = Vec::with_capacity(KEY_V3_FORK_TO_CLIENT.len() + RESUME_TICKET_ID_SIZE);
+    info_client.extend_from_slice(KEY_V3_FORK_TO_CLIENT);
+    info_client.extend_from_slice(parent_ticket_id);
+    let to_client = DirectionKeyMaterial::from_hkdf(&hk, &info_client, REKEY_V3_FORK_TO_CLIENT);
+
+    let mut child_master = Zeroizing::new([0u8; RESUME_KEY_SIZE]);
+    let mut info_child =
+        Vec::with_capacity(KEY_V3_FORK_CHILD_RESUME.len() + RESUME_TICKET_ID_SIZE);
+    info_child.extend_from_slice(KEY_V3_FORK_CHILD_RESUME);
+    info_child.extend_from_slice(parent_ticket_id);
+    hk.expand(&info_child, &mut *child_master)
+        .expect("32-byte HKDF-SHA512 child resume key is valid");
+
+    let mut child_ticket_id = [0u8; RESUME_TICKET_ID_SIZE];
+    let mut info_tid = Vec::with_capacity(KEY_V3_FORK_CHILD_TICKET.len() + RESUME_TICKET_ID_SIZE);
+    info_tid.extend_from_slice(KEY_V3_FORK_CHILD_TICKET);
+    info_tid.extend_from_slice(parent_ticket_id);
+    hk.expand(&info_tid, &mut child_ticket_id)
+        .expect("16-byte HKDF-SHA512 child ticket id is valid");
+
+    let mut ack = [0u8; RESUME_ACK_SIZE];
+    let mut info_ack = Vec::with_capacity(FORK_ACK_DOMAIN.len() + RESUME_TICKET_ID_SIZE);
+    info_ack.extend_from_slice(FORK_ACK_DOMAIN);
+    info_ack.extend_from_slice(parent_ticket_id);
+    hk.expand(&info_ack, &mut ack)
+        .expect("32-byte HKDF-SHA512 fork ack is valid");
+
+    Ok(ForkDerivedKeys {
+        to_agent,
+        to_client,
+        child_resume: ResumeKeyMaterial {
+            ticket_id: child_ticket_id,
+            master_key: child_master,
+        },
+        ack,
+        transcript,
+    })
+}
+
+/// Mixes optional host-supplied confidential entropy into a fork-derived child resume key.
+#[must_use]
+pub fn mix_child_resume_key(
+    derived: &ResumeKeyMaterial,
+    extra_secret: &[u8; RESUME_KEY_SIZE],
+) -> ResumeKeyMaterial {
+    let hk = Hkdf::<Sha512>::new(Some(extra_secret), &*derived.master_key);
+    let mut master_key = Zeroizing::new([0u8; RESUME_KEY_SIZE]);
+    hk.expand(FORK_MIX_CHILD_RESUME_DOMAIN, &mut *master_key)
+        .expect("32-byte HKDF-SHA512 mixed resume key is valid");
+    let mut ticket_id = [0u8; RESUME_TICKET_ID_SIZE];
+    hk.expand(FORK_MIX_CHILD_TICKET_DOMAIN, &mut ticket_id)
+        .expect("16-byte HKDF-SHA512 mixed ticket id is valid");
+    ResumeKeyMaterial {
+        ticket_id,
+        master_key,
+    }
+}
+
+/// Derives fresh post-cutover destination node resumption key material for `OP_MIGRATE_REKEY`.
+#[must_use]
+pub fn derive_v3_migrate_resume_key(
+    base_secret: &[u8],
+    migrate_nonce: &[u8; MIGRATE_NONCE_SIZE],
+    dest_host_key: &[u8],
+) -> ResumeKeyMaterial {
+    let mut salt = Zeroizing::new(Vec::with_capacity(migrate_nonce.len() + dest_host_key.len()));
+    salt.extend_from_slice(migrate_nonce);
+    salt.extend_from_slice(dest_host_key);
+    let hk = Hkdf::<Sha512>::new(Some(&salt), base_secret);
+    let mut master_key = Zeroizing::new([0u8; RESUME_KEY_SIZE]);
+    hk.expand(MIGRATE_REKEY_RESUME_DOMAIN, &mut *master_key)
+        .expect("32-byte HKDF-SHA512 migrate resume key is valid");
+    let mut ticket_id = [0u8; RESUME_TICKET_ID_SIZE];
+    hk.expand(MIGRATE_REKEY_TICKET_DOMAIN, &mut ticket_id)
+        .expect("16-byte HKDF-SHA512 migrate ticket id is valid");
+    ResumeKeyMaterial {
+        ticket_id,
+        master_key,
+    }
+}
+
+fn early_req_aad(domain: &[u8], transcript: &[u8; TRANSCRIPT_V3_SIZE]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(domain.len() + TRANSCRIPT_V3_SIZE);
+    aad.extend_from_slice(domain);
+    aad.extend_from_slice(transcript);
+    aad
+}
+
+fn seal_early_req(
+    cipher: &Cipher,
+    aad_domain: &[u8],
+    transcript: &[u8; TRANSCRIPT_V3_SIZE],
+    raw_req: &[u8],
+) -> Result<Vec<u8>, String> {
+    if raw_req.is_empty() || raw_req.len() >= MAX_LINE {
+        return Err(format!(
+            "early request length {} out of bounds (1..{MAX_LINE})",
+            raw_req.len()
+        ));
+    }
+    let aad = early_req_aad(aad_domain, transcript);
+    let nonce = seq_nonce(0);
+    let mut buf = Vec::with_capacity(raw_req.len() + GCM_TAG_SIZE);
+    buf.extend_from_slice(raw_req);
+    let tag = cipher
+        .encrypt_in_place_detached(&nonce, &aad, &mut buf)
+        .map_err(|()| "early request AES-256-GCM encryption failed".to_string())?;
+    buf.extend_from_slice(&tag);
+    Ok(buf)
+}
+
+fn open_early_req(
+    cipher: &Cipher,
+    aad_domain: &[u8],
+    transcript: &[u8; TRANSCRIPT_V3_SIZE],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, ResumeError> {
+    if sealed.len() < GCM_TAG_SIZE + 2 || sealed.len() > MAX_LINE + GCM_TAG_SIZE {
+        return Err(ResumeError::AuthFailed);
+    }
+    let ct_len = sealed.len() - GCM_TAG_SIZE;
+    let aad = early_req_aad(aad_domain, transcript);
+    let nonce = seq_nonce(0);
+    let mut buf = Zeroizing::new(sealed[..ct_len].to_vec());
+    let tag: &[u8; GCM_TAG_SIZE] = sealed[ct_len..].try_into().expect("16-byte GCM tag");
+    cipher
+        .decrypt_in_place_detached(&nonce, &aad, &mut buf, tag)
+        .map_err(|()| ResumeError::AuthFailed)?;
+    Ok(buf)
 }
 
 #[derive(Debug)]
@@ -756,6 +1367,7 @@ pub struct PqChannelWriter<W> {
     bytes_in_epoch: u64,
     rekey_policy: RekeyPolicy,
     rekey_count: u64,
+    byte_budget: Option<Arc<AtomicU64>>,
     wbuf: Vec<u8>,
     werr: Option<PqFrameError>,
 }
@@ -778,6 +1390,10 @@ impl<W> PqChannelWriter<W> {
 
     pub fn set_rekey_policy(&mut self, policy: RekeyPolicy) {
         self.rekey_policy = policy;
+    }
+
+    pub fn set_byte_budget(&mut self, budget: Arc<AtomicU64>) {
+        self.byte_budget = Some(budget);
     }
 }
 
@@ -859,6 +1475,9 @@ impl<W: Write> PqChannelWriter<W> {
         }
         self.write_sealed_raw(typ, payload)?;
         self.bytes_in_epoch = self.bytes_in_epoch.saturating_add(payload.len() as u64);
+        if let Some(ref budget) = self.byte_budget {
+            budget.fetch_add(payload.len() as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -881,6 +1500,7 @@ pub struct PqChannelReader<R> {
     rseq: u64,
     bytes_in_epoch: u64,
     rekey_count: u64,
+    byte_budget: Option<Arc<AtomicU64>>,
     rerr: Option<PqFrameError>,
     transcript: [u8; TRANSCRIPT_V3_SIZE],
 }
@@ -904,6 +1524,10 @@ impl<R> PqChannelReader<R> {
     #[must_use]
     pub fn transcript(&self) -> &[u8; TRANSCRIPT_V3_SIZE] {
         &self.transcript
+    }
+
+    pub fn set_byte_budget(&mut self, budget: Arc<AtomicU64>) {
+        self.byte_budget = Some(budget);
     }
 }
 
@@ -973,6 +1597,9 @@ impl<R: Read> PqChannelReader<R> {
                 }
                 Ok((typ, payload)) => {
                     self.bytes_in_epoch = self.bytes_in_epoch.saturating_add(payload.len() as u64);
+                    if let Some(ref budget) = self.byte_budget {
+                        budget.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    }
                     return Ok((typ, payload));
                 }
                 Err(e) => {
@@ -1061,6 +1688,7 @@ pub fn new_v3_channel_pair<W, R>(
             bytes_in_epoch: 0,
             rekey_policy,
             rekey_count: 0,
+            byte_budget: None,
             wbuf: Vec::new(),
             werr: None,
         },
@@ -1070,6 +1698,7 @@ pub fn new_v3_channel_pair<W, R>(
             rseq: 0,
             bytes_in_epoch: 0,
             rekey_count: 0,
+            byte_budget: None,
             rerr: None,
             transcript,
         },
@@ -1081,11 +1710,12 @@ pub struct AgentChallengeV3Parts {
     pub seal: DirectionKeyMaterial,
     pub open: DirectionKeyMaterial,
     pub transcript: [u8; TRANSCRIPT_V3_SIZE],
+    pub resume_key: ResumeKeyMaterial,
 }
 
 /// Core agent side of `kido-auth-v3`: validates `HelloV3`, runs hybrid `ML-KEM-1024 + X25519`,
-/// derives directional `AES-256-GCM` + `HKDF-SHA512` ratchet keys, and signs the `SHA-512`
-/// transcript with `ML-DSA-87`.
+/// derives directional `AES-256-GCM` + `HKDF-SHA512` ratchet keys and resumption master material,
+/// and signs the `SHA-512` transcript with `ML-DSA-87`.
 pub fn agent_challenge_v3_parts(
     identity: &MlDsa87SigningKey,
     boot: Option<&[u8]>,
@@ -1145,7 +1775,8 @@ pub fn agent_challenge_v3_parts(
         agent_pk_bytes,
     );
 
-    let (to_agent, to_client) = derive_v3_channel_keys(&ss_mlkem, &ss_x25519, &transcript);
+    let (to_agent, to_client, resume_key) =
+        derive_v3_channel_and_resume_keys(&ss_mlkem, &ss_x25519, &transcript);
 
     let agent_digest = agent_sig_digest_v3(&transcript);
     let sig = identity.sign(&agent_digest, AGENT_V3_DOMAIN)?;
@@ -1167,6 +1798,7 @@ pub fn agent_challenge_v3_parts(
         seal: to_client,
         open: to_agent,
         transcript,
+        resume_key,
     })
 }
 
@@ -1189,6 +1821,7 @@ pub fn agent_challenge_v3<W, R>(
         bytes_in_epoch: 0,
         rekey_policy,
         rekey_count: 0,
+        byte_budget: None,
         wbuf: Vec::new(),
         werr: None,
     };
@@ -1198,10 +1831,183 @@ pub fn agent_challenge_v3<W, R>(
         rseq: 0,
         bytes_in_epoch: 0,
         rekey_count: 0,
+        byte_budget: None,
         rerr: None,
         transcript: parts.transcript,
     };
     Ok((parts.challenge, cw, cr))
+}
+
+pub struct AgentResumeV3Parts {
+    pub challenge: ChallengeV3,
+    pub seal: DirectionKeyMaterial,
+    pub open: DirectionKeyMaterial,
+    pub raw_req: Zeroizing<Vec<u8>>,
+    pub transcript: [u8; TRANSCRIPT_V3_SIZE],
+    pub counter: u64,
+    pub nonce: [u8; RESUME_NONCE_SIZE],
+}
+
+/// Verifies and decrypts a 0-RTT `HelloResumeV3` against `ticket` without mutating replay state.
+/// Callers MUST commit `(counter, nonce)` into `ResumeReplayWindow` only after this succeeds.
+pub fn agent_verify_resume_v3_candidate(
+    ticket: &ResumeKeyMaterial,
+    hello: &HelloResumeV3,
+) -> Result<AgentResumeV3Parts, ResumeError> {
+    if hello.v != PROTOCOL_VERSION_V3 {
+        return Err(ResumeError::Protocol(ERR_PQ_REQUIRED.to_owned()));
+    }
+    if hello.op != OP_HELLO_RESUME {
+        return Err(ResumeError::Protocol("hello_resume: unexpected op".to_owned()));
+    }
+    let tid: [u8; RESUME_TICKET_ID_SIZE] = hello
+        .ticket_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::InvalidTicket)?;
+    if !ct_eq(&tid, &ticket.ticket_id) {
+        return Err(ResumeError::InvalidTicket);
+    }
+    if hello.counter == 0 {
+        return Err(ResumeError::ReplayDetected);
+    }
+    let nonce: [u8; RESUME_NONCE_SIZE] = hello
+        .nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::Protocol("hello_resume: invalid nonce length".to_owned()))?;
+    if nonce.iter().all(|&b| b == 0) {
+        return Err(ResumeError::ReplayDetected);
+    }
+
+    let transcript = resume_transcript_v3(&tid, hello.counter, &nonce);
+    let (to_agent, to_client, ack) = derive_v3_resume_keys(&ticket.master_key, &transcript);
+    let raw_req = open_early_req(
+        to_agent.cipher(),
+        RESUME_EARLY_REQ_AAD_DOMAIN,
+        &transcript,
+        &hello.sealed_req,
+    )?;
+
+    Ok(AgentResumeV3Parts {
+        challenge: ChallengeV3::ok_ack(ack),
+        seal: to_client,
+        open: to_agent,
+        raw_req,
+        transcript,
+        counter: hello.counter,
+        nonce,
+    })
+}
+
+/// Validates and accepts a 0-RTT `HelloResumeV3` against `state`, enforcing the 24h / 1 GiB
+/// re-KEM ceiling, replay counter window, and nonce uniqueness without mutating replay state
+/// on authentication failures.
+pub fn agent_accept_resume_v3(
+    state: &mut ResumeSessionState,
+    policy: ResumePolicy,
+    hello: &HelloResumeV3,
+    now_mono: Instant,
+    now_wall_secs: u64,
+) -> Result<AgentResumeV3Parts, ResumeError> {
+    if state.is_rekem_required(policy, now_mono, now_wall_secs) {
+        return Err(ResumeError::ReKemRequired);
+    }
+    let tid: [u8; RESUME_TICKET_ID_SIZE] = hello
+        .ticket_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::InvalidTicket)?;
+    if !ct_eq(&tid, state.ticket_id()) {
+        return Err(ResumeError::InvalidTicket);
+    }
+    let nonce: [u8; RESUME_NONCE_SIZE] = hello
+        .nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::Protocol("hello_resume: invalid nonce length".to_owned()))?;
+    if !state.replay.would_accept(hello.counter, &nonce) {
+        return Err(ResumeError::ReplayDetected);
+    }
+
+    let parts = agent_verify_resume_v3_candidate(&state.ticket, hello)?;
+    if !state.replay.check_and_mark(parts.counter, parts.nonce) {
+        return Err(ResumeError::ReplayDetected);
+    }
+    state.record_bytes(hello.sealed_req.len() as u64);
+    Ok(parts)
+}
+
+pub struct AgentForkV3Parts {
+    pub challenge: ChallengeV3,
+    pub seal: DirectionKeyMaterial,
+    pub open: DirectionKeyMaterial,
+    pub child_resume: ResumeKeyMaterial,
+    pub raw_req: Zeroizing<Vec<u8>>,
+    pub transcript: [u8; TRANSCRIPT_V3_SIZE],
+    pub fork_salt: [u8; FORK_SALT_SIZE],
+    pub guest_entropy: [u8; FORK_ENTROPY_SIZE],
+}
+
+/// Validates and decrypts a 0-RTT `HelloForkV3` using
+/// `HKDF-SHA512(parent_resume_key, fork_salt || guest_entropy)`.
+pub fn agent_accept_fork_v3(
+    parent_ticket: &ResumeKeyMaterial,
+    hello: &HelloForkV3,
+) -> Result<AgentForkV3Parts, ResumeError> {
+    if hello.v != PROTOCOL_VERSION_V3 {
+        return Err(ResumeError::Protocol(ERR_PQ_REQUIRED.to_owned()));
+    }
+    if hello.op != OP_HELLO_FORK {
+        return Err(ResumeError::Protocol("hello_fork: unexpected op".to_owned()));
+    }
+    let tid: [u8; RESUME_TICKET_ID_SIZE] = hello
+        .ticket_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::InvalidTicket)?;
+    if !ct_eq(&tid, &parent_ticket.ticket_id) {
+        return Err(ResumeError::InvalidTicket);
+    }
+    let fork_salt: [u8; FORK_SALT_SIZE] = hello
+        .fork_salt
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::Protocol("hello_fork: invalid fork_salt length".to_owned()))?;
+    if fork_salt.iter().all(|&b| b == 0) {
+        return Err(ResumeError::ReplayDetected);
+    }
+    let guest_entropy: [u8; FORK_ENTROPY_SIZE] = hello
+        .guest_entropy
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::Protocol("hello_fork: invalid guest_entropy length".to_owned()))?;
+
+    let derived = derive_v3_fork_keys(
+        &parent_ticket.master_key,
+        &parent_ticket.ticket_id,
+        &fork_salt,
+        &guest_entropy,
+    )
+    .map_err(ResumeError::Protocol)?;
+
+    let raw_req = open_early_req(
+        derived.to_agent.cipher(),
+        FORK_EARLY_REQ_AAD_DOMAIN,
+        &derived.transcript,
+        &hello.sealed_req,
+    )?;
+
+    Ok(AgentForkV3Parts {
+        challenge: ChallengeV3::ok_ack(derived.ack),
+        seal: derived.to_client,
+        open: derived.to_agent,
+        child_resume: derived.child_resume,
+        raw_req,
+        transcript: derived.transcript,
+        fork_salt,
+        guest_entropy,
+    })
 }
 
 pub struct ClientHelloV3State {
@@ -1246,7 +2052,7 @@ impl ClientHelloV3State {
         ))
     }
 
-    pub fn finish<W, R>(
+    pub fn finish_with_resume<W, R>(
         self,
         challenge: &ChallengeV3,
         boot_secret: Option<&[u8]>,
@@ -1254,7 +2060,15 @@ impl ClientHelloV3State {
         rekey_policy: RekeyPolicy,
         w: W,
         r: R,
-    ) -> Result<(MlDsa87VerifyingKey, PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+    ) -> Result<
+        (
+            MlDsa87VerifyingKey,
+            ResumeKeyMaterial,
+            PqChannelWriter<W>,
+            PqChannelReader<R>,
+        ),
+        ClientHandshakeError,
+    > {
         if let Some(ref err_msg) = challenge.error
             && !err_msg.is_empty()
         {
@@ -1342,16 +2156,56 @@ impl ClientHelloV3State {
         }
         let ss_x25519 = Zeroizing::new(*shared_x25519.as_bytes());
 
-        let (cw, cr) =
-            new_v3_channel_pair(&ss_mlkem, &ss_x25519, transcript, true, rekey_policy, w, r);
+        let (to_agent, to_client, resume_key) =
+            derive_v3_channel_and_resume_keys(&ss_mlkem, &ss_x25519, &transcript);
+        let cw = PqChannelWriter {
+            w,
+            keys: to_agent,
+            wseq: 0,
+            bytes_in_epoch: 0,
+            rekey_policy,
+            rekey_count: 0,
+            byte_budget: None,
+            wbuf: Vec::new(),
+            werr: None,
+        };
+        let cr = PqChannelReader {
+            r,
+            keys: to_client,
+            rseq: 0,
+            bytes_in_epoch: 0,
+            rekey_count: 0,
+            byte_budget: None,
+            rerr: None,
+            transcript,
+        };
+        Ok((agent_pk, resume_key, cw, cr))
+    }
+
+    pub fn finish<W, R>(
+        self,
+        challenge: &ChallengeV3,
+        boot_secret: Option<&[u8]>,
+        pinned_agent_pk: Option<&MlDsa87VerifyingKey>,
+        rekey_policy: RekeyPolicy,
+        w: W,
+        r: R,
+    ) -> Result<(MlDsa87VerifyingKey, PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+        let (agent_pk, _resume, cw, cr) = self.finish_with_resume(
+            challenge,
+            boot_secret,
+            pinned_agent_pk,
+            rekey_policy,
+            w,
+            r,
+        )?;
         Ok((agent_pk, cw, cr))
     }
 }
 
-/// Complete client side of `kido-auth-v3`: exchanges `HelloV3`/`ChallengeV3`, authenticates the
-/// agent (ML-DSA-87 + optional HMAC-SHA512 boot proof), establishes the ratcheting AES-256-GCM
-/// channel, signs `req` with the host's ML-DSA-87 key, and transmits sealed `FRAME_REQUEST`.
-pub fn client_handshake_v3<W: Write, R: BufRead, T: Serialize>(
+/// Complete client side of `kido-auth-v3`, also returning the derived `ResumeKeyMaterial`
+/// for subsequent 0-RTT `v3-resume` and `v3-fork` connections.
+pub fn client_handshake_v3_with_resume<W: Write, R: BufRead, T: Serialize>(
     mut w: W,
     mut br: R,
     host_sk: &MlDsa87SigningKey,
@@ -1359,7 +2213,15 @@ pub fn client_handshake_v3<W: Write, R: BufRead, T: Serialize>(
     pinned_agent_pk: Option<&MlDsa87VerifyingKey>,
     req: &T,
     rekey_policy: RekeyPolicy,
-) -> Result<(MlDsa87VerifyingKey, PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+) -> Result<
+    (
+        MlDsa87VerifyingKey,
+        ResumeKeyMaterial,
+        PqChannelWriter<W>,
+        PqChannelReader<R>,
+    ),
+    ClientHandshakeError,
+> {
     let (hello, state) = ClientHelloV3State::initiate(pinned_agent_pk)
         .map_err(ClientHandshakeError::Protocol)?;
     write_line(&mut w, &hello).map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
@@ -1368,8 +2230,8 @@ pub fn client_handshake_v3<W: Write, R: BufRead, T: Serialize>(
     let challenge: ChallengeV3 = serde_json::from_slice(&ch_line)
         .map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
 
-    let (agent_pk, mut cw, cr) =
-        state.finish(&challenge, boot_secret, pinned_agent_pk, rekey_policy, w, br)?;
+    let (agent_pk, resume_key, mut cw, cr) =
+        state.finish_with_resume(&challenge, boot_secret, pinned_agent_pk, rekey_policy, w, br)?;
 
     let body = Zeroizing::new(
         serde_json::to_vec(req).map_err(|e| ClientHandshakeError::Protocol(e.to_string()))?,
@@ -1392,7 +2254,330 @@ pub fn client_handshake_v3<W: Write, R: BufRead, T: Serialize>(
     }
     cw.write_frame(FRAME_REQUEST, signed.as_bytes())
         .map_err(|e| ClientHandshakeError::Protocol(e.to_string()))?;
+    Ok((agent_pk, resume_key, cw, cr))
+}
+
+/// Complete client side of `kido-auth-v3`: exchanges `HelloV3`/`ChallengeV3`, authenticates the
+/// agent (ML-DSA-87 + optional HMAC-SHA512 boot proof), establishes the ratcheting AES-256-GCM
+/// channel, signs `req` with the host's ML-DSA-87 key, and transmits sealed `FRAME_REQUEST`.
+pub fn client_handshake_v3<W: Write, R: BufRead, T: Serialize>(
+    w: W,
+    br: R,
+    host_sk: &MlDsa87SigningKey,
+    boot_secret: Option<&[u8]>,
+    pinned_agent_pk: Option<&MlDsa87VerifyingKey>,
+    req: &T,
+    rekey_policy: RekeyPolicy,
+) -> Result<(MlDsa87VerifyingKey, PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+    let (agent_pk, _resume, cw, cr) = client_handshake_v3_with_resume(
+        w,
+        br,
+        host_sk,
+        boot_secret,
+        pinned_agent_pk,
+        req,
+        rekey_policy,
+    )?;
     Ok((agent_pk, cw, cr))
+}
+
+/// Client-side state for issuing 0-RTT `v3-resume` connections with monotonic counters and
+/// 24h / 1 GiB re-KEM ceiling tracking.
+pub struct ResumeClientTicket {
+    ticket: ResumeKeyMaterial,
+    created_mono: Instant,
+    created_wall_secs: u64,
+    next_counter: u64,
+    bytes_used: Arc<AtomicU64>,
+    policy: ResumePolicy,
+}
+
+impl ResumeClientTicket {
+    #[must_use]
+    pub fn new(ticket: ResumeKeyMaterial, policy: ResumePolicy) -> Self {
+        Self::new_at(ticket, policy, Instant::now(), current_wall_secs())
+    }
+
+    #[must_use]
+    pub fn new_at(
+        ticket: ResumeKeyMaterial,
+        policy: ResumePolicy,
+        created_mono: Instant,
+        created_wall_secs: u64,
+    ) -> Self {
+        Self {
+            ticket,
+            created_mono,
+            created_wall_secs,
+            next_counter: 1,
+            bytes_used: Arc::new(AtomicU64::new(0)),
+            policy,
+        }
+    }
+
+    #[must_use]
+    pub fn ticket(&self) -> &ResumeKeyMaterial {
+        &self.ticket
+    }
+
+    #[must_use]
+    pub fn bytes_used(&self) -> u64 {
+        self.bytes_used.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn is_rekem_required(&self) -> bool {
+        self.is_rekem_required_at(Instant::now(), current_wall_secs())
+    }
+
+    #[must_use]
+    pub fn is_rekem_required_at(&self, now_mono: Instant, now_wall_secs: u64) -> bool {
+        if self.next_counter == u64::MAX {
+            return true;
+        }
+        if now_mono.saturating_duration_since(self.created_mono) >= self.policy.max_age {
+            return true;
+        }
+        if self.created_wall_secs >= MIN_WALL_SECS_FOR_TTL
+            && now_wall_secs >= self.created_wall_secs
+            && now_wall_secs - self.created_wall_secs >= self.policy.max_age.as_secs()
+        {
+            return true;
+        }
+        self.bytes_used.load(Ordering::Acquire) >= self.policy.max_bytes
+    }
+
+    /// Prepares a 0-RTT `HelloResumeV3` carrying the AES-256-GCM encrypted request at `seq=0`
+    /// and returns the pending channel state (whose outbound channel starts at `wseq=1`).
+    pub fn initiate<T: Serialize>(
+        &mut self,
+        req: &T,
+    ) -> Result<(HelloResumeV3, ClientResumeV3State), ResumeError> {
+        self.initiate_at(req, Instant::now(), current_wall_secs())
+    }
+
+    pub fn initiate_at<T: Serialize>(
+        &mut self,
+        req: &T,
+        now_mono: Instant,
+        now_wall_secs: u64,
+    ) -> Result<(HelloResumeV3, ClientResumeV3State), ResumeError> {
+        if self.is_rekem_required_at(now_mono, now_wall_secs) {
+            return Err(ResumeError::ReKemRequired);
+        }
+        let counter = self.next_counter;
+        self.next_counter = counter.checked_add(1).ok_or(ResumeError::ReKemRequired)?;
+
+        let mut nonce = [0u8; RESUME_NONCE_SIZE];
+        loop {
+            OsRng.fill_bytes(&mut nonce);
+            if nonce.iter().any(|&b| b != 0) {
+                break;
+            }
+        }
+        let raw_req = Zeroizing::new(
+            serde_json::to_vec(req).map_err(|e| ResumeError::Protocol(e.to_string()))?,
+        );
+        let transcript = resume_transcript_v3(&self.ticket.ticket_id, counter, &nonce);
+        let (to_agent, to_client, expected_ack) =
+            derive_v3_resume_keys(&self.ticket.master_key, &transcript);
+        let sealed_req = seal_early_req(
+            to_agent.cipher(),
+            RESUME_EARLY_REQ_AAD_DOMAIN,
+            &transcript,
+            &raw_req,
+        )
+        .map_err(ResumeError::Protocol)?;
+        self.bytes_used
+            .fetch_add(sealed_req.len() as u64, Ordering::Relaxed);
+
+        let hello = HelloResumeV3 {
+            v: PROTOCOL_VERSION_V3,
+            op: OP_HELLO_RESUME.to_owned(),
+            ticket_id: self.ticket.ticket_id.to_vec(),
+            counter,
+            nonce: nonce.to_vec(),
+            sealed_req,
+        };
+        Ok((
+            hello,
+            ClientResumeV3State {
+                seal: to_agent,
+                open: to_client,
+                expected_ack,
+                transcript,
+                bytes_used: Arc::clone(&self.bytes_used),
+            },
+        ))
+    }
+}
+
+pub struct ClientResumeV3State {
+    seal: DirectionKeyMaterial,
+    open: DirectionKeyMaterial,
+    expected_ack: [u8; RESUME_ACK_SIZE],
+    transcript: [u8; TRANSCRIPT_V3_SIZE],
+    bytes_used: Arc<AtomicU64>,
+}
+
+impl ClientResumeV3State {
+    pub fn finish<W, R>(
+        self,
+        challenge: &ChallengeV3,
+        rekey_policy: RekeyPolicy,
+        w: W,
+        r: R,
+    ) -> Result<(PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+        if let Some(ref err_msg) = challenge.error
+            && !err_msg.is_empty()
+        {
+            return Err(ClientHandshakeError::Refused(err_msg.clone()));
+        }
+        if challenge.v != PROTOCOL_VERSION_V3 || !challenge.ok {
+            return Err(ClientHandshakeError::Protocol(
+                "v3-resume ack rejected by agent".to_owned(),
+            ));
+        }
+        let got_ack = challenge
+            .proof
+            .as_deref()
+            .ok_or(ClientHandshakeError::AgentIdentity)?;
+        if !ct_eq(got_ack, &self.expected_ack) {
+            return Err(ClientHandshakeError::AgentIdentity);
+        }
+        let cw = PqChannelWriter {
+            w,
+            keys: self.seal,
+            wseq: 1,
+            bytes_in_epoch: 0,
+            rekey_policy,
+            rekey_count: 0,
+            byte_budget: Some(Arc::clone(&self.bytes_used)),
+            wbuf: Vec::new(),
+            werr: None,
+        };
+        let cr = PqChannelReader {
+            r,
+            keys: self.open,
+            rseq: 0,
+            bytes_in_epoch: 0,
+            rekey_count: 0,
+            byte_budget: Some(self.bytes_used),
+            rerr: None,
+            transcript: self.transcript,
+        };
+        Ok((cw, cr))
+    }
+}
+
+/// Complete client side of 0-RTT `kido-auth-v3-resume`: transmits the sealed request in a single
+/// `HelloResumeV3` message, verifies the agent's authenticated ack, and returns the ratcheting
+/// AES-256-GCM channel (with `wseq=1` after the 0-RTT request at `seq=0`).
+pub fn client_handshake_v3_resume<W: Write, R: BufRead, T: Serialize>(
+    mut w: W,
+    mut br: R,
+    ticket: &mut ResumeClientTicket,
+    req: &T,
+    rekey_policy: RekeyPolicy,
+) -> Result<(PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+    let (hello, state) = ticket
+        .initiate(req)
+        .map_err(|e| ClientHandshakeError::Refused(e.to_string()))?;
+    write_line(&mut w, &hello).map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
+    let ch_line =
+        read_line_bounded(&mut br).map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
+    let challenge: ChallengeV3 = serde_json::from_slice(&ch_line)
+        .map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
+    state.finish(&challenge, rekey_policy, w, br)
+}
+
+/// Complete client side of 0-RTT `kido-auth-v3-fork`: derives isolated per-fork keys via
+/// `HKDF-SHA512(parent_resume_key, fork_salt || guest_entropy)`, transmits sealed `OP_FORK_INIT`,
+/// verifies the agent's authenticated ack, and returns `(child_resume, cw, cr)`.
+#[allow(clippy::too_many_arguments)]
+pub fn client_handshake_v3_fork<W: Write, R: BufRead, T: Serialize>(
+    mut w: W,
+    mut br: R,
+    parent_ticket: &ResumeKeyMaterial,
+    fork_salt: [u8; FORK_SALT_SIZE],
+    guest_entropy: [u8; FORK_ENTROPY_SIZE],
+    req: &T,
+    rekey_policy: RekeyPolicy,
+) -> Result<(ResumeKeyMaterial, PqChannelWriter<W>, PqChannelReader<R>), ClientHandshakeError> {
+    if fork_salt.iter().all(|&b| b == 0) {
+        return Err(ClientHandshakeError::Protocol(
+            "fork_salt must be non-zero".to_owned(),
+        ));
+    }
+    let derived = derive_v3_fork_keys(
+        &parent_ticket.master_key,
+        &parent_ticket.ticket_id,
+        &fork_salt,
+        &guest_entropy,
+    )
+    .map_err(ClientHandshakeError::Protocol)?;
+    let raw_req = Zeroizing::new(
+        serde_json::to_vec(req).map_err(|e| ClientHandshakeError::Protocol(e.to_string()))?,
+    );
+    let sealed_req = seal_early_req(
+        derived.to_agent.cipher(),
+        FORK_EARLY_REQ_AAD_DOMAIN,
+        &derived.transcript,
+        &raw_req,
+    )
+    .map_err(ClientHandshakeError::Protocol)?;
+    let hello = HelloForkV3 {
+        v: PROTOCOL_VERSION_V3,
+        op: OP_HELLO_FORK.to_owned(),
+        ticket_id: parent_ticket.ticket_id.to_vec(),
+        fork_salt: fork_salt.to_vec(),
+        guest_entropy: guest_entropy.to_vec(),
+        sealed_req,
+    };
+    write_line(&mut w, &hello).map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
+    let ch_line =
+        read_line_bounded(&mut br).map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
+    let challenge: ChallengeV3 = serde_json::from_slice(&ch_line)
+        .map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
+    if let Some(ref err_msg) = challenge.error
+        && !err_msg.is_empty()
+    {
+        return Err(ClientHandshakeError::Refused(err_msg.clone()));
+    }
+    if challenge.v != PROTOCOL_VERSION_V3 || !challenge.ok {
+        return Err(ClientHandshakeError::Protocol(
+            "v3-fork ack rejected by agent".to_owned(),
+        ));
+    }
+    let got_ack = challenge
+        .proof
+        .as_deref()
+        .ok_or(ClientHandshakeError::AgentIdentity)?;
+    if !ct_eq(got_ack, &derived.ack) {
+        return Err(ClientHandshakeError::AgentIdentity);
+    }
+    let cw = PqChannelWriter {
+        w,
+        keys: derived.to_agent,
+        wseq: 1,
+        bytes_in_epoch: 0,
+        rekey_policy,
+        rekey_count: 0,
+        byte_budget: None,
+        wbuf: Vec::new(),
+        werr: None,
+    };
+    let cr = PqChannelReader {
+        r: br,
+        keys: derived.to_client,
+        rseq: 0,
+        bytes_in_epoch: 0,
+        rekey_count: 0,
+        byte_budget: None,
+        rerr: None,
+        transcript: derived.transcript,
+    };
+    Ok((derived.child_resume, cw, cr))
 }
 
 #[cfg(test)]
@@ -1999,6 +3184,302 @@ mod tests {
             cli_w.rekey_count(),
             total_mib,
             mb_s
+        );
+    }
+
+    #[test]
+    fn v3_resume_zero_rtt_replay_rejection_and_rekem_ceilings() {
+        let agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let host_sk = MlDsa87SigningKey::generate().unwrap();
+        let boot = host_sk.boot_secret();
+
+        // Establish master resume key via full ML-KEM-1024 + X25519 + ML-DSA-87 handshake.
+        let (hello, cli_state) = ClientHelloV3State::initiate(None).unwrap();
+        let agt_parts = agent_challenge_v3_parts(&agent_sk, Some(boot.as_slice()), &hello).unwrap();
+        let (_got_pk, cli_resume, _cw, _cr) = cli_state
+            .finish_with_resume(
+                &agt_parts.challenge,
+                Some(boot.as_slice()),
+                None,
+                RekeyPolicy::default(),
+                io::sink(),
+                io::empty(),
+            )
+            .unwrap();
+        assert_eq!(cli_resume.ticket_id, agt_parts.resume_key.ticket_id);
+        assert_eq!(*cli_resume.master_key, *agt_parts.resume_key.master_key);
+
+        let t0 = Instant::now();
+        let wall0 = 1_760_000_000u64;
+        let policy = ResumePolicy::default();
+        assert_eq!(policy.max_age, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(policy.max_bytes, 1 << 30);
+
+        let mut agt_state = ResumeSessionState::new_at(agt_parts.resume_key.clone(), 0, t0, wall0);
+        let mut cli_ticket = ResumeClientTicket::new_at(cli_resume.clone(), policy, t0, wall0);
+
+        let req = TestReq {
+            op: "ping".to_owned(),
+            env: vec!["FAST=0rtt".to_owned()],
+        };
+
+        // 0-RTT resume succeeds and allows out-of-order delivery within the 64-entry window.
+        let (h1, st1) = cli_ticket.initiate_at(&req, t0, wall0).unwrap();
+        let (h2, st2) = cli_ticket.initiate_at(&req, t0, wall0).unwrap();
+        assert_eq!(h1.counter, 1);
+        assert_eq!(h2.counter, 2);
+
+        // Counter 2 arrives before counter 1: both must succeed.
+        let accepted_second =
+            agent_accept_resume_v3(&mut agt_state, policy, &h2, t0, wall0).unwrap();
+        let parsed2: TestReq = serde_json::from_slice(&accepted_second.raw_req).unwrap();
+        assert_eq!(parsed2, req);
+        let (mut cli_w2, _cli_r2) = st2
+            .finish(
+                &accepted_second.challenge,
+                RekeyPolicy::default(),
+                Vec::<u8>::new(),
+                io::empty(),
+            )
+            .unwrap();
+        // Verify subsequent channel frames use seq=1 (never reusing seq=0 from sealed_req).
+        cli_w2.write_frame(0, b"followup-after-0rtt").unwrap();
+        let wire = cli_w2.w;
+        let mut agt_r2 = PqChannelReader {
+            r: Cursor::new(wire),
+            keys: accepted_second.open,
+            rseq: 1,
+            bytes_in_epoch: 0,
+            rekey_count: 0,
+            byte_budget: Some(agt_state.bytes_counter()),
+            rerr: None,
+            transcript: accepted_second.transcript,
+        };
+        let (ft, fdata) = agt_r2.read_frame().unwrap();
+        assert_eq!(ft, 0);
+        assert_eq!(fdata, b"followup-after-0rtt");
+
+        let accepted_first =
+            agent_accept_resume_v3(&mut agt_state, policy, &h1, t0, wall0).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TestReq>(&accepted_first.raw_req).unwrap(),
+            req
+        );
+        let _ = st1
+            .finish(
+                &accepted_first.challenge,
+                RekeyPolicy::default(),
+                io::sink(),
+                io::empty(),
+            )
+            .unwrap();
+
+        // Exact replay of counter 1 or 2 MUST be rejected.
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &h1, t0, wall0).err(),
+            Some(ResumeError::ReplayDetected)
+        );
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &h2, t0, wall0).err(),
+            Some(ResumeError::ReplayDetected)
+        );
+
+        // Tampered sealed_req with a high counter MUST fail auth WITHOUT poisoning replay window.
+        let mut forged = h2.clone();
+        forged.counter = 10_000;
+        forged.nonce = vec![0x99u8; RESUME_NONCE_SIZE];
+        forged.sealed_req[0] ^= 0xFF;
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &forged, t0, wall0).err(),
+            Some(ResumeError::AuthFailed)
+        );
+        assert_eq!(
+            agt_state.replay_window().max_counter(),
+            2,
+            "failed auth must not advance replay window"
+        );
+
+        // Duplicate nonce even with a fresh counter MUST be rejected.
+        let mut dup_nonce_req = cli_ticket.initiate_at(&req, t0, wall0).unwrap().0;
+        dup_nonce_req.nonce = h1.nonce.clone();
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &dup_nonce_req, t0, wall0).err(),
+            Some(ResumeError::ReplayDetected)
+        );
+
+        // Zero counter and all-zero nonce MUST be rejected.
+        let mut zero_ctr = h1.clone();
+        zero_ctr.counter = 0;
+        zero_ctr.nonce = vec![0x77u8; RESUME_NONCE_SIZE];
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &zero_ctr, t0, wall0).err(),
+            Some(ResumeError::ReplayDetected)
+        );
+        let mut zero_nonce = h1.clone();
+        zero_nonce.counter = 50;
+        zero_nonce.nonce = vec![0u8; RESUME_NONCE_SIZE];
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &zero_nonce, t0, wall0).err(),
+            Some(ResumeError::ReplayDetected)
+        );
+
+        // 24h monotonic ceiling MUST trigger ReKemRequired.
+        let (h_ok, _) = cli_ticket.initiate_at(&req, t0, wall0).unwrap();
+        assert_eq!(
+            agent_accept_resume_v3(
+                &mut agt_state,
+                policy,
+                &h_ok,
+                t0 + Duration::from_secs(RESUME_MAX_AGE_SECS),
+                wall0,
+            )
+            .err(),
+            Some(ResumeError::ReKemRequired)
+        );
+        // 24h wall-clock jump (VM paused > 24h) MUST trigger ReKemRequired.
+        assert_eq!(
+            agent_accept_resume_v3(
+                &mut agt_state,
+                policy,
+                &h_ok,
+                t0 + Duration::from_secs(1),
+                wall0 + RESUME_MAX_AGE_SECS,
+            )
+            .err(),
+            Some(ResumeError::ReKemRequired)
+        );
+        // Client-side ticket also enforces 24h ceiling fail-closed.
+        assert_eq!(
+            cli_ticket
+                .initiate_at(&req, t0 + Duration::from_secs(RESUME_MAX_AGE_SECS), wall0)
+                .err(),
+            Some(ResumeError::ReKemRequired)
+        );
+
+        // 1 GiB cumulative byte ceiling MUST trigger ReKemRequired.
+        agt_state.record_bytes(RESUME_MAX_BYTES);
+        assert_eq!(
+            agent_accept_resume_v3(&mut agt_state, policy, &h_ok, t0, wall0).err(),
+            Some(ResumeError::ReKemRequired)
+        );
+    }
+
+    #[test]
+    fn v3_fork_key_derivation_sibling_isolation_and_0rtt_roundtrip() {
+        let parent_ticket = ResumeKeyMaterial::new([0x11u8; RESUME_TICKET_ID_SIZE], [0x22u8; RESUME_KEY_SIZE]);
+
+        let salt_a = [0xA1u8; FORK_SALT_SIZE];
+        let salt_b = [0xB2u8; FORK_SALT_SIZE];
+        let ent_a = [0xE1u8; FORK_ENTROPY_SIZE];
+        let ent_b = [0xE2u8; FORK_ENTROPY_SIZE];
+
+        let ka = derive_v3_fork_keys(&parent_ticket.master_key, &parent_ticket.ticket_id, &salt_a, &ent_a).unwrap();
+        let kb = derive_v3_fork_keys(&parent_ticket.master_key, &parent_ticket.ticket_id, &salt_b, &ent_a).unwrap();
+        let kc = derive_v3_fork_keys(&parent_ticket.master_key, &parent_ticket.ticket_id, &salt_a, &ent_b).unwrap();
+
+        // Distinct fork_salt or distinct guest_entropy produces completely distinct child resume keys and tickets.
+        assert_ne!(*ka.child_resume.master_key, *parent_ticket.master_key);
+        assert_ne!(*ka.child_resume.master_key, *kb.child_resume.master_key);
+        assert_ne!(*ka.child_resume.master_key, *kc.child_resume.master_key);
+        assert_ne!(ka.child_resume.ticket_id, kb.child_resume.ticket_id);
+        assert_ne!(ka.child_resume.ticket_id, kc.child_resume.ticket_id);
+
+        // Mixing optional host-supplied child entropy isolates even further.
+        let mixed = mix_child_resume_key(&ka.child_resume, &[0x55u8; RESUME_KEY_SIZE]);
+        assert_ne!(*mixed.master_key, *ka.child_resume.master_key);
+        assert_ne!(mixed.ticket_id, ka.child_resume.ticket_id);
+
+        // Migration rekey derivation rotates ticket and master key cleanly.
+        let mig1 = derive_v3_migrate_resume_key(&*ka.child_resume.master_key, &[0x01u8; MIGRATE_NONCE_SIZE], b"dest-a");
+        let mig2 = derive_v3_migrate_resume_key(&*ka.child_resume.master_key, &[0x02u8; MIGRATE_NONCE_SIZE], b"dest-a");
+        assert_ne!(*mig1.master_key, *ka.child_resume.master_key);
+        assert_ne!(*mig1.master_key, *mig2.master_key);
+
+        // End-to-end 0-RTT v3-fork handshake over loopback TCP.
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv_parent = parent_ticket.clone();
+        let srv = thread::spawn(move || {
+            let (s, _) = ln.accept().unwrap();
+            let mut br = BufReader::new(s.try_clone().unwrap());
+            let line = read_line_bounded(&mut br).unwrap();
+            let hello: HelloForkV3 = serde_json::from_slice(&line).unwrap();
+            let parts = agent_accept_fork_v3(&srv_parent, &hello).unwrap();
+            write_line(&s, &parts.challenge).unwrap();
+            let req: TestReq = serde_json::from_slice(&parts.raw_req).unwrap();
+            assert_eq!(req.op, "fork_init");
+            let mut cw = PqChannelWriter {
+                w: s,
+                keys: parts.seal,
+                wseq: 0,
+                bytes_in_epoch: 0,
+                rekey_policy: RekeyPolicy::default(),
+                rekey_count: 0,
+                byte_budget: None,
+                wbuf: Vec::new(),
+                werr: None,
+            };
+            cw.write_message(
+                FRAME_RESPONSE,
+                &TestResp {
+                    ok: true,
+                    version: VERSION_V3.to_owned(),
+                },
+            )
+            .unwrap();
+            parts.child_resume
+        });
+
+        let s = TcpStream::connect(addr).unwrap();
+        let br = BufReader::new(s.try_clone().unwrap());
+        let fork_req = TestReq {
+            op: "fork_init".to_owned(),
+            env: Vec::new(),
+        };
+        let (cli_child, _cw, mut cr) = client_handshake_v3_fork(
+            s,
+            br,
+            &parent_ticket,
+            salt_a,
+            ent_a,
+            &fork_req,
+            RekeyPolicy::default(),
+        )
+        .unwrap();
+        let (typ, payload) = cr.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let resp: TestResp = serde_json::from_slice(&payload).unwrap();
+        assert!(resp.ok && resp.version == VERSION_V3);
+        let srv_child = srv.join().unwrap();
+        assert_eq!(cli_child.ticket_id, srv_child.ticket_id);
+        assert_eq!(*cli_child.master_key, *srv_child.master_key);
+    }
+
+    #[test]
+    fn bench_v3_resume_crypto_latency() {
+        let ticket = ResumeKeyMaterial::new([0x42u8; RESUME_TICKET_ID_SIZE], [0x24u8; RESUME_KEY_SIZE]);
+        let t0 = Instant::now();
+        let wall0 = 1_760_000_000u64;
+        let policy = ResumePolicy::default();
+        let mut agt_state = ResumeSessionState::new_at(ticket.clone(), 0, t0, wall0);
+        let mut cli_ticket = ResumeClientTicket::new_at(ticket, policy, t0, wall0);
+        let req = TestReq {
+            op: "ping".to_owned(),
+            env: Vec::new(),
+        };
+        let iters = 200usize;
+        let start = Instant::now();
+        for _ in 0..iters {
+            let (hello, state) = cli_ticket.initiate_at(&req, t0, wall0).unwrap();
+            let parts = agent_accept_resume_v3(&mut agt_state, policy, &hello, t0, wall0).unwrap();
+            let _ = state
+                .finish(&parts.challenge, RekeyPolicy::default(), io::sink(), io::empty())
+                .unwrap();
+        }
+        let elapsed = start.elapsed();
+        let per_iter_us = elapsed.as_secs_f64() * 1_000_000.0 / (iters as f64);
+        eprintln!(
+            "kido-auth-v3-resume 0-RTT crypto (client+agent, {iters}x): {per_iter_us:.1} us/op"
         );
     }
 }

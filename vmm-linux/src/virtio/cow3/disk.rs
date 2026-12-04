@@ -34,14 +34,14 @@ static TIP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static HDR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static FLATTEN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn parent_dir_or_dot(path: &Path) -> &Path {
+pub(super) fn parent_dir_or_dot(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     }
 }
 
-fn validate_single_filename<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
+pub(super) fn validate_single_filename<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -604,14 +604,14 @@ pub struct Cow3Arena {
     /// Epoch lease acquired BEFORE reading `manifest.log` so concurrent GC never
     /// unlinks segments needed by this open arena (RO or RW).
     arena_lease: Option<EpochLease>,
-    hdr: Cow3VolumeHeader,
+    pub(super) hdr: Cow3VolumeHeader,
     cfg: Cow3Config,
-    geom: RadixGeometry,
-    base: Option<BaseDiskReader>,
-    segments: SegmentStore,
-    manifest: ManifestLog,
-    radix_cache: RadixCache,
-    read_only: bool,
+    pub(super) geom: RadixGeometry,
+    pub(super) base: Option<BaseDiskReader>,
+    pub(super) segments: SegmentStore,
+    pub(super) manifest: ManifestLog,
+    pub(super) radix_cache: RadixCache,
+    pub(super) read_only: bool,
     pinned_roots: Vec<Vec<u64>>,
 }
 
@@ -895,6 +895,26 @@ impl Cow3Arena {
             runtime_patch,
             false,
             true,
+            false,
+            strict_key,
+        )
+    }
+
+    /// Opens an existing arena read-only with an active `EpochLease` without opening or hashing
+    /// `base.img` (for lockstep `KC3DLT01` delta export of committed snapshots).
+    pub fn open_meta_ro(
+        arena_dir: &Path,
+        runtime_patch: Option<&Cow3ConfigPatch>,
+        strict_key: Option<&ZeroizingKey>,
+    ) -> Result<Self, String> {
+        let arena_dir_fd = open_dir_nofollow(arena_dir, "KIDOCOW3 arena")?;
+        Self::open_anchored_inner(
+            arena_dir_fd,
+            arena_dir,
+            None,
+            runtime_patch,
+            true,
+            false,
             false,
             strict_key,
         )
@@ -1508,7 +1528,7 @@ impl Cow3Arena {
         self.pinned_roots.clear();
     }
 
-    fn l0_for_snap(&self, snap_id: u64) -> Result<Vec<u64>, CowError> {
+    pub(super) fn l0_for_snap(&self, snap_id: u64) -> Result<Vec<u64>, CowError> {
         if snap_id == 0 {
             return Ok(vec![PHYS_UNALLOC; self.geom.l0_slots]);
         }
@@ -3618,6 +3638,47 @@ impl Cow3Disk {
 
     pub fn run_gc(&mut self) -> Result<GcStats, String> {
         self.arena.run_gc()
+    }
+
+    /// Exports a portable logical `KC3DLT01` delta representing the current disk state
+    /// (`active_l0` overlaid with any uncommitted in-RAM or spilled dirty blocks) relative
+    /// to `parent_snap_id` (0 = base image), without modifying the local arena.
+    pub fn export_delta_live(
+        &mut self,
+        parent_snap_id: u64,
+        dst_path: &Path,
+    ) -> Result<crate::cow3::delta::DeltaExportStats, String> {
+        let parent_l0 = self
+            .arena
+            .l0_for_snap(parent_snap_id)
+            .map_err(|e| format!("resolve parent snapshot {parent_snap_id}: {e}"))?;
+        let overlay: BTreeMap<u64, bool> = self
+            .dirty
+            .iter()
+            .map(|(&blk, entry)| (blk, matches!(entry, ActiveEntry::Tombstone)))
+            .collect();
+        let dirty_ref = &self.dirty;
+        let spill_ref = &self.spill;
+        let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
+        self.arena.export_delta_from_l0(
+            &self.active_l0,
+            self.active_snap_id,
+            &parent_l0,
+            parent_snap_id,
+            overlay_opt,
+            |blk, dst| match dirty_ref.get(&blk) {
+                Some(ActiveEntry::InRam { data, .. }) => {
+                    dst.copy_from_slice(data.as_slice());
+                    Ok(())
+                }
+                Some(ActiveEntry::Spilled { slot }) => {
+                    let store = spill_ref.as_ref().ok_or(CowError::Io(libc::EIO))?;
+                    store.read_slot(*slot, blk, dst)
+                }
+                _ => Err(CowError::InvalidFormat),
+            },
+            dst_path,
+        )
     }
 
     pub fn flush(&mut self, sync: bool) -> Result<(), CowError> {

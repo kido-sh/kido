@@ -11,6 +11,7 @@ pub mod net;
 pub mod pci;
 pub mod queue;
 pub mod rng;
+pub mod vsock;
 
 use crate::memory::GuestMemory;
 use crate::virtio::queue::VirtQueue;

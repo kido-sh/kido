@@ -123,7 +123,7 @@ fn load_opt_key(key_file: Option<&Path>) -> Result<Option<ZeroizingKey>, String>
 pub fn run_cow3_cli(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         return Err(
-            "usage: kido-vmm cow3 <init|snapshot|branch|delete|gc|compact|inspect|flatten> [OPTIONS]"
+            "usage: kido-vmm cow3 <init|snapshot|branch|delete|gc|compact|inspect|flatten|export-delta|import-delta> [OPTIONS]"
                 .to_string(),
         );
     }
@@ -138,8 +138,10 @@ pub fn run_cow3_cli(args: &[String]) -> Result<(), String> {
         "compact" => cmd_compact(rest),
         "inspect" => cmd_inspect(rest),
         "flatten" => cmd_flatten(rest),
+        "export-delta" => cmd_export_delta(rest),
+        "import-delta" => cmd_import_delta(rest),
         other => Err(format!(
-            "unknown cow3 subcommand '{other}' (expected init|snapshot|branch|delete|gc|compact|inspect|flatten)"
+            "unknown cow3 subcommand '{other}' (expected init|snapshot|branch|delete|gc|compact|inspect|flatten|export-delta|import-delta)"
         )),
     }
 }
@@ -740,6 +742,160 @@ fn cmd_flatten(args: &[String]) -> Result<(), String> {
         println!(
             "snap_id={snap_id} disk_bytes={disk_bytes} written_bytes={written_bytes} out={}",
             out_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_export_delta(args: &[String]) -> Result<(), String> {
+    let mut arena_dir: Option<PathBuf> = None;
+    let mut base_path: Option<PathBuf> = None;
+    let mut snap_id: Option<u64> = None;
+    let mut parent_snap_id: u64 = 0;
+    let mut out_path: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--json" => json_out = true,
+            "--arena" => arena_dir = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--base" => base_path = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--snap-id" | "--snap" => {
+                let raw = next_val(flag, inline, &mut iter)?;
+                snap_id = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("cow3 export-delta: invalid --snap-id '{raw}'"))?,
+                );
+            }
+            "--parent-snap-id" | "--parent" => {
+                let raw = next_val(flag, inline, &mut iter)?;
+                parent_snap_id = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("cow3 export-delta: invalid --parent '{raw}'"))?;
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--key-file" => key_file = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            other => return Err(format!("cow3 export-delta: unknown flag '{other}'")),
+        }
+    }
+
+    let arena_dir = arena_dir.ok_or_else(|| "cow3 export-delta: --arena is required".to_string())?;
+    let out_path = out_path.ok_or_else(|| "cow3 export-delta: --out is required".to_string())?;
+    let key = load_opt_key(key_file.as_deref())?;
+    let mut arena = if let Some(ref bp) = base_path {
+        Cow3Arena::open_with_patch(&arena_dir, bp, None, true, key.as_ref())?
+    } else {
+        Cow3Arena::open_meta_ro(&arena_dir, None, key.as_ref())?
+    };
+    let target = snap_id.unwrap_or_else(|| arena.latest_snap_id());
+    let stats = arena.export_delta(target, parent_snap_id, &out_path)?;
+    if json_out {
+        println!(
+            "{{\"format\":\"KC3DLT01\",\"source_snap_id\":{},\"parent_snap_id\":{},\"disk_bytes\":{},\"extent_count\":{},\"data_blocks\":{},\"tombstone_blocks\":{},\"bytes_written\":{},\"subtrees_skipped_l0\":{},\"subtrees_skipped_l1\":{},\"units_skipped\":{},\"base_sha256\":{},\"stream_sha256\":{},\"out\":{}}}",
+            stats.source_snap_id,
+            stats.parent_snap_id,
+            stats.disk_bytes,
+            stats.extent_count,
+            stats.data_blocks,
+            stats.tombstone_blocks,
+            stats.bytes_written,
+            stats.subtrees_skipped_l0,
+            stats.subtrees_skipped_l1,
+            stats.units_skipped,
+            json_escape(&sha256_hex(&stats.base_sha256)),
+            json_escape(&sha256_hex(&stats.stream_sha256)),
+            json_escape(&out_path.display().to_string()),
+        );
+    } else {
+        println!(
+            "source_snap_id={} parent_snap_id={} extents={} data_blocks={} tombstones={} bytes={} sha256={} out={}",
+            stats.source_snap_id,
+            stats.parent_snap_id,
+            stats.extent_count,
+            stats.data_blocks,
+            stats.tombstone_blocks,
+            stats.bytes_written,
+            sha256_hex(&stats.stream_sha256),
+            out_path.display(),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_import_delta(args: &[String]) -> Result<(), String> {
+    let mut arena_dir: Option<PathBuf> = None;
+    let mut base_path: Option<PathBuf> = None;
+    let mut delta_path: Option<PathBuf> = None;
+    let mut parent_snap_id: u64 = 0;
+    let mut key_file: Option<PathBuf> = None;
+    let mut desc_out: Option<PathBuf> = None;
+    let mut arena_rel: Option<String> = None;
+    let mut json_out = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--json" => json_out = true,
+            "--arena" => arena_dir = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--base" => base_path = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--delta" | "--in" => {
+                delta_path = Some(PathBuf::from(next_val(flag, inline, &mut iter)?));
+            }
+            "--parent-snap-id" | "--parent" => {
+                let raw = next_val(flag, inline, &mut iter)?;
+                parent_snap_id = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("cow3 import-delta: invalid --parent '{raw}'"))?;
+            }
+            "--key-file" => key_file = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--desc-out" => desc_out = Some(PathBuf::from(next_val(flag, inline, &mut iter)?)),
+            "--arena-rel" => arena_rel = Some(next_val(flag, inline, &mut iter)?),
+            other => return Err(format!("cow3 import-delta: unknown flag '{other}'")),
+        }
+    }
+
+    let arena_dir = arena_dir.ok_or_else(|| "cow3 import-delta: --arena is required".to_string())?;
+    let delta_path =
+        delta_path.ok_or_else(|| "cow3 import-delta: --delta is required".to_string())?;
+    let key = load_opt_key(key_file.as_deref())?;
+    let mut arena = if let Some(ref bp) = base_path {
+        Cow3Arena::open_rw_blocking(&arena_dir, bp, None, key.as_ref())?
+    } else {
+        Cow3Arena::open_meta_rw_blocking(&arena_dir, None, key.as_ref())?
+    };
+    let stats = arena.import_delta(&delta_path, parent_snap_id)?;
+    if let Some(ref dp) = desc_out {
+        let rel = arena_rel.as_deref().unwrap_or("");
+        if let Err(e) = arena.write_descriptor(dp, stats.snap_id, rel) {
+            let _ = arena.delete_snapshot(stats.snap_id);
+            return Err(e);
+        }
+    }
+    if json_out {
+        println!(
+            "{{\"format\":\"KC3DLT01\",\"snap_id\":{},\"parent_snap_id\":{},\"disk_bytes\":{},\"extent_count\":{},\"data_blocks\":{},\"tombstone_blocks\":{},\"base_sha256\":{},\"stream_sha256\":{}}}",
+            stats.snap_id,
+            stats.parent_snap_id,
+            stats.disk_bytes,
+            stats.extent_count,
+            stats.data_blocks,
+            stats.tombstone_blocks,
+            json_escape(&sha256_hex(&stats.base_sha256)),
+            json_escape(&sha256_hex(&stats.stream_sha256)),
+        );
+    } else {
+        println!(
+            "snap_id={} parent_snap_id={} extents={} data_blocks={} tombstones={} sha256={}",
+            stats.snap_id,
+            stats.parent_snap_id,
+            stats.extent_count,
+            stats.data_blocks,
+            stats.tombstone_blocks,
+            sha256_hex(&stats.stream_sha256),
         );
     }
     Ok(())

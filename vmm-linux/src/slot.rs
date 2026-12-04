@@ -72,6 +72,7 @@ pub struct SlotClaim {
     pub core_sched_share_pid: Option<u32>,
     pub has_hotset: bool,
     pub parent_ram: Option<PathBuf>,
+    pub vsock_cid: Option<u64>,
 }
 
 pub struct ReceivedClaim {
@@ -180,6 +181,7 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         core_sched_share_pid: None,
         has_hotset: false,
         parent_ram: None,
+        vsock_cid: None,
     };
 
     let mut saw_end = false;
@@ -315,6 +317,9 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             }
             "has_hotset" => claim.has_hotset = parse_bool01(k, v)?,
             "parent_ram" => claim.parent_ram = Some(validate_claim_path("parent_ram", v)?),
+            "vsock_cid" => {
+                claim.vsock_cid = Some(crate::virtio::vsock::parse_vsock_cid(v)?);
+            }
             other => return Err(format!("unknown slot claim key '{other}'")),
         }
     }
@@ -659,5 +664,21 @@ mod tests {
             1024
         )
         .is_err());
+    }
+
+    #[test]
+    fn slot_claim_vsock_cid_validation() {
+        let ok = parse_slot_claim("CLAIM\nvsock_cid=42\nEND\n", 1024).unwrap();
+        assert_eq!(ok.vsock_cid, Some(42));
+
+        let omitted = parse_slot_claim("CLAIM\nEND\n", 1024).unwrap();
+        assert_eq!(omitted.vsock_cid, None);
+
+        for bad in ["0", "1", "2", "4294967295", "invalid"] {
+            assert!(
+                parse_slot_claim(&format!("CLAIM\nvsock_cid={bad}\nEND\n"), 1024).is_err(),
+                "slot claim vsock_cid={bad} must fail"
+            );
+        }
     }
 }

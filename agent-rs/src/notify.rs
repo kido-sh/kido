@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{self, BufReader};
 use std::mem::size_of;
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "macos")]
 use std::ptr;
@@ -13,6 +13,7 @@ use crate::auth::RateLog;
 use crate::proto::{
     ChannelReader, ChannelWriter, DeadlineStream, FRAME_NOTIFY, FRAME_RESPONSE, Request, Response,
 };
+use crate::transport::AgentStream;
 
 pub const MAX_NAME: usize = 1023;
 pub const MAX_DEPTH: usize = 64;
@@ -598,7 +599,10 @@ impl Drop for NotifyMounts {
     }
 }
 
-fn enable_keepalive(stream: &TcpStream, secs: libc::c_int) {
+fn enable_keepalive(stream: &AgentStream, secs: libc::c_int) {
+    if !stream.is_tcp() {
+        return;
+    }
     let fd = stream.as_raw_fd();
     let one: libc::c_int = 1;
     unsafe {
@@ -628,12 +632,12 @@ fn enable_keepalive(stream: &TcpStream, secs: libc::c_int) {
 
 #[allow(clippy::too_many_arguments)]
 pub fn handle_notify(
-    stream: Arc<TcpStream>,
+    stream: Arc<AgentStream>,
     mut cw: ChannelWriter<DeadlineStream>,
     mut cr: ChannelReader<BufReader<DeadlineStream>>,
     req: &Request,
     mounts: Arc<dyn MountTable>,
-    notify_conn: &Mutex<Option<Arc<TcpStream>>>,
+    notify_conn: &Mutex<Option<Arc<AgentStream>>>,
     notify_send: &Mutex<()>,
     notify_log: &RateLog,
 ) {
@@ -663,8 +667,8 @@ pub fn handle_notify(
     }
 
     struct ActiveGuard<'a> {
-        slot: &'a Mutex<Option<Arc<TcpStream>>>,
-        stream: Arc<TcpStream>,
+        slot: &'a Mutex<Option<Arc<AgentStream>>>,
+        stream: Arc<AgentStream>,
     }
     impl Drop for ActiveGuard<'_> {
         fn drop(&mut self) {

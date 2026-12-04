@@ -18,6 +18,7 @@ mod irq;
 mod kvm;
 mod memory;
 mod metrics;
+mod migration;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod mmio;
 mod net;
@@ -58,6 +59,8 @@ use crate::virtio::metal::{
     DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
 };
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const PCI_SLOT_VIRTIO_VSOCK: u8 = 30;
 pub(crate) const PCI_SLOT_VIRTIO_RNG: u8 = 31;
 
 /// Probes the host hardware maximum vCPU count via Hypervisor.framework / KVM,
@@ -153,6 +156,7 @@ pub(crate) struct CliConfig {
     pub(crate) hugepages: bool,
     pub(crate) isolation: IsolationProfile,
     pub(crate) core_sched_share_pid: Option<u32>,
+    pub(crate) vsock_cid: Option<u64>,
     pub(crate) gpu: bool,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_memory_mib: usize,
@@ -211,6 +215,7 @@ fn usage() -> ! {
          [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT | unix:HOST_SOCK:[GUEST_IP:]GUEST_PORT] \
          [--restrict] [--net-egress SPEC] [--hugepages] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
+         [--vsock-cid CID] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
@@ -276,6 +281,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut hugepages = false;
     let mut isolation = IsolationProfile::Standard;
     let mut core_sched_share_pid: Option<u32> = None;
+    let mut vsock_cid: Option<u64> = None;
     let mut gpu = false;
     let mut gpu_memory_mib: usize = 0;
     let mut gpu_bar_size: Option<u64> = None;
@@ -498,6 +504,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 gpu_profile.mode = GpuMode::parse(&val)?;
                 has_gpu_profile_flag = true;
             }
+            "--vsock-cid" => {
+                vsock_cid = Some(crate::virtio::vsock::parse_vsock_cid(&val)?);
+            }
             "--gpu-min-metal" => {
                 let level = parse_metal_api_level(&val)?
                     .ok_or_else(|| "empty value for --gpu-min-metal".to_string())?;
@@ -604,16 +613,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             return Err(format!("duplicate share name '{}'", sh.name));
         }
     }
-    // Slot 3 is reserved for dormant virtio-metal; slot 31 is reserved for virtio-rng.
-    let max_extra_disks = 27 - usize::from(!shares.is_empty());
+    // Slot 3 is reserved for dormant virtio-metal; slot 30 is optional virtio-vsock; slot 31 is virtio-rng.
+    let max_extra_disks = 27 - usize::from(!shares.is_empty()) - usize::from(vsock_cid.is_some());
     if extra_disks.len() > max_extra_disks {
         return Err(format!(
             "too many extra disks ({}, max {max_extra_disks})",
             extra_disks.len()
         ));
     }
-    if slot_wait_fd.is_some() && (gpu || !shares.is_empty()) {
-        return Err("--slot-wait cannot be combined with --gpu or --share".to_string());
+    if slot_wait_fd.is_some() && (gpu || !shares.is_empty() || vsock_cid.is_some()) {
+        return Err(
+            "--slot-wait cannot be combined with --gpu, --share, or --vsock-cid".to_string(),
+        );
     }
     let mut disk_cow3_patch: Option<Cow3ConfigPatch> = if disk_conf_path.is_some()
         || disk_profile.is_some()
@@ -748,6 +759,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         hugepages,
         isolation,
         core_sched_share_pid,
+        vsock_cid,
         gpu,
         gpu_memory_mib,
         gpu_memory_explicit,
@@ -1192,6 +1204,7 @@ pub(crate) fn apply_slot_claim_with_env(
     cfg.hugepages = claim.hugepages;
     cfg.isolation = eff_isolation;
     cfg.core_sched_share_pid = claim.core_sched_share_pid;
+    cfg.vsock_cid = claim.vsock_cid;
     Ok((claim.work_dir, claim.parent_ram, eff_isolation))
 }
 
@@ -1600,6 +1613,7 @@ fn run_prepared_vm(
     use crate::notify::{close_raw_fd, NotifyHandle};
     use crate::pci::{
         pci_intx_spi, PciBus, ShmBarConfig, PCI_DEVICE_VIRTIO_METAL, PCI_DEVICE_VIRTIO_RNG,
+        PCI_DEVICE_VIRTIO_VSOCK,
     };
     use crate::pl011::{ConsoleSink, Pl011};
     use crate::pl031::Pl031;
@@ -1611,6 +1625,7 @@ fn run_prepared_vm(
     use crate::virtio::net::{NetChannel, VirtioNet};
     use crate::virtio::pci::VirtioPciDevice;
     use crate::virtio::rng::VirtioRng;
+    use crate::virtio::vsock::{VirtioVsock, VirtioVsockAdapter};
 
     let mut notify_handle: Option<NotifyHandle> = match cfg.notify_fd {
         Some(fd) if cfg.watch_paths.is_empty() => {
@@ -1628,15 +1643,23 @@ fn run_prepared_vm(
     };
 
     let mut metal_dev: Option<Arc<VirtioMetal>> = None;
+    let mut vsock_dev: Option<Arc<VirtioVsock>> = None;
     let mut fs_dev = FsShutdownGuard(None);
     let pre_run = (|| -> Result<_, String> {
         let pin_cpus = resolve_and_pin_process(cfg.pin_cpus.as_deref())?;
 
-        // Hot-page prefetch (MADV_POPULATE_READ) + Stage-2 KVM_PRE_FAULT_MEMORY before vCPU entry.
+        // Bounded top-1 MiB synchronous hotset prefault + second-level page table pre-populate
+        // before vCPU entry (async MADV_WILLNEED handles any remaining hotset tail).
         if let Some(ref parsed) = parsed_snap {
             if let Some(ref hotset) = parsed.hotset {
-                mem.prefetch_hot_extents(&hotset.extents);
-                let _ = vm.prefault_hotset(hotset);
+                let _ = mem.prefault_hotset_sync_bounded(
+                    &hotset.extents,
+                    crate::memory::SYNC_HOTSET_PREFAULT_MAX_BYTES,
+                );
+                let _ = vm.prefault_hotset_bounded(
+                    hotset,
+                    crate::memory::SYNC_HOTSET_PREFAULT_MAX_BYTES,
+                );
             }
         }
 
@@ -1817,6 +1840,36 @@ fn run_prepared_vm(
             pci_bus.add_virtio_device(dev_num, vpci)?;
         }
 
+        // Attach optional Linux vhost-vsock at slot 30 only when requested (or present in snapshot).
+        let snap_has_vsock = parsed_snap.as_ref().is_some_and(|p| {
+            p.state.devices.pci.slots.iter().any(|s| {
+                s.dev_num == PCI_SLOT_VIRTIO_VSOCK && s.pci_device_id == PCI_DEVICE_VIRTIO_VSOCK
+            })
+        });
+        if parsed_snap.is_some() && !snap_has_vsock && cfg.vsock_cid.is_some() {
+            return Err(
+                "--vsock-cid cannot be added when restoring a snapshot created without virtio-vsock"
+                    .to_string(),
+            );
+        }
+        if snap_has_vsock && cfg.vsock_cid.is_none() {
+            return Err(
+                "snapshot includes virtio-vsock; pass --vsock-cid <CID> to restore".to_string(),
+            );
+        }
+        if let Some(cid) = cfg.vsock_cid {
+            let vsock = VirtioVsock::open_linux(cid, &mem)?;
+            let vsock_spi = pci_intx_spi(PCI_SLOT_VIRTIO_VSOCK, 1);
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioVsockAdapter(Arc::clone(&vsock))),
+                Arc::clone(&mem),
+                spi_mux.line(vsock_spi, PCI_SLOT_VIRTIO_VSOCK as u32),
+            ));
+            vsock.attach_vpci(&vpci);
+            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_VSOCK, vpci)?;
+            vsock_dev = Some(vsock);
+        }
+
         // Attach virtio-rng at slot 31 on cold boot, and on restore whenever the snapshot includes it.
         let attach_rng = match parsed_snap {
             None => true,
@@ -1919,6 +1972,9 @@ fn run_prepared_vm(
             if let Some(metal) = metal_dev.take() {
                 metal.shutdown();
             }
+            if let Some(vsock) = vsock_dev.take() {
+                vsock.shutdown();
+            }
             drop(sig_fd);
             return Err(report_startup_err(
                 &mut ready_fd,
@@ -1935,6 +1991,8 @@ fn run_prepared_vm(
     let pl011_pause = Arc::clone(&pl011);
     let net_on_pause = Arc::clone(&net_pause);
     let net_on_resume = Arc::clone(&net_pause);
+    let vsock_on_pause = vsock_dev.clone();
+    let vsock_on_resume = vsock_dev.clone();
 
     let snap_ctx = SnapshotContext {
         control_sock: cfg.control_sock.clone(),
@@ -1960,6 +2018,9 @@ fn run_prepared_vm(
         snap_ctx,
         &mut ready_fd,
         move || {
+            if let Some(ref v) = vsock_on_pause {
+                v.pause();
+            }
             net_on_pause.pause();
             pci_pause.flush_all();
             pl011_pause.flush();
@@ -1967,6 +2028,9 @@ fn run_prepared_vm(
         },
         move || {
             net_on_resume.resume();
+            if let Some(ref v) = vsock_on_resume {
+                v.resume();
+            }
             write_state(state_resume.as_deref(), "running");
         },
     );
@@ -1982,6 +2046,9 @@ fn run_prepared_vm(
     }
     if let Some(metal) = metal_dev.take() {
         metal.shutdown();
+    }
+    if let Some(vsock) = vsock_dev.take() {
+        vsock.shutdown();
     }
     drop(sig_fd);
 
@@ -2065,6 +2132,9 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
 
     let mut chdir_done = claim_work_dir.is_none();
     let setup = (|| -> Result<_, String> {
+        if cfg.vsock_cid.is_some() {
+            return Err("--vsock-cid (vhost-vsock) is only supported on Linux KVM".to_string());
+        }
         if let Some(ref work_dir) = claim_work_dir {
             std::env::set_current_dir(work_dir)
                 .map_err(|e| format!("chdir '{}': {e}", work_dir.display()))?;
@@ -2132,6 +2202,10 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         )?);
         if let Some(ref hotset) = parsed.hotset {
             mem.advise_hot_extents_fd(received.ram_file.as_raw_fd(), &hotset.extents);
+            let _ = mem.prefault_hotset_sync_bounded(
+                &hotset.extents,
+                crate::memory::SYNC_HOTSET_PREFAULT_MAX_BYTES,
+            );
         }
         drop(received.ram_file);
 
@@ -2217,6 +2291,14 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             "--gpu on macOS uses the vz backend (KIDO_BACKEND=vz)".to_string(),
         ));
     }
+    if cfg.vsock_cid.is_some() {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--vsock-cid (vhost-vsock) is only supported on Linux KVM".to_string(),
+        ));
+    }
     if let Some(ctrl_fd) = cfg.slot_wait_fd {
         return run_hvf_slot_wait(cfg, ctrl_fd);
     }
@@ -2267,6 +2349,10 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             )?);
             if let Some(ref hotset) = parsed.hotset {
                 mem.advise_hot_extents_fd(ram_file.as_raw_fd(), &hotset.extents);
+                let _ = mem.prefault_hotset_sync_bounded(
+                    &hotset.extents,
+                    crate::memory::SYNC_HOTSET_PREFAULT_MAX_BYTES,
+                );
             }
             drop(ram_file);
             drop(snap_dir);
@@ -2655,6 +2741,13 @@ fn main() {
     if raw_args.len() >= 2 && raw_args[1] == "cow3" {
         if let Err(e) = crate::virtio::cow3::run_cow3_cli(&raw_args[2..]) {
             eprintln!("kido-vmm cow3: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if raw_args.len() >= 2 && raw_args[1] == "migration" {
+        if let Err(e) = crate::migration::run_migration_cli(&raw_args[2..]) {
+            eprintln!("kido-vmm migration: {e}");
             std::process::exit(1);
         }
         return;
@@ -4107,5 +4200,44 @@ mod tests {
         assert!(cli_pol.matches_allow_domain("api.github.com"));
         assert_eq!(cli_pol.max_egress_bps, 250_000_000);
         assert!(cli_pol.is_port_denied(25));
+    }
+
+    #[test]
+    fn cli_vsock_cid_flag_validation_and_slot_wait_rejection() {
+        let omitted = parse_args(
+            ["kido-vmm", "--kernel", "/tmp/k"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(omitted.vsock_cid, None);
+
+        let valid = parse_args(
+            ["kido-vmm", "--kernel", "/tmp/k", "--vsock-cid", "17"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(valid.vsock_cid, Some(17));
+
+        for bad in ["0", "1", "2", "4294967295", "abc"] {
+            assert!(
+                parse_args(
+                    ["kido-vmm", "--kernel", "/tmp/k", "--vsock-cid", bad]
+                        .into_iter()
+                        .map(String::from),
+                )
+                .is_err(),
+                "--vsock-cid {bad} must be rejected"
+            );
+        }
+
+        // Pre-warmed slot wait rejects --vsock-cid at boot (must come from slot claim).
+        assert!(parse_args(
+            ["kido-vmm", "--slot-wait", "3", "--vsock-cid", "5"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
     }
 }
