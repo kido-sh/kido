@@ -209,7 +209,7 @@ fn usage() -> ! {
          [--memory MIB] [--max-ram-mib MIB] [--cpus N] [--boot-args STR | --cmdline-file PATH] \
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
          [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
-         [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT] \
+         [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT | unix:HOST_SOCK:[GUEST_IP:]GUEST_PORT] \
          [--restrict] [--net-egress SPEC] [--hugepages] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
@@ -4081,5 +4081,31 @@ mod tests {
             assert_eq!(pol.mode, crate::net::EgressMode::PublicOnly);
             assert!(pol.allows_ipv4(std::net::Ipv4Addr::new(10, 50, 1, 1)));
         }
+
+        // Hardened CLI accepts unix: agent forward and allow-domain= + bandwidth + deny-port=.
+        let cli_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "strict",
+                "--forward",
+                "unix:/tmp/kido-cli-agent.sock:1023",
+                "--net-egress",
+                "allowlist,allow-domain=pypi.org,allow-domain=*.github.com,max-egress-bps=250000000,max-ingress-bps=100000000,max-egress-bytes=536870912000,deny-port=25,deny-port=465,deny-port=587",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cli_cfg.forwards.len(), 1);
+        assert_eq!(cli_cfg.forwards[0].proto, crate::net::ForwardProto::Unix);
+        assert_eq!(cli_cfg.forwards[0].guest_port, 1023);
+        let cli_pol = resolve_egress_policy_with_env(&cli_cfg, None, false).unwrap();
+        assert!(cli_pol.matches_allow_domain("pypi.org"));
+        assert!(cli_pol.matches_allow_domain("api.github.com"));
+        assert_eq!(cli_pol.max_egress_bps, 250_000_000);
+        assert!(cli_pol.is_port_denied(25));
     }
 }

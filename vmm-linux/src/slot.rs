@@ -261,7 +261,16 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
                 read_only: true,
             }),
             "mac" => claim.mac = Some(parse_mac(v)?),
-            "forward" => claim.forwards.push(parse_forward(v)?),
+            "forward" => {
+                let fwd = parse_forward(v)?;
+                if let Some(ref sock_path) = fwd.host_unix_path {
+                    let s = sock_path
+                        .to_str()
+                        .ok_or_else(|| "non-UTF-8 unix forward path in slot claim".to_string())?;
+                    let _ = validate_claim_path("forward", s)?;
+                }
+                claim.forwards.push(fwd);
+            }
             "restrict" => claim.restrict = parse_bool01(k, v)?,
             "net_egress" => {
                 if claim.net_egress.is_some() {
@@ -621,5 +630,34 @@ mod tests {
         assert!(parse_slot_claim("CLAIM\ncore_sched_share_pid=-1\nEND\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\ncore_sched_share_pid=3000000000\nEND\n", 1024).is_err());
         assert!(parse_slot_claim("CLAIM\ncore_sched_share_pid=notapid\nEND\n", 1024).is_err());
+    }
+
+    #[test]
+    fn slot_claim_unix_forward_and_domain_bandwidth_egress_validation() {
+        let claim = parse_slot_claim(
+            "CLAIM\nforward=unix:/tmp/kido-slot-agent.sock:1023\nnet_egress=allowlist,allow-domain=pypi.org,allow-domain=*.github.com,max-egress-bps=250000000,max-egress-bytes=1073741824,deny-port=25,deny-port=465,deny-port=587\nEND\n",
+            1024,
+        )
+        .unwrap();
+        assert_eq!(claim.forwards.len(), 1);
+        assert_eq!(claim.forwards[0].proto, crate::net::ForwardProto::Unix);
+        assert_eq!(
+            claim.forwards[0].host_unix_path,
+            Some(PathBuf::from("/tmp/kido-slot-agent.sock"))
+        );
+        assert_eq!(claim.forwards[0].guest_port, 1023);
+        assert!(claim.net_egress.is_some());
+
+        // Path traversal on unix: forward must fail closed in slot claim.
+        assert!(parse_slot_claim(
+            "CLAIM\nforward=unix:/tmp/../escape.sock:1023\nEND\n",
+            1024
+        )
+        .is_err());
+        assert!(parse_slot_claim(
+            "CLAIM\nnet_egress=allowlist,allow-domain=*.com\nEND\n",
+            1024
+        )
+        .is_err());
     }
 }

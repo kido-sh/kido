@@ -1,6 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::GATEWAY_IP;
 
@@ -8,21 +9,53 @@ pub const DEFAULT_PUBLIC_DNS_V4: [Ipv4Addr; 2] =
     [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
 const MAX_ALLOW_CIDRS: usize = 4096;
+const MAX_ALLOW_DOMAINS: usize = 4096;
+const MAX_DENY_PORTS: usize = 1024;
 const MAX_DNS_OVERRIDES: usize = 16;
 const MAX_DNS_QUESTIONS: u16 = 64;
 const MAX_DNS_RECORDS: usize = 1024;
 const MAX_DNS_POINTER_JUMPS: usize = 64;
 const MAX_DNS_NAME_LABELS: usize = 128;
 const MAX_DNS_NAME_LEN: usize = 255;
+const MAX_DOMAIN_TEXT_LEN: usize = 253;
+const MAX_CNAME_HOPS: usize = 16;
+
+pub const MAX_DOMAIN_IP_CACHE_ENTRIES: usize = 4096;
+const MAX_DOMAINS_PER_IP: usize = 64;
+pub const MIN_DNS_CACHE_TTL_SECS: u32 = 10;
+pub const MAX_DNS_CACHE_TTL_SECS: u32 = 3600;
+pub const MAX_L7_INSPECT_BYTES: usize = 16 * 1024;
 
 const DNS_CLASS_IN: u16 = 1;
 const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_NS: u16 = 2;
+const DNS_TYPE_MD: u16 = 3;
+const DNS_TYPE_MF: u16 = 4;
+const DNS_TYPE_CNAME: u16 = 5;
+const DNS_TYPE_SOA: u16 = 6;
+const DNS_TYPE_MB: u16 = 7;
+const DNS_TYPE_MG: u16 = 8;
+const DNS_TYPE_MR: u16 = 9;
+const DNS_TYPE_PTR: u16 = 12;
+const DNS_TYPE_MINFO: u16 = 14;
+const DNS_TYPE_MX: u16 = 15;
+const DNS_TYPE_RP: u16 = 17;
+const DNS_TYPE_AFSDB: u16 = 18;
+const DNS_TYPE_RT: u16 = 21;
 const DNS_TYPE_AAAA: u16 = 28;
 const DNS_TYPE_SVCB: u16 = 64;
 const DNS_TYPE_HTTPS: u16 = 65;
+const DNS_SVCPARAM_MANDATORY: u16 = 0;
 const DNS_SVCPARAM_IPV4HINT: u16 = 4;
+const DNS_SVCPARAM_ECH: u16 = 5;
 const DNS_SVCPARAM_IPV6HINT: u16 = 6;
 const DNS_RCODE_REFUSED: u16 = 5;
+
+const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const TLS_EXT_SERVER_NAME: u16 = 0x0000;
+const TLS_EXT_ECH: u16 = 0xfe0d;
+const TLS_MAX_RECORD_PAYLOAD: usize = 16384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressMode {
@@ -435,15 +468,226 @@ pub fn cidr_overlaps_private_or_reserved_v6(cidr: CidrV6) -> bool {
     false
 }
 
+/// Reversed-label suffix trie for fast O(labels) exact and `*.` wildcard FQDN matching.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DomainTrieNode {
+    children: BTreeMap<String, DomainTrieNode>,
+    exact: bool,
+    wildcard: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainTrie {
+    root: DomainTrieNode,
+    pattern_count: usize,
+}
+
+/// Validates and normalizes an RFC 1035 hostname (no wildcards) into lowercase ASCII
+/// without a trailing root dot. Rejects IP literals, empty labels, control characters,
+/// invalid label characters, leading/trailing hyphens, and all-numeric TLDs.
+pub fn normalize_fqdn(raw: &str) -> Option<String> {
+    if raw.is_empty() || !raw.is_ascii() {
+        return None;
+    }
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let stripped = raw.strip_suffix('.').unwrap_or(raw);
+    if stripped.is_empty() || stripped.len() > MAX_DOMAIN_TEXT_LEN {
+        return None;
+    }
+    if stripped.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    let mut label_count = 0usize;
+    let mut last_all_digits = false;
+
+    for (idx, label) in stripped.split('.').enumerate() {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return None;
+        }
+        let mut all_digits = true;
+        if idx > 0 {
+            out.push('.');
+        }
+        for &b in bytes {
+            let lower = b.to_ascii_lowercase();
+            if !(lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == b'-') {
+                return None;
+            }
+            if !lower.is_ascii_digit() {
+                all_digits = false;
+            }
+            out.push(lower as char);
+        }
+        label_count += 1;
+        last_all_digits = all_digits;
+    }
+
+    if label_count < 2 || last_all_digits {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validates an `allow-domain=` pattern (`example.com` or `*.example.com`) and returns
+/// `(base_domain_lowercase, is_wildcard)`.
+fn parse_domain_pattern(raw: &str) -> Result<(String, bool), String> {
+    if raw.is_empty() || !raw.is_ascii() {
+        return Err(format!("invalid allow-domain pattern '{raw}'"));
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!("invalid control or whitespace char in allow-domain '{raw}'"));
+    }
+    let (base, wildcard) = if let Some(rest) = raw.strip_prefix("*.") {
+        (rest, true)
+    } else if raw.contains('*') {
+        return Err(format!(
+            "invalid wildcard placement in allow-domain '{raw}' (only leading '*.' is supported)"
+        ));
+    } else {
+        (raw, false)
+    };
+    if base.contains('*') {
+        return Err(format!(
+            "invalid multiple wildcards in allow-domain '{raw}'"
+        ));
+    }
+    let normalized = normalize_fqdn(base)
+        .ok_or_else(|| format!("invalid allow-domain pattern '{raw}'"))?;
+    if wildcard && normalized.len() + 2 > MAX_DOMAIN_TEXT_LEN {
+        return Err(format!(
+            "wildcard allow-domain '{raw}' exceeds maximum FQDN length"
+        ));
+    }
+    Ok((normalized, wildcard))
+}
+
+impl DomainTrie {
+    pub fn is_empty(&self) -> bool {
+        self.pattern_count == 0
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.pattern_count
+    }
+
+    pub fn insert_pattern(&mut self, pattern: &str) -> Result<(), String> {
+        if self.pattern_count >= MAX_ALLOW_DOMAINS {
+            return Err(format!(
+                "egress policy exceeds maximum of {MAX_ALLOW_DOMAINS} allow-domain patterns"
+            ));
+        }
+        let (base, wildcard) = parse_domain_pattern(pattern)?;
+        let mut node = &mut self.root;
+        for label in base.rsplit('.') {
+            node = node.children.entry(label.to_string()).or_default();
+        }
+        let added = if wildcard {
+            let prev = node.wildcard;
+            node.wildcard = true;
+            !prev
+        } else {
+            let prev = node.exact;
+            node.exact = true;
+            !prev
+        };
+        if added {
+            self.pattern_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Returns true if `host` is a valid RFC 1035 FQDN matching an exact or `*.` wildcard entry.
+    pub fn matches(&self, host: &str) -> bool {
+        if self.pattern_count == 0 {
+            return false;
+        }
+        if host.is_empty() || !host.is_ascii() {
+            return false;
+        }
+        let stripped = host.strip_suffix('.').unwrap_or(host);
+        if stripped.is_empty() || stripped.len() > MAX_DOMAIN_TEXT_LEN {
+            return false;
+        }
+        let mut stack_buf = [0u8; MAX_DOMAIN_TEXT_LEN];
+        let mut label_count = 0usize;
+        let mut label_start = 0usize;
+        let mut last_all_digits = true;
+        let bytes = stripped.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'.' {
+                let llen = i - label_start;
+                if llen == 0 || llen > 63 {
+                    return false;
+                }
+                if bytes[label_start] == b'-' || bytes[i - 1] == b'-' {
+                    return false;
+                }
+                stack_buf[i] = b'.';
+                label_count += 1;
+                label_start = i + 1;
+                last_all_digits = true;
+            } else {
+                let lower = b.to_ascii_lowercase();
+                if !(lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == b'-') {
+                    return false;
+                }
+                if !lower.is_ascii_digit() {
+                    last_all_digits = false;
+                }
+                stack_buf[i] = lower;
+            }
+        }
+        let last_len = bytes.len() - label_start;
+        if last_len == 0 || last_len > 63 {
+            return false;
+        }
+        if bytes[label_start] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        label_count += 1;
+        if label_count < 2 || last_all_digits {
+            return false;
+        }
+        // SAFETY: every byte copied into stack_buf[..bytes.len()] is validated ASCII.
+        let norm = unsafe { std::str::from_utf8_unchecked(&stack_buf[..bytes.len()]) };
+        let mut node = &self.root;
+        let mut rev = norm.rsplit('.').peekable();
+        while let Some(label) = rev.next() {
+            let Some(child) = node.children.get(label) else {
+                return false;
+            };
+            node = child;
+            if node.wildcard && rev.peek().is_some() {
+                return true;
+            }
+        }
+        node.exact
+    }
+}
+
 /// Fail-closed outbound egress policy for guest networking.
 ///
-/// Connection and rate ceilings default to `0` (unrestricted) so self-hosted OSS
+/// Connection, bandwidth, and byte ceilings default to `0` (unrestricted) so self-hosted OSS
 /// data-plane throughput is never artificially throttled unless configured by policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressPolicy {
     pub mode: EgressMode,
     pub allow_v4: Vec<CidrV4>,
     pub allow_v6: Vec<CidrV6>,
+    /// Compiled exact and `*.` wildcard domain allowlist patterns.
+    pub allow_domains: DomainTrie,
     /// Optional CIDRs classified as zero-ratable internal traffic for network metering
     /// (in addition to all private/RFC1918/reserved ranges) and used to explicitly authorize
     /// non-forbidden private `allow=` CIDRs under hardened (`tenant`/`strict`) isolation.
@@ -451,12 +695,20 @@ pub struct EgressPolicy {
     pub internal_v4: Vec<CidrV4>,
     pub internal_v6: Vec<CidrV6>,
     pub dns_overrides: Vec<Ipv4Addr>,
+    /// Outbound destination ports denied on public egress (exempts internal and agent loopback).
+    pub deny_ports: BTreeSet<u16>,
     /// Maximum concurrent outbound connections (TCP + UDP). `0` = unlimited.
     pub max_active_conns: usize,
     /// Maximum new outbound connections per second. `0` = unlimited.
     pub max_conn_rate_per_sec: u32,
-    /// Token bucket burst for new outbound connections. `0` = auto (`max_conn_rate_per_sec`).
+    /// Burst capacity for new outbound connections. `0` = auto (`max_conn_rate_per_sec`).
     pub max_conn_burst: u32,
+    /// Maximum public outbound throughput in bits/sec (250 ms burst). `0` = unlimited.
+    pub max_egress_bps: u64,
+    /// Maximum public inbound throughput in bits/sec (250 ms burst). `0` = unlimited.
+    pub max_ingress_bps: u64,
+    /// Hard cumulative outbound public byte ceiling. `0` = unlimited.
+    pub max_egress_bytes: u64,
 }
 
 impl Default for EgressPolicy {
@@ -471,12 +723,17 @@ impl EgressPolicy {
             mode: EgressMode::Standard,
             allow_v4: Vec::new(),
             allow_v6: Vec::new(),
+            allow_domains: DomainTrie::default(),
             internal_v4: Vec::new(),
             internal_v6: Vec::new(),
             dns_overrides: Vec::new(),
+            deny_ports: BTreeSet::new(),
             max_active_conns: 0,
             max_conn_rate_per_sec: 0,
             max_conn_burst: 0,
+            max_egress_bps: 0,
+            max_ingress_bps: 0,
+            max_egress_bytes: 0,
         }
     }
 
@@ -504,11 +761,17 @@ impl EgressPolicy {
     ///
     /// Supported options:
     /// - `allow=<ip>[/<prefix>]` (IPv4 or IPv6 CIDR allowlist override; repeatable)
+    /// - `allow-domain=<fqdn|*.fqdn>` (DNS + TLS SNI + HTTP Host allowlist pattern; repeatable)
     /// - `internal=<ip>[/<prefix>]` (IPv4 or IPv6 CIDR classified as internal for metering; repeatable)
     /// - `dns=<ipv4>` (explicit upstream DNS resolver override; repeatable)
+    /// - `deny-port=<port>` (deny outbound public destination port; repeatable)
+    /// - `deny-ports=<port1;port2;...>` (deny list delimited by `;`, `+`, or `:`)
     /// - `max-conns=<N>` (concurrent outbound TCP+UDP ceiling; 0 = unlimited)
     /// - `max-conn-rate=<N>` (new outbound connections/sec; 0 = unlimited)
     /// - `max-conn-burst=<N>` (burst size for rate limiter; 0 = default to rate)
+    /// - `max-egress-bps=<bits_per_sec>` (public egress bandwidth ceiling in bits/sec; 0 = unlimited)
+    /// - `max-ingress-bps=<bits_per_sec>` (public ingress bandwidth ceiling in bits/sec; 0 = unlimited)
+    /// - `max-egress-bytes=<bytes>` (hard cumulative public egress byte ceiling; 0 = unlimited)
     pub fn from_spec(spec: &str) -> Result<Self, String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -517,12 +780,17 @@ impl EgressPolicy {
         let mut mode: Option<EgressMode> = None;
         let mut allow_v4: Vec<CidrV4> = Vec::new();
         let mut allow_v6: Vec<CidrV6> = Vec::new();
+        let mut allow_domains = DomainTrie::default();
         let mut internal_v4: Vec<CidrV4> = Vec::new();
         let mut internal_v6: Vec<CidrV6> = Vec::new();
         let mut dns_overrides: Vec<Ipv4Addr> = Vec::new();
+        let mut deny_ports: BTreeSet<u16> = BTreeSet::new();
         let mut max_active_conns = 0usize;
         let mut max_conn_rate_per_sec = 0u32;
         let mut max_conn_burst = 0u32;
+        let mut max_egress_bps = 0u64;
+        let mut max_ingress_bps = 0u64;
+        let mut max_egress_bytes = 0u64;
 
         for raw in trimmed.split(',') {
             let tok = raw.trim();
@@ -543,6 +811,9 @@ impl EgressPolicy {
                             ));
                         }
                         parse_allow_cidr(val, &mut allow_v4, &mut allow_v6)?;
+                    }
+                    "allow-domain" => {
+                        allow_domains.insert_pattern(val)?;
                     }
                     "internal" => {
                         if internal_v4.len() + internal_v6.len() >= MAX_ALLOW_CIDRS {
@@ -570,6 +841,26 @@ impl EgressPolicy {
                             dns_overrides.push(ip);
                         }
                     }
+                    "deny-port" => {
+                        let port = parse_strict_port(val, "deny-port")?;
+                        if deny_ports.len() >= MAX_DENY_PORTS && !deny_ports.contains(&port) {
+                            return Err(format!(
+                                "egress policy exceeds maximum of {MAX_DENY_PORTS} denied ports"
+                            ));
+                        }
+                        deny_ports.insert(port);
+                    }
+                    "deny-ports" => {
+                        for part in val.split([';', '+', ':']) {
+                            let port = parse_strict_port(part.trim(), "deny-ports")?;
+                            if deny_ports.len() >= MAX_DENY_PORTS && !deny_ports.contains(&port) {
+                                return Err(format!(
+                                    "egress policy exceeds maximum of {MAX_DENY_PORTS} denied ports"
+                                ));
+                            }
+                            deny_ports.insert(port);
+                        }
+                    }
                     "max-conns" => {
                         max_active_conns = parse_strict_usize(val, "max-conns")?;
                     }
@@ -578,6 +869,15 @@ impl EgressPolicy {
                     }
                     "max-conn-burst" => {
                         max_conn_burst = parse_strict_u32(val, "max-conn-burst")?;
+                    }
+                    "max-egress-bps" => {
+                        max_egress_bps = parse_strict_u64(val, "max-egress-bps")?;
+                    }
+                    "max-ingress-bps" => {
+                        max_ingress_bps = parse_strict_u64(val, "max-ingress-bps")?;
+                    }
+                    "max-egress-bytes" => {
+                        max_egress_bytes = parse_strict_u64(val, "max-egress-bytes")?;
                     }
                     _ => {
                         return Err(format!(
@@ -611,16 +911,21 @@ impl EgressPolicy {
         })?;
 
         if mode == EgressMode::None
-            && (!allow_v4.is_empty() || !allow_v6.is_empty() || !dns_overrides.is_empty())
+            && (!allow_v4.is_empty()
+                || !allow_v6.is_empty()
+                || !allow_domains.is_empty()
+                || !dns_overrides.is_empty())
         {
             return Err(
-                "egress policy mode 'none' cannot be combined with allow= CIDRs or dns= overrides"
+                "egress policy mode 'none' cannot be combined with allow=, allow-domain=, or dns= overrides"
                     .to_string(),
             );
         }
 
         // Validate dns overrides strictly against mode rules so Allowlist cannot exfiltrate
         // DNS queries to un-allowlisted resolvers and PublicOnly cannot leak to private DNS.
+        // When allow-domain= is configured, outgoing DNS queries are QNAME-filtered so public
+        // DNS overrides are permitted without opening raw IP access to the resolver.
         match mode {
             EgressMode::PublicOnly => {
                 for &dns_ip in &dns_overrides {
@@ -635,7 +940,9 @@ impl EgressPolicy {
             }
             EgressMode::Allowlist => {
                 for &dns_ip in &dns_overrides {
-                    if !allow_v4.iter().any(|c| c.contains(dns_ip)) {
+                    let permitted = allow_v4.iter().any(|c| c.contains(dns_ip))
+                        || (!allow_domains.is_empty() && !is_private_or_reserved_v4(dns_ip));
+                    if !permitted {
                         return Err(format!(
                             "dns resolver '{dns_ip}' must be matched by an explicit allow= CIDR in Allowlist mode"
                         ));
@@ -649,12 +956,17 @@ impl EgressPolicy {
             mode,
             allow_v4,
             allow_v6,
+            allow_domains,
             internal_v4,
             internal_v6,
             dns_overrides,
+            deny_ports,
             max_active_conns,
             max_conn_rate_per_sec,
             max_conn_burst,
+            max_egress_bps,
+            max_ingress_bps,
+            max_egress_bytes,
         })
     }
 
@@ -777,8 +1089,24 @@ impl EgressPolicy {
     }
 
     #[inline]
+    pub fn has_domain_allowlist(&self) -> bool {
+        !self.allow_domains.is_empty()
+    }
+
+    #[inline]
+    pub fn matches_allow_domain(&self, host: &str) -> bool {
+        self.allow_domains.matches(host)
+    }
+
+    #[inline]
+    pub fn is_port_denied(&self, port: u16) -> bool {
+        self.deny_ports.contains(&port)
+    }
+
+    #[inline]
     pub fn filters_dns_replies(&self) -> bool {
         matches!(self.mode, EgressMode::PublicOnly | EgressMode::Allowlist)
+            || !self.allow_domains.is_empty()
     }
 
     #[inline]
@@ -826,13 +1154,14 @@ impl EgressPolicy {
         is_private_or_reserved_v6(ip) || self.internal_v6.iter().any(|c| c.contains(ip))
     }
 
-    /// Returns true if an outbound IPv4 connection/datagram to `ip` is permitted.
-    pub fn allows_ipv4(&self, ip: Ipv4Addr) -> bool {
-        if self.mode == EgressMode::None {
+    /// Returns true if an outbound IPv4 connection/datagram to `ip` is permitted directly
+    /// (without requiring `allow-domain=` DNS + L7 SNI/Host verification).
+    pub fn allows_direct_ipv4(&self, ip: Ipv4Addr) -> bool {
+        if self.mode == EgressMode::None || is_always_forbidden_v4(ip) {
             return false;
         }
-        if is_always_forbidden_v4(ip) {
-            return false;
+        if !self.allow_domains.is_empty() {
+            return self.matches_allow_v4(ip);
         }
         match self.mode {
             EgressMode::Standard => true,
@@ -842,12 +1171,62 @@ impl EgressPolicy {
         }
     }
 
+    /// Returns true if an outbound IPv4 connection/datagram to `ip` is permitted directly.
+    pub fn allows_ipv4(&self, ip: Ipv4Addr) -> bool {
+        self.allows_direct_ipv4(ip)
+    }
+
+    /// Returns true if an IPv4 address resolved for an allowed domain passes SSRF and
+    /// DNS anti-rebinding checks (public IPs or explicitly allowlisted non-forbidden CIDRs).
+    pub fn allows_domain_resolved_ipv4(&self, ip: Ipv4Addr) -> bool {
+        if self.mode == EgressMode::None || is_always_forbidden_v4(ip) {
+            return false;
+        }
+        !is_private_or_reserved_v4(ip) || self.matches_allow_v4(ip)
+    }
+
+    /// Returns true if an IPv6 address resolved for an allowed domain passes SSRF and
+    /// DNS anti-rebinding checks (blocking RFC 1918/IMDS/loopback/ULA/Teredo/mapped private).
+    pub fn allows_domain_resolved_ipv6(&self, ip: Ipv6Addr) -> bool {
+        if self.mode == EgressMode::None {
+            return false;
+        }
+        let segs = ip.segments();
+        if let Some((kind, v4)) = unwrap_embedded_v4(ip) {
+            if is_always_forbidden_v4(v4) {
+                return false;
+            }
+            return match kind {
+                EmbeddedV4Kind::Mapped => self.allows_domain_resolved_ipv4(v4),
+                EmbeddedV4Kind::Nat64Or6to4 => {
+                    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+                    (!is_teredo && !is_private_or_reserved_v4(v4))
+                        || self.matches_allow_v6(ip)
+                        || (!is_teredo && self.matches_allow_v4(v4))
+                }
+            };
+        }
+        if is_always_forbidden_v6(ip) {
+            return false;
+        }
+        !is_private_or_reserved_v6(ip) || self.matches_allow_v6(ip)
+    }
+
     /// Returns true if an IPv6 destination (or DNS AAAA record) is permitted.
     /// IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`),
     /// and Teredo (`2001::/32`) addresses are unwrapped and checked against IPv4 rules.
     pub fn allows_ipv6(&self, ip: Ipv6Addr) -> bool {
         if self.mode == EgressMode::None {
             return false;
+        }
+        if !self.allow_domains.is_empty() {
+            if is_always_forbidden_v6(ip) {
+                return false;
+            }
+            if let Some((EmbeddedV4Kind::Mapped, v4)) = unwrap_embedded_v4(ip) {
+                return self.allows_direct_ipv4(v4);
+            }
+            return self.matches_allow_v6(ip);
         }
         let segs = ip.segments();
         if let Some((kind, v4)) = unwrap_embedded_v4(ip) {
@@ -890,7 +1269,9 @@ impl EgressPolicy {
 
     /// Selects safe upstream IPv4 DNS resolvers given host `/etc/resolv.conf` entries.
     /// - `PublicOnly`: never leaks private/loopback host resolvers; falls back to public DNS.
-    /// - `Allowlist`: strictly fail-closed; only uses resolvers explicitly permitted by `allow=`.
+    /// - `Allowlist` (no `allow-domain=`): strictly fail-closed; only uses `allow=` resolvers.
+    /// - `Allowlist` (with `allow-domain=`): uses safe public or `allow=` resolvers because
+    ///   all outgoing queries are strictly QNAME-filtered before forwarding.
     /// - `None`: returns empty list (no DNS forwarding).
     pub fn resolve_dns_upstreams(&self, host_resolvers: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
         if self.mode == EgressMode::None {
@@ -922,11 +1303,29 @@ impl EgressPolicy {
                 }
                 out
             }
-            EgressMode::Allowlist => host_resolvers
-                .iter()
-                .copied()
-                .filter(|&ip| ip != GATEWAY_IP && self.allows_ipv4(ip))
-                .collect(),
+            EgressMode::Allowlist => {
+                if !self.allow_domains.is_empty() {
+                    let mut out: Vec<Ipv4Addr> = host_resolvers
+                        .iter()
+                        .copied()
+                        .filter(|&ip| {
+                            !is_always_forbidden_v4(ip)
+                                && ip != GATEWAY_IP
+                                && (!is_private_or_reserved_v4(ip) || self.matches_allow_v4(ip))
+                        })
+                        .collect();
+                    if out.is_empty() {
+                        out.extend_from_slice(&DEFAULT_PUBLIC_DNS_V4);
+                    }
+                    out
+                } else {
+                    host_resolvers
+                        .iter()
+                        .copied()
+                        .filter(|&ip| ip != GATEWAY_IP && self.allows_ipv4(ip))
+                        .collect()
+                }
+            }
             EgressMode::None => Vec::new(),
         }
     }
@@ -939,11 +1338,32 @@ fn parse_strict_u8(s: &str, label: &str) -> Result<u8, String> {
     s.parse::<u8>().map_err(|_| format!("invalid {label} '{s}'"))
 }
 
+fn parse_strict_port(s: &str, label: &str) -> Result<u16, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {label} '{s}'"));
+    }
+    let port = s
+        .parse::<u16>()
+        .map_err(|_| format!("invalid {label} '{s}'"))?;
+    if port == 0 {
+        return Err(format!("invalid {label} '0' (port must be 1..=65535)"));
+    }
+    Ok(port)
+}
+
 fn parse_strict_u32(s: &str, label: &str) -> Result<u32, String> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid {label} '{s}'"));
     }
     s.parse::<u32>()
+        .map_err(|_| format!("invalid {label} '{s}'"))
+}
+
+fn parse_strict_u64(s: &str, label: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {label} '{s}'"));
+    }
+    s.parse::<u64>()
         .map_err(|_| format!("invalid {label} '{s}'"))
 }
 
@@ -996,7 +1416,7 @@ fn parse_allow_cidr(
     Ok(())
 }
 
-/// Optional token-bucket connection rate limiter (`rate_per_sec == 0` disables throttling).
+/// Optional connection rate limiter (`rate_per_sec == 0` disables throttling).
 #[derive(Debug, Clone)]
 pub struct ConnRateLimiter {
     rate_per_sec: u32,
@@ -1056,13 +1476,289 @@ impl ConnRateLimiter {
     }
 }
 
+/// Monotonic byte-level bandwidth pacer (`bits_per_sec == 0` disables shaping).
+/// Refills continuously at `bits_per_sec / 8` bytes/sec with a 250 ms burst capacity.
+#[derive(Debug, Clone)]
+pub struct BandwidthPacer {
+    bits_per_sec: u64,
+    bytes_per_sec: f64,
+    capacity_bytes: f64,
+    available_bytes: f64,
+    last: Option<Instant>,
+}
+
+impl BandwidthPacer {
+    pub fn new(bits_per_sec: u64) -> Self {
+        if bits_per_sec == 0 {
+            return Self {
+                bits_per_sec: 0,
+                bytes_per_sec: 0.0,
+                capacity_bytes: 0.0,
+                available_bytes: 0.0,
+                last: None,
+            };
+        }
+        let bytes_per_sec = (bits_per_sec as f64) / 8.0;
+        let capacity_bytes = (bytes_per_sec * 0.25).max(1.0);
+        Self {
+            bits_per_sec,
+            bytes_per_sec,
+            capacity_bytes,
+            available_bytes: capacity_bytes,
+            last: None,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.bits_per_sec > 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn bytes_per_sec(&self) -> f64 {
+        self.bytes_per_sec
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn burst_bytes(&self) -> f64 {
+        self.capacity_bytes
+    }
+
+    fn refill_at(&mut self, now: Instant) {
+        if self.bits_per_sec == 0 {
+            return;
+        }
+        if let Some(prev) = self.last {
+            if now > prev {
+                let dt = now.duration_since(prev).as_secs_f64();
+                self.available_bytes =
+                    (self.available_bytes + dt * self.bytes_per_sec).min(self.capacity_bytes);
+            }
+        }
+        self.last = Some(now);
+    }
+
+    /// Returns whole bytes immediately available for transfer at `now`.
+    pub fn available_at(&mut self, now: Instant) -> usize {
+        if self.bits_per_sec == 0 {
+            return usize::MAX;
+        }
+        self.refill_at(now);
+        if self.available_bytes < 1.0 {
+            0
+        } else if self.available_bytes >= (usize::MAX as f64) {
+            usize::MAX
+        } else {
+            self.available_bytes.floor() as usize
+        }
+    }
+
+    /// Deducts `bytes` transferred at `now`.
+    pub fn consume_at(&mut self, bytes: usize, now: Instant) {
+        if self.bits_per_sec == 0 || bytes == 0 {
+            return;
+        }
+        self.refill_at(now);
+        self.available_bytes = (self.available_bytes - (bytes as f64)).max(0.0);
+    }
+
+    /// Atomically consumes `bytes` for a whole datagram (UDP) or returns `false` if insufficient.
+    pub fn try_consume_all_at(&mut self, bytes: usize, now: Instant) -> bool {
+        if self.bits_per_sec == 0 || bytes == 0 {
+            return true;
+        }
+        self.refill_at(now);
+        let need = bytes as f64;
+        if self.available_bytes < need {
+            return false;
+        }
+        self.available_bytes -= need;
+        true
+    }
+
+    /// Returns the delay until at least `target_bytes` (capped to burst capacity) become available.
+    pub fn delay_until_available_at(&mut self, target_bytes: usize, now: Instant) -> Option<Duration> {
+        if self.bits_per_sec == 0 {
+            return None;
+        }
+        self.refill_at(now);
+        let want = (target_bytes.max(1) as f64).min(self.capacity_bytes);
+        if self.available_bytes >= want {
+            return Some(Duration::ZERO);
+        }
+        let deficit = want - self.available_bytes;
+        let secs = (deficit / self.bytes_per_sec).clamp(0.001, 0.050);
+        Some(Duration::from_secs_f64(secs))
+    }
+}
+
+/// Bounded per-VM TTL LRU cache mapping resolved public IPv4 addresses to allowed domain names.
+#[derive(Debug, Default)]
+pub struct DomainIpCache {
+    entries: HashMap<Ipv4Addr, DomainIpEntry>,
+    access_seq: u64,
+}
+
+#[derive(Debug)]
+struct DomainIpEntry {
+    domains: Vec<(String, Instant)>,
+    last_used: u64,
+}
+
+impl DomainIpCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn record(&mut self, ip: Ipv4Addr, domain: &str, ttl_secs: u32, now: Instant) {
+        let Some(norm_domain) = normalize_fqdn(domain) else {
+            return;
+        };
+        let clamped_ttl = ttl_secs.clamp(MIN_DNS_CACHE_TTL_SECS, MAX_DNS_CACHE_TTL_SECS);
+        let expires_at = now + Duration::from_secs(u64::from(clamped_ttl));
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+
+        if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_DOMAIN_IP_CACHE_ENTRIES {
+            self.evict_expired_or_lru(now);
+        }
+
+        let entry = self.entries.entry(ip).or_insert_with(|| DomainIpEntry {
+            domains: Vec::with_capacity(2),
+            last_used: seq,
+        });
+        entry.last_used = seq;
+        entry.domains.retain(|(_, exp)| *exp > now);
+        if let Some((_, exp)) = entry.domains.iter_mut().find(|(d, _)| *d == norm_domain) {
+            *exp = (*exp).max(expires_at);
+            return;
+        }
+        if entry.domains.len() >= MAX_DOMAINS_PER_IP {
+            if let Some((oldest_idx, _)) = entry
+                .domains
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, exp))| *exp)
+            {
+                entry.domains.swap_remove(oldest_idx);
+            }
+        }
+        entry.domains.push((norm_domain, expires_at));
+    }
+
+    /// Returns true if `ip` currently has at least one non-expired allowed domain mapping.
+    pub fn contains_active_ip(&mut self, ip: Ipv4Addr, now: Instant) -> bool {
+        let mut remove = false;
+        let found = if let Some(entry) = self.entries.get_mut(&ip) {
+            entry.domains.retain(|(_, exp)| *exp > now);
+            if entry.domains.is_empty() {
+                remove = true;
+                false
+            } else {
+                self.access_seq = self.access_seq.wrapping_add(1);
+                entry.last_used = self.access_seq;
+                true
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.entries.remove(&ip);
+        }
+        found
+    }
+
+    /// Returns true if `host` (normalized FQDN) is currently mapped to `ip` and not expired.
+    pub fn allows_ip_for_host(&mut self, ip: Ipv4Addr, host: &str, now: Instant) -> bool {
+        let Some(norm_host) = normalize_fqdn(host) else {
+            return false;
+        };
+        let mut remove = false;
+        let matched = if let Some(entry) = self.entries.get_mut(&ip) {
+            entry.domains.retain(|(_, exp)| *exp > now);
+            if entry.domains.is_empty() {
+                remove = true;
+                false
+            } else {
+                self.access_seq = self.access_seq.wrapping_add(1);
+                entry.last_used = self.access_seq;
+                entry.domains.iter().any(|(d, _)| *d == norm_host)
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.entries.remove(&ip);
+        }
+        matched
+    }
+
+    pub fn gc_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| {
+            entry.domains.retain(|(_, exp)| *exp > now);
+            !entry.domains.is_empty()
+        });
+    }
+
+    fn evict_expired_or_lru(&mut self, now: Instant) {
+        self.gc_expired(now);
+        while self.entries.len() >= MAX_DOMAIN_IP_CACHE_ENTRIES {
+            let Some(&lru_ip) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(ip, _)| ip)
+            else {
+                break;
+            };
+            self.entries.remove(&lru_ip);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsFilterDecision {
     Allow,
-    /// Blocked (private/forbidden A/AAAA/SVCB/HTTPS record or malformed reply):
+    /// Blocked (disallowed QNAME, private/forbidden A/AAAA/SVCB/HTTPS record, or malformed):
     /// deliver the synthesized RFC 1035 REFUSED response to the guest.
     Refuse(Vec<u8>),
     /// Packet too short (< 12 bytes) to even carry a DNS header.
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDomainIp {
+    pub domain: String,
+    pub ip: Ipv4Addr,
+    pub ttl_secs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsReplyOutcome {
+    /// Original packet allowed unchanged with optional domain->IP bindings to cache.
+    Allow(Vec<ResolvedDomainIp>),
+    /// Packet rewritten (for example HTTPS/SVCB ECH parameter stripped) and allowed.
+    Rewrite {
+        packet: Vec<u8>,
+        resolved: Vec<ResolvedDomainIp>,
+    },
+    /// Blocked: deliver synthesized RFC 1035 REFUSED response to guest.
+    Refuse(Vec<u8>),
+    /// Packet too short (< 12 bytes) to carry a DNS header.
     Drop,
 }
 
@@ -1072,15 +1768,22 @@ fn read_u16_be(buf: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes([slice[0], slice[1]]))
 }
 
-/// Validates a DNS wire name (RFC 1035 Section 4.1.4) with strict pointer-cycle,
-/// label-count, and expanded-length bounds, returning the wire offset immediately
-/// after the name in the packet.
-fn skip_dns_name(pkt: &[u8], start: usize) -> Option<usize> {
+fn read_u32_be(buf: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let slice = buf.get(off..end)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Validates and decodes a DNS wire name (RFC 1035 Section 4.1.4) into lowercase dot-separated
+/// ASCII text, returning `(name, wire_end_offset)` with strict pointer-cycle, backward-pointer,
+/// label-count, and expanded-length bounds.
+fn decode_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
     let mut pos = start;
     let mut wire_end: Option<usize> = None;
     let mut jumps = 0usize;
     let mut labels = 0usize;
     let mut expanded_len = 0usize;
+    let mut out = String::new();
 
     loop {
         let b = *pkt.get(pos)?;
@@ -1088,7 +1791,7 @@ fn skip_dns_name(pkt: &[u8], start: usize) -> Option<usize> {
             0x00 => {
                 if b == 0 {
                     let next = pos.checked_add(1)?;
-                    return Some(wire_end.unwrap_or(next));
+                    return Some((out, wire_end.unwrap_or(next)));
                 }
                 let llen = b as usize;
                 labels += 1;
@@ -1096,9 +1799,17 @@ fn skip_dns_name(pkt: &[u8], start: usize) -> Option<usize> {
                 if labels > MAX_DNS_NAME_LABELS || expanded_len > MAX_DNS_NAME_LEN {
                     return None;
                 }
-                let next = pos.checked_add(1)?.checked_add(llen)?;
-                if next > pkt.len() {
-                    return None;
+                let data_start = pos.checked_add(1)?;
+                let next = data_start.checked_add(llen)?;
+                let raw_label = pkt.get(data_start..next)?;
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                for &ch in raw_label {
+                    if !ch.is_ascii() || ch.is_ascii_control() {
+                        return None;
+                    }
+                    out.push(ch.to_ascii_lowercase() as char);
                 }
                 pos = next;
             }
@@ -1124,10 +1835,69 @@ fn skip_dns_name(pkt: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// Checks RFC 9460 SVCB/HTTPS `ipv4hint` (key 4) and `ipv6hint` (key 6) parameters.
-fn check_svcb_rdata_allowed(rdata: &[u8], policy: &EgressPolicy) -> bool {
+/// Writes an uncompressed wire-format DNS name (preserving original ASCII label case) into `out`,
+/// returning the original packet offset immediately after the name.
+fn write_uncompressed_dns_name(pkt: &[u8], start: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let mut pos = start;
+    let mut wire_end: Option<usize> = None;
+    let mut jumps = 0usize;
+    let mut labels = 0usize;
+    let mut expanded_len = 0usize;
+
+    loop {
+        let b = *pkt.get(pos)?;
+        match b & 0xc0 {
+            0x00 => {
+                if b == 0 {
+                    out.push(0);
+                    let next = pos.checked_add(1)?;
+                    return Some(wire_end.unwrap_or(next));
+                }
+                let llen = b as usize;
+                labels += 1;
+                expanded_len = expanded_len.checked_add(llen + 1)?;
+                if labels > MAX_DNS_NAME_LABELS || expanded_len > MAX_DNS_NAME_LEN {
+                    return None;
+                }
+                let data_start = pos.checked_add(1)?;
+                let next = data_start.checked_add(llen)?;
+                let raw_label = pkt.get(data_start..next)?;
+                out.push(b);
+                out.extend_from_slice(raw_label);
+                pos = next;
+            }
+            0xc0 => {
+                let b2 = *pkt.get(pos.checked_add(1)?)?;
+                let ptr = (((b & 0x3f) as usize) << 8) | (b2 as usize);
+                if ptr < 12 || ptr >= pos {
+                    return None;
+                }
+                if wire_end.is_none() {
+                    wire_end = Some(pos.checked_add(2)?);
+                }
+                jumps += 1;
+                if jumps > MAX_DNS_POINTER_JUMPS {
+                    return None;
+                }
+                pos = ptr;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Inspects RFC 9460 SVCB/HTTPS `ipv4hint` (key 4), `ipv6hint` (key 6), and `ech` (key 5).
+/// When `strip_ech` is true and ECH (key 5) is present, returns `Ok(Some(rewritten_rdata))`
+/// with key 5 (and any key 5 reference inside `mandatory` key 0) removed.
+fn inspect_svcb_rdata(
+    rdata: &[u8],
+    policy: &EgressPolicy,
+    domain_resolved_mode: bool,
+    strip_ech: bool,
+    out_v4_hints: &mut Vec<Ipv4Addr>,
+) -> Result<Option<Vec<u8>>, ()> {
     if rdata.len() < 3 {
-        return false;
+        return Err(());
     }
     let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
     // TargetName is uncompressed wire-format domain name inside rdata[2..].
@@ -1135,66 +1905,123 @@ fn check_svcb_rdata_allowed(rdata: &[u8], policy: &EgressPolicy) -> bool {
     let mut labels = 0usize;
     loop {
         let Some(&b) = rdata.get(off) else {
-            return false;
+            return Err(());
         };
         if b == 0 {
             off += 1;
             break;
         }
         if (b & 0xc0) != 0 {
-            return false;
+            return Err(());
         }
         labels += 1;
         if labels > MAX_DNS_NAME_LABELS {
-            return false;
+            return Err(());
         }
         let next = off + 1 + (b as usize);
         if next > rdata.len() {
-            return false;
+            return Err(());
         }
         off = next;
     }
     // AliasMode (priority == 0) carries no SvcParams.
     if priority == 0 {
-        return off == rdata.len();
+        return if off == rdata.len() {
+            Ok(None)
+        } else {
+            Err(())
+        };
     }
+    let params_start = off;
+    let mut has_ech = false;
     while off < rdata.len() {
         let Some(key) = read_u16_be(rdata, off) else {
-            return false;
+            return Err(());
         };
         let Some(vlen) = read_u16_be(rdata, off + 2) else {
-            return false;
+            return Err(());
         };
         let vstart = off + 4;
         let vend = match vstart.checked_add(vlen as usize) {
             Some(v) if v <= rdata.len() => v,
-            _ => return false,
+            _ => return Err(()),
         };
         let val = &rdata[vstart..vend];
         if key == DNS_SVCPARAM_IPV4HINT {
             if val.is_empty() || !val.len().is_multiple_of(4) {
-                return false;
+                return Err(());
             }
             for chunk in val.chunks_exact(4) {
                 let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-                if !policy.allows_ipv4(ip) {
-                    return false;
+                let ok = if domain_resolved_mode {
+                    policy.allows_domain_resolved_ipv4(ip)
+                } else {
+                    policy.allows_ipv4(ip)
+                };
+                if !ok {
+                    return Err(());
                 }
+                out_v4_hints.push(ip);
             }
         } else if key == DNS_SVCPARAM_IPV6HINT {
             if val.is_empty() || !val.len().is_multiple_of(16) {
-                return false;
+                return Err(());
             }
             for chunk in val.chunks_exact(16) {
                 let octets: [u8; 16] = chunk.try_into().unwrap();
-                if !policy.allows_ipv6(Ipv6Addr::from(octets)) {
-                    return false;
+                let ip6 = Ipv6Addr::from(octets);
+                let ok = if domain_resolved_mode {
+                    policy.allows_domain_resolved_ipv6(ip6)
+                } else {
+                    policy.allows_ipv6(ip6)
+                };
+                if !ok {
+                    return Err(());
                 }
             }
+        } else if key == DNS_SVCPARAM_ECH {
+            has_ech = true;
         }
         off = vend;
     }
-    true
+
+    if !strip_ech || !has_ech {
+        return Ok(None);
+    }
+
+    let mut rewritten = Vec::with_capacity(rdata.len());
+    rewritten.extend_from_slice(&rdata[..params_start]);
+    let mut pos = params_start;
+    while pos < rdata.len() {
+        let key = read_u16_be(rdata, pos).ok_or(())?;
+        let vlen = read_u16_be(rdata, pos + 2).ok_or(())? as usize;
+        let vstart = pos + 4;
+        let vend = vstart + vlen;
+        let val = &rdata[vstart..vend];
+        if key == DNS_SVCPARAM_ECH {
+            pos = vend;
+            continue;
+        }
+        if key == DNS_SVCPARAM_MANDATORY && val.len().is_multiple_of(2) {
+            let mut filtered = Vec::with_capacity(val.len());
+            for chunk in val.chunks_exact(2) {
+                let mkey = u16::from_be_bytes([chunk[0], chunk[1]]);
+                if mkey != DNS_SVCPARAM_ECH {
+                    filtered.extend_from_slice(chunk);
+                }
+            }
+            if !filtered.is_empty() {
+                rewritten.extend_from_slice(&key.to_be_bytes());
+                rewritten.extend_from_slice(&(filtered.len() as u16).to_be_bytes());
+                rewritten.extend_from_slice(&filtered);
+            }
+            pos = vend;
+            continue;
+        }
+        rewritten.extend_from_slice(&rdata[pos..vend]);
+        pos = vend;
+    }
+    Ok(Some(rewritten))
 }
 
 fn build_dns_refused(packet: &[u8], question_end: usize, qdcount: u16) -> Vec<u8> {
@@ -1216,27 +2043,27 @@ fn build_dns_refused(packet: &[u8], question_end: usize, qdcount: u16) -> Vec<u8
     out
 }
 
-/// Inspects a DNS reply message and refuses any response containing A, AAAA, or
-/// SVCB/HTTPS hint records resolving to an address denied by `policy` (defeating
-/// DNS rebinding against RFC 1918, CGNAT, loopback, IMDS, and IPv6 private space).
-pub fn filter_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecision {
-    if !policy.filters_dns_replies() {
+/// Filters an outgoing DNS query when `allow-domain=` rules are active.
+/// Refuses queries whose QNAME does not match `policy.allow_domains` before touching upstream DNS.
+pub fn filter_dns_query(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecision {
+    if !policy.has_domain_allowlist() {
         return DnsFilterDecision::Allow;
     }
     if packet.len() < 12 {
         return DnsFilterDecision::Drop;
     }
+    let flags = read_u16_be(packet, 2).unwrap_or(0);
+    let is_response = (flags & 0x8000) != 0;
+    let opcode = (flags >> 11) & 0x0f;
     let qdcount = read_u16_be(packet, 4).unwrap_or(0);
-    let ancount = read_u16_be(packet, 6).unwrap_or(0) as usize;
-    let nscount = read_u16_be(packet, 8).unwrap_or(0) as usize;
-    let arcount = read_u16_be(packet, 10).unwrap_or(0) as usize;
-
-    if qdcount > MAX_DNS_QUESTIONS {
+    if is_response || opcode != 0 || qdcount == 0 || qdcount > MAX_DNS_QUESTIONS {
         return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
     }
+
     let mut off = 12usize;
+    let mut all_allowed = true;
     for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(packet, off) else {
+        let Some((qname, next)) = decode_dns_name(packet, off) else {
             return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
         };
         let Some(qend) = next.checked_add(4) else {
@@ -1245,30 +2072,207 @@ pub fn filter_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecisi
         if qend > packet.len() {
             return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
         }
+        if !policy.matches_allow_domain(&qname) {
+            all_allowed = false;
+        }
+        off = qend;
+    }
+
+    if all_allowed {
+        DnsFilterDecision::Allow
+    } else {
+        DnsFilterDecision::Refuse(build_dns_refused(packet, off, qdcount))
+    }
+}
+
+/// Rewrites an RFC 1035 RR's RDATA with all embedded RFC 1035 domain names uncompressed so
+/// shrinking an earlier SVCB/HTTPS record can never shift or corrupt later compression pointers.
+fn write_uncompressed_rr_rdata(
+    pkt: &[u8],
+    rtype: u16,
+    rclass: u16,
+    rdata_start: usize,
+    rdata_end: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if rclass != DNS_CLASS_IN {
+        out.extend_from_slice(pkt.get(rdata_start..rdata_end)?);
+        return Some(());
+    }
+    match rtype {
+        DNS_TYPE_NS
+        | DNS_TYPE_MD
+        | DNS_TYPE_MF
+        | DNS_TYPE_CNAME
+        | DNS_TYPE_MB
+        | DNS_TYPE_MG
+        | DNS_TYPE_MR
+        | DNS_TYPE_PTR => {
+            let next = write_uncompressed_dns_name(pkt, rdata_start, out)?;
+            if next != rdata_end {
+                return None;
+            }
+        }
+        DNS_TYPE_SOA => {
+            let after_mname = write_uncompressed_dns_name(pkt, rdata_start, out)?;
+            let after_rname = write_uncompressed_dns_name(pkt, after_mname, out)?;
+            if after_rname.checked_add(20)? != rdata_end {
+                return None;
+            }
+            out.extend_from_slice(pkt.get(after_rname..rdata_end)?);
+        }
+        DNS_TYPE_MINFO | DNS_TYPE_RP => {
+            let after_first = write_uncompressed_dns_name(pkt, rdata_start, out)?;
+            let after_second = write_uncompressed_dns_name(pkt, after_first, out)?;
+            if after_second != rdata_end {
+                return None;
+            }
+        }
+        DNS_TYPE_MX | DNS_TYPE_AFSDB | DNS_TYPE_RT => {
+            let name_start = rdata_start.checked_add(2)?;
+            if name_start > rdata_end {
+                return None;
+            }
+            out.extend_from_slice(pkt.get(rdata_start..name_start)?);
+            let next = write_uncompressed_dns_name(pkt, name_start, out)?;
+            if next != rdata_end {
+                return None;
+            }
+        }
+        _ => {
+            out.extend_from_slice(pkt.get(rdata_start..rdata_end)?);
+        }
+    }
+    Some(())
+}
+
+/// Rebuilds a DNS reply message with all names uncompressed and SVCB/HTTPS ECH parameters stripped.
+fn rebuild_dns_reply_without_ech(
+    packet: &[u8],
+    qdcount: u16,
+    total_rrs: usize,
+    rewritten_svcb: &HashMap<usize, Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(packet.len());
+    out.extend_from_slice(packet.get(0..12)?);
+
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let next = write_uncompressed_dns_name(packet, off, &mut out)?;
+        let qend = next.checked_add(4)?;
+        out.extend_from_slice(packet.get(next..qend)?);
+        off = qend;
+    }
+
+    for rr_idx in 0..total_rrs {
+        let rr_start = write_uncompressed_dns_name(packet, off, &mut out)?;
+        let rtype = read_u16_be(packet, rr_start)?;
+        let rclass = read_u16_be(packet, rr_start + 2)?;
+        let rdlen = read_u16_be(packet, rr_start + 8)? as usize;
+        let rdata_start = rr_start.checked_add(10)?;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        if rdata_end > packet.len() {
+            return None;
+        }
+        // Copy TYPE (2) + CLASS (2) + TTL (4).
+        out.extend_from_slice(packet.get(rr_start..rr_start + 8)?);
+        if let Some(new_rdata) = rewritten_svcb.get(&rr_idx) {
+            let new_len = u16::try_from(new_rdata.len()).ok()?;
+            out.extend_from_slice(&new_len.to_be_bytes());
+            out.extend_from_slice(new_rdata);
+        } else {
+            let len_pos = out.len();
+            out.extend_from_slice(&0u16.to_be_bytes());
+            let body_start = out.len();
+            write_uncompressed_rr_rdata(packet, rtype, rclass, rdata_start, rdata_end, &mut out)?;
+            let new_len = u16::try_from(out.len() - body_start).ok()?;
+            out[len_pos..len_pos + 2].copy_from_slice(&new_len.to_be_bytes());
+        }
+        off = rdata_end;
+    }
+
+    Some(out)
+}
+
+/// Inspects a DNS reply message:
+/// - Enforces anti-rebinding on all A, AAAA, SVCB, and HTTPS records across all sections.
+/// - When `allow-domain=` rules are active:
+///   - Verifies all question QNAMEs match `allow_domains`.
+///   - Strips RFC 9460/9849 SVCB/HTTPS ECH (`key 5`) parameters so TLS SNI cannot be hidden.
+///   - Extracts resolved public IPv4 bindings (following answer CNAME chains) for caching.
+pub fn process_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsReplyOutcome {
+    if !policy.filters_dns_replies() {
+        return DnsReplyOutcome::Allow(Vec::new());
+    }
+    if packet.len() < 12 {
+        return DnsReplyOutcome::Drop;
+    }
+    let qdcount = read_u16_be(packet, 4).unwrap_or(0);
+    let ancount = read_u16_be(packet, 6).unwrap_or(0) as usize;
+    let nscount = read_u16_be(packet, 8).unwrap_or(0) as usize;
+    let arcount = read_u16_be(packet, 10).unwrap_or(0) as usize;
+
+    if qdcount > MAX_DNS_QUESTIONS {
+        return DnsReplyOutcome::Refuse(build_dns_refused(packet, 12, 0));
+    }
+
+    let domain_mode = policy.has_domain_allowlist();
+    let mut question_names: Vec<String> = Vec::with_capacity(qdcount as usize);
+    let mut all_qnames_allowed = true;
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some((qname, next)) = decode_dns_name(packet, off) else {
+            return DnsReplyOutcome::Refuse(build_dns_refused(packet, 12, 0));
+        };
+        let Some(qend) = next.checked_add(4) else {
+            return DnsReplyOutcome::Refuse(build_dns_refused(packet, 12, 0));
+        };
+        if qend > packet.len() {
+            return DnsReplyOutcome::Refuse(build_dns_refused(packet, 12, 0));
+        }
+        if domain_mode {
+            match normalize_fqdn(&qname) {
+                Some(norm_q) if policy.matches_allow_domain(&norm_q) => {
+                    question_names.push(norm_q);
+                }
+                _ => {
+                    all_qnames_allowed = false;
+                }
+            }
+        }
         off = qend;
     }
     let question_end = off;
+    if domain_mode && (!all_qnames_allowed || question_names.is_empty()) {
+        return DnsReplyOutcome::Refuse(build_dns_refused(packet, question_end, qdcount));
+    }
 
     let total_rrs = ancount.saturating_add(nscount).saturating_add(arcount);
     if total_rrs > MAX_DNS_RECORDS {
-        return DnsFilterDecision::Refuse(build_dns_refused(packet, question_end, qdcount));
+        return DnsReplyOutcome::Refuse(build_dns_refused(packet, question_end, qdcount));
     }
 
-    for _ in 0..total_rrs {
-        let Some(rr_start) = skip_dns_name(packet, off) else {
-            return DnsFilterDecision::Refuse(build_dns_refused(packet, question_end, qdcount));
+    let mut cname_edges: Vec<(String, String)> = Vec::new();
+    let mut answer_ips: Vec<(String, Ipv4Addr, u32)> = Vec::new();
+    let mut rewritten_svcb: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut svcb_v4_hints: Vec<Ipv4Addr> = Vec::new();
+
+    for rr_idx in 0..total_rrs {
+        let Some((rr_owner, rr_start)) = decode_dns_name(packet, off) else {
+            return DnsReplyOutcome::Refuse(build_dns_refused(packet, question_end, qdcount));
         };
-        let (Some(rtype), Some(rclass), Some(rdlen)) = (
+        let (Some(rtype), Some(rclass), Some(ttl), Some(rdlen)) = (
             read_u16_be(packet, rr_start),
             read_u16_be(packet, rr_start + 2),
+            read_u32_be(packet, rr_start + 4),
             read_u16_be(packet, rr_start + 8),
         ) else {
-            return DnsFilterDecision::Refuse(build_dns_refused(packet, question_end, qdcount));
+            return DnsReplyOutcome::Refuse(build_dns_refused(packet, question_end, qdcount));
         };
         let rdata_start = match rr_start.checked_add(10) {
             Some(v) => v,
             None => {
-                return DnsFilterDecision::Refuse(build_dns_refused(
+                return DnsReplyOutcome::Refuse(build_dns_refused(
                     packet,
                     question_end,
                     qdcount,
@@ -1278,7 +2282,7 @@ pub fn filter_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecisi
         let rdata_end = match rdata_start.checked_add(rdlen as usize) {
             Some(v) if v <= packet.len() => v,
             _ => {
-                return DnsFilterDecision::Refuse(build_dns_refused(
+                return DnsReplyOutcome::Refuse(build_dns_refused(
                     packet,
                     question_end,
                     qdcount,
@@ -1291,45 +2295,107 @@ pub fn filter_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecisi
             match rtype {
                 DNS_TYPE_A => {
                     if rdata.len() != 4 {
-                        return DnsFilterDecision::Refuse(build_dns_refused(
+                        return DnsReplyOutcome::Refuse(build_dns_refused(
                             packet,
                             question_end,
                             qdcount,
                         ));
                     }
                     let ip = Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]);
-                    if !policy.allows_ipv4(ip) {
-                        return DnsFilterDecision::Refuse(build_dns_refused(
+                    let allowed = if domain_mode {
+                        policy.allows_domain_resolved_ipv4(ip)
+                    } else {
+                        policy.allows_ipv4(ip)
+                    };
+                    if !allowed {
+                        return DnsReplyOutcome::Refuse(build_dns_refused(
                             packet,
                             question_end,
                             qdcount,
                         ));
                     }
+                    if domain_mode && rr_idx < ancount {
+                        let owner = rr_owner.strip_suffix('.').unwrap_or(&rr_owner).to_string();
+                        answer_ips.push((owner, ip, ttl));
+                    }
                 }
                 DNS_TYPE_AAAA => {
                     if rdata.len() != 16 {
-                        return DnsFilterDecision::Refuse(build_dns_refused(
+                        return DnsReplyOutcome::Refuse(build_dns_refused(
                             packet,
                             question_end,
                             qdcount,
                         ));
                     }
                     let octets: [u8; 16] = rdata.try_into().unwrap();
-                    if !policy.allows_ipv6(Ipv6Addr::from(octets)) {
-                        return DnsFilterDecision::Refuse(build_dns_refused(
+                    let ip6 = Ipv6Addr::from(octets);
+                    let allowed = if domain_mode {
+                        policy.allows_domain_resolved_ipv6(ip6)
+                    } else {
+                        policy.allows_ipv6(ip6)
+                    };
+                    if !allowed {
+                        return DnsReplyOutcome::Refuse(build_dns_refused(
                             packet,
                             question_end,
                             qdcount,
                         ));
                     }
                 }
-                DNS_TYPE_SVCB | DNS_TYPE_HTTPS => {
-                    if !check_svcb_rdata_allowed(rdata, policy) {
-                        return DnsFilterDecision::Refuse(build_dns_refused(
+                DNS_TYPE_CNAME if domain_mode && rr_idx < ancount => {
+                    let Some((target, target_end)) = decode_dns_name(packet, rdata_start) else {
+                        return DnsReplyOutcome::Refuse(build_dns_refused(
                             packet,
                             question_end,
                             qdcount,
                         ));
+                    };
+                    if target_end != rdata_end {
+                        return DnsReplyOutcome::Refuse(build_dns_refused(
+                            packet,
+                            question_end,
+                            qdcount,
+                        ));
+                    }
+                    let owner = rr_owner.strip_suffix('.').unwrap_or(&rr_owner).to_string();
+                    let tgt = target.strip_suffix('.').unwrap_or(&target).to_string();
+                    cname_edges.push((owner, tgt));
+                }
+                DNS_TYPE_SVCB | DNS_TYPE_HTTPS => {
+                    svcb_v4_hints.clear();
+                    match inspect_svcb_rdata(
+                        rdata,
+                        policy,
+                        domain_mode,
+                        domain_mode,
+                        &mut svcb_v4_hints,
+                    ) {
+                        Ok(Some(new_rdata)) => {
+                            rewritten_svcb.insert(rr_idx, new_rdata);
+                            if domain_mode && rr_idx < ancount {
+                                let owner =
+                                    rr_owner.strip_suffix('.').unwrap_or(&rr_owner).to_string();
+                                for &ip in &svcb_v4_hints {
+                                    answer_ips.push((owner.clone(), ip, ttl));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            if domain_mode && rr_idx < ancount {
+                                let owner =
+                                    rr_owner.strip_suffix('.').unwrap_or(&rr_owner).to_string();
+                                for &ip in &svcb_v4_hints {
+                                    answer_ips.push((owner.clone(), ip, ttl));
+                                }
+                            }
+                        }
+                        Err(()) => {
+                            return DnsReplyOutcome::Refuse(build_dns_refused(
+                                packet,
+                                question_end,
+                                qdcount,
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -1338,7 +2404,473 @@ pub fn filter_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecisi
         off = rdata_end;
     }
 
-    DnsFilterDecision::Allow
+    let mut resolved = Vec::new();
+    if domain_mode && !answer_ips.is_empty() {
+        for qname in &question_names {
+            let mut reachable: HashSet<&str> = HashSet::new();
+            reachable.insert(qname.as_str());
+            for _ in 0..MAX_CNAME_HOPS {
+                let mut grew = false;
+                for (src, dst) in &cname_edges {
+                    if reachable.contains(src.as_str()) && reachable.insert(dst.as_str()) {
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            for (owner, ip, ttl) in &answer_ips {
+                if reachable.contains(owner.as_str()) {
+                    resolved.push(ResolvedDomainIp {
+                        domain: qname.clone(),
+                        ip: *ip,
+                        ttl_secs: *ttl,
+                    });
+                }
+            }
+        }
+    }
+
+    if !rewritten_svcb.is_empty() {
+        match rebuild_dns_reply_without_ech(packet, qdcount, total_rrs, &rewritten_svcb) {
+            Some(rebuilt) => DnsReplyOutcome::Rewrite {
+                packet: rebuilt,
+                resolved,
+            },
+            None => DnsReplyOutcome::Refuse(build_dns_refused(packet, question_end, qdcount)),
+        }
+    } else {
+        DnsReplyOutcome::Allow(resolved)
+    }
+}
+
+/// Inspects a DNS reply message and refuses any response containing A, AAAA, or
+/// SVCB/HTTPS hint records resolving to an address denied by `policy` (defeating
+/// DNS rebinding against RFC 1918, CGNAT, loopback, IMDS, and IPv6 private space).
+#[allow(dead_code)]
+pub fn filter_dns_reply(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecision {
+    match process_dns_reply(packet, policy) {
+        DnsReplyOutcome::Allow(_) | DnsReplyOutcome::Rewrite { .. } => DnsFilterDecision::Allow,
+        DnsReplyOutcome::Refuse(r) => DnsFilterDecision::Refuse(r),
+        DnsReplyOutcome::Drop => DnsFilterDecision::Drop,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L7InspectDecision {
+    NeedMore,
+    Allow(String),
+    Deny,
+}
+
+/// Parses a reassembled TLS ClientHello (including multi-record fragmentation and
+/// post-quantum `X25519MLKEM768` ClientHello sizes > 1,500 B).
+/// Always scans every extension, failing closed on TLS ECH (`0xfe0d`), missing/duplicate SNI,
+/// invalid hostnames, or malformed TLS framing.
+pub fn inspect_tls_client_hello(buf: &[u8]) -> L7InspectDecision {
+    if buf.is_empty() {
+        return L7InspectDecision::NeedMore;
+    }
+    if buf[0] != TLS_CONTENT_TYPE_HANDSHAKE {
+        return L7InspectDecision::Deny;
+    }
+    if buf.len() < 2 {
+        return L7InspectDecision::NeedMore;
+    }
+    if buf[1] != 0x03 {
+        return L7InspectDecision::Deny;
+    }
+    if buf.len() < 5 {
+        return L7InspectDecision::NeedMore;
+    }
+    if buf[2] > 0x04 {
+        return L7InspectDecision::Deny;
+    }
+    let first_rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if first_rec_len == 0 || first_rec_len > TLS_MAX_RECORD_PAYLOAD {
+        return L7InspectDecision::Deny;
+    }
+
+    // Fast path: check first handshake header bytes even if first record is still arriving.
+    if buf.len() >= 6 && buf[5] != TLS_HANDSHAKE_CLIENT_HELLO {
+        return L7InspectDecision::Deny;
+    }
+    if first_rec_len >= 4 && buf.len() >= 9 {
+        let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+        if hs_len > MAX_L7_INSPECT_BYTES {
+            return L7InspectDecision::Deny;
+        }
+    }
+
+    // Reassemble one or more contiguous TLS handshake records until the full ClientHello arrives.
+    let mut rec_off = 0usize;
+    let mut hs_total_needed: Option<usize> = None;
+    let mut owned_hs: Option<Vec<u8>> = None;
+    let mut borrowed_hs: Option<&[u8]> = None;
+
+    while rec_off < buf.len() {
+        if buf.len() - rec_off < 5 {
+            return L7InspectDecision::NeedMore;
+        }
+        let ctype = buf[rec_off];
+        let maj = buf[rec_off + 1];
+        let min = buf[rec_off + 2];
+        let rlen = u16::from_be_bytes([buf[rec_off + 3], buf[rec_off + 4]]) as usize;
+        if ctype != TLS_CONTENT_TYPE_HANDSHAKE
+            || maj != 0x03
+            || min > 0x04
+            || rlen == 0
+            || rlen > TLS_MAX_RECORD_PAYLOAD
+        {
+            return L7InspectDecision::Deny;
+        }
+        let rec_body_start = rec_off + 5;
+        let Some(rec_end) = rec_body_start.checked_add(rlen) else {
+            return L7InspectDecision::Deny;
+        };
+        if rec_end > buf.len() {
+            return L7InspectDecision::NeedMore;
+        }
+        let payload = &buf[rec_body_start..rec_end];
+        if rec_off == 0 && payload.len() >= 4 {
+            if payload[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                return L7InspectDecision::Deny;
+            }
+            let hs_len = ((payload[1] as usize) << 16)
+                | ((payload[2] as usize) << 8)
+                | (payload[3] as usize);
+            let total = match hs_len.checked_add(4) {
+                Some(t) if t <= MAX_L7_INSPECT_BYTES => t,
+                _ => return L7InspectDecision::Deny,
+            };
+            hs_total_needed = Some(total);
+            if payload.len() >= total {
+                borrowed_hs = Some(&payload[..total]);
+                break;
+            }
+        }
+        let hs_buf = owned_hs.get_or_insert_with(|| Vec::with_capacity(rlen.min(MAX_L7_INSPECT_BYTES)));
+        if hs_buf.len().saturating_add(payload.len()) > MAX_L7_INSPECT_BYTES {
+            return L7InspectDecision::Deny;
+        }
+        hs_buf.extend_from_slice(payload);
+        if hs_total_needed.is_none() && hs_buf.len() >= 4 {
+            if hs_buf[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                return L7InspectDecision::Deny;
+            }
+            let hs_len =
+                ((hs_buf[1] as usize) << 16) | ((hs_buf[2] as usize) << 8) | (hs_buf[3] as usize);
+            let total = match hs_len.checked_add(4) {
+                Some(t) if t <= MAX_L7_INSPECT_BYTES => t,
+                _ => return L7InspectDecision::Deny,
+            };
+            hs_total_needed = Some(total);
+        }
+        if let Some(total) = hs_total_needed {
+            if hs_buf.len() >= total {
+                break;
+            }
+        }
+        rec_off = rec_end;
+    }
+
+    let hs = if let Some(b) = borrowed_hs {
+        b
+    } else if let (Some(total), Some(v)) = (hs_total_needed, owned_hs.as_deref()) {
+        if v.len() < total {
+            return L7InspectDecision::NeedMore;
+        }
+        &v[..total]
+    } else {
+        return L7InspectDecision::NeedMore;
+    };
+
+    if hs.len() < 4 || hs[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+        return L7InspectDecision::Deny;
+    }
+    let body = &hs[4..];
+    // client_version (2) + random (32) + session_id_len (1)
+    if body.len() < 35 {
+        return L7InspectDecision::Deny;
+    }
+    let sid_len = body[34] as usize;
+    if sid_len > 32 {
+        return L7InspectDecision::Deny;
+    }
+    let mut pos = 35usize + sid_len;
+    let Some(cs_len_u16) = read_u16_be(body, pos) else {
+        return L7InspectDecision::Deny;
+    };
+    let cs_len = cs_len_u16 as usize;
+    if cs_len < 2 || !cs_len.is_multiple_of(2) {
+        return L7InspectDecision::Deny;
+    }
+    pos = match pos.checked_add(2).and_then(|p| p.checked_add(cs_len)) {
+        Some(p) if p < body.len() => p,
+        _ => return L7InspectDecision::Deny,
+    };
+    let comp_len = body[pos] as usize;
+    if comp_len == 0 {
+        return L7InspectDecision::Deny;
+    }
+    pos = match pos.checked_add(1).and_then(|p| p.checked_add(comp_len)) {
+        Some(p) if p <= body.len() => p,
+        _ => return L7InspectDecision::Deny,
+    };
+    if pos == body.len() {
+        // No extensions -> no SNI.
+        return L7InspectDecision::Deny;
+    }
+    let Some(exts_len_u16) = read_u16_be(body, pos) else {
+        return L7InspectDecision::Deny;
+    };
+    let exts_start = pos + 2;
+    let exts_end = match exts_start.checked_add(exts_len_u16 as usize) {
+        Some(end) if end == body.len() => end,
+        _ => return L7InspectDecision::Deny,
+    };
+
+    let mut ext_pos = exts_start;
+    let mut sni: Option<String> = None;
+    while ext_pos < exts_end {
+        let (Some(ext_type), Some(ext_len_u16)) =
+            (read_u16_be(body, ext_pos), read_u16_be(body, ext_pos + 2))
+        else {
+            return L7InspectDecision::Deny;
+        };
+        let edata_start = ext_pos + 4;
+        let edata_end = match edata_start.checked_add(ext_len_u16 as usize) {
+            Some(e) if e <= exts_end => e,
+            _ => return L7InspectDecision::Deny,
+        };
+        let edata = &body[edata_start..edata_end];
+
+        // Fail closed on TLS ECH (0xfe0d) anywhere in the extension list.
+        if ext_type == TLS_EXT_ECH {
+            return L7InspectDecision::Deny;
+        }
+
+        if ext_type == TLS_EXT_SERVER_NAME {
+            if sni.is_some() || edata.len() < 2 {
+                return L7InspectDecision::Deny;
+            }
+            let list_len = read_u16_be(edata, 0).unwrap_or(0) as usize;
+            if list_len + 2 != edata.len() {
+                return L7InspectDecision::Deny;
+            }
+            let mut spos = 2usize;
+            while spos < edata.len() {
+                let name_type = *edata.get(spos).unwrap_or(&0xff);
+                let Some(nlen_u16) = read_u16_be(edata, spos + 1) else {
+                    return L7InspectDecision::Deny;
+                };
+                let nstart = spos + 3;
+                let nend = match nstart.checked_add(nlen_u16 as usize) {
+                    Some(e) if e <= edata.len() => e,
+                    _ => return L7InspectDecision::Deny,
+                };
+                if name_type != 0 || sni.is_some() {
+                    return L7InspectDecision::Deny;
+                }
+                let Ok(raw_host) = std::str::from_utf8(&edata[nstart..nend]) else {
+                    return L7InspectDecision::Deny;
+                };
+                let Some(norm) = normalize_fqdn(raw_host) else {
+                    return L7InspectDecision::Deny;
+                };
+                sni = Some(norm);
+                spos = nend;
+            }
+        }
+        ext_pos = edata_end;
+    }
+
+    match sni {
+        Some(host) => L7InspectDecision::Allow(host),
+        None => L7InspectDecision::Deny,
+    }
+}
+
+fn parse_http_host_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.starts_with('[') {
+        return None;
+    }
+    let host_part = if let Some((h, port_s)) = trimmed.split_once(':') {
+        if port_s.is_empty() || port_s.contains(':') || !port_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port: u16 = port_s.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+    normalize_fqdn(host_part)
+}
+
+fn extract_absolute_uri_host(target: &str) -> Option<Result<String, ()>> {
+    let rest = if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
+        &target[7..]
+    } else if target.len() >= 8 && target[..8].eq_ignore_ascii_case("https://") {
+        &target[8..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    match parse_http_host_value(authority) {
+        Some(h) => Some(Ok(h)),
+        None => Some(Err(())),
+    }
+}
+
+fn is_valid_http_method_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 16
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+/// Parses an HTTP/1.x request up to `\r\n\r\n`, extracting and validating the `Host:` header
+/// (rejecting `CONNECT`, duplicate `Host:` headers, control characters, and mismatched
+/// absolute-form request targets).
+pub fn inspect_http_request_host(buf: &[u8]) -> L7InspectDecision {
+    if buf.is_empty() {
+        return L7InspectDecision::NeedMore;
+    }
+    // Reject NUL or unexpected control characters early (outside CR, LF, HTAB).
+    for &b in buf {
+        if b == 0 || (b < 0x20 && b != b'\r' && b != b'\n' && b != b'\t') || b == 0x7f {
+            return L7InspectDecision::Deny;
+        }
+    }
+
+    // Reject invalid request lines as soon as the first CRLF arrives (or if the method
+    // prefix already exceeds the valid token bound), so non-HTTP protocols fail closed early.
+    if let Some(first_crlf) = buf.windows(2).position(|w| w == b"\r\n") {
+        let Ok(req_line) = std::str::from_utf8(&buf[..first_crlf]) else {
+            return L7InspectDecision::Deny;
+        };
+        if req_line.contains('\r') || req_line.contains('\n') {
+            return L7InspectDecision::Deny;
+        }
+        let mut parts = req_line.split(' ');
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return L7InspectDecision::Deny;
+        };
+        if !is_valid_http_method_token(method)
+            || method.eq_ignore_ascii_case("CONNECT")
+            || target.is_empty()
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        {
+            return L7InspectDecision::Deny;
+        }
+    } else if buf.len() >= 17 && !buf[..17].contains(&b' ') {
+        return L7InspectDecision::Deny;
+    }
+
+    let Some(hdr_end_rel) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if buf.len() >= MAX_L7_INSPECT_BYTES {
+            L7InspectDecision::Deny
+        } else {
+            L7InspectDecision::NeedMore
+        };
+    };
+    let Ok(header_text) = std::str::from_utf8(&buf[..hdr_end_rel]) else {
+        return L7InspectDecision::Deny;
+    };
+    let mut lines = header_text.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return L7InspectDecision::Deny;
+    };
+    // Reject bare CR or LF inside any split segment.
+    if req_line.contains('\r') || req_line.contains('\n') {
+        return L7InspectDecision::Deny;
+    }
+    let mut req_parts = req_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) = (
+        req_parts.next(),
+        req_parts.next(),
+        req_parts.next(),
+        req_parts.next(),
+    ) else {
+        return L7InspectDecision::Deny;
+    };
+    if !is_valid_http_method_token(method) || method.eq_ignore_ascii_case("CONNECT") {
+        return L7InspectDecision::Deny;
+    }
+    if target.is_empty() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return L7InspectDecision::Deny;
+    }
+    let abs_uri_host = match extract_absolute_uri_host(target) {
+        Some(Ok(h)) => Some(h),
+        Some(Err(())) => return L7InspectDecision::Deny,
+        None => None,
+    };
+
+    let mut host_header: Option<String> = None;
+    for line in lines {
+        if line.is_empty() || line.contains('\r') || line.contains('\n') {
+            return L7InspectDecision::Deny;
+        }
+        // Reject obs-fold continuation lines.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return L7InspectDecision::Deny;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return L7InspectDecision::Deny;
+        };
+        // RFC 9112 Section 5.1: no whitespace allowed between field-name and colon.
+        if name.is_empty() || name.bytes().any(|b| b == b' ' || b == b'\t') {
+            return L7InspectDecision::Deny;
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                return L7InspectDecision::Deny;
+            }
+            let Some(parsed) = parse_http_host_value(val) else {
+                return L7InspectDecision::Deny;
+            };
+            host_header = Some(parsed);
+        }
+    }
+
+    let Some(host) = host_header else {
+        return L7InspectDecision::Deny;
+    };
+    if let Some(ref uri_host) = abs_uri_host {
+        if *uri_host != host {
+            return L7InspectDecision::Deny;
+        }
+    }
+    L7InspectDecision::Allow(host)
+}
+
+/// Inspects initial guest TCP bytes on a domain-allowlisted connection:
+/// - Port 80 accepts HTTP/1.x (`Host:`) or TLS (`0x16 0x03` ClientHello SNI).
+/// - Port 443 and all other non-80 ports require a TLS `ClientHello` (`0x16 0x03`) with
+///   valid SNI and no ECH (`0xfe0d`), failing closed on raw TCP/SSH/non-TLS protocols.
+pub fn inspect_l7_initial_stream(dst_port: u16, buf: &[u8]) -> L7InspectDecision {
+    if buf.is_empty() {
+        return L7InspectDecision::NeedMore;
+    }
+    if dst_port == 80 && buf[0] != TLS_CONTENT_TYPE_HANDSHAKE {
+        inspect_http_request_host(buf)
+    } else {
+        inspect_tls_client_hello(buf)
+    }
 }
 
 #[cfg(test)]
@@ -1872,6 +3404,519 @@ mod tests {
                 cidr_overlaps_private_or_reserved_v6(c),
                 is_private_or_reserved_v6(ip),
                 "private-or-reserved v6 mismatch for {ip}"
+            );
+        }
+    }
+
+    fn build_dns_query(id: u16, qname: &[u8], qtype: u16) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, RD=1
+        p.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(qname);
+        p.extend_from_slice(&qtype.to_be_bytes());
+        p.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        p
+    }
+
+    fn build_tls_client_hello(
+        sni: Option<&str>,
+        pq_key_share_len: usize,
+        key_share_before_sni: bool,
+        include_ech: bool,
+        multi_record_split_at: Option<usize>,
+    ) -> Vec<u8> {
+        let mut exts = Vec::new();
+        let append_key_share = |out: &mut Vec<u8>| {
+            if pq_key_share_len > 0 {
+                out.extend_from_slice(&0x0033u16.to_be_bytes());
+                out.extend_from_slice(&(pq_key_share_len as u16).to_be_bytes());
+                out.resize(out.len() + pq_key_share_len, 0xab);
+            }
+        };
+        let append_sni = |out: &mut Vec<u8>| {
+            if let Some(host) = sni {
+                let hbytes = host.as_bytes();
+                let list_len = 3 + hbytes.len();
+                let ext_len = 2 + list_len;
+                out.extend_from_slice(&TLS_EXT_SERVER_NAME.to_be_bytes());
+                out.extend_from_slice(&(ext_len as u16).to_be_bytes());
+                out.extend_from_slice(&(list_len as u16).to_be_bytes());
+                out.push(0); // host_name
+                out.extend_from_slice(&(hbytes.len() as u16).to_be_bytes());
+                out.extend_from_slice(hbytes);
+            }
+        };
+        if key_share_before_sni {
+            append_key_share(&mut exts);
+            append_sni(&mut exts);
+        } else {
+            append_sni(&mut exts);
+            append_key_share(&mut exts);
+        }
+        if include_ech {
+            exts.extend_from_slice(&TLS_EXT_ECH.to_be_bytes());
+            exts.extend_from_slice(&8u16.to_be_bytes());
+            exts.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0xaa, 0xbb]);
+        }
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy client_version
+        body.extend_from_slice(&[0x42; 32]); // random
+        body.push(32); // session_id len
+        body.extend_from_slice(&[0x11; 32]); // session_id
+        body.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites len
+        body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+        body.push(1); // compression_methods len
+        body.push(0); // null compression
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(TLS_HANDSHAKE_CLIENT_HELLO);
+        let blen = body.len();
+        hs.push(((blen >> 16) & 0xff) as u8);
+        hs.push(((blen >> 8) & 0xff) as u8);
+        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut out = Vec::new();
+        if let Some(split) = multi_record_split_at {
+            let s = split.min(hs.len());
+            for chunk in [&hs[..s], &hs[s..]] {
+                if chunk.is_empty() {
+                    continue;
+                }
+                out.extend_from_slice(&[TLS_CONTENT_TYPE_HANDSHAKE, 0x03, 0x01]);
+                out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                out.extend_from_slice(chunk);
+            }
+        } else {
+            out.extend_from_slice(&[TLS_CONTENT_TYPE_HANDSHAKE, 0x03, 0x01]);
+            out.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            out.extend_from_slice(&hs);
+        }
+        out
+    }
+
+    #[test]
+    fn allow_domain_trie_exact_wildcard_validation_and_hardened_isolation() {
+        let pol = EgressPolicy::from_spec(
+            "allowlist,allow-domain=pypi.org,allow-domain=*.github.com,allow-domain=Example.NET.",
+        )
+        .unwrap();
+        assert!(pol.has_domain_allowlist());
+        assert_eq!(pol.allow_domains.len(), 3);
+
+        // Exact matching (case-insensitive + optional trailing dot).
+        assert!(pol.matches_allow_domain("pypi.org"));
+        assert!(pol.matches_allow_domain("PyPI.ORG."));
+        assert!(pol.matches_allow_domain("example.net"));
+        assert!(!pol.matches_allow_domain("files.pypi.org"));
+        assert!(!pol.matches_allow_domain("evilpypi.org"));
+
+        // Wildcard matching: 1+ subdomains of any depth, never bare apex or suffix-spoof.
+        assert!(pol.matches_allow_domain("api.github.com"));
+        assert!(pol.matches_allow_domain("API.GitHub.com."));
+        assert!(pol.matches_allow_domain("a.b.c.d.e.f.g.h.github.com"));
+        assert!(!pol.matches_allow_domain("github.com"));
+        assert!(!pol.matches_allow_domain("evilgithub.com"));
+        assert!(!pol.matches_allow_domain("github.com.evil.org"));
+
+        // Raw IP access stays denied when not matched by allow= CIDR.
+        assert!(!pol.allows_direct_ipv4(Ipv4Addr::new(151, 101, 0, 223)));
+        assert!(pol.allows_domain_resolved_ipv4(Ipv4Addr::new(151, 101, 0, 223)));
+        assert!(!pol.allows_domain_resolved_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(!pol.allows_domain_resolved_ipv4(Ipv4Addr::new(169, 254, 169, 254)));
+        assert!(!pol.allows_domain_resolved_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+
+        // Hardened isolation accepts allowlist + allow-domain= and selects safe public DNS.
+        assert!(pol.validate_for_hardened_isolation().is_ok());
+        let host_priv = [Ipv4Addr::new(127, 0, 0, 53), Ipv4Addr::new(192, 168, 1, 1)];
+        assert_eq!(
+            pol.resolve_dns_upstreams(&host_priv),
+            DEFAULT_PUBLIC_DNS_V4.to_vec()
+        );
+        let pol_pub_dns =
+            EgressPolicy::from_spec("allowlist,allow-domain=pypi.org,dns=1.1.1.1").unwrap();
+        assert_eq!(
+            pol_pub_dns.resolve_dns_upstreams(&host_priv),
+            vec![Ipv4Addr::new(1, 1, 1, 1)]
+        );
+        assert!(EgressPolicy::from_spec("allowlist,allow-domain=pypi.org,dns=10.0.0.53").is_err());
+
+        // Strict fail-closed validation of malformed domain patterns.
+        let too_long_label = format!("{}.example.com", "a".repeat(64));
+        let too_long_fqdn = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        for bad in [
+            "allowlist,allow-domain=*",
+            "allowlist,allow-domain=*.",
+            "allowlist,allow-domain=*.com",
+            "allowlist,allow-domain=*.*",
+            "allowlist,allow-domain=*.*.github.com",
+            "allowlist,allow-domain=api.*.github.com",
+            "allowlist,allow-domain=foo*.github.com",
+            "allowlist,allow-domain=.github.com",
+            "allowlist,allow-domain=pypi..org",
+            "allowlist,allow-domain=pypi.org..",
+            "allowlist,allow-domain=-bad.example.com",
+            "allowlist,allow-domain=bad-.example.com",
+            "allowlist,allow-domain=1.2.3.4",
+            "allowlist,allow-domain=*.1.2.3",
+            "allowlist,allow-domain=::1",
+            "allowlist,allow-domain=localhost",
+            "allowlist,allow-domain=bad_underscore.example.com",
+            "allowlist,allow-domain=bad\nline.example.com",
+            "allowlist,allow-domain=bad space.example.com",
+            "none,allow-domain=pypi.org",
+            &format!("allowlist,allow-domain={too_long_label}"),
+            &format!("allowlist,allow-domain={too_long_fqdn}"),
+        ] {
+            assert!(
+                EgressPolicy::from_spec(bad).is_err(),
+                "expected malformed allow-domain spec '{bad}' to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_query_filter_ech_svcb_stripping_cname_and_anti_rebinding() {
+        let pol =
+            EgressPolicy::from_spec("allowlist,allow-domain=pypi.org,allow-domain=*.github.com")
+                .unwrap();
+
+        // Outgoing DNS query filter allows matching QNAMEs and refuses disallowed ones.
+        let q_ok = build_dns_query(0x1111, b"\x04PyPI\x03org\x00", DNS_TYPE_A);
+        assert_eq!(filter_dns_query(&q_ok, &pol), DnsFilterDecision::Allow);
+
+        let q_wild = build_dns_query(0x1112, b"\x03api\x06github\x03com\x00", DNS_TYPE_A);
+        assert_eq!(filter_dns_query(&q_wild, &pol), DnsFilterDecision::Allow);
+
+        let q_apex = build_dns_query(0x1113, b"\x06github\x03com\x00", DNS_TYPE_A);
+        match filter_dns_query(&q_apex, &pol) {
+            DnsFilterDecision::Refuse(refused) => {
+                assert_eq!(&refused[0..2], &0x1113u16.to_be_bytes());
+                assert_eq!(
+                    u16::from_be_bytes([refused[2], refused[3]]) & 0x000f,
+                    DNS_RCODE_REFUSED
+                );
+            }
+            other => panic!("expected REFUSED for bare apex github.com, got {other:?}"),
+        }
+
+        let q_evil = build_dns_query(0x1114, b"\x04evil\x03com\x00", DNS_TYPE_A);
+        assert!(matches!(
+            filter_dns_query(&q_evil, &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        assert_eq!(filter_dns_query(&[0u8; 4], &pol), DnsFilterDecision::Drop);
+
+        // CNAME chain in Answer section maps resolved public IP back to question QNAME.
+        let mut cname_reply = Vec::new();
+        cname_reply.extend_from_slice(&0x2222u16.to_be_bytes());
+        cname_reply.extend_from_slice(&0x8180u16.to_be_bytes());
+        cname_reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        cname_reply.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT (CNAME + A)
+        cname_reply.extend_from_slice(&0u16.to_be_bytes());
+        cname_reply.extend_from_slice(&0u16.to_be_bytes());
+        cname_reply.extend_from_slice(b"\x04pypi\x03org\x00");
+        cname_reply.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        cname_reply.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Answer 1: pypi.org CNAME edge.fastly.net
+        let cname_target = b"\x04edge\x06fastly\x03net\x00";
+        cname_reply.extend_from_slice(&[0xc0, 0x0c]);
+        cname_reply.extend_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
+        cname_reply.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        cname_reply.extend_from_slice(&300u32.to_be_bytes());
+        cname_reply.extend_from_slice(&(cname_target.len() as u16).to_be_bytes());
+        let target_off = cname_reply.len();
+        cname_reply.extend_from_slice(cname_target);
+        // Answer 2: pointer to edge.fastly.net -> A 151.101.0.223 (TTL 180)
+        cname_reply.extend_from_slice(&[(0xc0 | ((target_off >> 8) as u8)), target_off as u8]);
+        cname_reply.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        cname_reply.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        cname_reply.extend_from_slice(&180u32.to_be_bytes());
+        cname_reply.extend_from_slice(&4u16.to_be_bytes());
+        cname_reply.extend_from_slice(&[151, 101, 0, 223]);
+
+        match process_dns_reply(&cname_reply, &pol) {
+            DnsReplyOutcome::Allow(resolved) => {
+                assert_eq!(
+                    resolved,
+                    vec![ResolvedDomainIp {
+                        domain: "pypi.org".to_string(),
+                        ip: Ipv4Addr::new(151, 101, 0, 223),
+                        ttl_secs: 180,
+                    }]
+                );
+            }
+            other => panic!("expected Allow with CNAME-resolved IP, got {other:?}"),
+        }
+
+        // HTTPS RR carrying mandatory=[1,5], alpn(1), ipv4hint(4), and ech(5) + subsequent
+        // compressed A RR: ECH key 5 must be stripped without breaking the subsequent RR.
+        let mut https_reply = Vec::new();
+        https_reply.extend_from_slice(&0x3333u16.to_be_bytes());
+        https_reply.extend_from_slice(&0x8180u16.to_be_bytes());
+        https_reply.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        https_reply.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT (HTTPS + A)
+        https_reply.extend_from_slice(&0u16.to_be_bytes());
+        https_reply.extend_from_slice(&0u16.to_be_bytes());
+        https_reply.extend_from_slice(b"\x03api\x06github\x03com\x00");
+        https_reply.extend_from_slice(&DNS_TYPE_HTTPS.to_be_bytes());
+        https_reply.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        // Answer 1: HTTPS RR with ECH key 5 + ipv4hint 140.82.121.6
+        https_reply.extend_from_slice(&[0xc0, 0x0c]);
+        https_reply.extend_from_slice(&DNS_TYPE_HTTPS.to_be_bytes());
+        https_reply.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        https_reply.extend_from_slice(&120u32.to_be_bytes());
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // priority=1
+        rdata.push(0); // target=.
+        // key 0 (mandatory): keys 1 (alpn) and 5 (ech)
+        rdata.extend_from_slice(&DNS_SVCPARAM_MANDATORY.to_be_bytes());
+        rdata.extend_from_slice(&4u16.to_be_bytes());
+        rdata.extend_from_slice(&1u16.to_be_bytes());
+        rdata.extend_from_slice(&DNS_SVCPARAM_ECH.to_be_bytes());
+        // key 1 (alpn): "h2"
+        rdata.extend_from_slice(&1u16.to_be_bytes());
+        rdata.extend_from_slice(&3u16.to_be_bytes());
+        rdata.extend_from_slice(&[2, b'h', b'2']);
+        // key 4 (ipv4hint): 140.82.121.6
+        rdata.extend_from_slice(&DNS_SVCPARAM_IPV4HINT.to_be_bytes());
+        rdata.extend_from_slice(&4u16.to_be_bytes());
+        rdata.extend_from_slice(&[140, 82, 121, 6]);
+        // key 5 (ech): 16-byte dummy ECHConfigList
+        rdata.extend_from_slice(&DNS_SVCPARAM_ECH.to_be_bytes());
+        rdata.extend_from_slice(&16u16.to_be_bytes());
+        rdata.extend_from_slice(&[0xee; 16]);
+        https_reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        https_reply.extend_from_slice(&rdata);
+        // Answer 2: compressed pointer to offset 12 -> A 140.82.121.5
+        https_reply.extend_from_slice(&[0xc0, 0x0c]);
+        https_reply.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        https_reply.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        https_reply.extend_from_slice(&60u32.to_be_bytes());
+        https_reply.extend_from_slice(&4u16.to_be_bytes());
+        https_reply.extend_from_slice(&[140, 82, 121, 5]);
+
+        match process_dns_reply(&https_reply, &pol) {
+            DnsReplyOutcome::Rewrite { packet, resolved } => {
+                assert!(resolved.iter().any(|r| r.ip == Ipv4Addr::new(140, 82, 121, 6)));
+                assert!(resolved.iter().any(|r| r.ip == Ipv4Addr::new(140, 82, 121, 5)));
+                // Re-processing the rewritten packet must report Allow (no ECH left) and valid RRs.
+                match process_dns_reply(&packet, &pol) {
+                    DnsReplyOutcome::Allow(resolved2) => {
+                        assert_eq!(resolved2, resolved);
+                    }
+                    other => panic!("expected rewritten packet to parse cleanly with no ECH, got {other:?}"),
+                }
+            }
+            other => panic!("expected Rewrite stripping ECH key 5, got {other:?}"),
+        }
+
+        // Anti-rebinding still blocks an allowed domain resolving to RFC 1918 / IMDS / loopback.
+        for bad_ip in [
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(127, 0, 0, 1),
+        ] {
+            let rebind = build_dns_a_reply(0x4444, b"\x04pypi\x03org\x00", bad_ip);
+            assert!(
+                matches!(process_dns_reply(&rebind, &pol), DnsReplyOutcome::Refuse(_)),
+                "expected allowed domain resolving to {bad_ip} to be refused"
+            );
+        }
+        let rebind_v6 = build_dns_aaaa_reply(
+            0x4445,
+            b"\x04pypi\x03org\x00",
+            "::ffff:10.0.0.1".parse().unwrap(),
+        );
+        assert!(matches!(
+            process_dns_reply(&rebind_v6, &pol),
+            DnsReplyOutcome::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn domain_ip_cache_clamps_ttl_supports_shared_cdn_and_evicts_lru() {
+        let mut cache = DomainIpCache::new();
+        let t0 = Instant::now();
+        let cdn_ip = Ipv4Addr::new(151, 101, 0, 223);
+
+        // TTL=0 clamps up to 10s; TTL=86400 clamps down to 3600s.
+        cache.record(cdn_ip, "pypi.org", 0, t0);
+        cache.record(cdn_ip, "files.pythonhosted.org", 86400, t0);
+        assert!(cache.allows_ip_for_host(cdn_ip, "pypi.org", t0 + Duration::from_secs(9)));
+        assert!(!cache.allows_ip_for_host(cdn_ip, "pypi.org", t0 + Duration::from_secs(10)));
+        assert!(cache.allows_ip_for_host(
+            cdn_ip,
+            "files.pythonhosted.org",
+            t0 + Duration::from_secs(3599)
+        ));
+        assert!(!cache.allows_ip_for_host(
+            cdn_ip,
+            "files.pythonhosted.org",
+            t0 + Duration::from_secs(3600)
+        ));
+
+        // Fill cache to 4,096 entries, touch ip #0, insert #4,096 -> evicts #1 (LRU) and keeps #0.
+        let mut lru = DomainIpCache::new();
+        for i in 0..MAX_DOMAIN_IP_CACHE_ENTRIES {
+            let ip = Ipv4Addr::new(1, 1, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            lru.record(ip, "api.github.com", 60, t0);
+        }
+        assert_eq!(lru.len(), MAX_DOMAIN_IP_CACHE_ENTRIES);
+        let ip0 = Ipv4Addr::new(1, 1, 0, 0);
+        let ip1 = Ipv4Addr::new(1, 1, 0, 1);
+        assert!(lru.contains_active_ip(ip0, t0));
+        let ip_new = Ipv4Addr::new(9, 9, 9, 9);
+        lru.record(ip_new, "pypi.org", 60, t0);
+        assert_eq!(lru.len(), MAX_DOMAIN_IP_CACHE_ENTRIES);
+        assert!(lru.contains_active_ip(ip0, t0));
+        assert!(lru.contains_active_ip(ip_new, t0));
+        assert!(!lru.contains_active_ip(ip1, t0));
+    }
+
+    #[test]
+    fn tls_pq_split_client_hello_ech_rejection_and_http_host_inspection() {
+        // Post-quantum X25519MLKEM768 ClientHello (> 1,556 B, exceeding 1,500 B MTU) with
+        // key_share BEFORE SNI, fed 1 byte at a time to verify full TCP reassembly.
+        let pq_ch = build_tls_client_hello(Some("API.GitHub.com"), 1480, true, false, None);
+        assert!(pq_ch.len() >= 1556, "expected PQ ClientHello >= 1556 B, got {}", pq_ch.len());
+        for end in 0..pq_ch.len() {
+            assert_eq!(
+                inspect_l7_initial_stream(443, &pq_ch[..end]),
+                L7InspectDecision::NeedMore,
+                "expected NeedMore at split offset {end}"
+            );
+        }
+        assert_eq!(
+            inspect_l7_initial_stream(443, &pq_ch),
+            L7InspectDecision::Allow("api.github.com".to_string())
+        );
+
+        // Multi-record TLS split (even splitting inside the 4-byte handshake header).
+        let multi_rec = build_tls_client_hello(Some("pypi.org"), 1258, true, false, Some(2));
+        assert_eq!(
+            inspect_l7_initial_stream(443, &multi_rec),
+            L7InspectDecision::Allow("pypi.org".to_string())
+        );
+
+        // TLS ECH (0xfe0d) AFTER SNI must fail closed.
+        let with_ech = build_tls_client_hello(Some("api.github.com"), 64, false, true, None);
+        assert_eq!(
+            inspect_l7_initial_stream(443, &with_ech),
+            L7InspectDecision::Deny
+        );
+
+        // Missing SNI, IP-literal SNI, and raw SSH/non-TLS bytes fail closed.
+        let no_sni = build_tls_client_hello(None, 64, false, false, None);
+        assert_eq!(inspect_l7_initial_stream(443, &no_sni), L7InspectDecision::Deny);
+        let ip_sni = build_tls_client_hello(Some("93.184.216.34"), 64, false, false, None);
+        assert_eq!(inspect_l7_initial_stream(443, &ip_sni), L7InspectDecision::Deny);
+        assert_eq!(
+            inspect_l7_initial_stream(443, b"GET / HTTP/1.1\r\nHost: pypi.org\r\n\r\n"),
+            L7InspectDecision::Deny
+        );
+        assert_eq!(
+            inspect_l7_initial_stream(22, b"SSH-2.0-OpenSSH_9.6\r\n"),
+            L7InspectDecision::Deny
+        );
+
+        // HTTP/1.1 Host: header inspection on port 80 (1-byte split + :port stripping).
+        let req = b"GET /simple/ HTTP/1.1\r\nHost: PyPI.Org:80\r\nUser-Agent: pip\r\n\r\n";
+        for end in 0..req.len() {
+            assert_eq!(
+                inspect_l7_initial_stream(80, &req[..end]),
+                L7InspectDecision::NeedMore
+            );
+        }
+        assert_eq!(
+            inspect_l7_initial_stream(80, req),
+            L7InspectDecision::Allow("pypi.org".to_string())
+        );
+
+        // HTTP smuggling & bypass attempts fail closed.
+        for bad_http in [
+            b"GET / HTTP/1.1\r\nHost: pypi.org\r\nHost: evil.com\r\n\r\n".as_slice(),
+            b"CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n".as_slice(),
+            b"GET http://evil.com/ HTTP/1.1\r\nHost: pypi.org\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: 151.101.0.223\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nUser-Agent: nohost\r\n\r\n".as_slice(),
+            b"SSH-2.0-OpenSSH_9.6\r\n".as_slice(),
+        ] {
+            assert_eq!(
+                inspect_l7_initial_stream(80, bad_http),
+                L7InspectDecision::Deny,
+                "expected HTTP inspection to deny {:?}",
+                String::from_utf8_lossy(bad_http)
+            );
+        }
+    }
+
+    #[test]
+    fn bandwidth_pacer_and_policy_governance_options() {
+        let pol = EgressPolicy::from_spec(
+            "public-only,max-egress-bps=250000000,max-ingress-bps=100000000,max-egress-bytes=536870912000,deny-port=25,deny-port=465,deny-port=587",
+        )
+        .unwrap();
+        assert_eq!(pol.max_egress_bps, 250_000_000);
+        assert_eq!(pol.max_ingress_bps, 100_000_000);
+        assert_eq!(pol.max_egress_bytes, 536_870_912_000);
+        assert!(pol.is_port_denied(25));
+        assert!(pol.is_port_denied(465));
+        assert!(pol.is_port_denied(587));
+        assert!(!pol.is_port_denied(443));
+        assert!(pol.validate_for_hardened_isolation().is_ok());
+
+        let pol_list = EgressPolicy::from_spec("public-only,deny-ports=25;465+587:2525").unwrap();
+        for p in [25, 465, 587, 2525] {
+            assert!(pol_list.is_port_denied(p));
+        }
+
+        // 250 Mbps = 31,250,000 B/s with 250 ms burst = 7,812,500 B.
+        let mut pacer = BandwidthPacer::new(250_000_000);
+        assert!(pacer.is_enabled());
+        assert_eq!(pacer.bytes_per_sec() as u64, 31_250_000);
+        assert_eq!(pacer.burst_bytes() as u64, 7_812_500);
+        let t0 = Instant::now();
+        assert_eq!(pacer.available_at(t0), 7_812_500);
+        pacer.consume_at(7_812_500, t0);
+        assert_eq!(pacer.available_at(t0), 0);
+        assert!(!pacer.try_consume_all_at(100, t0));
+        // After 100 ms, 3,125,000 bytes refill.
+        assert_eq!(pacer.available_at(t0 + Duration::from_millis(100)), 3_125_000);
+        assert!(pacer.try_consume_all_at(1_000_000, t0 + Duration::from_millis(100)));
+        assert_eq!(pacer.available_at(t0 + Duration::from_millis(100)), 2_125_000);
+        // Refill caps at 250 ms burst capacity.
+        assert_eq!(pacer.available_at(t0 + Duration::from_secs(10)), 7_812_500);
+
+        let mut unlimited = BandwidthPacer::new(0);
+        assert!(!unlimited.is_enabled());
+        assert_eq!(unlimited.available_at(t0), usize::MAX);
+        assert!(unlimited.try_consume_all_at(1_000_000, t0));
+
+        for bad in [
+            "public-only,deny-port=0",
+            "public-only,deny-port=70000",
+            "public-only,deny-ports=25;;465",
+            "public-only,max-egress-bps=-1",
+            "public-only,max-ingress-bps=abc",
+            "public-only,max-egress-bytes=10M",
+        ] {
+            assert!(
+                EgressPolicy::from_spec(bad).is_err(),
+                "expected malformed governance option '{bad}' to fail closed"
             );
         }
     }
