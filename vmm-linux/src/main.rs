@@ -2133,6 +2133,9 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
             ram_size,
             map_opts,
         )?);
+        if let Some(ref hotset) = parsed.hotset {
+            mem.advise_hot_extents_fd(received.ram_file.as_raw_fd(), &hotset.extents);
+        }
         drop(received.ram_file);
 
         let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
@@ -2192,6 +2195,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn run_vm(cfg: CliConfig) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
     use std::sync::Arc;
 
     use crate::boot::{
@@ -2264,6 +2268,9 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 ram_size,
                 map_opts,
             )?);
+            if let Some(ref hotset) = parsed.hotset {
+                mem.advise_hot_extents_fd(ram_file.as_raw_fd(), &hotset.extents);
+            }
             drop(ram_file);
             drop(snap_dir);
 

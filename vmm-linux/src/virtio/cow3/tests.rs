@@ -2013,3 +2013,142 @@ fn snap_record_delta_bytes_written_persists_and_replays_legacy_v1_manifests() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tenant_cow3_ro_open_uses_verified_v3_cache_while_strict_bypasses_and_tamper_fails_closed() {
+    use std::fs::{File, OpenOptions};
+    use std::time::{Duration, SystemTime};
+    use crate::cow_io::{sha256_cache_dir, sha256_cache_key, sha256_cache_write_tag, write_all_at_retry};
+
+    let dir = unique_tmp_dir("tenant-cache-ro-open");
+    let cache_dir = sha256_cache_dir().expect("sha256_cache_dir");
+    let mut cache_cleanup = Vec::new();
+    let v3_cache_path = |key: crate::cow_io::Sha256CacheKey| {
+        cache_dir.join(format!("v3-{:016x}-{:016x}.sha256", key.dev, key.ino))
+    };
+
+    // 1. Tenant arena with multiple segments: RO shared open uses verified v3 cache, skips
+    //    segs/ scan safely, reads across all segments, upgrades cleanly to RW on commit, and
+    //    fails closed on base disk tamper.
+    let base_path = dir.join("tenant-base.img");
+    let _base = write_pattern_base(&base_path, 2 * 1024 * 1024);
+    let base_key = sha256_cache_key(&File::open(&base_path).unwrap()).unwrap();
+    let base_v3 = v3_cache_path(base_key);
+    let _ = std::fs::remove_file(&base_v3);
+    cache_cleanup.push(base_v3.clone());
+
+    let arena_dir = dir.join("tenant-arena");
+    let key = generate_strict_key_file(&arena_dir.join("master.key")).unwrap();
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.isolation = IsolationProfile::Tenant;
+    cfg.dedup_offline = false;
+    cfg.sync_on_commit = false;
+    cfg.segment_max_bytes = 1024 * 1024; // 1 MiB minimum; 3 x 400 KiB forces multiple segments
+
+    let snap_multi = {
+        let mut arena =
+            Cow3Arena::create_with_key(&arena_dir, &base_path, cfg.clone(), Some(&key)).unwrap();
+        assert!(
+            base_v3.exists(),
+            "tenant Cow3Arena::create must populate v3 sparse digest cache"
+        );
+        let mut last = 0u64;
+        for step in 0..3u64 {
+            let mut dirty = BTreeMap::new();
+            for blk in (step * 100)..((step + 1) * 100) {
+                dirty.insert(
+                    blk,
+                    DirtyBlock::Data(Box::new([((blk + 0x10) & 0xff) as u8; 4096])),
+                );
+            }
+            last = arena.commit_dirty_blocks(last, &dirty).unwrap();
+        }
+        last
+    };
+    let seg_count = std::fs::read_dir(arena_dir.join("segs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+    assert!(seg_count >= 2, "expected multiple segments, got {seg_count}");
+
+    // Reopen via shared-arena RO path, read blocks spanning multiple segments, and commit a new
+    // snapshot through with_shared_writer_lock (which opens an RW SegmentStore with full scan).
+    {
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            snap_multi,
+            None,
+            false,
+            false,
+            Some(ZeroizingKey(key.0)),
+            dir.clone(),
+            None,
+        )
+        .unwrap();
+        for blk in 0..300u64 {
+            let mut buf = [0u8; 4096];
+            disk.read_at(blk * 4096, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == ((blk + 0x10) & 0xff) as u8));
+        }
+        disk.write_at(320 * 4096, &[0xCCu8; 4096]).unwrap();
+        let committed = disk.commit_snapshot().unwrap();
+        assert!(committed > snap_multi);
+    }
+
+    // Tamper base.img (content + bumped mtime) -> Tenant RO open MUST miss stale cache and fail closed.
+    {
+        let f = OpenOptions::new().read(true).write(true).open(&base_path).unwrap();
+        write_all_at_retry(&f, &[0x99u8; 4096], 8192).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+    }
+    let err = Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, Some(&key))
+        .err()
+        .expect("tampered base disk must fail closed under tenant isolation");
+    assert!(
+        err.contains("base disk SHA-256 does not match"),
+        "unexpected tamper error: {err}"
+    );
+
+    // 2. Strict arena MUST write 0 v3 cache entries and MUST ignore poisoned v3 cache entries.
+    let strict_base = dir.join("strict-base.img");
+    let _sbase = write_pattern_base(&strict_base, 256 * 1024);
+    let strict_key_meta = sha256_cache_key(&File::open(&strict_base).unwrap()).unwrap();
+    let strict_v3 = v3_cache_path(strict_key_meta);
+    let _ = std::fs::remove_file(&strict_v3);
+    cache_cleanup.push(strict_v3.clone());
+
+    let strict_arena = dir.join("strict-arena");
+    let skey = generate_strict_key_file(&strict_arena.join("master.key")).unwrap();
+    let mut scfg = Cow3Config::layout_4k();
+    scfg.isolation = IsolationProfile::Strict;
+    scfg.dedup_offline = false;
+    scfg.sync_on_commit = false;
+    {
+        let _arena =
+            Cow3Arena::create_with_key(&strict_arena, &strict_base, scfg, Some(&skey)).unwrap();
+        assert!(
+            !strict_v3.exists(),
+            "strict Cow3Arena::create must write 0 v3 cache entries"
+        );
+    }
+    {
+        let _ro =
+            Cow3Arena::open_ro_shared(&strict_arena, &strict_base, None, false, Some(&skey))
+                .unwrap();
+        assert!(
+            !strict_v3.exists(),
+            "strict Cow3Arena::open_ro_shared must write 0 v3 cache entries"
+        );
+    }
+    // Poison v3 cache for strict_base; Strict open MUST bypass cache and succeed.
+    sha256_cache_write_tag(&cache_dir, "v3", strict_key_meta, &[0xFFu8; 32]);
+    let _ro2 =
+        Cow3Arena::open_ro_shared(&strict_arena, &strict_base, None, false, Some(&skey)).unwrap();
+
+    for cf in cache_cleanup {
+        let _ = std::fs::remove_file(&cf);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

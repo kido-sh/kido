@@ -114,6 +114,12 @@ impl IsolationProfile {
         self != Self::Standard
     }
 
+    /// True only under zero-trust `--isolation=strict`, which disables all host digest/page
+    /// caches and shared file-backed RAM mappings.
+    pub fn is_strict(self) -> bool {
+        self == Self::Strict
+    }
+
     /// True when guest RAM must use anonymous private copies instead of file-backed CoW
     /// (`strict` only).
     pub fn forces_anonymous_ram(self) -> bool {
@@ -1455,7 +1461,7 @@ impl BaseDiskReader {
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
         }
-        let use_cache = !self.isolation.is_hardened();
+        let use_cache = !self.isolation.is_strict();
         let digest = if self.isolation.uses_direct_io() {
             // Hash the already-opened FD directly with 4 KiB-aligned reads (zero path-reopen TOCTOU
             // and full O_DIRECT compatibility on Linux + F_NOCACHE on macOS).
@@ -1482,7 +1488,7 @@ impl BaseDiskReader {
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
         }
-        let use_cache = !self.isolation.is_hardened();
+        let use_cache = !self.isolation.is_strict();
         let digest = sha256_file_sparse_root_cached(&self.file, self.len, use_cache)?;
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
@@ -2042,6 +2048,155 @@ mod tests {
         let after_flat = unsafe { libc::lseek(f.as_raw_fd(), 0, libc::SEEK_CUR) };
         assert_eq!(after_flat, cursor_pos as libc::off_t);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_disk_digest_cache_allows_standard_and_tenant_and_bypasses_strict() {
+        use std::time::Duration;
+
+        // Verify IsolationProfile lattice predicates.
+        assert!(!IsolationProfile::Standard.is_hardened());
+        assert!(!IsolationProfile::Standard.is_strict());
+        assert!(!IsolationProfile::Standard.forces_anonymous_ram());
+        assert!(!IsolationProfile::Standard.uses_direct_io());
+
+        assert!(IsolationProfile::Tenant.is_hardened());
+        assert!(!IsolationProfile::Tenant.is_strict());
+        assert!(!IsolationProfile::Tenant.forces_anonymous_ram());
+        assert!(!IsolationProfile::Tenant.uses_direct_io());
+
+        assert!(IsolationProfile::Strict.is_hardened());
+        assert!(IsolationProfile::Strict.is_strict());
+        assert!(IsolationProfile::Strict.forces_anonymous_ram());
+        assert!(IsolationProfile::Strict.uses_direct_io());
+
+        let dir = test_tmp_dir("digest-cache-policy");
+        let cache_dir = sha256_cache_dir().expect("sha256_cache_dir");
+        let mut cache_files_to_clean: Vec<PathBuf> = Vec::new();
+
+        let cache_path = |tag: &str, key: Sha256CacheKey| {
+            cache_dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino))
+        };
+
+        // 1. Standard and Tenant populate and hit the verified (dev, ino, size, mtime, mtime_ns)
+        //    v1 and v3 caches, and miss + recompute when content/mtime, size, or inode changes.
+        for profile in [IsolationProfile::Standard, IsolationProfile::Tenant] {
+            let p = dir.join(format!("base-{}.img", profile.as_str()));
+            let initial = vec![0x42u8; 128 * 1024];
+            std::fs::write(&p, &initial).unwrap();
+            let orig_key = sha256_cache_key(&File::open(&p).unwrap()).unwrap();
+            let v1_file = cache_path("v1", orig_key);
+            let v3_file = cache_path("v3", orig_key);
+            let _ = std::fs::remove_file(&v1_file);
+            let _ = std::fs::remove_file(&v3_file);
+            cache_files_to_clean.push(v1_file.clone());
+            cache_files_to_clean.push(v3_file.clone());
+
+            let expected_v3 = sha256_bytes_sparse_root(&initial);
+            let expected_v1 = Sha256::digest(&initial);
+
+            let mut reader = BaseDiskReader::open_lazy(&p, profile).unwrap();
+            assert_eq!(reader.sparse_sha256().unwrap(), expected_v3);
+            assert!(
+                v3_file.exists(),
+                "{} sparse_sha256 must write v3 cache entry",
+                profile.as_str()
+            );
+            assert_eq!(reader.sha256().unwrap(), expected_v1);
+            assert!(
+                v1_file.exists(),
+                "{} sha256 must write v1 cache entry",
+                profile.as_str()
+            );
+            drop(reader);
+
+            // Prove cache hit: writing a distinguishable digest for the exact unchanged key is read back.
+            let sentinel_v3 = [0xA1u8; 32];
+            let sentinel_v1 = [0xB2u8; 32];
+            sha256_cache_write_tag(&cache_dir, "v3", orig_key, &sentinel_v3);
+            sha256_cache_write_tag(&cache_dir, "v1", orig_key, &sentinel_v1);
+            let mut hit_reader = BaseDiskReader::open_lazy(&p, profile).unwrap();
+            assert_eq!(hit_reader.sparse_sha256().unwrap(), sentinel_v3);
+            assert_eq!(hit_reader.sha256().unwrap(), sentinel_v1);
+            drop(hit_reader);
+
+            // Mutation A: same size, modified byte + bumped mtime -> must miss stale cache and recompute.
+            let mut mutated = initial.clone();
+            mutated[4096] ^= 0xFF;
+            {
+                let f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
+                write_all_at_retry(&f, &mutated[4096..8192], 4096).unwrap();
+                let bumped = SystemTime::now() + Duration::from_secs(5);
+                f.set_modified(bumped).unwrap();
+            }
+            let expected_mut_v3 = sha256_bytes_sparse_root(&mutated);
+            let expected_mut_v1 = Sha256::digest(&mutated);
+            let mut mut_reader = BaseDiskReader::open_lazy(&p, profile).unwrap();
+            assert_eq!(mut_reader.sparse_sha256().unwrap(), expected_mut_v3);
+            assert_eq!(mut_reader.sha256().unwrap(), expected_mut_v1);
+            drop(mut_reader);
+
+            // Mutation B: size change -> must miss stale cache and recompute.
+            let mut grown = mutated.clone();
+            grown.extend_from_slice(&[0x55u8; 4096]);
+            {
+                let f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
+                write_all_at_retry(&f, &[0x55u8; 4096], mutated.len() as u64).unwrap();
+            }
+            let expected_grown_v3 = sha256_bytes_sparse_root(&grown);
+            let mut grown_reader = BaseDiskReader::open_lazy(&p, profile).unwrap();
+            assert_eq!(grown_reader.sparse_sha256().unwrap(), expected_grown_v3);
+            drop(grown_reader);
+
+            // Mutation C: atomic inode replacement at same path -> must miss stale cache and recompute.
+            let repl_path = dir.join(format!("repl-{}.img", profile.as_str()));
+            let repl_data = vec![0x77u8; grown.len()];
+            std::fs::write(&repl_path, &repl_data).unwrap();
+            std::fs::rename(&repl_path, &p).unwrap();
+            let repl_key = sha256_cache_key(&File::open(&p).unwrap()).unwrap();
+            cache_files_to_clean.push(cache_path("v1", repl_key));
+            cache_files_to_clean.push(cache_path("v3", repl_key));
+            let expected_repl_v3 = sha256_bytes_sparse_root(&repl_data);
+            let mut repl_reader = BaseDiskReader::open_lazy(&p, profile).unwrap();
+            assert_eq!(repl_reader.sparse_sha256().unwrap(), expected_repl_v3);
+        }
+
+        // 2. Strict mode MUST write 0 cache entries and MUST ignore poisoned v1/v3 cache entries.
+        let strict_path = dir.join("base-strict.img");
+        let strict_data = vec![0x39u8; 128 * 1024];
+        std::fs::write(&strict_path, &strict_data).unwrap();
+        let strict_key = sha256_cache_key(&File::open(&strict_path).unwrap()).unwrap();
+        let strict_v1 = cache_path("v1", strict_key);
+        let strict_v3 = cache_path("v3", strict_key);
+        let _ = std::fs::remove_file(&strict_v1);
+        let _ = std::fs::remove_file(&strict_v3);
+        cache_files_to_clean.push(strict_v1.clone());
+        cache_files_to_clean.push(strict_v3.clone());
+
+        let expected_strict_v3 = sha256_bytes_sparse_root(&strict_data);
+        let expected_strict_v1 = Sha256::digest(&strict_data);
+
+        let mut strict_reader =
+            BaseDiskReader::open_lazy(&strict_path, IsolationProfile::Strict).unwrap();
+        assert_eq!(strict_reader.sparse_sha256().unwrap(), expected_strict_v3);
+        assert_eq!(strict_reader.sha256().unwrap(), expected_strict_v1);
+        assert!(!strict_v3.exists(), "strict sparse_sha256 must not write v3 cache");
+        assert!(!strict_v1.exists(), "strict sha256 must not write v1 cache");
+        drop(strict_reader);
+
+        // Poison both v1 and v3 for strict_key and confirm Strict bypasses both completely.
+        sha256_cache_write_tag(&cache_dir, "v3", strict_key, &[0xEEu8; 32]);
+        sha256_cache_write_tag(&cache_dir, "v1", strict_key, &[0xDDu8; 32]);
+        let mut strict_reader2 =
+            BaseDiskReader::open_lazy(&strict_path, IsolationProfile::Strict).unwrap();
+        assert_eq!(strict_reader2.sparse_sha256().unwrap(), expected_strict_v3);
+        assert_eq!(strict_reader2.sha256().unwrap(), expected_strict_v1);
+        drop(strict_reader2);
+
+        for cf in cache_files_to_clean {
+            let _ = std::fs::remove_file(&cf);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

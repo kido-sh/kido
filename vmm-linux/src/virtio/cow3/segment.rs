@@ -196,56 +196,59 @@ impl SegmentStore {
             counters: SegmentIoCounters::default(),
         };
 
-        let existing = store
-            .scan_existing_segments()
-            .map_err(|e| format!("scan segments dir: {e}"))?;
-        let mut max_on_disk: u32 = 0;
-        let mut active_on_disk_len: Option<u64> = None;
-        for (sid, len) in existing {
-            if sid > max_on_disk {
-                max_on_disk = sid;
+        // Read-only opens (e.g., shared-arena ephemeral forks) never allocate new segment IDs
+        // or append to an active segment, so skip the O(N) directory scan of segs/ and open
+        // only manifest-referenced segments lazily via get_or_open_ro (which validates headers).
+        if !read_only {
+            let existing = store
+                .scan_existing_segments()
+                .map_err(|e| format!("scan segments dir: {e}"))?;
+            let mut max_on_disk: u32 = 0;
+            let mut active_on_disk_len: Option<u64> = None;
+            for (sid, len) in existing {
+                if sid > max_on_disk {
+                    max_on_disk = sid;
+                }
+                if sid == manifest_active_seg_id {
+                    active_on_disk_len = Some(len);
+                }
             }
-            if sid == manifest_active_seg_id {
-                active_on_disk_len = Some(len);
-            }
-        }
-        if max_on_disk >= store.next_seg_id {
-            if read_only {
-                store.next_seg_id = max_on_disk.saturating_add(1).min(MAX_SEG_ID);
-            } else {
+            if max_on_disk >= store.next_seg_id {
                 let next = max_on_disk
                     .checked_add(1)
                     .filter(|&v| v <= MAX_SEG_ID)
                     .ok_or_else(|| "KIDOCOW3 segment ID space exhausted".to_string())?;
                 store.next_seg_id = next;
             }
-        }
 
-        // Under strict isolation, always rotate to a fresh segment ID on reopen so
-        // no power-loss pre-allocated data page can ever reuse an AES-256-XTS tweak.
-        if !read_only && isolation == IsolationProfile::Standard && manifest_active_seg_id > 0 {
-            if let Some(len) = active_on_disk_len {
-                if len == manifest_active_tail
-                    && len >= SEG_HDR_BYTES as u64
-                    && len.is_multiple_of(COW_BLOCK_SIZE)
-                    && len < segment_max_bytes
-                {
-                    let name = Self::segment_name(manifest_active_seg_id);
-                    let file = open_file_in_dir_nofollow(
-                        store.segs_dir_fd.as_raw_fd(),
-                        &name,
-                        true,
-                        false,
-                        false,
-                        0o600,
-                    )
-                    .map_err(|e| format!("open active segment {manifest_active_seg_id}: {e}"))?;
-                    store
-                        .verify_segment_header(&file, manifest_active_seg_id)
-                        .map_err(|e| format!("verify active segment {manifest_active_seg_id}: {e}"))?;
-                    store.active_seg_id = manifest_active_seg_id;
-                    store.active_file = Some(file);
-                    store.active_tail = len;
+            // Under hardened isolation, always rotate to a fresh segment ID on reopen so
+            // no power-loss pre-allocated data page can ever reuse an AES-256-XTS tweak.
+            if isolation == IsolationProfile::Standard && manifest_active_seg_id > 0 {
+                if let Some(len) = active_on_disk_len {
+                    if len == manifest_active_tail
+                        && len >= SEG_HDR_BYTES as u64
+                        && len.is_multiple_of(COW_BLOCK_SIZE)
+                        && len < segment_max_bytes
+                    {
+                        let name = Self::segment_name(manifest_active_seg_id);
+                        let file = open_file_in_dir_nofollow(
+                            store.segs_dir_fd.as_raw_fd(),
+                            &name,
+                            true,
+                            false,
+                            false,
+                            0o600,
+                        )
+                        .map_err(|e| format!("open active segment {manifest_active_seg_id}: {e}"))?;
+                        store
+                            .verify_segment_header(&file, manifest_active_seg_id)
+                            .map_err(|e| {
+                                format!("verify active segment {manifest_active_seg_id}: {e}")
+                            })?;
+                        store.active_seg_id = manifest_active_seg_id;
+                        store.active_file = Some(file);
+                        store.active_tail = len;
+                    }
                 }
             }
         }

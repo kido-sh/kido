@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::cow_io::{
-    acquire_exclusive_flock, clear_nonblock, open_dir_nofollow, open_file_in_dir_nofollow,
-    open_regular_nofollow, open_rel_dir_nofollow, open_subdir_nofollow, read_exact_at_retry,
-    sync_all_retry, sync_dir_fd, write_all_at_retry, BaseDiskReader, CowError,
-    IsolationProfile, SpillStore, COW_BLOCK_SIZE, COW_BLOCK_SIZE_USIZE,
+    acquire_exclusive_flock, clear_nonblock, dup_fd_cloexec, open_dir_nofollow,
+    open_file_in_dir_nofollow, open_regular_nofollow, open_rel_dir_nofollow, open_subdir_nofollow,
+    read_exact_at_retry, sync_all_retry, sync_dir_fd, write_all_at_retry, BaseDiskReader,
+    CowError, IsolationProfile, SpillStore, COW_BLOCK_SIZE, COW_BLOCK_SIZE_USIZE,
 };
 use crate::cow3::config::{Cow3Config, Cow3ConfigPatch};
 use crate::cow3::format::{
@@ -1259,8 +1259,7 @@ impl Cow3Arena {
         }
         let leases_dir_fd =
             open_subdir_nofollow(arena_dir_fd.as_raw_fd(), LEASES_DIR_NAME, "KIDOCOW3 leases")?;
-        let lease_dup_fd =
-            open_subdir_nofollow(arena_dir_fd.as_raw_fd(), LEASES_DIR_NAME, "KIDOCOW3 leases")?;
+        let lease_dup_fd = dup_fd_cloexec(leases_dir_fd.as_raw_fd())?;
         let mut arena_lease = match EpochLease::acquire_in_dir_raw(lease_dup_fd, &leases_dir, 0) {
             Ok(l) => Some(l),
             Err((libc::EROFS, _)) if read_only => {
