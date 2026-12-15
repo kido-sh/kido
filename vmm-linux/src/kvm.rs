@@ -46,7 +46,7 @@ use kvm_bindings::{
 use kvm_ioctls::{DeviceFd, Kvm, VcpuExit, VcpuFd, VmFd};
 
 #[cfg(target_os = "linux")]
-use crate::affinity::pin_current_thread;
+use crate::affinity::{pin_current_thread, vcpu_affinity_cpus};
 #[cfg(target_os = "linux")]
 use crate::arm64_decode::{
     decode_arm64_nisv_insn, sign_extend_nisv, translate_arm64_va, NisvKind,
@@ -1800,6 +1800,7 @@ impl KvmVm {
             }
         }
 
+        let vcpu_pin_mask: Arc<[usize]> = Arc::from(vcpu_affinity_cpus(pin_cpus));
         let mut handles = Vec::with_capacity(num_vcpus);
         for (cpu_idx, mut vcpu) in self.vcpus.into_iter().enumerate() {
             let t_mmio = Arc::clone(&mmio);
@@ -1813,18 +1814,14 @@ impl KvmVm {
             let t_alive = Arc::clone(&alive);
             let t_first_err = Arc::clone(&first_err);
             let wake_fd_thread = Arc::clone(&wake_fd);
-            let pin_target = if pin_cpus.is_empty() {
-                None
-            } else {
-                Some(pin_cpus[cpu_idx % pin_cpus.len()])
-            };
+            let t_pin_mask = Arc::clone(&vcpu_pin_mask);
 
             *alive.0.lock().unwrap() += 1;
             let spawn_res = thread::Builder::new()
                 .name(format!("vcpu-{cpu_idx}"))
                 .spawn(move || {
-                    if let Some(host_cpu) = pin_target {
-                        let _ = pin_current_thread(&[host_cpu]);
+                    if !t_pin_mask.is_empty() {
+                        let _ = pin_current_thread(&t_pin_mask);
                     }
                     let my_tid = unsafe { libc::pthread_self() as usize };
                     t_tids.lock().unwrap().push(my_tid);

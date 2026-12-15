@@ -866,6 +866,26 @@ static int find_memory_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t
   return -1;
 }
 
+static int select_host_ptr_memory_type(const VkPhysicalDeviceMemoryProperties *mp,
+                                       uint32_t valid_bits,
+                                       bool allow_host_cached_fallback) {
+  int mtype = find_memory_type(mp, valid_bits,
+                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  if (mtype < 0) {
+    mtype = find_memory_type(mp, valid_bits, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
+  if (mtype < 0 && allow_host_cached_fallback) {
+    mtype = find_memory_type(mp, valid_bits,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mtype < 0) {
+      mtype = find_memory_type(mp, valid_bits,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+  }
+  return mtype;
+}
+
 static uint64_t vk_device_local_bytes(const VkPhysicalDeviceMemoryProperties *mp) {
   uint64_t total = 0;
   for (uint32_t i = 0; i < mp->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
@@ -2911,11 +2931,17 @@ static bool try_alloc_host_ptr_vk_buffer(worker_t *w,
     return false;
   }
 
-  /* Require HOST_COHERENT so GPU-side visibility is guaranteed across submit/fence boundaries. */
   uint32_t valid_bits = mr.memoryTypeBits & hp_props.memoryTypeBits;
-  int mtype = find_memory_type(&w->mem_props, valid_bits,
-                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  if (mtype < 0) mtype = find_memory_type(&w->mem_props, valid_bits, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+#if defined(__aarch64__)
+  /* On ARM64 UMA drivers (e.g. Mali-G720) that only expose HOST_VISIBLE | HOST_CACHED
+     for VK_EXT_external_memory_host, allow fallback here because probe_gpu_dma_coherency()
+     verifies hardware coherency or activates explicit ARM64 PoC cache sync. */
+  const bool allow_host_cached = true;
+#else
+  /* Require HOST_COHERENT so GPU-side visibility is guaranteed across submit/fence boundaries. */
+  const bool allow_host_cached = false;
+#endif
+  int mtype = select_host_ptr_memory_type(&w->mem_props, valid_bits, allow_host_cached);
   if (mtype < 0) {
     vkDestroyBuffer(w->device, buf, NULL);
     return false;
@@ -3844,7 +3870,7 @@ static VkPipeline get_or_create_vk_pipeline(worker_t *w,
           .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
           .stage = VK_SHADER_STAGE_COMPUTE_BIT,
           .module = p->shader,
-          .pName = "main",
+          .pName = p->spv_info.entry_name[0] ? p->spv_info.entry_name : "main",
           .pSpecializationInfo = &sinfo,
       },
       .layout = p->pipe_layout,
@@ -10107,6 +10133,24 @@ static bool selftest_gpu_heuristics(void) {
   if (!vk_should_probe_dma_coherency(FW_DMA_COH_YES, v3d_wc, NULL, true)) return false;
   if (vk_should_probe_dma_coherency(FW_DMA_COH_YES, uma_coh, "0", true)) return false;
   if (!vk_should_probe_dma_coherency(FW_DMA_COH_NO, v3d_wc, "1", true)) return false;
+
+  /* VK_EXT_external_memory_host memory type selection (ARM64 HOST_CACHED fallback) */
+  VkPhysicalDeviceMemoryProperties hmp;
+  memset(&hmp, 0, sizeof(hmp));
+  hmp.memoryTypeCount = 3;
+  hmp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+  hmp.memoryTypes[1].propertyFlags =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  hmp.memoryTypes[2].propertyFlags =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  /* Mali-G720 style mask exposing only memType[1] (no HOST_COHERENT): accepted on ARM64, rejected otherwise. */
+  if (select_host_ptr_memory_type(&hmp, (1u << 1), true) != 1) return false;
+  if (select_host_ptr_memory_type(&hmp, (1u << 1), false) != -1) return false;
+  /* When HOST_COHERENT is available, prefer it over HOST_CACHED fallback. */
+  if (select_host_ptr_memory_type(&hmp, (1u << 1) | (1u << 2), true) != 2) return false;
+  /* Non-visible / non-cached type is always rejected. */
+  if (select_host_ptr_memory_type(&hmp, (1u << 0), true) != -1) return false;
   return true;
 }
 

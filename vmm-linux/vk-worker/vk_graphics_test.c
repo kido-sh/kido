@@ -122,6 +122,22 @@ static void test_vk_gfx_util_tables(void) {
   rr.bytes_per_row = 12; /* smaller than min_row=16 */
   assert(!kido_vk_validate_tex_region(4, 4, 1, 3, 1, &pf, &rr, 64, &min_row));
 
+  /* Validate SPIR-V reflection preserves non-"main" compute entry point names. */
+  const uint32_t compute_spv[] = {
+      0x07230203u, 0x00010500u, 0u, 8u, 0u,
+      (7u << 16) | 15u, /* OpEntryPoint (wc=7) */
+      5u,               /* ExecutionModel GLCompute */
+      1u,               /* Entry point ID */
+      0x5f636576u,      /* "vec_" */
+      0x5f646461u,      /* "add_" */
+      0x6e72656bu,      /* "kern" */
+      0x00006c65u,      /* "el\0\0" */
+  };
+  kido_spv_info_t spv_info;
+  assert(kido_spirv_reflect(compute_spv, sizeof(compute_spv), &spv_info));
+  assert(spv_info.mtl_fn_type == KMTL_FN_TYPE_KERNEL);
+  assert(strcmp(spv_info.entry_name, "vec_add_kernel") == 0);
+
   printf("vk_graphics_test: vk_gfx_util tables OK\n");
 }
 

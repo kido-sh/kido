@@ -107,6 +107,39 @@ pub fn select_best_homogeneous_cluster(cpus: &[CpuInfo]) -> Vec<usize> {
     ranked.into_iter().next().map(|r| r.4).unwrap_or_default()
 }
 
+/// Resolve the host CPU mask to enforce for the process and its vCPU threads.
+///
+/// - Explicit `pin_spec` (`--pin-cpus`) always returns the parsed CPU list.
+/// - Auto mode selects the best homogeneous cluster from `allowed` and returns
+///   an empty list when all allowed CPUs are already homogeneous.
+pub fn resolve_process_affinity_cpus(
+    pin_spec: Option<&str>,
+    allowed: &[CpuInfo],
+) -> Result<Vec<usize>, String> {
+    if let Some(spec) = pin_spec {
+        return parse_cpu_list(spec);
+    }
+    let selected = select_best_homogeneous_cluster(allowed);
+    let mut unique_allowed: Vec<usize> = allowed.iter().map(|c| c.id).collect();
+    unique_allowed.sort_unstable();
+    unique_allowed.dedup();
+    if selected.len() == unique_allowed.len() {
+        return Ok(Vec::new());
+    }
+    Ok(selected)
+}
+
+/// Compute the host CPU affinity mask for each vCPU thread given the resolved
+/// homogeneous cluster (or explicit `--pin-cpus`) CPU list.
+///
+/// Every vCPU thread receives the full resolved cluster mask instead of hard-locking
+/// `vcpu[i]` to `pin_cpus[i % len]`. On heterogeneous ARM64 hosts, this keeps every
+/// vCPU strictly inside the homogeneous `MIDR_EL1` cluster while allowing the host
+/// scheduler to balance concurrent VMs across all cores in that cluster.
+pub fn vcpu_affinity_cpus(pin_cpus: &[usize]) -> Vec<usize> {
+    pin_cpus.to_vec()
+}
+
 #[cfg(target_os = "linux")]
 pub fn pin_current_thread(cpus: &[usize]) -> Result<(), String> {
     if cpus.is_empty() {
@@ -160,8 +193,8 @@ fn read_sysfs_u64(path: &str) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub fn resolve_and_pin_process(pin_spec: Option<&str>) -> Result<Vec<usize>, String> {
-    let cpus = if let Some(spec) = pin_spec {
-        parse_cpu_list(spec)?
+    let cpus = if pin_spec.is_some() {
+        resolve_process_affinity_cpus(pin_spec, &[])?
     } else {
         let allowed = read_allowed_cpus();
         let infos: Vec<CpuInfo> = allowed
@@ -180,11 +213,7 @@ pub fn resolve_and_pin_process(pin_spec: Option<&str>) -> Result<Vec<usize>, Str
                 }
             })
             .collect();
-        let selected = select_best_homogeneous_cluster(&infos);
-        if selected.len() == allowed.len() {
-            return Ok(selected);
-        }
-        selected
+        resolve_process_affinity_cpus(None, &infos)?
     };
     if !cpus.is_empty() {
         pin_current_thread(&cpus)?;
@@ -234,5 +263,60 @@ mod tests {
             })
             .collect();
         assert_eq!(select_best_homogeneous_cluster(&no_midr), vec![4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn heterogeneous_eight_big_cluster_uses_full_cluster_mask_for_vcpus() {
+        // 8x Cortex-A720 (shared MIDR across 4 frequency domains, CPUs 0,1,6..11)
+        // + 4x Cortex-A520 (CPUs 2..5).
+        let a720_midr = Some(0x410f_d810);
+        let a520_midr = Some(0x410f_d800);
+        let mut cpus = Vec::new();
+        for (id, freq) in [
+            (0, 2_600_000),
+            (1, 2_600_000),
+            (6, 2_500_000),
+            (7, 2_500_000),
+            (8, 2_400_000),
+            (9, 2_400_000),
+            (10, 2_200_000),
+            (11, 2_200_000),
+        ] {
+            cpus.push(CpuInfo {
+                id,
+                midr: a720_midr,
+                capacity: 1024,
+                max_freq_khz: freq,
+            });
+        }
+        for id in 2..=5 {
+            cpus.push(CpuInfo {
+                id,
+                midr: a520_midr,
+                capacity: 400,
+                max_freq_khz: 1_800_000,
+            });
+        }
+
+        let resolved = resolve_process_affinity_cpus(None, &cpus).unwrap();
+        assert_eq!(resolved, vec![0, 1, 6, 7, 8, 9, 10, 11]);
+        // Every vCPU receives the full 8-core homogeneous cluster mask so concurrent
+        // 4-vCPU VMs can schedule across CPUs 8..11 instead of colliding on 0,1,6,7,
+        // while still staying strictly off the Cortex-A520 little cores 2..5.
+        let mask = vcpu_affinity_cpus(&resolved);
+        assert_eq!(mask, vec![0, 1, 6, 7, 8, 9, 10, 11]);
+        assert!(mask.iter().all(|id| !(2..=5).contains(id)));
+
+        // Already-homogeneous allowed sets (e.g. homogeneous host or taskset on little cores)
+        // return an empty mask so no extra affinity narrowing is applied.
+        let little_only: Vec<CpuInfo> = cpus.iter().filter(|c| c.midr == a520_midr).cloned().collect();
+        assert_eq!(resolve_process_affinity_cpus(None, &little_only).unwrap(), Vec::<usize>::new());
+        assert_eq!(vcpu_affinity_cpus(&[]), Vec::<usize>::new());
+
+        // Explicit --pin-cpus masks (both subset and single-CPU) are preserved verbatim.
+        let explicit_subset = resolve_process_affinity_cpus(Some("8-11"), &cpus).unwrap();
+        assert_eq!(vcpu_affinity_cpus(&explicit_subset), vec![8, 9, 10, 11]);
+        let explicit_single = resolve_process_affinity_cpus(Some("6"), &cpus).unwrap();
+        assert_eq!(vcpu_affinity_cpus(&explicit_single), vec![6]);
     }
 }
