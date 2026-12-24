@@ -14,20 +14,42 @@ import (
 
 func seedTestImage(t *testing.T, home string) {
 	t.Helper()
-	dir := filepath.Join(home, "images", "darwin", "latest")
+	seedTestImageWithPlatform(t, home, "darwin", "", "")
+}
+
+func seedTestImageWithPlatform(t *testing.T, home, name, guestOS, guestArch string) {
+	t.Helper()
+	dir := filepath.Join(home, "images", name, "latest")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(home, "containers"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"disk.img", "kernel", "initrd.cpio"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+	for _, fname := range []string{"disk.img", "kernel", "initrd.cpio"} {
+		if err := os.WriteFile(filepath.Join(dir, fname), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	imgJSON := `{"name":"darwin","tag":"latest","rootUUID":"11111111-1111-1111-1111-111111111111","size":1}`
-	if err := os.WriteFile(filepath.Join(dir, "image.json"), []byte(imgJSON), 0o600); err != nil {
+	meta, err := json.Marshal(struct {
+		Name     string `json:"name"`
+		Tag      string `json:"tag"`
+		OS       string `json:"os,omitempty"`
+		Arch     string `json:"arch,omitempty"`
+		RootUUID string `json:"rootUUID"`
+		Size     int64  `json:"size"`
+	}{
+		Name:     name,
+		Tag:      "latest",
+		OS:       guestOS,
+		Arch:     guestArch,
+		RootUUID: "11111111-1111-1111-1111-111111111111",
+		Size:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "image.json"), meta, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -179,6 +201,7 @@ func TestInfoGPUJSONRoundTrip(t *testing.T) {
 func TestDisplayValidationAndJSONRoundTrip(t *testing.T) {
 	home := t.TempDir()
 	seedTestImage(t, home)
+	seedTestImageWithPlatform(t, home, "linux-host", GuestOSLinux, goruntime.GOARCH)
 	ctx := context.Background()
 
 	// ParseDisplaySize checks.
@@ -209,7 +232,7 @@ func TestDisplayValidationAndJSONRoundTrip(t *testing.T) {
 	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, DisplayCapture: filepath.Join(home, "out.png")}); err == nil || !strings.Contains(err.Error(), "--display-capture requires --display") {
 		t.Fatalf("expected --display-capture requires --display, got %v", err)
 	}
-	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, Display: true}); err == nil || !strings.Contains(err.Error(), "macOS with the vz backend") {
+	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "linux-host", GPU: true, Display: true}); err == nil || !strings.Contains(err.Error(), "macOS with the vz backend") {
 		t.Fatalf("expected macOS vz backend error on kvm, got %v", err)
 	}
 	if _, err := rVZ.prepare(ctx, engine.CreateOptions{Image: "darwin", GPU: true, GPUMode: "compute", Display: true}); err == nil || !strings.Contains(err.Error(), "cannot be combined with --gpu-mode compute") {

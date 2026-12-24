@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -635,9 +636,11 @@ func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
 	}
 	curBackend := backendVZ
 	otherBackend := backendKVM
-	if err := checkSnapshotBackendPlatform(backendKVM); err == nil {
+	curArch := GuestArchARM64
+	if err := checkSnapshotPlatform(backendKVM, goruntime.GOARCH); err == nil {
 		curBackend = backendKVM
 		otherBackend = backendVZ
+		curArch = goruntime.GOARCH
 	}
 
 	writeSnap := func(name, backend, guestOS string) {
@@ -649,6 +652,7 @@ func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
 			Name:     name,
 			Image:    "linux-test:v1",
 			OS:       guestOS,
+			Arch:     curArch,
 			RootUUID: "11223344-5566-4788-99aa-bbccddeeff01",
 			Backend:  backend,
 			CPUs:     2,
@@ -670,6 +674,7 @@ func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
 	// Backend mismatch rejected.
 	cBackend, err := rt.allocate("c-backend", func(i *Info) error {
 		i.OS = GuestOSLinux
+		i.Arch = curArch
 		i.Backend = otherBackend
 		return nil
 	})
@@ -683,6 +688,7 @@ func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
 	// OS mismatch rejected.
 	cOS, err := rt.allocate("c-os", func(i *Info) error {
 		i.OS = GuestOSLinux
+		i.Arch = curArch
 		i.Backend = curBackend
 		return nil
 	})
@@ -696,6 +702,7 @@ func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
 	// Fixed host port rejected cleanly.
 	cPort, err := rt.allocate("c-port", func(i *Info) error {
 		i.OS = GuestOSLinux
+		i.Arch = curArch
 		i.Backend = curBackend
 		i.Ports = []engine.PortMapping{{HostIP: "127.0.0.1", HostPort: 18080, GuestPort: 80, Protocol: "tcp"}}
 		return nil

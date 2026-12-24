@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -480,6 +481,14 @@ func TestRollbackRejectsStrictToStandardDowngrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	curBackend := backendVZ
+	curArch := GuestArchARM64
+	if goruntime.GOOS == "linux" {
+		curBackend = backendKVM
+		curArch = goruntime.GOARCH
+	} else if checkSnapshotPlatform(backendHVF, GuestArchARM64) == nil {
+		curBackend = backendHVF
+	}
 	ctrDir := filepath.Join(home, "containers", "abcdef012345")
 	if err := os.MkdirAll(ctrDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -488,8 +497,8 @@ func TestRollbackRejectsStrictToStandardDowngrade(t *testing.T) {
 		ID:        "abcdef012345",
 		Name:      "strict-ctr",
 		OS:        GuestOSLinux,
-		Arch:      GuestArchARM64,
-		Backend:   backendHVF,
+		Arch:      curArch,
+		Backend:   curBackend,
 		Isolation: IsolationStrict,
 	}
 	if err := rt.save(strictInfo); err != nil {
@@ -502,8 +511,8 @@ func TestRollbackRejectsStrictToStandardDowngrade(t *testing.T) {
 	stdSnap := &Snapshot{
 		Name:      "std-snap",
 		OS:        GuestOSLinux,
-		Arch:      GuestArchARM64,
-		Backend:   backendHVF,
+		Arch:      curArch,
+		Backend:   curBackend,
 		Isolation: IsolationStandard,
 		Created:   time.Now().UTC(),
 	}
@@ -527,8 +536,8 @@ func TestRollbackRejectsStrictToStandardDowngrade(t *testing.T) {
 		ID:        "fedcba987654",
 		Name:      "std-ctr",
 		OS:        GuestOSLinux,
-		Arch:      GuestArchARM64,
-		Backend:   backendHVF,
+		Arch:      curArch,
+		Backend:   curBackend,
 		Isolation: IsolationStandard,
 	}); err != nil {
 		t.Fatal(err)
@@ -540,8 +549,8 @@ func TestRollbackRejectsStrictToStandardDowngrade(t *testing.T) {
 	if err := writeJSON(filepath.Join(strictSnapDir, "snapshot.json"), &Snapshot{
 		Name:       "strict-snap",
 		OS:         GuestOSLinux,
-		Arch:       GuestArchARM64,
-		Backend:    backendHVF,
+		Arch:       curArch,
+		Backend:    curBackend,
 		DiskFormat: DiskFormatCow3,
 		DiskArena:  "strict-000000000000",
 		DiskSnapID: 1,

@@ -113,8 +113,17 @@ func TestHVFVersionGatingAndVMMPathIsolation(t *testing.T) {
 	if got := rtAuto.resolveContainerBackend(GuestOSLinux, engine.CreateOptions{}); got != backendVZ {
 		t.Fatalf("resolveContainerBackend on macOS 14 = %q, want %q", got, backendVZ)
 	}
-	if err := checkSnapshotBackendPlatform(backendHVF); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
-		t.Fatalf("checkSnapshotBackendPlatform(hvf) on macOS 14 = %v, want macOS 15+ error", err)
+	if err := checkSnapshotPlatformForHost(backendHVF, GuestArchARM64, "darwin", GuestArchARM64); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
+		t.Fatalf("checkSnapshotPlatformForHost(hvf, darwin/arm64) on macOS 14 = %v, want macOS 15+ error", err)
+	}
+	if goruntime.GOOS == "darwin" && goruntime.GOARCH == GuestArchARM64 {
+		if err := checkSnapshotBackendPlatform(backendHVF); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
+			t.Fatalf("checkSnapshotBackendPlatform(hvf) on macOS 14 = %v, want macOS 15+ error", err)
+		}
+	} else if goruntime.GOOS != "darwin" {
+		if err := checkSnapshotBackendPlatform(backendHVF); err == nil || !strings.Contains(err.Error(), "Apple Silicon macOS") {
+			t.Fatalf("checkSnapshotBackendPlatform(hvf) off darwin = %v, want Apple Silicon macOS error", err)
+		}
 	}
 	if err := rtAuto.hvfBoot(context.Background(), &Info{Image: "linux-alpine:latest"}); err == nil || !strings.Contains(err.Error(), "macOS 15 or later") {
 		t.Fatalf("hvfBoot on macOS 14 = %v, want macOS 15+ error", err)

@@ -5,7 +5,9 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kido-sh/kido/internal/engine"
@@ -142,6 +144,9 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 	if got := VKWorkerPath(); got != "" {
 		t.Fatalf("expected non-executable KIDO_VK_WORKER to return empty, got %q", got)
 	}
+	if err := gpuSupportedForArch(backendKVM, nonExec, GuestArchARM64); err == nil {
+		t.Fatal("expected non-executable --gpu-worker to fail gpuSupportedForArch")
+	}
 	if err := gpuSupported(backendKVM, nonExec); err == nil {
 		t.Fatal("expected non-executable --gpu-worker to fail gpuSupported")
 	}
@@ -150,8 +155,21 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 	if err := os.WriteFile(execPath, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := gpuSupported(backendKVM, execPath); err != nil {
-		t.Fatalf("expected executable --gpu-worker to pass gpuSupported, got %v", err)
+	if err := gpuSupportedForArch(backendKVM, execPath, GuestArchAMD64); err == nil || !strings.Contains(err.Error(), "not yet supported on x86_64 Linux KVM") {
+		t.Fatalf("expected x86_64 Linux KVM GPU unsupported error, got %v", err)
+	}
+	if goruntime.GOARCH == GuestArchAMD64 {
+		if err := gpuSupported(backendKVM, execPath); err == nil || !strings.Contains(err.Error(), "not yet supported on x86_64 Linux KVM") {
+			t.Fatalf("expected gpuSupported on amd64 to reject VirtioMetal, got %v", err)
+		}
+	}
+	if err := gpuSupportedForArch(backendKVM, execPath, GuestArchARM64); err != nil {
+		t.Fatalf("expected executable --gpu-worker to pass gpuSupportedForArch(arm64), got %v", err)
+	}
+	if goruntime.GOARCH == GuestArchARM64 {
+		if err := gpuSupported(backendKVM, execPath); err != nil {
+			t.Fatalf("expected executable --gpu-worker to pass gpuSupported on arm64, got %v", err)
+		}
 	}
 	t.Setenv("KIDO_VK_WORKER", execPath)
 	if got := VKWorkerPath(); got != execPath {
@@ -166,8 +184,8 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 	if got := VKWorkerPath(); got != metalExec {
 		t.Fatalf("VKWorkerPath with KIDO_METAL_WORKER = %q, want %q", got, metalExec)
 	}
-	if err := gpuSupported(backendKVM, ""); err != nil {
-		t.Fatalf("expected executable KIDO_METAL_WORKER to pass gpuSupported, got %v", err)
+	if err := gpuSupportedForArch(backendKVM, "", GuestArchARM64); err != nil {
+		t.Fatalf("expected executable KIDO_METAL_WORKER to pass gpuSupportedForArch(arm64), got %v", err)
 	}
 
 	t.Setenv("KIDO_METAL_WORKER", "")
@@ -190,8 +208,8 @@ func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_CONFIG_HOME", xdg)
-	if err := gpuSupported(backendKVM, ""); err != nil {
-		t.Fatalf("expected drop-in manifest to satisfy gpuSupported, got %v", err)
+	if err := gpuSupportedForArch(backendKVM, "", GuestArchARM64); err != nil {
+		t.Fatalf("expected drop-in manifest to satisfy gpuSupportedForArch(arm64), got %v", err)
 	}
 }
 

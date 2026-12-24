@@ -58,6 +58,13 @@ func makeSnapshotStateBytesWithArch(archID uint32, ramSize uint64, numCPUs uint3
 	return out
 }
 
+func hostTestSlotIrqChip() string {
+	if goruntime.GOARCH == GuestArchAMD64 {
+		return "apic"
+	}
+	return "v3"
+}
+
 func makeValidSnapshotStateBytes(ramSize uint64, numCPUs uint32) []byte {
 	archID, err := expectedHostSnapshotArch(goruntime.GOOS, goruntime.GOARCH)
 	if err != nil {
@@ -408,7 +415,7 @@ func TestSlotPoolDaemonPrewarmOneShotRefillAndIdleExit(t *testing.T) {
 			PID:       pid,
 			PIDStart:  int64(pid) * 10,
 			CPUs:      cpus,
-			GIC:       "v3",
+			GIC:       hostTestSlotIrqChip(),
 			IPABits:   40,
 			PageSize:  4096,
 			MaxRAMMiB: cfg.MaxRAMMiB,
@@ -814,7 +821,7 @@ func TestDaemonClientPersistentForkPrewarmAndReconnect(t *testing.T) {
 			PID:       pid,
 			PIDStart:  int64(pid) * 10,
 			CPUs:      cpus,
-			GIC:       "v3",
+			GIC:       hostTestSlotIrqChip(),
 			IPABits:   40,
 			PageSize:  4096,
 			MaxRAMMiB: cfg.MaxRAMMiB,

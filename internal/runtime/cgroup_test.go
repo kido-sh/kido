@@ -487,7 +487,7 @@ func TestSlotPoolDaemonAttachesCgroupBeforeResumeAndCleansUpOnError(t *testing.T
 			PID:       pid,
 			PIDStart:  int64(pid) * 10,
 			CPUs:      cpus,
-			GIC:       "v3",
+			GIC:       hostTestSlotIrqChip(),
 			IPABits:   40,
 			PageSize:  4096,
 			MaxRAMMiB: cfg.MaxRAMMiB,

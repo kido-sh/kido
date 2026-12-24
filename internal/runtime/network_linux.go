@@ -21,10 +21,14 @@ func vmnetSupported() error {
 }
 
 func gpuSupported(backend, gpuWorker string) error {
+	return gpuSupportedForArch(backend, gpuWorker, goruntime.GOARCH)
+}
+
+func gpuSupportedForArch(backend, gpuWorker, hostArch string) error {
 	if backend != backendKVM {
 		return errors.New("--gpu on Linux requires the kvm backend")
 	}
-	if goruntime.GOARCH == GuestArchAMD64 {
+	if hostArch == GuestArchAMD64 {
 		return errors.New("--gpu (VirtioMetal) is not yet supported on x86_64 Linux KVM")
 	}
 	if gpuWorker != "" {
