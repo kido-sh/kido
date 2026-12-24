@@ -89,6 +89,19 @@ required. Set `KIDO_BACKEND=qemu` to use QEMU instead. The system inside is
 a small set of Unix tools. A small agent in the VM runs your commands. kido talks to it over an
 encrypted and authenticated channel. [docs/security.md](docs/security.md) explains how.
 
+## Why open-source Darwin?
+
+KidoDarwin is built from source out of Apple's published open-source Darwin code (XNU, dyld,
+libSystem, launchd, and standard libraries) plus our own open-source drivers and userland. It does
+not ship or patch proprietary macOS binaries or IPSW images. Every component's license (APSL-2.0,
+BSD, Apache-2.0, MPL-2.0) is listed in
+[KidoDarwin's LICENSING.md](https://github.com/kido-sh/darwin/blob/main/LICENSING.md).
+
+Booting proprietary macOS on non-Apple ARM boards can be fun for personal experiments, but Apple's
+macOS license only permits running it on Apple-branded hardware, which makes that approach too risky
+for commercial or production use. Building strictly from open-source Darwin avoids proprietary macOS
+licensing issues when running Darwin workloads on ARM64 Linux, Apple Silicon, or the browser.
+
 ## What runs
 
 - macOS arm64 command-line tools run unchanged, if KidoDarwin has the functions and libraries they
