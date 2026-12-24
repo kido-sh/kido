@@ -2,6 +2,9 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "air2_bridge.h"
 
 #include <pthread.h>
@@ -11,6 +14,8 @@
 
 #ifndef KIDO_HAVE_AIR2
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #define KIDO_SPIRV_MAGIC 0x07230203u
@@ -78,9 +83,29 @@ static void init_air2_api_once(void) {
       "libair2.dylib",
   };
 #else
-  const char *cands[6] = {
+  char exe_sibling[4096];
+  const char *sibling_cand = NULL;
+  ssize_t exe_len = readlink("/proc/self/exe", exe_sibling, sizeof(exe_sibling) - 1);
+  if (exe_len > 0 && (size_t)exe_len < sizeof(exe_sibling)) {
+    exe_sibling[exe_len] = '\0';
+    char *slash = strrchr(exe_sibling, '/');
+    if (slash) {
+      size_t dir_len = (size_t)(slash - exe_sibling);
+      static const char kLib[] = "/libair2.so";
+      if (dir_len + sizeof(kLib) <= sizeof(exe_sibling)) {
+        memcpy(slash, kLib, sizeof(kLib));
+        struct stat st;
+        if (lstat(exe_sibling, &st) == 0 && S_ISREG(st.st_mode) &&
+            (st.st_mode & 0022) == 0) {
+          sibling_cand = exe_sibling;
+        }
+      }
+    }
+  }
+  const char *cands[7] = {
       getenv("KIDO_AIR2_LIB"),
       getenv("AIR2_LIB"),
+      sibling_cand,
       "/usr/local/lib/libair2.so",
       "/usr/lib/libair2.so",
       "/usr/lib/aarch64-linux-gnu/libair2.so",

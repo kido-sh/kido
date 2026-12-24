@@ -41,8 +41,8 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const SECTOR_SIZE: u64 = 512;
 const DEFAULT_BLK_SIZE: u32 = 512;
-const DEFAULT_SIZE_MAX: u32 = 256 * 1024; // 256 KiB per segment (16 * 256 KiB == 4 MiB max I/O)
-const DEFAULT_SEG_MAX: u32 = 16;
+const DEFAULT_SIZE_MAX: u32 = 1024 * 1024; // 1 MiB per segment (total request capped at MAX_BLK_IO_BYTES)
+const DEFAULT_SEG_MAX: u32 = 126;
 const QUEUE_MAX_SIZE: u16 = 1024;
 
 const MAX_DISCARD_SECTORS: u32 = 131_072; // 64 MiB per discard op
@@ -52,7 +52,7 @@ const MAX_BLK_IO_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per read/write chain
 const MAX_BLK_CHAIN_BYTES: u64 = MAX_BLK_IO_BYTES + 64; // header + data + status
 const MAX_BLK_KICK_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB total I/O per slice
 
-const _: () = assert!((DEFAULT_SIZE_MAX as u64) * (DEFAULT_SEG_MAX as u64) == MAX_BLK_IO_BYTES);
+const _: () = assert!(DEFAULT_SIZE_MAX as u64 <= MAX_BLK_IO_BYTES);
 
 pub const COW_MAGIC: [u8; 8] = *b"KIDOCOW1";
 pub const COW_VERSION: u32 = 1;
@@ -3380,7 +3380,7 @@ mod tests {
             flags: VRING_DESC_F_NEXT,
             next: 1,
         }];
-        for i in 0..17u64 {
+        for i in 0..5u64 {
             over_4m.push(Descriptor {
                 addr: data_gpa + i * (DEFAULT_SIZE_MAX as u64),
                 len: DEFAULT_SIZE_MAX,
@@ -3399,12 +3399,41 @@ mod tests {
             VIRTIO_BLK_S_IOERR
         );
 
-        // Advertised size_max * seg_max equals MAX_BLK_IO_BYTES (4 MiB).
+        // 2b. Multi-segment 32 x 16 KiB (512 KiB) scatter-gather read succeeds within caps.
+        write_hdr(VIRTIO_BLK_T_IN, 0);
+        let mut sg32 = vec![Descriptor {
+            addr: hdr_gpa,
+            len: 16,
+            flags: VRING_DESC_F_NEXT,
+            next: 1,
+        }];
+        for i in 0..32u64 {
+            sg32.push(Descriptor {
+                addr: data_gpa + i * 16384,
+                len: 16384,
+                flags: VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                next: (i + 2) as u16,
+            });
+        }
+        sg32.push(Descriptor {
+            addr: status_gpa,
+            len: 1,
+            flags: VRING_DESC_F_WRITE,
+            next: 0,
+        });
+        assert_eq!(
+            blk.execute_chain(&DescriptorChain { head_index: 0, descriptors: sg32 }, &mem).0,
+            VIRTIO_BLK_S_OK
+        );
+
+        // Advertised size_max and seg_max match device constants and fit within MAX_BLK_IO_BYTES.
         let mut cfg_bytes = [0u8; 48];
         blk.read_config(0, &mut cfg_bytes);
         let adv_size_max = u32::from_le_bytes(cfg_bytes[8..12].try_into().unwrap());
         let adv_seg_max = u32::from_le_bytes(cfg_bytes[12..16].try_into().unwrap());
-        assert_eq!((adv_size_max as u64) * (adv_seg_max as u64), MAX_BLK_IO_BYTES);
+        assert_eq!(adv_size_max, DEFAULT_SIZE_MAX);
+        assert_eq!(adv_seg_max, DEFAULT_SEG_MAX);
+        assert!((adv_size_max as u64) <= MAX_BLK_IO_BYTES);
 
         // 3. Data segment count exceeding DEFAULT_SEG_MAX fails with IOERR.
         write_hdr(VIRTIO_BLK_T_OUT, 0);
@@ -3486,10 +3515,10 @@ mod tests {
         q_big.set_used_ring(used_gpa);
         mem.store_u16_le(used_gpa + 2, 0, std::sync::atomic::Ordering::Release).unwrap();
         assert!(q_big.enable(&mem));
-        // Chain of 16 * 256 KiB = 4 MiB; queueing 18 references = 72 MiB (> 64 MiB slice cap).
+        // Chain of 4 * 1 MiB = 4 MiB; queueing 18 references = 72 MiB (> 64 MiB slice cap).
         write_hdr(VIRTIO_BLK_T_IN, 0);
         put_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
-        for seg in 0..16u16 {
+        for seg in 0..4u16 {
             put_desc(
                 1 + seg,
                 data_gpa + (seg as u64) * (DEFAULT_SIZE_MAX as u64),
@@ -3498,7 +3527,7 @@ mod tests {
                 2 + seg,
             );
         }
-        put_desc(17, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        put_desc(5, status_gpa, 1, VRING_DESC_F_WRITE, 0);
         for slot in 0..18u16 {
             mem.store_u16_le(avail_gpa + 4 + (slot as u64) * 2, 0, std::sync::atomic::Ordering::Release)
                 .unwrap();

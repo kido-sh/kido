@@ -2715,6 +2715,36 @@ pub fn resolve_metal_worker(
     })
 }
 
+/// Checks for a sibling `kido-vk-worker` residing in the exact same directory as `kido-vmm`.
+/// Rejects symlinks, group/world-writable directories or binaries, and binaries owned by
+/// another non-root user.
+fn verified_sibling_vk_worker() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if !dir_meta.file_type().is_dir() || (dir_meta.mode() & 0o022) != 0 {
+        return None;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if dir_meta.uid() != 0 && dir_meta.uid() != euid {
+        return None;
+    }
+    let cand = dir.join("kido-vk-worker");
+    let meta = std::fs::symlink_metadata(&cand).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mode = meta.mode();
+    if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
+        return None;
+    }
+    if meta.uid() != 0 && meta.uid() != euid {
+        return None;
+    }
+    Some(cand)
+}
+
 pub fn resolve_metal_worker_for_spec(
     spec: &str,
     explicit: Option<(&'static str, &Path)>,
@@ -2755,6 +2785,9 @@ pub fn resolve_metal_worker_for_spec(
             ) {
                 return Ok((WorkerSelection::Plugin(candidate), subspec));
             }
+        }
+        if let Some(sibling) = verified_sibling_vk_worker() {
+            return Ok((WorkerSelection::DefaultFallback(sibling), subspec));
         }
         return Err(
             "no verified root-owned Metal GPU worker manifest found in system metal-workers.d (pass --gpu-worker to pin a binary)"
