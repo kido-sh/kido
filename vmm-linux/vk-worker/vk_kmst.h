@@ -135,6 +135,25 @@ void kmst_sha256_update(kmst_sha256_ctx_t *ctx, const void *data, size_t len);
 void kmst_sha256_final(kmst_sha256_ctx_t *ctx, uint8_t out[KMST_SHA256_LEN]);
 void kmst_sha256_tagged(uint32_t tag, const void *data, size_t len, uint8_t out[KMST_SHA256_LEN]);
 
+typedef struct {
+  kmst_sha256_ctx_t inner;
+  uint8_t opad[64];
+} kmst_hmac_sha256_ctx_t;
+
+void kmst_hmac_sha256_init(kmst_hmac_sha256_ctx_t *ctx, const uint8_t *key, size_t key_len);
+void kmst_hmac_sha256_update(kmst_hmac_sha256_ctx_t *ctx, const void *data, size_t len);
+void kmst_hmac_sha256_final(kmst_hmac_sha256_ctx_t *ctx, uint8_t out[KMST_SHA256_LEN]);
+bool kmst_ct_eq(const uint8_t *a, const uint8_t *b, size_t len);
+void kmst_compute_spirv_mac(const uint8_t key[KMST_SHA256_LEN],
+                            const uint8_t fn_sha[KMST_SHA256_LEN],
+                            uint32_t fn_type,
+                            uint8_t is_binary,
+                            uint32_t binding_mask,
+                            uint32_t readonly_mask,
+                            const void *spirv,
+                            size_t spirv_bytes,
+                            uint8_t out[KMST_SHA256_LEN]);
+
 bool kmst_is_all_zero(const uint8_t *buf, size_t len);
 
 #ifdef __cplusplus

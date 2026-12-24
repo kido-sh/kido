@@ -31,12 +31,17 @@ PKG_CONFIG ?= pkg-config
 LLVM_LINK_STATIC ?= 0
 
 UNAME_S := $(shell uname -s)
+OPT_FLAGS := $(filter -O1 -O2 -O3 -Os -Og -Ofast,$(CFLAGS))
+FORTIFY_CFLAGS := $(if $(OPT_FLAGS),-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3,)
+HARDEN_CFLAGS ?= -fstack-protector-strong $(FORTIFY_CFLAGS) -fPIE
 ifeq ($(UNAME_S),Darwin)
   AIR2_CXXSTDLIB := -lc++
   AIR2_DL_LIB :=
+  HARDEN_LDFLAGS ?=
 else
   AIR2_CXXSTDLIB := -lstdc++ -ldl
   AIR2_DL_LIB := -ldl
+  HARDEN_LDFLAGS ?= -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 endif
 
 # --- kmtl-proto discovery ---
@@ -141,24 +146,24 @@ endif
 all: $(OUT)
 
 kido-vk-worker.o: kido-vk-worker.c air2_bridge.h vk_gfx_util.h vk_kmst.h vk_checkpoint_impl.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
-	$(CC) $(CFLAGS) $(KMTL_CFLAGS) $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
 
 vk_gfx_util.o: vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
-	$(CC) $(CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_gfx_util.c
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_gfx_util.c
 
 vk_kmst.o: vk_kmst.c vk_kmst.h
-	$(CC) $(CFLAGS) -c -o $@ vk_kmst.c
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_kmst.c
 
 ifneq ($(KMTL_SHM_OBJ),)
 $(KMTL_SHM_OBJ): $(KMTL_SHM_SRC) $(KMTL_SHM_HDR)
-	$(CC) $(CFLAGS) $(KMTL_CFLAGS) -c -o $@ $(KMTL_SHM_SRC)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ $(KMTL_SHM_SRC)
 endif
 
 air2_bridge.o: air2_bridge.c air2_bridge.h
-	$(CC) $(CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
 
 $(OUT): kido-vk-worker.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o
-	$(CC) -o $@ kido-vk-worker.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
+	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
 
 test: $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
 ifeq ($(ENABLE_AIR2),1)
@@ -168,13 +173,13 @@ else
 endif
 
 air2_bridge_test: air2_bridge_test.c air2_bridge.c air2_bridge.h
-	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(AIR_CFLAGS) -o $@ air2_bridge_test.c air2_bridge.c $(AIR2_LIBS)
+	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(AIR_CFLAGS) $(HARDEN_LDFLAGS) -o $@ air2_bridge_test.c air2_bridge.c $(AIR2_LIBS) -pthread
 
 vk_graphics_test: vk_graphics_test.c vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
-	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(KMTL_CFLAGS) -o $@ vk_graphics_test.c vk_gfx_util.c -lm
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_graphics_test.c vk_gfx_util.c -lm
 
 vk_uncap_test: vk_uncap_test.c vk_kmst.c vk_kmst.h $(KMTL_PROTO_HDR)
-	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(KMTL_CFLAGS) -o $@ vk_uncap_test.c vk_kmst.c
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_uncap_test.c vk_kmst.c
 
 clean:
 	rm -rf kido-vk-worker air2_bridge_test vk_graphics_test vk_uncap_test *.o *.dSYM

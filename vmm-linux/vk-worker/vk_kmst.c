@@ -227,6 +227,96 @@ void kmst_sha256_tagged(uint32_t tag, const void *data, size_t len, uint8_t out[
   kmst_sha256_final(&ctx, out);
 }
 
+static void kmst_secure_zero(void *p, size_t n) {
+  volatile uint8_t *vp = (volatile uint8_t *)p;
+  while (n--) *vp++ = 0u;
+}
+
+void kmst_hmac_sha256_init(kmst_hmac_sha256_ctx_t *ctx, const uint8_t *key, size_t key_len) {
+  uint8_t kblk[64];
+  uint8_t ipad[64];
+  memset(kblk, 0, sizeof(kblk));
+  if (key && key_len > 64u) {
+    kmst_sha256_ctx_t kctx;
+    kmst_sha256_init(&kctx);
+    kmst_sha256_update(&kctx, key, key_len);
+    kmst_sha256_final(&kctx, kblk);
+    kmst_secure_zero(&kctx, sizeof(kctx));
+  } else if (key && key_len > 0u) {
+    memcpy(kblk, key, key_len);
+  }
+  for (size_t i = 0; i < 64u; i++) {
+    ipad[i] = (uint8_t)(kblk[i] ^ 0x36u);
+    ctx->opad[i] = (uint8_t)(kblk[i] ^ 0x5cu);
+  }
+  kmst_sha256_init(&ctx->inner);
+  kmst_sha256_update(&ctx->inner, ipad, sizeof(ipad));
+  kmst_secure_zero(kblk, sizeof(kblk));
+  kmst_secure_zero(ipad, sizeof(ipad));
+}
+
+void kmst_hmac_sha256_update(kmst_hmac_sha256_ctx_t *ctx, const void *data, size_t len) {
+  kmst_sha256_update(&ctx->inner, data, len);
+}
+
+void kmst_hmac_sha256_final(kmst_hmac_sha256_ctx_t *ctx, uint8_t out[KMST_SHA256_LEN]) {
+  uint8_t inner_dig[KMST_SHA256_LEN];
+  kmst_sha256_final(&ctx->inner, inner_dig);
+  kmst_sha256_ctx_t outer;
+  kmst_sha256_init(&outer);
+  kmst_sha256_update(&outer, ctx->opad, sizeof(ctx->opad));
+  kmst_sha256_update(&outer, inner_dig, sizeof(inner_dig));
+  kmst_sha256_final(&outer, out);
+  kmst_secure_zero(inner_dig, sizeof(inner_dig));
+  kmst_secure_zero(&outer, sizeof(outer));
+  kmst_secure_zero(ctx, sizeof(*ctx));
+}
+
+bool kmst_ct_eq(const uint8_t *a, const uint8_t *b, size_t len) {
+  if (!a || !b) return false;
+  volatile uint8_t diff = 0u;
+  for (size_t i = 0; i < len; i++) {
+    diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+  }
+  return diff == 0u;
+}
+
+static void kmst_put_le32(uint8_t dst[4], uint32_t v) {
+  dst[0] = (uint8_t)(v & 0xFFu);
+  dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+  dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+  dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void kmst_put_le64(uint8_t dst[8], uint64_t v) {
+  for (unsigned i = 0; i < 8u; i++) dst[i] = (uint8_t)((v >> (i * 8u)) & 0xFFu);
+}
+
+void kmst_compute_spirv_mac(const uint8_t key[KMST_SHA256_LEN],
+                            const uint8_t fn_sha[KMST_SHA256_LEN],
+                            uint32_t fn_type,
+                            uint8_t is_binary,
+                            uint32_t binding_mask,
+                            uint32_t readonly_mask,
+                            const void *spirv,
+                            size_t spirv_bytes,
+                            uint8_t out[KMST_SHA256_LEN]) {
+  static const char k_dom[] = "KMST_VK_SPIRV_HMAC_V1";
+  uint8_t meta[4 + 1 + 4 + 4 + 8];
+  kmst_put_le32(meta + 0, fn_type);
+  meta[4] = is_binary ? 1u : 0u;
+  kmst_put_le32(meta + 5, binding_mask);
+  kmst_put_le32(meta + 9, readonly_mask);
+  kmst_put_le64(meta + 13, (uint64_t)spirv_bytes);
+  kmst_hmac_sha256_ctx_t h;
+  kmst_hmac_sha256_init(&h, key, KMST_SHA256_LEN);
+  kmst_hmac_sha256_update(&h, k_dom, sizeof(k_dom) - 1u);
+  kmst_hmac_sha256_update(&h, fn_sha, KMST_SHA256_LEN);
+  kmst_hmac_sha256_update(&h, meta, sizeof(meta));
+  if (spirv && spirv_bytes > 0u) kmst_hmac_sha256_update(&h, spirv, spirv_bytes);
+  kmst_hmac_sha256_final(&h, out);
+}
+
 bool kmst_is_all_zero(const uint8_t *buf, size_t len) {
   if (!buf || len == 0) return true;
   size_t i = 0;

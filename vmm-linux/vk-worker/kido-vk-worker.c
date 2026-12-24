@@ -14,13 +14,17 @@
 #include <fcntl.h>
 #include <float.h>
 #include <limits.h>
+#include <linux/audit.h>
 #include <linux/dma-buf.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <linux/udmabuf.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,9 +65,32 @@ extern char **environ;
 #define KMTL_MAX_TOTAL_FN_SPIRV_BYTES (256u * 1024u * 1024u)
 #define KMTL_MAX_FN_NAME_LEN 512u
 #define KMTL_MAX_SHM_BYTES (16ULL << 40)
+#define KMTL_DEF_MAX_SHM_BYTES (2ULL << 30)
+#define KMTL_DEF_MAX_VRAM_BYTES (2ULL << 30)
+#define KMTL_CAP_MAX_VRAM_BYTES (1ULL << 40)
+#define KMTL_DEF_MAX_RPC_BYTES (64u * 1024u * 1024u)
+#define KMTL_DEF_MAX_INFLIGHT_CMDS 64u
+#define KMTL_CAP_MAX_INFLIGHT_CMDS 4096u
+#define KMTL_DEF_MAX_CLIENTS 512u
+#define KMTL_CAP_MAX_CLIENTS 65536u
+#define KMTL_DEF_MAX_BUFFERS_PER_CLIENT 4096u
+#define KMTL_DEF_MAX_LIBS_PER_CLIENT 256u
+#define KMTL_DEF_MAX_FNS_PER_CLIENT 1024u
+#define KMTL_DEF_MAX_PSOS_PER_CLIENT 1024u
+#define KMTL_DEF_MAX_QUEUES_PER_CLIENT 128u
+#define KMTL_DEF_MAX_TEXTURES_PER_CLIENT 2048u
+#define KMTL_DEF_MAX_SAMPLERS_PER_CLIENT 512u
+#define KMTL_DEF_MAX_DS_PER_CLIENT 256u
+#define KMTL_DEF_MAX_RPSOS_PER_CLIENT 512u
+#define KMTL_CAP_MAX_OBJS_PER_CLIENT 1048576u
+#define KMTL_DEF_MAX_PSO_SPECS 512u
+#define KMTL_CAP_MAX_PSO_SPECS 4096u
+#define KMTL_DEF_MAX_RPSO_VARIANTS 64u
 #define KMTL_DEF_DRAIN_MS 30000ULL
-#define KMTL_DEF_FENCE_MS 0ULL
-#define KMTL_DEF_COMPILE_MS 0ULL
+#define KMTL_DEF_FENCE_MS 10000ULL
+#define KMTL_DEF_COMPILE_MS 15000ULL
+#define KMTL_CAP_TIMEOUT_MS 3600000ULL
+#define KMTL_RPC_INIT_READ_CAP 65536u
 #define KMTL_PTR_TAG_BYTES 0x80000000u
 #define PCI_VID_BROADCOM 0x14e4u
 #define PCI_VID_APPLE 0x106bu
@@ -152,6 +179,7 @@ typedef struct {
   char **macro_keys;
   char **macro_vals;
   size_t num_macros;
+  size_t macro_bytes;
   vk_lib_blob_t *blob;
 } vk_library_t;
 
@@ -181,6 +209,7 @@ typedef struct {
 
 typedef struct {
   uint32_t tx, ty, tz;
+  uint64_t last_used;
   VkPipeline pipeline;
 } vk_pso_spec_t;
 
@@ -204,6 +233,7 @@ typedef struct {
   vk_pso_spec_t *specs;
   size_t num_specs;
   size_t specs_cap;
+  uint64_t spec_use_clock;
   uint64_t last_touch_gen;
   vk_fn_spec_t *fn_spec;
 } vk_pipeline_t;
@@ -222,6 +252,7 @@ typedef struct {
   uint32_t sample_count;
   VkImageLayout mip_layouts[16];
   uint64_t allocated_bytes;
+  bool is_cube_compatible;
   struct kmtl_texture_desc create_desc;
 } vk_image_backing_t;
 
@@ -352,6 +383,7 @@ typedef struct {
   VkBuffer staging_buf;
   VkDeviceMemory staging_mem;
   uint8_t *staging_ptr;
+  uint64_t staging_hwm;
 
   bool in_flight;
   bool has_gpu_cmd;
@@ -389,6 +421,10 @@ typedef struct {
   VkImageView *deferred_views;
   size_t n_deferred_views;
   size_t cap_deferred_views;
+
+  VkImageLayout (*saved_tex_layouts)[16];
+  size_t n_saved_tex_layouts;
+  size_t cap_saved_tex_layouts;
 } vk_cmd_slot_t;
 
 typedef struct {
@@ -440,21 +476,31 @@ typedef struct {
   uint32_t host_page_size;
   kmtl_shm_alloc_t shm_alloc;
   uint64_t used_bytes;
+  uint64_t tex_vram_bytes;
+  uint64_t staging_vram_bytes;
   size_t total_lib_source_bytes;
+  size_t total_lib_blob_source_bytes;
   size_t total_lib_binary_bytes;
   size_t total_fn_spirv_bytes;
   uint64_t next_handle;
+  uint64_t next_buf_handle;
+  bool handles_wrapped;
   uint64_t commit_gen;
   char self_exe[4096];
   char glslang_path[4096];
   int air_sb_fd;
   pid_t air_sb_pid;
+  uint32_t air_sb_client_id;
+  uint32_t cur_rpc_client_id;
+  uint8_t kmst_hmac_key[KMST_SHA256_LEN];
+  bool kmst_hmac_key_external;
+  bool unsafe_trust_unkeyed_kmst_spirv;
   kido_air2_session_t air_sess;
 #if defined(__aarch64__)
   flush_pool_t flush_pool;
 #endif
 
-  /* Control-plane configurable quotas (0 = unlimited OSS default) & timeouts. */
+  /* Control-plane configurable quotas (safe non-zero defaults) & timeouts. */
   uint32_t max_inflight_cmds;
   uint32_t max_clients;
   uint32_t max_buffers_per_client;
@@ -466,13 +512,17 @@ typedef struct {
   uint32_t max_samplers_per_client;
   uint32_t max_ds_per_client;
   uint32_t max_rpsos_per_client;
+  uint32_t max_pso_specs;
+  uint32_t max_rpc_bytes;
   uint32_t cfg_chunk_dispatches;
   uint64_t cfg_chunk_workgroups;
   uint64_t max_shm_bytes;
+  uint64_t max_vram_bytes;
   uint64_t drain_timeout_ms;
   bool drain_timeout_explicit;
   uint64_t fence_timeout_ms;
   uint64_t compile_timeout_ms;
+  bool unsafe_allow_no_robust_buffer_access;
   bool aux_gpu_fault;
 
   VkInstance instance;
@@ -557,6 +607,10 @@ typedef struct {
   bool has_multi_viewport;
   bool has_dual_src_blend;
   bool has_image_cube_array;
+  bool has_robust_buffer_access;
+  bool has_robust_buffer_access2;
+  bool has_robust_image_access;
+  bool has_robust_image_access2;
   bool fallback_d32s8;
   bool logged_buf_mode;
   bool logged_dmabuf_fallback;
@@ -576,6 +630,7 @@ typedef struct {
   PFN_vkCmdSetStencilTestEnable pfn_cmd_set_stencil_test_enable;
   PFN_vkCmdSetStencilOp pfn_cmd_set_stencil_op;
   PFN_vkCmdSetDepthBiasEnable pfn_cmd_set_depth_bias_enable;
+  PFN_vkCmdBindVertexBuffers2 pfn_cmd_bind_vertex_buffers2;
 
   vk_client_t *clients;
   size_t clients_cap;
@@ -627,6 +682,189 @@ static bool read_full(int fd, void *buf, size_t n) {
     done += (size_t)r;
   }
   return true;
+}
+
+static uint64_t monotonic_ns(void);
+
+static bool read_full_incremental(int fd, size_t total_len, uint64_t timeout_ms, uint8_t **out_buf) {
+  *out_buf = NULL;
+  if (total_len == 0u) return true;
+  bool has_deadline = (timeout_ms > 0ULL);
+  uint64_t deadline = 0ULL;
+  if (has_deadline) {
+    uint64_t now = monotonic_ns();
+    uint64_t add = (timeout_ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (timeout_ms * 1000000ULL);
+    deadline = (add > UINT64_MAX - now) ? UINT64_MAX : (now + add);
+  }
+  size_t cap = (total_len < KMTL_RPC_INIT_READ_CAP) ? total_len : (size_t)KMTL_RPC_INIT_READ_CAP;
+  uint8_t *buf = (uint8_t *)malloc(cap);
+  if (!buf) return false;
+  size_t done = 0u;
+  while (done < total_len) {
+    if (has_deadline) {
+      uint64_t now = monotonic_ns();
+      if (now >= deadline) {
+        free(buf);
+        return false;
+      }
+      uint64_t rem_ms = (deadline - now) / 1000000ULL;
+      int wait_ms = (rem_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms;
+      if (wait_ms < 1) wait_ms = 1;
+      struct pollfd pfd = {.fd = fd, .events = POLLIN};
+      int pr = poll(&pfd, 1, wait_ms);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        free(buf);
+        return false;
+      }
+      if (pr == 0) {
+        if (monotonic_ns() >= deadline) {
+          free(buf);
+          return false;
+        }
+        continue;
+      }
+    }
+    if (done == cap) {
+      size_t ncap = (cap > SIZE_MAX / 2u) ? total_len : (cap * 2u);
+      if (ncap > total_len) ncap = total_len;
+      uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+      if (!nb) {
+        free(buf);
+        return false;
+      }
+      buf = nb;
+      cap = ncap;
+    }
+    ssize_t r = read(fd, buf + done, cap - done);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      free(buf);
+      return false;
+    }
+    if (r == 0) {
+      free(buf);
+      return false;
+    }
+    done += (size_t)r;
+  }
+  *out_buf = buf;
+  return true;
+}
+
+static bool pread_full(int fd, void *buf, size_t n, uint64_t off) {
+  uint8_t *p = (uint8_t *)buf;
+  size_t done = 0u;
+  while (done < n) {
+    if (done > (uint64_t)INT64_MAX || off > (uint64_t)INT64_MAX - done) return false;
+    ssize_t r = pread(fd, p + done, n - done, (off_t)(off + done));
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (r == 0) return false;
+    done += (size_t)r;
+  }
+  return true;
+}
+
+static void *safe_grow_array(void *ptr, size_t cur_cap, size_t init_cap, size_t elem_sz,
+                             size_t *out_ncap, bool zero_tail) {
+  if (elem_sz == 0u || !out_ncap) return NULL;
+  if (cur_cap > SIZE_MAX / 2u) return NULL;
+  size_t ncap = cur_cap ? (cur_cap * 2u) : init_cap;
+  if (ncap <= cur_cap || ncap > SIZE_MAX / elem_sz) return NULL;
+  void *np = realloc(ptr, ncap * elem_sz);
+  if (!np) return NULL;
+  if (zero_tail) {
+    memset((uint8_t *)np + cur_cap * elem_sz, 0, (ncap - cur_cap) * elem_sz);
+  }
+  *out_ncap = ncap;
+  return np;
+}
+
+static bool vram_budget_allows(const worker_t *w, uint64_t add_bytes) {
+  if (!w || w->max_vram_bytes == 0ULL) return true;
+  if (w->used_bytes > UINT64_MAX - w->tex_vram_bytes) return false;
+  uint64_t cur = w->used_bytes + w->tex_vram_bytes;
+  if (cur > UINT64_MAX - w->staging_vram_bytes) return false;
+  cur += w->staging_vram_bytes;
+  return cur <= w->max_vram_bytes && add_bytes <= w->max_vram_bytes - cur;
+}
+
+static bool handle_in_use(const worker_t *w, uint64_t h) {
+  if (h == 0u) return true;
+  for (size_t i = 0; i < w->buffers_cap; i++)
+    if (w->buffers[i].active && w->buffers[i].handle == h) return true;
+  for (size_t i = 0; i < w->libraries_cap; i++)
+    if (w->libraries[i].active && w->libraries[i].handle == h) return true;
+  for (size_t i = 0; i < w->functions_cap; i++)
+    if (w->functions[i].active && w->functions[i].handle == h) return true;
+  for (size_t i = 0; i < w->pipelines_cap; i++)
+    if (w->pipelines[i].active && w->pipelines[i].handle == h) return true;
+  for (size_t i = 0; i < w->queues_cap; i++)
+    if (w->queues[i].active && w->queues[i].handle == h) return true;
+  for (size_t i = 0; i < w->textures_cap; i++)
+    if (w->textures[i].active && w->textures[i].handle == h) return true;
+  for (size_t i = 0; i < w->samplers_cap; i++)
+    if (w->samplers[i].active && w->samplers[i].handle == h) return true;
+  for (size_t i = 0; i < w->depth_stencils_cap; i++)
+    if (w->depth_stencils[i].active && w->depth_stencils[i].handle == h) return true;
+  for (size_t i = 0; i < w->render_pipelines_cap; i++)
+    if (w->render_pipelines[i].active && w->render_pipelines[i].handle == h) return true;
+  return false;
+}
+
+static bool alloc_handle(worker_t *w, bool require_buf_tag_safe, uint64_t *out_handle) {
+  if (!w || !out_handle) return false;
+  const uint64_t buf_limit = (uint64_t)(KMTL_PTR_TAG_BYTES - 1u);
+  const uint64_t gen_limit = UINT64_MAX - 2ULL;
+  if (w->next_handle == 0ULL) w->next_handle = 1ULL;
+  if (w->next_buf_handle == 0ULL) w->next_buf_handle = 1ULL;
+
+  if (!require_buf_tag_safe) {
+    if (!w->handles_wrapped && w->next_handle <= gen_limit) {
+      uint64_t cand = w->next_handle;
+      w->next_handle = (cand >= gen_limit) ? 1ULL : (cand + 1ULL);
+      if (w->next_handle == 1ULL) w->handles_wrapped = true;
+      *out_handle = cand;
+      return true;
+    }
+    for (uint32_t probe = 0; probe < 4096u; probe++) {
+      uint64_t cand = w->next_handle;
+      if (cand == 0ULL || cand > gen_limit) {
+        cand = 1ULL;
+        w->handles_wrapped = true;
+      }
+      w->next_handle = (cand >= gen_limit) ? 1ULL : (cand + 1ULL);
+      if (w->next_handle == 1ULL) w->handles_wrapped = true;
+      if (!handle_in_use(w, cand)) {
+        *out_handle = cand;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /* Buffer handles must stay strictly below KMTL_PTR_TAG_BYTES (0x80000000). */
+  if (!w->handles_wrapped && w->next_handle <= buf_limit) {
+    uint64_t cand = w->next_handle;
+    w->next_handle = cand + 1ULL;
+    w->next_buf_handle = (cand < buf_limit) ? (cand + 1ULL) : 1ULL;
+    *out_handle = cand;
+    return true;
+  }
+  for (uint32_t probe = 0; probe < 4096u; probe++) {
+    uint64_t cand = w->next_buf_handle;
+    if (cand == 0ULL || cand > buf_limit) cand = 1ULL;
+    w->next_buf_handle = (cand >= buf_limit) ? 1ULL : (cand + 1ULL);
+    if (!handle_in_use(w, cand)) {
+      if (w->next_handle <= cand && cand < gen_limit) w->next_handle = cand + 1ULL;
+      *out_handle = cand;
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool write_full(int fd, const void *buf, size_t n) {
@@ -750,7 +988,21 @@ static bool send_vmm_blob_resp(int fd, struct kmtl_resp_hdr resp, const void *ex
   return true;
 }
 
-static vk_lib_blob_t *lib_blob_create(uint32_t kind, const uint8_t *payload, size_t payload_len) {
+static vk_lib_blob_t *lib_blob_create(worker_t *w, uint32_t kind, const uint8_t *payload, size_t payload_len) {
+  if (kind == KMST_LIB_DATA) {
+    if (payload_len == 0u || payload_len > KIDO_METALLIB_MAX_BYTES) return NULL;
+    if (w && (payload_len > KMTL_MAX_TOTAL_LIB_BINARY_BYTES ||
+              w->total_lib_binary_bytes > KMTL_MAX_TOTAL_LIB_BINARY_BYTES - payload_len)) {
+      return NULL;
+    }
+  } else if (kind == KMST_LIB_SOURCE) {
+    if (w && (payload_len > KMTL_MAX_TOTAL_LIB_SOURCE_BYTES ||
+              w->total_lib_blob_source_bytes > KMTL_MAX_TOTAL_LIB_SOURCE_BYTES - payload_len)) {
+      return NULL;
+    }
+  } else {
+    return NULL;
+  }
   vk_lib_blob_t *b = calloc(1, sizeof(*b));
   if (!b) return NULL;
   if (payload_len > 0) {
@@ -765,25 +1017,58 @@ static vk_lib_blob_t *lib_blob_create(uint32_t kind, const uint8_t *payload, siz
   b->kind = kind;
   b->payload_len = payload_len;
   kmst_sha256_tagged(kind, b->payload, b->payload_len, b->sha256);
+  if (w) {
+    if (kind == KMST_LIB_DATA) w->total_lib_binary_bytes += payload_len;
+    else w->total_lib_blob_source_bytes += payload_len;
+  }
   return b;
 }
 
 static vk_lib_blob_t *lib_blob_retain(vk_lib_blob_t *b) {
-  if (b) b->ref_count++;
+  if (!b) return NULL;
+  if (b->ref_count == UINT32_MAX) return NULL;
+  b->ref_count++;
   return b;
 }
 
-static void lib_blob_release(vk_lib_blob_t *b) {
+static void lib_blob_release(worker_t *w, vk_lib_blob_t *b) {
   if (!b) return;
   if (b->ref_count > 1u) {
     b->ref_count--;
     return;
   }
+  if (w) {
+    if (b->kind == KMST_LIB_DATA) {
+      if (w->total_lib_binary_bytes >= b->payload_len) w->total_lib_binary_bytes -= b->payload_len;
+      else w->total_lib_binary_bytes = 0u;
+    } else if (b->kind == KMST_LIB_SOURCE) {
+      if (w->total_lib_blob_source_bytes >= b->payload_len) w->total_lib_blob_source_bytes -= b->payload_len;
+      else w->total_lib_blob_source_bytes = 0u;
+    }
+  }
   free(b->payload);
   free(b);
 }
 
-static vk_fn_spec_t *fn_spec_create(vk_lib_blob_t *lib_blob,
+static bool fn_spec_charge_bytes(worker_t *w, size_t extra) {
+  if (!w || extra == 0u) return true;
+  if (extra > KMTL_MAX_TOTAL_FN_SPIRV_BYTES ||
+      w->total_fn_spirv_bytes > KMTL_MAX_TOTAL_FN_SPIRV_BYTES - extra) {
+    return false;
+  }
+  w->total_fn_spirv_bytes += extra;
+  return true;
+}
+
+static void fn_spec_uncharge_bytes(worker_t *w, size_t amt) {
+  if (!w || amt == 0u) return;
+  if (w->total_fn_spirv_bytes >= amt) w->total_fn_spirv_bytes -= amt;
+  else w->total_fn_spirv_bytes = 0u;
+}
+
+static vk_fn_spec_t *fn_spec_create(worker_t *w,
+                                    vk_lib_blob_t *lib_blob,
+                                    const uint8_t *lib_sha_override,
                                     const char *name,
                                     const uint8_t *payload,
                                     size_t payload_len,
@@ -793,12 +1078,23 @@ static vk_fn_spec_t *fn_spec_create(vk_lib_blob_t *lib_blob,
                                     uint32_t readonly_mask,
                                     const uint32_t *spirv,
                                     size_t spirv_bytes) {
+  if (payload_len > SIZE_MAX - spirv_bytes) return NULL;
+  size_t charge = payload_len + (spirv ? spirv_bytes : 0u);
+  if (!fn_spec_charge_bytes(w, charge)) return NULL;
+  if (lib_blob && lib_blob->ref_count == UINT32_MAX) {
+    fn_spec_uncharge_bytes(w, charge);
+    return NULL;
+  }
   vk_fn_spec_t *s = calloc(1, sizeof(*s));
-  if (!s) return NULL;
+  if (!s) {
+    fn_spec_uncharge_bytes(w, charge);
+    return NULL;
+  }
   if (payload_len > 0) {
     s->payload = malloc(payload_len);
     if (!s->payload) {
       free(s);
+      fn_spec_uncharge_bytes(w, charge);
       return NULL;
     }
     memcpy(s->payload, payload, payload_len);
@@ -808,6 +1104,7 @@ static vk_fn_spec_t *fn_spec_create(vk_lib_blob_t *lib_blob,
     if (!s->spirv) {
       free(s->payload);
       free(s);
+      fn_spec_uncharge_bytes(w, charge);
       return NULL;
     }
     memcpy(s->spirv, spirv, spirv_bytes);
@@ -820,30 +1117,35 @@ static vk_fn_spec_t *fn_spec_create(vk_lib_blob_t *lib_blob,
   s->is_binary = is_binary;
   s->binding_mask = binding_mask;
   s->readonly_mask = readonly_mask;
-  s->spirv_bytes = spirv_bytes;
+  s->spirv_bytes = spirv ? spirv_bytes : 0u;
   kmst_sha256_ctx_t ctx;
   uint32_t tag = 0x10u;
   uint8_t zero_h[KMST_SHA256_LEN] = {0};
+  const uint8_t *lsha = lib_blob ? lib_blob->sha256 : (lib_sha_override ? lib_sha_override : zero_h);
   kmst_sha256_init(&ctx);
   kmst_sha256_update(&ctx, &tag, sizeof(tag));
-  kmst_sha256_update(&ctx, lib_blob ? lib_blob->sha256 : zero_h, KMST_SHA256_LEN);
+  kmst_sha256_update(&ctx, lsha, KMST_SHA256_LEN);
   if (s->payload && s->payload_len > 0) kmst_sha256_update(&ctx, s->payload, s->payload_len);
   kmst_sha256_final(&ctx, s->sha256);
   return s;
 }
 
 static vk_fn_spec_t *fn_spec_retain(vk_fn_spec_t *s) {
-  if (s) s->ref_count++;
+  if (!s) return NULL;
+  if (s->ref_count == UINT32_MAX) return NULL;
+  s->ref_count++;
   return s;
 }
 
-static void fn_spec_release(vk_fn_spec_t *s) {
+static void fn_spec_release(worker_t *w, vk_fn_spec_t *s) {
   if (!s) return;
   if (s->ref_count > 1u) {
     s->ref_count--;
     return;
   }
-  lib_blob_release(s->lib_blob);
+  size_t uncharge = s->payload_len + (s->spirv ? s->spirv_bytes : 0u);
+  fn_spec_uncharge_bytes(w, uncharge);
+  lib_blob_release(w, s->lib_blob);
   free(s->payload);
   free(s->spirv);
   free(s);
@@ -1007,15 +1309,34 @@ static bool alloc_staging_vk_buffer(worker_t *w,
     vkDestroyBuffer(w->device, buf, NULL);
     return false;
   }
+  memset(mapped, 0, (size_t)bytes);
   *out_buf = buf;
   *out_mem = mem;
   *out_ptr = (uint8_t *)mapped;
   return true;
 }
 
+static inline void slot_note_staging_write(vk_cmd_slot_t *s, uint64_t end) {
+  if (s && end > s->staging_hwm) s->staging_hwm = end;
+}
+
+static inline void slot_scrub_staging(const worker_t *w, vk_cmd_slot_t *s) {
+  if (!s || !s->staging_ptr || s->staging_hwm == 0ULL) return;
+  uint64_t n = s->staging_hwm;
+  if (w && n > w->slot_staging_bytes) n = w->slot_staging_bytes;
+  memset(s->staging_ptr, 0, (size_t)n);
+  s->staging_hwm = 0ULL;
+}
+
 static bool slot_ensure_staging(worker_t *w, vk_cmd_slot_t *s) {
   if (s->staging_ptr) return true;
-  return alloc_staging_vk_buffer(w, w->slot_staging_bytes, &s->staging_buf, &s->staging_mem, &s->staging_ptr);
+  if (!vram_budget_allows(w, w->slot_staging_bytes)) return false;
+  if (!alloc_staging_vk_buffer(w, w->slot_staging_bytes, &s->staging_buf, &s->staging_mem, &s->staging_ptr)) {
+    return false;
+  }
+  s->staging_hwm = 0ULL;
+  w->staging_vram_bytes += w->slot_staging_bytes;
+  return true;
 }
 
 static bool create_vk_desc_pool(worker_t *w, VkDescriptorPool *out_pool) {
@@ -1180,6 +1501,38 @@ static void slot_clear_tracking(vk_cmd_slot_t *s) {
   s->n_used_texs = 0;
   s->n_used_samps = 0;
   s->n_used_rpsos = 0;
+  s->n_saved_tex_layouts = 0;
+}
+
+static bool slot_snapshot_tex_layouts(const worker_t *w, vk_cmd_slot_t *s) {
+  s->n_saved_tex_layouts = 0u;
+  if (s->n_used_texs == 0u) return true;
+  if (s->n_used_texs > s->cap_saved_tex_layouts) {
+    if (s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_layouts)) return false;
+    VkImageLayout (*nl)[16] = realloc(s->saved_tex_layouts, s->n_used_texs * sizeof(*nl));
+    if (!nl) return false;
+    s->saved_tex_layouts = nl;
+    s->cap_saved_tex_layouts = s->n_used_texs;
+  }
+  for (size_t i = 0; i < s->n_used_texs; i++) {
+    size_t tidx = s->used_tex_idx[i];
+    if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
+      memcpy(s->saved_tex_layouts[i], w->textures[tidx].backing->mip_layouts, sizeof(s->saved_tex_layouts[i]));
+    } else {
+      for (uint32_t m = 0; m < 16u; m++) s->saved_tex_layouts[i][m] = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+  }
+  s->n_saved_tex_layouts = s->n_used_texs;
+  return true;
+}
+
+static void slot_restore_tex_layouts(worker_t *w, const vk_cmd_slot_t *s) {
+  for (size_t i = 0; i < s->n_saved_tex_layouts && i < s->n_used_texs; i++) {
+    size_t tidx = s->used_tex_idx[i];
+    if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
+      memcpy(w->textures[tidx].backing->mip_layouts, s->saved_tex_layouts[i], sizeof(s->saved_tex_layouts[i]));
+    }
+  }
 }
 
 static void slot_destroy_deferred(worker_t *w, vk_cmd_slot_t *s) {
@@ -1198,11 +1551,16 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
   if (w->device) {
     slot_destroy_deferred(w, s);
     if (s->staging_ptr && s->staging_mem) {
+      slot_scrub_staging(w, s);
       vkUnmapMemory(w->device, s->staging_mem);
       s->staging_ptr = NULL;
     }
     if (s->staging_buf) vkDestroyBuffer(w->device, s->staging_buf, NULL);
-    if (s->staging_mem) vkFreeMemory(w->device, s->staging_mem, NULL);
+    if (s->staging_mem) {
+      vkFreeMemory(w->device, s->staging_mem, NULL);
+      if (w->staging_vram_bytes >= w->slot_staging_bytes) w->staging_vram_bytes -= w->slot_staging_bytes;
+      else w->staging_vram_bytes = 0ULL;
+    }
     if (s->query_pool) vkDestroyQueryPool(w->device, s->query_pool, NULL);
     for (size_t i = 0; i < s->n_desc_pools; i++) {
       if (s->desc_pools[i].pool) vkDestroyDescriptorPool(w->device, s->desc_pools[i].pool, NULL);
@@ -1216,6 +1574,7 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
   free(s->used_pso_idx);
   free(s->used_tex_idx);
   free(s->used_samp_idx);
+  free(s->saved_tex_layouts);
   free(s->used_rpso_idx);
   free(s->deferred_pipes);
   free(s->deferred_views);
@@ -1312,6 +1671,7 @@ static vk_cmd_slot_t *cmd_slot_create(worker_t *w, bool disable_ts_on_fail) {
 
 static void cmd_slot_release_idle(worker_t *w, vk_cmd_slot_t *s) {
   if (!s) return;
+  slot_scrub_staging(w, s);
   slot_clear_tracking(s);
   s->in_flight = false;
   s->has_gpu_cmd = false;
@@ -1367,18 +1727,53 @@ static void cmd_slot_trim_idle(worker_t *w, size_t keep_max) {
   w->slot_tail = 0;
 }
 
-static bool pso_push_spec(vk_pipeline_t *p, uint32_t tx, uint32_t ty, uint32_t tz, VkPipeline pipe) {
+static bool pso_push_spec_lru(vk_pipeline_t *p,
+                              uint32_t tx,
+                              uint32_t ty,
+                              uint32_t tz,
+                              VkPipeline pipe,
+                              size_t max_specs,
+                              vk_cmd_slot_t *slot) {
+  if (max_specs == 0u) max_specs = KMTL_DEF_MAX_PSO_SPECS;
+  uint64_t stamp = ++p->spec_use_clock;
+  if (p->num_specs >= max_specs) {
+    if (!slot || p->num_specs == 0u) return false;
+    size_t lru = 0u;
+    for (size_t i = 1u; i < p->num_specs; i++) {
+      if (p->specs[i].last_used < p->specs[lru].last_used) lru = i;
+    }
+    VkPipeline old_pipe = p->specs[lru].pipeline;
+    if (old_pipe != VK_NULL_HANDLE && !slot_push_deferred_pipe(slot, old_pipe)) {
+      return false;
+    }
+    p->specs[lru] = (vk_pso_spec_t){
+        .tx = tx,
+        .ty = ty,
+        .tz = tz,
+        .last_used = stamp,
+        .pipeline = pipe,
+    };
+    return true;
+  }
   if (p->num_specs == p->specs_cap) {
-    if (p->specs_cap > SIZE_MAX / 2u) return false;
-    size_t ncap = p->specs_cap ? p->specs_cap * 2u : 8u;
-    if (ncap > SIZE_MAX / sizeof(*p->specs)) return false;
-    vk_pso_spec_t *ns = realloc(p->specs, ncap * sizeof(*ns));
+    size_t ncap = 0u;
+    vk_pso_spec_t *ns = (vk_pso_spec_t *)safe_grow_array(p->specs, p->specs_cap, 8u, sizeof(*ns), &ncap, false);
     if (!ns) return false;
     p->specs = ns;
     p->specs_cap = ncap;
   }
-  p->specs[p->num_specs++] = (vk_pso_spec_t){.tx = tx, .ty = ty, .tz = tz, .pipeline = pipe};
+  p->specs[p->num_specs++] = (vk_pso_spec_t){
+      .tx = tx,
+      .ty = ty,
+      .tz = tz,
+      .last_used = stamp,
+      .pipeline = pipe,
+  };
   return true;
+}
+
+static bool pso_push_spec(vk_pipeline_t *p, uint32_t tx, uint32_t ty, uint32_t tz, VkPipeline pipe) {
+  return pso_push_spec_lru(p, tx, ty, tz, pipe, KMTL_DEF_MAX_PSO_SPECS, NULL);
 }
 
 static bool rpso_push_variant(vk_render_pipeline_t *rp,
@@ -1386,11 +1781,11 @@ static bool rpso_push_variant(vk_render_pipeline_t *rp,
                               uint32_t fill_mode,
                               uint32_t depth_clamp,
                               VkPipeline pipe) {
+  if (rp->num_variants >= KMTL_DEF_MAX_RPSO_VARIANTS) return false;
   if (rp->num_variants == rp->variants_cap) {
-    if (rp->variants_cap > SIZE_MAX / 2u) return false;
-    size_t ncap = rp->variants_cap ? rp->variants_cap * 2u : 8u;
-    if (ncap > SIZE_MAX / sizeof(*rp->variants)) return false;
-    vk_rpso_variant_t *nv = realloc(rp->variants, ncap * sizeof(*nv));
+    size_t ncap = 0u;
+    vk_rpso_variant_t *nv = (vk_rpso_variant_t *)safe_grow_array(
+        rp->variants, rp->variants_cap, 8u, sizeof(*nv), &ncap, false);
     if (!nv) return false;
     rp->variants = nv;
     rp->variants_cap = ncap;
@@ -1551,6 +1946,8 @@ static bool vk_init(worker_t *w) {
   bool has_ext_sync2 = false;
   bool has_ext_eds = false;
   bool has_ext_eds2 = false;
+  bool has_ext_robust2 = false;
+  bool has_ext_img_robust = false;
   if (exts && ext_count > 0) {
     vkEnumerateDeviceExtensionProperties(w->phys_dev, NULL, &ext_count, exts);
     for (uint32_t i = 0; i < ext_count; i++) {
@@ -1563,6 +1960,12 @@ static bool vk_init(worker_t *w) {
       if (strcmp(exts[i].extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) == 0) has_ext_sync2 = true;
       if (strcmp(exts[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0) has_ext_eds = true;
       if (strcmp(exts[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) == 0) has_ext_eds2 = true;
+#ifdef VK_EXT_ROBUSTNESS_2_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0) has_ext_robust2 = true;
+#endif
+#ifdef VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME) == 0) has_ext_img_robust = true;
+#endif
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
       if (strcmp(exts[i].extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) == 0) has_ext_bf16 = true;
 #endif
@@ -1574,6 +1977,8 @@ static bool vk_init(worker_t *w) {
   free(exts);
   (void)has_ext_bf16;
   (void)has_ext_coop_mat;
+  (void)has_ext_robust2;
+  (void)has_ext_img_robust;
 
   VkPhysicalDeviceSubgroupProperties sg_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
@@ -1707,6 +2112,24 @@ static bool vk_init(worker_t *w) {
     feat12_avail_next = &coop_avail;
   }
 #endif
+#ifdef VK_EXT_ROBUSTNESS_2_EXTENSION_NAME
+  VkPhysicalDeviceRobustness2FeaturesEXT robust2_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+  };
+  if (has_ext_robust2) {
+    robust2_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &robust2_avail;
+  }
+#endif
+#ifdef VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME
+  VkPhysicalDeviceImageRobustnessFeaturesEXT img_robust_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT,
+  };
+  if (!dev_is_vk13 && has_ext_img_robust) {
+    img_robust_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &img_robust_avail;
+  }
+#endif
   VkPhysicalDeviceVulkan12Features feat12_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = feat12_avail_next,
@@ -1792,7 +2215,7 @@ static bool vk_init(worker_t *w) {
   }
 #endif
 
-  const char *enabled_exts[16];
+  const char *enabled_exts[24];
   uint32_t enabled_ext_count = 0;
   if (has_ext_mem_fd && has_ext_dmabuf) {
     enabled_exts[enabled_ext_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
@@ -1831,6 +2254,10 @@ static bool vk_init(worker_t *w) {
     }
     if (feat13_avail.maintenance4) {
       feat13_en.maintenance4 = VK_TRUE;
+    }
+    if (feat13_avail.robustImageAccess) {
+      feat13_en.robustImageAccess = VK_TRUE;
+      w->has_robust_image_access = true;
     }
     feat13_en.pNext = feat12_en_next;
     feat12_en_next = &feat13_en;
@@ -1886,6 +2313,42 @@ static bool vk_init(worker_t *w) {
   }
 #endif
 
+#ifdef VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME
+  VkPhysicalDeviceImageRobustnessFeaturesEXT img_robust_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT,
+  };
+  if (!dev_is_vk13 && has_ext_img_robust && img_robust_avail.robustImageAccess) {
+    enabled_exts[enabled_ext_count++] = VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME;
+    img_robust_en.robustImageAccess = VK_TRUE;
+    img_robust_en.pNext = feat12_en_next;
+    feat12_en_next = &img_robust_en;
+    w->has_robust_image_access = true;
+  }
+#endif
+#ifdef VK_EXT_ROBUSTNESS_2_EXTENSION_NAME
+  VkPhysicalDeviceRobustness2FeaturesEXT robust2_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+  };
+  if (has_ext_robust2 && (robust2_avail.robustBufferAccess2 || robust2_avail.robustImageAccess2)) {
+    enabled_exts[enabled_ext_count++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+    robust2_en.robustBufferAccess2 = robust2_avail.robustBufferAccess2;
+    robust2_en.robustImageAccess2 = robust2_avail.robustImageAccess2;
+    robust2_en.nullDescriptor = VK_FALSE;
+    robust2_en.pNext = feat12_en_next;
+    feat12_en_next = &robust2_en;
+    w->has_robust_buffer_access2 = robust2_avail.robustBufferAccess2 != VK_FALSE;
+    w->has_robust_image_access2 = robust2_avail.robustImageAccess2 != VK_FALSE;
+  }
+#endif
+
+  if (!feat2_avail.features.robustBufferAccess && !w->unsafe_allow_no_robust_buffer_access) {
+    fprintf(stderr,
+            "kido-vk-worker: GPU %s lacks required robustBufferAccess (pass --unsafe-no-robust-buffer-access only for local dev)\n",
+            w->props.deviceName);
+    return false;
+  }
+  w->has_robust_buffer_access = feat2_avail.features.robustBufferAccess != VK_FALSE;
+
   bool enable_vk_mem_model = w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8;
   VkPhysicalDeviceVulkan12Features feat12_en = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -1904,6 +2367,7 @@ static bool vk_init(worker_t *w) {
       .uniformAndStorageBuffer16BitAccess = feat11_avail.uniformAndStorageBuffer16BitAccess,
   };
   VkPhysicalDeviceFeatures feat10_en = {
+      .robustBufferAccess = w->has_robust_buffer_access ? VK_TRUE : VK_FALSE,
       .shaderInt16 = feat2_avail.features.shaderInt16,
       .shaderInt64 = feat2_avail.features.shaderInt64,
       .samplerAnisotropy = feat2_avail.features.samplerAnisotropy,
@@ -1991,13 +2455,15 @@ static bool vk_init(worker_t *w) {
         w->device, dev_is_vk13 ? "vkCmdSetStencilOp" : "vkCmdSetStencilOpEXT");
     w->pfn_cmd_set_depth_bias_enable = (PFN_vkCmdSetDepthBiasEnable)vkGetDeviceProcAddr(
         w->device, dev_is_vk13 ? "vkCmdSetDepthBiasEnable" : "vkCmdSetDepthBiasEnableEXT");
+    w->pfn_cmd_bind_vertex_buffers2 = (PFN_vkCmdBindVertexBuffers2)vkGetDeviceProcAddr(
+        w->device, dev_is_vk13 ? "vkCmdBindVertexBuffers2" : "vkCmdBindVertexBuffers2EXT");
     w->has_ext_dyn_state =
         w->pfn_cmd_set_viewport_with_count && w->pfn_cmd_set_scissor_with_count &&
         w->pfn_cmd_set_cull_mode && w->pfn_cmd_set_front_face &&
         w->pfn_cmd_set_primitive_topology && w->pfn_cmd_set_depth_test_enable &&
         w->pfn_cmd_set_depth_write_enable && w->pfn_cmd_set_depth_compare_op &&
         w->pfn_cmd_set_stencil_test_enable && w->pfn_cmd_set_stencil_op &&
-        w->pfn_cmd_set_depth_bias_enable;
+        w->pfn_cmd_set_depth_bias_enable && w->pfn_cmd_bind_vertex_buffers2;
   }
   w->has_graphics = w->queue_has_graphics && w->has_dynamic_rendering && w->has_sync2 &&
                     w->has_ext_dyn_state && (getenv("KIDO_VK_COMPUTE_ONLY") == NULL);
@@ -2309,11 +2775,13 @@ static void destroy_buffer_slot(worker_t *w, vk_buffer_t *b) {
 static void destroy_library_slot(worker_t *w, vk_library_t *l) {
   if (!l->active) return;
   if (l->is_binary) {
-    if (w->total_lib_binary_bytes >= l->binary_len) w->total_lib_binary_bytes -= l->binary_len;
-    else w->total_lib_binary_bytes = 0;
-    free(l->binary);
+    /* Binary payload is owned by refcounted l->blob; quota releases on final blob release. */
+    if (!l->blob || l->binary != l->blob->payload) {
+      free(l->binary);
+    }
   } else {
-    if (w->total_lib_source_bytes >= l->source_len) w->total_lib_source_bytes -= l->source_len;
+    size_t src_charge = l->source_len + l->macro_bytes;
+    if (w->total_lib_source_bytes >= src_charge) w->total_lib_source_bytes -= src_charge;
     else w->total_lib_source_bytes = 0;
     free(l->source);
   }
@@ -2324,17 +2792,18 @@ static void destroy_library_slot(worker_t *w, vk_library_t *l) {
   free(l->macro_keys);
   free(l->macro_vals);
   free(l->macros);
-  lib_blob_release(l->blob);
+  lib_blob_release(w, l->blob);
   memset(l, 0, sizeof(*l));
 }
 
 static void destroy_function_slot(worker_t *w, vk_function_t *f) {
   if (!f->active) return;
-  if (w->total_fn_spirv_bytes >= f->spirv_bytes) w->total_fn_spirv_bytes -= f->spirv_bytes;
-  else w->total_fn_spirv_bytes = 0;
-  free(f->spirv);
+  /* SPIR-V words are owned by refcounted f->spec; quota releases on final spec release. */
+  if (!f->spec || f->spirv != f->spec->spirv) {
+    free(f->spirv);
+  }
   free(f->consts);
-  fn_spec_release(f->spec);
+  fn_spec_release(w, f->spec);
   memset(f, 0, sizeof(*f));
 }
 
@@ -2348,7 +2817,7 @@ static void destroy_pipeline_slot_now(worker_t *w, vk_pipeline_t *p) {
   if (p->ds_layout) vkDestroyDescriptorSetLayout(w->device, p->ds_layout, NULL);
   if (p->shader) vkDestroyShaderModule(w->device, p->shader, NULL);
   free(p->consts);
-  fn_spec_release(p->fn_spec);
+  fn_spec_release(w, p->fn_spec);
   memset(p, 0, sizeof(*p));
 }
 
@@ -2369,6 +2838,8 @@ static void backing_release(worker_t *w, vk_image_backing_t *bk) {
     bk->ref_count--;
     return;
   }
+  if (w->tex_vram_bytes >= bk->allocated_bytes) w->tex_vram_bytes -= bk->allocated_bytes;
+  else w->tex_vram_bytes = 0ULL;
   if (bk->image) vkDestroyImage(w->device, bk->image, NULL);
   if (bk->memory) vkFreeMemory(w->device, bk->memory, NULL);
   free(bk);
@@ -2431,8 +2902,8 @@ static void destroy_render_pipeline_slot_now(worker_t *w, vk_render_pipeline_t *
   if (rp->frag_shader) vkDestroyShaderModule(w->device, rp->frag_shader, NULL);
   free(rp->vtx_consts);
   free(rp->frag_consts);
-  fn_spec_release(rp->vtx_spec);
-  fn_spec_release(rp->frag_spec);
+  fn_spec_release(w, rp->vtx_spec);
+  fn_spec_release(w, rp->frag_spec);
   free(rp->desc_payload);
   memset(rp, 0, sizeof(*rp));
 }
@@ -2447,9 +2918,14 @@ static void destroy_render_pipeline_slot(worker_t *w, vk_render_pipeline_t *rp) 
   destroy_render_pipeline_slot_now(w, rp);
 }
 
+static void air_sandbox_kill(worker_t *w);
+
 static bool close_client(worker_t *w, uint32_t cid, bool already_drained) {
   if (!already_drained) {
     if (!drain_client_inflight(w, cid)) return false;
+  }
+  if (w->air_sb_pid > 0 && (cid == 0u || w->air_sb_client_id == cid)) {
+    air_sandbox_kill(w);
   }
   for (size_t i = 0; i < w->queues_cap; i++) {
     if (w->queues[i].active && w->queues[i].client_id == cid) {
@@ -2559,6 +3035,13 @@ static bool reset_all(worker_t *w) {
       destroy_buffer_slot_now(w, &w->buffers[i]);
     }
   }
+  for (size_t i = 0; i < w->all_slots_len; i++) {
+    slot_scrub_staging(w, w->all_slots[i]);
+  }
+  w->tex_vram_bytes = 0ULL;
+  w->used_bytes = 0ULL;
+  w->next_buf_handle = 1ULL;
+  w->handles_wrapped = false;
   return true;
 }
 
@@ -3250,6 +3733,7 @@ static bool alloc_host_visible_vk_buffer(worker_t *w,
     vkDestroyBuffer(w->device, buf, NULL);
     return false;
   }
+  memset(ptr, 0, (size_t)aligned_len);
   *out_buf = buf;
   *out_mem = mem;
   *out_mapped = ptr;
@@ -3276,14 +3760,144 @@ static void resolve_executable_in_path(const char *name, char *out, size_t out_c
   out[0] = '\0';
 }
 
+#if !defined(SYS_close_range)
+#if defined(__NR_close_range)
+#define SYS_close_range __NR_close_range
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#define SYS_close_range 436
+#endif
+#endif
+
+static bool parse_decimal_fd_name(const char *name, size_t max_len, int *out_fd) {
+  if (!name || max_len == 0 || name[0] == '\0') return false;
+  uint32_t val = 0;
+  size_t i = 0;
+  for (; i < max_len && name[i] != '\0'; i++) {
+    unsigned char c = (unsigned char)name[i];
+    if (c < '0' || c > '9') return false;
+    uint32_t digit = (uint32_t)(c - '0');
+    if (val > (UINT32_MAX - digit) / 10u) return false;
+    val = val * 10u + digit;
+  }
+  if (i == 0 || i == max_len || val > (uint32_t)INT_MAX) return false;
+  *out_fd = (int)val;
+  return true;
+}
+
+static bool close_fds_via_proc_self_fd(int min_fd) {
+#ifdef SYS_getdents64
+  enum { DIRENT64_RECLEN_OFF = 16, DIRENT64_NAME_OFF = 19 };
+  int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir_fd < 0) return false;
+  union {
+    uint64_t align;
+    unsigned char bytes[4096];
+  } buf;
+  bool ok = true;
+  for (;;) {
+    long nread = syscall(SYS_getdents64, dir_fd, buf.bytes, sizeof(buf.bytes));
+    if (nread < 0) {
+      if (errno == EINTR) continue;
+      ok = false;
+      break;
+    }
+    if (nread == 0) break;
+    size_t total = (size_t)nread;
+    if (total > sizeof(buf.bytes)) {
+      ok = false;
+      break;
+    }
+    size_t off = 0;
+    while (off + DIRENT64_NAME_OFF <= total) {
+      uint16_t reclen = 0;
+      memcpy(&reclen, buf.bytes + off + DIRENT64_RECLEN_OFF, sizeof(reclen));
+      if (reclen <= DIRENT64_NAME_OFF || off + reclen > total) {
+        ok = false;
+        break;
+      }
+      const char *name_ptr = (const char *)(buf.bytes + off + DIRENT64_NAME_OFF);
+      size_t name_cap = (size_t)reclen - DIRENT64_NAME_OFF;
+      if (memchr(name_ptr, '\0', name_cap) == NULL) {
+        ok = false;
+        break;
+      }
+      int fd = -1;
+      if (parse_decimal_fd_name(name_ptr, name_cap, &fd)) {
+        if (fd >= min_fd && fd != dir_fd) {
+          close(fd);
+        }
+      }
+      off += reclen;
+    }
+    if (off != total) ok = false;
+    if (!ok) break;
+  }
+  close(dir_fd);
+  return ok;
+#else
+  (void)min_fd;
+  return false;
+#endif
+}
+
 static void close_fds_from(int min_fd) {
+  if (min_fd < 0) min_fd = 0;
 #ifdef SYS_close_range
   if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0U) == 0) return;
 #endif
+  if (close_fds_via_proc_self_fd(min_fd)) return;
   long max_fd = sysconf(_SC_OPEN_MAX);
-  if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+  if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
   for (int fd = min_fd; fd < (int)max_fd; fd++) {
     close(fd);
+  }
+}
+
+/* Builds a minimal NULL-terminated envp pointing at existing environ strings matching
+ * allowlist (first occurrence wins). Must be called before fork() with no heap allocation. */
+static void build_allowlisted_envp(const char *const *allowlist,
+                                   size_t allow_count,
+                                   char **out_envp,
+                                   size_t out_cap) {
+  if (!out_envp || out_cap == 0) return;
+  size_t out_len = 0;
+  if (environ != NULL && allowlist != NULL) {
+    for (char **ep = environ; *ep != NULL && out_len + 1 < out_cap; ep++) {
+      char *entry = *ep;
+      for (size_t i = 0; i < allow_count; i++) {
+        const char *key = allowlist[i];
+        if (!key || key[0] == '\0') continue;
+        size_t klen = strlen(key);
+        if (strncmp(entry, key, klen) == 0 && entry[klen] == '=') {
+          bool dup = false;
+          for (size_t j = 0; j < out_len; j++) {
+            if (strncmp(out_envp[j], key, klen) == 0 && out_envp[j][klen] == '=') {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup) {
+            out_envp[out_len++] = entry;
+          }
+          break;
+        }
+      }
+    }
+  }
+  out_envp[out_len] = NULL;
+}
+
+static int move_fd_above(int fd, int min_target) {
+  if (fd >= min_target) return fd;
+  int moved = fcntl(fd, F_DUPFD_CLOEXEC, min_target);
+  if (moved < 0) _exit(126);
+  return moved;
+}
+
+static void dup2_retry_or_exit(int oldfd, int newfd) {
+  for (;;) {
+    if (dup2(oldfd, newfd) >= 0) return;
+    if (errno != EINTR) _exit(126);
   }
 }
 
@@ -3297,17 +3911,724 @@ static void resolve_self_exe(char *out, size_t out_cap) {
   }
 }
 
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
+#ifndef SECCOMP_RET_KILL_THREAD
+#define SECCOMP_RET_KILL_THREAD 0x00000000U
+#endif
+
+static bool apply_seccomp_filter(struct sock_filter *prog, size_t n, bool retry_kill_thread) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  if (!prog || n == 0u || n > 0xFFFFu) return false;
+  struct sock_fprog fprog = {
+      .len = (unsigned short)n,
+      .filter = prog,
+  };
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0) {
+    return true;
+  }
+  if (retry_kill_thread && errno == EINVAL) {
+    for (size_t i = 0; i < n; i++) {
+      if (prog[i].code == (BPF_RET | BPF_K) && prog[i].k == SECCOMP_RET_KILL_PROCESS) {
+        prog[i].k = SECCOMP_RET_KILL_THREAD;
+      }
+    }
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog, 0, 0) == 0) {
+      return true;
+    }
+  }
+  return false;
+#else
+  (void)prog;
+  (void)n;
+  (void)retry_kill_thread;
+  return false;
+#endif
+}
+
+static bool install_air_sandbox_seccomp(void) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#if defined(__x86_64__)
+  const uint32_t expected_arch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+  const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
+#endif
+  struct sock_filter prog[256];
+  size_t n = 0u;
+
+  #define SB_STMT(CODE, K) do {                                         \
+    if (n >= sizeof(prog) / sizeof(prog[0])) return false;              \
+    prog[n++] = (struct sock_filter)BPF_STMT((CODE), (K));              \
+  } while (0)
+  #define SB_JUMP(CODE, K, JT, JF) do {                                 \
+    if (n >= sizeof(prog) / sizeof(prog[0])) return false;              \
+    prog[n++] = (struct sock_filter)BPF_JUMP((CODE), (K), (JT), (JF));  \
+  } while (0)
+  #define SB_ALLOW(NR) do {                                             \
+    SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(NR), 0, 1);           \
+    SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);                        \
+  } while (0)
+  #define SB_ERRNO(NR, ERR) do {                                        \
+    SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(NR), 0, 1);           \
+    SB_STMT(BPF_RET | BPF_K,                                            \
+            SECCOMP_RET_ERRNO | ((uint32_t)(ERR) & SECCOMP_RET_DATA));  \
+  } while (0)
+
+  /* Validate architecture and reject x32 ABI. */
+  SB_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
+  SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, expected_arch, 1, 0);
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+
+  SB_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+#if defined(__x86_64__)
+  SB_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+#endif
+
+  /* Enforce W^X: verify upper 32 bits of prot == 0 and reject PROT_EXEC on mmap/mprotect. */
+#ifdef __NR_mmap
+  SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_mmap, 0, 6);
+  SB_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(offsetof(struct seccomp_data, args[2]) + 4u));
+  SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0u, 0, 3);
+  SB_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[2]));
+  SB_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)PROT_EXEC, 1, 0);
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((uint32_t)EPERM & SECCOMP_RET_DATA));
+#endif
+#ifdef __NR_mprotect
+  SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_mprotect, 0, 6);
+  SB_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(offsetof(struct seccomp_data, args[2]) + 4u));
+  SB_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0u, 0, 3);
+  SB_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[2]));
+  SB_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)PROT_EXEC, 1, 0);
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((uint32_t)EPERM & SECCOMP_RET_DATA));
+#endif
+
+  /* Strict allowlist for pure in-memory shader inspection & compilation over FD 3. */
+#ifdef __NR_read
+  SB_ALLOW(__NR_read);
+#endif
+#ifdef __NR_write
+  SB_ALLOW(__NR_write);
+#endif
+#ifdef __NR_readv
+  SB_ALLOW(__NR_readv);
+#endif
+#ifdef __NR_writev
+  SB_ALLOW(__NR_writev);
+#endif
+#ifdef __NR_recvfrom
+  SB_ALLOW(__NR_recvfrom);
+#endif
+#ifdef __NR_sendto
+  SB_ALLOW(__NR_sendto);
+#endif
+#ifdef __NR_poll
+  SB_ALLOW(__NR_poll);
+#endif
+#ifdef __NR_ppoll
+  SB_ALLOW(__NR_ppoll);
+#endif
+#ifdef __NR_close
+  SB_ALLOW(__NR_close);
+#endif
+#ifdef __NR_fstat
+  SB_ALLOW(__NR_fstat);
+#endif
+#ifdef __NR_lseek
+  SB_ALLOW(__NR_lseek);
+#endif
+#ifdef __NR_munmap
+  SB_ALLOW(__NR_munmap);
+#endif
+#ifdef __NR_mremap
+  SB_ALLOW(__NR_mremap);
+#endif
+#ifdef __NR_brk
+  SB_ALLOW(__NR_brk);
+#endif
+#ifdef __NR_madvise
+  SB_ALLOW(__NR_madvise);
+#endif
+#ifdef __NR_futex
+  SB_ALLOW(__NR_futex);
+#endif
+#ifdef __NR_rt_sigaction
+  SB_ALLOW(__NR_rt_sigaction);
+#endif
+#ifdef __NR_rt_sigprocmask
+  SB_ALLOW(__NR_rt_sigprocmask);
+#endif
+#ifdef __NR_rt_sigreturn
+  SB_ALLOW(__NR_rt_sigreturn);
+#endif
+#ifdef __NR_sigaltstack
+  SB_ALLOW(__NR_sigaltstack);
+#endif
+#ifdef __NR_restart_syscall
+  SB_ALLOW(__NR_restart_syscall);
+#endif
+#ifdef __NR_set_tid_address
+  SB_ALLOW(__NR_set_tid_address);
+#endif
+#ifdef __NR_set_robust_list
+  SB_ALLOW(__NR_set_robust_list);
+#endif
+#ifdef __NR_rseq
+  SB_ALLOW(__NR_rseq);
+#endif
+#ifdef __NR_getpid
+  SB_ALLOW(__NR_getpid);
+#endif
+#ifdef __NR_gettid
+  SB_ALLOW(__NR_gettid);
+#endif
+#ifdef __NR_getuid
+  SB_ALLOW(__NR_getuid);
+#endif
+#ifdef __NR_geteuid
+  SB_ALLOW(__NR_geteuid);
+#endif
+#ifdef __NR_getgid
+  SB_ALLOW(__NR_getgid);
+#endif
+#ifdef __NR_getegid
+  SB_ALLOW(__NR_getegid);
+#endif
+#ifdef __NR_sched_yield
+  SB_ALLOW(__NR_sched_yield);
+#endif
+#ifdef __NR_sched_getaffinity
+  SB_ALLOW(__NR_sched_getaffinity);
+#endif
+#ifdef __NR_sysinfo
+  SB_ALLOW(__NR_sysinfo);
+#endif
+#ifdef __NR_uname
+  SB_ALLOW(__NR_uname);
+#endif
+#ifdef __NR_clock_gettime
+  SB_ALLOW(__NR_clock_gettime);
+#endif
+#ifdef __NR_gettimeofday
+  SB_ALLOW(__NR_gettimeofday);
+#endif
+#ifdef __NR_nanosleep
+  SB_ALLOW(__NR_nanosleep);
+#endif
+#ifdef __NR_clock_nanosleep
+  SB_ALLOW(__NR_clock_nanosleep);
+#endif
+#ifdef __NR_getrandom
+  SB_ALLOW(__NR_getrandom);
+#endif
+#ifdef __NR_setitimer
+  SB_ALLOW(__NR_setitimer);
+#endif
+#ifdef __NR_alarm
+  SB_ALLOW(__NR_alarm);
+#endif
+#ifdef __NR_exit
+  SB_ALLOW(__NR_exit);
+#endif
+#ifdef __NR_exit_group
+  SB_ALLOW(__NR_exit_group);
+#endif
+
+  /* Deny benign runtime probes cleanly without granting FS/net/proc access. */
+#ifdef __NR_openat
+  SB_ERRNO(__NR_openat, EACCES);
+#endif
+#ifdef __NR_open
+  SB_ERRNO(__NR_open, EACCES);
+#endif
+#ifdef __NR_openat2
+  SB_ERRNO(__NR_openat2, ENOSYS);
+#endif
+#ifdef __NR_statx
+  SB_ERRNO(__NR_statx, EACCES);
+#endif
+#ifdef __NR_newfstatat
+  SB_ERRNO(__NR_newfstatat, EACCES);
+#endif
+#ifdef __NR_stat
+  SB_ERRNO(__NR_stat, EACCES);
+#endif
+#ifdef __NR_lstat
+  SB_ERRNO(__NR_lstat, EACCES);
+#endif
+#ifdef __NR_access
+  SB_ERRNO(__NR_access, EACCES);
+#endif
+#ifdef __NR_faccessat
+  SB_ERRNO(__NR_faccessat, EACCES);
+#endif
+#ifdef __NR_faccessat2
+  SB_ERRNO(__NR_faccessat2, EACCES);
+#endif
+#ifdef __NR_readlink
+  SB_ERRNO(__NR_readlink, EACCES);
+#endif
+#ifdef __NR_readlinkat
+  SB_ERRNO(__NR_readlinkat, EACCES);
+#endif
+#ifdef __NR_getcwd
+  SB_ERRNO(__NR_getcwd, EACCES);
+#endif
+#ifdef __NR_ioctl
+  SB_ERRNO(__NR_ioctl, ENOTTY);
+#endif
+#ifdef __NR_fcntl
+  SB_ERRNO(__NR_fcntl, EPERM);
+#endif
+#ifdef __NR_prctl
+  SB_ERRNO(__NR_prctl, EPERM);
+#endif
+#ifdef __NR_clone3
+  SB_ERRNO(__NR_clone3, ENOSYS);
+#endif
+#ifdef __NR_clone
+  SB_ERRNO(__NR_clone, EPERM);
+#endif
+#ifdef __NR_socket
+  SB_ERRNO(__NR_socket, EPERM);
+#endif
+#ifdef __NR_socketpair
+  SB_ERRNO(__NR_socketpair, EPERM);
+#endif
+#ifdef __NR_connect
+  SB_ERRNO(__NR_connect, EPERM);
+#endif
+
+  SB_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+  #undef SB_STMT
+  #undef SB_JUMP
+  #undef SB_ALLOW
+  #undef SB_ERRNO
+
+  return apply_seccomp_filter(prog, n, true);
+#else
+  return false;
+#endif
+}
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#endif
+#ifndef __NR_landlock_add_rule
+#define __NR_landlock_add_rule 445
+#endif
+#ifndef __NR_landlock_restrict_self
+#define __NR_landlock_restrict_self 446
+#endif
+
 typedef struct {
-  air2_target_caps_t caps;
-  uint32_t mlib_len;
+  uint64_t handled_access_fs;
+} vk_ll_ruleset_attr_t;
+
+typedef struct __attribute__((packed)) {
+  uint64_t allowed_access;
+  int32_t parent_fd;
+} vk_ll_path_beneath_t;
+
+static void ll_allow_path(int ruleset_fd, const char *path, uint64_t access_mask, bool is_dir_only) {
+  if (!path || path[0] == '\0' || access_mask == 0ULL) return;
+  int fd = open(path, O_PATH | O_CLOEXEC);
+  if (fd < 0) return;
+  struct stat st;
+  if (fstat(fd, &st) == 0) {
+    uint64_t eff = access_mask;
+    if (!S_ISDIR(st.st_mode)) {
+      if (is_dir_only) {
+        close(fd);
+        return;
+      }
+      /* Strip directory-only Landlock rights for regular files (required by kernel ABI). */
+      eff &= (1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 14);
+    }
+    if (eff != 0ULL) {
+      vk_ll_path_beneath_t pb = {.allowed_access = eff, .parent_fd = fd};
+      (void)syscall(__NR_landlock_add_rule, ruleset_fd, 1 /* PATH_BENEATH */, &pb, 0);
+    }
+  }
+  close(fd);
+}
+
+static bool install_glslang_landlock(const char *glslang_path, const char *tmp_dir) {
+  long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, 1u /* VERSION */);
+  if (abi < 1) {
+    return (errno == ENOSYS || errno == EOPNOTSUPP);
+  }
+  uint64_t all_fs = (1ULL << 13) - 1ULL; /* ABI v1 bits 0..12 */
+  if (abi >= 2) all_fs |= (1ULL << 13);  /* LANDLOCK_ACCESS_FS_REFER */
+  if (abi >= 3) all_fs |= (1ULL << 14);  /* LANDLOCK_ACCESS_FS_TRUNCATE */
+  if (abi >= 5) all_fs |= (1ULL << 15);  /* LANDLOCK_ACCESS_FS_IOCTL_DEV */
+  vk_ll_ruleset_attr_t attr = {.handled_access_fs = all_fs};
+  int rfd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0u);
+  if (rfd < 0) {
+    return (errno == ENOSYS || errno == EOPNOTSUPP);
+  }
+  uint64_t ro_exec = (1ULL << 0) | (1ULL << 2) | (1ULL << 3); /* EXEC | READ_FILE | READ_DIR */
+  uint64_t rw_tmp = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) | (1ULL << 8);
+  if (abi >= 3) rw_tmp |= (1ULL << 14);
+
+  ll_allow_path(rfd, glslang_path, ro_exec, false);
+  char resolved[PATH_MAX];
+  if (glslang_path && realpath(glslang_path, resolved)) {
+    ll_allow_path(rfd, resolved, ro_exec, false);
+  }
+  static const char *const k_ro_lib_dirs[] = {
+      "/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib",
+  };
+  for (size_t i = 0; i < sizeof(k_ro_lib_dirs) / sizeof(k_ro_lib_dirs[0]); i++) {
+    ll_allow_path(rfd, k_ro_lib_dirs[i], ro_exec, false);
+  }
+  static const char *const k_ro_cfg[] = {
+      "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+      "/etc/ld-musl-aarch64.path", "/etc/ld-musl-x86_64.path",
+  };
+  for (size_t i = 0; i < sizeof(k_ro_cfg) / sizeof(k_ro_cfg[0]); i++) {
+    ll_allow_path(rfd, k_ro_cfg[i], (1ULL << 2) | (1ULL << 3), false);
+  }
+  ll_allow_path(rfd, "/dev/null", (1ULL << 1) | (1ULL << 2), false);
+  ll_allow_path(rfd, tmp_dir, rw_tmp, true);
+
+  long rc = syscall(__NR_landlock_restrict_self, rfd, 0u);
+  close(rfd);
+  return rc == 0;
+}
+#endif
+
+static bool validate_glsl_no_includes(const char *glsl, size_t len) {
+  if (!glsl || len == 0u || len > KIDO_AIR2_MAX_GLSL_BYTES) return false;
+  if (memchr(glsl, '\0', len) != NULL) return false;
+  /* Reject GLSL include extension tokens anywhere in the text. */
+  static const char *const k_bad_tokens[] = {
+      "GL_GOOGLE_include_directive",
+      "GL_GOOGLE_cpp_style_line_directive",
+      "GL_ARB_shading_language_include",
+      "include_directive",
+  };
+  for (size_t ti = 0; ti < sizeof(k_bad_tokens) / sizeof(k_bad_tokens[0]); ti++) {
+    const char *tok = k_bad_tokens[ti];
+    size_t tlen = strlen(tok);
+    if (tlen <= len) {
+      for (size_t pos = 0; pos <= len - tlen; pos++) {
+        if (glsl[pos] == tok[0] && memcmp(glsl + pos, tok, tlen) == 0) return false;
+      }
+    }
+  }
+  /* Reject any preprocessor #include directive or quoted #line directive. */
+  size_t i = 0u;
+  while (i < len) {
+    while (i < len && (glsl[i] == ' ' || glsl[i] == '\t' || glsl[i] == '\r')) i++;
+    if (i < len && glsl[i] == '#') {
+      i++;
+      while (i < len && (glsl[i] == ' ' || glsl[i] == '\t')) i++;
+      if (len - i >= 7u && memcmp(glsl + i, "include", 7u) == 0) {
+        size_t after = i + 7u;
+        if (after == len || glsl[after] == ' ' || glsl[after] == '\t' ||
+            glsl[after] == '"' || glsl[after] == '<' || glsl[after] == '\r' ||
+            glsl[after] == '\n') {
+          return false;
+        }
+      }
+      if (len - i >= 4u && memcmp(glsl + i, "line", 4u) == 0) {
+        size_t j = i + 4u;
+        if (j < len && (glsl[j] == ' ' || glsl[j] == '\t')) {
+          while (j < len && glsl[j] != '\n') {
+            if (glsl[j] == '"') return false;
+            j++;
+          }
+        }
+      }
+    }
+    while (i < len && glsl[i] != '\n') i++;
+    if (i < len && glsl[i] == '\n') i++;
+  }
+  return true;
+}
+
+static bool install_glslang_seccomp(void) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__x86_64__)
+  const uint32_t expected_arch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+  const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
+#endif
+  struct sock_filter prog[256];
+  size_t n = 0u;
+
+  #define GL_STMT(CODE, K) do {                                         \
+    if (n >= sizeof(prog) / sizeof(prog[0])) return false;              \
+    prog[n++] = (struct sock_filter)BPF_STMT((CODE), (K));              \
+  } while (0)
+  #define GL_JUMP(CODE, K, JT, JF) do {                                 \
+    if (n >= sizeof(prog) / sizeof(prog[0])) return false;              \
+    prog[n++] = (struct sock_filter)BPF_JUMP((CODE), (K), (JT), (JF));  \
+  } while (0)
+  #define GL_ALLOW(NR) do {                                             \
+    GL_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(NR), 0, 1);           \
+    GL_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);                        \
+  } while (0)
+  #define GL_ERRNO(NR, ERR) do {                                        \
+    GL_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(NR), 0, 1);           \
+    GL_STMT(BPF_RET | BPF_K,                                            \
+            SECCOMP_RET_ERRNO | ((uint32_t)(ERR) & SECCOMP_RET_DATA));  \
+  } while (0)
+
+  GL_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
+  GL_JUMP(BPF_JMP | BPF_JEQ | BPF_K, expected_arch, 1, 0);
+  GL_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+
+  GL_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+#if defined(__x86_64__)
+  GL_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
+  GL_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+#endif
+
+  /* Default-deny allowlist for execve(glslangValidator) + dynamic loader + single-threaded compile. */
+#ifdef __NR_execve
+  GL_ALLOW(__NR_execve);
+#endif
+#ifdef __NR_read
+  GL_ALLOW(__NR_read);
+#endif
+#ifdef __NR_write
+  GL_ALLOW(__NR_write);
+#endif
+#ifdef __NR_readv
+  GL_ALLOW(__NR_readv);
+#endif
+#ifdef __NR_writev
+  GL_ALLOW(__NR_writev);
+#endif
+#ifdef __NR_pread64
+  GL_ALLOW(__NR_pread64);
+#endif
+#ifdef __NR_pwrite64
+  GL_ALLOW(__NR_pwrite64);
+#endif
+#ifdef __NR_lseek
+  GL_ALLOW(__NR_lseek);
+#endif
+#ifdef __NR_close
+  GL_ALLOW(__NR_close);
+#endif
+#ifdef __NR_openat
+  GL_ALLOW(__NR_openat);
+#endif
+#ifdef __NR_open
+  GL_ALLOW(__NR_open);
+#endif
+#ifdef __NR_fstat
+  GL_ALLOW(__NR_fstat);
+#endif
+#ifdef __NR_newfstatat
+  GL_ALLOW(__NR_newfstatat);
+#endif
+#ifdef __NR_statx
+  GL_ALLOW(__NR_statx);
+#endif
+#ifdef __NR_stat
+  GL_ALLOW(__NR_stat);
+#endif
+#ifdef __NR_lstat
+  GL_ALLOW(__NR_lstat);
+#endif
+#ifdef __NR_faccessat
+  GL_ALLOW(__NR_faccessat);
+#endif
+#ifdef __NR_faccessat2
+  GL_ALLOW(__NR_faccessat2);
+#endif
+#ifdef __NR_access
+  GL_ALLOW(__NR_access);
+#endif
+#ifdef __NR_readlinkat
+  GL_ALLOW(__NR_readlinkat);
+#endif
+#ifdef __NR_readlink
+  GL_ALLOW(__NR_readlink);
+#endif
+#ifdef __NR_fcntl
+  GL_ALLOW(__NR_fcntl);
+#endif
+#ifdef __NR_ftruncate
+  GL_ALLOW(__NR_ftruncate);
+#endif
+#ifdef __NR_dup
+  GL_ALLOW(__NR_dup);
+#endif
+#ifdef __NR_dup2
+  GL_ALLOW(__NR_dup2);
+#endif
+#ifdef __NR_dup3
+  GL_ALLOW(__NR_dup3);
+#endif
+#ifdef __NR_getcwd
+  GL_ALLOW(__NR_getcwd);
+#endif
+#ifdef __NR_brk
+  GL_ALLOW(__NR_brk);
+#endif
+#ifdef __NR_mmap
+  GL_ALLOW(__NR_mmap);
+#endif
+#ifdef __NR_munmap
+  GL_ALLOW(__NR_munmap);
+#endif
+#ifdef __NR_mremap
+  GL_ALLOW(__NR_mremap);
+#endif
+#ifdef __NR_mprotect
+  GL_ALLOW(__NR_mprotect);
+#endif
+#ifdef __NR_madvise
+  GL_ALLOW(__NR_madvise);
+#endif
+#ifdef __NR_arch_prctl
+  GL_ALLOW(__NR_arch_prctl);
+#endif
+#ifdef __NR_set_tid_address
+  GL_ALLOW(__NR_set_tid_address);
+#endif
+#ifdef __NR_set_robust_list
+  GL_ALLOW(__NR_set_robust_list);
+#endif
+#ifdef __NR_futex
+  GL_ALLOW(__NR_futex);
+#endif
+#ifdef __NR_getpid
+  GL_ALLOW(__NR_getpid);
+#endif
+#ifdef __NR_gettid
+  GL_ALLOW(__NR_gettid);
+#endif
+#ifdef __NR_getuid
+  GL_ALLOW(__NR_getuid);
+#endif
+#ifdef __NR_geteuid
+  GL_ALLOW(__NR_geteuid);
+#endif
+#ifdef __NR_getgid
+  GL_ALLOW(__NR_getgid);
+#endif
+#ifdef __NR_getegid
+  GL_ALLOW(__NR_getegid);
+#endif
+#ifdef __NR_getrandom
+  GL_ALLOW(__NR_getrandom);
+#endif
+#ifdef __NR_clock_gettime
+  GL_ALLOW(__NR_clock_gettime);
+#endif
+#ifdef __NR_gettimeofday
+  GL_ALLOW(__NR_gettimeofday);
+#endif
+#ifdef __NR_uname
+  GL_ALLOW(__NR_uname);
+#endif
+#ifdef __NR_sysinfo
+  GL_ALLOW(__NR_sysinfo);
+#endif
+#ifdef __NR_sched_getaffinity
+  GL_ALLOW(__NR_sched_getaffinity);
+#endif
+#ifdef __NR_rt_sigaction
+  GL_ALLOW(__NR_rt_sigaction);
+#endif
+#ifdef __NR_rt_sigprocmask
+  GL_ALLOW(__NR_rt_sigprocmask);
+#endif
+#ifdef __NR_rt_sigreturn
+  GL_ALLOW(__NR_rt_sigreturn);
+#endif
+#ifdef __NR_sigaltstack
+  GL_ALLOW(__NR_sigaltstack);
+#endif
+#ifdef __NR_exit
+  GL_ALLOW(__NR_exit);
+#endif
+#ifdef __NR_exit_group
+  GL_ALLOW(__NR_exit_group);
+#endif
+
+  /* Benign libc startup probes denied cleanly with ERRNO. */
+#ifdef __NR_ioctl
+  GL_ERRNO(__NR_ioctl, ENOTTY);
+#endif
+#ifdef __NR_rseq
+  GL_ERRNO(__NR_rseq, ENOSYS);
+#endif
+#ifdef __NR_prctl
+  GL_ERRNO(__NR_prctl, EPERM);
+#endif
+#ifdef __NR_clone3
+  GL_ERRNO(__NR_clone3, ENOSYS);
+#endif
+#ifdef __NR_clone
+  GL_ERRNO(__NR_clone, EPERM);
+#endif
+#ifdef __NR_prlimit64
+  GL_ERRNO(__NR_prlimit64, EPERM);
+#endif
+#ifdef __NR_getrlimit
+  GL_ERRNO(__NR_getrlimit, EPERM);
+#endif
+#ifdef __NR_statfs
+  GL_ERRNO(__NR_statfs, EACCES);
+#endif
+#ifdef __NR_fstatfs
+  GL_ERRNO(__NR_fstatfs, EACCES);
+#endif
+
+  GL_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+  #undef GL_STMT
+  #undef GL_JUMP
+  #undef GL_ALLOW
+  #undef GL_ERRNO
+
+  return apply_seccomp_filter(prog, n, true);
+#else
+  return false;
+#endif
+}
+
+typedef enum {
+  AIR_SB_OP_COMPILE_METALLIB = 1u,
+  AIR_SB_OP_INSPECT_METALLIB = 2u,
+  AIR_SB_OP_INSPECT_MSL = 3u,
+  AIR_SB_OP_FIND_METALLIB_FN = 4u,
+  AIR_SB_OP_COMPILE_MSL_GLSL = 5u,
+} air_sb_op_t;
+
+#define AIR_SB_FLAG_GRAPHICS (1u << 0)
+#define AIR_SB_MAX_MACROS_BYTES (8u * 1024u * 1024u)
+
+typedef struct {
+  uint32_t op;
+  uint32_t flags;
+  uint32_t data_len;
   uint32_t name_len;
+  uint32_t num_macros;
+  uint32_t macros_len;
+  uint32_t max_out_len;
+  uint32_t timeout_ms;
+  air2_target_caps_t caps;
 } air_sb_req_t;
 
 typedef struct {
   int32_t ok;
   uint32_t binding_mask;
   uint32_t readonly_mask;
+  uint32_t mtl_fn_type;
   uint32_t payload_len;
+  uint32_t reserved;
 } air_sb_resp_t;
 
 static void air_sandbox_kill(worker_t *w) {
@@ -3321,6 +4642,7 @@ static void air_sandbox_kill(worker_t *w) {
     while (waitpid(w->air_sb_pid, &st, 0) < 0 && errno == EINTR) {}
     w->air_sb_pid = -1;
   }
+  w->air_sb_client_id = 0u;
 }
 
 static bool sb_send_all_deadline(int fd, const void *buf, size_t len, bool has_deadline, uint64_t deadline) {
@@ -3390,7 +4712,13 @@ static bool sb_recv_all_deadline(int fd, void *buf, size_t len, bool has_deadlin
 }
 
 static bool air_sandbox_ensure_started(worker_t *w, char *err_buf, size_t err_cap) {
-  if (w->air_sb_fd >= 0 && w->air_sb_pid > 0) return true;
+  /* Isolate --air-sandbox across clients and across unowned checkpoint fallback compiles. */
+  if (w->air_sb_fd >= 0 && w->air_sb_pid > 0) {
+    if (w->cur_rpc_client_id != 0u && w->air_sb_client_id == w->cur_rpc_client_id) {
+      return true;
+    }
+    air_sandbox_kill(w);
+  }
   if (w->self_exe[0] == '\0') {
     snprintf(err_buf, err_cap, "unable to resolve self executable for AIR sandbox");
     return false;
@@ -3400,6 +4728,18 @@ static bool air_sandbox_ensure_started(worker_t *w, char *err_buf, size_t err_ca
     snprintf(err_buf, err_cap, "socketpair for AIR sandbox failed");
     return false;
   }
+  static const char *const k_air_sb_env_allowlist[] = {
+      "KIDO_AIR2_LIB",
+      "AIR2_LIB",
+      "PATH",
+      "TMPDIR",
+      "KIDO_VK_DEBUG_SHADER",
+  };
+  char *sb_envp[(sizeof(k_air_sb_env_allowlist) / sizeof(k_air_sb_env_allowlist[0])) + 1];
+  build_allowlisted_envp(k_air_sb_env_allowlist,
+                         sizeof(k_air_sb_env_allowlist) / sizeof(k_air_sb_env_allowlist[0]),
+                         sb_envp,
+                         sizeof(sb_envp) / sizeof(sb_envp[0]));
   pid_t parent_pid = getpid();
   pid_t pid = fork();
   if (pid < 0) {
@@ -3410,67 +4750,66 @@ static bool air_sandbox_ensure_started(worker_t *w, char *err_buf, size_t err_ca
   }
   if (pid == 0) {
     close(sv[0]);
-    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) _exit(126);
     if (getppid() != parent_pid) _exit(1);
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    int devnull = open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-      dup2(devnull, STDIN_FILENO);
-      if (devnull > 2 && devnull != sv[1]) close(devnull);
-    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(126);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(126);
+    int sock_src = move_fd_above(sv[1], 4);
+    int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (devnull < 0) _exit(126);
+    int dn_src = move_fd_above(devnull, 4);
+    dup2_retry_or_exit(dn_src, STDIN_FILENO);
+    dup2_retry_or_exit(dn_src, STDOUT_FILENO);
+    dup2_retry_or_exit(dn_src, STDERR_FILENO);
     /* Pin sandbox IPC socket to FD 3 and close all higher FDs (GPU/DRM/SHM/control). */
-    if (sv[1] != 3) {
-      if (dup2(sv[1], 3) < 0) _exit(126);
-      close(sv[1]);
-    }
+    dup2_retry_or_exit(sock_src, 3);
     if (fcntl(3, F_SETFD, 0) < 0) _exit(126);
     close_fds_from(4);
     struct rlimit rl_as = {2048ULL << 20, 2048ULL << 20};
     struct rlimit rl_fsize = {0, 0};
-    setrlimit(RLIMIT_AS, &rl_as);
-    setrlimit(RLIMIT_FSIZE, &rl_fsize);
+    struct rlimit rl_core = {0, 0};
+    struct rlimit rl_nofile = {64, 64};
+    if (setrlimit(RLIMIT_AS, &rl_as) != 0) _exit(126);
+    if (setrlimit(RLIMIT_FSIZE, &rl_fsize) != 0) _exit(126);
+    if (setrlimit(RLIMIT_CORE, &rl_core) != 0) _exit(126);
+    if (setrlimit(RLIMIT_NOFILE, &rl_nofile) != 0) _exit(126);
     char *argv[] = {w->self_exe, "--air-sandbox", "--sandbox-fd", "3", NULL};
-    execve(w->self_exe, argv, environ);
+    execve(w->self_exe, argv, sb_envp);
     _exit(127);
   }
   close(sv[1]);
   w->air_sb_fd = sv[0];
   w->air_sb_pid = pid;
+  w->air_sb_client_id = w->cur_rpc_client_id;
   return true;
 }
 
-static bool compile_metallib_sandboxed(worker_t *w,
-                                       const uint8_t *mlib,
-                                       size_t mlib_len,
-                                       const char *fn_name,
-                                       const air2_target_caps_t *caps,
-                                       kido_air2_spirv_t *out,
-                                       char *err_buf,
-                                       size_t err_cap) {
-  memset(out, 0, sizeof(*out));
-  size_t name_len = strlen(fn_name);
-  if (mlib_len == 0 || mlib_len > KIDO_METALLIB_MAX_BYTES || name_len == 0 || name_len > KMTL_MAX_FN_NAME_LEN) {
-    snprintf(err_buf, err_cap, "invalid metallib compile request");
-    return false;
-  }
+static bool air_sandbox_rpc(worker_t *w,
+                            const air_sb_req_t *req_in,
+                            const void *data,
+                            const char *fn_name,
+                            const void *macros_blob,
+                            size_t max_resp_bytes,
+                            air_sb_resp_t *out_resp,
+                            uint8_t **out_payload,
+                            char *err_buf,
+                            size_t err_cap) {
+  memset(out_resp, 0, sizeof(*out_resp));
+  if (out_payload) *out_payload = NULL;
   if (!air_sandbox_ensure_started(w, err_buf, err_cap)) return false;
 
-  air_sb_req_t req;
-  memset(&req, 0, sizeof(req));
-  req.caps = *caps;
-  req.mlib_len = (uint32_t)mlib_len;
-  req.name_len = (uint32_t)name_len;
+  air_sb_req_t req = *req_in;
+  uint64_t timeout_ms = w->compile_timeout_ms ? w->compile_timeout_ms : KMTL_DEF_COMPILE_MS;
+  req.timeout_ms = (timeout_ms > UINT32_MAX) ? UINT32_MAX : (uint32_t)timeout_ms;
 
-  bool has_deadline = (w->compile_timeout_ms > 0);
-  uint64_t deadline = 0;
-  if (has_deadline) {
-    uint64_t now = monotonic_ns();
-    uint64_t add = (w->compile_timeout_ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (w->compile_timeout_ms * 1000000ULL);
-    deadline = (add > UINT64_MAX - now) ? UINT64_MAX : (now + add);
-  }
-  if (!sb_send_all_deadline(w->air_sb_fd, &req, sizeof(req), has_deadline, deadline) ||
-      !sb_send_all_deadline(w->air_sb_fd, mlib, mlib_len, has_deadline, deadline) ||
-      !sb_send_all_deadline(w->air_sb_fd, fn_name, name_len, has_deadline, deadline)) {
+  uint64_t now = monotonic_ns();
+  uint64_t add = (timeout_ms > UINT64_MAX / 1000000ULL) ? UINT64_MAX : (timeout_ms * 1000000ULL);
+  uint64_t deadline = (add > UINT64_MAX - now) ? UINT64_MAX : (now + add);
+
+  if (!sb_send_all_deadline(w->air_sb_fd, &req, sizeof(req), true, deadline) ||
+      (req.data_len > 0u && !sb_send_all_deadline(w->air_sb_fd, data, req.data_len, true, deadline)) ||
+      (req.name_len > 0u && !sb_send_all_deadline(w->air_sb_fd, fn_name, req.name_len, true, deadline)) ||
+      (req.macros_len > 0u && !sb_send_all_deadline(w->air_sb_fd, macros_blob, req.macros_len, true, deadline))) {
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox timed out or crashed while sending input");
     return false;
@@ -3478,7 +4817,7 @@ static bool compile_metallib_sandboxed(worker_t *w,
 
   air_sb_resp_t resp;
   memset(&resp, 0, sizeof(resp));
-  if (!sb_recv_all_deadline(w->air_sb_fd, &resp, sizeof(resp), has_deadline, deadline)) {
+  if (!sb_recv_all_deadline(w->air_sb_fd, &resp, sizeof(resp), true, deadline)) {
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox crashed, exceeded memory limit, or timed out");
     return false;
@@ -3492,88 +4831,481 @@ static bool compile_metallib_sandboxed(worker_t *w,
       return false;
     }
     char tmp[4097];
-    if (elen > 0 && !sb_recv_all_deadline(w->air_sb_fd, tmp, elen, has_deadline, deadline)) {
+    if (elen > 0u && !sb_recv_all_deadline(w->air_sb_fd, tmp, elen, true, deadline)) {
       air_sandbox_kill(w);
       snprintf(err_buf, err_cap, "AIR compiler sandbox truncated error");
       return false;
     }
     tmp[elen] = '\0';
-    snprintf(err_buf, err_cap, "%s", elen > 0 ? tmp : "AIR compilation failed");
+    snprintf(err_buf, err_cap, "%s", elen > 0u ? tmp : "AIR sandbox operation failed");
     return false;
   }
 
-  if (resp.payload_len < 20u || (resp.payload_len & 3u) != 0 || resp.payload_len > KIDO_AIR2_MAX_SPIRV_BYTES) {
+  if (resp.payload_len > max_resp_bytes) {
+    air_sandbox_kill(w);
+    snprintf(err_buf, err_cap, "AIR compiler sandbox returned oversized payload");
+    return false;
+  }
+  uint8_t *buf = NULL;
+  if (resp.payload_len > 0u) {
+    size_t alloc_sz = resp.payload_len + 1u;
+    buf = (uint8_t *)malloc(alloc_sz);
+    if (!buf) {
+      air_sandbox_kill(w);
+      snprintf(err_buf, err_cap, "host OOM receiving payload from AIR sandbox");
+      return false;
+    }
+    if (!sb_recv_all_deadline(w->air_sb_fd, buf, resp.payload_len, true, deadline)) {
+      free(buf);
+      air_sandbox_kill(w);
+      snprintf(err_buf, err_cap, "AIR compiler sandbox truncated response payload");
+      return false;
+    }
+    buf[resp.payload_len] = '\0';
+  }
+  *out_resp = resp;
+  if (out_payload) {
+    *out_payload = buf;
+  } else {
+    free(buf);
+  }
+  return true;
+}
+
+static bool inspect_metallib_names_sandboxed(worker_t *w,
+                                             const uint8_t *mlib,
+                                             size_t mlib_len,
+                                             bool include_graphics,
+                                             char **out_names,
+                                             size_t *out_names_len,
+                                             size_t max_names_bytes,
+                                             char *err_buf,
+                                             size_t err_cap) {
+  *out_names = NULL;
+  *out_names_len = 0u;
+  if (!mlib || mlib_len == 0u || mlib_len > KIDO_METALLIB_MAX_BYTES) {
+    snprintf(err_buf, err_cap, "metallib payload empty or oversized");
+    return false;
+  }
+  size_t lim = (max_names_bytes > KMTL_MAX_OUT_PAYLOAD) ? KMTL_MAX_OUT_PAYLOAD : max_names_bytes;
+  air_sb_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.op = AIR_SB_OP_INSPECT_METALLIB;
+  req.flags = include_graphics ? AIR_SB_FLAG_GRAPHICS : 0u;
+  req.data_len = (uint32_t)mlib_len;
+  req.max_out_len = (uint32_t)lim;
+  air_sb_resp_t resp;
+  uint8_t *pay = NULL;
+  if (!air_sandbox_rpc(w, &req, mlib, NULL, NULL, lim, &resp, &pay, err_buf, err_cap)) {
+    return false;
+  }
+  *out_names = (char *)pay;
+  *out_names_len = resp.payload_len;
+  return true;
+}
+
+static bool inspect_msl_names_sandboxed(worker_t *w,
+                                        const char *src,
+                                        size_t src_len,
+                                        bool include_graphics,
+                                        char **out_names,
+                                        size_t *out_names_len,
+                                        size_t max_names_bytes,
+                                        char *err_buf,
+                                        size_t err_cap) {
+  *out_names = NULL;
+  *out_names_len = 0u;
+  if (!src || src_len == 0u || src_len > KMTL_MAX_LIB_SOURCE_BYTES) {
+    snprintf(err_buf, err_cap, "invalid MSL inspection request");
+    return false;
+  }
+  size_t lim = (max_names_bytes > KMTL_MAX_OUT_PAYLOAD) ? KMTL_MAX_OUT_PAYLOAD : max_names_bytes;
+  air_sb_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.op = AIR_SB_OP_INSPECT_MSL;
+  req.flags = include_graphics ? AIR_SB_FLAG_GRAPHICS : 0u;
+  req.data_len = (uint32_t)src_len;
+  req.max_out_len = (uint32_t)lim;
+  air_sb_resp_t resp;
+  uint8_t *pay = NULL;
+  if (!air_sandbox_rpc(w, &req, src, NULL, NULL, lim, &resp, &pay, err_buf, err_cap)) {
+    return false;
+  }
+  *out_names = (char *)pay;
+  *out_names_len = resp.payload_len;
+  return true;
+}
+
+static bool find_metallib_fn_type_sandboxed(worker_t *w,
+                                            const uint8_t *mlib,
+                                            size_t mlib_len,
+                                            const char *fn_name,
+                                            uint32_t *out_mtl_fn_type,
+                                            char *err_buf,
+                                            size_t err_cap) {
+  *out_mtl_fn_type = KMTL_FN_TYPE_UNKNOWN;
+  size_t name_len = fn_name ? strlen(fn_name) : 0u;
+  if (!mlib || mlib_len == 0u || mlib_len > KIDO_METALLIB_MAX_BYTES ||
+      name_len == 0u || name_len > KMTL_MAX_FN_NAME_LEN) {
+    snprintf(err_buf, err_cap, "invalid metallib function lookup request");
+    return false;
+  }
+  air_sb_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.op = AIR_SB_OP_FIND_METALLIB_FN;
+  req.data_len = (uint32_t)mlib_len;
+  req.name_len = (uint32_t)name_len;
+  air_sb_resp_t resp;
+  if (!air_sandbox_rpc(w, &req, mlib, fn_name, NULL, 0u, &resp, NULL, err_buf, err_cap)) {
+    return false;
+  }
+  *out_mtl_fn_type = resp.mtl_fn_type;
+  return resp.mtl_fn_type != KMTL_FN_TYPE_UNKNOWN;
+}
+
+static bool compile_msl_glsl_sandboxed(worker_t *w,
+                                       const char *src,
+                                       size_t src_len,
+                                       const air2_msl_macro_t *macros,
+                                       size_t num_macros,
+                                       const char *fn_name,
+                                       bool allow_graphics,
+                                       const air2_target_caps_t *caps,
+                                       kido_air2_glsl_t *out,
+                                       char *err_buf,
+                                       size_t err_cap) {
+  memset(out, 0, sizeof(*out));
+  size_t name_len = fn_name ? strlen(fn_name) : 0u;
+  if (!src || src_len == 0u || src_len > KMTL_MAX_LIB_SOURCE_BYTES ||
+      name_len == 0u || name_len > KMTL_MAX_FN_NAME_LEN || num_macros > 1024u || !caps) {
+    snprintf(err_buf, err_cap, "invalid MSL compile request");
+    return false;
+  }
+  size_t mbytes = 0u;
+  for (size_t i = 0; i < num_macros; i++) {
+    if (!macros || macros[i].key_len == 0u || macros[i].key_len > 128u || macros[i].val_len > 4096u) {
+      snprintf(err_buf, err_cap, "invalid MSL macro descriptor");
+      return false;
+    }
+    size_t ent = 8u + macros[i].key_len + macros[i].val_len;
+    if (ent > AIR_SB_MAX_MACROS_BYTES - mbytes) {
+      snprintf(err_buf, err_cap, "MSL macros exceed sandbox limit");
+      return false;
+    }
+    mbytes += ent;
+  }
+  uint8_t *mblob = NULL;
+  if (mbytes > 0u) {
+    mblob = (uint8_t *)malloc(mbytes);
+    if (!mblob) {
+      snprintf(err_buf, err_cap, "host OOM serializing MSL macros");
+      return false;
+    }
+    size_t off = 0u;
+    for (size_t i = 0; i < num_macros; i++) {
+      uint32_t kl = (uint32_t)macros[i].key_len;
+      uint32_t vl = (uint32_t)macros[i].val_len;
+      memcpy(mblob + off, &kl, 4u);
+      memcpy(mblob + off + 4u, &vl, 4u);
+      off += 8u;
+      memcpy(mblob + off, macros[i].key, kl);
+      off += kl;
+      if (vl > 0u) {
+        memcpy(mblob + off, macros[i].val, vl);
+        off += vl;
+      }
+    }
+  }
+  air_sb_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.op = AIR_SB_OP_COMPILE_MSL_GLSL;
+  req.flags = allow_graphics ? AIR_SB_FLAG_GRAPHICS : 0u;
+  req.data_len = (uint32_t)src_len;
+  req.name_len = (uint32_t)name_len;
+  req.num_macros = (uint32_t)num_macros;
+  req.macros_len = (uint32_t)mbytes;
+  req.caps = *caps;
+
+  air_sb_resp_t resp;
+  uint8_t *pay = NULL;
+  bool ok = air_sandbox_rpc(w, &req, src, fn_name, mblob, KIDO_AIR2_MAX_GLSL_BYTES,
+                            &resp, &pay, err_buf, err_cap);
+  free(mblob);
+  if (!ok) return false;
+  if (!pay || resp.payload_len == 0u) {
+    free(pay);
+    snprintf(err_buf, err_cap, "AIR compiler sandbox returned empty GLSL");
+    return false;
+  }
+  out->glsl = (char *)pay;
+  out->bytes = resp.payload_len;
+  out->binding_mask = resp.binding_mask;
+  out->readonly_mask = resp.readonly_mask;
+  out->mtl_fn_type = resp.mtl_fn_type;
+  return true;
+}
+
+static bool compile_metallib_sandboxed(worker_t *w,
+                                       const uint8_t *mlib,
+                                       size_t mlib_len,
+                                       const char *fn_name,
+                                       const air2_target_caps_t *caps,
+                                       kido_air2_spirv_t *out,
+                                       char *err_buf,
+                                       size_t err_cap) {
+  memset(out, 0, sizeof(*out));
+  size_t name_len = fn_name ? strlen(fn_name) : 0u;
+  if (!mlib || mlib_len == 0u || mlib_len > KIDO_METALLIB_MAX_BYTES ||
+      name_len == 0u || name_len > KMTL_MAX_FN_NAME_LEN || !caps) {
+    snprintf(err_buf, err_cap, "invalid metallib compile request");
+    return false;
+  }
+  air_sb_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.op = AIR_SB_OP_COMPILE_METALLIB;
+  req.flags = w->has_graphics ? AIR_SB_FLAG_GRAPHICS : 0u;
+  req.caps = *caps;
+  req.data_len = (uint32_t)mlib_len;
+  req.name_len = (uint32_t)name_len;
+
+  air_sb_resp_t resp;
+  uint8_t *pay = NULL;
+  if (!air_sandbox_rpc(w, &req, mlib, fn_name, NULL, KIDO_AIR2_MAX_SPIRV_BYTES,
+                       &resp, &pay, err_buf, err_cap)) {
+    return false;
+  }
+  if (!pay || resp.payload_len < 20u || (resp.payload_len & 3u) != 0u) {
+    free(pay);
     air_sandbox_kill(w);
     snprintf(err_buf, err_cap, "AIR compiler sandbox returned invalid SPIR-V size");
     return false;
   }
-  uint32_t *words = malloc(resp.payload_len);
-  if (!words) {
-    air_sandbox_kill(w);
-    snprintf(err_buf, err_cap, "host OOM receiving SPIR-V from AIR sandbox");
-    return false;
-  }
-  if (!sb_recv_all_deadline(w->air_sb_fd, words, resp.payload_len, has_deadline, deadline)) {
-    free(words);
-    air_sandbox_kill(w);
-    snprintf(err_buf, err_cap, "AIR compiler sandbox truncated SPIR-V payload");
-    return false;
-  }
-  out->words = words;
+  out->words = (uint32_t *)pay;
   out->bytes = resp.payload_len;
   out->binding_mask = resp.binding_mask;
   out->readonly_mask = resp.readonly_mask;
+  out->mtl_fn_type = resp.mtl_fn_type;
   return true;
+}
+
+static bool sb_send_err(int fd, const char *err) {
+  const char *msg = (err && err[0] != '\0') ? err : "AIR sandbox error";
+  size_t elen = strlen(msg);
+  if (elen > 4096u) elen = 4096u;
+  air_sb_resp_t resp;
+  memset(&resp, 0, sizeof(resp));
+  resp.ok = 0;
+  resp.payload_len = (uint32_t)elen;
+  return write_full(fd, &resp, sizeof(resp)) && (elen == 0u || write_full(fd, msg, elen));
 }
 
 static int run_air_sandbox(int fd) {
   if (fd < 0) return 2;
+  if (fd != 3) {
+    int moved = move_fd_above(fd, 4);
+    dup2_retry_or_exit(moved, 3);
+    close(moved);
+    fd = 3;
+  }
+  close_fds_from(4);
+  if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+    close(fd);
+    return 126;
+  }
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    close(fd);
+    return 126;
+  }
   kido_air2_session_t sess;
   if (!kido_air2_session_init(&sess)) {
     close(fd);
     return 1;
   }
+  /* Close any stray FDs opened during dlopen and enforce strict rlimits + seccomp. */
+  close_fds_from(4);
+  struct rlimit rl_nofile = {16, 16};
+  struct rlimit rl_core = {0, 0};
+  struct rlimit rl_fsize = {0, 0};
+  if (setrlimit(RLIMIT_CORE, &rl_core) != 0 ||
+      setrlimit(RLIMIT_FSIZE, &rl_fsize) != 0 ||
+      setrlimit(RLIMIT_NOFILE, &rl_nofile) != 0) {
+    kido_air2_session_destroy(&sess);
+    close(fd);
+    return 126;
+  }
+  if (!install_air_sandbox_seccomp()) {
+    kido_air2_session_destroy(&sess);
+    close(fd);
+    return 126;
+  }
+
   for (;;) {
     air_sb_req_t req;
     if (!read_full(fd, &req, sizeof(req))) break;
-    if (req.mlib_len == 0 || req.mlib_len > KIDO_METALLIB_MAX_BYTES || req.name_len == 0 || req.name_len > KMTL_MAX_FN_NAME_LEN) {
+    if (req.data_len == 0u || req.data_len > KIDO_METALLIB_MAX_BYTES ||
+        req.name_len > KMTL_MAX_FN_NAME_LEN || req.num_macros > 1024u ||
+        req.macros_len > AIR_SB_MAX_MACROS_BYTES) {
       break;
     }
-    uint8_t *mlib = malloc(req.mlib_len);
+    if ((req.op == AIR_SB_OP_INSPECT_MSL || req.op == AIR_SB_OP_COMPILE_MSL_GLSL) &&
+        req.data_len > KMTL_MAX_LIB_SOURCE_BYTES) {
+      break;
+    }
+    uint8_t *data = (uint8_t *)malloc((size_t)req.data_len + 1u);
+    if (!data) break;
     char fn_name[KMTL_MAX_FN_NAME_LEN + 1u];
-    if (!mlib) break;
-    if (!read_full(fd, mlib, req.mlib_len) || !read_full(fd, fn_name, req.name_len)) {
-      free(mlib);
+    fn_name[0] = '\0';
+    uint8_t *mblob = NULL;
+    if (req.macros_len > 0u) {
+      mblob = (uint8_t *)malloc(req.macros_len);
+      if (!mblob) {
+        free(data);
+        break;
+      }
+    }
+    if (!read_full(fd, data, req.data_len) ||
+        (req.name_len > 0u && !read_full(fd, fn_name, req.name_len)) ||
+        (req.macros_len > 0u && !read_full(fd, mblob, req.macros_len))) {
+      free(mblob);
+      free(data);
       break;
     }
+    data[req.data_len] = '\0';
     fn_name[req.name_len] = '\0';
 
-    kido_air2_spirv_t ar = {0};
-    char err[1024] = {0};
-    bool ok = kido_air2_compile_metallib(&sess, mlib, req.mlib_len, fn_name, &req.caps, &ar, err, sizeof(err));
-    free(mlib);
-
-    air_sb_resp_t resp;
-    memset(&resp, 0, sizeof(resp));
-    if (ok && ar.bytes <= KIDO_AIR2_MAX_SPIRV_BYTES) {
-      resp.ok = 1;
-      resp.binding_mask = ar.binding_mask;
-      resp.readonly_mask = ar.readonly_mask;
-      resp.payload_len = (uint32_t)ar.bytes;
-      bool wok = write_full(fd, &resp, sizeof(resp)) &&
-                 (ar.bytes == 0 || write_full(fd, ar.words, ar.bytes));
-      kido_air2_spirv_free(&ar);
-      if (!wok) break;
-    } else {
-      if (ok) {
-        kido_air2_spirv_free(&ar);
-        snprintf(err, sizeof(err), "AIR SPIR-V output exceeded 8 MiB limit");
-      }
-      size_t elen = strlen(err);
-      resp.ok = 0;
-      resp.payload_len = (uint32_t)elen;
-      if (!write_full(fd, &resp, sizeof(resp)) || (elen > 0 && !write_full(fd, err, elen))) break;
+    unsigned int alarm_secs = 15u;
+    if (req.timeout_ms > 0u) {
+      uint64_t s = ((uint64_t)req.timeout_ms + 999ULL) / 1000ULL;
+      if (s < 1ULL) s = 1ULL;
+      if (s > 3600ULL) s = 3600ULL;
+      alarm_secs = (unsigned int)s;
     }
+    alarm(alarm_secs);
+
+    char err[1024] = {0};
+    bool allow_gfx = (req.flags & AIR_SB_FLAG_GRAPHICS) != 0u;
+    bool cont = true;
+
+    if (req.op == AIR_SB_OP_COMPILE_METALLIB) {
+      if (req.name_len == 0u) {
+        cont = sb_send_err(fd, "missing function name");
+      } else {
+        kido_air2_spirv_t ar = {0};
+        bool ok = kido_air2_compile_metallib(&sess, data, req.data_len, fn_name,
+                                               &req.caps, &ar, err, sizeof(err));
+        if (ok && ar.bytes >= 20u && (ar.bytes & 3u) == 0u && ar.bytes <= KIDO_AIR2_MAX_SPIRV_BYTES) {
+          air_sb_resp_t resp;
+          memset(&resp, 0, sizeof(resp));
+          resp.ok = 1;
+          resp.binding_mask = ar.binding_mask;
+          resp.readonly_mask = ar.readonly_mask;
+          resp.mtl_fn_type = ar.mtl_fn_type;
+          resp.payload_len = (uint32_t)ar.bytes;
+          cont = write_full(fd, &resp, sizeof(resp)) && write_full(fd, ar.words, ar.bytes);
+          kido_air2_spirv_free(&ar);
+        } else {
+          if (ok) {
+            kido_air2_spirv_free(&ar);
+            snprintf(err, sizeof(err), "AIR SPIR-V output exceeded size limit");
+          }
+          cont = sb_send_err(fd, err);
+        }
+      }
+    } else if (req.op == AIR_SB_OP_INSPECT_METALLIB || req.op == AIR_SB_OP_INSPECT_MSL) {
+      size_t max_names = (req.max_out_len > KMTL_MAX_OUT_PAYLOAD) ? KMTL_MAX_OUT_PAYLOAD : req.max_out_len;
+      char *names_buf = NULL;
+      size_t names_len = 0u;
+      bool ok = (req.op == AIR_SB_OP_INSPECT_METALLIB)
+                    ? kido_air2_inspect_metallib_names_ex(data, req.data_len, allow_gfx,
+                                                            &names_buf, &names_len, max_names, err, sizeof(err))
+                    : kido_air2_inspect_msl_names((const char *)data, req.data_len, allow_gfx,
+                                                    &names_buf, &names_len, max_names, err, sizeof(err));
+      if (ok && names_len <= max_names) {
+        air_sb_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.ok = 1;
+        resp.payload_len = (uint32_t)names_len;
+        cont = write_full(fd, &resp, sizeof(resp)) &&
+               (names_len == 0u || write_full(fd, names_buf, names_len));
+      } else {
+        cont = sb_send_err(fd, ok ? "function name list exceeded limit" : err);
+      }
+      free(names_buf);
+    } else if (req.op == AIR_SB_OP_FIND_METALLIB_FN) {
+      uint32_t ft = KMTL_FN_TYPE_UNKNOWN;
+      if (req.name_len > 0u &&
+          kido_air2_find_metallib_fn_type(data, req.data_len, fn_name, &ft, err, sizeof(err))) {
+        air_sb_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.ok = 1;
+        resp.mtl_fn_type = ft;
+        cont = write_full(fd, &resp, sizeof(resp));
+      } else {
+        cont = sb_send_err(fd, err);
+      }
+    } else if (req.op == AIR_SB_OP_COMPILE_MSL_GLSL) {
+      air2_msl_macro_t *macros = NULL;
+      bool mok = true;
+      if (req.num_macros > 0u) {
+        macros = (air2_msl_macro_t *)calloc(req.num_macros, sizeof(*macros));
+        if (!macros) mok = false;
+        size_t off = 0u;
+        for (uint32_t i = 0; i < req.num_macros && mok; i++) {
+          if (off + 8u > req.macros_len) { mok = false; break; }
+          uint32_t kl = 0u, vl = 0u;
+          memcpy(&kl, mblob + off, 4u);
+          memcpy(&vl, mblob + off + 4u, 4u);
+          off += 8u;
+          if (kl == 0u || kl > 128u || vl > 4096u ||
+              kl > req.macros_len - off || vl > req.macros_len - off - kl) {
+            mok = false;
+            break;
+          }
+          macros[i].key = (const char *)(mblob + off);
+          macros[i].key_len = kl;
+          off += kl;
+          macros[i].val = (const char *)(mblob + off);
+          macros[i].val_len = vl;
+          off += vl;
+        }
+        if (off != req.macros_len) mok = false;
+      } else if (req.macros_len != 0u) {
+        mok = false;
+      }
+      if (!mok || req.name_len == 0u) {
+        cont = sb_send_err(fd, "malformed MSL macro request");
+      } else {
+        kido_air2_glsl_t glsl = {0};
+        bool ok = kido_air2_compile_msl_glsl(&sess, (const char *)data, req.data_len,
+                                               macros, req.num_macros, fn_name, allow_gfx,
+                                               &req.caps, &glsl, err, sizeof(err));
+        if (ok && glsl.bytes > 0u && glsl.bytes <= KIDO_AIR2_MAX_GLSL_BYTES) {
+          air_sb_resp_t resp;
+          memset(&resp, 0, sizeof(resp));
+          resp.ok = 1;
+          resp.binding_mask = glsl.binding_mask;
+          resp.readonly_mask = glsl.readonly_mask;
+          resp.mtl_fn_type = glsl.mtl_fn_type;
+          resp.payload_len = (uint32_t)glsl.bytes;
+          cont = write_full(fd, &resp, sizeof(resp)) && write_full(fd, glsl.glsl, glsl.bytes);
+          kido_air2_glsl_free(&glsl);
+        } else {
+          if (ok) {
+            kido_air2_glsl_free(&glsl);
+            snprintf(err, sizeof(err), "AIR GLSL output exceeded size limit");
+          }
+          cont = sb_send_err(fd, err);
+        }
+      }
+      free(macros);
+    } else {
+      cont = false;
+    }
+
+    alarm(0u);
+    free(mblob);
+    free(data);
+    if (!cont) break;
   }
   kido_air2_session_destroy(&sess);
   close(fd);
@@ -3627,6 +5359,10 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     snprintf(err_buf, err_cap, "glslangValidator not found in PATH");
     return false;
   }
+  if (!validate_glsl_no_includes(glsl, glsl_len)) {
+    snprintf(err_buf, err_cap, "GLSL contains forbidden preprocessor directive");
+    return false;
+  }
   const char *stage_flag = "comp";
   const char *ext = "comp";
   if (fn_type == KMTL_FN_TYPE_VERTEX) {
@@ -3675,6 +5411,15 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     return false;
   }
 
+  static const char *const k_glsl_env_allowlist[] = {
+      "PATH",
+      "TMPDIR",
+  };
+  char *glsl_envp[(sizeof(k_glsl_env_allowlist) / sizeof(k_glsl_env_allowlist[0])) + 1];
+  build_allowlisted_envp(k_glsl_env_allowlist,
+                         sizeof(k_glsl_env_allowlist) / sizeof(k_glsl_env_allowlist[0]),
+                         glsl_envp,
+                         sizeof(glsl_envp) / sizeof(glsl_envp[0]));
   pid_t parent_pid = getpid();
   pid_t pid = fork();
   if (pid < 0) {
@@ -3687,38 +5432,43 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
   }
   if (pid == 0) {
     close(pfd[0]);
-    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) _exit(126);
     if (getppid() != parent_pid) _exit(1);
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    int devnull = open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-      dup2(devnull, STDIN_FILENO);
-      if (devnull > 2 && devnull != pfd[1]) close(devnull);
-    }
-    dup2(pfd[1], STDOUT_FILENO);
-    dup2(pfd[1], STDERR_FILENO);
-    if (pfd[1] > 2) close(pfd[1]);
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) _exit(126);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(126);
+    int out_src = move_fd_above(pfd[1], 3);
+    int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (devnull < 0) _exit(126);
+    int dn_src = move_fd_above(devnull, 3);
+    dup2_retry_or_exit(dn_src, STDIN_FILENO);
+    dup2_retry_or_exit(out_src, STDOUT_FILENO);
+    dup2_retry_or_exit(out_src, STDERR_FILENO);
     close_fds_from(3);
-    if (compile_timeout_ms > 0) {
-      uint64_t secs = (compile_timeout_ms / 1000ULL) + ((compile_timeout_ms % 1000ULL) ? 1ULL : 0ULL);
-      if (secs < (uint64_t)RLIM_INFINITY) {
-        struct rlimit rl_cpu = {(rlim_t)secs, (rlim_t)secs};
-        setrlimit(RLIMIT_CPU, &rl_cpu);
-      }
+    uint64_t eff_ms = compile_timeout_ms ? compile_timeout_ms : KMTL_DEF_COMPILE_MS;
+    uint64_t secs = (eff_ms / 1000ULL) + ((eff_ms % 1000ULL) ? 1ULL : 0ULL);
+    if (secs < (uint64_t)RLIM_INFINITY) {
+      struct rlimit rl_cpu = {(rlim_t)secs, (rlim_t)secs};
+      if (setrlimit(RLIMIT_CPU, &rl_cpu) != 0) _exit(126);
     }
     struct rlimit rl_as = {512ULL << 20, 512ULL << 20};
     struct rlimit rl_fsize = {32ULL << 20, 32ULL << 20};
-    setrlimit(RLIMIT_AS, &rl_as);
-    setrlimit(RLIMIT_FSIZE, &rl_fsize);
+    struct rlimit rl_core = {0, 0};
+    struct rlimit rl_nofile = {64, 64};
+    if (setrlimit(RLIMIT_AS, &rl_as) != 0) _exit(126);
+    if (setrlimit(RLIMIT_FSIZE, &rl_fsize) != 0) _exit(126);
+    if (setrlimit(RLIMIT_CORE, &rl_core) != 0) _exit(126);
+    if (setrlimit(RLIMIT_NOFILE, &rl_nofile) != 0) _exit(126);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (!install_glslang_landlock(glslang_path, tmp_dir)) _exit(126);
+#endif
+    if (!install_glslang_seccomp()) _exit(126);
     char *argv[] = {(char *)glslang_path, "-V", "--target-env", "vulkan1.3", "-S", (char *)stage_flag, "-o", spv_path,
                     comp_path, NULL};
-    execve(glslang_path, argv, environ);
+    execve(glslang_path, argv, glsl_envp);
     _exit(127);
   }
 
   close(pfd[1]);
-  char log_buf[2048];
-  size_t log_len = 0;
   bool has_deadline = (compile_timeout_ms > 0);
   uint64_t deadline = 0;
   if (has_deadline) {
@@ -3756,21 +5506,34 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     ssize_t r = read(pfd[0], chunk, sizeof(chunk));
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
-    size_t avail = sizeof(log_buf) - 1 - log_len;
-    size_t copy = (size_t)r < avail ? (size_t)r : avail;
-    if (copy > 0) {
-      memcpy(log_buf + log_len, chunk, copy);
-      log_len += copy;
-    }
   }
-  log_buf[log_len] = '\0';
   close(pfd[0]);
 
+  int status = 0;
   if (timed_out) {
     kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  } else if (has_deadline) {
+    for (;;) {
+      pid_t wr = waitpid(pid, &status, WNOHANG);
+      if (wr == pid) break;
+      if (wr < 0) {
+        if (errno == EINTR) continue;
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        break;
+      }
+      if (monotonic_ns() >= deadline) {
+        timed_out = true;
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        break;
+      }
+      (void)poll(NULL, 0, 1);
+    }
+  } else {
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   }
-  int status = 0;
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   unlink(comp_path);
 
   if (timed_out) {
@@ -3782,7 +5545,14 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     unlink(spv_path);
     rmdir(tmp_dir);
-    snprintf(err_buf, err_cap, "glslangValidator failed: %.512s", log_len ? log_buf : "unknown error");
+    /* Omit raw compiler stdout/stderr so host paths and source echoes are never reflected. */
+    if (WIFSIGNALED(status)) {
+      snprintf(err_buf, err_cap, "glslangValidator terminated by signal %d", WTERMSIG(status));
+    } else if (WIFEXITED(status)) {
+      snprintf(err_buf, err_cap, "glslangValidator failed (exit %d)", WEXITSTATUS(status));
+    } else {
+      snprintf(err_buf, err_cap, "glslangValidator failed");
+    }
     return false;
   }
 
@@ -3794,8 +5564,8 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
     return false;
   }
   struct stat st;
-  if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-      (st.st_size & 3) != 0 || st.st_size > (16 << 20)) {
+  if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 20 ||
+      (st.st_size & 3) != 0 || (size_t)st.st_size > KIDO_AIR2_MAX_SPIRV_BYTES) {
     close(sfd);
     snprintf(err_buf, err_cap, "invalid SPIR-V output size");
     return false;
@@ -3814,12 +5584,14 @@ static bool compile_glsl_to_spirv(const char *glslang_path,
 }
 
 static VkPipeline get_or_create_vk_pipeline(worker_t *w,
+                                            vk_cmd_slot_t *slot,
                                             vk_pipeline_t *p,
                                             uint32_t tx,
                                             uint32_t ty,
                                             uint32_t tz) {
   for (size_t i = 0; i < p->num_specs; i++) {
     if (p->specs[i].tx == tx && p->specs[i].ty == ty && p->specs[i].tz == tz) {
+      p->specs[i].last_used = ++p->spec_use_clock;
       return p->specs[i].pipeline;
     }
   }
@@ -3881,7 +5653,7 @@ static VkPipeline get_or_create_vk_pipeline(worker_t *w,
   free(sdata);
   if (vr != VK_SUCCESS) return VK_NULL_HANDLE;
 
-  if (!pso_push_spec(p, tx, ty, tz, pipe)) {
+  if (!pso_push_spec_lru(p, tx, ty, tz, pipe, w->max_pso_specs, slot)) {
     vkDestroyPipeline(w->device, pipe, NULL);
     return VK_NULL_HANDLE;
   }
@@ -4303,14 +6075,14 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
                                                  VkImageAspectFlags aspect,
                                                  vk_cmd_slot_t *slot) {
   if (!tex || !tex->backing) return VK_NULL_HANDLE;
-  uint32_t abs_mip = tex->base_level + level;
-  uint32_t abs_layer = tex->base_slice + slice + depth_plane;
-  if (abs_mip >= tex->backing->mip_levels) return VK_NULL_HANDLE;
-  if (tex->mtl_texture_type != 7u && abs_layer >= tex->backing->array_layers) return VK_NULL_HANDLE;
-  if (tex->mtl_texture_type == 7u) {
-    uint32_t mip_d = tex->backing->depth >> abs_mip;
-    if (mip_d == 0) mip_d = 1;
-    if (abs_layer >= mip_d) return VK_NULL_HANDLE;
+  uint32_t abs_mip = 0u;
+  uint32_t abs_layer = 0u;
+  if (!kido_vk_validate_attachment_coords(tex->mtl_texture_type, tex->mip_levels, tex->total_slices,
+                                            tex->depth, tex->base_level, tex->base_slice,
+                                            tex->backing->mip_levels, tex->backing->array_layers,
+                                            tex->backing->depth, level, slice, depth_plane,
+                                            &abs_mip, &abs_layer)) {
+    return VK_NULL_HANDLE;
   }
 
   if (abs_mip == 0 && abs_layer == 0 && tex->backing->mip_levels == 1 &&
@@ -4320,10 +6092,14 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
     return tex->attach_view;
   }
 
+  VkImageViewType att_vtype =
+      (tex->mtl_texture_type == 0u || tex->mtl_texture_type == 1u)
+          ? VK_IMAGE_VIEW_TYPE_1D
+          : VK_IMAGE_VIEW_TYPE_2D;
   VkImageViewCreateInfo ivci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = tex->backing->image,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .viewType = att_vtype,
       .format = tex->pixfmt.vk_format,
       .components = tex->swizzle,
       .subresourceRange = {
@@ -4417,9 +6193,20 @@ static VkPipeline create_vk_render_pipeline_variant(worker_t *w,
     };
   }
 
+  if (!kido_vk_validate_vertex_desc_limits(rp->vtx_attrs, rp->num_vtx_attrs,
+                                             rp->vtx_layouts, rp->num_vtx_layouts,
+                                             &w->props.limits, NULL)) {
+    free(v_entries); free(v_data); free(f_entries); free(f_data);
+    return VK_NULL_HANDLE;
+  }
   VkVertexInputBindingDescription vbindings[KMTL_MAX_VERTEX_LAYOUTS];
   for (uint32_t i = 0; i < rp->num_vtx_layouts; i++) {
     const struct kmtl_vertex_layout_desc *vl = &rp->vtx_layouts[i];
+    if (vl->layout_index >= KMTL_MAX_VERTEX_LAYOUTS || vl->layout_index >= KMTL_MAX_BUFFER_SLOTS ||
+        vl->step_function > 2u) {
+      free(v_entries); free(v_data); free(f_entries); free(f_data);
+      return VK_NULL_HANDLE;
+    }
     bool is_const = (vl->step_function == 0u);
     bool is_inst = (vl->step_function == 2u || is_const);
     uint32_t stride = (vl->stride == KMTL_VERTEX_STRIDE_DYNAMIC || is_const) ? 0u : vl->stride;
@@ -4433,7 +6220,9 @@ static VkPipeline create_vk_render_pipeline_variant(worker_t *w,
   VkVertexInputAttributeDescription vattrs[KMTL_MAX_VERTEX_ATTRS];
   for (uint32_t i = 0; i < rp->num_vtx_attrs; i++) {
     VkFormat vf = VK_FORMAT_UNDEFINED;
-    if (!kido_vk_map_vertex_format(rp->vtx_attrs[i].format, &vf)) {
+    if (rp->vtx_attrs[i].attr_index >= KMTL_MAX_VERTEX_ATTRS ||
+        rp->vtx_attrs[i].buffer_index >= KMTL_MAX_BUFFER_SLOTS ||
+        !kido_vk_map_vertex_format(rp->vtx_attrs[i].format, &vf)) {
       free(v_entries); free(v_data); free(f_entries); free(f_data);
       return VK_NULL_HANDLE;
     }
@@ -4630,7 +6419,8 @@ static bool retire_oldest_slot_deadline(worker_t *w,
         }
         wait_ns = 0;
       } else {
-        wait_ns = deadline_ns - now;
+        uint64_t rem = deadline_ns - now;
+        if (rem < wait_ns) wait_ns = rem;
       }
     }
     if (wait_ns > 0 || !has_deadline) {
@@ -4917,6 +6707,7 @@ static bool repack_active_set_bytes(worker_t *w,
     uint64_t end = off + bound_bytes_len[s];
     if (end > w->slot_staging_bytes) return false;
     memcpy(slot->staging_ptr + off, bound_bytes_src[s], bound_bytes_len[s]);
+    slot_note_staging_write(slot, end);
     *staging_cursor = end;
     bound_bytes_off[s] = off;
   }
@@ -4958,14 +6749,25 @@ static bool validate_blit_buf_tex_cmd(const vk_buffer_t *buf,
     return false;
   }
   const kido_vk_pixfmt_t *pf = &tex->pixfmt;
-  if (pf->block_w == 0 || pf->block_h == 0 || pf->block_bytes == 0) return false;
+  VkImageAspectFlags aspect = pf->aspect_mask;
+  if (pf->is_depth && pf->is_stencil) {
+    aspect = (c->options & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+  }
+  uint32_t eff_bpb = kido_vk_aspect_block_bytes(pf, aspect);
+  if (pf->block_w == 0 || pf->block_h == 0 || eff_bpb == 0) return false;
   if ((c->ox % pf->block_w) != 0 || (c->oy % pf->block_h) != 0) return false;
+  if (pf->block_w > 1u || pf->block_h > 1u) {
+    if ((uint64_t)c->ox + (uint64_t)c->w < (uint64_t)mw && (c->w % pf->block_w) != 0u) return false;
+    if ((uint64_t)c->oy + (uint64_t)c->h < (uint64_t)mh && (c->h % pf->block_h) != 0u) return false;
+  }
+  uint64_t off_align = (pf->is_depth || pf->is_stencil) ? 4ULL : (uint64_t)eff_bpb;
+  if (off_align > 1ULL && (c->buf_offset % off_align) != 0ULL) return false;
   uint64_t bw = ((uint64_t)c->w + pf->block_w - 1ULL) / pf->block_w;
   uint64_t bh = ((uint64_t)c->h + pf->block_h - 1ULL) / pf->block_h;
-  if (bw > UINT64_MAX / pf->block_bytes) return false;
-  uint64_t min_row = bw * pf->block_bytes;
+  if (bw > UINT64_MAX / eff_bpb) return false;
+  uint64_t min_row = bw * eff_bpb;
   uint64_t bpr = c->bytes_per_row ? c->bytes_per_row : min_row;
-  if (bpr < min_row || (bpr % pf->block_bytes) != 0) return false;
+  if (bpr < min_row || (bpr % eff_bpb) != 0) return false;
   if (bh > UINT64_MAX / bpr) return false;
   uint64_t min_img = bpr * bh;
   uint64_t bpi = c->bytes_per_image ? c->bytes_per_image : min_img;
@@ -4989,7 +6791,7 @@ static bool validate_blit_buf_tex_cmd(const vk_buffer_t *buf,
     if (bpr == min_row) {
       *out_row_len = 0u;
     } else {
-      uint64_t rl = (bpr / pf->block_bytes) * pf->block_w;
+      uint64_t rl = (bpr / eff_bpb) * pf->block_w;
       if (rl > UINT32_MAX) return false;
       *out_row_len = (uint32_t)rl;
     }
@@ -5131,12 +6933,16 @@ static bool bind_stage_descriptor_set(worker_t *w,
       if (!slot->staging_buf) return false;
       dbis[nbi] = (VkDescriptorBufferInfo){slot->staging_buf, bytes_off[s], bytes_len[s]};
     } else {
-      if (buf_idx[s] < 0) return false;
+      if (buf_idx[s] < 0 || (size_t)buf_idx[s] >= w->buffers_cap) return false;
+      const vk_buffer_t *vb = &w->buffers[buf_idx[s]];
+      if (!vb->active) return false;
       uint64_t desc_off = buf_off[s];
       if (is_binary && s < 16u && w->staging_align > 1u) {
         desc_off = buf_off[s] - (buf_off[s] % w->staging_align);
       }
-      dbis[nbi] = (VkDescriptorBufferInfo){w->buffers[buf_idx[s]].buffer, desc_off, VK_WHOLE_SIZE};
+      if (desc_off >= vb->aligned_len) return false;
+      uint64_t desc_range = vb->aligned_len - desc_off;
+      dbis[nbi] = (VkDescriptorBufferInfo){vb->buffer, desc_off, desc_range};
     }
     writes[nw] = (VkWriteDescriptorSet){
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -5166,13 +6972,22 @@ static bool bind_stage_descriptor_set(worker_t *w,
           if (!slot->staging_buf) return false;
           dbis[nbi] = (VkDescriptorBufferInfo){slot->staging_buf, bytes_off[s], bytes_len[s]};
         } else {
-          if (buf_idx[s] < 0) return false;
+          if (buf_idx[s] < 0 || (size_t)buf_idx[s] >= w->buffers_cap) return false;
+          const vk_buffer_t *vb = &w->buffers[buf_idx[s]];
+          if (!vb->active) return false;
           uint64_t desc_off = buf_off[s];
           if (is_binary && bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && s < 16u &&
               w->staging_align > 1u) {
             desc_off = buf_off[s] - (buf_off[s] % w->staging_align);
           }
-          dbis[nbi] = (VkDescriptorBufferInfo){w->buffers[buf_idx[s]].buffer, desc_off, VK_WHOLE_SIZE};
+          if (desc_off >= vb->aligned_len) return false;
+          uint64_t desc_range = vb->aligned_len - desc_off;
+          if (bd->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+              w->props.limits.maxUniformBufferRange > 0u &&
+              desc_range > w->props.limits.maxUniformBufferRange) {
+            desc_range = w->props.limits.maxUniformBufferRange;
+          }
+          dbis[nbi] = (VkDescriptorBufferInfo){vb->buffer, desc_off, desc_range};
         }
         writes[nw] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -5191,8 +7006,9 @@ static bool bind_stage_descriptor_set(worker_t *w,
           return false;
         }
         uint32_t tslot = bd->binding - KMTL_VK_TEX_BINDING_BASE;
-        if (!tex_idx || tex_idx[tslot] < 0) return false;
+        if (!tex_idx || tex_idx[tslot] < 0 || (size_t)tex_idx[tslot] >= w->textures_cap) return false;
         vk_texture_t *t = &w->textures[tex_idx[tslot]];
+        if (!t->active || t->sample_view == VK_NULL_HANDLE) return false;
         diis[nii] = (VkDescriptorImageInfo){
             .sampler = VK_NULL_HANDLE,
             .imageView = t->sample_view,
@@ -5216,7 +7032,10 @@ static bool bind_stage_descriptor_set(worker_t *w,
           return false;
         }
         uint32_t sslot = bd->binding - KMTL_VK_SAMP_BINDING_BASE;
-        if (!samp_idx || samp_idx[sslot] < 0) return false;
+        if (!samp_idx || samp_idx[sslot] < 0 || (size_t)samp_idx[sslot] >= w->samplers_cap ||
+            !w->samplers[samp_idx[sslot]].active) {
+          return false;
+        }
         diis[nii] = (VkDescriptorImageInfo){
             .sampler = w->samplers[samp_idx[sslot]].sampler,
             .imageView = VK_NULL_HANDLE,
@@ -5238,7 +7057,13 @@ static bool bind_stage_descriptor_set(worker_t *w,
           return false;
         }
         uint32_t tslot = bd->binding - KMTL_VK_TEX_BINDING_BASE;
-        if (!tex_idx || tex_idx[tslot] < 0 || !samp_idx || samp_idx[tslot] < 0) return false;
+        if (tslot >= KMTL_VK_MAX_GFX_SAMPLERS ||
+            !tex_idx || tex_idx[tslot] < 0 || (size_t)tex_idx[tslot] >= w->textures_cap ||
+            !samp_idx || samp_idx[tslot] < 0 || (size_t)samp_idx[tslot] >= w->samplers_cap ||
+            !w->textures[tex_idx[tslot]].active || !w->samplers[samp_idx[tslot]].active ||
+            w->textures[tex_idx[tslot]].sample_view == VK_NULL_HANDLE) {
+          return false;
+        }
         diis[nii] = (VkDescriptorImageInfo){
             .sampler = w->samplers[samp_idx[tslot]].sampler,
             .imageView = w->textures[tex_idx[tslot]].sample_view,
@@ -5295,22 +7120,61 @@ static bool prepare_draw_call(worker_t *w,
 
   VkViewport vk_vps[KMTL_MAX_VIEWPORTS];
   VkRect2D vk_scs[KMTL_MAX_SCISSORS];
+  float max_vp_w = (w->props.limits.maxViewportDimensions[0] > 0u)
+                       ? (float)w->props.limits.maxViewportDimensions[0]
+                       : 16384.0f;
+  float max_vp_h = (w->props.limits.maxViewportDimensions[1] > 0u)
+                       ? (float)w->props.limits.maxViewportDimensions[1]
+                       : 16384.0f;
+  double vp_min = (double)w->props.limits.viewportBoundsRange[0];
+  double vp_max = (double)w->props.limits.viewportBoundsRange[1];
+  if (!isfinite(vp_min) || !isfinite(vp_max) || !(vp_min < vp_max)) {
+    vp_min = -32768.0;
+    vp_max = 32767.0;
+  }
+  if (vp_min < -(double)FLT_MAX) vp_min = -(double)FLT_MAX;
+  if (vp_max > (double)FLT_MAX) vp_max = (double)FLT_MAX;
   for (uint32_t i = 0; i < cnt; i++) {
     const struct kmtl_viewport_data *v = &rs->viewports[(i < n_vp) ? i : (n_vp - 1u)];
+    double ox = isfinite(v->origin_x) ? v->origin_x : 0.0;
+    double oy = isfinite(v->origin_y) ? v->origin_y : 0.0;
+    double vw = (isfinite(v->width) && v->width >= 0.0) ? v->width : 0.0;
+    double vh = (isfinite(v->height) && v->height >= 0.0) ? v->height : 0.0;
+    if (ox < vp_min) ox = vp_min;
+    if (ox > vp_max) ox = vp_max;
+    if (oy < vp_min) oy = vp_min;
+    if (oy > vp_max) oy = vp_max;
+    if (vw > (double)max_vp_w) vw = (double)max_vp_w;
+    if (vh > (double)max_vp_h) vh = (double)max_vp_h;
+    if (vw > vp_max - ox) vw = vp_max - ox;
+    if (vw < 0.0) vw = 0.0;
+    double vy_d = oy + vh;
+    if (!isfinite(vy_d) || vy_d > vp_max) vy_d = vp_max;
+    if (vy_d < vp_min) vy_d = vp_min;
+    if (vh > vy_d - vp_min) vh = vy_d - vp_min;
+    if (vh < 0.0) vh = 0.0;
+    double zn_d = isfinite(v->znear) ? v->znear : 0.0;
+    double zf_d = isfinite(v->zfar) ? v->zfar : 1.0;
+    if (zn_d < 0.0) zn_d = 0.0;
+    if (zn_d > 1.0) zn_d = 1.0;
+    if (zf_d < 0.0) zf_d = 0.0;
+    if (zf_d > 1.0) zf_d = 1.0;
     /* Negative viewport height (Vulkan 1.1+ maintenance1) preserves Metal Y-up NDC natively. */
     vk_vps[i] = (VkViewport){
-        .x = (float)v->origin_x,
-        .y = (float)(v->origin_y + v->height),
-        .width = (float)v->width,
-        .height = (float)(-v->height),
-        .minDepth = (float)v->znear,
-        .maxDepth = (float)v->zfar,
+        .x = (float)ox,
+        .y = (float)vy_d,
+        .width = (float)vw,
+        .height = (float)(-vh),
+        .minDepth = (float)zn_d,
+        .maxDepth = (float)zf_d,
     };
     const struct kmtl_scissor_data *s = &rs->scissors[(i < n_sc) ? i : (n_sc - 1u)];
     uint64_t sx = s->x > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->x;
     uint64_t sy = s->y > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->y;
-    uint64_t sw = s->width > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->width;
-    uint64_t sh = s->height > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->height;
+    uint64_t max_sw = (uint64_t)INT32_MAX - sx;
+    uint64_t max_sh = (uint64_t)INT32_MAX - sy;
+    uint64_t sw = s->width > max_sw ? max_sw : s->width;
+    uint64_t sh = s->height > max_sh ? max_sh : s->height;
     vk_scs[i] = (VkRect2D){
         .offset = {(int32_t)sx, (int32_t)sy},
         .extent = {(uint32_t)sw, (uint32_t)sh},
@@ -5348,32 +7212,53 @@ static bool prepare_draw_call(worker_t *w,
   vkCmdSetStencilReference(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->stencil_ref_front);
   vkCmdSetStencilReference(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->stencil_ref_back);
 
-  bool bias_en = (rs->depth_bias != 0.0f || rs->depth_bias_slope != 0.0f);
+  float db_const = isfinite(rs->depth_bias) ? rs->depth_bias : 0.0f;
+  float db_slope = isfinite(rs->depth_bias_slope) ? rs->depth_bias_slope : 0.0f;
+  float db_clamp = (w->has_depth_bias_clamp && isfinite(rs->depth_bias_clamp)) ? rs->depth_bias_clamp : 0.0f;
+  bool bias_en = (db_const != 0.0f || db_slope != 0.0f);
   w->pfn_cmd_set_depth_bias_enable(cmd_buf, bias_en ? VK_TRUE : VK_FALSE);
-  vkCmdSetDepthBias(cmd_buf, rs->depth_bias, w->has_depth_bias_clamp ? rs->depth_bias_clamp : 0.0f,
-                    rs->depth_bias_slope);
+  vkCmdSetDepthBias(cmd_buf, db_const, db_clamp, db_slope);
   vkCmdSetBlendConstants(cmd_buf, rs->blend_color);
 
   /* Bind vertex input buffers declared in MTLVertexDescriptor layouts. */
+  if (rpso->num_vtx_layouts > KMTL_MAX_VERTEX_LAYOUTS) {
+    *out_err = "vertex layout count exceeds limit";
+    return false;
+  }
   for (uint32_t i = 0; i < rpso->num_vtx_layouts; i++) {
     uint32_t bslot = rpso->vtx_layouts[i].layout_index;
+    if (bslot >= KMTL_MAX_BUFFER_SLOTS) {
+      *out_err = "vertex layout index out of range";
+      return false;
+    }
     VkBuffer vb = VK_NULL_HANDLE;
     VkDeviceSize voff = 0;
+    VkDeviceSize vsize = 0;
     if (rs->is_bytes[0][bslot]) {
-      if (!slot->staging_buf) {
-        *out_err = "missing staging buffer for vertex bytes";
+      if (!slot->staging_buf || rs->bytes_off[0][bslot] >= w->slot_staging_bytes ||
+          rs->bytes_len[0][bslot] > w->slot_staging_bytes - rs->bytes_off[0][bslot]) {
+        *out_err = "invalid staging buffer range for vertex bytes";
         return false;
       }
       vb = slot->staging_buf;
       voff = rs->bytes_off[0][bslot];
-    } else if (rs->buf_idx[0][bslot] >= 0) {
-      vb = w->buffers[rs->buf_idx[0][bslot]].buffer;
+      vsize = rs->bytes_len[0][bslot];
+    } else if (rs->buf_idx[0][bslot] >= 0 && (size_t)rs->buf_idx[0][bslot] < w->buffers_cap &&
+               w->buffers[rs->buf_idx[0][bslot]].active) {
+      const vk_buffer_t *b = &w->buffers[rs->buf_idx[0][bslot]];
+      if (rs->buf_off[0][bslot] >= b->aligned_len) {
+        *out_err = "vertex buffer offset out of range";
+        return false;
+      }
+      vb = b->buffer;
       voff = rs->buf_off[0][bslot];
+      vsize = b->aligned_len - voff;
     } else {
       *out_err = "missing vertex input buffer binding";
       return false;
     }
-    vkCmdBindVertexBuffers(cmd_buf, bslot, 1, &vb, &voff);
+    /* Pass explicit byte bounds so indexed/indirect draws cannot read past a setBytes slice. */
+    w->pfn_cmd_bind_vertex_buffers2(cmd_buf, bslot, 1, &vb, &voff, &vsize, NULL);
   }
 
   /* Bind descriptor set 0 (vertex) and set 1 (fragment). */
@@ -5460,9 +7345,62 @@ static bool flush_commit_chunk(worker_t *w,
   *any_gpu_cmd = false;
   *did_intermediate_flush = true;
   *use_ts = false;
+  (void)slot_snapshot_tex_layouts(w, slot);
+  slot_scrub_staging(w, slot);
 
   return repack_active_set_bytes(w, slot, bound_is_bytes, bound_bytes_src, bound_bytes_off,
                                  bound_bytes_len, staging_cursor);
+}
+
+static uint32_t clamp_clear_u32(double v) {
+  if (!isfinite(v) || v <= 0.0) return 0u;
+  if (v >= (double)UINT32_MAX) return UINT32_MAX;
+  return (uint32_t)v;
+}
+
+static int32_t clamp_clear_i32(double v) {
+  if (!isfinite(v)) return 0;
+  if (v <= (double)INT32_MIN) return INT32_MIN;
+  if (v >= (double)INT32_MAX) return INT32_MAX;
+  return (int32_t)v;
+}
+
+static float clamp_clear_f32(double v) {
+  if (!isfinite(v)) return 0.0f;
+  if (v < -(double)FLT_MAX) return -FLT_MAX;
+  if (v > (double)FLT_MAX) return FLT_MAX;
+  return (float)v;
+}
+
+static void fail_early_replied_queue(worker_t *w, vk_queue_t *q, uint64_t seq,
+                                     int32_t err_code, bool can_drain) {
+  bool prior_done = (w->slots_in_flight == 0u);
+  if (can_drain && !prior_done) {
+    prior_done = drain_all_inflight(w);
+  }
+  q->last_error = prior_done ? err_code : KMTL_ERR_GPU;
+  uint64_t err_seq = seq;
+  if (!prior_done && q->completed_seq + 1ULL < err_seq) {
+    /* Earlier submissions did not retire cleanly; mark the uncompleted range failed. */
+    err_seq = q->completed_seq + 1ULL;
+  }
+  if (prior_done && seq > q->completed_seq) {
+    q->completed_seq = seq;
+  }
+  struct kmtl_queue_completion *cslot = queue_comp_slot(w, q);
+  if (cslot) {
+    __atomic_store_n(&cslot->last_error, q->last_error, __ATOMIC_RELAXED);
+    uint64_t prev_err_seq = __atomic_load_n(&cslot->error_seq, __ATOMIC_RELAXED);
+    if (err_seq > 0ULL && (prev_err_seq == 0ULL || err_seq < prev_err_seq)) {
+      __atomic_store_n(&cslot->error_seq, err_seq, __ATOMIC_RELAXED);
+    }
+    uint64_t prev_comp = __atomic_load_n(&cslot->completed_seq, __ATOMIC_RELAXED);
+    if (seq > prev_comp) {
+      __atomic_store_n(&cslot->completed_seq, seq, __ATOMIC_RELEASE);
+    } else {
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+  }
 }
 
 static bool handle_commit(worker_t *w,
@@ -5527,6 +7465,11 @@ static bool handle_commit(worker_t *w,
   #define TOUCH_BUF_IDX(BIDX, WR)                                           \
     do {                                                                    \
       size_t bidx_ = (BIDX);                                                \
+      if (bidx_ >= w->buffers_cap || !w->buffers[bidx_].active) {           \
+        bad = true;                                                         \
+        bad_reason = "buffer slot index out of range";                      \
+        break;                                                              \
+      }                                                                     \
       vk_buffer_t *tb_ = &w->buffers[bidx_];                                \
       if (tb_->last_touch_gen == touch_gen) {                               \
         if (WR) slot->touched_written[tb_->last_touch_pos] = true;          \
@@ -5546,6 +7489,11 @@ static bool handle_commit(worker_t *w,
   #define TOUCH_PSO_IDX(PIDX)                                               \
     do {                                                                    \
       size_t pidx_ = (PIDX);                                                \
+      if (pidx_ >= w->pipelines_cap || !w->pipelines[pidx_].active) {       \
+        bad = true;                                                         \
+        bad_reason = "pipeline slot index out of range";                    \
+        break;                                                              \
+      }                                                                     \
       vk_pipeline_t *tp_ = &w->pipelines[pidx_];                            \
       if (tp_->last_touch_gen != touch_gen) {                               \
         if (!slot_push_size(&slot->used_pso_idx, &slot->n_used_psos,        \
@@ -5562,6 +7510,11 @@ static bool handle_commit(worker_t *w,
   #define TOUCH_TEX_IDX(TIDX)                                               \
     do {                                                                    \
       size_t tidx_ = (TIDX);                                                \
+      if (tidx_ >= w->textures_cap || !w->textures[tidx_].active) {         \
+        bad = true;                                                         \
+        bad_reason = "texture slot index out of range";                     \
+        break;                                                              \
+      }                                                                     \
       vk_texture_t *tt_ = &w->textures[tidx_];                              \
       if (tt_->last_touch_gen != touch_gen) {                               \
         if (!slot_push_size(&slot->used_tex_idx, &slot->n_used_texs,        \
@@ -5578,6 +7531,11 @@ static bool handle_commit(worker_t *w,
   #define TOUCH_SAMP_IDX(SIDX)                                              \
     do {                                                                    \
       size_t sidx_ = (SIDX);                                                \
+      if (sidx_ >= w->samplers_cap || !w->samplers[sidx_].active) {         \
+        bad = true;                                                         \
+        bad_reason = "sampler slot index out of range";                     \
+        break;                                                              \
+      }                                                                     \
       vk_sampler_t *ts_ = &w->samplers[sidx_];                              \
       if (ts_->last_touch_gen != touch_gen) {                               \
         if (!slot_push_size(&slot->used_samp_idx, &slot->n_used_samps,      \
@@ -5594,6 +7552,12 @@ static bool handle_commit(worker_t *w,
   #define TOUCH_RPSO_IDX(RIDX)                                              \
     do {                                                                    \
       size_t ridx_ = (RIDX);                                                \
+      if (ridx_ >= w->render_pipelines_cap ||                               \
+          !w->render_pipelines[ridx_].active) {                             \
+        bad = true;                                                         \
+        bad_reason = "render pipeline slot index out of range";             \
+        break;                                                              \
+      }                                                                     \
       vk_render_pipeline_t *tr_ = &w->render_pipelines[ridx_];              \
       if (tr_->last_touch_gen != touch_gen) {                               \
         if (!slot_push_size(&slot->used_rpso_idx, &slot->n_used_rpsos,      \
@@ -5610,6 +7574,7 @@ static bool handle_commit(worker_t *w,
   /* Pass 1: Validate full stream and collect touched resources with zero GPU side effects. */
   {
     bool in_comp = false, in_blit = false, in_render = false;
+    uint64_t rp_stage_cursor = 0ULL;
     ptrdiff_t cur_pso_idx = -1;
     ptrdiff_t cur_rpso_idx = -1;
     ptrdiff_t bound_buf_idx[KMTL_MAX_BUFFER_SLOTS];
@@ -5829,44 +7794,116 @@ static bool handle_commit(worker_t *w,
           bad_reason = "dispatch workgroup count exceeds device limits";
           break;
         }
+  #define VALIDATE_TOUCH_COMPUTE_BINDINGS(CPSO_)                                            \
+    do {                                                                                    \
+      const vk_pipeline_t *cp_ = (CPSO_);                                                   \
+      for (uint32_t s_ = 0; s_ < KMTL_MAX_BUFFER_SLOTS && !bad; s_++) {                     \
+        if (!((cp_->binding_mask | cp_->spv_info.buf_mask[0]) & (1u << s_))) continue;      \
+        if (bound_is_bytes[s_]) continue;                                                   \
+        if (bound_buf_idx[s_] >= 0) {                                                       \
+          if ((!cp_->is_binary || s_ >= 16u) && (bound_off[s_] % w->staging_align) != 0) {  \
+            bad = true;                                                                     \
+            bad_reason = "unaligned buffer offset for non-AIR pipeline";                    \
+            break;                                                                          \
+          }                                                                                 \
+          bool is_wr_ = (cp_->readonly_mask & (1u << s_)) == 0;                             \
+          TOUCH_BUF_IDX((size_t)bound_buf_idx[s_], is_wr_);                                 \
+        } else {                                                                            \
+          bad = true;                                                                       \
+          bad_reason = "missing buffer binding for compute kernel";                         \
+          break;                                                                            \
+        }                                                                                   \
+      }                                                                                     \
+      for (uint32_t bi_ = 0; bi_ < cp_->spv_info.num_bindings && !bad; bi_++) {             \
+        const kido_spv_binding_t *bd_ = &cp_->spv_info.bindings[bi_];                     \
+        if (bd_->set != 0u) continue;                                                       \
+        if (bd_->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||                          \
+            bd_->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {                          \
+          if (bd_->binding >= KMTL_MAX_BUFFER_SLOTS) { bad = true; break; }                 \
+          uint32_t s_ = bd_->binding;                                                       \
+          if (bound_is_bytes[s_]) continue;                                                 \
+          if (bound_buf_idx[s_] < 0) {                                                      \
+            bad = true;                                                                     \
+            bad_reason = "missing buffer binding for compute kernel";                       \
+            break;                                                                          \
+          }                                                                                 \
+          uint64_t ralign_ = (bd_->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)          \
+                                 ? w->props.limits.minUniformBufferOffsetAlignment          \
+                                 : w->staging_align;                                        \
+          if (ralign_ > 1u &&                                                               \
+              (!cp_->is_binary || bd_->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||    \
+               s_ >= 16u) &&                                                                \
+              (bound_off[s_] % ralign_) != 0) {                                             \
+            bad = true;                                                                     \
+            bad_reason = "unaligned buffer offset for compute kernel";                      \
+            break;                                                                          \
+          }                                                                                 \
+          bool is_wr_ = !bd_->readonly || ((cp_->readonly_mask & (1u << s_)) == 0u);        \
+          TOUCH_BUF_IDX((size_t)bound_buf_idx[s_], is_wr_);                                 \
+        } else if (bd_->desc_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||                    \
+                   bd_->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {                    \
+          if (bd_->binding < KMTL_VK_TEX_BINDING_BASE ||                                    \
+              bd_->binding >= KMTL_VK_TEX_BINDING_BASE + KMTL_VK_MAX_GFX_TEXTURES) {        \
+            bad = true; break;                                                              \
+          }                                                                                 \
+          uint32_t tslot_ = bd_->binding - KMTL_VK_TEX_BINDING_BASE;                        \
+          if (comp_tex_idx[tslot_] < 0) {                                                   \
+            bad = true;                                                                     \
+            bad_reason = "missing texture binding for compute kernel";                      \
+            break;                                                                          \
+          }                                                                                 \
+          TOUCH_TEX_IDX((size_t)comp_tex_idx[tslot_]);                                      \
+        } else if (bd_->desc_type == VK_DESCRIPTOR_TYPE_SAMPLER) {                          \
+          if (bd_->binding < KMTL_VK_SAMP_BINDING_BASE ||                                   \
+              bd_->binding >= KMTL_VK_SAMP_BINDING_BASE + KMTL_VK_MAX_GFX_SAMPLERS) {       \
+            bad = true; break;                                                              \
+          }                                                                                 \
+          uint32_t sslot_ = bd_->binding - KMTL_VK_SAMP_BINDING_BASE;                       \
+          if (comp_samp_idx[sslot_] < 0) {                                                  \
+            bad = true;                                                                     \
+            bad_reason = "missing sampler binding for compute kernel";                      \
+            break;                                                                          \
+          }                                                                                 \
+          TOUCH_SAMP_IDX((size_t)comp_samp_idx[sslot_]);                                    \
+        } else if (bd_->desc_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {           \
+          if (bd_->binding < KMTL_VK_TEX_BINDING_BASE ||                                    \
+              bd_->binding >= KMTL_VK_TEX_BINDING_BASE + KMTL_VK_MAX_GFX_TEXTURES) {        \
+            bad = true; break;                                                              \
+          }                                                                                 \
+          uint32_t tslot_ = bd_->binding - KMTL_VK_TEX_BINDING_BASE;                        \
+          if (tslot_ >= KMTL_VK_MAX_GFX_SAMPLERS ||                                         \
+              comp_tex_idx[tslot_] < 0 || comp_samp_idx[tslot_] < 0) {                      \
+            bad = true;                                                                     \
+            bad_reason = "missing combined texture/sampler binding for compute kernel";     \
+            break;                                                                          \
+          }                                                                                 \
+          TOUCH_TEX_IDX((size_t)comp_tex_idx[tslot_]);                                      \
+          TOUCH_SAMP_IDX((size_t)comp_samp_idx[tslot_]);                                    \
+        }                                                                                   \
+      }                                                                                     \
+      for (uint32_t t_ = 0; t_ < KMTL_VK_MAX_GFX_TEXTURES && !bad; t_++) {                  \
+        if (!(cp_->spv_info.tex_mask[0] & (1u << t_))) continue;                            \
+        if (comp_tex_idx[t_] < 0) {                                                         \
+          bad = true;                                                                       \
+          bad_reason = "missing texture binding for compute kernel";                        \
+          break;                                                                            \
+        }                                                                                   \
+        TOUCH_TEX_IDX((size_t)comp_tex_idx[t_]);                                            \
+      }                                                                                     \
+      for (uint32_t s_ = 0; s_ < KMTL_VK_MAX_GFX_SAMPLERS && !bad; s_++) {                  \
+        if (!(cp_->spv_info.samp_mask[0] & (1u << s_))) continue;                           \
+        if (comp_samp_idx[s_] < 0) {                                                        \
+          bad = true;                                                                       \
+          bad_reason = "missing sampler binding for compute kernel";                        \
+          break;                                                                            \
+        }                                                                                   \
+        TOUCH_SAMP_IDX((size_t)comp_samp_idx[s_]);                                          \
+      }                                                                                     \
+    } while (0)
+
         TOUCH_PSO_IDX((size_t)cur_pso_idx);
         if (bad) break;
-        for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
-          if (!((cur_pso->binding_mask | cur_pso->spv_info.buf_mask[0]) & (1u << s))) continue;
-          if (bound_is_bytes[s]) continue;
-          if (bound_buf_idx[s] >= 0) {
-            if ((!cur_pso->is_binary || s >= 16u) && (bound_off[s] % w->staging_align) != 0) {
-              bad = true;
-              bad_reason = "unaligned buffer offset for non-AIR pipeline";
-              break;
-            }
-            bool is_writable = (cur_pso->readonly_mask & (1u << s)) == 0;
-            TOUCH_BUF_IDX((size_t)bound_buf_idx[s], is_writable);
-            if (bad) break;
-          } else {
-            bad = true;
-            bad_reason = "missing buffer binding for compute kernel";
-            break;
-          }
-        }
-        for (uint32_t t = 0; t < KMTL_VK_MAX_GFX_TEXTURES && !bad; t++) {
-          if (!(cur_pso->spv_info.tex_mask[0] & (1u << t))) continue;
-          if (comp_tex_idx[t] < 0) {
-            bad = true;
-            bad_reason = "missing texture binding for compute kernel";
-            break;
-          }
-          TOUCH_TEX_IDX((size_t)comp_tex_idx[t]);
-        }
-        for (uint32_t s = 0; s < KMTL_VK_MAX_GFX_SAMPLERS && !bad; s++) {
-          if (!(cur_pso->spv_info.samp_mask[0] & (1u << s))) continue;
-          if (comp_samp_idx[s] < 0) {
-            bad = true;
-            bad_reason = "missing sampler binding for compute kernel";
-            break;
-          }
-          TOUCH_SAMP_IDX((size_t)comp_samp_idx[s]);
-        }
+        VALIDATE_TOUCH_COMPUTE_BINDINGS(cur_pso);
         break;
       }
 
@@ -5885,42 +7922,7 @@ static bool handle_commit(worker_t *w,
         TOUCH_BUF_IDX((size_t)ibidx, false);
         TOUCH_PSO_IDX((size_t)cur_pso_idx);
         if (bad) break;
-        for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
-          if (!((cur_pso->binding_mask | cur_pso->spv_info.buf_mask[0]) & (1u << s))) continue;
-          if (bound_is_bytes[s]) continue;
-          if (bound_buf_idx[s] >= 0) {
-            if ((!cur_pso->is_binary || s >= 16u) && (bound_off[s] % w->staging_align) != 0) {
-              bad = true;
-              bad_reason = "unaligned buffer offset for non-AIR pipeline";
-              break;
-            }
-            bool is_writable = (cur_pso->readonly_mask & (1u << s)) == 0;
-            TOUCH_BUF_IDX((size_t)bound_buf_idx[s], is_writable);
-            if (bad) break;
-          } else {
-            bad = true;
-            bad_reason = "missing buffer binding for compute kernel";
-            break;
-          }
-        }
-        for (uint32_t t = 0; t < KMTL_VK_MAX_GFX_TEXTURES && !bad; t++) {
-          if (!(cur_pso->spv_info.tex_mask[0] & (1u << t))) continue;
-          if (comp_tex_idx[t] < 0) {
-            bad = true;
-            bad_reason = "missing texture binding for compute kernel";
-            break;
-          }
-          TOUCH_TEX_IDX((size_t)comp_tex_idx[t]);
-        }
-        for (uint32_t s = 0; s < KMTL_VK_MAX_GFX_SAMPLERS && !bad; s++) {
-          if (!(cur_pso->spv_info.samp_mask[0] & (1u << s))) continue;
-          if (comp_samp_idx[s] < 0) {
-            bad = true;
-            bad_reason = "missing sampler binding for compute kernel";
-            break;
-          }
-          TOUCH_SAMP_IDX((size_t)comp_samp_idx[s]);
-        }
+        VALIDATE_TOUCH_COMPUTE_BINDINGS(cur_pso);
         break;
       }
 
@@ -5995,9 +7997,18 @@ static bool handle_commit(worker_t *w,
         const vk_texture_t *st = &w->textures[sidx];
         const vk_texture_t *dt = &w->textures[didx];
         if (st->sample_count != dt->sample_count ||
+            st->pixfmt.aspect_mask != dt->pixfmt.aspect_mask ||
+            st->pixfmt.block_bytes != dt->pixfmt.block_bytes ||
+            st->pixfmt.block_w != dt->pixfmt.block_w ||
+            st->pixfmt.block_h != dt->pixfmt.block_h ||
+            ((st->pixfmt.is_depth || st->pixfmt.is_stencil) &&
+             st->pixfmt.vk_format != dt->pixfmt.vk_format) ||
+            (c.src_x % st->pixfmt.block_w) != 0u || (c.src_y % st->pixfmt.block_h) != 0u ||
+            (c.dst_x % dt->pixfmt.block_w) != 0u || (c.dst_y % dt->pixfmt.block_h) != 0u ||
             c.src_level >= st->mip_levels || c.src_slice >= st->total_slices ||
             c.dst_level >= dt->mip_levels || c.dst_slice >= dt->total_slices) {
           bad = true;
+          bad_reason = "incompatible texture-to-texture copy format or alignment";
           break;
         }
         uint32_t sw = st->width >> c.src_level, sh = st->height >> c.src_level, sd = st->depth >> c.src_level;
@@ -6015,6 +8026,15 @@ static bool handle_commit(worker_t *w,
           bad_reason = "texture-to-texture copy out of bounds";
           break;
         }
+        if ((st->pixfmt.block_w > 1u || st->pixfmt.block_h > 1u) &&
+            (((uint64_t)c.src_x + c.w < sw && (c.w % st->pixfmt.block_w) != 0u) ||
+             ((uint64_t)c.src_y + c.h < sh && (c.h % st->pixfmt.block_h) != 0u) ||
+             ((uint64_t)c.dst_x + c.w < dw && (c.w % dt->pixfmt.block_w) != 0u) ||
+             ((uint64_t)c.dst_y + c.h < dh && (c.h % dt->pixfmt.block_h) != 0u))) {
+          bad = true;
+          bad_reason = "unaligned compressed texture-to-texture copy extent";
+          break;
+        }
         TOUCH_TEX_IDX((size_t)sidx);
         TOUCH_TEX_IDX((size_t)didx);
         break;
@@ -6025,7 +8045,10 @@ static bool handle_commit(worker_t *w,
         struct kmtl_cmd_blit_gen_mipmaps c;
         memcpy(&c, rec, sizeof(c));
         ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
-        if (tidx < 0 || w->textures[tidx].sample_count > 1u) {
+        if (tidx < 0 || w->textures[tidx].sample_count > 1u ||
+            w->textures[tidx].pixfmt.is_compressed ||
+            w->textures[tidx].pixfmt.is_depth ||
+            w->textures[tidx].pixfmt.is_stencil) {
           bad = true;
           bad_reason = "invalid texture for generateMipmaps";
           break;
@@ -6045,6 +8068,7 @@ static bool handle_commit(worker_t *w,
         size_t need = sizeof(rp) + (size_t)rp.color_count * sizeof(struct kmtl_rp_color_attach);
         if (hdr.size < need) { bad = true; break; }
         uint32_t rt_w = rp.rt_width, rt_h = rp.rt_height;
+        uint32_t rp_samples = 0u;
         const uint8_t *ca_ptr = rec + sizeof(rp);
         for (uint32_t i = 0; i < rp.color_count && !bad; i++) {
           struct kmtl_rp_color_attach ca;
@@ -6060,10 +8084,20 @@ static bool handle_commit(worker_t *w,
           ptrdiff_t tidx = find_texture_idx(w, ca.tex_handle, req->client_id);
           if (tidx < 0) { bad = true; bad_reason = "unknown color attachment texture"; break; }
           const vk_texture_t *t = &w->textures[tidx];
-          if (t->pixfmt.is_depth || t->pixfmt.is_stencil || ca.level >= t->mip_levels ||
-              ca.slice >= t->total_slices) {
+          if (!t->backing || t->pixfmt.is_depth || t->pixfmt.is_stencil || t->pixfmt.is_compressed ||
+              !kido_vk_validate_attachment_coords(t->mtl_texture_type, t->mip_levels, t->total_slices,
+                                                    t->depth, t->base_level, t->base_slice,
+                                                    t->backing->mip_levels, t->backing->array_layers,
+                                                    t->backing->depth, ca.level, ca.slice, ca.depth_plane,
+                                                    NULL, NULL)) {
             bad = true;
             bad_reason = "invalid color attachment";
+            break;
+          }
+          if (rp_samples == 0u) rp_samples = t->sample_count;
+          else if (rp_samples != t->sample_count) {
+            bad = true;
+            bad_reason = "mismatched render pass attachment sample counts";
             break;
           }
           uint32_t mw = t->width >> ca.level; if (!mw) mw = 1;
@@ -6074,11 +8108,28 @@ static bool handle_commit(worker_t *w,
           TOUCH_TEX_IDX((size_t)tidx);
           if (ca.resolve_tex_handle != 0) {
             ptrdiff_t rtidx = find_texture_idx(w, ca.resolve_tex_handle, req->client_id);
-            if (rtidx < 0 || ca.resolve_level >= w->textures[rtidx].mip_levels ||
-                ca.resolve_slice >= w->textures[rtidx].total_slices) {
+            if (rtidx < 0 || !w->textures[rtidx].backing ||
+                !kido_vk_validate_attachment_coords(
+                    w->textures[rtidx].mtl_texture_type, w->textures[rtidx].mip_levels,
+                    w->textures[rtidx].total_slices, w->textures[rtidx].depth,
+                    w->textures[rtidx].base_level, w->textures[rtidx].base_slice,
+                    w->textures[rtidx].backing->mip_levels, w->textures[rtidx].backing->array_layers,
+                    w->textures[rtidx].backing->depth, ca.resolve_level, ca.resolve_slice,
+                    ca.resolve_depth_plane, NULL, NULL)) {
               bad = true;
               bad_reason = "invalid color resolve texture";
               break;
+            }
+            if (res && t->sample_count > 1u) {
+              const vk_texture_t *rt = &w->textures[rtidx];
+              uint32_t rmw = rt->width >> ca.resolve_level; if (!rmw) rmw = 1;
+              uint32_t rmh = rt->height >> ca.resolve_level; if (!rmh) rmh = 1;
+              if (rt->sample_count != 1u || rt->pixfmt.vk_format != t->pixfmt.vk_format ||
+                  rt_w > rmw || rt_h > rmh) {
+                bad = true;
+                bad_reason = "incompatible color resolve attachment";
+                break;
+              }
             }
             TOUCH_TEX_IDX((size_t)rtidx);
           }
@@ -6092,25 +8143,57 @@ static bool handle_commit(worker_t *w,
             bad = true;
           } else {
             ptrdiff_t tidx = find_texture_idx(w, rp.depth.tex_handle, req->client_id);
-            if (tidx < 0 || !w->textures[tidx].pixfmt.is_depth ||
-                rp.depth.level >= w->textures[tidx].mip_levels ||
-                rp.depth.slice >= w->textures[tidx].total_slices) {
+            if (tidx < 0 || !w->textures[tidx].backing || !w->textures[tidx].pixfmt.is_depth ||
+                !kido_vk_validate_attachment_coords(
+                    w->textures[tidx].mtl_texture_type, w->textures[tidx].mip_levels,
+                    w->textures[tidx].total_slices, w->textures[tidx].depth,
+                    w->textures[tidx].base_level, w->textures[tidx].base_slice,
+                    w->textures[tidx].backing->mip_levels, w->textures[tidx].backing->array_layers,
+                    w->textures[tidx].backing->depth, rp.depth.level, rp.depth.slice,
+                    rp.depth.depth_plane, NULL, NULL)) {
               bad = true;
               bad_reason = "invalid depth attachment";
             } else {
-              uint32_t mw = w->textures[tidx].width >> rp.depth.level; if (!mw) mw = 1;
-              uint32_t mh = w->textures[tidx].height >> rp.depth.level; if (!mh) mh = 1;
+              const vk_texture_t *dt = &w->textures[tidx];
+              if (rp_samples == 0u) rp_samples = dt->sample_count;
+              else if (rp_samples != dt->sample_count) {
+                bad = true;
+                bad_reason = "mismatched render pass attachment sample counts";
+              }
+              uint32_t mw = dt->width >> rp.depth.level; if (!mw) mw = 1;
+              uint32_t mh = dt->height >> rp.depth.level; if (!mh) mh = 1;
               if (rt_w == 0) rt_w = mw;
               if (rt_h == 0) rt_h = mh;
-              if (rt_w > mw || rt_h > mh) { bad = true; bad_reason = "render area exceeds depth attachment"; }
-              TOUCH_TEX_IDX((size_t)tidx);
+              if (!bad && (rt_w > mw || rt_h > mh)) {
+                bad = true;
+                bad_reason = "render area exceeds depth attachment";
+              }
+              if (!bad) TOUCH_TEX_IDX((size_t)tidx);
             }
           }
           if (!bad && rp.depth.resolve_tex_handle != 0) {
             ptrdiff_t rtidx = find_texture_idx(w, rp.depth.resolve_tex_handle, req->client_id);
-            if (rtidx < 0 || rp.depth.resolve_level >= w->textures[rtidx].mip_levels ||
-                rp.depth.resolve_slice >= w->textures[rtidx].total_slices) {
+            ptrdiff_t dtidx = find_texture_idx(w, rp.depth.tex_handle, req->client_id);
+            if (rtidx < 0 || dtidx < 0 || !w->textures[rtidx].backing ||
+                !kido_vk_validate_attachment_coords(
+                    w->textures[rtidx].mtl_texture_type, w->textures[rtidx].mip_levels,
+                    w->textures[rtidx].total_slices, w->textures[rtidx].depth,
+                    w->textures[rtidx].base_level, w->textures[rtidx].base_slice,
+                    w->textures[rtidx].backing->mip_levels, w->textures[rtidx].backing->array_layers,
+                    w->textures[rtidx].backing->depth, rp.depth.resolve_level, rp.depth.resolve_slice,
+                    rp.depth.resolve_depth_plane, NULL, NULL)) {
               bad = true;
+            } else if (res && w->textures[dtidx].sample_count > 1u) {
+              const vk_texture_t *rt = &w->textures[rtidx];
+              uint32_t rmw = rt->width >> rp.depth.resolve_level; if (!rmw) rmw = 1;
+              uint32_t rmh = rt->height >> rp.depth.resolve_level; if (!rmh) rmh = 1;
+              if (rt->sample_count != 1u || rt->pixfmt.vk_format != w->textures[dtidx].pixfmt.vk_format ||
+                  rt_w > rmw || rt_h > rmh) {
+                bad = true;
+                bad_reason = "incompatible depth resolve attachment";
+              } else {
+                TOUCH_TEX_IDX((size_t)rtidx);
+              }
             } else {
               TOUCH_TEX_IDX((size_t)rtidx);
             }
@@ -6125,25 +8208,57 @@ static bool handle_commit(worker_t *w,
             bad = true;
           } else {
             ptrdiff_t tidx = find_texture_idx(w, rp.stencil.tex_handle, req->client_id);
-            if (tidx < 0 || !w->textures[tidx].pixfmt.is_stencil ||
-                rp.stencil.level >= w->textures[tidx].mip_levels ||
-                rp.stencil.slice >= w->textures[tidx].total_slices) {
+            if (tidx < 0 || !w->textures[tidx].backing || !w->textures[tidx].pixfmt.is_stencil ||
+                !kido_vk_validate_attachment_coords(
+                    w->textures[tidx].mtl_texture_type, w->textures[tidx].mip_levels,
+                    w->textures[tidx].total_slices, w->textures[tidx].depth,
+                    w->textures[tidx].base_level, w->textures[tidx].base_slice,
+                    w->textures[tidx].backing->mip_levels, w->textures[tidx].backing->array_layers,
+                    w->textures[tidx].backing->depth, rp.stencil.level, rp.stencil.slice,
+                    rp.stencil.depth_plane, NULL, NULL)) {
               bad = true;
               bad_reason = "invalid stencil attachment";
             } else {
-              uint32_t mw = w->textures[tidx].width >> rp.stencil.level; if (!mw) mw = 1;
-              uint32_t mh = w->textures[tidx].height >> rp.stencil.level; if (!mh) mh = 1;
+              const vk_texture_t *st = &w->textures[tidx];
+              if (rp_samples == 0u) rp_samples = st->sample_count;
+              else if (rp_samples != st->sample_count) {
+                bad = true;
+                bad_reason = "mismatched render pass attachment sample counts";
+              }
+              uint32_t mw = st->width >> rp.stencil.level; if (!mw) mw = 1;
+              uint32_t mh = st->height >> rp.stencil.level; if (!mh) mh = 1;
               if (rt_w == 0) rt_w = mw;
               if (rt_h == 0) rt_h = mh;
-              if (rt_w > mw || rt_h > mh) { bad = true; bad_reason = "render area exceeds stencil attachment"; }
-              TOUCH_TEX_IDX((size_t)tidx);
+              if (!bad && (rt_w > mw || rt_h > mh)) {
+                bad = true;
+                bad_reason = "render area exceeds stencil attachment";
+              }
+              if (!bad) TOUCH_TEX_IDX((size_t)tidx);
             }
           }
           if (!bad && rp.stencil.resolve_tex_handle != 0) {
             ptrdiff_t rtidx = find_texture_idx(w, rp.stencil.resolve_tex_handle, req->client_id);
-            if (rtidx < 0 || rp.stencil.resolve_level >= w->textures[rtidx].mip_levels ||
-                rp.stencil.resolve_slice >= w->textures[rtidx].total_slices) {
+            ptrdiff_t stidx = find_texture_idx(w, rp.stencil.tex_handle, req->client_id);
+            if (rtidx < 0 || stidx < 0 || !w->textures[rtidx].backing ||
+                !kido_vk_validate_attachment_coords(
+                    w->textures[rtidx].mtl_texture_type, w->textures[rtidx].mip_levels,
+                    w->textures[rtidx].total_slices, w->textures[rtidx].depth,
+                    w->textures[rtidx].base_level, w->textures[rtidx].base_slice,
+                    w->textures[rtidx].backing->mip_levels, w->textures[rtidx].backing->array_layers,
+                    w->textures[rtidx].backing->depth, rp.stencil.resolve_level, rp.stencil.resolve_slice,
+                    rp.stencil.resolve_depth_plane, NULL, NULL)) {
               bad = true;
+            } else if (res && w->textures[stidx].sample_count > 1u) {
+              const vk_texture_t *rt = &w->textures[rtidx];
+              uint32_t rmw = rt->width >> rp.stencil.resolve_level; if (!rmw) rmw = 1;
+              uint32_t rmh = rt->height >> rp.stencil.resolve_level; if (!rmh) rmh = 1;
+              if (rt->sample_count != 1u || rt->pixfmt.vk_format != w->textures[stidx].pixfmt.vk_format ||
+                  rt_w > rmw || rt_h > rmh) {
+                bad = true;
+                bad_reason = "incompatible stencil resolve attachment";
+              } else {
+                TOUCH_TEX_IDX((size_t)rtidx);
+              }
             } else {
               TOUCH_TEX_IDX((size_t)rtidx);
             }
@@ -6155,6 +8270,7 @@ static bool handle_commit(worker_t *w,
         }
         if (!bad) {
           in_render = true;
+          rp_stage_cursor = 0ULL;
           cur_rpso_idx = -1;
           memset(r_buf_off, 0, sizeof(r_buf_off));
           memset(r_is_bytes, 0, sizeof(r_is_bytes));
@@ -6302,16 +8418,14 @@ static bool handle_commit(worker_t *w,
         r_buf_idx[st][c.index] = -1;
         r_is_bytes[st][c.index] = true;
         r_bytes_len[st][c.index] = c.length;
-        uint64_t active_stage = 0;
-        for (uint32_t s2 = 0; s2 < 2u; s2++) {
-          for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
-            if (!r_is_bytes[s2][s]) continue;
-            active_stage = align_up(active_stage, g_bytes_align) + r_bytes_len[s2][s];
-          }
-        }
-        if (active_stage > w->slot_staging_bytes) {
+        uint64_t next_off = align_up(rp_stage_cursor, g_bytes_align);
+        if ((rp_stage_cursor > 0ULL && next_off == 0ULL) ||
+            c.length > w->slot_staging_bytes ||
+            next_off > w->slot_staging_bytes - c.length) {
           bad = true;
           bad_reason = "staging buffer exhausted for render setBytes";
+        } else {
+          rp_stage_cursor = next_off + c.length;
         }
         break;
       }
@@ -6328,7 +8442,11 @@ static bool handle_commit(worker_t *w,
         } else {
           ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
           if (tidx < 0) { bad = true; bad_reason = "unknown texture handle"; break; }
-          if (c.index < KMTL_VK_MAX_GFX_TEXTURES) r_tex_idx[st][c.index] = tidx;
+          if (c.index < KMTL_VK_MAX_GFX_TEXTURES) {
+            r_tex_idx[st][c.index] = tidx;
+            /* Pin render-pass texture for pre-pass layout barrier lookahead lifetime. */
+            TOUCH_TEX_IDX((size_t)tidx);
+          }
         }
         break;
       }
@@ -6357,24 +8475,37 @@ static bool handle_commit(worker_t *w,
         if (!in_render || cur_rpso_idx < 0) { bad = true; bad_reason = "draw without render pipeline"; break; }
         vk_render_pipeline_t *rpso = &w->render_pipelines[cur_rpso_idx];
         VkPrimitiveTopology vk_topo;
+        bool is_direct_draw = false;
+        bool is_indexed_draw = false;
+        uint64_t draw_vstart = 0ULL, draw_vcount = 0ULL;
+        uint64_t draw_base_inst = 0ULL, draw_inst_cnt = 1ULL;
+        int64_t draw_base_vtx = 0;
         if (hdr.op == KMTL_CMD_DRAW_PRIMITIVES) {
           if (hdr.size < sizeof(struct kmtl_cmd_draw_primitives)) { bad = true; break; }
           struct kmtl_cmd_draw_primitives c;
           memcpy(&c, rec, sizeof(c));
           if (!kido_vk_map_primitive_type(c.primitive_type, &vk_topo) || c.instance_count == 0 ||
               c.vertex_start > UINT32_MAX || c.vertex_count > UINT32_MAX ||
-              c.instance_count > UINT32_MAX || c.base_instance > UINT32_MAX) {
+              c.instance_count > UINT32_MAX || c.base_instance > UINT32_MAX ||
+              c.vertex_start > (uint64_t)UINT32_MAX - c.vertex_count ||
+              c.base_instance > (uint64_t)UINT32_MAX - c.instance_count) {
             bad = true;
             bad_reason = "invalid drawPrimitives arguments";
             break;
           }
+          is_direct_draw = true;
+          draw_vstart = c.vertex_start;
+          draw_vcount = c.vertex_count;
+          draw_base_inst = c.base_instance;
+          draw_inst_cnt = c.instance_count;
         } else if (hdr.op == KMTL_CMD_DRAW_INDEXED_PRIMITIVES) {
           if (hdr.size < sizeof(struct kmtl_cmd_draw_indexed)) { bad = true; break; }
           struct kmtl_cmd_draw_indexed c;
           memcpy(&c, rec, sizeof(c));
           if (!kido_vk_map_primitive_type(c.primitive_type, &vk_topo) || c.index_type > 1u ||
               c.instance_count == 0 || c.index_count > UINT32_MAX || c.instance_count > UINT32_MAX ||
-              c.base_instance > UINT32_MAX || c.base_vertex < INT32_MIN || c.base_vertex > INT32_MAX) {
+              c.base_instance > UINT32_MAX || c.base_vertex < INT32_MIN || c.base_vertex > INT32_MAX ||
+              c.base_instance > (uint64_t)UINT32_MAX - c.instance_count) {
             bad = true;
             bad_reason = "invalid drawIndexedPrimitives arguments";
             break;
@@ -6382,13 +8513,19 @@ static bool handle_commit(worker_t *w,
           ptrdiff_t ibidx = find_buffer_idx(w, c.index_buf_handle, req->client_id);
           uint64_t elem_sz = (c.index_type == 0u) ? 2ULL : 4ULL;
           if (ibidx < 0 || (c.index_buf_offset & (elem_sz - 1ULL)) != 0 ||
-              c.index_buf_offset > w->buffers[ibidx].aligned_len ||
+              c.index_buf_offset >= w->buffers[ibidx].aligned_len ||
               c.index_count > (w->buffers[ibidx].aligned_len - c.index_buf_offset) / elem_sz) {
             bad = true;
             bad_reason = "invalid index buffer range";
             break;
           }
           TOUCH_BUF_IDX((size_t)ibidx, false);
+          is_direct_draw = true;
+          is_indexed_draw = true;
+          draw_vcount = c.index_count;
+          draw_base_vtx = c.base_vertex;
+          draw_base_inst = c.base_instance;
+          draw_inst_cnt = c.instance_count;
         } else if (hdr.op == KMTL_CMD_DRAW_PRIMITIVES_INDIRECT) {
           if (hdr.size < sizeof(struct kmtl_cmd_draw_indirect)) { bad = true; break; }
           struct kmtl_cmd_draw_indirect c;
@@ -6411,8 +8548,8 @@ static bool handle_commit(worker_t *w,
           uint64_t elem_sz = (c.index_type == 0u) ? 2ULL : 4ULL;
           if (!kido_vk_map_primitive_type(c.primitive_type, &vk_topo) || c.index_type > 1u ||
               idx_b < 0 || ind_b < 0 || (c.index_buf_offset & (elem_sz - 1ULL)) != 0 ||
-              c.index_buf_offset > w->buffers[idx_b].aligned_len ||
-              (c.indirect_buf_offset & 3ULL) != 0 || c.indirect_buf_offset > w->buffers[ind_b].aligned_len ||
+              c.index_buf_offset >= w->buffers[idx_b].aligned_len ||
+              (c.indirect_buf_offset & 3ULL) != 0 || c.indirect_buf_offset >= w->buffers[ind_b].aligned_len ||
               w->buffers[ind_b].aligned_len - c.indirect_buf_offset < 20ULL) {
             bad = true;
             bad_reason = "invalid drawIndexedPrimitives indirect buffers";
@@ -6423,15 +8560,53 @@ static bool handle_commit(worker_t *w,
         }
 
         /* Validate & pin vertex input buffers. */
+        if (rpso->num_vtx_layouts > KMTL_MAX_VERTEX_LAYOUTS ||
+            rpso->num_vtx_attrs > KMTL_MAX_VERTEX_ATTRS) {
+          bad = true;
+          bad_reason = "vertex layout count exceeds limit";
+          break;
+        }
+        uint64_t vb_len[KMTL_MAX_BUFFER_SLOTS] = {0};
+        uint64_t vb_off[KMTL_MAX_BUFFER_SLOTS] = {0};
+        bool vb_bound[KMTL_MAX_BUFFER_SLOTS] = {false};
         for (uint32_t i = 0; i < rpso->num_vtx_layouts && !bad; i++) {
           uint32_t bslot = rpso->vtx_layouts[i].layout_index;
-          if (r_is_bytes[0][bslot]) continue;
+          if (bslot >= KMTL_MAX_BUFFER_SLOTS) {
+            bad = true;
+            bad_reason = "vertex layout index out of range";
+            break;
+          }
+          if (r_is_bytes[0][bslot]) {
+            vb_bound[bslot] = true;
+            vb_len[bslot] = r_bytes_len[0][bslot];
+            vb_off[bslot] = 0ULL;
+            continue;
+          }
           if (r_buf_idx[0][bslot] < 0) {
             bad = true;
             bad_reason = "missing vertex input buffer binding";
             break;
           }
           TOUCH_BUF_IDX((size_t)r_buf_idx[0][bslot], false);
+          if (bad) break;
+          vb_bound[bslot] = true;
+          vb_len[bslot] = w->buffers[r_buf_idx[0][bslot]].aligned_len;
+          vb_off[bslot] = r_buf_off[0][bslot];
+          if (vb_off[bslot] >= vb_len[bslot]) {
+            bad = true;
+            bad_reason = "vertex buffer offset out of range";
+            break;
+          }
+        }
+        if (!bad && is_direct_draw && rpso->num_vtx_layouts > 0u &&
+            !kido_vk_validate_draw_bounds(rpso->vtx_attrs, rpso->num_vtx_attrs,
+                                            rpso->vtx_layouts, rpso->num_vtx_layouts,
+                                            vb_len, vb_off, vb_bound, is_indexed_draw,
+                                            draw_vstart, draw_vcount, draw_base_vtx,
+                                            draw_base_inst, draw_inst_cnt)) {
+          bad = true;
+          bad_reason = "draw range exceeds bound vertex buffer";
+          break;
         }
         /* Validate & pin vertex (set 0) and fragment (set 1) shader resources. */
         const kido_spv_info_t *stage_spvs[2] = {&rpso->vtx_spv, rpso->has_frag ? &rpso->frag_spv : NULL};
@@ -6526,6 +8701,7 @@ static bool handle_commit(worker_t *w,
   #undef TOUCH_PSO_IDX
   #undef TOUCH_TEX_IDX
   #undef TOUCH_SAMP_IDX
+  #undef VALIDATE_TOUCH_COMPUTE_BINDINGS
   #undef TOUCH_RPSO_IDX
 
   if (bad) {
@@ -6585,6 +8761,12 @@ static bool handle_commit(worker_t *w,
     }
   }
 
+  /* Snapshot mip_layouts before Pass 3 recording so failed unsubmitted CBs can roll back cleanly. */
+  if (!slot_snapshot_tex_layouts(w, slot)) {
+    cmd_slot_release_idle(w, slot);
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM snapshotting texture layouts", out_cap);
+  }
+
   /*
    * Fast async commit reply: once Pass 1 stream validation and Pass 2
    * CPU->GPU coherency sync have succeeded, an async commit only returns the
@@ -6622,9 +8804,7 @@ static bool handle_commit(worker_t *w,
   if (vkBeginCommandBuffer(cmd_buf, &cbbi) != VK_SUCCESS) {
     cmd_slot_release_idle(w, slot);
     if (early_replied) {
-      q->last_error = KMTL_ERR_GPU;
-      q->completed_seq = seq;
-      publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+      fail_early_replied_queue(w, q, seq, KMTL_ERR_GPU, true);
       return false;
     }
     return send_err(w->sock_fd, KMTL_ERR_GPU, "vkBeginCommandBuffer failed", out_cap);
@@ -6776,6 +8956,7 @@ static bool handle_commit(worker_t *w,
       }
       memcpy(slot->staging_ptr + off, rec + sizeof(c), c.length);
       staging_cursor = off + c.length;
+      slot_note_staging_write(slot, staging_cursor);
       bound_buf_idx[c.index] = -1;
       bound_is_bytes[c.index] = true;
       bound_bytes_src[c.index] = rec + sizeof(c);
@@ -6838,7 +9019,7 @@ static bool handle_commit(worker_t *w,
           break;
         }
       }
-      VkPipeline pipe = get_or_create_vk_pipeline(w, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz);
+      VkPipeline pipe = get_or_create_vk_pipeline(w, slot, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz);
       if (!pipe) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
@@ -6908,7 +9089,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_dispatch_indirect c;
       memcpy(&c, rec, sizeof(c));
       ptrdiff_t ibidx = find_buffer_idx(w, c.buf_handle, req->client_id);
-      VkPipeline pipe = get_or_create_vk_pipeline(w, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz);
+      VkPipeline pipe = get_or_create_vk_pipeline(w, slot, cur_pso, (uint32_t)c.tx, (uint32_t)c.ty, (uint32_t)c.tz);
       if (!pipe) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
@@ -7025,6 +9206,7 @@ static bool handle_commit(worker_t *w,
             VkBufferCopy r = {.srcOffset = off, .dstOffset = dst_off, .size = chunk};
             vkCmdCopyBuffer(cmd_buf, slot->staging_buf, w->buffers[didx].buffer, 1, &r);
             staging_cursor = off + chunk;
+            slot_note_staging_write(slot, staging_cursor);
             dst_off += chunk;
             remaining -= chunk;
             any_gpu_cmd = true;
@@ -7076,6 +9258,53 @@ static bool handle_commit(worker_t *w,
       cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
       emit_full_barrier(w, cmd_buf);
       any_gpu_cmd = true;
+      /* Mask undefined top 8 bits of D24_UNORM_S8_UINT depth readbacks before guest exposure. */
+      if (!is_b2t && tex->backing->vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
+          aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+        if (!flush_commit_chunk(w, slot,
+                                bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
+                                &staging_cursor, &chunk_dispatches, &chunk_workgroups,
+                                &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
+                                &submitted_pending)) {
+          bad = true;
+          gpu_fatal = true;
+          bad_reason = "D24S8 depth blit mask flush failed";
+          break;
+        }
+        uint8_t *dst_base = buf->mapped ? (uint8_t *)buf->mapped
+                                        : (w->shm_base ? (w->shm_base + buf->shm_offset) : NULL);
+        if (dst_base) {
+          uint64_t row_bytes = (uint64_t)c.w * 4ULL;
+          uint64_t bpr = c.bytes_per_row ? c.bytes_per_row : row_bytes;
+          uint64_t bpi = c.bytes_per_image ? c.bytes_per_image : (bpr * (uint64_t)c.h);
+#if defined(__aarch64__)
+          if (!buf->mapped && !w->dma_coherent) {
+            uint64_t span = (c.d > 1u ? (uint64_t)(c.d - 1u) * bpi : 0ULL) +
+                            (c.h > 1u ? (uint64_t)(c.h - 1u) * bpr : 0ULL) + row_bytes;
+            arm64_flush_poc_parallel(w, dst_base + c.buf_offset, (size_t)span, true);
+          }
+#endif
+          for (uint32_t z = 0u; z < c.d; z++) {
+            uint64_t zoff = c.buf_offset + (uint64_t)z * bpi;
+            for (uint32_t y = 0u; y < c.h; y++) {
+              uint8_t *rp_row = dst_base + zoff + (uint64_t)y * bpr;
+              for (uint64_t xo = 0ULL; xo + 4ULL <= row_bytes; xo += 4ULL) {
+                uint32_t px = 0u;
+                memcpy(&px, rp_row + xo, 4u);
+                px &= 0x00FFFFFFu;
+                memcpy(rp_row + xo, &px, 4u);
+              }
+            }
+          }
+#if defined(__aarch64__)
+          if (!buf->mapped && !w->dma_coherent) {
+            uint64_t span = (c.d > 1u ? (uint64_t)(c.d - 1u) * bpi : 0ULL) +
+                            (c.h > 1u ? (uint64_t)(c.h - 1u) * bpr : 0ULL) + row_bytes;
+            arm64_flush_poc_parallel(w, dst_base + c.buf_offset, (size_t)span, false);
+          }
+#endif
+        }
+      }
       break;
     }
 
@@ -7150,8 +9379,30 @@ static bool handle_commit(worker_t *w,
     }
 
     case KMTL_CMD_BEGIN_RENDER_PASS: {
-      /* Flush before starting a render pass if staging budget is half consumed or small-GPU chunk cap reached. */
-      bool split_rp = (staging_cursor >= w->slot_staging_bytes / 2u) ||
+      /* Compute cumulative setBytes staging needed by this render pass so we flush before beginRendering. */
+      uint64_t rp_need_stage = 0ULL;
+      {
+        size_t sscan = pos;
+        while (sscan < stream_len) {
+          struct kmtl_cmd_hdr sh;
+          memcpy(&sh, stream + sscan, sizeof(sh));
+          const uint8_t *srec = stream + sscan;
+          sscan += sh.size;
+          if (sh.op == KMTL_CMD_END_ENCODER) break;
+          if (sh.op == KMTL_CMD_SET_VERTEX_BYTES || sh.op == KMTL_CMD_SET_FRAGMENT_BYTES) {
+            struct kmtl_cmd_set_bytes sb;
+            memcpy(&sb, srec, sizeof(sb));
+            rp_need_stage = align_up(rp_need_stage, g_bytes_align) + sb.length;
+          }
+        }
+      }
+      uint64_t aligned_cur = align_up(staging_cursor, g_bytes_align);
+      bool stage_tight = (staging_cursor >= w->slot_staging_bytes / 2u) ||
+                         (rp_need_stage > 0ULL &&
+                          (aligned_cur > w->slot_staging_bytes ||
+                           rp_need_stage > w->slot_staging_bytes - aligned_cur));
+      /* Flush before starting a render pass if staging budget is tight or small-GPU chunk cap reached. */
+      bool split_rp = stage_tight ||
                       (w->max_chunk_dispatches > 0 && chunk_dispatches >= w->max_chunk_dispatches);
       if (any_gpu_cmd && split_rp) {
         if (!flush_commit_chunk(w, slot,
@@ -7164,6 +9415,10 @@ static bool handle_commit(worker_t *w,
           bad_reason = "intermediate command buffer chunk flush failed";
           break;
         }
+      } else if (!any_gpu_cmd && stage_tight) {
+        /* No prior GPU commands reference earlier setBytes staging (e.g. empty compute encoder). */
+        slot_scrub_staging(w, slot);
+        staging_cursor = 0ULL;
       }
       if (any_gpu_cmd || w->slots_in_flight > 0) emit_full_barrier(w, cmd_buf);
 
@@ -7272,11 +9527,11 @@ static bool handle_commit(worker_t *w,
           if (sh.op == KMTL_CMD_SET_VERTEX_TEXTURE || sh.op == KMTL_CMD_SET_FRAGMENT_TEXTURE) {
             struct kmtl_cmd_set_texture c;
             memcpy(&c, srec, sizeof(c));
-            if (c.tex_handle == 0) continue;
+            if (c.tex_handle == 0 || c.index >= KMTL_VK_MAX_GFX_TEXTURES) continue;
             vk_texture_t *t = find_texture(w, c.tex_handle, req->client_id);
-            if (!t || !t->backing) continue;
+            if (!t || !t->backing || t->last_touch_gen != touch_gen) continue;
             uint32_t st = (sh.op == KMTL_CMD_SET_FRAGMENT_TEXTURE) ? 1u : 0u;
-            bool is_stor = (c.index < KMTL_VK_MAX_GFX_TEXTURES) && ((storage_mask[st] & (1u << c.index)) != 0);
+            bool is_stor = ((storage_mask[st] & (1u << c.index)) != 0);
             VkImageLayout want = is_stor ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             for (uint32_t m = 0; m < t->mip_levels; m++) {
               uint32_t amip = t->base_level + m;
@@ -7323,20 +9578,20 @@ static bool handle_commit(worker_t *w,
         color_atts[i].loadOp = lop;
         color_atts[i].storeOp = sop;
         if (t->pixfmt.is_uint) {
-          color_atts[i].clearValue.color.uint32[0] = (uint32_t)cas[i].clear_r;
-          color_atts[i].clearValue.color.uint32[1] = (uint32_t)cas[i].clear_g;
-          color_atts[i].clearValue.color.uint32[2] = (uint32_t)cas[i].clear_b;
-          color_atts[i].clearValue.color.uint32[3] = (uint32_t)cas[i].clear_a;
+          color_atts[i].clearValue.color.uint32[0] = clamp_clear_u32(cas[i].clear_r);
+          color_atts[i].clearValue.color.uint32[1] = clamp_clear_u32(cas[i].clear_g);
+          color_atts[i].clearValue.color.uint32[2] = clamp_clear_u32(cas[i].clear_b);
+          color_atts[i].clearValue.color.uint32[3] = clamp_clear_u32(cas[i].clear_a);
         } else if (t->pixfmt.is_sint) {
-          color_atts[i].clearValue.color.int32[0] = (int32_t)cas[i].clear_r;
-          color_atts[i].clearValue.color.int32[1] = (int32_t)cas[i].clear_g;
-          color_atts[i].clearValue.color.int32[2] = (int32_t)cas[i].clear_b;
-          color_atts[i].clearValue.color.int32[3] = (int32_t)cas[i].clear_a;
+          color_atts[i].clearValue.color.int32[0] = clamp_clear_i32(cas[i].clear_r);
+          color_atts[i].clearValue.color.int32[1] = clamp_clear_i32(cas[i].clear_g);
+          color_atts[i].clearValue.color.int32[2] = clamp_clear_i32(cas[i].clear_b);
+          color_atts[i].clearValue.color.int32[3] = clamp_clear_i32(cas[i].clear_a);
         } else {
-          color_atts[i].clearValue.color.float32[0] = (float)cas[i].clear_r;
-          color_atts[i].clearValue.color.float32[1] = (float)cas[i].clear_g;
-          color_atts[i].clearValue.color.float32[2] = (float)cas[i].clear_b;
-          color_atts[i].clearValue.color.float32[3] = (float)cas[i].clear_a;
+          color_atts[i].clearValue.color.float32[0] = clamp_clear_f32(cas[i].clear_r);
+          color_atts[i].clearValue.color.float32[1] = clamp_clear_f32(cas[i].clear_g);
+          color_atts[i].clearValue.color.float32[2] = clamp_clear_f32(cas[i].clear_b);
+          color_atts[i].clearValue.color.float32[3] = clamp_clear_f32(cas[i].clear_a);
         }
         if (wants_res && cas[i].resolve_tex_handle != 0 && t->sample_count > 1u) {
           vk_texture_t *rt = find_texture(w, cas[i].resolve_tex_handle, req->client_id);
@@ -7635,6 +9890,7 @@ static bool handle_commit(worker_t *w,
       }
       memcpy(slot->staging_ptr + off, rec + sizeof(c), c.length);
       staging_cursor = off + c.length;
+      slot_note_staging_write(slot, staging_cursor);
       rs.buf_idx[st][c.index] = -1;
       rs.is_bytes[st][c.index] = true;
       rs.bytes_off[st][c.index] = off;
@@ -7715,6 +9971,9 @@ static bool handle_commit(worker_t *w,
       }
       ptrdiff_t ibidx = find_buffer_idx(w, c.buf_handle, req->client_id);
       vkCmdDrawIndirect(cmd_buf, w->buffers[ibidx].buffer, c.buf_offset, 1u, 16u);
+      chunk_dispatches++;
+      if (KMTL_INDIRECT_WG_ESTIMATE <= UINT64_MAX - chunk_workgroups) chunk_workgroups += KMTL_INDIRECT_WG_ESTIMATE;
+      else chunk_workgroups = UINT64_MAX;
       any_gpu_cmd = true;
       break;
     }
@@ -7734,6 +9993,9 @@ static bool handle_commit(worker_t *w,
       VkIndexType itype = (c.index_type == 0u) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
       vkCmdBindIndexBuffer(cmd_buf, w->buffers[idx_b].buffer, c.index_buf_offset, itype);
       vkCmdDrawIndexedIndirect(cmd_buf, w->buffers[ind_b].buffer, c.indirect_buf_offset, 1u, 20u);
+      chunk_dispatches++;
+      if (KMTL_INDIRECT_WG_ESTIMATE <= UINT64_MAX - chunk_workgroups) chunk_workgroups += KMTL_INDIRECT_WG_ESTIMATE;
+      else chunk_workgroups = UINT64_MAX;
       any_gpu_cmd = true;
       break;
     }
@@ -7759,21 +10021,18 @@ static bool handle_commit(worker_t *w,
     if (submitted_pending) {
       /* Never reset a pending VkCommandBuffer or destroy objects while GPU execution may be active. */
       if (early_replied) {
-        q->last_error = KMTL_ERR_GPU;
-        q->completed_seq = seq;
-        publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+        fail_early_replied_queue(w, q, seq, KMTL_ERR_GPU, false);
       } else {
         send_err(w->sock_fd, KMTL_ERR_GPU, bad_reason, out_cap);
       }
       return false;
     }
+    slot_restore_tex_layouts(w, slot);
     vkResetCommandBuffer(cmd_buf, 0);
     if ((slot->n_deferred_pipes > 0 || slot->n_deferred_views > 0) && w->slots_in_flight > 0) {
       if (!drain_all_inflight(w)) {
         if (early_replied) {
-          q->last_error = KMTL_ERR_GPU;
-          q->completed_seq = seq;
-          publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+          fail_early_replied_queue(w, q, seq, KMTL_ERR_GPU, false);
         } else {
           send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
         }
@@ -7785,10 +10044,8 @@ static bool handle_commit(worker_t *w,
     cmd_slot_release_idle(w, slot);
     if (early_replied) {
       int32_t err_code = gpu_fatal ? KMTL_ERR_GPU : bad_status;
-      q->last_error = err_code;
-      q->completed_seq = seq;
-      publish_queue_error(w, q, seq, err_code);
-      return !gpu_fatal;
+      fail_early_replied_queue(w, q, seq, err_code, true);
+      return !gpu_fatal && q->last_error != KMTL_ERR_GPU;
     }
     if (gpu_fatal) {
       send_err(w->sock_fd, KMTL_ERR_GPU, bad_reason, out_cap);
@@ -7807,6 +10064,7 @@ static bool handle_commit(worker_t *w,
     };
     VkResult vr = vkQueueSubmit(w->queue, 1, &si, slot->fence);
     if (vr != VK_SUCCESS) {
+      slot_restore_tex_layouts(w, slot);
       bool safe_destroy = ((slot->n_deferred_pipes == 0 && slot->n_deferred_views == 0) ||
                            w->slots_in_flight == 0 || drain_all_inflight(w));
       if (safe_destroy) {
@@ -7815,9 +10073,7 @@ static bool handle_commit(worker_t *w,
         cmd_slot_release_idle(w, slot);
       }
       if (early_replied) {
-        q->last_error = KMTL_ERR_GPU;
-        q->completed_seq = seq;
-        publish_queue_error(w, q, seq, KMTL_ERR_GPU);
+        fail_early_replied_queue(w, q, seq, KMTL_ERR_GPU, false);
       } else {
         send_err(w->sock_fd, KMTL_ERR_GPU, "vkQueueSubmit failed", out_cap);
       }
@@ -7913,6 +10169,199 @@ static bool submit_oneshot_sync_cmd(worker_t *w, VkCommandBuffer cb, VkFence fen
   return true;
 }
 
+static uint32_t max_mip_levels_for_extent(uint32_t w, uint32_t h, uint32_t d) {
+  uint32_t m = w;
+  if (h > m) m = h;
+  if (d > m) m = d;
+  uint32_t levels = 1u;
+  while (m > 1u) {
+    m >>= 1u;
+    levels++;
+  }
+  return levels;
+}
+
+static bool zero_clear_image_backing(worker_t *w,
+                                     vk_image_backing_t *bk,
+                                     const kido_vk_pixfmt_t *pf,
+                                     VkImageType img_type,
+                                     VkImageUsageFlags vk_usage) {
+  if (!w || !bk || !pf || w->aux_gpu_fault || !w->pfn_cmd_pipeline_barrier2) return false;
+  VkCommandBuffer cb = w->aux_cmd_buf;
+  VkFence fence = w->aux_fence;
+
+  if (!pf->is_compressed && bk->sample_count == 1u && (vk_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+      (!((pf->is_depth || pf->is_stencil) && img_type == VK_IMAGE_TYPE_3D))) {
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) return false;
+    cmd_transition_image(w, cb, bk, 0u, bk->mip_levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageSubresourceRange rng = {
+        .aspectMask = bk->aspect_mask,
+        .baseMipLevel = 0u,
+        .levelCount = bk->mip_levels,
+        .baseArrayLayer = 0u,
+        .layerCount = bk->array_layers,
+    };
+    if (pf->is_depth || pf->is_stencil) {
+      VkClearDepthStencilValue zds = {.depth = 0.0f, .stencil = 0u};
+      vkCmdClearDepthStencilImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zds, 1u, &rng);
+    } else {
+      VkClearColorValue zc;
+      memset(&zc, 0, sizeof(zc));
+      vkCmdClearColorImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zc, 1u, &rng);
+    }
+    return submit_oneshot_sync_cmd(w, cb, fence);
+  }
+
+  if (pf->is_compressed && bk->sample_count == 1u && (vk_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    if (pf->block_w == 0u || pf->block_h == 0u || pf->block_bytes == 0u) return false;
+    uint64_t top_bw = ((uint64_t)bk->width + pf->block_w - 1ULL) / pf->block_w;
+    if (top_bw > UINT64_MAX / pf->block_bytes) return false;
+    uint64_t top_bpr = top_bw * pf->block_bytes;
+
+    VkBuffer xfer_buf = w->xfer_staging_buf;
+    VkDeviceMemory xfer_mem = VK_NULL_HANDLE;
+    uint8_t *xfer_ptr = w->xfer_staging_ptr;
+    uint64_t slab_bytes = w->slot_staging_bytes;
+    bool owned_tmp = false;
+    if (top_bpr > slab_bytes) {
+      uint64_t alloc_sz = align_up(top_bpr, 4096u);
+      void *mapped = NULL;
+      if (alloc_sz == 0u || !alloc_host_visible_vk_buffer(w, alloc_sz, &xfer_buf, &xfer_mem, &mapped)) {
+        return false;
+      }
+      xfer_ptr = (uint8_t *)mapped;
+      slab_bytes = alloc_sz;
+      owned_tmp = true;
+    } else {
+      memset(xfer_ptr, 0, (size_t)slab_bytes);
+    }
+
+    bool ok = true;
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) ok = false;
+    if (ok) {
+      cmd_transition_image(w, cb, bk, 0u, bk->mip_levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      for (uint32_t m = 0; m < bk->mip_levels && ok; m++) {
+        uint32_t mw = bk->width >> m; if (!mw) mw = 1u;
+        uint32_t mh = bk->height >> m; if (!mh) mh = 1u;
+        uint32_t md = (img_type == VK_IMAGE_TYPE_3D) ? (bk->depth >> m) : 1u; if (!md) md = 1u;
+        uint64_t bw = ((uint64_t)mw + pf->block_w - 1ULL) / pf->block_w;
+        uint64_t bh = ((uint64_t)mh + pf->block_h - 1ULL) / pf->block_h;
+        uint64_t bpr = bw * pf->block_bytes;
+        uint64_t max_brows = slab_bytes / bpr;
+        if (max_brows == 0u) max_brows = 1u;
+        for (uint32_t lay = 0; lay < bk->array_layers && ok; lay++) {
+          for (uint32_t z = 0; z < md && ok; z++) {
+            for (uint64_t brow = 0; brow < bh; ) {
+              uint64_t cbr = bh - brow;
+              if (cbr > max_brows) cbr = max_brows;
+              uint32_t y_off = (uint32_t)(brow * pf->block_h);
+              uint64_t y_end = (brow + cbr) * pf->block_h;
+              if (y_end > mh) y_end = mh;
+              VkBufferImageCopy reg = {
+                  .bufferOffset = 0,
+                  .bufferRowLength = 0,
+                  .bufferImageHeight = 0,
+                  .imageSubresource = {
+                      .aspectMask = bk->aspect_mask,
+                      .mipLevel = m,
+                      .baseArrayLayer = lay,
+                      .layerCount = 1u,
+                  },
+                  .imageOffset = {0, (int32_t)y_off, (int32_t)z},
+                  .imageExtent = {mw, (uint32_t)(y_end - y_off), 1u},
+              };
+              vkCmdCopyBufferToImage(cb, xfer_buf, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+              brow += cbr;
+            }
+          }
+        }
+      }
+      ok = submit_oneshot_sync_cmd(w, cb, fence);
+    }
+    if (owned_tmp && (!w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS)) {
+      vkUnmapMemory(w->device, xfer_mem);
+      vkDestroyBuffer(w->device, xfer_buf, NULL);
+      vkFreeMemory(w->device, xfer_mem, NULL);
+    }
+    return ok;
+  }
+
+  /* Fallback for MSAA or non-transfer-dst renderable attachments via dynamic rendering CLEAR. */
+  bool is_ds = pf->is_depth || pf->is_stencil;
+  bool can_att = w->has_dynamic_rendering && w->pfn_cmd_begin_rendering && w->pfn_cmd_end_rendering &&
+                 img_type != VK_IMAGE_TYPE_3D &&
+                 (is_ds ? ((vk_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0)
+                        : ((vk_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0));
+  if (!can_att) return false;
+
+  VkImageLayout att_layout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                   : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  for (uint32_t m = 0; m < bk->mip_levels; m++) {
+    uint32_t mw = bk->width >> m; if (!mw) mw = 1u;
+    uint32_t mh = bk->height >> m; if (!mh) mh = 1u;
+    for (uint32_t lay = 0; lay < bk->array_layers; lay++) {
+      VkImageViewCreateInfo ivci = {
+          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+          .image = bk->image,
+          .viewType = (img_type == VK_IMAGE_TYPE_1D) ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D,
+          .format = bk->vk_format,
+          .subresourceRange = {
+              .aspectMask = bk->aspect_mask,
+              .baseMipLevel = m,
+              .levelCount = 1u,
+              .baseArrayLayer = lay,
+              .layerCount = 1u,
+          },
+      };
+      VkImageView view = VK_NULL_HANDLE;
+      if (vkCreateImageView(w->device, &ivci, NULL, &view) != VK_SUCCESS) return false;
+      vkResetCommandBuffer(cb, 0);
+      VkCommandBufferBeginInfo cbbi = {
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      bool ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
+      if (ok) {
+        if (lay == 0u) cmd_transition_image(w, cb, bk, m, 1u, att_layout);
+        VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = view,
+            .imageLayout = att_layout,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        };
+        VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {mw, mh}},
+            .layerCount = 1u,
+            .colorAttachmentCount = is_ds ? 0u : 1u,
+            .pColorAttachments = is_ds ? NULL : &att,
+            .pDepthAttachment = pf->is_depth ? &att : NULL,
+            .pStencilAttachment = pf->is_stencil ? &att : NULL,
+        };
+        w->pfn_cmd_begin_rendering(cb, &ri);
+        w->pfn_cmd_end_rendering(cb);
+        ok = submit_oneshot_sync_cmd(w, cb, fence);
+      }
+      if (ok || !w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+        vkDestroyImageView(w->device, view, NULL);
+      }
+      if (!ok) return false;
+    }
+  }
+  return true;
+}
+
 static bool handle_create_texture(worker_t *w,
                                   const struct kmtl_req_hdr *req,
                                   const uint8_t *in_payload,
@@ -7966,18 +10415,37 @@ static bool handle_create_texture(worker_t *w,
         !kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "unsupported texture view format or type", out_cap);
     }
+    VkImageType par_img_type = VK_IMAGE_TYPE_2D;
+    VkImageViewType par_view_type = VK_IMAGE_VIEW_TYPE_2D;
+    if (!kido_vk_map_texture_type(parent->mtl_texture_type, &par_img_type, &par_view_type) ||
+        img_type != par_img_type) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "incompatible texture view image type", out_cap);
+    }
+    if (pf.vk_format != parent->pixfmt.vk_format &&
+        ((parent->usage & 0x10u) == 0u ||
+         !kido_vk_formats_view_compatible(&parent->pixfmt, &pf))) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "incompatible texture view pixel format", out_cap);
+    }
     if (td.level_count == 0 || td.slice_count == 0 ||
         (uint64_t)td.base_level + td.level_count > parent->mip_levels ||
         (uint64_t)td.base_slice + td.slice_count > parent->total_slices) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid texture view range", out_cap);
     }
-    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE && td.slice_count != 6u) {
-      return send_err(w->sock_fd, KMTL_ERR_INVAL, "cube texture view requires 6 slices", out_cap);
+    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE &&
+        (td.slice_count != 6u || !parent->backing->is_cube_compatible ||
+         parent->width != parent->height || parent->sample_count != 1u)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "cube texture view requires cube-compatible 6-slice parent", out_cap);
     }
-    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && (!w->has_image_cube_array || (td.slice_count % 6u) != 0)) {
+    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY &&
+        (!w->has_image_cube_array || (td.slice_count % 6u) != 0 ||
+         !parent->backing->is_cube_compatible || parent->width != parent->height ||
+         parent->sample_count != 1u)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid cube array texture view", out_cap);
     }
     bk = parent->backing;
+    if (bk->ref_count == UINT32_MAX) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture backing reference limit reached", out_cap);
+    }
     bk->ref_count++;
     base_level = parent->base_level + td.base_level;
     base_slice = parent->base_slice + td.base_slice;
@@ -8032,6 +10500,30 @@ static bool handle_create_texture(worker_t *w,
     array_length = td.array_length;
     total_slices = (mtl_tex_type == 5u || mtl_tex_type == 6u) ? (td.array_length * 6u) : td.array_length;
     if (mtl_tex_type == 7u) total_slices = 1u;
+    if (mip_levels > max_mip_levels_for_extent(width, height, depth)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "mipmapLevelCount exceeds texture dimensions", out_cap);
+    }
+    if ((mtl_tex_type == 5u || mtl_tex_type == 6u) && (width != height || sample_count != 1u)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "cube texture must be square and single-sample", out_cap);
+    }
+    if (img_type == VK_IMAGE_TYPE_1D && width > w->props.limits.maxImageDimension1D) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "1D texture exceeds device limit", out_cap);
+    }
+    if (img_type == VK_IMAGE_TYPE_2D &&
+        (width > w->props.limits.maxImageDimension2D || height > w->props.limits.maxImageDimension2D)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "2D texture exceeds device limit", out_cap);
+    }
+    if ((mtl_tex_type == 5u || mtl_tex_type == 6u) && width > w->props.limits.maxImageDimensionCube) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "cube texture exceeds device limit", out_cap);
+    }
+    if (img_type == VK_IMAGE_TYPE_3D &&
+        (width > w->props.limits.maxImageDimension3D || height > w->props.limits.maxImageDimension3D ||
+         depth > w->props.limits.maxImageDimension3D || sample_count != 1u)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "3D texture exceeds device limit", out_cap);
+    }
+    if (total_slices > w->props.limits.maxImageArrayLayers) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "texture arrayLayers exceeds device limit", out_cap);
+    }
     if (usage == 0u) {
       usage = (storage_mode == KMTL_STORAGE_MODE_MEMORYLESS) ? 0x4u : 0x1u;
     }
@@ -8054,7 +10546,8 @@ static bool handle_create_texture(worker_t *w,
         return send_err(w->sock_fd, KMTL_ERR_INVAL, "depth-stencil format unsupported as attachment", out_cap);
       }
     } else if (!pf.is_compressed) {
-      if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && (usage == 0u || (usage & 0x4u))) {
+      if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+          (usage == 0u || (usage & 0x4u) || sample_count > 1u)) {
         vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       }
     }
@@ -8093,6 +10586,17 @@ static bool handle_create_texture(worker_t *w,
     }
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(w->device, img, &mr);
+    if (!vram_budget_allows(w, mr.size) && w->slots_in_flight > 0) {
+      if (!drain_all_inflight(w)) {
+        vkDestroyImage(w->device, img, NULL);
+        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        return false;
+      }
+    }
+    if (!vram_budget_allows(w, mr.size)) {
+      vkDestroyImage(w->device, img, NULL);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "GPU VRAM memory quota exhausted", out_cap);
+    }
     int mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mtype < 0) mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, 0);
     if (mtype < 0) {
@@ -8125,6 +10629,7 @@ static bool handle_create_texture(worker_t *w,
     bk->image = img;
     bk->memory = mem;
     bk->vk_format = pf.vk_format;
+    bk->is_cube_compatible = (create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
     bk->aspect_mask = pf.aspect_mask;
     bk->width = width;
     bk->height = height;
@@ -8135,6 +10640,17 @@ static bool handle_create_texture(worker_t *w,
     bk->allocated_bytes = mr.size;
     bk->create_desc = td;
     for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
+    w->tex_vram_bytes += mr.size;
+    /* Zero-clear newly allocated DEVICE_LOCAL image memory before exposing to guest. */
+    if (!zero_clear_image_backing(w, bk, &pf, img_type, vk_usage)) {
+      bool fatal = w->aux_gpu_fault;
+      if (!fatal || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+        backing_release(w, bk);
+      }
+      send_err(w->sock_fd, fatal ? KMTL_ERR_GPU : KMTL_ERR_INVAL,
+               "failed zero-initializing texture memory", out_cap);
+      return !fatal;
+    }
   }
 
   VkComponentMapping swizzle = {
@@ -8199,20 +10715,25 @@ static bool handle_create_texture(worker_t *w,
     if (!w->textures[i].active) { idx = i; break; }
   }
   if (idx == w->textures_cap) {
-    size_t ncap = w->textures_cap ? w->textures_cap * 2 : 64;
-    vk_texture_t *nt = realloc(w->textures, ncap * sizeof(*nt));
+    size_t ncap = 0u;
+    vk_texture_t *nt = (vk_texture_t *)safe_grow_array(w->textures, w->textures_cap, 64u, sizeof(*nt), &ncap, true);
     if (!nt) {
       if (attach_view && attach_view != sample_view) vkDestroyImageView(w->device, attach_view, NULL);
       vkDestroyImageView(w->device, sample_view, NULL);
       backing_release(w, bk);
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
     }
-    memset(nt + w->textures_cap, 0, (ncap - w->textures_cap) * sizeof(*nt));
     w->textures = nt;
     w->textures_cap = ncap;
   }
 
-  uint64_t handle = w->next_handle++;
+  uint64_t handle = 0u;
+  if (!alloc_handle(w, false, &handle)) {
+    if (attach_view && attach_view != sample_view) vkDestroyImageView(w->device, attach_view, NULL);
+    vkDestroyImageView(w->device, sample_view, NULL);
+    backing_release(w, bk);
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture handle space exhausted", out_cap);
+  }
   vk_texture_t *t = &w->textures[idx];
   memset(t, 0, sizeof(*t));
   t->active = true;
@@ -8286,19 +10807,29 @@ static bool handle_texture_transfer(worker_t *w,
   struct kmtl_tex_region_req rr;
   memcpy(&rr, in_payload, sizeof(rr));
 
+  VkImageAspectFlags copy_aspect = t->pixfmt.aspect_mask;
+  if (t->pixfmt.is_depth && t->pixfmt.is_stencil) {
+    copy_aspect = (rr.flags & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+  }
+  kido_vk_pixfmt_t eff_pf = t->pixfmt;
+  eff_pf.block_bytes = kido_vk_aspect_block_bytes(&t->pixfmt, copy_aspect);
+  if (eff_pf.block_bytes == 0u) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid texture transfer aspect format", out_cap);
+  }
+
   uint64_t min_row = 0;
   if (is_upload) {
     uint64_t avail = (uint64_t)in_len - sizeof(rr);
     if (rr.data_len > avail ||
         !kido_vk_validate_tex_region(t->width, t->height, t->depth, t->mip_levels, t->total_slices,
-                                     &t->pixfmt, &rr, rr.data_len, &min_row)) {
+                                     &eff_pf, &rr, rr.data_len, &min_row)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "replaceRegion bounds exceed texture or payload", out_cap);
     }
   } else {
     uint32_t max_out = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? out_cap : KMTL_MAX_OUT_PAYLOAD;
     if (rr.data_len == 0 || rr.data_len > max_out ||
         !kido_vk_validate_tex_region(t->width, t->height, t->depth, t->mip_levels, t->total_slices,
-                                     &t->pixfmt, &rr, rr.data_len, &min_row)) {
+                                     &eff_pf, &rr, rr.data_len, &min_row)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "getBytes region or output buffer invalid", out_cap);
     }
   }
@@ -8328,14 +10859,22 @@ static bool handle_texture_transfer(worker_t *w,
   uint8_t *xfer_ptr = w->xfer_staging_ptr;
   bool owned_tmp = false;
   if (packed_bytes > w->slot_staging_bytes) {
+    uint64_t tmp_alloc = align_up(packed_bytes, 4096u);
+    if (tmp_alloc == 0ULL || !vram_budget_allows(w, tmp_alloc)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture staging buffer exceeds VRAM quota", out_cap);
+    }
     void *mapped = NULL;
-    if (!alloc_host_visible_vk_buffer(w, align_up(packed_bytes, 4096u), &xfer_buf, &xfer_mem, &mapped)) {
+    if (!alloc_host_visible_vk_buffer(w, tmp_alloc, &xfer_buf, &xfer_mem, &mapped)) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed to allocate texture staging buffer", out_cap);
     }
     xfer_ptr = (uint8_t *)mapped;
     owned_tmp = true;
   }
 
+  /* Zero-clear shared staging slice prior to transfer to prevent stale cross-call residue. */
+  if (!owned_tmp) {
+    memset(xfer_ptr, 0, (size_t)packed_bytes);
+  }
   if (is_upload) {
     const uint8_t *src = in_payload + sizeof(rr);
     uint64_t bpr = rr.bytes_per_row ? rr.bytes_per_row : min_row;
@@ -8350,10 +10889,6 @@ static bool handle_texture_transfer(worker_t *w,
     }
   }
 
-  VkImageAspectFlags copy_aspect = t->pixfmt.aspect_mask;
-  if (t->pixfmt.is_depth && t->pixfmt.is_stencil) {
-    copy_aspect = (rr.flags & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-  }
   uint32_t abs_mip = t->base_level + rr.mipmap_level;
   uint32_t abs_slice = (t->mtl_texture_type == 7u) ? 0u : (t->base_slice + rr.slice);
 
@@ -8392,10 +10927,14 @@ static bool handle_texture_transfer(worker_t *w,
   }
 
   if (!ok) {
-    if (owned_tmp && (!w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS)) {
-      vkUnmapMemory(w->device, xfer_mem);
-      vkDestroyBuffer(w->device, xfer_buf, NULL);
-      vkFreeMemory(w->device, xfer_mem, NULL);
+    bool gpu_idle = (!w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS);
+    if (gpu_idle) {
+      memset(xfer_ptr, 0, (size_t)packed_bytes);
+      if (owned_tmp) {
+        vkUnmapMemory(w->device, xfer_mem);
+        vkDestroyBuffer(w->device, xfer_buf, NULL);
+        vkFreeMemory(w->device, xfer_mem, NULL);
+      }
     }
     send_err(w->sock_fd, KMTL_ERR_GPU, "texture transfer GPU command failed", out_cap);
     return false;
@@ -8409,6 +10948,7 @@ static bool handle_texture_transfer(worker_t *w,
   } else {
     uint8_t *out_buf = calloc(1, (size_t)rr.data_len);
     if (!out_buf) {
+      memset(xfer_ptr, 0, (size_t)packed_bytes);
       if (owned_tmp) {
         vkUnmapMemory(w->device, xfer_mem);
         vkDestroyBuffer(w->device, xfer_buf, NULL);
@@ -8419,10 +10959,21 @@ static bool handle_texture_transfer(worker_t *w,
     uint64_t bpr = rr.bytes_per_row ? rr.bytes_per_row : min_row;
     uint64_t bpi = rr.bytes_per_image ? rr.bytes_per_image : (bpr * blocks_h);
     const uint8_t *src = xfer_ptr;
+    bool mask_d24_top = (t->backing->vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                         copy_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
     for (uint32_t z = 0; z < rr.depth; z++) {
       uint8_t *slice_dst = out_buf + (uint64_t)z * bpi;
       for (uint64_t row = 0; row < blocks_h; row++) {
-        memcpy(slice_dst + row * bpr, src, (size_t)min_row);
+        uint8_t *rdst = slice_dst + row * bpr;
+        memcpy(rdst, src, (size_t)min_row);
+        if (mask_d24_top) {
+          for (uint64_t off = 0u; off + 4ULL <= min_row; off += 4ULL) {
+            uint32_t px = 0u;
+            memcpy(&px, rdst + off, 4u);
+            px &= 0x00FFFFFFu;
+            memcpy(rdst + off, &px, 4u);
+          }
+        }
         src += min_row;
       }
     }
@@ -8432,6 +10983,7 @@ static bool handle_texture_transfer(worker_t *w,
     free(out_buf);
   }
 
+  memset(xfer_ptr, 0, (size_t)packed_bytes);
   if (owned_tmp) {
     vkUnmapMemory(w->device, xfer_mem);
     vkDestroyBuffer(w->device, xfer_buf, NULL);
@@ -8528,18 +11080,21 @@ static bool handle_create_sampler(worker_t *w,
     if (!w->samplers[i].active) { idx = i; break; }
   }
   if (idx == w->samplers_cap) {
-    size_t ncap = w->samplers_cap ? w->samplers_cap * 2 : 32;
-    vk_sampler_t *ns = realloc(w->samplers, ncap * sizeof(*ns));
+    size_t ncap = 0u;
+    vk_sampler_t *ns = (vk_sampler_t *)safe_grow_array(w->samplers, w->samplers_cap, 32u, sizeof(*ns), &ncap, true);
     if (!ns) {
       vkDestroySampler(w->device, samp, NULL);
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
     }
-    memset(ns + w->samplers_cap, 0, (ncap - w->samplers_cap) * sizeof(*ns));
     w->samplers = ns;
     w->samplers_cap = ncap;
   }
 
-  uint64_t handle = w->next_handle++;
+  uint64_t handle = 0u;
+  if (!alloc_handle(w, false, &handle)) {
+    vkDestroySampler(w->device, samp, NULL);
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "sampler handle space exhausted", out_cap);
+  }
   vk_sampler_t *s = &w->samplers[idx];
   memset(s, 0, sizeof(*s));
   s->active = true;
@@ -8623,15 +11178,18 @@ static bool handle_create_depth_stencil(worker_t *w,
     if (!w->depth_stencils[i].active) { idx = i; break; }
   }
   if (idx == w->depth_stencils_cap) {
-    size_t ncap = w->depth_stencils_cap ? w->depth_stencils_cap * 2 : 32;
-    vk_depth_stencil_t *nd = realloc(w->depth_stencils, ncap * sizeof(*nd));
+    size_t ncap = 0u;
+    vk_depth_stencil_t *nd = (vk_depth_stencil_t *)safe_grow_array(
+        w->depth_stencils, w->depth_stencils_cap, 32u, sizeof(*nd), &ncap, true);
     if (!nd) return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
-    memset(nd + w->depth_stencils_cap, 0, (ncap - w->depth_stencils_cap) * sizeof(*nd));
     w->depth_stencils = nd;
     w->depth_stencils_cap = ncap;
   }
 
-  uint64_t handle = w->next_handle++;
+  uint64_t handle = 0u;
+  if (!alloc_handle(w, false, &handle)) {
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "depth-stencil handle space exhausted", out_cap);
+  }
   vk_depth_stencil_t *d = &w->depth_stencils[idx];
   memset(d, 0, sizeof(*d));
   d->active = true;
@@ -8727,8 +11285,8 @@ static bool handle_create_render_pipeline(worker_t *w,
                 (size_t)rpd.num_vertex_attrs * sizeof(struct kmtl_vertex_attr_desc) +
                 (size_t)rpd.num_vertex_layouts * sizeof(struct kmtl_vertex_layout_desc) +
                 (size_t)rpd.label_len;
-  if (need > in_len) {
-    return send_err(w->sock_fd, KMTL_ERR_INVAL, "truncated render pipeline descriptor", out_cap);
+  if (need != in_len) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "malformed render pipeline descriptor length", out_cap);
   }
 
   vk_function_t *vtx_fn = find_function(w, rpd.vertex_fn_handle, req->client_id);
@@ -8820,33 +11378,22 @@ static bool handle_create_render_pipeline(worker_t *w,
     tmp.stencil_format = spf.vk_format;
   }
 
-  /* Parse vertex attributes & vertex buffer layouts. */
+  /* Parse and validate vertex attributes & vertex buffer layouts. */
   size_t pos = sizeof(rpd);
   tmp.num_vtx_attrs = rpd.num_vertex_attrs;
   for (uint32_t i = 0; i < rpd.num_vertex_attrs; i++) {
     memcpy(&tmp.vtx_attrs[i], in_payload + pos, sizeof(struct kmtl_vertex_attr_desc));
     pos += sizeof(struct kmtl_vertex_attr_desc);
-    VkFormat vf;
-    if (tmp.vtx_attrs[i].attr_index >= KMTL_MAX_VERTEX_ATTRS ||
-        tmp.vtx_attrs[i].buffer_index >= KMTL_MAX_BUFFER_SLOTS ||
-        !kido_vk_map_vertex_format(tmp.vtx_attrs[i].format, &vf)) {
-      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid vertex attribute descriptor", out_cap);
-    }
   }
   tmp.num_vtx_layouts = rpd.num_vertex_layouts;
   for (uint32_t i = 0; i < rpd.num_vertex_layouts; i++) {
     memcpy(&tmp.vtx_layouts[i], in_payload + pos, sizeof(struct kmtl_vertex_layout_desc));
     pos += sizeof(struct kmtl_vertex_layout_desc);
-    if (tmp.vtx_layouts[i].layout_index >= KMTL_MAX_VERTEX_LAYOUTS ||
-        tmp.vtx_layouts[i].step_function > 4u) {
-      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid vertex layout descriptor", out_cap);
-    }
-    tmp.vtx_input_buf_mask |= (1u << tmp.vtx_layouts[i].layout_index);
   }
-  for (uint32_t i = 0; i < tmp.num_vtx_attrs; i++) {
-    if ((tmp.vtx_input_buf_mask & (1u << tmp.vtx_attrs[i].buffer_index)) == 0) {
-      return send_err(w->sock_fd, KMTL_ERR_INVAL, "vertex attribute references undeclared layout", out_cap);
-    }
+  if (!kido_vk_validate_vertex_desc_limits(tmp.vtx_attrs, tmp.num_vtx_attrs,
+                                             tmp.vtx_layouts, tmp.num_vtx_layouts,
+                                             &w->props.limits, &tmp.vtx_input_buf_mask)) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid vertex attribute or layout descriptor", out_cap);
   }
 
   VkShaderModuleCreateInfo vsmci = {
@@ -8943,27 +11490,38 @@ static bool handle_create_render_pipeline(worker_t *w,
     if (!w->render_pipelines[i].active) { idx = i; break; }
   }
   if (idx == w->render_pipelines_cap) {
-    size_t ncap = w->render_pipelines_cap ? w->render_pipelines_cap * 2 : 32;
-    vk_render_pipeline_t *nrp = realloc(w->render_pipelines, ncap * sizeof(*nrp));
+    size_t ncap = 0u;
+    vk_render_pipeline_t *nrp = (vk_render_pipeline_t *)safe_grow_array(
+        w->render_pipelines, w->render_pipelines_cap, 32u, sizeof(*nrp), &ncap, true);
     if (!nrp) {
       goto rpso_oom;
     }
-    memset(nrp + w->render_pipelines_cap, 0, (ncap - w->render_pipelines_cap) * sizeof(*nrp));
     w->render_pipelines = nrp;
     w->render_pipelines_cap = ncap;
   }
 
-  uint64_t handle = w->next_handle++;
+  tmp.desc_payload = malloc(in_len);
+  if (!tmp.desc_payload) goto rpso_oom;
+  memcpy(tmp.desc_payload, in_payload, in_len);
+  tmp.desc_len = in_len;
+
+  if ((vtx_fn->spec && vtx_fn->spec->ref_count == UINT32_MAX) ||
+      (frag_fn && frag_fn->spec && frag_fn->spec->ref_count == UINT32_MAX)) {
+    free(tmp.desc_payload);
+    tmp.desc_payload = NULL;
+    goto rpso_oom;
+  }
+  uint64_t handle = 0u;
+  if (!alloc_handle(w, false, &handle)) {
+    free(tmp.desc_payload);
+    tmp.desc_payload = NULL;
+    goto rpso_oom;
+  }
   tmp.active = true;
   tmp.handle = handle;
   tmp.client_id = req->client_id;
   tmp.vtx_spec = fn_spec_retain(vtx_fn->spec);
   tmp.frag_spec = frag_fn ? fn_spec_retain(frag_fn->spec) : NULL;
-  tmp.desc_payload = malloc(in_len);
-  if (tmp.desc_payload) {
-    memcpy(tmp.desc_payload, in_payload, in_len);
-    tmp.desc_len = in_len;
-  }
   w->render_pipelines[idx] = tmp;
 
   struct kmtl_resp_hdr resp = {0};
@@ -9003,6 +11561,7 @@ static bool handle_rpc(worker_t *w,
                        uint32_t in_len,
                        uint32_t out_cap,
                        int *passed_fd) {
+  w->cur_rpc_client_id = (frame_kind == KMTL_FRAME_GUEST_RPC) ? req->client_id : 0u;
   if (frame_kind == KMTL_FRAME_VMM_RESET) {
     if (!reset_all(w)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "GPU reset failed", out_cap);
@@ -9088,13 +11647,14 @@ static bool handle_rpc(worker_t *w,
     if (page_len == 0 || slot_count == 0 || page_len > w->shm_size) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "invalid completion page size", out_cap);
     }
-    if (w->used_bytes > w->shm_size - page_len && w->slots_in_flight > 0) {
+    if ((w->used_bytes > w->shm_size - page_len || !vram_budget_allows(w, page_len)) &&
+        w->slots_in_flight > 0) {
       if (!drain_all_inflight(w)) {
         send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
         return false;
       }
     }
-    if (w->used_bytes > w->shm_size - page_len) {
+    if (w->used_bytes > w->shm_size - page_len || !vram_budget_allows(w, page_len)) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "GPU memory quota exhausted", out_cap);
     }
     uint64_t comp_off = 0;
@@ -9167,9 +11727,6 @@ static bool handle_rpc(worker_t *w,
         return send_err(w->sock_fd, KMTL_ERR_NOMEM, "buffer handle limit reached", out_cap);
       }
     }
-    if (w->next_handle > 0xFFFFFFFFULL) {
-      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "buffer handle space exhausted", out_cap);
-    }
     uint64_t req_len = req->arg0 ? req->arg0 : 1;
     uint64_t aligned_len = align_up(req_len, w->host_page_size);
     if (aligned_len == 0 || aligned_len > w->shm_size || aligned_len > w->props.limits.maxStorageBufferRange) {
@@ -9190,14 +11747,16 @@ static bool handle_rpc(worker_t *w,
         shm_len = padded;
       }
     }
-    if (w->used_bytes > w->shm_size - shm_len && w->slots_in_flight > 0) {
+    if ((w->used_bytes > w->shm_size - shm_len || !vram_budget_allows(w, shm_len)) &&
+        w->slots_in_flight > 0) {
       if (!drain_all_inflight(w)) {
         send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
         return false;
       }
     }
-    if (w->used_bytes > w->shm_size - shm_len) {
-      if (shm_len > aligned_len && w->used_bytes <= w->shm_size - aligned_len) {
+    if (w->used_bytes > w->shm_size - shm_len || !vram_budget_allows(w, shm_len)) {
+      if (shm_len > aligned_len && w->used_bytes <= w->shm_size - aligned_len &&
+          vram_budget_allows(w, aligned_len)) {
         shm_len = aligned_len;
       } else {
         return send_err(w->sock_fd, KMTL_ERR_NOMEM, "GPU memory quota exhausted", out_cap);
@@ -9239,7 +11798,8 @@ static bool handle_rpc(worker_t *w,
         /* Driver required more tail padding than pre-probed (e.g. Broadcom v3dv +256B TMU pad).
            First try re-allocating a contiguous padded SHM range; if SHM is tight, fall back to
            UDMABUF_CREATE_LIST with an isolated zero guard memfd so exact page multiples stay zero-copy. */
-        if (need_shm_len <= w->shm_size && w->used_bytes <= w->shm_size - need_shm_len) {
+        if (need_shm_len <= w->shm_size && w->used_bytes <= w->shm_size - need_shm_len &&
+            vram_budget_allows(w, need_shm_len)) {
           kmtl_shm_free(&w->shm_alloc, shm_off, shm_len);
           uint64_t retry_off = 0;
           if (kmtl_shm_alloc(&w->shm_alloc, need_shm_len, &retry_off)) {
@@ -9285,8 +11845,8 @@ static bool handle_rpc(worker_t *w,
       if (!w->buffers[i].active) { idx = i; break; }
     }
     if (idx == w->buffers_cap) {
-      size_t ncap = w->buffers_cap ? w->buffers_cap * 2 : 64;
-      vk_buffer_t *nb = realloc(w->buffers, ncap * sizeof(*nb));
+      size_t ncap = 0u;
+      vk_buffer_t *nb = (vk_buffer_t *)safe_grow_array(w->buffers, w->buffers_cap, 64u, sizeof(*nb), &ncap, true);
       if (!nb) {
         if (mapped) vkUnmapMemory(w->device, mem);
         vkDestroyBuffer(w->device, buf, NULL);
@@ -9295,13 +11855,20 @@ static bool handle_rpc(worker_t *w,
         kmtl_shm_free(&w->shm_alloc, shm_off, shm_len);
         return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
       }
-      memset(nb + w->buffers_cap, 0, (ncap - w->buffers_cap) * sizeof(*nb));
       for (size_t k = w->buffers_cap; k < ncap; k++) nb[k].dmabuf_fd = -1;
       w->buffers = nb;
       w->buffers_cap = ncap;
     }
 
-    uint64_t handle = w->next_handle++;
+    uint64_t handle = 0u;
+    if (!alloc_handle(w, true, &handle)) {
+      if (mapped) vkUnmapMemory(w->device, mem);
+      vkDestroyBuffer(w->device, buf, NULL);
+      vkFreeMemory(w->device, mem, NULL);
+      if (dmabuf_fd >= 0) close(dmabuf_fd);
+      kmtl_shm_free(&w->shm_alloc, shm_off, shm_len);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "buffer handle space exhausted", out_cap);
+    }
     vk_buffer_t *slot = &w->buffers[idx];
     slot->active = true;
     slot->pending_destroy = false;
@@ -9369,6 +11936,7 @@ static bool handle_rpc(worker_t *w,
     air2_msl_macro_t *macros = NULL;
     char **mkeys = NULL;
     char **mvals = NULL;
+    size_t macro_bytes = 0u;
     if (co.num_macros > 0) {
       macros = calloc(co.num_macros, sizeof(*macros));
       mkeys = calloc(co.num_macros, sizeof(*mkeys));
@@ -9401,11 +11969,18 @@ static bool handle_rpc(worker_t *w,
         if (mh.val_len > 0) memcpy(mvals[i], in_payload + pos, mh.val_len);
         mvals[i][mh.val_len] = '\0';
         pos += mh.val_len;
+        macro_bytes += (size_t)mh.key_len + (size_t)mh.val_len;
         macros[i].key = mkeys[i];
         macros[i].key_len = mh.key_len;
         macros[i].val = mvals[i];
         macros[i].val_len = mh.val_len;
       }
+    }
+    if (pos != in_len) goto bad_macros;
+    if (macro_bytes > KMTL_MAX_TOTAL_LIB_SOURCE_BYTES ||
+        co.source_len > KMTL_MAX_TOTAL_LIB_SOURCE_BYTES - macro_bytes ||
+        w->total_lib_source_bytes > KMTL_MAX_TOTAL_LIB_SOURCE_BYTES - (co.source_len + macro_bytes)) {
+      goto bad_macros_nomem;
     }
 
     size_t idx = w->libraries_cap;
@@ -9413,16 +11988,24 @@ static bool handle_rpc(worker_t *w,
       if (!w->libraries[i].active) { idx = i; break; }
     }
     if (idx == w->libraries_cap) {
-      size_t ncap = w->libraries_cap ? w->libraries_cap * 2 : 32;
-      vk_library_t *nl = realloc(w->libraries, ncap * sizeof(*nl));
-      if (!nl) goto bad_macros;
-      memset(nl + w->libraries_cap, 0, (ncap - w->libraries_cap) * sizeof(*nl));
+      size_t ncap = 0u;
+      vk_library_t *nl = (vk_library_t *)safe_grow_array(
+          w->libraries, w->libraries_cap, 32u, sizeof(*nl), &ncap, true);
+      if (!nl) goto bad_macros_nomem;
       w->libraries = nl;
       w->libraries_cap = ncap;
     }
 
-    uint64_t handle = w->next_handle++;
+    vk_lib_blob_t *blob = lib_blob_create(w, KMST_LIB_SOURCE, in_payload, in_len);
+    if (!blob) goto bad_macros_nomem;
+
+    uint64_t handle = 0u;
+    if (!alloc_handle(w, false, &handle)) {
+      lib_blob_release(w, blob);
+      goto bad_macros_nomem;
+    }
     vk_library_t *lib = &w->libraries[idx];
+    memset(lib, 0, sizeof(*lib));
     lib->active = true;
     lib->handle = handle;
     lib->client_id = req->client_id;
@@ -9432,16 +12015,17 @@ static bool handle_rpc(worker_t *w,
     lib->macro_keys = mkeys;
     lib->macro_vals = mvals;
     lib->num_macros = co.num_macros;
-    lib->blob = lib_blob_create(KMST_LIB_SOURCE, in_payload, in_len);
-    w->total_lib_source_bytes += co.source_len;
+    lib->macro_bytes = macro_bytes;
+    lib->blob = blob;
+    w->total_lib_source_bytes += co.source_len + macro_bytes;
 
     size_t max_names = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? (size_t)out_cap : (size_t)KMTL_MAX_OUT_PAYLOAD;
     char *names_buf = NULL;
     size_t names_len = 0;
     char perr[512] = {0};
     if (kido_air2_available()) {
-      /* Preserve empty-name success on comments-only or non-matching MSL source. */
-      (void)kido_air2_inspect_msl_names(src, co.source_len, w->has_graphics, &names_buf, &names_len,
+      /* Inspect MSL strictly inside the isolated --air-sandbox subprocess. */
+      (void)inspect_msl_names_sandboxed(w, src, co.source_len, w->has_graphics, &names_buf, &names_len,
                                         max_names, perr, sizeof(perr));
     }
 
@@ -9451,6 +12035,13 @@ static bool handle_rpc(worker_t *w,
     bool ok = send_resp(w->sock_fd, resp, names_buf, (uint32_t)names_len, out_cap);
     free(names_buf);
     return ok;
+
+  bad_macros_nomem:
+    free(src);
+    if (mkeys) { for (uint32_t i = 0; i < co.num_macros; i++) free(mkeys[i]); }
+    if (mvals) { for (uint32_t i = 0; i < co.num_macros; i++) free(mvals[i]); }
+    free(mkeys); free(mvals); free(macros);
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "shader library source memory quota exhausted", out_cap);
 
   bad_macros:
     free(src);
@@ -9471,52 +12062,55 @@ static bool handle_rpc(worker_t *w,
     if (!in_payload || in_len == 0 || in_len > KIDO_METALLIB_MAX_BYTES) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "metallib payload empty or oversized", out_cap);
     }
-    if (w->total_lib_binary_bytes > KMTL_MAX_TOTAL_LIB_BINARY_BYTES - in_len) {
+    if (in_len > KMTL_MAX_TOTAL_LIB_BINARY_BYTES ||
+        w->total_lib_binary_bytes > KMTL_MAX_TOTAL_LIB_BINARY_BYTES - in_len) {
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "binary library memory quota exhausted", out_cap);
     }
     size_t max_names = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? (size_t)out_cap : (size_t)KMTL_MAX_OUT_PAYLOAD;
     char *names_buf = NULL;
     size_t names_len = 0;
     char perr[512] = {0};
-    if (!kido_air2_inspect_metallib_names_ex(in_payload, in_len, w->has_graphics, &names_buf, &names_len, max_names, perr, sizeof(perr))) {
+    if (!inspect_metallib_names_sandboxed(w, in_payload, in_len, w->has_graphics,
+                                          &names_buf, &names_len, max_names, perr, sizeof(perr))) {
       return send_err(w->sock_fd, KMTL_ERR_COMPILE, perr, out_cap);
     }
-
-    uint8_t *bin_copy = malloc(in_len);
-    if (!bin_copy) {
-      free(names_buf);
-      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
-    }
-    memcpy(bin_copy, in_payload, in_len);
 
     size_t idx = w->libraries_cap;
     for (size_t i = 0; i < w->libraries_cap; i++) {
       if (!w->libraries[i].active) { idx = i; break; }
     }
     if (idx == w->libraries_cap) {
-      size_t ncap = w->libraries_cap ? w->libraries_cap * 2 : 32;
-      vk_library_t *nl = realloc(w->libraries, ncap * sizeof(*nl));
+      size_t ncap = 0u;
+      vk_library_t *nl = (vk_library_t *)safe_grow_array(
+          w->libraries, w->libraries_cap, 32u, sizeof(*nl), &ncap, true);
       if (!nl) {
         free(names_buf);
-        free(bin_copy);
         return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
       }
-      memset(nl + w->libraries_cap, 0, (ncap - w->libraries_cap) * sizeof(*nl));
       w->libraries = nl;
       w->libraries_cap = ncap;
     }
 
-    uint64_t handle = w->next_handle++;
+    vk_lib_blob_t *blob = lib_blob_create(w, KMST_LIB_DATA, in_payload, in_len);
+    if (!blob) {
+      free(names_buf);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "binary library memory quota exhausted", out_cap);
+    }
+    uint64_t handle = 0u;
+    if (!alloc_handle(w, false, &handle)) {
+      lib_blob_release(w, blob);
+      free(names_buf);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "library handle space exhausted", out_cap);
+    }
     vk_library_t *lib = &w->libraries[idx];
     memset(lib, 0, sizeof(*lib));
     lib->active = true;
     lib->handle = handle;
     lib->client_id = req->client_id;
     lib->is_binary = true;
-    lib->binary = bin_copy;
-    lib->binary_len = in_len;
-    lib->blob = lib_blob_create(KMST_LIB_DATA, in_payload, in_len);
-    w->total_lib_binary_bytes += in_len;
+    lib->binary = blob->payload;
+    lib->binary_len = blob->payload_len;
+    lib->blob = blob;
 
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
@@ -9590,6 +12184,10 @@ static bool handle_rpc(worker_t *w,
         pos += (size_t)pad_len;
       }
     }
+    if (pos != in_len) {
+      free(consts);
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "trailing bytes in function request", out_cap);
+    }
 
     uint32_t *spirv = NULL;
     size_t spirv_bytes = 0;
@@ -9604,7 +12202,8 @@ static bool handle_rpc(worker_t *w,
         return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "binary metallib requires libair2", out_cap);
       }
       uint32_t lib_fn_type = KMTL_FN_TYPE_UNKNOWN;
-      if (kido_air2_find_metallib_fn_type(lib->binary, lib->binary_len, fn_name, &lib_fn_type, err, sizeof(err))) {
+      if (find_metallib_fn_type_sandboxed(w, lib->binary, lib->binary_len, fn_name,
+                                          &lib_fn_type, err, sizeof(err))) {
         if (!w->has_graphics && lib_fn_type != KMTL_FN_TYPE_KERNEL) {
           free(consts);
           return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "graphics functions disabled on compute-only worker", out_cap);
@@ -9626,6 +12225,7 @@ static bool handle_rpc(worker_t *w,
       spirv_bytes = ar.bytes;
       binding_mask = ar.binding_mask;
       readonly_mask = ar.readonly_mask;
+      if (ar.mtl_fn_type != KMTL_FN_TYPE_UNKNOWN) fn_type = ar.mtl_fn_type;
     } else {
       if (!kido_air2_available()) {
         free(consts);
@@ -9637,7 +12237,7 @@ static bool handle_rpc(worker_t *w,
         return send_err(w->sock_fd, KMTL_ERR_COMPILE, "failed to initialize air2 target capabilities", out_cap);
       }
       kido_air2_glsl_t tr;
-      if (!kido_air2_compile_msl_glsl(&w->air_sess, lib->source, lib->source_len, lib->macros,
+      if (!compile_msl_glsl_sandboxed(w, lib->source, lib->source_len, lib->macros,
                                       lib->num_macros, fn_name, w->has_graphics, &caps, &tr, err,
                                       sizeof(err))) {
         free(consts);
@@ -9662,23 +12262,28 @@ static bool handle_rpc(worker_t *w,
 
     kido_spv_info_t spv_info;
     memset(&spv_info, 0, sizeof(spv_info));
-    if (kido_spirv_reflect(spirv, spirv_bytes, &spv_info)) {
-      if (spv_info.mtl_fn_type != KMTL_FN_TYPE_UNKNOWN) {
-        fn_type = spv_info.mtl_fn_type;
-      }
-      uint32_t set_idx = (fn_type == KMTL_FN_TYPE_FRAGMENT) ? 1u : 0u;
-      if (binding_mask == 0u) binding_mask = spv_info.buf_mask[set_idx];
-      if (readonly_mask == 0u) readonly_mask = spv_info.buf_readonly_mask[set_idx];
+    if (!kido_spirv_reflect(spirv, spirv_bytes, &spv_info)) {
+      free(spirv);
+      free(consts);
+      return send_err(w->sock_fd, KMTL_ERR_COMPILE, "SPIR-V validation or reflection failed", out_cap);
     }
+    fn_type = spv_info.mtl_fn_type;
+    uint32_t set_idx = (fn_type == KMTL_FN_TYPE_FRAGMENT) ? 1u : 0u;
+    uint32_t orig_bmask = binding_mask;
+    binding_mask |= spv_info.buf_mask[set_idx];
+    readonly_mask = (orig_bmask == 0u && readonly_mask == 0u)
+                        ? spv_info.buf_readonly_mask[set_idx]
+                        : (readonly_mask & spv_info.buf_readonly_mask[set_idx]);
     if (!w->has_graphics && fn_type != KMTL_FN_TYPE_KERNEL) {
       free(spirv);
       free(consts);
       return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "graphics functions disabled on compute-only worker", out_cap);
     }
 
-    if (spirv_bytes > KMTL_MAX_TOTAL_FN_SPIRV_BYTES ||
-        w->total_fn_spirv_bytes > KMTL_MAX_TOTAL_FN_SPIRV_BYTES - spirv_bytes) {
-      free(spirv);
+    vk_fn_spec_t *spec = fn_spec_create(w, lib->blob, NULL, fn_name, in_payload, in_len, fn_type,
+                                        lib->is_binary, binding_mask, readonly_mask, spirv, spirv_bytes);
+    free(spirv);
+    if (!spec) {
       free(consts);
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "compiled function SPIR-V memory quota exhausted", out_cap);
     }
@@ -9688,36 +12293,40 @@ static bool handle_rpc(worker_t *w,
       if (!w->functions[i].active) { idx = i; break; }
     }
     if (idx == w->functions_cap) {
-      size_t ncap = w->functions_cap ? w->functions_cap * 2 : 64;
-      vk_function_t *nf = realloc(w->functions, ncap * sizeof(*nf));
+      size_t ncap = 0u;
+      vk_function_t *nf = (vk_function_t *)safe_grow_array(
+          w->functions, w->functions_cap, 64u, sizeof(*nf), &ncap, true);
       if (!nf) {
-        free(spirv);
+        fn_spec_release(w, spec);
         free(consts);
         return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
       }
-      memset(nf + w->functions_cap, 0, (ncap - w->functions_cap) * sizeof(*nf));
       w->functions = nf;
       w->functions_cap = ncap;
     }
 
-    uint64_t handle = w->next_handle++;
+    uint64_t handle = 0u;
+    if (!alloc_handle(w, false, &handle)) {
+      fn_spec_release(w, spec);
+      free(consts);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "function handle space exhausted", out_cap);
+    }
     vk_function_t *fn = &w->functions[idx];
+    memset(fn, 0, sizeof(*fn));
     fn->active = true;
     fn->handle = handle;
     fn->client_id = req->client_id;
     fn->fn_type = fn_type;
     snprintf(fn->name, sizeof(fn->name), "%s", fn_name);
-    fn->spirv = spirv;
-    fn->spirv_bytes = spirv_bytes;
+    fn->spirv = spec->spirv;
+    fn->spirv_bytes = spec->spirv_bytes;
     fn->binding_mask = binding_mask;
     fn->readonly_mask = readonly_mask;
     fn->spv_info = spv_info;
     fn->consts = consts;
     fn->num_consts = fr.num_constants;
     fn->is_binary = lib->is_binary;
-    fn->spec = fn_spec_create(lib->blob, fn_name, in_payload, in_len, fn_type, lib->is_binary,
-                              binding_mask, readonly_mask, spirv, spirv_bytes);
-    w->total_fn_spirv_bytes += spirv_bytes;
+    fn->spec = spec;
 
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
@@ -9842,8 +12451,9 @@ static bool handle_rpc(worker_t *w,
       if (!w->pipelines[i].active) { idx = i; break; }
     }
     if (idx == w->pipelines_cap) {
-      size_t ncap = w->pipelines_cap ? w->pipelines_cap * 2 : 64;
-      vk_pipeline_t *np = realloc(w->pipelines, ncap * sizeof(*np));
+      size_t ncap = 0u;
+      vk_pipeline_t *np = (vk_pipeline_t *)safe_grow_array(
+          w->pipelines, w->pipelines_cap, 64u, sizeof(*np), &ncap, true);
       if (!np) {
         free(consts_copy);
         vkDestroyPipelineLayout(w->device, pl, NULL);
@@ -9851,12 +12461,18 @@ static bool handle_rpc(worker_t *w,
         vkDestroyShaderModule(w->device, shader, NULL);
         return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
       }
-      memset(np + w->pipelines_cap, 0, (ncap - w->pipelines_cap) * sizeof(*np));
       w->pipelines = np;
       w->pipelines_cap = ncap;
     }
 
-    uint64_t handle = w->next_handle++;
+    uint64_t handle = 0u;
+    if ((fn->spec && fn->spec->ref_count == UINT32_MAX) || !alloc_handle(w, false, &handle)) {
+      free(consts_copy);
+      vkDestroyPipelineLayout(w->device, pl, NULL);
+      vkDestroyDescriptorSetLayout(w->device, dsl, NULL);
+      vkDestroyShaderModule(w->device, shader, NULL);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "pipeline handle or refcount limit reached", out_cap);
+    }
     vk_pipeline_t *p = &w->pipelines[idx];
     memset(p, 0, sizeof(*p));
     p->active = true;
@@ -9905,14 +12521,16 @@ static bool handle_rpc(worker_t *w,
       if (!w->queues[i].active) { idx = i; break; }
     }
     if (idx == w->queues_cap) {
-      size_t ncap = w->queues_cap ? w->queues_cap * 2 : 32;
-      vk_queue_t *nq = realloc(w->queues, ncap * sizeof(*nq));
+      size_t ncap = 0u;
+      vk_queue_t *nq = (vk_queue_t *)safe_grow_array(w->queues, w->queues_cap, 32u, sizeof(*nq), &ncap, true);
       if (!nq) return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
-      memset(nq + w->queues_cap, 0, (ncap - w->queues_cap) * sizeof(*nq));
       w->queues = nq;
       w->queues_cap = ncap;
     }
-    uint64_t handle = w->next_handle++;
+    uint64_t handle = 0u;
+    if (!alloc_handle(w, false, &handle)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "queue handle space exhausted", out_cap);
+    }
     vk_queue_t *q = &w->queues[idx];
     memset(q, 0, sizeof(*q));
     q->active = true;
@@ -10258,6 +12876,27 @@ static bool selftest_uncapped_structures(void) {
   return ring_ok && tw.slots_in_flight == 0u;
 }
 
+static void init_worker_default_quotas(worker_t *w) {
+  w->max_inflight_cmds = KMTL_DEF_MAX_INFLIGHT_CMDS;
+  w->max_clients = KMTL_DEF_MAX_CLIENTS;
+  w->max_buffers_per_client = KMTL_DEF_MAX_BUFFERS_PER_CLIENT;
+  w->max_libs_per_client = KMTL_DEF_MAX_LIBS_PER_CLIENT;
+  w->max_fns_per_client = KMTL_DEF_MAX_FNS_PER_CLIENT;
+  w->max_psos_per_client = KMTL_DEF_MAX_PSOS_PER_CLIENT;
+  w->max_queues_per_client = KMTL_DEF_MAX_QUEUES_PER_CLIENT;
+  w->max_textures_per_client = KMTL_DEF_MAX_TEXTURES_PER_CLIENT;
+  w->max_samplers_per_client = KMTL_DEF_MAX_SAMPLERS_PER_CLIENT;
+  w->max_ds_per_client = KMTL_DEF_MAX_DS_PER_CLIENT;
+  w->max_rpsos_per_client = KMTL_DEF_MAX_RPSOS_PER_CLIENT;
+  w->max_pso_specs = KMTL_DEF_MAX_PSO_SPECS;
+  w->max_rpc_bytes = KMTL_DEF_MAX_RPC_BYTES;
+  w->max_shm_bytes = KMTL_DEF_MAX_SHM_BYTES;
+  w->max_vram_bytes = KMTL_DEF_MAX_VRAM_BYTES;
+  w->drain_timeout_ms = KMTL_DEF_DRAIN_MS;
+  w->fence_timeout_ms = KMTL_DEF_FENCE_MS;
+  w->compile_timeout_ms = KMTL_DEF_COMPILE_MS;
+}
+
 static int run_selftest(void) {
   if (!selftest_gpu_heuristics()) {
     fprintf(stderr, "selftest: UMA coherency / small_gpu heuristics failed\n");
@@ -10273,9 +12912,7 @@ static int run_selftest(void) {
   memset(&w, 0, sizeof(w));
   w.sock_fd = -1;
   w.udmabuf_fd = -1;
-  w.drain_timeout_ms = KMTL_DEF_DRAIN_MS;
-  w.fence_timeout_ms = KMTL_DEF_FENCE_MS;
-  w.compile_timeout_ms = KMTL_DEF_COMPILE_MS;
+  init_worker_default_quotas(&w);
   w.host_page_size = KMTL_DARWIN_PAGE_SIZE;
   w.shm_size = 16u * 1024u * 1024u;
   w.shm_fd = memfd_create("kido-vk-selftest", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -10558,15 +13195,86 @@ static bool parse_fd_arg(const char *s, int *out) {
 static void print_usage(void) {
   fprintf(stderr,
           "usage: kido-vk-worker --sock-fd FD --shm-fd FD --shm-bytes N [options] | --probe | --selftest\n"
-          "options (0 = unlimited OSS default unless noted):\n"
+          "options (bounded non-zero defaults; explicit positive overrides capped safely):\n"
           "  --max-inflight-cmds N        --max-clients N             --max-shm-bytes N\n"
+          "  --max-vram-bytes N           --max-rpc-bytes N           --max-pso-specs N\n"
           "  --max-buffers-per-client N   --max-libs-per-client N     --max-fns-per-client N\n"
           "  --max-psos-per-client N      --max-queues-per-client N   --max-textures-per-client N\n"
           "  --max-samplers-per-client N  --max-ds-per-client N       --max-rpsos-per-client N\n"
           "  --max-chunk-dispatches N     --max-chunk-workgroups N\n"
-          "  --gpu-drain-timeout MS (default unlimited unless set; 0=unlimited)\n"
-          "  --gpu-fence-timeout MS (default 0=unlimited)\n"
-          "  --gpu-compile-timeout MS (default 0=unlimited)\n");
+          "  --gpu-drain-timeout MS (default 30000 ms)\n"
+          "  --gpu-fence-timeout MS (default 10000 ms)\n"
+          "  --gpu-compile-timeout MS (default 15000 ms)\n"
+          "  --kmst-hmac-key-fd FD (32-byte shared HMAC-SHA256 key for KMST SPIR-V cache)\n"
+          "  --unsafe-no-robust-buffer-access (dev-only escape hatch when GPU lacks robustBufferAccess)\n"
+          "  --unsafe-trust-unkeyed-kmst-spirv (dev-only: allow unkeyed KMST SPIR-V cache entries)\n");
+}
+
+static int parse_hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static bool init_worker_kmst_hmac_key(worker_t *w, int key_fd) {
+  if (key_fd >= 0) {
+    uint8_t kbuf[KMST_SHA256_LEN];
+    uint8_t extra = 0u;
+    bool ok = pread_full(key_fd, kbuf, sizeof(kbuf), 0ULL);
+    if (ok) {
+      ssize_t tail;
+      do {
+        tail = pread(key_fd, &extra, 1u, (off_t)sizeof(kbuf));
+      } while (tail < 0 && errno == EINTR);
+      if (tail != 0) ok = false;
+    }
+    close(key_fd);
+    if (!ok) {
+      volatile uint8_t *vp = (volatile uint8_t *)kbuf;
+      for (size_t i = 0; i < sizeof(kbuf); i++) vp[i] = 0u;
+      return false;
+    }
+    memcpy(w->kmst_hmac_key, kbuf, sizeof(kbuf));
+    volatile uint8_t *vp = (volatile uint8_t *)kbuf;
+    for (size_t i = 0; i < sizeof(kbuf); i++) vp[i] = 0u;
+    w->kmst_hmac_key_external = true;
+    unsetenv("KIDO_KMST_HMAC_KEY");
+    return true;
+  }
+  const char *env_hex = getenv("KIDO_KMST_HMAC_KEY");
+  if (env_hex && env_hex[0] != '\0') {
+    if (strlen(env_hex) != KMST_SHA256_LEN * 2u) {
+      unsetenv("KIDO_KMST_HMAC_KEY");
+      return false;
+    }
+    uint8_t kbuf[KMST_SHA256_LEN];
+    for (size_t i = 0; i < KMST_SHA256_LEN; i++) {
+      int hi = parse_hex_nibble(env_hex[i * 2u]);
+      int lo = parse_hex_nibble(env_hex[i * 2u + 1u]);
+      if (hi < 0 || lo < 0) {
+        volatile uint8_t *vp = (volatile uint8_t *)kbuf;
+        for (size_t j = 0; j < sizeof(kbuf); j++) vp[j] = 0u;
+        unsetenv("KIDO_KMST_HMAC_KEY");
+        return false;
+      }
+      kbuf[i] = (uint8_t)((hi << 4) | lo);
+    }
+    memcpy(w->kmst_hmac_key, kbuf, sizeof(kbuf));
+    volatile uint8_t *vp = (volatile uint8_t *)kbuf;
+    for (size_t i = 0; i < sizeof(kbuf); i++) vp[i] = 0u;
+    w->kmst_hmac_key_external = true;
+    /* Scrub key from environment before any sandbox subprocess can be forked. */
+    unsetenv("KIDO_KMST_HMAC_KEY");
+    return true;
+  }
+  /* Generate fresh per-process ephemeral 256-bit key so foreign unkeyed caches are never trusted. */
+  for (size_t i = 0; i < KMST_SHA256_LEN; i += 8u) {
+    uint64_t r = kido_vk_random_u64();
+    memcpy(w->kmst_hmac_key + i, &r, 8u);
+  }
+  w->kmst_hmac_key_external = false;
+  return true;
 }
 
 int main(int argc, char **argv) {
@@ -10590,58 +13298,87 @@ int main(int argc, char **argv) {
   w.udmabuf_fd = -1;
   w.air_sb_fd = -1;
   w.air_sb_pid = -1;
-  w.drain_timeout_ms = KMTL_DEF_DRAIN_MS;
-  w.fence_timeout_ms = KMTL_DEF_FENCE_MS;
-  w.compile_timeout_ms = KMTL_DEF_COMPILE_MS;
+  init_worker_default_quotas(&w);
 
   int sock_fd = -1;
   int shm_fd = -1;
+  int kmst_key_fd = -1;
   uint64_t shm_bytes = 0;
   for (int i = 1; i < argc; i++) {
     const char *val = NULL;
     if (strcmp(argv[i], "--probe") == 0) return run_probe();
     if (strcmp(argv[i], "--selftest") == 0) return run_selftest();
-    if (match_flag_val(argc, argv, &i, "--sock-fd", &val)) {
+    if (strcmp(argv[i], "--unsafe-no-robust-buffer-access") == 0) {
+      w.unsafe_allow_no_robust_buffer_access = true;
+    } else if (match_flag_val(argc, argv, &i, "--sock-fd", &val)) {
       if (!parse_fd_arg(val, &sock_fd)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--shm-fd", &val)) {
       if (!parse_fd_arg(val, &shm_fd)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--shm-bytes", &val)) {
       if (!parse_u64_arg(val, &shm_bytes)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-inflight-cmds", &val)) {
-      if (!parse_u32_arg(val, &w.max_inflight_cmds)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_inflight_cmds) || w.max_inflight_cmds == 0u ||
+          w.max_inflight_cmds > KMTL_CAP_MAX_INFLIGHT_CMDS) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-clients", &val)) {
-      if (!parse_u32_arg(val, &w.max_clients)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_clients) || w.max_clients == 0u ||
+          w.max_clients > KMTL_CAP_MAX_CLIENTS) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-buffers-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_buffers_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_buffers_per_client) || w.max_buffers_per_client == 0u ||
+          w.max_buffers_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-libs-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_libs_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_libs_per_client) || w.max_libs_per_client == 0u ||
+          w.max_libs_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-fns-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_fns_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_fns_per_client) || w.max_fns_per_client == 0u ||
+          w.max_fns_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-psos-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_psos_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_psos_per_client) || w.max_psos_per_client == 0u ||
+          w.max_psos_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-queues-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_queues_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_queues_per_client) || w.max_queues_per_client == 0u ||
+          w.max_queues_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-textures-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_textures_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_textures_per_client) || w.max_textures_per_client == 0u ||
+          w.max_textures_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-samplers-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_samplers_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_samplers_per_client) || w.max_samplers_per_client == 0u ||
+          w.max_samplers_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-ds-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_ds_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_ds_per_client) || w.max_ds_per_client == 0u ||
+          w.max_ds_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-rpsos-per-client", &val)) {
-      if (!parse_u32_arg(val, &w.max_rpsos_per_client)) { print_usage(); return 2; }
+      if (!parse_u32_arg(val, &w.max_rpsos_per_client) || w.max_rpsos_per_client == 0u ||
+          w.max_rpsos_per_client > KMTL_CAP_MAX_OBJS_PER_CLIENT) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-pso-specs", &val)) {
+      if (!parse_u32_arg(val, &w.max_pso_specs) || w.max_pso_specs == 0u ||
+          w.max_pso_specs > KMTL_CAP_MAX_PSO_SPECS) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-rpc-bytes", &val)) {
+      if (!parse_u32_arg(val, &w.max_rpc_bytes) || w.max_rpc_bytes == 0u ||
+          w.max_rpc_bytes > KMTL_MAX_IN_PAYLOAD) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-chunk-dispatches", &val)) {
       if (!parse_u32_arg(val, &w.cfg_chunk_dispatches)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-chunk-workgroups", &val)) {
       if (!parse_u64_arg(val, &w.cfg_chunk_workgroups)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--max-shm-bytes", &val)) {
-      if (!parse_u64_arg(val, &w.max_shm_bytes)) { print_usage(); return 2; }
+      if (!parse_u64_arg(val, &w.max_shm_bytes) || w.max_shm_bytes == 0ULL ||
+          w.max_shm_bytes > KMTL_MAX_SHM_BYTES) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--max-vram-bytes", &val)) {
+      if (!parse_u64_arg(val, &w.max_vram_bytes) || w.max_vram_bytes == 0ULL ||
+          w.max_vram_bytes > KMTL_CAP_MAX_VRAM_BYTES) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--gpu-drain-timeout", &val)) {
-      if (!parse_u64_arg(val, &w.drain_timeout_ms)) { print_usage(); return 2; }
+      if (!parse_u64_arg(val, &w.drain_timeout_ms) || w.drain_timeout_ms == 0ULL ||
+          w.drain_timeout_ms > KMTL_CAP_TIMEOUT_MS) { print_usage(); return 2; }
       w.drain_timeout_explicit = true;
     } else if (match_flag_val(argc, argv, &i, "--gpu-fence-timeout", &val)) {
-      if (!parse_u64_arg(val, &w.fence_timeout_ms)) { print_usage(); return 2; }
+      if (!parse_u64_arg(val, &w.fence_timeout_ms) || w.fence_timeout_ms == 0ULL ||
+          w.fence_timeout_ms > KMTL_CAP_TIMEOUT_MS) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--gpu-compile-timeout", &val)) {
-      if (!parse_u64_arg(val, &w.compile_timeout_ms)) { print_usage(); return 2; }
+      if (!parse_u64_arg(val, &w.compile_timeout_ms) || w.compile_timeout_ms == 0ULL ||
+          w.compile_timeout_ms > KMTL_CAP_TIMEOUT_MS) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--kmst-hmac-key-fd", &val)) {
+      if (kmst_key_fd >= 0 || !parse_fd_arg(val, &kmst_key_fd)) { print_usage(); return 2; }
+    } else if (strcmp(argv[i], "--unsafe-trust-unkeyed-kmst-spirv") == 0) {
+      w.unsafe_trust_unkeyed_kmst_spirv = true;
     } else {
       print_usage();
       return 2;
@@ -10649,6 +13386,7 @@ int main(int argc, char **argv) {
   }
   uint64_t eff_max_shm = KMTL_MAX_SHM_BYTES;
   if (w.max_shm_bytes > 0 && w.max_shm_bytes < eff_max_shm) eff_max_shm = w.max_shm_bytes;
+  if (eff_max_shm > (uint64_t)SIZE_MAX) eff_max_shm = (uint64_t)SIZE_MAX;
   if (sock_fd < 0 || shm_fd < 0 || shm_bytes < (64ULL << 20) ||
       shm_bytes > eff_max_shm || (shm_bytes & (KMTL_DARWIN_PAGE_SIZE - 1)) != 0) {
     print_usage();
@@ -10669,11 +13407,15 @@ int main(int argc, char **argv) {
 
   w.sock_fd = sock_fd;
   w.shm_fd = shm_fd;
-  (void)kido_air2_session_init(&w.air_sess);
   w.shm_size = shm_bytes;
   w.host_page_size = (uint32_t)getpagesize();
   if (w.host_page_size < KMTL_DARWIN_PAGE_SIZE) w.host_page_size = KMTL_DARWIN_PAGE_SIZE;
+  if (!init_worker_kmst_hmac_key(&w, kmst_key_fd)) {
+    fprintf(stderr, "kido-vk-worker: invalid KMST HMAC key\n");
+    return 2;
+  }
   w.next_handle = 1;
+  w.next_buf_handle = 1;
   resolve_self_exe(w.self_exe, sizeof(w.self_exe));
   resolve_executable_in_path("glslangValidator", w.glslang_path, sizeof(w.glslang_path));
 
@@ -10705,17 +13447,17 @@ int main(int argc, char **argv) {
     memcpy(&req, frame_hdr + 1, sizeof(req));
     memcpy(&in_len, frame_hdr + 1 + sizeof(req), 4);
     memcpy(&out_cap, frame_hdr + 1 + sizeof(req) + 4, 4);
-    uint32_t max_in = KMTL_MAX_IN_PAYLOAD;
+    uint32_t max_in = (w.max_rpc_bytes > 0u && w.max_rpc_bytes < KMTL_MAX_IN_PAYLOAD)
+                          ? w.max_rpc_bytes
+                          : KMTL_MAX_IN_PAYLOAD;
     if (in_len > max_in) {
       if (passed_fd >= 0) close(passed_fd);
-      fprintf(stderr, "kido-vk-worker: oversized in_len %u\n", in_len);
+      fprintf(stderr, "kido-vk-worker: oversized in_len %u (limit %u)\n", in_len, max_in);
       break;
     }
     uint8_t *in_buf = NULL;
     if (in_len > 0) {
-      in_buf = malloc(in_len);
-      if (!in_buf || !read_full(sock_fd, in_buf, in_len)) {
-        free(in_buf);
+      if (!read_full_incremental(sock_fd, in_len, w.drain_timeout_ms, &in_buf)) {
         if (passed_fd >= 0) close(passed_fd);
         break;
       }
@@ -10748,6 +13490,8 @@ int main(int argc, char **argv) {
   kmtl_shm_destroy(&w.shm_alloc);
   munmap(w.shm_base, (size_t)w.shm_size);
   if (w.udmabuf_fd >= 0) close(w.udmabuf_fd);
+  volatile uint8_t *kp = w.kmst_hmac_key;
+  for (size_t i = 0; i < sizeof(w.kmst_hmac_key); i++) kp[i] = 0u;
   close(shm_fd);
   close(sock_fd);
   return 0;

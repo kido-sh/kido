@@ -125,6 +125,11 @@ static void test_vk_gfx_util_tables(void) {
   /* Validate SPIR-V reflection preserves non-"main" compute entry point names. */
   const uint32_t compute_spv[] = {
       0x07230203u, 0x00010500u, 0u, 8u, 0u,
+      (2u << 16) | 17u, /* OpCapability (wc=2) */
+      1u,               /* Shader */
+      (3u << 16) | 14u, /* OpMemoryModel (wc=3) */
+      0u,               /* Logical */
+      1u,               /* GLSL450 */
       (7u << 16) | 15u, /* OpEntryPoint (wc=7) */
       5u,               /* ExecutionModel GLCompute */
       1u,               /* Entry point ID */
@@ -137,6 +142,82 @@ static void test_vk_gfx_util_tables(void) {
   assert(kido_spirv_reflect(compute_spv, sizeof(compute_spv), &spv_info));
   assert(spv_info.mtl_fn_type == KMTL_FN_TYPE_KERNEL);
   assert(strcmp(spv_info.entry_name, "vec_add_kernel") == 0);
+
+  /* SPIR-V reflection must reject modules missing OpCapability Shader / OpMemoryModel,
+     disallowed capabilities/extensions, or decoration groups. */
+  const uint32_t missing_hdr_ops_spv[] = {
+      0x07230203u, 0x00010500u, 0u, 8u, 0u,
+      (7u << 16) | 15u, 5u, 1u,
+      0x5f636576u, 0x5f646461u, 0x6e72656bu, 0x00006c65u,
+  };
+  assert(!kido_spirv_reflect(missing_hdr_ops_spv, sizeof(missing_hdr_ops_spv), &spv_info));
+
+  const uint32_t bad_cap_spv[] = {
+      0x07230203u, 0x00010500u, 0u, 8u, 0u,
+      (2u << 16) | 17u, 1u,       /* Shader */
+      (2u << 16) | 17u, 5314u,    /* PhysicalStorageBufferAddresses (disallowed) */
+      (3u << 16) | 14u, 0u, 1u,   /* Logical GLSL450 */
+      (5u << 16) | 15u, 5u, 1u, 0x6e69616du, 0u,
+  };
+  assert(!kido_spirv_reflect(bad_cap_spv, sizeof(bad_cap_spv), &spv_info));
+
+  const uint32_t bad_ext_spv[] = {
+      0x07230203u, 0x00010500u, 0u, 8u, 0u,
+      (2u << 16) | 17u, 1u,
+      (4u << 16) | 10u, 0x5f565053u, 0x5f444142u, 0x00545845u, /* "SPV_BAD_EXT" */
+      (3u << 16) | 14u, 0u, 1u,
+      (5u << 16) | 15u, 5u, 1u, 0x6e69616du, 0u,
+  };
+  assert(!kido_spirv_reflect(bad_ext_spv, sizeof(bad_ext_spv), &spv_info));
+
+  const uint32_t bad_dec_group_spv[] = {
+      0x07230203u, 0x00010500u, 0u, 8u, 0u,
+      (2u << 16) | 17u, 1u,
+      (3u << 16) | 14u, 0u, 1u,
+      (5u << 16) | 15u, 5u, 1u, 0x6e69616du, 0u,
+      (2u << 16) | 73u, 2u, /* OpDecorationGroup (disallowed) */
+  };
+  assert(!kido_spirv_reflect(bad_dec_group_spv, sizeof(bad_dec_group_spv), &spv_info));
+
+  /* Validate vertex format sizes, aspect block sizes, view format compatibility, and CSPRNG seed. */
+  assert(kido_vk_vertex_format_size(28u) == 4u);
+  assert(kido_vk_vertex_format_size(31u) == 16u);
+  assert(kido_vk_vertex_format_size(45u) == 1u);
+  assert(kido_vk_vertex_format_size(0u) == 0u);
+
+  kido_vk_pixfmt_t pf_d24s8, pf_rgba8, pf_rgba8_srgb, pf_rgba16f;
+  assert(kido_vk_map_pixel_format(255u, false, &pf_d24s8));
+  assert(kido_vk_aspect_block_bytes(&pf_d24s8, VK_IMAGE_ASPECT_DEPTH_BIT) == 4u);
+  assert(kido_vk_aspect_block_bytes(&pf_d24s8, VK_IMAGE_ASPECT_STENCIL_BIT) == 1u);
+  assert(kido_vk_map_pixel_format(70u, false, &pf_rgba8));
+  assert(kido_vk_map_pixel_format(71u, false, &pf_rgba8_srgb));
+  assert(kido_vk_map_pixel_format(115u, false, &pf_rgba16f));
+  assert(kido_vk_formats_view_compatible(&pf_rgba8, &pf_rgba8_srgb));
+  assert(!kido_vk_formats_view_compatible(&pf_rgba8, &pf_rgba16f));
+  assert(!kido_vk_formats_view_compatible(&pf_rgba8, &pf_d24s8));
+  assert(kido_vk_random_u64() != 0ULL);
+
+  /* Validate vertex descriptor and draw bounds checks. */
+  struct kmtl_vertex_attr_desc vattrs[1] = {{.attr_index = 0u, .format = 30u, .offset = 0u, .buffer_index = 0u}};
+  struct kmtl_vertex_layout_desc vlayouts[1] = {{.layout_index = 0u, .stride = 12u, .step_function = 1u, .step_rate = 1u}};
+  uint32_t vmask = 0u;
+  assert(kido_vk_validate_vertex_desc(vattrs, 1u, vlayouts, 1u, &vmask) && vmask == 1u);
+  uint64_t slot_len[KMTL_MAX_BUFFER_SLOTS] = {36ULL};
+  uint64_t slot_off[KMTL_MAX_BUFFER_SLOTS] = {0ULL};
+  bool slot_bound[KMTL_MAX_BUFFER_SLOTS] = {true};
+  assert(kido_vk_validate_draw_bounds(vattrs, 1u, vlayouts, 1u, slot_len, slot_off, slot_bound,
+                                      false, 0ULL, 3ULL, 0, 0ULL, 1ULL));
+  assert(!kido_vk_validate_draw_bounds(vattrs, 1u, vlayouts, 1u, slot_len, slot_off, slot_bound,
+                                       false, 0ULL, 4ULL, 0, 0ULL, 1ULL));
+
+  /* Validate attachment coordinates overflow and depth-plane checks. */
+  uint32_t amip = 0u, alay = 0u;
+  assert(kido_vk_validate_attachment_coords(2u, 3u, 2u, 1u, 1u, 1u, 5u, 4u, 1u, 2u, 1u, 0u, &amip, &alay));
+  assert(amip == 3u && alay == 2u);
+  assert(!kido_vk_validate_attachment_coords(2u, 3u, 2u, 1u, 1u, 1u, 5u, 4u, 1u, 2u, 1u, 1u, &amip, &alay));
+  assert(kido_vk_validate_attachment_coords(7u, 3u, 1u, 8u, 0u, 0u, 3u, 1u, 8u, 1u, 0u, 3u, &amip, &alay));
+  assert(amip == 1u && alay == 3u);
+  assert(!kido_vk_validate_attachment_coords(7u, 3u, 1u, 8u, 0u, 0u, 3u, 1u, 8u, 1u, 0u, 4u, &amip, &alay));
 
   printf("vk_graphics_test: vk_gfx_util tables OK\n");
 }
@@ -1280,8 +1361,12 @@ static struct kmtl_resp_hdr vmm_frame_call(test_worker_t *tw,
 
 static void test_e2e_checkpoint_restore(void) {
   printf("[Test G] Live GPU checkpoint & restore across fresh kido-vk-worker...\n");
+  static const char *k_test_hmac_hex =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  assert(setenv("KIDO_KMST_HMAC_KEY", k_test_hmac_hex, 1) == 0);
   test_worker_t w1;
   spawn_worker(&w1, false);
+  unsetenv("KIDO_KMST_HMAC_KEY");
 
   const uint32_t cid = 11u;
   rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
@@ -1393,12 +1478,23 @@ static void test_e2e_checkpoint_restore(void) {
 
   /* Fork BAR4 SHM snapshot into fresh worker 2 BEFORE spawn (matches real kido-vmm restore order)
      and restore (KMTL_FRAME_VMM_RESTORE = 4). */
+  assert(setenv("KIDO_KMST_HMAC_KEY", k_test_hmac_hex, 1) == 0);
   test_worker_t w2;
   spawn_worker_with_shm(&w2, false, w1.shm, w1.shm_size);
+  unsetenv("KIDO_KMST_HMAC_KEY");
   struct kmtl_resp_hdr rs = vmm_frame_call(&w2, 4u, 0u, 0u, kmst_blob, kmst_len, NULL, NULL);
   assert(rs.status == KMTL_OK && rs.arg0 > 0 && rs.arg1 >= 3u); /* SPIR-V cache hits for all 3 shaders! */
   printf("  restored objs=%llu spv_cache_hits=%llu kmst=%u B\n",
          (unsigned long long)rs.arg0, (unsigned long long)rs.arg1, kmst_len);
+
+  /* Also verify an unkeyed fresh worker ignores foreign unauthenticated SPIR-V cache
+     and recompiles safely from verified library blobs. */
+  test_worker_t w3;
+  spawn_worker_with_shm(&w3, false, w1.shm, w1.shm_size);
+  struct kmtl_resp_hdr rs3 = vmm_frame_call(&w3, 4u, 0u, 0u, kmst_blob, kmst_len, NULL, NULL);
+  assert(rs3.status == KMTL_OK && rs3.arg0 == rs.arg0 && rs3.arg1 == 0u);
+  rpc_ok(&w3, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&w3, "checkpoint-unkeyed-recompile");
   free(kmst_blob);
 
   /* Mutate parent (+1) vs child (+1000) independently on restored handles + render from detached-parent view! */

@@ -26,6 +26,7 @@
 #define KMTL_VK_MAX_GFX_TEXTURES 16u
 #define KMTL_VK_MAX_GFX_SAMPLERS 16u
 #define KMTL_VK_MAX_SPV_BINDINGS 64u
+#define KIDO_VK_MAX_SPIRV_BYTES (8u * 1024u * 1024u)
 
 #define MTL_FMT_R8_UINT 13u
 #define MTL_FMT_R8_SINT 14u
@@ -95,6 +96,64 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
 
 /* Map Metal MTLVertexFormat -> VkFormat. */
 bool kido_vk_map_vertex_format(uint32_t mtl_vfmt, VkFormat *out);
+
+/* Return byte size for a supported MTLVertexFormat, or 0 if unsupported. */
+uint32_t kido_vk_vertex_format_size(uint32_t mtl_vfmt);
+
+/* Return Vulkan aspect-exact block byte size for buffer-image transfers. */
+uint32_t kido_vk_aspect_block_bytes(const kido_vk_pixfmt_t *pf, VkImageAspectFlags aspect);
+
+/* Check whether a texture view pixel format is Vulkan format-compatibility-class compatible with its parent. */
+bool kido_vk_formats_view_compatible(const kido_vk_pixfmt_t *parent, const kido_vk_pixfmt_t *view);
+
+/* Return a 64-bit unpredictable hash seed from OS CSPRNG (getrandom / arc4random_buf / urandom). */
+uint64_t kido_vk_random_u64(void);
+
+/* Validate vertex attribute and buffer layout descriptors (plus optional VkPhysicalDeviceLimits). */
+bool kido_vk_validate_vertex_desc_limits(const struct kmtl_vertex_attr_desc *attrs,
+                                         uint32_t num_attrs,
+                                         const struct kmtl_vertex_layout_desc *layouts,
+                                         uint32_t num_layouts,
+                                         const VkPhysicalDeviceLimits *limits,
+                                         uint32_t *out_input_buf_mask);
+
+/* Validate vertex attribute and buffer layout descriptors and build layout bitmask. */
+bool kido_vk_validate_vertex_desc(const struct kmtl_vertex_attr_desc *attrs,
+                                  uint32_t num_attrs,
+                                  const struct kmtl_vertex_layout_desc *layouts,
+                                  uint32_t num_layouts,
+                                  uint32_t *out_input_buf_mask);
+
+/* Overflow-safe bounds validation for vertex/instance draw ranges against bound buffers. */
+bool kido_vk_validate_draw_bounds(const struct kmtl_vertex_attr_desc *attrs,
+                                  uint32_t num_attrs,
+                                  const struct kmtl_vertex_layout_desc *layouts,
+                                  uint32_t num_layouts,
+                                  const uint64_t *slot_buf_len,
+                                  const uint64_t *slot_buf_off,
+                                  const bool *slot_bound,
+                                  bool is_indexed,
+                                  uint64_t vertex_start,
+                                  uint64_t vertex_count,
+                                  int64_t base_vertex,
+                                  uint64_t base_instance,
+                                  uint64_t instance_count);
+
+/* Overflow-safe render-pass attachment mip/slice/depth_plane validation. */
+bool kido_vk_validate_attachment_coords(uint32_t mtl_tex_type,
+                                        uint32_t view_mip_levels,
+                                        uint32_t view_total_slices,
+                                        uint32_t view_depth,
+                                        uint32_t base_level,
+                                        uint32_t base_slice,
+                                        uint32_t bk_mip_levels,
+                                        uint32_t bk_array_layers,
+                                        uint32_t bk_depth,
+                                        uint32_t level,
+                                        uint32_t slice,
+                                        uint32_t depth_plane,
+                                        uint32_t *out_abs_mip,
+                                        uint32_t *out_abs_layer);
 
 /* Map Metal MTLTextureType -> VkImageType + VkImageViewType. */
 bool kido_vk_map_texture_type(uint32_t mtl_type, VkImageType *out_img_type, VkImageViewType *out_view_type);

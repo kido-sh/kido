@@ -4,6 +4,7 @@
  */
 #include "air2_bridge.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,11 +52,9 @@ typedef struct {
 } air2_api_t;
 
 static air2_api_t g_air2;
-static bool g_air2_probed = false;
+static pthread_once_t g_air2_once = PTHREAD_ONCE_INIT;
 
-static const air2_api_t *load_air2_api(void) {
-  if (g_air2_probed) return g_air2.ready ? &g_air2 : NULL;
-  g_air2_probed = true;
+static void init_air2_api_once(void) {
 #ifdef KIDO_HAVE_AIR2
   g_air2.abi_version = air2_abi_version;
   g_air2.caps_init_preset = air2_caps_init_preset;
@@ -95,7 +94,7 @@ static const air2_api_t *load_air2_api(void) {
     h = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
     if (h) break;
   }
-  if (!h) return NULL;
+  if (!h) return;
   air2_api_t tmp;
   memset(&tmp, 0, sizeof(tmp));
   *(void **)(&tmp.abi_version) = dlsym(h, "air2_abi_version");
@@ -114,11 +113,15 @@ static const air2_api_t *load_air2_api(void) {
       !tmp.context_create || !tmp.context_destroy || !tmp.context_compile ||
       tmp.abi_version() != AIR2_ABI_VERSION) {
     dlclose(h);
-    return NULL;
+    return;
   }
   tmp.ready = true;
   g_air2 = tmp;
 #endif
+}
+
+static const air2_api_t *load_air2_api(void) {
+  (void)pthread_once(&g_air2_once, init_air2_api_once);
   return g_air2.ready ? &g_air2 : NULL;
 }
 
@@ -661,9 +664,9 @@ bool kido_air2_compile_msl_spirv(kido_air2_session_t *sess,
   }
 
   if (!extract_spirv_result(api, &res, out, err_buf, err_cap)) return false;
-  if (!allow_graphics && out->mtl_fn_type != 0u && out->mtl_fn_type != KIDO_FN_KERNEL) {
+  if (!allow_graphics && out->mtl_fn_type != KIDO_FN_KERNEL) {
     kido_air2_spirv_free(out);
-    set_err(err_buf, err_cap, "graphics functions disabled on compute-only worker");
+    set_err(err_buf, err_cap, "graphics or unclassified functions disabled on compute-only worker");
     return false;
   }
   return true;

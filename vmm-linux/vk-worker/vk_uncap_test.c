@@ -100,6 +100,15 @@ static bool send_hdr_with_fds(int sock, const void *hdr, size_t hdr_len, const i
   return true;
 }
 
+static const uint8_t k_uncap_kmst_key[KMST_SHA256_LEN] = {
+    0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+    0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+    0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78,
+    0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
+};
+static const char *k_uncap_kmst_key_hex =
+    "102132435465768798a9bacbdcedfe0f0112233445566778899aabbccddeeff0";
+
 typedef struct {
   pid_t pid;
   int sock;
@@ -150,6 +159,7 @@ static void start_worker_ex(test_worker_t *tw,
     argv[k++] = msz_s;
     for (size_t i = 0; i < n_extra; i++) argv[k++] = extra_args[i];
     argv[k] = NULL;
+    setenv("KIDO_KMST_HMAC_KEY", k_uncap_kmst_key_hex, 1);
     execv(worker_bin, (char *const *)argv);
     perror("execv kido-vk-worker");
     _exit(127);
@@ -323,9 +333,17 @@ static int build_spirv_seed_kmst_fd(uint32_t cid,
                                     uint64_t *out_bytes) {
   uint8_t lib_sha[KMST_SHA256_LEN];
   uint8_t fn_sha[KMST_SHA256_LEN];
+  uint8_t spv_sha[KMST_SHA256_LEN];
   const char *dummy_src = "kernel void k(){}";
   kmst_sha256_tagged(KMST_LIB_SOURCE, dummy_src, strlen(dummy_src), lib_sha);
-  kmst_sha256_tagged(1u, spv, spv_len, fn_sha);
+  kmst_sha256_ctx_t fctx;
+  uint32_t ftag = 0x10u;
+  kmst_sha256_init(&fctx);
+  kmst_sha256_update(&fctx, &ftag, sizeof(ftag));
+  kmst_sha256_update(&fctx, lib_sha, KMST_SHA256_LEN);
+  kmst_sha256_final(&fctx, fn_sha);
+  kmst_compute_spirv_mac(k_uncap_kmst_key, fn_sha, KMTL_FN_TYPE_KERNEL, 0u,
+                         binding_mask, 0u, spv, spv_len, spv_sha);
 
   kmst_buf_t out, sec;
   kmst_buf_init(&out);
@@ -350,6 +368,7 @@ static int build_spirv_seed_kmst_fd(uint32_t cid,
   /* KMST_SEC_VK_SPIRV */
   sec.len = 0;
   assert(kmst_w_bytes(&sec, fn_sha, KMST_SHA256_LEN) &&
+         kmst_w_bytes(&sec, spv_sha, KMST_SHA256_LEN) &&
          kmst_w_u32(&sec, KMTL_FN_TYPE_KERNEL) &&
          kmst_w_u8(&sec, 0u) &&
          kmst_w_u32(&sec, binding_mask) &&
