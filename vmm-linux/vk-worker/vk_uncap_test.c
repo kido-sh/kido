@@ -928,7 +928,7 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
       "void main() {\n"
       "  uint id = gl_GlobalInvocationID.x;\n"
       "  uint x = id ^ 0x9e3779b9u;\n"
-      "  for (uint i = 0u; i < 600000u; i++) {\n"
+      "  for (uint i = 0u; i < 2000000u; i++) {\n"
       "    x = x * 1664525u + 1013904223u;\n"
       "  }\n"
       "  out_buf.data[id] = x;\n"
@@ -937,7 +937,7 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
   uint8_t *spv = compile_glsl_comp(glsl_spin, &spv_len);
 
   const uint64_t shm_size = 64ULL << 20;
-  const char *args[] = {"--gpu-drain-timeout", "40"};
+  const char *args[] = {"--gpu-drain-timeout", "20"};
   test_worker_t tw;
   start_worker_ex(&tw, worker_bin, shm_size, -1, args, 2);
 
@@ -961,7 +961,7 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
       .offset = 0u,
   };
   cs_push(&cs, &sb, sizeof(sb));
-  struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADGROUPS, 0, sizeof(dp)}, 8, 1, 1, 16, 1, 1};
+  struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADGROUPS, 0, sizeof(dp)}, 16, 1, 1, 16, 1, 1};
   cs_push(&cs, &dp, sizeof(dp));
   cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
 
@@ -1019,7 +1019,7 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
   free(cs.buf);
 
   uint64_t t1 = now_ms();
-  struct kmtl_resp_hdr r_req_busy = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 40ULL, 0, 2u,
+  struct kmtl_resp_hdr r_req_busy = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 20ULL, 0, 2u,
                                                    NULL, 0, NULL, 0, &ckpt_fd, 1);
   uint64_t elapsed_req = now_ms() - t1;
   if (r_req_busy.status != KMTL_ERR_BUSY) {
