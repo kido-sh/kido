@@ -677,7 +677,6 @@ static int runTests(void) API_AVAILABLE(macos(27.0)) {
          (unsigned long long)ckptStats.state_bytes);
   return 0;
 }
-#endif
 
 static uint8_t readPrivateBufByteAt(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> privBuf, size_t offset) {
   size_t aligned = offset & ~3ULL;
@@ -1240,6 +1239,7 @@ static void testReadOnlyBaseAndTenantArchives(id<MTLDevice> gpu) {
     [fm removeItemAtPath:tmpDir error:nil];
   }
 }
+#endif
 
 int main(void) {
   @autoreleasepool {

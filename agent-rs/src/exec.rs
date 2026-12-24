@@ -1735,7 +1735,7 @@ mod tests {
         let leader_pid = resp["pid"].as_i64().unwrap();
 
         let cmd_line = format!(
-            "trap ':' HUP\n/bin/sh -c 'trap \"echo hup > {m}; exit 0\" HUP; echo $$ $(ps -o pgid= -p $$) > {p}; echo FG_READY; while :; do sleep 0.05; done'\n",
+            "trap ':' HUP\n/bin/sh -c 'trap \"echo hup > {m}; exit 0\" HUP; echo $$ $(ps -o pgid= -p $$) > {p}; printf \"\\nFG_READY\\n\"; while :; do sleep 0.05; done'\n",
             m = marker.display(),
             p = pgid_file.display(),
         );
