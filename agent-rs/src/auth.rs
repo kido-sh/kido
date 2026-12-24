@@ -10,8 +10,8 @@ use crate::proto::{
     self, AgentIdentity, ChallengeV3, ChannelReader, ChannelWriter, DeadlineStream,
     ERR_BAD_REQUEST, ERR_PQ_REQUIRED, ERR_UNAUTHORIZED, FORK_SALT_SIZE, FORK_TX_ID_SIZE,
     FRAME_RESPONSE, Hello, HelloForkV3, HelloResumeV3, HostKey, NEEDS_NEWER_CLI, NONCE_SIZE,
-    OP_FORK_INIT, OP_HELLO, OP_HELLO_FORK, OP_HELLO_RESUME, ReadRequestError, RekeyPolicy,
-    Request, Response, ResumeError, ResumeKeyMaterial,
+    OP_FORK_INIT, OP_HELLO, OP_HELLO_FORK, OP_HELLO_RESUME, OP_MIGRATE_REKEY, ReadRequestError,
+    RekeyPolicy, Request, Response, ResumeError, ResumeKeyMaterial,
 };
 use crate::transport::AgentStream;
 
@@ -199,7 +199,7 @@ pub fn authenticate<B: AuthBackend>(
                 return Err(msg);
             }
         };
-        let req: Request = match serde_json::from_slice(&parts.raw_req) {
+        let mut req: Request = match serde_json::from_slice(&parts.raw_req) {
             Ok(r) => r,
             Err(e) => {
                 let _ = proto::write_line(
@@ -209,6 +209,16 @@ pub fn authenticate<B: AuthBackend>(
                 return Err(format!("{ERR_BAD_REQUEST}: {e}"));
             }
         };
+        // Privileged key-rotation operations require a full ML-DSA-87 signed handshake,
+        // never 0-RTT symmetric resumption.
+        if req.op == OP_MIGRATE_REKEY || req.op == OP_FORK_INIT {
+            req.zeroize_secrets();
+            let _ = proto::write_line(
+                DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
+                &ChallengeV3::err(kido_auth_pq::ERR_REKEM_REQUIRED),
+            );
+            return Err(kido_auth_pq::ERR_REKEM_REQUIRED.into());
+        }
         proto::write_line(
             DeadlineStream::new(Arc::clone(&stream), Some(deadline)),
             &parts.challenge,

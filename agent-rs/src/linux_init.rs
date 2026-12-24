@@ -589,31 +589,39 @@ mod imp {
         std::process::exit(0);
     }
 
-    fn scrub_initial_env_secret(key: &str) {
+    fn scrub_initial_env_prefix(key_prefix: &str) {
         unsafe extern "C" {
             static environ: *const *mut libc::c_char;
         }
-        let prefix = format!("{key}=");
         let mut ptrs: Vec<(*mut libc::c_char, usize)> = Vec::new();
+        let mut matching_keys: Vec<String> = Vec::new();
         unsafe {
             let mut cur = environ;
             if !cur.is_null() {
                 while !(*cur).is_null() {
                     let entry = *cur;
                     let len = libc::strlen(entry);
-                    if len >= prefix.len() {
-                        let head = std::slice::from_raw_parts(entry.cast::<u8>(), prefix.len());
-                        if head == prefix.as_bytes() {
-                            for i in prefix.len()..len {
+                    let bytes = std::slice::from_raw_parts(entry.cast::<u8>(), len);
+                    if let Some(eq_pos) = bytes.iter().position(|&b| b == b'=') {
+                        let name_bytes = &bytes[..eq_pos];
+                        if name_bytes.starts_with(key_prefix.as_bytes()) {
+                            if let Ok(name) = std::str::from_utf8(name_bytes) {
+                                matching_keys.push(name.to_string());
+                            }
+                            let val_start = eq_pos + 1;
+                            for i in val_start..len {
                                 ptr::write_volatile(entry.add(i), 0);
                             }
-                            ptrs.push((entry, prefix.len()));
+                            ptrs.push((entry, val_start));
                         }
                     }
                     cur = cur.add(1);
                 }
             }
-            std::env::remove_var(key);
+            for k in &matching_keys {
+                std::env::remove_var(k);
+            }
+            std::env::remove_var(key_prefix);
             if std::process::id() == 1 {
                 for (entry, plen) in ptrs {
                     for i in 0..plen {
@@ -636,9 +644,9 @@ mod imp {
         configure_network(&ba.ip, &ba.mask, &ba.gw, &ba.dns);
         ba.secret.zeroize();
 
-        // Scrub kido_secret from both environ[] and kernel initial envp stack (/proc/*/environ)
-        // BEFORE fork() so neither PID 1 nor PID 2 retains any secret bytes.
-        scrub_initial_env_secret("kido_secret");
+        // Scrub all kido_secret* variables from both environ[] and the kernel initial envp
+        // stack (/proc/*/environ) BEFORE fork() so neither PID 1 nor PID 2 retains any secret.
+        scrub_initial_env_prefix("kido_secret");
 
         // Only fork a PID 1 reaper when actually running as PID 1 so exec.rs waitpid
         // runs in PID 2 and never races with PID 1 orphan zombie reaping.

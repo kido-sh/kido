@@ -199,6 +199,7 @@ impl Hello {
             ticket_id: self.ticket_id.clone(),
             fork_salt: self.fork_salt.clone(),
             guest_entropy: self.guest_entropy.clone(),
+            nonce: self.nonce.clone(),
             sealed_req: self.sealed_req.clone(),
         }
     }

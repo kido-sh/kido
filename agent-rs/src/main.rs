@@ -42,7 +42,9 @@ use crate::proto::{
     ResumeSessionState, VERSION, VERSION_V3,
 };
 use crate::session::SessionRegistry;
-use crate::transport::{AgentStream, DEFAULT_VSOCK_PORT, VsockListener};
+use crate::transport::{
+    AgentStream, DEFAULT_VSOCK_PORT, VsockListener, is_privileged_vsock_port,
+};
 
 const MIN_MAX_CONNS: usize = 256;
 const FD_RESERVE: u64 = (MAX_PRE_AUTH as u64) + 64;
@@ -52,6 +54,8 @@ const MAX_PRE_AUTH_WORKERS: usize = MAX_PRE_AUTH * 2;
 const SESSION_THREAD_STACK_BYTES: usize = 1024 * 1024;
 const ASYNC_KEYGEN_STACK_BYTES: usize = SESSION_THREAD_STACK_BYTES;
 const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
+const DEFAULT_HOST_PUB_FILE: &str = "/run/kido/host.pub";
+const DEFAULT_BOOT_SECRET_FILE: &str = "/run/kido/boot.secret";
 #[cfg(target_os = "macos")]
 const RB_HALT: libc::c_int = 0x08;
 #[cfg(target_os = "linux")]
@@ -96,6 +100,7 @@ pub(crate) struct BootConfig {
     pub require_pq: bool,
     pub strict_isolation: bool,
     pub secret: Zeroizing<String>,
+    pub secret_file: String,
     pub ip: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub gw: String,
@@ -105,6 +110,7 @@ pub(crate) struct BootConfig {
     pub mask: String,
     pub port: u16,
     pub vsock_port: u32,
+    pub default_user: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub time: i64,
 }
@@ -208,12 +214,14 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
         require_pq: false,
         strict_isolation: false,
         secret: Zeroizing::new(String::new()),
+        secret_file: String::new(),
         ip: String::new(),
         gw: String::new(),
         dns: String::new(),
         mask: String::new(),
         port: DEFAULT_PORT,
         vsock_port: DEFAULT_VSOCK_PORT,
+        default_user: String::new(),
         time: 0,
     };
     for tok in split_cmdline_bytes(raw) {
@@ -239,6 +247,7 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
                 c.secret.zeroize();
                 *c.secret = v.to_string();
             }
+            "kido_secret_file" => c.secret_file = v.to_string(),
             "kido_ip" => c.ip = v.to_string(),
             "kido_gw" => c.gw = v.to_string(),
             "kido_dns" => c.dns = v.to_string(),
@@ -253,6 +262,12 @@ fn parse_bootargs_bytes(raw: &[u8]) -> BootConfig {
             "kido_vsock_port" => {
                 if let Ok(p) = v.parse::<u32>() {
                     c.vsock_port = p;
+                }
+            }
+            "kido_default_user" => {
+                let u = v.trim();
+                if !u.is_empty() && !u.as_bytes().contains(&0) {
+                    c.default_user = u.to_string();
                 }
             }
             "kido_time" => {
@@ -333,12 +348,14 @@ fn accept_cloexec(ln_fd: RawFd) -> io::Result<Option<TcpStream>> {
 struct CliFlags {
     listen: String,
     vsock_port: Option<u32>,
+    default_user: String,
     key: String,
     key_pq: String,
     key_pq_file: String,
     require_pq: bool,
     strict_isolation: bool,
     secret: Zeroizing<String>,
+    secret_file: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     init: bool,
 }
@@ -347,12 +364,14 @@ fn parse_flags() -> CliFlags {
     let mut flags = CliFlags {
         listen: String::new(),
         vsock_port: None,
+        default_user: String::new(),
         key: String::new(),
         key_pq: String::new(),
         key_pq_file: String::new(),
         require_pq: false,
         strict_isolation: false,
         secret: Zeroizing::new(String::new()),
+        secret_file: String::new(),
         init: false,
     };
     let argv0 = env::args().next().unwrap_or_default();
@@ -382,7 +401,8 @@ fn parse_flags() -> CliFlags {
             (n, v.to_string())
         } else {
             match stripped {
-                "listen" | "vsock-port" | "key" | "key-pq" | "key-pq-file" | "secret" => {
+                "listen" | "vsock-port" | "default-user" | "key" | "key-pq" | "key-pq-file"
+                | "secret" | "secret-file" => {
                     let v = args
                         .next()
                         .unwrap_or_else(|| fatal(&format!("flag -{stripped} needs an argument")));
@@ -400,6 +420,7 @@ fn parse_flags() -> CliFlags {
                         .unwrap_or_else(|_| fatal(&format!("invalid --vsock-port value: {val:?}"))),
                 );
             }
+            "default-user" => flags.default_user = val.trim().to_string(),
             "key" => flags.key = val,
             "key-pq" => flags.key_pq = val,
             "key-pq-file" => flags.key_pq_file = val,
@@ -409,6 +430,7 @@ fn parse_flags() -> CliFlags {
                 flags.secret.zeroize();
                 *flags.secret = val;
             }
+            "secret-file" => flags.secret_file = val,
             "init" => flags.init = parse_bool_flag(&val),
             _ if tolerant => {}
             _ => fatal(&format!("unknown flag: {arg}")),
@@ -417,13 +439,13 @@ fn parse_flags() -> CliFlags {
     flags
 }
 
-fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String> {
+fn open_parent_dir_no_symlinks(path: &str) -> Result<(OwnedFd, CString), (Option<i32>, String)> {
     if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(format!("invalid key file path {path:?}"));
+        return Err((None, format!("invalid key file path {path:?}")));
     }
     let p = Path::new(path);
     if !p.is_absolute() {
-        return Err(format!("key file path {path:?} must be absolute"));
+        return Err((None, format!("key file path {path:?} must be absolute")));
     }
     let mut components: Vec<CString> = Vec::new();
     for comp in p.components() {
@@ -431,18 +453,19 @@ fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String
             Component::RootDir => {}
             Component::Normal(seg) => {
                 let c_seg = CString::new(seg.as_bytes())
-                    .map_err(|_| format!("invalid key file path component in {path:?}"))?;
+                    .map_err(|_| (None, format!("invalid key file path component in {path:?}")))?;
                 components.push(c_seg);
             }
             Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "key file path {path:?} must not contain traversal components"
+                return Err((
+                    None,
+                    format!("key file path {path:?} must not contain traversal components"),
                 ));
             }
         }
     }
     if components.is_empty() {
-        return Err(format!("key file path {path:?} is a directory"));
+        return Err((None, format!("key file path {path:?} is a directory")));
     }
 
     let root_fd = unsafe {
@@ -452,7 +475,8 @@ fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String
         )
     };
     if root_fd < 0 {
-        return Err(format!("open /: {}", io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        return Err((err.raw_os_error(), format!("open /: {err}")));
     }
     let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
 
@@ -465,15 +489,23 @@ fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String
             )
         };
         if next_fd < 0 {
-            return Err(format!(
-                "open key file directory for {path}: {}",
-                io::Error::last_os_error()
+            let err = io::Error::last_os_error();
+            return Err((
+                err.raw_os_error(),
+                format!("open key file directory for {path}: {err}"),
             ));
         }
         dir_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
     }
 
-    let leaf = components.last().expect("non-empty components");
+    let leaf = components.pop().expect("non-empty components");
+    Ok((dir_fd, leaf))
+}
+
+fn open_regular_file_in_dir_no_symlinks(
+    path: &str,
+) -> Result<(OwnedFd, CString, std::fs::File), (Option<i32>, String)> {
+    let (dir_fd, leaf) = open_parent_dir_no_symlinks(path)?;
     let raw_fd = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
@@ -482,21 +514,123 @@ fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String
         )
     };
     if raw_fd < 0 {
-        return Err(format!("open {path}: {}", io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        return Err((err.raw_os_error(), format!("open {path}: {err}")));
     }
     let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
     let meta = file
         .metadata()
-        .map_err(|e| format!("stat {path}: {e}"))?;
+        .map_err(|e| (e.raw_os_error(), format!("stat {path}: {e}")))?;
     if !meta.is_file() {
-        return Err(format!("key file {path} is not a regular file"));
+        return Err((None, format!("key file {path} is not a regular file")));
     }
     if meta.len() > MAX_KEY_FILE_BYTES {
-        return Err(format!(
-            "key file {path} exceeds {MAX_KEY_FILE_BYTES} bytes"
+        return Err((
+            None,
+            format!("key file {path} exceeds {MAX_KEY_FILE_BYTES} bytes"),
         ));
     }
-    Ok(file)
+    Ok((dir_fd, leaf, file))
+}
+
+fn open_regular_key_file_no_symlinks(path: &str) -> Result<std::fs::File, String> {
+    open_regular_file_in_dir_no_symlinks(path)
+        .map(|(_, _, file)| file)
+        .map_err(|(_, msg)| msg)
+}
+
+fn unlink_regular_file_no_symlinks(path: &str) -> bool {
+    let Ok((dir_fd, leaf)) = open_parent_dir_no_symlinks(path) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return false;
+    }
+    unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf.as_ptr(), 0) == 0 }
+}
+
+fn read_bounded_secret_file_and_unlink(
+    path: &str,
+) -> Result<Zeroizing<String>, (Option<i32>, String)> {
+    use std::io::Read;
+    let (dir_fd, leaf, f) = open_regular_file_in_dir_no_symlinks(path)?;
+    let mut buf = Zeroizing::new(Vec::new());
+    f.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| (e.raw_os_error(), format!("read {path}: {e}")))?;
+    if buf.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err((
+            None,
+            format!("secret file {path} exceeds {MAX_KEY_FILE_BYTES} bytes"),
+        ));
+    }
+    let raw_bytes = std::mem::take(&mut *buf);
+    let text = match String::from_utf8(raw_bytes) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            bad.zeroize();
+            return Err((None, format!("secret file {path} is not valid UTF-8")));
+        }
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err((None, format!("secret file {path} is empty")));
+    }
+    let result = Zeroizing::new(trimmed.to_string());
+    // Immediately unlink the single-use boot secret file before returning it.
+    let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf.as_ptr(), 0) };
+    Ok(result)
+}
+
+fn resolve_boot_secret_from_sources(
+    cli_secret: &str,
+    secret_file: &str,
+    default_secret_file: &str,
+    cmdline_secret: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    if !cli_secret.trim().is_empty() {
+        let parsed = proto::parse_secret_bytes(cli_secret.trim())?;
+        return Ok(Some(parsed));
+    }
+    let trimmed_file = secret_file.trim();
+    if !trimmed_file.is_empty() {
+        match read_bounded_secret_file_and_unlink(trimmed_file) {
+            Ok(secret_text) => {
+                let parsed = proto::parse_secret_bytes(&secret_text)?;
+                return Ok(Some(parsed));
+            }
+            Err((Some(errno), _)) if errno == libc::ENOENT && !cmdline_secret.trim().is_empty() => {
+                let parsed = proto::parse_secret_bytes(cmdline_secret.trim())?;
+                return Ok(Some(parsed));
+            }
+            Err((_, msg)) => return Err(msg),
+        }
+    }
+    if !default_secret_file.is_empty() {
+        match read_bounded_secret_file_and_unlink(default_secret_file) {
+            Ok(secret_text) => {
+                let parsed = proto::parse_secret_bytes(&secret_text)?;
+                return Ok(Some(parsed));
+            }
+            Err((Some(errno), _)) if errno == libc::ENOENT => {}
+            Err((_, msg)) => return Err(msg),
+        }
+    }
+    if !cmdline_secret.trim().is_empty() {
+        let parsed = proto::parse_secret_bytes(cmdline_secret.trim())?;
+        return Ok(Some(parsed));
+    }
+    Ok(None)
 }
 
 fn read_bounded_key_file(path: &str) -> Result<String, String> {
@@ -649,6 +783,7 @@ struct Server {
     active_tunnels: AtomicUsize,
     max_conns: usize,
     agent_tcp_port: u16,
+    default_exec_user: Option<String>,
     refusals: RateLog,
     halt: Once,
     mounts: Arc<dyn MountTable>,
@@ -729,7 +864,9 @@ impl AuthBackend for Server {
                         });
                     }
                 }
-                if let Some(ref waiter) = g.async_keygen {
+                if let Some(ref waiter) = g.async_keygen
+                    && waiter.generation == g.generation
+                {
                     Arc::clone(waiter)
                 } else {
                     return Ok(SelectedAuthCreds {
@@ -917,21 +1054,16 @@ impl Server {
             .spawn(move || {
                 let res = match MlDsa87SigningKey::generate() {
                     Ok(sk) => {
-                        let new_pub = sk.verifying_key().as_bytes().to_vec();
                         let mut g = srv.creds.write().unwrap_or_else(|e| e.into_inner());
                         if g.generation == target_gen {
                             g.identity = AgentIdentity::MlDsa87(Box::new(sk));
-                            if let Some(ref mut pf) = g.pending_fork
-                                && pf.generation == target_gen
-                            {
-                                pf.new_agent_pub = Zeroizing::new(new_pub);
-                                pf.key_rotation_pending = false;
-                            }
-                            if let Some(ref cur_w) = g.async_keygen
-                                && cur_w.generation == target_gen
-                            {
-                                g.async_keygen = None;
-                            }
+                            // Keep PendingForkTx.new_agent_pub and key_rotation_pending frozen
+                            // so fork retries always reproduce the initial response payload.
+                        }
+                        if let Some(ref cur_w) = g.async_keygen
+                            && cur_w.generation == target_gen
+                        {
+                            g.async_keygen = None;
                         }
                         Ok(())
                     }
@@ -1048,6 +1180,7 @@ impl Server {
                 let _ = cw.write_message(FRAME_RESPONSE, &resp);
             }
             OP_EXEC => {
+                exec::apply_default_exec_user(&mut req, self.default_exec_user.as_deref());
                 exec::handle_exec_with_sessions(
                     Arc::clone(&stream),
                     cw,
@@ -1459,6 +1592,7 @@ impl Server {
                     g.async_keygen = Some(Arc::clone(&waiter));
                     (None, true, Some((next_gen, waiter)))
                 } else {
+                    g.async_keygen = None;
                     (None, false, None)
                 };
 
@@ -1839,6 +1973,15 @@ fn dispatch_accepted(server: &Arc<Server>, next_id: &AtomicU64, stream: Arc<Agen
     }
 }
 
+fn validate_boot_vsock_port(port: u32) -> Result<(), String> {
+    if port == 0 || is_privileged_vsock_port(port) {
+        return Ok(());
+    }
+    Err(format!(
+        "kido_vsock_port={port}: the guest vsock port must be 0 (disabled) or below 1024 so unprivileged guest users cannot bind it"
+    ))
+}
+
 fn main() {
     let mut flags = parse_flags();
     #[cfg(target_os = "linux")]
@@ -1846,8 +1989,19 @@ fn main() {
         let argv0 = env::args().next().unwrap_or_default();
         if flags.init || std::process::id() == 1 || linux_init::is_kido_init_argv0(&argv0) {
             linux_init::bootstrap_and_supervise();
+            let secret_env_keys: Vec<String> = env::vars_os()
+                .filter_map(|(k, _)| {
+                    k.to_str()
+                        .filter(|s| s.starts_with("kido_secret"))
+                        .map(str::to_string)
+                })
+                .collect();
             unsafe {
                 env::remove_var("kido_secret");
+                env::remove_var("kido_secret_file");
+                for k in secret_env_keys {
+                    env::remove_var(k);
+                }
             }
         }
     }
@@ -1864,6 +2018,7 @@ fn main() {
     {
         flags.key_pq = env_pq;
     }
+    let key_pq_from_boot = flags.key_pq_file.is_empty() && !ba.key_pq_file.is_empty();
     if flags.key_pq_file.is_empty() {
         flags.key_pq_file = ba.key_pq_file;
     }
@@ -1871,6 +2026,14 @@ fn main() {
         && let Ok(env_file) = env::var("KIDO_AGENT_PQ_KEY_FILE")
     {
         flags.key_pq_file = env_file;
+    }
+    if flags.secret_file.is_empty() {
+        flags.secret_file = ba.secret_file;
+    }
+    if flags.secret_file.is_empty()
+        && let Ok(env_secret_file) = env::var("KIDO_AGENT_SECRET_FILE")
+    {
+        flags.secret_file = env_secret_file;
     }
     if !flags.require_pq {
         flags.require_pq = ba.require_pq
@@ -1884,16 +2047,22 @@ fn main() {
                 .map(|v| parse_bool_flag(&v))
                 .unwrap_or(false);
     }
+    let vsock_port_from_boot = flags.vsock_port.is_none();
     let vsock_port = flags.vsock_port.unwrap_or_else(|| {
         env::var("KIDO_AGENT_VSOCK_PORT")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(ba.vsock_port)
     });
-    if flags.secret.is_empty() {
-        *flags.secret = std::mem::take(&mut *ba.secret);
+    if flags.default_user.is_empty() {
+        flags.default_user = ba.default_user;
     }
-    ba.secret.zeroize();
+    if flags.default_user.is_empty()
+        && let Ok(env_user) = env::var("KIDO_AGENT_DEFAULT_USER")
+    {
+        flags.default_user = env_user.trim().to_string();
+    }
+    let default_exec_user = (!flags.default_user.is_empty()).then_some(flags.default_user.clone());
 
     let (host_key, require_pq) = resolve_host_key(
         &flags.key_pq,
@@ -1906,17 +2075,28 @@ fn main() {
             "host key: {e} (pass kido_key_pq / kido_key_pq_file / kido_key in boot-args; --key-pq / --key for tests)"
         ))
     });
-    let boot = if flags.secret.is_empty() {
-        log_line(
-            "no kido_secret in the boot-args: kido will not accept this agent at its first contact",
-        );
-        None
-    } else {
-        let parsed = proto::parse_secret_bytes(&flags.secret)
-            .unwrap_or_else(|e| fatal(&format!("kido_secret: {e}")));
-        Some(parsed)
-    };
+    let boot = resolve_boot_secret_from_sources(
+        &flags.secret,
+        &flags.secret_file,
+        DEFAULT_BOOT_SECRET_FILE,
+        &ba.secret,
+    )
+    .unwrap_or_else(|e| fatal(&format!("kido_secret: {e}")));
     flags.secret.zeroize();
+    ba.secret.zeroize();
+    if key_pq_from_boot
+        || flags.key_pq_file.trim() == DEFAULT_HOST_PUB_FILE
+        || flags.key_pq_file.trim().starts_with("/run/kido/")
+    {
+        let _ = unlink_regular_file_no_symlinks(flags.key_pq_file.trim());
+    }
+    let _ = unlink_regular_file_no_symlinks(DEFAULT_HOST_PUB_FILE);
+    let _ = unlink_regular_file_no_symlinks(DEFAULT_BOOT_SECRET_FILE);
+    if boot.is_none() {
+        log_line(
+            "no kido_secret or boot.secret file found: kido will not accept this agent at its first contact",
+        );
+    }
 
     let identity = AgentIdentity::generate_for_host_key(&host_key)
         .unwrap_or_else(|e| fatal(&format!("generate agent identity: {e}")));
@@ -1926,6 +2106,11 @@ fn main() {
                 "kido_port={}: the agent port must be below 1024, so that guest users cannot bind it next to the agent",
                 ba.port
             ));
+        }
+        if vsock_port_from_boot
+            && let Err(msg) = validate_boot_vsock_port(vsock_port)
+        {
+            fatal(&msg);
         }
         let host = listen_host(&ba.ip).unwrap_or_else(|e| fatal(&e));
         flags.listen = format!("{host}:{}", ba.port);
@@ -1990,6 +2175,7 @@ fn main() {
         active_tunnels: AtomicUsize::new(0),
         max_conns,
         agent_tcp_port: addr.port(),
+        default_exec_user,
         refusals: RateLog::default(),
         halt: Once::new(),
         mounts: Arc::new(SysMounts),
@@ -2155,6 +2341,7 @@ mod tests {
                 active_tunnels: AtomicUsize::new(0),
                 max_conns: MIN_MAX_CONNS,
                 agent_tcp_port: DEFAULT_PORT,
+                default_exec_user: None,
                 refusals: RateLog::default(),
                 halt: Once::new(),
                 mounts: Arc::new(SysMounts),
@@ -2450,6 +2637,7 @@ mod tests {
             active_tunnels: AtomicUsize::new(0),
             max_conns: MIN_MAX_CONNS,
             agent_tcp_port: DEFAULT_PORT,
+            default_exec_user: None,
             refusals: RateLog::default(),
             halt: Once::new(),
             mounts: Arc::new(SysMounts),
@@ -2959,6 +3147,7 @@ mod tests {
             active_tunnels: AtomicUsize::new(0),
             max_conns: MIN_MAX_CONNS,
             agent_tcp_port: DEFAULT_PORT,
+            default_exec_user: None,
             refusals: RateLog::default(),
             halt: Once::new(),
             mounts: Arc::new(SysMounts),
@@ -3215,6 +3404,7 @@ mod tests {
             active_tunnels: AtomicUsize::new(0),
             max_conns: MIN_MAX_CONNS,
             agent_tcp_port: addr.port(),
+            default_exec_user: None,
             refusals: RateLog::default(),
             halt: Once::new(),
             mounts: Arc::new(SysMounts),
@@ -3255,18 +3445,29 @@ mod tests {
     }
 
     #[test]
-    fn bootargs_parses_vsock_port_and_strict_isolation() {
-        let ba = parse_bootargs_bytes(b"kido_isolation=strict kido_vsock_port=2048");
+    fn bootargs_parses_vsock_port_default_user_and_strict_isolation() {
+        let ba = parse_bootargs_bytes(
+            b"kido_isolation=strict kido_vsock_port=1022 kido_default_user=sandbox",
+        );
         assert!(ba.strict_isolation);
-        assert_eq!(ba.vsock_port, 2048);
+        assert_eq!(ba.vsock_port, 1022);
+        assert_eq!(ba.default_user, "sandbox");
+        assert!(validate_boot_vsock_port(ba.vsock_port).is_ok());
 
         let ba_default = parse_bootargs_bytes(b"kido_port=1023");
         assert!(!ba_default.strict_isolation);
         assert_eq!(ba_default.vsock_port, DEFAULT_VSOCK_PORT);
+        assert_eq!(ba_default.vsock_port, 1023);
+        assert!(ba_default.default_user.is_empty());
+        assert!(validate_boot_vsock_port(ba_default.vsock_port).is_ok());
 
         let ba_off = parse_bootargs_bytes(b"kido_strict=1 kido_vsock_port=0");
         assert!(ba_off.strict_isolation);
         assert_eq!(ba_off.vsock_port, 0);
+        assert!(validate_boot_vsock_port(0).is_ok());
+
+        assert!(validate_boot_vsock_port(1024).is_err());
+        assert!(validate_boot_vsock_port(2048).is_err());
     }
 
     #[test]
@@ -3984,6 +4185,304 @@ mod tests {
         }
 
         stop.store(true, Ordering::Relaxed);
+        let _ = th.join();
+    }
+
+    #[test]
+    fn boot_secret_file_reads_unlinks_and_keeps_legacy_cmdline_fallback_only_when_absent() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+
+        let dir_raw = std::env::temp_dir().join(format!(
+            "kido-agent-boot-secret-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_raw);
+        std::fs::create_dir_all(&dir_raw).unwrap();
+        let dir = std::fs::canonicalize(&dir_raw).unwrap();
+
+        let raw_file_secret = [0x5Au8; 64];
+        let b64_file_secret = B64_URL.encode(raw_file_secret);
+        let raw_legacy_secret = [0xA5u8; 64];
+        let b64_legacy_secret = B64_URL.encode(raw_legacy_secret);
+
+        // 1. parse_bootargs_bytes extracts kido_secret_file without requiring kido_secret.
+        let ba = parse_bootargs_bytes(
+            b"kido_key_pq_file=/run/kido/host.pub kido_require_pq=1 kido_secret_file=/run/kido/boot.secret",
+        );
+        assert_eq!(ba.secret_file, "/run/kido/boot.secret");
+        assert!(ba.secret.is_empty());
+
+        // 2. Explicit kido_secret_file is read, parsed, and immediately unlinked (ignores legacy cmdline).
+        let explicit_path = dir.join("explicit.secret");
+        std::fs::write(&explicit_path, format!("{b64_file_secret}\n")).unwrap();
+        let resolved = resolve_boot_secret_from_sources(
+            "",
+            explicit_path.to_str().unwrap(),
+            "",
+            &b64_legacy_secret,
+        )
+        .expect("read explicit secret file")
+        .expect("some secret");
+        assert_eq!(resolved.as_slice(), raw_file_secret.as_slice());
+        assert!(
+            !explicit_path.exists(),
+            "explicit boot secret file must be unlinked immediately after reading"
+        );
+
+        // 3. Default /run/kido/boot.secret path is read and unlinked when kido_secret_file is omitted.
+        let default_path = dir.join("boot.secret");
+        std::fs::write(&default_path, format!("{b64_file_secret}\n")).unwrap();
+        let resolved_def = resolve_boot_secret_from_sources(
+            "",
+            "",
+            default_path.to_str().unwrap(),
+            &b64_legacy_secret,
+        )
+        .expect("read default secret file")
+        .expect("some secret");
+        assert_eq!(resolved_def.as_slice(), raw_file_secret.as_slice());
+        assert!(
+            !default_path.exists(),
+            "default boot secret file must be unlinked immediately after reading"
+        );
+
+        // 4. Legacy kido_secret= fallback applies ONLY when the secret file is absent.
+        let missing_path = dir.join("missing.secret");
+        let resolved_legacy = resolve_boot_secret_from_sources(
+            "",
+            "",
+            missing_path.to_str().unwrap(),
+            &b64_legacy_secret,
+        )
+        .expect("legacy cmdline fallback")
+        .expect("some secret");
+        assert_eq!(resolved_legacy.as_slice(), raw_legacy_secret.as_slice());
+
+        // 5. Missing explicit secret file with no fallback fails closed.
+        assert!(
+            resolve_boot_secret_from_sources("", missing_path.to_str().unwrap(), "", "").is_err()
+        );
+
+        // 6. Symlink secret file is rejected and never falls back silently.
+        let real_target = dir.join("real.secret");
+        std::fs::write(&real_target, format!("{b64_file_secret}\n")).unwrap();
+        let sym_secret = dir.join("sym.secret");
+        std::os::unix::fs::symlink(&real_target, &sym_secret).unwrap();
+        assert!(
+            resolve_boot_secret_from_sources(
+                "",
+                sym_secret.to_str().unwrap(),
+                "",
+                &b64_legacy_secret
+            )
+            .is_err()
+        );
+        assert!(
+            real_target.exists(),
+            "rejected symlink must not unlink target"
+        );
+
+        // 7. unlink_regular_file_no_symlinks unlinks regular host.pub and refuses symlinks.
+        let host_pub = dir.join("host.pub");
+        std::fs::write(&host_pub, "mldsa87:test\n").unwrap();
+        assert!(unlink_regular_file_no_symlinks(host_pub.to_str().unwrap()));
+        assert!(!host_pub.exists());
+        assert!(!unlink_regular_file_no_symlinks(sym_secret.to_str().unwrap()));
+        assert!(sym_secret.symlink_metadata().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_resume_rejects_migrate_rekey_and_fork_init_requiring_full_signature() {
+        use std::io::BufReader;
+
+        let host_sk = MlDsa87SigningKey::generate().unwrap();
+        let boot = host_sk.boot_secret();
+        let agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let (_srv, addr, stop, th) =
+            spawn_test_v3_server(&host_sk, agent_sk, false, ResumePolicy::default());
+
+        let s = TcpStream::connect(addr).unwrap();
+        let br = BufReader::new(s.try_clone().unwrap());
+        let (_pk, rk, _cw, mut cr) = kido_auth_pq::client_handshake_v3_with_resume(
+            s,
+            br,
+            &host_sk,
+            Some(boot.as_slice()),
+            None,
+            &Request {
+                op: OP_PING.into(),
+                ..Default::default()
+            },
+            RekeyPolicy::default(),
+        )
+        .unwrap();
+        let (_typ, payload) = cr.read_frame().unwrap();
+        let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(resp["ok"], true);
+
+        let mut ticket = kido_auth_pq::ResumeClientTicket::new(rk, ResumePolicy::default());
+        for op in [OP_MIGRATE_REKEY, OP_FORK_INIT] {
+            let s_res = TcpStream::connect(addr).unwrap();
+            let br_res = BufReader::new(s_res.try_clone().unwrap());
+            let err = kido_auth_pq::client_handshake_v3_resume(
+                s_res,
+                br_res,
+                &mut ticket,
+                &Request {
+                    op: op.to_owned(),
+                    ..Default::default()
+                },
+                RekeyPolicy::default(),
+            )
+            .err()
+            .expect("privileged op over 0-RTT v3-resume must fail");
+            assert!(
+                err.to_string().contains(kido_auth_pq::ERR_REKEM_REQUIRED),
+                "op={op} returned unexpected error: {err}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = th.join();
+    }
+
+    #[test]
+    fn v3_fork_retry_keeps_pending_fork_frozen_and_migrate_rekey_clears_async_keygen() {
+        let host_sk = MlDsa87SigningKey::generate().unwrap();
+        let child_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let agent_sk = MlDsa87SigningKey::generate().unwrap();
+        let old_pub = agent_sk.verifying_key().to_bytes().to_vec();
+        let waiter = Arc::new(AsyncKeygenWaiter::new(1));
+        let tx_id = [0x44u8; FORK_TX_ID_SIZE];
+        let parent_resume = kido_auth_pq::ResumeKeyMaterial::new(
+            [0x12u8; RESUME_TICKET_ID_SIZE],
+            [0x34u8; RESUME_KEY_SIZE],
+        );
+        let fork_salt = [0x56u8; FORK_SALT_SIZE];
+
+        let srv = Arc::new(Server {
+            creds: RwLock::new(AgentCreds {
+                host_key: HostKey::MlDsa87(Box::new(child_host_sk.verifying_key())),
+                identity: AgentIdentity::MlDsa87(Box::new(agent_sk)),
+                boot: Some(Zeroizing::new(vec![0x77u8; 32])),
+                require_pq: true,
+                strict_isolation: false,
+                rekey_policy: RekeyPolicy::default(),
+                resume_policy: ResumePolicy::default(),
+                generation: 1,
+                pending_fork: Some(PendingForkTx {
+                    tx_id: Zeroizing::new(tx_id),
+                    prev_host_key: HostKey::MlDsa87(Box::new(host_sk.verifying_key())),
+                    prev_identity: AgentIdentity::MlDsa87(Box::new(
+                        MlDsa87SigningKey::generate().unwrap(),
+                    )),
+                    new_host_key: HostKey::MlDsa87(Box::new(child_host_sk.verifying_key())),
+                    new_agent_pub: Zeroizing::new(Vec::new()),
+                    key_rotation_pending: true,
+                    generation: 1,
+                    prev_resume: Some(parent_resume),
+                    fork_salt: Some(fork_salt),
+                    child_ticket_id: Some([0x78u8; RESUME_TICKET_ID_SIZE]),
+                }),
+                async_keygen: Some(Arc::clone(&waiter)),
+            }),
+            resume_state: Mutex::new(None),
+            fork_init_mu: Mutex::new(()),
+            has_pending_fork: AtomicBool::new(true),
+            pending: Pending::default(),
+            live_pre_auth: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            active_tunnels: AtomicUsize::new(0),
+            max_conns: MIN_MAX_CONNS,
+            agent_tcp_port: DEFAULT_PORT,
+            default_exec_user: None,
+            refusals: RateLog::default(),
+            halt: Once::new(),
+            mounts: Arc::new(SysMounts),
+            sessions: Arc::new(SessionRegistry::default()),
+            notify_conn: Mutex::new(None),
+            notify_send: Mutex::new(()),
+            notify_log: RateLog::default(),
+        });
+
+        // 1. After async ML-DSA-87 rotation finishes, PendingForkTx must keep its frozen
+        //    empty new_agent_pub and key_rotation_pending=true even though live identity rotated.
+        srv.spawn_async_mldsa87_rotation(1, Arc::clone(&waiter));
+        waiter.wait().expect("async keygen completes");
+        {
+            let g = srv.creds.read().unwrap();
+            assert_ne!(g.identity.public_key_bytes(), old_pub);
+            assert!(g.async_keygen.is_none());
+            let pf = g.pending_fork.as_ref().expect("pending fork still present");
+            assert!(pf.new_agent_pub.is_empty());
+            assert!(pf.key_rotation_pending);
+        }
+
+        // 2. OP_MIGRATE_REKEY with rotate_agent_key=false while a generation-1 waiter is present
+        //    must clear async_keygen so select_creds never spins.
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv_bg = Arc::clone(&srv);
+        let th = thread::spawn(move || {
+            let (st, _) = ln.accept().unwrap();
+            let st = Arc::new(AgentStream::Tcp(st));
+            srv_bg.pending.add(1, Arc::clone(&st));
+            let permit = srv_bg.acquire_pre_auth_worker().unwrap();
+            srv_bg.serve(1, st, permit);
+        });
+
+        let rotated_agent_pk = {
+            let g = srv.creds.read().unwrap();
+            MlDsa87VerifyingKey::from_bytes(&g.identity.public_key_bytes()).unwrap()
+        };
+        let stale_waiter = Arc::new(AsyncKeygenWaiter::new(1));
+        stale_waiter.complete(Ok(()));
+        srv.creds.write().unwrap().async_keygen = Some(stale_waiter);
+
+        // First verify a mismatched-generation completed waiter cannot spin select_creds.
+        let orphan_hello: Hello = serde_json::from_str(r#"{"v":3}"#).unwrap();
+        srv.creds.write().unwrap().async_keygen = Some({
+            let w = Arc::new(AsyncKeygenWaiter::new(999));
+            w.complete(Ok(()));
+            w
+        });
+        let started = Instant::now();
+        let selected = srv
+            .select_creds(&orphan_hello)
+            .expect("select_creds returns without spinning");
+        assert_eq!(selected.snap_gen, 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Send real OP_MIGRATE_REKEY(rotate_agent_key=false) over full v3 handshake while
+        // a mismatched waiter sits in async_keygen; verify handle_migrate_rekey clears it.
+        let dest_host_sk = MlDsa87SigningKey::generate().unwrap();
+        let rekey_req = Request {
+            op: OP_MIGRATE_REKEY.into(),
+            new_host_key: dest_host_sk.verifying_key().to_bytes().to_vec(),
+            migrate_nonce: vec![0x9Au8; kido_auth_pq::MIGRATE_NONCE_SIZE],
+            rotate_agent_key: false,
+            ..Default::default()
+        };
+        let s = TcpStream::connect(addr).unwrap();
+        let br = std::io::BufReader::new(s.try_clone().unwrap());
+        let (_got_pk, _cw, mut cr) = kido_auth_pq::client_handshake_v3(
+            s,
+            br,
+            &child_host_sk,
+            None,
+            Some(&rotated_agent_pk),
+            &rekey_req,
+            RekeyPolicy::default(),
+        )
+        .expect("full v3 handshake for migrate_rekey");
+        let (_typ, payload) = cr.read_frame().unwrap();
+        let resp: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(resp["ok"], true, "migrate_rekey failed: {resp}");
+        assert!(srv.creds.read().unwrap().async_keygen.is_none());
+        assert_eq!(srv.creds.read().unwrap().generation, 2);
         let _ = th.join();
     }
 }

@@ -106,6 +106,10 @@ pub const KEY_V3_FORK_CHILD_RESUME: &[u8] = b"kido-auth-v3 fork child resume mas
 pub const KEY_V3_FORK_CHILD_TICKET: &[u8] = b"kido-auth-v3 fork child ticket id";
 pub const FORK_EARLY_REQ_AAD_DOMAIN: &[u8] = b"kido-auth-v3 fork 0rtt req\x00";
 pub const FORK_ACK_DOMAIN: &[u8] = b"kido-auth-v3 fork ack\x00";
+pub const KEY_V3_FORK_ATTEMPT_BASE: &[u8] = b"kido-auth-v3 fork attempt base";
+pub const KEY_V3_FORK_TO_AGENT_ATTEMPT: &[u8] = b"kido-aead-v3 fork client to agent attempt";
+pub const KEY_V3_FORK_TO_CLIENT_ATTEMPT: &[u8] = b"kido-aead-v3 fork agent to client attempt";
+pub const FORK_ACK_ATTEMPT_DOMAIN: &[u8] = b"kido-auth-v3 fork ack attempt\x00";
 pub const FORK_MIX_CHILD_RESUME_DOMAIN: &[u8] = b"kido-auth-v3 fork mix child resume";
 pub const FORK_MIX_CHILD_TICKET_DOMAIN: &[u8] = b"kido-auth-v3 fork mix child ticket";
 pub const MIGRATE_REKEY_RESUME_DOMAIN: &[u8] = b"kido-auth-v3 migrate resume key";
@@ -448,6 +452,21 @@ impl ChallengeV3 {
             proof: Some(proof.to_vec()),
         }
     }
+
+    #[must_use]
+    pub fn ok_ack_with_nonce(proof: [u8; RESUME_ACK_SIZE], nonce: [u8; NONCE_SIZE]) -> Self {
+        Self {
+            v: PROTOCOL_VERSION_V3,
+            ok: true,
+            error: None,
+            nonce: Some(nonce.to_vec()),
+            key: None,
+            x25519_eph: None,
+            mlkem1024_ct: None,
+            sig: None,
+            proof: Some(proof.to_vec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -500,6 +519,12 @@ pub struct HelloForkV3 {
         serialize_with = "ser_vec_b64"
     )]
     pub guest_entropy: Vec<u8>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_b64",
+        serialize_with = "ser_vec_b64"
+    )]
+    pub nonce: Vec<u8>,
     #[serde(
         default,
         deserialize_with = "de_opt_b64",
@@ -1023,9 +1048,52 @@ pub fn derive_v3_resume_keys(
 pub struct ForkDerivedKeys {
     pub to_agent: DirectionKeyMaterial,
     pub to_client: DirectionKeyMaterial,
+    pub attempt_base: Zeroizing<[u8; RESUME_KEY_SIZE]>,
     pub child_resume: ResumeKeyMaterial,
     pub ack: [u8; RESUME_ACK_SIZE],
     pub transcript: [u8; TRANSCRIPT_V3_SIZE],
+}
+
+/// Derives per-attempt directional keys and ack MAC bound to both a fresh 32-byte client
+/// `client_nonce` and a fresh 32-byte agent `ack_nonce` so retrying, replaying, or MITM-replaying
+/// a `HelloForkV3` / `ChallengeV3` never reuses an AES-256-GCM `(key, nonce)` pair.
+pub fn derive_v3_fork_attempt_keys(
+    attempt_base: &[u8; RESUME_KEY_SIZE],
+    parent_ticket_id: &[u8; RESUME_TICKET_ID_SIZE],
+    client_nonce: &[u8; NONCE_SIZE],
+    ack_nonce: &[u8; NONCE_SIZE],
+) -> Result<(DirectionKeyMaterial, DirectionKeyMaterial, [u8; RESUME_ACK_SIZE]), String> {
+    if client_nonce.iter().all(|&b| b == 0) {
+        return Err("fork client_nonce must be non-zero".to_owned());
+    }
+    if ack_nonce.iter().all(|&b| b == 0) {
+        return Err("fork ack_nonce must be non-zero".to_owned());
+    }
+    let mut salt = [0u8; NONCE_SIZE * 2];
+    salt[..NONCE_SIZE].copy_from_slice(client_nonce);
+    salt[NONCE_SIZE..].copy_from_slice(ack_nonce);
+    let hk = Hkdf::<Sha512>::new(Some(&salt), attempt_base);
+
+    let mut info_agent =
+        Vec::with_capacity(KEY_V3_FORK_TO_AGENT_ATTEMPT.len() + RESUME_TICKET_ID_SIZE);
+    info_agent.extend_from_slice(KEY_V3_FORK_TO_AGENT_ATTEMPT);
+    info_agent.extend_from_slice(parent_ticket_id);
+    let to_agent = DirectionKeyMaterial::from_hkdf(&hk, &info_agent, REKEY_V3_FORK_TO_AGENT);
+
+    let mut info_client =
+        Vec::with_capacity(KEY_V3_FORK_TO_CLIENT_ATTEMPT.len() + RESUME_TICKET_ID_SIZE);
+    info_client.extend_from_slice(KEY_V3_FORK_TO_CLIENT_ATTEMPT);
+    info_client.extend_from_slice(parent_ticket_id);
+    let to_client = DirectionKeyMaterial::from_hkdf(&hk, &info_client, REKEY_V3_FORK_TO_CLIENT);
+
+    let mut ack = [0u8; RESUME_ACK_SIZE];
+    let mut info_ack = Vec::with_capacity(FORK_ACK_ATTEMPT_DOMAIN.len() + RESUME_TICKET_ID_SIZE);
+    info_ack.extend_from_slice(FORK_ACK_ATTEMPT_DOMAIN);
+    info_ack.extend_from_slice(parent_ticket_id);
+    hk.expand(&info_ack, &mut ack)
+        .expect("32-byte HKDF-SHA512 fork attempt ack is valid");
+
+    Ok((to_agent, to_client, ack))
 }
 
 #[must_use]
@@ -1085,6 +1153,14 @@ pub fn derive_v3_fork_keys(
     hk.expand(&info_tid, &mut child_ticket_id)
         .expect("16-byte HKDF-SHA512 child ticket id is valid");
 
+    let mut attempt_base = Zeroizing::new([0u8; RESUME_KEY_SIZE]);
+    let mut info_base =
+        Vec::with_capacity(KEY_V3_FORK_ATTEMPT_BASE.len() + RESUME_TICKET_ID_SIZE);
+    info_base.extend_from_slice(KEY_V3_FORK_ATTEMPT_BASE);
+    info_base.extend_from_slice(parent_ticket_id);
+    hk.expand(&info_base, &mut *attempt_base)
+        .expect("32-byte HKDF-SHA512 fork attempt base is valid");
+
     let mut ack = [0u8; RESUME_ACK_SIZE];
     let mut info_ack = Vec::with_capacity(FORK_ACK_DOMAIN.len() + RESUME_TICKET_ID_SIZE);
     info_ack.extend_from_slice(FORK_ACK_DOMAIN);
@@ -1095,6 +1171,7 @@ pub fn derive_v3_fork_keys(
     Ok(ForkDerivedKeys {
         to_agent,
         to_client,
+        attempt_base,
         child_resume: ResumeKeyMaterial {
             ticket_id: child_ticket_id,
             master_key: child_master,
@@ -1620,8 +1697,31 @@ impl<R: Read> PqChannelReader<R> {
         if self.rseq == u64::MAX {
             return Err(PqFrameError::Sequence);
         }
-        let mut buf = vec![0u8; n + GCM_TAG_SIZE];
-        self.r.read_exact(&mut buf).map_err(PqFrameError::Io)?;
+        let total = n.checked_add(GCM_TAG_SIZE).ok_or(PqFrameError::TooLarge)?;
+        const INIT_CAP: usize = 16 * 1024;
+        const CHUNK: usize = 64 * 1024;
+        let mut buf = Vec::with_capacity(total.min(INIT_CAP));
+        let mut scratch = [0u8; 8192];
+        while buf.len() < total {
+            let want = (total - buf.len()).min(scratch.len());
+            match self.r.read(&mut scratch[..want]) {
+                Ok(0) => {
+                    return Err(PqFrameError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF in frame payload",
+                    )));
+                }
+                Ok(got) => {
+                    if buf.capacity() < buf.len() + got {
+                        let grow = (total - buf.len()).min(buf.capacity().clamp(INIT_CAP, CHUNK));
+                        buf.reserve(grow.max(got));
+                    }
+                    buf.extend_from_slice(&scratch[..got]);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(PqFrameError::Io(e)),
+            }
+        }
         let (ct, tag_slice) = buf.split_at_mut(n);
         let tag: &[u8; 16] = (&*tag_slice).try_into().expect("16-byte GCM tag");
         let nonce = seq_nonce(self.rseq);
@@ -1982,6 +2082,14 @@ pub fn agent_accept_fork_v3(
         .as_slice()
         .try_into()
         .map_err(|_| ResumeError::Protocol("hello_fork: invalid guest_entropy length".to_owned()))?;
+    let client_nonce: [u8; NONCE_SIZE] = hello
+        .nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| ResumeError::Protocol("hello_fork: invalid client nonce length".to_owned()))?;
+    if client_nonce.iter().all(|&b| b == 0) {
+        return Err(ResumeError::ReplayDetected);
+    }
 
     let derived = derive_v3_fork_keys(
         &parent_ticket.master_key,
@@ -1998,10 +2106,25 @@ pub fn agent_accept_fork_v3(
         &hello.sealed_req,
     )?;
 
+    let mut ack_nonce = [0u8; NONCE_SIZE];
+    loop {
+        OsRng.fill_bytes(&mut ack_nonce);
+        if ack_nonce.iter().any(|&b| b != 0) {
+            break;
+        }
+    }
+    let (attempt_to_agent, attempt_to_client, attempt_ack) = derive_v3_fork_attempt_keys(
+        &derived.attempt_base,
+        &parent_ticket.ticket_id,
+        &client_nonce,
+        &ack_nonce,
+    )
+    .map_err(ResumeError::Protocol)?;
+
     Ok(AgentForkV3Parts {
-        challenge: ChallengeV3::ok_ack(derived.ack),
-        seal: derived.to_client,
-        open: derived.to_agent,
+        challenge: ChallengeV3::ok_ack_with_nonce(attempt_ack, ack_nonce),
+        seal: attempt_to_client,
+        open: attempt_to_agent,
         child_resume: derived.child_resume,
         raw_req,
         transcript: derived.transcript,
@@ -2519,6 +2642,43 @@ pub fn client_handshake_v3_fork<W: Write, R: BufRead, T: Serialize>(
     let raw_req = Zeroizing::new(
         serde_json::to_vec(req).map_err(|e| ClientHandshakeError::Protocol(e.to_string()))?,
     );
+    // Reject reusing the same (ticket_id, fork_salt, guest_entropy) with a distinct request
+    // payload so early-req AEAD (derived.to_agent, nonce=0) never encrypts two plaintexts.
+    {
+        use std::collections::VecDeque;
+        use std::sync::{Mutex, OnceLock};
+        const MAX_TRACKED_FORK_SALTS: usize = 4096;
+        type SeenForkReqCache = Mutex<VecDeque<([u8; 64], [u8; 64])>>;
+        static SEEN_FORK_REQS: OnceLock<SeenForkReqCache> = OnceLock::new();
+        let mut kh = Sha512::new();
+        kh.update(parent_ticket.ticket_id);
+        kh.update(fork_salt);
+        kh.update(guest_entropy);
+        let key_digest: [u8; 64] = kh.finalize().into();
+        let req_digest: [u8; 64] = Sha512::digest(&*raw_req).into();
+        let cache = SEEN_FORK_REQS.get_or_init(|| Mutex::new(VecDeque::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, prev_req)) = guard.iter().find(|(k, _)| ct_eq(k, &key_digest)) {
+            if !ct_eq(prev_req, &req_digest) {
+                return Err(ClientHandshakeError::Protocol(
+                    "fork_salt and guest_entropy must not be reused with a different request payload"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            if guard.len() >= MAX_TRACKED_FORK_SALTS {
+                guard.pop_front();
+            }
+            guard.push_back((key_digest, req_digest));
+        }
+    }
+    let mut client_nonce = [0u8; NONCE_SIZE];
+    loop {
+        OsRng.fill_bytes(&mut client_nonce);
+        if client_nonce.iter().any(|&b| b != 0) {
+            break;
+        }
+    }
     let sealed_req = seal_early_req(
         derived.to_agent.cipher(),
         FORK_EARLY_REQ_AAD_DOMAIN,
@@ -2532,6 +2692,7 @@ pub fn client_handshake_v3_fork<W: Write, R: BufRead, T: Serialize>(
         ticket_id: parent_ticket.ticket_id.to_vec(),
         fork_salt: fork_salt.to_vec(),
         guest_entropy: guest_entropy.to_vec(),
+        nonce: client_nonce.to_vec(),
         sealed_req,
     };
     write_line(&mut w, &hello).map_err(|e| ClientHandshakeError::NoChallenge(e.to_string()))?;
@@ -2549,16 +2710,28 @@ pub fn client_handshake_v3_fork<W: Write, R: BufRead, T: Serialize>(
             "v3-fork ack rejected by agent".to_owned(),
         ));
     }
+    let ack_nonce: [u8; NONCE_SIZE] = challenge
+        .nonce
+        .as_deref()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(ClientHandshakeError::AgentIdentity)?;
+    let (attempt_to_agent, attempt_to_client, expected_ack) = derive_v3_fork_attempt_keys(
+        &derived.attempt_base,
+        &parent_ticket.ticket_id,
+        &client_nonce,
+        &ack_nonce,
+    )
+    .map_err(|_| ClientHandshakeError::AgentIdentity)?;
     let got_ack = challenge
         .proof
         .as_deref()
         .ok_or(ClientHandshakeError::AgentIdentity)?;
-    if !ct_eq(got_ack, &derived.ack) {
+    if !ct_eq(got_ack, &expected_ack) {
         return Err(ClientHandshakeError::AgentIdentity);
     }
     let cw = PqChannelWriter {
         w,
-        keys: derived.to_agent,
+        keys: attempt_to_agent,
         wseq: 1,
         bytes_in_epoch: 0,
         rekey_policy,
@@ -2569,7 +2742,7 @@ pub fn client_handshake_v3_fork<W: Write, R: BufRead, T: Serialize>(
     };
     let cr = PqChannelReader {
         r: br,
-        keys: derived.to_client,
+        keys: attempt_to_client,
         rseq: 0,
         bytes_in_epoch: 0,
         rekey_count: 0,
@@ -3480,6 +3653,258 @@ mod tests {
         let per_iter_us = elapsed.as_secs_f64() * 1_000_000.0 / (iters as f64);
         eprintln!(
             "kido-auth-v3-resume 0-RTT crypto (client+agent, {iters}x): {per_iter_us:.1} us/op"
+        );
+    }
+
+    #[test]
+    fn v3_fork_retries_derive_unique_attempt_keys_and_reject_zero_nonce() {
+        let parent_ticket =
+            ResumeKeyMaterial::new([0x31u8; RESUME_TICKET_ID_SIZE], [0x62u8; RESUME_KEY_SIZE]);
+        let salt = [0x99u8; FORK_SALT_SIZE];
+        let ent = [0x77u8; FORK_ENTROPY_SIZE];
+        let derived = derive_v3_fork_keys(
+            &parent_ticket.master_key,
+            &parent_ticket.ticket_id,
+            &salt,
+            &ent,
+        )
+        .expect("derive base fork keys");
+
+        // All-zero per-attempt client_nonce or ack_nonce must fail closed.
+        let zero_nonce = [0u8; NONCE_SIZE];
+        let nonzero_client = [0x42u8; NONCE_SIZE];
+        let nonzero_ack = [0x24u8; NONCE_SIZE];
+        assert!(derive_v3_fork_attempt_keys(
+            &derived.attempt_base,
+            &parent_ticket.ticket_id,
+            &nonzero_client,
+            &zero_nonce,
+        )
+        .is_err());
+        assert!(derive_v3_fork_attempt_keys(
+            &derived.attempt_base,
+            &parent_ticket.ticket_id,
+            &zero_nonce,
+            &nonzero_ack,
+        )
+        .is_err());
+
+        // Deterministic RFC 5869 HKDF-SHA512 known-answer vector for Kido v3 fork attempt ack.
+        let (_, _, kat_ack) = derive_v3_fork_attempt_keys(
+            &[0x11u8; RESUME_KEY_SIZE],
+            &[0x22u8; RESUME_TICKET_ID_SIZE],
+            &[0x33u8; NONCE_SIZE],
+            &[0x44u8; NONCE_SIZE],
+        )
+        .expect("kat derive");
+        assert_eq!(
+            kat_ack,
+            [
+                0xab, 0x37, 0xe4, 0x77, 0xee, 0x1f, 0x02, 0x84, 0xaf, 0x45, 0x07, 0x0a, 0x56, 0xf6,
+                0x0b, 0x37, 0xd7, 0x14, 0x08, 0x52, 0x10, 0x4e, 0x35, 0x91, 0x20, 0x30, 0x42, 0xb0,
+                0x86, 0xdf, 0x2f, 0x27,
+            ]
+        );
+
+        let fork_req = TestReq {
+            op: "fork_init".to_owned(),
+            env: Vec::new(),
+        };
+        let raw_req = serde_json::to_vec(&fork_req).unwrap();
+        let tr = fork_transcript_v3(&parent_ticket.ticket_id, &salt, &ent);
+        let sealed_req = seal_early_req(
+            &derived.to_agent.cipher,
+            FORK_EARLY_REQ_AAD_DOMAIN,
+            &tr,
+            &raw_req,
+        )
+        .unwrap();
+        let hello = HelloForkV3 {
+            v: 3,
+            op: OP_HELLO_FORK.to_owned(),
+            ticket_id: parent_ticket.ticket_id.to_vec(),
+            fork_salt: salt.to_vec(),
+            guest_entropy: ent.to_vec(),
+            nonce: nonzero_client.to_vec(),
+            sealed_req,
+        };
+        let mut bad_hello_zero_nonce = HelloForkV3 {
+            v: 3,
+            op: OP_HELLO_FORK.to_owned(),
+            ticket_id: parent_ticket.ticket_id.to_vec(),
+            fork_salt: salt.to_vec(),
+            guest_entropy: ent.to_vec(),
+            nonce: zero_nonce.to_vec(),
+            sealed_req: hello.sealed_req.clone(),
+        };
+        assert!(agent_accept_fork_v3(&parent_ticket, &bad_hello_zero_nonce).is_err());
+        bad_hello_zero_nonce.nonce.clear();
+        assert!(agent_accept_fork_v3(&parent_ticket, &bad_hello_zero_nonce).is_err());
+
+        // Replaying the exact same HelloForkV3 twice must produce distinct 32-byte nonces,
+        // distinct ack proofs, and distinct seq=0 ciphertexts even for identical plaintext.
+        let attempt1 = agent_accept_fork_v3(&parent_ticket, &hello).expect("attempt 1");
+        let attempt2 = agent_accept_fork_v3(&parent_ticket, &hello).expect("attempt 2");
+        let n1 = attempt1.challenge.nonce.as_ref().expect("nonce 1");
+        let n2 = attempt2.challenge.nonce.as_ref().expect("nonce 2");
+        assert_eq!(n1.len(), NONCE_SIZE);
+        assert_eq!(n2.len(), NONCE_SIZE);
+        assert!(n1.iter().any(|&b| b != 0));
+        assert!(n2.iter().any(|&b| b != 0));
+        assert_ne!(n1, n2);
+        assert_ne!(attempt1.challenge.proof, attempt2.challenge.proof);
+
+        let seal_once = |keys: DirectionKeyMaterial, msg: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cw = PqChannelWriter {
+                w: &mut out,
+                keys,
+                wseq: 0,
+                bytes_in_epoch: 0,
+                rekey_policy: RekeyPolicy::default(),
+                rekey_count: 0,
+                byte_budget: None,
+                wbuf: Vec::new(),
+                werr: None,
+            };
+            cw.write_frame(FRAME_RESPONSE, msg).unwrap();
+            out
+        };
+        let ct1 = seal_once(attempt1.seal, br#"{"ok":true,"key":"a"}"#);
+        let ct2 = seal_once(attempt2.seal, br#"{"ok":true,"key":"a"}"#);
+        assert_ne!(ct1, ct2);
+
+        // Client must reject a fork ack missing nonce or carrying an all-zero nonce.
+        for bad_nonce in [None, Some(vec![0u8; NONCE_SIZE])] {
+            let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = ln.local_addr().unwrap();
+            let srv = thread::spawn(move || {
+                let (s, _) = ln.accept().unwrap();
+                let mut br = BufReader::new(s.try_clone().unwrap());
+                let _ = read_line_bounded(&mut br).unwrap();
+                let mut chal = ChallengeV3::ok_ack([0xAAu8; RESUME_ACK_SIZE]);
+                chal.nonce = bad_nonce;
+                write_line(&s, &chal).unwrap();
+            });
+            let s = TcpStream::connect(addr).unwrap();
+            let br = BufReader::new(s.try_clone().unwrap());
+            let err = client_handshake_v3_fork(
+                s,
+                br,
+                &parent_ticket,
+                salt,
+                ent,
+                &fork_req,
+                RekeyPolicy::default(),
+            )
+            .err()
+            .expect("client must reject missing or zero fork ack nonce");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected handshake error on bad fork ack nonce"
+            );
+            srv.join().unwrap();
+        }
+
+        // Active MITM replaying a valid ChallengeV3 from attempt 1 onto attempt 2 MUST be rejected
+        // because attempt 2 uses a fresh random 32-byte client_nonce bound into expected_ack.
+        let ln_mitm = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mitm_addr = ln_mitm.local_addr().unwrap();
+        let mitm_parent = parent_ticket.clone();
+        let mitm_srv = thread::spawn(move || {
+            let (s1, _) = ln_mitm.accept().unwrap();
+            let mut br1 = BufReader::new(s1.try_clone().unwrap());
+            let h1: HelloForkV3 =
+                serde_json::from_slice(&read_line_bounded(&mut br1).unwrap()).unwrap();
+            let parts1 = agent_accept_fork_v3(&mitm_parent, &h1).unwrap();
+            write_line(&s1, &parts1.challenge).unwrap();
+
+            let (s2, _) = ln_mitm.accept().unwrap();
+            let mut br2 = BufReader::new(s2.try_clone().unwrap());
+            let h2: HelloForkV3 =
+                serde_json::from_slice(&read_line_bounded(&mut br2).unwrap()).unwrap();
+            assert_ne!(
+                h1.nonce, h2.nonce,
+                "client_handshake_v3_fork must emit fresh client_nonce per attempt"
+            );
+            // Replay attempt 1's exact ChallengeV3 onto attempt 2.
+            write_line(&s2, &parts1.challenge).unwrap();
+        });
+        let s1 = TcpStream::connect(mitm_addr).unwrap();
+        let br1 = BufReader::new(s1.try_clone().unwrap());
+        let _ = client_handshake_v3_fork(
+            s1,
+            br1,
+            &parent_ticket,
+            salt,
+            ent,
+            &fork_req,
+            RekeyPolicy::default(),
+        )
+        .expect("attempt 1 succeeds");
+        let s2 = TcpStream::connect(mitm_addr).unwrap();
+        let br2 = BufReader::new(s2.try_clone().unwrap());
+        let replay_err = client_handshake_v3_fork(
+            s2,
+            br2,
+            &parent_ticket,
+            salt,
+            ent,
+            &fork_req,
+            RekeyPolicy::default(),
+        )
+        .err()
+        .expect("replayed ChallengeV3 from attempt 1 must fail attempt 2 ack MAC");
+        assert!(matches!(replay_err, ClientHandshakeError::AgentIdentity));
+        mitm_srv.join().unwrap();
+
+        // Reusing the same (ticket_id, fork_salt, guest_entropy) with a DIFFERENT request payload fails closed.
+        let diff_req = TestReq {
+            op: "fork_init".to_owned(),
+            env: vec!["MUTATED=1".to_owned()],
+        };
+        let reuse_err = client_handshake_v3_fork(
+            io::sink(),
+            io::empty(),
+            &parent_ticket,
+            salt,
+            ent,
+            &diff_req,
+            RekeyPolicy::default(),
+        )
+        .err()
+        .expect("reusing (fork_salt, guest_entropy) with distinct payload must fail closed");
+        assert!(matches!(reuse_err, ClientHandshakeError::Protocol(_)));
+    }
+
+    #[test]
+    fn pq_channel_reader_handles_truncated_large_frame_incrementally() {
+        let mut hdr = Vec::new();
+        hdr.push(FRAME_RESPONSE);
+        // Declare max allowed 1 MiB payload but supply only 3 trailing bytes.
+        hdr.extend_from_slice(&((MAX_FRAME as u32).to_be_bytes()));
+        hdr.extend_from_slice(b"abc");
+        let derived = derive_v3_fork_keys(
+            &[0x5Au8; RESUME_KEY_SIZE],
+            &[0xC3u8; RESUME_TICKET_ID_SIZE],
+            &[0x11u8; FORK_SALT_SIZE],
+            &[0x22u8; FORK_ENTROPY_SIZE],
+        )
+        .unwrap();
+        let mut reader = PqChannelReader {
+            r: io::Cursor::new(hdr),
+            keys: derived.to_agent,
+            rseq: 0,
+            bytes_in_epoch: 0,
+            rekey_count: 0,
+            byte_budget: None,
+            rerr: None,
+            transcript: [0u8; TRANSCRIPT_V3_SIZE],
+        };
+        let err = reader.read_frame().unwrap_err();
+        assert!(
+            matches!(err, PqFrameError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "unexpected frame error: {err:?}"
         );
     }
 }

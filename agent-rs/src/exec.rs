@@ -51,6 +51,16 @@ struct ExecSpec {
     cred: Option<Cred>,
 }
 
+/// Applies an optional configured default guest exec user when `req.user` is empty.
+/// Explicit per-request `req.user` values always take precedence.
+pub fn apply_default_exec_user(req: &mut Request, default_user: Option<&str>) {
+    if req.user.is_empty()
+        && let Some(u) = default_user.map(str::trim).filter(|s| !s.is_empty())
+    {
+        req.user = u.to_string();
+    }
+}
+
 fn prepare(req: &Request) -> Result<ExecSpec, String> {
     if req.args.is_empty() || req.args[0].is_empty() {
         return Err("no command given".into());
@@ -2146,6 +2156,144 @@ mod tests {
             String::from_utf8(received).unwrap(),
             expected,
             "zero-drop replay across cutover dropped or duplicated bytes"
+        );
+    }
+
+    #[test]
+    fn default_exec_user_applies_when_request_user_empty_and_respects_explicit_override() {
+        let mut req = Request {
+            op: "exec".into(),
+            args: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            ..Default::default()
+        };
+        apply_default_exec_user(&mut req, Some("nobody"));
+        assert_eq!(req.user, "nobody");
+        let spec = prepare(&req).expect("prepare should resolve nobody");
+        assert!(
+            spec.cred.as_ref().is_some_and(|c| c.uid != 0)
+                || unsafe { libc::geteuid() } != 0,
+            "resolved nobody user must carry non-root UID"
+        );
+
+        let mut explicit = Request {
+            op: "exec".into(),
+            args: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            user: "root".into(),
+            ..Default::default()
+        };
+        apply_default_exec_user(&mut explicit, Some("nobody"));
+        assert_eq!(explicit.user, "root");
+
+        let mut blank_default = Request {
+            op: "exec".into(),
+            args: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            ..Default::default()
+        };
+        apply_default_exec_user(&mut blank_default, Some("   "));
+        assert!(blank_default.user.is_empty());
+    }
+
+    #[test]
+    fn resumable_pty_survives_disconnect_and_replays_zero_drop() {
+        let registry = Arc::new(SessionRegistry::default());
+        let ExecPair {
+            server: srv1,
+            srv_w: srv_w1,
+            srv_r: srv_r1,
+            client: cli1,
+            cli_w: _cli_w1,
+            cli_r: mut cli_r1,
+        } = setup_exec_pair();
+
+        let script = "i=1; while [ $i -le 60 ]; do printf 'PTY-%04d\\n' $i; if [ $i -eq 8 ]; then sleep 0.15; fi; i=$((i+1)); done";
+        let req = Request {
+            op: proto::OP_EXEC.into(),
+            args: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            resumable: true,
+            session_id: "pty_sess_zero_drop_1".into(),
+            detach_timeout_ms: 10_000,
+            ..Default::default()
+        };
+
+        let reg1 = Arc::clone(&registry);
+        let h1 = thread::spawn(move || handle_exec_with_sessions(srv1, srv_w1, srv_r1, &req, reg1));
+
+        let (typ, resp_bytes) = cli_r1.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let resp: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["ok"], true);
+        let session_id = resp["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(session_id, "pty_sess_zero_drop_1");
+
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("PTY-0008") {
+            let (t, data) = cli_r1.read_frame().unwrap();
+            if t == FRAME_STDOUT {
+                received.extend_from_slice(&data);
+            }
+        }
+        let acked_seq = received.len() as u64;
+
+        // Disconnect transport cleanly without sending FRAME_CLOSE_STDIN so PTY stays alive.
+        let _ = cli1.shutdown(Shutdown::Both);
+        drop(cli_r1);
+        drop(cli1);
+        h1.join().unwrap();
+
+        thread::sleep(Duration::from_millis(250));
+
+        let ExecPair {
+            server: srv2,
+            srv_w: srv_w2,
+            srv_r: srv_r2,
+            client: _cli2,
+            cli_w: _cli_w2,
+            cli_r: mut cli_r2,
+        } = setup_exec_pair();
+        let attach_req = Request {
+            op: proto::OP_SESSION_ATTACH.into(),
+            session_id: session_id.clone(),
+            last_acked_seq: acked_seq,
+            ..Default::default()
+        };
+        let reg2 = Arc::clone(&registry);
+        let h2 = thread::spawn(move || {
+            session::handle_session_attach(&reg2, srv2, srv_w2, srv_r2, &attach_req, true);
+        });
+
+        let (typ, attach_resp_bytes) = cli_r2.read_frame().unwrap();
+        assert_eq!(typ, FRAME_RESPONSE);
+        let attach_resp: serde_json::Value = serde_json::from_slice(&attach_resp_bytes).unwrap();
+        assert_eq!(attach_resp["ok"], true);
+        assert_eq!(attach_resp["session_id"], session_id);
+        assert_eq!(attach_resp["seq"], acked_seq);
+
+        let mut exit_code = None;
+        while exit_code.is_none() {
+            let (t, data) = cli_r2.read_frame().unwrap();
+            match t {
+                FRAME_STDOUT => received.extend_from_slice(&data),
+                FRAME_EXIT => {
+                    exit_code = Some(i32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                }
+                _ => {}
+            }
+        }
+        h2.join().unwrap();
+        assert_eq!(exit_code, Some(0));
+
+        let normalized = String::from_utf8_lossy(&received).replace("\r\n", "\n");
+        let mut expected = String::new();
+        for i in 1..=60 {
+            use std::fmt::Write as _;
+            let _ = writeln!(expected, "PTY-{i:04}");
+        }
+        assert_eq!(
+            normalized, expected,
+            "resumable PTY replay dropped or duplicated bytes across disconnect"
         );
     }
 }

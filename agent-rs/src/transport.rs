@@ -9,8 +9,28 @@ use std::time::Duration;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const AF_VSOCK: libc::c_int = 40;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const VMADDR_CID_HOST: u32 = 2;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
-pub const DEFAULT_VSOCK_PORT: u32 = 1024;
+pub const DEFAULT_VSOCK_PORT: u32 = 1023;
+pub const PRIVILEGED_PORT_LIMIT: u32 = 1024;
+#[cfg(target_os = "linux")]
+const MAX_REJECTED_VSOCK_ACCEPTS_PER_POLL: usize = 64;
+
+/// Returns true ONLY when a guest vsock port is in the privileged range (`1..1024`)
+/// requiring `CAP_NET_BIND_SERVICE` inside the guest kernel.
+#[must_use]
+pub const fn is_privileged_vsock_port(port: u32) -> bool {
+    port > 0 && port < PRIVILEGED_PORT_LIMIT
+}
+
+/// Returns true ONLY when the accepted `AF_VSOCK` peer is the hypervisor host (`VMADDR_CID_HOST = 2`),
+/// rejecting guest-local (`VMADDR_CID_LOCAL = 1`) and sibling guest CIDs (`>= 3`).
+#[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const fn is_allowed_vsock_peer_cid(peer_cid: u32) -> bool {
+    peer_cid == VMADDR_CID_HOST
+}
 
 /// Linux `struct sockaddr_vm` (uapi/linux/vm_sockets.h), 16 bytes in host byte order.
 #[repr(C)]
@@ -288,50 +308,60 @@ impl VsockListener {
     pub fn accept_cloexec(&self) -> io::Result<Option<VsockStream>> {
         #[cfg(target_os = "linux")]
         {
-            let _fork_guard = crate::FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-            let mut peer = SockAddrVm::new(0, 0);
-            let mut peer_len = size_of::<SockAddrVm>() as libc::socklen_t;
-            let raw_fd = unsafe {
-                libc::accept(
-                    self.fd.as_raw_fd(),
-                    (&mut peer as *mut SockAddrVm).cast::<libc::sockaddr>(),
-                    &mut peer_len,
-                )
-            };
-            if raw_fd < 0 {
-                let err = io::Error::last_os_error();
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) {
-                    return Ok(None);
+            for _ in 0..MAX_REJECTED_VSOCK_ACCEPTS_PER_POLL {
+                let _fork_guard = crate::FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
+                let mut peer = SockAddrVm::new(0, 0);
+                let mut peer_len = size_of::<SockAddrVm>() as libc::socklen_t;
+                let raw_fd = unsafe {
+                    libc::accept(
+                        self.fd.as_raw_fd(),
+                        (&mut peer as *mut SockAddrVm).cast::<libc::sockaddr>(),
+                        &mut peer_len,
+                    )
+                };
+                if raw_fd < 0 {
+                    let err = io::Error::last_os_error();
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) {
+                        return Ok(None);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-            if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    libc::close(raw_fd);
+                let valid_host_peer = (peer_len as usize) >= size_of::<SockAddrVm>()
+                    && is_allowed_vsock_peer_cid(peer.svm_cid);
+                if !valid_host_peer {
+                    unsafe {
+                        libc::close(raw_fd);
+                    }
+                    continue;
                 }
-                return Err(err);
-            }
-            let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
-            if flags < 0
-                || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
-            {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    libc::close(raw_fd);
+                if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                    let err = io::Error::last_os_error();
+                    unsafe {
+                        libc::close(raw_fd);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
+                let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+                if flags < 0
+                    || unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+                {
+                    let err = io::Error::last_os_error();
+                    unsafe {
+                        libc::close(raw_fd);
+                    }
+                    return Err(err);
+                }
+                let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                return Ok(Some(VsockStream::from_owned_fd(
+                    fd,
+                    peer.svm_cid,
+                    peer.svm_port,
+                )));
             }
-            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            let (cid, port) = if (peer_len as usize) >= size_of::<SockAddrVm>() {
-                (peer.svm_cid, peer.svm_port)
-            } else {
-                (0, 0)
-            };
-            Ok(Some(VsockStream::from_owned_fd(fd, cid, port)))
+            Ok(None)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -467,14 +497,25 @@ mod tests {
     #[test]
     fn sockaddr_vm_abi_layout_and_constants() {
         assert_eq!(AF_VSOCK, 40);
+        assert_eq!(VMADDR_CID_HOST, 2);
         assert_eq!(VMADDR_CID_ANY, 0xFFFF_FFFF);
-        assert_eq!(DEFAULT_VSOCK_PORT, 1024);
+        assert_eq!(DEFAULT_VSOCK_PORT, 1023);
+        assert!(is_privileged_vsock_port(DEFAULT_VSOCK_PORT));
+        assert!(!is_privileged_vsock_port(0));
+        assert!(!is_privileged_vsock_port(1024));
         assert_eq!(size_of::<SockAddrVm>(), 16);
+        assert!(is_allowed_vsock_peer_cid(VMADDR_CID_HOST));
+        for bad_cid in [0u32, 1, 3, 42, VMADDR_CID_ANY] {
+            assert!(
+                !is_allowed_vsock_peer_cid(bad_cid),
+                "non-host vsock peer CID {bad_cid} must be rejected"
+            );
+        }
 
         let sa = SockAddrVm::any(DEFAULT_VSOCK_PORT);
         assert_eq!(sa.svm_family, 40);
         assert_eq!(sa.svm_reserved1, 0);
-        assert_eq!(sa.svm_port, 1024);
+        assert_eq!(sa.svm_port, 1023);
         assert_eq!(sa.svm_cid, 0xFFFF_FFFF);
         assert_eq!(sa.svm_flags, 0);
         assert_eq!(sa.svm_zero, [0; 3]);
@@ -495,9 +536,14 @@ mod tests {
             libc::EADDRINUSE
         )));
         assert!(VsockListener::bind(0).unwrap().is_none());
-        // On non-Linux hosts (or Linux hosts without vsock), bind must gracefully succeed with None or Some.
-        let res = VsockListener::bind(DEFAULT_VSOCK_PORT);
-        assert!(res.is_ok(), "unexpected vsock bind error: {res:?}");
+        // On non-Linux hosts (or Linux hosts without vsock), bind must gracefully succeed with
+        // None or Some; on Linux with vsock loaded as an unprivileged test user, privileged port
+        // < 1024 may fail with PermissionDenied.
+        match VsockListener::bind(DEFAULT_VSOCK_PORT) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(err) => panic!("unexpected vsock bind error: {err:?}"),
+        }
     }
 
     #[test]
