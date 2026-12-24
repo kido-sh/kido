@@ -204,6 +204,7 @@ impl MigrationHostProfile {
 pub fn probe_local_cpu_vendor() -> CpuVendor {
     #[cfg(target_arch = "x86_64")]
     {
+        #[allow(unused_unsafe)]
         let res = unsafe { std::arch::x86_64::__cpuid(0) };
         let mut vendor = [0u8; 12];
         vendor[0..4].copy_from_slice(&res.ebx.to_le_bytes());

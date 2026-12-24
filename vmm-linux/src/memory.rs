@@ -70,6 +70,7 @@ pub fn x86_max_ram_for_phys_bits(phys_bits: u32) -> usize {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
 pub fn probe_x86_phys_bits() -> u32 {
     let max_ext = unsafe { std::arch::x86_64::__cpuid(0x8000_0000) }.eax;
     if max_ext >= 0x8000_0008 {

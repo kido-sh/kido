@@ -6706,6 +6706,7 @@ fn slot_worker_loop(
                                     if !old.removed {
                                         if let Some(old_slot) = st.slots.get(&old.slot_id) {
                                             if old_slot.generation == old.generation {
+                                                #[allow(deprecated)]
                                                 let _ = old_slot.active_clients.fetch_update(
                                                     Ordering::AcqRel,
                                                     Ordering::Acquire,
@@ -6732,6 +6733,7 @@ fn slot_worker_loop(
                                     && binding.slot_id == slot.slot_id
                                     && binding.generation == slot.generation
                                 {
+                                    #[allow(deprecated)]
                                     let _ = slot.active_clients.fetch_update(
                                         Ordering::AcqRel,
                                         Ordering::Acquire,
