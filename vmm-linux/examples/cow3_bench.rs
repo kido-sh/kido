@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;

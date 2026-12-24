@@ -744,7 +744,7 @@ impl Drop for SegmentStore {
             if let Some(ref f) = self.active_file {
                 advise_dontneed_strict(f);
             }
-            for (_, (ref f, _)) in self.open_ro.iter() {
+            for (ref f, _) in self.open_ro.values() {
                 advise_dontneed_strict(f);
             }
         }

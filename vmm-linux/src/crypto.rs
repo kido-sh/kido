@@ -1055,8 +1055,8 @@ impl Aes256 {
     unsafe fn encrypt_block_arm64(&self, block: &mut [u8; 16]) {
         use std::arch::aarch64::{vaeseq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
         let mut s = vld1q_u8(block.as_ptr());
-        for r in 0..13 {
-            s = vaesmcq_u8(vaeseq_u8(s, vld1q_u8(self.rk[r].as_ptr())));
+        for rk in &self.rk[..13] {
+            s = vaesmcq_u8(vaeseq_u8(s, vld1q_u8(rk.as_ptr())));
         }
         s = vaeseq_u8(s, vld1q_u8(self.rk[13].as_ptr()));
         s = veorq_u8(s, vld1q_u8(self.rk[14].as_ptr()));
@@ -1069,8 +1069,8 @@ impl Aes256 {
         use std::arch::aarch64::{vaesdq_u8, vaesimcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
         let mut s = vld1q_u8(block.as_ptr());
         s = vaesimcq_u8(vaesdq_u8(s, vld1q_u8(self.rk[14].as_ptr())));
-        for r in (2..=13).rev() {
-            s = vaesimcq_u8(vaesdq_u8(s, vld1q_u8(self.inv_rk[r].as_ptr())));
+        for rk in self.inv_rk[2..=13].iter().rev() {
+            s = vaesimcq_u8(vaesdq_u8(s, vld1q_u8(rk.as_ptr())));
         }
         s = vaesdq_u8(s, vld1q_u8(self.inv_rk[1].as_ptr()));
         s = veorq_u8(s, vld1q_u8(self.rk[0].as_ptr()));
@@ -1086,8 +1086,8 @@ impl Aes256 {
         };
         let mut s = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
         s = _mm_xor_si128(s, _mm_loadu_si128(self.rk[0].as_ptr().cast::<__m128i>()));
-        for r in 1..14 {
-            s = _mm_aesenc_si128(s, _mm_loadu_si128(self.rk[r].as_ptr().cast::<__m128i>()));
+        for rk in &self.rk[1..14] {
+            s = _mm_aesenc_si128(s, _mm_loadu_si128(rk.as_ptr().cast::<__m128i>()));
         }
         s = _mm_aesenclast_si128(s, _mm_loadu_si128(self.rk[14].as_ptr().cast::<__m128i>()));
         _mm_storeu_si128(block.as_mut_ptr().cast::<__m128i>(), s);
@@ -1102,11 +1102,8 @@ impl Aes256 {
         };
         let mut s = _mm_loadu_si128(block.as_ptr().cast::<__m128i>());
         s = _mm_xor_si128(s, _mm_loadu_si128(self.rk[14].as_ptr().cast::<__m128i>()));
-        for r in (1..14).rev() {
-            s = _mm_aesdec_si128(
-                s,
-                _mm_loadu_si128(self.inv_rk[r].as_ptr().cast::<__m128i>()),
-            );
+        for rk in self.inv_rk[1..14].iter().rev() {
+            s = _mm_aesdec_si128(s, _mm_loadu_si128(rk.as_ptr().cast::<__m128i>()));
         }
         s = _mm_aesdeclast_si128(s, _mm_loadu_si128(self.rk[0].as_ptr().cast::<__m128i>()));
         _mm_storeu_si128(block.as_mut_ptr().cast::<__m128i>(), s);
