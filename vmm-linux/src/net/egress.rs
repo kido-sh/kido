@@ -4887,6 +4887,7 @@ mod tests {
     fn host_ipv4_probe_failure_fails_closed_and_hardened_metadata_ports_blocked() {
         // 1. Probe error under hardened isolation fails closed when no --block-host-ipv4 given.
         let mut pol = EgressPolicy::public_only();
+        pol.blocked_host_v4.clear();
         let err = pol
             .populate_host_local_ipv4s_with_probe(&[], true, || Err(libc::EAFNOSUPPORT))
             .expect_err("hardened mode must fail closed on EAFNOSUPPORT with empty blocklist");
