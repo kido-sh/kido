@@ -2773,6 +2773,12 @@ pub struct Cow3Disk {
     lru_clock: u64,
     ram_used_bytes: u64,
     allocated_bytes: u64,
+    /// Bytes committed to arena segments by internal flush/discard tips (not freed until GC).
+    flush_committed_bytes: u64,
+    /// Bytes committed to arena segments by explicit user snapshots (still charged to disk_quota).
+    snapshot_committed_bytes: u64,
+    /// Per-snapshot quota charge recorded on commit and reclaimed on delete_snapshot.
+    snapshot_charges: HashMap<u64, u64>,
     spill: Option<SpillStore>,
 }
 
@@ -2823,6 +2829,9 @@ impl Cow3Disk {
             lru_clock: 0,
             ram_used_bytes: 0,
             allocated_bytes: 0,
+            flush_committed_bytes: 0,
+            snapshot_committed_bytes: 0,
+            snapshot_charges: HashMap::new(),
             spill: None,
         })
     }
@@ -2892,6 +2901,9 @@ impl Cow3Disk {
             lru_clock: 0,
             ram_used_bytes: 0,
             allocated_bytes: 0,
+            flush_committed_bytes: 0,
+            snapshot_committed_bytes: 0,
+            snapshot_charges: HashMap::new(),
             spill: None,
         })
     }
@@ -3032,7 +3044,14 @@ impl Cow3Disk {
     }
 
     pub fn allocated_bytes(&self) -> u64 {
-        self.allocated_bytes
+        self.flush_committed_bytes
+            .saturating_add(self.allocated_bytes)
+    }
+
+    pub fn quota_used_bytes(&self) -> u64 {
+        self.snapshot_committed_bytes
+            .saturating_add(self.flush_committed_bytes)
+            .saturating_add(self.allocated_bytes)
     }
 
     pub fn disk_quota(&self) -> u64 {
@@ -3151,7 +3170,7 @@ impl Cow3Disk {
             Some(ActiveEntry::InRam { .. } | ActiveEntry::Spilled { .. })
         );
         if !already_alloc {
-            let Some(next_alloc) = self.allocated_bytes.checked_add(COW_BLOCK_SIZE) else {
+            let Some(next_alloc) = self.quota_used_bytes().checked_add(COW_BLOCK_SIZE) else {
                 zeroize_bytes(data.as_mut_slice());
                 return Err(CowError::NoSpace);
             };
@@ -3335,6 +3354,12 @@ impl Cow3Disk {
                             return Err(CowError::NoSpace);
                         }
                     } else if self.tombstone_count >= self.max_pending_tombstones {
+                        if self.disk_quota > 0
+                            && self.quota_used_bytes()
+                                >= self.disk_quota.saturating_add(COW_BLOCK_SIZE * 16)
+                        {
+                            return Err(CowError::NoSpace);
+                        }
                         // Flush internal tip to keep pending tombstone RAM strictly bounded.
                         self.commit_internal_flush_tip(false)
                             .map_err(|_| CowError::Io(libc::EIO))?;
@@ -3381,7 +3406,35 @@ impl Cow3Disk {
         Ok(())
     }
 
-    fn clear_dirty_state(&mut self) {
+    fn pending_committed_delta_bytes(&self) -> u64 {
+        let tomb_meta = if self.tombstone_count > 0 {
+            ((self.tombstone_count as u64).saturating_mul(16))
+                .div_ceil(COW_BLOCK_SIZE)
+                .saturating_mul(COW_BLOCK_SIZE)
+        } else {
+            0
+        };
+        self.allocated_bytes.saturating_add(tomb_meta)
+    }
+
+    fn clear_dirty_state(&mut self, committed_user_snap: Option<u64>, retain_committed: bool) {
+        if retain_committed {
+            let committed_delta = self.pending_committed_delta_bytes();
+            if let Some(snap_id) = committed_user_snap {
+                let charged = self.flush_committed_bytes.saturating_add(committed_delta);
+                self.snapshot_committed_bytes =
+                    self.snapshot_committed_bytes.saturating_add(charged);
+                if charged > 0 && snap_id != 0 {
+                    let entry = self.snapshot_charges.entry(snap_id).or_insert(0);
+                    *entry = entry.saturating_add(charged);
+                }
+                self.flush_committed_bytes = 0;
+            } else {
+                self.flush_committed_bytes = self
+                    .flush_committed_bytes
+                    .saturating_add(committed_delta);
+            }
+        }
         self.dirty.clear();
         self.tombstone_count = 0;
         self.lru.clear();
@@ -3400,7 +3453,11 @@ impl Cow3Disk {
         sorted
     }
 
-    fn commit_overlay_inner(&mut self, force_sync: bool) -> Result<u64, String> {
+    fn commit_overlay_inner(
+        &mut self,
+        force_sync: bool,
+        is_user_snapshot: bool,
+    ) -> Result<u64, String> {
         if self.read_only {
             return Err("cannot commit snapshot on read-only KIDOCOW3 disk".to_string());
         }
@@ -3430,7 +3487,7 @@ impl Cow3Disk {
         )?;
         self.active_snap_id = new_snap;
         self.active_l0 = new_l0;
-        self.clear_dirty_state();
+        self.clear_dirty_state(is_user_snapshot.then_some(new_snap), true);
         Ok(new_snap)
     }
 
@@ -3562,11 +3619,23 @@ impl Cow3Disk {
             self.active_snap_id = next_active;
             self.ephemeral_flush_tip = next_owned;
             self.active_l0 = next_l0;
-            self.clear_dirty_state();
+            self.clear_dirty_state(is_user_snapshot.then_some(ret_snap), true);
             self.needs_durable_sync = !effective_sync && !self.arena.cfg.sync_on_commit;
             // Safe to advance `EpochLease` ONLY after `self.active_l0` has been atomically
             // refreshed from the newly committed live snapshot.
             self.arena.advance_arena_lease(committed_epoch);
+        } else {
+            // Detached ephemeral snapshot committed a permanent snapshot in the arena while
+            // preserving the live dirty overlay; account its delta against disk_quota and
+            // record the per-snapshot charge so delete_snapshot reclaims it cleanly.
+            let committed_delta = self.pending_committed_delta_bytes();
+            self.snapshot_committed_bytes = self
+                .snapshot_committed_bytes
+                .saturating_add(committed_delta);
+            if committed_delta > 0 && ret_snap != 0 {
+                let entry = self.snapshot_charges.entry(ret_snap).or_insert(0);
+                *entry = entry.saturating_add(committed_delta);
+            }
         }
         Ok(ret_snap)
     }
@@ -3577,7 +3646,7 @@ impl Cow3Disk {
         if self.shared_writer {
             return self.commit_shared_inner(true, true);
         }
-        let new_snap = self.commit_overlay_inner(false)?;
+        let new_snap = self.commit_overlay_inner(false, true)?;
         // Explicit user snapshot becomes permanent (not auto-deleted by later flushes).
         self.ephemeral_flush_tip = None;
         Ok(new_snap)
@@ -3592,7 +3661,7 @@ impl Cow3Disk {
         }
         let prev_ephemeral = self.ephemeral_flush_tip;
         let prev_active = self.active_snap_id;
-        let new_snap = self.commit_overlay_inner(force_sync)?;
+        let new_snap = self.commit_overlay_inner(force_sync, false)?;
         if let Some(old_tip) = prev_ephemeral {
             if old_tip == prev_active && old_tip != new_snap {
                 let _ = self.arena.delete_snapshot_with_sync(old_tip, force_sync);
@@ -3613,7 +3682,7 @@ impl Cow3Disk {
         self.active_snap_id = snap_id;
         self.active_l0 = l0;
         self.ephemeral_flush_tip = None;
-        self.clear_dirty_state();
+        self.clear_dirty_state(None, false);
         Ok(())
     }
 
@@ -3631,12 +3700,23 @@ impl Cow3Disk {
                 .with_shared_writer_lock(strict_key, |arena| {
                     arena.delete_snapshot_with_sync(snap_id, true)
                 })?;
-            return Ok(());
+        } else {
+            self.arena.delete_snapshot(snap_id)?;
         }
-        self.arena.delete_snapshot(snap_id)
+        if let Some(charged) = self.snapshot_charges.remove(&snap_id) {
+            self.snapshot_committed_bytes = self.snapshot_committed_bytes.saturating_sub(charged);
+        }
+        Ok(())
     }
 
     pub fn run_gc(&mut self) -> Result<GcStats, String> {
+        if self.shared_writer {
+            let strict_key = self.strict_key.as_ref();
+            let (stats, _) = self
+                .arena
+                .with_shared_writer_lock(strict_key, |arena| arena.run_gc())?;
+            return Ok(stats);
+        }
         self.arena.run_gc()
     }
 
@@ -3681,6 +3761,18 @@ impl Cow3Disk {
         )
     }
 
+    /// Exports a portable logical `KC3DLT01` delta between two already-committed snapshots
+    /// (`target_snap_id` relative to `parent_snap_id`, where `0` = base image).
+    pub fn export_delta_snapshot(
+        &mut self,
+        target_snap_id: u64,
+        parent_snap_id: u64,
+        dst_path: &Path,
+    ) -> Result<crate::cow3::delta::DeltaExportStats, String> {
+        self.arena
+            .export_delta(target_snap_id, parent_snap_id, dst_path)
+    }
+
     pub fn flush(&mut self, sync: bool) -> Result<(), CowError> {
         if self.read_only || self.ephemeral_overlay {
             return Ok(());
@@ -3715,5 +3807,201 @@ impl Drop for Cow3Disk {
         }
         self.dirty.clear();
         self.spill.take();
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cow3_flush_retains_allocated_bytes_and_enforces_disk_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-flush-quota-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        std::fs::write(&base_path, vec![0x11u8; 64 * 4096]).unwrap();
+
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        cfg.disk_quota = 2 * 4096;
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Fill the 2-block disk quota (8 KiB).
+        disk.write_at(0, &[0xA1u8; 4096]).unwrap();
+        disk.write_at(4096, &[0xB2u8; 4096]).unwrap();
+        assert_eq!(disk.allocated_bytes(), 2 * 4096);
+        assert_eq!(
+            disk.write_at(2 * 4096, &[0xC3u8; 4096]),
+            Err(CowError::NoSpace)
+        );
+
+        // Flush commits an internal tip without freeing arena disk usage; quota must NOT reset.
+        disk.flush(true).unwrap();
+        assert!(
+            disk.allocated_bytes() >= 2 * 4096,
+            "flush must retain committed allocated_bytes, got {}",
+            disk.allocated_bytes()
+        );
+        assert_eq!(
+            disk.write_at(2 * 4096, &[0xD4u8; 4096]),
+            Err(CowError::NoSpace)
+        );
+
+        // Explicit snapshot commit also retains quota accounting so new blocks stay blocked.
+        let _ = disk.commit_snapshot().unwrap();
+        assert_eq!(
+            disk.write_at(3 * 4096, &[0xE5u8; 4096]),
+            Err(CowError::NoSpace)
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow3_detached_ephemeral_snapshot_charges_disk_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-detached-quota-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        std::fs::write(&base_path, vec![0x22u8; 64 * 4096]).unwrap();
+
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        cfg.disk_quota = 2 * 4096;
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        drop(arena);
+        let patch = Cow3ConfigPatch {
+            disk_quota: Some(2 * 4096),
+            ..Default::default()
+        };
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            0,
+            Some(&patch),
+            false,
+            true,
+            None,
+            dir.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Write 1 dirty block (4 KiB of 8 KiB quota).
+        disk.write_at(0, &[0x7Au8; 4096]).unwrap();
+        assert_eq!(disk.allocated_bytes(), 4096);
+        assert_eq!(disk.quota_used_bytes(), 4096);
+
+        // Committing a detached ephemeral snapshot persists 4 KiB permanently while keeping
+        // the live dirty overlay intact (4 KiB live + 4 KiB committed == 8 KiB quota).
+        let _snap = disk.commit_snapshot().unwrap();
+        assert_eq!(disk.allocated_bytes(), 4096);
+        assert_eq!(disk.quota_used_bytes(), 8192);
+        assert_eq!(
+            disk.write_at(4096, &[0x8Bu8; 4096]),
+            Err(CowError::NoSpace)
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow3_repeated_snapshot_commit_and_delete_keeps_quota_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-quota-rot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0u8; 64 * 1024]).unwrap();
+
+        // 1. Detached ephemeral shared_writer: 64 commit+delete cycles stay bounded at 8 KiB.
+        let shared_dir = dir.join("arena-shared");
+        let cfg = Cow3Config {
+            disk_quota: 3 * 4096,
+            ..Cow3Config::default()
+        };
+        let created = Cow3Arena::create(&shared_dir, &base_path, cfg.clone(), None).unwrap();
+        drop(created);
+        let patch = Cow3ConfigPatch {
+            disk_quota: Some(3 * 4096),
+            ..Default::default()
+        };
+        let mut sdisk = Cow3Disk::open_shared_arena(
+            &shared_dir,
+            &base_path,
+            0,
+            Some(&patch),
+            false,
+            true,
+            None,
+            dir.join("spill-s"),
+            None,
+        )
+        .unwrap();
+        sdisk.write_at(0, &[0x11u8; 4096]).unwrap();
+        let mut retained: VecDeque<u64> = VecDeque::new();
+        for i in 0..64u8 {
+            sdisk.write_at(0, &[i; 4096]).unwrap();
+            let sid = sdisk.commit_snapshot().unwrap();
+            retained.push_back(sid);
+            while retained.len() > 2 {
+                let old = retained.pop_front().unwrap();
+                sdisk.delete_snapshot(old).unwrap();
+            }
+            assert!(
+                sdisk.quota_used_bytes() <= 3 * 4096,
+                "detached quota grew unbounded at iter {i}: {}",
+                sdisk.quota_used_bytes()
+            );
+        }
+        while let Some(old) = retained.pop_front() {
+            sdisk.delete_snapshot(old).unwrap();
+        }
+        assert_eq!(sdisk.quota_used_bytes(), 4096);
+        let _ = sdisk.run_gc().unwrap();
+        drop(sdisk);
+
+        // 2. Exclusive Cow3Disk (replace_active = true): 64 rotating epochs stay bounded + GC.
+        let excl_dir = dir.join("arena-excl");
+        let arena = Cow3Arena::create(&excl_dir, &base_path, cfg, None).unwrap();
+        let mut edisk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        let mut prev_id: Option<u64> = None;
+        for i in 0..64u8 {
+            edisk.write_at(0, &[i; 4096]).unwrap();
+            let sid = edisk.commit_snapshot().unwrap();
+            if let Some(old) = prev_id.replace(sid) {
+                edisk.delete_snapshot(old).unwrap();
+            }
+            assert_eq!(edisk.quota_used_bytes(), 4096);
+        }
+        let _ = edisk.run_gc().unwrap();
+        drop(edisk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

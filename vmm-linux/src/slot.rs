@@ -73,6 +73,8 @@ pub struct SlotClaim {
     pub has_hotset: bool,
     pub parent_ram: Option<PathBuf>,
     pub vsock_cid: Option<u64>,
+    pub landlock_rw: Vec<PathBuf>,
+    pub landlock_ro: Vec<PathBuf>,
 }
 
 pub struct ReceivedClaim {
@@ -182,6 +184,8 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         has_hotset: false,
         parent_ram: None,
         vsock_cid: None,
+        landlock_rw: Vec::new(),
+        landlock_ro: Vec::new(),
     };
 
     let mut saw_end = false;
@@ -319,6 +323,22 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
             "parent_ram" => claim.parent_ram = Some(validate_claim_path("parent_ram", v)?),
             "vsock_cid" => {
                 claim.vsock_cid = Some(crate::virtio::vsock::parse_vsock_cid(v)?);
+            }
+            "landlock_rw" => {
+                if claim.landlock_rw.len() >= 32 {
+                    return Err("too many landlock_rw entries in slot claim".to_string());
+                }
+                claim
+                    .landlock_rw
+                    .push(validate_claim_path("landlock_rw", v)?);
+            }
+            "landlock_ro" => {
+                if claim.landlock_ro.len() >= 32 {
+                    return Err("too many landlock_ro entries in slot claim".to_string());
+                }
+                claim
+                    .landlock_ro
+                    .push(validate_claim_path("landlock_ro", v)?);
             }
             other => return Err(format!("unknown slot claim key '{other}'")),
         }

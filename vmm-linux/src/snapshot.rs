@@ -13,6 +13,10 @@ use crate::irq::MAX_SPIS;
 use crate::memory::{
     arm64_max_ram_for_ipa_bits, MAX_HOST_PAGE_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE, RAM_BASE,
 };
+use crate::net::egress::{
+    normalize_fqdn, DomainIpSnapshotEntry, MAX_SNAPSHOT_DNS_TTL_SECS,
+    MAX_SNAPSHOT_DOMAIN_IP_ENTRIES, MAX_SNAPSHOT_DOMAIN_LEN, MIN_SNAPSHOT_DNS_TTL_SECS,
+};
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
 use crate::pl011::Pl011Snapshot;
 use crate::pl031::Pl031Snapshot;
@@ -102,12 +106,166 @@ pub struct VgicSnapshot {
     pub hvf_gic_state: Vec<u8>,
 }
 
+/// Optional trailing TLV tag inside a `KIDOSNP1` payload carrying `NetEngine.domain_ip_cache`.
+pub const SNAP_EXT_TAG_DOMAIN_IP_CACHE: u16 = 0x0001;
+const MAX_SNAP_EXT_TLVS: usize = 64;
+
+/// Encodes `entries` as an optional `KIDOSNP1` trailing TLV (`tag: u16, len: u32, payload`).
+/// Emits zero bytes when `entries` is empty so legacy byte-exact snapshots remain unchanged.
+pub(crate) fn append_domain_ip_cache_tlv(
+    out: &mut Vec<u8>,
+    entries: &[DomainIpSnapshotEntry],
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut valid: Vec<(String, [u8; 4], u32)> =
+        Vec::with_capacity(entries.len().min(MAX_SNAPSHOT_DOMAIN_IP_ENTRIES));
+    for item in entries.iter().take(MAX_SNAPSHOT_DOMAIN_IP_ENTRIES) {
+        if item.remaining_ttl_secs == 0 || item.domain.len() > MAX_SNAPSHOT_DOMAIN_LEN {
+            continue;
+        }
+        let Some(norm) = normalize_fqdn(&item.domain) else {
+            continue;
+        };
+        if norm.len() > MAX_SNAPSHOT_DOMAIN_LEN {
+            continue;
+        }
+        let ttl = item
+            .remaining_ttl_secs
+            .clamp(MIN_SNAPSHOT_DNS_TTL_SECS, MAX_SNAPSHOT_DNS_TTL_SECS);
+        valid.push((norm, item.ipv4, ttl));
+    }
+    if valid.is_empty() {
+        return Ok(());
+    }
+    let mut body = Vec::with_capacity(4 + valid.len() * 32);
+    body.extend_from_slice(&(valid.len() as u32).to_le_bytes());
+    for (domain, ipv4, ttl) in &valid {
+        body.extend_from_slice(ipv4);
+        body.extend_from_slice(&ttl.to_le_bytes());
+        body.extend_from_slice(&(domain.len() as u16).to_le_bytes());
+        body.extend_from_slice(domain.as_bytes());
+    }
+    let body_len = u32::try_from(body.len())
+        .map_err(|_| "domain_ip_cache TLV length overflows u32".to_string())?;
+    out.extend_from_slice(&SNAP_EXT_TAG_DOMAIN_IP_CACHE.to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(())
+}
+
+/// Decodes optional trailing TLV sections from the remainder of a `KIDOSNP1` payload.
+/// Returns an empty `Vec` when `tail` is empty (backwards-compatible with legacy snapshots).
+/// Malformed framing, duplicate tags, oversize counts (`> 4096`), invalid entries,
+/// and unknown tags are rejected.
+pub(crate) fn decode_snapshot_extension_tlvs(
+    tail: &[u8],
+) -> Result<Vec<DomainIpSnapshotEntry>, String> {
+    if tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pos = 0usize;
+    let mut tlv_count = 0usize;
+    let mut seen_dns_cache = false;
+    let mut dns_entries = Vec::new();
+    while pos < tail.len() {
+        tlv_count += 1;
+        if tlv_count > MAX_SNAP_EXT_TLVS {
+            return Err("too many snapshot extension TLVs".to_string());
+        }
+        if tail.len() - pos < 6 {
+            return Err("truncated snapshot extension TLV header".to_string());
+        }
+        let tag = u16::from_le_bytes(tail[pos..pos + 2].try_into().unwrap());
+        let len = u32::from_le_bytes(tail[pos + 2..pos + 6].try_into().unwrap()) as usize;
+        pos += 6;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| "snapshot extension TLV length overflow".to_string())?;
+        if end > tail.len() {
+            return Err("truncated snapshot extension TLV payload".to_string());
+        }
+        let val = &tail[pos..end];
+        pos = end;
+
+        match tag {
+            SNAP_EXT_TAG_DOMAIN_IP_CACHE => {
+                if seen_dns_cache {
+                    return Err("duplicate domain_ip_cache snapshot TLV".to_string());
+                }
+                seen_dns_cache = true;
+                if val.len() < 4 {
+                    return Err("truncated domain_ip_cache TLV count".to_string());
+                }
+                let count = u32::from_le_bytes(val[0..4].try_into().unwrap()) as usize;
+                if count > MAX_SNAPSHOT_DOMAIN_IP_ENTRIES {
+                    return Err(format!(
+                        "domain_ip_cache TLV count {count} exceeds limit {MAX_SNAPSHOT_DOMAIN_IP_ENTRIES}"
+                    ));
+                }
+                let mut vp = 4usize;
+                dns_entries.reserve(count.min((val.len() - 4) / 10));
+                for _ in 0..count {
+                    if val.len() - vp < 10 {
+                        return Err("truncated domain_ip_cache TLV entry header".to_string());
+                    }
+                    let ipv4 = [val[vp], val[vp + 1], val[vp + 2], val[vp + 3]];
+                    let raw_ttl = u32::from_le_bytes(val[vp + 4..vp + 8].try_into().unwrap());
+                    let dom_len =
+                        u16::from_le_bytes(val[vp + 8..vp + 10].try_into().unwrap()) as usize;
+                    vp += 10;
+                    if dom_len > MAX_SNAPSHOT_DOMAIN_LEN {
+                        return Err(format!(
+                            "domain_ip_cache TLV domain length {dom_len} exceeds limit {MAX_SNAPSHOT_DOMAIN_LEN}"
+                        ));
+                    }
+                    let dend = vp
+                        .checked_add(dom_len)
+                        .ok_or_else(|| "domain_ip_cache TLV domain offset overflow".to_string())?;
+                    if dend > val.len() {
+                        return Err("truncated domain_ip_cache TLV domain bytes".to_string());
+                    }
+                    let dom_raw = &val[vp..dend];
+                    vp = dend;
+                    if raw_ttl == 0 || dom_len == 0 {
+                        return Err(
+                            "malformed domain_ip_cache TLV entry (zero TTL or empty domain)"
+                                .to_string(),
+                        );
+                    }
+                    let dom_str = std::str::from_utf8(dom_raw).map_err(|_| {
+                        "malformed domain_ip_cache TLV entry (non-UTF-8 domain)".to_string()
+                    })?;
+                    let norm = normalize_fqdn(dom_str).ok_or_else(|| {
+                        "malformed domain_ip_cache TLV entry (invalid FQDN)".to_string()
+                    })?;
+                    let ttl = raw_ttl.clamp(MIN_SNAPSHOT_DNS_TTL_SECS, MAX_SNAPSHOT_DNS_TTL_SECS);
+                    dns_entries.push(DomainIpSnapshotEntry {
+                        domain: norm,
+                        ipv4,
+                        remaining_ttl_secs: ttl,
+                    });
+                }
+                if vp != val.len() {
+                    return Err("trailing bytes in domain_ip_cache snapshot TLV".to_string());
+                }
+            }
+            other => {
+                return Err(format!("unknown snapshot extension TLV tag {other:#06x}"));
+            }
+        }
+    }
+    Ok(dns_entries)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevicesSnapshot {
     pub spi_sources: [u64; MAX_SPIS],
     pub pl011: Pl011Snapshot,
     pub pl031: Pl031Snapshot,
     pub pci: PciBusSnapshot,
+    pub domain_ip_cache: Vec<DomainIpSnapshotEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,6 +636,8 @@ impl VmSnapshot {
             }
         }
 
+        append_domain_ip_cache_tlv(&mut w.buf, &self.devices.domain_ip_cache)?;
+
         let payload = w.buf;
         if payload.len() > MAX_STATE_PAYLOAD {
             return Err(format!(
@@ -804,6 +964,13 @@ impl VmSnapshot {
             });
         }
 
+        let tail_len = r.remaining();
+        let domain_ip_cache = if tail_len > 0 {
+            let tail = r.read_exact(tail_len)?;
+            decode_snapshot_extension_tlvs(tail)?
+        } else {
+            Vec::new()
+        };
         r.finish()?;
         Ok(Self {
             meta,
@@ -817,6 +984,7 @@ impl VmSnapshot {
                     host_bridge_config,
                     slots,
                 },
+                domain_ip_cache,
             },
         })
     }
@@ -1756,8 +1924,124 @@ mod tests {
                         },
                     }],
                 },
+                domain_ip_cache: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn snapshot_domain_ip_cache_tlv_roundtrip_and_filtering() {
+        use std::net::Ipv4Addr;
+        use std::time::Instant;
+        use crate::net::egress::{DomainIpCache, EgressPolicy};
+
+        // Empty cache keeps exact legacy encoding with zero trailing TLV bytes.
+        let base_snap = sample_snapshot();
+        let legacy_bytes = base_snap.encode().unwrap();
+        let mut with_dns = sample_snapshot();
+        with_dns.devices.domain_ip_cache = vec![
+            DomainIpSnapshotEntry {
+                domain: "API.Example.COM.".to_string(),
+                ipv4: [93, 184, 216, 34],
+                remaining_ttl_secs: 999_999, // clamped to 86_400
+            },
+            DomainIpSnapshotEntry {
+                domain: "expired.example.com".to_string(),
+                ipv4: [93, 184, 216, 35],
+                remaining_ttl_secs: 0, // dropped
+            },
+            DomainIpSnapshotEntry {
+                domain: "private.example.com".to_string(),
+                ipv4: [172, 16, 0, 5],
+                remaining_ttl_secs: 120,
+            },
+            DomainIpSnapshotEntry {
+                domain: "bad host!.com".to_string(),
+                ipv4: [93, 184, 216, 36],
+                remaining_ttl_secs: 60, // invalid DNS label dropped
+            },
+        ];
+        let ext_bytes = with_dns.encode().unwrap();
+        assert!(ext_bytes.len() > legacy_bytes.len());
+
+        let decoded = VmSnapshot::decode(&ext_bytes).unwrap();
+        assert_eq!(decoded.devices.domain_ip_cache.len(), 2);
+        assert_eq!(decoded.devices.domain_ip_cache[0].domain, "api.example.com");
+        assert_eq!(
+            decoded.devices.domain_ip_cache[0].remaining_ttl_secs,
+            MAX_SNAPSHOT_DNS_TTL_SECS
+        );
+
+        // Restore filters private/blocked IPs and disallowed domains cleanly.
+        let mut pol = EgressPolicy::from_spec("public-only,allow-domain=*.example.com").unwrap();
+        pol.add_blocked_host_ipv4(Ipv4Addr::new(203, 0, 113, 9));
+        let mut entries = decoded.devices.domain_ip_cache;
+        entries.push(DomainIpSnapshotEntry {
+            domain: "host.example.com".to_string(),
+            ipv4: [203, 0, 113, 9],
+            remaining_ttl_secs: 60,
+        });
+        entries.push(DomainIpSnapshotEntry {
+            domain: "wireserver.example.com".to_string(),
+            ipv4: [168, 63, 129, 16],
+            remaining_ttl_secs: 60,
+        });
+        entries.push(DomainIpSnapshotEntry {
+            domain: "other.invalid.org".to_string(),
+            ipv4: [1, 1, 1, 1],
+            remaining_ttl_secs: 60,
+        });
+        let now = Instant::now();
+        // When policy has no domain allowlist, restore_snapshot populates zero entries.
+        let mut no_allow_cache = DomainIpCache::new();
+        assert_eq!(
+            no_allow_cache.restore_snapshot(&entries, &EgressPolicy::public_only(), now),
+            0
+        );
+        let mut cache = DomainIpCache::new();
+        let restored = cache.restore_snapshot(&entries, &pol, now);
+        assert_eq!(restored, 1);
+        assert!(cache.allows_ip_for_host(
+            Ipv4Addr::new(93, 184, 216, 34),
+            "api.example.com",
+            now
+        ));
+        assert!(!cache.contains_active_ip(Ipv4Addr::new(172, 16, 0, 5), now));
+        assert!(!cache.contains_active_ip(Ipv4Addr::new(203, 0, 113, 9), now));
+        assert!(!cache.contains_active_ip(Ipv4Addr::new(168, 63, 129, 16), now));
+        assert!(!cache.contains_active_ip(Ipv4Addr::new(1, 1, 1, 1), now));
+        let exported = cache.export_snapshot(now);
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].domain, "api.example.com");
+        assert_eq!(exported[0].ipv4, [93, 184, 216, 34]);
+
+        // Legacy snapshot without TLV still decodes with empty cache.
+        let legacy_dec = VmSnapshot::decode(&legacy_bytes).unwrap();
+        assert!(legacy_dec.devices.domain_ip_cache.is_empty());
+
+        // Count > 4096 and malformed entries (zero TTL, non-UTF-8, invalid FQDN) fail closed.
+        let mut bad_tlv = Vec::new();
+        bad_tlv.extend_from_slice(&SNAP_EXT_TAG_DOMAIN_IP_CACHE.to_le_bytes());
+        bad_tlv.extend_from_slice(&4u32.to_le_bytes());
+        bad_tlv.extend_from_slice(&((MAX_SNAPSHOT_DOMAIN_IP_ENTRIES as u32) + 1).to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&bad_tlv).is_err());
+
+        let make_single_tlv = |ttl: u32, dom: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&[93, 184, 216, 34]);
+            body.extend_from_slice(&ttl.to_le_bytes());
+            body.extend_from_slice(&(dom.len() as u16).to_le_bytes());
+            body.extend_from_slice(dom);
+            let mut out = Vec::new();
+            out.extend_from_slice(&SNAP_EXT_TAG_DOMAIN_IP_CACHE.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        assert!(decode_snapshot_extension_tlvs(&make_single_tlv(0, b"a.com")).is_err());
+        assert!(decode_snapshot_extension_tlvs(&make_single_tlv(60, b"\xff\xfe.com")).is_err());
+        assert!(decode_snapshot_extension_tlvs(&make_single_tlv(60, b"bad host!.com")).is_err());
     }
 
     #[test]

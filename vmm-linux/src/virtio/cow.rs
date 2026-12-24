@@ -1267,6 +1267,7 @@ impl Cow2Disk {
         if self.read_only {
             return Err(CowError::ReadOnly);
         }
+        let mut punch_runs: Vec<(u64, u64)> = Vec::new();
         while remain > 0 {
             let blk = off / COW_BLOCK_SIZE;
             let blk_off = blk * COW_BLOCK_SIZE;
@@ -1275,12 +1276,21 @@ impl Cow2Disk {
 
             if in_blk == 0 && remain >= blk_len {
                 let prev = self.block_state(blk)?;
-                // Record Tombstone first and flush state before punching hole on Allocated blocks
-                // so a power loss never exposes punched-hole data as Allocated or resurrects parent.
+                // Record Tombstone first; flush state table once for the entire discard op
+                // before punching holes so a power loss never exposes punched-hole data as
+                // Allocated or resurrects parent blocks, while avoiding O(N^2) per-block flushes.
                 self.set_state(blk, BlockState::Tombstone);
                 if prev == BlockState::Allocated {
-                    self.persist_state_table()?;
-                    let _ = punch_hole_range(&self.overlay, self.data_offset + blk_off, blk_len);
+                    let punch_off = self.data_offset + blk_off;
+                    if let Some(last) = punch_runs.last_mut() {
+                        if last.0.saturating_add(last.1) == punch_off {
+                            last.1 = last.1.saturating_add(blk_len);
+                        } else {
+                            punch_runs.push((punch_off, blk_len));
+                        }
+                    } else {
+                        punch_runs.push((punch_off, blk_len));
+                    }
                 }
                 off += blk_len;
                 remain -= blk_len;
@@ -1296,6 +1306,12 @@ impl Cow2Disk {
                 self.set_state(blk, BlockState::Allocated);
                 off += chunk as u64;
                 remain -= chunk as u64;
+            }
+        }
+        if !punch_runs.is_empty() {
+            self.persist_state_table()?;
+            for (punch_off, punch_len) in punch_runs {
+                let _ = punch_hole_range(&self.overlay, punch_off, punch_len);
             }
         }
         Ok(())
@@ -1376,6 +1392,9 @@ impl Default for MemCowConfig {
     }
 }
 
+const MEMCOW_TOMBSTONE_META_BYTES: u64 = 64;
+const MAX_MEMCOW_TOMBSTONES: usize = 262_144;
+
 pub struct MemCowDisk {
     chain: BackingChain,
     disk_bytes: u64,
@@ -1385,6 +1404,7 @@ pub struct MemCowDisk {
     isolation: IsolationProfile,
     spill_dir: PathBuf,
     blocks: HashMap<u64, MemBlockEntry>,
+    tombstone_count: usize,
     lru: VecDeque<(u64, u64)>,
     lru_clock: u64,
     ram_used_bytes: u64,
@@ -1405,11 +1425,58 @@ impl MemCowDisk {
             isolation: cfg.isolation,
             spill_dir: cfg.spill_dir,
             blocks: HashMap::new(),
+            tombstone_count: 0,
             lru: VecDeque::new(),
             lru_clock: 0,
             ram_used_bytes: 0,
             allocated_bytes: 0,
             spill: None,
+        }
+    }
+
+    pub fn max_tombstones(&self) -> usize {
+        let base = if self.ram_budget > 0 {
+            self.ram_budget
+        } else {
+            self.disk_quota
+        };
+        let eff = if self.disk_quota > 0 {
+            base.min(self.disk_quota)
+        } else {
+            base
+        };
+        if eff == 0 {
+            64
+        } else {
+            ((eff / MEMCOW_TOMBSTONE_META_BYTES).max(1) as usize).min(MAX_MEMCOW_TOMBSTONES)
+        }
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        while let Some(&(blk, gen)) = self.lru.front() {
+            let live = matches!(
+                self.blocks.get(&blk),
+                Some(MemBlockEntry::InRam { gen: g, .. }) if *g == gen
+            );
+            if live {
+                break;
+            }
+            self.lru.pop_front();
+        }
+        let max_cached = (self.ram_budget / COW_BLOCK_SIZE).max(1) as usize;
+        let compact_threshold = max_cached.saturating_mul(4);
+        if self.lru.len() > compact_threshold {
+            let mut active: Vec<(u64, u64)> = self
+                .blocks
+                .iter()
+                .filter_map(|(&blk, e)| match e {
+                    MemBlockEntry::InRam { gen, .. } => Some((blk, *gen)),
+                    _ => None,
+                })
+                .collect();
+            active.sort_unstable_by_key(|&(_, g)| g);
+            self.lru.clear();
+            self.lru.extend(active);
         }
     }
 
@@ -1515,6 +1582,16 @@ impl MemCowDisk {
     }
 
     #[cfg(test)]
+    pub fn lru_len(&self) -> usize {
+        self.lru.len()
+    }
+
+    #[cfg(test)]
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstone_count
+    }
+
+    #[cfg(test)]
     pub fn has_spill_file(&self) -> bool {
         self.spill.is_some()
     }
@@ -1598,17 +1675,22 @@ impl MemCowDisk {
         }
     }
 
-    fn write_block(&mut self, blk: u64, data: Box<[u8; COW_BLOCK_SIZE_USIZE]>) -> Result<(), CowError> {
+    fn write_block(
+        &mut self,
+        blk: u64,
+        mut data: Box<[u8; COW_BLOCK_SIZE_USIZE]>,
+    ) -> Result<(), CowError> {
         let already_allocated = matches!(
             self.blocks.get(&blk),
             Some(MemBlockEntry::InRam { .. } | MemBlockEntry::Spilled { .. })
         );
         if !already_allocated {
-            let next_alloc = self
-                .allocated_bytes
-                .checked_add(COW_BLOCK_SIZE)
-                .ok_or(CowError::NoSpace)?;
+            let Some(next_alloc) = self.allocated_bytes.checked_add(COW_BLOCK_SIZE) else {
+                zeroize_bytes(data.as_mut_slice());
+                return Err(CowError::NoSpace);
+            };
             if self.disk_quota > 0 && next_alloc > self.disk_quota {
+                zeroize_bytes(data.as_mut_slice());
                 return Err(CowError::NoSpace);
             }
         }
@@ -1619,18 +1701,27 @@ impl MemCowDisk {
                 Some(MemBlockEntry::Spilled { slot }) => Some(*slot),
                 _ => None,
             };
-            let store = self.ensure_spill()?;
-            let slot = existing_slot.unwrap_or_else(|| store.alloc_slot());
-            if let Err(e) = store.write_slot(slot, blk, &data) {
-                if existing_slot.is_none() {
-                    store.release_slot(slot);
+            let spill_res = (|| -> Result<u64, CowError> {
+                let store = self.ensure_spill()?;
+                let slot = existing_slot.unwrap_or_else(|| store.alloc_slot());
+                if let Err(e) = store.write_slot(slot, blk, &data) {
+                    if existing_slot.is_none() {
+                        store.release_slot(slot);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-            if let Some(MemBlockEntry::InRam { .. }) =
-                self.blocks.insert(blk, MemBlockEntry::Spilled { slot })
-            {
-                self.ram_used_bytes = self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
+                Ok(slot)
+            })();
+            zeroize_bytes(data.as_mut_slice());
+            let slot = spill_res?;
+            match self.blocks.insert(blk, MemBlockEntry::Spilled { slot }) {
+                Some(MemBlockEntry::InRam { .. }) => {
+                    self.ram_used_bytes = self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
+                }
+                Some(MemBlockEntry::Tombstone) => {
+                    self.tombstone_count = self.tombstone_count.saturating_sub(1);
+                }
+                _ => {}
             }
             if !already_allocated {
                 self.allocated_bytes += COW_BLOCK_SIZE;
@@ -1648,9 +1739,20 @@ impl MemCowDisk {
 
         self.lru_clock = self.lru_clock.wrapping_add(1);
         let gen = self.lru_clock;
-        let was_in_ram = matches!(self.blocks.get(&blk), Some(MemBlockEntry::InRam { .. }));
-        self.blocks.insert(blk, MemBlockEntry::InRam { data, gen });
-        self.lru.push_back((blk, gen));
+        let prev = self.blocks.insert(blk, MemBlockEntry::InRam { data, gen });
+        let was_in_ram = matches!(prev, Some(MemBlockEntry::InRam { .. }));
+        if matches!(prev, Some(MemBlockEntry::Tombstone)) {
+            self.tombstone_count = self.tombstone_count.saturating_sub(1);
+        }
+        if let Some(back) = self.lru.back_mut() {
+            if back.0 == blk {
+                back.1 = gen;
+            } else {
+                self.lru.push_back((blk, gen));
+            }
+        } else {
+            self.lru.push_back((blk, gen));
+        }
         if !was_in_ram {
             self.ram_used_bytes += COW_BLOCK_SIZE;
         }
@@ -1658,6 +1760,7 @@ impl MemCowDisk {
             self.allocated_bytes += COW_BLOCK_SIZE;
         }
         self.evict_cold_if_needed()?;
+        self.compact_lru_if_needed();
         Ok(())
     }
 
@@ -1739,12 +1842,17 @@ impl MemCowDisk {
             let in_blk = off - blk_off;
 
             if in_blk == 0 && remain >= blk_len {
+                let was_tomb = matches!(self.blocks.get(&blk), Some(MemBlockEntry::Tombstone));
+                if !was_tomb && self.tombstone_count >= self.max_tombstones() {
+                    return Err(CowError::NoSpace);
+                }
                 if let Some(old) = self.blocks.insert(blk, MemBlockEntry::Tombstone) {
                     match old {
                         MemBlockEntry::InRam { .. } => {
                             self.ram_used_bytes = self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
                             self.allocated_bytes =
                                 self.allocated_bytes.saturating_sub(COW_BLOCK_SIZE);
+                            self.tombstone_count += 1;
                         }
                         MemBlockEntry::Spilled { slot } => {
                             if let Some(ref mut store) = self.spill {
@@ -1752,9 +1860,12 @@ impl MemCowDisk {
                             }
                             self.allocated_bytes =
                                 self.allocated_bytes.saturating_sub(COW_BLOCK_SIZE);
+                            self.tombstone_count += 1;
                         }
                         MemBlockEntry::Tombstone => {}
                     }
+                } else {
+                    self.tombstone_count += 1;
                 }
                 off += blk_len;
                 remain -= blk_len;
@@ -1829,7 +1940,7 @@ impl MemCowDisk {
         let mut promoted_blocks = 0u64;
         let mut scratch = [0u8; COW_BLOCK_SIZE_USIZE];
 
-        // Phase 1: write all Allocated data blocks BEFORE writing the state table.
+        // First: write all Allocated data blocks BEFORE writing the state table.
         for &blk in &keys {
             let off = blk * COW_BLOCK_SIZE;
             let blen = (self.disk_bytes - off).min(COW_BLOCK_SIZE) as usize;
@@ -1882,7 +1993,7 @@ impl MemCowDisk {
                 dst_path.display()
             )));
         }
-        // Phase 2: write state table and sync_all.
+        // Second: write state table and sync_all.
         if let Err(e) = write_all_at_retry(&file, &state_table, COW2_HEADER_SIZE) {
             return Err(cleanup(format!(
                 "write promoted KIDOCOW2 state table '{}': {e}",
@@ -2673,6 +2784,107 @@ mod tests {
         reader.set_base_cache_blocks(MAX_BASE_CACHE_BLKS + 1024);
         assert_eq!(reader.base_cache_blocks(), MAX_BASE_CACHE_BLKS);
 
+        let _ = std::fs::remove_file(&base_path);
+    }
+
+    #[test]
+    fn mem_cow_lru_and_tombstones_stay_bounded_and_cow2_discard_batches() {
+        let base_path = unique_tmp("lru-tomb-base.img");
+        let cow2_path = unique_tmp("lru-tomb.cow2");
+        let disk_blocks = 256u64;
+        let disk_size = disk_blocks * 4096;
+        let base_bytes = vec![0x5Au8; disk_size as usize];
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        let base_sha = Sha256::digest(&base_bytes);
+
+        // 1. MemCowDisk with 12 KiB RAM budget (max_cached = 3) and 12 KiB disk quota
+        //    -> max_tombstones = (12288 / 64) = 192.
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0xAAu8; 4096]);
+        let chain = BackingChain::open_raw(&base_path, IsolationProfile::Standard).unwrap();
+        let mut disk = MemCowDisk::new(
+            chain,
+            false,
+            MemCowConfig {
+                ram_budget: 12 * 1024,
+                disk_quota: 12 * 1024,
+                isolation: IsolationProfile::Standard,
+                spill_dir: std::env::temp_dir(),
+            },
+        );
+        // Pin cold block 0 live at the front of the LRU, then alternate overwriting hot blocks
+        // 1 and 2 so stale entries accumulate behind block 0. Compaction runs at > 4x max_cached
+        // (12) instead of scanning on every 4 KiB overwrite.
+        disk.write_from_guest(0, RAM_BASE, 4096, &mem).unwrap();
+        let mut saw_above_1x = false;
+        let mut saw_compacted = false;
+        let mut prev_len = disk.lru_len();
+        for i in 0..400u64 {
+            let blk = 1 + (i % 2);
+            disk.write_from_guest(blk * 4096, RAM_BASE, 4096, &mem).unwrap();
+            let len = disk.lru_len();
+            assert!(
+                len <= 12,
+                "LRU grew unbounded to {len} (> 4x max_cached) after {i} overwrites"
+            );
+            if len > 3 {
+                saw_above_1x = true;
+            }
+            if len < prev_len && len <= 3 {
+                saw_compacted = true;
+            }
+            prev_len = len;
+        }
+        assert!(
+            saw_above_1x && saw_compacted,
+            "expected amortized 4x LRU growth and periodic compaction (above_1x={saw_above_1x}, compacted={saw_compacted})"
+        );
+
+        // Discard blocks until tombstone budget returns NoSpace.
+        let mut hit_nospace = false;
+        for blk in 0..disk_blocks {
+            match disk.discard_range(blk * 4096, 4096) {
+                Ok(()) => {}
+                Err(CowError::NoSpace) => {
+                    hit_nospace = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected discard error at blk {blk}: {e:?}"),
+            }
+        }
+        assert!(hit_nospace, "expected MemCowDisk tombstone cap to return NoSpace");
+        let capped = disk.tombstone_count();
+        assert!(capped > 0 && capped <= 192, "unexpected tombstone cap {capped}");
+
+        // Overwriting an existing tombstone decrements tombstone_count so a new discard succeeds.
+        disk.write_from_guest(0, RAM_BASE, 4096, &mem).unwrap();
+        assert_eq!(disk.tombstone_count(), capped - 1);
+        disk.discard_range((disk_blocks - 1) * 4096, 4096).unwrap();
+        assert_eq!(disk.tombstone_count(), capped);
+
+        // 2. Cow2Disk::discard_range batches state table persistence across multi-block discard.
+        create_cow2_overlay(&cow2_path, disk_size, base_sha).unwrap();
+        let c2_chain = BackingChain::open_raw(&base_path, IsolationProfile::Standard).unwrap();
+        let mut cow2 = Cow2Disk::open_with_chain(&cow2_path, c2_chain, false).unwrap();
+        for blk in 0..16u64 {
+            cow2.write_from_guest(blk * 4096, RAM_BASE, 4096, &mem).unwrap();
+        }
+        cow2.discard_range(2 * 4096, 10 * 4096).unwrap();
+        drop(cow2);
+
+        let ro_chain = BackingChain::open_raw(&base_path, IsolationProfile::Standard).unwrap();
+        let mut reopened = Cow2Disk::open_with_chain(&cow2_path, ro_chain, true).unwrap();
+        let mut check_buf = vec![0xFFu8; 4096];
+        for blk in 0..16u64 {
+            reopened.read_into_guest(blk * 4096, RAM_BASE, 4096, &mem).unwrap();
+            mem.read_slice(RAM_BASE, &mut check_buf).unwrap();
+            let expected = if (2..12).contains(&blk) { 0x00 } else { 0xAA };
+            assert!(
+                check_buf.iter().all(|&b| b == expected),
+                "cow2 block {blk} expected 0x{expected:02x}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&cow2_path);
         let _ = std::fs::remove_file(&base_path);
     }
 }

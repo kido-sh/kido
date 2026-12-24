@@ -8,6 +8,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::AtomicU64;
+#[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use std::thread;
@@ -76,6 +78,8 @@ const VHOST_SET_OWNER: libc::Ioctl = 0x0000_af01u32 as libc::Ioctl;
 const VHOST_RESET_OWNER: libc::Ioctl = 0x0000_af02u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
 const VHOST_SET_MEM_TABLE: libc::Ioctl = 0x4008_af03u32 as libc::Ioctl;
+#[cfg(target_os = "linux")]
+const VHOST_SET_LOG_BASE: libc::Ioctl = 0x4008_af04u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
 const VHOST_SET_VRING_NUM: libc::Ioctl = 0x4008_af10u32 as libc::Ioctl;
 #[cfg(target_os = "linux")]
@@ -209,6 +213,201 @@ fn ioctl_retry_ptr<T>(fd: RawFd, req: libc::Ioctl, arg: *mut T) -> Result<(), io
     }
 }
 
+/// Linux kernel `uapi/linux/vhost_types.h`: enables dirty-page logging for all
+/// DMA writes issued by vhost kernel workers into guest physical memory.
+#[cfg(any(target_os = "linux", test))]
+pub const VHOST_F_LOG_ALL: u64 = 1u64 << 26;
+/// Linux kernel `uapi/linux/vhost_types.h`: bit index in `vhost_vring_addr.flags`
+/// enabling dirty logging of used-ring writes at `log_guest_addr`.
+#[cfg(any(target_os = "linux", test))]
+pub const VHOST_VRING_F_LOG: u32 = 0;
+/// Linux kernel `uapi/linux/vhost_types.h`: fixed 4 KiB page granularity of the
+/// `VHOST_SET_LOG_BASE` bitmap (even on 16 KiB / 64 KiB host page kernels).
+#[cfg(any(target_os = "linux", test))]
+pub const VHOST_LOG_PAGE: u64 = 0x1000;
+/// Upper bound on anonymous dirty-log mapping (64 MiB covers up to 2 TiB max GPA).
+#[cfg(any(target_os = "linux", test))]
+const MAX_VHOST_LOG_BYTES: usize = 64 * 1024 * 1024;
+/// Explicit fail-closed error prefix when `vhost-vsock` dirty logging cannot be activated.
+#[cfg(any(target_os = "linux", test))]
+pub const VHOST_DIRTY_LOG_UNAVAILABLE_ERR: &str =
+    "vhost-vsock dirty logging unavailable; cannot safely live-precopy";
+
+/// Page-aligned anonymous zeroed bitmap registered via `VHOST_SET_LOG_BASE`.
+///
+/// Linux `vhost` indexes bits by `gpa / VHOST_LOG_PAGE` (4 KiB units). Using an
+/// anonymous `MAP_PRIVATE | MAP_ANONYMOUS` mapping and scanning only guest RAM
+/// region ranges ensures MMIO holes (for example below ARM64 `RAM_BASE` or the
+/// x86_64 PCI hole) remain demand-zeroed with zero resident pages.
+#[cfg(any(target_os = "linux", test))]
+pub struct VhostDirtyLog {
+    ptr: *mut u8,
+    mapped_len: usize,
+    max_gpa_end: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+unsafe impl Send for VhostDirtyLog {}
+#[cfg(any(target_os = "linux", test))]
+unsafe impl Sync for VhostDirtyLog {}
+
+#[cfg(any(target_os = "linux", test))]
+impl VhostDirtyLog {
+    pub fn allocate_for_regions(regions: &[(u64, usize, usize)]) -> Result<Self, String> {
+        if regions.is_empty() {
+            return Err("cannot allocate vhost dirty log for empty guest memory".to_string());
+        }
+        let mut max_gpa_end: u64 = 0;
+        for &(gpa, _host_off, byte_len) in regions {
+            let end = gpa
+                .checked_add(byte_len as u64)
+                .ok_or_else(|| "guest memory region GPA overflows u64".to_string())?;
+            if end > max_gpa_end {
+                max_gpa_end = end;
+            }
+        }
+        if max_gpa_end == 0 {
+            return Err("cannot allocate vhost dirty log for zero-sized guest memory".to_string());
+        }
+        let total_vhost_pages = max_gpa_end.div_ceil(VHOST_LOG_PAGE);
+        let raw_bytes_u64 = total_vhost_pages.div_ceil(8);
+        let raw_bytes = usize::try_from(raw_bytes_u64)
+            .map_err(|_| "vhost dirty log byte size overflows usize".to_string())?;
+        let page_align = crate::memory::host_page_size().max(std::mem::size_of::<u64>());
+        let mapped_len = raw_bytes
+            .checked_next_multiple_of(page_align)
+            .ok_or_else(|| "vhost dirty log aligned size overflow".to_string())?;
+        if mapped_len == 0 || mapped_len > MAX_VHOST_LOG_BYTES {
+            return Err(format!(
+                "vhost dirty log size {mapped_len} exceeds limit {MAX_VHOST_LOG_BYTES}"
+            ));
+        }
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mapped_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return Err(format!(
+                "mmap vhost dirty log ({mapped_len} bytes): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        debug_assert!((ptr as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()));
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            mapped_len,
+            max_gpa_end,
+        })
+    }
+
+    pub fn base_addr(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    #[cfg(test)]
+    pub fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    /// Atomically marks the 4 KiB vhost log bit for `gpa` (test helper simulating kernel DMA).
+    #[cfg(test)]
+    pub fn mark_gpa_dirty_for_test(&self, gpa: u64) {
+        assert!(gpa < self.max_gpa_end, "test GPA {gpa:#x} out of log bounds");
+        let page_bit = (gpa / VHOST_LOG_PAGE) as usize;
+        let word_idx = page_bit / 64;
+        let bit_in_word = page_bit % 64;
+        let word_ptr = unsafe { self.ptr.cast::<AtomicU64>().add(word_idx) };
+        let mask = (1u64 << bit_in_word).to_le();
+        unsafe { &*word_ptr }.fetch_or(mask, Ordering::Release);
+    }
+
+    /// Atomically harvests and clears all dirty 4 KiB vhost log bits overlapping `regions`,
+    /// translating each dirty GPA into the corresponding `host_page_sz` bit inside `dst`.
+    /// Leaves MMIO holes untouched so unmapped zero pages are never faulted into RSS.
+    pub fn harvest_into_ram_bitmap(
+        &self,
+        regions: &[(u64, usize, usize)],
+        host_page_sz: usize,
+        dst: &mut [u64],
+    ) {
+        if host_page_sz == 0 || dst.is_empty() {
+            return;
+        }
+        let words_total = self.mapped_len / std::mem::size_of::<u64>();
+        let base_words = self.ptr.cast::<AtomicU64>();
+
+        for &(gpa, host_off, byte_len) in regions {
+            if byte_len == 0 {
+                continue;
+            }
+            let Some(gpa_end) = gpa.checked_add(byte_len as u64) else {
+                continue;
+            };
+            let clamped_end = gpa_end.min(self.max_gpa_end);
+            if clamped_end <= gpa {
+                continue;
+            }
+            let first_bit = (gpa / VHOST_LOG_PAGE) as usize;
+            let end_bit = clamped_end.div_ceil(VHOST_LOG_PAGE) as usize;
+            let first_word = first_bit / 64;
+            let last_word = (end_bit - 1) / 64;
+
+            for word_idx in first_word..=last_word.min(words_total.saturating_sub(1)) {
+                let word_start_bit = word_idx * 64;
+                let lo = first_bit.saturating_sub(word_start_bit);
+                let hi = (end_bit - word_start_bit).min(64);
+                let mask_host = if lo == 0 && hi == 64 {
+                    u64::MAX
+                } else {
+                    let width = hi - lo;
+                    ((1u64 << width) - 1) << lo
+                };
+                let mask_le = mask_host.to_le();
+                let atom = unsafe { &*base_words.add(word_idx) };
+                // Fast read avoids dirtying zeroed shared anonymous pages when idle.
+                let peek = u64::from_le(atom.load(Ordering::Acquire)) & mask_host;
+                if peek == 0 {
+                    continue;
+                }
+                let prev = u64::from_le(atom.fetch_and(!mask_le, Ordering::AcqRel)) & mask_host;
+                let mut bits = prev;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let vhost_page = (word_start_bit + tz) as u64;
+                    let page_gpa = vhost_page * VHOST_LOG_PAGE;
+                    let rel = page_gpa.saturating_sub(gpa) as usize;
+                    if rel < byte_len {
+                        let host_page = (host_off + rel) / host_page_sz;
+                        let dst_w = host_page / 64;
+                        if dst_w < dst.len() {
+                            dst[dst_w] |= 1u64 << (host_page % 64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for VhostDirtyLog {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.mapped_len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.mapped_len);
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VhostQueueConfig {
@@ -218,12 +417,16 @@ struct VhostQueueConfig {
     desc_hva: u64,
     avail_hva: u64,
     used_hva: u64,
+    used_gpa: u64,
+    log_used: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
 trait VhostVsockOps: Send + Sync {
     fn kernel_features(&self) -> u64;
     fn set_features(&self, features: u64) -> Result<(), String>;
+    fn set_log_base(&self, base_addr: u64) -> Result<(), String>;
+    fn set_vring_addr(&self, cfg: VhostQueueConfig, log_used: bool) -> Result<(), String>;
     fn configure_vring(&self, cfg: VhostQueueConfig) -> Result<(), String>;
     fn get_vring_base(&self, queue_index: u32) -> Result<u16, String>;
     fn set_running(&self, running: bool) -> Result<(), String>;
@@ -330,6 +533,26 @@ impl VhostVsockOps for KernelVhostVsock {
             .map_err(|e| format!("VHOST_SET_FEATURES: {e}"))
     }
 
+    fn set_log_base(&self, base_addr: u64) -> Result<(), String> {
+        let mut base = base_addr;
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_LOG_BASE, &mut base)
+            .map_err(|e| format!("VHOST_SET_LOG_BASE: {e}"))
+    }
+
+    fn set_vring_addr(&self, cfg: VhostQueueConfig, log_used: bool) -> Result<(), String> {
+        let q_idx = cfg.index as usize;
+        let mut addr = VhostVringAddr {
+            index: cfg.index,
+            flags: if log_used { 1u32 << VHOST_VRING_F_LOG } else { 0 },
+            desc_user_addr: cfg.desc_hva,
+            used_user_addr: cfg.used_hva,
+            avail_user_addr: cfg.avail_hva,
+            log_guest_addr: if log_used { cfg.used_gpa } else { 0 },
+        };
+        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_ADDR, &mut addr)
+            .map_err(|e| format!("VHOST_SET_VRING_ADDR(q={q_idx}): {e}"))
+    }
+
     fn configure_vring(&self, cfg: VhostQueueConfig) -> Result<(), String> {
         let q_idx = cfg.index as usize;
         let mut num_st = VhostVringState {
@@ -346,16 +569,7 @@ impl VhostVsockOps for KernelVhostVsock {
         ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_BASE, &mut base_st)
             .map_err(|e| format!("VHOST_SET_VRING_BASE(q={q_idx}): {e}"))?;
 
-        let mut addr = VhostVringAddr {
-            index: cfg.index,
-            flags: 0,
-            desc_user_addr: cfg.desc_hva,
-            used_user_addr: cfg.used_hva,
-            avail_user_addr: cfg.avail_hva,
-            log_guest_addr: 0,
-        };
-        ioctl_retry_ptr(self.fd.as_raw_fd(), VHOST_SET_VRING_ADDR, &mut addr)
-            .map_err(|e| format!("VHOST_SET_VRING_ADDR(q={q_idx}): {e}"))?;
+        self.set_vring_addr(cfg, cfg.log_used)?;
 
         let mut kick_file = VhostVringFile {
             index: cfg.index,
@@ -525,10 +739,21 @@ struct VhostRuntime {
     features_set: bool,
     queue_ready: [bool; 2],
     configured_bases: [u16; 2],
+    last_queue_cfg: [Option<VhostQueueConfig>; 2],
+    /// Mapped dirty-log bitmap. Once registered via `VHOST_SET_LOG_BASE` with any logging
+    /// flag enabled, NEVER dropped (`munmap`d) unless both `VHOST_VRING_F_LOG` and
+    /// `VHOST_F_LOG_ALL` are confirmed cleared or `/dev/vhost-vsock` itself is closed on drop.
+    dirty_log: Option<VhostDirtyLog>,
+    /// True only when dirty logging is fully armed across `VHOST_F_LOG_ALL` and all ready queues.
+    dirty_log_active: bool,
     running: bool,
 }
 
 /// Linux kernel `/dev/vhost-vsock` device handle and virtqueue wiring.
+///
+/// Field drop order is load-bearing: `ops` drops BEFORE `runtime`, closing
+/// `/dev/vhost-vsock` (`VHOST_RESET_OWNER` + `close(fd)`) before any retained
+/// `VhostDirtyLog` mapping is `munmap`d.
 #[cfg(any(target_os = "linux", test))]
 pub struct VhostVsockBackend {
     guest_cid: u64,
@@ -548,9 +773,169 @@ impl VhostVsockBackend {
                 features_set: false,
                 queue_ready: [false, false],
                 configured_bases: [0, 0],
+                last_queue_cfg: [None, None],
+                dirty_log: None,
+                dirty_log_active: false,
                 running: false,
             }),
         }
+    }
+
+    fn base_kernel_features(&self) -> u64 {
+        self.ops.kernel_features() & (VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC)
+    }
+
+    /// Enables kernel dirty-page logging (`VHOST_SET_LOG_BASE`, `VHOST_F_LOG_ALL`, and
+    /// `VHOST_VRING_F_LOG` with `log_guest_addr = used_ring`) for all active queues.
+    /// Fails closed with `VHOST_DIRTY_LOG_UNAVAILABLE_ERR` if the kernel lacks support.
+    /// Never unmaps `VhostDirtyLog` if a rollback ioctl fails.
+    pub fn enable_dirty_log(&self, mem: &GuestMemory) -> Result<(), String> {
+        let mut rt = self.runtime.lock().unwrap();
+        if rt.dirty_log_active {
+            return Ok(());
+        }
+        if (self.ops.kernel_features() & VHOST_F_LOG_ALL) == 0 {
+            return Err(format!(
+                "{VHOST_DIRTY_LOG_UNAVAILABLE_ERR}: kernel lacks VHOST_F_LOG_ALL"
+            ));
+        }
+        // Reuse any mapping retained after a prior rollback/disable failure so we never
+        // unmap an address the kernel may still hold in `log_base`.
+        let was_retained = rt.dirty_log.is_some();
+        let log = match rt.dirty_log.take() {
+            Some(existing) => existing,
+            None => {
+                let regions = mem.regions();
+                VhostDirtyLog::allocate_for_regions(&regions)
+                    .map_err(|e| format!("{VHOST_DIRTY_LOG_UNAVAILABLE_ERR}: {e}"))?
+            }
+        };
+
+        if let Err(e) = self.ops.set_log_base(log.base_addr()) {
+            if was_retained {
+                rt.dirty_log = Some(log);
+            }
+            return Err(format!("{VHOST_DIRTY_LOG_UNAVAILABLE_ERR}: {e}"));
+        }
+        let base_feats = self.base_kernel_features();
+        if let Err(e) = self.ops.set_features(base_feats | VHOST_F_LOG_ALL) {
+            if was_retained {
+                rt.dirty_log = Some(log);
+            }
+            return Err(format!("{VHOST_DIRTY_LOG_UNAVAILABLE_ERR}: {e}"));
+        }
+        rt.features_set = true;
+
+        let mut updated_queues: Vec<VhostQueueConfig> = Vec::with_capacity(2);
+        for q_idx in 0..2 {
+            if rt.queue_ready[q_idx] {
+                if let Some(cfg) = rt.last_queue_cfg[q_idx] {
+                    if let Err(e) = self.ops.set_vring_addr(cfg, true) {
+                        let mut rollback_ok = true;
+                        for prev in updated_queues {
+                            if self.ops.set_vring_addr(prev, false).is_ok() {
+                                if let Some(ref mut slot) = rt.last_queue_cfg[prev.index as usize] {
+                                    slot.log_used = false;
+                                }
+                            } else {
+                                rollback_ok = false;
+                            }
+                        }
+                        if self.ops.set_features(base_feats).is_err() {
+                            rollback_ok = false;
+                        }
+                        if !rollback_ok || was_retained {
+                            // Keep mapped until disable succeeds or /dev/vhost-vsock closes on drop.
+                            rt.dirty_log = Some(log);
+                        }
+                        rt.dirty_log_active = false;
+                        return Err(format!("{VHOST_DIRTY_LOG_UNAVAILABLE_ERR}: {e}"));
+                    }
+                    updated_queues.push(cfg);
+                    if let Some(ref mut slot) = rt.last_queue_cfg[q_idx] {
+                        slot.log_used = true;
+                    }
+                }
+            }
+        }
+        rt.dirty_log = Some(log);
+        rt.dirty_log_active = true;
+        Ok(())
+    }
+
+    /// Atomically harvests and clears kernel `vhost-vsock` dirty RAM bits into `dst`.
+    pub fn harvest_dirty_into_ram_bitmap(
+        &self,
+        mem: &GuestMemory,
+        host_page_sz: usize,
+        dst: &mut [u64],
+    ) {
+        let rt = self.runtime.lock().unwrap();
+        if rt.dirty_log_active {
+            if let Some(ref log) = rt.dirty_log {
+                let regions = mem.regions();
+                log.harvest_into_ram_bitmap(&regions, host_page_sz, dst);
+            }
+        }
+    }
+
+    /// Disables kernel dirty logging (`VHOST_VRING_F_LOG` then `VHOST_F_LOG_ALL`) BEFORE
+    /// unmapping `VhostDirtyLog` so the kernel worker can never write into an unmapped page.
+    /// On ANY error, keeps `VhostDirtyLog` mapped regardless of `rt.running` (since `resume()`
+    /// may restart DMA writes) until a later disable succeeds or `/dev/vhost-vsock` is closed.
+    pub fn disable_dirty_log(&self) -> Result<(), String> {
+        let mut rt = self.runtime.lock().unwrap();
+        if rt.dirty_log.is_none() {
+            rt.dirty_log_active = false;
+            return Ok(());
+        }
+        let mut first_err: Option<String> = None;
+        for q_idx in 0..2 {
+            if rt.queue_ready[q_idx] {
+                if let Some(cfg) = rt.last_queue_cfg[q_idx] {
+                    if let Err(e) = self.ops.set_vring_addr(cfg, false) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    } else if let Some(ref mut slot) = rt.last_queue_cfg[q_idx] {
+                        slot.log_used = false;
+                    }
+                }
+            }
+        }
+        let base_feats = self.base_kernel_features();
+        if let Err(e) = self.ops.set_features(base_feats) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        rt.dirty_log_active = false;
+        if first_err.is_none() {
+            rt.dirty_log = None;
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn has_mapped_dirty_log_for_test(&self) -> bool {
+        self.runtime.lock().unwrap().dirty_log.is_some()
+    }
+
+    #[cfg(test)]
+    fn queue_log_used_for_test(&self, q_idx: usize) -> Option<bool> {
+        self.runtime.lock().unwrap().last_queue_cfg[q_idx].map(|c| c.log_used)
+    }
+
+    #[cfg(test)]
+    fn mark_dirty_gpa_for_test(&self, gpa: u64) {
+        let rt = self.runtime.lock().unwrap();
+        rt.dirty_log
+            .as_ref()
+            .expect("dirty log active")
+            .mark_gpa_dirty_for_test(gpa);
     }
 
     /// Opens `/dev/vhost-vsock`, acquires ownership (`VHOST_SET_OWNER`), registers
@@ -591,8 +976,10 @@ impl VhostVsockBackend {
             return Ok(());
         }
         if !rt.features_set {
-            let feats =
-                self.ops.kernel_features() & (VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC);
+            let mut feats = self.base_kernel_features();
+            if rt.dirty_log_active {
+                feats |= VHOST_F_LOG_ALL;
+            }
             self.ops.set_features(feats)?;
             rt.features_set = true;
         }
@@ -634,16 +1021,21 @@ impl VhostVsockBackend {
             ram_used_idx
         };
 
-        self.ops.configure_vring(VhostQueueConfig {
+        let log_used = rt.dirty_log_active;
+        let qcfg = VhostQueueConfig {
             index: q_idx as u32,
             size: qsz,
             base,
             desc_hva,
             avail_hva,
             used_hva,
-        })?;
+            used_gpa: queue.used_ring(),
+            log_used,
+        };
+        self.ops.configure_vring(qcfg)?;
 
         rt.configured_bases[q_idx] = base;
+        rt.last_queue_cfg[q_idx] = Some(qcfg);
         rt.queue_ready[q_idx] = true;
         self.ops.ensure_irq_thread();
         Ok(())
@@ -726,6 +1118,7 @@ impl VhostVsockBackend {
         }
         rt.queue_ready = [false, false];
         rt.configured_bases = [0, 0];
+        rt.last_queue_cfg = [None, None];
         rt.features_set = false;
         if driver_ready {
             self.activate_queues_locked(&mut rt, queues, mem)?;
@@ -776,6 +1169,7 @@ impl VhostVsockBackend {
         }
         rt.queue_ready = [false, false];
         rt.configured_bases = [0, 0];
+        rt.last_queue_cfg = [None, None];
         rt.features_set = false;
     }
 
@@ -819,7 +1213,11 @@ impl VhostVsockBackend {
             }
             rt.queue_ready = [false, false];
             rt.configured_bases = [0, 0];
+            rt.last_queue_cfg = [None, None];
             rt.features_set = false;
+            rt.dirty_log_active = false;
+            // Retain any `rt.dirty_log` mapping until `VhostVsockBackend` drops, where `ops`
+            // runs VHOST_RESET_OWNER and closes /dev/vhost-vsock BEFORE `runtime` munmaps it.
         }
         self.ops.shutdown_irq_thread();
     }
@@ -890,6 +1288,34 @@ impl VirtioVsock {
     pub fn shutdown(&self) {
         if let Some(ref b) = self.backend {
             b.shutdown();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn enable_dirty_log(&self, mem: &GuestMemory) -> Result<(), String> {
+        match self.backend {
+            Some(ref b) => b.enable_dirty_log(mem),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn harvest_dirty_into_ram_bitmap(
+        &self,
+        mem: &GuestMemory,
+        host_page_sz: usize,
+        dst: &mut [u64],
+    ) {
+        if let Some(ref b) = self.backend {
+            b.harvest_dirty_into_ram_bitmap(mem, host_page_sz, dst);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn disable_dirty_log(&self) -> Result<(), String> {
+        match self.backend {
+            Some(ref b) => b.disable_dirty_log(),
+            None => Ok(()),
         }
     }
 
@@ -1115,6 +1541,7 @@ impl VirtioDevice for VirtioVsock {
                     return QueueOutcome {
                         raise_irq: false,
                         needs_reset: failed,
+                        more_pending: false,
                     };
                 }
             }
@@ -1152,6 +1579,13 @@ mod tests {
     struct MockVhostState {
         features_set: Vec<u64>,
         configured_vrings: Vec<VhostQueueConfig>,
+        log_bases: Vec<u64>,
+        vring_addr_updates: Vec<(u32, bool, u64)>,
+        fail_set_log_base: bool,
+        fail_set_features_with_log: bool,
+        fail_set_features_clear_log: bool,
+        fail_set_vring_addr_q: Option<u32>,
+        fail_clear_vring_addr_q: Option<u32>,
         vring_bases: [Option<u16>; 2],
         get_vring_base_calls: Vec<u32>,
         running_transitions: Vec<bool>,
@@ -1188,7 +1622,36 @@ mod tests {
         }
 
         fn set_features(&self, features: u64) -> Result<(), String> {
-            self.state.lock().unwrap().features_set.push(features);
+            let mut st = self.state.lock().unwrap();
+            if st.fail_set_features_with_log && (features & VHOST_F_LOG_ALL) != 0 {
+                return Err("VHOST_SET_FEATURES: EINVAL".to_string());
+            }
+            if st.fail_set_features_clear_log && (features & VHOST_F_LOG_ALL) == 0 {
+                return Err("VHOST_SET_FEATURES(clear): EIO".to_string());
+            }
+            st.features_set.push(features);
+            Ok(())
+        }
+
+        fn set_log_base(&self, base_addr: u64) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            if st.fail_set_log_base {
+                return Err("VHOST_SET_LOG_BASE: ENOTTY".to_string());
+            }
+            st.log_bases.push(base_addr);
+            Ok(())
+        }
+
+        fn set_vring_addr(&self, cfg: VhostQueueConfig, log_used: bool) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            if log_used && st.fail_set_vring_addr_q == Some(cfg.index) {
+                return Err(format!("VHOST_SET_VRING_ADDR(q={}): EINVAL", cfg.index));
+            }
+            if !log_used && st.fail_clear_vring_addr_q == Some(cfg.index) {
+                return Err(format!("VHOST_SET_VRING_ADDR(clear q={}): EIO", cfg.index));
+            }
+            let log_gpa = if log_used { cfg.used_gpa } else { 0 };
+            st.vring_addr_updates.push((cfg.index, log_used, log_gpa));
             Ok(())
         }
 
@@ -2026,5 +2489,157 @@ mod tests {
         mem.read_slice(buf_gpa, &mut out).unwrap();
         assert_eq!(out, VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes());
         vsock2.shutdown();
+    }
+
+    #[test]
+    fn vhost_dirty_log_enables_harvests_clears_and_fails_closed() {
+        use crate::memory::RAM_BASE;
+
+        let page = crate::memory::host_page_size();
+        let mem_len = 16 * page;
+        let mem = Arc::new(GuestMemory::allocate(RAM_BASE, mem_len).unwrap());
+
+        // 1. Missing VHOST_F_LOG_ALL -> fail closed explicitly.
+        let (ops_no_log, _) = MockVhostOps::new();
+        let backend_no_log = VhostVsockBackend::from_ops(10, Box::new(ops_no_log));
+        let err = backend_no_log.enable_dirty_log(&mem).unwrap_err();
+        assert!(err.starts_with(VHOST_DIRTY_LOG_UNAVAILABLE_ERR));
+
+        // 2. VHOST_SET_LOG_BASE returning ENOTTY -> fail closed explicitly.
+        let (mut ops_enotty, st_enotty) = MockVhostOps::new();
+        ops_enotty.kernel_features |= VHOST_F_LOG_ALL;
+        st_enotty.lock().unwrap().fail_set_log_base = true;
+        let backend_enotty = VhostVsockBackend::from_ops(11, Box::new(ops_enotty));
+        let err = backend_enotty.enable_dirty_log(&mem).unwrap_err();
+        assert!(err.contains("ENOTTY") && err.starts_with(VHOST_DIRTY_LOG_UNAVAILABLE_ERR));
+
+        // 3. Active RX/TX queues: VHOST_SET_VRING_ADDR failure on q=1 rolls back q=0 + features.
+        let (mut ops_rb, st_rb) = MockVhostOps::new();
+        ops_rb.kernel_features |= VHOST_F_LOG_ALL;
+        let backend_rb = VhostVsockBackend::from_ops(12, Box::new(ops_rb));
+        let mut q0 = VirtQueue::new(16);
+        let mut q1 = VirtQueue::new(16);
+        q0.set_size(16);
+        q0.set_desc_table(RAM_BASE + 0x1000);
+        q0.set_avail_ring(RAM_BASE + 0x2000);
+        q0.set_used_ring(RAM_BASE + 0x3000);
+        assert!(q0.enable(&mem));
+        q1.set_size(16);
+        q1.set_desc_table(RAM_BASE + 0x4000);
+        q1.set_avail_ring(RAM_BASE + 0x5000);
+        q1.set_used_ring(RAM_BASE + 0x6000);
+        assert!(q1.enable(&mem));
+        backend_rb.activate_queues(&[q0, q1], &mem).unwrap();
+        st_rb.lock().unwrap().fail_set_vring_addr_q = Some(1);
+        assert!(backend_rb
+            .enable_dirty_log(&mem)
+            .unwrap_err()
+            .starts_with(VHOST_DIRTY_LOG_UNAVAILABLE_ERR));
+        {
+            let g = st_rb.lock().unwrap();
+            // q=0 enabled then reverted to false, and final features clear VHOST_F_LOG_ALL.
+            assert_eq!(
+                g.vring_addr_updates,
+                vec![(0, true, RAM_BASE + 0x3000), (0, false, 0)]
+            );
+            assert_eq!(*g.features_set.last().unwrap() & VHOST_F_LOG_ALL, 0);
+        }
+
+        // 4. Happy path: enables VHOST_SET_LOG_BASE + VHOST_F_LOG_ALL + VHOST_VRING_F_LOG,
+        //    atomically harvests and clears dirty 4 KiB bits into host-page RAM bitmap.
+        st_rb.lock().unwrap().fail_set_vring_addr_q = None;
+        st_rb.lock().unwrap().vring_addr_updates.clear();
+        backend_rb.enable_dirty_log(&mem).unwrap();
+        {
+            let g = st_rb.lock().unwrap();
+            assert_eq!(g.log_bases.len(), 2);
+            assert_eq!(g.log_bases[1] % (page as u64), 0);
+            assert_ne!(*g.features_set.last().unwrap() & VHOST_F_LOG_ALL, 0);
+            assert_eq!(
+                g.vring_addr_updates,
+                vec![(0, true, RAM_BASE + 0x3000), (1, true, RAM_BASE + 0x6000)]
+            );
+        }
+
+        backend_rb.mark_dirty_gpa_for_test(RAM_BASE + (page as u64) * 2);
+        backend_rb.mark_dirty_gpa_for_test(RAM_BASE + (page as u64) * 11 + 0x100);
+        let mut harvested = vec![0u64; 1];
+        backend_rb.harvest_dirty_into_ram_bitmap(&mem, page, &mut harvested);
+        assert_eq!(harvested[0], (1u64 << 2) | (1u64 << 11));
+
+        // Second harvest returns zero (bits were atomically cleared).
+        let mut second = vec![0u64; 1];
+        backend_rb.harvest_dirty_into_ram_bitmap(&mem, page, &mut second);
+        assert_eq!(second[0], 0);
+
+        backend_rb.disable_dirty_log().unwrap();
+        assert_eq!(
+            *st_rb.lock().unwrap().features_set.last().unwrap() & VHOST_F_LOG_ALL,
+            0
+        );
+
+        // 5. Failed rollback keeps VhostDirtyLog mapped and clears log_used only when confirmed.
+        let (mut ops_keep, st_keep) = MockVhostOps::new();
+        ops_keep.kernel_features |= VHOST_F_LOG_ALL;
+        let backend_keep = VhostVsockBackend::from_ops(13, Box::new(ops_keep));
+        let mut kq0 = VirtQueue::new(16);
+        let mut kq1 = VirtQueue::new(16);
+        kq0.set_size(16);
+        kq0.set_desc_table(RAM_BASE + 0x1000);
+        kq0.set_avail_ring(RAM_BASE + 0x2000);
+        kq0.set_used_ring(RAM_BASE + 0x3000);
+        assert!(kq0.enable(&mem));
+        kq1.set_size(16);
+        kq1.set_desc_table(RAM_BASE + 0x4000);
+        kq1.set_avail_ring(RAM_BASE + 0x5000);
+        kq1.set_used_ring(RAM_BASE + 0x6000);
+        assert!(kq1.enable(&mem));
+        backend_keep.activate_queues(&[kq0, kq1], &mem).unwrap();
+        {
+            let mut g = st_keep.lock().unwrap();
+            g.fail_set_vring_addr_q = Some(1);
+            g.fail_set_features_clear_log = true;
+        }
+        assert!(backend_keep.enable_dirty_log(&mem).is_err());
+        assert!(
+            backend_keep.has_mapped_dirty_log_for_test(),
+            "dirty_log must remain mapped when rollback set_features fails"
+        );
+        assert_eq!(backend_keep.queue_log_used_for_test(0), Some(false));
+
+        // 6. Failed disable while paused (!running) MUST also retain dirty_log mapped.
+        {
+            let mut g = st_keep.lock().unwrap();
+            g.fail_set_vring_addr_q = None;
+            g.fail_set_features_clear_log = false;
+        }
+        backend_keep.enable_dirty_log(&mem).unwrap();
+        backend_keep.pause();
+        st_keep.lock().unwrap().fail_clear_vring_addr_q = Some(0);
+        assert!(backend_keep.disable_dirty_log().is_err());
+        assert!(
+            backend_keep.has_mapped_dirty_log_for_test(),
+            "dirty_log must remain mapped on paused disable error"
+        );
+        assert_eq!(backend_keep.queue_log_used_for_test(0), Some(true));
+        st_keep.lock().unwrap().fail_clear_vring_addr_q = None;
+        backend_keep.disable_dirty_log().unwrap();
+        assert!(!backend_keep.has_mapped_dirty_log_for_test());
+        backend_keep.shutdown();
+
+        // 7. Standalone multi-region VhostDirtyLog handles 4 KiB -> 16 KiB scaling & PCI hole.
+        let regions = vec![
+            (0x0000_0000u64, 0usize, 8 * 4096),
+            (0x0010_0000u64, 8 * 4096, 8 * 4096),
+        ];
+        let dlog = VhostDirtyLog::allocate_for_regions(&regions).unwrap();
+        assert!(dlog.mapped_len() >= page);
+        dlog.mark_gpa_dirty_for_test(5 * 4096);
+        dlog.mark_gpa_dirty_for_test(0x0010_0000 + 3 * 4096);
+        let mut dst_16k = vec![0u64; 1];
+        dlog.harvest_into_ram_bitmap(&regions, 16 * 1024, &mut dst_16k);
+        // 5*4K -> host_off 20K -> 16K page 1; region2 + 3*4K -> host_off 44K -> 16K page 2.
+        assert_eq!(dst_16k[0], (1u64 << 1) | (1u64 << 2));
+        backend_rb.shutdown();
     }
 }

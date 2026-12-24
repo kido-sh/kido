@@ -9,8 +9,8 @@ use crate::pci::{
 };
 use crate::virtio::queue::{VirtQueue, VirtQueueSnapshot};
 use crate::virtio::{
-    VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
+    VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
+    VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK,
 };
 
 pub(crate) const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
@@ -129,10 +129,13 @@ impl VirtioPciDevice {
             }
         }
         // Validate every queue before mutating live transport state.
+        let allow_indirect = (snap.device_status & VIRTIO_STATUS_FEATURES_OK) != 0
+            && (snap.driver_features & VIRTIO_RING_F_INDIRECT_DESC) != 0;
         let mut restored_queues = Vec::with_capacity(s.queues.len());
         for (&max, qs) in self.device.queue_max_sizes().iter().zip(snap.queues.iter()) {
             let mut q = VirtQueue::new(max);
             q.restore(qs, &self.mem)?;
+            q.set_indirect_desc_allowed(allow_indirect);
             restored_queues.push(q);
         }
         s.device_feature_select = snap.device_feature_select;
@@ -501,6 +504,12 @@ impl VirtioPciDevice {
                         && (s.driver_features & VIRTIO_F_VERSION_1) != 0;
                     if !valid {
                         status &= !VIRTIO_STATUS_FEATURES_OK;
+                    } else {
+                        let allow_indirect =
+                            (s.driver_features & VIRTIO_RING_F_INDIRECT_DESC) != 0;
+                        for q in &mut s.queues {
+                            q.set_indirect_desc_allowed(allow_indirect);
+                        }
                     }
                 }
                 if (status & VIRTIO_STATUS_DRIVER_OK) != 0
@@ -523,10 +532,15 @@ impl VirtioPciDevice {
             (COMMON_QUEUE_ENABLE, 2) => {
                 let val = u16::from_le_bytes(data.try_into().unwrap());
                 if val == 1 {
-                    let enabled_now = s
-                        .queues
-                        .get_mut(q_sel)
-                        .is_some_and(|q| q.enable(&self.mem));
+                    let allow_indirect = (s.device_status & VIRTIO_STATUS_FEATURES_OK) != 0
+                        && (s.driver_features & VIRTIO_RING_F_INDIRECT_DESC) != 0;
+                    let enabled_now = s.queues.get_mut(q_sel).is_some_and(|q| {
+                        let ok = q.enable(&self.mem);
+                        if ok {
+                            q.set_indirect_desc_allowed(allow_indirect);
+                        }
+                        ok
+                    });
                     if enabled_now {
                         self.try_activate_queues_locked(&mut s);
                     }
@@ -591,29 +605,45 @@ impl VirtioPciDevice {
     }
 
     fn handle_notify(&self, queue_index: u16) {
-        let mut s = self.state.lock().unwrap();
-        if !Self::is_driver_ready(&s) {
-            return;
-        }
-        if !s
-            .queues
-            .get(queue_index as usize)
-            .is_some_and(VirtQueue::enabled)
-        {
-            return;
-        }
-        self.try_activate_queues_locked(&mut s);
-        if (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0 {
-            return;
-        }
-        let q = &mut s.queues[queue_index as usize];
-        let outcome = self.device.process_queue(queue_index, q, &self.mem);
-        if outcome.needs_reset {
-            s.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
-        }
-        if outcome.raise_irq {
-            s.isr_status |= 1;
-            s.sync_irq(&self.irq);
+        // Bound total re-drain slices per guest notify so a compliant full-ring batch
+        // (up to 64 slices * 64 MiB = 4 GiB blk or 16 slices * 256 KiB = 4 MiB rng) drains
+        // without stranding, while a malicious concurrent vCPU refilling avail cannot loop forever.
+        const MAX_NOTIFY_DRAIN_SLICES: usize = 64;
+        for slice in 0..MAX_NOTIFY_DRAIN_SLICES {
+            let more = {
+                let mut s = self.state.lock().unwrap();
+                if !Self::is_driver_ready(&s) {
+                    return;
+                }
+                if !s
+                    .queues
+                    .get(queue_index as usize)
+                    .is_some_and(VirtQueue::enabled)
+                {
+                    return;
+                }
+                if slice == 0 {
+                    self.try_activate_queues_locked(&mut s);
+                }
+                if (s.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0 {
+                    return;
+                }
+                let q = &mut s.queues[queue_index as usize];
+                let outcome = self.device.process_queue(queue_index, q, &self.mem);
+                if outcome.needs_reset {
+                    s.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                }
+                if outcome.raise_irq {
+                    s.isr_status |= 1;
+                    s.sync_irq(&self.irq);
+                }
+                outcome.more_pending && !outcome.needs_reset
+            };
+            if !more {
+                break;
+            }
+            // Drop lock and yield between slices so concurrent control/IRQ paths make progress.
+            std::thread::yield_now();
         }
     }
 }
@@ -657,6 +687,7 @@ mod tests {
             QueueOutcome {
                 raise_irq: !self.fail_queue,
                 needs_reset: self.fail_queue,
+                more_pending: false,
             }
         }
     }

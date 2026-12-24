@@ -800,14 +800,20 @@ mod linux_impl {
         }
     }
 
-    pub struct NotifyHandle {
+    /// Pre-opened inotify watch state ready to spawn its background thread after
+    /// Landlock and seccomp-bpf confinement are installed on the main thread.
+    pub struct PreparedNotify {
+        pipe_fd: OwnedFd,
+        tree: WatchTree,
         shutdown_efd: OwnedFd,
-        stop: Arc<AtomicBool>,
-        worker: Mutex<Option<JoinHandle<()>>>,
+        thread_efd: OwnedFd,
     }
 
-    impl NotifyHandle {
-        pub fn start(notify_fd: RawFd, watch_paths: Vec<PathBuf>) -> Result<Self, String> {
+    impl PreparedNotify {
+        /// Validates and configures `notify_fd`, initializes `inotify`, creates the
+        /// shutdown `eventfd`, and opens all watch root directory FDs without spawning
+        /// any thread.
+        pub fn prepare(notify_fd: RawFd, watch_paths: Vec<PathBuf>) -> Result<Self, String> {
             let pipe_fd = unsafe { OwnedFd::from_raw_fd(notify_fd) };
             let rc_cloexec =
                 unsafe { libc::fcntl(pipe_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -837,21 +843,57 @@ mod linux_impl {
                 return Err(format!("dup eventfd: {}", io::Error::last_os_error()));
             }
             let thread_efd = unsafe { OwnedFd::from_raw_fd(dup_efd_rc) };
+            let tree = WatchTree::new(inotify_fd, &watch_paths);
+
+            Ok(Self {
+                pipe_fd,
+                tree,
+                shutdown_efd,
+                thread_efd,
+            })
+        }
+
+        /// Spawns the `kido-notify` worker thread using the calling thread's active
+        /// Landlock and seccomp-bpf confinement.
+        pub fn spawn(self) -> Result<NotifyHandle, String> {
+            let Self {
+                pipe_fd,
+                tree,
+                shutdown_efd,
+                thread_efd,
+            } = self;
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
 
             let handle = thread::Builder::new()
                 .name("kido-notify".to_string())
                 .spawn(move || {
-                    run_inotify_loop(pipe_fd, inotify_fd, thread_efd, thread_stop, watch_paths);
+                    run_inotify_loop(pipe_fd, tree, thread_efd, thread_stop);
                 })
                 .map_err(|e| format!("spawn notify thread: {e}"))?;
 
-            Ok(Self {
+            Ok(NotifyHandle {
                 shutdown_efd,
                 stop,
                 worker: Mutex::new(Some(handle)),
             })
+        }
+    }
+
+    pub struct NotifyHandle {
+        shutdown_efd: OwnedFd,
+        stop: Arc<AtomicBool>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl NotifyHandle {
+        pub fn prepare(notify_fd: RawFd, watch_paths: Vec<PathBuf>) -> Result<PreparedNotify, String> {
+            PreparedNotify::prepare(notify_fd, watch_paths)
+        }
+
+        #[allow(dead_code)]
+        pub fn start(notify_fd: RawFd, watch_paths: Vec<PathBuf>) -> Result<Self, String> {
+            Self::prepare(notify_fd, watch_paths)?.spawn()
         }
 
         pub fn shutdown(&self) {
@@ -878,12 +920,10 @@ mod linux_impl {
 
     fn run_inotify_loop(
         pipe_fd: OwnedFd,
-        inotify_fd: OwnedFd,
+        mut tree: WatchTree,
         shutdown_efd: OwnedFd,
         stop: Arc<AtomicBool>,
-        watch_paths: Vec<PathBuf>,
     ) {
-        let mut tree = WatchTree::new(inotify_fd, &watch_paths);
         let mut queue = NotifyQueue::new(DEFAULT_QUEUE_CAP);
         tree.init_all_watches(&stop, &mut queue);
 
@@ -1016,13 +1056,32 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::NotifyHandle;
+#[allow(unused_imports)]
+pub use linux_impl::{NotifyHandle, PreparedNotify};
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub struct PreparedNotify;
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+impl PreparedNotify {
+    pub fn spawn(self) -> Result<NotifyHandle, String> {
+        Ok(NotifyHandle)
+    }
+}
 
 #[cfg(not(target_os = "linux"))]
 pub struct NotifyHandle;
 
 #[cfg(not(target_os = "linux"))]
 impl NotifyHandle {
+    #[allow(dead_code)]
+    pub fn prepare(notify_fd: RawFd, _watch_paths: Vec<PathBuf>) -> Result<PreparedNotify, String> {
+        close_raw_fd(notify_fd);
+        Ok(PreparedNotify)
+    }
+
     pub fn start(notify_fd: RawFd, _watch_paths: Vec<PathBuf>) -> Result<Self, String> {
         close_raw_fd(notify_fd);
         Ok(Self)

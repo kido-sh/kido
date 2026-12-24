@@ -28,6 +28,8 @@ mod pci;
 mod pl011;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod pl031;
+mod raid1;
+mod seccomp;
 mod slot;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod snapshot;
@@ -119,6 +121,8 @@ pub(crate) struct CliConfig {
     pub(crate) max_ram_mib: usize,
     pub(crate) ready_fd: Option<RawFd>,
     pub(crate) control_sock: Option<PathBuf>,
+    pub(crate) control_fd: Option<RawFd>,
+    pub(crate) control_peer_pid: Option<u32>,
     pub(crate) root_disk: Option<PathBuf>,
     pub(crate) root_disk_base: Option<PathBuf>,
     pub(crate) disk_layers: Vec<PathBuf>,
@@ -153,10 +157,14 @@ pub(crate) struct CliConfig {
     pub(crate) forwards: Vec<ForwardSpec>,
     pub(crate) restrict: bool,
     pub(crate) net_egress: Option<String>,
+    pub(crate) blocked_host_ipv4: Vec<std::net::Ipv4Addr>,
+    pub(crate) no_host_net: bool,
     pub(crate) hugepages: bool,
     pub(crate) isolation: IsolationProfile,
     pub(crate) core_sched_share_pid: Option<u32>,
     pub(crate) vsock_cid: Option<u64>,
+    pub(crate) landlock_rw: Vec<PathBuf>,
+    pub(crate) landlock_ro: Vec<PathBuf>,
     pub(crate) gpu: bool,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_memory_mib: usize,
@@ -212,9 +220,9 @@ fn usage() -> ! {
          [--share NAME=DIR] [--share-ro NAME=DIR] [--notify-fd N --watch DIR ...] \
          [--memory MIB] [--max-ram-mib MIB] [--cpus N] [--boot-args STR | --cmdline-file PATH] \
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus LIST] \
-         [--state-file PATH] [--control-sock PATH] [--ready-fd N] [--disk-sync full|none] \
+         [--state-file PATH] [--control-sock PATH [--control-peer-pid PID] | --control-fd N] [--ready-fd N] [--disk-sync full|none] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT | unix:HOST_SOCK:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--net-egress SPEC] [--hugepages] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
+         [--restrict] [--net-egress SPEC] [--block-host-ipv4 IPV4 ...] [--no-host-net] [--hugepages] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
          [--vsock-cid CID] \
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
@@ -242,6 +250,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut max_ram_mib: usize = default_slot_max_ram_mib();
     let mut ready_fd: Option<RawFd> = None;
     let mut control_sock: Option<PathBuf> = None;
+    let mut control_fd: Option<RawFd> = None;
+    let mut control_peer_pid: Option<u32> = None;
     let mut root_disk: Option<PathBuf> = None;
     let mut root_disk_base: Option<PathBuf> = None;
     let mut disk_layers: Vec<PathBuf> = Vec::new();
@@ -278,10 +288,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut forwards: Vec<ForwardSpec> = Vec::new();
     let mut restrict = false;
     let mut net_egress: Option<String> = None;
+    let mut blocked_host_ipv4: Vec<std::net::Ipv4Addr> = Vec::new();
+    let mut no_host_net = false;
     let mut hugepages = false;
     let mut isolation = IsolationProfile::Standard;
     let mut core_sched_share_pid: Option<u32> = None;
     let mut vsock_cid: Option<u64> = None;
+    let mut landlock_rw: Vec<PathBuf> = Vec::new();
+    let mut landlock_ro: Vec<PathBuf> = Vec::new();
     let mut gpu = false;
     let mut gpu_memory_mib: usize = 0;
     let mut gpu_bar_size: Option<u64> = None;
@@ -308,6 +322,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         }
         if flag == "--rm" {
             auto_remove = true;
+            continue;
+        }
+        if flag == "--no-host-net" {
+            no_host_net = true;
             continue;
         }
         let (flag_name, inline_val) = match flag.split_once('=') {
@@ -342,6 +360,26 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 ready_fd = Some(validate_passed_fd(fd, "--ready-fd")?);
             }
             "--control-sock" => control_sock = Some(PathBuf::from(val)),
+            "--control-fd" => {
+                if control_fd.is_some() {
+                    return Err("duplicate --control-fd".to_string());
+                }
+                let fd = val
+                    .parse::<RawFd>()
+                    .map_err(|_| format!("invalid --control-fd '{val}'"))?;
+                control_fd = Some(validate_passed_fd(fd, "--control-fd")?);
+            }
+            "--control-peer-pid" => {
+                let pid = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --control-peer-pid '{val}'"))?;
+                if pid == 0 || pid > i32::MAX as u32 {
+                    return Err(format!(
+                        "--control-peer-pid '{val}' out of valid pid_t range"
+                    ));
+                }
+                control_peer_pid = Some(pid);
+            }
             "--disk" => root_disk = Some(PathBuf::from(val)),
             "--disk-base" => root_disk_base = Some(PathBuf::from(val)),
             "--disk-layer" => {
@@ -470,6 +508,24 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 }
                 net_egress = Some(val);
             }
+            "--block-host-ipv4" => {
+                let ip = val
+                    .trim()
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| format!("invalid --block-host-ipv4 '{val}'"))?;
+                if ip.is_unspecified() {
+                    return Err(
+                        "invalid --block-host-ipv4: unspecified address 0.0.0.0 is not allowed"
+                            .to_string(),
+                    );
+                }
+                if !blocked_host_ipv4.contains(&ip) {
+                    if blocked_host_ipv4.len() >= 256 {
+                        return Err("too many --block-host-ipv4 entries (max 256)".to_string());
+                    }
+                    blocked_host_ipv4.push(ip);
+                }
+            }
             "--gpu-memory" => {
                 gpu_memory_mib = val
                     .parse::<usize>()
@@ -506,6 +562,24 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             }
             "--vsock-cid" => {
                 vsock_cid = Some(crate::virtio::vsock::parse_vsock_cid(&val)?);
+            }
+            "--landlock-rw" => {
+                if !val.starts_with('/') || val.contains('\0') {
+                    return Err(format!("bad --landlock-rw '{val}': must be an absolute path"));
+                }
+                if landlock_rw.len() >= 32 {
+                    return Err("too many --landlock-rw entries (max 32)".to_string());
+                }
+                landlock_rw.push(PathBuf::from(val));
+            }
+            "--landlock-ro" => {
+                if !val.starts_with('/') || val.contains('\0') {
+                    return Err(format!("bad --landlock-ro '{val}': must be an absolute path"));
+                }
+                if landlock_ro.len() >= 32 {
+                    return Err("too many --landlock-ro entries (max 32)".to_string());
+                }
+                landlock_ro.push(PathBuf::from(val));
             }
             "--gpu-min-metal" => {
                 let level = parse_metal_api_level(&val)?
@@ -699,12 +773,27 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         );
     }
 
-    let _parsed_egress = crate::net::EgressPolicy::from_cli_and_env(
+    if let Some(cfd) = control_fd {
+        for (other_flag, other_fd) in [
+            ("--ready-fd", ready_fd),
+            ("--slot-wait", slot_wait_fd),
+            ("--notify-fd", notify_fd),
+        ] {
+            if other_fd == Some(cfd) {
+                return Err(format!(
+                    "--control-fd {cfd} conflicts with {other_flag} {cfd}"
+                ));
+            }
+        }
+    }
+
+    let parsed_egress = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
         net_egress.as_deref(),
         None,
         false,
         restrict,
         isolation.is_hardened(),
+        &blocked_host_ipv4,
     )
     .map_err(|e| {
         if isolation.is_hardened() {
@@ -713,6 +802,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             e
         }
     })?;
+    if no_host_net && net_egress.is_some() && parsed_egress.mode != crate::net::EgressMode::None {
+        return Err(
+            "--no-host-net cannot be combined with active --net-egress (only --net-egress=none is allowed)"
+                .to_string(),
+        );
+    }
 
     Ok(CliConfig {
         kernel,
@@ -722,6 +817,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         max_ram_mib,
         ready_fd,
         control_sock,
+        control_fd,
+        control_peer_pid,
         root_disk,
         root_disk_base,
         disk_layers,
@@ -756,10 +853,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         forwards,
         restrict,
         net_egress,
+        blocked_host_ipv4,
+        no_host_net,
         hugepages,
         isolation,
         core_sched_share_pid,
         vsock_cid,
+        landlock_rw,
+        landlock_ro,
         gpu,
         gpu_memory_mib,
         gpu_memory_explicit,
@@ -781,11 +882,57 @@ pub(crate) fn write_state(path: Option<&Path>, state: &str) {
         .create(true)
         .write(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&tmp)
     {
         if writeln!(f, "{state}").is_ok() {
             let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Decides whether ARM64 PCI slot 3 should attach a `VirtioMetal` function.
+///
+/// On cold boot, attaches `VirtioMetal` ONLY when `--gpu` or `--gpu-worker` is explicitly
+/// requested (never exposing a dormant GPU PCI function on standard non-GPU Linux VMs).
+/// On snapshot restore, preserves slot 3 if and only if the snapshot PCI state contains it.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn should_attach_metal_slot(
+    snap_has_metal: Option<bool>,
+    gpu: bool,
+    has_gpu_worker: bool,
+    pa_bits: u32,
+) -> Result<bool, String> {
+    match snap_has_metal {
+        Some(true) => {
+            if pa_bits < 40 {
+                return Err(format!(
+                    "snapshot requires at least 40-bit KVM IPA for VirtioMetal 64-bit BAR (got {pa_bits}-bit)"
+                ));
+            }
+            Ok(true)
+        }
+        Some(false) => {
+            if gpu {
+                return Err(
+                    "--restore with --gpu requires a snapshot containing VirtioMetal PCI slot 3"
+                        .to_string(),
+                );
+            }
+            Ok(false)
+        }
+        None => {
+            if gpu || has_gpu_worker {
+                if pa_bits < 40 {
+                    return Err(format!(
+                        "--gpu requires at least 40-bit KVM IPA for 64-bit GPU shared memory BAR (got {pa_bits}-bit)"
+                    ));
+                }
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
     }
 }
@@ -977,12 +1124,33 @@ pub(crate) fn resolve_egress_policy_with_env(
     env_spec: Option<&str>,
     env_strict: bool,
 ) -> Result<crate::net::EgressPolicy, String> {
-    crate::net::EgressPolicy::from_cli_and_env(
+    if cfg.no_host_net {
+        if let Some(spec) = cfg.net_egress.as_deref() {
+            let parsed = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
+                Some(spec),
+                None,
+                env_strict,
+                cfg.restrict,
+                cfg.isolation.is_hardened(),
+                &cfg.blocked_host_ipv4,
+            )?;
+            if parsed.mode != crate::net::EgressMode::None {
+                return Err(
+                    "--no-host-net cannot be combined with active --net-egress (only --net-egress=none is allowed)"
+                        .to_string(),
+                );
+            }
+        }
+        return Ok(crate::net::EgressPolicy::deny_all()
+            .with_blocked_host_ipv4s(cfg.blocked_host_ipv4.iter().copied()));
+    }
+    crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
         cfg.net_egress.as_deref(),
         env_spec,
         env_strict,
         cfg.restrict,
         cfg.isolation.is_hardened(),
+        &cfg.blocked_host_ipv4,
     )
 }
 
@@ -1125,12 +1293,13 @@ pub(crate) fn apply_slot_claim_with_env(
     } else {
         cfg.net_egress.clone()
     };
-    let _resolved_egress = crate::net::EgressPolicy::from_cli_and_env(
+    let resolved_egress = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
         next_net_egress.as_deref(),
         env_spec,
         env_strict,
         claim.restrict,
         eff_isolation.is_hardened(),
+        &cfg.blocked_host_ipv4,
     )
     .map_err(|e| {
         if eff_isolation.is_hardened() {
@@ -1139,6 +1308,14 @@ pub(crate) fn apply_slot_claim_with_env(
             e
         }
     })?;
+    if cfg.no_host_net
+        && next_net_egress.is_some()
+        && resolved_egress.mode != crate::net::EgressMode::None
+    {
+        return Err(
+            "slot claim cannot enable active net_egress when --no-host-net is set".to_string(),
+        );
+    }
 
     if let Some(ref patch) = disk_cow3_patch {
         cfg.disk_ram_budget = if claim.disk_ram_budget_explicit {
@@ -1205,7 +1382,172 @@ pub(crate) fn apply_slot_claim_with_env(
     cfg.isolation = eff_isolation;
     cfg.core_sched_share_pid = claim.core_sched_share_pid;
     cfg.vsock_cid = claim.vsock_cid;
+    cfg.landlock_rw = claim.landlock_rw;
+    cfg.landlock_ro = claim.landlock_ro;
     Ok((claim.work_dir, claim.parent_ram, eff_isolation))
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+fn is_safe_landlock_dir(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let broad = [
+        "/", "/tmp", "/var", "/var/tmp", "/var/lib", "/etc", "/run", "/home", "/root", "/dev",
+        "/proc", "/sys", "/usr", "/bin", "/sbin", "/opt", "/srv", "/mnt",
+    ];
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    let norm = if trimmed.is_empty() { "/" } else { trimmed };
+    !broad.contains(&norm)
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+fn resolve_parent_dir(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let parent = abs.parent()?;
+    if parent.as_os_str().is_empty() {
+        std::env::current_dir().ok()
+    } else {
+        Some(parent.to_path_buf())
+    }
+}
+
+/// Builds the per-VM Landlock filesystem allowlist covering only this VM's sandbox work
+/// directory, its own KIDOCOW3 arena (if attached), explicit snapshot/migration directories,
+/// and any attached `--share` roots (never sibling tenant paths or unrelated arenas).
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(crate) fn collect_vmm_landlock_policy(cfg: &CliConfig) -> crate::hardening::LandlockPolicy {
+    let mut policy = crate::hardening::LandlockPolicy::default();
+    let mut inferred_work_dirs: Vec<PathBuf> = Vec::new();
+
+    for p in [
+        cfg.state_file.as_deref(),
+        cfg.console_log.as_deref(),
+        cfg.disk_cow3_tip_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(dir) = resolve_parent_dir(p) {
+            if is_safe_landlock_dir(&dir) {
+                policy.push_rw(dir.clone());
+                if !inferred_work_dirs.contains(&dir) {
+                    inferred_work_dirs.push(dir);
+                }
+            }
+        }
+    }
+
+    if let Some(ref arena) = cfg.disk_cow3_arena {
+        let abs = if arena.is_absolute() {
+            arena.clone()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(arena)
+        } else {
+            arena.clone()
+        };
+        if is_safe_landlock_dir(&abs) {
+            policy.push_rw(abs);
+        }
+    }
+
+    if let Some(ref restore_dir) = cfg.restore {
+        let abs = if restore_dir.is_absolute() {
+            restore_dir.clone()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(restore_dir)
+        } else {
+            restore_dir.clone()
+        };
+        if is_safe_landlock_dir(&abs) {
+            policy.push_ro(abs.clone());
+        }
+        if cfg.landlock_rw.is_empty() {
+            if let Some(parent) = abs.parent() {
+                if parent.file_name().and_then(|s| s.to_str()) == Some("snapshots")
+                    && is_safe_landlock_dir(parent)
+                {
+                    policy.push_rw(parent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    // For standalone invocations following the standard tenants/<id>/sandboxes/<sb> layout
+    // without explicit --landlock-rw flags, allow the tenant's own snapshots/, migrations/,
+    // and this sandbox's paused/<sb>/ directories (never sibling sandboxes/ or sibling tenants/).
+    if cfg.landlock_rw.is_empty() {
+        for wd in &inferred_work_dirs {
+            if let Some(sb_parent) = wd.parent() {
+                if sb_parent.file_name().and_then(|s| s.to_str()) == Some("sandboxes") {
+                    if let Some(tenant_dir) = sb_parent.parent() {
+                        if is_safe_landlock_dir(tenant_dir) {
+                            for sub in ["snapshots", "migrations"] {
+                                let candidate = tenant_dir.join(sub);
+                                if candidate.is_dir() {
+                                    policy.push_rw(candidate);
+                                }
+                            }
+                            if let Some(sb_name) = wd.file_name() {
+                                let paused_sb = tenant_dir.join("paused").join(sb_name);
+                                if paused_sb.is_dir() {
+                                    policy.push_rw(paused_sb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for p in &cfg.landlock_rw {
+        if is_safe_landlock_dir(p) {
+            policy.push_rw(p.clone());
+        }
+    }
+    for p in &cfg.landlock_ro {
+        if is_safe_landlock_dir(p) {
+            policy.push_ro(p.clone());
+        }
+    }
+
+    for share in &cfg.shares {
+        if share.read_only {
+            policy.push_share_ro(share.path.clone());
+        } else {
+            policy.push_share_rw(share.path.clone());
+        }
+    }
+
+    for watch_path in &cfg.watch_paths {
+        if is_safe_landlock_dir(watch_path)
+            && !policy.share_ro_paths.contains(watch_path)
+            && !policy.share_rw_paths.contains(watch_path)
+        {
+            policy.push_ro(watch_path.clone());
+        }
+    }
+
+    policy
 }
 
 const MAX_STARTUP_ERR_BYTES: usize = 3800;
@@ -1220,6 +1562,258 @@ pub(crate) fn take_passed_fd(fd: RawFd) -> std::os::unix::io::OwnedFd {
             let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         std::os::unix::io::OwnedFd::from_raw_fd(fd)
+    }
+}
+
+pub(crate) const MAX_CONTROL_CMD_BYTES: usize = 16_384;
+
+/// Takes ownership of a pre-connected `--control-fd` passed by the parent supervisor,
+/// enforces `FD_CLOEXEC`, verifies it is an `AF_UNIX` `SOCK_STREAM` socket, and sets it
+/// non-blocking for inclusion in the main control `poll(2)` loop.
+pub(crate) fn take_control_fd_stream(
+    fd: RawFd,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::io::AsRawFd;
+    let owned = take_passed_fd(fd);
+    let raw = owned.as_raw_fd();
+    let mut sock_type: libc::c_int = 0;
+    let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut opt_len,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("--control-fd {fd} is not a valid socket: {err}"));
+    }
+    if sock_type != libc::SOCK_STREAM {
+        return Err(format!(
+            "--control-fd {fd} must be SOCK_STREAM (got type={sock_type})"
+        ));
+    }
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let name_rc = unsafe {
+        libc::getsockname(
+            raw,
+            (&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
+            &mut addr_len,
+        )
+    };
+    if name_rc != 0 || storage.ss_family as libc::c_int != libc::AF_UNIX {
+        return Err(format!("--control-fd {fd} must be an AF_UNIX socket"));
+    }
+    let stream = std::os::unix::net::UnixStream::from(owned);
+    stream
+        .set_nonblocking(true)
+        .map_err(|e| format!("set --control-fd {fd} nonblocking: {e}"))?;
+    Ok(stream)
+}
+
+fn resolve_control_peer_pid_with_ppid(
+    explicit: Option<u32>,
+    ppid: libc::pid_t,
+    hardened: bool,
+    uses_control_sock: bool,
+) -> Result<Option<libc::pid_t>, String> {
+    if !uses_control_sock {
+        return Ok(None);
+    }
+    if let Some(pid) = explicit {
+        return i32::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .map(Some)
+            .ok_or_else(|| format!("invalid --control-peer-pid {pid} (must be 1..={})", i32::MAX));
+    }
+    if ppid > 1 {
+        return Ok(Some(ppid));
+    }
+    if hardened {
+        return Err(
+            "refusing to bind --control-sock without peer PID pinning under hardened isolation when parent PID <= 1; pass --control-peer-pid <pid> or --control-fd <fd>"
+                .to_string(),
+        );
+    }
+    Ok(None)
+}
+
+/// Resolves the expected peer PID for `control.sock` connections: uses `--control-peer-pid`
+/// when provided, otherwise pins to `getppid()` when `> 1`. Under hardened isolation (`tenant`
+/// or `strict`), fails closed if `control.sock` is bound with `getppid() <= 1` and no explicit
+/// `--control-peer-pid`.
+pub(crate) fn resolve_control_peer_pid(
+    explicit: Option<u32>,
+    hardened: bool,
+    uses_control_sock: bool,
+) -> Result<Option<libc::pid_t>, String> {
+    let ppid = unsafe { libc::getppid() };
+    resolve_control_peer_pid_with_ppid(explicit, ppid, hardened, uses_control_sock)
+}
+
+/// Verifies `control.sock` peer credentials: effective UID MUST equal `geteuid()`, peer PID
+/// MUST be strictly positive (`> 0`, rejecting cross-PID-namespace peers), and when
+/// `expected_pid` is `Some(pid)`, peer PID MUST strictly equal `pid`.
+pub(crate) fn check_control_peer_cred(
+    stream: &std::os::unix::net::UnixStream,
+    expected_pid: Option<libc::pid_t>,
+) -> bool {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0
+            || len as usize != std::mem::size_of::<libc::ucred>()
+            || cred.uid != unsafe { libc::geteuid() }
+            || cred.pid <= 0
+        {
+            return false;
+        }
+        if let Some(pid) = expected_pid {
+            return cred.pid == pid;
+        }
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const SOL_LOCAL: libc::c_int = 0;
+        const LOCAL_PEERPID: libc::c_int = 0x002;
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
+            return false;
+        }
+        if euid != unsafe { libc::geteuid() } {
+            return false;
+        }
+        let mut peer_pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                SOL_LOCAL,
+                LOCAL_PEERPID,
+                (&mut peer_pid as *mut libc::pid_t).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::pid_t>() || peer_pid <= 0 {
+            return false;
+        }
+        if let Some(pid) = expected_pid {
+            return peer_pid == pid;
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (stream, expected_pid);
+        false
+    }
+}
+
+pub(crate) enum ControlFdLine {
+    Command(String),
+    Invalid,
+    TooLong,
+}
+
+/// Persistent line-framed RPC reader/writer over a pre-connected `--control-fd` `socketpair`.
+pub(crate) struct ControlFdChannel {
+    stream: std::os::unix::net::UnixStream,
+    buf: Vec<u8>,
+}
+
+impl ControlFdChannel {
+    pub(crate) fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::with_capacity(256),
+        }
+    }
+
+    pub(crate) fn as_raw_fd(&self) -> RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.stream.as_raw_fd()
+    }
+
+    pub(crate) fn drain_lines(&mut self) -> (Vec<ControlFdLine>, bool) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let mut eof = false;
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    if self.buf.len() > MAX_CONTROL_CMD_BYTES * 2 {
+                        out.push(ControlFdLine::TooLong);
+                        self.buf.clear();
+                        return (out, true);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.buf.drain(..=nl).collect();
+            if line_bytes.len() > MAX_CONTROL_CMD_BYTES {
+                out.push(ControlFdLine::TooLong);
+            } else if line_bytes.contains(&0) {
+                out.push(ControlFdLine::Invalid);
+            } else if let Ok(s) = String::from_utf8(line_bytes) {
+                out.push(ControlFdLine::Command(s));
+            } else {
+                out.push(ControlFdLine::Invalid);
+            }
+        }
+        if self.buf.len() >= MAX_CONTROL_CMD_BYTES {
+            out.push(ControlFdLine::TooLong);
+            self.buf.clear();
+            eof = true;
+        } else if eof && !self.buf.is_empty() {
+            let tail = std::mem::take(&mut self.buf);
+            if tail.contains(&0) {
+                out.push(ControlFdLine::Invalid);
+            } else if let Ok(s) = String::from_utf8(tail) {
+                out.push(ControlFdLine::Command(s));
+            } else {
+                out.push(ControlFdLine::Invalid);
+            }
+        }
+        (out, eof)
+    }
+
+    pub(crate) fn write_reply(&mut self, reply: &[u8], timeout: Duration) -> bool {
+        let _ = self.stream.set_nonblocking(false);
+        let _ = self.stream.set_write_timeout(Some(timeout));
+        let ok = self.stream.write_all(reply).is_ok() && self.stream.flush().is_ok();
+        let _ = self.stream.set_nonblocking(true);
+        ok
     }
 }
 
@@ -1252,7 +1846,10 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_ram, GicVersion};
-    use crate::hardening::{apply_early_slot_strict_hardening, apply_isolation_hardening};
+    use crate::hardening::{
+        apply_baseline_process_hardening, apply_early_slot_strict_hardening,
+        apply_isolation_hardening,
+    };
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{file_identity_of_file, MemoryMappingOptions, ReservedMemory, RAM_BASE};
     use crate::slot::{format_slot_ready, recv_slot_claim, write_fd_line};
@@ -1264,10 +1861,8 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         libc::prctl(libc::PR_SET_NAME, c"kido-vmm-slot".as_ptr(), 0, 0, 0);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
-    if cfg.isolation.is_hardened() {
-        apply_early_slot_strict_hardening()
-            .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
-    }
+    apply_early_slot_strict_hardening()
+        .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
 
     let max_ram_bytes = cfg.max_ram_mib * 1024 * 1024;
     let reserved = ReservedMemory::reserve(RAM_BASE, max_ram_bytes).map_err(|e| {
@@ -1321,6 +1916,8 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         }
         if eff_isolation.is_hardened() {
             apply_isolation_hardening(eff_isolation, cfg.core_sched_share_pid)?;
+        } else {
+            apply_baseline_process_hardening()?;
         }
 
         let parsed = ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file)?;
@@ -1429,7 +2026,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         build_fdt, decode_pa_bits, ecam_layout_for_ram, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
-    use crate::hardening::apply_isolation_hardening;
+    use crate::hardening::{apply_baseline_process_hardening, apply_isolation_hardening};
     use crate::kvm::{setup_control_signalfd, KvmVm};
     use crate::memory::{file_identity_of_file, GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
@@ -1452,6 +2049,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     let setup = (|| -> Result<_, String> {
         if cfg.isolation.is_hardened() {
             apply_isolation_hardening(cfg.isolation, cfg.core_sched_share_pid)?;
+        } else {
+            apply_baseline_process_hardening()?;
         }
         let sig_fd = setup_control_signalfd()?;
 
@@ -1606,17 +2205,21 @@ fn run_prepared_vm(
 
     use crate::affinity::resolve_and_pin_process;
     use crate::boot::{default_gpu_bar_size_for_pa_bits, PL011_SPI};
+    use crate::hardening::apply_landlock_filesystem_confinement_for_profile;
     use crate::irq::SpiMux;
-    use crate::kvm::SnapshotContext;
+    use crate::kvm::{bind_control_socket, SnapshotContext};
     use crate::mmio::MmioBus;
     use crate::net::NetEngine;
-    use crate::notify::{close_raw_fd, NotifyHandle};
+    use crate::notify::{close_raw_fd, NotifyHandle, PreparedNotify};
     use crate::pci::{
         pci_intx_spi, PciBus, ShmBarConfig, PCI_DEVICE_VIRTIO_METAL, PCI_DEVICE_VIRTIO_RNG,
         PCI_DEVICE_VIRTIO_VSOCK,
     };
     use crate::pl011::{ConsoleSink, Pl011};
     use crate::pl031::Pl031;
+    use crate::seccomp::{
+        apply_seccomp_filter_for_profile, should_apply_linux_confinement, SeccompConfig,
+    };
     use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
     use crate::virtio::metal::{
@@ -1627,13 +2230,15 @@ fn run_prepared_vm(
     use crate::virtio::rng::VirtioRng;
     use crate::virtio::vsock::{VirtioVsock, VirtioVsockAdapter, VSOCK_EVENT_QUEUE};
 
-    let mut notify_handle: Option<NotifyHandle> = match cfg.notify_fd {
+    // Open watch roots and inotify/eventfd handles before Landlock, but defer spawning the
+    // `kido-notify` thread until after Landlock and seccomp-bpf confinement are active.
+    let mut pending_notify: Option<PreparedNotify> = match cfg.notify_fd {
         Some(fd) if cfg.watch_paths.is_empty() => {
             close_raw_fd(fd);
             None
         }
-        Some(fd) => match NotifyHandle::start(fd, cfg.watch_paths.clone()) {
-            Ok(h) => Some(h),
+        Some(fd) => match NotifyHandle::prepare(fd, cfg.watch_paths.clone()) {
+            Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("kido-vmm: notifications off: {e}");
                 None
@@ -1641,6 +2246,7 @@ fn run_prepared_vm(
         },
         None => None,
     };
+    let mut notify_handle: Option<NotifyHandle> = None;
 
     let mut metal_dev: Option<Arc<VirtioMetal>> = None;
     let mut vsock_dev: Option<Arc<VirtioVsock>> = None;
@@ -1673,13 +2279,16 @@ fn run_prepared_vm(
 
         let egress_policy = resolve_egress_policy(&cfg)?;
         let net_channel = NetChannel::new();
-        let net_engine = NetEngine::bind_with_policy(
+        let mut net_engine = NetEngine::bind_with_policy(
             Arc::clone(&net_channel),
             net_mac,
             &cfg.forwards,
             crate::net::NetQuotaConfig::default(),
             egress_policy,
         )?;
+        if let Some(ref ps) = parsed_snap {
+            let _ = net_engine.restore_domain_ip_cache(&ps.state.devices.domain_ip_cache);
+        }
 
         let spi_mux = SpiMux::new(vm.spi_backend());
 
@@ -1722,23 +2331,28 @@ fn run_prepared_vm(
         }));
         pci_bus.add_virtio_device(2, net_vpci)?;
 
-        let attach_metal_slot = match parsed_snap {
-            Some(ref parsed) => parsed
+        let snap_has_metal = parsed_snap.as_ref().map(|parsed| {
+            parsed
                 .state
                 .devices
                 .pci
                 .slots
                 .iter()
-                .any(|s| s.dev_num == 3 && s.pci_device_id == PCI_DEVICE_VIRTIO_METAL),
-            None => {
-                if cfg.gpu && pa_bits < 40 {
-                    return Err(format!(
-                        "--gpu requires at least 40-bit KVM IPA for 64-bit GPU shared memory BAR (got {pa_bits}-bit)"
-                    ));
-                }
-                pa_bits >= 40
-            }
-        };
+                .any(|s| s.dev_num == 3 && s.pci_device_id == PCI_DEVICE_VIRTIO_METAL)
+        });
+        let attach_metal_slot = should_attach_metal_slot(
+            snap_has_metal,
+            cfg.gpu,
+            cfg.gpu_worker.is_some(),
+            pa_bits,
+        )?;
+        // Fail closed before creating VirtioMetal or restoring any GPU worker subprocess.
+        let _ = should_apply_linux_confinement(
+            cfg.isolation,
+            attach_metal_slot,
+            cfg.gpu,
+            cfg.gpu_worker.is_some(),
+        )?;
 
         let extra_disk_slot_base: usize = if attach_metal_slot {
             let mut bar_size = cfg
@@ -1811,6 +2425,7 @@ fn run_prepared_vm(
         };
 
         let mut next_slot = extra_disk_slot_base;
+        let mut pending_fs_workers: Option<(Arc<VirtioFs>, Arc<VirtioPciDevice>)> = None;
         if !cfg.shares.is_empty() {
             let fs = VirtioFs::new(DEFAULT_FS_TAG, &cfg.shares)?;
             let fs_slot = next_slot as u8;
@@ -1820,7 +2435,7 @@ fn run_prepared_vm(
                 Arc::clone(&mem),
                 spi_mux.line(fs_spi, fs_slot as u32),
             ));
-            fs.start_workers(Arc::clone(&fs_vpci), Arc::clone(&mem))?;
+            pending_fs_workers = Some((Arc::clone(&fs), Arc::clone(&fs_vpci)));
             fs_dev.0 = Some(fs);
             pci_bus.add_virtio_device(fs_slot, fs_vpci)?;
             next_slot += 1;
@@ -1866,9 +2481,6 @@ fn run_prepared_vm(
                 Arc::clone(&mem),
                 spi_mux.line(vsock_spi, PCI_SLOT_VIRTIO_VSOCK as u32),
             ));
-            if parsed_snap.is_none() {
-                vsock.attach_vpci(&vpci);
-            }
             pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_VSOCK, Arc::clone(&vpci))?;
             vsock_vpci = Some(vpci);
             vsock_dev = Some(vsock);
@@ -1933,7 +2545,6 @@ fn run_prepared_vm(
                         "kido-vmm: virtio-vsock event queue has no available buffers at restore; deferring TRANSPORT_RESET"
                     );
                 }
-                vsock.attach_vpci(vpci);
             }
         }
 
@@ -1944,6 +2555,54 @@ fn run_prepared_vm(
             ecam,
         ));
 
+        // Bind control.sock (or adopt pre-connected --control-fd, skipping filesystem socket
+        // completely) BEFORE Landlock/seccomp and BEFORE spawning worker threads so all worker
+        // threads inherit both Landlock and seccomp-bpf confinement.
+        let control_peer_pid = resolve_control_peer_pid(
+            cfg.control_peer_pid,
+            cfg.isolation.is_hardened(),
+            cfg.control_fd.is_none() && cfg.control_sock.is_some(),
+        )?;
+        let (ctrl_listener, ctrl_stream, active_control_sock) = match cfg.control_fd {
+            Some(fd) => (None, Some(take_control_fd_stream(fd)?), None),
+            None => match cfg.control_sock {
+                Some(ref p) => (Some(bind_control_socket(p)?), None, Some(p.clone())),
+                None => (None, None, None),
+            },
+        };
+        if should_apply_linux_confinement(
+            cfg.isolation,
+            metal_dev.is_some(),
+            cfg.gpu,
+            cfg.gpu_worker.is_some(),
+        )? {
+            let landlock_policy = collect_vmm_landlock_policy(&cfg);
+            apply_landlock_filesystem_confinement_for_profile(cfg.isolation, &landlock_policy)?;
+            apply_seccomp_filter_for_profile(
+                cfg.isolation,
+                SeccompConfig {
+                    allow_virtio_fs: !cfg.shares.is_empty(),
+                    allow_notify: pending_notify.is_some(),
+                    allow_host_net: !cfg.no_host_net,
+                    self_pid: 0,
+                },
+            )?;
+        }
+
+        // Spawn all worker threads strictly after Landlock and seccomp-bpf confinement so
+        // every thread inherits the full ruleset (Landlock has no TSYNC flag).
+        if let Some(prepared) = pending_notify.take() {
+            match prepared.spawn() {
+                Ok(h) => notify_handle = Some(h),
+                Err(e) => eprintln!("kido-vmm: notifications off: {e}"),
+            }
+        }
+        if let (Some(ref vsock), Some(ref vpci)) = (&vsock_dev, &vsock_vpci) {
+            vsock.attach_vpci(vpci);
+        }
+        if let Some((ref fs, ref fs_vpci)) = pending_fs_workers {
+            fs.start_workers(Arc::clone(fs_vpci), Arc::clone(&mem))?;
+        }
         let net_shutdown = Arc::new(AtomicBool::new(false));
         let (net_pause, net_handle) = net_engine.spawn(Arc::clone(&net_shutdown))?;
 
@@ -1956,6 +2615,10 @@ fn run_prepared_vm(
             pl031,
             pci_bus,
             mmio,
+            ctrl_listener,
+            ctrl_stream,
+            active_control_sock,
+            control_peer_pid,
             net_shutdown,
             net_pause,
             net_handle,
@@ -1972,12 +2635,21 @@ fn run_prepared_vm(
         pl031,
         pci_bus,
         mmio,
+        ctrl_listener,
+        ctrl_stream,
+        active_control_sock,
+        control_peer_pid,
         net_shutdown,
         net_pause,
         net_handle,
     ) = match pre_run {
         Ok(v) => v,
         Err(e) => {
+            if cfg.control_fd.is_none() {
+                if let Some(ref p) = cfg.control_sock {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
             if let Some(fs) = fs_dev.0.take() {
                 fs.shutdown();
             }
@@ -2010,7 +2682,10 @@ fn run_prepared_vm(
     let vsock_on_resume = vsock_dev.clone();
 
     let snap_ctx = SnapshotContext {
-        control_sock: cfg.control_sock.clone(),
+        control_sock: active_control_sock,
+        ctrl_listener,
+        ctrl_stream,
+        control_peer_pid,
         allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
         parent_ram,
@@ -2024,6 +2699,7 @@ fn run_prepared_vm(
         pci_bus: Arc::clone(&pci_bus),
         ready_msg,
         metal: metal_dev.clone(),
+        vsock: vsock_dev.clone(),
     };
 
     let res = vm.run(
@@ -2089,7 +2765,10 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
     use std::sync::Arc;
 
     use crate::boot::{decode_pa_bits, ecam_layout_for_ram};
-    use crate::hardening::{apply_early_slot_strict_hardening, apply_isolation_hardening};
+    use crate::hardening::{
+        apply_baseline_process_hardening, apply_early_slot_strict_hardening,
+        apply_isolation_hardening,
+    };
     use crate::hvf::{
         setup_control_signal_pipe, wait_hvf_slot_ctrl_or_signal, HvfVm, SlotWaitEvent,
     };
@@ -2102,10 +2781,8 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let mut ctrl_fd = Some(take_passed_fd(ctrl_raw_fd));
-    if cfg.isolation.is_hardened() {
-        apply_early_slot_strict_hardening()
-            .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
-    }
+    apply_early_slot_strict_hardening()
+        .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
     let sig_pipe = setup_control_signal_pipe()
         .map_err(|e| report_startup_err(&mut ctrl_fd, None, e))?;
 
@@ -2157,6 +2834,8 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         }
         if eff_isolation.is_hardened() {
             apply_isolation_hardening(eff_isolation, cfg.core_sched_share_pid)?;
+        } else {
+            apply_baseline_process_hardening()?;
         }
 
         let parsed = ParsedSnapshot::load_from_fds(received.state_file, received.hotset_file)?;
@@ -2288,7 +2967,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         build_fdt, decode_pa_bits, ecam_layout_for_ram, load_kernel_and_initrd,
         read_urandom_seed, write_fdt_to_ram, zeroize_bytes, FdtConfig,
     };
-    use crate::hardening::apply_isolation_hardening;
+    use crate::hardening::{apply_baseline_process_hardening, apply_isolation_hardening};
     use crate::hvf::{setup_control_signal_pipe, HvfVm};
     use crate::memory::{file_identity_of_file, GuestMemory, MemoryMappingOptions, RAM_BASE};
     use crate::snapshot::{
@@ -2327,6 +3006,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     let res = (|| -> Result<(), String> {
         if cfg.isolation.is_hardened() {
             apply_isolation_hardening(cfg.isolation, cfg.core_sched_share_pid)?;
+        } else {
+            apply_baseline_process_hardening()?;
         }
         let sig_pipe = setup_control_signal_pipe()?;
 
@@ -2510,11 +3191,19 @@ fn run_prepared_hvf_vm(
         close_raw_fd(fd);
     }
 
-    // Bind control.sock BEFORE spawning multi-threaded VirtioFs/NetEngine workers
-    // so process-global umask(0o177) never races with concurrent file creation.
-    let control_listener = match cfg.control_sock {
-        Some(ref p) => Some(bind_control_socket(p)?),
-        None => None,
+    // Adopt pre-connected --control-fd (skipping filesystem socket) or bind control.sock
+    // BEFORE spawning multi-threaded VirtioFs/NetEngine workers.
+    let control_peer_pid = resolve_control_peer_pid(
+        cfg.control_peer_pid,
+        cfg.isolation.is_hardened(),
+        cfg.control_fd.is_none() && cfg.control_sock.is_some(),
+    )?;
+    let (control_listener, control_stream, bound_sock_path) = match cfg.control_fd {
+        Some(fd) => (None, Some(take_control_fd_stream(fd)?), None),
+        None => match cfg.control_sock {
+            Some(ref p) => (Some(bind_control_socket(p)?), None, Some(p.clone())),
+            None => (None, None, None),
+        },
     };
     struct SockCleanup(Option<PathBuf>);
     impl Drop for SockCleanup {
@@ -2524,7 +3213,7 @@ fn run_prepared_hvf_vm(
             }
         }
     }
-    let _sock_cleanup = SockCleanup(cfg.control_sock.clone());
+    let _sock_cleanup = SockCleanup(bound_sock_path);
 
     let net_mac = parsed_snap
         .as_ref()
@@ -2534,13 +3223,16 @@ fn run_prepared_hvf_vm(
 
     let egress_policy = resolve_egress_policy(&cfg)?;
     let net_channel = NetChannel::new();
-    let net_engine = NetEngine::bind_with_policy(
+    let mut net_engine = NetEngine::bind_with_policy(
         Arc::clone(&net_channel),
         net_mac,
         &cfg.forwards,
         crate::net::NetQuotaConfig::default(),
         egress_policy,
     )?;
+    if let Some(ref ps) = parsed_snap {
+        let _ = net_engine.restore_domain_ip_cache(&ps.state.devices.domain_ip_cache);
+    }
 
     let spi_mux = SpiMux::new(vm.spi_backend());
 
@@ -2683,6 +3375,8 @@ fn run_prepared_hvf_vm(
 
     let snap_ctx = HvfSnapshotContext {
         control_listener,
+        control_stream,
+        control_peer_pid,
         allow_snapshot: cfg.shares.is_empty(),
         mem: Arc::clone(&mem),
         parent_ram,
@@ -3156,7 +3850,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_phase2_slot_wait_cow_and_isolation_flags() {
+    fn cli_parses_slot_wait_cow_and_isolation_flags() {
         use crate::virtio::cow::{DiskMode, IsolationProfile};
 
         let slot = parse_args(
@@ -4254,5 +4948,324 @@ mod tests {
                 .map(String::from),
         )
         .is_err());
+    }
+
+    #[test]
+    fn collect_vmm_landlock_policy_allows_vm_dirs_and_rejects_broad_or_sibling_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "kido-vmm-ll-collect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let work_dir = base.join("tenants/t1/sandboxes/sb1");
+        let snap_dir = base.join("tenants/t1/snapshots");
+        let arena_dir = base.join("tenants/t1/arenas/a1");
+        let sibling_sock_dir = base.join("socks");
+        let sibling_tenant = base.join("tenants/t2");
+        let watch_dir = base.join("tenants/t1/watch");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::create_dir_all(&arena_dir).unwrap();
+        std::fs::create_dir_all(&sibling_sock_dir).unwrap();
+        std::fs::create_dir_all(&sibling_tenant).unwrap();
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--state-file",
+                work_dir.join("vmm.state").to_str().unwrap(),
+                "--console-log",
+                work_dir.join("console.log").to_str().unwrap(),
+                "--control-sock",
+                sibling_sock_dir.join("v1.s").to_str().unwrap(),
+                "--disk-cow3-arena",
+                arena_dir.to_str().unwrap(),
+                "--disk-base",
+                arena_dir.join("base.img").to_str().unwrap(),
+                "--landlock-rw",
+                snap_dir.to_str().unwrap(),
+                "--landlock-rw",
+                "/tmp",
+                "--landlock-rw",
+                "/",
+                "--watch",
+                watch_dir.to_str().unwrap(),
+                "--watch",
+                "/tmp",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+
+        let pol = collect_vmm_landlock_policy(&cfg);
+        assert!(pol.rw_paths.contains(&work_dir));
+        assert!(pol.rw_paths.contains(&arena_dir));
+        assert!(pol.rw_paths.contains(&snap_dir));
+        assert!(pol.ro_paths.contains(&watch_dir));
+        assert!(!pol.rw_paths.contains(&watch_dir));
+        assert!(!pol.ro_paths.contains(&PathBuf::from("/tmp")));
+        assert!(
+            !pol.rw_paths.contains(&sibling_sock_dir),
+            "shared control sock dir must not be granted to Landlock"
+        );
+        assert!(!pol.rw_paths.contains(&sibling_tenant));
+        assert!(!pol.rw_paths.contains(&PathBuf::from("/")));
+        assert!(!pol.rw_paths.contains(&PathBuf::from("/tmp")));
+
+        // Relative --landlock-rw paths are rejected by CLI parser.
+        assert!(parse_args(
+            ["kido-vmm", "--kernel", "/tmp/k", "--landlock-rw", "rel/dir"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn arm64_metal_pci_slot_omitted_on_non_gpu_cold_boot() {
+        // Non-GPU cold boot on >= 40-bit IPA must NOT attach a dormant VirtioMetal PCI device.
+        assert!(!should_attach_metal_slot(None, false, false, 40).unwrap());
+        assert!(!should_attach_metal_slot(None, false, false, 48).unwrap());
+        assert!(!should_attach_metal_slot(None, false, false, 36).unwrap());
+
+        // Explicit --gpu or --gpu-worker attaches on >= 40-bit IPA and rejects < 40-bit IPA.
+        assert!(should_attach_metal_slot(None, true, false, 40).unwrap());
+        assert!(should_attach_metal_slot(None, false, true, 48).unwrap());
+        assert!(should_attach_metal_slot(None, true, false, 36).is_err());
+        assert!(should_attach_metal_slot(None, false, true, 36).is_err());
+
+        // Snapshot restore follows snapshot PCI layout strictly.
+        assert!(should_attach_metal_slot(Some(true), false, false, 40).unwrap());
+        assert!(should_attach_metal_slot(Some(true), false, false, 36).is_err());
+        assert!(!should_attach_metal_slot(Some(false), false, false, 40).unwrap());
+        assert!(should_attach_metal_slot(Some(false), true, false, 40).is_err());
+    }
+
+    #[test]
+    fn cli_block_host_ipv4_control_fd_peer_cred_and_landlock_parent_dir() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        // 1. Repeatable --block-host-ipv4 deduplicates and rejects matching dns= before boot.
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "tenant",
+                "--block-host-ipv4",
+                "198.51.100.10",
+                "--block-host-ipv4",
+                "198.51.100.11",
+                "--block-host-ipv4",
+                "198.51.100.10",
+                "--control-fd",
+                "7",
+                "--control-peer-pid",
+                "1234",
+                "--no-host-net",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.blocked_host_ipv4,
+            vec![
+                std::net::Ipv4Addr::new(198, 51, 100, 10),
+                std::net::Ipv4Addr::new(198, 51, 100, 11),
+            ]
+        );
+        assert_eq!(cfg.control_fd, Some(7));
+        assert_eq!(cfg.control_peer_pid, Some(1234));
+        assert!(cfg.no_host_net);
+        let eg = resolve_egress_policy_with_env(&cfg, None, false).unwrap();
+        assert!(
+            eg.denies_all(),
+            "--no-host-net must force EgressMode::None across platforms"
+        );
+        assert!(!eg.allows_ipv4(std::net::Ipv4Addr::new(198, 51, 100, 10)));
+        assert!(!eg.allows_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)));
+
+        // --no-host-net allows --net-egress=none and rejects active --net-egress modes.
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--no-host-net",
+                "--net-egress",
+                "none",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_ok());
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--no-host-net",
+                "--net-egress",
+                "public-only",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
+
+        // --no-host-net slot rejects slot claim requesting active net_egress.
+        let mut no_net_slot = parse_args(
+            ["kido-vmm", "--slot-wait", "3", "--no-host-net"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        let active_claim =
+            crate::slot::parse_slot_claim("CLAIM\nnet_egress=public-only\nEND\n", 1024).unwrap();
+        assert!(apply_slot_claim_with_env(&mut no_net_slot, active_claim, None, false).is_err());
+
+        // --block-host-ipv4 without --no-host-net blocks listed IP while keeping public IPs open.
+        let net_cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "tenant",
+                "--block-host-ipv4",
+                "198.51.100.10",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let net_eg = resolve_egress_policy_with_env(&net_cfg, None, false).unwrap();
+        assert!(!net_eg.allows_ipv4(std::net::Ipv4Addr::new(198, 51, 100, 10)));
+        assert!(net_eg.allows_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1)));
+
+        // --block-host-ipv4 rejects unspecified 0.0.0.0 instead of silently ignoring it.
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--block-host-ipv4",
+                "0.0.0.0",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
+
+        // resolve_control_peer_pid fails closed in hardened mode when ppid <= 1 and control.sock is used.
+        assert!(resolve_control_peer_pid_with_ppid(None, 1, true, true).is_err());
+        assert!(resolve_control_peer_pid_with_ppid(None, 0, true, true).is_err());
+        assert_eq!(
+            resolve_control_peer_pid_with_ppid(Some(42), 1, true, true).unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            resolve_control_peer_pid_with_ppid(None, 1, true, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_control_peer_pid_with_ppid(None, 1, false, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_control_peer_pid_with_ppid(None, 2222, true, true).unwrap(),
+            Some(2222)
+        );
+
+        // dns= pointing to a --block-host-ipv4 address fails closed at parse_args.
+        assert!(parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--isolation",
+                "tenant",
+                "--block-host-ipv4",
+                "198.51.100.10",
+                "--net-egress",
+                "public-only,dns=198.51.100.10",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
+
+        // 2. --control-fd validation: rejects < 3, duplicate, and FD collisions.
+        for bad_args in [
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--control-fd", "2"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--control-fd", "0"],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--control-fd",
+                "5",
+                "--control-fd",
+                "6",
+            ],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--control-fd",
+                "5",
+                "--ready-fd",
+                "5",
+            ],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--control-peer-pid", "0"],
+        ] {
+            assert!(
+                parse_args(bad_args.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid CLI args to fail: {bad_args:?}"
+            );
+        }
+
+        // 3. take_control_fd_stream + ControlFdChannel roundtrip over real AF_UNIX socketpair,
+        //    plus check_control_peer_cred matching vs mismatched PID.
+        let (mut peer, vmm_end) = UnixStream::pair().unwrap();
+        let own_pid = unsafe { libc::getpid() };
+        assert!(check_control_peer_cred(&vmm_end, Some(own_pid)));
+        assert!(!check_control_peer_cred(
+            &vmm_end,
+            Some(own_pid.wrapping_add(1))
+        ));
+        let raw_fd = vmm_end.into_raw_fd();
+        let taken = take_control_fd_stream(raw_fd).unwrap();
+        let mut ch = ControlFdChannel::new(taken);
+
+        peer.write_all(b"PING\nSTATUS\n").unwrap();
+        let (lines, eof) = ch.drain_lines();
+        assert!(!eof);
+        assert_eq!(lines.len(), 2);
+        assert!(matches!(&lines[0], ControlFdLine::Command(s) if s == "PING\n"));
+        assert!(matches!(&lines[1], ControlFdLine::Command(s) if s == "STATUS\n"));
+        assert!(ch.write_reply(b"PONG\n", Duration::from_secs(1)));
+        let mut got = [0u8; 5];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"PONG\n");
+
+        drop(peer);
+        let (_, eof2) = ch.drain_lines();
+        assert!(eof2);
+
+        // 4. is_safe_landlock_dir rejects parent traversal segments.
+        assert!(!is_safe_landlock_dir(Path::new("/var/lib/../etc")));
+        assert!(!is_safe_landlock_dir(Path::new("relative/path")));
+        assert!(is_safe_landlock_dir(Path::new("/var/lib/kido/vm1")));
     }
 }

@@ -41,6 +41,7 @@ fn open_console_file_retry(path: &Path) -> io::Result<File> {
             .create(true)
             .write(true)
             .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .mode(0o600)
             .open(path)
         {
@@ -457,5 +458,34 @@ mod tests {
 
         let _ = fs::remove_file(&base);
         let _ = fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn rotating_console_log_rejects_symlink_with_o_nofollow() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-vmm-console-nofollow-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        let link = dir.join("console.log");
+        fs::write(&victim, b"preserve-me").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let err = ConsoleSink::rotating_file(link.clone(), 4096)
+            .err()
+            .expect("symlink console path must be rejected by O_NOFOLLOW");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ELOOP),
+            "expected ELOOP on symlink console log, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"preserve-me",
+            "symlink target must not be truncated"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

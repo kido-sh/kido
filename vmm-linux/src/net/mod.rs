@@ -1,18 +1,26 @@
 pub mod egress;
 mod poll;
+pub mod tcp_migrate;
 
 #[allow(unused_imports)]
-pub use egress::{EgressMode, EgressPolicy};
+pub use egress::{DomainIpSnapshotEntry, EgressMode, EgressPolicy};
+#[allow(unused_imports)]
+pub use tcp_migrate::{
+    AnchoredTcpFlowSnapshot, AnchoredTcpSnapshotBundle, AnchoredTcpState, TcpAnchorRestoreMode,
+};
 use egress::{
-    filter_dns_query, inspect_l7_initial_stream, process_dns_reply, BandwidthPacer,
-    ConnRateLimiter, DnsFilterDecision, DnsReplyOutcome, DomainIpCache, L7InspectDecision,
-    MAX_L7_INSPECT_BYTES,
+    extract_dns_query_id_and_qnames, extract_dns_reply_id_and_qnames, filter_dns_query,
+    inspect_http_request_with_framing, inspect_l7_initial_stream, is_plaintext_http_l7,
+    process_dns_reply, BandwidthPacer, ConnRateLimiter, DnsFilterDecision, DnsReplyOutcome,
+    DomainIpCache, HttpBodyFraming, HttpInspectOutcome, L7InspectDecision, MAX_L7_INSPECT_BYTES,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -194,11 +202,14 @@ const NET_FD_CEILING: usize = 262_144;
 const NET_NOFILE_FALLBACK: usize = 4096;
 const MAX_UDP_RECV_TICK: usize = 1024;
 const MAX_TCP_ACC_TICK: usize = 256;
-const DEF_TCP_BUF_BYTES: usize = 256 * 1024;
+const DEF_TCP_BUF_BYTES: usize = 64 * 1024;
 const MIN_TCP_BUF_BYTES: usize = 16 * 1024;
 const MAX_TCP_BUF_BYTES: usize = 4 * 1024 * 1024;
-const DEF_TCP_MEM_BYTES: usize = 256 * 1024 * 1024;
+const DEF_TCP_MEM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TCP_MEM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_INBOUND_TCP: usize = 512;
+pub const DEFAULT_MAX_OUTBOUND_TCP: usize = 512;
+pub const DEFAULT_MAX_UDP: usize = 256;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -215,18 +226,47 @@ const MAX_UNIX_SOCK_PATH_LEN: usize = {
         107
     }
 };
-static UNIX_UMASK_LOCK: Mutex<()> = Mutex::new(());
+static UNIX_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Optional control-plane network quotas. A field value of `0` selects the
-/// unrestricted OSS default (dynamic `RLIMIT_NOFILE` scaling / 256 KiB TCP buffers / 256 MiB TCP mem budget).
+/// Network socket and TCP memory quotas for a VM's userspace `NetEngine`.
+///
+/// `Default` applies safe multi-tenant production bounds (`512` inbound/outbound TCP sockets,
+/// `256` UDP flows, `64 KiB` per-direction TCP ring buffers, `16 MiB` total TCP buffer memory)
+/// so a single sandbox cannot exhaust host file descriptors, `nf_conntrack`, or VMM heap.
+/// Setting any individual field to `0` falls back to dynamic `RLIMIT_NOFILE` / default sizing.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetQuotaConfig {
     pub max_inbound_tcp: usize,
     pub max_outbound_tcp: usize,
     pub max_udp: usize,
     pub tcp_buf_size: usize,
     pub max_tcp_mem_bytes: usize,
+}
+
+impl Default for NetQuotaConfig {
+    fn default() -> Self {
+        Self {
+            max_inbound_tcp: DEFAULT_MAX_INBOUND_TCP,
+            max_outbound_tcp: DEFAULT_MAX_OUTBOUND_TCP,
+            max_udp: DEFAULT_MAX_UDP,
+            tcp_buf_size: DEF_TCP_BUF_BYTES,
+            max_tcp_mem_bytes: DEF_TCP_MEM_BYTES,
+        }
+    }
+}
+
+impl NetQuotaConfig {
+    #[allow(dead_code)]
+    pub const fn unrestricted() -> Self {
+        Self {
+            max_inbound_tcp: 0,
+            max_outbound_tcp: 0,
+            max_udp: 0,
+            tcp_buf_size: 0,
+            max_tcp_mem_bytes: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,17 +290,17 @@ impl NetLimits {
         // Split shared-process FD budget 50/50 with VirtioFs and never exceed `avail`.
         let fd_budget = (avail / 2).min(NET_FD_CEILING);
         let max_inbound_tcp = if quota.max_inbound_tcp > 0 {
-            quota.max_inbound_tcp
+            quota.max_inbound_tcp.min(fd_budget)
         } else {
             fd_budget
         };
         let max_outbound_tcp = if quota.max_outbound_tcp > 0 {
-            quota.max_outbound_tcp
+            quota.max_outbound_tcp.min(fd_budget)
         } else {
             fd_budget
         };
         let max_udp = if quota.max_udp > 0 {
-            quota.max_udp
+            quota.max_udp.min(fd_budget)
         } else {
             fd_budget
         };
@@ -497,6 +537,7 @@ struct NetPauseState {
     pause_requested: bool,
     paused: bool,
     stopped: bool,
+    cached_domain_ips: Vec<DomainIpSnapshotEntry>,
 }
 
 fn pack_mac(mac: [u8; 6]) -> u64 {
@@ -534,6 +575,7 @@ impl NetPauseControl {
                 pause_requested: false,
                 paused: false,
                 stopped: false,
+                cached_domain_ips: Vec::new(),
             }),
             cv: Condvar::new(),
             waker,
@@ -548,6 +590,11 @@ impl NetPauseControl {
 
     pub fn guest_mac(&self) -> [u8; 6] {
         unpack_mac(self.guest_mac.load(Ordering::Acquire))
+    }
+
+    /// Returns the quiesced `domain_ip_cache` snapshot captured when the net thread paused.
+    pub fn domain_ip_cache_snapshot(&self) -> Vec<DomainIpSnapshotEntry> {
+        self.state.lock().unwrap().cached_domain_ips.clone()
     }
 
     fn set_guest_mac(&self, mac: [u8; 6]) {
@@ -753,6 +800,58 @@ struct L7InspectState {
     started_at: StdInstant,
 }
 
+const MAX_PENDING_DNS_QUERIES: usize = 64;
+const PENDING_DNS_QUERY_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct PendingDnsTracker {
+    entries: VecDeque<(u16, Vec<String>, StdInstant)>,
+}
+
+impl PendingDnsTracker {
+    fn prune(&mut self, now: StdInstant) {
+        while let Some((_, _, ts)) = self.entries.front() {
+            if now.saturating_duration_since(*ts) >= PENDING_DNS_QUERY_TTL {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_packet(&mut self, packet: &[u8], now: StdInstant) {
+        let Some((txid, qnames)) = extract_dns_query_id_and_qnames(packet) else {
+            return;
+        };
+        self.record_raw(txid, qnames, now);
+    }
+
+    fn record_raw(&mut self, txid: u16, qnames: Vec<String>, now: StdInstant) {
+        self.prune(now);
+        if self.entries.len() >= MAX_PENDING_DNS_QUERIES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((txid, qnames, now));
+    }
+
+    fn consume_reply_match(&mut self, reply_packet: &[u8], now: StdInstant) -> bool {
+        self.prune(now);
+        let Some((txid, qnames)) = extract_dns_reply_id_and_qnames(reply_packet) else {
+            return false;
+        };
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(id, names, _)| *id == txid && *names == qnames)
+        {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct TcpSession {
     token: u64,
     handle: Option<SocketHandle>,
@@ -765,7 +864,9 @@ struct TcpSession {
     dns_query_rx_buf: Vec<u8>,
     dns_rx_buf: Vec<u8>,
     dns_tx_buf: VecDeque<u8>,
+    pending_dns: PendingDnsTracker,
     l7_inspect: Option<L7InspectState>,
+    http_body_gate: Option<HttpBodyFraming>,
     host: Option<HostStream>,
     host_fd: RawFd,
     host_connecting: bool,
@@ -800,6 +901,7 @@ struct UdpOutboundSession {
     expected_peer: SocketAddrV4,
     traffic_class: TrafficClass,
     is_dns: bool,
+    pending_dns: PendingDnsTracker,
     socket: UdpSocket,
     last_active: StdInstant,
 }
@@ -868,38 +970,273 @@ fn set_fd_cloexec(fd: RawFd) {
     }
 }
 
-fn bind_unix_forward_socket(path: &Path) -> Result<UnixListener, String> {
+struct TempSocketDir {
+    dir: PathBuf,
+    sock: PathBuf,
+}
+
+impl Drop for TempSocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.sock);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn is_private_owner_dir(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && (meta.mode() & 0o077) == 0
+}
+
+fn rename_socket_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in source path"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in dest path"))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c_src.as_ptr(),
+                libc::AT_FDCWD,
+                c_dst.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {}
+            _ => return Err(err),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let rc = unsafe { libc::renamex_np(c_src.as_ptr(), c_dst.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOTSUP | libc::EINVAL) => {}
+            _ => return Err(err),
+        }
+    }
+
+    // Fallback when the underlying filesystem lacks atomic NOREPLACE support.
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination exists and is not a socket",
+            ));
+        }
+    }
+    std::fs::rename(src, dst)
+}
+
+fn try_create_private_temp_socket_dir(parent: &Path) -> Result<Option<TempSocketDir>, String> {
+    let pid = u64::from(std::process::id());
+    for _ in 0..64 {
+        let seq = UNIX_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let long_name = format!(".u{pid:x}-{seq:x}");
+        let long_dir = parent.join(&long_name);
+        let long_sock = long_dir.join("s");
+        let (dir, sock) = if long_sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCK_PATH_LEN {
+            (long_dir, long_sock)
+        } else {
+            let short_tag = (pid.wrapping_mul(131) ^ seq) & 0xffff;
+            let short_dir = parent.join(format!(".u{short_tag:x}"));
+            let short_sock = short_dir.join("s");
+            if short_sock.as_os_str().as_bytes().len() > MAX_UNIX_SOCK_PATH_LEN {
+                return Ok(None);
+            }
+            (short_dir, short_sock)
+        };
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {
+                // Ensure owner rwx bits even if the caller inherited a restrictive ambient umask,
+                // while never exposing group or world access bits.
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                return Ok(Some(TempSocketDir { dir, sock }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create private socket directory '{}': {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted private socket directory attempts under '{}'",
+        parent.display()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn bind_unix_socket_with_fchmod(path: &Path, label: &str) -> Result<UnixListener, String> {
+    use std::os::unix::io::OwnedFd;
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "socket(AF_UNIX) for {label} '{}': {}",
+            path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // On Linux, fchmod(2) on an unbound AF_UNIX socket sets SOCK_INODE(sock)->i_mode so
+    // unix_bind_bsd() creates the socket node with (0o600 & ~umask) atomically without
+    // modifying process-wide umask(2).
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) } != 0 {
+        return Err(format!(
+            "fchmod(0600) unbound {label} '{}': {}",
+            path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            path_bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr().cast::<u8>(),
+            path_bytes.len(),
+        );
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "bind {label} '{}': {}",
+            path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 128) } != 0 {
+        let err = io::Error::last_os_error();
+        let _ = std::fs::remove_file(path);
+        return Err(format!("listen {label} '{}': {err}", path.display()));
+    }
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("chmod {label} '{}': {e}", path.display()));
+    }
+    Ok(UnixListener::from(fd))
+}
+
+/// Binds a non-blocking, `FD_CLOEXEC`, owner-only (`0600`) Unix domain listener at `path`
+/// without mutating process-wide `umask(2)`.
+///
+/// To avoid any group/world access window on creation, the socket is bound inside a fresh
+/// `0700` sibling directory, restricted to `0600`, and published into `path` with an atomic
+/// no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on
+/// macOS). When the temporary path would exceed `sun_path` capacity, Linux binds directly
+/// after `fchmod(fd, 0o600)` on the unbound socket, and non-Linux hosts allow direct binding
+/// only inside an existing owner-private (`0700` or stricter) parent directory.
+pub(crate) fn bind_private_unix_socket(path: &Path, label: &str) -> Result<UnixListener, String> {
+    let path_bytes = path.as_os_str().as_bytes();
+    if path_bytes.is_empty()
+        || path_bytes.ends_with(b"/")
+        || path_bytes.contains(&0)
+        || path_bytes.len() > MAX_UNIX_SOCK_PATH_LEN
+    {
+        return Err(format!(
+            "invalid {label} path '{}': must be non-empty, not a directory, and <= {MAX_UNIX_SOCK_PATH_LEN} bytes",
+            path.display()
+        ));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_socket() {
             let _ = std::fs::remove_file(path);
         } else {
             return Err(format!(
-                "unix forward path '{}' exists and is not a socket",
+                "{label} path '{}' exists and is not a socket",
                 path.display()
             ));
         }
     }
-    let bind_res = {
-        let _guard = UNIX_UMASK_LOCK.lock().unwrap();
-        let old_mask = unsafe { libc::umask(0o177) };
-        let res = UnixListener::bind(path);
-        unsafe {
-            libc::umask(old_mask);
-        }
-        res
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     };
-    let listener =
-        bind_res.map_err(|e| format!("bind unix forward '{}': {e}", path.display()))?;
+
+    if let Some(temp) = try_create_private_temp_socket_dir(parent)? {
+        let listener = UnixListener::bind(&temp.sock)
+            .map_err(|e| format!("bind {label} '{}': {e}", path.display()))?;
+        std::fs::set_permissions(&temp.sock, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {label} '{}': {e}", path.display()))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set {label} nonblocking: {e}"))?;
+        set_fd_cloexec(listener.as_raw_fd());
+        rename_socket_noreplace(&temp.sock, path)
+            .map_err(|e| format!("publish {label} '{}': {e}", path.display()))?;
+        drop(temp);
+        return Ok(listener);
+    }
+
+    // Path is close to sun_path limit so a sibling temp directory name does not fit.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(listener) = bind_unix_socket_with_fchmod(path, label) {
+            return Ok(listener);
+        }
+    }
+
+    if !is_private_owner_dir(parent) {
+        return Err(format!(
+            "bind {label} '{}': path too long for private temp subdir inside non-private directory '{}'",
+            path.display(),
+            parent.display()
+        ));
+    }
+
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("bind {label} '{}': {e}", path.display()))?;
     if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
         let _ = std::fs::remove_file(path);
-        return Err(format!("chmod unix forward '{}': {e}", path.display()));
+        return Err(format!("chmod {label} '{}': {e}", path.display()));
     }
     if let Err(e) = listener.set_nonblocking(true) {
         let _ = std::fs::remove_file(path);
-        return Err(format!("set unix listener nonblocking: {e}"));
+        return Err(format!("set {label} nonblocking: {e}"));
     }
     set_fd_cloexec(listener.as_raw_fd());
     Ok(listener)
+}
+
+fn bind_unix_forward_socket(path: &Path) -> Result<UnixListener, String> {
+    bind_private_unix_socket(path, "unix forward")
 }
 
 impl NetEngine {
@@ -936,8 +1273,9 @@ impl NetEngine {
         guest_mac: [u8; 6],
         forwards: &[ForwardSpec],
         quotas: NetQuotaConfig,
-        egress: EgressPolicy,
+        mut egress: EgressPolicy,
     ) -> Result<Self, String> {
+        egress.populate_host_local_ipv4s();
         let limits = NetLimits::probe_current(quotas);
         let host_dns = read_resolv_conf_ipv4();
         let dns_upstreams = egress.resolve_dns_upstreams(&host_dns);
@@ -1313,6 +1651,48 @@ impl NetEngine {
         Ok((pause_ctrl, handle))
     }
 
+    /// Seeds `domain_ip_cache` from a `KIDOSNP1` snapshot extension before starting the net loop.
+    /// Rejects expired, malformed, policy-disallowed, and private/blocked IPv4 entries.
+    pub fn restore_domain_ip_cache(&mut self, entries: &[DomainIpSnapshotEntry]) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        self.domain_ip_cache
+            .restore_snapshot(entries, &self.egress, StdInstant::now())
+    }
+
+    /// Captures outbound anchored TCP flow descriptors when a split-egress anchor proxy is active.
+    /// With no anchor proxy configured (the default), returns an empty bundle so restored peers
+    /// receive fast RFC 9293 RST segments.
+    #[allow(dead_code)]
+    pub fn export_anchored_tcp_flows(&self) -> AnchoredTcpSnapshotBundle {
+        AnchoredTcpSnapshotBundle::new()
+    }
+
+    /// Validates an `AnchoredTcpSnapshotBundle` against the active `EgressPolicy`.
+    /// Under default `TcpAnchorRestoreMode::FastRst`, drops pre-migration sockets so `smoltcp`
+    /// replies with immediate RFC 9293 RST. Under `TcpAnchorRestoreMode::AnchoredMux`, fails
+    /// closed until an external split-egress anchor mux transport is attached to rebind each
+    /// restored `smoltcp` `TcpSocket` (`local_seq`, `remote_seq`, window, `rx`/`tx` buffers)
+    /// using its `anchor_token_id`.
+    #[allow(dead_code)]
+    pub fn prepare_restored_tcp_flows(
+        &mut self,
+        bundle: &AnchoredTcpSnapshotBundle,
+        mode: TcpAnchorRestoreMode,
+    ) -> Result<usize, String> {
+        bundle.validate(Some(&self.egress))?;
+        match mode {
+            TcpAnchorRestoreMode::FastRst => Ok(0),
+            TcpAnchorRestoreMode::AnchoredMux => {
+                if bundle.is_empty() {
+                    return Ok(0);
+                }
+                Err("anchored outbound TCP mux proxy transport is not configured".to_string())
+            }
+        }
+    }
+
     fn now_smol(&self) -> SmolInstant {
         let active = self
             .start_instant
@@ -1342,6 +1722,7 @@ impl NetEngine {
                 let mut st = pause_ctrl.state.lock().unwrap();
                 if st.pause_requested {
                     let pause_start = StdInstant::now();
+                    st.cached_domain_ips = self.domain_ip_cache.export_snapshot(pause_start);
                     st.paused = true;
                     pause_ctrl.cv.notify_all();
                     while st.pause_requested && !shutdown.load(Ordering::Acquire) {
@@ -1552,6 +1933,17 @@ impl NetEngine {
                             }
                             let now = StdInstant::now();
                             if dst_ip == DNS_IP && dst_port == 53 {
+                                if self.egress.is_port_denied(53) {
+                                    self.metrics.inc_blocked_conn();
+                                    self.emit_tcp_rst(
+                                        dst_ip,
+                                        dst_port,
+                                        src_ip,
+                                        src_port,
+                                        seq.wrapping_add(1),
+                                    );
+                                    return;
+                                }
                                 let Some(host_ip) = self.dns_upstreams.first().copied() else {
                                     self.metrics.inc_blocked_conn();
                                     self.emit_tcp_rst(
@@ -1803,7 +2195,9 @@ impl NetEngine {
                 dns_query_rx_buf: Vec::new(),
                 dns_rx_buf: Vec::new(),
                 dns_tx_buf: VecDeque::new(),
+                pending_dns: PendingDnsTracker::default(),
                 l7_inspect: None,
+                http_body_gate: None,
                 host: Some(host_stream),
                 host_fd,
                 host_connecting: false,
@@ -1922,12 +2316,14 @@ impl NetEngine {
                 dns_query_rx_buf: Vec::new(),
                 dns_rx_buf: Vec::new(),
                 dns_tx_buf: VecDeque::new(),
+                pending_dns: PendingDnsTracker::default(),
                 l7_inspect: Some(L7InspectState {
                     target_ip: dst_ip,
                     target_port: dst_port,
                     buf: Vec::with_capacity(2048),
                     started_at: now,
                 }),
+                http_body_gate: None,
                 host: None,
                 host_fd: -1,
                 host_connecting: false,
@@ -2105,7 +2501,9 @@ impl NetEngine {
                 dns_query_rx_buf: Vec::new(),
                 dns_rx_buf: Vec::new(),
                 dns_tx_buf: VecDeque::new(),
+                pending_dns: PendingDnsTracker::default(),
                 l7_inspect: None,
+                http_body_gate: None,
                 host: Some(HostStream::Tcp(stream)),
                 host_fd,
                 host_connecting: connecting,
@@ -2434,7 +2832,9 @@ impl NetEngine {
                     dead.push(token);
                     continue;
                 }
-                let mut inspect_action: Option<Result<(Ipv4Addr, u16), bool>> = None;
+                type L7InspectAction =
+                    Result<(Ipv4Addr, u16, Option<(Vec<u8>, HttpBodyFraming)>), bool>;
+                let mut inspect_action: Option<L7InspectAction> = None;
                 if let Some(ref mut insp) = sess.l7_inspect {
                     if insp.started_at.elapsed() >= TCP_INSPECT_TIMEOUT {
                         inspect_action = Some(Err(true));
@@ -2449,38 +2849,91 @@ impl NetEngine {
                             }
                             insp.buf.extend_from_slice(&rx_buf[..n]);
                         }
-                        match inspect_l7_initial_stream(insp.target_port, &insp.buf) {
-                            L7InspectDecision::NeedMore => {
-                                let guest_done = matches!(
-                                    sock.state(),
-                                    State::CloseWait
-                                        | State::LastAck
-                                        | State::Closing
-                                        | State::TimeWait
-                                        | State::Closed
-                                );
-                                if insp.buf.len() >= MAX_L7_INSPECT_BYTES || guest_done {
+                        if is_plaintext_http_l7(insp.target_port, &insp.buf) {
+                            match inspect_http_request_with_framing(&insp.buf, insp.target_port) {
+                                HttpInspectOutcome::NeedMore => {
+                                    let guest_done = matches!(
+                                        sock.state(),
+                                        State::CloseWait
+                                            | State::LastAck
+                                            | State::Closing
+                                            | State::TimeWait
+                                            | State::Closed
+                                    );
+                                    if insp.buf.len() >= MAX_L7_INSPECT_BYTES || guest_done {
+                                        inspect_action = Some(Err(true));
+                                    }
+                                }
+                                HttpInspectOutcome::Deny => {
                                     inspect_action = Some(Err(true));
                                 }
+                                HttpInspectOutcome::Allow {
+                                    host: hostname,
+                                    rewritten,
+                                    framing,
+                                } => {
+                                    let allowed = self.egress.matches_allow_domain(&hostname)
+                                        && self
+                                            .domain_ip_cache
+                                            .allows_ip_for_host(insp.target_ip, &hostname, now)
+                                        && !host_fds_full
+                                        && !(is_public
+                                            && self.egress.max_egress_bytes > 0
+                                            && (self.egress_ceiling_exceeded
+                                                || self
+                                                    .metrics
+                                                    .tx_bytes_public
+                                                    .load(Ordering::Relaxed)
+                                                    >= self.egress.max_egress_bytes));
+                                    if allowed {
+                                        inspect_action = Some(Ok((
+                                            insp.target_ip,
+                                            insp.target_port,
+                                            Some((rewritten, framing)),
+                                        )));
+                                    } else {
+                                        inspect_action = Some(Err(true));
+                                    }
+                                }
                             }
-                            L7InspectDecision::Deny => {
-                                inspect_action = Some(Err(true));
-                            }
-                            L7InspectDecision::Allow(hostname) => {
-                                let allowed = self.egress.matches_allow_domain(&hostname)
-                                    && self
-                                        .domain_ip_cache
-                                        .allows_ip_for_host(insp.target_ip, &hostname, now)
-                                    && !host_fds_full
-                                    && !(is_public
-                                        && self.egress.max_egress_bytes > 0
-                                        && (self.egress_ceiling_exceeded
-                                            || self.metrics.tx_bytes_public.load(Ordering::Relaxed)
-                                                >= self.egress.max_egress_bytes));
-                                if allowed {
-                                    inspect_action = Some(Ok((insp.target_ip, insp.target_port)));
-                                } else {
+                        } else {
+                            match inspect_l7_initial_stream(insp.target_port, &insp.buf) {
+                                L7InspectDecision::NeedMore => {
+                                    let guest_done = matches!(
+                                        sock.state(),
+                                        State::CloseWait
+                                            | State::LastAck
+                                            | State::Closing
+                                            | State::TimeWait
+                                            | State::Closed
+                                    );
+                                    if insp.buf.len() >= MAX_L7_INSPECT_BYTES || guest_done {
+                                        inspect_action = Some(Err(true));
+                                    }
+                                }
+                                L7InspectDecision::Deny => {
                                     inspect_action = Some(Err(true));
+                                }
+                                L7InspectDecision::Allow(hostname) => {
+                                    let allowed = self.egress.matches_allow_domain(&hostname)
+                                        && self
+                                            .domain_ip_cache
+                                            .allows_ip_for_host(insp.target_ip, &hostname, now)
+                                        && !host_fds_full
+                                        && !(is_public
+                                            && self.egress.max_egress_bytes > 0
+                                            && (self.egress_ceiling_exceeded
+                                                || self
+                                                    .metrics
+                                                    .tx_bytes_public
+                                                    .load(Ordering::Relaxed)
+                                                    >= self.egress.max_egress_bytes));
+                                    if allowed {
+                                        inspect_action =
+                                            Some(Ok((insp.target_ip, insp.target_port, None)));
+                                    } else {
+                                        inspect_action = Some(Err(true));
+                                    }
                                 }
                             }
                         }
@@ -2501,9 +2954,14 @@ impl NetEngine {
                         dead.push(token);
                         continue;
                     }
-                    Some(Ok((target_ip, target_port))) => {
+                    Some(Ok((target_ip, target_port, http_override))) => {
                         let insp = sess.l7_inspect.take().unwrap();
-                        sess.pending_to_host.extend(insp.buf);
+                        if let Some((rewritten, framing)) = http_override {
+                            sess.pending_to_host.extend(rewritten);
+                            sess.http_body_gate = Some(framing);
+                        } else {
+                            sess.pending_to_host.extend(insp.buf);
+                        }
                         #[cfg(test)]
                         let (dial_ip, dial_port) =
                             if let Some(&mapped) = self.test_connect_overrides.get(&target_ip) {
@@ -2568,11 +3026,25 @@ impl NetEngine {
                     && sess.l7_inspect.is_none()
                     && sock.can_recv()
                 {
+                    let mut http_violation = false;
                     while let Ok(n) = sock.recv_slice(&mut rx_buf) {
                         if n == 0 {
                             break;
                         }
+                        if let Some(ref mut gate) = sess.http_body_gate {
+                            if gate.consume(&rx_buf[..n]).is_err() {
+                                http_violation = true;
+                                break;
+                            }
+                        }
                         sess.pending_to_host.extend(&rx_buf[..n]);
+                    }
+                    if http_violation {
+                        self.metrics.inc_blocked_conn();
+                        sess.pending_to_host.clear();
+                        sock.abort();
+                        dead.push(token);
+                        continue;
                     }
                 }
                 if let Some(ref mut stream) = sess.host {
@@ -2681,6 +3153,8 @@ impl NetEngine {
                             &self.egress,
                         ) {
                             DnsFilterDecision::Allow => {
+                                sess.pending_dns
+                                    .record_packet(&sess.dns_query_rx_buf[2..2 + qlen], now);
                                 sess.pending_to_host
                                     .extend(&sess.dns_query_rx_buf[..2 + qlen]);
                             }
@@ -2826,6 +3300,21 @@ impl NetEngine {
                     if n == 0 {
                         break;
                     }
+                    if let Some(ref mut gate) = sess.http_body_gate {
+                        if gate.consume(&rx_buf[..n]).is_err() {
+                            self.metrics.inc_blocked_conn();
+                            if let (Some((src_ip, src_port, dst_ip, dst_port)), Some(seq_num)) =
+                                (sess.outbound_tuple, sess.last_guest_ack)
+                            {
+                                rst_targets.push((
+                                    dst_ip, dst_port, src_ip, src_port, seq_num, None,
+                                ));
+                            }
+                            sock.abort();
+                            dead.push(token);
+                            break;
+                        }
+                    }
                     let mut written = 0usize;
                     let mut failed = false;
                     while written < n {
@@ -2943,31 +3432,35 @@ impl NetEngine {
                                     malformed = true;
                                 } else if sess.dns_rx_buf.len() >= 2 + msg_len {
                                     processed_buffered = true;
-                                    let outcome = process_dns_reply(
-                                        &sess.dns_rx_buf[2..2 + msg_len],
-                                        &self.egress,
-                                    );
+                                    let reply_slice = &sess.dns_rx_buf[2..2 + msg_len];
+                                    let matched_query =
+                                        sess.pending_dns.consume_reply_match(reply_slice, now);
+                                    let outcome = process_dns_reply(reply_slice, &self.egress);
                                     match outcome {
                                         DnsReplyOutcome::Allow(resolved) => {
-                                            for entry in resolved {
-                                                self.domain_ip_cache.record(
-                                                    entry.ip,
-                                                    &entry.domain,
-                                                    entry.ttl_secs,
-                                                    now,
-                                                );
+                                            if matched_query {
+                                                for entry in resolved {
+                                                    self.domain_ip_cache.record(
+                                                        entry.ip,
+                                                        &entry.domain,
+                                                        entry.ttl_secs,
+                                                        now,
+                                                    );
+                                                }
                                             }
                                             sess.dns_tx_buf
                                                 .extend(&sess.dns_rx_buf[..2 + msg_len]);
                                         }
                                         DnsReplyOutcome::Rewrite { packet, resolved } => {
-                                            for entry in resolved {
-                                                self.domain_ip_cache.record(
-                                                    entry.ip,
-                                                    &entry.domain,
-                                                    entry.ttl_secs,
-                                                    now,
-                                                );
+                                            if matched_query {
+                                                for entry in resolved {
+                                                    self.domain_ip_cache.record(
+                                                        entry.ip,
+                                                        &entry.domain,
+                                                        entry.ttl_secs,
+                                                        now,
+                                                    );
+                                                }
                                             }
                                             if packet.len() > u16::MAX as usize {
                                                 malformed = true;
@@ -3331,6 +3824,10 @@ impl NetEngine {
         }
 
         let targets: Vec<SocketAddrV4> = if is_virtual_dns {
+            if self.egress.is_port_denied(53) {
+                self.metrics.inc_blocked_conn();
+                return;
+            }
             self.dns_upstreams
                 .iter()
                 .map(|&ip| SocketAddrV4::new(ip, 53))
@@ -3385,6 +3882,9 @@ impl NetEngine {
                     }
                 };
                 if sent_ok {
+                    if sess.is_dns {
+                        sess.pending_dns.record_packet(payload, now);
+                    }
                     return;
                 }
             }
@@ -3461,6 +3961,11 @@ impl NetEngine {
             if self.poller.register(sock.as_raw_fd(), tok, EV_READ).is_err() {
                 continue;
             }
+            let mut pending_dns = PendingDnsTracker::default();
+            let sess_is_dns = is_dns || dst_port == 53;
+            if sess_is_dns {
+                pending_dns.record_packet(payload, now);
+            }
             self.udp_outbound_by_key.insert(key, tok);
             self.udp_outbound_by_token.insert(
                 tok,
@@ -3471,7 +3976,8 @@ impl NetEngine {
                     virtual_dst_port: dst_port,
                     expected_peer: target_addr,
                     traffic_class,
-                    is_dns: is_dns || dst_port == 53,
+                    is_dns: sess_is_dns,
+                    pending_dns,
                     socket: sock,
                     last_active: now,
                 },
@@ -3501,13 +4007,19 @@ impl NetEngine {
                         self.metrics.record_rx(sess.traffic_class, n as u64);
                         sess.last_active = now;
                         let payload = if sess.is_dns && filter_dns {
+                            let matched_query =
+                                sess.pending_dns.consume_reply_match(&buf[..n], now);
                             match process_dns_reply(&buf[..n], &self.egress) {
                                 DnsReplyOutcome::Allow(resolved) => {
-                                    resolved_ips.extend(resolved);
+                                    if matched_query {
+                                        resolved_ips.extend(resolved);
+                                    }
                                     buf[..n].to_vec()
                                 }
                                 DnsReplyOutcome::Rewrite { packet, resolved } => {
-                                    resolved_ips.extend(resolved);
+                                    if matched_query {
+                                        resolved_ips.extend(resolved);
+                                    }
                                     packet
                                 }
                                 DnsReplyOutcome::Refuse(refused) => {
@@ -4257,6 +4769,7 @@ mod tests {
                 expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, genuine_port),
                 traffic_class: TrafficClass::OutboundInternal,
                 is_dns: true,
+                pending_dns: PendingDnsTracker::default(),
                 socket: sock,
                 last_active: StdInstant::now(),
             },
@@ -4680,29 +5193,49 @@ mod tests {
 
     #[test]
     fn net_limits_scale_from_rlimit_and_enforce_explicit_quotas() {
-        let lim1024 = NetLimits::from_nofile(1024, NetQuotaConfig::default());
+        // Default quotas enforce safe production bounds even under high RLIMIT_NOFILE.
+        let lim_default = NetLimits::from_nofile(131_072, NetQuotaConfig::default());
+        assert_eq!(lim_default.fd_budget, (131_072 - NET_FD_HEADROOM) / 2);
+        assert_eq!(lim_default.max_inbound_tcp, DEFAULT_MAX_INBOUND_TCP);
+        assert_eq!(lim_default.max_outbound_tcp, DEFAULT_MAX_OUTBOUND_TCP);
+        assert_eq!(lim_default.max_udp, DEFAULT_MAX_UDP);
+        assert_eq!(lim_default.tcp_buf_size, 64 * 1024);
+        assert_eq!(lim_default.max_tcp_mem_bytes, 16 * 1024 * 1024);
+
+        // Smaller RLIMIT_NOFILE clamps default quotas cleanly to the available FD budget.
+        let lim1024_def = NetLimits::from_nofile(1024, NetQuotaConfig::default());
+        assert_eq!(lim1024_def.fd_budget, (1024 - NET_FD_HEADROOM) / 2);
+        assert_eq!(lim1024_def.max_inbound_tcp, lim1024_def.fd_budget);
+        assert_eq!(lim1024_def.max_outbound_tcp, lim1024_def.fd_budget);
+        assert_eq!(lim1024_def.max_udp, DEFAULT_MAX_UDP);
+
+        // Explicit unrestricted (all-zero) config scales from RLIMIT_NOFILE up to NET_FD_CEILING.
+        let lim1024 = NetLimits::from_nofile(1024, NetQuotaConfig::unrestricted());
         assert_eq!(lim1024.fd_budget, (1024 - NET_FD_HEADROOM) / 2);
         assert_eq!(lim1024.max_inbound_tcp, lim1024.fd_budget);
         assert_eq!(lim1024.max_outbound_tcp, lim1024.fd_budget);
         assert_eq!(lim1024.max_udp, lim1024.fd_budget);
-        assert_eq!(lim1024.tcp_buf_size, 256 * 1024);
+        assert_eq!(lim1024.tcp_buf_size, DEF_TCP_BUF_BYTES);
         assert_eq!(lim1024.max_tcp_mem_bytes, DEF_TCP_MEM_BYTES);
 
-        let lim_big = NetLimits::from_nofile(131_072, NetQuotaConfig::default());
+        let lim_big = NetLimits::from_nofile(131_072, NetQuotaConfig::unrestricted());
         assert_eq!(lim_big.fd_budget, (131_072 - NET_FD_HEADROOM) / 2);
         assert!(lim_big.max_outbound_tcp > 60_000);
         assert!(lim_big.max_inbound_tcp > 60_000);
         assert!(lim_big.max_udp > 60_000);
 
         // Extreme RLIMIT_NOFILE is capped by NET_FD_CEILING.
-        let lim_huge = NetLimits::from_nofile(10_000_000, NetQuotaConfig::default());
+        let lim_huge = NetLimits::from_nofile(10_000_000, NetQuotaConfig::unrestricted());
         assert_eq!(lim_huge.fd_budget, NET_FD_CEILING);
 
         // Small RLIMIT_NOFILE never exceeds `nofile - headroom`.
         let lim_tiny = NetLimits::from_nofile(32, NetQuotaConfig::default());
         assert_eq!(lim_tiny.fd_budget, 8);
+        assert_eq!(lim_tiny.max_outbound_tcp, 8);
+        assert_eq!(lim_tiny.max_udp, 8);
         let lim_small = NetLimits::from_nofile(128, NetQuotaConfig::default());
         assert_eq!(lim_small.fd_budget, 32);
+        assert_eq!(lim_small.max_outbound_tcp, 32);
 
         let quota = NetQuotaConfig {
             max_inbound_tcp: 8,
@@ -5147,6 +5680,7 @@ mod tests {
     fn tcp_memory_budget_adaptive_stepdown_deferred_connect_and_ephem_ports() {
         let ch = NetChannel::new();
         let quota = NetQuotaConfig {
+            tcp_buf_size: 256 * 1024,
             max_tcp_mem_bytes: 2 * 1024 * 1024, // 2 MiB budget
             ..Default::default()
         };
@@ -5351,6 +5885,7 @@ mod tests {
                 expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, fake_dns_port),
                 traffic_class: TrafficClass::OutboundPublic,
                 is_dns: true,
+                pending_dns: PendingDnsTracker::default(),
                 socket: sock,
                 last_active: StdInstant::now(),
             },
@@ -6087,6 +6622,10 @@ mod tests {
         eng.poller
             .register(dns_sock.as_raw_fd(), dns_tok, EV_READ)
             .unwrap();
+        let mut seeded_dns = PendingDnsTracker::default();
+        let seed_now = StdInstant::now();
+        seeded_dns.record_raw(0x9002, vec!["api.github.com".to_string()], seed_now);
+        seeded_dns.record_raw(0x9003, vec!["pypi.org".to_string()], seed_now);
         eng.udp_outbound_by_token.insert(
             dns_tok,
             UdpOutboundSession {
@@ -6097,8 +6636,9 @@ mod tests {
                 expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, fake_dns_port),
                 traffic_class: TrafficClass::OutboundPublic,
                 is_dns: true,
+                pending_dns: seeded_dns,
                 socket: dns_sock,
-                last_active: StdInstant::now(),
+                last_active: seed_now,
             },
         );
         eng.sync_active_udp();
@@ -7069,5 +7609,331 @@ mod tests {
         drop(eng);
         assert!(!agent_path.exists());
         assert!(!app_path.exists());
+    }
+
+    #[test]
+    fn bind_private_unix_socket_avoids_umask_race_and_serves_after_rename() {
+        let pid = std::process::id();
+        let root = PathBuf::from(format!("/tmp/kido-priv-sock-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        // Intentionally make parent group/world-traversable (0755) to exercise private temp subdir.
+        let mut dir_builder = std::fs::DirBuilder::new();
+        dir_builder.mode(0o755);
+        dir_builder.create(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut dir_threads = Vec::new();
+        for tid in 0..4usize {
+            let stop_c = Arc::clone(&stop);
+            let root_c = root.clone();
+            dir_threads.push(thread::spawn(move || {
+                for i in 0..120usize {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let d = root_c.join(format!("d-{tid}-{i}"));
+                    std::fs::create_dir_all(&d).unwrap();
+                    let f = d.join("probe.bin");
+                    std::fs::write(&f, b"ok").unwrap();
+                    let d_mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o700;
+                    assert_eq!(d_mode, 0o700, "concurrent dir creation lost owner rwx bits");
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }));
+        }
+
+        let mut bind_threads = Vec::new();
+        for tid in 0..4usize {
+            let root_c = root.clone();
+            bind_threads.push(thread::spawn(move || {
+                for i in 0..40usize {
+                    let p = root_c.join(format!("s-{tid}-{i}.sock"));
+                    let listener = bind_private_unix_socket(&p, "test socket").unwrap();
+                    let meta = std::fs::symlink_metadata(&p).unwrap();
+                    assert!(meta.file_type().is_socket());
+                    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+                    if i % 10 == 0 {
+                        let mut client = UnixStream::connect(&p).unwrap();
+                        client.write_all(b"ping").unwrap();
+                        let (mut srv, _) = loop {
+                            match listener.accept() {
+                                Ok(pair) => break pair,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(e) => panic!("accept after rename failed: {e}"),
+                            }
+                        };
+                        let mut buf = [0u8; 4];
+                        srv.read_exact(&mut buf).unwrap();
+                        assert_eq!(&buf, b"ping");
+                    }
+                    drop(listener);
+                    std::fs::remove_file(&p).unwrap();
+                }
+            }));
+        }
+
+        for h in bind_threads {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in dir_threads {
+            h.join().unwrap();
+        }
+
+        // Verify zero leftover `.u*` temp subdirs remain.
+        let leftover: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftover.is_empty(), "leftover entries in {root:?}: {leftover:?}");
+
+        // Exercise near-MAX_UNIX_SOCK_PATH_LEN fallback inside a private 0700 directory.
+        let mut priv_builder = std::fs::DirBuilder::new();
+        priv_builder.mode(0o700);
+        let pad_len = MAX_UNIX_SOCK_PATH_LEN
+            .saturating_sub(root.as_os_str().as_bytes().len() + 1 + 4);
+        let long_priv_dir = root.join("p".repeat(pad_len.max(1)));
+        priv_builder.create(&long_priv_dir).unwrap();
+        std::fs::set_permissions(&long_priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let long_sock = long_priv_dir.join("a.s");
+        assert!(long_sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCK_PATH_LEN);
+        let long_listener = bind_private_unix_socket(&long_sock, "long socket").unwrap();
+        let long_meta = std::fs::symlink_metadata(&long_sock).unwrap();
+        assert!(long_meta.file_type().is_socket());
+        assert_eq!(long_meta.permissions().mode() & 0o777, 0o600);
+        let _conn = UnixStream::connect(&long_sock).unwrap();
+        drop(long_listener);
+        std::fs::remove_file(&long_sock).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dns_deny_port_53_txid_qname_matching_and_http_keepalive_gate() {
+        // 1. deny-port=53 blocks virtual DNS 10.0.2.3:53 for both UDP and TCP.
+        let ch = NetChannel::new();
+        let pol_no_dns = EgressPolicy::from_spec("public-only,deny-port=53").unwrap();
+        let mut eng_no_dns = NetEngine::bind_with_policy(
+            Arc::clone(&ch),
+            DEFAULT_GUEST_MAC,
+            &[],
+            NetQuotaConfig::default(),
+            pol_no_dns,
+        )
+        .unwrap();
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+
+        let q = make_test_dns_query(0x3131, b"\x04pypi\x03org\x00", 1);
+        eng_no_dns.handle_guest_udp(GUEST_IP, 54001, DNS_IP, 53, &q);
+        assert!(eng_no_dns.udp_outbound_by_token.is_empty());
+        assert_eq!(eng_no_dns.metrics().snapshot().blocked_conns, 1);
+
+        let dns_syn = make_tcp_syn_eth(GUEST_IP, 54002, DNS_IP, 53, 1);
+        ch.push_tx_from_guest(dns_syn);
+        eng_no_dns.step(&mut ev, &mut tx, &mut gc, false);
+        assert_eq!(eng_no_dns.metrics().snapshot().blocked_conns, 2);
+
+        // 2. Unsolicited / wrong-TXID / wrong-QNAME DNS replies must NOT populate domain_ip_cache.
+        let ch2 = NetChannel::new();
+        let pol_dom = EgressPolicy::from_spec("allowlist,allow-domain=pypi.org").unwrap();
+        let mut eng = NetEngine::bind_with_policy(
+            Arc::clone(&ch2),
+            DEFAULT_GUEST_MAC,
+            &[],
+            NetQuotaConfig::default(),
+            pol_dom,
+        )
+        .unwrap();
+        let fake_dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fake_dns_port = fake_dns.local_addr().unwrap().port();
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dns_sock.set_nonblocking(true).unwrap();
+        let dns_local = dns_sock.local_addr().unwrap();
+        let dns_tok = eng.alloc_udp_token();
+        eng.poller
+            .register(dns_sock.as_raw_fd(), dns_tok, EV_READ)
+            .unwrap();
+        let now = StdInstant::now();
+        let mut tracker = PendingDnsTracker::default();
+        tracker.record_raw(0xAAAA, vec!["pypi.org".to_string()], now);
+        eng.udp_outbound_by_token.insert(
+            dns_tok,
+            UdpOutboundSession {
+                guest_src_ip: GUEST_IP,
+                guest_src_port: 54010,
+                virtual_dst_ip: DNS_IP,
+                virtual_dst_port: 53,
+                expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, fake_dns_port),
+                traffic_class: TrafficClass::OutboundPublic,
+                is_dns: true,
+                pending_dns: tracker,
+                socket: dns_sock,
+                last_active: now,
+            },
+        );
+
+        let make_a_reply = |txid: u16, qname: &[u8], ip: Ipv4Addr| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.extend_from_slice(&txid.to_be_bytes());
+            r.extend_from_slice(&0x8180u16.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&0u16.to_be_bytes());
+            r.extend_from_slice(&0u16.to_be_bytes());
+            r.extend_from_slice(qname);
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&[0xc0, 0x0c]);
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&60u32.to_be_bytes());
+            r.extend_from_slice(&4u16.to_be_bytes());
+            r.extend_from_slice(&ip.octets());
+            r
+        };
+
+        let spoof_ip = Ipv4Addr::new(93, 184, 216, 99);
+        let legit_ip = Ipv4Addr::new(93, 184, 216, 34);
+        // Wrong TXID -> ignored for domain_ip_cache.
+        fake_dns
+            .send_to(&make_a_reply(0xBBBB, b"\x04pypi\x03org\x00", spoof_ip), dns_local)
+            .unwrap();
+        // Right TXID, wrong QNAME -> ignored for domain_ip_cache.
+        fake_dns
+            .send_to(
+                &make_a_reply(0xAAAA, b"\x05other\x03org\x00", spoof_ip),
+                dns_local,
+            )
+            .unwrap();
+        for _ in 0..20 {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !eng.domain_ip_cache
+                .contains_active_ip(spoof_ip, StdInstant::now()),
+            "mismatched TXID/QNAME reply must not populate domain_ip_cache"
+        );
+
+        // Exact matching (0xAAAA, pypi.org) populates domain_ip_cache once.
+        fake_dns
+            .send_to(&make_a_reply(0xAAAA, b"\x04pypi\x03org\x00", legit_ip), dns_local)
+            .unwrap();
+        let dl = StdInstant::now() + Duration::from_secs(1);
+        while StdInstant::now() < dl
+            && !eng
+                .domain_ip_cache
+                .contains_active_ip(legit_ip, StdInstant::now())
+        {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(eng
+            .domain_ip_cache
+            .allows_ip_for_host(legit_ip, "pypi.org", StdInstant::now()));
+
+        // Replaying the consumed TXID 0xAAAA with a new IP must NOT poison domain_ip_cache.
+        let replay_ip = Ipv4Addr::new(93, 184, 216, 100);
+        fake_dns
+            .send_to(&make_a_reply(0xAAAA, b"\x04pypi\x03org\x00", replay_ip), dns_local)
+            .unwrap();
+        for _ in 0..20 {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!eng
+            .domain_ip_cache
+            .contains_active_ip(replay_ip, StdInstant::now()));
+    }
+
+    #[test]
+    fn net_engine_restores_domain_cache_and_tcp_anchor_hook() {
+        let ch = NetChannel::new();
+        let mut pol = EgressPolicy::from_spec("public-only,allow-domain=pypi.org").unwrap();
+        pol.add_blocked_host_ipv4(Ipv4Addr::new(198, 51, 100, 7));
+        let mut eng = NetEngine::bind_with_policy(
+            Arc::clone(&ch),
+            DEFAULT_GUEST_MAC,
+            &[],
+            NetQuotaConfig::default(),
+            pol,
+        )
+        .unwrap();
+
+        let restored = eng.restore_domain_ip_cache(&[
+            DomainIpSnapshotEntry {
+                domain: "pypi.org".to_string(),
+                ipv4: [151, 101, 0, 223],
+                remaining_ttl_secs: 180,
+            },
+            DomainIpSnapshotEntry {
+                domain: "pypi.org".to_string(),
+                ipv4: [198, 51, 100, 7], // blocked host IPv4
+                remaining_ttl_secs: 180,
+            },
+            DomainIpSnapshotEntry {
+                domain: "pypi.org".to_string(),
+                ipv4: [127, 0, 0, 1], // loopback
+                remaining_ttl_secs: 180,
+            },
+            DomainIpSnapshotEntry {
+                domain: "evil.example".to_string(), // disallowed domain
+                ipv4: [93, 184, 216, 34],
+                remaining_ttl_secs: 180,
+            },
+        ]);
+        assert_eq!(restored, 1);
+        assert!(eng.domain_ip_cache.allows_ip_for_host(
+            Ipv4Addr::new(151, 101, 0, 223),
+            "pypi.org",
+            StdInstant::now()
+        ));
+
+        // Default export is empty; FastRst accepts valid bundle returning 0, AnchoredMux fails closed.
+        assert!(eng.export_anchored_tcp_flows().is_empty());
+        let bundle = AnchoredTcpSnapshotBundle {
+            flows: vec![AnchoredTcpFlowSnapshot {
+                flow_id: [0x44; 16],
+                guest_ip: GUEST_IP,
+                guest_port: 50001,
+                remote_ip: Ipv4Addr::new(151, 101, 0, 223),
+                remote_port: 443,
+                state: AnchoredTcpState::Established,
+                local_seq: 1,
+                remote_seq: 2,
+                recv_wnd: 32768,
+                send_wnd: 32768,
+                rx_buffered: Vec::new(),
+                tx_buffered: Vec::new(),
+                anchor_token_id: "tok-1".to_string(),
+            }],
+        };
+        assert_eq!(
+            eng.prepare_restored_tcp_flows(&bundle, TcpAnchorRestoreMode::FastRst)
+                .unwrap(),
+            0
+        );
+        assert!(eng
+            .prepare_restored_tcp_flows(&bundle, TcpAnchorRestoreMode::AnchoredMux)
+            .is_err());
+
+        // Pause hook exports quiesced domain_ip_cache via NetPauseControl.
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (pause_ctrl, handle) = eng.spawn(Arc::clone(&shutdown)).unwrap();
+        pause_ctrl.pause();
+        let snap_dns = pause_ctrl.domain_ip_cache_snapshot();
+        assert_eq!(snap_dns.len(), 1);
+        assert_eq!(snap_dns[0].domain, "pypi.org");
+        assert_eq!(snap_dns[0].ipv4, [151, 101, 0, 223]);
+        shutdown.store(true, Ordering::Release);
+        pause_ctrl.wake_shutdown();
+        let _ = handle.join();
     }
 }

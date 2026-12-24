@@ -34,6 +34,9 @@ const DELTA_FLAGS_MASK: u32 = DELTA_FLAG_BASE_SPARSE_HASH | DELTA_FLAG_INCREMENT
 const MAX_DATA_EXTENT_BLOCKS: u64 = 256; // 1 MiB bounded data extent
 const MAX_TOMB_EXTENT_BLOCKS: u64 = 65_536; // 256 MiB bounded tombstone extent (0 payload bytes)
 const MAX_DELTA_EXTENTS: u64 = 16 * 1024 * 1024;
+/// Upper bound on total expanded block entries (`data + tombstone`) loaded into memory during
+/// `KC3DLT01` delta verification/import (1M entries = 16 MiB index, 4 GiB logical delta).
+pub const MAX_DELTA_IMPORT_ENTRIES: u64 = 1_048_576;
 const DELTA_BODY_DOMAIN: &[u8; 16] = b"KC3DLT01-BODY001";
 const DELTA_STREAM_DOMAIN: &[u8; 16] = b"KC3DLT01-FULL001";
 
@@ -135,8 +138,26 @@ impl DeltaHeader {
         let data_block_count = u64::from_le_bytes(raw[56..64].try_into().unwrap());
         let tombstone_block_count = u64::from_le_bytes(raw[64..72].try_into().unwrap());
         let max_blocks = disk_bytes.div_ceil(COW_BLOCK_SIZE);
-        if data_block_count.saturating_add(tombstone_block_count) > max_blocks {
+        let total_blocks = data_block_count
+            .checked_add(tombstone_block_count)
+            .ok_or_else(|| "KC3DLT01 block counts overflow u64".to_string())?;
+        if total_blocks > max_blocks {
             return Err("KC3DLT01 block counts exceed disk capacity".to_string());
+        }
+        if total_blocks > MAX_DELTA_IMPORT_ENTRIES {
+            return Err(format!(
+                "KC3DLT01 total block entries {total_blocks} exceeds safety limit {MAX_DELTA_IMPORT_ENTRIES}"
+            ));
+        }
+        if extent_count > MAX_DELTA_IMPORT_ENTRIES {
+            return Err(format!(
+                "KC3DLT01 extent_count {extent_count} exceeds safety limit {MAX_DELTA_IMPORT_ENTRIES}"
+            ));
+        }
+        if extent_count > total_blocks {
+            return Err(format!(
+                "KC3DLT01 extent_count {extent_count} exceeds total_blocks {total_blocks}"
+            ));
         }
         let mut base_sha256 = [0u8; 32];
         base_sha256.copy_from_slice(&raw[72..104]);
@@ -422,11 +443,26 @@ fn verify_and_index_delta(file: &File, file_len: u64) -> Result<VerifiedDelta, S
         .checked_sub(DELTA_TRAILER_BYTES as u64)
         .ok_or_else(|| "KC3DLT01 delta truncated before trailer".to_string())?;
 
+    let body_bytes = body_limit
+        .checked_sub(DELTA_HDR_BYTES as u64)
+        .ok_or_else(|| "KC3DLT01 delta body length underflow".to_string())?;
+    let max_file_extents = body_bytes / (DELTA_EXT_HDR_BYTES as u64);
+    if hdr.extent_count > max_file_extents {
+        return Err(format!(
+            "KC3DLT01 extent_count {} exceeds physical file capacity ({max_file_extents})",
+            hdr.extent_count
+        ));
+    }
+
     let cap = usize::try_from(hdr.extent_count.min(65_536)).unwrap_or(65_536);
     let mut runs = Vec::with_capacity(cap);
     let mut prev_end = 0u64;
     let mut seen_data = 0u64;
     let mut seen_tomb = 0u64;
+    let total_blocks = hdr
+        .data_block_count
+        .checked_add(hdr.tombstone_block_count)
+        .ok_or_else(|| "KC3DLT01 block counts overflow u64".to_string())?;
     let mut io_scratch = ZeroizingBytes::with_len(256 * 1024);
 
     for idx in 0..hdr.extent_count {
@@ -507,6 +543,12 @@ fn verify_and_index_delta(file: &File, file_len: u64) -> Result<VerifiedDelta, S
                 seen_data = seen_data
                     .checked_add(block_count)
                     .ok_or_else(|| "KC3DLT01 data block count overflow".to_string())?;
+                if seen_data > hdr.data_block_count {
+                    return Err(format!(
+                        "KC3DLT01 data block count exceeded header limit {} at extent {idx}",
+                        hdr.data_block_count
+                    ));
+                }
             }
             DELTA_KIND_TOMBSTONE => {
                 if block_count > MAX_TOMB_EXTENT_BLOCKS {
@@ -517,12 +559,26 @@ fn verify_and_index_delta(file: &File, file_len: u64) -> Result<VerifiedDelta, S
                 seen_tomb = seen_tomb
                     .checked_add(block_count)
                     .ok_or_else(|| "KC3DLT01 tombstone block count overflow".to_string())?;
+                if seen_tomb > hdr.tombstone_block_count {
+                    return Err(format!(
+                        "KC3DLT01 tombstone block count exceeded header limit {} at extent {idx}",
+                        hdr.tombstone_block_count
+                    ));
+                }
             }
             other => {
                 return Err(format!(
                     "unknown KC3DLT01 extent kind {other} at extent {idx}"
                 ));
             }
+        }
+        if seen_data
+            .checked_add(seen_tomb)
+            .is_none_or(|t| t > total_blocks)
+        {
+            return Err(format!(
+                "KC3DLT01 cumulative block count exceeded header total {total_blocks} at extent {idx}"
+            ));
         }
         runs.push(DeltaRunIndex {
             kind,
@@ -1039,11 +1095,26 @@ impl Cow3Arena {
             );
         }
 
-        let total_entries = usize::try_from(
-            hdr.data_block_count
-                .saturating_add(hdr.tombstone_block_count),
-        )
-        .map_err(|_| "KC3DLT01 entry count overflows usize".to_string())?;
+        let total_entries_u64 = hdr
+            .data_block_count
+            .checked_add(hdr.tombstone_block_count)
+            .ok_or_else(|| "KC3DLT01 entry count overflows u64".to_string())?;
+        if total_entries_u64 > MAX_DELTA_IMPORT_ENTRIES {
+            return Err(format!(
+                "KC3DLT01 entry count {total_entries_u64} exceeds safety limit {MAX_DELTA_IMPORT_ENTRIES}"
+            ));
+        }
+        let runs_entries = runs
+            .iter()
+            .try_fold(0u64, |acc, r| acc.checked_add(r.block_count))
+            .ok_or_else(|| "KC3DLT01 run block count overflow".to_string())?;
+        if runs_entries != total_entries_u64 {
+            return Err(format!(
+                "KC3DLT01 run entry sum {runs_entries} does not match header count {total_entries_u64}"
+            ));
+        }
+        let total_entries = usize::try_from(total_entries_u64)
+            .map_err(|_| "KC3DLT01 entry count overflows usize".to_string())?;
         let mut sorted_entries: Vec<(u64, bool)> = Vec::with_capacity(total_entries);
         for run in &runs {
             let is_tomb = run.kind == DELTA_KIND_TOMBSTONE;
@@ -1441,6 +1512,133 @@ mod tests {
         let mut got = vec![0u8; disk_size];
         reopened.read_snapshot_range(tip, 0, &mut got).unwrap();
         assert_eq!(got, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kc3dlt01_rejects_excessive_tombstone_and_extent_counts_before_allocation() {
+        let dir = unique_delta_tmp("cap");
+        let base_path = dir.join("base.img");
+        let disk_size = 64 * 1024usize;
+        let base_data = write_base(&base_path, disk_size);
+        let base_sha = Sha256::digest(&base_data);
+
+        // 1. Header declaring more than MAX_DELTA_IMPORT_ENTRIES fails decode immediately.
+        let huge_hdr = DeltaHeader {
+            flags: 0,
+            block_bytes: COW_BLOCK_SIZE as u32,
+            disk_bytes: (MAX_DELTA_IMPORT_ENTRIES + 8) * COW_BLOCK_SIZE,
+            source_snap_id: 1,
+            parent_snap_id: 0,
+            extent_count: 1,
+            data_block_count: 0,
+            tombstone_block_count: MAX_DELTA_IMPORT_ENTRIES + 1,
+            base_sha256: base_sha,
+            body_sha256: [0u8; 32],
+        };
+        let encoded = huge_hdr.encode();
+        let err = DeltaHeader::decode(&encoded).expect_err("oversized tombstone count must fail");
+        assert!(err.contains("exceeds safety limit"), "unexpected error: {err}");
+
+        // 2. Overflowing data_block_count + tombstone_block_count fails decode.
+        let ovf_hdr = DeltaHeader {
+            data_block_count: u64::MAX,
+            tombstone_block_count: 1,
+            ..huge_hdr
+        };
+        assert!(DeltaHeader::decode(&ovf_hdr.encode()).is_err());
+
+        // 3. extent_count > total_blocks fails decode immediately (since each extent >= 1 block).
+        let excess_ext_hdr = DeltaHeader {
+            flags: 0,
+            block_bytes: COW_BLOCK_SIZE as u32,
+            disk_bytes: disk_size as u64,
+            source_snap_id: 1,
+            parent_snap_id: 0,
+            extent_count: 5,
+            data_block_count: 1,
+            tombstone_block_count: 1,
+            base_sha256: base_sha,
+            body_sha256: [0u8; 32],
+        };
+        let ext_err = DeltaHeader::decode(&excess_ext_hdr.encode())
+            .expect_err("extent_count > total_blocks must fail decode");
+        assert!(
+            ext_err.contains("exceeds total_blocks"),
+            "unexpected decode error: {ext_err}"
+        );
+
+        // 4. File with valid non-zero base_sha256 and trailer whose extent_count <= total_blocks
+        //    but > physical body capacity hits the max_file_extents check before Vec allocation.
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        let dst_dir = dir.join("dst");
+        let mut dst_arena = Cow3Arena::create(&dst_dir, &base_path, cfg, None).unwrap();
+        let bad_delta = dir.join("inflated-extents.kc3d");
+        let empty_body_hash = Sha256::digest(DELTA_BODY_DOMAIN);
+        let inflated = DeltaHeader {
+            flags: 0,
+            block_bytes: COW_BLOCK_SIZE as u32,
+            disk_bytes: disk_size as u64,
+            source_snap_id: 1,
+            parent_snap_id: 0,
+            extent_count: 10,
+            data_block_count: 0,
+            tombstone_block_count: 10,
+            base_sha256: base_sha,
+            body_sha256: empty_body_hash,
+        };
+        let mut raw_bytes = Vec::with_capacity(DELTA_HDR_BYTES + DELTA_TRAILER_BYTES);
+        let hdr_raw = inflated.encode();
+        raw_bytes.extend_from_slice(&hdr_raw);
+        let stream_sha = compute_stream_sha256(&hdr_raw, &empty_body_hash);
+        raw_bytes.extend_from_slice(&stream_sha);
+        raw_bytes.resize(DELTA_HDR_BYTES + DELTA_TRAILER_BYTES, 0);
+        std::fs::write(&bad_delta, &raw_bytes).unwrap();
+        let imp_err = dst_arena
+            .import_delta(&bad_delta, 0)
+            .expect_err("inflated extent_count must fail closed");
+        assert!(
+            imp_err.contains("exceeds physical file capacity"),
+            "unexpected import_delta error: {imp_err}"
+        );
+
+        // 5. In-flight extent loop rejects seen_tomb exceeding hdr.tombstone_block_count before EOF.
+        let inflight_delta = dir.join("inflight-overflow.kc3d");
+        let mut body = Vec::new();
+        body.extend_from_slice(&encode_extent_hdr(DELTA_KIND_TOMBSTONE, 0, 2));
+        body.extend_from_slice(&encode_extent_hdr(DELTA_KIND_TOMBSTONE, 2, 2));
+        let mut bh = Sha256::new();
+        bh.update(DELTA_BODY_DOMAIN);
+        bh.update(&body);
+        let bsha = bh.finalize();
+        let inflight_hdr = DeltaHeader {
+            flags: 0,
+            block_bytes: COW_BLOCK_SIZE as u32,
+            disk_bytes: disk_size as u64,
+            source_snap_id: 1,
+            parent_snap_id: 0,
+            extent_count: 2,
+            data_block_count: 0,
+            tombstone_block_count: 2,
+            base_sha256: base_sha,
+            body_sha256: bsha,
+        };
+        let ih_raw = inflight_hdr.encode();
+        let mut i_bytes = Vec::new();
+        i_bytes.extend_from_slice(&ih_raw);
+        i_bytes.extend_from_slice(&body);
+        i_bytes.extend_from_slice(&compute_stream_sha256(&ih_raw, &bsha));
+        i_bytes.resize(DELTA_HDR_BYTES + body.len() + DELTA_TRAILER_BYTES, 0);
+        std::fs::write(&inflight_delta, &i_bytes).unwrap();
+        let if_err = dst_arena
+            .import_delta(&inflight_delta, 0)
+            .expect_err("in-flight tombstone overrun must fail inside extent loop");
+        assert!(
+            if_err.contains("exceeded header limit"),
+            "unexpected in-flight error: {if_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

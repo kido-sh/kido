@@ -5,15 +5,13 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "linux")]
 use std::mem::offset_of;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-#[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(target_os = "linux")]
@@ -63,10 +61,15 @@ use crate::memory::{clamp_hot_extents, host_page_size, GuestMemory};
 #[cfg(target_os = "linux")]
 use crate::migration::{
     count_dirty_pages, export_ram_dirty_round, export_ram_from_guest_memory, format_hex32,
-    merge_dirty_bitmaps, or_slot_bitmap_into_ram_bitmap, probe_local_host_profile, sha256_path,
-    validate_control_output_file, IrqchipKind, MigrationArtifactRef, MigrationDiskDeltaRef,
-    MigrationManifest, PrecopyConvergence, PrecopyConvergenceConfig, RamCompression,
-    MIGRATION_FILE_NAME,
+    merge_dirty_bitmaps, or_slot_bitmap_into_ram_bitmap, parse_precopy_start_arg,
+    probe_local_host_profile, sha256_path, validate_control_output_file, IrqchipKind,
+    MigrationArtifactRef, MigrationDiskDeltaRef, MigrationManifest, PrecopyConvergence,
+    RamCompression, MIGRATION_FILE_NAME,
+};
+#[cfg(target_os = "linux")]
+use crate::raid1::{
+    capture_epoch_ram_under_pause, cleanup_stopped_raid1_session, finalize_captured_epoch,
+    parse_raid1_start_arg, Raid1EpochSession,
 };
 #[cfg(target_os = "linux")]
 use crate::mmio::MmioBus;
@@ -89,6 +92,8 @@ use crate::snapshot::{
 use crate::virtio::blk::VirtioBlk;
 #[cfg(target_os = "linux")]
 use crate::virtio::metal::{Bar4SliceMapper, ShmBacking, ShmDirtySync, VirtioMetal};
+#[cfg(target_os = "linux")]
+use crate::virtio::vsock::VirtioVsock;
 
 #[cfg(target_os = "linux")]
 const KVM_API_VERSION: i32 = 12;
@@ -798,6 +803,9 @@ impl Drop for KvmBar4Mapper {
 #[cfg(target_os = "linux")]
 pub struct SnapshotContext {
     pub control_sock: Option<PathBuf>,
+    pub ctrl_listener: Option<UnixListener>,
+    pub ctrl_stream: Option<UnixStream>,
+    pub control_peer_pid: Option<libc::pid_t>,
     pub allow_snapshot: bool,
     pub mem: Arc<GuestMemory>,
     pub parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
@@ -811,6 +819,7 @@ pub struct SnapshotContext {
     pub pci_bus: Arc<PciBus>,
     pub ready_msg: &'static str,
     pub metal: Option<Arc<VirtioMetal>>,
+    pub vsock: Option<Arc<VirtioVsock>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -865,6 +874,7 @@ pub fn max_ipa_bits() -> u32 {
 struct GuestDirtyTrackState {
     enabled: bool,
     slot_bitmaps: Vec<Vec<u64>>,
+    vsock: Option<Arc<VirtioVsock>>,
 }
 
 /// Manages KVM guest RAM dirty-page logging (`KVM_MEM_LOG_DIRTY_PAGES`,
@@ -890,8 +900,13 @@ impl KvmGuestDirtyTracker {
             state: Mutex::new(GuestDirtyTrackState {
                 enabled: false,
                 slot_bitmaps: Vec::new(),
+                vsock: None,
             }),
         }
+    }
+
+    pub fn attach_vsock(&self, vsock: Option<Arc<VirtioVsock>>) {
+        self.state.lock().unwrap().vsock = vsock;
     }
 
     fn set_region_retry(&self, region: kvm_userspace_memory_region) -> Result<(), String> {
@@ -1008,6 +1023,21 @@ impl KvmGuestDirtyTracker {
         }
         self.mem.enable_dma_dirty_tracking();
         let _ = self.mem.swap_dma_dirty_pages();
+        if let Some(ref vsock) = st.vsock {
+            if let Err(e) = vsock.enable_dirty_log(&self.mem) {
+                self.mem.disable_dma_dirty_tracking();
+                for (rb_idx, &(rb_gpa, rb_off, rb_len)) in regions.iter().enumerate() {
+                    let _ = self.set_region_retry(kvm_userspace_memory_region {
+                        slot: rb_idx as u32,
+                        flags: 0,
+                        guest_phys_addr: rb_gpa,
+                        memory_size: rb_len as u64,
+                        userspace_addr: unsafe { self.mem.host_ptr().add(rb_off) } as u64,
+                    });
+                }
+                return Err(e);
+            }
+        }
         st.slot_bitmaps = bitmaps;
         st.enabled = true;
         Ok(self.manual_dirty_clear)
@@ -1079,11 +1109,14 @@ impl KvmGuestDirtyTracker {
         // during the upcoming RAM read set fresh bits for the next round.
         let dma_dirty = self.mem.swap_dma_dirty_pages();
         merge_dirty_bitmaps(&mut merged, &dma_dirty);
+        if let Some(ref vsock) = st.vsock {
+            vsock.harvest_dirty_into_ram_bitmap(&self.mem, self.host_page_size, &mut merged);
+        }
         Ok(merged)
     }
 
     /// Disables KVM dirty-page logging on all guest RAM memslots and turns off
-    /// `DmaDirtyTracker`. Safe to call when already disabled.
+    /// `DmaDirtyTracker` and `vhost-vsock` dirty logging. Safe to call when already disabled.
     pub fn disable_dirty_tracking(&self) -> Result<(), String> {
         let mut st = self.state.lock().unwrap();
         if !st.enabled {
@@ -1091,6 +1124,11 @@ impl KvmGuestDirtyTracker {
         }
         self.mem.disable_dma_dirty_tracking();
         let mut first_err: Option<String> = None;
+        if let Some(ref vsock) = st.vsock {
+            if let Err(e) = vsock.disable_dirty_log() {
+                first_err = Some(e);
+            }
+        }
         for (slot_idx, (gpa, host_off, byte_len)) in self.mem.regions().into_iter().enumerate() {
             let region = kvm_userspace_memory_region {
                 slot: slot_idx as u32,
@@ -1741,9 +1779,20 @@ impl KvmVm {
     {
         install_kick_signal_handler();
         let wake_fd = Arc::new(create_eventfd()?);
-        let ctrl_listener = match snap_ctx.control_sock {
-            Some(ref p) => Some(bind_control_socket(p)?),
-            None => None,
+        let mut ctrl_channel = snap_ctx
+            .ctrl_stream
+            .map(crate::ControlFdChannel::new);
+        let control_peer_pid = snap_ctx.control_peer_pid;
+        let ctrl_listener = if ctrl_channel.is_some() {
+            None
+        } else {
+            match snap_ctx.ctrl_listener {
+                Some(listener) => Some(listener),
+                None => match snap_ctx.control_sock {
+                    Some(ref p) => Some(bind_control_socket(p)?),
+                    None => None,
+                },
+            }
         };
         struct SockCleanup(Option<PathBuf>);
         impl Drop for SockCleanup {
@@ -1753,7 +1802,11 @@ impl KvmVm {
                 }
             }
         }
-        let _sock_cleanup = SockCleanup(snap_ctx.control_sock.clone());
+        let _sock_cleanup = SockCleanup(if ctrl_channel.is_some() {
+            None
+        } else {
+            snap_ctx.control_sock.clone()
+        });
 
         let num_vcpus = self.vcpus.len();
         let gic = Arc::new(self.gic);
@@ -1767,6 +1820,7 @@ impl KvmVm {
                 self.manual_dirty_clear,
             ))
         });
+        dirty_tracker.attach_vsock(snap_ctx.vsock.clone());
         let shutdown = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let pause_sync = Arc::new((
@@ -1780,19 +1834,25 @@ impl KvmVm {
             }),
             Condvar::new(),
         ));
-        let tids: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::with_capacity(num_vcpus)));
+        let tids: Arc<Mutex<Vec<libc::pid_t>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(num_vcpus)));
         let alive = Arc::new((Mutex::new(0usize), Condvar::new()));
         let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         struct TidGuard {
-            tid: usize,
-            tids: Arc<Mutex<Vec<usize>>>,
+            tid: libc::pid_t,
+            tids: Arc<Mutex<Vec<libc::pid_t>>>,
             alive: Arc<(Mutex<usize>, Condvar)>,
         }
         impl Drop for TidGuard {
             fn drop(&mut self) {
-                self.tids.lock().unwrap().retain(|&t| t != self.tid);
-                let mut count = self.alive.0.lock().unwrap();
+                if self.tid > 0 {
+                    self.tids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|&t| t != self.tid);
+                }
+                let mut count = self.alive.0.lock().unwrap_or_else(|e| e.into_inner());
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.alive.1.notify_all();
@@ -1823,13 +1883,23 @@ impl KvmVm {
                     if !t_pin_mask.is_empty() {
                         let _ = pin_current_thread(&t_pin_mask);
                     }
-                    let my_tid = unsafe { libc::pthread_self() as usize };
-                    t_tids.lock().unwrap().push(my_tid);
+                    let my_tid = current_kernel_tid();
+                    if my_tid > 0 {
+                        t_tids.lock().unwrap().push(my_tid);
+                    }
                     let _guard = TidGuard {
                         tid: my_tid,
                         tids: Arc::clone(&t_tids),
                         alive: Arc::clone(&t_alive),
                     };
+                    if my_tid <= 0 {
+                        let mut slot = t_first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(format!("vcpu{cpu_idx}: failed to query kernel thread id"));
+                        }
+                        signal_shutdown(&t_shutdown, &t_tids, wake_fd_thread.as_raw_fd(), 0);
+                        return;
+                    }
 
                     if let Err(msg) = configure_vcpu_signal_mask(&vcpu) {
                         let mut slot = t_first_err.lock().unwrap();
@@ -2126,6 +2196,7 @@ impl KvmVm {
                 pl011: snap_ctx.pl011.snapshot(),
                 pl031: snap_ctx.pl031.snapshot(),
                 pci: pci_snap,
+                domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
             };
 
             let ram_path = dir.join(RAM_FILE_NAME);
@@ -2266,28 +2337,41 @@ impl KvmVm {
             ram_streams: Vec<MigrationArtifactRef>,
         }
         let precopy_session: Mutex<Option<PrecopySession>> = Mutex::new(None);
+        let raid1_session: Mutex<Option<Raid1EpochSession>> = Mutex::new(None);
 
-        let do_migrate_precopy_start = || -> Result<String, String> {
+        let do_migrate_precopy_start = |arg: Option<&str>| -> Result<String, String> {
             if !snap_ctx.allow_snapshot {
                 return Err("cannot migrate VM with live virtio-fs shares".to_string());
             }
             if shutdown.load(Ordering::Acquire) {
                 return Err("VM is shutting down".to_string());
             }
+            let cfg = parse_precopy_start_arg(arg)?;
             let mut guard = precopy_session.lock().unwrap();
+            let raid1_guard = raid1_session.lock().unwrap();
+            if raid1_guard.is_some() {
+                return Err(
+                    "cannot start migration pre-copy while RAID1 epoch session is active"
+                        .to_string(),
+                );
+            }
             if guard.is_some() {
                 return Err("migration pre-copy session is already active".to_string());
             }
             let manual_clear = dirty_tracker.enable_dirty_tracking()?;
             *guard = Some(PrecopySession {
                 next_round: 0,
-                convergence: PrecopyConvergence::new(PrecopyConvergenceConfig::default()),
+                convergence: PrecopyConvergence::new(cfg),
                 ram_streams: Vec::new(),
             });
             Ok(format!(
-                "{{\"manual_dirty_clear\":{manual_clear},\"page_size\":{},\"ram_size\":{}}}",
+                "{{\"manual_dirty_clear\":{manual_clear},\"page_size\":{},\"ram_size\":{},\"max_rounds\":{},\"target_dirty_bytes\":{},\"min_progress_pct\":{},\"max_stall_rounds\":{}}}",
                 current_host_page_size(),
-                snap_ctx.mem.len()
+                snap_ctx.mem.len(),
+                cfg.max_rounds,
+                cfg.target_dirty_bytes,
+                cfg.min_progress_pct,
+                cfg.max_stall_rounds,
             ))
         };
 
@@ -2351,8 +2435,13 @@ impl KvmVm {
 
         let do_migrate_precopy_abort = || -> Result<(), String> {
             let mut guard = precopy_session.lock().unwrap();
-            *guard = None;
-            dirty_tracker.disable_dirty_tracking()
+            let raid1_guard = raid1_session.lock().unwrap();
+            let had_precopy = guard.take().is_some();
+            if had_precopy && raid1_guard.is_none() {
+                dirty_tracker.disable_dirty_tracking()
+            } else {
+                Ok(())
+            }
         };
 
         let do_migrate_finalize = |arg: &str,
@@ -2386,11 +2475,17 @@ impl KvmVm {
             let final_ram_name = "ram-final.kram";
             let final_ram_path = dir.join(final_ram_name);
             let page_sz = host_page_size();
-            let active_session = precopy_session.lock().unwrap().take();
+            let (active_session, has_raid1) = {
+                let mut pg = precopy_session.lock().unwrap();
+                let rg = raid1_session.lock().unwrap();
+                (pg.take(), rg.is_some())
+            };
             let (mut ram_streams, final_stats) = match active_session {
                 Some(sess) if sess.next_round > 0 => {
                     let final_bitmap = dirty_tracker.harvest_dirty_bitmap()?;
-                    let _ = dirty_tracker.disable_dirty_tracking();
+                    if !has_raid1 {
+                        let _ = dirty_tracker.disable_dirty_tracking();
+                    }
                     let stats = export_ram_dirty_round(
                         &snap_ctx.mem,
                         &final_bitmap,
@@ -2401,8 +2496,10 @@ impl KvmVm {
                     )?;
                     (sess.ram_streams, stats)
                 }
-                _ => {
-                    let _ = dirty_tracker.disable_dirty_tracking();
+                other => {
+                    if other.is_some() && !has_raid1 {
+                        let _ = dirty_tracker.disable_dirty_tracking();
+                    }
                     let stats = export_ram_from_guest_memory(
                         &snap_ctx.mem,
                         &final_ram_path,
@@ -2449,6 +2546,7 @@ impl KvmVm {
                 pl011: snap_ctx.pl011.snapshot(),
                 pl031: snap_ctx.pl031.snapshot(),
                 pci: pci_snap,
+                domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
             };
 
             let hotset_path = dir.join(HOTSET_FILE_NAME);
@@ -2511,9 +2609,9 @@ impl KvmVm {
                 vgic: vgic_snap,
                 devices,
             };
+            // State is embedded in migration.kmig with state_sha256 (extracted by apply-ram
+            // --state-out); do not emit a redundant loose state.bin file in the bundle directory.
             let state_blob = vm_snap.encode()?;
-            let state_path = dir.join(STATE_FILE_NAME);
-            vm_snap.write_to_file(&state_path)?;
 
             let irqchip = match gic_version {
                 GicVersion::V3 => IrqchipKind::GicV3,
@@ -2539,6 +2637,199 @@ impl KvmVm {
             ))
         };
 
+        let do_raid1_epoch_start = |arg: Option<&str>| -> Result<String, String> {
+            if !snap_ctx.allow_snapshot {
+                return Err("cannot run RAID1 epoch capture with live virtio-fs shares".to_string());
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return Err("VM is shutting down".to_string());
+            }
+            let max_retained = parse_raid1_start_arg(arg)?;
+            let precopy_guard = precopy_session.lock().unwrap();
+            let mut guard = raid1_session.lock().unwrap();
+            if precopy_guard.is_some() {
+                return Err(
+                    "cannot start RAID1 epoch session while migration pre-copy is active"
+                        .to_string(),
+                );
+            }
+            if guard.is_some() {
+                return Err("RAID1 epoch session is already active".to_string());
+            }
+            let sess = Raid1EpochSession::new(max_retained)?;
+            let manual_clear = dirty_tracker.enable_dirty_tracking()?;
+            if let Err(e) = dirty_tracker.harvest_dirty_bitmap() {
+                let _ = dirty_tracker.disable_dirty_tracking();
+                return Err(e);
+            }
+            *guard = Some(sess);
+            Ok(format!(
+                "{{\"epoch_id\":0,\"manual_dirty_clear\":{manual_clear},\"page_size\":{},\"ram_size\":{},\"max_retained_epochs\":{max_retained}}}",
+                current_host_page_size(),
+                snap_ctx.mem.len(),
+            ))
+        };
+
+        let do_raid1_epoch_capture = |arg: &str,
+                                      is_paused: &mut bool,
+                                      clock: &mut crate::metrics::VmRuntimeClock|
+         -> Result<String, String> {
+            if !snap_ctx.allow_snapshot {
+                return Err("cannot run RAID1 epoch capture with live virtio-fs shares".to_string());
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return Err("VM is shutting down".to_string());
+            }
+            let dir = validate_snapshot_dir(arg)?;
+            let mut sess_guard = raid1_session.lock().unwrap();
+            let Some(session) = sess_guard.as_mut() else {
+                return Err(
+                    "no active RAID1 epoch session; call RAID1_EPOCH_START first".to_string(),
+                );
+            };
+            let epoch_id = session.next_epoch_id;
+            let _ = session.current_round_index_u32()?;
+            let _ = epoch_id
+                .checked_add(1)
+                .ok_or_else(|| "RAID1 epoch_id overflow".to_string())?;
+            let prev_snap_id = session.anchors.parent_snap_id();
+            let total_start = std::time::Instant::now();
+            let ram_path = dir.join(format!("epoch-{epoch_id}.kram"));
+            let page_sz = host_page_size();
+
+            let was_paused = *is_paused;
+            let pause_start = std::time::Instant::now();
+            if !was_paused {
+                do_pause(is_paused, clock);
+                if !*is_paused {
+                    return Err("failed to pause VM for RAID1_EPOCH_CAPTURE".to_string());
+                }
+            }
+
+            let captured_res = (|| -> Result<_, String> {
+                if let Some(ref metal) = snap_ctx.metal {
+                    metal.drain_prewarmed_pool();
+                    metal.quiesce_for_snapshot()?;
+                }
+                let expected_alive = *alive.0.lock().unwrap();
+                if expected_alive != num_vcpus {
+                    return Err(format!(
+                        "expected {num_vcpus} live vCPU threads, found {expected_alive}"
+                    ));
+                }
+
+                // Harvest and immediately merge into session.pending_dirty_bitmap before any
+                // fallible operation so a failed capture never drops dirty RAM pages on retry.
+                let bitmap = dirty_tracker.harvest_dirty_bitmap()?;
+                let (dirty_pages, captured_ram) = capture_epoch_ram_under_pause(
+                    session,
+                    &bitmap,
+                    &snap_ctx.mem,
+                    page_sz,
+                    &ram_path,
+                )?;
+
+                let vcpu_snaps = {
+                    let (mu, cv) = &*pause_sync;
+                    let mut st = mu.lock().unwrap();
+                    st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
+                    st.captured = 0;
+                    st.vcpu_snaps.fill(None);
+                    cv.notify_all();
+                    while st.captured < num_vcpus && !shutdown.load(Ordering::Acquire) {
+                        let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
+                        st = g;
+                    }
+                    if shutdown.load(Ordering::Acquire) {
+                        return Err("VM shut down during RAID1_EPOCH_CAPTURE".to_string());
+                    }
+                    let mut out = Vec::with_capacity(num_vcpus);
+                    for (idx, slot) in st.vcpu_snaps.iter_mut().enumerate() {
+                        match slot.take() {
+                            Some(Ok(v)) => out.push(v),
+                            Some(Err(e)) => return Err(format!("capture vcpu{idx}: {e}")),
+                            None => return Err(format!("missing vcpu{idx} snapshot")),
+                        }
+                    }
+                    out
+                };
+                let vgic_snap = capture_vgic_state(&gic, gic_version, &mpidrs)?;
+                let pci_snap = snap_ctx.pci_bus.snapshot()?;
+                let devices = DevicesSnapshot {
+                    spi_sources: snap_ctx.spi_mux.snapshot(),
+                    pl011: snap_ctx.pl011.snapshot(),
+                    pl031: snap_ctx.pl031.snapshot(),
+                    pci: pci_snap,
+                    domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
+                };
+                let vm_snap = VmSnapshot {
+                    meta: SnapshotMeta {
+                        arch_id: ARCH_AARCH64,
+                        gic_version,
+                        host_page_size: current_host_page_size(),
+                        ipa_bits,
+                        ecam_base: snap_ctx.ecam.base,
+                        ecam_size: snap_ctx.ecam.size,
+                        ram_base: snap_ctx.mem.base(),
+                        ram_size: snap_ctx.mem.len() as u64,
+                        ram_nonzero_pages: dirty_pages,
+                        num_cpus: num_vcpus as u32,
+                        guest_mac: snap_ctx.net_pause.guest_mac(),
+                        disk_sizes: snap_ctx.disk_sizes.clone(),
+                    },
+                    vcpus: vcpu_snaps,
+                    vgic: vgic_snap,
+                    devices,
+                };
+                let state_blob = vm_snap.encode()?;
+                // Commit CoW3 anchor last inside the pause so earlier errors leave no anchor.
+                let committed_snap_id = if let Some(ref blk) = snap_ctx.root_blk {
+                    if blk.is_cow3() {
+                        Some(blk.commit_cow3_snapshot()?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok((dirty_pages, captured_ram, state_blob, committed_snap_id))
+            })();
+
+            if !was_paused && *is_paused {
+                do_resume(is_paused, clock);
+            }
+            let pause_us = pause_start.elapsed().as_micros() as u64;
+            let (dirty_pages, captured_ram, state_blob, committed_snap_id) = captured_res?;
+            finalize_captured_epoch(
+                session,
+                &dir,
+                snap_ctx.mem.len() as u64,
+                page_sz,
+                dirty_pages,
+                captured_ram,
+                &state_blob,
+                snap_ctx.root_blk.as_deref(),
+                prev_snap_id,
+                committed_snap_id,
+                pause_us,
+                total_start,
+            )
+        };
+
+        let do_raid1_epoch_stop = || -> Result<(), String> {
+            let precopy_guard = precopy_session.lock().unwrap();
+            let prev = raid1_session.lock().unwrap().take();
+            let Some(mut sess) = prev else {
+                return Ok(());
+            };
+            cleanup_stopped_raid1_session(&mut sess, snap_ctx.root_blk.as_deref());
+            if precopy_guard.is_none() {
+                dirty_tracker.disable_dirty_tracking()
+            } else {
+                Ok(())
+            }
+        };
+
         let mut fds = vec![
             libc::pollfd {
                 fd: sig_fd.as_raw_fd(),
@@ -2551,7 +2842,13 @@ impl KvmVm {
                 revents: 0,
             },
         ];
-        if let Some(ref listener) = ctrl_listener {
+        if let Some(ref ch) = ctrl_channel {
+            fds.push(libc::pollfd {
+                fd: ch.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        } else if let Some(ref listener) = ctrl_listener {
             fds.push(libc::pollfd {
                 fd: listener.as_raw_fd(),
                 events: libc::POLLIN,
@@ -2597,33 +2894,58 @@ impl KvmVm {
                     break;
                 }
             }
-            if fds.len() > 2 && (fds[2].revents & libc::POLLIN) != 0 {
-                if let Some(ref listener) = ctrl_listener {
-                    loop {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                handle_control_client(
-                                    stream,
-                                    &mut is_paused,
-                                    &mut vm_clock,
-                                    &ControlHandlers {
-                                        do_pause: &do_pause,
-                                        do_resume: &do_resume,
-                                        do_snapshot: &do_snapshot,
-                                        do_promote_disk: &do_promote_disk,
-                                        do_cow3_export_delta: &do_cow3_export_delta,
-                                        do_migrate_precopy_start: &do_migrate_precopy_start,
-                                        do_migrate_precopy_round: &do_migrate_precopy_round,
-                                        do_migrate_precopy_abort: &do_migrate_precopy_abort,
-                                        do_migrate_finalize: &do_migrate_finalize,
-                                        do_metrics: &do_metrics,
-                                        metal: snap_ctx.metal.as_ref(),
-                                    },
-                                );
+            if fds.len() > 2 && (fds[2].revents & (libc::POLLIN | err_mask)) != 0 {
+                let handlers = ControlHandlers {
+                    do_pause: &do_pause,
+                    do_resume: &do_resume,
+                    do_snapshot: &do_snapshot,
+                    do_promote_disk: &do_promote_disk,
+                    do_cow3_export_delta: &do_cow3_export_delta,
+                    do_migrate_precopy_start: &do_migrate_precopy_start,
+                    do_migrate_precopy_round: &do_migrate_precopy_round,
+                    do_migrate_precopy_abort: &do_migrate_precopy_abort,
+                    do_migrate_finalize: &do_migrate_finalize,
+                    do_raid1_epoch_start: &do_raid1_epoch_start,
+                    do_raid1_epoch_capture: &do_raid1_epoch_capture,
+                    do_raid1_epoch_stop: &do_raid1_epoch_stop,
+                    do_metrics: &do_metrics,
+                    metal: snap_ctx.metal.as_ref(),
+                };
+                if let Some(ref mut ch) = ctrl_channel {
+                    let (lines, mut eof) = ch.drain_lines();
+                    for item in lines {
+                        let (reply, timeout) = dispatch_control_fd_line(
+                            item,
+                            &mut is_paused,
+                            &mut vm_clock,
+                            &handlers,
+                        );
+                        if !ch.write_reply(reply.as_bytes(), timeout) {
+                            eof = true;
+                            break;
+                        }
+                    }
+                    if eof || (fds[2].revents & err_mask) != 0 {
+                        ctrl_channel = None;
+                        fds.truncate(2);
+                    }
+                } else if (fds[2].revents & libc::POLLIN) != 0 {
+                    if let Some(ref listener) = ctrl_listener {
+                        loop {
+                            match listener.accept() {
+                                Ok((stream, _)) => {
+                                    handle_control_client(
+                                        stream,
+                                        control_peer_pid,
+                                        &mut is_paused,
+                                        &mut vm_clock,
+                                        &handlers,
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
                         }
                     }
                 }
@@ -2661,46 +2983,178 @@ impl KvmVm {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_socket() {
-            let _ = std::fs::remove_file(path);
-        } else {
-            return Err(format!(
-                "control socket path '{}' exists and is not a socket",
-                path.display()
-            ));
-        }
-    }
-    let old_mask = unsafe { libc::umask(0o177) };
-    let bind_res = UnixListener::bind(path);
-    unsafe {
-        libc::umask(old_mask);
-    }
-    let listener =
-        bind_res.map_err(|e| format!("bind control socket '{}': {e}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod control socket '{}': {e}", path.display()))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("set control socket nonblocking: {e}"))?;
-    Ok(listener)
+pub(crate) fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
+    crate::net::bind_private_unix_socket(path, "control socket")
 }
 
 #[cfg(target_os = "linux")]
-fn check_peer_uid(stream: &UnixStream) -> bool {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
-            &mut len,
-        )
+const MAX_CONCURRENT_GPU_CTRL: usize = 4;
+#[cfg(target_os = "linux")]
+static ACTIVE_GPU_CTRL: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+struct GpuCtrlGuard;
+
+#[cfg(target_os = "linux")]
+impl GpuCtrlGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_GPU_CTRL.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_GPU_CTRL {
+                return None;
+            }
+            match ACTIVE_GPU_CTRL.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GpuCtrlGuard {
+    fn drop(&mut self) {
+        ACTIVE_GPU_CTRL.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_control_command_sync(
+    trimmed: &str,
+    is_paused: &mut bool,
+    vm_clock: &mut crate::metrics::VmRuntimeClock,
+    h: &ControlHandlers<'_>,
+) -> (String, Duration) {
+    let mut timeout = Duration::from_secs(5);
+    let reply = if trimmed == "PAUSE" {
+        (h.do_pause)(is_paused, vm_clock);
+        if *is_paused {
+            "OK\n".to_string()
+        } else {
+            "ERR failed to pause VM\n".to_string()
+        }
+    } else if trimmed == "RESUME" {
+        (h.do_resume)(is_paused, vm_clock);
+        "OK\n".to_string()
+    } else if trimmed == "STATUS" {
+        if *is_paused {
+            "OK paused\n".to_string()
+        } else {
+            "OK running\n".to_string()
+        }
+    } else if trimmed == "METRICS" {
+        format!("OK {}\n", (h.do_metrics)(vm_clock))
+    } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
+        match (h.do_snapshot)(dir, *is_paused) {
+            Ok(()) => "OK\n".to_string(),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
+        match (h.do_promote_disk)(dst, *is_paused) {
+            Ok(()) => "OK\n".to_string(),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(arg) = trimmed.strip_prefix("COW3_EXPORT_DELTA ") {
+        timeout = Duration::from_secs(300);
+        match (h.do_cow3_export_delta)(arg, *is_paused) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if trimmed == "MIGRATE_PRECOPY_START" {
+        match (h.do_migrate_precopy_start)(None) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(cfg_json) = trimmed.strip_prefix("MIGRATE_PRECOPY_START ") {
+        match (h.do_migrate_precopy_start)(Some(cfg_json)) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(out_path) = trimmed.strip_prefix("MIGRATE_PRECOPY_ROUND ") {
+        timeout = Duration::from_secs(300);
+        match (h.do_migrate_precopy_round)(out_path) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if trimmed == "MIGRATE_PRECOPY_ABORT" {
+        match (h.do_migrate_precopy_abort)() {
+            Ok(()) => "OK\n".to_string(),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(out_dir) = trimmed.strip_prefix("MIGRATE_FINALIZE ") {
+        timeout = Duration::from_secs(300);
+        match (h.do_migrate_finalize)(out_dir, is_paused, vm_clock) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if trimmed == "RAID1_EPOCH_START" {
+        match (h.do_raid1_epoch_start)(None) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(cfg_json) = trimmed.strip_prefix("RAID1_EPOCH_START ") {
+        match (h.do_raid1_epoch_start)(Some(cfg_json)) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(out_dir) = trimmed.strip_prefix("RAID1_EPOCH_CAPTURE ") {
+        timeout = Duration::from_secs(300);
+        match (h.do_raid1_epoch_capture)(out_dir, is_paused, vm_clock) {
+            Ok(json) => format!("OK {json}\n"),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if trimmed == "RAID1_EPOCH_STOP" {
+        match (h.do_raid1_epoch_stop)() {
+            Ok(()) => "OK\n".to_string(),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if trimmed == "GPU_LS" {
+        match h.metal {
+            Some(m) => format!("OK {}\n", m.list_slots_json()),
+            None => "OK []\n".to_string(),
+        }
+    } else if trimmed.starts_with("GPU_ATTACH") || trimmed.starts_with("GPU_DETACH") {
+        timeout = Duration::from_secs(300);
+        match h.metal {
+            None => "ERR virtio-metal device is not available on this VM\n".to_string(),
+            Some(m) => match GpuCtrlGuard::try_acquire() {
+                None => "ERR too many concurrent GPU control requests\n".to_string(),
+                Some(_guard) => match m.handle_control_command(trimmed) {
+                    Ok(json) => format!("OK {json}\n"),
+                    Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+                },
+            },
+        }
+    } else {
+        "ERR unknown command\n".to_string()
     };
-    rc == 0 && len as usize == std::mem::size_of::<libc::ucred>() && cred.uid == unsafe { libc::geteuid() }
+    (reply, timeout)
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_control_fd_line(
+    item: crate::ControlFdLine,
+    is_paused: &mut bool,
+    vm_clock: &mut crate::metrics::VmRuntimeClock,
+    h: &ControlHandlers<'_>,
+) -> (String, Duration) {
+    match item {
+        crate::ControlFdLine::Invalid => {
+            ("ERR invalid command\n".to_string(), Duration::from_secs(5))
+        }
+        crate::ControlFdLine::TooLong => {
+            ("ERR command too long\n".to_string(), Duration::from_secs(5))
+        }
+        crate::ControlFdLine::Command(line) => {
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            dispatch_control_command_sync(trimmed, is_paused, vm_clock, h)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2710,11 +3164,15 @@ struct ControlHandlers<'a> {
     do_snapshot: &'a dyn Fn(&str, bool) -> Result<(), String>,
     do_promote_disk: &'a dyn Fn(&str, bool) -> Result<(), String>,
     do_cow3_export_delta: &'a dyn Fn(&str, bool) -> Result<String, String>,
-    do_migrate_precopy_start: &'a dyn Fn() -> Result<String, String>,
+    do_migrate_precopy_start: &'a dyn Fn(Option<&str>) -> Result<String, String>,
     do_migrate_precopy_round: &'a dyn Fn(&str) -> Result<String, String>,
     do_migrate_precopy_abort: &'a dyn Fn() -> Result<(), String>,
     do_migrate_finalize:
         &'a dyn Fn(&str, &mut bool, &mut crate::metrics::VmRuntimeClock) -> Result<String, String>,
+    do_raid1_epoch_start: &'a dyn Fn(Option<&str>) -> Result<String, String>,
+    do_raid1_epoch_capture:
+        &'a dyn Fn(&str, &mut bool, &mut crate::metrics::VmRuntimeClock) -> Result<String, String>,
+    do_raid1_epoch_stop: &'a dyn Fn() -> Result<(), String>,
     do_metrics: &'a dyn Fn(&crate::metrics::VmRuntimeClock) -> String,
     metal: Option<&'a Arc<VirtioMetal>>,
 }
@@ -2722,11 +3180,12 @@ struct ControlHandlers<'a> {
 #[cfg(target_os = "linux")]
 fn handle_control_client(
     mut stream: UnixStream,
+    expected_peer_pid: Option<libc::pid_t>,
     is_paused: &mut bool,
     vm_clock: &mut crate::metrics::VmRuntimeClock,
     h: &ControlHandlers<'_>,
 ) {
-    if !check_peer_uid(&stream) {
+    if !crate::check_control_peer_cred(&stream, expected_peer_pid) {
         return;
     }
     let _ = stream.set_nonblocking(false);
@@ -2735,7 +3194,10 @@ fn handle_control_client(
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(std::io::Read::take(reader_stream, 16384));
+    let mut reader = BufReader::new(std::io::Read::take(
+        reader_stream,
+        crate::MAX_CONTROL_CMD_BYTES as u64,
+    ));
     let mut line = String::new();
     let Ok(n) = reader.read_line(&mut line) else {
         return;
@@ -2745,74 +3207,18 @@ fn handle_control_client(
     }
     let reply = if line.contains('\0') {
         "ERR invalid command\n".to_string()
-    } else if n >= 16384 && !line.ends_with('\n') {
+    } else if n >= crate::MAX_CONTROL_CMD_BYTES && !line.ends_with('\n') {
         "ERR command too long\n".to_string()
     } else {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed == "PAUSE" {
-            (h.do_pause)(is_paused, vm_clock);
-            if *is_paused {
-                "OK\n".to_string()
-            } else {
-                "ERR failed to pause VM\n".to_string()
-            }
-        } else if trimmed == "RESUME" {
-            (h.do_resume)(is_paused, vm_clock);
-            "OK\n".to_string()
-        } else if trimmed == "STATUS" {
-            if *is_paused {
-                "OK paused\n".to_string()
-            } else {
-                "OK running\n".to_string()
-            }
-        } else if trimmed == "METRICS" {
-            format!("OK {}\n", (h.do_metrics)(vm_clock))
-        } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
-            match (h.do_snapshot)(dir, *is_paused) {
-                Ok(()) => "OK\n".to_string(),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
-            match (h.do_promote_disk)(dst, *is_paused) {
-                Ok(()) => "OK\n".to_string(),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if let Some(arg) = trimmed.strip_prefix("COW3_EXPORT_DELTA ") {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
-            match (h.do_cow3_export_delta)(arg, *is_paused) {
-                Ok(json) => format!("OK {json}\n"),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if trimmed == "MIGRATE_PRECOPY_START" {
-            match (h.do_migrate_precopy_start)() {
-                Ok(json) => format!("OK {json}\n"),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if let Some(out_path) = trimmed.strip_prefix("MIGRATE_PRECOPY_ROUND ") {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
-            match (h.do_migrate_precopy_round)(out_path) {
-                Ok(json) => format!("OK {json}\n"),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if trimmed == "MIGRATE_PRECOPY_ABORT" {
-            match (h.do_migrate_precopy_abort)() {
-                Ok(()) => "OK\n".to_string(),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if let Some(out_dir) = trimmed.strip_prefix("MIGRATE_FINALIZE ") {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
-            match (h.do_migrate_finalize)(out_dir, is_paused, vm_clock) {
-                Ok(json) => format!("OK {json}\n"),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if trimmed == "GPU_LS" {
-            match h.metal {
-                Some(m) => format!("OK {}\n", m.list_slots_json()),
-                None => "OK []\n".to_string(),
-            }
-        } else if trimmed.starts_with("GPU_ATTACH") || trimmed.starts_with("GPU_DETACH") {
+        if trimmed.starts_with("GPU_ATTACH") || trimmed.starts_with("GPU_DETACH") {
             let Some(m) = h.metal else {
                 let _ = stream.write_all(b"ERR virtio-metal device is not available on this VM\n");
+                let _ = stream.flush();
+                return;
+            };
+            let Some(guard) = GpuCtrlGuard::try_acquire() else {
+                let _ = stream.write_all(b"ERR too many concurrent GPU control requests\n");
                 let _ = stream.flush();
                 return;
             };
@@ -2822,6 +3228,7 @@ fn handle_control_client(
             let spawn_res = thread::Builder::new()
                 .name("gpu-ctrl".to_string())
                 .spawn(move || {
+                    let _guard = guard;
                     let out = match m_clone.handle_control_command(&cmd) {
                         Ok(json) => format!("OK {json}\n"),
                         Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
@@ -2830,12 +3237,13 @@ fn handle_control_client(
                     let _ = stream.flush();
                 });
             if spawn_res.is_err() {
-                // Stream already moved into closure on spawn; nothing left to write.
+                // Stream and guard were moved into the closure and drop cleanly.
             }
             return;
-        } else {
-            "ERR unknown command\n".to_string()
         }
+        let (reply, timeout) = dispatch_control_command_sync(trimmed, is_paused, vm_clock, h);
+        let _ = stream.set_write_timeout(Some(timeout));
+        reply
     };
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.flush();
@@ -3831,15 +4239,46 @@ fn create_eventfd() -> Result<OwnedFd, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn kick_all_vcpus(tids: &Mutex<Vec<usize>>, skip: Option<usize>) {
+fn current_kernel_tid() -> libc::pid_t {
+    let raw = unsafe { libc::syscall(libc::SYS_gettid) };
+    libc::pid_t::try_from(raw)
+        .ok()
+        .filter(|&tid| tid > 0)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn kick_all_vcpus(tids: &Mutex<Vec<libc::pid_t>>, skip: Option<libc::pid_t>) {
+    static LOGGED_TGKILL_ERR: AtomicBool = AtomicBool::new(false);
+    let self_pid = unsafe { libc::getpid() };
+    if self_pid <= 0 {
+        return;
+    }
     let kick = vcpu_kick_sig();
-    let list = tids.lock().unwrap();
+    let list = tids.lock().unwrap_or_else(|e| e.into_inner());
     for &tid in list.iter() {
-        if skip == Some(tid) {
+        if tid <= 0 || skip == Some(tid) {
             continue;
         }
-        unsafe {
-            libc::pthread_kill(tid as libc::pthread_t, kick);
+        // Issue SYS_tgkill directly instead of libc::pthread_kill because musl emits
+        // SYS_tkill, which the seccomp filter denies with ENOSYS while allowing
+        // SYS_tgkill pinned to self_pid. Holding the tids lock guarantees the target
+        // thread cannot drop its TidGuard and exit (allowing TID reuse) mid-syscall.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                self_pid as libc::c_long,
+                tid as libc::c_long,
+                kick as libc::c_long,
+            )
+        };
+        if rc != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::ESRCH && !LOGGED_TGKILL_ERR.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "kido-vmm: vcpu tgkill(pid={self_pid}, tid={tid}, sig={kick}) failed: errno={errno}"
+                );
+            }
         }
     }
 }
@@ -3847,9 +4286,9 @@ fn kick_all_vcpus(tids: &Mutex<Vec<usize>>, skip: Option<usize>) {
 #[cfg(target_os = "linux")]
 fn signal_shutdown(
     shutdown: &AtomicBool,
-    tids: &Mutex<Vec<usize>>,
+    tids: &Mutex<Vec<libc::pid_t>>,
     wake_fd: libc::c_int,
-    self_tid: usize,
+    self_tid: libc::pid_t,
 ) {
     shutdown.store(true, Ordering::Release);
     kick_all_vcpus(tids, Some(self_tid));
@@ -3868,7 +4307,7 @@ fn signal_shutdown(
 #[cfg(target_os = "linux")]
 struct NisvRuntimeCtx<'a> {
     cpu_idx: usize,
-    my_tid: usize,
+    my_tid: libc::pid_t,
     gic: &'a DeviceFd,
     gic_version: GicVersion,
     mpidrs: &'a [u64],
@@ -3877,7 +4316,7 @@ struct NisvRuntimeCtx<'a> {
     shutdown: &'a AtomicBool,
     paused: &'a AtomicBool,
     pause_sync: &'a (Mutex<PauseState>, Condvar),
-    tids: &'a Mutex<Vec<usize>>,
+    tids: &'a Mutex<Vec<libc::pid_t>>,
     alive: &'a (Mutex<usize>, Condvar),
     last_capture_epoch: &'a mut u64,
 }

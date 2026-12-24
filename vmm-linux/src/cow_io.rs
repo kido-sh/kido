@@ -338,25 +338,56 @@ pub fn sha256_file(file: &File) -> Result<[u8; 32], String> {
     }
 }
 
+fn parse_safe_abs_env_dir(val: &std::ffi::OsStr) -> Option<PathBuf> {
+    if val.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(val);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(p)
+}
+
 pub fn sha256_cache_dir() -> Option<PathBuf> {
     if let Some(kh) = std::env::var_os("KIDO_HOME") {
-        if !kh.is_empty() {
-            return Some(PathBuf::from(kh).join("cache").join("sha256"));
+        if let Some(base) = parse_safe_abs_env_dir(&kh) {
+            return Some(base.join("cache").join("sha256"));
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("kido").join("sha256"));
+        if let Some(base) = parse_safe_abs_env_dir(&xdg) {
+            return Some(base.join("kido").join("sha256"));
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home).join(".cache").join("kido").join("sha256"));
+        if let Some(base) = parse_safe_abs_env_dir(&home) {
+            return Some(base.join(".cache").join("kido").join("sha256"));
         }
     }
-    Some(
-        std::env::temp_dir().join(format!("kido-sha256-{}", unsafe { libc::geteuid() })),
-    )
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if let Some(base) = parse_safe_abs_env_dir(&rt) {
+            return Some(base.join("kido").join("sha256"));
+        }
+    }
+    // Never fall back to a predictable world-writable /tmp directory name.
+    None
+}
+
+fn open_verified_cache_dir(dir: &Path) -> Option<File> {
+    let df = File::from(open_dir_nofollow(dir, "sha256 cache dir").ok()?);
+    let meta = df.metadata().ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+        return None;
+    }
+    Some(df)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,13 +400,25 @@ pub struct Sha256CacheKey {
 }
 
 pub fn sha256_cache_read_tag(dir: &Path, tag: &str, key: Sha256CacheKey) -> Option<[u8; 32]> {
-    let path = dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino));
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !f.metadata().ok()?.is_file() {
+    let dir_file = open_verified_cache_dir(dir)?;
+    let fname = format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino);
+    let c_name = CString::new(fname.as_bytes()).ok()?;
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let f = unsafe { File::from_raw_fd(raw_fd) };
+    let meta = f.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || (meta.mode() & 0o022) != 0
+    {
         return None;
     }
     let mut raw = [0u8; 256];
@@ -402,26 +445,49 @@ pub fn sha256_cache_read_tag(dir: &Path, tag: &str, key: Sha256CacheKey) -> Opti
 }
 
 pub fn sha256_cache_write_tag(dir: &Path, tag: &str, key: Sha256CacheKey, digest: &[u8; 32]) {
-    if DirBuilder::new().recursive(true).mode(0o700).create(dir).is_err() {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return;
     }
-    let final_path = dir.join(format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino));
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else if DirBuilder::new().recursive(true).mode(0o700).create(dir).is_err() {
+        return;
+    }
+    let Some(dir_file) = open_verified_cache_dir(dir) else {
+        return;
+    };
+    let final_name = format!("{tag}-{:016x}-{:016x}.sha256", key.dev, key.ino);
     let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(
+    let tmp_name = format!(
         ".tmp-{tag}-{:016x}-{:016x}-{}-{seq}",
         key.dev,
         key.ino,
         std::process::id()
-    ));
-    let Ok(f) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(&tmp_path)
-    else {
+    );
+    let (Ok(c_final), Ok(c_tmp)) = (
+        CString::new(final_name.as_bytes()),
+        CString::new(tmp_name.as_bytes()),
+    ) else {
         return;
     };
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return;
+    }
+    let f = unsafe { File::from_raw_fd(raw_fd) };
     let line = format!(
         "{tag} {} {} {} {}\n",
         key.size,
@@ -429,14 +495,26 @@ pub fn sha256_cache_write_tag(dir: &Path, tag: &str, key: Sha256CacheKey, digest
         key.mtime_ns,
         sha256_hex(digest)
     );
-    if write_all_at_retry(&f, line.as_bytes(), 0).is_ok() {
-        drop(f);
-        if std::fs::rename(&tmp_path, &final_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+    let wrote = write_all_at_retry(&f, line.as_bytes(), 0).is_ok();
+    drop(f);
+    if wrote {
+        let rc = unsafe {
+            libc::renameat(
+                dir_file.as_raw_fd(),
+                c_tmp.as_ptr(),
+                dir_file.as_raw_fd(),
+                c_final.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            unsafe {
+                libc::unlinkat(dir_file.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
         }
     } else {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp_path);
+        unsafe {
+            libc::unlinkat(dir_file.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
     }
 }
 
@@ -2198,5 +2276,68 @@ mod tests {
             let _ = std::fs::remove_file(&cf);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_cache_rejects_symlink_and_world_writable_dirs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "kido-sha256-dir-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let key = Sha256CacheKey {
+            dev: 1,
+            ino: 2,
+            size: 4096,
+            mtime: 100,
+            mtime_ns: 0,
+        };
+        let digest = [0x42u8; 32];
+
+        // 1. Private 0700 directory owned by current euid works.
+        let good = root.join("good");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+        sha256_cache_write_tag(&good, "v3", key, &digest);
+        assert_eq!(sha256_cache_read_tag(&good, "v3", key), Some(digest));
+
+        // 2. Symlink directory is rejected for both read and write.
+        let sym = root.join("sym");
+        symlink(&good, &sym).unwrap();
+        assert_eq!(sha256_cache_read_tag(&sym, "v3", key), None);
+        let key2 = Sha256CacheKey { ino: 3, ..key };
+        sha256_cache_write_tag(&sym, "v3", key2, &digest);
+        assert_eq!(sha256_cache_read_tag(&good, "v3", key2), None);
+
+        // 3. World-writable (0777) and group-writable (0770) directories are rejected.
+        for bad_mode in [0o777u32, 0o770u32] {
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert_eq!(sha256_cache_read_tag(&good, "v3", key), None);
+            let k = Sha256CacheKey { ino: 10 + bad_mode as u64, ..key };
+            sha256_cache_write_tag(&good, "v3", k, &digest);
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(sha256_cache_read_tag(&good, "v3", k), None);
+        }
+
+        // 4. Relative paths and parent traversal segments are rejected in env helpers and writes.
+        assert_eq!(parse_safe_abs_env_dir(std::ffi::OsStr::new("")), None);
+        assert_eq!(parse_safe_abs_env_dir(std::ffi::OsStr::new("relative/cache")), None);
+        assert_eq!(parse_safe_abs_env_dir(std::ffi::OsStr::new("/tmp/../etc")), None);
+        assert_eq!(
+            parse_safe_abs_env_dir(std::ffi::OsStr::new("/var/cache/kido")),
+            Some(PathBuf::from("/var/cache/kido"))
+        );
+        sha256_cache_write_tag(Path::new("rel-sha256-cache"), "v3", key, &digest);
+        assert!(!Path::new("rel-sha256-cache").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

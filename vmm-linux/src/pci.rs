@@ -736,6 +736,7 @@ mod tests {
             crate::virtio::QueueOutcome {
                 raise_irq: true,
                 needs_reset: false,
+                more_pending: false,
             }
         }
     }

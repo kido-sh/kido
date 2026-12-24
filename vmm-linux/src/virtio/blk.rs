@@ -41,13 +41,18 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const SECTOR_SIZE: u64 = 512;
 const DEFAULT_BLK_SIZE: u32 = 512;
-const DEFAULT_SIZE_MAX: u32 = 1024 * 1024;
-const DEFAULT_SEG_MAX: u32 = 126;
+const DEFAULT_SIZE_MAX: u32 = 256 * 1024; // 256 KiB per segment (16 * 256 KiB == 4 MiB max I/O)
+const DEFAULT_SEG_MAX: u32 = 16;
 const QUEUE_MAX_SIZE: u16 = 1024;
 
-const MAX_DISCARD_SECTORS: u32 = 2_097_152; // 1 GiB
+const MAX_DISCARD_SECTORS: u32 = 131_072; // 64 MiB per discard op
 const MAX_DISCARD_SEGS: usize = 256;
 const DISCARD_SECTOR_ALIGN: u32 = 8;
+const MAX_BLK_IO_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per read/write chain
+const MAX_BLK_CHAIN_BYTES: u64 = MAX_BLK_IO_BYTES + 64; // header + data + status
+const MAX_BLK_KICK_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB total I/O per slice
+
+const _: () = assert!((DEFAULT_SIZE_MAX as u64) * (DEFAULT_SEG_MAX as u64) == MAX_BLK_IO_BYTES);
 
 pub const COW_MAGIC: [u8; 8] = *b"KIDOCOW1";
 pub const COW_VERSION: u32 = 1;
@@ -996,6 +1001,25 @@ impl VirtioBlk {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn run_cow3_gc(&self) -> Result<(), String> {
+        let guard = self
+            .backend
+            .read()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        match &*guard {
+            DiskBackend::Cow3(cow3) => {
+                let mut g = cow3
+                    .lock()
+                    .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?;
+                let _ = g.run_gc()?;
+                self.metrics.sync_cow3(&g);
+                Ok(())
+            }
+            _ => Err("KIDOCOW3 GC requires a KIDOCOW3 disk backend".to_string()),
+        }
+    }
+
     /// Commits a `KIDOCOW3` snapshot and records `<snap_id>\n` atomically at `dst_path`.
     pub fn commit_cow3_snapshot_to_file(&self, dst_path: &Path) -> Result<u64, String> {
         let snap_id = self.commit_cow3_snapshot()?;
@@ -1022,6 +1046,28 @@ impl VirtioBlk {
                 .lock()
                 .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
                 .export_delta_live(parent_snap_id, dst_path),
+            _ => Err("KC3DLT01 delta export requires a KIDOCOW3 disk backend".to_string()),
+        }
+    }
+
+    /// Exports a portable logical `KC3DLT01` delta between two already-committed snapshots
+    /// (`target_snap_id` relative to `parent_snap_id`, `0` = base image).
+    #[allow(dead_code)]
+    pub fn export_cow3_snapshot_delta(
+        &self,
+        target_snap_id: u64,
+        parent_snap_id: u64,
+        dst_path: &Path,
+    ) -> Result<crate::virtio::cow3::DeltaExportStats, String> {
+        let guard = self
+            .backend
+            .read()
+            .map_err(|_| "disk backend lock poisoned".to_string())?;
+        match &*guard {
+            DiskBackend::Cow3(cow3) => cow3
+                .lock()
+                .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
+                .export_delta_snapshot(target_snap_id, parent_snap_id, dst_path),
             _ => Err("KC3DLT01 delta export requires a KIDOCOW3 disk backend".to_string()),
         }
     }
@@ -1555,6 +1601,22 @@ impl VirtioBlk {
         descs: &[crate::virtio::queue::Descriptor],
         mem: &GuestMemory,
     ) -> (u8, u32) {
+        if descs.len() > DEFAULT_SEG_MAX as usize {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        let mut total_req_bytes: u64 = 0;
+        for d in descs {
+            if !d.is_write()
+                || d.len > DEFAULT_SIZE_MAX
+                || !(d.len as u64).is_multiple_of(SECTOR_SIZE)
+            {
+                return (VIRTIO_BLK_S_IOERR, 0);
+            }
+            total_req_bytes = match total_req_bytes.checked_add(d.len as u64) {
+                Some(t) if t <= MAX_BLK_IO_BYTES => t,
+                _ => return (VIRTIO_BLK_S_IOERR, 0),
+            };
+        }
         let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
@@ -1563,9 +1625,6 @@ impl VirtioBlk {
         };
         let mut written: u32 = 0;
         for d in descs {
-            if !d.is_write() {
-                return (VIRTIO_BLK_S_IOERR, written);
-            }
             let len = d.len as u64;
             let Some(end_off) = file_off.checked_add(len) else {
                 return (VIRTIO_BLK_S_IOERR, written);
@@ -1615,6 +1674,22 @@ impl VirtioBlk {
         if self.read_only {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
+        if descs.len() > DEFAULT_SEG_MAX as usize {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        let mut total_req_bytes: u64 = 0;
+        for d in descs {
+            if d.is_write()
+                || d.len > DEFAULT_SIZE_MAX
+                || !(d.len as u64).is_multiple_of(SECTOR_SIZE)
+            {
+                return (VIRTIO_BLK_S_IOERR, 0);
+            }
+            total_req_bytes = match total_req_bytes.checked_add(d.len as u64) {
+                Some(t) if t <= MAX_BLK_IO_BYTES => t,
+                _ => return (VIRTIO_BLK_S_IOERR, 0),
+            };
+        }
         let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
@@ -1622,9 +1697,6 @@ impl VirtioBlk {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
         for d in descs {
-            if d.is_write() {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            }
             let len = d.len as u64;
             let Some(end_off) = file_off.checked_add(len) else {
                 return (VIRTIO_BLK_S_IOERR, 0);
@@ -1875,10 +1947,33 @@ impl VirtioDevice for VirtioBlk {
             return outcome;
         }
         let budget = queue.size() as usize;
+        let mut kick_bytes: u64 = 0;
         for _ in 0..budget {
+            if kick_bytes >= MAX_BLK_KICK_BYTES {
+                outcome.more_pending = queue.has_pending_avail(mem);
+                break;
+            }
             match queue.pop_avail(mem) {
                 Ok(Some(chain)) => {
-                    let (_, written_len) = self.execute_chain(&chain, mem);
+                    let chain_bytes: u64 = chain
+                        .descriptors
+                        .iter()
+                        .fold(0u64, |acc, d| acc.saturating_add(d.len as u64));
+                    kick_bytes = kick_bytes
+                        .saturating_add(chain_bytes.clamp(SECTOR_SIZE, MAX_BLK_CHAIN_BYTES));
+                    // Return VIRTIO_BLK_S_IOERR cleanly on oversized chains instead of locking
+                    // the device into permanent NEEDS_RESET.
+                    let (_, written_len) = if chain_bytes > MAX_BLK_CHAIN_BYTES {
+                        let status_written = chain
+                            .descriptors
+                            .last()
+                            .filter(|d| d.is_write() && d.len >= 1)
+                            .and_then(|d| mem.write_slice(d.addr, &[VIRTIO_BLK_S_IOERR]).ok())
+                            .map_or(0, |()| 1);
+                        (VIRTIO_BLK_S_IOERR, status_written)
+                    } else {
+                        self.execute_chain(&chain, mem)
+                    };
                     if queue.push_used(mem, chain.head_index, written_len) {
                         outcome.raise_irq = true;
                     }
@@ -1889,6 +1984,9 @@ impl VirtioDevice for VirtioBlk {
                     break;
                 }
             }
+        }
+        if !outcome.needs_reset && !outcome.more_pending && queue.has_pending_avail(mem) {
+            outcome.more_pending = true;
         }
         outcome
     }
@@ -2241,7 +2339,7 @@ mod tests {
         assert_eq!(blk.queue_max_sizes(), &[1024]);
         let mut cfg = [0u8; 48];
         blk.read_config(0, &mut cfg);
-        assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), 2_097_152);
+        assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), 131_072);
         assert_eq!(u32::from_le_bytes(cfg[40..44].try_into().unwrap()), 256);
 
         let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 128 * 1024]);
@@ -3232,5 +3330,188 @@ mod tests {
         drop(d);
         drop(blk);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blk_chain_size_segment_alignment_and_discard_caps_fail_closed() {
+        use crate::virtio::queue::{Descriptor, DescriptorChain, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+        let path = unique_tmp("blk-chain-caps");
+        let disk_size = 8 * 1024 * 1024usize;
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(disk_size as u64).unwrap();
+        drop(f);
+
+        let blk = VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap();
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 6 * 1024 * 1024]);
+        let hdr_gpa = RAM_BASE + 0x1000;
+        let data_gpa = RAM_BASE + 0x10_000;
+        let status_gpa = RAM_BASE + 0x580_000;
+
+        let write_hdr = |req_type: u32, sector: u64| {
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&req_type.to_le_bytes());
+            hdr[8..16].copy_from_slice(&sector.to_le_bytes());
+            mem.write_slice(hdr_gpa, &hdr).unwrap();
+        };
+
+        // 1. Single descriptor exceeding DEFAULT_SIZE_MAX fails with IOERR.
+        write_hdr(VIRTIO_BLK_T_IN, 0);
+        let oversize_seg = DescriptorChain {
+            head_index: 0,
+            descriptors: vec![
+                Descriptor { addr: hdr_gpa, len: 16, flags: VRING_DESC_F_NEXT, next: 1 },
+                Descriptor {
+                    addr: data_gpa,
+                    len: DEFAULT_SIZE_MAX + 512,
+                    flags: VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                    next: 2,
+                },
+                Descriptor { addr: status_gpa, len: 1, flags: VRING_DESC_F_WRITE, next: 0 },
+            ],
+        };
+        assert_eq!(blk.execute_chain(&oversize_seg, &mem).0, VIRTIO_BLK_S_IOERR);
+
+        // 2. Multi-segment read exceeding MAX_BLK_IO_BYTES (4 MiB) fails with IOERR.
+        write_hdr(VIRTIO_BLK_T_IN, 0);
+        let mut over_4m = vec![Descriptor {
+            addr: hdr_gpa,
+            len: 16,
+            flags: VRING_DESC_F_NEXT,
+            next: 1,
+        }];
+        for i in 0..17u64 {
+            over_4m.push(Descriptor {
+                addr: data_gpa + i * (DEFAULT_SIZE_MAX as u64),
+                len: DEFAULT_SIZE_MAX,
+                flags: VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                next: (i + 2) as u16,
+            });
+        }
+        over_4m.push(Descriptor {
+            addr: status_gpa,
+            len: 1,
+            flags: VRING_DESC_F_WRITE,
+            next: 0,
+        });
+        assert_eq!(
+            blk.execute_chain(&DescriptorChain { head_index: 0, descriptors: over_4m }, &mem).0,
+            VIRTIO_BLK_S_IOERR
+        );
+
+        // Advertised size_max * seg_max equals MAX_BLK_IO_BYTES (4 MiB).
+        let mut cfg_bytes = [0u8; 48];
+        blk.read_config(0, &mut cfg_bytes);
+        let adv_size_max = u32::from_le_bytes(cfg_bytes[8..12].try_into().unwrap());
+        let adv_seg_max = u32::from_le_bytes(cfg_bytes[12..16].try_into().unwrap());
+        assert_eq!((adv_size_max as u64) * (adv_seg_max as u64), MAX_BLK_IO_BYTES);
+
+        // 3. Data segment count exceeding DEFAULT_SEG_MAX fails with IOERR.
+        write_hdr(VIRTIO_BLK_T_OUT, 0);
+        let mut too_many_segs = vec![Descriptor {
+            addr: hdr_gpa,
+            len: 16,
+            flags: VRING_DESC_F_NEXT,
+            next: 1,
+        }];
+        for i in 0..(DEFAULT_SEG_MAX as u64 + 1) {
+            too_many_segs.push(Descriptor {
+                addr: data_gpa + i * 512,
+                len: 512,
+                flags: VRING_DESC_F_NEXT,
+                next: (i + 2) as u16,
+            });
+        }
+        too_many_segs.push(Descriptor {
+            addr: status_gpa,
+            len: 1,
+            flags: VRING_DESC_F_WRITE,
+            next: 0,
+        });
+        assert_eq!(
+            blk.execute_chain(&DescriptorChain { head_index: 0, descriptors: too_many_segs }, &mem).0,
+            VIRTIO_BLK_S_IOERR
+        );
+
+        // 4. Non-512B-aligned descriptor fails with IOERR.
+        let unaligned = make_chain(&mem, VIRTIO_BLK_T_IN, 0, data_gpa, 513, true, status_gpa);
+        assert_eq!(blk.execute_chain(&unaligned, &mem).0, VIRTIO_BLK_S_IOERR);
+
+        // 5. Discard segment exceeding MAX_DISCARD_SECTORS (131_072 = 64 MiB) fails with IOERR.
+        let mut bad_disc = [0u8; 16];
+        bad_disc[0..8].copy_from_slice(&0u64.to_le_bytes());
+        bad_disc[8..12].copy_from_slice(&(MAX_DISCARD_SECTORS + 8).to_le_bytes());
+        mem.write_slice(data_gpa, &bad_disc).unwrap();
+        let disc_chain = make_chain(&mem, VIRTIO_BLK_T_DISCARD, 0, data_gpa, 16, false, status_gpa);
+        assert_eq!(blk.execute_chain(&disc_chain, &mem).0, VIRTIO_BLK_S_IOERR);
+
+        // 6. Oversized chain (> MAX_BLK_CHAIN_BYTES) completes with VIRTIO_BLK_S_IOERR cleanly
+        //    instead of permanently setting VIRTIO_STATUS_DEVICE_NEEDS_RESET.
+        let mut q = VirtQueue::new(64);
+        q.set_size(16);
+        let desc_gpa = RAM_BASE + 0x2000;
+        let avail_gpa = RAM_BASE + 0x3000;
+        let used_gpa = RAM_BASE + 0x4000;
+        q.set_desc_table(desc_gpa);
+        q.set_avail_ring(avail_gpa);
+        q.set_used_ring(used_gpa);
+        assert!(q.enable(&mem));
+
+        let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            raw[14..16].copy_from_slice(&next.to_le_bytes());
+            mem.write_slice(desc_gpa + (idx as u64) * 16, &raw).unwrap();
+        };
+        mem.write_slice(status_gpa, &[0xFF]).unwrap();
+        put_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        put_desc(1, data_gpa, (MAX_BLK_CHAIN_BYTES as u32) + 4096, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT, 2);
+        put_desc(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        mem.store_u16_le(avail_gpa + 4, 0, std::sync::atomic::Ordering::Release).unwrap();
+        mem.store_u16_le(avail_gpa + 2, 1, std::sync::atomic::Ordering::Release).unwrap();
+        let out = blk.process_queue(0, &mut q, &mem);
+        assert!(!out.needs_reset);
+        assert!(out.raise_irq);
+        let mut st = [0u8; 1];
+        mem.read_slice(status_gpa, &mut st).unwrap();
+        assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
+
+        // 7. Stopping mid-kick at MAX_BLK_KICK_BYTES signals more_pending so PCI re-drains cleanly.
+        let mut q_big = VirtQueue::new(64);
+        q_big.set_size(64);
+        q_big.set_desc_table(desc_gpa);
+        q_big.set_avail_ring(avail_gpa);
+        q_big.set_used_ring(used_gpa);
+        mem.store_u16_le(used_gpa + 2, 0, std::sync::atomic::Ordering::Release).unwrap();
+        assert!(q_big.enable(&mem));
+        // Chain of 16 * 256 KiB = 4 MiB; queueing 18 references = 72 MiB (> 64 MiB slice cap).
+        write_hdr(VIRTIO_BLK_T_IN, 0);
+        put_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        for seg in 0..16u16 {
+            put_desc(
+                1 + seg,
+                data_gpa + (seg as u64) * (DEFAULT_SIZE_MAX as u64),
+                DEFAULT_SIZE_MAX,
+                VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                2 + seg,
+            );
+        }
+        put_desc(17, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        for slot in 0..18u16 {
+            mem.store_u16_le(avail_gpa + 4 + (slot as u64) * 2, 0, std::sync::atomic::Ordering::Release)
+                .unwrap();
+        }
+        mem.store_u16_le(avail_gpa + 2, 18, std::sync::atomic::Ordering::Release).unwrap();
+        let slice1 = blk.process_queue(0, &mut q_big, &mem);
+        assert!(!slice1.needs_reset && slice1.raise_irq && slice1.more_pending);
+        let used1 = mem.load_u16_le(used_gpa + 2, std::sync::atomic::Ordering::Acquire).unwrap();
+        assert!(used1 > 0 && used1 < 18, "expected partial slice drain, got {used1}");
+        let slice2 = blk.process_queue(0, &mut q_big, &mem);
+        assert!(!slice2.needs_reset && slice2.raise_irq && !slice2.more_pending);
+        assert_eq!(mem.load_u16_le(used_gpa + 2, std::sync::atomic::Ordering::Acquire).unwrap(), 18);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,7 +1,6 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -339,6 +338,8 @@ impl SpiBackend for HvfSpiBackend {
 
 pub struct HvfSnapshotContext {
     pub control_listener: Option<UnixListener>,
+    pub control_stream: Option<UnixStream>,
+    pub control_peer_pid: Option<libc::pid_t>,
     pub allow_snapshot: bool,
     pub mem: Arc<GuestMemory>,
     pub parent_ram: Option<(std::path::PathBuf, Option<crate::memory::FileIdentity>)>,
@@ -854,7 +855,15 @@ impl HvfVm {
         FR: Fn(),
     {
         let (wake_r, wake_w) = create_nonblock_pipe()?;
-        let ctrl_listener = snap_ctx.control_listener;
+        let mut ctrl_channel = snap_ctx
+            .control_stream
+            .map(crate::ControlFdChannel::new);
+        let control_peer_pid = snap_ctx.control_peer_pid;
+        let ctrl_listener = if ctrl_channel.is_some() {
+            None
+        } else {
+            snap_ctx.control_listener
+        };
 
         // Publish MMIO/RAM/wake fd and release vCPU threads into hv_vcpu_run().
         {
@@ -1012,6 +1021,7 @@ impl HvfVm {
                 pl011: snap_ctx.pl011.snapshot(),
                 pl031: snap_ctx.pl031.snapshot(),
                 pci: pci_snap,
+                domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
             };
 
             let ram_path = dir.join(RAM_FILE_NAME);
@@ -1124,7 +1134,13 @@ impl HvfVm {
                 revents: 0,
             },
         ];
-        if let Some(ref listener) = ctrl_listener {
+        if let Some(ref ch) = ctrl_channel {
+            fds.push(libc::pollfd {
+                fd: ch.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        } else if let Some(ref listener) = ctrl_listener {
             fds.push(libc::pollfd {
                 fd: listener.as_raw_fd(),
                 events: libc::POLLIN,
@@ -1170,25 +1186,54 @@ impl HvfVm {
                     break;
                 }
             }
-            if fds.len() > 2 && (fds[2].revents & libc::POLLIN) != 0 {
-                if let Some(ref listener) = ctrl_listener {
-                    loop {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                handle_control_client(
-                                    stream,
-                                    &mut is_paused,
-                                    &mut vm_clock,
-                                    &do_pause,
-                                    &do_resume,
-                                    &do_snapshot,
-                                    &do_promote_disk,
-                                    &do_metrics,
-                                );
+            if fds.len() > 2 && (fds[2].revents & (libc::POLLIN | err_mask)) != 0 {
+                if let Some(ref mut ch) = ctrl_channel {
+                    let (lines, mut eof) = ch.drain_lines();
+                    for item in lines {
+                        let reply = match item {
+                            crate::ControlFdLine::Invalid => "ERR invalid command\n".to_string(),
+                            crate::ControlFdLine::TooLong => "ERR command too long\n".to_string(),
+                            crate::ControlFdLine::Command(line) => dispatch_hvf_control_command(
+                                line.trim_end_matches(&['\r', '\n'][..]),
+                                &mut is_paused,
+                                &mut vm_clock,
+                                &do_pause,
+                                &do_resume,
+                                &do_snapshot,
+                                &do_promote_disk,
+                                &do_metrics,
+                            ),
+                        };
+                        if !ch.write_reply(reply.as_bytes(), Duration::from_secs(5)) {
+                            eof = true;
+                            break;
+                        }
+                    }
+                    if eof || (fds[2].revents & err_mask) != 0 {
+                        ctrl_channel = None;
+                        fds.truncate(2);
+                    }
+                } else if (fds[2].revents & libc::POLLIN) != 0 {
+                    if let Some(ref listener) = ctrl_listener {
+                        loop {
+                            match listener.accept() {
+                                Ok((stream, _)) => {
+                                    handle_control_client(
+                                        stream,
+                                        control_peer_pid,
+                                        &mut is_paused,
+                                        &mut vm_clock,
+                                        &do_pause,
+                                        &do_resume,
+                                        &do_snapshot,
+                                        &do_promote_disk,
+                                        &do_metrics,
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
                         }
                     }
                 }
@@ -2562,41 +2607,73 @@ fn capture_hvf_gic_state() -> Result<Vec<u8>, String> {
 }
 
 pub fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_socket() {
-            let _ = std::fs::remove_file(path);
-        } else {
-            return Err(format!(
-                "control socket path '{}' exists and is not a socket",
-                path.display()
-            ));
-        }
-    }
-    let old_mask = unsafe { libc::umask(0o177) };
-    let bind_res = UnixListener::bind(path);
-    unsafe {
-        libc::umask(old_mask);
-    }
-    let listener =
-        bind_res.map_err(|e| format!("bind control socket '{}': {e}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod control socket '{}': {e}", path.display()))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("set control socket nonblocking: {e}"))?;
-    Ok(listener)
+    crate::net::bind_private_unix_socket(path, "control socket")
 }
 
-fn check_peer_uid(stream: &UnixStream) -> bool {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-    rc == 0 && euid == unsafe { libc::geteuid() }
+#[allow(clippy::too_many_arguments)]
+fn dispatch_hvf_control_command<FP, FR, FS, FD, FM>(
+    trimmed: &str,
+    is_paused: &mut bool,
+    vm_clock: &mut crate::metrics::VmRuntimeClock,
+    do_pause: &FP,
+    do_resume: &FR,
+    do_snapshot: &FS,
+    do_promote_disk: &FD,
+    do_metrics: &FM,
+) -> String
+where
+    FP: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
+    FR: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
+    FS: Fn(&str, bool) -> Result<(), String>,
+    FD: Fn(&str, bool) -> Result<(), String>,
+    FM: Fn(&crate::metrics::VmRuntimeClock) -> String,
+{
+    if trimmed == "PAUSE" {
+        do_pause(is_paused, vm_clock);
+        if *is_paused {
+            "OK\n".to_string()
+        } else {
+            "ERR failed to pause VM\n".to_string()
+        }
+    } else if trimmed == "RESUME" {
+        do_resume(is_paused, vm_clock);
+        "OK\n".to_string()
+    } else if trimmed == "STATUS" {
+        if *is_paused {
+            "OK paused\n".to_string()
+        } else {
+            "OK running\n".to_string()
+        }
+    } else if trimmed == "METRICS" {
+        format!("OK {}\n", do_metrics(vm_clock))
+    } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
+        match do_snapshot(dir, *is_paused) {
+            Ok(()) => "OK\n".to_string(),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
+        match do_promote_disk(dst, *is_paused) {
+            Ok(()) => "OK\n".to_string(),
+            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
+        }
+    } else if trimmed == "RAID1_EPOCH_START"
+        || trimmed.starts_with("RAID1_EPOCH_START ")
+        || trimmed == "RAID1_EPOCH_STOP"
+        || trimmed == "RAID1_EPOCH_CAPTURE"
+        || trimmed.starts_with("RAID1_EPOCH_CAPTURE ")
+    {
+        "ERR RAID1 epoch replication is unsupported on macOS HVF (requires Linux KVM dirty-page logging)\n".to_string()
+    } else if trimmed == "GPU_LS" {
+        "OK []\n".to_string()
+    } else {
+        "ERR unknown command\n".to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_control_client<FP, FR, FS, FD, FM>(
     mut stream: UnixStream,
+    expected_peer_pid: Option<libc::pid_t>,
     is_paused: &mut bool,
     vm_clock: &mut crate::metrics::VmRuntimeClock,
     do_pause: &FP,
@@ -2611,7 +2688,7 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
     FD: Fn(&str, bool) -> Result<(), String>,
     FM: Fn(&crate::metrics::VmRuntimeClock) -> String,
 {
-    if !check_peer_uid(&stream) {
+    if !crate::check_control_peer_cred(&stream, expected_peer_pid) {
         return;
     }
     // macOS/BSD accept() inherits O_NONBLOCK from the non-blocking UnixListener.
@@ -2621,7 +2698,10 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(std::io::Read::take(reader_stream, 16384));
+    let mut reader = BufReader::new(std::io::Read::take(
+        reader_stream,
+        crate::MAX_CONTROL_CMD_BYTES as u64,
+    ));
     let mut line = String::new();
     let Ok(n) = reader.read_line(&mut line) else {
         return;
@@ -2631,43 +2711,19 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
     }
     let reply = if line.contains('\0') {
         "ERR invalid command\n".to_string()
-    } else if n >= 16384 && !line.ends_with('\n') {
+    } else if n >= crate::MAX_CONTROL_CMD_BYTES && !line.ends_with('\n') {
         "ERR command too long\n".to_string()
     } else {
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        if trimmed == "PAUSE" {
-            do_pause(is_paused, vm_clock);
-            if *is_paused {
-                "OK\n".to_string()
-            } else {
-                "ERR failed to pause VM\n".to_string()
-            }
-        } else if trimmed == "RESUME" {
-            do_resume(is_paused, vm_clock);
-            "OK\n".to_string()
-        } else if trimmed == "STATUS" {
-            if *is_paused {
-                "OK paused\n".to_string()
-            } else {
-                "OK running\n".to_string()
-            }
-        } else if trimmed == "METRICS" {
-            format!("OK {}\n", do_metrics(vm_clock))
-        } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
-            match do_snapshot(dir, *is_paused) {
-                Ok(()) => "OK\n".to_string(),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
-            match do_promote_disk(dst, *is_paused) {
-                Ok(()) => "OK\n".to_string(),
-                Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-            }
-        } else if trimmed == "GPU_LS" {
-            "OK []\n".to_string()
-        } else {
-            "ERR unknown command\n".to_string()
-        }
+        dispatch_hvf_control_command(
+            line.trim_end_matches(&['\r', '\n'][..]),
+            is_paused,
+            vm_clock,
+            do_pause,
+            do_resume,
+            do_snapshot,
+            do_promote_disk,
+            do_metrics,
+        )
     };
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.flush();
@@ -3396,6 +3452,7 @@ mod tests {
                     Ok((stream, _)) => {
                         handle_control_client(
                             stream,
+                            Some(unsafe { libc::getpid() }),
                             &mut is_paused,
                             &mut vm_clock,
                             &do_pause,

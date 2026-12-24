@@ -75,6 +75,7 @@ pub struct VirtQueue {
     max_size: u16,
     size: u16,
     enabled: bool,
+    indirect_desc_allowed: bool,
     desc_table: u64,
     avail_ring: u64,
     used_ring: u64,
@@ -137,6 +138,7 @@ impl VirtQueue {
             max_size,
             size: max_size,
             enabled: false,
+            indirect_desc_allowed: false,
             desc_table: 0,
             avail_ring: 0,
             used_ring: 0,
@@ -145,9 +147,19 @@ impl VirtQueue {
         }
     }
 
+    pub fn set_indirect_desc_allowed(&mut self, allowed: bool) {
+        self.indirect_desc_allowed = allowed;
+    }
+
+    #[cfg(test)]
+    pub fn indirect_desc_allowed(&self) -> bool {
+        self.indirect_desc_allowed
+    }
+
     pub fn reset(&mut self) {
         self.size = self.max_size;
         self.enabled = false;
+        self.indirect_desc_allowed = false;
         self.desc_table = 0;
         self.avail_ring = 0;
         self.used_ring = 0;
@@ -307,7 +319,27 @@ impl VirtQueue {
         })
     }
 
+    pub fn has_pending_avail(&self, mem: &GuestMemory) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(avail_idx_gpa) = self.avail_ring.checked_add(2) else {
+            return false;
+        };
+        mem.load_u16_le(avail_idx_gpa, Ordering::Acquire)
+            .is_ok_and(|avail_idx| avail_idx != self.next_avail)
+    }
+
     pub fn pop_avail(&mut self, mem: &GuestMemory) -> Result<Option<DescriptorChain>, QueueError> {
+        self.pop_avail_with_max_bytes(mem, MAX_CHAIN_BYTES)
+    }
+
+    pub fn pop_avail_with_max_bytes(
+        &mut self,
+        mem: &GuestMemory,
+        max_chain_bytes: u64,
+    ) -> Result<Option<DescriptorChain>, QueueError> {
+        let byte_limit = max_chain_bytes.min(MAX_CHAIN_BYTES);
         if !self.enabled {
             return Err(QueueError::NotReady);
         }
@@ -357,7 +389,8 @@ impl VirtQueue {
             steps += 1;
 
             if desc.is_indirect() {
-                if steps > 1
+                if !self.indirect_desc_allowed
+                    || steps > 1
                     || desc.is_write()
                     || desc.has_next()
                     || desc.len == 0
@@ -391,7 +424,7 @@ impl VirtQueue {
                     total_bytes = total_bytes
                         .checked_add(idesc.len as u64)
                         .ok_or(QueueError::TotalBytesExceeded)?;
-                    if total_bytes > MAX_CHAIN_BYTES {
+                    if total_bytes > byte_limit {
                         return Err(QueueError::TotalBytesExceeded);
                     }
                     descriptors.push(idesc);
@@ -410,7 +443,7 @@ impl VirtQueue {
             total_bytes = total_bytes
                 .checked_add(desc.len as u64)
                 .ok_or(QueueError::TotalBytesExceeded)?;
-            if total_bytes > MAX_CHAIN_BYTES {
+            if total_bytes > byte_limit {
                 return Err(QueueError::TotalBytesExceeded);
             }
             descriptors.push(desc);
@@ -585,6 +618,12 @@ mod tests {
         mem.store_u16_le(avail + 4, 0, Ordering::Release).unwrap();
         mem.store_u16_le(avail + 2, 1, Ordering::Release).unwrap();
 
+        // Rejected when VIRTIO_RING_F_INDIRECT_DESC has not been negotiated.
+        assert_eq!(q.pop_avail(&mem), Err(QueueError::InvalidIndirect));
+
+        // Permitted once VIRTIO_RING_F_INDIRECT_DESC is negotiated.
+        q.set_indirect_desc_allowed(true);
+        q.set_indices(0, 0);
         let chain = q.pop_avail(&mem).unwrap().unwrap();
         assert_eq!(chain.descriptors.len(), 2);
 
@@ -617,6 +656,7 @@ mod tests {
     fn indirect_table_exceeding_queue_size_succeeds_and_caps_at_max() {
         let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 1024 * 1024]);
         let (mut q, desc, avail, _) = setup_queue(&mem, 8);
+        assert!(!q.indirect_desc_allowed());
         let ind_table = RAM_BASE + 0x10000;
         let data_base = RAM_BASE + 0x20000;
         let count: u16 = 200;
@@ -645,6 +685,12 @@ mod tests {
         mem.store_u16_le(avail + 4, 0, Ordering::Release).unwrap();
         mem.store_u16_le(avail + 2, 1, Ordering::Release).unwrap();
 
+        // Rejected when VIRTIO_RING_F_INDIRECT_DESC has not been negotiated.
+        assert_eq!(q.pop_avail(&mem), Err(QueueError::InvalidIndirect));
+
+        // Permitted once VIRTIO_RING_F_INDIRECT_DESC is negotiated.
+        q.set_indirect_desc_allowed(true);
+        q.set_indices(0, 0);
         let chain = q.pop_avail(&mem).unwrap().unwrap();
         assert_eq!(chain.descriptors.len(), count as usize);
 

@@ -39,12 +39,23 @@ const DNS_TYPE_MR: u16 = 9;
 const DNS_TYPE_PTR: u16 = 12;
 const DNS_TYPE_MINFO: u16 = 14;
 const DNS_TYPE_MX: u16 = 15;
+const DNS_TYPE_TXT: u16 = 16;
 const DNS_TYPE_RP: u16 = 17;
 const DNS_TYPE_AFSDB: u16 = 18;
 const DNS_TYPE_RT: u16 = 21;
 const DNS_TYPE_AAAA: u16 = 28;
+const DNS_TYPE_SRV: u16 = 33;
+const DNS_TYPE_OPT: u16 = 41;
 const DNS_TYPE_SVCB: u16 = 64;
 const DNS_TYPE_HTTPS: u16 = 65;
+const DNS_TYPE_CAA: u16 = 257;
+
+/// Default outbound public destination ports denied under hardened (`tenant`/`strict`) isolation:
+/// SMTP (25, 465, 587), NTP (123), NetBIOS/RPC (135..=139), BGP (179), SMB (445),
+/// SSDP (1900), and memcached (11211).
+pub const DEFAULT_HARDENED_DENY_PORTS: &[u16] = &[
+    25, 123, 135, 136, 137, 138, 139, 179, 445, 465, 587, 1900, 11211,
+];
 const DNS_SVCPARAM_MANDATORY: u16 = 0;
 const DNS_SVCPARAM_IPV4HINT: u16 = 4;
 const DNS_SVCPARAM_ECH: u16 = 5;
@@ -230,6 +241,10 @@ pub fn is_always_forbidden_v4(ip: Ipv4Addr) -> bool {
         || o[0] == 127
         // 169.254.0.0/16 (link-local / cloud IMDS)
         || (o[0] == 169 && o[1] == 254)
+        // 100.100.100.200/32 (cloud metadata service)
+        || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+        // 168.63.129.16/32 (Azure platform wireserver)
+        || (o[0] == 168 && o[1] == 63 && o[2] == 129 && o[3] == 16)
         // 10.0.2.0/24 (guest virtual subnet)
         || (o[0] == 10 && o[1] == 0 && o[2] == 2)
         // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
@@ -305,6 +320,15 @@ pub fn is_always_forbidden_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
         // fe80::/10 (link-local)
         || (s[0] & 0xffc0) == 0xfe80
+        // fd00:ec2::254/128 (AWS EC2 IPv6 IMDS)
+        || (s[0] == 0xfd00
+            && s[1] == 0x0ec2
+            && s[2] == 0
+            && s[3] == 0
+            && s[4] == 0
+            && s[5] == 0
+            && s[6] == 0
+            && s[7] == 0x0254)
         // ff00::/8 (multicast)
         || (s[0] & 0xff00) == 0xff00
 }
@@ -345,10 +369,11 @@ pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     }
 }
 
-const ALWAYS_FORBIDDEN_CIDRS_V4: [CidrV4; 6] = [
+const ALWAYS_FORBIDDEN_CIDRS_V4: [CidrV4; 7] = [
     CidrV4::from_octets_unchecked(0, 0, 0, 0, 8),
     CidrV4::from_octets_unchecked(127, 0, 0, 0, 8),
     CidrV4::from_octets_unchecked(169, 254, 0, 0, 16),
+    CidrV4::from_octets_unchecked(100, 100, 100, 200, 32),
     CidrV4::from_octets_unchecked(10, 0, 2, 0, 24),
     CidrV4::from_octets_unchecked(224, 0, 0, 0, 4),
     CidrV4::from_octets_unchecked(240, 0, 0, 0, 4),
@@ -367,10 +392,11 @@ const PRIVATE_OR_RESERVED_EXTRA_CIDRS_V4: [CidrV4; 10] = [
     CidrV4::from_octets_unchecked(203, 0, 113, 0, 24),
 ];
 
-const ALWAYS_FORBIDDEN_CIDRS_V6: [CidrV6; 4] = [
+const ALWAYS_FORBIDDEN_CIDRS_V6: [CidrV6; 5] = [
     CidrV6::from_segments_unchecked([0, 0, 0, 0, 0, 0, 0, 0], 96),
     CidrV6::from_segments_unchecked([0, 0, 0, 0, 0xffff, 0, 0, 0], 96),
     CidrV6::from_segments_unchecked([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),
+    CidrV6::from_segments_unchecked([0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254], 128),
     CidrV6::from_segments_unchecked([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
 ];
 
@@ -677,6 +703,48 @@ impl DomainTrie {
     }
 }
 
+/// Enumerates all non-unspecified IPv4 addresses assigned to local host network interfaces
+/// via `getifaddrs(3)` on Linux, returning `Err(errno)` when enumeration fails (for example
+/// `EAFNOSUPPORT` when `AF_NETLINK` is blocked by sandbox policy).
+#[cfg(target_os = "linux")]
+pub fn try_enumerate_host_local_ipv4s() -> Result<Vec<Ipv4Addr>, i32> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return Err(errno);
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() {
+            let family = unsafe { (*ifa.ifa_addr).sa_family as libc::c_int };
+            if family == libc::AF_INET {
+                let sin =
+                    unsafe { std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                if !ip.is_unspecified() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    if !ifap.is_null() {
+        unsafe { libc::freeifaddrs(ifap) };
+    }
+    Ok(out)
+}
+
+/// Best-effort helper returning enumerated local host IPv4 addresses on Linux.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn enumerate_host_local_ipv4s() -> Vec<Ipv4Addr> {
+    try_enumerate_host_local_ipv4s().unwrap_or_default()
+}
+
 /// Fail-closed outbound egress policy for guest networking.
 ///
 /// Connection, bandwidth, and byte ceilings default to `0` (unrestricted) so self-hosted OSS
@@ -686,6 +754,9 @@ pub struct EgressPolicy {
     pub mode: EgressMode,
     pub allow_v4: Vec<CidrV4>,
     pub allow_v6: Vec<CidrV6>,
+    /// Host local interface IPv4 addresses denied as `/32` entries in non-standard modes so
+    /// guests cannot reach host services bound to the host's public IP via the local routing table.
+    pub blocked_host_v4: Vec<CidrV4>,
     /// Compiled exact and `*.` wildcard domain allowlist patterns.
     pub allow_domains: DomainTrie,
     /// Optional CIDRs classified as zero-ratable internal traffic for network metering
@@ -723,6 +794,7 @@ impl EgressPolicy {
             mode: EgressMode::Standard,
             allow_v4: Vec::new(),
             allow_v6: Vec::new(),
+            blocked_host_v4: Vec::new(),
             allow_domains: DomainTrie::default(),
             internal_v4: Vec::new(),
             internal_v6: Vec::new(),
@@ -738,10 +810,12 @@ impl EgressPolicy {
     }
 
     pub fn public_only() -> Self {
-        Self {
+        let mut pol = Self {
             mode: EgressMode::PublicOnly,
             ..Self::standard()
-        }
+        };
+        pol.populate_host_local_ipv4s();
+        pol
     }
 
     pub fn deny_all() -> Self {
@@ -952,10 +1026,11 @@ impl EgressPolicy {
             EgressMode::Standard | EgressMode::None => {}
         }
 
-        Ok(Self {
+        let mut pol = Self {
             mode,
             allow_v4,
             allow_v6,
+            blocked_host_v4: Vec::new(),
             allow_domains,
             internal_v4,
             internal_v6,
@@ -967,7 +1042,67 @@ impl EgressPolicy {
             max_egress_bps,
             max_ingress_bps,
             max_egress_bytes,
-        })
+        };
+        if pol.mode != EgressMode::Standard {
+            pol.populate_host_local_ipv4s();
+        }
+        pol.validate_dns_overrides()?;
+        Ok(pol)
+    }
+
+    /// Re-validates `dns_overrides` against mode rules, always-forbidden ranges, and the
+    /// populated `blocked_host_v4` set.
+    pub fn validate_dns_overrides(&self) -> Result<(), String> {
+        match self.mode {
+            EgressMode::PublicOnly => {
+                for &dns_ip in &self.dns_overrides {
+                    if is_always_forbidden_v4(dns_ip)
+                        || dns_ip == GATEWAY_IP
+                        || self.is_blocked_host_v4(dns_ip)
+                    {
+                        return Err(format!(
+                            "dns resolver '{dns_ip}' targets a forbidden or host-local address in PublicOnly mode"
+                        ));
+                    }
+                    if is_private_or_reserved_v4(dns_ip)
+                        && !self.allow_v4.iter().any(|c| c.contains(dns_ip))
+                    {
+                        return Err(format!(
+                            "private dns resolver '{dns_ip}' requires an explicit allow= CIDR in PublicOnly mode"
+                        ));
+                    }
+                }
+            }
+            EgressMode::Allowlist => {
+                for &dns_ip in &self.dns_overrides {
+                    if is_always_forbidden_v4(dns_ip)
+                        || dns_ip == GATEWAY_IP
+                        || self.is_blocked_host_v4(dns_ip)
+                    {
+                        return Err(format!(
+                            "dns resolver '{dns_ip}' targets a forbidden or host-local address in Allowlist mode"
+                        ));
+                    }
+                    let permitted = self.allow_v4.iter().any(|c| c.contains(dns_ip))
+                        || (!self.allow_domains.is_empty() && !is_private_or_reserved_v4(dns_ip));
+                    if !permitted {
+                        return Err(format!(
+                            "dns resolver '{dns_ip}' must be matched by an explicit allow= CIDR in Allowlist mode"
+                        ));
+                    }
+                }
+            }
+            EgressMode::Standard | EgressMode::None => {}
+        }
+        Ok(())
+    }
+
+    /// Adds the default abuse ports denied under hardened (`tenant`/`strict`) isolation.
+    pub fn apply_default_hardened_deny_ports(&mut self) {
+        if self.mode != EgressMode::None {
+            self.deny_ports
+                .extend(DEFAULT_HARDENED_DENY_PORTS.iter().copied());
+        }
     }
 
     /// Validates fail-closed egress invariants required under hardened (`tenant` or `strict`)
@@ -1013,15 +1148,17 @@ impl EgressPolicy {
         Ok(())
     }
 
-    /// Resolves effective policy from explicit CLI/env inputs, `--restrict` flag, and strict
-    /// isolation mode. Always fails closed on malformed specs, never weakens `--restrict`,
-    /// and enforces hardened isolation invariants whenever `strict_isolation || env_strict`.
-    pub fn from_cli_and_env(
+    /// Resolves effective policy from explicit CLI/env inputs, `--restrict` flag, strict
+    /// isolation mode, and operator-supplied `--block-host-ipv4` addresses. Always fails closed
+    /// on malformed specs, host-IP enumeration failure without explicit addresses under hardened
+    /// isolation, or `dns=` overrides pointing to blocked host IPv4s.
+    pub fn from_cli_and_env_with_blocked_hosts(
         cli_spec: Option<&str>,
         env_spec: Option<&str>,
         env_strict: bool,
         restrict: bool,
         strict_isolation: bool,
+        explicit_blocked_host_v4: &[Ipv4Addr],
     ) -> Result<Self, String> {
         let hardened = strict_isolation || env_strict;
         if restrict {
@@ -1033,26 +1170,54 @@ impl EgressPolicy {
                     ));
                 }
             }
-            return Ok(Self::deny_all());
-        }
-        if let Some(spec) = cli_spec.filter(|s| !s.trim().is_empty()) {
-            let parsed = Self::from_spec(spec)?;
-            if hardened {
-                parsed.validate_for_hardened_isolation()?;
+            let mut pol = Self::deny_all();
+            for &ip in explicit_blocked_host_v4 {
+                pol.add_blocked_host_ipv4(ip);
             }
-            return Ok(parsed);
+            return Ok(pol);
         }
-        if let Some(spec) = env_spec.map(str::trim).filter(|s| !s.is_empty()) {
-            let parsed = Self::from_spec(spec)?;
-            if hardened {
-                parsed.validate_for_hardened_isolation()?;
+        let mut pol = if let Some(spec) = cli_spec.filter(|s| !s.trim().is_empty()) {
+            Self::from_spec(spec)?
+        } else if let Some(spec) = env_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::from_spec(spec)?
+        } else if hardened {
+            Self::public_only()
+        } else {
+            Self::standard()
+        };
+        if pol.mode != EgressMode::Standard {
+            pol.populate_host_local_ipv4s_checked(explicit_blocked_host_v4, hardened)?;
+            pol.validate_dns_overrides()?;
+        } else {
+            for &ip in explicit_blocked_host_v4 {
+                pol.add_blocked_host_ipv4(ip);
             }
-            return Ok(parsed);
         }
         if hardened {
-            return Ok(Self::public_only());
+            pol.validate_for_hardened_isolation()?;
+            pol.apply_default_hardened_deny_ports();
         }
-        Ok(Self::standard())
+        Ok(pol)
+    }
+
+    /// Resolves effective policy from explicit CLI/env inputs, `--restrict` flag, and strict
+    /// isolation mode. Always fails closed on malformed specs, never weakens `--restrict`,
+    /// and enforces hardened isolation invariants whenever `strict_isolation || env_strict`.
+    pub fn from_cli_and_env(
+        cli_spec: Option<&str>,
+        env_spec: Option<&str>,
+        env_strict: bool,
+        restrict: bool,
+        strict_isolation: bool,
+    ) -> Result<Self, String> {
+        Self::from_cli_and_env_with_blocked_hosts(
+            cli_spec,
+            env_spec,
+            env_strict,
+            restrict,
+            strict_isolation,
+            &[],
+        )
     }
 
     /// Resolves effective policy from optional CLI spec, `KIDO_NET_EGRESS` env var,
@@ -1110,6 +1275,105 @@ impl EgressPolicy {
     }
 
     #[inline]
+    pub fn is_blocked_host_v4(&self, ip: Ipv4Addr) -> bool {
+        self.blocked_host_v4.iter().any(|c| c.contains(ip))
+    }
+
+    /// Adds a single host-local IPv4 address as a blocked `/32` CIDR.
+    pub fn add_blocked_host_ipv4(&mut self, ip: Ipv4Addr) {
+        if ip.is_unspecified() {
+            return;
+        }
+        if let Ok(cidr) = CidrV4::new(ip, 32) {
+            if !self.blocked_host_v4.contains(&cidr) {
+                self.blocked_host_v4.push(cidr);
+            }
+        }
+    }
+
+    /// Returns this policy with additional host-local IPv4 addresses blocked as `/32` CIDRs.
+    #[allow(dead_code)]
+    pub fn with_blocked_host_ipv4s<I: IntoIterator<Item = Ipv4Addr>>(mut self, ips: I) -> Self {
+        for ip in ips {
+            self.add_blocked_host_ipv4(ip);
+        }
+        self
+    }
+
+    /// Populates `blocked_host_v4` with operator-supplied addresses and local interface probe
+    /// results. Under hardened isolation in active egress modes (`PublicOnly`/`Allowlist`),
+    /// fails closed if enumeration fails AND no explicit non-unspecified host IPv4 was supplied.
+    pub fn populate_host_local_ipv4s_with_probe<F>(
+        &mut self,
+        explicit_blocked: &[Ipv4Addr],
+        hardened: bool,
+        probe: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Vec<Ipv4Addr>, i32>,
+    {
+        for &ip in explicit_blocked {
+            self.add_blocked_host_ipv4(ip);
+        }
+        if matches!(self.mode, EgressMode::PublicOnly | EgressMode::Allowlist) {
+            match probe() {
+                Ok(ips) => {
+                    for ip in ips {
+                        self.add_blocked_host_ipv4(ip);
+                    }
+                }
+                Err(errno) => {
+                    if hardened && self.blocked_host_v4.is_empty() {
+                        return Err(format!(
+                            "failed to enumerate host local IPv4 addresses via getifaddrs (errno={errno}) and no --block-host-ipv4 entries were provided"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Populates `blocked_host_v4` from `explicit_blocked` and Linux `getifaddrs(3)`.
+    /// Fails closed under hardened isolation when `getifaddrs(3)` fails and `blocked_host_v4`
+    /// remains empty.
+    pub fn populate_host_local_ipv4s_checked(
+        &mut self,
+        explicit_blocked: &[Ipv4Addr],
+        hardened: bool,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.populate_host_local_ipv4s_with_probe(
+                explicit_blocked,
+                hardened,
+                try_enumerate_host_local_ipv4s,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = hardened;
+            for &ip in explicit_blocked {
+                self.add_blocked_host_ipv4(ip);
+            }
+            Ok(())
+        }
+    }
+
+    /// Populates `blocked_host_v4` with all local host interface IPv4 addresses on Linux when
+    /// running in non-standard (`public-only`, `allowlist`, or `none`) egress modes.
+    pub fn populate_host_local_ipv4s(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.mode != EgressMode::Standard {
+            if let Ok(ips) = try_enumerate_host_local_ipv4s() {
+                for ip in ips {
+                    self.add_blocked_host_ipv4(ip);
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn matches_allow_v4(&self, ip: Ipv4Addr) -> bool {
         self.allow_v4.iter().any(|c| c.contains(ip))
     }
@@ -1157,7 +1421,7 @@ impl EgressPolicy {
     /// Returns true if an outbound IPv4 connection/datagram to `ip` is permitted directly
     /// (without requiring `allow-domain=` DNS + L7 SNI/Host verification).
     pub fn allows_direct_ipv4(&self, ip: Ipv4Addr) -> bool {
-        if self.mode == EgressMode::None || is_always_forbidden_v4(ip) {
+        if self.mode == EgressMode::None || is_always_forbidden_v4(ip) || self.is_blocked_host_v4(ip) {
             return false;
         }
         if !self.allow_domains.is_empty() {
@@ -1176,10 +1440,17 @@ impl EgressPolicy {
         self.allows_direct_ipv4(ip)
     }
 
+    /// Returns true if `ip` is always-forbidden, private/reserved (RFC 1918, loopback,
+    /// link-local/IMDS, multicast), or in `blocked_host_v4`.
+    #[inline]
+    pub fn is_blocked_ipv4(&self, ip: Ipv4Addr) -> bool {
+        is_always_forbidden_v4(ip) || is_private_or_reserved_v4(ip) || self.is_blocked_host_v4(ip)
+    }
+
     /// Returns true if an IPv4 address resolved for an allowed domain passes SSRF and
     /// DNS anti-rebinding checks (public IPs or explicitly allowlisted non-forbidden CIDRs).
     pub fn allows_domain_resolved_ipv4(&self, ip: Ipv4Addr) -> bool {
-        if self.mode == EgressMode::None || is_always_forbidden_v4(ip) {
+        if self.mode == EgressMode::None || is_always_forbidden_v4(ip) || self.is_blocked_host_v4(ip) {
             return false;
         }
         !is_private_or_reserved_v4(ip) || self.matches_allow_v4(ip)
@@ -1193,7 +1464,7 @@ impl EgressPolicy {
         }
         let segs = ip.segments();
         if let Some((kind, v4)) = unwrap_embedded_v4(ip) {
-            if is_always_forbidden_v4(v4) {
+            if is_always_forbidden_v4(v4) || self.is_blocked_host_v4(v4) {
                 return false;
             }
             return match kind {
@@ -1230,7 +1501,7 @@ impl EgressPolicy {
         }
         let segs = ip.segments();
         if let Some((kind, v4)) = unwrap_embedded_v4(ip) {
-            if is_always_forbidden_v4(v4) {
+            if is_always_forbidden_v4(v4) || self.is_blocked_host_v4(v4) {
                 return false;
             }
             return match kind {
@@ -1278,7 +1549,19 @@ impl EgressPolicy {
             return Vec::new();
         }
         if !self.dns_overrides.is_empty() {
-            return self.dns_overrides.clone();
+            if self.mode == EgressMode::Standard {
+                return self.dns_overrides.clone();
+            }
+            return self
+                .dns_overrides
+                .iter()
+                .copied()
+                .filter(|&ip| {
+                    !is_always_forbidden_v4(ip)
+                        && !self.is_blocked_host_v4(ip)
+                        && ip != GATEWAY_IP
+                })
+                .collect();
         }
         match self.mode {
             EgressMode::Standard => {
@@ -1294,6 +1577,7 @@ impl EgressPolicy {
                     .copied()
                     .filter(|&ip| {
                         !is_always_forbidden_v4(ip)
+                            && !self.is_blocked_host_v4(ip)
                             && ip != GATEWAY_IP
                             && (!is_private_or_reserved_v4(ip) || self.matches_allow_v4(ip))
                     })
@@ -1310,6 +1594,7 @@ impl EgressPolicy {
                         .copied()
                         .filter(|&ip| {
                             !is_always_forbidden_v4(ip)
+                                && !self.is_blocked_host_v4(ip)
                                 && ip != GATEWAY_IP
                                 && (!is_private_or_reserved_v4(ip) || self.matches_allow_v4(ip))
                         })
@@ -1594,6 +1879,23 @@ impl BandwidthPacer {
     }
 }
 
+/// Maximum serialized `domain_ip_cache` entry count in a `KIDOSNP1` snapshot extension.
+pub const MAX_SNAPSHOT_DOMAIN_IP_ENTRIES: usize = MAX_DOMAIN_IP_CACHE_ENTRIES;
+/// Maximum normalized FQDN byte length in a serialized `domain_ip_cache` entry.
+pub const MAX_SNAPSHOT_DOMAIN_LEN: usize = 253;
+/// Minimum clamped remaining TTL (seconds) for a restored `domain_ip_cache` entry.
+pub const MIN_SNAPSHOT_DNS_TTL_SECS: u32 = 1;
+/// Maximum clamped remaining TTL (seconds) for a restored `domain_ip_cache` entry (24 hours).
+pub const MAX_SNAPSHOT_DNS_TTL_SECS: u32 = 86_400;
+
+/// Portable snapshot entry representing one cached `(domain, ipv4, remaining_ttl_secs)` tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainIpSnapshotEntry {
+    pub domain: String,
+    pub ipv4: [u8; 4],
+    pub remaining_ttl_secs: u32,
+}
+
 /// Bounded per-VM TTL LRU cache mapping resolved public IPv4 addresses to allowed domain names.
 #[derive(Debug, Default)]
 pub struct DomainIpCache {
@@ -1712,6 +2014,114 @@ impl DomainIpCache {
             entry.domains.retain(|(_, exp)| *exp > now);
             !entry.domains.is_empty()
         });
+    }
+
+    /// Exports active (non-expired) `(domain, ipv4, remaining_ttl_secs)` tuples in deterministic
+    /// order, capped at `MAX_SNAPSHOT_DOMAIN_IP_ENTRIES` with TTL clamped to `1..=86_400`.
+    pub fn export_snapshot(&self, now: Instant) -> Vec<DomainIpSnapshotEntry> {
+        let mut out = Vec::new();
+        let mut ips: Vec<Ipv4Addr> = self.entries.keys().copied().collect();
+        ips.sort();
+        for ip in ips {
+            let Some(entry) = self.entries.get(&ip) else {
+                continue;
+            };
+            let mut doms: Vec<(&str, u32)> = entry
+                .domains
+                .iter()
+                .filter_map(|(d, exp)| {
+                    if *exp <= now {
+                        return None;
+                    }
+                    let rem = exp.saturating_duration_since(now).as_secs();
+                    let ttl = (rem.min(u64::from(MAX_SNAPSHOT_DNS_TTL_SECS)) as u32)
+                        .clamp(MIN_SNAPSHOT_DNS_TTL_SECS, MAX_SNAPSHOT_DNS_TTL_SECS);
+                    Some((d.as_str(), ttl))
+                })
+                .collect();
+            doms.sort_by(|a, b| a.0.cmp(b.0));
+            for (domain, ttl) in doms {
+                if domain.len() > MAX_SNAPSHOT_DOMAIN_LEN {
+                    continue;
+                }
+                if out.len() >= MAX_SNAPSHOT_DOMAIN_IP_ENTRIES {
+                    return out;
+                }
+                out.push(DomainIpSnapshotEntry {
+                    domain: domain.to_string(),
+                    ipv4: ip.octets(),
+                    remaining_ttl_secs: ttl,
+                });
+            }
+        }
+        out
+    }
+
+    /// Restores cached domain-IP mappings from a snapshot, ignoring expired (`ttl == 0`),
+    /// malformed (`> 253` bytes or invalid DNS labels), policy-disallowed domains, and any
+    /// private/reserved/blocked IPv4 address (`policy.is_blocked_ipv4`). Returns the number
+    /// of accepted entries.
+    pub fn restore_snapshot(
+        &mut self,
+        entries: &[DomainIpSnapshotEntry],
+        policy: &EgressPolicy,
+        now: Instant,
+    ) -> usize {
+        if policy.mode == EgressMode::None || !policy.has_domain_allowlist() {
+            return 0;
+        }
+        let mut accepted = 0usize;
+        for item in entries.iter().take(MAX_SNAPSHOT_DOMAIN_IP_ENTRIES) {
+            if item.remaining_ttl_secs == 0 || item.domain.len() > MAX_SNAPSHOT_DOMAIN_LEN {
+                continue;
+            }
+            let Some(norm_domain) = normalize_fqdn(&item.domain) else {
+                continue;
+            };
+            if norm_domain.len() > MAX_SNAPSHOT_DOMAIN_LEN {
+                continue;
+            }
+            let ip = Ipv4Addr::from(item.ipv4);
+            if policy.is_blocked_ipv4(ip) {
+                continue;
+            }
+            if policy.has_domain_allowlist() && !policy.matches_allow_domain(&norm_domain) {
+                continue;
+            }
+            let ttl = item
+                .remaining_ttl_secs
+                .clamp(MIN_SNAPSHOT_DNS_TTL_SECS, MAX_SNAPSHOT_DNS_TTL_SECS);
+            let expires_at = now + Duration::from_secs(u64::from(ttl));
+            self.access_seq = self.access_seq.wrapping_add(1);
+            let seq = self.access_seq;
+            if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_DOMAIN_IP_CACHE_ENTRIES
+            {
+                self.evict_expired_or_lru(now);
+            }
+            let entry = self.entries.entry(ip).or_insert_with(|| DomainIpEntry {
+                domains: Vec::with_capacity(2),
+                last_used: seq,
+            });
+            entry.last_used = seq;
+            entry.domains.retain(|(_, exp)| *exp > now);
+            if let Some((_, exp)) = entry.domains.iter_mut().find(|(d, _)| *d == norm_domain) {
+                *exp = (*exp).max(expires_at);
+            } else {
+                if entry.domains.len() >= MAX_DOMAINS_PER_IP {
+                    if let Some((oldest_idx, _)) = entry
+                        .domains
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, (_, exp))| *exp)
+                    {
+                        entry.domains.swap_remove(oldest_idx);
+                    }
+                }
+                entry.domains.push((norm_domain, expires_at));
+            }
+            accepted += 1;
+        }
+        accepted
     }
 
     fn evict_expired_or_lru(&mut self, now: Instant) {
@@ -2043,8 +2453,159 @@ fn build_dns_refused(packet: &[u8], question_end: usize, qdcount: u16) -> Vec<u8
     out
 }
 
+#[inline]
+fn is_allowed_dns_query_qtype(qtype: u16) -> bool {
+    matches!(
+        qtype,
+        DNS_TYPE_A
+            | DNS_TYPE_NS
+            | DNS_TYPE_CNAME
+            | DNS_TYPE_SOA
+            | DNS_TYPE_PTR
+            | DNS_TYPE_MX
+            | DNS_TYPE_TXT
+            | DNS_TYPE_AAAA
+            | DNS_TYPE_SRV
+            | DNS_TYPE_SVCB
+            | DNS_TYPE_HTTPS
+            | DNS_TYPE_CAA
+    )
+}
+
+/// Extracts `(txid, normalized_qnames)` from a DNS query packet (`QR == 0`, `OPCODE == 0`).
+pub fn extract_dns_query_id_and_qnames(packet: &[u8]) -> Option<(u16, Vec<String>)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let txid = read_u16_be(packet, 0)?;
+    let flags = read_u16_be(packet, 2)?;
+    if (flags & 0x8000) != 0 || ((flags >> 11) & 0x0f) != 0 {
+        return None;
+    }
+    let qdcount = read_u16_be(packet, 4)?;
+    if qdcount == 0 || qdcount > MAX_DNS_QUESTIONS {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut names = Vec::with_capacity(qdcount as usize);
+    for _ in 0..qdcount {
+        let (qname, next) = decode_dns_name(packet, off)?;
+        let qend = next.checked_add(4)?;
+        if qend > packet.len() {
+            return None;
+        }
+        names.push(qname);
+        off = qend;
+    }
+    Some((txid, names))
+}
+
+/// Extracts `(txid, normalized_qnames)` from a DNS reply packet (`QR == 1`).
+pub fn extract_dns_reply_id_and_qnames(packet: &[u8]) -> Option<(u16, Vec<String>)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let txid = read_u16_be(packet, 0)?;
+    let flags = read_u16_be(packet, 2)?;
+    if (flags & 0x8000) == 0 {
+        return None;
+    }
+    let qdcount = read_u16_be(packet, 4)?;
+    if qdcount == 0 || qdcount > MAX_DNS_QUESTIONS {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut names = Vec::with_capacity(qdcount as usize);
+    for _ in 0..qdcount {
+        let (qname, next) = decode_dns_name(packet, off)?;
+        let qend = next.checked_add(4)?;
+        if qend > packet.len() {
+            return None;
+        }
+        names.push(qname);
+        off = qend;
+    }
+    Some((txid, names))
+}
+
+const MAX_EDNS_OPT_RDATA_BYTES: usize = 64;
+const EDNS_OPT_DAU: u16 = 5; // RFC 6975 DNSSEC Algorithm Understood
+const EDNS_OPT_DHU: u16 = 6; // RFC 6975 DS Hash Understood
+const EDNS_OPT_N3U: u16 = 7; // RFC 6975 NSEC3 Hash Understood
+const EDNS_OPT_COOKIE: u16 = 10; // RFC 7873 DNS Cookie
+
+/// Validates that `packet[off..]` contains strictly one EDNS0 OPT pseudo-RR (RFC 6891)
+/// with root owner name (`0x00`), type `41`, version `0`, exact packet length, bounded
+/// `rdlen <= 64`, and strictly parsed RFC 6891 option TLVs drawn from a minimal safe
+/// allowlist (no arbitrary covert-channel RDATA under `allow-domain=`).
+fn validate_single_edns_opt(packet: &[u8], off: usize) -> bool {
+    // Minimal OPT RR: 1B root label (0x00) + 2B type + 2B udp_size + 4B ext_rcode/ver/flags + 2B rdlen = 11B.
+    let Some(hdr_end) = off.checked_add(11) else {
+        return false;
+    };
+    if hdr_end > packet.len() {
+        return false;
+    }
+    if packet[off] != 0 {
+        return false;
+    }
+    let rtype = read_u16_be(packet, off + 1).unwrap_or(0);
+    if rtype != DNS_TYPE_OPT {
+        return false;
+    }
+    // RFC 6891: query extended-RCODE must be 0, EDNS version must be 0, only DO bit (0x8000) defined.
+    let ext_rcode = packet[off + 5];
+    let version = packet[off + 6];
+    let flags = read_u16_be(packet, off + 7).unwrap_or(0);
+    if ext_rcode != 0 || version != 0 || (flags & !0x8000) != 0 {
+        return false;
+    }
+    let rdlen = read_u16_be(packet, off + 9).unwrap_or(0) as usize;
+    if rdlen > MAX_EDNS_OPT_RDATA_BYTES {
+        return false;
+    }
+    if hdr_end.checked_add(rdlen) != Some(packet.len()) {
+        return false;
+    }
+    let rdata = &packet[hdr_end..];
+    let mut pos = 0usize;
+    let mut seen_mask: u8 = 0;
+    while pos < rdata.len() {
+        let Some(opt_hdr_end) = pos.checked_add(4) else {
+            return false;
+        };
+        if opt_hdr_end > rdata.len() {
+            return false;
+        }
+        let code = read_u16_be(rdata, pos).unwrap_or(0);
+        let opt_len = read_u16_be(rdata, pos + 2).unwrap_or(0) as usize;
+        let Some(opt_end) = opt_hdr_end.checked_add(opt_len) else {
+            return false;
+        };
+        if opt_end > rdata.len() {
+            return false;
+        }
+        let bit: u8 = match code {
+            EDNS_OPT_DAU if (1..=16).contains(&opt_len) => 1 << 0,
+            EDNS_OPT_DHU if (1..=8).contains(&opt_len) => 1 << 1,
+            EDNS_OPT_N3U if (1..=8).contains(&opt_len) => 1 << 2,
+            EDNS_OPT_COOKIE if opt_len == 8 || (16..=40).contains(&opt_len) => 1 << 3,
+            _ => return false,
+        };
+        // Reject duplicate option codes inside the same OPT record.
+        if (seen_mask & bit) != 0 {
+            return false;
+        }
+        seen_mask |= bit;
+        pos = opt_end;
+    }
+    true
+}
+
 /// Filters an outgoing DNS query when `allow-domain=` rules are active.
-/// Refuses queries whose QNAME does not match `policy.allow_domains` before touching upstream DNS.
+/// Refuses queries with non-empty answer/authority sections, extra additional records (beyond
+/// a single EDNS0 OPT pseudo-RR), trailing bytes, disallowed QTYPE/QCLASS, or a QNAME outside
+/// `policy.allow_domains` before touching upstream DNS.
 pub fn filter_dns_query(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecision {
     if !policy.has_domain_allowlist() {
         return DnsFilterDecision::Allow;
@@ -2056,7 +2617,17 @@ pub fn filter_dns_query(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecisi
     let is_response = (flags & 0x8000) != 0;
     let opcode = (flags >> 11) & 0x0f;
     let qdcount = read_u16_be(packet, 4).unwrap_or(0);
-    if is_response || opcode != 0 || qdcount == 0 || qdcount > MAX_DNS_QUESTIONS {
+    let ancount = read_u16_be(packet, 6).unwrap_or(0);
+    let nscount = read_u16_be(packet, 8).unwrap_or(0);
+    let arcount = read_u16_be(packet, 10).unwrap_or(0);
+    if is_response
+        || opcode != 0
+        || qdcount == 0
+        || qdcount > MAX_DNS_QUESTIONS
+        || ancount != 0
+        || nscount != 0
+        || arcount > 1
+    {
         return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
     }
 
@@ -2072,10 +2643,24 @@ pub fn filter_dns_query(packet: &[u8], policy: &EgressPolicy) -> DnsFilterDecisi
         if qend > packet.len() {
             return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
         }
+        let qtype = read_u16_be(packet, next).unwrap_or(0);
+        let qclass = read_u16_be(packet, next + 2).unwrap_or(0);
+        if qclass != DNS_CLASS_IN || !is_allowed_dns_query_qtype(qtype) {
+            return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
+        }
         if !policy.matches_allow_domain(&qname) {
             all_allowed = false;
         }
         off = qend;
+    }
+
+    let framing_ok = match arcount {
+        0 => off == packet.len(),
+        1 => validate_single_edns_opt(packet, off),
+        _ => false,
+    };
+    if !framing_ok {
+        return DnsFilterDecision::Refuse(build_dns_refused(packet, 12, 0));
     }
 
     if all_allowed {
@@ -2692,19 +3277,28 @@ pub fn inspect_tls_client_hello(buf: &[u8]) -> L7InspectDecision {
     }
 }
 
-fn parse_http_host_value(raw: &str) -> Option<String> {
+fn parse_http_host_value_for_port(raw: &str, expected_port: Option<u16>) -> Option<String> {
     let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
     if trimmed.is_empty() || trimmed.contains('@') || trimmed.starts_with('[') {
         return None;
     }
     let host_part = if let Some((h, port_s)) = trimmed.split_once(':') {
-        if port_s.is_empty() || port_s.contains(':') || !port_s.bytes().all(|b| b.is_ascii_digit())
+        if port_s.is_empty()
+            || port_s.len() > 5
+            || port_s.starts_with('0')
+            || port_s.contains(':')
+            || !port_s.bytes().all(|b| b.is_ascii_digit())
         {
             return None;
         }
         let port: u16 = port_s.parse().ok()?;
         if port == 0 {
             return None;
+        }
+        if let Some(exp) = expected_port {
+            if port != exp {
+                return None;
+            }
         }
         h
     } else {
@@ -2713,7 +3307,42 @@ fn parse_http_host_value(raw: &str) -> Option<String> {
     normalize_fqdn(host_part)
 }
 
-fn extract_absolute_uri_host(target: &str) -> Option<Result<String, ()>> {
+const MAX_HTTP_BODY_LEN: u64 = i64::MAX as u64;
+
+fn is_valid_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+                | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_valid_http_field_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(is_valid_http_tchar)
+}
+
+fn validate_http_request_target(
+    method: &str,
+    target: &str,
+    expected_port: Option<u16>,
+) -> Result<Option<String>, ()> {
+    if target.is_empty() || !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(());
+    }
+    if target.starts_with('/') {
+        return Ok(None);
+    }
+    if target == "*" && method.eq_ignore_ascii_case("OPTIONS") {
+        return Ok(None);
+    }
+    match extract_absolute_uri_host(target, expected_port) {
+        Some(Ok(h)) => Ok(Some(h)),
+        _ => Err(()),
+    }
+}
+
+fn extract_absolute_uri_host(target: &str, expected_port: Option<u16>) -> Option<Result<String, ()>> {
     let rest = if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
         &target[7..]
     } else if target.len() >= 8 && target[..8].eq_ignore_ascii_case("https://") {
@@ -2722,82 +3351,287 @@ fn extract_absolute_uri_host(target: &str) -> Option<Result<String, ()>> {
         return None;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    match parse_http_host_value(authority) {
+    match parse_http_host_value_for_port(authority, expected_port) {
         Some(h) => Some(Ok(h)),
         None => Some(Err(())),
     }
 }
 
-fn is_valid_http_method_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 16
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                        | b'_' | b'`' | b'|' | b'~'
-                )
-        })
+/// Streaming validator for a single RFC 9112 chunked HTTP/1.1 request body.
+/// Rejects malformed framing and any trailing pipelined/keep-alive bytes after the
+/// terminating `0\r\n...\r\n` sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkedBodyTracker {
+    SizeLine {
+        size: u64,
+        has_digit: bool,
+        in_ext: bool,
+        line_len: usize,
+        saw_cr: bool,
+    },
+    ChunkData(u64),
+    DataCr,
+    DataLf,
+    Trailer {
+        line_len: usize,
+        saw_cr: bool,
+        count: usize,
+    },
+    Done,
 }
 
-/// Parses an HTTP/1.x request up to `\r\n\r\n`, extracting and validating the `Host:` header
-/// (rejecting `CONNECT`, duplicate `Host:` headers, control characters, and mismatched
-/// absolute-form request targets).
-pub fn inspect_http_request_host(buf: &[u8]) -> L7InspectDecision {
-    if buf.is_empty() {
-        return L7InspectDecision::NeedMore;
+impl ChunkedBodyTracker {
+    pub const fn new() -> Self {
+        Self::SizeLine {
+            size: 0,
+            has_digit: false,
+            in_ext: false,
+            line_len: 0,
+            saw_cr: false,
+        }
     }
-    // Reject NUL or unexpected control characters early (outside CR, LF, HTAB).
-    for &b in buf {
+
+    pub fn feed(&mut self, data: &[u8]) -> Result<(), ()> {
+        let mut i = 0usize;
+        while i < data.len() {
+            match self {
+                Self::SizeLine {
+                    size,
+                    has_digit,
+                    in_ext,
+                    line_len,
+                    saw_cr,
+                } => {
+                    let b = data[i];
+                    i += 1;
+                    if *saw_cr {
+                        if b != b'\n' || !*has_digit {
+                            return Err(());
+                        }
+                        let sz = *size;
+                        if sz == 0 {
+                            *self = Self::Trailer {
+                                line_len: 0,
+                                saw_cr: false,
+                                count: 0,
+                            };
+                        } else {
+                            *self = Self::ChunkData(sz);
+                        }
+                        continue;
+                    }
+                    if b == b'\r' {
+                        *saw_cr = true;
+                        continue;
+                    }
+                    if b == b'\n' {
+                        return Err(());
+                    }
+                    *line_len += 1;
+                    if *line_len > 1024 {
+                        return Err(());
+                    }
+                    if !*in_ext {
+                        if b == b';' {
+                            if !*has_digit {
+                                return Err(());
+                            }
+                            *in_ext = true;
+                        } else if let Some(d) = (b as char).to_digit(16) {
+                            let next_size = size
+                                .checked_mul(16)
+                                .and_then(|v| v.checked_add(d as u64))
+                                .ok_or(())?;
+                            if next_size > MAX_HTTP_BODY_LEN {
+                                return Err(());
+                            }
+                            *size = next_size;
+                            *has_digit = true;
+                        } else {
+                            return Err(());
+                        }
+                    } else if b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f {
+                        return Err(());
+                    }
+                }
+                Self::ChunkData(rem) => {
+                    let avail = (data.len() - i) as u64;
+                    let take = avail.min(*rem);
+                    *rem -= take;
+                    i += take as usize;
+                    if *rem == 0 {
+                        *self = Self::DataCr;
+                    }
+                }
+                Self::DataCr => {
+                    if data[i] != b'\r' {
+                        return Err(());
+                    }
+                    i += 1;
+                    *self = Self::DataLf;
+                }
+                Self::DataLf => {
+                    if data[i] != b'\n' {
+                        return Err(());
+                    }
+                    i += 1;
+                    *self = Self::new();
+                }
+                Self::Trailer {
+                    line_len,
+                    saw_cr,
+                    count,
+                } => {
+                    let b = data[i];
+                    i += 1;
+                    if *saw_cr {
+                        if b != b'\n' {
+                            return Err(());
+                        }
+                        if *line_len == 0 {
+                            *self = Self::Done;
+                        } else {
+                            *count += 1;
+                            if *count > 64 {
+                                return Err(());
+                            }
+                            *line_len = 0;
+                            *saw_cr = false;
+                        }
+                        continue;
+                    }
+                    if b == b'\r' {
+                        *saw_cr = true;
+                        continue;
+                    }
+                    if b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f {
+                        return Err(());
+                    }
+                    *line_len += 1;
+                    if *line_len > 4096 {
+                        return Err(());
+                    }
+                }
+                Self::Done => return Err(()),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Enforces single-request framing on an HTTP/1.x `allow-domain=` TCP stream so neither
+/// pipelined bytes nor keep-alive follow-up requests can bypass `Host:` inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpBodyFraming {
+    FixedRemaining(u64),
+    Chunked(ChunkedBodyTracker),
+}
+
+impl HttpBodyFraming {
+    pub fn consume(&mut self, data: &[u8]) -> Result<(), ()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::FixedRemaining(rem) => {
+                let n = data.len() as u64;
+                if n > *rem {
+                    return Err(());
+                }
+                *rem -= n;
+                Ok(())
+            }
+            Self::Chunked(tracker) => tracker.feed(data),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpInspectOutcome {
+    NeedMore,
+    Deny,
+    Allow {
+        host: String,
+        rewritten: Vec<u8>,
+        framing: HttpBodyFraming,
+    },
+}
+
+fn is_valid_http_method_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 16 && s.bytes().all(is_valid_http_tchar)
+}
+
+fn parse_strict_content_length(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = trimmed.parse::<u64>().ok()?;
+    (val <= MAX_HTTP_BODY_LEN).then_some(val)
+}
+
+/// Parses an HTTP/1.x request up to `\r\n\r\n`, validating `Host:` (and optional `:port`
+/// strictly matching `expected_port`), rejecting `CONNECT`, `Upgrade`, `CL`+`TE` smuggling,
+/// duplicate `Host`/`Content-Length`/`Transfer-Encoding`, pipelined bytes beyond request 1,
+/// and rewriting headers to enforce `Connection: close`.
+pub fn inspect_http_request_with_framing(buf: &[u8], expected_port: u16) -> HttpInspectOutcome {
+    if buf.is_empty() {
+        return HttpInspectOutcome::NeedMore;
+    }
+    let hdr_end_opt = buf.windows(4).position(|w| w == b"\r\n\r\n");
+    let scan_slice = match hdr_end_opt {
+        Some(end) => &buf[..end],
+        None => buf,
+    };
+    // Reject NUL or unexpected control characters in header bytes (outside CR, LF, HTAB).
+    for &b in scan_slice {
         if b == 0 || (b < 0x20 && b != b'\r' && b != b'\n' && b != b'\t') || b == 0x7f {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         }
     }
 
     // Reject invalid request lines as soon as the first CRLF arrives (or if the method
     // prefix already exceeds the valid token bound), so non-HTTP protocols fail closed early.
-    if let Some(first_crlf) = buf.windows(2).position(|w| w == b"\r\n") {
-        let Ok(req_line) = std::str::from_utf8(&buf[..first_crlf]) else {
-            return L7InspectDecision::Deny;
+    if let Some(first_crlf) = scan_slice.windows(2).position(|w| w == b"\r\n") {
+        let Ok(req_line) = std::str::from_utf8(&scan_slice[..first_crlf]) else {
+            return HttpInspectOutcome::Deny;
         };
         if req_line.contains('\r') || req_line.contains('\n') {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         }
         let mut parts = req_line.split(' ');
         let (Some(method), Some(target), Some(version), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         };
         if !is_valid_http_method_token(method)
             || method.eq_ignore_ascii_case("CONNECT")
             || target.is_empty()
             || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
         {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         }
-    } else if buf.len() >= 17 && !buf[..17].contains(&b' ') {
-        return L7InspectDecision::Deny;
+    } else if scan_slice.len() >= 17 && !scan_slice[..17].contains(&b' ') {
+        return HttpInspectOutcome::Deny;
     }
 
-    let Some(hdr_end_rel) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some(hdr_end_rel) = hdr_end_opt else {
         return if buf.len() >= MAX_L7_INSPECT_BYTES {
-            L7InspectDecision::Deny
+            HttpInspectOutcome::Deny
         } else {
-            L7InspectDecision::NeedMore
+            HttpInspectOutcome::NeedMore
         };
     };
     let Ok(header_text) = std::str::from_utf8(&buf[..hdr_end_rel]) else {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     };
     let mut lines = header_text.split("\r\n");
     let Some(req_line) = lines.next() else {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     };
-    // Reject bare CR or LF inside any split segment.
     if req_line.contains('\r') || req_line.contains('\n') {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     }
     let mut req_parts = req_line.split(' ');
     let (Some(method), Some(target), Some(version), None) = (
@@ -2806,56 +3640,147 @@ pub fn inspect_http_request_host(buf: &[u8]) -> L7InspectDecision {
         req_parts.next(),
         req_parts.next(),
     ) else {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     };
     if !is_valid_http_method_token(method) || method.eq_ignore_ascii_case("CONNECT") {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     }
     if target.is_empty() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     }
-    let abs_uri_host = match extract_absolute_uri_host(target) {
-        Some(Ok(h)) => Some(h),
-        Some(Err(())) => return L7InspectDecision::Deny,
-        None => None,
+    let Ok(abs_uri_host) = validate_http_request_target(method, target, Some(expected_port)) else {
+        return HttpInspectOutcome::Deny;
     };
 
     let mut host_header: Option<String> = None;
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    let mut kept_headers: Vec<&str> = Vec::new();
     for line in lines {
         if line.is_empty() || line.contains('\r') || line.contains('\n') {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         }
         // Reject obs-fold continuation lines.
         if line.starts_with(' ') || line.starts_with('\t') {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         }
         let Some((name, val)) = line.split_once(':') else {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         };
-        // RFC 9112 Section 5.1: no whitespace allowed between field-name and colon.
-        if name.is_empty() || name.bytes().any(|b| b == b' ' || b == b'\t') {
-            return L7InspectDecision::Deny;
+        // RFC 9110/9112: field-name must be a valid non-empty tchar token with no whitespace.
+        if !is_valid_http_field_name(name) {
+            return HttpInspectOutcome::Deny;
         }
         if name.eq_ignore_ascii_case("host") {
             if host_header.is_some() {
-                return L7InspectDecision::Deny;
+                return HttpInspectOutcome::Deny;
             }
-            let Some(parsed) = parse_http_host_value(val) else {
-                return L7InspectDecision::Deny;
+            let Some(parsed) = parse_http_host_value_for_port(val, Some(expected_port)) else {
+                return HttpInspectOutcome::Deny;
             };
             host_header = Some(parsed);
+            kept_headers.push(line);
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            return HttpInspectOutcome::Deny;
+        } else if name.eq_ignore_ascii_case("connection") {
+            for tok in val.split(',') {
+                if tok.trim().eq_ignore_ascii_case("upgrade") {
+                    return HttpInspectOutcome::Deny;
+                }
+            }
+            // Strip client Connection header; we force Connection: close below.
+        } else if name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("keep-alive")
+        {
+            // Strip hop-by-hop keep-alive negotiation headers.
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || is_chunked {
+                return HttpInspectOutcome::Deny;
+            }
+            let Some(cl) = parse_strict_content_length(val) else {
+                return HttpInspectOutcome::Deny;
+            };
+            content_length = Some(cl);
+            kept_headers.push(line);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            // RFC 9112 Section 6.1: Transfer-Encoding is not valid in HTTP/1.0 requests.
+            if version == "HTTP/1.0" || is_chunked || content_length.is_some() {
+                return HttpInspectOutcome::Deny;
+            }
+            let te = val.trim_matches(|c| c == ' ' || c == '\t');
+            if !te.eq_ignore_ascii_case("chunked") {
+                return HttpInspectOutcome::Deny;
+            }
+            is_chunked = true;
+            kept_headers.push(line);
+        } else {
+            kept_headers.push(line);
         }
     }
 
     let Some(host) = host_header else {
-        return L7InspectDecision::Deny;
+        return HttpInspectOutcome::Deny;
     };
     if let Some(ref uri_host) = abs_uri_host {
         if *uri_host != host {
-            return L7InspectDecision::Deny;
+            return HttpInspectOutcome::Deny;
         }
     }
-    L7InspectDecision::Allow(host)
+    if (method.eq_ignore_ascii_case("HEAD") || method.eq_ignore_ascii_case("TRACE"))
+        && (is_chunked || content_length.unwrap_or(0) > 0)
+    {
+        return HttpInspectOutcome::Deny;
+    }
+
+    let tail = &buf[hdr_end_rel + 4..];
+    let framing = if is_chunked {
+        let mut tracker = ChunkedBodyTracker::new();
+        if tracker.feed(tail).is_err() {
+            return HttpInspectOutcome::Deny;
+        }
+        HttpBodyFraming::Chunked(tracker)
+    } else {
+        let expected_body = content_length.unwrap_or(0);
+        if (tail.len() as u64) > expected_body {
+            // Reject pipelined bytes trailing the first request.
+            return HttpInspectOutcome::Deny;
+        }
+        HttpBodyFraming::FixedRemaining(expected_body - tail.len() as u64)
+    };
+
+    let mut rewritten = Vec::with_capacity(buf.len() + 20);
+    rewritten.extend_from_slice(req_line.as_bytes());
+    rewritten.extend_from_slice(b"\r\n");
+    for h in kept_headers {
+        rewritten.extend_from_slice(h.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
+    rewritten.extend_from_slice(tail);
+
+    HttpInspectOutcome::Allow {
+        host,
+        rewritten,
+        framing,
+    }
+}
+
+/// Parses an HTTP/1.x request up to `\r\n\r\n`, extracting and validating the `Host:` header
+/// (rejecting `CONNECT`, duplicate `Host:` headers, control characters, mismatched `:port`,
+/// pipelined follow-up bytes, and mismatched absolute-form request targets).
+pub fn inspect_http_request_host(buf: &[u8]) -> L7InspectDecision {
+    match inspect_http_request_with_framing(buf, 80) {
+        HttpInspectOutcome::NeedMore => L7InspectDecision::NeedMore,
+        HttpInspectOutcome::Deny => L7InspectDecision::Deny,
+        HttpInspectOutcome::Allow { host, .. } => L7InspectDecision::Allow(host),
+    }
+}
+
+/// Returns `true` when port-80 initial bytes should be inspected as plaintext HTTP/1.x
+/// rather than a TLS `ClientHello`.
+#[inline]
+pub fn is_plaintext_http_l7(dst_port: u16, buf: &[u8]) -> bool {
+    dst_port == 80 && !buf.is_empty() && buf[0] != TLS_CONTENT_TYPE_HANDSHAKE
 }
 
 /// Inspects initial guest TCP bytes on a domain-allowlisted connection:
@@ -2866,7 +3791,7 @@ pub fn inspect_l7_initial_stream(dst_port: u16, buf: &[u8]) -> L7InspectDecision
     if buf.is_empty() {
         return L7InspectDecision::NeedMore;
     }
-    if dst_port == 80 && buf[0] != TLS_CONTENT_TYPE_HANDSHAKE {
+    if is_plaintext_http_l7(dst_port, buf) {
         inspect_http_request_host(buf)
     } else {
         inspect_tls_client_hello(buf)
@@ -3919,5 +4844,339 @@ mod tests {
                 "expected malformed governance option '{bad}' to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn host_local_ipv4_addresses_are_blocked_while_unrelated_public_ips_remain_allowed() {
+        let host_pub_ip = Ipv4Addr::new(93, 184, 216, 42);
+        let test_net_ip = Ipv4Addr::new(198, 51, 100, 42);
+        let unrelated_public = Ipv4Addr::new(1, 1, 1, 1);
+
+        // Before host IP injection, a public IPv4 address is allowed under public-only.
+        let base = EgressPolicy::public_only();
+        assert!(base.allows_ipv4(host_pub_ip));
+        assert!(base.allows_ipv4(unrelated_public));
+
+        // Injecting host local interface IPv4 addresses blocks direct, domain-resolved,
+        // IPv4-mapped IPv6, and DNS resolver usage for those addresses while unrelated public IPs stay open.
+        let pol = base.with_blocked_host_ipv4s([host_pub_ip, test_net_ip]);
+        assert!(!pol.allows_ipv4(host_pub_ip));
+        assert!(!pol.allows_direct_ipv4(host_pub_ip));
+        assert!(!pol.allows_domain_resolved_ipv4(host_pub_ip));
+        assert!(!pol.allows_ipv6(host_pub_ip.to_ipv6_mapped()));
+        assert!(!pol.allows_domain_resolved_ipv6(host_pub_ip.to_ipv6_mapped()));
+        assert!(!pol.allows_ipv4(test_net_ip));
+        assert!(pol.allows_ipv4(unrelated_public));
+        assert!(pol.allows_domain_resolved_ipv4(unrelated_public));
+
+        // Host local IPv4 addresses are rejected even when matched by an explicit allow= CIDR.
+        let al = EgressPolicy::from_spec("allowlist,allow=93.184.216.42/32,allow=1.1.1.1/32")
+            .unwrap()
+            .with_blocked_host_ipv4s([host_pub_ip]);
+        assert!(!al.allows_ipv4(host_pub_ip));
+        assert!(al.allows_ipv4(unrelated_public));
+
+        // Upstream DNS selection skips host-local public IPv4s and falls back safely.
+        assert_eq!(
+            pol.resolve_dns_upstreams(&[host_pub_ip]),
+            DEFAULT_PUBLIC_DNS_V4.to_vec()
+        );
+    }
+
+    #[test]
+    fn host_ipv4_probe_failure_fails_closed_and_hardened_metadata_ports_blocked() {
+        // 1. Probe error under hardened isolation fails closed when no --block-host-ipv4 given.
+        let mut pol = EgressPolicy::public_only();
+        let err = pol
+            .populate_host_local_ipv4s_with_probe(&[], true, || Err(libc::EAFNOSUPPORT))
+            .expect_err("hardened mode must fail closed on EAFNOSUPPORT with empty blocklist");
+        assert!(err.contains("--block-host-ipv4"), "unexpected error: {err}");
+
+        // Providing explicit --block-host-ipv4 allows startup even when AF_NETLINK is disabled.
+        let host_ip = Ipv4Addr::new(198, 51, 100, 7);
+        pol.populate_host_local_ipv4s_with_probe(&[host_ip], true, || Err(libc::EAFNOSUPPORT))
+            .unwrap();
+        assert!(!pol.allows_ipv4(host_ip));
+
+        // 2. dns= targeting a blocked host IPv4 fails closed after host blocklist population.
+        let dns_err = EgressPolicy::from_cli_and_env_with_blocked_hosts(
+            Some("public-only,dns=198.51.100.7"),
+            None,
+            false,
+            false,
+            true,
+            &[host_ip],
+        )
+        .expect_err("dns override pointing to blocked host IPv4 must fail closed");
+        assert!(dns_err.contains("198.51.100.7") || dns_err.contains("dns"));
+
+        // 3. Cloud metadata endpoints 100.100.100.200 and fd00:ec2::254 are always forbidden.
+        assert!(is_always_forbidden_v4(Ipv4Addr::new(100, 100, 100, 200)));
+        assert!(is_always_forbidden_v6("fd00:ec2::254".parse().unwrap()));
+        assert!(EgressPolicy::from_cli_and_env(
+            Some("public-only,allow=100.100.100.200/32,internal=100.100.100.200/32"),
+            None,
+            false,
+            false,
+            true,
+        )
+        .is_err());
+        assert!(EgressPolicy::from_cli_and_env(
+            Some("public-only,allow=fd00:ec2::254/128,internal=fd00:ec2::254/128"),
+            None,
+            false,
+            false,
+            true,
+        )
+        .is_err());
+
+        // 4. Default abuse ports are denied under hardened isolation.
+        let hardened = EgressPolicy::from_cli_and_env_with_blocked_hosts(
+            Some("public-only"),
+            None,
+            false,
+            false,
+            true,
+            &[host_ip],
+        )
+        .unwrap();
+        for p in [25u16, 123, 135, 136, 137, 138, 139, 179, 445, 465, 587, 1900, 11211] {
+            assert!(hardened.is_port_denied(p), "expected port {p} denied in hardened mode");
+        }
+        assert!(!hardened.is_port_denied(80));
+        assert!(!hardened.is_port_denied(443));
+    }
+
+    #[test]
+    fn http_framing_enforces_connection_close_and_rejects_pipelining_and_bad_ports() {
+        // 1. Valid GET rewrites Connection: keep-alive to Connection: close.
+        let req = b"GET /simple/ HTTP/1.1\r\nHost: PyPI.org:80\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n";
+        match inspect_http_request_with_framing(req, 80) {
+            HttpInspectOutcome::Allow {
+                host,
+                rewritten,
+                mut framing,
+            } => {
+                assert_eq!(host, "pypi.org");
+                let text = String::from_utf8(rewritten).unwrap();
+                assert!(text.contains("Connection: close\r\n"), "missing Connection: close: {text}");
+                assert!(!text.to_ascii_lowercase().contains("keep-alive"));
+                // Any subsequent pipelined/keep-alive byte after zero-body GET is rejected.
+                assert!(framing.consume(b"GET / HTTP/1.1\r\n").is_err());
+            }
+            other => panic!("expected Allow, got {other:?}"),
+        }
+
+        // 2. Pipelined second request in the initial buffer is rejected.
+        let pipelined = b"GET /a HTTP/1.1\r\nHost: pypi.org\r\n\r\nGET /b HTTP/1.1\r\nHost: evil.com\r\n\r\n";
+        assert_eq!(
+            inspect_http_request_with_framing(pipelined, 80),
+            HttpInspectOutcome::Deny
+        );
+
+        // 3. Binary POST body with NUL/control bytes succeeds for exact Content-Length, then denies extra.
+        let post = b"POST /upload HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 4\r\n\r\n\x00\x01";
+        match inspect_http_request_with_framing(post, 80) {
+            HttpInspectOutcome::Allow { mut framing, .. } => {
+                assert!(framing.consume(b"\x02\x03").is_ok());
+                assert!(framing.consume(b"G").is_err());
+            }
+            other => panic!("expected Allow for binary POST, got {other:?}"),
+        }
+
+        // 4. Chunked body allows valid chunks + terminal chunk and rejects trailing pipelined bytes.
+        let chunked = b"POST /c HTTP/1.1\r\nHost: pypi.org\r\nTransfer-Encoding: chunked\r\n\r\n";
+        match inspect_http_request_with_framing(chunked, 80) {
+            HttpInspectOutcome::Allow { mut framing, .. } => {
+                assert!(framing.consume(b"3\r\nabc\r\n0\r\n\r\n").is_ok());
+                assert!(framing.consume(b"GET / HTTP/1.1\r\n").is_err());
+            }
+            other => panic!("expected Allow for chunked POST, got {other:?}"),
+        }
+
+        // 5. Request smuggling, Upgrade, duplicate headers, and mismatched/leading-zero :port fail closed.
+        for bad in [
+            &b"GET / HTTP/1.1\r\nHost: pypi.org:8080\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: pypi.org:080\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: pypi.org\r\nHost: evil.com\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: pypi.org\r\nUpgrade: websocket\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: pypi.org\r\nConnection: upgrade\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na"[..],
+            &b"POST / HTTP/1.1\r\nHost: pypi.org\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+            &b"POST / HTTP/1.0\r\nHost: pypi.org\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            &b"HEAD / HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 4\r\n\r\ntest"[..],
+            &b"TRACE / HTTP/1.1\r\nHost: pypi.org\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: pypi.org\r\nBad[Name]: x\r\n\r\n"[..],
+            &b"GET ftp://pypi.org/file HTTP/1.1\r\nHost: pypi.org\r\n\r\n"[..],
+            &b"GET pypi.org:80 HTTP/1.1\r\nHost: pypi.org\r\n\r\n"[..],
+            &b"GET * HTTP/1.1\r\nHost: pypi.org\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 9223372036854775808\r\n\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: pypi.org\r\nTransfer-Encoding: chunked\r\n\r\n8000000000000000\r\n"[..],
+        ] {
+            assert_eq!(
+                inspect_http_request_with_framing(bad, 80),
+                HttpInspectOutcome::Deny,
+                "expected Deny for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // Valid OPTIONS * and absolute http:// target matching Host succeed.
+        assert!(matches!(
+            inspect_http_request_with_framing(b"OPTIONS * HTTP/1.1\r\nHost: pypi.org\r\n\r\n", 80),
+            HttpInspectOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            inspect_http_request_with_framing(
+                b"GET http://pypi.org/simple/ HTTP/1.1\r\nHost: pypi.org\r\n\r\n",
+                80
+            ),
+            HttpInspectOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            inspect_http_request_with_framing(
+                b"HEAD / HTTP/1.1\r\nHost: pypi.org\r\nContent-Length: 0\r\n\r\n",
+                80
+            ),
+            HttpInspectOutcome::Allow { .. }
+        ));
+        assert_eq!(parse_http_host_value_for_port("pypi.org:80", Some(80)).as_deref(), Some("pypi.org"));
+        assert_eq!(parse_http_host_value_for_port("pypi.org:080", Some(80)), None);
+        assert_eq!(parse_http_host_value_for_port("pypi.org:81", Some(80)), None);
+    }
+
+    #[test]
+    fn dns_query_filter_enforces_strict_sections_edns_opt_trailing_bytes_and_qtype() {
+        let pol = EgressPolicy::from_spec("allowlist,allow-domain=pypi.org").unwrap();
+
+        // Single valid EDNS0 OPT additional RR (root owner 0x00, type 41, UDP size 1232, rdlen 0) passes.
+        let mut with_opt = build_dns_query(0x5001, b"\x04pypi\x03org\x00", DNS_TYPE_A);
+        with_opt[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT = 1
+        with_opt.push(0x00); // root owner
+        with_opt.extend_from_slice(&41u16.to_be_bytes()); // OPT
+        with_opt.extend_from_slice(&1232u16.to_be_bytes()); // class (payload size)
+        with_opt.extend_from_slice(&0u32.to_be_bytes()); // ext rcode + flags
+        with_opt.extend_from_slice(&0u16.to_be_bytes()); // rdlen = 0
+        assert_eq!(filter_dns_query(&with_opt, &pol), DnsFilterDecision::Allow);
+
+        // Trailing garbage after question or OPT is refused (never forwarded).
+        let mut trailing = with_opt.clone();
+        trailing.push(0xde);
+        assert!(matches!(
+            filter_dns_query(&trailing, &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+
+        // Non-zero ANCOUNT or NSCOUNT is rejected.
+        let mut bad_an = build_dns_query(0x5002, b"\x04pypi\x03org\x00", DNS_TYPE_A);
+        bad_an[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert_ne!(filter_dns_query(&bad_an, &pol), DnsFilterDecision::Allow);
+
+        let mut bad_ns = build_dns_query(0x5003, b"\x04pypi\x03org\x00", DNS_TYPE_A);
+        bad_ns[8..10].copy_from_slice(&1u16.to_be_bytes());
+        assert_ne!(filter_dns_query(&bad_ns, &pol), DnsFilterDecision::Allow);
+
+        // ARCOUNT > 1 is rejected.
+        let mut bad_ar = with_opt.clone();
+        bad_ar[10..12].copy_from_slice(&2u16.to_be_bytes());
+        assert_ne!(filter_dns_query(&bad_ar, &pol), DnsFilterDecision::Allow);
+
+        // Non-OPT additional RR (type A instead of 41) is rejected.
+        let mut non_opt = build_dns_query(0x5004, b"\x04pypi\x03org\x00", DNS_TYPE_A);
+        non_opt[10..12].copy_from_slice(&1u16.to_be_bytes());
+        non_opt.push(0x00);
+        non_opt.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        non_opt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        non_opt.extend_from_slice(&0u32.to_be_bytes());
+        non_opt.extend_from_slice(&4u16.to_be_bytes());
+        non_opt.extend_from_slice(&[1, 2, 3, 4]);
+        assert_ne!(filter_dns_query(&non_opt, &pol), DnsFilterDecision::Allow);
+
+        // Disallowed QTYPEs (ANY=255, NULL=10, AXFR=252) are refused/dropped.
+        for bad_qtype in [10u16, 252, 255] {
+            let q = build_dns_query(0x5005, b"\x04pypi\x03org\x00", bad_qtype);
+            assert_ne!(
+                filter_dns_query(&q, &pol),
+                DnsFilterDecision::Allow,
+                "expected QTYPE {bad_qtype} to be rejected"
+            );
+        }
+
+        // EDNS0 OPT with valid RFC 7873 8-byte client cookie + RFC 6975 DAU is allowed.
+        let build_opt_query = |ext_ver_flags: u32, rdata: &[u8]| -> Vec<u8> {
+            let mut q = build_dns_query(0x5006, b"\x04pypi\x03org\x00", DNS_TYPE_A);
+            q[10..12].copy_from_slice(&1u16.to_be_bytes());
+            q.push(0x00);
+            q.extend_from_slice(&41u16.to_be_bytes());
+            q.extend_from_slice(&1232u16.to_be_bytes());
+            q.extend_from_slice(&ext_ver_flags.to_be_bytes());
+            q.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            q.extend_from_slice(rdata);
+            q
+        };
+        let mut ok_rdata = Vec::new();
+        ok_rdata.extend_from_slice(&EDNS_OPT_COOKIE.to_be_bytes());
+        ok_rdata.extend_from_slice(&8u16.to_be_bytes());
+        ok_rdata.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        ok_rdata.extend_from_slice(&EDNS_OPT_DAU.to_be_bytes());
+        ok_rdata.extend_from_slice(&2u16.to_be_bytes());
+        ok_rdata.extend_from_slice(&[13, 15]);
+        assert_eq!(
+            filter_dns_query(&build_opt_query(0x0000_8000, &ok_rdata), &pol),
+            DnsFilterDecision::Allow
+        );
+
+        // Covert-channel / oversized / unknown / truncated / duplicate EDNS OPT payloads are refused.
+        let big_rdata = vec![0u8; MAX_EDNS_OPT_RDATA_BYTES + 4];
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0, &big_rdata), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        // Unknown option code 65001 (experimental covert payload).
+        let mut unknown_opt = Vec::new();
+        unknown_opt.extend_from_slice(&65001u16.to_be_bytes());
+        unknown_opt.extend_from_slice(&4u16.to_be_bytes());
+        unknown_opt.extend_from_slice(b"exfi");
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0, &unknown_opt), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        // Truncated option TLV header (2 bytes) and truncated option value.
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0, &[0x00, 0x0a]), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0, &[0x00, 0x0a, 0x00, 0x08, 1, 2]), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        // Duplicate cookie option code rejected.
+        let mut dup_cookie = Vec::new();
+        for _ in 0..2 {
+            dup_cookie.extend_from_slice(&EDNS_OPT_COOKIE.to_be_bytes());
+            dup_cookie.extend_from_slice(&8u16.to_be_bytes());
+            dup_cookie.extend_from_slice(&[0xaa; 8]);
+        }
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0, &dup_cookie), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        // Invalid EDNS cookie length (12 is not 8 or 16..=40), non-zero version, or reserved Z bits.
+        let mut bad_cookie_len = Vec::new();
+        bad_cookie_len.extend_from_slice(&EDNS_OPT_COOKIE.to_be_bytes());
+        bad_cookie_len.extend_from_slice(&12u16.to_be_bytes());
+        bad_cookie_len.extend_from_slice(&[0xbb; 12]);
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0, &bad_cookie_len), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0x0001_0000, &[]), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
+        assert!(matches!(
+            filter_dns_query(&build_opt_query(0x0000_0001, &[]), &pol),
+            DnsFilterDecision::Refuse(_)
+        ));
     }
 }

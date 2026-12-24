@@ -31,6 +31,7 @@ pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
 pub struct QueueOutcome {
     pub raise_irq: bool,
     pub needs_reset: bool,
+    pub more_pending: bool,
 }
 
 pub trait VirtioDevice: Send + Sync {

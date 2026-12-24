@@ -1,10 +1,18 @@
-//! Process and CPU microarchitectural hardening for `--isolation=tenant` and `--isolation=strict`.
+//! Process, filesystem, and CPU microarchitectural hardening for `kido-vmm`.
 //!
-//! All kernel features are queried dynamically with graceful fallbacks when an
-//! optional kernel capability (for example `CONFIG_SCHED_CORE` or
-//! `PR_SET_SPECULATION_CTRL`) is absent on older or minimal kernels.
+//! Baseline process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`)
+//! and Linux Landlock filesystem confinement apply across all isolation profiles. Additional
+//! SMT core-scheduling and CPU speculation mitigations apply under `--isolation=tenant` and
+//! `--isolation=strict`. Optional kernel capabilities degrade gracefully when absent.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 
 use crate::virtio::cow::IsolationProfile;
 
@@ -38,6 +46,254 @@ const SPEC_FORCE_DISABLE: libc::c_ulong = 1 << 3;
 
 #[cfg(target_os = "macos")]
 const MAC_PT_DENY_ATTACH: libc::c_int = 31;
+
+// Linux Landlock ABI v1..v6 constants (<linux/landlock.h>).
+// Syscall numbers are identical on x86_64 and aarch64 Linux (<asm-generic/unistd.h>).
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+pub const LANDLOCK_MAX_SUPPORTED_ABI: u32 = 6;
+
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+pub const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+
+// Linux Landlock ABI v6 scope bits (<linux/landlock.h>).
+pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+pub const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+
+/// Linux `struct landlock_ruleset_attr` (ABI v1..v6 layout, 24 bytes).
+/// Callers pass `landlock_ruleset_attr_size_for_abi(abi)` to `landlock_create_ruleset`.
+#[repr(C)]
+#[allow(dead_code)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+/// Linux `struct landlock_path_beneath_attr` (`__attribute__((packed))`, 12 bytes).
+#[repr(C, packed)]
+#[allow(dead_code)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: libc::c_int,
+}
+
+const _: () = assert!(std::mem::size_of::<LandlockRulesetAttr>() == 24);
+const _: () = assert!(std::mem::size_of::<LandlockPathBeneathAttr>() == 12);
+
+/// Returns the Landlock filesystem access bitmask handled for kernel ABI versions 1..=6.
+#[must_use]
+pub const fn landlock_handled_fs_for_abi(abi: u32) -> u64 {
+    let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_READ_FILE
+        | LANDLOCK_ACCESS_FS_READ_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_CHAR
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if abi >= 2 {
+        mask |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+    }
+    mask
+}
+
+/// Returns the Landlock IPC/signal scope bitmask handled for kernel ABI versions 1..=6.
+#[must_use]
+pub const fn landlock_scoped_for_abi(abi: u32) -> u64 {
+    if abi >= 6 {
+        LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+    } else {
+        0
+    }
+}
+
+/// Returns the `struct landlock_ruleset_attr` byte size accepted by `abi`.
+#[must_use]
+pub const fn landlock_ruleset_attr_size_for_abi(abi: u32) -> usize {
+    if abi >= 6 {
+        24
+    } else if abi >= 4 {
+        16
+    } else {
+        8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum LandlockAccessKind {
+    ReadOnly,
+    ReadWrite,
+    ShareReadOnly,
+    ShareReadWrite,
+}
+
+#[allow(dead_code)]
+const fn landlock_rule_access_mask(
+    kind: LandlockAccessKind,
+    is_dir: bool,
+    handled: u64,
+) -> u64 {
+    let raw = match (kind, is_dir) {
+        (LandlockAccessKind::ReadOnly, false) => LANDLOCK_ACCESS_FS_READ_FILE,
+        (LandlockAccessKind::ReadOnly, true) => {
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+        }
+        (LandlockAccessKind::ReadWrite, false) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_TRUNCATE
+        }
+        (LandlockAccessKind::ReadWrite, true) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+                | LANDLOCK_ACCESS_FS_REMOVE_DIR
+                | LANDLOCK_ACCESS_FS_REMOVE_FILE
+                | LANDLOCK_ACCESS_FS_MAKE_DIR
+                | LANDLOCK_ACCESS_FS_MAKE_REG
+                | LANDLOCK_ACCESS_FS_MAKE_SOCK
+                | LANDLOCK_ACCESS_FS_REFER
+                | LANDLOCK_ACCESS_FS_TRUNCATE
+        }
+        (LandlockAccessKind::ShareReadOnly, false) => {
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE
+        }
+        (LandlockAccessKind::ShareReadOnly, true) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+                | LANDLOCK_ACCESS_FS_EXECUTE
+        }
+        (LandlockAccessKind::ShareReadWrite, false) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_EXECUTE
+                | LANDLOCK_ACCESS_FS_TRUNCATE
+        }
+        (LandlockAccessKind::ShareReadWrite, true) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+                | LANDLOCK_ACCESS_FS_REMOVE_DIR
+                | LANDLOCK_ACCESS_FS_REMOVE_FILE
+                | LANDLOCK_ACCESS_FS_MAKE_DIR
+                | LANDLOCK_ACCESS_FS_MAKE_REG
+                | LANDLOCK_ACCESS_FS_MAKE_SOCK
+                | LANDLOCK_ACCESS_FS_MAKE_FIFO
+                | LANDLOCK_ACCESS_FS_MAKE_SYM
+                | LANDLOCK_ACCESS_FS_EXECUTE
+                | LANDLOCK_ACCESS_FS_REFER
+                | LANDLOCK_ACCESS_FS_TRUNCATE
+        }
+    };
+    raw & handled
+}
+
+/// Filesystem allowlist for per-VM Linux Landlock confinement after devices are opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandlockPolicy {
+    pub rw_paths: Vec<PathBuf>,
+    pub ro_paths: Vec<PathBuf>,
+    pub share_ro_paths: Vec<PathBuf>,
+    pub share_rw_paths: Vec<PathBuf>,
+}
+
+impl LandlockPolicy {
+    pub fn push_rw(&mut self, path: PathBuf) {
+        if !self.rw_paths.contains(&path) {
+            self.rw_paths.push(path);
+        }
+    }
+
+    pub fn push_ro(&mut self, path: PathBuf) {
+        if !self.ro_paths.contains(&path) && !self.rw_paths.contains(&path) {
+            self.ro_paths.push(path);
+        }
+    }
+
+    pub fn push_share_ro(&mut self, path: PathBuf) {
+        if !self.share_ro_paths.contains(&path) {
+            self.share_ro_paths.push(path);
+        }
+    }
+
+    pub fn push_share_rw(&mut self, path: PathBuf) {
+        if !self.share_rw_paths.contains(&path) {
+            self.share_rw_paths.push(path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum LandlockStatus {
+    Applied { abi: u32, rules: usize },
+    Unsupported(i32),
+    NotApplicable,
+}
+
+impl fmt::Display for LandlockStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Applied { abi, rules } => write!(f, "applied(abi=v{abi},rules={rules})"),
+            Self::Unsupported(errno) => write!(f, "unsupported(errno={errno})"),
+            Self::NotApplicable => f.write_str("n/a"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaselineHardeningReport {
+    pub rlimit_core: ControlStatus,
+    pub dumpable: ControlStatus,
+    pub no_new_privs: ControlStatus,
+}
+
+impl fmt::Display for BaselineHardeningReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "rlimit_core={} dumpable={} no_new_privs={}",
+            self.rlimit_core, self.dumpable, self.no_new_privs
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -268,12 +524,258 @@ fn set_speculation_disable(which: libc::c_ulong) -> ControlStatus {
     ControlStatus::Unsupported(errno)
 }
 
-/// Applies early process hardening when an idle `--slot-wait` worker is launched
-/// explicitly with `--isolation=tenant` or `--isolation=strict`.
+#[cfg(target_os = "linux")]
+fn set_no_new_privs() -> ControlStatus {
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0 {
+        ControlStatus::Applied
+    } else {
+        ControlStatus::Unsupported(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL),
+        )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_no_new_privs() -> ControlStatus {
+    ControlStatus::NotApplicable
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+pub fn current_no_new_privs() -> Result<i32, i32> {
+    let rc = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+    if rc >= 0 {
+        Ok(rc)
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL))
+    }
+}
+
+/// Applies baseline process hardening (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`,
+/// `PR_SET_NO_NEW_PRIVS=1`) unconditionally across all isolation profiles (including `standard`).
+pub fn apply_baseline_process_hardening_quiet() -> Result<BaselineHardeningReport, String> {
+    let rlimit_core = disable_core_dumps()?;
+    let dumpable = set_non_dumpable()?;
+    let no_new_privs = set_no_new_privs();
+    Ok(BaselineHardeningReport {
+        rlimit_core,
+        dumpable,
+        no_new_privs,
+    })
+}
+
+/// Applies baseline process hardening unconditionally across all isolation profiles.
+pub fn apply_baseline_process_hardening() -> Result<BaselineHardeningReport, String> {
+    let report = apply_baseline_process_hardening_quiet()?;
+    eprintln!("kido-vmm: baseline process hardening active ({report})");
+    Ok(report)
+}
+
+/// Applies early baseline process hardening when an idle `--slot-wait` worker starts.
+#[allow(dead_code)]
 pub fn apply_early_slot_strict_hardening() -> Result<(), String> {
-    let _ = disable_core_dumps()?;
-    let _ = set_non_dumpable()?;
+    let _ = apply_baseline_process_hardening_quiet()?;
     Ok(())
+}
+
+/// Restricts the calling thread (and all subsequently spawned threads) to the directories/files
+/// listed in `policy` via Linux Landlock ABI v1..v6 syscalls.
+///
+/// Degrades gracefully (`LandlockStatus::Unsupported`) ONLY when the host kernel does not
+/// implement or enable Landlock (`ENOSYS` / `EOPNOTSUPP`).
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn apply_landlock_filesystem_confinement_quiet(
+    policy: &LandlockPolicy,
+) -> Result<LandlockStatus, String> {
+    let abi_rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0 as libc::size_t,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi_rc < 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOSYS);
+        if errno == libc::ENOSYS || errno == libc::EOPNOTSUPP {
+            return Ok(LandlockStatus::Unsupported(errno));
+        }
+        return Err(format!(
+            "landlock_create_ruleset(VERSION) failed: errno={errno}"
+        ));
+    }
+    let abi = u32::try_from(abi_rc)
+        .unwrap_or(1)
+        .clamp(1, LANDLOCK_MAX_SUPPORTED_ABI);
+    let handled = landlock_handled_fs_for_abi(abi);
+    let scoped = landlock_scoped_for_abi(abi);
+    let attr_size = landlock_ruleset_attr_size_for_abi(abi);
+
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: handled,
+        handled_access_net: 0,
+        scoped,
+    };
+    let ruleset_raw = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            (&attr as *const LandlockRulesetAttr).cast::<libc::c_void>(),
+            attr_size as libc::size_t,
+            0u32,
+        )
+    };
+    if ruleset_raw < 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL);
+        if errno == libc::ENOSYS || errno == libc::EOPNOTSUPP {
+            return Ok(LandlockStatus::Unsupported(errno));
+        }
+        return Err(format!("landlock_create_ruleset failed: errno={errno}"));
+    }
+    let ruleset_fd = unsafe { OwnedFd::from_raw_fd(ruleset_raw as RawFd) };
+
+    let mut rules_added = 0usize;
+    let groups: [(&[PathBuf], LandlockAccessKind); 4] = [
+        (&policy.rw_paths, LandlockAccessKind::ReadWrite),
+        (&policy.ro_paths, LandlockAccessKind::ReadOnly),
+        (&policy.share_rw_paths, LandlockAccessKind::ShareReadWrite),
+        (&policy.share_ro_paths, LandlockAccessKind::ShareReadOnly),
+    ];
+    for (paths, kind) in groups {
+        for path in paths {
+            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let raw_fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if raw_fd < 0 {
+                let errno = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOENT);
+                if errno == libc::ENOENT || errno == libc::ENOTDIR {
+                    continue;
+                }
+                return Err(format!(
+                    "landlock open '{}' failed: errno={errno}",
+                    path.display()
+                ));
+            }
+            let path_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(path_fd.as_raw_fd(), &mut st) } != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("landlock fstat '{}' failed: {err}", path.display()));
+            }
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                return Err(format!(
+                    "landlock path '{}' must not be a symbolic link",
+                    path.display()
+                ));
+            }
+            let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+            let allowed_access = landlock_rule_access_mask(kind, is_dir, handled);
+            if allowed_access == 0 {
+                continue;
+            }
+            let rule_attr = LandlockPathBeneathAttr {
+                allowed_access,
+                parent_fd: path_fd.as_raw_fd(),
+            };
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd.as_raw_fd(),
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    (&rule_attr as *const LandlockPathBeneathAttr).cast::<libc::c_void>(),
+                    0u32,
+                )
+            };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "landlock_add_rule('{}') failed: {err}",
+                    path.display()
+                ));
+            }
+            rules_added += 1;
+        }
+    }
+
+    // PR_SET_NO_NEW_PRIVS is mandatory before unprivileged landlock_restrict_self(2).
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("prctl(PR_SET_NO_NEW_PRIVS, 1) failed before landlock: {err}"));
+    }
+
+    let restrict_rc = unsafe {
+        libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd.as_raw_fd(), 0u32)
+    };
+    if restrict_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("landlock_restrict_self failed: {err}"));
+    }
+
+    Ok(LandlockStatus::Applied {
+        abi,
+        rules: rules_added,
+    })
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[allow(dead_code)]
+pub fn apply_landlock_filesystem_confinement_quiet(
+    _policy: &LandlockPolicy,
+) -> Result<LandlockStatus, String> {
+    Ok(LandlockStatus::NotApplicable)
+}
+
+/// Enforces fail-closed Landlock semantics under hardened isolation (`tenant` and `strict`).
+///
+/// Under `--isolation=tenant` and `--isolation=strict`, an unsupported Linux Landlock ABI
+/// (`ENOSYS`/`EOPNOTSUPP`) returns a hard error instead of silently degrading. Under `standard`,
+/// `Unsupported` degrades gracefully while enforcement errors still fail closed.
+pub fn enforce_landlock_status(
+    profile: IsolationProfile,
+    status: LandlockStatus,
+) -> Result<LandlockStatus, String> {
+    match status {
+        LandlockStatus::Unsupported(errno) if profile.is_hardened() => Err(format!(
+            "--isolation={} requires Linux Landlock LSM support (landlock_create_ruleset unsupported: errno={errno})",
+            profile.as_str()
+        )),
+        other => Ok(other),
+    }
+}
+
+#[allow(dead_code)]
+pub fn apply_landlock_filesystem_confinement_for_profile(
+    profile: IsolationProfile,
+    policy: &LandlockPolicy,
+) -> Result<LandlockStatus, String> {
+    let raw = apply_landlock_filesystem_confinement_quiet(policy)?;
+    let status = enforce_landlock_status(profile, raw)?;
+    if !matches!(status, LandlockStatus::NotApplicable) {
+        eprintln!("kido-vmm: landlock filesystem confinement {status}");
+    }
+    Ok(status)
+}
+
+#[allow(dead_code)]
+pub fn apply_landlock_filesystem_confinement(
+    policy: &LandlockPolicy,
+) -> Result<LandlockStatus, String> {
+    apply_landlock_filesystem_confinement_for_profile(IsolationProfile::Standard, policy)
 }
 
 /// Validates isolation hardening arguments before touching process state.
@@ -331,15 +833,7 @@ fn apply_isolation_hardening_quiet(
 
     #[cfg(target_os = "linux")]
     let (no_new_privs, spec_store_bypass, spec_indirect_br, spec_l1d_flush) = {
-        let nnp = if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0 {
-            ControlStatus::Applied
-        } else {
-            ControlStatus::Unsupported(
-                std::io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(libc::EINVAL),
-            )
-        };
+        let nnp = set_no_new_privs();
         let ssbd = set_speculation_disable(SPEC_STORE_BYPASS);
         let ibpb = set_speculation_disable(SPEC_INDIRECT_BR);
         #[cfg(target_arch = "x86_64")]
@@ -587,5 +1081,206 @@ mod tests {
                 profile.as_str()
             );
         }
+    }
+
+    #[test]
+    fn landlock_abi_masks_and_policy_dedup_are_well_formed() {
+        let m1 = landlock_handled_fs_for_abi(1);
+        let m2 = landlock_handled_fs_for_abi(2);
+        let m3 = landlock_handled_fs_for_abi(3);
+        let m4 = landlock_handled_fs_for_abi(4);
+        let m5 = landlock_handled_fs_for_abi(5);
+        let m6 = landlock_handled_fs_for_abi(6);
+        assert_eq!(m1, (1u64 << 13) - 1);
+        assert_eq!(m2, m1 | LANDLOCK_ACCESS_FS_REFER);
+        assert_eq!(m3, m2 | LANDLOCK_ACCESS_FS_TRUNCATE);
+        assert_eq!(m4, m3);
+        assert_eq!(m5, m4 | LANDLOCK_ACCESS_FS_IOCTL_DEV);
+        assert_eq!(m6, m5);
+        assert_eq!(landlock_scoped_for_abi(5), 0);
+        assert_eq!(
+            landlock_scoped_for_abi(6),
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        );
+        assert_eq!(landlock_ruleset_attr_size_for_abi(1), 8);
+        assert_eq!(landlock_ruleset_attr_size_for_abi(3), 8);
+        assert_eq!(landlock_ruleset_attr_size_for_abi(4), 16);
+        assert_eq!(landlock_ruleset_attr_size_for_abi(5), 16);
+        assert_eq!(landlock_ruleset_attr_size_for_abi(6), 24);
+
+        // Regular-file rule masks never include directory-only bits (prevents kernel EINVAL).
+        let file_rw = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, false, m3);
+        assert_eq!(
+            file_rw
+                & (LANDLOCK_ACCESS_FS_READ_DIR
+                    | LANDLOCK_ACCESS_FS_MAKE_REG
+                    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+                    | LANDLOCK_ACCESS_FS_REFER),
+            0
+        );
+        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+
+        let dir_rw_v1 = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, true, m1);
+        assert_eq!(dir_rw_v1 & LANDLOCK_ACCESS_FS_REFER, 0);
+        assert_eq!(dir_rw_v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(dir_rw_v1 & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+
+        let mut pol = LandlockPolicy::default();
+        pol.push_rw(PathBuf::from("/tmp/sb1"));
+        pol.push_rw(PathBuf::from("/tmp/sb1"));
+        pol.push_ro(PathBuf::from("/tmp/sb1"));
+        pol.push_ro(PathBuf::from("/tmp/snap1"));
+        assert_eq!(pol.rw_paths, vec![PathBuf::from("/tmp/sb1")]);
+        assert_eq!(pol.ro_paths, vec![PathBuf::from("/tmp/snap1")]);
+
+        let rep = BaselineHardeningReport {
+            rlimit_core: ControlStatus::Applied,
+            dumpable: ControlStatus::Applied,
+            no_new_privs: ControlStatus::Applied,
+        };
+        assert_eq!(
+            rep.to_string(),
+            "rlimit_core=applied dumpable=applied no_new_privs=applied"
+        );
+        assert_eq!(
+            LandlockStatus::Applied { abi: 3, rules: 2 }.to_string(),
+            "applied(abi=v3,rules=2)"
+        );
+    }
+
+    #[test]
+    fn landlock_strict_isolation_fails_closed_when_unsupported() {
+        let err = enforce_landlock_status(
+            IsolationProfile::Strict,
+            LandlockStatus::Unsupported(libc::ENOSYS),
+        )
+        .unwrap_err();
+        assert!(err.contains("strict"), "unexpected err: {err}");
+        assert!(err.contains("Landlock"), "unexpected err: {err}");
+
+        let err2 = enforce_landlock_status(
+            IsolationProfile::Strict,
+            LandlockStatus::Unsupported(libc::EOPNOTSUPP),
+        )
+        .unwrap_err();
+        assert!(err2.contains("strict"), "unexpected err: {err2}");
+
+        assert_eq!(
+            enforce_landlock_status(
+                IsolationProfile::Standard,
+                LandlockStatus::Unsupported(libc::ENOSYS),
+            )
+            .unwrap(),
+            LandlockStatus::Unsupported(libc::ENOSYS)
+        );
+        let err_tenant = enforce_landlock_status(
+            IsolationProfile::Tenant,
+            LandlockStatus::Unsupported(libc::EOPNOTSUPP),
+        )
+        .unwrap_err();
+        assert!(err_tenant.contains("tenant"), "unexpected err: {err_tenant}");
+        assert!(err_tenant.contains("Landlock"), "unexpected err: {err_tenant}");
+        let err_tenant_enosys = enforce_landlock_status(
+            IsolationProfile::Tenant,
+            LandlockStatus::Unsupported(libc::ENOSYS),
+        )
+        .unwrap_err();
+        assert!(
+            err_tenant_enosys.contains("tenant"),
+            "unexpected err: {err_tenant_enosys}"
+        );
+        assert_eq!(
+            enforce_landlock_status(
+                IsolationProfile::Strict,
+                LandlockStatus::Applied { abi: 4, rules: 3 },
+            )
+            .unwrap(),
+            LandlockStatus::Applied { abi: 4, rules: 3 }
+        );
+        assert_eq!(
+            enforce_landlock_status(IsolationProfile::Strict, LandlockStatus::NotApplicable)
+                .unwrap(),
+            LandlockStatus::NotApplicable
+        );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn baseline_hardening_and_landlock_confine_child_process_to_sandbox_and_snapshot_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "kido-vmm-landlock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sandbox_dir = base.join("tenants/t1/sandboxes/sb1");
+        let snap_dir = base.join("tenants/t1/snapshots");
+        let sibling_dir = base.join("tenants/t2/arenas/a1");
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        let sibling_key = sibling_dir.join("master.key");
+        std::fs::write(&sibling_key, [0x42u8; 32]).unwrap();
+
+        let mut policy = LandlockPolicy::default();
+        policy.push_rw(sandbox_dir.clone());
+        policy.push_rw(snap_dir.clone());
+
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::close(pipe_fds[0]) };
+            let Ok(_base_rep) = apply_baseline_process_hardening_quiet() else {
+                unsafe { libc::_exit(10) };
+            };
+            let dumpable = current_dumpable().unwrap_or(-1);
+            let nnp = current_no_new_privs().unwrap_or(-1);
+            let ll = match apply_landlock_filesystem_confinement_quiet(&policy) {
+                Ok(status) => status,
+                Err(_) => unsafe { libc::_exit(11) },
+            };
+            // Allowed sandbox and snapshot dirs remain readable and writable.
+            if std::fs::write(sandbox_dir.join("vmm.state"), "running\n").is_err() {
+                unsafe { libc::_exit(12) };
+            }
+            if std::fs::write(snap_dir.join("ram.bin"), b"snap-data").is_err() {
+                unsafe { libc::_exit(13) };
+            }
+            let sibling_blocked: u8 = match ll {
+                LandlockStatus::Applied { .. } => match std::fs::read(&sibling_key) {
+                    Err(e) if e.raw_os_error() == Some(libc::EACCES) => 1,
+                    _ => 0,
+                },
+                LandlockStatus::Unsupported(_) | LandlockStatus::NotApplicable => 2,
+            };
+            let out = [dumpable as u8, nnp as u8, sibling_blocked];
+            unsafe {
+                libc::write(pipe_fds[1], out.as_ptr().cast(), out.len());
+                libc::close(pipe_fds[1]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(pipe_fds[1]) };
+        let mut out = [0u8; 3];
+        let n = unsafe { libc::read(pipe_fds[0], out.as_mut_ptr().cast(), out.len()) };
+        unsafe { libc::close(pipe_fds[0]) };
+        let mut status = 0i32;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child exited abnormally: status={status}"
+        );
+        assert_eq!(n, 3);
+        assert_eq!(out[0], 0, "baseline hardening must set PR_GET_DUMPABLE == 0");
+        assert_eq!(out[1], 1, "baseline hardening must set PR_GET_NO_NEW_PRIVS == 1");
+        assert!(
+            out[2] == 1 || out[2] == 2,
+            "when Landlock is active, opening sibling tenant master.key must fail with EACCES (got {})",
+            out[2]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

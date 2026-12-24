@@ -103,6 +103,7 @@ const INFO_OFF_TG: usize = 180;
 const INFO_OFF_PAGE: usize = 184;
 const INFO_OFF_FLAGS: usize = 188;
 
+#[cfg(test)]
 const WORKER_MANIFEST_SUBDIR: &str = "metal-workers.d";
 const WORKER_DIR_ETC: &str = "/etc/kido/metal-workers.d";
 const WORKER_DIR_LOCAL: &str = "/usr/local/share/kido/metal-workers.d";
@@ -181,12 +182,14 @@ fn cmd_stream_has_cmd<F: Fn(u16) -> bool>(payload: &[u8], pred: F) -> bool {
         if pred(op) {
             return true;
         }
+        // Fail closed on malformed/truncated/misaligned command framing so restricted
+        // compute-only or no-display policies cannot be bypassed by a bad prefix.
         if sz < 8 || (sz & 7) != 0 || sz > payload.len() - off {
-            break;
+            return true;
         }
         off += sz;
     }
-    false
+    off != payload.len()
 }
 
 fn cmd_stream_has_graphics_cmd(payload: &[u8]) -> bool {
@@ -966,6 +969,9 @@ pub struct HotplugPolicy {
     /// directories, disables prewarm reuse, and unconditionally executes bounded
     /// GPU VRAM blit zeroization + worker reset during VM-exit `shutdown()`.
     pub strict_isolation: bool,
+    /// When false (default), GPU attach and snapshot restore are rejected under hardened
+    /// (`tenant`/`strict`) isolation unless explicitly enabled by operator policy.
+    pub allow_hardened_gpu: bool,
     /// Optional parent directory for private per-VM shader cache directories.
     pub shader_cache_root: Option<PathBuf>,
     /// Total monotonic wall-clock bound for VM-exit VRAM zeroization in `shutdown()`.
@@ -991,6 +997,7 @@ impl Default for HotplugPolicy {
             prewarm_pool_cap: DEFAULT_PREWARM_POOL_CAP,
             gpu_drain_timeout: Some(Duration::from_secs(DEF_GPU_DRAIN_SECS)),
             strict_isolation: false,
+            allow_hardened_gpu: false,
             shader_cache_root: None,
             shutdown_zeroize_timeout: Duration::from_secs(DEF_SHUTDOWN_ZEROIZE_SECS),
         }
@@ -1608,6 +1615,7 @@ pub struct MetalWorkerManifest {
 pub enum WorkerSelection {
     Explicit { path: PathBuf, source: &'static str },
     Plugin(MetalWorkerManifest),
+    #[allow(dead_code)]
     DefaultFallback(PathBuf),
 }
 
@@ -1651,9 +1659,9 @@ fn validate_manifest_exec(exec: &Path) -> Result<(), String> {
         let pmeta = std::fs::metadata(parent)
             .map_err(|e| format!("cannot stat parent of '{}': {e}", exec.display()))?;
         let pmode = pmeta.permissions().mode();
-        if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+        if (pmode & 0o002) != 0 {
             return Err(format!(
-                "exec parent directory '{}' is world-writable without sticky bit",
+                "exec parent directory '{}' must not be world-writable",
                 parent.display()
             ));
         }
@@ -1676,14 +1684,171 @@ fn validate_manifest_exec(exec: &Path) -> Result<(), String> {
         let pmeta = std::fs::metadata(parent)
             .map_err(|e| format!("cannot stat parent of '{}': {e}", resolved.display()))?;
         let pmode = pmeta.permissions().mode();
-        if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+        if (pmode & 0o002) != 0 {
             return Err(format!(
-                "exec parent directory '{}' is world-writable without sticky bit",
+                "exec parent directory '{}' must not be world-writable",
                 parent.display()
             ));
         }
     }
     Ok(())
+}
+
+const MAX_WORKER_SPEC_LEN: usize = 127;
+
+/// Validates that a GPU worker spec is bounded to 127 bytes, uses strictly ASCII
+/// `[A-Za-z0-9._:-]`, does not start with `:` or contain `..`, and carries a valid
+/// manifest identifier (`auto`, `local`, or `[a-z0-9][a-z0-9._-]*`).
+pub fn validate_worker_spec(spec: &str) -> Result<(), String> {
+    if spec.len() > MAX_WORKER_SPEC_LEN {
+        return Err(format!(
+            "invalid GPU worker spec: length {} exceeds maximum {MAX_WORKER_SPEC_LEN}",
+            spec.len()
+        ));
+    }
+    if spec
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
+        return Err(
+            "invalid GPU worker spec: path separators, NUL, and control characters are forbidden"
+                .to_string(),
+        );
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(
+            "invalid GPU worker spec: only ASCII [A-Za-z0-9._:-] characters are allowed"
+                .to_string(),
+        );
+    }
+    if trimmed.starts_with(':') || trimmed.contains("..") {
+        return Err(
+            "invalid GPU worker spec: leading ':' and '..' traversal are forbidden".to_string(),
+        );
+    }
+    let (name, subspec) = match trimmed.split_once(':') {
+        Some((n, rest)) => (n, Some(rest)),
+        None => (trimmed, None),
+    };
+    if name.is_empty()
+        || (name != "auto" && name != "local" && !is_valid_manifest_name(name))
+    {
+        return Err(format!(
+            "invalid GPU worker spec name '{name}' (must be a valid manifest identifier)"
+        ));
+    }
+    if let Some(sub) = subspec {
+        if sub.is_empty() {
+            return Err("invalid GPU worker spec: empty subspec after ':'".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_root_owned_path(path: &Path, label: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot lstat {label} '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} '{}' must not be a symlink", path.display()));
+    }
+    if meta.uid() != 0 {
+        return Err(format!("{label} '{}' must be owned by root", path.display()));
+    }
+    if (meta.permissions().mode() & 0o022) != 0 {
+        return Err(format!(
+            "{label} '{}' must not be group- or world-writable",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies `path` is absolute, contains no `..` components, and every component from `/`
+/// down to `path` inclusive is a non-symlink owned by root (`uid == 0`) with `(mode & 0o022) == 0`.
+fn validate_root_owned_path_and_ancestors(path: &Path, label: &str) -> Result<(), String> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(format!("{label} '{}' must be absolute", path.display()));
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => cur.push(Path::new("/")),
+            Component::Normal(part) => cur.push(part),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "{label} '{}' must not contain '..' traversal",
+                    path.display()
+                ));
+            }
+        }
+        validate_root_owned_path(&cur, label)?;
+    }
+    Ok(())
+}
+
+fn system_manifest_dirs() -> [PathBuf; 3] {
+    [
+        PathBuf::from(WORKER_DIR_ETC),
+        PathBuf::from(WORKER_DIR_LOCAL),
+        PathBuf::from(WORKER_DIR_USR),
+    ]
+}
+
+fn discover_verified_root_manifest_candidates(dirs: &[PathBuf]) -> Vec<MetalWorkerManifest> {
+    let mut by_name: HashMap<String, MetalWorkerManifest> = HashMap::new();
+    for dir in dirs {
+        if validate_root_owned_path_and_ancestors(dir, "metal worker manifest dir").is_err() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut json_paths: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|s| s.ends_with(".json")))
+            .map(|e| e.path())
+            .collect();
+        json_paths.sort();
+
+        for path in json_paths {
+            if validate_root_owned_path(&path, "metal worker manifest").is_err() {
+                continue;
+            }
+            let Ok(mut manifest) = load_manifest_file(&path) else {
+                continue;
+            };
+            let Ok(resolved) = std::fs::canonicalize(&manifest.exec) else {
+                continue;
+            };
+            if validate_root_owned_path_and_ancestors(&resolved, "metal worker executable").is_err()
+            {
+                continue;
+            }
+            if !is_executable_file(&resolved) {
+                continue;
+            }
+            // Pin the verified canonical path so later spawn never follows a symlink race.
+            manifest.exec = resolved;
+            by_name.entry(manifest.name.clone()).or_insert(manifest);
+        }
+    }
+    let mut candidates: Vec<MetalWorkerManifest> = by_name.into_values().collect();
+    candidates.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    candidates
 }
 
 struct JsonParser<'a> {
@@ -1729,12 +1894,19 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
+        if self.pos.checked_add(4).is_none_or(|end| end > self.bytes.len()) {
             return Err("truncated \\u escape".to_string());
         }
-        let hex = &self.src[self.pos..self.pos + 4];
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid \\u escape '{hex}'"))?;
+        let mut val: u16 = 0;
+        for &b in &self.bytes[self.pos..self.pos + 4] {
+            let nibble = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid \\u hex escape".to_string()),
+            };
+            val = (val << 4) | nibble;
+        }
         self.pos += 4;
         Ok(val)
     }
@@ -2085,6 +2257,7 @@ pub fn parse_manifest_json(input: &str) -> Result<MetalWorkerManifest, String> {
     })
 }
 
+#[cfg(test)]
 fn default_manifest_dirs_from(xdg_config_home: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(4);
     if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
@@ -2103,6 +2276,8 @@ fn default_manifest_dirs_from(xdg_config_home: Option<&str>, home: Option<&str>)
     dirs
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn default_manifest_dirs() -> Vec<PathBuf> {
     let xdg = std::env::var("XDG_CONFIG_HOME").ok();
     let home = std::env::var("HOME").ok();
@@ -2139,6 +2314,7 @@ fn load_manifest_file(path: &Path) -> Result<MetalWorkerManifest, String> {
     Ok(manifest)
 }
 
+#[cfg(test)]
 fn discover_manifest_candidates(dirs: &[PathBuf]) -> Vec<MetalWorkerManifest> {
     let mut by_name: HashMap<String, MetalWorkerManifest> = HashMap::new();
     for dir in dirs {
@@ -2180,8 +2356,176 @@ fn discover_manifest_candidates(dirs: &[PathBuf]) -> Vec<MetalWorkerManifest> {
     candidates
 }
 
+/// Minimal host environment allowlist forwarded to spawned GPU worker processes
+/// (`--probe` and live worker instances). Secrets, credential directory paths,
+/// dynamic-linker hijack vars, `KIDO_GPU_SPEC`, and Mesa read-only Fossilize
+/// cache overrides are never inherited from the parent environment.
+const GPU_WORKER_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "TZ",
+    "KIDO_ISOLATION",
+    "KIDO_VK_COMPUTE_ONLY",
+    "KIDO_VK_NO_DMABUF",
+    "KIDO_VK_NO_HOST_PTR",
+    "KIDO_VK_DMA_COHERENT",
+    "KIDO_VK_DEBUG_SHADER",
+    "KIDO_AIR2_LIB",
+    "AIR2_LIB",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    #[cfg(debug_assertions)]
+    "RUST_BACKTRACE",
+];
+
+#[cfg(target_os = "linux")]
+const GPU_CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+#[cfg(target_os = "linux")]
+const GPU_DIRENT64_RECLEN_OFF: usize = 16;
+#[cfg(target_os = "linux")]
+const GPU_DIRENT64_NAME_OFF: usize = 19;
+const GPU_FALLBACK_MAX_FD_SCAN: libc::rlim_t = 65_536;
+
+fn apply_gpu_worker_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for &key in GPU_WORKER_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_fd_decimal(bytes: &[u8]) -> Option<libc::c_int> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    libc::c_int::try_from(val).ok()
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn mark_proc_self_fds_cloexec(min_fd: libc::c_int) -> bool {
+    #[repr(align(8))]
+    struct DirentBuf([u8; 4096]);
+
+    let dir_fd = libc::open(
+        c"/proc/self/fd".as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if dir_fd < 0 {
+        return false;
+    }
+    let mut buf = DirentBuf([0u8; 4096]);
+    let mut ok = true;
+    loop {
+        let nread = libc::syscall(
+            libc::SYS_getdents64,
+            dir_fd,
+            buf.0.as_mut_ptr().cast::<libc::c_void>(),
+            buf.0.len(),
+        );
+        if nread < 0 {
+            if *libc::__errno_location() == libc::EINTR {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if nread == 0 {
+            break;
+        }
+        let total = nread as usize;
+        if total > buf.0.len() {
+            ok = false;
+            break;
+        }
+        let mut off = 0usize;
+        while off + GPU_DIRENT64_NAME_OFF <= total {
+            let reclen = u16::from_ne_bytes([
+                buf.0[off + GPU_DIRENT64_RECLEN_OFF],
+                buf.0[off + GPU_DIRENT64_RECLEN_OFF + 1],
+            ]) as usize;
+            if reclen <= GPU_DIRENT64_NAME_OFF || off + reclen > total {
+                ok = false;
+                break;
+            }
+            let raw_name = &buf.0[off + GPU_DIRENT64_NAME_OFF..off + reclen];
+            let Some(nul_pos) = raw_name.iter().position(|&b| b == 0) else {
+                ok = false;
+                break;
+            };
+            if let Some(fd) = parse_proc_fd_decimal(&raw_name[..nul_pos]) {
+                if fd >= min_fd && fd != dir_fd {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            off += reclen;
+        }
+        if off != total {
+            ok = false;
+        }
+        if !ok {
+            break;
+        }
+    }
+    libc::close(dir_fd);
+    ok
+}
+
+/// Async-signal-safe helper marking FDs `>= first_fd` with `FD_CLOEXEC`.
+/// Uses `CLOSE_RANGE_CLOEXEC` (never `flags = 0`) so Rust `std::process::Command`'s
+/// internal exec-error pipe remains open across `pre_exec`.
+unsafe fn mark_gpu_worker_fds_cloexec_from(first_fd: libc::c_int) {
+    let min_fd = first_fd.max(0);
+    #[cfg(target_os = "linux")]
+    {
+        if libc::syscall(
+            libc::SYS_close_range,
+            min_fd as libc::c_uint,
+            libc::c_uint::MAX,
+            GPU_CLOSE_RANGE_CLOEXEC,
+        ) == 0
+        {
+            return;
+        }
+        if mark_proc_self_fds_cloexec(min_fd) {
+            return;
+        }
+    }
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let limit_u64 = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+        if rl.rlim_cur == libc::RLIM_INFINITY {
+            GPU_FALLBACK_MAX_FD_SCAN
+        } else {
+            rl.rlim_cur.min(GPU_FALLBACK_MAX_FD_SCAN)
+        }
+    } else {
+        4096
+    };
+    let limit = limit_u64.min(libc::c_int::MAX as libc::rlim_t) as libc::c_int;
+    let mut fd = min_fd;
+    while fd < limit {
+        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        fd += 1;
+    }
+}
+
 fn probe_worker_with_timeout(exec: &Path, timeout: Duration) -> ProbeOutcome {
     let mut cmd = Command::new(exec);
+    apply_gpu_worker_env(&mut cmd);
     cmd.arg("--probe")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2193,6 +2537,7 @@ fn probe_worker_with_timeout(exec: &Path, timeout: Duration) -> ProbeOutcome {
             libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             let _ = libc::setpgid(0, 0);
+            mark_gpu_worker_fds_cloexec_from(3);
             Ok(())
         });
     }
@@ -2242,6 +2587,8 @@ fn probe_worker_with_timeout(exec: &Path, timeout: Duration) -> ProbeOutcome {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn default_fallback_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -2256,6 +2603,7 @@ fn default_fallback_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(test)]
 struct WorkerResolveEnv<'a> {
     explicit: Option<(&'static str, &'a Path)>,
     env_metal_worker: Option<&'a str>,
@@ -2265,6 +2613,7 @@ struct WorkerResolveEnv<'a> {
     probe_timeout: Duration,
 }
 
+#[cfg(test)]
 fn resolve_metal_worker_with_env(env: &WorkerResolveEnv<'_>) -> Result<WorkerSelection, String> {
     if let Some((flag, p)) = env.explicit {
         if is_executable_file(p) {
@@ -2347,6 +2696,8 @@ fn resolve_metal_worker_with_env(env: &WorkerResolveEnv<'_>) -> Result<WorkerSel
     )
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn resolve_metal_worker(
     explicit: Option<(&'static str, &Path)>,
 ) -> Result<WorkerSelection, String> {
@@ -2368,32 +2719,49 @@ pub fn resolve_metal_worker_for_spec(
     spec: &str,
     explicit: Option<(&'static str, &Path)>,
 ) -> Result<(WorkerSelection, Option<String>), String> {
+    validate_worker_spec(spec)?;
     let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed == "auto" || trimmed == "local" {
-        return Ok((resolve_metal_worker(explicit)?, None));
-    }
-    if trimmed.starts_with('/') {
-        let p = PathBuf::from(trimmed);
-        if is_executable_file(&p) {
+    let (name, subspec) = if trimmed.is_empty() {
+        ("auto", None)
+    } else {
+        match trimmed.split_once(':') {
+            Some((n, rest)) => (n, Some(rest.to_string())),
+            None => (trimmed, None),
+        }
+    };
+    // Always honor operator-pinned --gpu-worker / --vk-worker directly without consulting
+    // environment variables, user-writable manifest directories, or PATH.
+    if let Some((flag, p)) = explicit {
+        if is_executable_file(p) {
             return Ok((
                 WorkerSelection::Explicit {
-                    path: p,
-                    source: "gpu-attach",
+                    path: p.to_path_buf(),
+                    source: flag,
                 },
-                None,
+                subspec,
             ));
         }
-        return Err(format!("GPU worker '{}' is not an executable file", p.display()));
+        return Err(format!("{flag} '{}' is not an executable file", p.display()));
     }
-    let (name, subspec) = match trimmed.split_once(':') {
-        Some((n, rest)) => (n.trim(), Some(rest.trim().to_string())),
-        None => (trimmed, None),
-    };
+    // Without an operator-pinned worker binary, resolve strictly via verified root-owned
+    // system manifests (never user-writable HOME/XDG_CONFIG_HOME, env vars, or PATH).
+    let manifest_dirs = system_manifest_dirs();
+    let candidates = discover_verified_root_manifest_candidates(&manifest_dirs);
     if name == "auto" || name == "local" {
-        return Ok((resolve_metal_worker(explicit)?, subspec));
+        for candidate in candidates {
+            if matches!(
+                probe_worker_with_timeout(&candidate.exec, WORKER_PROBE_TIMEOUT),
+                ProbeOutcome::Ready
+            ) {
+                return Ok((WorkerSelection::Plugin(candidate), subspec));
+            }
+        }
+        return Err(
+            "no verified root-owned Metal GPU worker manifest found in system metal-workers.d (pass --gpu-worker to pin a binary)"
+                .to_string(),
+        );
     }
-    let manifest_dirs = default_manifest_dirs();
-    for candidate in discover_manifest_candidates(&manifest_dirs) {
+    for candidate in candidates {
         if candidate.name == name {
             match probe_worker_with_timeout(&candidate.exec, WORKER_PROBE_TIMEOUT) {
                 ProbeOutcome::Ready => return Ok((WorkerSelection::Plugin(candidate), subspec)),
@@ -2409,17 +2777,8 @@ pub fn resolve_metal_worker_for_spec(
             }
         }
     }
-    if matches!(name, "vk" | "vulkan" | "kido-vk-worker") {
-        for dir in default_fallback_dirs() {
-            let c = dir.join("kido-vk-worker");
-            if is_executable_file(&c) {
-                return Ok((WorkerSelection::DefaultFallback(c), subspec));
-            }
-        }
-        return Err("kido-vk-worker not found in fallback directories".to_string());
-    }
     Err(format!(
-        "unknown GPU worker spec '{trimmed}' (no matching manifest in metal-workers.d)"
+        "unknown GPU worker spec '{trimmed}' (no matching root-owned manifest in system metal-workers.d)"
     ))
 }
 
@@ -2541,7 +2900,9 @@ pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
             parser.skip_ws();
             match key.as_str() {
                 "spec" => {
-                    req.spec = parser.parse_string()?;
+                    let s = parser.parse_string()?;
+                    validate_worker_spec(&s)?;
+                    req.spec = s;
                 }
                 "slot_id" | "slot" => {
                     let v = parser.parse_u64()?;
@@ -2552,7 +2913,7 @@ pub fn parse_attach_request_json(input: &str) -> Result<AttachRequest, String> {
                 "memory_mb" => {
                     let mb = parser.parse_u64()?;
                     req.memory_bytes = mb
-                        .checked_shl(20)
+                        .checked_mul(1u64 << 20)
                         .ok_or_else(|| format!("memory_mb {mb} overflows u64"))?;
                 }
                 "memory_bytes" | "shm_bytes" => {
@@ -2899,6 +3260,9 @@ impl SlotRuntime {
             return;
         }
         for (worker_off, slot_count) in pages {
+            if (worker_off & 3) != 0 {
+                continue;
+            }
             let n = slot_count.min(KMTL_MAX_COMP_SLOTS) as u64;
             let span = n.saturating_mul(KMTL_COMP_SLOT_BYTES);
             if worker_off > shm_size || span > shm_size - worker_off {
@@ -2909,6 +3273,11 @@ impl SlotRuntime {
                 unsafe {
                     let err_ptr = base.add(off + 16).cast::<i32>();
                     let gen_ptr = base.add(off + 20).cast::<u32>();
+                    if !(err_ptr as usize).is_multiple_of(std::mem::align_of::<AtomicI32>())
+                        || !(gen_ptr as usize).is_multiple_of(std::mem::align_of::<AtomicU32>())
+                    {
+                        break;
+                    }
                     AtomicI32::from_ptr(err_ptr).store(KMTL_ERR_DEV_REMOVED, Ordering::Relaxed);
                     AtomicU32::from_ptr(gen_ptr).fetch_add(1, Ordering::Release);
                 }
@@ -3112,8 +3481,10 @@ impl VirtioMetal {
     ) -> Result<Arc<Self>, String> {
         let mut effective_policy = policy;
         if !effective_policy.strict_isolation
-            && std::env::var("KIDO_ISOLATION")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("strict"))
+            && std::env::var("KIDO_ISOLATION").is_ok_and(|v| {
+                let trimmed = v.trim();
+                trimmed.eq_ignore_ascii_case("strict") || trimmed.eq_ignore_ascii_case("tenant")
+            })
         {
             effective_policy.strict_isolation = true;
         }
@@ -3228,25 +3599,66 @@ impl VirtioMetal {
         drop(workers);
     }
 
-    /// Returns `--gpu-drain-timeout <ms>` CLI arguments to forward when spawning
-    /// `kido-vk-worker`, leaving third-party workers untouched.
-    #[allow(dead_code)]
-    pub(crate) fn worker_drain_timeout_args(
-        worker_path: &Path,
-        drain_timeout: Option<Duration>,
-    ) -> Vec<String> {
-        let is_vk = worker_path
+    fn is_kido_vk_worker(worker_path: &Path) -> bool {
+        worker_path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "kido-vk-worker" || n.starts_with("kido-vk-worker-"));
-        if !is_vk {
+            .is_some_and(|n| n == "kido-vk-worker" || n.starts_with("kido-vk-worker-"))
+    }
+
+    /// Returns conservative non-zero resource and timeout flags for `kido-vk-worker`
+    /// instead of leaving its `0 = unlimited` defaults enabled.
+    #[allow(dead_code)]
+    pub(crate) fn worker_resource_limit_args(
+        worker_path: &Path,
+        shm_bytes: u64,
+        drain_timeout: Option<Duration>,
+    ) -> Vec<String> {
+        const KMTL_CAP_TIMEOUT_MS: u64 = 3_600_000;
+        if !Self::is_kido_vk_worker(worker_path) {
             return Vec::new();
         }
-        let ms: u64 = match drain_timeout.filter(|d| !d.is_zero()) {
-            Some(d) => d.as_millis().clamp(1, (u64::MAX - 1) as u128) as u64,
-            None => 0,
+        let drain_ms: u64 = match drain_timeout.filter(|d| !d.is_zero()) {
+            Some(d) => d.as_millis().clamp(1, KMTL_CAP_TIMEOUT_MS as u128) as u64,
+            None => 30_000,
         };
-        vec!["--gpu-drain-timeout".to_string(), ms.to_string()]
+        let max_shm = shm_bytes.max(64u64 << 20);
+        vec![
+            "--max-inflight-cmds".to_string(),
+            "256".to_string(),
+            "--max-clients".to_string(),
+            "64".to_string(),
+            "--max-shm-bytes".to_string(),
+            max_shm.to_string(),
+            "--max-buffers-per-client".to_string(),
+            "4096".to_string(),
+            "--max-libs-per-client".to_string(),
+            "256".to_string(),
+            "--max-fns-per-client".to_string(),
+            "1024".to_string(),
+            "--max-psos-per-client".to_string(),
+            "512".to_string(),
+            "--max-queues-per-client".to_string(),
+            "32".to_string(),
+            "--max-textures-per-client".to_string(),
+            "1024".to_string(),
+            "--max-samplers-per-client".to_string(),
+            "256".to_string(),
+            "--max-ds-per-client".to_string(),
+            "256".to_string(),
+            "--max-rpsos-per-client".to_string(),
+            "256".to_string(),
+            "--max-chunk-dispatches".to_string(),
+            "1024".to_string(),
+            "--max-chunk-workgroups".to_string(),
+            "16777216".to_string(),
+            "--gpu-drain-timeout".to_string(),
+            drain_ms.to_string(),
+            "--gpu-fence-timeout".to_string(),
+            "15000".to_string(),
+            "--gpu-compile-timeout".to_string(),
+            "15000".to_string(),
+        ]
     }
 
     #[cfg(target_os = "linux")]
@@ -3305,22 +3717,50 @@ impl VirtioMetal {
             return Err(format!("socketpair failed: {}", io::Error::last_os_error()));
         }
         let parent_sock_fd = sv[0];
-        let child_sock_fd = sv[1];
+        let mut child_sock_fd = sv[1];
+        if child_sock_fd < 3 {
+            let moved = unsafe { libc::fcntl(child_sock_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(child_sock_fd) };
+            if moved < 0 {
+                unsafe { libc::close(parent_sock_fd) };
+                return Err(format!("relocate worker socket fd failed: {err}"));
+            }
+            child_sock_fd = moved;
+        }
+        let shm_dup_fd = if shm_fd < 3 {
+            let moved = unsafe { libc::fcntl(shm_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if moved < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(child_sock_fd);
+                    libc::close(parent_sock_fd);
+                }
+                return Err(format!("relocate worker shm fd failed: {err}"));
+            }
+            Some(moved)
+        } else {
+            None
+        };
+        let shm_src_fd = shm_dup_fd.unwrap_or(shm_fd);
 
         let parent_pid = unsafe { libc::getpid() };
+        let sock_fd_arg = child_sock_fd.to_string();
+        let shm_fd_arg = shm_src_fd.to_string();
         let mut cmd = Command::new(worker_path);
+        apply_gpu_worker_env(&mut cmd);
         cmd.stdin(Stdio::null());
         cmd.args([
             "--sock-fd",
-            &child_sock_fd.to_string(),
+            &sock_fd_arg,
             "--shm-fd",
-            &shm_fd.to_string(),
+            &shm_fd_arg,
             "--shm-bytes",
             &shm_bytes.to_string(),
         ]);
-        let drain_args = Self::worker_drain_timeout_args(worker_path, drain_timeout);
-        if !drain_args.is_empty() {
-            cmd.args(&drain_args);
+        let limit_args = Self::worker_resource_limit_args(worker_path, shm_bytes, drain_timeout);
+        if !limit_args.is_empty() {
+            cmd.args(&limit_args);
         }
         if let Some(sub) = subspec.filter(|s| !s.is_empty()) {
             cmd.env("KIDO_GPU_SPEC", sub);
@@ -3340,10 +3780,17 @@ impl VirtioMetal {
                 if libc::getppid() != parent_pid {
                     libc::_exit(1);
                 }
+                if child_sock_fd < 3 || shm_src_fd < 3 {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                // Mark all FDs >= 3 CLOEXEC first, then clear CLOEXEC only on the parent-held
+                // socket and shm descriptors. Avoiding dup2 onto hardcoded FDs 3/4 guarantees
+                // Rust std's internal exec-error pipe cannot be overwritten.
+                mark_gpu_worker_fds_cloexec_from(3);
                 if libc::fcntl(child_sock_fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::fcntl(shm_fd, libc::F_SETFD, 0) < 0 {
+                if libc::fcntl(shm_src_fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -3351,7 +3798,12 @@ impl VirtioMetal {
         }
 
         let child_res = cmd.spawn();
-        unsafe { libc::close(child_sock_fd) };
+        unsafe {
+            libc::close(child_sock_fd);
+            if let Some(df) = shm_dup_fd {
+                libc::close(df);
+            }
+        }
         let mut child = match child_res {
             Ok(c) => c,
             Err(e) => {
@@ -3381,6 +3833,13 @@ impl VirtioMetal {
 
     #[cfg(target_os = "linux")]
     pub fn attach_slot(self: &Arc<Self>, req: AttachRequest) -> Result<SlotSummary, String> {
+        if self.policy.strict_isolation && !self.policy.allow_hardened_gpu {
+            return Err(
+                "EPERM: GPU attach is disabled under hardened isolation without explicit operator policy"
+                    .to_string(),
+            );
+        }
+        validate_worker_spec(&req.spec).map_err(|e| format!("EINVAL: {e}"))?;
         req.profile
             .validate_config()
             .map_err(|e| format!("EINVAL: {e}"))?;
@@ -3492,6 +3951,13 @@ impl VirtioMetal {
     /// Boot-time attach used for `--gpu` that does not consume a hotplug rate-limit token.
     #[cfg(target_os = "linux")]
     pub fn attach_initial_slot(self: &Arc<Self>, req: AttachRequest) -> Result<SlotSummary, String> {
+        if self.policy.strict_isolation && !self.policy.allow_hardened_gpu {
+            return Err(
+                "EPERM: GPU attach is disabled under hardened isolation without explicit operator policy"
+                    .to_string(),
+            );
+        }
+        validate_worker_spec(&req.spec).map_err(|e| format!("EINVAL: {e}"))?;
         req.profile
             .validate_config()
             .map_err(|e| format!("EINVAL: {e}"))?;
@@ -3775,7 +4241,7 @@ impl VirtioMetal {
         // Notify guest of removal request (MTLDeviceRemovalRequestedNotification).
         self.notify_config_change();
 
-        // Phase 1: Graceful drain wait up to timeout unless --force.
+        // First: Graceful drain wait up to timeout unless --force.
         if !req.force && !req.timeout.is_zero() {
             let deadline = Instant::now() + req.timeout;
             let mut st = self.state.lock().unwrap();
@@ -3798,7 +4264,7 @@ impl VirtioMetal {
             || slot.active_clients.load(Ordering::Acquire) > 0
             || slot.inflight_rpcs.load(Ordering::Acquire) > 0;
 
-        // Phase 2: Unconditional removal + tombstone clients + fail in-flight CBs with DEV_REMOVED.
+        // Second: Unconditional removal + tombstone clients + fail in-flight CBs with DEV_REMOVED.
         slot.state.store(KMTL_SLOT_STATE_REMOVED, Ordering::Release);
         slot.mark_comp_pages_removed();
         let (topology_epoch, active_devices) = {
@@ -3952,7 +4418,14 @@ impl VirtioMetal {
             return Ok(self.list_slots_json());
         }
         if let Some(payload) = trimmed.strip_prefix("GPU_ATTACH") {
+            if self.policy.strict_isolation && !self.policy.allow_hardened_gpu {
+                return Err(
+                    "EPERM: GPU_ATTACH is disabled under hardened isolation without explicit operator policy"
+                        .to_string(),
+                );
+            }
             let req = parse_attach_request_json(payload.trim())?;
+            validate_worker_spec(&req.spec)?;
             #[cfg(target_os = "linux")]
             {
                 let summary = self.attach_slot(req)?;
@@ -4433,6 +4906,12 @@ impl VirtioMetal {
         if !kmst_path.exists() {
             return Ok(false);
         }
+        if self.policy.strict_isolation && !self.policy.allow_hardened_gpu {
+            return Err(
+                "EPERM: GPU snapshot restore is disabled under hardened isolation without explicit operator policy"
+                    .to_string(),
+            );
+        }
         if !self.is_dormant() {
             return Err("cannot restore GPU checkpoint into non-dormant VirtioMetal".to_string());
         }
@@ -4524,8 +5003,9 @@ impl VirtioMetal {
                 rst_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
                 rst_req[24..32].copy_from_slice(&(rec.slot_id as u64).to_le_bytes());
                 rst_req[32..40].copy_from_slice(&kmst_file_len.to_le_bytes());
-                let _ = rw.sock_mut().set_read_timeout(None);
-                let _ = rw.sock_mut().set_write_timeout(None);
+                let restore_timeout = Some(Duration::from_secs(300));
+                let _ = rw.sock_mut().set_read_timeout(restore_timeout);
+                let _ = rw.sock_mut().set_write_timeout(restore_timeout);
                 let fd_res = exchange_frame_with_fd(
                     rw.sock_mut(),
                     KMTL_FRAME_RESTORE_FD,
@@ -5033,7 +5513,10 @@ impl KmstSlotRec {
         }
         let spec_raw = &rec[64..192];
         let spec_end = spec_raw.iter().position(|&b| b == 0).unwrap_or(spec_raw.len());
-        let spec = String::from_utf8_lossy(&spec_raw[..spec_end]).into_owned();
+        let spec_str = std::str::from_utf8(&spec_raw[..spec_end])
+            .map_err(|_| "invalid non-UTF-8 GPU worker spec in KMST slot record".to_string())?;
+        validate_worker_spec(spec_str)?;
+        let spec = spec_str.to_string();
         let mut info = [0u8; KMTL_DEV_INFO_LEN];
         info.copy_from_slice(&rec[192..192 + KMTL_DEV_INFO_LEN]);
         Ok(Self {
@@ -5312,7 +5795,9 @@ fn parse_kmst_meta_from_file(file: &mut File) -> Result<ParsedKmstMeta, String> 
 
     let mut slots: Vec<KmstSlotRec> = Vec::new();
     let mut clients: Vec<KmstClientRec> = Vec::new();
+    let mut seen_clients: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut buffers: Vec<(u32, u32, u64, u64)> = Vec::new();
+    let mut cumulative_meta_bytes: u64 = 0;
     let mut pos = KMST_HDR_LEN as u64;
 
     for _ in 0..hdr.section_count {
@@ -5336,9 +5821,12 @@ fn parse_kmst_meta_from_file(file: &mut File) -> Result<ParsedKmstMeta, String> 
 
         match sec_type {
             KMST_SEC_SLOTS => {
-                if payload_len > KMST_MAX_META_BYTES {
-                    return Err("KMST slots metadata section exceeds safety bound".to_string());
-                }
+                cumulative_meta_bytes = cumulative_meta_bytes
+                    .checked_add(payload_len)
+                    .filter(|&tot| tot <= KMST_MAX_META_BYTES)
+                    .ok_or_else(|| {
+                        "KMST cumulative metadata exceeds safety bound".to_string()
+                    })?;
                 let expected = (count as u64)
                     .checked_mul(KMST_SLOT_REC_LEN as u64)
                     .ok_or_else(|| "KMST slots section size overflow".to_string())?;
@@ -5356,15 +5844,36 @@ fn parse_kmst_meta_from_file(file: &mut File) -> Result<ParsedKmstMeta, String> 
                 }
             }
             KMST_SEC_CLIENTS => {
-                if payload_len > KMST_MAX_META_BYTES {
-                    return Err("KMST clients metadata section exceeds safety bound".to_string());
-                }
+                cumulative_meta_bytes = cumulative_meta_bytes
+                    .checked_add(payload_len)
+                    .filter(|&tot| tot <= KMST_MAX_META_BYTES)
+                    .ok_or_else(|| {
+                        "KMST cumulative metadata exceeds safety bound".to_string()
+                    })?;
                 let mut data = vec![0u8; payload_len as usize];
                 file.read_exact(&mut data)
                     .map_err(|e| format!("read KMST clients section: {e}"))?;
+                let before = clients.len();
                 parse_kmst_clients(&data, count, &mut clients)?;
+                for c in &clients[before..] {
+                    if !seen_clients.insert(c.client_id) {
+                        return Err(format!(
+                            "duplicate client_id {} in KMST checkpoint",
+                            c.client_id
+                        ));
+                    }
+                }
             }
             KMST_SEC_BUFFERS => {
+                let buf_meta = (count as u64)
+                    .checked_mul(61)
+                    .ok_or_else(|| "KMST buffers metadata count exceeds safety bound".to_string())?;
+                cumulative_meta_bytes = cumulative_meta_bytes
+                    .checked_add(buf_meta)
+                    .filter(|&tot| tot <= KMST_MAX_META_BYTES)
+                    .ok_or_else(|| {
+                        "KMST cumulative metadata exceeds safety bound".to_string()
+                    })?;
                 parse_kmst_buffers_from_file(file, pos, payload_len, count, &mut buffers)?;
                 file.seek(SeekFrom::Start(next_pos))
                     .map_err(|e| format!("seek end of KMST buffers section: {e}"))?;
@@ -5747,7 +6256,8 @@ fn run_worker_vram_zeroize_and_reset_bounded(
         return (false, 0, false);
     }
 
-    let mut gpu_blit_executed = false;
+    let mut any_chunk_ok = false;
+    let mut all_chunks_ok = true;
     let mut blit_bytes = 0u64;
 
     // Group tracked buffers by client_id and execute a synchronous GPU blit-fill-zero pass.
@@ -5760,7 +6270,7 @@ fn run_worker_vram_zeroize_and_reset_bounded(
 
     for (cid, bufs) in by_client {
         if !apply_socket_deadline(sock, deadline) {
-            return (gpu_blit_executed, blit_bytes, false);
+            return (false, blit_bytes, false);
         }
         let mut q_req = [0u8; KMTL_REQ_HDR_LEN];
         q_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
@@ -5769,57 +6279,69 @@ fn run_worker_vram_zeroize_and_reset_bounded(
         q_req[12..16].copy_from_slice(&cid.to_le_bytes());
 
         let Ok((q_resp, _)) = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &q_req, &[], 0) else {
-            return (gpu_blit_executed, blit_bytes, false);
+            return (false, blit_bytes, false);
         };
         if i32::from_le_bytes(q_resp[0..4].try_into().unwrap()) != 0 {
+            all_chunks_ok = false;
             continue;
         }
         let queue_handle = read_u64_le(&q_resp, 8);
 
-        let mut payload = Vec::with_capacity(16 + bufs.len() * 40);
-        // KMTL_CMD_BEGIN_BLIT (8B)
-        payload.extend_from_slice(&KMTL_CMD_BEGIN_BLIT.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        payload.extend_from_slice(&8u32.to_le_bytes());
-        let mut client_bytes = 0u64;
-        for &(buf_handle, len) in &bufs {
-            // struct kmtl_cmd_blit_fill (40B): hdr(8) + dst_handle(8) + offset(8) + size(8) + value(1) + pad(7)
-            payload.extend_from_slice(&KMTL_CMD_BLIT_FILL_BUFFER.to_le_bytes());
-            payload.extend_from_slice(&0u16.to_le_bytes());
-            payload.extend_from_slice(&40u32.to_le_bytes());
-            payload.extend_from_slice(&buf_handle.to_le_bytes());
-            payload.extend_from_slice(&0u64.to_le_bytes());
-            payload.extend_from_slice(&len.to_le_bytes());
-            payload.extend_from_slice(&[0u8; 8]);
-            client_bytes = client_bytes.saturating_add(len);
-        }
-        // KMTL_CMD_END_ENCODER (8B)
-        payload.extend_from_slice(&KMTL_CMD_END_ENCODER.to_le_bytes());
-        payload.extend_from_slice(&0u16.to_le_bytes());
-        payload.extend_from_slice(&8u32.to_le_bytes());
-
-        let mut cb_req = [0u8; KMTL_REQ_HDR_LEN];
-        cb_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
-        cb_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
-        cb_req[8..12].copy_from_slice(&KMTL_OP_COMMIT_COMMAND_BUFFER.to_le_bytes());
-        cb_req[12..16].copy_from_slice(&cid.to_le_bytes());
-        cb_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
-        cb_req[24..32].copy_from_slice(&KMTL_COMMIT_WAIT_COMPLETED.to_le_bytes());
-
-        if !apply_socket_deadline(sock, deadline) {
-            return (gpu_blit_executed, blit_bytes, false);
-        }
-        if let Ok((cb_resp, _)) = exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &cb_req, &payload, 0) {
-            if i32::from_le_bytes(cb_resp[0..4].try_into().unwrap()) == 0 {
-                gpu_blit_executed = true;
-                blit_bytes = blit_bytes.saturating_add(client_bytes);
+        let mut payload = Vec::new();
+        for chunk in bufs.chunks(16_384) {
+            payload.clear();
+            let cap = 16usize.saturating_add(chunk.len().saturating_mul(40));
+            if payload.capacity() < cap {
+                payload.reserve(cap - payload.capacity());
             }
-        } else {
-            return (gpu_blit_executed, blit_bytes, false);
+            // KMTL_CMD_BEGIN_BLIT (8B)
+            payload.extend_from_slice(&KMTL_CMD_BEGIN_BLIT.to_le_bytes());
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&8u32.to_le_bytes());
+            let mut client_bytes = 0u64;
+            for &(buf_handle, len) in chunk {
+                // struct kmtl_cmd_blit_fill (40B): hdr(8) + dst_handle(8) + offset(8) + size(8) + value(1) + pad(7)
+                payload.extend_from_slice(&KMTL_CMD_BLIT_FILL_BUFFER.to_le_bytes());
+                payload.extend_from_slice(&0u16.to_le_bytes());
+                payload.extend_from_slice(&40u32.to_le_bytes());
+                payload.extend_from_slice(&buf_handle.to_le_bytes());
+                payload.extend_from_slice(&0u64.to_le_bytes());
+                payload.extend_from_slice(&len.to_le_bytes());
+                payload.extend_from_slice(&[0u8; 8]);
+                client_bytes = client_bytes.saturating_add(len);
+            }
+            // KMTL_CMD_END_ENCODER (8B)
+            payload.extend_from_slice(&KMTL_CMD_END_ENCODER.to_le_bytes());
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&8u32.to_le_bytes());
+
+            let mut cb_req = [0u8; KMTL_REQ_HDR_LEN];
+            cb_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
+            cb_req[4..8].copy_from_slice(&KMTL_PROTO_VERSION.to_le_bytes());
+            cb_req[8..12].copy_from_slice(&KMTL_OP_COMMIT_COMMAND_BUFFER.to_le_bytes());
+            cb_req[12..16].copy_from_slice(&cid.to_le_bytes());
+            cb_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
+            cb_req[24..32].copy_from_slice(&KMTL_COMMIT_WAIT_COMPLETED.to_le_bytes());
+
+            if !apply_socket_deadline(sock, deadline) {
+                return (false, blit_bytes, false);
+            }
+            if let Ok((cb_resp, _)) =
+                exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &cb_req, &payload, 0)
+            {
+                if i32::from_le_bytes(cb_resp[0..4].try_into().unwrap()) == 0 {
+                    any_chunk_ok = true;
+                    blit_bytes = blit_bytes.saturating_add(client_bytes);
+                } else {
+                    all_chunks_ok = false;
+                }
+            } else {
+                return (false, blit_bytes, false);
+            }
         }
 
         if !apply_socket_deadline(sock, deadline) {
-            return (gpu_blit_executed, blit_bytes, false);
+            return (false, blit_bytes, false);
         }
         let mut dq_req = [0u8; KMTL_REQ_HDR_LEN];
         dq_req[0..4].copy_from_slice(&KMTL_MAGIC.to_le_bytes());
@@ -5828,10 +6350,11 @@ fn run_worker_vram_zeroize_and_reset_bounded(
         dq_req[12..16].copy_from_slice(&cid.to_le_bytes());
         dq_req[16..24].copy_from_slice(&queue_handle.to_le_bytes());
         if exchange_frame(sock, KMTL_FRAME_GUEST_RPC, &dq_req, &[], 0).is_err() {
-            return (gpu_blit_executed, blit_bytes, false);
+            return (false, blit_bytes, false);
         }
     }
 
+    let gpu_blit_executed = any_chunk_ok && all_chunks_ok;
     if !apply_socket_deadline(sock, deadline) {
         return (gpu_blit_executed, blit_bytes, false);
     }
@@ -5922,8 +6445,13 @@ fn slot_worker_loop(
                 req_hdr[24..32].copy_from_slice(&(slot_id as u64).to_le_bytes());
                 let arg1 = ((slot_gen as u64) << 32) | if allow_graphics { 2u64 } else { 0u64 };
                 req_hdr[32..40].copy_from_slice(&arg1.to_le_bytes());
-                let _ = sock.set_read_timeout(None);
-                let _ = sock.set_write_timeout(None);
+                let ckpt_timeout = if drain_timeout_ms > 0 {
+                    Duration::from_millis(drain_timeout_ms).saturating_add(Duration::from_secs(30))
+                } else {
+                    Duration::from_secs(300)
+                };
+                let _ = sock.set_read_timeout(Some(ckpt_timeout));
+                let _ = sock.set_write_timeout(Some(ckpt_timeout));
                 let fd_res = exchange_frame_with_fd(
                     &mut sock,
                     KMTL_FRAME_CHECKPOINT_FD,
@@ -6005,8 +6533,9 @@ fn slot_worker_loop(
                         ))
                     }
                 };
-                let _ = sock.set_read_timeout(None);
-                let _ = sock.set_write_timeout(None);
+                let default_rpc_timeout = Some(Duration::from_secs(300));
+                let _ = sock.set_read_timeout(default_rpc_timeout);
+                let _ = sock.set_write_timeout(default_rpc_timeout);
                 let _ = reply.send(out_res);
             }
             SlotJob::Rpc {
@@ -6132,8 +6661,30 @@ fn slot_worker_loop(
                                     removed: false,
                                 },
                             );
-                            if prev.is_none() {
-                                slot.active_clients.fetch_add(1, Ordering::AcqRel);
+                            match prev {
+                                None => {
+                                    slot.active_clients.fetch_add(1, Ordering::AcqRel);
+                                }
+                                Some(old)
+                                    if old.removed
+                                        || old.slot_id != slot.slot_id
+                                        || old.generation != slot.generation =>
+                                {
+                                    if !old.removed {
+                                        if let Some(old_slot) = st.slots.get(&old.slot_id) {
+                                            if old_slot.generation == old.generation {
+                                                let _ = old_slot.active_clients.fetch_update(
+                                                    Ordering::AcqRel,
+                                                    Ordering::Acquire,
+                                                    |c| Some(c.saturating_sub(1)),
+                                                );
+                                                metal.state_cv.notify_all();
+                                            }
+                                        }
+                                    }
+                                    slot.active_clients.fetch_add(1, Ordering::AcqRel);
+                                }
+                                Some(_) => {}
                             }
                         }
                         KMTL_OP_CLIENT_CLOSE => {
@@ -6144,10 +6695,15 @@ fn slot_worker_loop(
                             slot.tracked_comp_pages.lock().unwrap().remove(&client_id);
                             let mut st = metal.state.lock().unwrap();
                             if let Some(binding) = st.clients.remove(&client_id) {
-                                if binding.slot_id == slot.slot_id
+                                if !binding.removed
+                                    && binding.slot_id == slot.slot_id
                                     && binding.generation == slot.generation
                                 {
-                                    slot.active_clients.fetch_sub(1, Ordering::AcqRel);
+                                    let _ = slot.active_clients.fetch_update(
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                        |c| Some(c.saturating_sub(1)),
+                                    );
                                     metal.state_cv.notify_all();
                                 }
                             }
@@ -6157,6 +6713,7 @@ fn slot_worker_loop(
                             let worker_off = read_u64_le(&resp_hdr, 16);
                             let comp_len = read_u64_le(&resp_hdr, 24);
                             let valid_range = comp_len > 0
+                                && (worker_off & 3) == 0
                                 && worker_off <= slot.bar4_size
                                 && comp_len <= slot.bar4_size - worker_off;
                             if valid_range {
@@ -6185,6 +6742,10 @@ fn slot_worker_loop(
                             {
                                 resp_hdr[16..24]
                                     .copy_from_slice(&KMTL_SHM_OFFSET_NONE.to_le_bytes());
+                            } else if worker_off > slot.bar4_size
+                                || alloc_size > slot.bar4_size - worker_off
+                            {
+                                resp_hdr = make_error_resp(KMTL_ERR_INVAL);
                             } else if let Some(abs_off) = slot.bar4_offset.checked_add(worker_off) {
                                 resp_hdr[16..24].copy_from_slice(&abs_off.to_le_bytes());
                             } else {
@@ -6286,9 +6847,13 @@ impl VirtioDevice for VirtioMetalAdapter {
         queue: &mut VirtQueue,
         mem: &GuestMemory,
     ) -> QueueOutcome {
+        let budget = queue.size() as usize;
         if queue_index != 0 {
             let mut raise_irq = false;
-            while let Ok(Some(chain)) = queue.pop_avail(mem) {
+            for _ in 0..budget {
+                let Ok(Some(chain)) = queue.pop_avail(mem) else {
+                    break;
+                };
                 if queue.push_used(mem, chain.head_index, 0) {
                     raise_irq = true;
                 }
@@ -6296,6 +6861,7 @@ impl VirtioDevice for VirtioMetalAdapter {
             return QueueOutcome {
                 raise_irq,
                 needs_reset: false,
+                more_pending: false,
             };
         }
         let expected_gen = self
@@ -6308,7 +6874,7 @@ impl VirtioDevice for VirtioMetalAdapter {
             .map_or(0, |v| v.reset_generation());
         let mut raise_irq = false;
 
-        loop {
+        for _ in 0..budget {
             let chain = match queue.pop_avail(mem) {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
@@ -6318,6 +6884,7 @@ impl VirtioDevice for VirtioMetalAdapter {
                     return QueueOutcome {
                         raise_irq,
                         needs_reset: true,
+                        more_pending: false,
                     };
                 }
             };
@@ -6716,6 +7283,7 @@ impl VirtioDevice for VirtioMetalAdapter {
         QueueOutcome {
             raise_irq,
             needs_reset: false,
+            more_pending: false,
         }
     }
 
@@ -9852,27 +10420,54 @@ mod tests {
     }
 
     #[test]
-    fn worker_drain_timeout_args_only_for_kido_vk_worker() {
+    fn worker_resource_limit_args_drain_timeout_clamped_and_scoped_to_vk_worker() {
         let vk = Path::new("/usr/local/libexec/kido/kido-vk-worker");
         let vk_arch = Path::new("/opt/bin/kido-vk-worker-aarch64");
         let third_party = Path::new("/usr/local/bin/custom-metal-worker");
 
+        let drain_val = |args: &[String]| -> String {
+            let idx = args
+                .iter()
+                .position(|a| a == "--gpu-drain-timeout")
+                .expect("--gpu-drain-timeout missing");
+            args[idx + 1].clone()
+        };
+
         assert_eq!(
-            VirtioMetal::worker_drain_timeout_args(vk, Some(Duration::from_secs(30))),
-            vec!["--gpu-drain-timeout".to_string(), "30000".to_string()]
+            drain_val(&VirtioMetal::worker_resource_limit_args(
+                vk,
+                64u64 << 20,
+                Some(Duration::from_secs(30))
+            )),
+            "30000"
         );
         assert_eq!(
-            VirtioMetal::worker_drain_timeout_args(vk, None),
-            vec!["--gpu-drain-timeout".to_string(), "0".to_string()]
+            drain_val(&VirtioMetal::worker_resource_limit_args(vk, 64u64 << 20, None)),
+            "30000"
         );
         assert_eq!(
-            VirtioMetal::worker_drain_timeout_args(vk_arch, Some(Duration::from_millis(4500))),
-            vec!["--gpu-drain-timeout".to_string(), "4500".to_string()]
+            drain_val(&VirtioMetal::worker_resource_limit_args(
+                vk_arch,
+                64u64 << 20,
+                Some(Duration::from_millis(4500))
+            )),
+            "4500"
         );
-        assert!(
-            VirtioMetal::worker_drain_timeout_args(third_party, Some(Duration::from_secs(30)))
-                .is_empty()
+        // Oversized drain timeouts clamp strictly to KMTL_CAP_TIMEOUT_MS (3,600,000 ms).
+        assert_eq!(
+            drain_val(&VirtioMetal::worker_resource_limit_args(
+                vk,
+                64u64 << 20,
+                Some(Duration::from_secs(99_999))
+            )),
+            "3600000"
         );
+        assert!(VirtioMetal::worker_resource_limit_args(
+            third_party,
+            64u64 << 20,
+            Some(Duration::from_secs(30))
+        )
+        .is_empty());
     }
 
     #[test]
@@ -10148,5 +10743,434 @@ mod tests {
 
         metal.shutdown();
         worker_th.join().unwrap();
+    }
+
+    #[test]
+    fn gpu_worker_env_allowlist_excludes_secrets_and_loader_vars() {
+        let forbidden_exact = [
+            "CREDENTIALS_DIRECTORY",
+            "KIDO_NODE_TOKEN",
+            "KIDO_JOIN_TOKEN",
+            "DATABASE_URL",
+            "GCONV_PATH",
+            "HOSTALIASES",
+            "RES_OPTIONS",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
+            "KIDO_GPU_SPEC",
+        ];
+        let forbidden_prefixes = [
+            "KIDO_NODE_TLS_",
+            "KIDO_GATEWAY_TLS_",
+            "AWS_",
+            "STRIPE_",
+            "LD_",
+            "DYLD_",
+            "MESA_DISK_CACHE_",
+        ];
+        for &key in GPU_WORKER_ENV_ALLOWLIST {
+            assert!(
+                !forbidden_exact.contains(&key),
+                "forbidden var '{key}' in GPU_WORKER_ENV_ALLOWLIST"
+            );
+            for prefix in forbidden_prefixes {
+                assert!(
+                    !key.starts_with(prefix),
+                    "forbidden prefix '{prefix}' matched '{key}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_worker_isolates_env_closes_non_cloexec_fd_and_reports_spawn_error() {
+        let td = TempTestDir::new("probe-iso");
+        let report = td.path().join("report.txt");
+        let probe_bin = td.path().join("mock-probe");
+        let mut raw_pipe = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(raw_pipe.as_mut_ptr()) }, 0);
+        let leak_fd = raw_pipe[0];
+        assert_eq!(unsafe { libc::fcntl(leak_fd, libc::F_SETFD, 0) }, 0);
+        let script = format!(
+            "#!/bin/sh\n\
+fd_status=closed\n\
+if [ -e /dev/fd/{leak_fd} ] || [ -e /proc/self/fd/{leak_fd} ]; then\n\
+  if ( : <&{leak_fd} ) 2>/dev/null; then fd_status=open; fi\n\
+fi\n\
+printf '%s\\n' \"$fd_status\" > {report}\n\
+env >> {report}\n\
+exit 0\n",
+            leak_fd = leak_fd,
+            report = report.display(),
+        );
+        std::fs::write(&probe_bin, script).unwrap();
+        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outcome = probe_worker_with_timeout(&probe_bin, Duration::from_secs(5));
+        unsafe {
+            libc::close(raw_pipe[0]);
+            libc::close(raw_pipe[1]);
+        }
+        assert_eq!(outcome, ProbeOutcome::Ready);
+
+        let contents = std::fs::read_to_string(&report).unwrap();
+        let mut lines = contents.lines();
+        assert_eq!(
+            lines.next(),
+            Some("closed"),
+            "non-CLOEXEC parent pipe FD must be closed on execve"
+        );
+        for line in lines {
+            if let Some((k, _)) = line.split_once('=') {
+                // POSIX /bin/sh may populate PWD, SHLVL, or _ internally on startup.
+                let allowed = GPU_WORKER_ENV_ALLOWLIST.contains(&k)
+                    || matches!(k, "PWD" | "SHLVL" | "_");
+                assert!(allowed, "probe worker inherited unexpected env var '{k}'");
+            }
+        }
+
+        // Verify execve failure still returns SpawnError (exec-error pipe intact).
+        let missing = td.path().join("does-not-exist-worker");
+        match probe_worker_with_timeout(&missing, Duration::from_secs(2)) {
+            ProbeOutcome::SpawnError(_) => {}
+            other => panic!("expected SpawnError for missing binary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gpu_worker_pre_exec_preserves_exec_error_pipe_with_closed_stdin() {
+        use std::os::unix::io::{FromRawFd, OwnedFd};
+
+        const CHILD_ENV: &str = "KIDO_GPU_TEST_CLOSED_STDIN";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--exact",
+                "virtio::metal::tests::gpu_worker_pre_exec_preserves_exec_error_pipe_with_closed_stdin",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::close(0);
+                    Ok(())
+                });
+            }
+            let out = cmd.output().expect("spawn closed-stdin child");
+            assert!(
+                out.status.success(),
+                "child failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let make_high_pipe = |min_fd: libc::c_int| -> (OwnedFd, OwnedFd) {
+            let mut p = [-1 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+            let r0 = unsafe { OwnedFd::from_raw_fd(p[0]) };
+            let w0 = unsafe { OwnedFd::from_raw_fd(p[1]) };
+            let rh = unsafe { libc::fcntl(r0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd) };
+            let wh = unsafe { libc::fcntl(w0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd) };
+            assert!(rh >= min_fd && wh >= min_fd);
+            unsafe { (OwnedFd::from_raw_fd(rh), OwnedFd::from_raw_fd(wh)) }
+        };
+        let (sock_r, sock_w) = make_high_pipe(6);
+        let (shm_r, shm_w) = make_high_pipe(8);
+        unsafe {
+            libc::close(3);
+            libc::close(4);
+        }
+
+        let sock_raw = sock_w.as_raw_fd();
+        let shm_raw = shm_w.as_raw_fd();
+        let td = TempTestDir::new("gpu-closed-stdin");
+        let missing = td.path().join("missing-gpu-worker");
+        let mut cmd = Command::new(&missing);
+        apply_gpu_worker_env(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .args(["--sock-fd", &sock_raw.to_string(), "--shm-fd", &shm_raw.to_string()]);
+        unsafe {
+            cmd.pre_exec(move || {
+                mark_gpu_worker_fds_cloexec_from(3);
+                if libc::fcntl(sock_raw, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(shm_raw, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let err = cmd
+            .spawn()
+            .expect_err("missing worker must return Err(NotFound)");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        drop(sock_w);
+        drop(shm_w);
+        for (label, fd) in [("sock", sock_r), ("shm", shm_r)] {
+            let mut f = File::from(fd);
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            assert!(buf.is_empty(), "{label} fd received unexpected bytes: {buf:?}");
+        }
+    }
+
+    #[test]
+    fn metal_worker_spec_hardening_resource_limits_and_kmst_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Raw executable paths, traversal, separators, NUL, and control chars are rejected.
+        for bad in [
+            "/bin/sh",
+            "/usr/local/bin/evil",
+            "../evil",
+            "sub/worker",
+            "sub\\worker",
+            "vk\x00evil",
+            "vk\nevil",
+            "vk\revil",
+            "vk:../sub",
+            "vk:/etc/passwd",
+            ":foo",
+            "vk:",
+            "vk:bad space",
+            "vk:bad\u{00e9}",
+            "vk:bad;cmd",
+        ] {
+            assert!(
+                validate_worker_spec(bad).is_err(),
+                "expected validate_worker_spec to reject {bad:?}"
+            );
+            assert!(
+                resolve_metal_worker_for_spec(bad, None).is_err(),
+                "expected resolve_metal_worker_for_spec to reject {bad:?}"
+            );
+            let mut rec = [0u8; KMST_SLOT_REC_LEN];
+            let sb = bad.as_bytes();
+            let n = sb.len().min(127);
+            rec[64..64 + n].copy_from_slice(&sb[..n]);
+            if !bad.contains('\0') {
+                assert!(
+                    KmstSlotRec::decode(&rec).is_err(),
+                    "expected KmstSlotRec::decode to reject {bad:?}"
+                );
+            }
+        }
+        // Oversized worker spec (> 127 bytes) is rejected.
+        let too_long_spec = "a".repeat(128);
+        assert!(validate_worker_spec(&too_long_spec).is_err());
+        assert!(resolve_metal_worker_for_spec(&too_long_spec, None).is_err());
+        // Invalid non-UTF-8 bytes in KMST slot record spec are rejected.
+        let mut non_utf8_rec = [0u8; KMST_SLOT_REC_LEN];
+        non_utf8_rec[64..66].copy_from_slice(&[0xff, 0xfe]);
+        assert!(KmstSlotRec::decode(&non_utf8_rec).is_err());
+
+        // parse_attach_request_json rejects raw path specs and overflowing memory_mb.
+        assert!(parse_attach_request_json(r#"{"spec":"/bin/sh"}"#).is_err());
+        assert!(parse_attach_request_json(r#"{"spec":"../evil"}"#).is_err());
+        assert!(parse_attach_request_json(r#"{"memory_mb":18446744073709551615}"#).is_err());
+
+        // 2. JsonParser::parse_hex4 handles multi-byte UTF-8 without panicking.
+        let mut bad_json = String::from("{\"spec\":\"\\u");
+        bad_json.push('\u{00e9}');
+        bad_json.push_str("\"}");
+        assert!(parse_attach_request_json(&bad_json).is_err());
+
+        // 3. Operator-pinned --gpu-worker overrides named spec selection.
+        let td = TempTestDir::new("metal-spec-override");
+        let fake_exec = td.path().join("pinned-worker");
+        std::fs::write(&fake_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (sel, sub) = resolve_metal_worker_for_spec(
+            "custom-name:gpu0",
+            Some(("--gpu-worker", fake_exec.as_path())),
+        )
+        .unwrap();
+        assert_eq!(sel.path(), fake_exec.as_path());
+        assert_eq!(sub.as_deref(), Some("gpu0"));
+
+        // 4. worker_resource_limit_args emits explicit non-zero limits for kido-vk-worker only.
+        let vk_args = VirtioMetal::worker_resource_limit_args(
+            Path::new("/usr/bin/kido-vk-worker"),
+            128u64 << 20,
+            None,
+        );
+        for flag in [
+            "--max-inflight-cmds",
+            "--max-clients",
+            "--max-shm-bytes",
+            "--max-buffers-per-client",
+            "--gpu-drain-timeout",
+            "--gpu-fence-timeout",
+            "--gpu-compile-timeout",
+        ] {
+            let idx = vk_args
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("missing flag {flag} in {vk_args:?}"));
+            let val: u64 = vk_args[idx + 1].parse().unwrap();
+            assert!(val > 0, "flag {flag} must be non-zero, got {val}");
+        }
+        assert!(VirtioMetal::worker_resource_limit_args(
+            Path::new("/usr/bin/third-party-worker"),
+            128u64 << 20,
+            None,
+        )
+        .is_empty());
+
+        // 5. Hardened policy disables GPU_ATTACH and snapshot restore unless allow_hardened_gpu=true.
+        let mut pol = HotplugPolicy::default();
+        assert!(!pol.allow_hardened_gpu);
+        pol.strict_isolation = true;
+        let dev = VirtioMetal::new_dormant(MIN_GPU_BAR_BYTES, pol, None, None, None).unwrap();
+        let attach_err = dev
+            .handle_control_command(r#"GPU_ATTACH {"spec":"auto"}"#)
+            .expect_err("hardened VirtioMetal must reject GPU_ATTACH by default");
+        assert!(attach_err.contains("EPERM"), "unexpected attach error: {attach_err}");
+        let snap_dir = td.path().join("snap");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join(KMST_FILE_NAME), b"stub").unwrap();
+        let rest_err = dev
+            .restore_from_snapshot_dir_with_factory(&snap_dir, |_, _, _| {
+                unreachable!("factory must not run under hardened isolation")
+            })
+            .expect_err("hardened VirtioMetal must reject GPU snapshot restore by default");
+        assert!(rest_err.contains("EPERM"), "unexpected restore error: {rest_err}");
+
+        // 6. cmd_stream_has_cmd fails closed (returns true) on truncated or misaligned streams.
+        assert!(cmd_stream_has_cmd(&[0u8; 3], |_| false));
+        let mut bad_hdr = [0u8; 8];
+        bad_hdr[4..8].copy_from_slice(&16u32.to_le_bytes()); // claims 16 bytes but stream ends
+        assert!(cmd_stream_has_cmd(&bad_hdr, |_| false));
+
+        // 7. parse_kmst_meta_from_file rejects duplicate client_id and cumulative metadata > 64 MiB.
+        let dup_path = td.path().join("dup-clients.kmst");
+        let mut dup_bytes = Vec::new();
+        let mut sec_count = 0u32;
+        let mut c_payload = Vec::new();
+        for _ in 0..2 {
+            let mut rec = [0u8; 24];
+            rec[0..4].copy_from_slice(&7u32.to_le_bytes()); // duplicate client_id = 7
+            c_payload.extend_from_slice(&rec);
+        }
+        let mut secs_buf = Vec::new();
+        append_kmst_section(&mut secs_buf, KMST_SEC_CLIENTS, 2, &c_payload, &mut sec_count);
+        let hdr = KmstHeader {
+            flags: 0,
+            host_page_size: 4096,
+            shm_limit_bytes: MIN_GPU_BAR_BYTES,
+            next_handle: 1,
+            next_session_tok: 1,
+            topology_epoch: 1,
+            hotplug_next_gen: 1,
+            hotplug_max_slots: 4,
+            section_count: sec_count,
+        };
+        dup_bytes.extend_from_slice(&hdr.encode());
+        dup_bytes.extend_from_slice(&secs_buf);
+        std::fs::write(&dup_path, &dup_bytes).unwrap();
+        let mut dup_f = File::open(&dup_path).unwrap();
+        let dup_err = match parse_kmst_meta_from_file(&mut dup_f) {
+            Err(e) => e,
+            Ok(_) => panic!("duplicate client_id must fail closed"),
+        };
+        assert!(dup_err.contains("duplicate client_id"), "unexpected error: {dup_err}");
+
+        // Oversized single KMST_SEC_SLOTS section exceeding KMST_MAX_META_BYTES (sparse file, zero RAM).
+        let big_path = td.path().join("huge-meta.kmst");
+        let big_payload_len = KMST_MAX_META_BYTES + KMST_SLOT_REC_LEN as u64;
+        let mut big_f = File::create(&big_path).unwrap();
+        let big_hdr = KmstHeader {
+            section_count: 1,
+            ..hdr
+        };
+        big_f.write_all(&big_hdr.encode()).unwrap();
+        let mut shdr = [0u8; KMST_SEC_HDR_LEN];
+        shdr[0..4].copy_from_slice(&KMST_SEC_SLOTS.to_le_bytes());
+        shdr[4..8].copy_from_slice(&((big_payload_len / KMST_SLOT_REC_LEN as u64) as u32).to_le_bytes());
+        shdr[8..16].copy_from_slice(&big_payload_len.to_le_bytes());
+        big_f.write_all(&shdr).unwrap();
+        big_f
+            .set_len(KMST_HDR_LEN as u64 + KMST_SEC_HDR_LEN as u64 + big_payload_len)
+            .unwrap();
+        drop(big_f);
+        let mut big_r = File::open(&big_path).unwrap();
+        let big_err = match parse_kmst_meta_from_file(&mut big_r) {
+            Err(e) => e,
+            Ok(_) => panic!("oversized KMST metadata section must fail closed"),
+        };
+        assert!(big_err.contains("safety bound"), "unexpected error: {big_err}");
+
+        // 8. validate_root_owned_path_and_ancestors rejects non-root dirs, relative paths, and symlinks;
+        //    resolve_metal_worker_for_spec("auto"/"local"/"vk"/"" with explicit=None) never picks
+        //    user-owned temp directories.
+        assert!(validate_root_owned_path_and_ancestors(Path::new("rel/dir"), "test").is_err());
+        assert!(validate_root_owned_path_and_ancestors(td.path(), "test").is_err());
+        assert!(discover_verified_root_manifest_candidates(&[td.path().to_path_buf()]).is_empty());
+        for spec_auto in ["", "auto", "local", "auto:gpu0", "local:0", "vk"] {
+            if let Ok((sel, _)) = resolve_metal_worker_for_spec(spec_auto, None) {
+                assert!(
+                    validate_root_owned_path_and_ancestors(sel.path(), "resolved").is_ok(),
+                    "spec {spec_auto:?} resolved to non-root-verified path {:?}",
+                    sel.path()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vram_zeroize_reports_false_when_second_chunk_fails() {
+        let (mut vmm_sock, mut worker_sock) = UnixStream::pair().unwrap();
+        // 16,385 buffers -> 2 chunks (16,384 + 1). Worker succeeds chunk 0, fails chunk 1.
+        let tracked: Vec<(u32, u64, u64)> = (1u64..=16_385).map(|h| (1u32, h, 4096u64)).collect();
+        let peer = thread::spawn(move || {
+            let mut commit_idx = 0u32;
+            let mut fhdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+            loop {
+                if worker_sock.read_exact(&mut fhdr).is_err() {
+                    break;
+                }
+                let kind = fhdr[0];
+                let req_hdr = &fhdr[1..1 + KMTL_REQ_HDR_LEN];
+                let in_len = u32::from_le_bytes(
+                    fhdr[1 + KMTL_REQ_HDR_LEN..1 + KMTL_REQ_HDR_LEN + 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let mut payload = vec![0u8; in_len];
+                if in_len > 0 {
+                    worker_sock.read_exact(&mut payload).unwrap();
+                }
+                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                if kind == KMTL_FRAME_GUEST_RPC {
+                    let op = u32::from_le_bytes(req_hdr[8..12].try_into().unwrap());
+                    if op == KMTL_OP_CREATE_QUEUE {
+                        resp[8..16].copy_from_slice(&99u64.to_le_bytes());
+                    } else if op == KMTL_OP_COMMIT_COMMAND_BUFFER {
+                        commit_idx += 1;
+                        if commit_idx == 2 {
+                            resp[0..4].copy_from_slice(&(-5i32).to_le_bytes());
+                        }
+                    }
+                }
+                worker_sock.write_all(&resp).unwrap();
+                if kind == KMTL_FRAME_VMM_RESET {
+                    break;
+                }
+            }
+        });
+        let (gpu_blit_ok, blit_bytes, clean_reset) =
+            run_worker_vram_zeroize_and_reset_bounded(&mut vmm_sock, &tracked, Duration::from_secs(5));
+        peer.join().unwrap();
+        assert!(!gpu_blit_ok, "partial multi-chunk zeroize must report gpu_blit_executed=false");
+        assert_eq!(blit_bytes, 16_384 * 4096);
+        assert!(clean_reset);
     }
 }

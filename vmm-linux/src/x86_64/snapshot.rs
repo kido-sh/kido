@@ -7,10 +7,11 @@ use crate::irq::MAX_SPIS;
 use crate::memory::{
     x86_max_ram_for_phys_bits, MAX_HOST_PAGE_SIZE, MIN_HOST_PAGE_SIZE, MIN_RAM_SIZE,
 };
+use crate::net::egress::DomainIpSnapshotEntry;
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
 use crate::snapshot::{
-    crc32c, HotSet, SnapshotDir, HOTSET_FILE_NAME, MAX_SNAP_VCPUS, SNAPSHOT_MAGIC,
-    SNAPSHOT_VERSION, STATE_FILE_NAME,
+    append_domain_ip_cache_tlv, crc32c, decode_snapshot_extension_tlvs, HotSet, SnapshotDir,
+    HOTSET_FILE_NAME, MAX_SNAP_VCPUS, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, STATE_FILE_NAME,
 };
 use crate::virtio::pci::VirtioPciSnapshot;
 use crate::virtio::queue::VirtQueueSnapshot;
@@ -72,6 +73,7 @@ pub struct X86DevicesSnapshot {
     pub serial: Serial16550Snapshot,
     pub pci_cfg_addr: u32,
     pub pci: PciBusSnapshot,
+    pub domain_ip_cache: Vec<DomainIpSnapshotEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +297,8 @@ impl X86VmSnapshot {
                 w.push_u16(q.next_used);
             }
         }
+
+        append_domain_ip_cache_tlv(&mut w.buf, &self.devices.domain_ip_cache)?;
 
         let payload = w.buf;
         if payload.len() > MAX_STATE_PAYLOAD {
@@ -540,6 +544,13 @@ impl X86VmSnapshot {
                 },
             });
         }
+        let tail_len = r.remaining();
+        let domain_ip_cache = if tail_len > 0 {
+            let tail = r.read_exact(tail_len)?;
+            decode_snapshot_extension_tlvs(tail)?
+        } else {
+            Vec::new()
+        };
         r.finish()?;
 
         Ok(Self {
@@ -554,6 +565,7 @@ impl X86VmSnapshot {
                     host_bridge_config,
                     slots,
                 },
+                domain_ip_cache,
             },
         })
     }
@@ -692,6 +704,7 @@ mod tests {
                     host_bridge_config: [0u8; 256],
                     slots: Vec::new(),
                 },
+                domain_ip_cache: Vec::new(),
             },
         };
 
@@ -710,6 +723,17 @@ mod tests {
 
         let decoded = X86VmSnapshot::decode(&encoded).unwrap();
         assert_eq!(decoded, snap);
+
+        // Optional trailing domain_ip_cache TLV roundtrips identically on x86_64.
+        let mut with_dns = snap.clone();
+        with_dns.devices.domain_ip_cache = vec![DomainIpSnapshotEntry {
+            domain: "registry.example.org".to_string(),
+            ipv4: [93, 184, 216, 34],
+            remaining_ttl_secs: 300,
+        }];
+        let ext_enc = with_dns.encode().unwrap();
+        assert!(ext_enc.len() > encoded.len());
+        assert_eq!(X86VmSnapshot::decode(&ext_enc).unwrap(), with_dns);
 
         // Corrupt 1 bit and ensure CRC rejects it.
         let last = encoded.len() - 1;
