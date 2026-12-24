@@ -651,6 +651,13 @@ static void test_e2e_lavapipe_graphics(void) {
   uint64_t lib = create_lib_src(&tw, cid, msl);
 
   struct kmtl_resp_hdr r_vs_tri = create_fn_raw(&tw, cid, lib, "vs_tri");
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0) {
+    assert(r_vs_tri.status == KMTL_ERR_UNSUPP);
+    printf("vk_graphics_test: SKIP MSL graphics draw/compute tests (libair2 unavailable)\n");
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "graphics-lavapipe-no-air2");
+    return;
+  }
   assert(r_vs_tri.status == KMTL_OK && r_vs_tri.arg0 == KMTL_FN_TYPE_VERTEX);
   struct kmtl_resp_hdr r_vs_full = create_fn_raw(&tw, cid, lib, "vs_full");
   assert(r_vs_full.status == KMTL_OK && r_vs_full.arg0 == KMTL_FN_TYPE_VERTEX);
@@ -1294,6 +1301,13 @@ static void test_e2e_compute_only_gating(void) {
   uint64_t lib = create_lib_src(&tw, cid, msl);
   assert(create_fn_raw(&tw, cid, lib, "vs_nope").status != KMTL_OK);
   struct kmtl_resp_hdr rk = create_fn_raw(&tw, cid, lib, "k_ok");
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0) {
+    assert(rk.status == KMTL_ERR_UNSUPP);
+    printf("vk_graphics_test: SKIP compute-only MSL dispatch (libair2 unavailable)\n");
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "compute-only-gating-no-air2");
+    return;
+  }
   assert(rk.status == KMTL_OK && rk.arg0 == KMTL_FN_TYPE_KERNEL);
 
   uint64_t cpso = rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, rk.handle, 0, 0, NULL, 0, NULL, 0).handle;
@@ -1368,6 +1382,9 @@ static void test_e2e_checkpoint_restore(void) {
   spawn_worker(&w1, false);
   unsetenv("KIDO_KMST_HMAC_KEY");
 
+  struct kmtl_device_info dinfo = {0};
+  rpc_ok(&w1, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+
   const uint32_t cid = 11u;
   rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
   struct kmtl_resp_hdr cp = rpc_ok(&w1, KMTL_OP_GET_COMPLETION_PAGE, cid, 0, 0, 0, NULL, 0, NULL, 0);
@@ -1395,7 +1412,16 @@ static void test_e2e_checkpoint_restore(void) {
       "  return t.sample(s, float2(0.5f, 0.5f));\n"
       "}\n";
   uint64_t lib = create_lib_src(&w1, cid, msl);
-  uint64_t fn_add = create_fn_raw(&w1, cid, lib, "add_const").handle;
+  struct kmtl_resp_hdr r_add = create_fn_raw(&w1, cid, lib, "add_const");
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0) {
+    assert(r_add.status == KMTL_ERR_UNSUPP);
+    printf("  [Test G] SKIP MSL checkpoint/restore tests (libair2 unavailable)\n");
+    rpc_ok(&w1, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&w1, "checkpoint-parent-no-air2");
+    return;
+  }
+  assert(r_add.status == KMTL_OK);
+  uint64_t fn_add = r_add.handle;
   uint64_t fn_vs = create_fn_raw(&w1, cid, lib, "vs_quad").handle;
   uint64_t fn_fs = create_fn_raw(&w1, cid, lib, "fs_sample").handle;
   uint64_t cpso = rpc_ok(&w1, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, fn_add, 0, 0, NULL, 0, NULL, 0).handle;

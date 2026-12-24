@@ -3545,6 +3545,7 @@ static bool probe_gpu_dma_coherency(worker_t *w) {
   if (probe_shm_hp > w->shm_size) probe_shm_hp = 0;
 
   uint64_t probe_shm = probe_shm_dmabuf;
+  (void)probe_shm;
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
   int dfd = -1;
@@ -6511,6 +6512,7 @@ static bool retire_oldest_slot_deadline(worker_t *w,
   /* Post-submit GPU->CPU coherency sync and deferred buffer teardown. */
   vk_client_t *slot_client = find_client(w, s->client_id);
   bool client_has_comp = (slot_client != NULL && slot_client->comp_len > 0);
+  (void)client_has_comp;
   for (size_t i = 0; i < s->n_touched; i++) {
     size_t bidx = s->touched_idx[i];
     if (bidx >= w->buffers_cap) continue;
