@@ -103,6 +103,9 @@ func New(home string) (*Runtime, error) {
 			return nil, err
 		}
 	}
+	for _, sub := range []string{"images", "containers", "snapshots", "arenas"} {
+		excludeFromTimeMachine(filepath.Join(abs, sub))
+	}
 	backend, err := BackendFromEnv()
 	if err != nil {
 		return nil, err

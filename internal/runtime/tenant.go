@@ -101,6 +101,9 @@ func (r *Runtime) ForTenant(tenantID string) (*Runtime, error) {
 		if _, err := VerifyContainedDir(tenantDir, d); err != nil {
 			return nil, fmt.Errorf("verify tenant %s dir: %w", sub, err)
 		}
+		if sub == "containers" || sub == "snapshots" || sub == "arenas" {
+			excludeFromTimeMachine(d)
+		}
 	}
 
 	scoped := &Runtime{

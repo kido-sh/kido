@@ -1372,6 +1372,7 @@ func (r *Runtime) ensureLinuxKernel(ctx context.Context, arch string, progress i
 	if err := checkPrivateDir(kernelsRoot, false); err != nil {
 		return "", "", err
 	}
+	excludeFromTimeMachine(kernelsRoot)
 	unlock, err := lock(filepath.Join(kernelsRoot, ".linux-"+normArch+".lock"))
 	if err != nil {
 		return "", "", fmt.Errorf("lock kernel cache: %w", err)
