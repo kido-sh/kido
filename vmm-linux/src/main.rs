@@ -1633,22 +1633,26 @@ fn resolve_control_peer_pid_with_ppid(
             .map(Some)
             .ok_or_else(|| format!("invalid --control-peer-pid {pid} (must be 1..={})", i32::MAX));
     }
+    if !hardened {
+        // Under standard isolation, detached CLI invocations (such as `kido run -d`) exit
+        // after startup while later same-UID CLI commands (`snapshot`, `fork`, `rollback`)
+        // connect to the 0600 control.sock. Same-UID + positive-PID SO_PEERCRED checks still
+        // apply, and explicit --control-peer-pid above is always honored.
+        return Ok(None);
+    }
     if ppid > 1 {
         return Ok(Some(ppid));
     }
-    if hardened {
-        return Err(
-            "refusing to bind --control-sock without peer PID pinning under hardened isolation when parent PID <= 1; pass --control-peer-pid <pid> or --control-fd <fd>"
-                .to_string(),
-        );
-    }
-    Ok(None)
+    Err(
+        "refusing to bind --control-sock without peer PID pinning under hardened isolation when parent PID <= 1; pass --control-peer-pid <pid> or --control-fd <fd>"
+            .to_string(),
+    )
 }
 
-/// Resolves the expected peer PID for `control.sock` connections: uses `--control-peer-pid`
-/// when provided, otherwise pins to `getppid()` when `> 1`. Under hardened isolation (`tenant`
-/// or `strict`), fails closed if `control.sock` is bound with `getppid() <= 1` and no explicit
-/// `--control-peer-pid`.
+/// Resolves the expected peer PID for `control.sock` connections: always honors an explicit
+/// `--control-peer-pid`, and under hardened isolation (`tenant` or `strict`) pins to `getppid()`
+/// (failing closed if `getppid() <= 1`). Under `standard` isolation without `--control-peer-pid`,
+/// returns `None` so later same-UID CLI commands can control a detached VM.
 pub(crate) fn resolve_control_peer_pid(
     explicit: Option<u32>,
     hardened: bool,
@@ -5190,11 +5194,19 @@ mod tests {
             Some(42)
         );
         assert_eq!(
+            resolve_control_peer_pid_with_ppid(Some(42), 2222, false, true).unwrap(),
+            Some(42)
+        );
+        assert_eq!(
             resolve_control_peer_pid_with_ppid(None, 1, true, false).unwrap(),
             None
         );
         assert_eq!(
             resolve_control_peer_pid_with_ppid(None, 1, false, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_control_peer_pid_with_ppid(None, 2222, false, true).unwrap(),
             None
         );
         assert_eq!(
