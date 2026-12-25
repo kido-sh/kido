@@ -1400,6 +1400,11 @@ impl SnapshotCache {
     }
 }
 
+/// Maximum monotonic clock advance applied across a pause/resume boundary (50 ms).
+/// Matches Firecracker #6562 deferred clock rewind semantics so long pauses or aged
+/// snapshots never inject multi-second timer jumps that trigger guest RCU stalls.
+pub const MAX_RESUME_CLOCK_ADVANCE_NS: u64 = 50_000_000;
+
 /// Computes a strictly monotonic per-fork virtual counter (`CNTVCT_EL0`) starting value.
 /// Adds a small bounded positive jitter (`1..=4096` ticks) derived from host CSPRNG so:
 /// 1. Guest `mach_absolute_time()` never regresses backwards across snapshot restore.
@@ -1408,6 +1413,112 @@ impl SnapshotCache {
 pub fn compute_fork_cntvct(saved: u64, csprng_u64: u64) -> u64 {
     let delta = 1 + (csprng_u64 & 0x0fff);
     saved.saturating_add(delta)
+}
+
+/// Computes the clamped monotonic guest clock (nanoseconds) after a pause of `elapsed_ns`.
+/// Caps forward jumps to `max_advance_ns` while guaranteeing strict forward progress
+/// (`>= +1 ns`) whenever `elapsed_ns > 0` and `max_advance_ns > 0`.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+#[must_use]
+pub const fn clamp_resumed_clock_ns(saved_ns: u64, elapsed_ns: u64, max_advance_ns: u64) -> u64 {
+    if elapsed_ns == 0 || max_advance_ns == 0 {
+        return saved_ns;
+    }
+    let advance = if elapsed_ns < max_advance_ns {
+        elapsed_ns
+    } else {
+        max_advance_ns
+    };
+    saved_ns.saturating_add(advance)
+}
+
+/// Computes the clamped x86_64 TSC value after a pause of `elapsed_ns` at `tsc_khz`.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+#[must_use]
+pub const fn compute_resumed_tsc(
+    saved_tsc: u64,
+    elapsed_ns: u64,
+    tsc_khz: u64,
+    max_advance_ns: u64,
+) -> u64 {
+    if elapsed_ns == 0 || tsc_khz == 0 || max_advance_ns == 0 {
+        return saved_tsc;
+    }
+    let clamped_ns = if elapsed_ns < max_advance_ns {
+        elapsed_ns
+    } else {
+        max_advance_ns
+    };
+    let ticks = ((clamped_ns as u128) * (tsc_khz as u128)) / 1_000_000u128;
+    let delta = if ticks == 0 {
+        1u64
+    } else if ticks > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ticks as u64
+    };
+    saved_tsc.saturating_add(delta)
+}
+
+/// Computes the clamped AArch64 `CNTVCT_EL0` counter value after a pause of `elapsed_ns`
+/// at architectural counter frequency `cntfrq_hz`.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+#[must_use]
+pub const fn compute_resumed_cntvct(
+    saved_cntvct: u64,
+    elapsed_ns: u64,
+    cntfrq_hz: u64,
+    max_advance_ns: u64,
+) -> u64 {
+    if elapsed_ns == 0 || cntfrq_hz == 0 || max_advance_ns == 0 {
+        return saved_cntvct;
+    }
+    let clamped_ns = if elapsed_ns < max_advance_ns {
+        elapsed_ns
+    } else {
+        max_advance_ns
+    };
+    let ticks = ((clamped_ns as u128) * (cntfrq_hz as u128)) / 1_000_000_000u128;
+    let delta = if ticks == 0 {
+        1u64
+    } else if ticks > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ticks as u64
+    };
+    saved_cntvct.saturating_add(delta)
+}
+
+/// Splits an x86_64 MSR restore list into `(normal_msrs, tsc_val, tsc_deadline_val)`.
+///
+/// When `strip_tsc` is true (secondary vCPUs after `KVM_VCPU_TSC_OFFSET` synchronization from
+/// vCPU 0), `MSR_IA32_TSC` (`0x10`) is omitted from `normal_msrs` so writing it does not perturb
+/// the aligned TSC offset. `MSR_IA32_TSC_DEADLINE` (`0x6e0`) is always split out so callers arm
+/// it last after LAPIC and TSC synchronization complete.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+pub fn split_x86_msrs_for_tsc_sync(
+    msrs: &[(u32, u64)],
+    strip_tsc: bool,
+) -> (Vec<(u32, u64)>, Option<u64>, Option<u64>) {
+    const MSR_IA32_TSC_IDX: u32 = 0x0000_0010;
+    const MSR_IA32_TSC_DEADLINE_IDX: u32 = 0x0000_06e0;
+
+    let mut normal = Vec::with_capacity(msrs.len());
+    let mut tsc = None;
+    let mut deadline = None;
+    for &(index, data) in msrs {
+        if index == MSR_IA32_TSC_DEADLINE_IDX {
+            deadline = Some(data);
+        } else if index == MSR_IA32_TSC_IDX {
+            tsc = Some(data);
+            if !strip_tsc {
+                normal.push((index, data));
+            }
+        } else {
+            normal.push((index, data));
+        }
+    }
+    (normal, tsc, deadline)
 }
 
 /// Validates a control-socket snapshot directory path before writing snapshot files.
@@ -3209,6 +3320,79 @@ mod tests {
         assert!(
             combined_after * 100 <= combined_before * 50,
             "expected >=50% combined ARM64 restore ioctl reduction: {combined_before} -> {combined_after}"
+        );
+    }
+
+    #[test]
+    fn resume_clock_clamping_and_x86_tsc_msr_split_preserve_monotonicity() {
+        let cap = MAX_RESUME_CLOCK_ADVANCE_NS;
+        assert_eq!(clamp_resumed_clock_ns(1_000_000, 0, cap), 1_000_000);
+        assert_eq!(clamp_resumed_clock_ns(1_000_000, 5_000_000, cap), 6_000_000);
+        // 10-hour pause must clamp cleanly to MAX_RESUME_CLOCK_ADVANCE_NS.
+        let ten_hours_ns = 10 * 3600 * 1_000_000_000u64;
+        assert_eq!(
+            clamp_resumed_clock_ns(1_000_000, ten_hours_ns, cap),
+            1_000_000 + cap
+        );
+        assert_eq!(clamp_resumed_clock_ns(u64::MAX - 10, ten_hours_ns, cap), u64::MAX);
+
+        // x86_64 TSC at 3.0 GHz (3_000_000 kHz): 50 ms = 150_000_000 ticks.
+        assert_eq!(compute_resumed_tsc(500, 0, 3_000_000, cap), 500);
+        assert_eq!(compute_resumed_tsc(500, ten_hours_ns, 0, cap), 500);
+        assert_eq!(
+            compute_resumed_tsc(500, 1_000_000, 3_000_000, cap),
+            500 + 3_000_000
+        );
+        assert_eq!(
+            compute_resumed_tsc(500, ten_hours_ns, 3_000_000, cap),
+            500 + 150_000_000
+        );
+        // Tiny non-zero elapsed still advances by at least 1 tick.
+        assert_eq!(compute_resumed_tsc(500, 1, 1000, cap), 501);
+        assert_eq!(compute_resumed_tsc(u64::MAX - 5, ten_hours_ns, 3_000_000, cap), u64::MAX);
+
+        // AArch64 CNTVCT_EL0 at 24 MHz: 50 ms = 1_200_000 ticks.
+        assert_eq!(compute_resumed_cntvct(9000, 0, 24_000_000, cap), 9000);
+        assert_eq!(compute_resumed_cntvct(9000, ten_hours_ns, 0, cap), 9000);
+        assert_eq!(
+            compute_resumed_cntvct(9000, 10_000_000, 24_000_000, cap),
+            9000 + 240_000
+        );
+        assert_eq!(
+            compute_resumed_cntvct(9000, ten_hours_ns, 24_000_000, cap),
+            9000 + 1_200_000
+        );
+        assert_eq!(compute_resumed_cntvct(9000, 1, 24_000_000, cap), 9001);
+        assert_eq!(
+            compute_resumed_cntvct(u64::MAX - 2, ten_hours_ns, 24_000_000, cap),
+            u64::MAX
+        );
+
+        // x86_64 MSR splitting for multi-vCPU TSC offset synchronization.
+        let msrs = vec![
+            (0x0000_0010, 0x1111_2222),
+            (0xc000_0080, 0xd01),
+            (0x0000_06e0, 0x3333_4444),
+            (0xc000_0100, 0x7fff_0000),
+        ];
+        let (normal_keep, tsc_keep, dl_keep) = split_x86_msrs_for_tsc_sync(&msrs, false);
+        assert_eq!(tsc_keep, Some(0x1111_2222));
+        assert_eq!(dl_keep, Some(0x3333_4444));
+        assert_eq!(
+            normal_keep,
+            vec![
+                (0x0000_0010, 0x1111_2222),
+                (0xc000_0080, 0xd01),
+                (0xc000_0100, 0x7fff_0000),
+            ]
+        );
+
+        let (normal_strip, tsc_strip, dl_strip) = split_x86_msrs_for_tsc_sync(&msrs, true);
+        assert_eq!(tsc_strip, Some(0x1111_2222));
+        assert_eq!(dl_strip, Some(0x3333_4444));
+        assert_eq!(
+            normal_strip,
+            vec![(0xc000_0080, 0xd01), (0xc000_0100, 0x7fff_0000)]
         );
     }
 }

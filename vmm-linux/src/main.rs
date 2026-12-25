@@ -1548,6 +1548,7 @@ pub(crate) fn collect_vmm_landlock_policy(cfg: &CliConfig) -> crate::hardening::
         }
     }
 
+    policy.no_host_net = cfg.no_host_net;
     policy
 }
 
@@ -1977,6 +1978,9 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
             ram_size,
             map_opts,
         )?);
+        if let Some(ref p) = claim_parent_ram {
+            let _ = mem.apply_ram_weave_for_ram_path(p, map_opts)?;
+        }
         drop(received.ram_file);
 
         vm.attach_memory(Arc::clone(&mem))?;
@@ -2079,10 +2083,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let ram_file = snap_dir
                 .open_file_ro(RAM_FILE_NAME)
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
-            let parent_ram = Some((
-                snap_dir_path.join(RAM_FILE_NAME),
-                file_identity_of_file(&ram_file),
-            ));
+            let ram_path = snap_dir_path.join(RAM_FILE_NAME);
+            let parent_ram = Some((ram_path.clone(), file_identity_of_file(&ram_file)));
             let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
             let mem = Arc::new(GuestMemory::map_private_opened_file(
                 parsed.state.meta.ram_base,
@@ -2090,6 +2092,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 ram_size,
                 map_opts,
             )?);
+            let _ = mem.apply_ram_weave_for_ram_path(&ram_path, map_opts)?;
             drop(ram_file);
             drop(snap_dir);
 
@@ -2895,6 +2898,9 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
             ram_size,
             map_opts,
         )?);
+        if let Some(ref p) = claim_parent_ram {
+            let _ = mem.apply_ram_weave_for_ram_path(p, map_opts)?;
+        }
         if let Some(ref hotset) = parsed.hotset {
             mem.advise_hot_extents_fd(received.ram_file.as_raw_fd(), &hotset.extents);
             let _ = mem.prefault_hotset_sync_bounded(
@@ -3033,10 +3039,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let ram_file = snap_dir
                 .open_file_ro(RAM_FILE_NAME)
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
-            let parent_ram = Some((
-                snap_dir_path.join(RAM_FILE_NAME),
-                file_identity_of_file(&ram_file),
-            ));
+            let ram_path = snap_dir_path.join(RAM_FILE_NAME);
+            let parent_ram = Some((ram_path.clone(), file_identity_of_file(&ram_file)));
             let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
             let mem = Arc::new(GuestMemory::map_private_opened_file(
                 parsed.state.meta.ram_base,
@@ -3044,6 +3048,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 ram_size,
                 map_opts,
             )?);
+            let _ = mem.apply_ram_weave_for_ram_path(&ram_path, map_opts)?;
             if let Some(ref hotset) = parsed.hotset {
                 mem.advise_hot_extents_fd(ram_file.as_raw_fd(), &hotset.extents);
                 let _ = mem.prefault_hotset_sync_bounded(
@@ -5016,6 +5021,15 @@ mod tests {
         assert!(!pol.rw_paths.contains(&sibling_tenant));
         assert!(!pol.rw_paths.contains(&PathBuf::from("/")));
         assert!(!pol.rw_paths.contains(&PathBuf::from("/tmp")));
+        assert!(!pol.no_host_net);
+
+        let cfg_no_net = parse_args(
+            ["kido-vmm", "--kernel", "/tmp/k", "--no-host-net"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(collect_vmm_landlock_policy(&cfg_no_net).no_host_net);
 
         // Relative --landlock-rw paths are rejected by CLI parser.
         assert!(parse_args(

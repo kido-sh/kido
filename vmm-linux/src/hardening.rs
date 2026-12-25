@@ -47,7 +47,7 @@ const SPEC_FORCE_DISABLE: libc::c_ulong = 1 << 3;
 #[cfg(target_os = "macos")]
 const MAC_PT_DENY_ATTACH: libc::c_int = 31;
 
-// Linux Landlock ABI v1..v6 constants (<linux/landlock.h>).
+// Linux Landlock ABI v1..v11 constants (<linux/landlock.h>).
 // Syscall numbers are identical on x86_64 and aarch64 Linux (<asm-generic/unistd.h>).
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
@@ -61,7 +61,7 @@ const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
-pub const LANDLOCK_MAX_SUPPORTED_ABI: u32 = 6;
+pub const LANDLOCK_MAX_SUPPORTED_ABI: u32 = 11;
 
 pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
 pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -79,12 +79,19 @@ pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
 pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
 pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 pub const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
+pub const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
+
+// Linux Landlock network access bits (ABI v4 TCP, ABI v10 UDP; <linux/landlock.h>).
+pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+pub const LANDLOCK_ACCESS_NET_BIND_UDP: u64 = 1 << 2;
+pub const LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP: u64 = 1 << 3;
 
 // Linux Landlock ABI v6 scope bits (<linux/landlock.h>).
 pub const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 pub const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 
-/// Linux `struct landlock_ruleset_attr` (ABI v1..v6 layout, 24 bytes).
+/// Linux `struct landlock_ruleset_attr` (ABI v1..v11 layout, 24 bytes).
 /// Callers pass `landlock_ruleset_attr_size_for_abi(abi)` to `landlock_create_ruleset`.
 #[repr(C)]
 #[allow(dead_code)]
@@ -105,7 +112,7 @@ struct LandlockPathBeneathAttr {
 const _: () = assert!(std::mem::size_of::<LandlockRulesetAttr>() == 24);
 const _: () = assert!(std::mem::size_of::<LandlockPathBeneathAttr>() == 12);
 
-/// Returns the Landlock filesystem access bitmask handled for kernel ABI versions 1..=6.
+/// Returns the Landlock filesystem access bitmask handled for kernel ABI versions 1..=11.
 #[must_use]
 pub const fn landlock_handled_fs_for_abi(abi: u32) -> u64 {
     let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
@@ -130,10 +137,56 @@ pub const fn landlock_handled_fs_for_abi(abi: u32) -> u64 {
     if abi >= 5 {
         mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
     }
+    if abi >= 9 {
+        mask |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
+    }
     mask
 }
 
-/// Returns the Landlock IPC/signal scope bitmask handled for kernel ABI versions 1..=6.
+/// Returns the Landlock network access bitmask handled for kernel ABI versions 1..=11.
+///
+/// When `no_host_net` is enabled, handles TCP bind/connect (ABI >= 4) and UDP bind/connect/send
+/// (ABI >= 10) without adding any port allowlist rules so all host IPv4/IPv6 network socket
+/// operations are denied by Landlock as defense-in-depth alongside seccomp.
+#[must_use]
+pub const fn landlock_handled_net_for_abi(abi: u32, no_host_net: bool) -> u64 {
+    if !no_host_net {
+        return 0;
+    }
+    let mut mask = 0u64;
+    if abi >= 4 {
+        mask |= LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    }
+    if abi >= 10 {
+        mask |= LANDLOCK_ACCESS_NET_BIND_UDP | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+    }
+    mask
+}
+
+/// Returns the next lower distinct Landlock capability ABI for graceful downgrade when a
+/// kernel rejects a probed ruleset attribute set with `EINVAL`/`E2BIG`.
+#[must_use]
+pub const fn landlock_next_fallback_abi(abi: u32) -> Option<u32> {
+    if abi >= 10 {
+        Some(9)
+    } else if abi >= 9 {
+        Some(6)
+    } else if abi >= 6 {
+        Some(5)
+    } else if abi >= 5 {
+        Some(4)
+    } else if abi >= 4 {
+        Some(3)
+    } else if abi >= 3 {
+        Some(2)
+    } else if abi >= 2 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Returns the Landlock IPC/signal scope bitmask handled for kernel ABI versions 1..=11.
 #[must_use]
 pub const fn landlock_scoped_for_abi(abi: u32) -> u64 {
     if abi >= 6 {
@@ -170,6 +223,23 @@ const fn landlock_rule_access_mask(
     is_dir: bool,
     handled: u64,
 ) -> u64 {
+    landlock_rule_access_mask_for_entry(kind, is_dir, false, handled)
+}
+
+#[allow(dead_code)]
+const fn landlock_rule_access_mask_for_entry(
+    kind: LandlockAccessKind,
+    is_dir: bool,
+    is_sock: bool,
+    handled: u64,
+) -> u64 {
+    if is_sock && !is_dir {
+        let raw = match kind {
+            LandlockAccessKind::ReadWrite => LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+            _ => 0,
+        };
+        return raw & handled;
+    }
     let raw = match (kind, is_dir) {
         (LandlockAccessKind::ReadOnly, false) => LANDLOCK_ACCESS_FS_READ_FILE,
         (LandlockAccessKind::ReadOnly, true) => {
@@ -191,6 +261,7 @@ const fn landlock_rule_access_mask(
                 | LANDLOCK_ACCESS_FS_MAKE_SOCK
                 | LANDLOCK_ACCESS_FS_REFER
                 | LANDLOCK_ACCESS_FS_TRUNCATE
+                | LANDLOCK_ACCESS_FS_RESOLVE_UNIX
         }
         (LandlockAccessKind::ShareReadOnly, false) => {
             LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE
@@ -225,13 +296,14 @@ const fn landlock_rule_access_mask(
     raw & handled
 }
 
-/// Filesystem allowlist for per-VM Linux Landlock confinement after devices are opened.
+/// Filesystem and network allowlist for per-VM Linux Landlock confinement after devices are opened.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LandlockPolicy {
     pub rw_paths: Vec<PathBuf>,
     pub ro_paths: Vec<PathBuf>,
     pub share_ro_paths: Vec<PathBuf>,
     pub share_rw_paths: Vec<PathBuf>,
+    pub no_host_net: bool,
 }
 
 impl LandlockPolicy {
@@ -583,10 +655,12 @@ pub fn apply_early_slot_strict_hardening() -> Result<(), String> {
 }
 
 /// Restricts the calling thread (and all subsequently spawned threads) to the directories/files
-/// listed in `policy` via Linux Landlock ABI v1..v6 syscalls.
+/// listed in `policy` (and denies host TCP/UDP sockets when `policy.no_host_net` is true) via
+/// Linux Landlock ABI v1..v11 syscalls.
 ///
 /// Degrades gracefully (`LandlockStatus::Unsupported`) ONLY when the host kernel does not
-/// implement or enable Landlock (`ENOSYS` / `EOPNOTSUPP`).
+/// implement or enable Landlock (`ENOSYS` / `EOPNOTSUPP`). If a probed ABI ruleset attr is
+/// rejected with `EINVAL`/`E2BIG`, steps down cleanly to earlier ABI versions.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn apply_landlock_filesystem_confinement_quiet(
     policy: &LandlockPolicy,
@@ -610,36 +684,47 @@ pub fn apply_landlock_filesystem_confinement_quiet(
             "landlock_create_ruleset(VERSION) failed: errno={errno}"
         ));
     }
-    let abi = u32::try_from(abi_rc)
+    let mut abi = u32::try_from(abi_rc)
         .unwrap_or(1)
         .clamp(1, LANDLOCK_MAX_SUPPORTED_ABI);
-    let handled = landlock_handled_fs_for_abi(abi);
-    let scoped = landlock_scoped_for_abi(abi);
-    let attr_size = landlock_ruleset_attr_size_for_abi(abi);
+    let (ruleset_fd, handled) = loop {
+        let handled = landlock_handled_fs_for_abi(abi);
+        let handled_net = landlock_handled_net_for_abi(abi, policy.no_host_net);
+        let scoped = landlock_scoped_for_abi(abi);
+        let attr_size = landlock_ruleset_attr_size_for_abi(abi);
 
-    let attr = LandlockRulesetAttr {
-        handled_access_fs: handled,
-        handled_access_net: 0,
-        scoped,
-    };
-    let ruleset_raw = unsafe {
-        libc::syscall(
-            SYS_LANDLOCK_CREATE_RULESET,
-            (&attr as *const LandlockRulesetAttr).cast::<libc::c_void>(),
-            attr_size as libc::size_t,
-            0u32,
-        )
-    };
-    if ruleset_raw < 0 {
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: handled,
+            handled_access_net: handled_net,
+            scoped,
+        };
+        let ruleset_raw = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                (&attr as *const LandlockRulesetAttr).cast::<libc::c_void>(),
+                attr_size as libc::size_t,
+                0u32,
+            )
+        };
+        if ruleset_raw >= 0 {
+            break (unsafe { OwnedFd::from_raw_fd(ruleset_raw as RawFd) }, handled);
+        }
         let errno = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EINVAL);
         if errno == libc::ENOSYS || errno == libc::EOPNOTSUPP {
             return Ok(LandlockStatus::Unsupported(errno));
         }
-        return Err(format!("landlock_create_ruleset failed: errno={errno}"));
-    }
-    let ruleset_fd = unsafe { OwnedFd::from_raw_fd(ruleset_raw as RawFd) };
+        if errno == libc::EINVAL || errno == libc::E2BIG {
+            if let Some(lower_abi) = landlock_next_fallback_abi(abi) {
+                abi = lower_abi;
+                continue;
+            }
+        }
+        return Err(format!(
+            "landlock_create_ruleset(abi=v{abi}) failed: errno={errno}"
+        ));
+    };
 
     let mut rules_added = 0usize;
     let groups: [(&[PathBuf], LandlockAccessKind); 4] = [
@@ -677,14 +762,17 @@ pub fn apply_landlock_filesystem_confinement_quiet(
                 let err = std::io::Error::last_os_error();
                 return Err(format!("landlock fstat '{}' failed: {err}", path.display()));
             }
-            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            let file_type = st.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFLNK {
                 return Err(format!(
                     "landlock path '{}' must not be a symbolic link",
                     path.display()
                 ));
             }
-            let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
-            let allowed_access = landlock_rule_access_mask(kind, is_dir, handled);
+            let is_dir = file_type == libc::S_IFDIR;
+            let is_sock = file_type == libc::S_IFSOCK;
+            let allowed_access =
+                landlock_rule_access_mask_for_entry(kind, is_dir, is_sock, handled);
             if allowed_access == 0 {
                 continue;
             }
@@ -1091,36 +1179,103 @@ mod tests {
         let m4 = landlock_handled_fs_for_abi(4);
         let m5 = landlock_handled_fs_for_abi(5);
         let m6 = landlock_handled_fs_for_abi(6);
+        let m8 = landlock_handled_fs_for_abi(8);
+        let m9 = landlock_handled_fs_for_abi(9);
+        let m10 = landlock_handled_fs_for_abi(10);
+        let m11 = landlock_handled_fs_for_abi(11);
+        assert_eq!(LANDLOCK_MAX_SUPPORTED_ABI, 11);
         assert_eq!(m1, (1u64 << 13) - 1);
         assert_eq!(m2, m1 | LANDLOCK_ACCESS_FS_REFER);
         assert_eq!(m3, m2 | LANDLOCK_ACCESS_FS_TRUNCATE);
         assert_eq!(m4, m3);
         assert_eq!(m5, m4 | LANDLOCK_ACCESS_FS_IOCTL_DEV);
         assert_eq!(m6, m5);
+        assert_eq!(m8, m6);
+        assert_eq!(m9, m8 | LANDLOCK_ACCESS_FS_RESOLVE_UNIX);
+        assert_eq!(m10, m9);
+        assert_eq!(m11, m10);
         assert_eq!(landlock_scoped_for_abi(5), 0);
-        assert_eq!(
-            landlock_scoped_for_abi(6),
-            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
-        );
+        for abi in 6..=11 {
+            assert_eq!(
+                landlock_scoped_for_abi(abi),
+                LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+            );
+            assert_eq!(landlock_ruleset_attr_size_for_abi(abi), 24);
+        }
         assert_eq!(landlock_ruleset_attr_size_for_abi(1), 8);
         assert_eq!(landlock_ruleset_attr_size_for_abi(3), 8);
         assert_eq!(landlock_ruleset_attr_size_for_abi(4), 16);
         assert_eq!(landlock_ruleset_attr_size_for_abi(5), 16);
-        assert_eq!(landlock_ruleset_attr_size_for_abi(6), 24);
 
-        // Regular-file rule masks never include directory-only bits (prevents kernel EINVAL).
-        let file_rw = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, false, m3);
+        // Network access masks stay 0 unless --no-host-net is active.
+        for abi in 1..=11 {
+            assert_eq!(landlock_handled_net_for_abi(abi, false), 0);
+        }
+        for abi in 1..=3 {
+            assert_eq!(landlock_handled_net_for_abi(abi, true), 0);
+        }
+        let tcp_only = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+        let tcp_and_udp =
+            tcp_only | LANDLOCK_ACCESS_NET_BIND_UDP | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP;
+        for abi in 4..=9 {
+            assert_eq!(landlock_handled_net_for_abi(abi, true), tcp_only);
+        }
+        for abi in 10..=11 {
+            assert_eq!(landlock_handled_net_for_abi(abi, true), tcp_and_udp);
+        }
+
+        // Graceful ABI fallback ladder steps cleanly from v11 down to v1.
+        let mut ladder = Vec::new();
+        let mut cur = LANDLOCK_MAX_SUPPORTED_ABI;
+        while let Some(prev) = landlock_next_fallback_abi(cur) {
+            ladder.push(prev);
+            cur = prev;
+        }
+        assert_eq!(ladder, vec![9, 6, 5, 4, 3, 2, 1]);
+
+        // Regular-file rule masks never include directory-only or RESOLVE_UNIX bits (prevents EINVAL).
+        let file_rw_v10 = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, false, m10);
         assert_eq!(
-            file_rw
+            file_rw_v10
                 & (LANDLOCK_ACCESS_FS_READ_DIR
                     | LANDLOCK_ACCESS_FS_MAKE_REG
                     | LANDLOCK_ACCESS_FS_REMOVE_FILE
-                    | LANDLOCK_ACCESS_FS_REFER),
+                    | LANDLOCK_ACCESS_FS_REFER
+                    | LANDLOCK_ACCESS_FS_RESOLVE_UNIX),
             0
         );
-        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_READ_FILE, 0);
-        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
-        assert_ne!(file_rw & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_ne!(file_rw_v10 & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+        assert_ne!(file_rw_v10 & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(file_rw_v10 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+
+        // ABI v9+ allows RESOLVE_UNIX on ReadWrite directories and Unix socket entries,
+        // never on ReadOnly or virtio-fs share rules.
+        let dir_rw_v8 = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, true, m8);
+        let dir_rw_v9 = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, true, m9);
+        assert_eq!(dir_rw_v8 & LANDLOCK_ACCESS_FS_RESOLVE_UNIX, 0);
+        assert_ne!(dir_rw_v9 & LANDLOCK_ACCESS_FS_RESOLVE_UNIX, 0);
+        assert_eq!(
+            landlock_rule_access_mask(LandlockAccessKind::ReadOnly, true, m9)
+                & LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+            0
+        );
+        assert_eq!(
+            landlock_rule_access_mask(LandlockAccessKind::ShareReadWrite, true, m9)
+                & LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+            0
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(LandlockAccessKind::ReadWrite, false, true, m9),
+            LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(LandlockAccessKind::ReadWrite, false, true, m8),
+            0
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(LandlockAccessKind::ReadOnly, false, true, m9),
+            0
+        );
 
         let dir_rw_v1 = landlock_rule_access_mask(LandlockAccessKind::ReadWrite, true, m1);
         assert_eq!(dir_rw_v1 & LANDLOCK_ACCESS_FS_REFER, 0);

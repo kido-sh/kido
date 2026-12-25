@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kvm_bindings::{
-    kvm_clock_data, kvm_cpuid_entry2, kvm_debugregs, kvm_fpu, kvm_irqchip, kvm_lapic_state,
-    kvm_mp_state, kvm_msr_entry, kvm_pit_config, kvm_pit_state2, kvm_regs, kvm_segment, kvm_sregs,
-    kvm_userspace_memory_region, kvm_vcpu_events, kvm_xcrs, kvm_xsave, CpuId, Msrs, Xsave,
-    KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE, KVM_MAX_CPUID_ENTRIES,
-    KVM_PIT_SPEAKER_DUMMY, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN,
+    kvm_clock_data, kvm_cpuid_entry2, kvm_debugregs, kvm_device_attr, kvm_fpu, kvm_irqchip,
+    kvm_lapic_state, kvm_mp_state, kvm_msr_entry, kvm_pit_config, kvm_pit_state2, kvm_regs,
+    kvm_segment, kvm_sregs, kvm_userspace_memory_region, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
+    CpuId, Msrs, Xsave, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
+    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, KVM_SYSTEM_EVENT_RESET,
+    KVM_SYSTEM_EVENT_SHUTDOWN,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
@@ -46,8 +47,10 @@ use crate::pl011::ConsoleSink;
 use crate::seccomp::{apply_seccomp_filter_for_profile, SeccompConfig};
 use crate::slot::{format_slot_ready, recv_slot_claim, signal_ready_fd, write_fd_line};
 use crate::snapshot::{
-    current_host_page_size, validate_snapshot_dir, HotSet, SnapshotDir, DEFAULT_HOTSET_MAX_BYTES,
-    HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME, STATE_FILE_NAME,
+    clamp_resumed_clock_ns, compute_resumed_tsc, current_host_page_size,
+    split_x86_msrs_for_tsc_sync, validate_snapshot_dir, HotSet, SnapshotDir,
+    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, MAX_RESUME_CLOCK_ADVANCE_NS,
+    RAM_FILE_NAME, STATE_FILE_NAME,
 };
 use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
 use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
@@ -92,6 +95,12 @@ const KVM_ENABLE_CAP: libc::Ioctl = 0x4068_aea3u32 as libc::Ioctl;
 const KVM_GET_TSC_KHZ: libc::Ioctl = 0x0000_aea3u32 as libc::Ioctl;
 const KVM_CLEAR_DIRTY_LOG: libc::Ioctl = 0xc018_aec0u32 as libc::Ioctl;
 const KVM_PRE_FAULT_MEM: libc::Ioctl = 0xc040_aed5u32 as libc::Ioctl;
+const KVM_SET_DEVICE_ATTR: libc::Ioctl = 0x4018_aee1u32 as libc::Ioctl;
+const KVM_GET_DEVICE_ATTR: libc::Ioctl = 0x4018_aee2u32 as libc::Ioctl;
+const KVM_VCPU_TSC_CTRL: u32 = 0;
+const KVM_VCPU_TSC_OFFSET: u64 = 0;
+
+const _: () = assert!(std::mem::size_of::<kvm_device_attr>() == 24);
 
 const MSR_IA32_TSC: u32 = 0x0000_0010;
 const MSR_IA32_APICBASE: u32 = 0x0000_001b;
@@ -683,20 +692,63 @@ fn capture_msrs(vcpu: &VcpuFd, indices: &[u32]) -> Vec<(u32, u64)> {
     out
 }
 
-fn restore_msrs(vcpu: &VcpuFd, msrs_list: &[(u32, u64)], cpu_idx: usize) -> Result<(), String> {
-    let mut normal = Vec::with_capacity(msrs_list.len());
-    let mut deadline: Option<u64> = None;
-    for &(index, data) in msrs_list {
-        if index == MSR_TSC_DEADLINE {
-            deadline = Some(data);
-        } else {
-            normal.push(kvm_msr_entry {
-                index,
-                data,
-                ..Default::default()
-            });
-        }
-    }
+fn get_vcpu_tsc_offset(vcpu: &VcpuFd) -> Option<u64> {
+    let mut offset: u64 = 0;
+    let mut attr = kvm_device_attr {
+        flags: 0,
+        group: KVM_VCPU_TSC_CTRL,
+        attr: KVM_VCPU_TSC_OFFSET,
+        addr: (&mut offset as *mut u64) as u64,
+    };
+    let rc = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_GET_DEVICE_ATTR, &mut attr) };
+    (rc == 0).then_some(offset)
+}
+
+fn set_vcpu_tsc_offset(vcpu: &VcpuFd, offset: u64) -> bool {
+    let attr = kvm_device_attr {
+        flags: 0,
+        group: KVM_VCPU_TSC_CTRL,
+        attr: KVM_VCPU_TSC_OFFSET,
+        addr: (&offset as *const u64) as u64,
+    };
+    unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_SET_DEVICE_ATTR, &attr) == 0 }
+}
+
+fn get_vcpu_tsc(vcpu: &VcpuFd) -> Option<u64> {
+    let mut msr = Msrs::from_entries(&[kvm_msr_entry {
+        index: MSR_IA32_TSC,
+        ..Default::default()
+    }])
+    .ok()?;
+    (vcpu.get_msrs(&mut msr).ok() == Some(1)).then(|| msr.as_slice()[0].data)
+}
+
+fn set_vcpu_tsc(vcpu: &VcpuFd, tsc: u64) -> bool {
+    Msrs::from_entries(&[kvm_msr_entry {
+        index: MSR_IA32_TSC,
+        data: tsc,
+        ..Default::default()
+    }])
+    .ok()
+    .and_then(|m| vcpu.set_msrs(&m).ok())
+    .is_some_and(|n| n == 1)
+}
+
+fn restore_msrs(
+    vcpu: &VcpuFd,
+    msrs_list: &[(u32, u64)],
+    cpu_idx: usize,
+    strip_tsc: bool,
+) -> Result<(), String> {
+    let (normal_pairs, _tsc, deadline) = split_x86_msrs_for_tsc_sync(msrs_list, strip_tsc);
+    let normal: Vec<kvm_msr_entry> = normal_pairs
+        .into_iter()
+        .map(|(index, data)| kvm_msr_entry {
+            index,
+            data,
+            ..Default::default()
+        })
+        .collect();
 
     if !normal.is_empty() {
         let batch_ok = Msrs::from_entries(&normal)
@@ -784,6 +836,7 @@ fn restore_vcpu_state(
     snap: &X86VcpuSnapshot,
     cpu_idx: usize,
     host_xsave_size: usize,
+    synced_tsc_offset: Option<u64>,
 ) -> Result<(), String> {
     let regs: kvm_regs = pod_from_bytes(&snap.regs, "vcpu_regs")?;
     let sregs: kvm_sregs = pod_from_bytes(&snap.sregs, "vcpu_sregs")?;
@@ -798,7 +851,7 @@ fn restore_vcpu_state(
     // 2. xcrs BEFORE xsave (enables XCR0 feature bits before loading XSAVE components)
     // 3. xsave (or fpu fallback) + debugregs
     // 4. lapic BEFORE msrs (set_lapic resets TSC-deadline timer if mode changes)
-    // 5. msrs (TSC before TSC_DEADLINE)
+    // 5. KVM_VCPU_TSC_OFFSET alignment (secondary vCPUs) + msrs (TSC before TSC_DEADLINE)
     // 6. vcpu_events + mp_state LAST + kvmclock_ctrl
     vcpu.set_regs(&regs)
         .map_err(|e| format!("vcpu{cpu_idx}: KVM_SET_REGS: {e}"))?;
@@ -817,7 +870,8 @@ fn restore_vcpu_state(
         .map_err(|e| format!("vcpu{cpu_idx}: KVM_SET_DEBUGREGS: {e}"))?;
     vcpu.set_lapic(&lapic)
         .map_err(|e| format!("vcpu{cpu_idx}: KVM_SET_LAPIC: {e}"))?;
-    restore_msrs(vcpu, &snap.msrs, cpu_idx)?;
+    let strip_tsc = synced_tsc_offset.is_some_and(|off| set_vcpu_tsc_offset(vcpu, off));
+    restore_msrs(vcpu, &snap.msrs, cpu_idx, strip_tsc)?;
     vcpu.set_vcpu_events(&events)
         .map_err(|e| format!("vcpu{cpu_idx}: KVM_SET_VCPU_EVENTS: {e}"))?;
     vcpu.set_mp_state(kvm_mp_state {
@@ -1507,8 +1561,19 @@ impl X86KvmVm {
             .set_pit2(&pit2)
             .map_err(|e| format!("KVM_SET_PIT2: {e}"))?;
 
+        // Restore vCPU 0 first so its KVM_VCPU_TSC_OFFSET can be aligned onto secondary vCPUs
+        // before arming secondary MSR_IA32_TSC_DEADLINE timers (eliminates cross-vCPU TSC drift).
+        let mut synced_tsc_offset: Option<u64> = None;
         for (cpu_idx, (vcpu, vsnap)) in self.vcpus.iter().zip(snap.vcpus.iter()).enumerate() {
-            restore_vcpu_state(vcpu, vsnap, cpu_idx, self.xsave_size)?;
+            let offset = if cpu_idx == 0 {
+                None
+            } else {
+                synced_tsc_offset
+            };
+            restore_vcpu_state(vcpu, vsnap, cpu_idx, self.xsave_size, offset)?;
+            if cpu_idx == 0 && self.vcpus.len() > 1 {
+                synced_tsc_offset = get_vcpu_tsc_offset(vcpu);
+            }
         }
         Ok(())
     }
@@ -1534,6 +1599,13 @@ struct PauseState {
     capture_epoch: u64,
     captured: usize,
     vcpu_snaps: Vec<Option<Result<X86VcpuSnapshot, String>>>,
+    paused_at: Option<Instant>,
+    paused_clock_ns: Option<u64>,
+    vcpu0_paused_tsc: Option<u64>,
+    resume_clock_epoch: u64,
+    resume_vcpu0_done_epoch: u64,
+    resume_tsc_target: Option<u64>,
+    resume_tsc_offset: Option<u64>,
 }
 
 type ParentRamRef = Option<(PathBuf, Option<FileIdentity>)>;
@@ -1947,6 +2019,13 @@ impl X86KvmVm {
                 capture_epoch: 0,
                 captured: 0,
                 vcpu_snaps: (0..num_vcpus).map(|_| None).collect(),
+                paused_at: None,
+                paused_clock_ns: None,
+                vcpu0_paused_tsc: None,
+                resume_clock_epoch: 0,
+                resume_vcpu0_done_epoch: 0,
+                resume_tsc_target: None,
+                resume_tsc_offset: None,
             }),
             Condvar::new(),
         ));
@@ -2025,10 +2104,14 @@ impl X86KvmVm {
                     }
 
                     let mut last_capture_epoch = 0u64;
+                    let mut last_resume_clock_epoch = 0u64;
                     while !t_shutdown.load(Ordering::Acquire) {
                         if t_paused.load(Ordering::Acquire) {
                             let (mu, cv) = &*t_pause_sync;
                             let mut st = mu.lock().unwrap();
+                            if cpu_idx == 0 {
+                                st.vcpu0_paused_tsc = get_vcpu_tsc(&vcpu);
+                            }
                             st.parked += 1;
                             cv.notify_all();
                             while st.paused && !t_shutdown.load(Ordering::Acquire) {
@@ -2043,6 +2126,40 @@ impl X86KvmVm {
                                     continue;
                                 }
                                 st = cv.wait(st).unwrap();
+                            }
+                            let target_resume_epoch = st.resume_clock_epoch;
+                            if target_resume_epoch != last_resume_clock_epoch
+                                && !t_shutdown.load(Ordering::Acquire)
+                            {
+                                last_resume_clock_epoch = target_resume_epoch;
+                                if cpu_idx == 0 {
+                                    let target_tsc = st.resume_tsc_target;
+                                    drop(st);
+                                    if let Some(tsc) = target_tsc {
+                                        let _ = set_vcpu_tsc(&vcpu, tsc);
+                                    }
+                                    let synced_off = get_vcpu_tsc_offset(&vcpu);
+                                    let _ = vcpu.kvmclock_ctrl();
+                                    st = mu.lock().unwrap();
+                                    st.resume_tsc_offset = synced_off;
+                                    st.resume_vcpu0_done_epoch = target_resume_epoch;
+                                    cv.notify_all();
+                                } else {
+                                    while st.resume_vcpu0_done_epoch < target_resume_epoch
+                                        && !t_shutdown.load(Ordering::Acquire)
+                                    {
+                                        st = cv.wait(st).unwrap();
+                                    }
+                                    let synced_off = st.resume_tsc_offset;
+                                    drop(st);
+                                    if !t_shutdown.load(Ordering::Acquire) {
+                                        if let Some(off) = synced_off {
+                                            let _ = set_vcpu_tsc_offset(&vcpu, off);
+                                        }
+                                        let _ = vcpu.kvmclock_ctrl();
+                                    }
+                                    st = mu.lock().unwrap();
+                                }
                             }
                             st.parked = st.parked.saturating_sub(1);
                             cv.notify_all();
@@ -2192,6 +2309,10 @@ impl X86KvmVm {
                 let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
                 st = g;
             }
+            if !shutdown.load(Ordering::Acquire) {
+                st.paused_at = Some(Instant::now());
+                st.paused_clock_ns = vm_arc.get_clock().ok().map(|c| c.clock);
+            }
             drop(st);
             if !shutdown.load(Ordering::Acquire) {
                 on_pause();
@@ -2206,9 +2327,43 @@ impl X86KvmVm {
             if !shutdown.load(Ordering::Acquire) {
                 on_resume();
             }
-            paused.store(false, Ordering::Release);
             let (mu, cv) = &*pause_sync;
             let mut st = mu.lock().unwrap();
+            if !shutdown.load(Ordering::Acquire) {
+                if let Some(paused_at) = st.paused_at.take() {
+                    let elapsed_ns =
+                        u64::try_from(paused_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    if elapsed_ns > MAX_RESUME_CLOCK_ADVANCE_NS {
+                        if let Some(saved_clock_ns) = st.paused_clock_ns.take() {
+                            let target_clock = clamp_resumed_clock_ns(
+                                saved_clock_ns,
+                                elapsed_ns,
+                                MAX_RESUME_CLOCK_ADVANCE_NS,
+                            );
+                            let _ = vm_arc.set_clock(&kvm_clock_data {
+                                clock: target_clock,
+                                flags: 0,
+                                ..Default::default()
+                            });
+                        }
+                        if let Some(saved_tsc) = st.vcpu0_paused_tsc.take() {
+                            let target_tsc = compute_resumed_tsc(
+                                saved_tsc,
+                                elapsed_ns,
+                                tsc_khz,
+                                MAX_RESUME_CLOCK_ADVANCE_NS,
+                            );
+                            st.resume_tsc_target = Some(target_tsc);
+                            st.resume_tsc_offset = None;
+                            st.resume_clock_epoch = st.resume_clock_epoch.wrapping_add(1).max(1);
+                        }
+                    } else {
+                        st.paused_clock_ns = None;
+                        st.vcpu0_paused_tsc = None;
+                    }
+                }
+            }
+            paused.store(false, Ordering::Release);
             st.paused = false;
             cv.notify_all();
             drop(st);
@@ -3176,6 +3331,9 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
                 .map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts)?
                 .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
         );
+        if let Some(ref p) = claim_parent_ram {
+            let _ = mem.apply_ram_weave_for_ram_path(p, map_opts)?;
+        }
         drop(received.ram_file);
 
         vm.attach_memory(Arc::clone(&mem))?;
@@ -3259,15 +3417,14 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             let ram_file = snap_dir
                 .open_file_ro(RAM_FILE_NAME)
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
-            let parent_ram = Some((
-                snap_dir_path.join(RAM_FILE_NAME),
-                file_identity_of_file(&ram_file),
-            ));
+            let ram_path = snap_dir_path.join(RAM_FILE_NAME);
+            let parent_ram = Some((ram_path.clone(), file_identity_of_file(&ram_file)));
             let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
             let mem = Arc::new(
                 GuestMemory::map_private_opened_file(X86_RAM_BASE, &ram_file, ram_size, map_opts)?
                     .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
             );
+            let _ = mem.apply_ram_weave_for_ram_path(&ram_path, map_opts)?;
             drop(ram_file);
             drop(snap_dir);
 

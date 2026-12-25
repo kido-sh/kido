@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use kvm_bindings::{
@@ -83,10 +83,10 @@ use crate::pl031::Pl031;
 use crate::slot::signal_ready_fd;
 #[cfg(target_os = "linux")]
 use crate::snapshot::{
-    arm64_kvm_restore, compute_fork_cntvct, current_host_page_size, validate_snapshot_dir,
-    DevicesSnapshot, HotSet, SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot, VmSnapshot,
-    ARCH_AARCH64, DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, RAM_FILE_NAME,
-    STATE_FILE_NAME,
+    arm64_kvm_restore, compute_fork_cntvct, compute_resumed_cntvct, current_host_page_size,
+    validate_snapshot_dir, DevicesSnapshot, HotSet, SnapshotMeta, VcpuReg, VcpuSnapshot,
+    VgicSnapshot, VmSnapshot, ARCH_AARCH64, DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME,
+    MAX_HOTSET_EXTENTS, MAX_RESUME_CLOCK_ADVANCE_NS, RAM_FILE_NAME, STATE_FILE_NAME,
 };
 #[cfg(target_os = "linux")]
 use crate::virtio::blk::VirtioBlk;
@@ -275,6 +275,8 @@ const SYSREG_TTBR0_EL1: u64 = arm64_sys_reg(3, 0, 2, 0, 0);
 const SYSREG_TTBR1_EL1: u64 = arm64_sys_reg(3, 0, 2, 0, 1);
 #[cfg(target_os = "linux")]
 const SYSREG_TCR_EL1: u64 = arm64_sys_reg(3, 0, 2, 0, 2);
+#[cfg(target_os = "linux")]
+const REG_TIMER_CNTFRQ_EL0: u64 = arm64_sys_reg(3, 3, 14, 0, 0);
 #[cfg(target_os = "linux")]
 const REG_TIMER_CNTVCT_EL0: u64 = arm64_sys_reg(3, 3, 14, 3, 2);
 #[cfg(target_os = "linux")]
@@ -830,6 +832,12 @@ struct PauseState {
     capture_epoch: u64,
     captured: usize,
     vcpu_snaps: Vec<Option<Result<VcpuSnapshot, String>>>,
+    paused_at: Option<Instant>,
+    vcpu0_paused_cntvct: Option<u64>,
+    vcpu0_cntfrq: Option<u64>,
+    resume_clock_epoch: u64,
+    resume_vcpu0_done_epoch: u64,
+    resume_cntvct_target: Option<u64>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1831,6 +1839,12 @@ impl KvmVm {
                 capture_epoch: 0,
                 captured: 0,
                 vcpu_snaps: (0..num_vcpus).map(|_| None).collect(),
+                paused_at: None,
+                vcpu0_paused_cntvct: None,
+                vcpu0_cntfrq: None,
+                resume_clock_epoch: 0,
+                resume_vcpu0_done_epoch: 0,
+                resume_cntvct_target: None,
             }),
             Condvar::new(),
         ));
@@ -1911,10 +1925,19 @@ impl KvmVm {
                     }
 
                     let mut last_capture_epoch = 0u64;
+                    let mut last_resume_clock_epoch = 0u64;
                     while !t_shutdown.load(Ordering::Acquire) {
                         if t_paused.load(Ordering::Acquire) {
                             let (mu, cv) = &*t_pause_sync;
                             let mut st = mu.lock().unwrap();
+                            if cpu_idx == 0 {
+                                st.vcpu0_paused_cntvct =
+                                    get_reg_u64(&vcpu, REG_TIMER_CNTVCT_EL0).ok();
+                                if st.vcpu0_cntfrq.is_none() {
+                                    st.vcpu0_cntfrq =
+                                        get_reg_u64(&vcpu, REG_TIMER_CNTFRQ_EL0).ok();
+                                }
+                            }
                             st.parked += 1;
                             cv.notify_all();
                             while st.paused && !t_shutdown.load(Ordering::Acquire) {
@@ -1929,6 +1952,32 @@ impl KvmVm {
                                     continue;
                                 }
                                 st = cv.wait(st).unwrap();
+                            }
+                            let target_resume_epoch = st.resume_clock_epoch;
+                            if target_resume_epoch != last_resume_clock_epoch
+                                && !t_shutdown.load(Ordering::Acquire)
+                            {
+                                last_resume_clock_epoch = target_resume_epoch;
+                                if cpu_idx == 0 {
+                                    let target_cntvct = st.resume_cntvct_target;
+                                    drop(st);
+                                    if let Some(cnt) = target_cntvct {
+                                        let _ = set_one_reg_retry(
+                                            &vcpu,
+                                            REG_TIMER_CNTVCT_EL0,
+                                            &cnt.to_le_bytes(),
+                                        );
+                                    }
+                                    st = mu.lock().unwrap();
+                                    st.resume_vcpu0_done_epoch = target_resume_epoch;
+                                    cv.notify_all();
+                                } else {
+                                    while st.resume_vcpu0_done_epoch < target_resume_epoch
+                                        && !t_shutdown.load(Ordering::Acquire)
+                                    {
+                                        st = cv.wait(st).unwrap();
+                                    }
+                                }
                             }
                             st.parked = st.parked.saturating_sub(1);
                             cv.notify_all();
@@ -2099,6 +2148,9 @@ impl KvmVm {
                 let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
                 st = g;
             }
+            if !shutdown.load(Ordering::Acquire) {
+                st.paused_at = Some(Instant::now());
+            }
             drop(st);
             if !shutdown.load(Ordering::Acquire) {
                 on_pause();
@@ -2113,9 +2165,30 @@ impl KvmVm {
             if !shutdown.load(Ordering::Acquire) {
                 on_resume();
             }
-            paused.store(false, Ordering::Release);
             let (mu, cv) = &*pause_sync;
             let mut st = mu.lock().unwrap();
+            if !shutdown.load(Ordering::Acquire) {
+                if let Some(paused_at) = st.paused_at.take() {
+                    let elapsed_ns =
+                        u64::try_from(paused_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    if elapsed_ns > MAX_RESUME_CLOCK_ADVANCE_NS {
+                        if let Some(saved_cntvct) = st.vcpu0_paused_cntvct.take() {
+                            let cntfrq_hz = st.vcpu0_cntfrq.filter(|&f| f > 0).unwrap_or(24_000_000);
+                            let target_cntvct = compute_resumed_cntvct(
+                                saved_cntvct,
+                                elapsed_ns,
+                                cntfrq_hz,
+                                MAX_RESUME_CLOCK_ADVANCE_NS,
+                            );
+                            st.resume_cntvct_target = Some(target_cntvct);
+                            st.resume_clock_epoch = st.resume_clock_epoch.wrapping_add(1).max(1);
+                        }
+                    } else {
+                        st.vcpu0_paused_cntvct = None;
+                    }
+                }
+            }
+            paused.store(false, Ordering::Release);
             st.paused = false;
             cv.notify_all();
             drop(st);
