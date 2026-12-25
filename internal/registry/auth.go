@@ -239,6 +239,10 @@ func storeCredential(ctx context.Context, key string, c credential) (string, err
 		return "", err
 	}
 	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return "", err
+	}
 	if _, err := tmp.Write(append(out, '\n')); err != nil {
 		tmp.Close()
 		return "", err

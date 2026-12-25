@@ -61,6 +61,24 @@ func openRegularNoBlock(path string) (*os.File, os.FileInfo, error) {
 	return f, st, nil
 }
 
+func openRegularNoFollowNoBlock(path string) (*os.File, os.FileInfo, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, st, nil
+}
+
 // NormalizeGuestOS validates and normalizes an image or container OS string.
 // Empty defaults to "darwin" for backward compatibility with existing images.
 func NormalizeGuestOS(s string) (string, error) {

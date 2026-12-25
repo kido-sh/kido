@@ -444,6 +444,9 @@ func (t *vfsTree) ApplyTarLayer(ctx context.Context, r io.Reader, mediaType stri
 		base := parts[len(parts)-1]
 		// Handle OCI whiteouts without materializing missing parent directories.
 		if base == ".wh..wh..opq" || strings.HasPrefix(base, ".wh.") {
+			if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+				return fmt.Errorf("whiteout %q must be a regular file (got %s)", Sanitize(hdr.Name), ociTypeName(hdr.Typeflag))
+			}
 			if base != ".wh..wh..opq" {
 				if err := validateWhiteoutTarget(strings.TrimPrefix(base, ".wh.")); err != nil {
 					return err
@@ -848,7 +851,7 @@ func loadLocalOCIDir(dir, wantOS, wantArch, wantVar string) (*localOCISource, er
 			return "", fmt.Errorf("invalid digest %q", ociQuote(digest))
 		}
 		p := filepath.Join(dir, "blobs", "sha256", strings.TrimPrefix(digest, "sha256:"))
-		f, _, err := openRegularNoBlock(p)
+		f, _, err := openRegularNoFollowNoBlock(p)
 		if err != nil {
 			return "", fmt.Errorf("missing blob %s: %w", digest, err)
 		}

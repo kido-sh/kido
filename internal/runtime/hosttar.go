@@ -120,7 +120,7 @@ func (x *extractor) extract(hdr *tar.Header, rel string, body io.Reader, renameT
 		if rel != "." {
 			return x.root.Chmod(rel, mode|0o700)
 		}
-	case tar.TypeReg:
+	case tar.TypeReg, tar.TypeRegA:
 		if err := x.replaceable(rel); err != nil {
 			return err
 		}
@@ -140,6 +140,9 @@ func (x *extractor) extract(hdr *tar.Header, rel string, body io.Reader, renameT
 		}
 		x.root.Chtimes(rel, hdr.ModTime, hdr.ModTime)
 	case tar.TypeSymlink:
+		if strings.ContainsRune(hdr.Linkname, 0) {
+			return fmt.Errorf("refusing symlink %q with NUL byte target", hdr.Name)
+		}
 		if err := x.replaceable(rel); err != nil {
 			return err
 		}

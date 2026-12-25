@@ -252,15 +252,46 @@ func parseChallenge(h string) (string, map[string]string) {
 	return strings.ToLower(scheme), params
 }
 
+func isTrustedTokenRealm(registryHost, realmHost string) bool {
+	stripPort := func(h string) string {
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+	}
+	reg := stripPort(registryHost)
+	rlm := stripPort(realmHost)
+	if reg == "" || rlm == "" {
+		return false
+	}
+	if rlm == reg || strings.HasSuffix(rlm, "."+reg) {
+		return true
+	}
+	switch reg {
+	case dockerHubHost, "docker.io", "index.docker.io":
+		return rlm == "auth.docker.io"
+	case "gcr.io", "us.gcr.io", "eu.gcr.io", "asia.gcr.io":
+		return rlm == "gcr.io"
+	}
+	return false
+}
+
+func (c *client) hasCredentials() bool {
+	return c.cred.Username != "" || c.cred.Password != "" || c.cred.IdentityToken != ""
+}
+
 func (c *client) fetchToken(ctx context.Context, p map[string]string) (string, error) {
 	realm, err := url.Parse(p["realm"])
-	if err != nil || realm.Host == "" {
+	if err != nil || realm.Host == "" || realm.User != nil || realm.Fragment != "" {
 		return "", fmt.Errorf("%s: invalid token realm %q", c.r.host, printable(p["realm"]))
 	}
-	if realm.Scheme != "https" && !(realm.Scheme == "http" && isLoopback(realm.Host)) {
+	if realm.Scheme != "https" && !(c.r.insecure && realm.Scheme == "http" && isLoopback(realm.Host)) {
 		return "", fmt.Errorf("%s: refusing token realm %s://%s: not HTTPS", c.r.host, printable(realm.Scheme), printable(realm.Host))
 	}
 	realmHost := printable(realm.Host)
+	if c.hasCredentials() && !isTrustedTokenRealm(c.r.host, realm.Host) {
+		return "", fmt.Errorf("%s: refusing to send credentials to untrusted token realm %s", c.r.host, realmHost)
+	}
 	var req *http.Request
 	if c.cred.IdentityToken != "" {
 		form := url.Values{
@@ -486,8 +517,12 @@ func (c *client) getManifest(ctx context.Context, ref string) ([]byte, string, e
 	if len(body) > maxManifestSize {
 		return nil, "", fmt.Errorf("manifest %s is larger than %d bytes", ref, maxManifestSize)
 	}
-	if got := resp.Header.Get("Docker-Content-Digest"); got != "" && got != digestOf(body) {
-		return nil, "", fmt.Errorf("manifest %s: digest %s, registry says %s", ref, digestOf(body), printable(got))
+	actualDigest := digestOf(body)
+	if digestRE.MatchString(ref) && actualDigest != ref {
+		return nil, "", fmt.Errorf("manifest %s: digest mismatch (got %s)", ref, actualDigest)
+	}
+	if got := resp.Header.Get("Docker-Content-Digest"); got != "" && got != actualDigest {
+		return nil, "", fmt.Errorf("manifest %s: digest %s, registry says %s", ref, actualDigest, printable(got))
 	}
 	var probe struct {
 		MediaType string `json:"mediaType"`

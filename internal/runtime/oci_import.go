@@ -3,8 +3,10 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/elf"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -162,18 +164,39 @@ func (r *Runtime) ImportOCI(ctx context.Context, opts OCIImportOptions) (*OCIImp
 		return nil, err
 	}
 
-	// Unpack OCI layers securely into virtual rootfs tree.
+	// Unpack OCI layers securely into virtual rootfs tree, verifying each layer's
+	// SHA-256 digest on the exact opened FD stream to prevent post-download/post-stat TOCTOU.
 	vfsDataDir := filepath.Join(work, "vfs-data")
 	tree, err := newVFSTree(vfsDataDir, vfsMaxTotalBytes)
 	if err != nil {
 		return nil, err
 	}
 	for i, layer := range src.Layers {
-		lf, _, lerr := openRegularNoBlock(layer.Path)
+		lf, _, lerr := openRegularNoFollowNoBlock(layer.Path)
 		if lerr != nil {
 			return nil, fmt.Errorf("layer %d: %w", i+1, lerr)
 		}
-		aerr := tree.ApplyTarLayer(ctx, lf, layer.MediaType, i)
+		var aerr error
+		if layer.Digest != "" {
+			h := sha256.New()
+			var nRead int64
+			cw := &layerCountHashWriter{h: h, n: &nRead}
+			tr := io.TeeReader(lf, cw)
+			aerr = tree.ApplyTarLayer(ctx, tr, layer.MediaType, i)
+			if aerr == nil {
+				// Drain any trailing compressed/tar EOF padding on the exact same FD so the
+				// digest covers the complete blob stream.
+				if _, derr := io.Copy(cw, lf); derr != nil {
+					aerr = fmt.Errorf("read layer trailer: %w", derr)
+				} else if layer.Size > 0 && nRead != layer.Size {
+					aerr = fmt.Errorf("layer size mismatch during unpack (%d != %d)", nRead, layer.Size)
+				} else if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); got != layer.Digest {
+					aerr = fmt.Errorf("layer digest mismatch during unpack (got %s, want %s)", got, layer.Digest)
+				}
+			}
+		} else {
+			aerr = tree.ApplyTarLayer(ctx, lf, layer.MediaType, i)
+		}
 		lf.Close()
 		if aerr != nil {
 			return nil, fmt.Errorf("unpack layer %d: %w", i+1, aerr)
@@ -640,4 +663,15 @@ func looksLikeLocalPath(s string) bool {
 // DefaultOCIPlatform returns "linux/<host-arch>" for import-oci.
 func DefaultOCIPlatform() string {
 	return GuestOSLinux + "/" + engine.NormalizeTargetArch(goruntime.GOARCH)
+}
+
+type layerCountHashWriter struct {
+	h io.Writer
+	n *int64
+}
+
+func (w *layerCountHashWriter) Write(p []byte) (int, error) {
+	n, err := w.h.Write(p)
+	*w.n += int64(n)
+	return n, err
 }

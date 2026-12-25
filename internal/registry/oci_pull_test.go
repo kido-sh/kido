@@ -202,4 +202,85 @@ func TestPullStandardOCIRejectsForgedChildManifestAndBadConfig(t *testing.T) {
 	if err := ValidateImageConfig(nulCfg.ToEngineImageConfig()); err == nil {
 		t.Fatal("expected NUL byte in Env to fail validation")
 	}
+	// Bare KEY (no '=') in OCI Config.Env must be rejected so host env vars can never be inherited.
+	var bareEnvCfg OCIImageSpecConfig
+	bareEnvCfg.Config.Env = []string{"AWS_SECRET_ACCESS_KEY"}
+	if err := ValidateImageConfig(bareEnvCfg.ToEngineImageConfig()); err == nil {
+		t.Fatal("expected bare KEY in Config.Env to fail validation")
+	}
+	var emptyKeyEnvCfg OCIImageSpecConfig
+	emptyKeyEnvCfg.Config.Env = []string{"=value"}
+	if err := ValidateImageConfig(emptyKeyEnvCfg.ToEngineImageConfig()); err == nil {
+		t.Fatal("expected empty-key Env entry to fail validation")
+	}
+}
+
+func TestRegistryManifestDigestPinningAndTokenRealmValidation(t *testing.T) {
+	// 1. Direct digest-pinned manifest fetch must fail closed even if Docker-Content-Digest is omitted.
+	forged := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:` + strings.Repeat("a", 64) + `","size":10},"layers":[]}`)
+	wantDigest := digestOf([]byte("different-manifest-bytes"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/org/app/manifests/" + wantDigest:
+			w.Header().Set("Content-Type", mediaTypeManifest)
+			w.Write(forged)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	r, err := parseOCIRemote(host + "/org/app:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newClientWith(r, credential{}, "repository:org/app:pull")
+	if _, _, err := c.getManifest(context.Background(), wantDigest); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("getManifest(digest) = %v, want digest mismatch", err)
+	}
+	if _, _, err := c.getStandardManifest(context.Background(), wantDigest); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatalf("getStandardManifest(digest) = %v, want digest mismatch", err)
+	}
+
+	// 2. Trusted vs untrusted token realm host matching.
+	if !isTrustedTokenRealm("ghcr.io", "ghcr.io") {
+		t.Fatal("exact host ghcr.io must be trusted")
+	}
+	if !isTrustedTokenRealm("registry-1.docker.io", "auth.docker.io") {
+		t.Fatal("Docker Hub auth.docker.io must be trusted")
+	}
+	if !isTrustedTokenRealm("reg.example.com:5000", "auth.reg.example.com") {
+		t.Fatal("direct subdomain auth.reg.example.com must be trusted")
+	}
+	if isTrustedTokenRealm("ghcr.io", "evil.example.com") {
+		t.Fatal("unrelated realm host must not be trusted")
+	}
+	if isTrustedTokenRealm("foo.azurecr.io", "evil.azurecr.io") {
+		t.Fatal("sibling cloud tenant must not be trusted")
+	}
+
+	// 3. Authenticated client must refuse to send credentials to an untrusted realm or HTTP localhost from HTTPS registry.
+	authClient := newClientWith(
+		remote{host: "ghcr.io", repo: "org/app", insecure: false},
+		credential{Username: "alice", Password: "secret"},
+		"repository:org/app:pull",
+	)
+	if _, err := authClient.fetchToken(context.Background(), map[string]string{
+		"realm": "https://attacker.example/token",
+	}); err == nil || !strings.Contains(err.Error(), "untrusted token realm") {
+		t.Fatalf("expected untrusted token realm rejection, got %v", err)
+	}
+	if _, err := authClient.fetchToken(context.Background(), map[string]string{
+		"realm": "http://127.0.0.1:9999/token",
+	}); err == nil || !strings.Contains(err.Error(), "not HTTPS") {
+		t.Fatalf("expected HTTP loopback realm rejection for HTTPS registry, got %v", err)
+	}
+	if _, err := authClient.fetchToken(context.Background(), map[string]string{
+		"realm": "https://user:pass@ghcr.io/token",
+	}); err == nil || !strings.Contains(err.Error(), "invalid token realm") {
+		t.Fatalf("expected userinfo realm rejection, got %v", err)
+	}
 }

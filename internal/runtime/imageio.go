@@ -297,17 +297,14 @@ func (r *Runtime) ociOpen(ref imageref.Ref) ([]byte, []*os.File, error) {
 	return raw, files, nil
 }
 
-// ociOpenRegular opens path only when it is a regular file: a FIFO would block with the image
-// lock held.
+// ociOpenRegular opens path atomically with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and verifies
+// the opened descriptor is a regular file (prevents symlink TOCTOU and FIFO blocking).
 func ociOpenRegular(path string) (*os.File, error) {
-	st, err := os.Lstat(path)
+	f, _, err := openRegularNoFollowNoBlock(path)
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
-	}
-	return os.Open(path)
+	return f, nil
 }
 
 func ociReadFile(path string, limit int64) ([]byte, error) {
@@ -883,6 +880,7 @@ func (r *Runtime) ociWorkDir(prefix string) (string, error) {
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return "", err
 	}
+	excludeFromTimeMachine(tmp)
 	return os.MkdirTemp(tmp, prefix)
 }
 

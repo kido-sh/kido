@@ -194,6 +194,10 @@ func ValidateImageConfig(cfg engine.ImageConfig) error {
 		if err := checkArgStr("env", s); err != nil {
 			return err
 		}
+		eq := strings.IndexByte(s, '=')
+		if eq <= 0 {
+			return fmt.Errorf("image config env entry %q must have non-empty KEY=VALUE format", printable(s))
+		}
 	}
 	if len(cfg.ExposedPorts) > maxCfgSliceLen {
 		return fmt.Errorf("image config exposedPorts has %d entries (max %d)", len(cfg.ExposedPorts), maxCfgSliceLen)
@@ -434,8 +438,12 @@ func (c *client) getStandardManifest(ctx context.Context, ref string) ([]byte, s
 	if len(body) > maxManifestSize {
 		return nil, "", fmt.Errorf("manifest %s is larger than %d bytes", ref, maxManifestSize)
 	}
-	if got := resp.Header.Get("Docker-Content-Digest"); got != "" && got != digestOf(body) {
-		return nil, "", fmt.Errorf("manifest %s: digest %s, registry says %s", ref, digestOf(body), printable(got))
+	actualDigest := digestOf(body)
+	if digestRE.MatchString(ref) && actualDigest != ref {
+		return nil, "", fmt.Errorf("manifest %s: digest mismatch (got %s)", ref, actualDigest)
+	}
+	if got := resp.Header.Get("Docker-Content-Digest"); got != "" && got != actualDigest {
+		return nil, "", fmt.Errorf("manifest %s: digest %s, registry says %s", ref, actualDigest, printable(got))
 	}
 	var probe struct {
 		SchemaVersion int    `json:"schemaVersion"`

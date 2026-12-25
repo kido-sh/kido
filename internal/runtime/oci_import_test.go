@@ -943,4 +943,53 @@ func TestImportOCISecurityHardeningAndEdgeCases(t *testing.T) {
 	if _, err := loadLocalOCITar(context.Background(), dupTar, "linux", "arm64", "", t.TempDir()); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("expected duplicate outer tar entry rejection, got %v", err)
 	}
+
+	// 8. Symlink whiteout entry in tar layer must be rejected.
+	symWhTree, err := newVFSTree(filepath.Join(t.TempDir(), "symwh"), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symWhLayer := makeTarLayer(t, false, struct {
+		hdr  *tar.Header
+		body []byte
+	}{&tar.Header{Name: "etc/.wh.passwd", Typeflag: tar.TypeSymlink, Linkname: "/etc/shadow"}, nil})
+	if err := symWhTree.ApplyTarLayer(context.Background(), bytes.NewReader(symWhLayer), "", 0); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+		t.Fatalf("expected symlink whiteout rejection, got %v", err)
+	}
+
+	// 9. Local OCI directory blob symlink must be rejected via O_NOFOLLOW (TOCTOU hardening).
+	ociDir := t.TempDir()
+	secretFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("top-secret-host-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretDigest := ociDigest([]byte("top-secret-host-data"))
+	secretHex := strings.TrimPrefix(secretDigest, "sha256:")
+	blobsDir := filepath.Join(ociDir, "blobs", "sha256")
+	if err := os.MkdirAll(blobsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(blobsDir, secretHex)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ociDir, "oci-layout"), []byte(ociLayout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idxJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"%s","digest":"%s","size":20,"platform":{"os":"linux","architecture":"arm64"}}]}`, ociMediaTypeManifest, secretDigest)
+	if err := os.WriteFile(filepath.Join(ociDir, "index.json"), []byte(idxJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadLocalOCIDir(ociDir, "linux", "arm64", ""); err == nil {
+		t.Fatal("expected symlink inside local OCI blobs/sha256 to be rejected via O_NOFOLLOW")
+	}
+
+	// 10. ociOpenRegular must reject symlinks atomically via O_NOFOLLOW.
+	symLink := filepath.Join(t.TempDir(), "link.img")
+	if err := os.Symlink(secretFile, symLink); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := ociOpenRegular(symLink); err == nil {
+		f.Close()
+		t.Fatal("expected ociOpenRegular to reject symlink")
+	}
 }
