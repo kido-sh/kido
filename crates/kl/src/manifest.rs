@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ALLOWED: &[&str] = &[
+    "bin/",
     "usr/lib/",
     "usr/libexec/",
     "usr/bin/",
@@ -267,14 +268,17 @@ mod tests {
         for bad in [
             "",
             "/usr/lib/x",
+            "bin/",
             "usr/lib/",
             "usr/lib/../../etc/passwd",
             "etc/passwd",
+            "sbin/init",
             "usr/lib/./x",
             "usr//lib/x",
         ] {
             assert!(check_path(bad).is_err(), "{bad:?} was accepted");
         }
+        check_path("bin/bash").unwrap();
         check_path("usr/lib/libfoo.dylib").unwrap();
         check_path("System/Library/Frameworks/Foo.framework/Foo").unwrap();
     }
@@ -297,7 +301,16 @@ mod tests {
             resolve_link("usr/lib/sub/libfoo.dylib", "../libfoo.dylib").unwrap(),
             "usr/lib/libfoo.dylib"
         );
+        assert_eq!(
+            resolve_link("bin/bash", "../usr/bin/bash").unwrap(),
+            "usr/bin/bash"
+        );
+        assert_eq!(
+            resolve_link("usr/bin/bash", "../../bin/bash").unwrap(),
+            "bin/bash"
+        );
         for (p, t) in [
+            ("bin/x", "../etc/passwd"),
             ("usr/lib/x", "/etc/passwd"),
             ("usr/lib/x", "../../../etc/passwd"),
             ("usr/lib/x", "../../etc"),

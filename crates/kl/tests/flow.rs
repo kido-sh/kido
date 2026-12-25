@@ -1738,3 +1738,86 @@ fn list_available_and_bare_search_enumerate_remote_packages() {
     ok(&after_list);
     assert_eq!(String::from_utf8(after_list.stdout).unwrap(), "foo 1.0\n");
 }
+
+#[test]
+fn installs_verifies_removes_bin_package_and_refuses_clobbering_base_bin() {
+    let w = World::new();
+    let from = w.path("tree");
+    fs::create_dir_all(from.join("bin")).unwrap();
+    fs::create_dir_all(from.join("usr/bin")).unwrap();
+    fs::write(from.join("bin/bash"), b"#!/bin/sh\necho bash\n").unwrap();
+    fs::set_permissions(from.join("bin/bash"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("../../bin/bash", from.join("usr/bin/bash")).unwrap();
+    fs::write(from.join("bin/sh"), b"#!/bin/sh\necho clobber\n").unwrap();
+    fs::set_permissions(from.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let from_s = from.to_str().unwrap();
+    w.repo(&[
+        "pack",
+        "--arch",
+        DEFAULT_ARCH,
+        "--from",
+        from_s,
+        "--name",
+        "bash",
+        "--version",
+        "5.2.37",
+        "--license",
+        "GPL-3.0-or-later",
+        "--summary",
+        "GNU Bourne-Again SHell",
+        "bin/bash",
+        "usr/bin/bash",
+    ]);
+    w.repo(&[
+        "pack",
+        "--arch",
+        DEFAULT_ARCH,
+        "--from",
+        from_s,
+        "--name",
+        "base-sh-clobber",
+        "--version",
+        "1.0",
+        "--license",
+        "MIT",
+        "--summary",
+        "attempts to overwrite unmanaged /bin/sh",
+        "bin/sh",
+    ]);
+    w.publish(1, None, "signer");
+
+    // Pre-populate an unmanaged base-image /bin/sh.
+    let root = w.path("root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(root.join("bin/sh"), b"base-image-sh").unwrap();
+
+    // Installing a package into /bin/bash + /usr/bin/bash succeeds cleanly.
+    ok(&w.kl(&["add", "bash"]));
+    assert_eq!(
+        fs::read(root.join("bin/bash")).unwrap(),
+        b"#!/bin/sh\necho bash\n"
+    );
+    assert_eq!(
+        fs::read_link(root.join("usr/bin/bash")).unwrap(),
+        Path::new("../../bin/bash")
+    );
+    let which = w.kl(&["which", "/bin/bash"]);
+    ok(&which);
+    assert_eq!(
+        String::from_utf8(which.stdout).unwrap(),
+        "/bin/bash: bash\n"
+    );
+    ok(&w.kl(&["verify"]));
+
+    // Refuses to overwrite unmanaged base-image /bin/sh.
+    let clobber = w.kl(&["add", "base-sh-clobber"]);
+    assert!(!clobber.status.success());
+    assert_eq!(fs::read(root.join("bin/sh")).unwrap(), b"base-image-sh");
+
+    // Removing bash cleanly deletes both /bin/bash and /usr/bin/bash while preserving /bin/sh.
+    ok(&w.kl(&["rm", "bash"]));
+    assert!(!root.join("bin/bash").exists());
+    assert!(!root.join("usr/bin/bash").exists());
+    assert_eq!(fs::read(root.join("bin/sh")).unwrap(), b"base-image-sh");
+}
