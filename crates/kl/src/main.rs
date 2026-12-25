@@ -76,9 +76,15 @@ enum Cmd {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    List,
+    /// List installed packages, or all repository packages with -a/--available
+    List {
+        /// Show all packages available in the repository
+        #[arg(short = 'a', long = "available", alias = "all")]
+        available: bool,
+    },
+    /// Search repository packages (lists all packages if no term is given)
     Search {
-        term: String,
+        term: Option<String>,
     },
     Info {
         name: String,
@@ -141,8 +147,8 @@ fn run() -> Result<ExitCode> {
     match &cli.cmd {
         Cmd::Add { names } => add(&cfg, &db, names),
         Cmd::Rm { names } => rm(&cfg.arch, &db, names),
-        Cmd::List => list(&db),
-        Cmd::Search { term } => search(&cfg, &db, term),
+        Cmd::List { available } => list(&cfg, &db, *available),
+        Cmd::Search { term } => search(&cfg, &db, term.as_deref()),
         Cmd::Info { name } => info(&cfg, &db, name),
         Cmd::Which { path } => which(&cfg, &db, path),
         Cmd::Verify { name } => verify(&db, name.as_deref()),
@@ -227,7 +233,20 @@ fn rm(arch: &str, db: &Db, names: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn list(db: &Db) -> Result<ExitCode> {
+fn list(cfg: &EffectiveConfig, db: &Db, available: bool) -> Result<ExitCode> {
+    if available {
+        let fetched = fetch(cfg, db, false)?;
+        let installed = db.installed()?;
+        for p in &fetched.index.packages {
+            let status = match installed.get(&p.name) {
+                Some(i) if i.manifest.version == p.version => " [installed]".to_string(),
+                Some(i) => format!(" [installed {}]", i.manifest.version),
+                None => String::new(),
+            };
+            println!("{} {}{status}: {}", p.name, p.version, p.summary);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let world = db.world()?;
     for (name, i) in db.installed()? {
         let note = if world.contains(&name) {
@@ -240,11 +259,13 @@ fn list(db: &Db) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn search(cfg: &EffectiveConfig, db: &Db, term: &str) -> Result<ExitCode> {
+fn search(cfg: &EffectiveConfig, db: &Db, term: Option<&str>) -> Result<ExitCode> {
     let fetched = fetch(cfg, db, false)?;
-    let term = term.to_lowercase();
+    let term = term.unwrap_or("").to_lowercase();
     for p in fetched.index.packages.iter().filter(|p| {
-        p.name.to_lowercase().contains(&term) || p.summary.to_lowercase().contains(&term)
+        term.is_empty()
+            || p.name.to_lowercase().contains(&term)
+            || p.summary.to_lowercase().contains(&term)
     }) {
         println!("{} {}: {}", p.name, p.version, p.summary);
     }

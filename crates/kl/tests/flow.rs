@@ -1669,3 +1669,72 @@ fn zero_trust_mirror_falls_back_on_stale_or_wrong_build_metadata() {
         String::from_utf8_lossy(&verify_bad_mode.stdout).contains("usr/lib/libbar.dylib: changed")
     );
 }
+
+#[test]
+fn list_available_and_bare_search_enumerate_remote_packages() {
+    let w = World::new();
+    w.pack_both();
+    w.publish(1, None, "signer");
+
+    let bare_search = w.kl(&["search"]);
+    ok(&bare_search);
+    let bare_out = String::from_utf8(bare_search.stdout).unwrap();
+    assert!(bare_out.contains("foo 1.0: the foo library"), "{bare_out}");
+    assert!(
+        bare_out.contains("bar 2.0: bar, which needs foo"),
+        "{bare_out}"
+    );
+
+    let filtered_search = w.kl(&["search", "bar"]);
+    ok(&filtered_search);
+    let filtered_out = String::from_utf8(filtered_search.stdout).unwrap();
+    assert!(
+        filtered_out.contains("bar 2.0: bar, which needs foo"),
+        "{filtered_out}"
+    );
+    assert!(!filtered_out.contains("foo 1.0"), "{filtered_out}");
+
+    let before_list = w.kl(&["list"]);
+    ok(&before_list);
+    assert_eq!(String::from_utf8(before_list.stdout).unwrap(), "");
+
+    let before_avail = w.kl(&["list", "-a"]);
+    ok(&before_avail);
+    let before_avail_out = String::from_utf8(before_avail.stdout).unwrap();
+    assert!(
+        before_avail_out.contains("foo 1.0: the foo library"),
+        "{before_avail_out}"
+    );
+    assert!(
+        before_avail_out.contains("bar 2.0: bar, which needs foo"),
+        "{before_avail_out}"
+    );
+    assert!(
+        !before_avail_out.contains("[installed]"),
+        "{before_avail_out}"
+    );
+
+    ok(&w.kl(&["add", "foo"]));
+
+    for flag in ["-a", "--available", "--all"] {
+        let after_avail = w.kl(&["list", flag]);
+        ok(&after_avail);
+        let out = String::from_utf8(after_avail.stdout).unwrap();
+        assert!(
+            out.contains("foo 1.0 [installed]: the foo library"),
+            "flag={flag} out={out}"
+        );
+        assert!(
+            out.contains("bar 2.0: bar, which needs foo"),
+            "flag={flag} out={out}"
+        );
+        assert!(
+            !out.contains("bar 2.0 [installed]"),
+            "flag={flag} out={out}"
+        );
+    }
+
+    let after_list = w.kl(&["list"]);
+    ok(&after_list);
+    assert_eq!(String::from_utf8(after_list.stdout).unwrap(), "foo 1.0\n");
+}
