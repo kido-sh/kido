@@ -531,7 +531,7 @@ static bool ckpt_emit_tex_pixels(worker_t *w,
     return kmst_sink_w_u32(sink, 0u);
   }
   kido_vk_pixfmt_t pf;
-  if (!kido_vk_map_pixel_format(td->pixel_format, w->fallback_d32s8, &pf)) {
+  if (!worker_resolve_tex_pixfmt(w, td->pixel_format, bk->sw_bc_mtl_fmt != 0u, &pf, NULL)) {
     return kmst_sink_w_u32(sink, 0u);
   }
   uint32_t slices = bk->array_layers ? bk->array_layers : 1u;
@@ -1199,9 +1199,11 @@ static bool ckpt_serialize_to_sink(worker_t *w,
 
     for (size_t i = 0; i < det_cnt && ok; i++) {
       struct kmtl_texture_desc td = dets[i].bk->create_desc;
+      uint32_t dflags = (uint32_t)KMST_TEX_FLAG_DETACH;
+      if (dets[i].bk->sw_bc_mtl_fmt != 0u) dflags |= (uint32_t)KMST_TEX_FLAG_SW_BC_DECODED;
       ok = kmst_sink_w_u64(sink, dets[i].syn_id) &&
            kmst_sink_w_u32(sink, dets[i].owner_cid) &&
-           kmst_sink_w_u32(sink, (uint32_t)KMST_TEX_FLAG_DETACH) &&
+           kmst_sink_w_u32(sink, dflags) &&
            kmst_sink_write(sink, &td, sizeof(td)) &&
            ckpt_emit_tex_pixels(w, sink, dets[i].bk, &td, out_gpu_fatal);
       cnt++;
@@ -1222,9 +1224,12 @@ static bool ckpt_serialize_to_sink(worker_t *w,
             }
           }
         }
+        uint32_t rflags = (!t->is_view && t->backing->sw_bc_mtl_fmt != 0u)
+                              ? (uint32_t)KMST_TEX_FLAG_SW_BC_DECODED
+                              : 0u;
         ok = kmst_sink_w_u64(sink, t->handle) &&
              kmst_sink_w_u32(sink, t->client_id) &&
-             kmst_sink_w_u32(sink, 0u) &&
+             kmst_sink_w_u32(sink, rflags) &&
              kmst_sink_write(sink, &td, sizeof(td));
         if (ok) {
           if (t->is_view) {
@@ -2142,17 +2147,20 @@ static bool rst_restore_buffer(worker_t *w,
 
 static bool rst_create_image_backing(worker_t *w,
                                      const struct kmtl_texture_desc *td,
+                                     bool force_sw_bc,
                                      vk_image_backing_t **out_bk,
                                      kido_vk_pixfmt_t *out_pf,
                                      VkImageViewType *out_vt,
                                      bool *out_can_linear) {
   kido_vk_pixfmt_t pf;
+  uint32_t sw_bc_mtl_fmt = 0u;
   VkImageType img_type = VK_IMAGE_TYPE_2D;
   VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
-  if (!kido_vk_map_pixel_format(td->pixel_format, w->fallback_d32s8, &pf) ||
+  if (!worker_resolve_tex_pixfmt(w, td->pixel_format, force_sw_bc, &pf, &sw_bc_mtl_fmt) ||
       !kido_vk_map_texture_type(td->texture_type, &img_type, &view_type)) {
     return false;
   }
+  if (sw_bc_mtl_fmt != 0u && td->sample_count > 1u) return false;
   if (td->width == 0 || td->width > 16384u ||
       td->height == 0 || td->height > 16384u ||
       td->depth == 0 || td->depth > 2048u ||
@@ -2210,7 +2218,10 @@ static bool rst_create_image_backing(worker_t *w,
   if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   if (feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (pf.is_depth || pf.is_stencil) {
+  if (sw_bc_mtl_fmt != 0u) {
+    if ((feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0u) return false;
+    vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  } else if (pf.is_depth || pf.is_stencil) {
     if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
       vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else if (usage & 0x4u) {
@@ -2222,7 +2233,8 @@ static bool rst_create_image_backing(worker_t *w,
       vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
   }
-  if ((usage & 0x2u) && sample_count == 1u && (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+  if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
+      (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
     vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   }
   if (vk_usage == 0) return false;
@@ -2294,6 +2306,7 @@ static bool rst_create_image_backing(worker_t *w,
   bk->sample_count = sample_count;
   bk->allocated_bytes = mr.size;
   bk->is_cube_compatible = (cflags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+  bk->sw_bc_mtl_fmt = sw_bc_mtl_fmt;
   bk->create_desc = *td;
   for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
   w->tex_vram_bytes += mr.size;
@@ -2321,6 +2334,7 @@ static bool rst_upload_tex_subimgs(worker_t *w,
                                    kmst_rd_t *r,
                                    vk_image_backing_t *bk,
                                    const struct kmtl_texture_desc *td,
+                                   bool ckpt_sw_bc_decoded,
                                    bool apply,
                                    uint64_t *zero_bytes_io,
                                    uint64_t max_zero_bytes,
@@ -2329,9 +2343,18 @@ static bool rst_upload_tex_subimgs(worker_t *w,
   if (!kmst_r_u32(r, &nsub)) return false;
   if (nsub > KMST_MAX_TEX_SUBIMGS) return false;
   kido_vk_pixfmt_t pf;
+  kido_vk_pixfmt_t wire_pf;
   memset(&pf, 0, sizeof(pf));
+  memset(&wire_pf, 0, sizeof(wire_pf));
+  bool decode_on_restore = false;
   if (apply && bk && td) {
-    if (!kido_vk_map_pixel_format(td->pixel_format, w->fallback_d32s8, &pf)) return false;
+    if (!worker_resolve_tex_pixfmt(w, td->pixel_format, bk->sw_bc_mtl_fmt != 0u, &pf, NULL)) return false;
+    if (bk->sw_bc_mtl_fmt != 0u && !ckpt_sw_bc_decoded) {
+      if (!kido_vk_map_pixel_format(bk->sw_bc_mtl_fmt, false, &wire_pf)) return false;
+      decode_on_restore = true;
+    } else {
+      wire_pf = pf;
+    }
   }
   bool any_raw = false;
   for (uint32_t k = 0; k < nsub; k++) {
@@ -2360,15 +2383,34 @@ static bool rst_upload_tex_subimgs(worker_t *w,
     if (!ckpt_compute_subimg(td->texture_type, bk->width, bk->height, bk->depth, &pf, m, aidx, &si)) {
       return false;
     }
-    if (asp != si.aspect_code || sw != si.w || sh != si.h || sd != si.d) return false;
+    ckpt_subimg_t wire_si = si;
+    if (decode_on_restore &&
+        !ckpt_compute_subimg(td->texture_type, bk->width, bk->height, bk->depth, &wire_pf, m, aidx, &wire_si)) {
+      return false;
+    }
+    if (asp != wire_si.aspect_code || sw != wire_si.w || sh != wire_si.h || sd != wire_si.d) return false;
     if (dkind == KMST_DATA_NONE) {
       if (dlen != 0ULL) return false;
       continue;
     }
     if (dkind == KMST_DATA_RAW) {
-      if (!raw || dlen != si.total_bytes) return false;
-      if (!ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, raw, out_gpu_fatal)) {
-        return false;
+      if (!raw || dlen != wire_si.total_bytes) return false;
+      if (decode_on_restore) {
+        if (si.total_bytes > (uint64_t)SIZE_MAX) return false;
+        uint8_t *dec_buf = malloc((size_t)si.total_bytes);
+        if (!dec_buf) return false;
+        bool dec_ok = kido_bc_decode_region(bk->sw_bc_mtl_fmt, raw, (size_t)dlen, wire_si.bpr, wire_si.bpi,
+                                            dec_buf, (size_t)si.total_bytes, si.bpr, si.bpi,
+                                            si.w, si.h, si.d);
+        if (dec_ok) {
+          dec_ok = ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, dec_buf, out_gpu_fatal);
+        }
+        free(dec_buf);
+        if (!dec_ok) return false;
+      } else {
+        if (!ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, raw, out_gpu_fatal)) {
+          return false;
+        }
       }
       any_raw = true;
     } else if (dkind == KMST_DATA_ZERO) {
@@ -3409,8 +3451,9 @@ static bool handle_vmm_restore_buf(worker_t *w,
             ok = false; break;
           }
           bool belongs = has_client(w, cid);
+          bool ckpt_sw_bc_decoded = (tflags & KMST_TEX_FLAG_SW_BC_DECODED) != 0u;
           if (!belongs) {
-            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false, NULL, 0ULL, &gpu_fatal)) {
+            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false, false, NULL, 0ULL, &gpu_fatal)) {
               ok = false; break;
             }
             continue;
@@ -3431,8 +3474,10 @@ static bool handle_vmm_restore_buf(worker_t *w,
             }
             vk_image_backing_t *bk = NULL;
             bool can_lin = false;
-            if (!rst_create_image_backing(w, &td, &bk, NULL, NULL, &can_lin)) { ok = false; break; }
-            if (!rst_upload_tex_subimgs(w, &r, bk, &td, true, &zero_bytes_restored,
+            if (!rst_create_image_backing(w, &td, ckpt_sw_bc_decoded, &bk, NULL, NULL, &can_lin)) {
+              ok = false; break;
+            }
+            if (!rst_upload_tex_subimgs(w, &r, bk, &td, ckpt_sw_bc_decoded, true, &zero_bytes_restored,
                                         max_zero_bytes, &gpu_fatal)) {
               if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
                 backing_release(w, bk);
@@ -3476,6 +3521,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
           uint32_t width = 1, height = 1, depth = 1, mips = 1, arr = 1, slices = 1, samples = 1;
           uint32_t smode = td.storage_mode, usage = td.usage, base_lvl = 0, base_slc = 0;
           uint32_t mpf = td.pixel_format, mtt = td.texture_type;
+          uint32_t sw_bc_mtl_fmt = 0u;
           bool can_lin = false;
 
           if (is_view) {
@@ -3492,27 +3538,41 @@ static bool handle_vmm_restore_buf(worker_t *w,
             uint32_t par_mtt = par ? par->mtl_texture_type : dpar->desc.texture_type;
             uint32_t par_mpf = par ? par->mtl_pixel_format : dpar->desc.pixel_format;
             uint32_t par_usage = par ? par->usage : dpar->desc.usage;
+            vk_image_backing_t *par_bk = par ? par->backing : dpar->bk;
+            uint32_t par_sw_bc = par ? par->sw_bc_mtl_fmt : par_bk->sw_bc_mtl_fmt;
             kido_vk_pixfmt_t par_pf;
             if (par) {
               par_pf = par->pixfmt;
-            } else if (!kido_vk_map_pixel_format(par_mpf, w->fallback_d32s8, &par_pf)) {
+            } else if (!worker_resolve_tex_pixfmt(w, par_mpf, par_sw_bc != 0u, &par_pf, NULL)) {
               ok = false; break;
             }
             if (mpf == 0) mpf = par_mpf;
             VkImageType par_img_type = VK_IMAGE_TYPE_2D;
             VkImageViewType par_view_type = VK_IMAGE_VIEW_TYPE_2D;
-            if (!kido_vk_map_pixel_format(mpf, w->fallback_d32s8, &pf) ||
+            if (!worker_resolve_tex_pixfmt(w, mpf, par_sw_bc != 0u, &pf, &sw_bc_mtl_fmt) ||
                 !kido_vk_map_texture_type(mtt, &img_type, &view_type) ||
                 !kido_vk_map_texture_type(par_mtt, &par_img_type, &par_view_type) ||
                 img_type != par_img_type) {
               ok = false; break;
             }
-            if (pf.vk_format != par_pf.vk_format &&
+            if (par_sw_bc != 0u || sw_bc_mtl_fmt != 0u) {
+              kido_vk_pixfmt_t log_par_pf, log_view_pf;
+              if (par_sw_bc == 0u || sw_bc_mtl_fmt == 0u ||
+                  !kido_vk_map_pixel_format(par_mpf, w->fallback_d32s8, &log_par_pf) ||
+                  !kido_vk_map_pixel_format(mpf, w->fallback_d32s8, &log_view_pf) ||
+                  (log_view_pf.vk_format != log_par_pf.vk_format &&
+                   ((par_usage & 0x10u) == 0u ||
+                    !kido_vk_formats_view_compatible(&log_par_pf, &log_view_pf))) ||
+                  (pf.vk_format != par_pf.vk_format &&
+                   !kido_vk_formats_view_compatible(&par_pf, &pf))) {
+                ok = false; break;
+              }
+            } else if (pf.vk_format != par_pf.vk_format &&
                 ((par_usage & 0x10u) == 0u ||
                  !kido_vk_formats_view_compatible(&par_pf, &pf))) {
               ok = false; break;
             }
-            bk = par ? par->backing : dpar->bk;
+            bk = par_bk;
             uint32_t par_mips = par ? par->mip_levels : bk->mip_levels;
             uint32_t par_slices = par ? par->total_slices : bk->array_layers;
             uint32_t v_mips = td.level_count ? td.level_count : 1u;
@@ -3551,15 +3611,16 @@ static bool handle_vmm_restore_buf(worker_t *w,
             smode = par ? par->storage_mode : dpar->desc.storage_mode;
             usage = par_usage;
             can_lin = par ? par->can_linear_blit : dpar->can_linear_blit;
-            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false, NULL, 0ULL, &gpu_fatal)) {
+            if (!rst_upload_tex_subimgs(w, &r, NULL, NULL, false, false, NULL, 0ULL, &gpu_fatal)) {
               backing_release(w, bk);
               ok = false;
               break;
             }
           } else {
-            if (!rst_create_image_backing(w, &td, &bk, &pf, &view_type, &can_lin)) {
+            if (!rst_create_image_backing(w, &td, ckpt_sw_bc_decoded, &bk, &pf, &view_type, &can_lin)) {
               ok = false; break;
             }
+            sw_bc_mtl_fmt = bk->sw_bc_mtl_fmt;
             width = bk->width;
             height = bk->height;
             depth = bk->depth;
@@ -3567,7 +3628,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
             slices = bk->array_layers;
             arr = td.array_length ? td.array_length : 1u;
             samples = bk->sample_count;
-            if (!rst_upload_tex_subimgs(w, &r, bk, &td, true, &zero_bytes_restored,
+            if (!rst_upload_tex_subimgs(w, &r, bk, &td, ckpt_sw_bc_decoded, true, &zero_bytes_restored,
                                         max_zero_bytes, &gpu_fatal)) {
               if ((!gpu_fatal && !w->aux_gpu_fault) || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
                 backing_release(w, bk);
@@ -3661,6 +3722,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
           t->attach_view = attach_view;
           t->mtl_texture_type = mtt;
           t->mtl_pixel_format = mpf;
+          t->sw_bc_mtl_fmt = sw_bc_mtl_fmt;
           t->pixfmt = pf;
           t->width = width;
           t->height = height;

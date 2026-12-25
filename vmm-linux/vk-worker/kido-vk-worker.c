@@ -7,6 +7,7 @@
 #include "kmtl_proto.h"
 #include "kmtl_shm.h"
 #include "air2_bridge.h"
+#include "vk_bc_decode.h"
 #include "vk_gfx_util.h"
 #include "vk_kmst.h"
 
@@ -259,6 +260,7 @@ typedef struct {
   VkImageLayout mip_layouts[16];
   uint64_t allocated_bytes;
   bool is_cube_compatible;
+  uint32_t sw_bc_mtl_fmt;
   struct kmtl_texture_desc create_desc;
 } vk_image_backing_t;
 
@@ -273,6 +275,7 @@ typedef struct {
   VkImageView attach_view;
   uint32_t mtl_texture_type;
   uint32_t mtl_pixel_format;
+  uint32_t sw_bc_mtl_fmt;
   kido_vk_pixfmt_t pixfmt;
   uint32_t width;
   uint32_t height;
@@ -616,6 +619,8 @@ typedef struct {
   bool has_multi_viewport;
   bool has_dual_src_blend;
   bool has_image_cube_array;
+  bool has_texture_compression_bc;
+  bool force_sw_bc;
   bool has_robust_buffer_access;
   bool has_robust_buffer_access2;
   bool has_robust_image_access;
@@ -2172,6 +2177,12 @@ static bool vk_init(worker_t *w) {
   w->has_multi_viewport = feat2_avail.features.multiViewport != VK_FALSE;
   w->has_dual_src_blend = feat2_avail.features.dualSrcBlend != VK_FALSE;
   w->has_image_cube_array = feat2_avail.features.imageCubeArray != VK_FALSE;
+  {
+    const char *sw_bc_env = getenv("KIDO_VK_FORCE_SW_BC");
+    w->force_sw_bc = (sw_bc_env && strcmp(sw_bc_env, "1") == 0);
+    w->has_texture_compression_bc =
+        (feat2_avail.features.textureCompressionBC != VK_FALSE) && !w->force_sw_bc;
+  }
 
   VkFormatProperties d24_props;
   vkGetPhysicalDeviceFormatProperties(w->phys_dev, VK_FORMAT_D24_UNORM_S8_UINT, &d24_props);
@@ -2393,7 +2404,7 @@ static bool vk_init(worker_t *w) {
       .imageCubeArray = feat2_avail.features.imageCubeArray,
       .fragmentStoresAndAtomics = feat2_avail.features.fragmentStoresAndAtomics,
       .vertexPipelineStoresAndAtomics = feat2_avail.features.vertexPipelineStoresAndAtomics,
-      .textureCompressionBC = feat2_avail.features.textureCompressionBC,
+      .textureCompressionBC = w->has_texture_compression_bc ? VK_TRUE : VK_FALSE,
       .textureCompressionASTC_LDR = feat2_avail.features.textureCompressionASTC_LDR,
       .textureCompressionETC2 = feat2_avail.features.textureCompressionETC2,
   };
@@ -2598,10 +2609,12 @@ static bool vk_init(worker_t *w) {
                           : (w->buf_tier == KMTL_BUF_TIER_HOST_PTR) ? "host_ptr"
                                                                     : "staging";
   fprintf(stderr,
-          "kido-vk-worker: GPU=%s (graphics=%d subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d tier=%s dma_coherent=%d vmm_coherent=%d small_gpu=%d timestamps=%d init_slots=%u max_inflight=%u chunk_disp=%u chunk_wg=%llu pad=%llu)\n",
+          "kido-vk-worker: GPU=%s (graphics=%d subgroup=%u fp16=%d bf16=%d coop16=%d coop32=%d bc=%s tier=%s dma_coherent=%d vmm_coherent=%d small_gpu=%d timestamps=%d init_slots=%u max_inflight=%u chunk_disp=%u chunk_wg=%llu pad=%llu)\n",
           w->props.deviceName, w->has_graphics ? 1 : 0, w->subgroup_size, w->has_fp16 ? 1 : 0,
           w->has_bf16 ? 1 : 0, w->has_coop_matrix_fp16_8x8 ? 1 : 0,
-          w->has_coop_matrix_fp32_8x8 ? 1 : 0, tier_name, w->dma_coherent ? 1 : 0,
+          w->has_coop_matrix_fp32_8x8 ? 1 : 0,
+          w->has_texture_compression_bc ? "hw" : (w->force_sw_bc ? "sw-forced" : "sw"),
+          tier_name, w->dma_coherent ? 1 : 0,
           w->vmm_dma_coherent ? 1 : 0, w->small_gpu ? 1 : 0, w->has_timestamps ? 1 : 0,
           init_slots, w->max_inflight_cmds, w->max_chunk_dispatches,
           (unsigned long long)w->max_chunk_workgroups, (unsigned long long)w->buf_extra_pad);
@@ -6795,6 +6808,23 @@ static uint64_t gfx_bytes_align(const worker_t *w) {
   return a ? a : 16u;
 }
 
+static bool worker_resolve_tex_pixfmt(const worker_t *w,
+                                      uint32_t mtl_pixel_format,
+                                      bool force_sw_bc,
+                                      kido_vk_pixfmt_t *out_vk_pf,
+                                      uint32_t *out_sw_bc_mtl_fmt) {
+  if (out_sw_bc_mtl_fmt) *out_sw_bc_mtl_fmt = 0u;
+  if ((!w->has_texture_compression_bc || force_sw_bc) && kido_bc_is_format(mtl_pixel_format)) {
+    uint32_t dec_fmt = kido_bc_decoded_mtl_format(mtl_pixel_format);
+    if (!dec_fmt || !kido_vk_map_pixel_format(dec_fmt, w->fallback_d32s8, out_vk_pf)) {
+      return false;
+    }
+    if (out_sw_bc_mtl_fmt) *out_sw_bc_mtl_fmt = mtl_pixel_format;
+    return true;
+  }
+  return kido_vk_map_pixel_format(mtl_pixel_format, w->fallback_d32s8, out_vk_pf);
+}
+
 static bool validate_blit_buf_tex_cmd(const vk_buffer_t *buf,
                                       const vk_texture_t *tex,
                                       const struct kmtl_cmd_blit_buf_tex *c,
@@ -6813,7 +6843,12 @@ static bool validate_blit_buf_tex_cmd(const vk_buffer_t *buf,
   if (c->ox > mw || c->w > mw - c->ox || c->oy > mh || c->h > mh - c->oy || c->oz > md || c->d > md - c->oz) {
     return false;
   }
+  kido_vk_pixfmt_t sw_bc_pf;
   const kido_vk_pixfmt_t *pf = &tex->pixfmt;
+  if (tex->sw_bc_mtl_fmt != 0u) {
+    if (!kido_vk_map_pixel_format(tex->sw_bc_mtl_fmt, false, &sw_bc_pf)) return false;
+    pf = &sw_bc_pf;
+  }
   VkImageAspectFlags aspect = pf->aspect_mask;
   if (pf->is_depth && pf->is_stencil) {
     aspect = (c->options & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -8108,6 +8143,13 @@ static bool handle_commit(worker_t *w,
           bad_reason = "invalid buffer-texture blit parameters";
           break;
         }
+        if (hdr.op == KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER &&
+            w->textures[tidx].sw_bc_mtl_fmt != 0u) {
+          bad = true;
+          bad_status = KMTL_ERR_UNSUPP;
+          bad_reason = "copyTextureToBuffer unsupported on software-decoded BC texture";
+          break;
+        }
         TOUCH_BUF_IDX((size_t)bidx, hdr.op == KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER);
         TOUCH_TEX_IDX((size_t)tidx);
         break;
@@ -8122,15 +8164,31 @@ static bool handle_commit(worker_t *w,
         if (sidx < 0 || didx < 0 || c.w == 0 || c.h == 0 || c.d == 0) { bad = true; break; }
         const vk_texture_t *st = &w->textures[sidx];
         const vk_texture_t *dt = &w->textures[didx];
+        kido_vk_pixfmt_t st_log = st->pixfmt;
+        kido_vk_pixfmt_t dt_log = dt->pixfmt;
+        if ((st->sw_bc_mtl_fmt != 0u) != (dt->sw_bc_mtl_fmt != 0u)) {
+          bad = true;
+          bad_reason = "incompatible compressed/uncompressed texture-to-texture copy";
+          break;
+        }
+        if (st->sw_bc_mtl_fmt != 0u) {
+          if (!kido_vk_map_pixel_format(st->sw_bc_mtl_fmt, false, &st_log) ||
+              !kido_vk_map_pixel_format(dt->sw_bc_mtl_fmt, false, &dt_log) ||
+              st->pixfmt.block_bytes != dt->pixfmt.block_bytes) {
+            bad = true;
+            bad_reason = "incompatible software-BC texture-to-texture copy format";
+            break;
+          }
+        }
         if (st->sample_count != dt->sample_count ||
-            st->pixfmt.aspect_mask != dt->pixfmt.aspect_mask ||
-            st->pixfmt.block_bytes != dt->pixfmt.block_bytes ||
-            st->pixfmt.block_w != dt->pixfmt.block_w ||
-            st->pixfmt.block_h != dt->pixfmt.block_h ||
-            ((st->pixfmt.is_depth || st->pixfmt.is_stencil) &&
-             st->pixfmt.vk_format != dt->pixfmt.vk_format) ||
-            (c.src_x % st->pixfmt.block_w) != 0u || (c.src_y % st->pixfmt.block_h) != 0u ||
-            (c.dst_x % dt->pixfmt.block_w) != 0u || (c.dst_y % dt->pixfmt.block_h) != 0u ||
+            st_log.aspect_mask != dt_log.aspect_mask ||
+            st_log.block_bytes != dt_log.block_bytes ||
+            st_log.block_w != dt_log.block_w ||
+            st_log.block_h != dt_log.block_h ||
+            ((st_log.is_depth || st_log.is_stencil) &&
+             st_log.vk_format != dt_log.vk_format) ||
+            (c.src_x % st_log.block_w) != 0u || (c.src_y % st_log.block_h) != 0u ||
+            (c.dst_x % dt_log.block_w) != 0u || (c.dst_y % dt_log.block_h) != 0u ||
             c.src_level >= st->mip_levels || c.src_slice >= st->total_slices ||
             c.dst_level >= dt->mip_levels || c.dst_slice >= dt->total_slices) {
           bad = true;
@@ -8152,11 +8210,11 @@ static bool handle_commit(worker_t *w,
           bad_reason = "texture-to-texture copy out of bounds";
           break;
         }
-        if ((st->pixfmt.block_w > 1u || st->pixfmt.block_h > 1u) &&
-            (((uint64_t)c.src_x + c.w < sw && (c.w % st->pixfmt.block_w) != 0u) ||
-             ((uint64_t)c.src_y + c.h < sh && (c.h % st->pixfmt.block_h) != 0u) ||
-             ((uint64_t)c.dst_x + c.w < dw && (c.w % dt->pixfmt.block_w) != 0u) ||
-             ((uint64_t)c.dst_y + c.h < dh && (c.h % dt->pixfmt.block_h) != 0u))) {
+        if ((st_log.block_w > 1u || st_log.block_h > 1u) &&
+            (((uint64_t)c.src_x + c.w < sw && (c.w % st_log.block_w) != 0u) ||
+             ((uint64_t)c.src_y + c.h < sh && (c.h % st_log.block_h) != 0u) ||
+             ((uint64_t)c.dst_x + c.w < dw && (c.w % dt_log.block_w) != 0u) ||
+             ((uint64_t)c.dst_y + c.h < dh && (c.h % dt_log.block_h) != 0u))) {
           bad = true;
           bad_reason = "unaligned compressed texture-to-texture copy extent";
           break;
@@ -8173,6 +8231,7 @@ static bool handle_commit(worker_t *w,
         ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
         if (tidx < 0 || w->textures[tidx].sample_count > 1u ||
             w->textures[tidx].pixfmt.is_compressed ||
+            w->textures[tidx].sw_bc_mtl_fmt != 0u ||
             w->textures[tidx].pixfmt.is_depth ||
             w->textures[tidx].pixfmt.is_stencil) {
           bad = true;
@@ -8211,6 +8270,7 @@ static bool handle_commit(worker_t *w,
           if (tidx < 0) { bad = true; bad_reason = "unknown color attachment texture"; break; }
           const vk_texture_t *t = &w->textures[tidx];
           if (!t->backing || t->pixfmt.is_depth || t->pixfmt.is_stencil || t->pixfmt.is_compressed ||
+              t->sw_bc_mtl_fmt != 0u ||
               !kido_vk_validate_attachment_coords(t->mtl_texture_type, t->mip_levels, t->total_slices,
                                                     t->depth, t->base_level, t->base_slice,
                                                     t->backing->mip_levels, t->backing->array_layers,
@@ -9439,6 +9499,172 @@ static bool handle_commit(worker_t *w,
       uint32_t abs_mip = tex->base_level + c.level;
       uint32_t abs_slice = (tex->mtl_texture_type == 7u) ? 0u : (tex->base_slice + c.slice);
       bool is_b2t = (hdr.op == KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+      if (is_b2t && tex->sw_bc_mtl_fmt != 0u) {
+        /* Software-decoded BC buffer-to-texture copy: wait for any prior GPU writes to buf,
+           decode BC blocks into slot staging buffer in bounded row slabs, and copy to image. */
+        bool did_sync_here = false;
+        if (buf->inflight_write_refs > 0u) {
+          if (!drain_all_inflight(w)) {
+            bad = true;
+            gpu_fatal = true;
+            bad_reason = "software BC blit buffer drain failed";
+            break;
+          }
+          buf = &w->buffers[bidx];
+          tex = &w->textures[tidx];
+          did_sync_here = true;
+        }
+        if (any_gpu_cmd || buf->gpu_dirty) {
+          if (!flush_commit_chunk(w, slot,
+                                  bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
+                                  &staging_cursor, &chunk_dispatches, &chunk_workgroups,
+                                  &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
+                                  &submitted_pending)) {
+            bad = true;
+            gpu_fatal = true;
+            bad_reason = "software BC blit pre-flush failed";
+            break;
+          }
+          did_sync_here = true;
+        }
+        const uint8_t *src_base = buf->mapped ? (const uint8_t *)buf->mapped
+                                              : (w->shm_base ? (w->shm_base + buf->shm_offset) : NULL);
+        if (!src_base) {
+          bad = true;
+          bad_reason = "software BC blit source buffer is not host accessible";
+          break;
+        }
+        uint32_t bc_blk_b = kido_bc_block_bytes(tex->sw_bc_mtl_fmt);
+        uint32_t dec_px_b = kido_bc_decoded_pixel_bytes(tex->sw_bc_mtl_fmt);
+        uint64_t bw = ((uint64_t)c.w + 3ULL) / 4ULL;
+        uint64_t bh = ((uint64_t)c.h + 3ULL) / 4ULL;
+        uint64_t bc_min_row = bw * bc_blk_b;
+        uint64_t bc_bpr = c.bytes_per_row ? c.bytes_per_row : bc_min_row;
+        uint64_t bc_bpi = c.bytes_per_image ? c.bytes_per_image : (bc_bpr * bh);
+        uint64_t bc_span = (c.d > 1u ? (uint64_t)(c.d - 1u) * bc_bpi : 0ULL) +
+                           (bh > 1u ? (bh - 1ULL) * bc_bpr : 0ULL) + bc_min_row;
+        if (bc_blk_b == 0u || dec_px_b == 0u ||
+            (uint64_t)c.w > UINT64_MAX / dec_px_b ||
+            c.buf_offset > buf->aligned_len || bc_span > buf->aligned_len - c.buf_offset) {
+          bad = true;
+          bad_reason = "software BC blit bounds overflow";
+          break;
+        }
+        uint64_t dec_row = (uint64_t)c.w * dec_px_b;
+        if (dec_row > UINT64_MAX / 4ULL) {
+          bad = true;
+          bad_reason = "software BC blit decoded row overflow";
+          break;
+        }
+        uint64_t dec_brow_bytes = dec_row * 4ULL;
+        if (!slot_ensure_staging(w, slot)) {
+          bad = true;
+          bad_status = KMTL_ERR_NOMEM;
+          gpu_fatal = did_intermediate_flush;
+          bad_reason = "failed to allocate slot staging buffer for software BC blit";
+          break;
+        }
+        if (dec_brow_bytes > w->slot_staging_bytes) {
+          bad = true;
+          bad_status = KMTL_ERR_NOMEM;
+          gpu_fatal = did_intermediate_flush;
+          bad_reason = "software BC blit row slab exceeds staging capacity";
+          break;
+        }
+#if defined(__aarch64__)
+        if (!buf->mapped && !w->dma_coherent && (did_sync_here || buf->gpu_dirty)) {
+          arm64_flush_poc_parallel(w, src_base + c.buf_offset, (size_t)bc_span, true);
+        }
+#else
+        if (buf->is_dmabuf) {
+          dmabuf_sync(buf->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+        }
+#endif
+        const uint8_t *bc_src = src_base + c.buf_offset;
+        uint64_t bc_avail = buf->aligned_len - c.buf_offset;
+        cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        for (uint32_t z = 0u; z < c.d && !bad; z++) {
+          uint64_t z_off = (uint64_t)z * bc_bpi;
+          for (uint64_t brow = 0ULL; brow < bh && !bad; ) {
+            uint64_t off = align_up(staging_cursor, 16ULL);
+            uint64_t avail_stg = (off < w->slot_staging_bytes) ? (w->slot_staging_bytes - off) : 0ULL;
+            uint64_t max_brows = avail_stg / dec_brow_bytes;
+            if (max_brows == 0ULL) {
+              if (!any_gpu_cmd) {
+                staging_cursor = 0ULL;
+              } else if (!flush_commit_chunk(w, slot,
+                                             bound_is_bytes, bound_bytes_src, bound_bytes_off, bound_bytes_len,
+                                             &staging_cursor, &chunk_dispatches, &chunk_workgroups,
+                                             &any_gpu_cmd, &did_intermediate_flush, &first_submit_ns, &use_ts,
+                                             &submitted_pending)) {
+                bad = true;
+                gpu_fatal = true;
+                bad_reason = "software BC blit staging chunk flush failed";
+                break;
+              }
+              cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+              off = align_up(staging_cursor, 16ULL);
+              avail_stg = (off < w->slot_staging_bytes) ? (w->slot_staging_bytes - off) : 0ULL;
+              max_brows = avail_stg / dec_brow_bytes;
+              if (max_brows == 0ULL) {
+                bad = true;
+                gpu_fatal = did_intermediate_flush;
+                bad_reason = "software BC blit staging buffer exhausted";
+                break;
+              }
+            }
+            uint64_t cbr = bh - brow;
+            if (cbr > max_brows) cbr = max_brows;
+            uint32_t y_off = (uint32_t)(brow * 4ULL);
+            uint64_t y_end = (brow + cbr) * 4ULL;
+            if (y_end > (uint64_t)c.h) y_end = (uint64_t)c.h;
+            uint32_t y_ext = (uint32_t)(y_end - y_off);
+            uint64_t slab_bytes = (uint64_t)y_ext * dec_row;
+            uint64_t src_off = z_off + brow * bc_bpr;
+            if (src_off > bc_avail ||
+                !kido_bc_decode_region(tex->sw_bc_mtl_fmt,
+                                       bc_src + src_off, (size_t)(bc_avail - src_off),
+                                       bc_bpr, 0ULL,
+                                       slot->staging_ptr + off, (size_t)slab_bytes,
+                                       dec_row, 0ULL,
+                                       c.w, y_ext, 1u)) {
+              bad = true;
+              gpu_fatal = did_intermediate_flush;
+              bad_reason = "software BC decode failed during buffer-to-texture blit";
+              break;
+            }
+            VkBufferImageCopy breg = {
+                .bufferOffset = off,
+                .bufferRowLength = 0u,
+                .bufferImageHeight = 0u,
+                .imageSubresource = {
+                    .aspectMask = aspect,
+                    .mipLevel = abs_mip,
+                    .baseArrayLayer = abs_slice,
+                    .layerCount = 1u,
+                },
+                .imageOffset = {(int32_t)c.ox, (int32_t)(c.oy + y_off), (int32_t)(c.oz + z)},
+                .imageExtent = {c.w, y_ext, 1u},
+            };
+            vkCmdCopyBufferToImage(cmd_buf, slot->staging_buf, tex->backing->image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &breg);
+            staging_cursor = off + slab_bytes;
+            slot_note_staging_write(slot, staging_cursor);
+            any_gpu_cmd = true;
+            brow += cbr;
+          }
+        }
+#if !defined(__aarch64__)
+        if (buf->is_dmabuf) {
+          dmabuf_sync(buf->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        }
+#endif
+        if (!bad) {
+          cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+          emit_full_barrier(w, cmd_buf);
+        }
+        break;
+      }
       VkImageLayout xfer_layout = is_b2t ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                                          : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
       cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, xfer_layout);
@@ -10609,6 +10835,7 @@ static bool handle_create_texture(worker_t *w,
   uint32_t base_level = 0, base_slice = 0;
   uint32_t mtl_pixel_format = td.pixel_format;
   uint32_t mtl_tex_type = td.texture_type;
+  uint32_t sw_bc_mtl_fmt = 0u;
   bool is_view = (td.flags & KMTL_TEX_DESC_FLAG_VIEW) != 0;
   bool can_linear_blit = false;
 
@@ -10618,7 +10845,7 @@ static bool handle_create_texture(worker_t *w,
       return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown parent texture handle", out_cap);
     }
     if (mtl_pixel_format == 0) mtl_pixel_format = parent->mtl_pixel_format;
-    if (!kido_vk_map_pixel_format(mtl_pixel_format, w->fallback_d32s8, &pf) ||
+    if (!worker_resolve_tex_pixfmt(w, mtl_pixel_format, parent->sw_bc_mtl_fmt != 0u, &pf, &sw_bc_mtl_fmt) ||
         !kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "unsupported texture view format or type", out_cap);
     }
@@ -10628,7 +10855,19 @@ static bool handle_create_texture(worker_t *w,
         img_type != par_img_type) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "incompatible texture view image type", out_cap);
     }
-    if (pf.vk_format != parent->pixfmt.vk_format &&
+    if (parent->sw_bc_mtl_fmt != 0u || sw_bc_mtl_fmt != 0u) {
+      kido_vk_pixfmt_t log_par_pf, log_view_pf;
+      if (parent->sw_bc_mtl_fmt == 0u || sw_bc_mtl_fmt == 0u ||
+          !kido_vk_map_pixel_format(parent->mtl_pixel_format, w->fallback_d32s8, &log_par_pf) ||
+          !kido_vk_map_pixel_format(mtl_pixel_format, w->fallback_d32s8, &log_view_pf) ||
+          (log_view_pf.vk_format != log_par_pf.vk_format &&
+           ((parent->usage & 0x10u) == 0u ||
+            !kido_vk_formats_view_compatible(&log_par_pf, &log_view_pf))) ||
+          (pf.vk_format != parent->pixfmt.vk_format &&
+           !kido_vk_formats_view_compatible(&parent->pixfmt, &pf))) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "incompatible texture view pixel format", out_cap);
+      }
+    } else if (pf.vk_format != parent->pixfmt.vk_format &&
         ((parent->usage & 0x10u) == 0u ||
          !kido_vk_formats_view_compatible(&parent->pixfmt, &pf))) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "incompatible texture view pixel format", out_cap);
@@ -10670,9 +10909,12 @@ static bool handle_create_texture(worker_t *w,
     usage = parent->usage;
     can_linear_blit = parent->can_linear_blit;
   } else {
-    if (!kido_vk_map_pixel_format(mtl_pixel_format, w->fallback_d32s8, &pf) ||
+    if (!worker_resolve_tex_pixfmt(w, mtl_pixel_format, false, &pf, &sw_bc_mtl_fmt) ||
         !kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "unsupported texture format or type", out_cap);
+    }
+    if (sw_bc_mtl_fmt != 0u && td.sample_count > 1u) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "MSAA unsupported on compressed BC textures", out_cap);
     }
     if (td.width == 0 || td.width > 16384u ||
         td.height == 0 || td.height > 16384u ||
@@ -10746,7 +10988,12 @@ static bool handle_create_texture(worker_t *w,
     if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (pf.is_depth || pf.is_stencil) {
+    if (sw_bc_mtl_fmt != 0u) {
+      if ((feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0u) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "decoded BC backing format lacks transfer dst support", out_cap);
+      }
+      vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    } else if (pf.is_depth || pf.is_stencil) {
       if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
         vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
       } else if (usage & 0x4u) {
@@ -10758,7 +11005,8 @@ static bool handle_create_texture(worker_t *w,
         vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       }
     }
-    if ((usage & 0x2u) && sample_count == 1u && (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+    if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
+        (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
       vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
     if (vk_usage == 0) {
@@ -10845,6 +11093,7 @@ static bool handle_create_texture(worker_t *w,
     bk->array_layers = total_slices;
     bk->sample_count = sample_count;
     bk->allocated_bytes = mr.size;
+    bk->sw_bc_mtl_fmt = sw_bc_mtl_fmt;
     bk->create_desc = td;
     for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
     w->tex_vram_bytes += mr.size;
@@ -10951,6 +11200,7 @@ static bool handle_create_texture(worker_t *w,
   t->attach_view = attach_view;
   t->mtl_texture_type = mtl_tex_type;
   t->mtl_pixel_format = mtl_pixel_format;
+  t->sw_bc_mtl_fmt = sw_bc_mtl_fmt;
   t->pixfmt = pf;
   t->width = width;
   t->height = height;
@@ -11013,6 +11263,185 @@ static bool handle_texture_transfer(worker_t *w,
   }
   struct kmtl_tex_region_req rr;
   memcpy(&rr, in_payload, sizeof(rr));
+
+  if (t->sw_bc_mtl_fmt != 0u) {
+    if (!is_upload) {
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP,
+                      "getBytes is not supported on software-decoded BC textures", out_cap);
+    }
+    kido_vk_pixfmt_t bc_pf;
+    if (!kido_vk_map_pixel_format(t->sw_bc_mtl_fmt, false, &bc_pf)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid software BC format", out_cap);
+    }
+    uint64_t bc_min_row = 0ULL;
+    uint64_t avail = (uint64_t)in_len - sizeof(rr);
+    if (rr.data_len > avail ||
+        !kido_vk_validate_tex_region(t->width, t->height, t->depth, t->mip_levels, t->total_slices,
+                                     &bc_pf, &rr, rr.data_len, &bc_min_row)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "replaceRegion bounds exceed BC texture or payload", out_cap);
+    }
+    if (w->slots_in_flight > 0 && !drain_all_inflight(w)) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+      return false;
+    }
+    t = find_texture(w, req->handle, req->client_id);
+    if (!t || !t->backing) {
+      return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown texture handle", out_cap);
+    }
+    uint32_t dec_px_b = kido_bc_decoded_pixel_bytes(t->sw_bc_mtl_fmt);
+    if (dec_px_b == 0u || (uint64_t)rr.width > UINT64_MAX / dec_px_b) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "software BC decoded row overflow", out_cap);
+    }
+    uint64_t dec_row = (uint64_t)rr.width * dec_px_b;
+    if (dec_row > UINT64_MAX / 4ULL || (uint64_t)rr.height > UINT64_MAX / dec_row) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "software BC decoded image overflow", out_cap);
+    }
+    uint64_t dec_img = dec_row * (uint64_t)rr.height;
+    if ((uint64_t)rr.depth > UINT64_MAX / dec_img) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "software BC decoded volume overflow", out_cap);
+    }
+    uint64_t dec_total = dec_img * (uint64_t)rr.depth;
+    uint64_t dec_brow_bytes = dec_row * 4ULL;
+    uint64_t bc_bh = ((uint64_t)rr.height + 3ULL) / 4ULL;
+    uint64_t bc_bpr = rr.bytes_per_row ? rr.bytes_per_row : bc_min_row;
+    uint64_t bc_bpi = rr.bytes_per_image ? rr.bytes_per_image : (bc_bpr * bc_bh);
+    const uint8_t *bc_src = in_payload + sizeof(rr);
+
+    VkBuffer xfer_buf = w->xfer_staging_buf;
+    VkDeviceMemory xfer_mem = VK_NULL_HANDLE;
+    uint8_t *xfer_ptr = w->xfer_staging_ptr;
+    uint64_t slab_cap = w->slot_staging_bytes;
+    bool owned_tmp = false;
+    if (dec_brow_bytes > slab_cap) {
+      uint64_t tmp_alloc = align_up(dec_brow_bytes, 4096u);
+      if (tmp_alloc == 0ULL || !vram_budget_allows(w, tmp_alloc)) {
+        return send_err(w->sock_fd, KMTL_ERR_NOMEM, "software BC staging buffer exceeds VRAM quota", out_cap);
+      }
+      void *mapped = NULL;
+      if (!alloc_host_visible_vk_buffer(w, tmp_alloc, &xfer_buf, &xfer_mem, &mapped)) {
+        return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed to allocate software BC staging buffer", out_cap);
+      }
+      xfer_ptr = (uint8_t *)mapped;
+      slab_cap = tmp_alloc;
+      owned_tmp = true;
+    }
+
+    uint32_t abs_mip = t->base_level + rr.mipmap_level;
+    uint32_t abs_slice = (t->mtl_texture_type == 7u) ? 0u : (t->base_slice + rr.slice);
+    VkCommandBuffer cb = w->aux_cmd_buf;
+    VkFence fence = w->aux_fence;
+    uint64_t max_touched = 0ULL;
+    bool ok = true;
+
+    if (dec_total <= slab_cap) {
+      if (!kido_bc_decode_region(t->sw_bc_mtl_fmt, bc_src, (size_t)rr.data_len, bc_bpr, bc_bpi,
+                                 xfer_ptr, (size_t)dec_total, dec_row, dec_img,
+                                 rr.width, rr.height, rr.depth)) {
+        if (owned_tmp) {
+          vkUnmapMemory(w->device, xfer_mem);
+          vkDestroyBuffer(w->device, xfer_buf, NULL);
+          vkFreeMemory(w->device, xfer_mem, NULL);
+        }
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "software BC decode failed", out_cap);
+      }
+      max_touched = dec_total;
+      vkResetCommandBuffer(cb, 0);
+      VkCommandBufferBeginInfo cbbi = {
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
+      if (ok) {
+        cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy reg = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = abs_mip,
+                .baseArrayLayer = abs_slice,
+                .layerCount = 1u,
+            },
+            .imageOffset = {(int32_t)rr.x, (int32_t)rr.y, (int32_t)rr.z},
+            .imageExtent = {rr.width, rr.height, rr.depth},
+        };
+        vkCmdCopyBufferToImage(cb, xfer_buf, t->backing->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+        cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ok = submit_oneshot_sync_cmd(w, cb, fence);
+      }
+    } else {
+      uint64_t max_brows = slab_cap / dec_brow_bytes;
+      if (max_brows == 0ULL) max_brows = 1ULL;
+      for (uint32_t z = 0u; z < rr.depth && ok; z++) {
+        uint64_t z_off = (uint64_t)z * bc_bpi;
+        for (uint64_t brow = 0ULL; brow < bc_bh && ok; ) {
+          uint64_t cbr = bc_bh - brow;
+          if (cbr > max_brows) cbr = max_brows;
+          uint32_t y_off = (uint32_t)(brow * 4ULL);
+          uint64_t y_end = (brow + cbr) * 4ULL;
+          if (y_end > (uint64_t)rr.height) y_end = (uint64_t)rr.height;
+          uint32_t y_ext = (uint32_t)(y_end - y_off);
+          uint64_t slab_bytes = (uint64_t)y_ext * dec_row;
+          uint64_t src_off = z_off + brow * bc_bpr;
+          if (src_off > rr.data_len ||
+              !kido_bc_decode_region(t->sw_bc_mtl_fmt, bc_src + src_off, (size_t)(rr.data_len - src_off),
+                                     bc_bpr, 0ULL, xfer_ptr, (size_t)slab_bytes, dec_row, 0ULL,
+                                     rr.width, y_ext, 1u)) {
+            ok = false;
+            break;
+          }
+          if (slab_bytes > max_touched) max_touched = slab_bytes;
+          vkResetCommandBuffer(cb, 0);
+          VkCommandBufferBeginInfo cbbi = {
+              .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+              .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+          };
+          ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
+          if (ok) {
+            cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy reg = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = abs_mip,
+                    .baseArrayLayer = abs_slice,
+                    .layerCount = 1u,
+                },
+                .imageOffset = {(int32_t)rr.x, (int32_t)(rr.y + y_off), (int32_t)(rr.z + z)},
+                .imageExtent = {rr.width, y_ext, 1u},
+            };
+            vkCmdCopyBufferToImage(cb, xfer_buf, t->backing->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+            if (z + 1u == rr.depth && brow + cbr == bc_bh) {
+              cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+            ok = submit_oneshot_sync_cmd(w, cb, fence);
+          }
+          brow += cbr;
+        }
+      }
+    }
+
+    bool gpu_idle = (!w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS);
+    if (gpu_idle) {
+      if (max_touched > 0ULL) memset(xfer_ptr, 0, (size_t)max_touched);
+      if (owned_tmp) {
+        vkUnmapMemory(w->device, xfer_mem);
+        vkDestroyBuffer(w->device, xfer_buf, NULL);
+        vkFreeMemory(w->device, xfer_mem, NULL);
+      }
+    }
+    if (!ok) {
+      send_err(w->sock_fd, w->aux_gpu_fault ? KMTL_ERR_GPU : KMTL_ERR_INVAL,
+               "software BC texture upload failed", out_cap);
+      return !w->aux_gpu_fault;
+    }
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
+  }
 
   VkImageAspectFlags copy_aspect = t->pixfmt.aspect_mask;
   if (t->pixfmt.is_depth && t->pixfmt.is_stencil) {

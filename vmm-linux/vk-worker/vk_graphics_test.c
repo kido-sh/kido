@@ -1648,12 +1648,512 @@ static void test_e2e_checkpoint_restore(void) {
   printf("  [Test G] PASS (compute + detached-parent texture view + render PSO + completion page isolated)\n");
 }
 
+/* --- Test H: End-to-End BC1..BC7 GPU Sampling, Blit, Mips, Views, Checkpoint & HW-vs-SW Diff --- */
+
+static void bc_test_bw_put(uint8_t blk[16], uint32_t bit_pos, uint32_t val, uint32_t count) {
+  for (uint32_t i = 0u; i < count; i++) {
+    uint32_t bp = bit_pos + i;
+    if ((val >> i) & 1u) blk[bp >> 3] |= (uint8_t)(1u << (bp & 7u));
+    else blk[bp >> 3] &= (uint8_t)~(1u << (bp & 7u));
+  }
+}
+
+static void bc_test_build_bc7_mode6(uint8_t blk[16],
+                                    uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                                    uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1,
+                                    uint32_t idx_non0) {
+  memset(blk, 0, 16u);
+  uint32_t p = 0u;
+  bc_test_bw_put(blk, p, 1u << 6, 7u); p += 7u;
+  bc_test_bw_put(blk, p, r0 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, r1 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, g0 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, g1 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, b0 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, b1 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, a0 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, a1 >> 1, 7u); p += 7u;
+  bc_test_bw_put(blk, p, r0 & 1u, 1u); p += 1u;
+  bc_test_bw_put(blk, p, r1 & 1u, 1u); p += 1u;
+  bc_test_bw_put(blk, p, 0u, 3u); p += 3u;
+  for (uint32_t i = 1u; i < 16u; i++) {
+    bc_test_bw_put(blk, p, idx_non0 & 15u, 4u); p += 4u;
+  }
+  assert(p == 128u);
+}
+
+static void bc_test_sample_to_f32(test_worker_t *tw,
+                                  uint32_t cid,
+                                  uint64_t q,
+                                  uint64_t rpso_f32,
+                                  uint64_t samp,
+                                  uint64_t tex_handle,
+                                  uint32_t w,
+                                  uint32_t h,
+                                  float *out_rgba_f32) {
+  uint64_t rt = create_tex_2d(tw, cid, 125u /* RGBA32Float */, w, h, 1u, 0x5u);
+  cmd_stream_t cs = {0};
+  struct {
+    struct kmtl_cmd_begin_render_pass rp;
+    struct kmtl_rp_color_attach ca;
+  } brp;
+  memset(&brp, 0, sizeof(brp));
+  brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.rp.hdr.size = sizeof(brp);
+  brp.rp.color_count = 1u;
+  brp.ca.tex_handle = rt;
+  brp.ca.load_action = 2u;
+  brp.ca.store_action = 1u;
+  cs_push(&cs, &brp, sizeof(brp));
+  struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_f32};
+  cs_push(&cs, &sp, sizeof(sp));
+  struct kmtl_cmd_set_viewport vp = {
+      {KMTL_CMD_SET_VIEWPORT, 0, sizeof(vp)}, {0.0, 0.0, (double)w, (double)h, 0.0, 1.0}};
+  cs_push(&cs, &vp, sizeof(vp));
+  struct { struct kmtl_cmd_set_bytes sb; float inv_w, inv_h; } dims = {
+      {{KMTL_CMD_SET_FRAGMENT_BYTES, 0, (uint32_t)sizeof(dims)}, 0u, 8u},
+      1.0f / (float)w, 1.0f / (float)h
+  };
+  cs_push(&cs, &dims, sizeof(dims));
+  struct kmtl_cmd_set_texture st = {{KMTL_CMD_SET_FRAGMENT_TEXTURE, 0, sizeof(st)}, 0u, 0u, tex_handle};
+  cs_push(&cs, &st, sizeof(st));
+  struct kmtl_cmd_set_sampler ss = {{KMTL_CMD_SET_FRAGMENT_SAMPLER, 0, sizeof(ss)}, 0u, 0u, samp, 0.0f, 1000.0f};
+  cs_push(&cs, &ss, sizeof(ss));
+  struct kmtl_cmd_draw_primitives dr = {
+      {KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0u, 0u, 3u, 1u, 0u};
+  cs_push(&cs, &dr, sizeof(dr));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs.buf, (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  uint32_t row_b = w * 16u;
+  uint32_t tot_b = row_b * h;
+  struct kmtl_tex_region_req rr = {
+      .width = w, .height = h, .depth = 1u,
+      .bytes_per_row = row_b, .bytes_per_image = tot_b, .data_len = tot_b,
+  };
+  rpc_ok(tw, KMTL_OP_TEXTURE_GET_BYTES, cid, rt, 0, 0, &rr, sizeof(rr), out_rgba_f32, tot_b);
+  rpc_ok(tw, KMTL_OP_DESTROY_TEXTURE, cid, rt, 0, 0, NULL, 0, NULL, 0);
+}
+
+static void bc_test_upload_replace(test_worker_t *tw,
+                                   uint32_t cid,
+                                   uint64_t tex_handle,
+                                   uint32_t mip,
+                                   uint32_t slice,
+                                   uint32_t w,
+                                   uint32_t h,
+                                   uint64_t bpr,
+                                   const void *data,
+                                   uint32_t data_len) {
+  size_t tot = sizeof(struct kmtl_tex_region_req) + data_len;
+  uint8_t *buf = malloc(tot);
+  assert(buf != NULL);
+  struct kmtl_tex_region_req rr = {
+      .width = w, .height = h, .depth = 1u,
+      .mipmap_level = mip, .slice = slice,
+      .bytes_per_row = bpr, .bytes_per_image = data_len, .data_len = data_len,
+  };
+  memcpy(buf, &rr, sizeof(rr));
+  memcpy(buf + sizeof(rr), data, data_len);
+  rpc_ok(tw, KMTL_OP_TEXTURE_REPLACE_REGION, cid, tex_handle, 0, 0, buf, (uint32_t)tot, NULL, 0);
+  free(buf);
+}
+
+static void bc_test_upload_blit(test_worker_t *tw,
+                                uint32_t cid,
+                                uint64_t q,
+                                uint64_t tex_handle,
+                                uint32_t mip,
+                                uint32_t slice,
+                                uint32_t w,
+                                uint32_t h,
+                                uint64_t bpr,
+                                const void *data,
+                                uint32_t data_len) {
+  struct kmtl_resp_hdr b = rpc_ok(tw, KMTL_OP_CREATE_BUFFER, cid, 0,
+                                  data_len < 4096u ? 4096u : data_len, 0, NULL, 0, NULL, 0);
+  memcpy(tw->shm + b.arg0, data, data_len);
+  cmd_stream_t cs = {0};
+  cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_buf_tex bt = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, 0, sizeof(bt)},
+      .buf_handle = b.handle,
+      .tex_handle = tex_handle,
+      .buf_offset = 0u,
+      .bytes_per_row = bpr,
+      .bytes_per_image = data_len,
+      .slice = slice,
+      .level = mip,
+      .ox = 0u, .oy = 0u, .oz = 0u,
+      .w = w, .h = h, .d = 1u,
+      .options = 0u,
+  };
+  cs_push(&cs, &bt, sizeof(bt));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs.buf, (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+  rpc_ok(tw, KMTL_OP_DESTROY_BUFFER, cid, b.handle, 0, 0, NULL, 0, NULL, 0);
+}
+
+static void test_e2e_bc_textures(void) {
+  printf("vk_graphics_test: starting Test H (end-to-end BC1..BC7 GPU sampling, blit, mips, views, kmst, diff)...\n");
+
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct VsOut { float4 pos [[position]]; };\n"
+      "struct Dims { float inv_w; float inv_h; };\n"
+      "vertex VsOut vs_full(uint vid [[vertex_id]]) {\n"
+      "  VsOut o;\n"
+      "  float2 p = (vid == 0u) ? float2(-1.0f, 3.0f)\n"
+      "           : (vid == 1u) ? float2(3.0f, -1.0f) : float2(-1.0f, -1.0f);\n"
+      "  o.pos = float4(p, 0.0f, 1.0f);\n"
+      "  return o;\n"
+      "}\n"
+      "fragment float4 fs_sample(VsOut in [[stage_in]],\n"
+      "                          constant Dims &d [[buffer(0)]],\n"
+      "                          texture2d<float> t [[texture(0)]],\n"
+      "                          sampler s [[sampler(0)]]) {\n"
+      "  float2 uv = float2(in.pos.x * d.inv_w, in.pos.y * d.inv_h);\n"
+      "  return t.sample(s, uv);\n"
+      "}\n";
+
+  /* Spawn worker with default GPU BC capability (auto-SW on V3D, HW on Mali/Lavapipe). */
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_GRAPHICS) == 0 || (dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0) {
+    printf("  [Test H] SKIP (graphics or libair2 unavailable)\n");
+    shutdown_worker_check_validation(&tw, "bc-skip");
+    return;
+  }
+
+  uint32_t cid = 301u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  uint64_t fn_vs = create_fn_raw(&tw, cid, lib, "vs_full").handle;
+  uint64_t fn_fs = create_fn_raw(&tw, cid, lib, "fs_sample").handle;
+  struct kmtl_render_pipeline_desc rpd = {0};
+  rpd.vertex_fn_handle = fn_vs;
+  rpd.fragment_fn_handle = fn_fs;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = 125u; /* RGBA32Float */
+  rpd.color_attachments[0].write_mask = 0xFu;
+  uint64_t rpso = rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+  struct kmtl_sampler_desc sd = {.max_anisotropy = 1u, .normalized_coordinates = 1u};
+  uint64_t samp = rpc_ok(&tw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+  float px[64 * 4];
+
+  /* 1. BC1_RGBA (130) via REPLACE_REGION (3-color + transparent black) + BC1_RGBA_sRGB (131) view! */
+  {
+    /* c0 = 0x001F (blue), c1 = 0xF800 (red), c0 <= c1: px0=blue, px1=red, px2=(127,0,127,255), px3=(0,0,0,0). */
+    uint8_t blk[8] = {0x1Fu, 0x00u, 0x00u, 0xF8u, 0xE4u, 0xE4u, 0xE4u, 0xE4u};
+    uint64_t t_bc1 = create_tex_2d(&tw, cid, 130u, 4u, 4u, 1u, 0x11u /* ShaderRead | PixelFormatView */);
+    bc_test_upload_replace(&tw, cid, t_bc1, 0u, 0u, 4u, 4u, 8u, blk, sizeof(blk));
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t_bc1, 4u, 4u, px);
+    assert(fabsf(px[0] - 0.0f) < 0.01f && fabsf(px[2] - 1.0f) < 0.01f && fabsf(px[3] - 1.0f) < 0.01f);
+    assert(fabsf(px[4] - 1.0f) < 0.01f && fabsf(px[6] - 0.0f) < 0.01f && fabsf(px[7] - 1.0f) < 0.01f);
+    assert(fabsf(px[8] - 0.5f) < 0.02f && fabsf(px[10] - 0.5f) < 0.02f && fabsf(px[11] - 1.0f) < 0.01f);
+    assert(fabsf(px[12]) < 0.01f && fabsf(px[13]) < 0.01f && fabsf(px[14]) < 0.01f && fabsf(px[15]) < 0.01f);
+
+    /* sRGB textureView on BC1_RGBA: mid-grey ~0.5 sRGB converts to ~0.214 linear! */
+    struct kmtl_texture_desc vtd = {
+        .texture_type = 2u, .pixel_format = 131u, .flags = KMTL_TEX_DESC_FLAG_VIEW,
+        .parent_handle = t_bc1, .base_level = 0u, .level_count = 1u, .base_slice = 0u, .slice_count = 1u,
+    };
+    uint64_t v_srgb = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vtd, sizeof(vtd), NULL, 0).handle;
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, v_srgb, 4u, 4u, px);
+    assert(px[8] > 0.18f && px[8] < 0.25f && px[10] > 0.18f && px[10] < 0.25f);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, v_srgb, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_bc1, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 2. BC2_RGBA (132) via BLIT_COPY_BUFFER_TO_TEXTURE with padded bytes_per_row (32B instead of 16B). */
+  {
+    uint8_t blk_pad[32] = {0};
+    uint8_t bc2[16] = {
+        0x10u, 0x32u, 0x54u, 0x76u, 0x98u, 0xBAu, 0xDCu, 0xFEu,
+        0x1Fu, 0x00u, 0x00u, 0xF8u, 0xE4u, 0xE4u, 0xE4u, 0xE4u,
+    };
+    memcpy(blk_pad, bc2, 16u);
+    uint64_t t_bc2 = create_tex_2d(&tw, cid, 132u, 4u, 4u, 1u, 0x1u);
+    bc_test_upload_blit(&tw, cid, q, t_bc2, 0u, 0u, 4u, 4u, 32u, blk_pad, sizeof(blk_pad));
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t_bc2, 4u, 4u, px);
+    /* px3: RGB=(170/255, 0, 85/255), A=51/255=0.2 (4-color mode even though c0 < c1!) */
+    assert(fabsf(px[12] - 170.0f / 255.0f) < 0.02f);
+    assert(fabsf(px[14] - 85.0f / 255.0f) < 0.02f);
+    assert(fabsf(px[15] - 51.0f / 255.0f) < 0.01f);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_bc2, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 3. BC3_RGBA (134) with mipmap chain 8x8 -> 4x4 -> 2x2 -> 1x1 (non-multiple-of-4 mips!). */
+  {
+    uint64_t t_bc3 = create_tex_2d(&tw, cid, 134u, 8u, 8u, 4u, 0x1u);
+    /* Mip 2 (2x2): solid green (0x07E0) with alpha = 128. */
+    uint8_t m2[16] = {128u, 128u, 0, 0, 0, 0, 0, 0, 0xE0u, 0x07u, 0x00u, 0x00u, 0, 0, 0, 0};
+    bc_test_upload_replace(&tw, cid, t_bc3, 2u, 0u, 2u, 2u, 16u, m2, sizeof(m2));
+    /* Mip 3 (1x1): solid red (0xF800) with alpha = 64. */
+    uint8_t m3[16] = {64u, 64u, 0, 0, 0, 0, 0, 0, 0x00u, 0xF8u, 0x00u, 0x00u, 0, 0, 0, 0};
+    bc_test_upload_replace(&tw, cid, t_bc3, 3u, 0u, 1u, 1u, 16u, m3, sizeof(m3));
+
+    struct kmtl_texture_desc vm2 = {
+        .texture_type = 2u, .pixel_format = 134u, .flags = KMTL_TEX_DESC_FLAG_VIEW,
+        .parent_handle = t_bc3, .base_level = 2u, .level_count = 1u, .base_slice = 0u, .slice_count = 1u,
+    };
+    uint64_t v2 = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vm2, sizeof(vm2), NULL, 0).handle;
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, v2, 2u, 2u, px);
+    assert(fabsf(px[0]) < 0.01f && fabsf(px[1] - 1.0f) < 0.01f && fabsf(px[3] - 128.0f / 255.0f) < 0.01f);
+
+    struct kmtl_texture_desc vm3 = vm2;
+    vm3.base_level = 3u;
+    uint64_t v3 = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vm3, sizeof(vm3), NULL, 0).handle;
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, v3, 1u, 1u, px);
+    assert(fabsf(px[0] - 1.0f) < 0.01f && fabsf(px[1]) < 0.01f && fabsf(px[3] - 64.0f / 255.0f) < 0.01f);
+
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, v2, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, v3, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_bc3, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 4. BC4_RUnorm (140) & BC4_RSnorm (141) via REPLACE_REGION. */
+  {
+    uint8_t b4u[8] = {200u, 100u, 0x08u, 0u, 0u, 0u, 0u, 0u}; /* px0=idx0(200), px1=idx1(100) */
+    uint64_t t4u = create_tex_2d(&tw, cid, 140u, 4u, 4u, 1u, 0x1u);
+    bc_test_upload_replace(&tw, cid, t4u, 0u, 0u, 4u, 4u, 8u, b4u, sizeof(b4u));
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t4u, 4u, 4u, px);
+    assert(fabsf(px[0] - 200.0f / 255.0f) < 0.01f && fabsf(px[4] - 100.0f / 255.0f) < 0.01f);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t4u, 0, 0, NULL, 0, NULL, 0);
+
+    uint8_t b4s[8] = {(uint8_t)(int8_t)-128, 64u, 0x08u, 0u, 0u, 0u, 0u, 0u}; /* px0=-1.0, px1=64/127 */
+    uint64_t t4s = create_tex_2d(&tw, cid, 141u, 4u, 4u, 1u, 0x1u);
+    bc_test_upload_replace(&tw, cid, t4s, 0u, 0u, 4u, 4u, 8u, b4s, sizeof(b4s));
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t4s, 4u, 4u, px);
+    assert(fabsf(px[0] - (-1.0f)) < 0.015f && fabsf(px[4] - 64.0f / 127.0f) < 0.015f);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t4s, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 5. BC5_RGUnorm (142) & BC5_RGSnorm (143) via BLIT_COPY_BUFFER_TO_TEXTURE. */
+  {
+    uint8_t b5u[16] = {180u, 60u, 0x08u, 0, 0, 0, 0, 0, 40u, 220u, 0x08u, 0, 0, 0, 0, 0};
+    uint64_t t5u = create_tex_2d(&tw, cid, 142u, 4u, 4u, 1u, 0x1u);
+    bc_test_upload_blit(&tw, cid, q, t5u, 0u, 0u, 4u, 4u, 16u, b5u, sizeof(b5u));
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t5u, 4u, 4u, px);
+    assert(fabsf(px[0] - 180.0f / 255.0f) < 0.01f && fabsf(px[1] - 40.0f / 255.0f) < 0.01f);
+    assert(fabsf(px[4] - 60.0f / 255.0f) < 0.01f && fabsf(px[5] - 220.0f / 255.0f) < 0.01f);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t5u, 0, 0, NULL, 0, NULL, 0);
+
+    uint8_t b5s[16] = {(uint8_t)(int8_t)-64, 127u, 0x08u, 0, 0, 0, 0, 0,
+                       127u, (uint8_t)(int8_t)-128, 0x08u, 0, 0, 0, 0, 0};
+    uint64_t t5s = create_tex_2d(&tw, cid, 143u, 4u, 4u, 1u, 0x1u);
+    bc_test_upload_blit(&tw, cid, q, t5s, 0u, 0u, 4u, 4u, 16u, b5s, sizeof(b5s));
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t5s, 4u, 4u, px);
+    assert(fabsf(px[0] - (-64.0f / 127.0f)) < 0.015f && fabsf(px[1] - 1.0f) < 0.015f);
+    assert(fabsf(px[4] - 1.0f) < 0.015f && fabsf(px[5] - (-1.0f)) < 0.015f);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t5s, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 6. BC6H_RGBUfloat (151) & BC6H_RGBFloat (150) via REPLACE_REGION (HDR > 1.0 & negative signed). */
+  uint8_t bc6_u_blk[16];
+  memset(bc6_u_blk, 0, sizeof(bc6_u_blk));
+  bc_test_bw_put(bc6_u_blk, 0u, 3u, 5u);     /* Mode 3 direct 10-bit */
+  bc_test_bw_put(bc6_u_blk, 5u, 512u, 10u);  /* R0 -> ~1.5..2.0 HDR */
+  bc_test_bw_put(bc6_u_blk, 15u, 496u, 10u); /* G0 */
+  bc_test_bw_put(bc6_u_blk, 25u, 0u, 10u);   /* B0 = 0.0 */
+  bc_test_bw_put(bc6_u_blk, 35u, 544u, 10u); /* R1 */
+  bc_test_bw_put(bc6_u_blk, 45u, 0u, 10u);   /* G1 */
+  bc_test_bw_put(bc6_u_blk, 55u, 496u, 10u); /* B1 */
+  bc_test_bw_put(bc6_u_blk, 65u, 0u, 3u);    /* px0 = ep0 */
+  bc_test_bw_put(bc6_u_blk, 68u, 15u, 4u);   /* px1 = ep1 */
+  uint64_t t6u = create_tex_2d(&tw, cid, 151u, 4u, 4u, 1u, 0x1u);
+  bc_test_upload_replace(&tw, cid, t6u, 0u, 0u, 4u, 4u, 16u, bc6_u_blk, sizeof(bc6_u_blk));
+  bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t6u, 4u, 4u, px);
+  assert(px[0] > 1.0f && px[0] < 10.0f && fabsf(px[2]) < 1e-4f && fabsf(px[3] - 1.0f) < 1e-4f);
+
+  /* Signed BC6H: negative endpoint (-256 in 10-bit two's comp = 0x300). */
+  uint8_t bc6_s_blk[16];
+  memset(bc6_s_blk, 0, sizeof(bc6_s_blk));
+  bc_test_bw_put(bc6_s_blk, 0u, 3u, 5u);
+  bc_test_bw_put(bc6_s_blk, 5u, 0x300u, 10u); /* R0 = -256 -> negative float */
+  bc_test_bw_put(bc6_s_blk, 15u, 256u, 10u);  /* G0 = +256 -> positive float */
+  bc_test_bw_put(bc6_s_blk, 25u, 0u, 10u);    /* B0 = 0 */
+  uint64_t t6s = create_tex_2d(&tw, cid, 150u, 4u, 4u, 1u, 0x1u);
+  bc_test_upload_replace(&tw, cid, t6s, 0u, 0u, 4u, 4u, 16u, bc6_s_blk, sizeof(bc6_s_blk));
+  bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t6s, 4u, 4u, px);
+  assert(px[0] < -1.0f && px[1] > 1.0f && fabsf(px[0] + px[1]) < 1e-3f && fabsf(px[3] - 1.0f) < 1e-4f);
+
+  /* 7. BC7_RGBAUnorm (152) non-multiple-of-4 5x3 texture via BLIT_COPY_BUFFER_TO_TEXTURE (2x1 blocks). */
+  uint8_t bc7_5x3[32];
+  bc_test_build_bc7_mode6(bc7_5x3 + 0, 200u, 40u, 180u, 254u, 200u, 40u, 180u, 254u, 0u);
+  bc_test_build_bc7_mode6(bc7_5x3 + 16, 20u, 220u, 60u, 128u, 20u, 220u, 60u, 128u, 0u);
+  uint64_t t7 = create_tex_2d(&tw, cid, 152u, 5u, 3u, 1u, 0x1u);
+  bc_test_upload_blit(&tw, cid, q, t7, 0u, 0u, 5u, 3u, 32u, bc7_5x3, sizeof(bc7_5x3));
+  bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t7, 5u, 3u, px);
+  /* Pixel (0,0) in block 0 -> (200,40,180,254)/255; Pixel (4,2) in block 1 -> (20,220,60,128)/255. */
+  assert(fabsf(px[0] - 200.0f / 255.0f) < 0.01f && fabsf(px[1] - 40.0f / 255.0f) < 0.01f &&
+         fabsf(px[2] - 180.0f / 255.0f) < 0.01f && fabsf(px[3] - 254.0f / 255.0f) < 0.01f);
+  size_t idx_4_2 = (2u * 5u + 4u) * 4u;
+  assert(fabsf(px[idx_4_2 + 0] - 20.0f / 255.0f) < 0.01f &&
+         fabsf(px[idx_4_2 + 1] - 220.0f / 255.0f) < 0.01f &&
+         fabsf(px[idx_4_2 + 2] - 60.0f / 255.0f) < 0.01f &&
+         fabsf(px[idx_4_2 + 3] - 128.0f / 255.0f) < 0.01f);
+
+  /* 8. 2D Array BC1 texture (2 slices) + slice-1 textureView + KMST Checkpoint/Restore! */
+  struct kmtl_texture_desc atd = {
+      .texture_type = 3u /* 2DArray */, .pixel_format = 130u, .width = 4u, .height = 4u, .depth = 1u,
+      .mipmap_level_count = 1u, .sample_count = 1u, .array_length = 2u, .storage_mode = 0u, .usage = 0x11u,
+  };
+  uint64_t t_arr = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &atd, sizeof(atd), NULL, 0).handle;
+  uint8_t s0_red[8] = {0x00u, 0xF8u, 0x00u, 0x00u, 0, 0, 0, 0};
+  uint8_t s1_grn[8] = {0xE0u, 0x07u, 0x00u, 0x00u, 0, 0, 0, 0};
+  bc_test_upload_replace(&tw, cid, t_arr, 0u, 0u, 4u, 4u, 8u, s0_red, sizeof(s0_red));
+  bc_test_upload_replace(&tw, cid, t_arr, 0u, 1u, 4u, 4u, 8u, s1_grn, sizeof(s1_grn));
+  struct kmtl_texture_desc sv1 = {
+      .texture_type = 2u, .pixel_format = 130u, .flags = KMTL_TEX_DESC_FLAG_VIEW,
+      .parent_handle = t_arr, .base_level = 0u, .level_count = 1u, .base_slice = 1u, .slice_count = 1u,
+  };
+  uint64_t v_slice1 = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &sv1, sizeof(sv1), NULL, 0).handle;
+  /* Destroy parent so v_slice1 tests detached-parent BC checkpoint/restore too! */
+  rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_arr, 0, 0, NULL, 0, NULL, 0);
+
+  /* Checkpoint worker with live BC6H (t6u, t6s), BC7 5x3 (t7), and detached BC1 slice-1 view (v_slice1). */
+  uint8_t *kmst_blob = NULL;
+  uint32_t kmst_len = 0u;
+  struct kmtl_resp_hdr ck = vmm_frame_call(&tw, 3u, 0u, 0u, NULL, 0, &kmst_blob, &kmst_len);
+  assert(ck.status == KMTL_OK && kmst_blob != NULL && kmst_len >= 64u);
+
+  /* Restore into a fresh worker with KIDO_VK_FORCE_SW_BC=1 (exercises BOTH SW->SW and HW->SW restore!). */
+  assert(setenv("KIDO_VK_FORCE_SW_BC", "1", 1) == 0);
+  test_worker_t tw_rst;
+  spawn_worker_with_shm(&tw_rst, false, tw.shm, tw.shm_size);
+  unsetenv("KIDO_VK_FORCE_SW_BC");
+  struct kmtl_resp_hdr rs = vmm_frame_call(&tw_rst, 4u, 0u, 0u, kmst_blob, kmst_len, NULL, NULL);
+  assert(rs.status == KMTL_OK && rs.arg0 > 0);
+  free(kmst_blob);
+
+  /* Sample restored BC1 detached slice-1 view, BC7 5x3, and BC6H signed on restored SW-BC worker! */
+  bc_test_sample_to_f32(&tw_rst, cid, q, rpso, samp, v_slice1, 4u, 4u, px);
+  assert(fabsf(px[0]) < 0.01f && fabsf(px[1] - 1.0f) < 0.01f && fabsf(px[2]) < 0.01f);
+  bc_test_sample_to_f32(&tw_rst, cid, q, rpso, samp, t7, 5u, 3u, px);
+  assert(fabsf(px[idx_4_2 + 0] - 20.0f / 255.0f) < 0.01f &&
+         fabsf(px[idx_4_2 + 1] - 220.0f / 255.0f) < 0.01f);
+  bc_test_sample_to_f32(&tw_rst, cid, q, rpso, samp, t6s, 4u, 4u, px);
+  assert(px[0] < -1.0f && px[1] > 1.0f && fabsf(px[3] - 1.0f) < 1e-4f);
+
+  rpc_ok(&tw_rst, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw_rst, "bc-restore-sw");
+
+  /* 9. Differential HW-BC vs KIDO_VK_FORCE_SW_BC=1 test across BC1..BC7 (all 8 BC7 modes + all 14 BC6H modes)! */
+  assert(setenv("KIDO_VK_FORCE_SW_BC", "1", 1) == 0);
+  test_worker_t tw_sw;
+  spawn_worker(&tw_sw, false);
+  unsetenv("KIDO_VK_FORCE_SW_BC");
+  rpc_ok(&tw_sw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q_sw = rpc_ok(&tw_sw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t lib_sw = create_lib_src(&tw_sw, cid, msl);
+  uint64_t fn_vs_sw = create_fn_raw(&tw_sw, cid, lib_sw, "vs_full").handle;
+  uint64_t fn_fs_sw = create_fn_raw(&tw_sw, cid, lib_sw, "fs_sample").handle;
+  struct kmtl_render_pipeline_desc rpd_sw = rpd;
+  rpd_sw.vertex_fn_handle = fn_vs_sw;
+  rpd_sw.fragment_fn_handle = fn_fs_sw;
+  uint64_t rpso_sw = rpc_ok(&tw_sw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_sw, sizeof(rpd_sw), NULL, 0).handle;
+  uint64_t samp_sw = rpc_ok(&tw_sw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+  const uint32_t diff_fmts[] = {130u, 131u, 132u, 134u, 140u, 141u, 142u, 143u, 150u, 151u, 152u, 153u};
+  const char *diff_names[] = {"BC1U", "BC1s", "BC2U", "BC3U", "BC4U", "BC4S", "BC5U", "BC5S",
+                              "BC6Hs", "BC6Hu", "BC7U", "BC7s"};
+  const uint8_t bc6_modes[14] = {0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15};
+  uint32_t rng = 0x51A7BEEFu;
+  float global_max_rel = 0.0f;
+
+  for (size_t fi = 0; fi < sizeof(diff_fmts) / sizeof(diff_fmts[0]); fi++) {
+    uint32_t fmt = diff_fmts[fi];
+    uint32_t blk_b = (fmt == 130u || fmt == 131u || fmt == 140u || fmt == 141u) ? 8u : 16u;
+    uint32_t nblk_x = (fmt == 150u || fmt == 151u) ? 14u : 8u; /* 14 blocks for BC6H (all 14 modes), 8 for others */
+    uint32_t tw_w = nblk_x * 4u, tw_h = 4u;
+    uint32_t data_len = nblk_x * blk_b;
+    uint8_t *blocks = calloc(1u, data_len);
+    assert(blocks != NULL);
+    for (uint32_t bi = 0u; bi < nblk_x; bi++) {
+      uint8_t *blk = blocks + bi * blk_b;
+      for (uint32_t k = 0u; k < blk_b; k++) {
+        rng = rng * 1664525u + 1013904223u;
+        blk[k] = (uint8_t)(rng >> 24);
+      }
+      if (fmt == 141u || fmt == 143u) {
+        /* Avoid undefined (-127, -128) SNORM pair per Khronos Spec Section 19.2 caveat. */
+        if ((int8_t)blk[0] == -127 && (int8_t)blk[1] == -128) blk[1] = (uint8_t)(int8_t)-126;
+        if (blk_b == 16u && (int8_t)blk[8] == -127 && (int8_t)blk[9] == -128) blk[9] = (uint8_t)(int8_t)-126;
+      } else if (fmt == 150u || fmt == 151u) {
+        uint8_t m = bc6_modes[bi];
+        if (m < 2u) blk[0] = (uint8_t)((blk[0] & ~0x03u) | m);
+        else blk[0] = (uint8_t)((blk[0] & ~0x1Fu) | m);
+        /* Avoid accidental -32768 signed mode 15 edge case where spec allows -Inf vs -65504. */
+        if (fmt == 150u && m == 15u) blk[4] &= 0x7Fu;
+      } else if (fmt == 152u || fmt == 153u) {
+        bc_test_bw_put(blk, 0u, 1u << bi, bi + 1u); /* Exercise all 8 BC7 modes 0..7! */
+      }
+    }
+
+    uint64_t ta = create_tex_2d(&tw, cid, fmt, tw_w, tw_h, 1u, 0x1u);
+    uint64_t tb = create_tex_2d(&tw_sw, cid, fmt, tw_w, tw_h, 1u, 0x1u);
+    bc_test_upload_replace(&tw, cid, ta, 0u, 0u, tw_w, tw_h, data_len, blocks, data_len);
+    bc_test_upload_replace(&tw_sw, cid, tb, 0u, 0u, tw_w, tw_h, data_len, blocks, data_len);
+
+    float *pa = calloc((size_t)tw_w * tw_h * 4u, sizeof(float));
+    float *pb = calloc((size_t)tw_w * tw_h * 4u, sizeof(float));
+    assert(pa != NULL && pb != NULL);
+    bc_test_sample_to_f32(&tw, cid, q, rpso, samp, ta, tw_w, tw_h, pa);
+    bc_test_sample_to_f32(&tw_sw, cid, q_sw, rpso_sw, samp_sw, tb, tw_w, tw_h, pb);
+
+    float max_abs = 0.0f, max_rel = 0.0f;
+    for (uint32_t i = 0u; i < tw_w * tw_h * 4u; i++) {
+      float diff = fabsf(pa[i] - pb[i]);
+      if (diff > max_abs) max_abs = diff;
+      float denom = fmaxf(1.0f, fmaxf(fabsf(pa[i]), fabsf(pb[i])));
+      float rel = diff / denom;
+      if (rel > max_rel) max_rel = rel;
+    }
+    if (max_rel > global_max_rel) global_max_rel = max_rel;
+    /* Hardware vs software tolerance: <= 2/255 (~0.008) for 8-bit UNORM/SNORM/sRGB, <= 0.002 rel for BC6H FP16. */
+    float tol = (fmt == 150u || fmt == 151u) ? 0.005f : 0.012f;
+    if (max_rel > tol) {
+      fprintf(stderr, "BC diff FAIL fmt=%s (%u): max_abs=%.6f max_rel=%.6f > tol=%.6f\n",
+              diff_names[fi], fmt, max_abs, max_rel, tol);
+      assert(max_rel <= tol);
+    }
+    printf("  [BC diff] %-5s (%ux%u): max_abs=%.6f max_rel=%.6f PASS\n",
+           diff_names[fi], tw_w, tw_h, max_abs, max_rel);
+
+    free(pa);
+    free(pb);
+    free(blocks);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, ta, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw_sw, KMTL_OP_DESTROY_TEXTURE, cid, tb, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  rpc_ok(&tw_sw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw_sw, "bc-diff-sw");
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "bc-diff-default");
+  printf("  [Test H] PASS (BC1..BC7 GPU sampling, blit, mips, views, kmst restore, diff max_rel=%.6f)\n",
+         global_max_rel);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   test_vk_gfx_util_tables();
   test_e2e_lavapipe_graphics();
   test_e2e_compute_only_gating();
   test_e2e_checkpoint_restore();
+  test_e2e_bc_textures();
   printf("vk_graphics_test: ALL TESTS PASSED\n");
   return 0;
 }

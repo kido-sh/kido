@@ -145,8 +145,11 @@ endif
 
 all: $(OUT)
 
-kido-vk-worker.o: kido-vk-worker.c air2_bridge.h vk_gfx_util.h vk_kmst.h vk_checkpoint_impl.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+kido-vk-worker.o: kido-vk-worker.c air2_bridge.h vk_bc_decode.h vk_gfx_util.h vk_kmst.h vk_checkpoint_impl.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
+
+vk_bc_decode.o: vk_bc_decode.c vk_bc_decode.h
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_bc_decode.c
 
 vk_gfx_util.o: vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_gfx_util.c
@@ -162,15 +165,19 @@ endif
 air2_bridge.o: air2_bridge.c air2_bridge.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
 
-$(OUT): kido-vk-worker.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o
-	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
+$(OUT): kido-vk-worker.o vk_bc_decode.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o
+	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_bc_decode.o vk_gfx_util.o vk_kmst.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
 
-test: $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
+test: vk_bc_decode_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
+	./vk_bc_decode_test
 ifeq ($(ENABLE_AIR2),1)
 	./air2_bridge_test
 else
 	@echo "air2_bridge_test skipped (ENABLE_AIR2=0; set AIR2_DIR or install pkg-config air2)"
 endif
+
+vk_bc_decode_test: vk_bc_decode_test.c vk_bc_decode.c vk_bc_decode.h
+	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_bc_decode_test.c vk_bc_decode.c
 
 air2_bridge_test: air2_bridge_test.c air2_bridge.c air2_bridge.h
 	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(AIR_CFLAGS) $(HARDEN_LDFLAGS) -o $@ air2_bridge_test.c air2_bridge.c $(AIR2_LIBS) -pthread
@@ -182,4 +189,4 @@ vk_uncap_test: vk_uncap_test.c vk_kmst.c vk_kmst.h $(KMTL_PROTO_HDR)
 	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_uncap_test.c vk_kmst.c
 
 clean:
-	rm -rf kido-vk-worker air2_bridge_test vk_graphics_test vk_uncap_test *.o *.dSYM
+	rm -rf kido-vk-worker air2_bridge_test vk_bc_decode_test vk_graphics_test vk_uncap_test *.o *.dSYM

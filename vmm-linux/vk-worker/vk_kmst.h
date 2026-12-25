@@ -61,8 +61,9 @@ enum {
 };
 
 enum {
-  KMST_TEX_FLAG_DETACH = 1u,
-  KMST_TEX_FLAG_ALIAS  = 2u,
+  KMST_TEX_FLAG_DETACH        = 1u,
+  KMST_TEX_FLAG_ALIAS         = 2u,
+  KMST_TEX_FLAG_SW_BC_DECODED = 4u,
 };
 
 typedef struct {
