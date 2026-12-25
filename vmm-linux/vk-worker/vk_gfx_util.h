@@ -210,3 +210,20 @@ bool kido_vk_validate_tex_region(uint32_t tex_w,
 
 /* Reflect execution model, entry point name, push constants, and set 0/1 bindings from SPIR-V. */
 bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *out);
+
+/*
+ * Pack push-constant bytes for a promoted AddressSpace::Immediate buffer slot.
+ * Validates 4..=256B size, 4-byte alignment, device maxPushConstantsSize, and
+ * source bounds; zero-pads short setBytes slices and rejects unmapped/dirty buffers.
+ */
+bool kido_vk_pack_immediate_push_data(uint32_t imm_size,
+                                      uint32_t max_push_bytes,
+                                      bool is_bytes,
+                                      const uint8_t *bytes_src,
+                                      uint32_t bytes_len,
+                                      const uint8_t *buf_mapped,
+                                      uint64_t buf_len,
+                                      uint64_t buf_off,
+                                      bool buf_gpu_dirty,
+                                      uint8_t *out_dst,
+                                      size_t out_cap);

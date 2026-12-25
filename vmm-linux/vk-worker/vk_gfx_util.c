@@ -1706,3 +1706,32 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
   if (!ok) memset(out, 0, sizeof(*out));
   return ok;
 }
+
+bool kido_vk_pack_immediate_push_data(uint32_t imm_size,
+                                      uint32_t max_push_bytes,
+                                      bool is_bytes,
+                                      const uint8_t *bytes_src,
+                                      uint32_t bytes_len,
+                                      const uint8_t *buf_mapped,
+                                      uint64_t buf_len,
+                                      uint64_t buf_off,
+                                      bool buf_gpu_dirty,
+                                      uint8_t *out_dst,
+                                      size_t out_cap) {
+  if (!out_dst || imm_size < 4u || imm_size > 256u || (imm_size & 3u) != 0u) return false;
+  if (imm_size > max_push_bytes || (size_t)imm_size > out_cap) return false;
+
+  memset(out_dst, 0, imm_size);
+  if (is_bytes) {
+    if (!bytes_src || bytes_len == 0u) return false;
+    uint32_t copy_len = (bytes_len < imm_size) ? bytes_len : imm_size;
+    memcpy(out_dst, bytes_src, copy_len);
+    return true;
+  }
+
+  if (!buf_mapped || buf_gpu_dirty || buf_off >= buf_len) return false;
+  uint64_t avail = buf_len - buf_off;
+  if (avail < (uint64_t)imm_size) return false;
+  memcpy(out_dst, buf_mapped + buf_off, imm_size);
+  return true;
+}

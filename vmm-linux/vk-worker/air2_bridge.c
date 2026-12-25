@@ -198,6 +198,15 @@ void kido_air2_eval_coop_matrix_modes(const kido_air2_coop_mode_t *modes,
   if (out_fp32_8x8) *out_fp32_8x8 = fp32_f32;
 }
 
+uint32_t kido_air2_effective_immediate_bytes(uint32_t dev_max_push_bytes,
+                                             uint32_t requested_cap) {
+  if (requested_cap == 0u || dev_max_push_bytes < 128u) return 0u;
+  uint32_t eff = (requested_cap < dev_max_push_bytes) ? requested_cap : dev_max_push_bytes;
+  if (eff > KIDO_AIR2_MAX_IMMEDIATE_BYTES) eff = KIDO_AIR2_MAX_IMMEDIATE_BYTES;
+  eff &= ~3u;
+  return (eff >= 4u) ? eff : 0u;
+}
+
 bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out_caps) {
   const air2_api_t *api = load_air2_api();
   if (!api || !hw || !out_caps) return false;
@@ -224,6 +233,8 @@ bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out
   out_caps->subgroup_ops = hw->subgroup_ops;
   out_caps->subgroup_size = hw->subgroup_size ? hw->subgroup_size : 16u;
   out_caps->ssbo_offset_align = sanitize_pow2_align(hw->ssbo_offset_align);
+  out_caps->max_immediate_bytes =
+      kido_air2_effective_immediate_bytes(KIDO_AIR2_MAX_IMMEDIATE_BYTES, hw->max_immediate_bytes);
   return true;
 }
 
@@ -475,8 +486,21 @@ static bool extract_spirv_result(const air2_api_t *api,
   air2_graphics_info_t ginfo;
   memset(&ginfo, 0, sizeof(ginfo));
   uint32_t mtl_fn_type = 0u;
+  uint32_t imm_slot = 0u;
+  uint32_t imm_size = 0u;
   if (api->result_get_graphics_info(res, &ginfo) == AIR2_OK) {
     mtl_fn_type = kido_air2_fn_type_to_mtl(ginfo.fn_type);
+    if (ginfo.immediate_size != 0u) {
+      if (ginfo.immediate_size < 4u || ginfo.immediate_size > KIDO_AIR2_MAX_IMMEDIATE_BYTES ||
+          (ginfo.immediate_size & 3u) != 0u || ginfo.immediate_slot >= 31u ||
+          (res->binding_mask & (1u << ginfo.immediate_slot)) != 0u) {
+        api->result_free(res);
+        set_err(err_buf, err_cap, "air2 returned invalid immediate push constant metadata");
+        return false;
+      }
+      imm_slot = ginfo.immediate_slot;
+      imm_size = ginfo.immediate_size;
+    }
   }
 
   uint32_t *words = (uint32_t *)malloc(res->data_len);
@@ -492,6 +516,8 @@ static bool extract_spirv_result(const air2_api_t *api,
   out->binding_mask = res->binding_mask;
   out->readonly_mask = res->readonly_mask;
   out->mtl_fn_type = mtl_fn_type;
+  out->immediate_slot = imm_slot;
+  out->immediate_size = imm_size;
   api->result_free(res);
   return true;
 }

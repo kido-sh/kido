@@ -219,6 +219,43 @@ static void test_vk_gfx_util_tables(void) {
   assert(amip == 1u && alay == 3u);
   assert(!kido_vk_validate_attachment_coords(7u, 3u, 1u, 8u, 0u, 0u, 3u, 1u, 8u, 1u, 0u, 4u, &amip, &alay));
 
+  /* Validate AddressSpace::Immediate push-constant packing and bounds guards. */
+  {
+    const uint8_t src_bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    uint8_t dst[256];
+    memset(dst, 0xAA, sizeof(dst));
+    /* Short setBytes payload zero-pads trailing bytes up to imm_size. */
+    assert(kido_vk_pack_immediate_push_data(16u, 128u, true, src_bytes, 10u, NULL, 0u, 0u, false,
+                                            dst, sizeof(dst)));
+    assert(memcmp(dst, src_bytes, 10u) == 0);
+    for (size_t i = 10u; i < 16u; i++) assert(dst[i] == 0u);
+    /* Oversized setBytes copies prefix cleanly. */
+    assert(kido_vk_pack_immediate_push_data(8u, 128u, true, src_bytes, 16u, NULL, 0u, 0u, false,
+                                            dst, sizeof(dst)));
+    assert(memcmp(dst, src_bytes, 8u) == 0);
+    /* Coherent host-mapped buffer copy with non-zero offset. */
+    assert(kido_vk_pack_immediate_push_data(8u, 128u, false, NULL, 0u, src_bytes, 16u, 4u, false,
+                                            dst, sizeof(dst)));
+    assert(memcmp(dst, src_bytes + 4u, 8u) == 0);
+    /* Reject invalid sizes, device cap overflow, unmapped, dirty, or short buffers. */
+    assert(!kido_vk_pack_immediate_push_data(0u, 128u, true, src_bytes, 8u, NULL, 0u, 0u, false,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(10u, 128u, true, src_bytes, 10u, NULL, 0u, 0u, false,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(260u, 512u, true, src_bytes, 16u, NULL, 0u, 0u, false,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(160u, 128u, true, src_bytes, 16u, NULL, 0u, 0u, false,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(8u, 128u, true, NULL, 8u, NULL, 0u, 0u, false,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(8u, 128u, false, NULL, 0u, NULL, 16u, 0u, false,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(8u, 128u, false, NULL, 0u, src_bytes, 16u, 0u, true,
+                                             dst, sizeof(dst)));
+    assert(!kido_vk_pack_immediate_push_data(8u, 128u, false, NULL, 0u, src_bytes, 16u, 12u, false,
+                                             dst, sizeof(dst)));
+  }
+
   printf("vk_graphics_test: vk_gfx_util tables OK\n");
 }
 

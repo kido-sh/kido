@@ -1025,13 +1025,16 @@ static bool ckpt_serialize_to_sink(worker_t *w,
   if (ok) {
     uint32_t spv_total = 0;
     for (size_t i = 0; i < fset.count; i++) {
-      if (fset.items[i]->spirv && fset.items[i]->spirv_bytes > 0) spv_total++;
+      if (fset.items[i]->spirv && fset.items[i]->spirv_bytes > 0 &&
+          fset.items[i]->immediate_size == 0u) {
+        spv_total++;
+      }
     }
     if (spv_total > 0) {
       ok = kmst_sink_sec_begin(sink, KMST_SEC_VK_SPIRV, &sh_off, &sp_off);
       for (size_t i = 0; i < fset.count && ok; i++) {
         const vk_fn_spec_t *s = fset.items[i];
-        if (!s->spirv || s->spirv_bytes == 0) continue;
+        if (!s->spirv || s->spirv_bytes == 0 || s->immediate_size > 0u) continue;
         uint8_t spv_mac[KMST_SHA256_LEN];
         uint8_t is_bin_u8 = s->is_binary ? 1u : 0u;
         kmst_compute_spirv_mac(w->kmst_hmac_key, s->sha256, s->fn_type, is_bin_u8,
@@ -1520,9 +1523,17 @@ static bool rst_compile_fn_spec_fallback(worker_t *w, vk_fn_spec_t *spec, char *
     return false;
   }
   if (spec->lib_blob->kind == KMST_LIB_DATA) {
+    uint32_t lib_fn_type = KMTL_FN_TYPE_UNKNOWN;
+    (void)find_metallib_fn_type_sandboxed(w, spec->lib_blob->payload, spec->lib_blob->payload_len,
+                                          spec->name, &lib_fn_type, err_buf, err_cap);
+    air2_target_caps_t bin_caps;
+    if (!build_worker_air2_caps_for_stage(w, lib_fn_type, &bin_caps)) {
+      snprintf(err_buf, err_cap, "air2 stage caps init failed during checkpoint restore");
+      return false;
+    }
     kido_air2_spirv_t ar = {0};
     if (!compile_metallib_sandboxed(w, spec->lib_blob->payload, spec->lib_blob->payload_len,
-                                    spec->name, &caps, &ar, err_buf, err_cap)) {
+                                    spec->name, &bin_caps, &ar, err_buf, err_cap)) {
       return false;
     }
     kido_spv_info_t spv_info;
@@ -1532,6 +1543,16 @@ static bool rst_compile_fn_spec_fallback(worker_t *w, vk_fn_spec_t *spec, char *
         (!w->has_graphics && spv_info.mtl_fn_type != KMTL_FN_TYPE_KERNEL)) {
       free(ar.words);
       snprintf(err_buf, err_cap, "restored binary shader failed SPIR-V validation");
+      return false;
+    }
+    if (ar.immediate_size > 0u &&
+        (!spv_info.has_push_constants || spv_info.mtl_fn_type == KMTL_FN_TYPE_FRAGMENT ||
+         ar.immediate_slot >= KMTL_MAX_BUFFER_SLOTS || ar.immediate_size < 4u ||
+         ar.immediate_size > w->max_immediate_bytes ||
+         ar.immediate_size > w->props.limits.maxPushConstantsSize ||
+         (ar.immediate_size & 3u) != 0u)) {
+      free(ar.words);
+      snprintf(err_buf, err_cap, "restored binary shader has invalid immediate push constant layout");
       return false;
     }
     if (!fn_spec_charge_bytes(w, ar.bytes)) {
@@ -1545,6 +1566,16 @@ static bool rst_compile_fn_spec_fallback(worker_t *w, vk_fn_spec_t *spec, char *
     spec->binding_mask = ar.binding_mask | spv_info.buf_mask[set_idx];
     spec->readonly_mask = rst_merge_readonly_mask(ar.binding_mask, ar.readonly_mask,
                                                   spv_info.buf_readonly_mask[set_idx]);
+    if (ar.immediate_size > 0u && (spec->binding_mask & (1u << ar.immediate_slot)) != 0u) {
+      fn_spec_uncharge_bytes(w, ar.bytes);
+      free(ar.words);
+      spec->spirv = NULL;
+      spec->spirv_bytes = 0u;
+      snprintf(err_buf, err_cap, "restored immediate slot collides with descriptor binding");
+      return false;
+    }
+    spec->immediate_slot = ar.immediate_slot;
+    spec->immediate_size = ar.immediate_size;
     spec->is_binary = true;
     spec->fn_type = spv_info.mtl_fn_type;
     return true;
@@ -1857,6 +1888,8 @@ static bool rst_restore_function(worker_t *w, uint64_t handle, uint32_t cid, vk_
   fn->spirv_bytes = spec->spirv_bytes;
   fn->binding_mask = bmask;
   fn->readonly_mask = rmask;
+  fn->immediate_slot = spec->immediate_slot;
+  fn->immediate_size = spec->immediate_size;
   fn->spv_info = spv_info;
   fn->consts = consts;
   fn->num_consts = num_consts;
@@ -1941,10 +1974,17 @@ static bool rst_restore_compute_pso(worker_t *w,
     return false;
   }
 
+  uint32_t pcr_size = (spec->immediate_size > 0u) ? spec->immediate_size : 128u;
+  if (pcr_size > w->props.limits.maxPushConstantsSize || (pcr_size & 3u) != 0u) {
+    vkDestroyDescriptorSetLayout(w->device, dsl, NULL);
+    vkDestroyShaderModule(w->device, shader, NULL);
+    free(consts);
+    return false;
+  }
   VkPushConstantRange pcr = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .offset = 0,
-      .size = 128,
+      .size = pcr_size,
   };
   VkPipelineLayoutCreateInfo plci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1998,6 +2038,8 @@ static bool rst_restore_compute_pso(worker_t *w,
   p->pipe_layout = pl;
   p->binding_mask = bmask;
   p->readonly_mask = rmask;
+  p->immediate_slot = spec->immediate_slot;
+  p->immediate_size = spec->immediate_size;
   p->spv_info = spv_info;
   p->max_tg = max_tg;
   p->pso_flags = pso_flags;
@@ -2631,11 +2673,25 @@ static bool rst_restore_render_pso(worker_t *w,
     goto fail_rpso;
   }
 
-  tmp.has_push_constants = tmp.vtx_spv.has_push_constants || (tmp.has_frag && tmp.frag_spv.has_push_constants);
+  if (frag_spec && frag_spec->immediate_size > 0u) goto fail_rpso;
+  if (vtx_spec->immediate_size > 0u) {
+    if ((tmp.has_frag && tmp.frag_spv.has_push_constants) ||
+        vtx_spec->immediate_size > w->props.limits.maxPushConstantsSize ||
+        (vtx_spec->immediate_size & 3u) != 0u) {
+      goto fail_rpso;
+    }
+    tmp.vtx_immediate_slot = vtx_spec->immediate_slot;
+    tmp.vtx_immediate_size = vtx_spec->immediate_size;
+  }
+  tmp.has_push_constants = tmp.vtx_spv.has_push_constants ||
+                           (tmp.has_frag && tmp.frag_spv.has_push_constants) ||
+                           (tmp.vtx_immediate_size > 0u);
   VkPushConstantRange pcr = {
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .stageFlags = (tmp.vtx_immediate_size > 0u)
+                        ? VK_SHADER_STAGE_VERTEX_BIT
+                        : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT),
       .offset = 0,
-      .size = 128,
+      .size = (tmp.vtx_immediate_size > 0u) ? tmp.vtx_immediate_size : 128u,
   };
   VkPipelineLayoutCreateInfo plci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -3091,7 +3147,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
         }
         spec = fn_spec_create(w, lblob, lsha, fname, pdata, (size_t)plen, cached->fn_type,
                               cached->is_binary, cached->binding_mask, cached->readonly_mask,
-                              spv_ptr, cached->spirv_bytes);
+                              0u, 0u, spv_ptr, cached->spirv_bytes);
         free(tmp_spv);
         if (!spec) { ok = false; break; }
         if (memcmp(spec->sha256, fsha, KMST_SHA256_LEN) != 0) {
@@ -3102,7 +3158,7 @@ static bool handle_vmm_restore_buf(worker_t *w,
         spv_hits++;
       } else {
         spec = fn_spec_create(w, lblob, lsha, fname, pdata, (size_t)plen, KMTL_FN_TYPE_KERNEL,
-                              false, 0u, 0u, NULL, 0u);
+                              false, 0u, 0u, 0u, 0u, NULL, 0u);
         if (!spec) { ok = false; break; }
         if (memcmp(spec->sha256, fsha, KMST_SHA256_LEN) != 0) {
           fn_spec_release(w, spec);

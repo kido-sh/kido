@@ -138,6 +138,8 @@ typedef struct {
   bool is_binary;
   uint32_t binding_mask;
   uint32_t readonly_mask;
+  uint32_t immediate_slot;
+  uint32_t immediate_size;
   uint32_t *spirv;
   size_t spirv_bytes;
 } vk_fn_spec_t;
@@ -200,6 +202,8 @@ typedef struct {
   size_t spirv_bytes;
   uint32_t binding_mask;
   uint32_t readonly_mask;
+  uint32_t immediate_slot;
+  uint32_t immediate_size;
   kido_spv_info_t spv_info;
   vk_func_const_t *consts;
   uint32_t num_consts;
@@ -224,6 +228,8 @@ typedef struct {
   VkPipelineLayout pipe_layout;
   uint32_t binding_mask;
   uint32_t readonly_mask;
+  uint32_t immediate_slot;
+  uint32_t immediate_size;
   kido_spv_info_t spv_info;
   uint32_t max_tg;
   uint64_t pso_flags;
@@ -340,6 +346,8 @@ typedef struct {
   VkDescriptorSetLayout ds_layouts[2];
   VkPipelineLayout pipe_layout;
   bool has_push_constants;
+  uint32_t vtx_immediate_slot;
+  uint32_t vtx_immediate_size;
 
   uint32_t sample_count;
   uint32_t color_count;
@@ -593,6 +601,7 @@ typedef struct {
   bool has_int64;
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
+  uint32_t max_immediate_bytes;
   bool has_graphics;
   bool queue_has_graphics;
   bool has_dynamic_rendering;
@@ -1076,6 +1085,8 @@ static vk_fn_spec_t *fn_spec_create(worker_t *w,
                                     bool is_binary,
                                     uint32_t binding_mask,
                                     uint32_t readonly_mask,
+                                    uint32_t immediate_slot,
+                                    uint32_t immediate_size,
                                     const uint32_t *spirv,
                                     size_t spirv_bytes) {
   if (payload_len > SIZE_MAX - spirv_bytes) return NULL;
@@ -1117,6 +1128,8 @@ static vk_fn_spec_t *fn_spec_create(worker_t *w,
   s->is_binary = is_binary;
   s->binding_mask = binding_mask;
   s->readonly_mask = readonly_mask;
+  s->immediate_slot = immediate_slot;
+  s->immediate_size = immediate_size;
   s->spirv_bytes = spirv ? spirv_bytes : 0u;
   kmst_sha256_ctx_t ctx;
   uint32_t tag = 0x10u;
@@ -2467,6 +2480,25 @@ static bool vk_init(worker_t *w) {
   }
   w->has_graphics = w->queue_has_graphics && w->has_dynamic_rendering && w->has_sync2 &&
                     w->has_ext_dyn_state && (getenv("KIDO_VK_COMPUTE_ONLY") == NULL);
+
+  {
+    uint32_t req_imm = 0u;
+    const char *imm_bytes_env = getenv("KIDO_VK_IMMEDIATE_BYTES");
+    if (imm_bytes_env && imm_bytes_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long v = strtoul(imm_bytes_env, &end, 10);
+      if (end && *end == '\0' && v <= KIDO_AIR2_MAX_IMMEDIATE_BYTES) {
+        req_imm = (uint32_t)v;
+      }
+    } else {
+      const char *imm_env = getenv("KIDO_VK_IMMEDIATE");
+      if (imm_env && strcmp(imm_env, "1") == 0) {
+        req_imm = KIDO_AIR2_MAX_IMMEDIATE_BYTES;
+      }
+    }
+    w->max_immediate_bytes =
+        kido_air2_effective_immediate_bytes(w->props.limits.maxPushConstantsSize, req_imm);
+  }
 
   VkCommandPoolCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -4629,6 +4661,8 @@ typedef struct {
   uint32_t readonly_mask;
   uint32_t mtl_fn_type;
   uint32_t payload_len;
+  uint32_t immediate_slot;
+  uint32_t immediate_size;
   uint32_t reserved;
 } air_sb_resp_t;
 
@@ -5081,11 +5115,22 @@ static bool compile_metallib_sandboxed(worker_t *w,
     snprintf(err_buf, err_cap, "AIR compiler sandbox returned invalid SPIR-V size");
     return false;
   }
+  if (resp.immediate_size != 0u &&
+      (resp.immediate_size < 4u || resp.immediate_size > KIDO_AIR2_MAX_IMMEDIATE_BYTES ||
+       (resp.immediate_size & 3u) != 0u || resp.immediate_slot >= KMTL_MAX_BUFFER_SLOTS ||
+       (resp.binding_mask & (1u << resp.immediate_slot)) != 0u)) {
+    free(pay);
+    air_sandbox_kill(w);
+    snprintf(err_buf, err_cap, "AIR compiler sandbox returned invalid immediate push constant metadata");
+    return false;
+  }
   out->words = (uint32_t *)pay;
   out->bytes = resp.payload_len;
   out->binding_mask = resp.binding_mask;
   out->readonly_mask = resp.readonly_mask;
   out->mtl_fn_type = resp.mtl_fn_type;
+  out->immediate_slot = resp.immediate_slot;
+  out->immediate_size = resp.immediate_size;
   return true;
 }
 
@@ -5201,6 +5246,8 @@ static int run_air_sandbox(int fd) {
           resp.binding_mask = ar.binding_mask;
           resp.readonly_mask = ar.readonly_mask;
           resp.mtl_fn_type = ar.mtl_fn_type;
+          resp.immediate_slot = ar.immediate_slot;
+          resp.immediate_size = ar.immediate_size;
           resp.payload_len = (uint32_t)ar.bytes;
           cont = write_full(fd, &resp, sizeof(resp)) && write_full(fd, ar.words, ar.bytes);
           kido_air2_spirv_free(&ar);
@@ -5313,7 +5360,18 @@ static int run_air_sandbox(int fd) {
   return 0;
 }
 
-static bool build_worker_air2_caps(const worker_t *w, air2_target_caps_t *out_caps) {
+static bool build_worker_air2_caps_for_stage(const worker_t *w,
+                                             uint32_t fn_type,
+                                             air2_target_caps_t *out_caps) {
+  /*
+   * Vulkan vertex and fragment stages share PushConstant offset space [0..maxPushConstantsSize).
+   * Only promote vertex and compute stages to PushConstant at offset 0 so render pipelines never
+   * collide between vertex and fragment push-constant ranges.
+   */
+  uint32_t stage_imm_bytes =
+      (fn_type == KMTL_FN_TYPE_VERTEX || fn_type == KMTL_FN_TYPE_KERNEL)
+          ? w->max_immediate_bytes
+          : 0u;
   kido_air2_hw_info_t hw = {
       .has_float16 = w->has_fp16,
       .has_bfloat16 = w->has_bf16,
@@ -5328,8 +5386,13 @@ static bool build_worker_air2_caps(const worker_t *w, air2_target_caps_t *out_ca
       .subgroup_ops = w->subgroup_ops,
       .subgroup_size = w->subgroup_size,
       .ssbo_offset_align = (uint32_t)w->staging_align,
+      .max_immediate_bytes = stage_imm_bytes,
   };
   return kido_air2_build_caps(&hw, out_caps);
+}
+
+static bool build_worker_air2_caps(const worker_t *w, air2_target_caps_t *out_caps) {
+  return build_worker_air2_caps_for_stage(w, KMTL_FN_TYPE_UNKNOWN, out_caps);
 }
 
 static bool make_vk_temp_dir(char *out, size_t out_cap) {
@@ -6839,6 +6902,7 @@ typedef struct {
   ptrdiff_t buf_idx[2][KMTL_MAX_BUFFER_SLOTS];
   uint64_t buf_off[2][KMTL_MAX_BUFFER_SLOTS];
   bool is_bytes[2][KMTL_MAX_BUFFER_SLOTS];
+  const uint8_t *bytes_src[2][KMTL_MAX_BUFFER_SLOTS];
   uint64_t bytes_off[2][KMTL_MAX_BUFFER_SLOTS];
   uint32_t bytes_len[2][KMTL_MAX_BUFFER_SLOTS];
   ptrdiff_t tex_idx[2][KMTL_VK_MAX_GFX_TEXTURES];
@@ -7093,6 +7157,15 @@ static bool bind_stage_descriptor_set(worker_t *w,
   return true;
 }
 
+static const uint8_t *buf_cpu_read_ptr(const worker_t *w, const vk_buffer_t *b) {
+  if (!b || !b->active) return NULL;
+  if (b->mapped) return (const uint8_t *)b->mapped;
+  if (w && w->shm_base && (b->is_dmabuf || b->is_host_ptr) && b->shm_len >= b->aligned_len) {
+    return w->shm_base + b->shm_offset;
+  }
+  return NULL;
+}
+
 static bool prepare_draw_call(worker_t *w,
                               vk_cmd_slot_t *slot,
                               vk_render_enc_state_t *rs,
@@ -7280,7 +7353,31 @@ static bool prepare_draw_call(worker_t *w,
     return false;
   }
 
-  if (rpso->has_push_constants) {
+  if (rpso->vtx_immediate_size > 0u) {
+    uint32_t s = rpso->vtx_immediate_slot;
+    uint8_t imm_pc[KIDO_AIR2_MAX_IMMEDIATE_BYTES];
+    const uint8_t *bmapped = NULL;
+    uint64_t blen = 0ULL;
+    uint64_t boff = 0ULL;
+    bool bdirty = false;
+    if (!rs->is_bytes[0][s] && rs->buf_idx[0][s] >= 0 &&
+        (size_t)rs->buf_idx[0][s] < w->buffers_cap && w->buffers[rs->buf_idx[0][s]].active) {
+      const vk_buffer_t *b = &w->buffers[rs->buf_idx[0][s]];
+      bmapped = buf_cpu_read_ptr(w, b);
+      blen = b->aligned_len;
+      boff = rs->buf_off[0][s];
+      bdirty = b->gpu_dirty;
+    }
+    if (!kido_vk_pack_immediate_push_data(
+            rpso->vtx_immediate_size, w->props.limits.maxPushConstantsSize, rs->is_bytes[0][s],
+            rs->bytes_src[0][s], rs->bytes_len[0][s], bmapped, blen, boff, bdirty, imm_pc,
+            sizeof(imm_pc))) {
+      *out_err = "failed to pack vertex immediate push constants";
+      return false;
+    }
+    vkCmdPushConstants(cmd_buf, rpso->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                       rpso->vtx_immediate_size, imm_pc);
+  } else if (rpso->has_push_constants) {
     uint32_t ptr_pc[32] = {0};
     for (uint32_t s = 0; s < 16u; s++) {
       if (rs->is_bytes[0][s]) {
@@ -7900,6 +7997,33 @@ static bool handle_commit(worker_t *w,
           break;                                                                            \
         }                                                                                   \
         TOUCH_SAMP_IDX((size_t)comp_samp_idx[s_]);                                          \
+      }                                                                                     \
+      if (!bad && cp_->immediate_size > 0u) {                                               \
+        uint32_t s_ = cp_->immediate_slot;                                                  \
+        if (s_ >= KMTL_MAX_BUFFER_SLOTS) {                                                  \
+          bad = true;                                                                       \
+          bad_reason = "invalid compute immediate slot";                                    \
+        } else if (bound_is_bytes[s_]) {                                                    \
+          if (bound_bytes_len[s_] == 0u) {                                                  \
+            bad = true;                                                                     \
+            bad_reason = "empty setBytes payload for immediate push constant";              \
+          }                                                                                 \
+        } else if (bound_buf_idx[s_] >= 0) {                                                \
+          vk_buffer_t *ib_ = &w->buffers[bound_buf_idx[s_]];                                \
+          bool written_now_ = (ib_->last_touch_gen == touch_gen &&                          \
+                               slot->touched_written[ib_->last_touch_pos]);                 \
+          if (!buf_cpu_read_ptr(w, ib_) || ib_->gpu_dirty || ib_->inflight_write_refs > 0 ||\
+              written_now_ || bound_off[s_] >= ib_->aligned_len ||                          \
+              (ib_->aligned_len - bound_off[s_]) < (uint64_t)cp_->immediate_size) {         \
+            bad = true;                                                                     \
+            bad_reason = "immediate push constant slot requires coherent buffer or setBytes";\
+          } else {                                                                          \
+            TOUCH_BUF_IDX((size_t)bound_buf_idx[s_], false);                                \
+          }                                                                                 \
+        } else {                                                                            \
+          bad = true;                                                                       \
+          bad_reason = "missing buffer binding for compute immediate push constant";        \
+        }                                                                                   \
       }                                                                                     \
     } while (0)
 
@@ -8684,6 +8808,33 @@ static bool handle_commit(worker_t *w,
             }
           }
         }
+        if (!bad && rpso->vtx_immediate_size > 0u) {
+          uint32_t s = rpso->vtx_immediate_slot;
+          if (s >= KMTL_MAX_BUFFER_SLOTS) {
+            bad = true;
+            bad_reason = "invalid vertex immediate slot";
+          } else if (r_is_bytes[0][s]) {
+            if (r_bytes_len[0][s] == 0u) {
+              bad = true;
+              bad_reason = "empty setVertexBytes payload for immediate push constant";
+            }
+          } else if (r_buf_idx[0][s] >= 0) {
+            vk_buffer_t *ib = &w->buffers[r_buf_idx[0][s]];
+            bool written_now = (ib->last_touch_gen == touch_gen &&
+                                slot->touched_written[ib->last_touch_pos]);
+            if (!buf_cpu_read_ptr(w, ib) || ib->gpu_dirty || ib->inflight_write_refs > 0 ||
+                written_now || r_buf_off[0][s] >= ib->aligned_len ||
+                (ib->aligned_len - r_buf_off[0][s]) < (uint64_t)rpso->vtx_immediate_size) {
+              bad = true;
+              bad_reason = "vertex immediate push constant requires coherent buffer or setBytes";
+            } else {
+              TOUCH_BUF_IDX((size_t)r_buf_idx[0][s], false);
+            }
+          } else {
+            bad = true;
+            bad_reason = "missing vertex buffer binding for immediate push constant";
+          }
+        }
         break;
       }
 
@@ -9049,7 +9200,33 @@ static bool handle_commit(worker_t *w,
         break;
       }
 
-      {
+      if (cur_pso->immediate_size > 0u) {
+        uint32_t s = cur_pso->immediate_slot;
+        uint8_t imm_pc[KIDO_AIR2_MAX_IMMEDIATE_BYTES];
+        const uint8_t *bmapped = NULL;
+        uint64_t blen = 0ULL;
+        uint64_t boff = 0ULL;
+        bool bdirty = false;
+        if (!bound_is_bytes[s] && bound_buf_idx[s] >= 0 &&
+            (size_t)bound_buf_idx[s] < w->buffers_cap && w->buffers[bound_buf_idx[s]].active) {
+          const vk_buffer_t *b = &w->buffers[bound_buf_idx[s]];
+          bmapped = buf_cpu_read_ptr(w, b);
+          blen = b->aligned_len;
+          boff = bound_off[s];
+          bdirty = b->gpu_dirty;
+        }
+        if (!kido_vk_pack_immediate_push_data(
+                cur_pso->immediate_size, w->props.limits.maxPushConstantsSize, bound_is_bytes[s],
+                bound_bytes_src[s], bound_bytes_len[s], bmapped, blen, boff, bdirty, imm_pc,
+                sizeof(imm_pc))) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush;
+          bad_reason = "failed to pack compute immediate push constants";
+          break;
+        }
+        vkCmdPushConstants(cmd_buf, cur_pso->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           cur_pso->immediate_size, imm_pc);
+      } else {
         uint32_t ptr_pc[32] = {0};
         for (uint32_t s = 0; s < 16u; s++) {
           if (bound_is_bytes[s]) {
@@ -9115,7 +9292,33 @@ static bool handle_commit(worker_t *w,
         bad_reason = "vkAllocateDescriptorSets failed";
         break;
       }
-      {
+      if (cur_pso->immediate_size > 0u) {
+        uint32_t s = cur_pso->immediate_slot;
+        uint8_t imm_pc[KIDO_AIR2_MAX_IMMEDIATE_BYTES];
+        const uint8_t *bmapped = NULL;
+        uint64_t blen = 0ULL;
+        uint64_t boff = 0ULL;
+        bool bdirty = false;
+        if (!bound_is_bytes[s] && bound_buf_idx[s] >= 0 &&
+            (size_t)bound_buf_idx[s] < w->buffers_cap && w->buffers[bound_buf_idx[s]].active) {
+          const vk_buffer_t *b = &w->buffers[bound_buf_idx[s]];
+          bmapped = buf_cpu_read_ptr(w, b);
+          blen = b->aligned_len;
+          boff = bound_off[s];
+          bdirty = b->gpu_dirty;
+        }
+        if (!kido_vk_pack_immediate_push_data(
+                cur_pso->immediate_size, w->props.limits.maxPushConstantsSize, bound_is_bytes[s],
+                bound_bytes_src[s], bound_bytes_len[s], bmapped, blen, boff, bdirty, imm_pc,
+                sizeof(imm_pc))) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush;
+          bad_reason = "failed to pack compute immediate push constants";
+          break;
+        }
+        vkCmdPushConstants(cmd_buf, cur_pso->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           cur_pso->immediate_size, imm_pc);
+      } else {
         uint32_t ptr_pc[32] = {0};
         for (uint32_t s = 0; s < 16u; s++) {
           if (bound_is_bytes[s]) {
@@ -9851,6 +10054,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_set_buffer c;
       memcpy(&c, rec, sizeof(c));
       rs.is_bytes[st][c.index] = false;
+      rs.bytes_src[st][c.index] = NULL;
       rs.bytes_len[st][c.index] = 0;
       if (c.buf_handle == 0) {
         rs.buf_idx[st][c.index] = -1;
@@ -9895,6 +10099,7 @@ static bool handle_commit(worker_t *w,
       slot_note_staging_write(slot, staging_cursor);
       rs.buf_idx[st][c.index] = -1;
       rs.is_bytes[st][c.index] = true;
+      rs.bytes_src[st][c.index] = rec + sizeof(c);
       rs.bytes_off[st][c.index] = off;
       rs.bytes_len[st][c.index] = c.length;
       break;
@@ -11437,11 +11642,37 @@ static bool handle_create_render_pipeline(worker_t *w,
     return send_err(w->sock_fd, KMTL_ERR_COMPILE, "vkCreateDescriptorSetLayout(render) failed", out_cap);
   }
 
-  tmp.has_push_constants = tmp.vtx_spv.has_push_constants || (tmp.has_frag && tmp.frag_spv.has_push_constants);
+  if (frag_fn && frag_fn->immediate_size > 0u) {
+    vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
+    vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
+    if (tmp.frag_shader) vkDestroyShaderModule(w->device, tmp.frag_shader, NULL);
+    vkDestroyShaderModule(w->device, tmp.vtx_shader, NULL);
+    return send_err(w->sock_fd, KMTL_ERR_COMPILE,
+                    "fragment immediate push constants unsupported in render pipeline", out_cap);
+  }
+  if (vtx_fn->immediate_size > 0u) {
+    if ((tmp.has_frag && tmp.frag_spv.has_push_constants) ||
+        vtx_fn->immediate_size > w->props.limits.maxPushConstantsSize ||
+        (vtx_fn->immediate_size & 3u) != 0u) {
+      vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
+      vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
+      if (tmp.frag_shader) vkDestroyShaderModule(w->device, tmp.frag_shader, NULL);
+      vkDestroyShaderModule(w->device, tmp.vtx_shader, NULL);
+      return send_err(w->sock_fd, KMTL_ERR_COMPILE,
+                      "incompatible vertex immediate push constant layout", out_cap);
+    }
+    tmp.vtx_immediate_slot = vtx_fn->immediate_slot;
+    tmp.vtx_immediate_size = vtx_fn->immediate_size;
+  }
+  tmp.has_push_constants = tmp.vtx_spv.has_push_constants ||
+                           (tmp.has_frag && tmp.frag_spv.has_push_constants) ||
+                           (tmp.vtx_immediate_size > 0u);
   VkPushConstantRange pcr = {
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .stageFlags = (tmp.vtx_immediate_size > 0u)
+                        ? VK_SHADER_STAGE_VERTEX_BIT
+                        : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT),
       .offset = 0,
-      .size = 128,
+      .size = (tmp.vtx_immediate_size > 0u) ? tmp.vtx_immediate_size : 128u,
   };
   VkPipelineLayoutCreateInfo plci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -12195,6 +12426,8 @@ static bool handle_rpc(worker_t *w,
     size_t spirv_bytes = 0;
     uint32_t binding_mask = 0;
     uint32_t readonly_mask = 0;
+    uint32_t immediate_slot = 0;
+    uint32_t immediate_size = 0;
     uint32_t fn_type = KMTL_FN_TYPE_KERNEL;
     char err[1024] = {0};
 
@@ -12213,7 +12446,7 @@ static bool handle_rpc(worker_t *w,
         fn_type = lib_fn_type;
       }
       air2_target_caps_t caps;
-      if (!build_worker_air2_caps(w, &caps)) {
+      if (!build_worker_air2_caps_for_stage(w, lib_fn_type, &caps)) {
         free(consts);
         return send_err(w->sock_fd, KMTL_ERR_COMPILE, "failed to initialize air2 target capabilities", out_cap);
       }
@@ -12227,6 +12460,8 @@ static bool handle_rpc(worker_t *w,
       spirv_bytes = ar.bytes;
       binding_mask = ar.binding_mask;
       readonly_mask = ar.readonly_mask;
+      immediate_slot = ar.immediate_slot;
+      immediate_size = ar.immediate_size;
       if (ar.mtl_fn_type != KMTL_FN_TYPE_UNKNOWN) fn_type = ar.mtl_fn_type;
     } else {
       if (!kido_air2_available()) {
@@ -12281,9 +12516,21 @@ static bool handle_rpc(worker_t *w,
       free(consts);
       return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "graphics functions disabled on compute-only worker", out_cap);
     }
+    if (immediate_size > 0u &&
+        (!spv_info.has_push_constants || fn_type == KMTL_FN_TYPE_FRAGMENT ||
+         immediate_slot >= KMTL_MAX_BUFFER_SLOTS || immediate_size < 4u ||
+         immediate_size > w->max_immediate_bytes ||
+         immediate_size > w->props.limits.maxPushConstantsSize ||
+         (immediate_size & 3u) != 0u || (binding_mask & (1u << immediate_slot)) != 0u)) {
+      free(spirv);
+      free(consts);
+      return send_err(w->sock_fd, KMTL_ERR_COMPILE,
+                      "compiled shader has invalid immediate push constant layout", out_cap);
+    }
 
     vk_fn_spec_t *spec = fn_spec_create(w, lib->blob, NULL, fn_name, in_payload, in_len, fn_type,
-                                        lib->is_binary, binding_mask, readonly_mask, spirv, spirv_bytes);
+                                        lib->is_binary, binding_mask, readonly_mask,
+                                        immediate_slot, immediate_size, spirv, spirv_bytes);
     free(spirv);
     if (!spec) {
       free(consts);
@@ -12324,6 +12571,8 @@ static bool handle_rpc(worker_t *w,
     fn->spirv_bytes = spec->spirv_bytes;
     fn->binding_mask = binding_mask;
     fn->readonly_mask = readonly_mask;
+    fn->immediate_slot = immediate_slot;
+    fn->immediate_size = immediate_size;
     fn->spv_info = spv_info;
     fn->consts = consts;
     fn->num_consts = fr.num_constants;
@@ -12417,10 +12666,17 @@ static bool handle_rpc(worker_t *w,
       return send_err(w->sock_fd, KMTL_ERR_COMPILE, "vkCreateDescriptorSetLayout failed", out_cap);
     }
 
+    uint32_t pcr_size = (fn->immediate_size > 0u) ? fn->immediate_size : 128u;
+    if (pcr_size > w->props.limits.maxPushConstantsSize || (pcr_size & 3u) != 0u) {
+      vkDestroyDescriptorSetLayout(w->device, dsl, NULL);
+      vkDestroyShaderModule(w->device, shader, NULL);
+      return send_err(w->sock_fd, KMTL_ERR_COMPILE,
+                      "push constant range exceeds device maxPushConstantsSize", out_cap);
+    }
     VkPushConstantRange pcr = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         .offset = 0,
-        .size = 128,
+        .size = pcr_size,
     };
     VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -12487,6 +12743,8 @@ static bool handle_rpc(worker_t *w,
     p->pipe_layout = pl;
     p->binding_mask = fn->binding_mask;
     p->readonly_mask = fn->readonly_mask;
+    p->immediate_slot = fn->immediate_slot;
+    p->immediate_size = fn->immediate_size;
     p->spv_info = fn->spv_info;
     p->max_tg = max_tg;
     p->pso_flags = req->arg1;

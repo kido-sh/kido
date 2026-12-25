@@ -49,9 +49,10 @@ extern "C" {
 #define AIR2_FN_FRAGMENT 1u
 #define AIR2_FN_COMPUTE  2u
 
-#define AIR2_TEX_BIND_BASE      32u
-#define AIR2_SAMP_BIND_BASE     48u
-#define AIR2_LOCAL_SIZE_ID_BASE 65536u
+#define AIR2_TEX_BIND_BASE       32u
+#define AIR2_SAMP_BIND_BASE      48u
+#define AIR2_LOCAL_SIZE_ID_BASE  65536u
+#define AIR2_MAX_IMMEDIATE_BYTES 256u
 
 typedef enum air2_status {
   AIR2_OK = 0,
@@ -93,7 +94,8 @@ typedef struct air2_target_caps {
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
   uint8_t _pad[3];
-  uint32_t reserved[8];
+  uint32_t max_immediate_bytes;
+  uint32_t reserved[7];
 } air2_target_caps_t;
 
 typedef struct air2_metallib_func {
@@ -132,7 +134,9 @@ typedef struct air2_graphics_info {
   bool writes_depth;
   bool early_fragment_tests;
   uint8_t _pad2[2];
-  uint32_t reserved[8];
+  uint32_t immediate_slot;
+  uint32_t immediate_size;
+  uint32_t reserved[6];
 } air2_graphics_info_t;
 
 typedef struct air2_msl_macro {
@@ -149,6 +153,7 @@ typedef struct air2_context air2_context_t;
 #define KIDO_AIR2_LOCAL_SIZE_SPEC_ID_BASE 65536u
 #define KIDO_AIR2_MAX_SPIRV_BYTES (8u << 20)
 #define KIDO_AIR2_MAX_GLSL_BYTES (8u << 20)
+#define KIDO_AIR2_MAX_IMMEDIATE_BYTES 256u
 
 /* Hardware capabilities gathered from Vulkan physical device queries. */
 typedef struct kido_air2_hw_info {
@@ -165,6 +170,7 @@ typedef struct kido_air2_hw_info {
   uint32_t subgroup_ops;
   uint32_t subgroup_size;
   uint32_t ssbo_offset_align;
+  uint32_t max_immediate_bytes;
 } kido_air2_hw_info_t;
 
 /* Portable summary of a Vulkan VkCooperativeMatrixPropertiesKHR entry. */
@@ -188,6 +194,8 @@ typedef struct kido_air2_spirv {
   uint32_t binding_mask;
   uint32_t readonly_mask;
   uint32_t mtl_fn_type; /* 1=vertex, 2=fragment, 3=kernel, 0=unknown */
+  uint32_t immediate_slot;
+  uint32_t immediate_size;
 } kido_air2_spirv_t;
 
 /* Owned GLSL 450 output translated from MSL source via libair2. */
@@ -217,6 +225,15 @@ void kido_air2_eval_coop_matrix_modes(const kido_air2_coop_mode_t *modes,
                                       bool has_fp16_storage,
                                       bool *out_fp16_8x8,
                                       bool *out_fp32_8x8);
+
+/*
+ * Compute the effective PushConstant / AddressSpace::Immediate byte cap from
+ * Vulkan device maxPushConstantsSize and an opt-in requested cap. Clamped to
+ * KIDO_AIR2_MAX_IMMEDIATE_BYTES (256B), aligned down to 4 bytes, or 0 when
+ * disabled or unsupported (< 128B Vulkan spec minimum).
+ */
+uint32_t kido_air2_effective_immediate_bytes(uint32_t dev_max_push_bytes,
+                                             uint32_t requested_cap);
 
 /*
  * Populate a versioned air2_target_caps_t descriptor from Vulkan device

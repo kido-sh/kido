@@ -826,6 +826,74 @@ int main(int argc, char **argv) {
   assert(!kido_air2_compile_metallib(NULL, mlib, mlib_len, "vec_add", &caps, &spv, err,
                                      sizeof(err)));
 
+  /* 6b. PushConstant / AddressSpace::Immediate capability clamping & Metal 4.1 promotion. */
+  assert(kido_air2_effective_immediate_bytes(256u, 0u) == 0u);
+  assert(kido_air2_effective_immediate_bytes(64u, 256u) == 0u);
+  assert(kido_air2_effective_immediate_bytes(128u, 256u) == 128u);
+  assert(kido_air2_effective_immediate_bytes(256u, 256u) == 256u);
+  assert(kido_air2_effective_immediate_bytes(512u, 512u) == 256u);
+  assert(kido_air2_effective_immediate_bytes(256u, 131u) == 128u);
+  assert(kido_air2_effective_immediate_bytes(128u, 64u) == 64u);
+
+  kido_air2_hw_info_t hw_imm = hw;
+  hw_imm.max_immediate_bytes = 128u;
+  air2_target_caps_t caps_imm128;
+  assert(kido_air2_build_caps(&hw_imm, &caps_imm128));
+  assert(caps_imm128.max_immediate_bytes == 128u);
+  hw_imm.max_immediate_bytes = 512u;
+  air2_target_caps_t caps_imm256;
+  assert(kido_air2_build_caps(&hw_imm, &caps_imm256));
+  assert(caps_imm256.max_immediate_bytes == 256u);
+  hw_imm.max_immediate_bytes = 64u;
+  air2_target_caps_t caps_imm64;
+  assert(kido_air2_build_caps(&hw_imm, &caps_imm64));
+  assert(caps_imm64.max_immediate_bytes == 64u);
+
+  const char *m41_fixture = "../../../air2/crates/air2-naga/tests/fixtures/real_metal41_shaders.metallib";
+  if (access(m41_fixture, R_OK) == 0) {
+    size_t m41_len = 0;
+    uint8_t *m41_mlib = read_file_all(m41_fixture, &m41_len);
+
+    /* Default caps (max_immediate_bytes = 0): zero immediate promotion. */
+    assert(kido_air2_compile_metallib(&sess, m41_mlib, m41_len, "add_small_uniform", &caps, &spv,
+                                      err, sizeof(err)));
+    assert(spv.immediate_size == 0u);
+    assert((spv.binding_mask & (1u << 2)) != 0u);
+    kido_air2_spirv_free(&spv);
+
+    /* Opt-in 256B: small 32B uniform promotes to Immediate; 288B oversized falls back. */
+    assert(kido_air2_compile_metallib(&sess, m41_mlib, m41_len, "add_small_uniform", &caps_imm256,
+                                      &spv, err, sizeof(err)));
+    assert(spv.immediate_slot == 2u && spv.immediate_size == 32u);
+    assert((spv.binding_mask & (1u << 2)) == 0u);
+    assert(spirv_has_spec_id(spv.words, spv.bytes, 65536u));
+    kido_air2_spirv_free(&spv);
+
+    assert(kido_air2_compile_metallib(&sess, m41_mlib, m41_len, "add_oversized_uniform",
+                                      &caps_imm256, &spv, err, sizeof(err)));
+    assert(spv.immediate_size == 0u);
+    assert((spv.binding_mask & (1u << 2)) != 0u);
+    kido_air2_spirv_free(&spv);
+
+    /* Opt-in 128B on vertex shader: 96B FrameUniforms promotes, binding_mask becomes 0. */
+    assert(kido_air2_compile_metallib(&sess, m41_mlib, m41_len, "render_vs", &caps_imm128, &spv,
+                                      err, sizeof(err)));
+    assert(spv.mtl_fn_type == 1u);
+    assert(spv.immediate_slot == 0u && spv.immediate_size == 96u);
+    assert(spv.binding_mask == 0u);
+    kido_air2_spirv_free(&spv);
+
+    /* Lower cap (64B < 96B) falls back cleanly to standard descriptor binding. */
+    assert(kido_air2_compile_metallib(&sess, m41_mlib, m41_len, "render_vs", &caps_imm64, &spv,
+                                      err, sizeof(err)));
+    assert(spv.immediate_size == 0u);
+    assert(spv.binding_mask == 1u);
+    kido_air2_spirv_free(&spv);
+
+    free(m41_mlib);
+    printf("air2_bridge_test: Metal 4.1 immediate push-constant promotion & fallback OK\n");
+  }
+
   /* 7. Optional real .metallib verification when passed on argv[1]. */
   if (argc > 1) {
     size_t real_len = 0;
@@ -841,8 +909,11 @@ int main(int argc, char **argv) {
       const char *kname = real_names + off;
       size_t klen = strlen(kname);
       assert(klen > 0);
-      assert(kido_air2_compile_metallib(&sess, real_mlib, real_len, kname, &caps, &spv, err,
-                                        sizeof(err)));
+      if (!kido_air2_compile_metallib(&sess, real_mlib, real_len, kname, &caps, &spv, err,
+                                      sizeof(err))) {
+        fprintf(stderr, "air2_bridge_test: failed compiling '%s': %s\n", kname, err);
+        assert(false);
+      }
       assert(spirv_has_spec_id(spv.words, spv.bytes, 65536u));
       assert(spirv_has_spec_id(spv.words, spv.bytes, 65537u));
       assert(spirv_has_spec_id(spv.words, spv.bytes, 65538u));
