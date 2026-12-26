@@ -10,6 +10,7 @@
 #include "kmtl_surface.h"
 #include "air2_bridge.h"
 #include "vk_bc_decode.h"
+#include "vk_cache.h"
 #include "vk_display.h"
 #include "vk_gfx_align.h"
 #include "vk_gfx_util.h"
@@ -596,6 +597,7 @@ typedef struct {
   uint32_t queue_family;
   VkQueue queue;
   VkCommandPool cmd_pool;
+  kido_vk_cache_t pipe_cache;
 
   vk_cmd_slot_t **all_slots;
   size_t all_slots_len;

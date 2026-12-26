@@ -2306,10 +2306,12 @@ VkPipeline get_or_create_vk_pipeline(worker_t *w,
       .layout = p->pipe_layout,
   };
   VkPipeline pipe = VK_NULL_HANDLE;
-  VkResult vr = vkCreateComputePipelines(w->device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe);
+  VkResult vr = vkCreateComputePipelines(w->device, kido_vk_cache_handle(&w->pipe_cache), 1, &cpci,
+                                         NULL, &pipe);
   free(entries);
   free(sdata);
   if (vr != VK_SUCCESS) return VK_NULL_HANDLE;
+  kido_vk_cache_mark_dirty(&w->pipe_cache, monotonic_ns());
 
   if (!pso_push_spec_lru(p, tx, ty, tz, pipe, w->max_pso_specs, slot)) {
     vkDestroyPipeline(w->device, pipe, NULL);
@@ -2554,12 +2556,15 @@ VkPipeline create_vk_render_pipeline_variant(worker_t *w,
   };
 
   VkPipeline pipe = VK_NULL_HANDLE;
-  VkResult vr = vkCreateGraphicsPipelines(w->device, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe);
+  VkResult vr = vkCreateGraphicsPipelines(w->device, kido_vk_cache_handle(&w->pipe_cache), 1, &gpci,
+                                          NULL, &pipe);
   free(v_entries);
   free(v_data);
   free(f_entries);
   free(f_data);
-  return (vr == VK_SUCCESS) ? pipe : VK_NULL_HANDLE;
+  if (vr != VK_SUCCESS) return VK_NULL_HANDLE;
+  kido_vk_cache_mark_dirty(&w->pipe_cache, monotonic_ns());
+  return pipe;
 }
 
 VkPipeline get_or_create_render_variant(worker_t *w,

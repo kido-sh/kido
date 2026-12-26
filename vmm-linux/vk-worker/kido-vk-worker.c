@@ -1751,6 +1751,20 @@ static bool vk_init(worker_t *w) {
   }
   vkGetDeviceQueue(w->device, w->queue_family, 0, &w->queue);
 
+  {
+    kido_vk_cache_key_t cache_key;
+    memset(&cache_key, 0, sizeof(cache_key));
+    cache_key.vendor_id = w->props.vendorID;
+    cache_key.device_id = w->props.deviceID;
+    cache_key.driver_version = w->props.driverVersion;
+    cache_key.air2_abi_tag = ((uint32_t)KMTL_PROTO_VERSION << 16) ^
+                             ((uint32_t)(AIR2_LOCAL_SIZE_ID_BASE & 0xFFFFu)) ^
+                             ((w->subgroup_size & 0xFFu) << 8) ^
+                             (w->has_subgroup_size_control ? 1u : 0u);
+    memcpy(cache_key.pipeline_cache_uuid, w->props.pipelineCacheUUID, VK_UUID_SIZE);
+    (void)kido_vk_cache_open(&w->pipe_cache, w->device, &cache_key, NULL);
+  }
+
   if (w->has_dmabuf_ext) {
     w->pfn_get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(
         w->device, "vkGetMemoryFdPropertiesKHR");
@@ -2212,6 +2226,7 @@ static void vk_destroy_device_objects(worker_t *w) {
       vkDestroyCommandPool(w->device, w->cmd_pool, NULL);
       w->cmd_pool = VK_NULL_HANDLE;
     }
+    kido_vk_cache_close(&w->pipe_cache, w->device);
     vkDestroyDevice(w->device, NULL);
     w->device = VK_NULL_HANDLE;
   }
@@ -5056,6 +5071,12 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
     int pr = ppoll(&pfd, 1, &ts, NULL);
     if (pr > 0) break;
     if (pr < 0 && errno != EINTR) break;
+  }
+  if (w->slots_in_flight == 0 && w->pipe_cache.dirty) {
+    struct pollfd idle_pfd = {.fd = w->sock_fd, .events = POLLIN, .revents = 0};
+    if (poll(&idle_pfd, 1, 0) == 0) {
+      (void)kido_vk_cache_maybe_flush(&w->pipe_cache, w->device, monotonic_ns());
+    }
   }
   return true;
 }
