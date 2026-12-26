@@ -1811,6 +1811,12 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
                            shmPath:(NSString *)shmPath
                              stats:(kmst_stats_t *_Nullable)statsOut
                              error:(NSError **)errorOut {
+  if (self->_gfx.accel_structs.count > 0) {
+    if (errorOut) {
+      *errorOut = kmst_err(ENOTSUP, @"live checkpoint unsupported while acceleration structures are active");
+    }
+    return NO;
+  }
   uint64_t tSerStart = kmst_now_ns();
   uint64_t shmCopied = 0;
 

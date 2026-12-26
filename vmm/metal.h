@@ -32,6 +32,7 @@ typedef struct {
   uint32_t max_surfaces_client;
   uint32_t max_iosurf_client;
   uint32_t max_iosurf_global;
+  uint32_t max_accel_structs_client;
 } kmtl_quotas_t;
 
 void kido_vmm_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

@@ -195,6 +195,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) BOOL removed;
 @property (nonatomic) BOOL allowGraphics;
 @property (nonatomic) BOOL allowDisplay;
+@property (nonatomic) BOOL allowRaytracing;
 @property (nonatomic, strong, nullable) id<MTLDevice> slotGpu;
 @property (nonatomic) uint64_t sessionToken;
 @property (nonatomic) NSUInteger pendingBuffers;
@@ -273,6 +274,7 @@ typedef struct {
   kmtl_handle_table_t samplers;
   kmtl_handle_table_t depth_stencils;
   kmtl_handle_table_t render_pipelines;
+  kmtl_handle_table_t accel_structs;
   kmtl_handle_table_t fast_buffers;
   kmtl_handle_table_t fast_clients;
   kmtl_handle_table_t fast_queues;
@@ -373,6 +375,7 @@ API_AVAILABLE(macos(27.0))
                    extraLen:(uint32_t)extraLen;
 - (void)failPendingElem:(KidoMetalPendingElem *)pe status:(int32_t)status message:(NSString *_Nullable)msg;
 - (BOOL)isSessionValid:(uint32_t)clientId token:(uint64_t)token generation:(uint64_t)gen;
+- (void)handleElement:(VZVirtioQueueElement *)elem;
 @end
 
 /* Shared reply and host-GPU helpers implemented in metal.m. */

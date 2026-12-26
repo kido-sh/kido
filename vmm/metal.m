@@ -9,6 +9,7 @@
 #import "metal_display.h"
 #import "metal_graphics.h"
 #import "metal_iosurface.h"
+#import "metal_raytracing.h"
 
 #include <errno.h>
 #include <math.h>
@@ -208,6 +209,7 @@ static uint32_t featureFlagsForGPU(id<MTLDevice> _Nullable gpu) {
   if (gpu.hasUnifiedMemory) f |= KMTL_FEAT_UNIFIED_MEMORY;
   if ([gpu supportsFamily:MTLGPUFamilyApple7]) f |= KMTL_FEAT_SIMDGROUP_MATRIX;
   if ([gpu supportsFamily:MTLGPUFamilyApple9] || [gpu supportsFamily:MTLGPUFamilyMetal3]) f |= KMTL_FEAT_BFLOAT16;
+  if ([gpu supportsRaytracing]) f |= KMTL_FEAT_RAYTRACING;
   return f;
 }
 
@@ -1718,6 +1720,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     cs.slotGeneration = hs->generation;
     cs.allowGraphics = ((hs->effective_features & KMTL_FEAT_GRAPHICS) != 0);
     cs.allowDisplay = ((hs->effective_features & KMTL_FEAT_DISPLAY) != 0);
+    cs.allowRaytracing = ((hs->effective_features & KMTL_FEAT_RAYTRACING) != 0);
     cs.slotGpu = self.slotGPUs[@(hs->slot_id)] ?: _gpu;
     cs.sessionToken = self.nextSessionToken++;
     self.clients[@(req.client_id)] = cs;
@@ -1955,6 +1958,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     if ([self handleGraphicsOpcode:req element:elem]) return;
     if ([self handleDisplayOpcode:req element:elem]) return;
     if ([self handleIOSurfaceOpcode:req element:elem]) return;
+    if ([self handleRaytracingOpcode:req element:elem]) return;
     replyErrorNow(elem, KMTL_ERR_UNSUPP, @"unsupported opcode");
     return;
   }
@@ -2958,7 +2962,10 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
   id<MTLComputeCommandEncoder> compEnc = nil;
   id<MTLBlitCommandEncoder> blitEnc = nil;
   id<MTLRenderCommandEncoder> renderEnc = nil;
+  id<MTLAccelerationStructureCommandEncoder> accelEnc = nil;
   kmtl_gfx_enc_state_t gfxEncState = {0};
+  kmtl_rt_enc_state_t rtEncState = {0};
+  NSMutableDictionary<NSNumber *, KidoMetalRTBuildUpdate *> *rtBuildUpdates = nil;
   id<MTLComputePipelineState> currentPSO = nil;
   kmtl_trace_cb_t *traceCB = _tracer ? calloc(1, sizeof(*traceCB)) : NULL;
   NSString *currentPSOName = nil;
@@ -2966,6 +2973,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 
   BOOL allowGraphics = cs.allowGraphics;
   BOOL allowDisplay = cs.allowDisplay;
+  BOOL allowRaytracing = cs.allowRaytracing;
   kmtl_present_list_t pendingPresents = {0};
 
   size_t pos = 0;
@@ -2992,7 +3000,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
 
         switch (hdr.op) {
         case KMTL_CMD_BEGIN_COMPUTE: {
-          if (compEnc || blitEnc || renderEnc) {
+          if (compEnc || blitEnc || renderEnc || accelEnc) {
             bad = YES;
             break;
           }
@@ -3016,7 +3024,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         }
 
         case KMTL_CMD_BEGIN_BLIT: {
-          if (compEnc || blitEnc || renderEnc) {
+          if (compEnc || blitEnc || renderEnc || accelEnc) {
             bad = YES;
             break;
           }
@@ -3047,6 +3055,10 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
             [renderEnc endEncoding];
             renderEnc = nil;
             memset(&gfxEncState, 0, sizeof(gfxEncState));
+          } else if (accelEnc) {
+            [accelEnc endEncoding];
+            accelEnc = nil;
+            rtEncState.accel_enc = nil;
           }
           break;
         }
@@ -3416,6 +3428,33 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         }
 
         default:
+          if (kmtl_is_raytracing_cmd_op(hdr.op)) {
+            if (![self execRaytracingCommand:hdr
+                                      record:rec
+                                    clientId:req.client_id
+                                      device:dev
+                             allowRaytracing:allowRaytracing
+                               commandBuffer:cb
+                              computeEncoder:compEnc
+                                 blitEncoder:blitEnc
+                               renderEncoder:renderEnc
+                                boundBuffers:boundBuffers
+                                    accelEnc:&accelEnc
+                                     rtState:&rtEncState
+                              pendingUpdates:&rtBuildUpdates
+                                        pins:&pinList
+                                    overflow:&pinnedOverflow
+                                   badStatus:&badStatus
+                                   badReason:&badReason]) {
+              bad = YES;
+            }
+            break;
+          }
+          if (accelEnc && hdr.op == KMTL_CMD_BEGIN_RENDER_PASS) {
+            bad = YES;
+            badReason = @"cannot begin render pass while acceleration structure encoder is active";
+            break;
+          }
           if (!allowGraphics && kmtl_is_graphics_cmd_op(hdr.op)) {
             bad = YES;
             badStatus = KMTL_ERR_UNSUPP;
@@ -3443,10 +3482,12 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
       if (compEnc) [compEnc endEncoding];
       if (blitEnc) [blitEnc endEncoding];
       if (renderEnc) [renderEnc endEncoding];
+      if (accelEnc) [accelEnc endEncoding];
     } @catch (NSException *ex) {
       if (compEnc) @try { [compEnc endEncoding]; } @catch (NSException *_) {}
       if (blitEnc) @try { [blitEnc endEncoding]; } @catch (NSException *_) {}
       if (renderEnc) @try { [renderEnc endEncoding]; } @catch (NSException *_) {}
+      if (accelEnc) @try { [accelEnc endEncoding]; } @catch (NSException *_) {}
       bad = YES;
       badReason = ex.reason ?: @"Metal encoder rejected command stream";
     }
@@ -3471,6 +3512,8 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"completion tracker allocation failed");
     return;
   }
+
+  [self commitRaytracingBuildUpdates:rtBuildUpdates];
 
   if (pendingPresents.count > 0) {
     [self dispatchPendingPresents:kmtl_present_list_items(&pendingPresents)

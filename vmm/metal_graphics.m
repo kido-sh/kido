@@ -34,6 +34,7 @@ bool kmtl_gfx_init(kmtl_gfx_state_t *g) {
   if (!kmtl_ht_init(&g->samplers, 64, kmtl_release_cf_entry)) goto fail;
   if (!kmtl_ht_init(&g->depth_stencils, 64, kmtl_release_cf_entry)) goto fail;
   if (!kmtl_ht_init(&g->render_pipelines, 64, kmtl_release_cf_entry)) goto fail;
+  if (!kmtl_ht_init(&g->accel_structs, 64, kmtl_release_cf_entry)) goto fail;
   if (!kmtl_ht_init(&g->fast_buffers, 256, NULL)) goto fail;
   if (!kmtl_ht_init(&g->fast_clients, 64, NULL)) goto fail;
   if (!kmtl_ht_init(&g->fast_queues, 64, NULL)) goto fail;
@@ -50,6 +51,7 @@ void kmtl_gfx_destroy(kmtl_gfx_state_t *g) {
   kmtl_ht_destroy(&g->samplers);
   kmtl_ht_destroy(&g->depth_stencils);
   kmtl_ht_destroy(&g->render_pipelines);
+  kmtl_ht_destroy(&g->accel_structs);
   kmtl_ht_destroy(&g->fast_buffers);
   kmtl_ht_destroy(&g->fast_clients);
   kmtl_ht_destroy(&g->fast_queues);
@@ -62,6 +64,7 @@ void kmtl_gfx_clear_all(kmtl_gfx_state_t *g) {
   kmtl_ht_clear(&g->samplers);
   kmtl_ht_clear(&g->depth_stencils);
   kmtl_ht_clear(&g->render_pipelines);
+  kmtl_ht_clear(&g->accel_structs);
   kmtl_ht_clear(&g->fast_buffers);
   kmtl_ht_clear(&g->fast_clients);
   kmtl_ht_clear(&g->fast_queues);
@@ -74,6 +77,7 @@ void kmtl_gfx_close_client(kmtl_gfx_state_t *g, uint32_t client_id) {
   kmtl_ht_remove_client(&g->samplers, client_id);
   kmtl_ht_remove_client(&g->depth_stencils, client_id);
   kmtl_ht_remove_client(&g->render_pipelines, client_id);
+  kmtl_ht_remove_client(&g->accel_structs, client_id);
   kmtl_ht_remove_client(&g->fast_buffers, client_id);
   kmtl_ht_remove_client(&g->fast_queues, client_id);
   kmtl_ht_remove_client(&g->fast_pipelines, client_id);

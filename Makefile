@@ -155,10 +155,10 @@ $(OUT)/kido-agent-linux-amd64: $(AGENT_RS_SOURCES)
 
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.
-$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
+$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/metal_raytracing.m vmm/metal_raytracing.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
 	@mkdir -p $(OUT)
 	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 \
-	  -framework AppKit -framework CoreServices -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
+	  -framework AppKit -framework CoreServices -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/metal_raytracing.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
 
 # Native Hypervisor.framework MAP_PRIVATE CoW microVM helper; `make sign` gives it com.apple.security.hypervisor.
 $(OUT)/kido-vmm-hvf: $(VMM_LINUX_SOURCES)
@@ -397,9 +397,13 @@ test-vmm:
 	$(OUT)/nat_proxy_test
 	xcrun clang -fobjc-arc -O1 -g -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 -fsanitize=address,undefined \
 	  -framework AppKit -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization \
-	  -o $(OUT)/metal_checkpoint_test vmm/metal_checkpoint_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
+	  -o $(OUT)/metal_checkpoint_test vmm/metal_checkpoint_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/metal_raytracing.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
 	$(OUT)/metal_checkpoint_test
 	xcrun clang -fobjc-arc -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -mmacosx-version-min=13.0 -fsanitize=address,undefined \
 	  -framework AppKit -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization \
-	  -o $(OUT)/metal_iosurface_test vmm/metal_iosurface_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
+	  -o $(OUT)/metal_iosurface_test vmm/metal_iosurface_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/metal_raytracing.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
 	$(OUT)/metal_iosurface_test
+	xcrun clang -fobjc-arc -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -mmacosx-version-min=13.0 -fsanitize=address,undefined \
+	  -framework AppKit -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization \
+	  -o $(OUT)/metal_raytracing_test vmm/metal_raytracing_test.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/metal_raytracing.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c
+	$(OUT)/metal_raytracing_test
