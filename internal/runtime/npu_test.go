@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -9,13 +10,14 @@ import (
 )
 
 func TestPrepareNPUValidation(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	seedTestImage(t, home)
+	seedTestImageWithPlatform(t, home, "linux-host", GuestOSLinux, goruntime.GOARCH)
 	ctx := context.Background()
 
 	rQEMU := &Runtime{Home: home, Backend: backendQEMU}
 	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", NPUMemoryMB: 128}); err == nil || !strings.Contains(err.Error(), "--npu-memory requires --npu") {
-		t.Fatalf("expected --npu-memory requires --gpu-like error, got %v", err)
+		t.Fatalf("expected --npu-memory requires --npu error, got %v", err)
 	}
 	if _, err := rQEMU.prepare(ctx, engine.CreateOptions{Image: "darwin", NPUWorker: "/usr/local/libexec/kido/kido-npu-worker"}); err == nil || !strings.Contains(err.Error(), "--npu-worker requires --npu") {
 		t.Fatalf("expected --npu-worker requires --npu error, got %v", err)
@@ -25,20 +27,20 @@ func TestPrepareNPUValidation(t *testing.T) {
 	}
 
 	rKVM := &Runtime{Home: home, Backend: backendKVM}
-	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "darwin", NPU: true, NPUMemoryMB: 16}); err == nil || !strings.Contains(err.Error(), "between 64 and 4096") {
+	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "linux-host", NPU: true, NPUMemoryMB: 16}); err == nil || !strings.Contains(err.Error(), "between 64 and 4096") {
 		t.Fatalf("expected out-of-range --npu-memory to fail, got %v", err)
 	}
-	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "darwin", NPU: true, NPUMemoryMB: 8192}); err == nil || !strings.Contains(err.Error(), "between 64 and 4096") {
+	if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "linux-host", NPU: true, NPUMemoryMB: 8192}); err == nil || !strings.Contains(err.Error(), "between 64 and 4096") {
 		t.Fatalf("expected oversized --npu-memory to fail, got %v", err)
 	}
 	for _, iso := range []string{IsolationTenant, IsolationStrict} {
-		if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "darwin", NPU: true, Isolation: iso}); err == nil || !strings.Contains(err.Error(), "does not permit VirtioNPU") {
+		if _, err := rKVM.prepare(ctx, engine.CreateOptions{Image: "linux-host", NPU: true, Isolation: iso}); err == nil || !strings.Contains(err.Error(), "does not permit VirtioNPU") {
 			t.Fatalf("expected --isolation=%s + --npu to fail closed, got %v", iso, err)
 		}
 	}
 
 	info, err := rKVM.prepare(ctx, engine.CreateOptions{
-		Image:       "darwin",
+		Image:       "linux-host",
 		NPU:         true,
 		NPUMemoryMB: 256,
 		NPUWorker:   "/usr/local/libexec/kido/kido-npu-worker",
