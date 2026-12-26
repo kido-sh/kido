@@ -17,6 +17,10 @@ enum {
   KMTL_PF_RGB10A2_UNORM = 90,
   KMTL_PF_BGR10A2_UNORM = 94,
   KMTL_PF_RGBA16_FLOAT = 115,
+  KMTL_PF_BGRA10_XR = 552,
+  KMTL_PF_BGRA10_XR_SRGB = 553,
+  KMTL_PF_BGR10_XR = 554,
+  KMTL_PF_BGR10_XR_SRGB = 555,
 };
 
 bool kmtl_surface_valid_pixel_format(uint32_t pixel_format) {
@@ -28,6 +32,10 @@ bool kmtl_surface_valid_pixel_format(uint32_t pixel_format) {
   case KMTL_PF_RGB10A2_UNORM:
   case KMTL_PF_BGR10A2_UNORM:
   case KMTL_PF_RGBA16_FLOAT:
+  case KMTL_PF_BGRA10_XR:
+  case KMTL_PF_BGRA10_XR_SRGB:
+  case KMTL_PF_BGR10_XR:
+  case KMTL_PF_BGR10_XR_SRGB:
     return true;
   default:
     return false;

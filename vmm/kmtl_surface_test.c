@@ -48,6 +48,10 @@ int main(void) {
   assert(kmtl_surface_valid_pixel_format(81));  /* BGRA8Unorm_sRGB */
   assert(kmtl_surface_valid_pixel_format(70));  /* RGBA8Unorm */
   assert(kmtl_surface_valid_pixel_format(115)); /* RGBA16Float */
+  assert(kmtl_surface_valid_pixel_format(552)); /* BGRA10_XR */
+  assert(kmtl_surface_valid_pixel_format(553)); /* BGRA10_XR_sRGB */
+  assert(kmtl_surface_valid_pixel_format(554)); /* BGR10_XR */
+  assert(kmtl_surface_valid_pixel_format(555)); /* BGR10_XR_sRGB */
   assert(!kmtl_surface_valid_pixel_format(0));
   assert(!kmtl_surface_valid_pixel_format(252)); /* Depth32Float */
   assert(kmtl_surface_clamp_drawable_count(0) == 3);
