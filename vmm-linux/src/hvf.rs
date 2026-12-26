@@ -884,6 +884,7 @@ impl HvfVm {
             snap_ctx.ready_msg
         };
         signal_ready_fd(ready_fd.take(), ready_msg);
+        crate::hvf_qos::apply_role(crate::hvf_qos::QosRole::AuxUtility);
 
         let num_vcpus = self.num_cpus;
         let ipa_bits = self.ipa_bits;
@@ -1303,6 +1304,7 @@ fn vcpu_thread_main(
     shutdown: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
 ) {
+    crate::hvf_qos::apply_vcpu(cpu_idx as u32);
     let mut vcpu: HvVcpu = 0;
     let mut exit_ptr: *const HvVcpuExit = std::ptr::null();
     let vcfg = unsafe { hv_vcpu_config_create() };

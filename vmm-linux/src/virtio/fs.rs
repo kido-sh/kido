@@ -2223,6 +2223,8 @@ impl VirtioFs {
         shutdown_flag: Arc<AtomicBool>,
         vpci_weak: Weak<VirtioPciDevice>,
     ) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        crate::hvf_qos::apply_role(crate::hvf_qos::QosRole::IoFast);
         while let Some(job) = jobs.pop() {
             if shutdown_flag.load(Ordering::Acquire) {
                 break;

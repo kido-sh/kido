@@ -1644,6 +1644,8 @@ impl NetEngine {
         let handle = thread::Builder::new()
             .name("virtio-net".to_string())
             .spawn(move || {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                crate::hvf_qos::apply_role(crate::hvf_qos::QosRole::IoFast);
                 self.run_loop(&shutdown, &pause_thread);
                 pause_thread.mark_stopped();
             })

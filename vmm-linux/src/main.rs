@@ -13,6 +13,8 @@ mod hardening;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hvf_qos;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf_sys;
 mod irq;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3089,6 +3091,8 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    crate::hvf_qos::init_process();
+    crate::hvf_qos::apply_role(crate::hvf_qos::QosRole::PrimaryCompute);
     if cfg.gpu {
         let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
         return Err(report_startup_err(
