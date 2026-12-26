@@ -81,10 +81,12 @@ typedef struct {
   uint32_t mtl_fn_type; /* KMTL_FN_TYPE_{VERTEX,FRAGMENT,KERNEL} */
   char entry_name[128];
   bool has_push_constants;
+  bool uses_ray_query;
   uint32_t num_bindings;
   kido_spv_binding_t bindings[KMTL_VK_MAX_SPV_BINDINGS];
   uint32_t buf_mask[2];          /* set 0 / set 1: bits 0..30 for [[buffer(i)]] */
   uint32_t buf_readonly_mask[2]; /* readonly subset of buf_mask */
+  uint32_t accel_mask[2];        /* set 0 / set 1: bits 0..30 for acceleration_structure */
   uint32_t tex_mask[2];          /* set 0 / set 1: bits 0..15 for [[texture(i)]] */
   uint32_t storage_tex_mask[2];  /* storage image subset of tex_mask */
   uint32_t samp_mask[2];         /* set 0 / set 1: bits 0..15 for [[sampler(i)]] */

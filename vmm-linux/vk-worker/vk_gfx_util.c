@@ -1124,6 +1124,9 @@ bool kido_vk_validate_tex_region(uint32_t tex_w,
   return total_need <= buf_len;
 }
 
+#define SPV_CAP_RAY_QUERY_KHR 4472u
+#define SPV_OP_TYPE_ACCEL_STRUCT_KHR 5341u
+
 typedef enum {
   SPV_ID_NONE = 0,
   SPV_ID_EXT_INST,
@@ -1131,6 +1134,7 @@ typedef enum {
   SPV_ID_IMAGE,
   SPV_ID_SAMPLER,
   SPV_ID_SAMPLED_IMAGE,
+  SPV_ID_ACCEL_STRUCT,
   SPV_ID_POINTER,
   SPV_ID_VARIABLE,
 } spv_id_kind_t;
@@ -1274,6 +1278,7 @@ static bool spv_is_allowed_capability(uint32_t cap) {
   case 4464u: /* DenormPreserve */
   case 4465u: /* DenormFlushToZero */
   case 4466u: /* SignedZeroInfNanPreserve */
+  case SPV_CAP_RAY_QUERY_KHR: /* RayQueryKHR */
   case 5116u: /* BFloat16TypeKHR */
   case 5117u: /* BFloat16DotProductKHR */
   case 5118u: /* BFloat16CooperativeMatrixKHR */
@@ -1304,6 +1309,7 @@ static bool spv_is_allowed_extension(const char *ext) {
       "SPV_KHR_no_integer_wrap_decoration",
       "SPV_KHR_subgroup_vote",
       "SPV_KHR_subgroup_ballot",
+      "SPV_KHR_ray_query",
       "SPV_EXT_demote_to_helper_invocation",
   };
   for (size_t i = 0; i < sizeof(k_allowed) / sizeof(k_allowed[0]); i++) {
@@ -1369,6 +1375,8 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
         ok = false;
       } else if (words[i + 1u] == SPV_CAP_SHADER) {
         has_shader_cap = true;
+      } else if (words[i + 1u] == SPV_CAP_RAY_QUERY_KHR) {
+        out->uses_ray_query = true;
       }
       break;
 
@@ -1470,6 +1478,14 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
       spv_id_meta_t *m = spv_map_get_or_insert(&map, words[i + 1u]);
       if (!m || m->kind != SPV_ID_NONE) { ok = false; break; }
       m->kind = SPV_ID_SAMPLER;
+      break;
+    }
+
+    case SPV_OP_TYPE_ACCEL_STRUCT_KHR: {
+      if (wc != 2u || words[i + 1u] == 0u || words[i + 1u] >= bound) { ok = false; break; }
+      spv_id_meta_t *m = spv_map_get_or_insert(&map, words[i + 1u]);
+      if (!m || m->kind != SPV_ID_NONE) { ok = false; break; }
+      m->kind = SPV_ID_ACCEL_STRUCT;
       break;
     }
 
@@ -1641,6 +1657,9 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
             dtype = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             readonly = true;
           }
+        } else if (inner->kind == SPV_ID_ACCEL_STRUCT) {
+          dtype = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+          readonly = true;
         }
       }
 
@@ -1651,6 +1670,9 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
         if (b >= KMTL_MAX_BUFFER_SLOTS) { ok = false; break; }
         out->buf_mask[set] |= (1u << b);
         if (readonly) out->buf_readonly_mask[set] |= (1u << b);
+      } else if (dtype == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+        if (b >= KMTL_MAX_BUFFER_SLOTS) { ok = false; break; }
+        out->accel_mask[set] |= (1u << b);
       } else if (dtype == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
         if (b < KMTL_VK_TEX_BINDING_BASE ||
             b >= KMTL_VK_TEX_BINDING_BASE + KMTL_VK_MAX_GFX_TEXTURES) {

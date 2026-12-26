@@ -93,7 +93,8 @@ typedef struct air2_target_caps {
   bool has_int64;
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
-  uint8_t _pad[3];
+  bool has_ray_query;
+  uint8_t _pad[2];
   uint32_t max_immediate_bytes;
   uint32_t reserved[7];
 } air2_target_caps_t;
@@ -136,7 +137,8 @@ typedef struct air2_graphics_info {
   uint8_t _pad2[2];
   uint32_t immediate_slot;
   uint32_t immediate_size;
-  uint32_t reserved[6];
+  uint32_t accel_struct_mask;
+  uint32_t reserved[5];
 } air2_graphics_info_t;
 
 typedef struct air2_msl_macro {
@@ -166,6 +168,7 @@ typedef struct kido_air2_hw_info {
   bool has_int64;
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
+  bool has_ray_query;
   uint32_t max_workgroup_memory;
   uint32_t subgroup_ops;
   uint32_t subgroup_size;
@@ -196,6 +199,7 @@ typedef struct kido_air2_spirv {
   uint32_t mtl_fn_type; /* 1=vertex, 2=fragment, 3=kernel, 0=unknown */
   uint32_t immediate_slot;
   uint32_t immediate_size;
+  uint32_t accel_struct_mask;
 } kido_air2_spirv_t;
 
 /* Owned GLSL 450 output translated from MSL source via libair2. */

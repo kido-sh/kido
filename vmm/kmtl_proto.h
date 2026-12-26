@@ -44,6 +44,10 @@
 #define KMTL_MAX_IOSURF_CLIENT 1024u
 #define KMTL_MAX_IOSURF_GLOBAL 4096u
 #define KMTL_MAX_INPUT_BATCH 256u
+#define KMTL_MAX_ACCEL_STRUCTS_PER_CLIENT 1024u
+#define KMTL_MAX_AS_GEOMETRIES 64u
+#define KMTL_MAX_AS_INSTANCES 1048576u
+#define KMTL_MAX_AS_BLAS_REFS 1024u
 
 #define KMTL_FEAT_UNIFIED_MEMORY (1u << 0)
 #define KMTL_FEAT_NATIVE_METALLIB (1u << 1)
@@ -56,6 +60,7 @@
 #define KMTL_FEAT_DISPLAY (1u << 8)
 #define KMTL_FEAT_IOSURFACE (1u << 9)
 #define KMTL_FEAT_INPUT (1u << 10)
+#define KMTL_FEAT_RAYTRACING (1u << 11)
 
 /* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
 #define KMTL_SHM_OFFSET_NONE UINT64_MAX
@@ -147,6 +152,11 @@ enum kmtl_opcode {
   KMTL_OP_EXPORT_IOSURFACE = 81,
   KMTL_OP_IMPORT_IOSURFACE = 82,
   KMTL_OP_POLL_INPUT = 83,
+
+  /* Hardware raytracing acceleration structure opcodes (gated by KMTL_FEAT_RAYTRACING). */
+  KMTL_OP_GET_ACCEL_BUILD_SIZES = 90,
+  KMTL_OP_CREATE_ACCEL_STRUCT = 91,
+  KMTL_OP_DESTROY_ACCEL_STRUCT = 92,
 };
 
 #define KMTL_CMD_EXPORT_IOSURFACE KMTL_OP_EXPORT_IOSURFACE
@@ -233,6 +243,11 @@ enum kmtl_cmd_op {
 
   /* Display presentation command (gated by KMTL_FEAT_DISPLAY). */
   KMTL_CMD_PRESENT_DRAWABLE = 80,
+
+  /* Acceleration structure build and raytracing binding commands (gated by KMTL_FEAT_RAYTRACING). */
+  KMTL_CMD_BEGIN_ACCEL_STRUCT = 90,
+  KMTL_CMD_BUILD_ACCEL_STRUCT = 91,
+  KMTL_CMD_SET_COMPUTE_ACCEL_STRUCT = 92,
 };
 
 /* VirtIO device-specific PCI configuration space (80 bytes; first 64 bytes v1 compatible). */
@@ -984,3 +999,88 @@ typedef struct kmtl_input_poll_resp {
   uint64_t coalesced_count;
   uint64_t dropped_count;
 } kmtl_input_poll_resp_t;
+
+/* --- Hardware Raytracing Acceleration Structure Structs (8-byte aligned) --- */
+
+#define KMTL_AS_KIND_BOTTOM  0u
+#define KMTL_AS_KIND_TOP     1u
+#define KMTL_AS_KIND_GENERIC 2u
+
+#define KMTL_AS_USAGE_REFIT             (1u << 0)
+#define KMTL_AS_USAGE_PREFER_FAST_BUILD (1u << 1)
+#define KMTL_AS_USAGE_PREFER_FAST_TRACE (1u << 4)
+#define KMTL_AS_USAGE_MINIMIZE_MEMORY   (1u << 5)
+
+#define KMTL_AS_GEOM_FLAG_OPAQUE               (1u << 0)
+#define KMTL_AS_GEOM_FLAG_NO_DUPLICATE_ANY_HIT (1u << 1)
+
+#define KMTL_AS_INST_DESC_DEFAULT 0u
+#define KMTL_AS_INST_DESC_USER_ID 1u
+
+#define KMTL_AS_INST_OPT_DISABLE_CULL (1u << 0)
+#define KMTL_AS_INST_OPT_FRONT_CCW    (1u << 1)
+#define KMTL_AS_INST_OPT_OPAQUE       (1u << 2)
+#define KMTL_AS_INST_OPT_NON_OPAQUE   (1u << 3)
+
+/* Triangle geometry descriptor for BLAS size queries and builds (72 bytes). */
+struct kmtl_accel_tri_geom {
+  uint64_t vertex_buf_handle;
+  uint64_t vertex_buf_offset;
+  uint32_t vertex_stride;
+  uint32_t vertex_format;
+  uint32_t triangle_count;
+  uint32_t index_type;
+  uint64_t index_buf_handle;
+  uint64_t index_buf_offset;
+  uint64_t transform_buf_handle;
+  uint64_t transform_buf_offset;
+  uint32_t geom_flags;
+  uint32_t vertex_count;
+};
+
+/*
+ * Payload for KMTL_OP_GET_ACCEL_BUILD_SIZES (48 bytes header).
+ * For KMTL_AS_KIND_BOTTOM: followed by geometry_count entries of struct kmtl_accel_tri_geom.
+ * For KMTL_AS_KIND_TOP: uses instance_count.
+ */
+struct kmtl_accel_build_desc {
+  uint32_t kind;
+  uint32_t usage_flags;
+  uint32_t geometry_count;
+  uint32_t instance_count;
+  uint64_t instance_buf_handle;
+  uint64_t instance_buf_offset;
+  uint32_t instance_stride;
+  uint32_t instance_desc_type;
+  uint32_t blas_count;
+  uint32_t reserved;
+};
+
+/* Returned as extra payload for KMTL_OP_GET_ACCEL_BUILD_SIZES (32 bytes). */
+struct kmtl_accel_sizes {
+  uint64_t acceleration_structure_size;
+  uint64_t build_scratch_size;
+  uint64_t refit_scratch_size;
+  uint64_t reserved;
+};
+
+/*
+ * Command inside KMTL_OP_COMMIT_COMMAND_BUFFER for BLAS/TLAS builds (80 bytes header).
+ * For KMTL_AS_KIND_BOTTOM: followed by desc.geometry_count entries of struct kmtl_accel_tri_geom.
+ * For KMTL_AS_KIND_TOP: followed by desc.blas_count uint64_t BLAS handles.
+ */
+struct kmtl_cmd_build_accel_struct {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t dst_as_handle;
+  uint64_t scratch_buf_handle;
+  uint64_t scratch_buf_offset;
+  struct kmtl_accel_build_desc desc;
+};
+
+/* Command binding an acceleration structure to compute [[buffer(index)]] (24 bytes). */
+struct kmtl_cmd_set_accel_struct {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t index;
+  uint32_t reserved;
+  uint64_t as_handle;
+};

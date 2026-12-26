@@ -1325,6 +1325,13 @@ static bool handle_vmm_checkpoint(worker_t *w, const struct kmtl_req_hdr *req, u
   if (!ckpt_quiesce_worker(w, req, out_cap, &keep_alive)) {
     return keep_alive;
   }
+  for (size_t i = 0; i < w->accel_structs_cap; i++) {
+    if (w->accel_structs[i].active) {
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP,
+                      "live checkpoint unsupported while acceleration structures are active",
+                      out_cap);
+    }
+  }
 
   uint32_t max_legacy = (out_cap > 0 && out_cap < KMTL_MAX_IN_PAYLOAD) ? out_cap : KMTL_MAX_IN_PAYLOAD;
   kmst_buf_t out;
@@ -1375,6 +1382,15 @@ static bool handle_vmm_checkpoint_fd(worker_t *w,
     close(fd);
     *passed_fd = -1;
     return keep_alive;
+  }
+  for (size_t i = 0; i < w->accel_structs_cap; i++) {
+    if (w->accel_structs[i].active) {
+      close(fd);
+      *passed_fd = -1;
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP,
+                      "live checkpoint unsupported while acceleration structures are active",
+                      out_cap);
+    }
   }
 
   if (!ftruncate_retry(fd, 0)) {

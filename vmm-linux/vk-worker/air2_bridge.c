@@ -227,6 +227,7 @@ bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out
   out_caps->has_coop_matrix_fp16_8x8 =
       hw->has_coop_matrix_fp16_8x8 && hw->has_float16 && hw->has_storage_16bit;
   out_caps->has_coop_matrix_fp32_8x8 = hw->has_coop_matrix_fp32_8x8;
+  out_caps->has_ray_query = hw->has_ray_query;
   if (hw->max_workgroup_memory > 0u) {
     out_caps->max_workgroup_memory = hw->max_workgroup_memory;
   }
@@ -488,8 +489,10 @@ static bool extract_spirv_result(const air2_api_t *api,
   uint32_t mtl_fn_type = 0u;
   uint32_t imm_slot = 0u;
   uint32_t imm_size = 0u;
+  uint32_t accel_mask = 0u;
   if (api->result_get_graphics_info(res, &ginfo) == AIR2_OK) {
     mtl_fn_type = kido_air2_fn_type_to_mtl(ginfo.fn_type);
+    accel_mask = ginfo.accel_struct_mask;
     if (ginfo.immediate_size != 0u) {
       if (ginfo.immediate_size < 4u || ginfo.immediate_size > KIDO_AIR2_MAX_IMMEDIATE_BYTES ||
           (ginfo.immediate_size & 3u) != 0u || ginfo.immediate_slot >= 31u ||
@@ -518,6 +521,7 @@ static bool extract_spirv_result(const air2_api_t *api,
   out->mtl_fn_type = mtl_fn_type;
   out->immediate_slot = imm_slot;
   out->immediate_size = imm_size;
+  out->accel_struct_mask = accel_mask;
   api->result_free(res);
   return true;
 }

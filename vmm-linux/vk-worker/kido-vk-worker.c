@@ -10,6 +10,7 @@
 #include "vk_bc_decode.h"
 #include "vk_gfx_util.h"
 #include "vk_kmst.h"
+#include "vk_raytracing.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -425,6 +426,10 @@ typedef struct {
   size_t n_used_rpsos;
   size_t cap_used_rpsos;
 
+  size_t *used_as_idx;
+  size_t n_used_as;
+  size_t cap_used_as;
+
   VkPipeline *deferred_pipes;
   size_t n_deferred_pipes;
   size_t cap_deferred_pipes;
@@ -604,6 +609,9 @@ typedef struct {
   bool has_int64;
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
+  bool has_raytracing;
+  vk_rt_funcs_t rt_fn;
+  vk_rt_limits_t rt_limits;
   uint32_t max_immediate_bytes;
   bool has_graphics;
   bool queue_has_graphics;
@@ -667,6 +675,8 @@ typedef struct {
   size_t depth_stencils_cap;
   vk_render_pipeline_t *render_pipelines;
   size_t render_pipelines_cap;
+  vk_accel_struct_t *accel_structs;
+  size_t accel_structs_cap;
 } worker_t;
 
 static uint64_t monotonic_ns(void) {
@@ -826,6 +836,8 @@ static bool handle_in_use(const worker_t *w, uint64_t h) {
     if (w->depth_stencils[i].active && w->depth_stencils[i].handle == h) return true;
   for (size_t i = 0; i < w->render_pipelines_cap; i++)
     if (w->render_pipelines[i].active && w->render_pipelines[i].handle == h) return true;
+  for (size_t i = 0; i < w->accel_structs_cap; i++)
+    if (w->accel_structs[i].active && w->accel_structs[i].handle == h) return true;
   return false;
 }
 
@@ -1358,18 +1370,19 @@ static bool slot_ensure_staging(worker_t *w, vk_cmd_slot_t *s) {
 }
 
 static bool create_vk_desc_pool(worker_t *w, VkDescriptorPool *out_pool) {
-  VkDescriptorPoolSize pool_szs[6] = {
+  VkDescriptorPoolSize pool_szs[7] = {
       {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = VK_POOL_SSBO_CAP},
       {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = VK_POOL_UBO_CAP},
       {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = VK_POOL_TEX_CAP},
       {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_POOL_IMG_CAP},
       {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = VK_POOL_SAMP_CAP},
       {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_POOL_COMB_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 512u},
   };
   VkDescriptorPoolCreateInfo dpci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = VK_POOL_MAX_SETS,
-      .poolSizeCount = 6,
+      .poolSizeCount = w->has_raytracing ? 7u : 6u,
       .pPoolSizes = pool_szs,
   };
   return vkCreateDescriptorPool(w->device, &dpci, NULL, out_pool) == VK_SUCCESS;
@@ -1519,6 +1532,7 @@ static void slot_clear_tracking(vk_cmd_slot_t *s) {
   s->n_used_texs = 0;
   s->n_used_samps = 0;
   s->n_used_rpsos = 0;
+  s->n_used_as = 0;
   s->n_saved_tex_layouts = 0;
 }
 
@@ -1594,6 +1608,7 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
   free(s->used_samp_idx);
   free(s->saved_tex_layouts);
   free(s->used_rpso_idx);
+  free(s->used_as_idx);
   free(s->deferred_pipes);
   free(s->deferred_views);
   free(s);
@@ -1966,6 +1981,10 @@ static bool vk_init(worker_t *w) {
   bool has_ext_eds2 = false;
   bool has_ext_robust2 = false;
   bool has_ext_img_robust = false;
+  bool has_ext_accel_struct = false;
+  bool has_ext_ray_query = false;
+  bool has_ext_deferred_host = false;
+  bool has_ext_buf_dev_addr = false;
   if (exts && ext_count > 0) {
     vkEnumerateDeviceExtensionProperties(w->phys_dev, NULL, &ext_count, exts);
     for (uint32_t i = 0; i < ext_count; i++) {
@@ -1990,6 +2009,18 @@ static bool vk_init(worker_t *w) {
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
       if (strcmp(exts[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) has_ext_coop_mat = true;
 #endif
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) has_ext_accel_struct = true;
+#endif
+#ifdef VK_KHR_RAY_QUERY_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) has_ext_ray_query = true;
+#endif
+#ifdef VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) has_ext_deferred_host = true;
+#endif
+#ifdef VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) has_ext_buf_dev_addr = true;
+#endif
     }
   }
   free(exts);
@@ -1997,6 +2028,10 @@ static bool vk_init(worker_t *w) {
   (void)has_ext_coop_mat;
   (void)has_ext_robust2;
   (void)has_ext_img_robust;
+  (void)has_ext_accel_struct;
+  (void)has_ext_ray_query;
+  (void)has_ext_deferred_host;
+  (void)has_ext_buf_dev_addr;
 
   VkPhysicalDeviceSubgroupProperties sg_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
@@ -2013,6 +2048,11 @@ static bool vk_init(worker_t *w) {
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
   VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+  };
+#endif
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+  VkPhysicalDeviceAccelerationStructurePropertiesKHR as_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
   };
 #endif
   void *props_chain = &sg_props;
@@ -2032,6 +2072,12 @@ static bool vk_init(worker_t *w) {
   if (has_ext_coop_mat) {
     coop_props.pNext = props_chain;
     props_chain = &coop_props;
+  }
+#endif
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+  if (has_ext_accel_struct) {
+    as_props.pNext = props_chain;
+    props_chain = &as_props;
   }
 #endif
   VkPhysicalDeviceProperties2 props2 = {
@@ -2128,6 +2174,20 @@ static bool vk_init(worker_t *w) {
   if (has_ext_coop_mat) {
     coop_avail.pNext = feat12_avail_next;
     feat12_avail_next = &coop_avail;
+  }
+#endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME)
+  VkPhysicalDeviceAccelerationStructureFeaturesKHR as_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+  };
+  VkPhysicalDeviceRayQueryFeaturesKHR rq_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+  };
+  if (has_ext_accel_struct && has_ext_ray_query && has_ext_deferred_host) {
+    as_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &as_avail;
+    rq_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &rq_avail;
   }
 #endif
 #ifdef VK_EXT_ROBUSTNESS_2_EXTENSION_NAME
@@ -2239,7 +2299,7 @@ static bool vk_init(worker_t *w) {
   }
 #endif
 
-  const char *enabled_exts[24];
+  const char *enabled_exts[32];
   uint32_t enabled_ext_count = 0;
   if (has_ext_mem_fd && has_ext_dmabuf) {
     enabled_exts[enabled_ext_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
@@ -2336,6 +2396,39 @@ static bool vk_init(worker_t *w) {
     feat12_en_next = &coop_en;
   }
 #endif
+#if defined(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && defined(VK_KHR_RAY_QUERY_EXTENSION_NAME) && \
+    defined(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)
+  VkPhysicalDeviceAccelerationStructureFeaturesKHR as_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+  };
+  VkPhysicalDeviceRayQueryFeaturesKHR rq_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+  };
+  bool rt_disabled_env = (getenv("KIDO_VK_NO_RAYTRACING") != NULL);
+  if (!rt_disabled_env && has_ext_accel_struct && has_ext_ray_query && has_ext_deferred_host &&
+      feat12_avail.bufferDeviceAddress && as_avail.accelerationStructure && rq_avail.rayQuery) {
+    enabled_exts[enabled_ext_count++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+    enabled_exts[enabled_ext_count++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
+    enabled_exts[enabled_ext_count++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+    if (has_ext_buf_dev_addr && !dev_is_vk13) {
+      enabled_exts[enabled_ext_count++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+    }
+    as_en.accelerationStructure = VK_TRUE;
+    as_en.pNext = feat12_en_next;
+    feat12_en_next = &as_en;
+    rq_en.rayQuery = VK_TRUE;
+    rq_en.pNext = feat12_en_next;
+    feat12_en_next = &rq_en;
+    w->has_raytracing = true;
+    w->rt_limits.min_scratch_align =
+        as_props.minAccelerationStructureScratchOffsetAlignment
+            ? as_props.minAccelerationStructureScratchOffsetAlignment
+            : 64u;
+    w->rt_limits.max_geometry_count = as_props.maxGeometryCount;
+    w->rt_limits.max_instance_count = as_props.maxInstanceCount;
+    w->rt_limits.max_primitive_count = as_props.maxPrimitiveCount;
+  }
+#endif
 
 #ifdef VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME
   VkPhysicalDeviceImageRobustnessFeaturesEXT img_robust_en = {
@@ -2381,6 +2474,7 @@ static bool vk_init(worker_t *w) {
       .shaderInt8 = feat12_avail.shaderInt8,
       .storageBuffer8BitAccess = feat12_avail.storageBuffer8BitAccess,
       .samplerMirrorClampToEdge = feat12_avail.samplerMirrorClampToEdge,
+      .bufferDeviceAddress = w->has_raytracing ? VK_TRUE : VK_FALSE,
       .vulkanMemoryModel = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
       .vulkanMemoryModelDeviceScope = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
   };
@@ -2441,6 +2535,11 @@ static bool vk_init(worker_t *w) {
     w->pfn_get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(
         w->device, "vkGetMemoryHostPointerPropertiesEXT");
     if (!w->pfn_get_mem_host_ptr_props) w->has_host_ptr_ext = false;
+  }
+  if (w->has_raytracing) {
+    if (!vk_rt_load_funcs(w->device, &w->rt_fn)) {
+      w->has_raytracing = false;
+    }
   }
 
   /* Resolve Vulkan 1.3 core (or 1.2 KHR/EXT fallback) dynamic rendering & sync2 entry points. */
@@ -2990,6 +3089,15 @@ static bool close_client(worker_t *w, uint32_t cid, bool already_drained) {
       destroy_render_pipeline_slot(w, &w->render_pipelines[i]);
     }
   }
+  for (size_t i = 0; i < w->accel_structs_cap; i++) {
+    if (w->accel_structs[i].active && w->accel_structs[i].client_id == cid) {
+      if (w->accel_structs[i].inflight_refs > 0) {
+        w->accel_structs[i].pending_destroy = true;
+      } else {
+        vk_rt_destroy_accel_struct(w->device, &w->rt_fn, &w->accel_structs[i]);
+      }
+    }
+  }
   for (size_t i = 0; i < w->depth_stencils_cap; i++) {
     if (w->depth_stencils[i].active && w->depth_stencils[i].client_id == cid) {
       destroy_depth_stencil_slot(&w->depth_stencils[i]);
@@ -3050,6 +3158,12 @@ static bool reset_all(worker_t *w) {
     if (w->render_pipelines[i].active) {
       w->render_pipelines[i].inflight_refs = 0;
       destroy_render_pipeline_slot_now(w, &w->render_pipelines[i]);
+    }
+  }
+  for (size_t i = 0; i < w->accel_structs_cap; i++) {
+    if (w->accel_structs[i].active) {
+      w->accel_structs[i].inflight_refs = 0;
+      vk_rt_destroy_accel_struct(w->device, &w->rt_fn, &w->accel_structs[i]);
     }
   }
   for (size_t i = 0; i < w->depth_stencils_cap; i++) {
@@ -3281,14 +3395,20 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
   };
+  VkBufferUsageFlags buf_usage =
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  if (w->has_raytracing) {
+    buf_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+  }
   VkBufferCreateInfo bci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .pNext = &ext_bci,
       .size = buf_len,
-      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      .usage = buf_usage,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
   VkBuffer buf = VK_NULL_HANDLE;
@@ -3358,8 +3478,13 @@ static bool try_alloc_dmabuf_vk_buffer(worker_t *w,
     return false;
   }
 
+  VkMemoryAllocateFlagsInfo afi = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+  };
   VkMemoryDedicatedAllocateInfo ded = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .pNext = w->has_raytracing ? &afi : NULL,
       .buffer = buf,
   };
   VkImportMemoryFdInfoKHR imp = {
@@ -3429,14 +3554,20 @@ static bool try_alloc_host_ptr_vk_buffer(worker_t *w,
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
   };
+  VkBufferUsageFlags buf_usage =
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  if (w->has_raytracing) {
+    buf_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+  }
   VkBufferCreateInfo bci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .pNext = &ext_bci,
       .size = buf_len,
-      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      .usage = buf_usage,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
   VkBuffer buf = VK_NULL_HANDLE;
@@ -3480,6 +3611,11 @@ static bool try_alloc_host_ptr_vk_buffer(worker_t *w,
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
       .pHostPointer = host_ptr,
   };
+  VkMemoryAllocateFlagsInfo hp_afi = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+  };
+  if (w->has_raytracing) imp.pNext = &hp_afi;
   VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &imp,
@@ -3739,13 +3875,19 @@ static bool alloc_host_visible_vk_buffer(worker_t *w,
                                          VkBuffer *out_buf,
                                          VkDeviceMemory *out_mem,
                                          void **out_mapped) {
+  VkBufferUsageFlags hv_usage =
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  if (w->has_raytracing) {
+    hv_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+  }
   VkBufferCreateInfo bci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = aligned_len,
-      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      .usage = hv_usage,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
   };
   VkBuffer buf = VK_NULL_HANDLE;
@@ -3758,8 +3900,13 @@ static bool alloc_host_visible_vk_buffer(worker_t *w,
     vkDestroyBuffer(w->device, buf, NULL);
     return false;
   }
+  VkMemoryAllocateFlagsInfo hv_afi = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+  };
   VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = w->has_raytracing ? &hv_afi : NULL,
       .allocationSize = mr.size,
       .memoryTypeIndex = (uint32_t)mtype,
   };
@@ -5395,6 +5542,7 @@ static bool build_worker_air2_caps_for_stage(const worker_t *w,
       .has_int64 = w->has_int64,
       .has_coop_matrix_fp16_8x8 = w->has_coop_matrix_fp16_8x8,
       .has_coop_matrix_fp32_8x8 = w->has_coop_matrix_fp32_8x8,
+      .has_ray_query = w->has_raytracing,
       .max_workgroup_memory = w->props.limits.maxComputeSharedMemorySize,
       .subgroup_ops = w->subgroup_ops,
       .subgroup_size = w->subgroup_size,
@@ -6561,6 +6709,18 @@ static bool retire_oldest_slot_deadline(worker_t *w,
   }
   s->n_used_rpsos = 0;
 
+  for (size_t i = 0; i < s->n_used_as; i++) {
+    size_t aidx = s->used_as_idx[i];
+    if (aidx < w->accel_structs_cap) {
+      vk_accel_struct_t *as = &w->accel_structs[aidx];
+      if (as->inflight_refs > 0) as->inflight_refs--;
+      if (as->inflight_refs == 0 && as->pending_destroy) {
+        vk_rt_destroy_accel_struct(w->device, &w->rt_fn, as);
+      }
+    }
+  }
+  s->n_used_as = 0;
+
   for (size_t i = 0; i < s->n_used_samps; i++) {
     size_t sidx = s->used_samp_idx[i];
     if (sidx < w->samplers_cap) {
@@ -6998,6 +7158,28 @@ static bool stage_has_bindings(const kido_spv_info_t *spv, uint32_t target_set, 
   return false;
 }
 
+static ptrdiff_t find_accel_struct_idx(const worker_t *w, uint64_t handle, uint32_t client_id) {
+  if (!w || handle == 0u) return -1;
+  for (size_t i = 0; i < w->accel_structs_cap; i++) {
+    if (w->accel_structs[i].active && !w->accel_structs[i].pending_destroy &&
+        w->accel_structs[i].handle == handle && w->accel_structs[i].client_id == client_id) {
+      return (ptrdiff_t)i;
+    }
+  }
+  return -1;
+}
+
+static size_t count_client_accel_structs(const worker_t *w, uint32_t client_id) {
+  size_t c = 0u;
+  for (size_t i = 0; i < w->accel_structs_cap; i++) {
+    if (w->accel_structs[i].active && !w->accel_structs[i].pending_destroy &&
+        w->accel_structs[i].client_id == client_id) {
+      c++;
+    }
+  }
+  return c;
+}
+
 static bool bind_stage_descriptor_set(worker_t *w,
                                       vk_cmd_slot_t *slot,
                                       VkPipelineBindPoint bind_point,
@@ -7013,7 +7195,8 @@ static bool bind_stage_descriptor_set(worker_t *w,
                                       const uint64_t *bytes_off,
                                       const uint32_t *bytes_len,
                                       const ptrdiff_t *tex_idx,
-                                      const ptrdiff_t *samp_idx) {
+                                      const ptrdiff_t *samp_idx,
+                                      const ptrdiff_t *accel_idx) {
   if (!stage_has_bindings(spv, target_set, extra_ssbo_mask)) return true;
 
   VkDescriptorSet dset = VK_NULL_HANDLE;
@@ -7021,10 +7204,13 @@ static bool bind_stage_descriptor_set(worker_t *w,
 
   VkDescriptorBufferInfo dbis[KMTL_VK_MAX_SPV_BINDINGS];
   VkDescriptorImageInfo diis[KMTL_VK_MAX_SPV_BINDINGS];
+  VkWriteDescriptorSetAccelerationStructureKHR as_writes[KMTL_MAX_BUFFER_SLOTS];
+  VkAccelerationStructureKHR as_handles[KMTL_MAX_BUFFER_SLOTS];
   VkWriteDescriptorSet writes[KMTL_VK_MAX_SPV_BINDINGS];
   uint32_t nw = 0;
   uint32_t nbi = 0;
   uint32_t nii = 0;
+  uint32_t nas = 0;
   uint64_t written_mask = 0;
 
   /* First write explicit SSBO bindings from extra_ssbo_mask (used by compute pipelines). */
@@ -7179,6 +7365,42 @@ static bool bind_stage_descriptor_set(worker_t *w,
             .pImageInfo = &diis[nii],
         };
         nii++;
+        nw++;
+      } else if (bd->desc_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+        if (!w->has_raytracing || !accel_idx || bd->binding >= KMTL_MAX_BUFFER_SLOTS ||
+            nas >= KMTL_MAX_BUFFER_SLOTS) {
+          return false;
+        }
+        ptrdiff_t aidx = accel_idx[bd->binding];
+        if (aidx < 0 || (size_t)aidx >= w->accel_structs_cap) return false;
+        vk_accel_struct_t *as = &w->accel_structs[aidx];
+        if (!as->active || !as->built) return false;
+        VkAccelerationStructureKHR vk_as = VK_NULL_HANDLE;
+        if (as->kind == KMTL_AS_KIND_TOP) {
+          vk_as = as->vk_as;
+        } else if (as->kind == KMTL_AS_KIND_BOTTOM) {
+          if (!vk_rt_ensure_wrapped_tlas(w->device, &w->mem_props, &w->rt_fn, &w->rt_limits,
+                                         slot->cmd_buf, w->has_sync2,
+                                         w->pfn_cmd_pipeline_barrier2, as, &vk_as)) {
+            return false;
+          }
+        }
+        if (vk_as == VK_NULL_HANDLE) return false;
+        as_handles[nas] = vk_as;
+        as_writes[nas] = (VkWriteDescriptorSetAccelerationStructureKHR){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+            .accelerationStructureCount = 1u,
+            .pAccelerationStructures = &as_handles[nas],
+        };
+        writes[nw] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = &as_writes[nas],
+            .dstSet = dset,
+            .dstBinding = bd->binding,
+            .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+        };
+        nas++;
         nw++;
       }
       if (bd->binding < 64u) written_mask |= (1ULL << bd->binding);
@@ -7375,7 +7597,7 @@ static bool prepare_draw_call(worker_t *w,
   if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[0], 0u, &rpso->vtx_spv, 0u, rpso->vtx_is_binary,
                                  rs->buf_idx[0], rs->buf_off[0], rs->is_bytes[0], rs->bytes_off[0],
-                                 rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0])) {
+                                 rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0], NULL)) {
     *out_err = "failed to bind vertex descriptor set";
     return false;
   }
@@ -7383,7 +7605,7 @@ static bool prepare_draw_call(worker_t *w,
       !bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[1], 1u, &rpso->frag_spv, 0u, rpso->frag_is_binary,
                                  rs->buf_idx[1], rs->buf_off[1], rs->is_bytes[1], rs->bytes_off[1],
-                                 rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1])) {
+                                 rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1], NULL)) {
     *out_err = "failed to bind fragment descriptor set";
     return false;
   }
@@ -7588,6 +7810,7 @@ static bool handle_commit(worker_t *w,
     for (size_t i = 0; i < w->textures_cap; i++) w->textures[i].last_touch_gen = 0;
     for (size_t i = 0; i < w->samplers_cap; i++) w->samplers[i].last_touch_gen = 0;
     for (size_t i = 0; i < w->render_pipelines_cap; i++) w->render_pipelines[i].last_touch_gen = 0;
+    for (size_t i = 0; i < w->accel_structs_cap; i++) w->accel_structs[i].last_touch_gen = 0;
     touch_gen = ++w->commit_gen;
   }
 
@@ -7705,14 +7928,39 @@ static bool handle_commit(worker_t *w,
       }                                                                     \
     } while (0)
 
+  #define TOUCH_AS_IDX(AIDX)                                                \
+    do {                                                                    \
+      size_t aidx_ = (AIDX);                                                \
+      if (aidx_ >= w->accel_structs_cap || !w->accel_structs[aidx_].active) { \
+        bad = true;                                                         \
+        bad_reason = "acceleration structure slot index out of range";      \
+        break;                                                              \
+      }                                                                     \
+      vk_accel_struct_t *ta_ = &w->accel_structs[aidx_];                    \
+      if (ta_->last_touch_gen != touch_gen) {                               \
+        if (!slot_push_size(&slot->used_as_idx, &slot->n_used_as,           \
+                            &slot->cap_used_as, aidx_)) {                   \
+          bad = true;                                                       \
+          bad_status = KMTL_ERR_NOMEM;                                      \
+          bad_reason = "host OOM tracking command buffer accel structs";    \
+        } else {                                                            \
+          ta_->last_touch_gen = touch_gen;                                  \
+        }                                                                   \
+      }                                                                     \
+    } while (0)
+
   /* Pass 1: Validate full stream and collect touched resources with zero GPU side effects. */
   {
-    bool in_comp = false, in_blit = false, in_render = false;
+    bool in_comp = false, in_blit = false, in_render = false, in_accel = false;
     uint64_t rp_stage_cursor = 0ULL;
     ptrdiff_t cur_pso_idx = -1;
     ptrdiff_t cur_rpso_idx = -1;
     ptrdiff_t bound_buf_idx[KMTL_MAX_BUFFER_SLOTS];
-    for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) bound_buf_idx[s] = -1;
+    ptrdiff_t comp_accel_idx[KMTL_MAX_BUFFER_SLOTS];
+    for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
+      bound_buf_idx[s] = -1;
+      comp_accel_idx[s] = -1;
+    }
     uint64_t bound_off[KMTL_MAX_BUFFER_SLOTS] = {0};
     bool bound_is_bytes[KMTL_MAX_BUFFER_SLOTS] = {false};
     uint32_t bound_bytes_len[KMTL_MAX_BUFFER_SLOTS] = {0};
@@ -7758,10 +8006,13 @@ static bool handle_commit(worker_t *w,
 
       switch (hdr.op) {
       case KMTL_CMD_BEGIN_COMPUTE:
-        if (in_comp || in_blit || in_render) { bad = true; break; }
+        if (in_comp || in_blit || in_render || in_accel) { bad = true; break; }
         in_comp = true;
         cur_pso_idx = -1;
-        for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) bound_buf_idx[s] = -1;
+        for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
+          bound_buf_idx[s] = -1;
+          comp_accel_idx[s] = -1;
+        }
         for (uint32_t i = 0; i < KMTL_VK_MAX_GFX_TEXTURES; i++) comp_tex_idx[i] = -1;
         for (uint32_t i = 0; i < KMTL_VK_MAX_GFX_SAMPLERS; i++) comp_samp_idx[i] = -1;
         memset(bound_off, 0, sizeof(bound_off));
@@ -7771,17 +8022,161 @@ static bool handle_commit(worker_t *w,
         break;
 
       case KMTL_CMD_BEGIN_BLIT:
-        if (in_comp || in_blit || in_render) { bad = true; break; }
+        if (in_comp || in_blit || in_render || in_accel) { bad = true; break; }
         in_blit = true;
+        break;
+
+      case KMTL_CMD_BEGIN_ACCEL_STRUCT:
+        if (!w->has_raytracing) {
+          bad = true;
+          bad_status = KMTL_ERR_UNSUPP;
+          bad_reason = "raytracing acceleration structures unsupported on device";
+          break;
+        }
+        if (in_comp || in_blit || in_render || in_accel) { bad = true; break; }
+        in_accel = true;
         break;
 
       case KMTL_CMD_END_ENCODER:
         in_comp = false;
         in_blit = false;
         in_render = false;
+        in_accel = false;
         cur_pso_idx = -1;
         cur_rpso_idx = -1;
         break;
+
+      case KMTL_CMD_BUILD_ACCEL_STRUCT: {
+        if (!w->has_raytracing) {
+          bad = true;
+          bad_status = KMTL_ERR_UNSUPP;
+          bad_reason = "raytracing acceleration structures unsupported on device";
+          break;
+        }
+        if (!in_accel || hdr.size < sizeof(struct kmtl_cmd_build_accel_struct)) {
+          bad = true;
+          break;
+        }
+        struct kmtl_cmd_build_accel_struct c;
+        memcpy(&c, rec, sizeof(c));
+        ptrdiff_t dst_idx = find_accel_struct_idx(w, c.dst_as_handle, req->client_id);
+        ptrdiff_t scr_idx = find_buffer_idx(w, c.scratch_buf_handle, req->client_id);
+        uint64_t scr_len = (scr_idx >= 0) ? (w->buffers[scr_idx].requested_len
+                                                 ? w->buffers[scr_idx].requested_len
+                                                 : w->buffers[scr_idx].aligned_len)
+                                          : 0u;
+        if (dst_idx < 0 || scr_idx < 0 || c.scratch_buf_offset >= scr_len) {
+          bad = true;
+          bad_reason = "invalid acceleration structure or scratch buffer handle";
+          break;
+        }
+        TOUCH_AS_IDX((size_t)dst_idx);
+        TOUCH_BUF_IDX((size_t)scr_idx, true);
+        if (bad) break;
+
+        size_t avail_extra = hdr.size - sizeof(c);
+        if (c.desc.kind == KMTL_AS_KIND_BOTTOM) {
+          if (c.desc.geometry_count == 0u || c.desc.geometry_count > KMTL_MAX_AS_GEOMETRIES ||
+              (size_t)c.desc.geometry_count * sizeof(struct kmtl_accel_tri_geom) > avail_extra) {
+            bad = true;
+            bad_reason = "invalid BLAS geometry count";
+            break;
+          }
+          for (uint32_t gi = 0; gi < c.desc.geometry_count && !bad; gi++) {
+            struct kmtl_accel_tri_geom g;
+            memcpy(&g, rec + sizeof(c) + (size_t)gi * sizeof(g), sizeof(g));
+            ptrdiff_t vb = find_buffer_idx(w, g.vertex_buf_handle, req->client_id);
+            if (vb < 0) { bad = true; bad_reason = "invalid BLAS vertex buffer"; break; }
+            TOUCH_BUF_IDX((size_t)vb, false);
+            uint64_t vb_len = w->buffers[vb].requested_len ? w->buffers[vb].requested_len
+                                                           : w->buffers[vb].aligned_len;
+            uint64_t ib_len = 0u, tb_len = 0u;
+            if (g.index_buf_handle != 0u) {
+              ptrdiff_t ib = find_buffer_idx(w, g.index_buf_handle, req->client_id);
+              if (ib < 0) { bad = true; bad_reason = "invalid BLAS index buffer"; break; }
+              ib_len = w->buffers[ib].requested_len ? w->buffers[ib].requested_len
+                                                    : w->buffers[ib].aligned_len;
+              TOUCH_BUF_IDX((size_t)ib, false);
+            }
+            if (g.transform_buf_handle != 0u) {
+              ptrdiff_t tb = find_buffer_idx(w, g.transform_buf_handle, req->client_id);
+              if (tb < 0) { bad = true; bad_reason = "invalid BLAS transform buffer"; break; }
+              tb_len = w->buffers[tb].requested_len ? w->buffers[tb].requested_len
+                                                    : w->buffers[tb].aligned_len;
+              TOUCH_BUF_IDX((size_t)tb, false);
+            }
+            if (!bad && !kido_rt_validate_tri_geom(&g, true, vb_len, ib_len, tb_len,
+                                                   w->rt_limits.max_primitive_count, NULL)) {
+              bad = true;
+              bad_reason = "BLAS geometry bounds or format validation failed";
+            }
+          }
+        } else if (c.desc.kind == KMTL_AS_KIND_TOP) {
+          if (c.desc.instance_count > KMTL_MAX_AS_INSTANCES ||
+              c.desc.blas_count > KMTL_MAX_AS_BLAS_REFS ||
+              (size_t)c.desc.blas_count * sizeof(uint64_t) > avail_extra) {
+            bad = true;
+            bad_reason = "invalid TLAS instance or BLAS reference count";
+            break;
+          }
+          if (c.desc.instance_count > 0u) {
+            ptrdiff_t ib = find_buffer_idx(w, c.desc.instance_buf_handle, req->client_id);
+            uint64_t ib_len = (ib >= 0) ? (w->buffers[ib].requested_len
+                                               ? w->buffers[ib].requested_len
+                                               : w->buffers[ib].aligned_len)
+                                        : 0u;
+            if (ib < 0 || c.desc.instance_buf_offset >= ib_len) {
+              bad = true;
+              bad_reason = "invalid TLAS instance descriptor buffer";
+              break;
+            }
+            TOUCH_BUF_IDX((size_t)ib, false);
+          }
+          for (uint32_t bi = 0; bi < c.desc.blas_count && !bad; bi++) {
+            uint64_t bh = 0u;
+            memcpy(&bh, rec + sizeof(c) + (size_t)bi * sizeof(uint64_t), sizeof(uint64_t));
+            ptrdiff_t bidx = find_accel_struct_idx(w, bh, req->client_id);
+            if (bidx < 0) {
+              bad = true;
+              bad_reason = "invalid BLAS reference in TLAS build";
+              break;
+            }
+            TOUCH_AS_IDX((size_t)bidx);
+          }
+        } else {
+          bad = true;
+          bad_reason = "invalid acceleration structure build kind";
+        }
+        break;
+      }
+
+      case KMTL_CMD_SET_COMPUTE_ACCEL_STRUCT: {
+        if (!w->has_raytracing) {
+          bad = true;
+          bad_status = KMTL_ERR_UNSUPP;
+          bad_reason = "raytracing acceleration structures unsupported on device";
+          break;
+        }
+        if (!in_comp || hdr.size < sizeof(struct kmtl_cmd_set_accel_struct)) {
+          bad = true;
+          break;
+        }
+        struct kmtl_cmd_set_accel_struct c;
+        memcpy(&c, rec, sizeof(c));
+        if (c.index >= KMTL_MAX_BUFFER_SLOTS) { bad = true; break; }
+        if (c.as_handle == 0u) {
+          comp_accel_idx[c.index] = -1;
+        } else {
+          ptrdiff_t aidx = find_accel_struct_idx(w, c.as_handle, req->client_id);
+          if (aidx < 0) {
+            bad = true;
+            bad_reason = "unknown acceleration structure handle";
+            break;
+          }
+          comp_accel_idx[c.index] = aidx;
+        }
+        break;
+      }
 
       case KMTL_CMD_SET_PIPELINE: {
         if (!in_comp || hdr.size < sizeof(struct kmtl_cmd_set_pipeline)) { bad = true; break; }
@@ -8013,6 +8408,14 @@ static bool handle_commit(worker_t *w,
           }                                                                                 \
           TOUCH_TEX_IDX((size_t)comp_tex_idx[tslot_]);                                      \
           TOUCH_SAMP_IDX((size_t)comp_samp_idx[tslot_]);                                    \
+        } else if (bd_->desc_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {       \
+          if (!w->has_raytracing || bd_->binding >= KMTL_MAX_BUFFER_SLOTS ||                \
+              comp_accel_idx[bd_->binding] < 0) {                                           \
+            bad = true;                                                                     \
+            bad_reason = "missing acceleration structure binding for compute kernel";       \
+            break;                                                                          \
+          }                                                                                 \
+          TOUCH_AS_IDX((size_t)comp_accel_idx[bd_->binding]);                               \
         }                                                                                   \
       }                                                                                     \
       for (uint32_t t_ = 0; t_ < KMTL_VK_MAX_GFX_TEXTURES && !bad; t_++) {                  \
@@ -9032,7 +9435,11 @@ static bool handle_commit(worker_t *w,
   ptrdiff_t cur_pso_idx = -1;
   bool in_comp_concurrent = false;
   ptrdiff_t bound_buf_idx[KMTL_MAX_BUFFER_SLOTS];
-  for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) bound_buf_idx[s] = -1;
+  ptrdiff_t comp_accel_idx[KMTL_MAX_BUFFER_SLOTS];
+  for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
+    bound_buf_idx[s] = -1;
+    comp_accel_idx[s] = -1;
+  }
   uint64_t bound_off[KMTL_MAX_BUFFER_SLOTS] = {0};
   bool bound_is_bytes[KMTL_MAX_BUFFER_SLOTS] = {false};
   const uint8_t *bound_bytes_src[KMTL_MAX_BUFFER_SLOTS] = {NULL};
@@ -9067,7 +9474,10 @@ static bool handle_commit(worker_t *w,
     case KMTL_CMD_BEGIN_COMPUTE:
       in_comp_concurrent = (hdr.flags == 1u);
       cur_pso_idx = -1;
-      for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) bound_buf_idx[s] = -1;
+      for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
+        bound_buf_idx[s] = -1;
+        comp_accel_idx[s] = -1;
+      }
       for (uint32_t i = 0; i < KMTL_VK_MAX_GFX_TEXTURES; i++) comp_tex_idx[i] = -1;
       for (uint32_t i = 0; i < KMTL_VK_MAX_GFX_SAMPLERS; i++) comp_samp_idx[i] = -1;
       memset(bound_off, 0, sizeof(bound_off));
@@ -9078,8 +9488,106 @@ static bool handle_commit(worker_t *w,
       break;
 
     case KMTL_CMD_BEGIN_BLIT:
+    case KMTL_CMD_BEGIN_ACCEL_STRUCT:
       if (any_gpu_cmd || w->slots_in_flight > 0) emit_full_barrier(w, cmd_buf);
       break;
+
+    case KMTL_CMD_BUILD_ACCEL_STRUCT: {
+      struct kmtl_cmd_build_accel_struct c;
+      memcpy(&c, rec, sizeof(c));
+      ptrdiff_t dst_idx = find_accel_struct_idx(w, c.dst_as_handle, req->client_id);
+      ptrdiff_t scr_idx = find_buffer_idx(w, c.scratch_buf_handle, req->client_id);
+      if (dst_idx < 0 || scr_idx < 0) {
+        bad = true;
+        gpu_fatal = did_intermediate_flush;
+        bad_reason = "missing AS or scratch buffer during record";
+        break;
+      }
+      vk_accel_struct_t *dst_as = &w->accel_structs[dst_idx];
+      vk_buffer_t *scr_buf = &w->buffers[scr_idx];
+      uint64_t scr_len = scr_buf->requested_len ? scr_buf->requested_len : scr_buf->aligned_len;
+
+      if (c.desc.kind == KMTL_AS_KIND_BOTTOM) {
+        struct kmtl_accel_tri_geom geoms[KMTL_MAX_AS_GEOMETRIES];
+        kido_rt_geom_bufs_t gbufs[KMTL_MAX_AS_GEOMETRIES];
+        memset(gbufs, 0, sizeof(gbufs));
+        for (uint32_t gi = 0; gi < c.desc.geometry_count; gi++) {
+          memcpy(&geoms[gi], rec + sizeof(c) + (size_t)gi * sizeof(struct kmtl_accel_tri_geom),
+                 sizeof(struct kmtl_accel_tri_geom));
+          ptrdiff_t vb = find_buffer_idx(w, geoms[gi].vertex_buf_handle, req->client_id);
+          gbufs[gi].vertex_buf = w->buffers[vb].buffer;
+          gbufs[gi].vertex_buf_len = w->buffers[vb].requested_len ? w->buffers[vb].requested_len
+                                                                  : w->buffers[vb].aligned_len;
+          if (geoms[gi].index_buf_handle != 0u) {
+            ptrdiff_t ib = find_buffer_idx(w, geoms[gi].index_buf_handle, req->client_id);
+            gbufs[gi].index_buf = w->buffers[ib].buffer;
+            gbufs[gi].index_buf_len = w->buffers[ib].requested_len ? w->buffers[ib].requested_len
+                                                                   : w->buffers[ib].aligned_len;
+          }
+          if (geoms[gi].transform_buf_handle != 0u) {
+            ptrdiff_t tb = find_buffer_idx(w, geoms[gi].transform_buf_handle, req->client_id);
+            gbufs[gi].transform_buf = w->buffers[tb].buffer;
+            gbufs[gi].transform_buf_len = w->buffers[tb].requested_len
+                                              ? w->buffers[tb].requested_len
+                                              : w->buffers[tb].aligned_len;
+          }
+        }
+        if (!vk_rt_record_build_blas(w->device, &w->rt_fn, &w->rt_limits, cmd_buf, w->has_sync2,
+                                     w->pfn_cmd_pipeline_barrier2, dst_as, scr_buf->buffer,
+                                     c.scratch_buf_offset, scr_len, &c.desc, geoms,
+                                     gbufs)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush;
+          bad_reason = "vkCmdBuildAccelerationStructuresKHR (BLAS) failed";
+          break;
+        }
+      } else {
+        const uint8_t *inst_ptr = NULL;
+        uint64_t inst_len = 0u;
+        if (c.desc.instance_count > 0u) {
+          ptrdiff_t ib = find_buffer_idx(w, c.desc.instance_buf_handle, req->client_id);
+          inst_ptr = buf_cpu_read_ptr(w, &w->buffers[ib]);
+          inst_len = w->buffers[ib].requested_len ? w->buffers[ib].requested_len
+                                                  : w->buffers[ib].aligned_len;
+        }
+        VkDeviceAddress blas_addrs[KMTL_MAX_AS_BLAS_REFS];
+        bool blas_ok = true;
+        for (uint32_t bi = 0; bi < c.desc.blas_count; bi++) {
+          uint64_t bh = 0u;
+          memcpy(&bh, rec + sizeof(c) + (size_t)bi * sizeof(uint64_t), sizeof(uint64_t));
+          ptrdiff_t bidx = find_accel_struct_idx(w, bh, req->client_id);
+          if (bidx < 0 || !w->accel_structs[bidx].built ||
+              w->accel_structs[bidx].kind != KMTL_AS_KIND_BOTTOM ||
+              w->accel_structs[bidx].dev_addr == 0u) {
+            blas_ok = false;
+            break;
+          }
+          blas_addrs[bi] = w->accel_structs[bidx].dev_addr;
+        }
+        if (!blas_ok ||
+            !vk_rt_record_build_tlas(w->device, &w->mem_props, &w->rt_fn, &w->rt_limits, cmd_buf,
+                                     w->has_sync2, w->pfn_cmd_pipeline_barrier2, dst_as,
+                                     scr_buf->buffer, c.scratch_buf_offset, scr_len,
+                                     &c.desc, inst_ptr, inst_len, blas_addrs, c.desc.blas_count)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush;
+          bad_reason = "vkCmdBuildAccelerationStructuresKHR (TLAS) failed";
+          break;
+        }
+      }
+      any_gpu_cmd = true;
+      break;
+    }
+
+    case KMTL_CMD_SET_COMPUTE_ACCEL_STRUCT: {
+      struct kmtl_cmd_set_accel_struct c;
+      memcpy(&c, rec, sizeof(c));
+      if (c.index < KMTL_MAX_BUFFER_SLOTS) {
+        comp_accel_idx[c.index] =
+            c.as_handle ? find_accel_struct_idx(w, c.as_handle, req->client_id) : -1;
+      }
+      break;
+    }
 
     case KMTL_CMD_END_ENCODER:
       if (rs.active) {
@@ -9253,7 +9761,8 @@ static bool handle_commit(worker_t *w,
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
-                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx)) {
+                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
+                                     comp_accel_idx)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = "vkAllocateDescriptorSets failed";
@@ -9346,7 +9855,8 @@ static bool handle_commit(worker_t *w,
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
-                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx)) {
+                                     bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
+                                     comp_accel_idx)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = "vkAllocateDescriptorSets failed";
@@ -10553,6 +11063,9 @@ static bool handle_commit(worker_t *w,
     }
     for (size_t i = 0; i < slot->n_used_rpsos; i++) {
       w->render_pipelines[slot->used_rpso_idx[i]].inflight_refs++;
+    }
+    for (size_t i = 0; i < slot->n_used_as; i++) {
+      w->accel_structs[slot->used_as_idx[i]].inflight_refs++;
     }
     inflight_push(w, slot);
   }
@@ -12284,6 +12797,7 @@ static bool handle_rpc(worker_t *w,
                  | (w->has_bf16 ? KMTL_FEAT_BFLOAT16 : 0u)
                  | (w->vmm_dma_coherent ? KMTL_FEAT_DMA_COHERENT : 0u)
                  | (w->has_graphics ? KMTL_FEAT_GRAPHICS : 0u)
+                 | ((has_air2 && w->has_raytracing) ? KMTL_FEAT_RAYTRACING : 0u)
                  | ((w->shm_base && w->shm_size >= KMTL_DARWIN_PAGE_SIZE)
                         ? KMTL_FEAT_COMPLETION_PAGE
                         : 0u);
@@ -12945,6 +13459,11 @@ static bool handle_rpc(worker_t *w,
       free(consts);
       return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "graphics functions disabled on compute-only worker", out_cap);
     }
+    if (spv_info.uses_ray_query && !w->has_raytracing) {
+      free(spirv);
+      free(consts);
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "ray query shaders unsupported on this GPU", out_cap);
+    }
     if (immediate_size > 0u &&
         (!spv_info.has_push_constants || fn_type == KMTL_FN_TYPE_FRAGMENT ||
          immediate_slot >= KMTL_MAX_BUFFER_SLOTS || immediate_size < 4u ||
@@ -13364,6 +13883,114 @@ static bool handle_rpc(worker_t *w,
   case KMTL_OP_ACQUIRE_DRAWABLE:
   case KMTL_OP_PRESENT_DRAWABLE:
     return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "display presentation not supported on worker", out_cap);
+
+  case KMTL_OP_GET_ACCEL_BUILD_SIZES: {
+    if (!find_client(w, req->client_id)) {
+      return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+    }
+    if (!w->has_raytracing) {
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "hardware raytracing unsupported on this GPU", out_cap);
+    }
+    if (!in_payload || in_len < sizeof(struct kmtl_accel_build_desc)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "truncated accel build size request", out_cap);
+    }
+    struct kmtl_accel_build_desc desc;
+    memcpy(&desc, in_payload, sizeof(desc));
+    const struct kmtl_accel_tri_geom *geoms = NULL;
+    struct kmtl_accel_tri_geom geom_copy[KMTL_MAX_AS_GEOMETRIES];
+    if (desc.kind == KMTL_AS_KIND_BOTTOM) {
+      if (desc.geometry_count == 0u || desc.geometry_count > KMTL_MAX_AS_GEOMETRIES ||
+          in_len - sizeof(desc) < (size_t)desc.geometry_count * sizeof(struct kmtl_accel_tri_geom)) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid BLAS geometry array", out_cap);
+      }
+      memcpy(geom_copy, in_payload + sizeof(desc),
+             (size_t)desc.geometry_count * sizeof(struct kmtl_accel_tri_geom));
+      geoms = geom_copy;
+    }
+    struct kmtl_accel_sizes out_sizes;
+    if (!vk_rt_get_build_sizes(w->device, &w->rt_fn, &w->rt_limits, &desc, geoms, &out_sizes)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "failed to compute accel struct build sizes", out_cap);
+    }
+    struct kmtl_resp_hdr resp = {0};
+    return send_resp(w->sock_fd, resp, &out_sizes, (uint32_t)sizeof(out_sizes), out_cap);
+  }
+
+  case KMTL_OP_CREATE_ACCEL_STRUCT: {
+    if (!find_client(w, req->client_id)) {
+      return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+    }
+    if (!w->has_raytracing) {
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "hardware raytracing unsupported on this GPU", out_cap);
+    }
+    if (!poll_retire_completed(w)) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+      return false;
+    }
+    if (count_client_accel_structs(w, req->client_id) >= KMTL_MAX_ACCEL_STRUCTS_PER_CLIENT) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "acceleration structure limit reached", out_cap);
+    }
+    uint64_t req_size = req->arg0;
+    uint32_t kind = (uint32_t)req->arg1;
+    if (req_size == 0u || kind > KMTL_AS_KIND_GENERIC) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid accel struct size or kind", out_cap);
+    }
+    if (!vram_budget_allows(w, req_size)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "GPU VRAM budget exhausted", out_cap);
+    }
+    vk_accel_struct_t as_tmp;
+    if (!vk_rt_create_accel_struct(w->device, &w->mem_props, &w->rt_fn, req_size, kind, &as_tmp)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed to allocate acceleration structure", out_cap);
+    }
+    uint64_t handle = 0u;
+    if (!alloc_handle(w, false, &handle)) {
+      vk_rt_destroy_accel_struct(w->device, &w->rt_fn, &as_tmp);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "handle space exhausted", out_cap);
+    }
+    as_tmp.handle = handle;
+    as_tmp.client_id = req->client_id;
+
+    size_t idx = w->accel_structs_cap;
+    for (size_t i = 0; i < w->accel_structs_cap; i++) {
+      if (!w->accel_structs[i].active) { idx = i; break; }
+    }
+    if (idx == w->accel_structs_cap) {
+      size_t ncap = 0u;
+      vk_accel_struct_t *na = (vk_accel_struct_t *)safe_grow_array(
+          w->accel_structs, w->accel_structs_cap, 32u, sizeof(*na), &ncap, true);
+      if (!na) {
+        vk_rt_destroy_accel_struct(w->device, &w->rt_fn, &as_tmp);
+        return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
+      }
+      w->accel_structs = na;
+      w->accel_structs_cap = ncap;
+    }
+    w->accel_structs[idx] = as_tmp;
+    struct kmtl_resp_hdr resp = {0};
+    resp.handle = handle;
+    resp.arg0 = as_tmp.dev_addr;
+    resp.arg1 = as_tmp.size;
+    return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
+  }
+
+  case KMTL_OP_DESTROY_ACCEL_STRUCT: {
+    if (!find_client(w, req->client_id)) {
+      return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+    }
+    if (!w->has_raytracing) {
+      return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "hardware raytracing unsupported on this GPU", out_cap);
+    }
+    ptrdiff_t idx = find_accel_struct_idx(w, req->handle, req->client_id);
+    if (idx < 0) {
+      return send_err(w->sock_fd, KMTL_ERR_INVALID_HANDLE, "unknown acceleration structure handle", out_cap);
+    }
+    if (w->accel_structs[idx].inflight_refs > 0u) {
+      w->accel_structs[idx].pending_destroy = true;
+    } else {
+      vk_rt_destroy_accel_struct(w->device, &w->rt_fn, &w->accel_structs[idx]);
+    }
+    struct kmtl_resp_hdr resp = {0};
+    return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
+  }
 
   default:
     return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "unsupported opcode", out_cap);
@@ -14176,6 +14803,7 @@ int main(int argc, char **argv) {
   free(w.samplers);
   free(w.depth_stencils);
   free(w.render_pipelines);
+  free(w.accel_structs);
   kmtl_shm_destroy(&w.shm_alloc);
   munmap(w.shm_base, (size_t)w.shm_size);
   if (w.udmabuf_fd >= 0) close(w.udmabuf_fd);
