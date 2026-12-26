@@ -217,6 +217,17 @@ void render_enc_reset(vk_render_enc_state_t *rs,
   rs->viewports[0] = (struct kmtl_viewport_data){0.0, 0.0, (double)rt_w, (double)rt_h, 0.0, 1.0};
   rs->num_scissors = 1u;
   rs->scissors[0] = (struct kmtl_scissor_data){0u, 0u, rt_w, rt_h};
+  rs->dirty_mask = KMTL_DIRTY_ALL;
+  rs->bound_pipe = VK_NULL_HANDLE;
+  rs->bound_pipe_layout = VK_NULL_HANDLE;
+  rs->bound_topo_class = UINT32_MAX;
+  rs->bound_topo = (VkPrimitiveTopology)UINT32_MAX;
+  rs->bound_prim_restart = -1;
+  rs->bound_vp_sc_cnt = 0u;
+  rs->bound_vb_mask = 0u;
+  rs->bound_idx_buf = VK_NULL_HANDLE;
+  rs->bound_idx_off = 0u;
+  rs->bound_idx_type = (VkIndexType)UINT32_MAX;
   render_enc_set_default_ds(&rs->ds);
   for (uint32_t st = 0; st < 2u; st++) {
     for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) rs->buf_idx[st][i] = -1;
@@ -239,6 +250,7 @@ bool bind_stage_descriptor_set(worker_t *w,
                                       VkPipelineBindPoint bind_point,
                                       VkPipelineLayout pipe_layout,
                                       VkDescriptorSetLayout ds_layout,
+                                      bool use_push_desc,
                                       uint32_t target_set,
                                       const kido_spv_info_t *spv,
                                       uint32_t extra_ssbo_mask,
@@ -257,8 +269,9 @@ bool bind_stage_descriptor_set(worker_t *w,
                                       const VkImageLayout *input_att_layouts) {
   if (!stage_has_bindings(spv, target_set, extra_ssbo_mask)) return true;
 
+  bool do_push = use_push_desc && w->has_push_descriptors && w->pfn_cmd_push_descriptor_set != NULL;
   VkDescriptorSet dset = VK_NULL_HANDLE;
-  if (!slot_alloc_desc_set(w, slot, ds_layout, &dset)) return false;
+  if (!do_push && !slot_alloc_desc_set(w, slot, ds_layout, &dset)) return false;
 
   VkDescriptorBufferInfo dbis[KMTL_VK_MAX_SPV_BINDINGS];
   VkDescriptorImageInfo diis[KMTL_VK_MAX_SPV_BINDINGS];
@@ -547,8 +560,12 @@ bool bind_stage_descriptor_set(worker_t *w,
   }
 
   if (nw > 0) {
-    vkUpdateDescriptorSets(w->device, nw, writes, 0, NULL);
-    vkCmdBindDescriptorSets(slot->cmd_buf, bind_point, pipe_layout, target_set, 1, &dset, 0, NULL);
+    if (do_push) {
+      w->pfn_cmd_push_descriptor_set(slot->cmd_buf, bind_point, pipe_layout, target_set, nw, writes);
+    } else {
+      vkUpdateDescriptorSets(w->device, nw, writes, 0, NULL);
+      vkCmdBindDescriptorSets(slot->cmd_buf, bind_point, pipe_layout, target_set, 1, &dset, 0, NULL);
+    }
   }
   return true;
 }
@@ -567,171 +584,219 @@ bool prepare_draw_call(worker_t *w,
     return false;
   }
   uint32_t topo_class = kido_vk_topology_class(vk_topo);
-  VkPipeline pipe = get_or_create_render_variant(
-      w, rpso, topo_class, rs->fill_mode, rs->depth_clip_mode, rs->using_legacy_rp);
-  if (pipe == VK_NULL_HANDLE) {
-    *out_err = "vkCreateGraphicsPipelines failed";
-    return false;
+  uint32_t dirty = rs->dirty_mask;
+
+  if ((dirty & KMTL_DIRTY_PIPELINE) || topo_class != rs->bound_topo_class ||
+      rs->bound_pipe == VK_NULL_HANDLE) {
+    VkPipeline pipe = get_or_create_render_variant(
+        w, rpso, topo_class, rs->fill_mode, rs->depth_clip_mode, rs->using_legacy_rp);
+    if (pipe == VK_NULL_HANDLE) {
+      *out_err = "vkCreateGraphicsPipelines failed";
+      return false;
+    }
+    if (pipe != rs->bound_pipe) {
+      vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      rs->bound_pipe = pipe;
+    }
+    if (rpso->pipe_layout != rs->bound_pipe_layout) {
+      dirty |= KMTL_DIRTY_VTX_DESC | KMTL_DIRTY_FRAG_DESC | KMTL_DIRTY_PUSH_CONST;
+      rs->bound_pipe_layout = rpso->pipe_layout;
+    }
+    rs->bound_topo_class = topo_class;
   }
-  vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
 
   /* Match viewport & scissor counts (required by VK_DYNAMIC_STATE_{VIEWPORT,SCISSOR}_WITH_COUNT). */
-  uint32_t n_vp = rs->num_viewports ? rs->num_viewports : 1u;
-  uint32_t n_sc = rs->num_scissors ? rs->num_scissors : 1u;
-  uint32_t cnt = (n_vp > n_sc) ? n_vp : n_sc;
-  if (!w->has_multi_viewport) cnt = 1u;
-  if (cnt > KMTL_MAX_VIEWPORTS) cnt = KMTL_MAX_VIEWPORTS;
-
-  VkViewport vk_vps[KMTL_MAX_VIEWPORTS];
-  VkRect2D vk_scs[KMTL_MAX_SCISSORS];
-  float max_vp_w = (w->props.limits.maxViewportDimensions[0] > 0u)
-                       ? (float)w->props.limits.maxViewportDimensions[0]
-                       : 16384.0f;
-  float max_vp_h = (w->props.limits.maxViewportDimensions[1] > 0u)
-                       ? (float)w->props.limits.maxViewportDimensions[1]
-                       : 16384.0f;
-  double vp_min = (double)w->props.limits.viewportBoundsRange[0];
-  double vp_max = (double)w->props.limits.viewportBoundsRange[1];
-  if (!isfinite(vp_min) || !isfinite(vp_max) || !(vp_min < vp_max)) {
-    vp_min = -32768.0;
-    vp_max = 32767.0;
+  if (dirty & (KMTL_DIRTY_VIEWPORT | KMTL_DIRTY_SCISSOR)) {
+    uint32_t n_vp = rs->num_viewports ? rs->num_viewports : 1u;
+    uint32_t n_sc = rs->num_scissors ? rs->num_scissors : 1u;
+    uint32_t cnt = (n_vp > n_sc) ? n_vp : n_sc;
+    if (!w->has_multi_viewport) cnt = 1u;
+    if (cnt > KMTL_MAX_VIEWPORTS) cnt = KMTL_MAX_VIEWPORTS;
+    bool cnt_changed = (cnt != rs->bound_vp_sc_cnt);
+    if ((dirty & KMTL_DIRTY_VIEWPORT) || cnt_changed) {
+      VkViewport vk_vps[KMTL_MAX_VIEWPORTS];
+      float max_vp_w = (w->props.limits.maxViewportDimensions[0] > 0u)
+                           ? (float)w->props.limits.maxViewportDimensions[0]
+                           : 16384.0f;
+      float max_vp_h = (w->props.limits.maxViewportDimensions[1] > 0u)
+                           ? (float)w->props.limits.maxViewportDimensions[1]
+                           : 16384.0f;
+      double vp_min = (double)w->props.limits.viewportBoundsRange[0];
+      double vp_max = (double)w->props.limits.viewportBoundsRange[1];
+      if (!isfinite(vp_min) || !isfinite(vp_max) || !(vp_min < vp_max)) {
+        vp_min = -32768.0;
+        vp_max = 32767.0;
+      }
+      if (vp_min < -(double)FLT_MAX) vp_min = -(double)FLT_MAX;
+      if (vp_max > (double)FLT_MAX) vp_max = (double)FLT_MAX;
+      for (uint32_t i = 0; i < cnt; i++) {
+        const struct kmtl_viewport_data *v = &rs->viewports[(i < n_vp) ? i : (n_vp - 1u)];
+        double ox = isfinite(v->origin_x) ? v->origin_x : 0.0;
+        double oy = isfinite(v->origin_y) ? v->origin_y : 0.0;
+        double vw = (isfinite(v->width) && v->width >= 0.0) ? v->width : 0.0;
+        double vh = (isfinite(v->height) && v->height >= 0.0) ? v->height : 0.0;
+        if (ox < vp_min) ox = vp_min;
+        if (ox > vp_max) ox = vp_max;
+        if (oy < vp_min) oy = vp_min;
+        if (oy > vp_max) oy = vp_max;
+        if (vw > (double)max_vp_w) vw = (double)max_vp_w;
+        if (vh > (double)max_vp_h) vh = (double)max_vp_h;
+        if (vw > vp_max - ox) vw = vp_max - ox;
+        if (vw < 0.0) vw = 0.0;
+        double vy_d = oy + vh;
+        if (!isfinite(vy_d) || vy_d > vp_max) vy_d = vp_max;
+        if (vy_d < vp_min) vy_d = vp_min;
+        if (vh > vy_d - vp_min) vh = vy_d - vp_min;
+        if (vh < 0.0) vh = 0.0;
+        double zn_d = isfinite(v->znear) ? v->znear : 0.0;
+        double zf_d = isfinite(v->zfar) ? v->zfar : 1.0;
+        if (zn_d < 0.0) zn_d = 0.0;
+        if (zn_d > 1.0) zn_d = 1.0;
+        if (zf_d < 0.0) zf_d = 0.0;
+        if (zf_d > 1.0) zf_d = 1.0;
+        /* Negative viewport height (Vulkan 1.1+ maintenance1) preserves Metal Y-up NDC natively. */
+        vk_vps[i] = (VkViewport){
+            .x = (float)ox,
+            .y = (float)vy_d,
+            .width = (float)vw,
+            .height = (float)(-vh),
+            .minDepth = (float)zn_d,
+            .maxDepth = (float)zf_d,
+        };
+      }
+      w->pfn_cmd_set_viewport_with_count(cmd_buf, cnt, vk_vps);
+    }
+    if ((dirty & KMTL_DIRTY_SCISSOR) || cnt_changed) {
+      VkRect2D vk_scs[KMTL_MAX_SCISSORS];
+      for (uint32_t i = 0; i < cnt; i++) {
+        const struct kmtl_scissor_data *s = &rs->scissors[(i < n_sc) ? i : (n_sc - 1u)];
+        uint64_t sx = s->x > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->x;
+        uint64_t sy = s->y > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->y;
+        uint64_t max_sw = (uint64_t)INT32_MAX - sx;
+        uint64_t max_sh = (uint64_t)INT32_MAX - sy;
+        uint64_t sw = s->width > max_sw ? max_sw : s->width;
+        uint64_t sh = s->height > max_sh ? max_sh : s->height;
+        vk_scs[i] = (VkRect2D){
+            .offset = {(int32_t)sx, (int32_t)sy},
+            .extent = {(uint32_t)sw, (uint32_t)sh},
+        };
+      }
+      w->pfn_cmd_set_scissor_with_count(cmd_buf, cnt, vk_scs);
+    }
+    rs->bound_vp_sc_cnt = cnt;
   }
-  if (vp_min < -(double)FLT_MAX) vp_min = -(double)FLT_MAX;
-  if (vp_max > (double)FLT_MAX) vp_max = (double)FLT_MAX;
-  for (uint32_t i = 0; i < cnt; i++) {
-    const struct kmtl_viewport_data *v = &rs->viewports[(i < n_vp) ? i : (n_vp - 1u)];
-    double ox = isfinite(v->origin_x) ? v->origin_x : 0.0;
-    double oy = isfinite(v->origin_y) ? v->origin_y : 0.0;
-    double vw = (isfinite(v->width) && v->width >= 0.0) ? v->width : 0.0;
-    double vh = (isfinite(v->height) && v->height >= 0.0) ? v->height : 0.0;
-    if (ox < vp_min) ox = vp_min;
-    if (ox > vp_max) ox = vp_max;
-    if (oy < vp_min) oy = vp_min;
-    if (oy > vp_max) oy = vp_max;
-    if (vw > (double)max_vp_w) vw = (double)max_vp_w;
-    if (vh > (double)max_vp_h) vh = (double)max_vp_h;
-    if (vw > vp_max - ox) vw = vp_max - ox;
-    if (vw < 0.0) vw = 0.0;
-    double vy_d = oy + vh;
-    if (!isfinite(vy_d) || vy_d > vp_max) vy_d = vp_max;
-    if (vy_d < vp_min) vy_d = vp_min;
-    if (vh > vy_d - vp_min) vh = vy_d - vp_min;
-    if (vh < 0.0) vh = 0.0;
-    double zn_d = isfinite(v->znear) ? v->znear : 0.0;
-    double zf_d = isfinite(v->zfar) ? v->zfar : 1.0;
-    if (zn_d < 0.0) zn_d = 0.0;
-    if (zn_d > 1.0) zn_d = 1.0;
-    if (zf_d < 0.0) zf_d = 0.0;
-    if (zf_d > 1.0) zf_d = 1.0;
-    /* Negative viewport height (Vulkan 1.1+ maintenance1) preserves Metal Y-up NDC natively. */
-    vk_vps[i] = (VkViewport){
-        .x = (float)ox,
-        .y = (float)vy_d,
-        .width = (float)vw,
-        .height = (float)(-vh),
-        .minDepth = (float)zn_d,
-        .maxDepth = (float)zf_d,
-    };
-    const struct kmtl_scissor_data *s = &rs->scissors[(i < n_sc) ? i : (n_sc - 1u)];
-    uint64_t sx = s->x > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->x;
-    uint64_t sy = s->y > (uint64_t)INT32_MAX ? (uint64_t)INT32_MAX : s->y;
-    uint64_t max_sw = (uint64_t)INT32_MAX - sx;
-    uint64_t max_sh = (uint64_t)INT32_MAX - sy;
-    uint64_t sw = s->width > max_sw ? max_sw : s->width;
-    uint64_t sh = s->height > max_sh ? max_sh : s->height;
-    vk_scs[i] = (VkRect2D){
-        .offset = {(int32_t)sx, (int32_t)sy},
-        .extent = {(uint32_t)sw, (uint32_t)sh},
-    };
-  }
-  w->pfn_cmd_set_viewport_with_count(cmd_buf, cnt, vk_vps);
-  w->pfn_cmd_set_scissor_with_count(cmd_buf, cnt, vk_scs);
 
-  VkCullModeFlags vk_cull = (rs->cull_mode == 1u)   ? VK_CULL_MODE_FRONT_BIT
-                            : (rs->cull_mode == 2u) ? VK_CULL_MODE_BACK_BIT
-                                                    : VK_CULL_MODE_NONE;
-  /* With negative viewport height, framebuffer winding matches Metal directly (Vulkan Spec 27.6). */
-  VkFrontFace vk_front = (rs->front_winding == 1u) ? VK_FRONT_FACE_COUNTER_CLOCKWISE
-                                                   : VK_FRONT_FACE_CLOCKWISE;
-  w->pfn_cmd_set_cull_mode(cmd_buf, vk_cull);
-  w->pfn_cmd_set_front_face(cmd_buf, vk_front);
-  w->pfn_cmd_set_primitive_topology(cmd_buf, vk_topo);
+  if (dirty & KMTL_DIRTY_CULL) {
+    VkCullModeFlags vk_cull = (rs->cull_mode == 1u)   ? VK_CULL_MODE_FRONT_BIT
+                              : (rs->cull_mode == 2u) ? VK_CULL_MODE_BACK_BIT
+                                                      : VK_CULL_MODE_NONE;
+    w->pfn_cmd_set_cull_mode(cmd_buf, vk_cull);
+  }
+  if (dirty & KMTL_DIRTY_FRONT_FACE) {
+    /* With negative viewport height, framebuffer winding matches Metal directly (Vulkan Spec 27.6). */
+    VkFrontFace vk_front = (rs->front_winding == 1u) ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                                     : VK_FRONT_FACE_CLOCKWISE;
+    w->pfn_cmd_set_front_face(cmd_buf, vk_front);
+  }
+  if (vk_topo != rs->bound_topo) {
+    w->pfn_cmd_set_primitive_topology(cmd_buf, vk_topo);
+    rs->bound_topo = vk_topo;
+  }
   if (w->pfn_cmd_set_primitive_restart_enable) {
-    w->pfn_cmd_set_primitive_restart_enable(
-        cmd_buf, kido_vk_topology_uses_prim_restart(vk_topo) ? VK_TRUE : VK_FALSE);
+    int32_t want_restart = kido_vk_topology_uses_prim_restart(vk_topo) ? 1 : 0;
+    if (want_restart != rs->bound_prim_restart) {
+      w->pfn_cmd_set_primitive_restart_enable(cmd_buf, want_restart ? VK_TRUE : VK_FALSE);
+      rs->bound_prim_restart = want_restart;
+    }
   }
 
-  bool eff_depth_test = rs->has_depth && rs->ds.depth_test;
-  bool eff_depth_write = rs->has_depth && rs->ds.depth_write;
-  bool eff_stencil_test = rs->has_stencil && rs->ds.stencil_test;
-  w->pfn_cmd_set_depth_test_enable(cmd_buf, eff_depth_test ? VK_TRUE : VK_FALSE);
-  w->pfn_cmd_set_depth_write_enable(cmd_buf, eff_depth_write ? VK_TRUE : VK_FALSE);
-  w->pfn_cmd_set_depth_compare_op(cmd_buf, rs->ds.depth_compare);
+  if (dirty & KMTL_DIRTY_DEPTH_STENCIL) {
+    bool eff_depth_test = rs->has_depth && rs->ds.depth_test;
+    bool eff_depth_write = rs->has_depth && rs->ds.depth_write;
+    bool eff_stencil_test = rs->has_stencil && rs->ds.stencil_test;
+    w->pfn_cmd_set_depth_test_enable(cmd_buf, eff_depth_test ? VK_TRUE : VK_FALSE);
+    w->pfn_cmd_set_depth_write_enable(cmd_buf, eff_depth_write ? VK_TRUE : VK_FALSE);
+    w->pfn_cmd_set_depth_compare_op(cmd_buf, rs->ds.depth_compare);
 
-  w->pfn_cmd_set_stencil_test_enable(cmd_buf, eff_stencil_test ? VK_TRUE : VK_FALSE);
-  w->pfn_cmd_set_stencil_op(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->ds.front.failOp, rs->ds.front.passOp,
-                            rs->ds.front.depthFailOp, rs->ds.front.compareOp);
-  w->pfn_cmd_set_stencil_op(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->ds.back.failOp, rs->ds.back.passOp,
-                            rs->ds.back.depthFailOp, rs->ds.back.compareOp);
-  vkCmdSetStencilCompareMask(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->ds.front.compareMask);
-  vkCmdSetStencilCompareMask(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->ds.back.compareMask);
-  vkCmdSetStencilWriteMask(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->ds.front.writeMask);
-  vkCmdSetStencilWriteMask(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->ds.back.writeMask);
-  vkCmdSetStencilReference(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->stencil_ref_front);
-  vkCmdSetStencilReference(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->stencil_ref_back);
-
-  float db_const = isfinite(rs->depth_bias) ? rs->depth_bias : 0.0f;
-  float db_slope = isfinite(rs->depth_bias_slope) ? rs->depth_bias_slope : 0.0f;
-  float db_clamp = (w->has_depth_bias_clamp && isfinite(rs->depth_bias_clamp)) ? rs->depth_bias_clamp : 0.0f;
-  bool bias_en = (db_const != 0.0f || db_slope != 0.0f);
-  w->pfn_cmd_set_depth_bias_enable(cmd_buf, bias_en ? VK_TRUE : VK_FALSE);
-  vkCmdSetDepthBias(cmd_buf, db_const, db_clamp, db_slope);
-  vkCmdSetBlendConstants(cmd_buf, rs->blend_color);
-
-  /* Bind vertex input buffers declared in MTLVertexDescriptor layouts. */
-  if (rpso->num_vtx_layouts > KMTL_MAX_VERTEX_LAYOUTS) {
-    *out_err = "vertex layout count exceeds limit";
-    return false;
+    w->pfn_cmd_set_stencil_test_enable(cmd_buf, eff_stencil_test ? VK_TRUE : VK_FALSE);
+    w->pfn_cmd_set_stencil_op(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->ds.front.failOp, rs->ds.front.passOp,
+                              rs->ds.front.depthFailOp, rs->ds.front.compareOp);
+    w->pfn_cmd_set_stencil_op(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->ds.back.failOp, rs->ds.back.passOp,
+                              rs->ds.back.depthFailOp, rs->ds.back.compareOp);
+    vkCmdSetStencilCompareMask(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->ds.front.compareMask);
+    vkCmdSetStencilCompareMask(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->ds.back.compareMask);
+    vkCmdSetStencilWriteMask(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->ds.front.writeMask);
+    vkCmdSetStencilWriteMask(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->ds.back.writeMask);
   }
-  for (uint32_t i = 0; i < rpso->num_vtx_layouts; i++) {
-    uint32_t bslot = rpso->vtx_layouts[i].layout_index;
-    if (bslot >= KMTL_MAX_BUFFER_SLOTS) {
-      *out_err = "vertex layout index out of range";
+  if (dirty & KMTL_DIRTY_STENCIL_REF) {
+    vkCmdSetStencilReference(cmd_buf, VK_STENCIL_FACE_FRONT_BIT, rs->stencil_ref_front);
+    vkCmdSetStencilReference(cmd_buf, VK_STENCIL_FACE_BACK_BIT, rs->stencil_ref_back);
+  }
+
+  if (dirty & KMTL_DIRTY_DEPTH_BIAS) {
+    float db_const = isfinite(rs->depth_bias) ? rs->depth_bias : 0.0f;
+    float db_slope = isfinite(rs->depth_bias_slope) ? rs->depth_bias_slope : 0.0f;
+    float db_clamp = (w->has_depth_bias_clamp && isfinite(rs->depth_bias_clamp)) ? rs->depth_bias_clamp : 0.0f;
+    bool bias_en = (db_const != 0.0f || db_slope != 0.0f);
+    w->pfn_cmd_set_depth_bias_enable(cmd_buf, bias_en ? VK_TRUE : VK_FALSE);
+    vkCmdSetDepthBias(cmd_buf, db_const, db_clamp, db_slope);
+  }
+  if (dirty & KMTL_DIRTY_BLEND_COLOR) {
+    vkCmdSetBlendConstants(cmd_buf, rs->blend_color);
+  }
+
+  /* Bind vertex input buffers declared in MTLVertexDescriptor layouts when dirty. */
+  if (dirty & KMTL_DIRTY_VTX_BUFS) {
+    if (rpso->num_vtx_layouts > KMTL_MAX_VERTEX_LAYOUTS) {
+      *out_err = "vertex layout count exceeds limit";
       return false;
     }
-    VkBuffer vb = VK_NULL_HANDLE;
-    VkDeviceSize voff = 0;
-    VkDeviceSize vsize = 0;
-    if (rs->is_bytes[0][bslot]) {
-      if (!slot->staging_buf || rs->bytes_off[0][bslot] >= w->slot_staging_bytes ||
-          rs->bytes_len[0][bslot] > w->slot_staging_bytes - rs->bytes_off[0][bslot]) {
-        *out_err = "invalid staging buffer range for vertex bytes";
+    for (uint32_t i = 0; i < rpso->num_vtx_layouts; i++) {
+      uint32_t bslot = rpso->vtx_layouts[i].layout_index;
+      if (bslot >= KMTL_MAX_BUFFER_SLOTS) {
+        *out_err = "vertex layout index out of range";
         return false;
       }
-      vb = slot->staging_buf;
-      voff = rs->bytes_off[0][bslot];
-      vsize = rs->bytes_len[0][bslot];
-    } else if (rs->buf_idx[0][bslot] >= 0 && (size_t)rs->buf_idx[0][bslot] < w->buffers_cap &&
-               w->buffers[rs->buf_idx[0][bslot]].active) {
-      const vk_buffer_t *b = &w->buffers[rs->buf_idx[0][bslot]];
-      if (rs->buf_off[0][bslot] >= b->aligned_len) {
-        *out_err = "vertex buffer offset out of range";
+      VkBuffer vb = VK_NULL_HANDLE;
+      VkDeviceSize voff = 0;
+      VkDeviceSize vsize = 0;
+      if (rs->is_bytes[0][bslot]) {
+        if (!slot->staging_buf || rs->bytes_off[0][bslot] >= w->slot_staging_bytes ||
+            rs->bytes_len[0][bslot] > w->slot_staging_bytes - rs->bytes_off[0][bslot]) {
+          *out_err = "invalid staging buffer range for vertex bytes";
+          return false;
+        }
+        vb = slot->staging_buf;
+        voff = rs->bytes_off[0][bslot];
+        vsize = rs->bytes_len[0][bslot];
+      } else if (rs->buf_idx[0][bslot] >= 0 && (size_t)rs->buf_idx[0][bslot] < w->buffers_cap &&
+                 w->buffers[rs->buf_idx[0][bslot]].active) {
+        const vk_buffer_t *b = &w->buffers[rs->buf_idx[0][bslot]];
+        if (rs->buf_off[0][bslot] >= b->aligned_len) {
+          *out_err = "vertex buffer offset out of range";
+          return false;
+        }
+        vb = b->buffer;
+        voff = rs->buf_off[0][bslot];
+        vsize = b->aligned_len - voff;
+      } else {
+        *out_err = "missing vertex input buffer binding";
         return false;
       }
-      vb = b->buffer;
-      voff = rs->buf_off[0][bslot];
-      vsize = b->aligned_len - voff;
-    } else {
-      *out_err = "missing vertex input buffer binding";
-      return false;
+      if ((rs->bound_vb_mask & (1u << bslot)) == 0u || rs->bound_vb_buf[bslot] != vb ||
+          rs->bound_vb_off[bslot] != voff || rs->bound_vb_size[bslot] != vsize) {
+        /* Pass explicit byte bounds so indexed/indirect draws cannot read past a setBytes slice. */
+        w->pfn_cmd_bind_vertex_buffers2(cmd_buf, bslot, 1, &vb, &voff, &vsize, NULL);
+        rs->bound_vb_mask |= (1u << bslot);
+        rs->bound_vb_buf[bslot] = vb;
+        rs->bound_vb_off[bslot] = voff;
+        rs->bound_vb_size[bslot] = vsize;
+      }
     }
-    /* Pass explicit byte bounds so indexed/indirect draws cannot read past a setBytes slice. */
-    w->pfn_cmd_bind_vertex_buffers2(cmd_buf, bslot, 1, &vb, &voff, &vsize, NULL);
   }
 
-  /* Bind descriptor set 0 (vertex) and set 1 (fragment). */
+  /* Always synchronize prior color writes/clears before fragment input attachment reads. */
   if (rpso->has_frag && rpso->frag_spv.input_att_mask != 0u) {
-    /* Synchronize prior color writes/clears before fragment input attachment reads. */
     VkMemoryBarrier2 fb_mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -747,18 +812,21 @@ bool prepare_draw_call(worker_t *w,
     };
     w->pfn_cmd_pipeline_barrier2(cmd_buf, &fb_dep);
   }
-  if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
-                                 rpso->ds_layouts[0], 0u, &rpso->vtx_spv, 0u, rpso->vtx_is_binary,
-                                 rpso->vtx_immediate_size > 0u, io_staging_cursor,
+
+  /* Bind descriptor set 0 (vertex) and set 1 (fragment) only when dirty. */
+  if ((dirty & KMTL_DIRTY_VTX_DESC) &&
+      !bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
+                                 rpso->ds_layouts[0], rpso->ds_is_push[0], 0u, &rpso->vtx_spv, 0u,
+                                 rpso->vtx_is_binary, rpso->vtx_immediate_size > 0u, io_staging_cursor,
                                  rs->buf_idx[0], rs->buf_off[0], rs->is_bytes[0], rs->bytes_off[0],
                                  rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0], NULL, NULL, NULL)) {
     *out_err = "failed to bind vertex descriptor set";
     return false;
   }
-  if (rpso->has_frag &&
+  if (rpso->has_frag && (dirty & KMTL_DIRTY_FRAG_DESC) &&
       !bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
-                                 rpso->ds_layouts[1], 1u, &rpso->frag_spv, 0u, rpso->frag_is_binary,
-                                 false, io_staging_cursor,
+                                 rpso->ds_layouts[1], rpso->ds_is_push[1], 1u, &rpso->frag_spv, 0u,
+                                 rpso->frag_is_binary, false, io_staging_cursor,
                                  rs->buf_idx[1], rs->buf_off[1], rs->is_bytes[1], rs->bytes_off[1],
                                  rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1], NULL,
                                  rs->color_att_views, rs->color_att_layouts)) {
@@ -766,44 +834,47 @@ bool prepare_draw_call(worker_t *w,
     return false;
   }
 
-  if (rpso->vtx_immediate_size > 0u) {
-    uint32_t s = rpso->vtx_immediate_slot;
-    uint8_t imm_pc[KIDO_AIR2_MAX_IMMEDIATE_BYTES];
-    const uint8_t *bmapped = NULL;
-    uint64_t blen = 0ULL;
-    uint64_t boff = 0ULL;
-    bool bdirty = false;
-    if (!rs->is_bytes[0][s] && rs->buf_idx[0][s] >= 0 &&
-        (size_t)rs->buf_idx[0][s] < w->buffers_cap && w->buffers[rs->buf_idx[0][s]].active) {
-      const vk_buffer_t *b = &w->buffers[rs->buf_idx[0][s]];
-      bmapped = buf_cpu_read_ptr(w, b);
-      blen = b->aligned_len;
-      boff = rs->buf_off[0][s];
-      bdirty = b->gpu_dirty;
-    }
-    if (!kido_vk_pack_immediate_push_data(
-            rpso->vtx_immediate_size, w->props.limits.maxPushConstantsSize, rs->is_bytes[0][s],
-            rs->bytes_src[0][s], rs->bytes_len[0][s], bmapped, blen, boff, bdirty, imm_pc,
-            sizeof(imm_pc))) {
-      *out_err = "failed to pack vertex immediate push constants";
-      return false;
-    }
-    vkCmdPushConstants(cmd_buf, rpso->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                       rpso->vtx_immediate_size, imm_pc);
-  } else if (rpso->has_push_constants) {
-    uint32_t ptr_pc[32] = {0};
-    for (uint32_t s = 0; s < 16u; s++) {
-      if (rs->is_bytes[0][s]) {
-        ptr_pc[s] = KMTL_PTR_TAG_BYTES | s;
-        ptr_pc[16u + s] = 0u;
-      } else if (rs->buf_idx[0][s] >= 0) {
-        ptr_pc[s] = (uint32_t)w->buffers[rs->buf_idx[0][s]].handle;
-        ptr_pc[16u + s] = (uint32_t)rs->buf_off[0][s];
+  if (dirty & KMTL_DIRTY_PUSH_CONST) {
+    if (rpso->vtx_immediate_size > 0u) {
+      uint32_t s = rpso->vtx_immediate_slot;
+      uint8_t imm_pc[KIDO_AIR2_MAX_IMMEDIATE_BYTES];
+      const uint8_t *bmapped = NULL;
+      uint64_t blen = 0ULL;
+      uint64_t boff = 0ULL;
+      bool bdirty = false;
+      if (!rs->is_bytes[0][s] && rs->buf_idx[0][s] >= 0 &&
+          (size_t)rs->buf_idx[0][s] < w->buffers_cap && w->buffers[rs->buf_idx[0][s]].active) {
+        const vk_buffer_t *b = &w->buffers[rs->buf_idx[0][s]];
+        bmapped = buf_cpu_read_ptr(w, b);
+        blen = b->aligned_len;
+        boff = rs->buf_off[0][s];
+        bdirty = b->gpu_dirty;
       }
+      if (!kido_vk_pack_immediate_push_data(
+              rpso->vtx_immediate_size, w->props.limits.maxPushConstantsSize, rs->is_bytes[0][s],
+              rs->bytes_src[0][s], rs->bytes_len[0][s], bmapped, blen, boff, bdirty, imm_pc,
+              sizeof(imm_pc))) {
+        *out_err = "failed to pack vertex immediate push constants";
+        return false;
+      }
+      vkCmdPushConstants(cmd_buf, rpso->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                         rpso->vtx_immediate_size, imm_pc);
+    } else if (rpso->has_push_constants) {
+      uint32_t ptr_pc[32] = {0};
+      for (uint32_t s = 0; s < 16u; s++) {
+        if (rs->is_bytes[0][s]) {
+          ptr_pc[s] = KMTL_PTR_TAG_BYTES | s;
+          ptr_pc[16u + s] = 0u;
+        } else if (rs->buf_idx[0][s] >= 0) {
+          ptr_pc[s] = (uint32_t)w->buffers[rs->buf_idx[0][s]].handle;
+          ptr_pc[16u + s] = (uint32_t)rs->buf_off[0][s];
+        }
+      }
+      vkCmdPushConstants(cmd_buf, rpso->pipe_layout,
+                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ptr_pc), ptr_pc);
     }
-    vkCmdPushConstants(cmd_buf, rpso->pipe_layout,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ptr_pc), ptr_pc);
   }
+  rs->dirty_mask = 0u;
   return true;
 }
 
@@ -1012,7 +1083,8 @@ static bool sync_compute_dispatch_resources(worker_t *w,
                                             ptrdiff_t indirect_buf_idx,
                                             uint64_t enc_id,
                                             bool concurrent) {
-  vk_barrier_batch_t batch = {0};
+  vk_barrier_batch_t batch;
+  vk_barrier_batch_init(&batch);
 
   if (indirect_buf_idx >= 0 && (size_t)indirect_buf_idx < w->buffers_cap &&
       w->buffers[indirect_buf_idx].active) {
@@ -2977,7 +3049,8 @@ bool handle_commit(worker_t *w,
       vk_accel_struct_t *dst_as = &w->accel_structs[dst_idx];
       vk_buffer_t *scr_buf = &w->buffers[scr_idx];
       uint64_t scr_len = scr_buf->requested_len ? scr_buf->requested_len : scr_buf->aligned_len;
-      vk_barrier_batch_t as_batch = {0};
+      vk_barrier_batch_t as_batch;
+      vk_barrier_batch_init(&as_batch);
       vk_barrier_buf_access(w, cmd_buf, &as_batch, scr_buf,
                             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
@@ -3092,7 +3165,8 @@ bool handle_commit(worker_t *w,
           w->pfn_cmd_end_rendering(cmd_buf);
         }
         if (rs.occ_rec_count > 0u && slot->occ_query_pool) {
-          vk_barrier_batch_t occ_batch = {0};
+          vk_barrier_batch_t occ_batch;
+          vk_barrier_batch_init(&occ_batch);
           for (uint32_t qi = 0u; qi < rs.occ_rec_count; qi++) {
             ptrdiff_t bidx = rs.occ_rec_buf[qi];
             if (bidx >= 0 && (size_t)bidx < w->buffers_cap && w->buffers[bidx].active) {
@@ -3279,7 +3353,7 @@ bool handle_commit(worker_t *w,
       }
 
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
-                                     cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
+                                     cur_pso->ds_layout, false, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, cur_pso->immediate_size > 0u, &staging_cursor,
                                      bound_buf_idx, bound_off, bound_is_bytes,
                                      bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
@@ -3372,7 +3446,7 @@ bool handle_commit(worker_t *w,
         break;
       }
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
-                                     cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
+                                     cur_pso->ds_layout, false, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, cur_pso->immediate_size > 0u, &staging_cursor,
                                      bound_buf_idx, bound_off, bound_is_bytes,
                                      bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
@@ -3444,7 +3518,7 @@ bool handle_commit(worker_t *w,
       if (c.size > 0) {
         ptrdiff_t sidx = find_buffer_idx(w, c.src_handle, req->client_id);
         ptrdiff_t didx = find_buffer_idx(w, c.dst_handle, req->client_id);
-        vk_barrier_batch_t bb = {0};
+        vk_barrier_batch_t bb; vk_barrier_batch_init(&bb);
         if (sidx == didx) {
           vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[sidx],
                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -3476,7 +3550,7 @@ bool handle_commit(worker_t *w,
         ptrdiff_t didx = find_buffer_idx(w, c.dst_handle, req->client_id);
         kido_vk_align_cache_invalidate_handle(&slot->align_cache, c.dst_handle);
         if ((c.offset & 3ULL) == 0 && (c.size & 3ULL) == 0) {
-          vk_barrier_batch_t bb = {0};
+          vk_barrier_batch_t bb; vk_barrier_batch_init(&bb);
           vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[didx],
                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -3493,7 +3567,7 @@ bool handle_commit(worker_t *w,
             bad_reason = "failed to allocate slot staging buffer";
             break;
           }
-          vk_barrier_batch_t bb = {0};
+          vk_barrier_batch_t bb; vk_barrier_batch_init(&bb);
           vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[didx],
                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -3516,7 +3590,8 @@ bool handle_commit(worker_t *w,
                 bad_reason = "intermediate command buffer chunk flush failed";
                 break;
               }
-              vk_barrier_batch_t rbb = {0};
+              vk_barrier_batch_t rbb;
+              vk_barrier_batch_init(&rbb);
               vk_barrier_buf_access(w, cmd_buf, &rbb, &w->buffers[didx],
                                     VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                     VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -3750,7 +3825,7 @@ bool handle_commit(worker_t *w,
         break;
       }
       {
-        vk_barrier_batch_t bb = {0};
+        vk_barrier_batch_t bb; vk_barrier_batch_init(&bb);
         vk_barrier_buf_access(w, cmd_buf, &bb, buf, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                               is_b2t ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
                               !is_b2t, cur_enc_id, false);
@@ -3857,7 +3932,7 @@ bool handle_commit(worker_t *w,
       VkImageLayout src_l = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
       VkImageLayout dst_l = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
       {
-        vk_barrier_batch_t bb = {0};
+        vk_barrier_batch_t bb; vk_barrier_batch_init(&bb);
         if (src->backing == dst->backing && abs_smip == abs_dmip) {
           src_l = VK_IMAGE_LAYOUT_GENERAL;
           dst_l = VK_IMAGE_LAYOUT_GENERAL;
@@ -3915,7 +3990,7 @@ bool handle_commit(worker_t *w,
             break;
           }
           {
-            vk_barrier_batch_t bb = {0};
+            vk_barrier_batch_t bb; vk_barrier_batch_init(&bb);
             vk_barrier_image_access(w, cmd_buf, &bb, tex->backing, smip, 1u,
                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -4084,7 +4159,8 @@ bool handle_commit(worker_t *w,
          ensure eff_color_count covers any pipeline bound in this pass (up to rp.color_count). */
       uint32_t rp_input_att_mask = 0u;
       bool rp_uses_occ_query = false;
-      vk_barrier_batch_t rp_batch = {0};
+      vk_barrier_batch_t rp_batch;
+      vk_barrier_batch_init(&rp_batch);
       {
         size_t scan = pos;
         uint32_t storage_mask[2] = {0u, 0u};
@@ -4672,7 +4748,12 @@ bool handle_commit(worker_t *w,
     case KMTL_CMD_SET_RENDER_PIPELINE: {
       struct kmtl_cmd_set_state c;
       memcpy(&c, rec, sizeof(c));
-      rs.cur_rpso_idx = find_render_pipeline_idx(w, c.state_handle, req->client_id);
+      ptrdiff_t nidx = find_render_pipeline_idx(w, c.state_handle, req->client_id);
+      if (nidx != rs.cur_rpso_idx) {
+        rs.cur_rpso_idx = nidx;
+        rs.dirty_mask |= KMTL_DIRTY_PIPELINE | KMTL_DIRTY_VTX_BUFS | KMTL_DIRTY_VTX_DESC |
+                         KMTL_DIRTY_FRAG_DESC | KMTL_DIRTY_PUSH_CONST;
+      }
       break;
     }
 
@@ -4681,6 +4762,7 @@ bool handle_commit(worker_t *w,
       memcpy(&c, rec, sizeof(c));
       rs.num_viewports = 1u;
       rs.viewports[0] = c.vp;
+      rs.dirty_mask |= KMTL_DIRTY_VIEWPORT;
       break;
     }
 
@@ -4689,6 +4771,7 @@ bool handle_commit(worker_t *w,
       memcpy(&c, rec, sizeof(c));
       rs.num_viewports = c.count;
       memcpy(rs.viewports, rec + sizeof(c), (size_t)c.count * sizeof(struct kmtl_viewport_data));
+      rs.dirty_mask |= KMTL_DIRTY_VIEWPORT;
       break;
     }
 
@@ -4697,6 +4780,7 @@ bool handle_commit(worker_t *w,
       memcpy(&c, rec, sizeof(c));
       rs.num_scissors = 1u;
       rs.scissors[0] = c.rect;
+      rs.dirty_mask |= KMTL_DIRTY_SCISSOR;
       break;
     }
 
@@ -4705,27 +4789,37 @@ bool handle_commit(worker_t *w,
       memcpy(&c, rec, sizeof(c));
       rs.num_scissors = c.count;
       memcpy(rs.scissors, rec + sizeof(c), (size_t)c.count * sizeof(struct kmtl_scissor_data));
+      rs.dirty_mask |= KMTL_DIRTY_SCISSOR;
       break;
     }
 
     case KMTL_CMD_SET_CULL_MODE: {
       struct kmtl_cmd_set_u32 c;
       memcpy(&c, rec, sizeof(c));
-      rs.cull_mode = c.value;
+      if (rs.cull_mode != c.value) {
+        rs.cull_mode = c.value;
+        rs.dirty_mask |= KMTL_DIRTY_CULL;
+      }
       break;
     }
 
     case KMTL_CMD_SET_FRONT_FACING_WINDING: {
       struct kmtl_cmd_set_u32 c;
       memcpy(&c, rec, sizeof(c));
-      rs.front_winding = c.value;
+      if (rs.front_winding != c.value) {
+        rs.front_winding = c.value;
+        rs.dirty_mask |= KMTL_DIRTY_FRONT_FACE;
+      }
       break;
     }
 
     case KMTL_CMD_SET_TRIANGLE_FILL_MODE: {
       struct kmtl_cmd_set_u32 c;
       memcpy(&c, rec, sizeof(c));
-      rs.fill_mode = c.value;
+      if (rs.fill_mode != c.value) {
+        rs.fill_mode = c.value;
+        rs.dirty_mask |= KMTL_DIRTY_PIPELINE;
+      }
       break;
     }
 
@@ -4738,6 +4832,7 @@ bool handle_commit(worker_t *w,
         vk_depth_stencil_t *d = find_depth_stencil(w, c.state_handle, req->client_id);
         if (d) rs.ds = *d;
       }
+      rs.dirty_mask |= KMTL_DIRTY_DEPTH_STENCIL;
       break;
     }
 
@@ -4747,21 +4842,30 @@ bool handle_commit(worker_t *w,
       rs.depth_bias = c.depth_bias;
       rs.depth_bias_slope = c.slope_scale;
       rs.depth_bias_clamp = c.clamp;
+      rs.dirty_mask |= KMTL_DIRTY_DEPTH_BIAS;
       break;
     }
 
     case KMTL_CMD_SET_DEPTH_CLIP_MODE: {
       struct kmtl_cmd_set_u32 c;
       memcpy(&c, rec, sizeof(c));
-      rs.depth_clip_mode = c.value;
+      if (rs.depth_clip_mode != c.value) {
+        rs.depth_clip_mode = c.value;
+        rs.dirty_mask |= KMTL_DIRTY_PIPELINE;
+      }
       break;
     }
 
     case KMTL_CMD_SET_STENCIL_REF: {
       struct kmtl_cmd_set_u32 c;
       memcpy(&c, rec, sizeof(c));
-      rs.stencil_ref_front = c.value;
-      rs.stencil_ref_back = (hdr.flags & 1u) ? c.aux : c.value;
+      uint32_t nf = c.value;
+      uint32_t nb = (hdr.flags & 1u) ? c.aux : c.value;
+      if (rs.stencil_ref_front != nf || rs.stencil_ref_back != nb) {
+        rs.stencil_ref_front = nf;
+        rs.stencil_ref_back = nb;
+        rs.dirty_mask |= KMTL_DIRTY_STENCIL_REF;
+      }
       break;
     }
 
@@ -4772,6 +4876,7 @@ bool handle_commit(worker_t *w,
       rs.blend_color[1] = c.g;
       rs.blend_color[2] = c.b;
       rs.blend_color[3] = c.a;
+      rs.dirty_mask |= KMTL_DIRTY_BLEND_COLOR;
       break;
     }
 
@@ -4819,6 +4924,8 @@ bool handle_commit(worker_t *w,
         rs.buf_idx[st][c.index] = find_buffer_idx(w, c.buf_handle, req->client_id);
         rs.buf_off[st][c.index] = c.offset;
       }
+      rs.dirty_mask |= (st == 0u) ? (KMTL_DIRTY_VTX_BUFS | KMTL_DIRTY_VTX_DESC | KMTL_DIRTY_PUSH_CONST)
+                                  : KMTL_DIRTY_FRAG_DESC;
       break;
     }
 
@@ -4827,7 +4934,11 @@ bool handle_commit(worker_t *w,
       uint32_t st = (hdr.op == KMTL_CMD_SET_FRAGMENT_BUFFER_OFFSET) ? 1u : 0u;
       struct kmtl_cmd_set_buffer_offset c;
       memcpy(&c, rec, sizeof(c));
-      rs.buf_off[st][c.index] = c.offset;
+      if (rs.buf_off[st][c.index] != c.offset) {
+        rs.buf_off[st][c.index] = c.offset;
+        rs.dirty_mask |= (st == 0u) ? (KMTL_DIRTY_VTX_BUFS | KMTL_DIRTY_VTX_DESC | KMTL_DIRTY_PUSH_CONST)
+                                    : KMTL_DIRTY_FRAG_DESC;
+      }
       break;
     }
 
@@ -4858,6 +4969,8 @@ bool handle_commit(worker_t *w,
       rs.bytes_src[st][c.index] = rec + sizeof(c);
       rs.bytes_off[st][c.index] = off;
       rs.bytes_len[st][c.index] = c.length;
+      rs.dirty_mask |= (st == 0u) ? (KMTL_DIRTY_VTX_BUFS | KMTL_DIRTY_VTX_DESC | KMTL_DIRTY_PUSH_CONST)
+                                  : KMTL_DIRTY_FRAG_DESC;
       break;
     }
 
@@ -4867,7 +4980,11 @@ bool handle_commit(worker_t *w,
       struct kmtl_cmd_set_texture c;
       memcpy(&c, rec, sizeof(c));
       if (c.index < KMTL_VK_MAX_GFX_TEXTURES) {
-        rs.tex_idx[st][c.index] = c.tex_handle ? find_texture_idx(w, c.tex_handle, req->client_id) : -1;
+        ptrdiff_t nidx = c.tex_handle ? find_texture_idx(w, c.tex_handle, req->client_id) : -1;
+        if (rs.tex_idx[st][c.index] != nidx) {
+          rs.tex_idx[st][c.index] = nidx;
+          rs.dirty_mask |= (st == 0u) ? KMTL_DIRTY_VTX_DESC : KMTL_DIRTY_FRAG_DESC;
+        }
       }
       break;
     }
@@ -4878,7 +4995,11 @@ bool handle_commit(worker_t *w,
       struct kmtl_cmd_set_sampler c;
       memcpy(&c, rec, sizeof(c));
       if (c.index < KMTL_VK_MAX_GFX_SAMPLERS) {
-        rs.samp_idx[st][c.index] = c.sampler_handle ? find_sampler_idx(w, c.sampler_handle, req->client_id) : -1;
+        ptrdiff_t nidx = c.sampler_handle ? find_sampler_idx(w, c.sampler_handle, req->client_id) : -1;
+        if (rs.samp_idx[st][c.index] != nidx) {
+          rs.samp_idx[st][c.index] = nidx;
+          rs.dirty_mask |= (st == 0u) ? KMTL_DIRTY_VTX_DESC : KMTL_DIRTY_FRAG_DESC;
+        }
       }
       break;
     }
@@ -4912,8 +5033,15 @@ bool handle_commit(worker_t *w,
         break;
       }
       ptrdiff_t ibidx = find_buffer_idx(w, c.index_buf_handle, req->client_id);
+      VkBuffer ibuf = w->buffers[ibidx].buffer;
       VkIndexType itype = (c.index_type == 0u) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-      vkCmdBindIndexBuffer(cmd_buf, w->buffers[ibidx].buffer, c.index_buf_offset, itype);
+      if (rs.bound_idx_buf != ibuf || rs.bound_idx_off != c.index_buf_offset ||
+          rs.bound_idx_type != itype) {
+        vkCmdBindIndexBuffer(cmd_buf, ibuf, c.index_buf_offset, itype);
+        rs.bound_idx_buf = ibuf;
+        rs.bound_idx_off = c.index_buf_offset;
+        rs.bound_idx_type = itype;
+      }
       if (c.index_count > 0) {
         vkCmdDrawIndexed(cmd_buf, (uint32_t)c.index_count, (uint32_t)c.instance_count, 0u,
                          (int32_t)c.base_vertex, (uint32_t)c.base_instance);
@@ -4953,8 +5081,15 @@ bool handle_commit(worker_t *w,
       }
       ptrdiff_t idx_b = find_buffer_idx(w, c.index_buf_handle, req->client_id);
       ptrdiff_t ind_b = find_buffer_idx(w, c.indirect_buf_handle, req->client_id);
+      VkBuffer ibuf = w->buffers[idx_b].buffer;
       VkIndexType itype = (c.index_type == 0u) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-      vkCmdBindIndexBuffer(cmd_buf, w->buffers[idx_b].buffer, c.index_buf_offset, itype);
+      if (rs.bound_idx_buf != ibuf || rs.bound_idx_off != c.index_buf_offset ||
+          rs.bound_idx_type != itype) {
+        vkCmdBindIndexBuffer(cmd_buf, ibuf, c.index_buf_offset, itype);
+        rs.bound_idx_buf = ibuf;
+        rs.bound_idx_off = c.index_buf_offset;
+        rs.bound_idx_type = itype;
+      }
       vkCmdDrawIndexedIndirect(cmd_buf, w->buffers[ind_b].buffer, c.indirect_buf_offset, 1u, 20u);
       chunk_dispatches++;
       if (KMTL_INDIRECT_WG_ESTIMATE <= UINT64_MAX - chunk_workgroups) chunk_workgroups += KMTL_INDIRECT_WG_ESTIMATE;
@@ -5028,7 +5163,8 @@ bool handle_commit(worker_t *w,
               bad_reason = "deferred clear failed before presentDrawable";
               break;
             }
-            vk_barrier_batch_t pbb = {0};
+            vk_barrier_batch_t pbb;
+            vk_barrier_batch_init(&pbb);
             vk_barrier_image_access(w, cmd_buf, &pbb, tx->backing, 0u, 1u,
                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                     VK_PIPELINE_STAGE_2_TRANSFER_BIT,

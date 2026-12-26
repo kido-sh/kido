@@ -2766,9 +2766,10 @@ static bool rst_restore_render_pso(worker_t *w,
     tmp.frag_is_binary = frag_spec->is_binary;
   }
 
-  if (!create_stage_dsl(w, &tmp.vtx_spv, 0u, VK_SHADER_STAGE_VERTEX_BIT, &tmp.ds_layouts[0]) ||
-      !create_stage_dsl(w, tmp.has_frag ? &tmp.frag_spv : NULL, 1u, VK_SHADER_STAGE_FRAGMENT_BIT,
-                        &tmp.ds_layouts[1])) {
+  if (!create_stage_dsl(w, tmp.has_frag ? &tmp.frag_spv : NULL, 1u, VK_SHADER_STAGE_FRAGMENT_BIT,
+                        true, &tmp.ds_layouts[1], &tmp.ds_is_push[1]) ||
+      !create_stage_dsl(w, &tmp.vtx_spv, 0u, VK_SHADER_STAGE_VERTEX_BIT,
+                        !tmp.ds_is_push[1], &tmp.ds_layouts[0], &tmp.ds_is_push[0])) {
     goto fail_rpso;
   }
 

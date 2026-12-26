@@ -386,7 +386,8 @@ void cmd_transition_image(worker_t *w,
   VkAccessFlags2 dst_access = 0ULL;
   layout_stage_access(new_layout, &dst_stage, &dst_access);
   bool is_write = (dst_access & KMTL_VK_WRITE_ACCESS_MASK) != 0ULL;
-  vk_barrier_batch_t batch = {0};
+  vk_barrier_batch_t batch;
+  vk_barrier_batch_init(&batch);
   vk_barrier_image_access(w, cb, &batch, bk, base_mip, mip_count, new_layout,
                           dst_stage, dst_access, is_write, 0ULL, false);
   vk_barrier_batch_flush(w, cb, &batch);

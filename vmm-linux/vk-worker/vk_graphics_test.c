@@ -1284,6 +1284,171 @@ static void test_e2e_lavapipe_graphics(void) {
     printf("vk_graphics_test: Test F (MSAA 4x resolve + swizzle view + compute texture sample) OK\n");
   }
 
+  /* --- Deferred texture zero-clear, memoryless transient MSAA, narrow barriers & state caching --- */
+  {
+    /* 1. Freshly created texture read via getBytes must return deterministic zeroes. */
+    uint64_t fresh_rd = create_tex_2d(&tw, cid, 70u, 4u, 4u, 1u, 0x5u);
+    uint8_t zbuf[4 * 4 * 4];
+    memset(zbuf, 0xA5, sizeof(zbuf));
+    tex_get_rgba8(&tw, cid, fresh_rd, 0, 4u, 4u, zbuf);
+    for (size_t i = 0; i < sizeof(zbuf); i++) assert(zbuf[i] == 0u);
+
+    /* 2. Partial replaceRegion on untouched texture must lazily zero-clear unwritten pixels. */
+    uint64_t fresh_part = create_tex_2d(&tw, cid, 70u, 4u, 4u, 1u, 0x5u);
+    struct {
+      struct kmtl_tex_region_req rr;
+      uint8_t px[2 * 2 * 4];
+    } part_up;
+    memset(&part_up, 0, sizeof(part_up));
+    part_up.rr.width = 2u;
+    part_up.rr.height = 2u;
+    part_up.rr.depth = 1u;
+    part_up.rr.bytes_per_row = 8u;
+    part_up.rr.bytes_per_image = 16u;
+    part_up.rr.data_len = 16u;
+    for (int i = 0; i < 4; i++) {
+      part_up.px[i * 4 + 0] = 0u;
+      part_up.px[i * 4 + 1] = 255u;
+      part_up.px[i * 4 + 2] = 0u;
+      part_up.px[i * 4 + 3] = 255u;
+    }
+    rpc_ok(&tw, KMTL_OP_TEXTURE_REPLACE_REGION, cid, fresh_part, 0, 0, &part_up, sizeof(part_up), NULL, 0);
+    tex_get_rgba8(&tw, cid, fresh_part, 0, 4u, 4u, zbuf);
+    assert_pixel_near(zbuf, 4, 0, 0, 0, 255, 0, 255, 0, "deferred-clear-partial-written");
+    assert_pixel_near(zbuf, 4, 3, 3, 0, 0, 0, 0, 0, "deferred-clear-partial-untouched");
+
+    /* 3. Memoryless transient 4x MSAA attachment resolve + rejection of illegal sampling. */
+    struct kmtl_texture_desc ml_td = {0};
+    ml_td.texture_type = 4u;
+    ml_td.pixel_format = 70u;
+    ml_td.width = 16u;
+    ml_td.height = 16u;
+    ml_td.depth = 1u;
+    ml_td.mipmap_level_count = 1u;
+    ml_td.sample_count = 4u;
+    ml_td.array_length = 1u;
+    ml_td.storage_mode = KMTL_STORAGE_MODE_MEMORYLESS;
+    ml_td.usage = 0x4u;
+    uint64_t ml_msaa =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ml_td, sizeof(ml_td), NULL, 0).handle;
+    uint64_t ml_res = create_tex_2d(&tw, cid, 70u, 16u, 16u, 1u, 0x5u);
+
+    struct kmtl_render_pipeline_desc rpd_ml = {0};
+    rpd_ml.vertex_fn_handle = r_vs_full.handle;
+    rpd_ml.fragment_fn_handle = r_fs_col.handle;
+    rpd_ml.raster_sample_count = 4u;
+    rpd_ml.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd_ml.color_attachments[0].pixel_format = 70u;
+    rpd_ml.color_attachments[0].write_mask = 0xFu;
+    uint64_t rpso_ml =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_ml, sizeof(rpd_ml), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = ml_msaa;
+    brp.ca.resolve_tex_handle = ml_res;
+    brp.ca.load_action = 2u;  /* Clear */
+    brp.ca.store_action = 2u; /* MultisampleResolve */
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso_ml};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb)}, 0u, sizeof(tri_params)},
+            {0.0f, 1.0f, 0.0f, 1.0f, 0.5f, 1.0f}};
+    cs_push(&cs, &vb, sizeof(vb));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+           (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    uint8_t img16[16 * 16 * 4];
+    tex_get_rgba8(&tw, cid, ml_res, 0, 16u, 16u, img16);
+    assert_pixel_near(img16, 16, 8, 8, 0, 255, 0, 255, 0, "memoryless-msaa-resolve-green");
+
+    /* Illegal binding of memoryless texture as sampled fragment texture must be rejected. */
+    cmd_stream_t bad_cs = {0};
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = ml_res;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    cs_push(&bad_cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_texture bad_st = {{KMTL_CMD_SET_FRAGMENT_TEXTURE, 0, sizeof(bad_st)}, 0, 0, ml_msaa};
+    cs_push(&bad_cs, &bad_st, sizeof(bad_st));
+    cs_hdr(&bad_cs, KMTL_CMD_END_ENCODER, 0);
+    assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+                    bad_cs.buf, (uint32_t)bad_cs.len, NULL, 0).status == KMTL_ERR_INVAL);
+    free(bad_cs.buf);
+
+    /* 4. Multi-pass ping-pong + multi-draw dirty-state & LOAD_OP_LOAD on untouched texture. */
+    uint64_t fresh_load = create_tex_2d(&tw, cid, 70u, 16u, 16u, 1u, 0x5u);
+    struct kmtl_render_pipeline_desc rpd_full = {0};
+    rpd_full.vertex_fn_handle = r_vs_full.handle;
+    rpd_full.fragment_fn_handle = r_fs_col.handle;
+    rpd_full.raster_sample_count = 1u;
+    rpd_full.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd_full.color_attachments[0].pixel_format = 70u;
+    rpd_full.color_attachments[0].write_mask = 0xFu;
+    uint64_t rpso_full =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd_full, sizeof(rpd_full), NULL, 0).handle;
+
+    cmd_stream_t mcs = {0};
+    /* Pass 1: LOAD_OP_LOAD on untouched texture with multiple scissor/state draws. */
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = fresh_load;
+    brp.ca.load_action = 1u;  /* Load -> triggers inline deferred zero-clear */
+    brp.ca.store_action = 1u; /* Store */
+    cs_push(&mcs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state spf = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(spf)}, rpso_full};
+    cs_push(&mcs, &spf, sizeof(spf));
+    struct kmtl_cmd_set_scissor sc1 = {{KMTL_CMD_SET_SCISSOR_RECT, 0, sizeof(sc1)}, {0, 0, 4, 4}};
+    cs_push(&mcs, &sc1, sizeof(sc1));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb_red = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb_red)}, 0u, sizeof(tri_params)},
+                {1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f}};
+    cs_push(&mcs, &vb_red, sizeof(vb_red));
+    /* Back-to-back identical-state draws exercise dirty bitmask skip path. */
+    for (int d = 0; d < 4; d++) cs_push(&mcs, &dr, sizeof(dr));
+    /* Change only scissor + vertex bytes and draw blue in (4..8, 0..4). */
+    struct kmtl_cmd_set_scissor sc2 = {{KMTL_CMD_SET_SCISSOR_RECT, 0, sizeof(sc2)}, {4, 0, 4, 4}};
+    cs_push(&mcs, &sc2, sizeof(sc2));
+    struct {
+      struct kmtl_cmd_set_bytes sb;
+      float data[6];
+    } vb_blue = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(vb_blue)}, 0u, sizeof(tri_params)},
+                 {0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 1.0f}};
+    cs_push(&mcs, &vb_blue, sizeof(vb_blue));
+    cs_push(&mcs, &dr, sizeof(dr));
+    cs_hdr(&mcs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, mcs.buf,
+           (uint32_t)mcs.len, NULL, 0);
+    free(mcs.buf);
+
+    tex_get_rgba8(&tw, cid, fresh_load, 0, 16u, 16u, img16);
+    assert_pixel_near(img16, 16, 1, 1, 255, 0, 0, 255, 0, "state-cache-red-scissor");
+    assert_pixel_near(img16, 16, 5, 1, 0, 0, 255, 255, 0, "state-cache-blue-scissor");
+    assert_pixel_near(img16, 16, 12, 12, 0, 0, 0, 0, 0, "deferred-clear-load-op-untouched");
+    printf("vk_graphics_test: Test F2 (deferred zero-clear + memoryless MSAA + narrow barriers + state cache) OK\n");
+  }
+
   /* Clean client teardown must release all remaining resources without Vulkan leaks. */
   rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
   shutdown_worker_check_validation(&tw, "graphics-lavapipe");

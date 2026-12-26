@@ -1164,6 +1164,7 @@ static bool vk_init(worker_t *w) {
   bool has_ext_raster_order = false;
   bool has_arm_raster_order = false;
   bool has_ext_fb_loop = false;
+  bool has_ext_push_desc = false;
   bool has_ext_stencil_export = false;
   bool has_ext_sg_size_ctrl = false;
   if (exts && ext_count > 0) {
@@ -1214,6 +1215,9 @@ static bool vk_init(worker_t *w) {
       if (strcmp(exts[i].extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) == 0) {
         has_ext_fb_loop = true;
       }
+      if (strcmp(exts[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) {
+        has_ext_push_desc = true;
+      }
       if (strcmp(exts[i].extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0) {
         has_ext_stencil_export = true;
       }
@@ -1256,6 +1260,9 @@ static bool vk_init(worker_t *w) {
   VkPhysicalDeviceDrmPropertiesEXT drm_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
   };
+  VkPhysicalDevicePushDescriptorPropertiesKHR push_desc_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
+  };
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
   VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
@@ -1282,6 +1289,10 @@ static bool vk_init(worker_t *w) {
   if (has_ext_drm) {
     drm_props.pNext = props_chain;
     props_chain = &drm_props;
+  }
+  if (has_ext_push_desc) {
+    push_desc_props.pNext = props_chain;
+    props_chain = &push_desc_props;
   }
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
   if (has_ext_coop_mat) {
@@ -1323,6 +1334,9 @@ static bool vk_init(worker_t *w) {
   }
   if (has_ext_host_ptr) {
     w->host_ptr_align = host_mem_props.minImportedHostPointerAlignment;
+  }
+  if (has_ext_push_desc) {
+    w->max_push_descriptors = push_desc_props.maxPushDescriptors;
   }
   if (has_ext_pci) {
     w->has_pci_bus_info = true;
@@ -1776,6 +1790,11 @@ static bool vk_init(worker_t *w) {
     feat12_en_next = &fb_loop_en;
     w->has_att_feedback_loop = true;
   }
+  bool no_push_desc_env = (getenv("KIDO_VK_NO_PUSH_DESC") != NULL);
+  if (!no_push_desc_env && has_ext_push_desc && w->max_push_descriptors > 0u) {
+    enabled_exts[enabled_ext_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    w->has_push_descriptors = true;
+  }
   if (has_ext_stencil_export) {
     enabled_exts[enabled_ext_count++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;
     w->has_stencil_export = true;
@@ -1889,6 +1908,11 @@ static bool vk_init(worker_t *w) {
     w->pfn_cmd_pipeline_barrier2 = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(
         w->device, dev_is_vk13 ? "vkCmdPipelineBarrier2" : "vkCmdPipelineBarrier2KHR");
     if (!w->pfn_cmd_pipeline_barrier2) w->has_sync2 = false;
+  }
+  if (w->has_push_descriptors) {
+    w->pfn_cmd_push_descriptor_set = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(
+        w->device, "vkCmdPushDescriptorSetKHR");
+    if (!w->pfn_cmd_push_descriptor_set) w->has_push_descriptors = false;
   }
   if (dev_is_vk13 || (eds_en.extendedDynamicState && eds2_en.extendedDynamicState2)) {
     w->pfn_cmd_set_viewport_with_count = (PFN_vkCmdSetViewportWithCount)vkGetDeviceProcAddr(

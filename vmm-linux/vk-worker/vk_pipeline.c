@@ -2625,9 +2625,12 @@ bool create_stage_dsl(worker_t *w,
                              const kido_spv_info_t *spv,
                              uint32_t target_set,
                              VkShaderStageFlags stage_flags,
-                             VkDescriptorSetLayout *out_dsl) {
+                             bool allow_push,
+                             VkDescriptorSetLayout *out_dsl,
+                             bool *out_is_push) {
   VkDescriptorSetLayoutBinding bindings[KMTL_VK_MAX_SPV_BINDINGS];
   uint32_t nb = 0;
+  bool has_as = false;
   if (spv) {
     for (uint32_t i = 0; i < spv->num_bindings && nb < KMTL_VK_MAX_SPV_BINDINGS; i++) {
       if (spv->bindings[i].set != target_set) continue;
@@ -2637,6 +2640,9 @@ bool create_stage_dsl(worker_t *w,
         if (bindings[j].binding == spv->bindings[i].binding) { dup = true; break; }
       }
       if (dup) continue;
+      if (spv->bindings[i].desc_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
+        has_as = true;
+      }
       bindings[nb++] = (VkDescriptorSetLayoutBinding){
           .binding = spv->bindings[i].binding,
           .descriptorType = spv->bindings[i].desc_type,
@@ -2645,11 +2651,15 @@ bool create_stage_dsl(worker_t *w,
       };
     }
   }
+  bool use_push = allow_push && w->has_push_descriptors && !has_as && nb > 0u &&
+                  nb <= w->max_push_descriptors;
   VkDescriptorSetLayoutCreateInfo dslci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = use_push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
       .bindingCount = nb,
       .pBindings = nb ? bindings : NULL,
   };
+  if (out_is_push) *out_is_push = use_push;
   return vkCreateDescriptorSetLayout(w->device, &dslci, NULL, out_dsl) == VK_SUCCESS;
 }
 
@@ -2845,8 +2855,11 @@ bool handle_create_render_pipeline(worker_t *w,
     tmp.frag_is_binary = frag_fn->is_binary;
   }
 
-  if (!create_stage_dsl(w, &tmp.vtx_spv, 0u, VK_SHADER_STAGE_VERTEX_BIT, &tmp.ds_layouts[0]) ||
-      !create_stage_dsl(w, tmp.has_frag ? &tmp.frag_spv : NULL, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, &tmp.ds_layouts[1])) {
+  /* At most one set layout per VkPipelineLayout may use push descriptors; prefer fragment (set 1). */
+  if (!create_stage_dsl(w, tmp.has_frag ? &tmp.frag_spv : NULL, 1u, VK_SHADER_STAGE_FRAGMENT_BIT,
+                        true, &tmp.ds_layouts[1], &tmp.ds_is_push[1]) ||
+      !create_stage_dsl(w, &tmp.vtx_spv, 0u, VK_SHADER_STAGE_VERTEX_BIT,
+                        !tmp.ds_is_push[1], &tmp.ds_layouts[0], &tmp.ds_is_push[0])) {
     if (tmp.ds_layouts[0]) vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
     if (tmp.ds_layouts[1]) vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
     if (tmp.frag_shader) vkDestroyShaderModule(w->device, tmp.frag_shader, NULL);

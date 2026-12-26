@@ -98,6 +98,25 @@ typedef struct VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
   VkBool32 attachmentFeedbackLoopLayout;
 } VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT;
 #endif
+#ifndef VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
+#define VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME "VK_KHR_push_descriptor"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR \
+  ((VkStructureType)1000080000)
+#define VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR \
+  ((VkDescriptorSetLayoutCreateFlagBits)0x00000001)
+typedef struct VkPhysicalDevicePushDescriptorPropertiesKHR {
+  VkStructureType sType;
+  void *pNext;
+  uint32_t maxPushDescriptors;
+} VkPhysicalDevicePushDescriptorPropertiesKHR;
+typedef void(VKAPI_PTR *PFN_vkCmdPushDescriptorSetKHR)(
+    VkCommandBuffer commandBuffer,
+    VkPipelineBindPoint pipelineBindPoint,
+    VkPipelineLayout layout,
+    uint32_t set,
+    uint32_t descriptorWriteCount,
+    const VkWriteDescriptorSet *pDescriptorWrites);
+#endif
 
 #define KMTL_OCC_QUERY_CAP 64u
 
@@ -215,7 +234,7 @@ typedef struct {
   VkPipelineStageFlags2 pending_read_stages;
 } vk_sync_state_t;
 
-#define KMTL_BARRIER_BATCH_CAP 64u
+#define KMTL_BARRIER_BATCH_CAP 32u
 
 typedef struct {
   VkImageMemoryBarrier2 img[KMTL_BARRIER_BATCH_CAP];
@@ -223,6 +242,11 @@ typedef struct {
   VkBufferMemoryBarrier2 buf[KMTL_BARRIER_BATCH_CAP];
   uint32_t n_buf;
 } vk_barrier_batch_t;
+
+static inline void vk_barrier_batch_init(vk_barrier_batch_t *b) {
+  b->n_img = 0u;
+  b->n_buf = 0u;
+}
 
 typedef struct {
   bool active;
@@ -435,6 +459,7 @@ typedef struct {
   bool vtx_is_binary;
   bool frag_is_binary;
   VkDescriptorSetLayout ds_layouts[2];
+  bool ds_is_push[2];
   VkPipelineLayout pipe_layout;
   VkRenderPass compat_render_pass;
   bool has_push_constants;
@@ -753,6 +778,8 @@ typedef struct {
   bool has_dynamic_rendering_local_read;
   bool has_raster_order_color_access;
   bool has_att_feedback_loop;
+  bool has_push_descriptors;
+  uint32_t max_push_descriptors;
   bool has_sync2;
   bool has_ext_dyn_state;
   bool has_mirror_clamp;
@@ -800,6 +827,7 @@ typedef struct {
   PFN_vkCmdSetDepthBiasEnable pfn_cmd_set_depth_bias_enable;
   PFN_vkCmdSetPrimitiveRestartEnable pfn_cmd_set_primitive_restart_enable;
   PFN_vkCmdBindVertexBuffers2 pfn_cmd_bind_vertex_buffers2;
+  PFN_vkCmdPushDescriptorSetKHR pfn_cmd_push_descriptor_set;
 
   vk_client_t *clients;
   size_t clients_cap;
@@ -836,6 +864,21 @@ typedef enum {
 } fw_dma_coh_t;
 
 
+#define KMTL_DIRTY_PIPELINE      (1u << 0)
+#define KMTL_DIRTY_VIEWPORT      (1u << 1)
+#define KMTL_DIRTY_SCISSOR       (1u << 2)
+#define KMTL_DIRTY_CULL          (1u << 3)
+#define KMTL_DIRTY_FRONT_FACE    (1u << 4)
+#define KMTL_DIRTY_DEPTH_STENCIL (1u << 5)
+#define KMTL_DIRTY_STENCIL_REF   (1u << 6)
+#define KMTL_DIRTY_DEPTH_BIAS    (1u << 7)
+#define KMTL_DIRTY_BLEND_COLOR   (1u << 8)
+#define KMTL_DIRTY_VTX_BUFS      (1u << 9)
+#define KMTL_DIRTY_VTX_DESC      (1u << 10)
+#define KMTL_DIRTY_FRAG_DESC     (1u << 11)
+#define KMTL_DIRTY_PUSH_CONST    (1u << 12)
+#define KMTL_DIRTY_ALL           0x1FFFu
+
 typedef struct {
   bool active;
   ptrdiff_t cur_rpso_idx;
@@ -848,6 +891,21 @@ typedef struct {
   bool using_legacy_rp;
   VkImageView color_att_views[KMTL_MAX_COLOR_ATTACHMENTS];
   VkImageLayout color_att_layouts[KMTL_MAX_COLOR_ATTACHMENTS];
+
+  uint32_t dirty_mask;
+  VkPipeline bound_pipe;
+  VkPipelineLayout bound_pipe_layout;
+  uint32_t bound_topo_class;
+  VkPrimitiveTopology bound_topo;
+  int32_t bound_prim_restart;
+  uint32_t bound_vp_sc_cnt;
+  uint32_t bound_vb_mask;
+  VkBuffer bound_vb_buf[KMTL_MAX_BUFFER_SLOTS];
+  VkDeviceSize bound_vb_off[KMTL_MAX_BUFFER_SLOTS];
+  VkDeviceSize bound_vb_size[KMTL_MAX_BUFFER_SLOTS];
+  VkBuffer bound_idx_buf;
+  VkDeviceSize bound_idx_off;
+  VkIndexType bound_idx_type;
 
   bool occ_active;
   uint32_t occ_cur_query;
@@ -1185,7 +1243,9 @@ bool create_stage_dsl(worker_t *w,
                              const kido_spv_info_t *spv,
                              uint32_t target_set,
                              VkShaderStageFlags stage_flags,
-                             VkDescriptorSetLayout *out_dsl);
+                             bool allow_push,
+                             VkDescriptorSetLayout *out_dsl,
+                             bool *out_is_push);
 bool handle_create_render_pipeline(worker_t *w,
                                           const struct kmtl_req_hdr *req,
                                           const uint8_t *in_payload,
@@ -1398,6 +1458,7 @@ bool bind_stage_descriptor_set(worker_t *w,
                                       VkPipelineBindPoint bind_point,
                                       VkPipelineLayout pipe_layout,
                                       VkDescriptorSetLayout ds_layout,
+                                      bool use_push_desc,
                                       uint32_t target_set,
                                       const kido_spv_info_t *spv,
                                       uint32_t extra_ssbo_mask,
