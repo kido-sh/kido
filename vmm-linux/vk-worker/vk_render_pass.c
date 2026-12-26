@@ -68,6 +68,9 @@ VkRenderPass create_fbfetch_render_pass(worker_t *w,
   }
 
   VkSubpassDescription subpass = {
+      .flags = w->has_raster_order_color_access
+                   ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT
+                   : 0u,
       .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
       .inputAttachmentCount = color_count,
       .pInputAttachments = color_count ? input_refs : NULL,
@@ -1431,7 +1434,11 @@ bool handle_commit(worker_t *w,
           if (c.index < KMTL_VK_MAX_GFX_TEXTURES) comp_tex_idx[c.index] = -1;
         } else {
           ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
-          if (tidx < 0) { bad = true; bad_reason = "unknown texture handle"; break; }
+          if (tidx < 0 || w->textures[tidx].backing->is_transient) {
+            bad = true;
+            bad_reason = (tidx < 0) ? "unknown texture handle" : "memoryless texture cannot be bound to compute";
+            break;
+          }
           if (c.index < KMTL_VK_MAX_GFX_TEXTURES) comp_tex_idx[c.index] = tidx;
         }
         break;
@@ -1696,6 +1703,7 @@ bool handle_commit(worker_t *w,
         ptrdiff_t bidx = find_buffer_idx(w, c.buf_handle, req->client_id);
         ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
         if (bidx < 0 || tidx < 0 ||
+            w->textures[tidx].backing->is_transient ||
             !validate_blit_buf_tex_cmd(&w->buffers[bidx], &w->textures[tidx], &c, NULL, NULL)) {
           bad = true;
           bad_reason = "invalid buffer-texture blit parameters";
@@ -1719,7 +1727,11 @@ bool handle_commit(worker_t *w,
         memcpy(&c, rec, sizeof(c));
         ptrdiff_t sidx = find_texture_idx(w, c.src_handle, req->client_id);
         ptrdiff_t didx = find_texture_idx(w, c.dst_handle, req->client_id);
-        if (sidx < 0 || didx < 0 || c.w == 0 || c.h == 0 || c.d == 0) { bad = true; break; }
+        if (sidx < 0 || didx < 0 || c.w == 0 || c.h == 0 || c.d == 0 ||
+            w->textures[sidx].backing->is_transient || w->textures[didx].backing->is_transient) {
+          bad = true;
+          break;
+        }
         const vk_texture_t *st = &w->textures[sidx];
         const vk_texture_t *dt = &w->textures[didx];
         kido_vk_pixfmt_t st_log = st->pixfmt;
@@ -1787,7 +1799,8 @@ bool handle_commit(worker_t *w,
         struct kmtl_cmd_blit_gen_mipmaps c;
         memcpy(&c, rec, sizeof(c));
         ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
-        if (tidx < 0 || w->textures[tidx].sample_count > 1u ||
+        if (tidx < 0 || w->textures[tidx].backing->is_transient ||
+            w->textures[tidx].sample_count > 1u ||
             w->textures[tidx].pixfmt.is_compressed ||
             w->textures[tidx].sw_bc_mtl_fmt != 0u ||
             w->textures[tidx].pixfmt.is_depth ||
@@ -2240,7 +2253,11 @@ bool handle_commit(worker_t *w,
           if (c.index < KMTL_VK_MAX_GFX_TEXTURES) r_tex_idx[st][c.index] = -1;
         } else {
           ptrdiff_t tidx = find_texture_idx(w, c.tex_handle, req->client_id);
-          if (tidx < 0) { bad = true; bad_reason = "unknown texture handle"; break; }
+          if (tidx < 0 || w->textures[tidx].backing->is_transient) {
+            bad = true;
+            bad_reason = (tidx < 0) ? "unknown texture handle" : "memoryless texture cannot be sampled";
+            break;
+          }
           if (c.index < KMTL_VK_MAX_GFX_TEXTURES) {
             r_tex_idx[st][c.index] = tidx;
             /* Pin render-pass texture for pre-pass layout barrier lookahead lifetime. */
@@ -3037,11 +3054,18 @@ bool handle_commit(worker_t *w,
       for (uint32_t t = 0; t < KMTL_VK_MAX_GFX_TEXTURES; t++) {
         if (!(cur_pso->spv_info.tex_mask[0] & (1u << t)) || comp_tex_idx[t] < 0) continue;
         vk_texture_t *tx = &w->textures[comp_tex_idx[t]];
+        if (!cmd_ensure_backing_cleared(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, slot)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+          bad_reason = "deferred texture clear failed before compute dispatch";
+          break;
+        }
         VkImageLayout want = (cur_pso->spv_info.storage_tex_mask[0] & (1u << t))
                                  ? VK_IMAGE_LAYOUT_GENERAL
                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         cmd_transition_image(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, want);
       }
+      if (bad) break;
 
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
@@ -3133,11 +3157,18 @@ bool handle_commit(worker_t *w,
       for (uint32_t t = 0; t < KMTL_VK_MAX_GFX_TEXTURES; t++) {
         if (!(cur_pso->spv_info.tex_mask[0] & (1u << t)) || comp_tex_idx[t] < 0) continue;
         vk_texture_t *tx = &w->textures[comp_tex_idx[t]];
+        if (!cmd_ensure_backing_cleared(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, slot)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+          bad_reason = "deferred texture clear failed before indirect compute dispatch";
+          break;
+        }
         VkImageLayout want = (cur_pso->spv_info.storage_tex_mask[0] & (1u << t))
                                  ? VK_IMAGE_LAYOUT_GENERAL
                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         cmd_transition_image(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, want);
       }
+      if (bad) break;
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, cur_pso->immediate_size > 0u, &staging_cursor,
@@ -3382,6 +3413,15 @@ bool handle_commit(worker_t *w,
 #endif
         const uint8_t *bc_src = src_base + c.buf_offset;
         uint64_t bc_avail = buf->aligned_len - c.buf_offset;
+        if (backing_region_covers_full_mip(tex->backing, abs_mip, c.ox, c.oy, c.oz, c.w, c.h, c.d,
+                                           abs_slice, 1u, aspect)) {
+          tex->backing->needs_clear_mip_mask &= ~(1u << abs_mip);
+        } else if (!cmd_ensure_backing_cleared(w, cmd_buf, tex->backing, abs_mip, 1u, slot)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+          bad_reason = "deferred texture clear failed before software BC blit";
+          break;
+        }
         cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         for (uint32_t z = 0u; z < c.d && !bad; z++) {
           uint64_t z_off = (uint64_t)z * bc_bpi;
@@ -3467,6 +3507,15 @@ bool handle_commit(worker_t *w,
       }
       VkImageLayout xfer_layout = is_b2t ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                                          : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      if (is_b2t && backing_region_covers_full_mip(tex->backing, abs_mip, c.ox, c.oy, c.oz, c.w, c.h,
+                                                   c.d, abs_slice, 1u, aspect)) {
+        tex->backing->needs_clear_mip_mask &= ~(1u << abs_mip);
+      } else if (!cmd_ensure_backing_cleared(w, cmd_buf, tex->backing, abs_mip, 1u, slot)) {
+        bad = true;
+        gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+        bad_reason = "deferred texture clear failed before buffer-texture blit";
+        break;
+      }
       cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, xfer_layout);
       VkBufferImageCopy reg = {
           .bufferOffset = c.buf_offset,
@@ -3548,6 +3597,22 @@ bool handle_commit(worker_t *w,
       uint32_t abs_dmip = dst->base_level + c.dst_level;
       uint32_t abs_sslice = (src->mtl_texture_type == 7u) ? 0u : (src->base_slice + c.src_slice);
       uint32_t abs_dslice = (dst->mtl_texture_type == 7u) ? 0u : (dst->base_slice + c.dst_slice);
+      if (!cmd_ensure_backing_cleared(w, cmd_buf, src->backing, abs_smip, 1u, slot)) {
+        bad = true;
+        gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+        bad_reason = "deferred texture clear failed before texture-to-texture copy";
+        break;
+      }
+      if ((src->backing != dst->backing || abs_smip != abs_dmip) &&
+          backing_region_covers_full_mip(dst->backing, abs_dmip, c.dst_x, c.dst_y, c.dst_z,
+                                         c.w, c.h, c.d, abs_dslice, 1u, dst->pixfmt.aspect_mask)) {
+        dst->backing->needs_clear_mip_mask &= ~(1u << abs_dmip);
+      } else if (!cmd_ensure_backing_cleared(w, cmd_buf, dst->backing, abs_dmip, 1u, slot)) {
+        bad = true;
+        gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+        bad_reason = "deferred texture clear failed for destination texture copy";
+        break;
+      }
       VkImageLayout src_l = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
       VkImageLayout dst_l = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
       if (src->backing == dst->backing && abs_smip == abs_dmip) {
@@ -3579,12 +3644,28 @@ bool handle_commit(worker_t *w,
       memcpy(&c, rec, sizeof(c));
       vk_texture_t *tex = &w->textures[find_texture_idx(w, c.tex_handle, req->client_id)];
       if (tex->mip_levels > 1u) {
+        if (!cmd_ensure_backing_cleared(w, cmd_buf, tex->backing, tex->base_level, 1u, slot)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+          bad_reason = "deferred texture clear failed before generateMipmaps";
+          break;
+        }
         VkFilter filt = tex->can_linear_blit ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         uint32_t layer_base = (tex->mtl_texture_type == 7u) ? 0u : tex->base_slice;
         uint32_t layer_cnt = (tex->mtl_texture_type == 7u) ? 1u : tex->total_slices;
-        for (uint32_t m = 1u; m < tex->mip_levels; m++) {
+        bool full_layers = (tex->backing->img_type == VK_IMAGE_TYPE_3D) ||
+                           (layer_base == 0u && layer_cnt == tex->backing->array_layers);
+        for (uint32_t m = 1u; m < tex->mip_levels && !bad; m++) {
           uint32_t smip = tex->base_level + m - 1u;
           uint32_t dmip = tex->base_level + m;
+          if (full_layers) {
+            tex->backing->needs_clear_mip_mask &= ~(1u << dmip);
+          } else if (!cmd_ensure_backing_cleared(w, cmd_buf, tex->backing, dmip, 1u, slot)) {
+            bad = true;
+            gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+            bad_reason = "deferred texture clear failed during generateMipmaps";
+            break;
+          }
           cmd_transition_image(w, cmd_buf, tex->backing, smip, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
           cmd_transition_image(w, cmd_buf, tex->backing, dmip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
           int32_t sw = (int32_t)(tex->width >> (m - 1u)); if (sw < 1) sw = 1;
@@ -3797,12 +3878,20 @@ bool handle_commit(worker_t *w,
                 if (att_bks[a] == t->backing && att_mips[a] == amip) { is_att = true; break; }
               }
               if (!is_att) {
+                if (!cmd_ensure_backing_cleared(w, cmd_buf, t->backing, amip, 1u, slot)) {
+                  bad = true;
+                  gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+                  bad_reason = "deferred texture clear failed before render pass";
+                  break;
+                }
                 cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, want);
               }
             }
+            if (bad) break;
           }
         }
       }
+      if (bad) break;
 
       if (rp_uses_occ_query && slot->occ_query_pool) {
         vkCmdResetQueryPool(cmd_buf, slot->occ_query_pool, 0u, KMTL_OCC_QUERY_CAP);
@@ -3843,6 +3932,24 @@ bool handle_commit(worker_t *w,
         vk_texture_t *t = find_texture(w, cas[i].tex_handle, req->client_id);
         pass_sample_count = t->sample_count;
         uint32_t amip = t->base_level + cas[i].level;
+        uint32_t alayer = (t->mtl_texture_type == 7u) ? cas[i].depth_plane : (t->base_slice + cas[i].slice);
+        VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_STORE;
+        bool wants_res = false;
+        (void)kido_vk_map_load_op(cas[i].load_action, &lop);
+        (void)kido_vk_map_store_op(cas[i].store_action, &sop, &wants_res);
+        bool full_cov = backing_region_covers_full_mip(
+            t->backing, amip, 0u, 0u, (t->mtl_texture_type == 7u) ? cas[i].depth_plane : 0u,
+            rt_w, rt_h, (t->mtl_texture_type == 7u) ? layer_count : 1u,
+            alayer, layer_count, VK_IMAGE_ASPECT_COLOR_BIT);
+        if ((lop == VK_ATTACHMENT_LOAD_OP_CLEAR || lop == VK_ATTACHMENT_LOAD_OP_DONT_CARE) && full_cov) {
+          t->backing->needs_clear_mip_mask &= ~(1u << amip);
+        } else if (!cmd_ensure_backing_cleared(w, cmd_buf, t->backing, amip, 1u, slot)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+          bad_reason = "deferred clear failed for color attachment";
+          break;
+        }
         cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, color_att_layout);
         VkImageView view = get_or_create_attachment_view(w, t, cas[i].level, cas[i].slice, cas[i].depth_plane,
                                                          layer_count, VK_IMAGE_ASPECT_COLOR_BIT, slot);
@@ -3854,11 +3961,6 @@ bool handle_commit(worker_t *w,
         }
         pass_color_views[i] = view;
         pass_color_layouts[i] = color_att_layout;
-        VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_STORE;
-        bool wants_res = false;
-        (void)kido_vk_map_load_op(cas[i].load_action, &lop);
-        (void)kido_vk_map_store_op(cas[i].store_action, &sop, &wants_res);
 
         color_atts[i].imageView = view;
         color_atts[i].imageLayout = color_att_layout;
@@ -3888,6 +3990,20 @@ bool handle_commit(worker_t *w,
         if (wants_res && cas[i].resolve_tex_handle != 0 && t->sample_count > 1u) {
           vk_texture_t *rt = find_texture(w, cas[i].resolve_tex_handle, req->client_id);
           uint32_t rmip = rt->base_level + cas[i].resolve_level;
+          uint32_t rlayer = (rt->mtl_texture_type == 7u) ? cas[i].resolve_depth_plane
+                                                         : (rt->base_slice + cas[i].resolve_slice);
+          if (backing_region_covers_full_mip(
+                  rt->backing, rmip, 0u, 0u,
+                  (rt->mtl_texture_type == 7u) ? cas[i].resolve_depth_plane : 0u,
+                  rt_w, rt_h, (rt->mtl_texture_type == 7u) ? layer_count : 1u,
+                  rlayer, layer_count, VK_IMAGE_ASPECT_COLOR_BIT)) {
+            rt->backing->needs_clear_mip_mask &= ~(1u << rmip);
+          } else if (!cmd_ensure_backing_cleared(w, cmd_buf, rt->backing, rmip, 1u, slot)) {
+            bad = true;
+            gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+            bad_reason = "deferred clear failed for color resolve attachment";
+            break;
+          }
           cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
           VkImageView rview = get_or_create_attachment_view(w, rt, cas[i].resolve_level, cas[i].resolve_slice,
                                                             cas[i].resolve_depth_plane, layer_count,
@@ -3923,6 +4039,36 @@ bool handle_commit(worker_t *w,
         vk_texture_t *dt = find_texture(w, rp.depth.tex_handle, req->client_id);
         pass_sample_count = dt->sample_count;
         uint32_t amip = dt->base_level + rp.depth.level;
+        uint32_t alayer = (dt->mtl_texture_type == 7u) ? rp.depth.depth_plane : (dt->base_slice + rp.depth.slice);
+        VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        bool wants_res = false;
+        (void)kido_vk_map_load_op(rp.depth.load_action, &lop);
+        (void)kido_vk_map_store_op(rp.depth.store_action, &sop, &wants_res);
+        VkImageAspectFlags ds_cov = 0u;
+        if (lop == VK_ATTACHMENT_LOAD_OP_CLEAR || lop == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+          ds_cov |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if (has_stencil && rp.stencil.tex_handle == rp.depth.tex_handle &&
+            rp.stencil.level == rp.depth.level && rp.stencil.slice == rp.depth.slice &&
+            rp.stencil.depth_plane == rp.depth.depth_plane) {
+          VkAttachmentLoadOp slop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+          (void)kido_vk_map_load_op(rp.stencil.load_action, &slop);
+          if (slop == VK_ATTACHMENT_LOAD_OP_CLEAR || slop == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            ds_cov |= VK_IMAGE_ASPECT_STENCIL_BIT;
+          }
+        }
+        if (backing_region_covers_full_mip(
+                dt->backing, amip, 0u, 0u, (dt->mtl_texture_type == 7u) ? rp.depth.depth_plane : 0u,
+                rt_w, rt_h, (dt->mtl_texture_type == 7u) ? layer_count : 1u,
+                alayer, layer_count, ds_cov)) {
+          dt->backing->needs_clear_mip_mask &= ~(1u << amip);
+        } else if (!cmd_ensure_backing_cleared(w, cmd_buf, dt->backing, amip, 1u, slot)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+          bad_reason = "deferred clear failed for depth attachment";
+          break;
+        }
         cmd_transition_image(w, cmd_buf, dt->backing, amip, 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkImageView dview = get_or_create_attachment_view(w, dt, rp.depth.level, rp.depth.slice,
                                                           rp.depth.depth_plane, layer_count,
@@ -3934,11 +4080,6 @@ bool handle_commit(worker_t *w,
           break;
         }
         shared_ds_view = dview;
-        VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        bool wants_res = false;
-        (void)kido_vk_map_load_op(rp.depth.load_action, &lop);
-        (void)kido_vk_map_store_op(rp.depth.store_action, &sop, &wants_res);
         depth_att.imageView = dview;
         depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depth_att.loadOp = lop;
@@ -3951,6 +4092,30 @@ bool handle_commit(worker_t *w,
         if (wants_res && rp.depth.resolve_tex_handle != 0 && dt->sample_count > 1u) {
           vk_texture_t *rt = find_texture(w, rp.depth.resolve_tex_handle, req->client_id);
           uint32_t rmip = rt->base_level + rp.depth.resolve_level;
+          uint32_t rlayer = (rt->mtl_texture_type == 7u) ? rp.depth.resolve_depth_plane
+                                                         : (rt->base_slice + rp.depth.resolve_slice);
+          VkImageAspectFlags rcov = VK_IMAGE_ASPECT_DEPTH_BIT;
+          if (has_stencil && rp.stencil.resolve_tex_handle == rp.depth.resolve_tex_handle &&
+              rp.stencil.resolve_level == rp.depth.resolve_level &&
+              rp.stencil.resolve_slice == rp.depth.resolve_slice &&
+              rp.stencil.resolve_depth_plane == rp.depth.resolve_depth_plane) {
+            VkAttachmentStoreOp ssop = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            bool swants_res = false;
+            (void)kido_vk_map_store_op(rp.stencil.store_action, &ssop, &swants_res);
+            if (swants_res) rcov |= VK_IMAGE_ASPECT_STENCIL_BIT;
+          }
+          if (backing_region_covers_full_mip(
+                  rt->backing, rmip, 0u, 0u,
+                  (rt->mtl_texture_type == 7u) ? rp.depth.resolve_depth_plane : 0u,
+                  rt_w, rt_h, (rt->mtl_texture_type == 7u) ? layer_count : 1u,
+                  rlayer, layer_count, rcov)) {
+            rt->backing->needs_clear_mip_mask &= ~(1u << rmip);
+          } else if (!cmd_ensure_backing_cleared(w, cmd_buf, rt->backing, rmip, 1u, slot)) {
+            bad = true;
+            gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+            bad_reason = "deferred clear failed for depth resolve attachment";
+            break;
+          }
           cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
           VkImageView rview = get_or_create_attachment_view(
@@ -3978,8 +4143,28 @@ bool handle_commit(worker_t *w,
                              rp.stencil.level == rp.depth.level && rp.stencil.slice == rp.depth.slice &&
                              rp.stencil.depth_plane == rp.depth.depth_plane;
         VkImageView sview = shared_ds_view;
+        VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        bool wants_res = false;
+        (void)kido_vk_map_load_op(rp.stencil.load_action, &lop);
+        (void)kido_vk_map_store_op(rp.stencil.store_action, &sop, &wants_res);
         if (!same_as_depth) {
           uint32_t amip = st->base_level + rp.stencil.level;
+          uint32_t alayer = (st->mtl_texture_type == 7u) ? rp.stencil.depth_plane : (st->base_slice + rp.stencil.slice);
+          VkImageAspectFlags scov = (lop == VK_ATTACHMENT_LOAD_OP_CLEAR || lop == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+                                        ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                        : 0u;
+          if (backing_region_covers_full_mip(
+                  st->backing, amip, 0u, 0u, (st->mtl_texture_type == 7u) ? rp.stencil.depth_plane : 0u,
+                  rt_w, rt_h, (st->mtl_texture_type == 7u) ? layer_count : 1u,
+                  alayer, layer_count, scov)) {
+            st->backing->needs_clear_mip_mask &= ~(1u << amip);
+          } else if (!cmd_ensure_backing_cleared(w, cmd_buf, st->backing, amip, 1u, slot)) {
+            bad = true;
+            gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+            bad_reason = "deferred clear failed for stencil attachment";
+            break;
+          }
           cmd_transition_image(w, cmd_buf, st->backing, amip, 1u,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
           sview = get_or_create_attachment_view(w, st, rp.stencil.level, rp.stencil.slice,
@@ -3993,11 +4178,6 @@ bool handle_commit(worker_t *w,
           }
           shared_ds_view = sview;
         }
-        VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        bool wants_res = false;
-        (void)kido_vk_map_load_op(rp.stencil.load_action, &lop);
-        (void)kido_vk_map_store_op(rp.stencil.store_action, &sop, &wants_res);
         stencil_att.imageView = sview;
         stencil_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         stencil_att.loadOp = lop;
@@ -4017,6 +4197,20 @@ bool handle_commit(worker_t *w,
           if (!same_res) {
             vk_texture_t *rt = find_texture(w, rp.stencil.resolve_tex_handle, req->client_id);
             uint32_t rmip = rt->base_level + rp.stencil.resolve_level;
+            uint32_t rlayer = (rt->mtl_texture_type == 7u) ? rp.stencil.resolve_depth_plane
+                                                           : (rt->base_slice + rp.stencil.resolve_slice);
+            if (backing_region_covers_full_mip(
+                    rt->backing, rmip, 0u, 0u,
+                    (rt->mtl_texture_type == 7u) ? rp.stencil.resolve_depth_plane : 0u,
+                    rt_w, rt_h, (rt->mtl_texture_type == 7u) ? layer_count : 1u,
+                    rlayer, layer_count, VK_IMAGE_ASPECT_STENCIL_BIT)) {
+              rt->backing->needs_clear_mip_mask &= ~(1u << rmip);
+            } else if (!cmd_ensure_backing_cleared(w, cmd_buf, rt->backing, rmip, 1u, slot)) {
+              bad = true;
+              gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+              bad_reason = "deferred clear failed for stencil resolve attachment";
+              break;
+            }
             cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u,
                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             rview = get_or_create_attachment_view(w, rt, rp.stencil.resolve_level, rp.stencil.resolve_slice,
@@ -4429,6 +4623,12 @@ bool handle_commit(worker_t *w,
             }
           }
           if (slot->present_buf && slot->present_ptr && slot->present_cap >= total_bytes) {
+            if (!cmd_ensure_backing_cleared(w, cmd_buf, tx->backing, 0u, 1u, slot)) {
+              bad = true;
+              gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+              bad_reason = "deferred clear failed before presentDrawable";
+              break;
+            }
             cmd_transition_image(w, cmd_buf, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             VkBufferImageCopy reg = {
                 .bufferOffset = 0,

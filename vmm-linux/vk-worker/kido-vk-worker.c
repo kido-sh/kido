@@ -680,18 +680,26 @@ bool slot_snapshot_tex_layouts(const worker_t *w, vk_cmd_slot_t *s) {
   s->n_saved_tex_layouts = 0u;
   if (s->n_used_texs == 0u) return true;
   if (s->n_used_texs > s->cap_saved_tex_layouts) {
-    if (s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_layouts)) return false;
+    if (s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_layouts) ||
+        s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_clear_masks)) {
+      return false;
+    }
     VkImageLayout (*nl)[16] = realloc(s->saved_tex_layouts, s->n_used_texs * sizeof(*nl));
     if (!nl) return false;
     s->saved_tex_layouts = nl;
+    uint32_t *nc = realloc(s->saved_tex_clear_masks, s->n_used_texs * sizeof(*nc));
+    if (!nc) return false;
+    s->saved_tex_clear_masks = nc;
     s->cap_saved_tex_layouts = s->n_used_texs;
   }
   for (size_t i = 0; i < s->n_used_texs; i++) {
     size_t tidx = s->used_tex_idx[i];
     if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
       memcpy(s->saved_tex_layouts[i], w->textures[tidx].backing->mip_layouts, sizeof(s->saved_tex_layouts[i]));
+      s->saved_tex_clear_masks[i] = w->textures[tidx].backing->needs_clear_mip_mask;
     } else {
       for (uint32_t m = 0; m < 16u; m++) s->saved_tex_layouts[i][m] = VK_IMAGE_LAYOUT_UNDEFINED;
+      s->saved_tex_clear_masks[i] = 0u;
     }
   }
   s->n_saved_tex_layouts = s->n_used_texs;
@@ -703,6 +711,7 @@ void slot_restore_tex_layouts(worker_t *w, const vk_cmd_slot_t *s) {
     size_t tidx = s->used_tex_idx[i];
     if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
       memcpy(w->textures[tidx].backing->mip_layouts, s->saved_tex_layouts[i], sizeof(s->saved_tex_layouts[i]));
+      w->textures[tidx].backing->needs_clear_mip_mask = s->saved_tex_clear_masks[i];
     }
   }
 }
@@ -765,6 +774,7 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
   free(s->used_tex_idx);
   free(s->used_samp_idx);
   free(s->saved_tex_layouts);
+  free(s->saved_tex_clear_masks);
   free(s->used_rpso_idx);
   free(s->used_as_idx);
   free(s->deferred_pipes);
@@ -1115,6 +1125,9 @@ static bool vk_init(worker_t *w) {
   bool has_ext_deferred_host = false;
   bool has_ext_buf_dev_addr = false;
   bool has_ext_local_read = false;
+  bool has_ext_raster_order = false;
+  bool has_arm_raster_order = false;
+  bool has_ext_fb_loop = false;
   bool has_ext_stencil_export = false;
   bool has_ext_sg_size_ctrl = false;
   if (exts && ext_count > 0) {
@@ -1155,6 +1168,15 @@ static bool vk_init(worker_t *w) {
 #endif
       if (strcmp(exts[i].extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) == 0) {
         has_ext_local_read = true;
+      }
+      if (strcmp(exts[i].extensionName, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME) == 0) {
+        has_ext_raster_order = true;
+      }
+      if (strcmp(exts[i].extensionName, VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME) == 0) {
+        has_arm_raster_order = true;
+      }
+      if (strcmp(exts[i].extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) == 0) {
+        has_ext_fb_loop = true;
       }
       if (strcmp(exts[i].extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0) {
         has_ext_stencil_export = true;
@@ -1389,6 +1411,20 @@ static bool vk_init(worker_t *w) {
   if (has_ext_local_read) {
     local_read_avail.pNext = feat12_avail_next;
     feat12_avail_next = &local_read_avail;
+  }
+  VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT raster_order_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+  };
+  if (has_ext_raster_order || has_arm_raster_order) {
+    raster_order_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &raster_order_avail;
+  }
+  VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fb_loop_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+  };
+  if (has_ext_fb_loop) {
+    fb_loop_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &fb_loop_avail;
   }
   VkPhysicalDeviceVulkan12Features feat12_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -1680,6 +1716,29 @@ static bool vk_init(worker_t *w) {
     local_read_en.pNext = feat12_en_next;
     feat12_en_next = &local_read_en;
     w->has_dynamic_rendering_local_read = true;
+  }
+  VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT raster_order_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+  };
+  if ((has_ext_raster_order || has_arm_raster_order) &&
+      raster_order_avail.rasterizationOrderColorAttachmentAccess) {
+    enabled_exts[enabled_ext_count++] =
+        has_ext_raster_order ? VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME
+                             : VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
+    raster_order_en.rasterizationOrderColorAttachmentAccess = VK_TRUE;
+    raster_order_en.pNext = feat12_en_next;
+    feat12_en_next = &raster_order_en;
+    w->has_raster_order_color_access = true;
+  }
+  VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fb_loop_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+  };
+  if (has_ext_fb_loop && fb_loop_avail.attachmentFeedbackLoopLayout) {
+    enabled_exts[enabled_ext_count++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME;
+    fb_loop_en.attachmentFeedbackLoopLayout = VK_TRUE;
+    fb_loop_en.pNext = feat12_en_next;
+    feat12_en_next = &fb_loop_en;
+    w->has_att_feedback_loop = true;
   }
   if (has_ext_stencil_export) {
     enabled_exts[enabled_ext_count++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;

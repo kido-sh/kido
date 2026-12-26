@@ -2497,6 +2497,9 @@ VkPipeline create_vk_render_pipeline_variant(worker_t *w,
 
   VkPipelineColorBlendStateCreateInfo cb = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .flags = (rp->has_frag && rp->frag_spv.input_att_mask != 0u && w->has_raster_order_color_access)
+                   ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
+                   : 0u,
       .logicOpEnable = VK_FALSE,
       .attachmentCount = rp->color_count,
       .pAttachments = rp->color_count ? rp->color_blends : NULL,
@@ -2540,6 +2543,9 @@ VkPipeline create_vk_render_pipeline_variant(worker_t *w,
   VkGraphicsPipelineCreateInfo gpci = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = (legacy_rp != VK_NULL_HANDLE) ? NULL : &rend,
+      .flags = (rp->has_frag && rp->frag_spv.input_att_mask != 0u && w->has_att_feedback_loop)
+                   ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT
+                   : 0u,
       .stageCount = n_stages,
       .pStages = stages,
       .pVertexInputState = &vi,

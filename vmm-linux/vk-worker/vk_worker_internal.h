@@ -63,6 +63,41 @@ typedef struct VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR {
 #ifndef VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME
 #define VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME "VK_EXT_shader_stencil_export"
 #endif
+#ifndef VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME
+#define VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME \
+  "VK_EXT_rasterization_order_attachment_access"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT \
+  ((VkStructureType)1000342000)
+#define VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT \
+  ((VkSubpassDescriptionFlagBits)0x00000010)
+#define VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT \
+  ((VkPipelineColorBlendStateCreateFlagBits)0x00000001)
+typedef struct VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT {
+  VkStructureType sType;
+  void *pNext;
+  VkBool32 rasterizationOrderColorAttachmentAccess;
+  VkBool32 rasterizationOrderDepthAttachmentAccess;
+  VkBool32 rasterizationOrderStencilAttachmentAccess;
+} VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT;
+#endif
+#ifndef VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME
+#define VK_ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME \
+  "VK_ARM_rasterization_order_attachment_access"
+#endif
+#ifndef VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME
+#define VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME \
+  "VK_EXT_attachment_feedback_loop_layout"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT \
+  ((VkStructureType)1000339000)
+#define VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT \
+  ((VkPipelineCreateFlagBits)0x02000000)
+#define VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT ((VkImageUsageFlagBits)0x00080000)
+typedef struct VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
+  VkStructureType sType;
+  void *pNext;
+  VkBool32 attachmentFeedbackLoopLayout;
+} VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT;
+#endif
 
 #define KMTL_OCC_QUERY_CAP 64u
 
@@ -274,7 +309,10 @@ typedef struct vk_image_backing {
   VkImage image;
   VkDeviceMemory memory;
   VkFormat vk_format;
+  VkImageType img_type;
+  VkImageUsageFlags vk_usage;
   VkImageAspectFlags aspect_mask;
+  kido_vk_pixfmt_t pixfmt;
   uint32_t width;
   uint32_t height;
   uint32_t depth;
@@ -282,6 +320,8 @@ typedef struct vk_image_backing {
   uint32_t array_layers;
   uint32_t sample_count;
   VkImageLayout mip_layouts[16];
+  uint32_t needs_clear_mip_mask;
+  bool is_transient;
   uint64_t allocated_bytes;
   bool is_cube_compatible;
   uint32_t sw_bc_mtl_fmt;
@@ -474,6 +514,7 @@ typedef struct {
   size_t cap_deferred_fbs;
 
   VkImageLayout (*saved_tex_layouts)[16];
+  uint32_t *saved_tex_clear_masks;
   size_t n_saved_tex_layouts;
   size_t cap_saved_tex_layouts;
 
@@ -683,6 +724,8 @@ typedef struct {
   bool queue_has_graphics;
   bool has_dynamic_rendering;
   bool has_dynamic_rendering_local_read;
+  bool has_raster_order_color_access;
+  bool has_att_feedback_loop;
   bool has_sync2;
   bool has_ext_dyn_state;
   bool has_mirror_clamp;
@@ -1173,6 +1216,30 @@ bool zero_clear_image_backing(worker_t *w,
                                      const kido_vk_pixfmt_t *pf,
                                      VkImageType img_type,
                                      VkImageUsageFlags vk_usage);
+bool zero_clear_image_backing_mips(worker_t *w,
+                                          vk_image_backing_t *bk,
+                                          uint32_t mip_mask);
+bool backing_region_covers_full_mip(const vk_image_backing_t *bk,
+                                           uint32_t mip,
+                                           uint32_t x,
+                                           uint32_t y,
+                                           uint32_t z,
+                                           uint32_t rw,
+                                           uint32_t rh,
+                                           uint32_t rd,
+                                           uint32_t base_layer,
+                                           uint32_t layer_count,
+                                           VkImageAspectFlags covered_aspects);
+bool cmd_ensure_backing_cleared(worker_t *w,
+                                       VkCommandBuffer cb,
+                                       vk_image_backing_t *bk,
+                                       uint32_t base_mip,
+                                       uint32_t mip_count,
+                                       vk_cmd_slot_t *slot);
+bool ensure_backing_cleared_aux(worker_t *w,
+                                       vk_image_backing_t *bk,
+                                       uint32_t base_mip,
+                                       uint32_t mip_count);
 bool create_ycbcr_plane1_backing(worker_t *w,
                                         vk_image_backing_t *plane0_bk,
                                         const kido_vk_pixfmt_t *pf,

@@ -360,12 +360,16 @@ uint32_t max_mip_levels_for_extent(uint32_t w, uint32_t h, uint32_t d) {
   return levels;
 }
 
-bool zero_clear_image_backing(worker_t *w,
-                                     vk_image_backing_t *bk,
-                                     const kido_vk_pixfmt_t *pf,
-                                     VkImageType img_type,
-                                     VkImageUsageFlags vk_usage) {
-  if (!w || !bk || !pf || w->aux_gpu_fault || !w->pfn_cmd_pipeline_barrier2) return false;
+bool zero_clear_image_backing_mips(worker_t *w,
+                                          vk_image_backing_t *bk,
+                                          uint32_t mip_mask) {
+  if (!w || !bk || w->aux_gpu_fault || !w->pfn_cmd_pipeline_barrier2) return false;
+  uint32_t valid_mask = (bk->mip_levels >= 16u) ? 0xFFFFu : ((1u << bk->mip_levels) - 1u);
+  mip_mask &= valid_mask;
+  if (mip_mask == 0u) return true;
+  const kido_vk_pixfmt_t *pf = &bk->pixfmt;
+  VkImageType img_type = bk->img_type;
+  VkImageUsageFlags vk_usage = bk->vk_usage;
   VkCommandBuffer cb = w->aux_cmd_buf;
   VkFence fence = w->aux_fence;
 
@@ -377,23 +381,32 @@ bool zero_clear_image_backing(worker_t *w,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) return false;
-    cmd_transition_image(w, cb, bk, 0u, bk->mip_levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageSubresourceRange rng = {
-        .aspectMask = bk->aspect_mask,
-        .baseMipLevel = 0u,
-        .levelCount = bk->mip_levels,
-        .baseArrayLayer = 0u,
-        .layerCount = bk->array_layers,
-    };
-    if (pf->is_depth || pf->is_stencil) {
-      VkClearDepthStencilValue zds = {.depth = 0.0f, .stencil = 0u};
-      vkCmdClearDepthStencilImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zds, 1u, &rng);
-    } else {
-      VkClearColorValue zc;
-      memset(&zc, 0, sizeof(zc));
-      vkCmdClearColorImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zc, 1u, &rng);
+    uint32_t m = 0u;
+    while (m < bk->mip_levels) {
+      if (!(mip_mask & (1u << m))) { m++; continue; }
+      uint32_t run = 1u;
+      while (m + run < bk->mip_levels && (mip_mask & (1u << (m + run)))) run++;
+      cmd_transition_image(w, cb, bk, m, run, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      VkImageSubresourceRange rng = {
+          .aspectMask = bk->aspect_mask,
+          .baseMipLevel = m,
+          .levelCount = run,
+          .baseArrayLayer = 0u,
+          .layerCount = bk->array_layers,
+      };
+      if (pf->is_depth || pf->is_stencil) {
+        VkClearDepthStencilValue zds = {.depth = 0.0f, .stencil = 0u};
+        vkCmdClearDepthStencilImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zds, 1u, &rng);
+      } else {
+        VkClearColorValue zc;
+        memset(&zc, 0, sizeof(zc));
+        vkCmdClearColorImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zc, 1u, &rng);
+      }
+      m += run;
     }
-    return submit_oneshot_sync_cmd(w, cb, fence);
+    if (!submit_oneshot_sync_cmd(w, cb, fence)) return false;
+    bk->needs_clear_mip_mask &= ~mip_mask;
+    return true;
   }
 
   if (pf->is_compressed && bk->sample_count == 1u && (vk_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
@@ -428,8 +441,9 @@ bool zero_clear_image_backing(worker_t *w,
     };
     if (vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) ok = false;
     if (ok) {
-      cmd_transition_image(w, cb, bk, 0u, bk->mip_levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
       for (uint32_t m = 0; m < bk->mip_levels && ok; m++) {
+        if (!(mip_mask & (1u << m))) continue;
+        cmd_transition_image(w, cb, bk, m, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         uint32_t mw = bk->width >> m; if (!mw) mw = 1u;
         uint32_t mh = bk->height >> m; if (!mh) mh = 1u;
         uint32_t md = (img_type == VK_IMAGE_TYPE_3D) ? (bk->depth >> m) : 1u; if (!md) md = 1u;
@@ -472,6 +486,7 @@ bool zero_clear_image_backing(worker_t *w,
       vkDestroyBuffer(w->device, xfer_buf, NULL);
       vkFreeMemory(w->device, xfer_mem, NULL);
     }
+    if (ok) bk->needs_clear_mip_mask &= ~mip_mask;
     return ok;
   }
 
@@ -486,6 +501,7 @@ bool zero_clear_image_backing(worker_t *w,
   VkImageLayout att_layout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                    : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   for (uint32_t m = 0; m < bk->mip_levels; m++) {
+    if (!(mip_mask & (1u << m))) continue;
     uint32_t mw = bk->width >> m; if (!mw) mw = 1u;
     uint32_t mh = bk->height >> m; if (!mh) mh = 1u;
     for (uint32_t lay = 0; lay < bk->array_layers; lay++) {
@@ -537,8 +553,169 @@ bool zero_clear_image_backing(worker_t *w,
       }
       if (!ok) return false;
     }
+    bk->needs_clear_mip_mask &= ~(1u << m);
   }
   return true;
+}
+
+bool zero_clear_image_backing(worker_t *w,
+                                     vk_image_backing_t *bk,
+                                     const kido_vk_pixfmt_t *pf,
+                                     VkImageType img_type,
+                                     VkImageUsageFlags vk_usage) {
+  if (!w || !bk || !pf) return false;
+  bk->pixfmt = *pf;
+  bk->img_type = img_type;
+  bk->vk_usage = vk_usage;
+  uint32_t all_mips = (bk->mip_levels >= 16u) ? 0xFFFFu : ((1u << bk->mip_levels) - 1u);
+  return zero_clear_image_backing_mips(w, bk, all_mips);
+}
+
+bool backing_region_covers_full_mip(const vk_image_backing_t *bk,
+                                           uint32_t mip,
+                                           uint32_t x,
+                                           uint32_t y,
+                                           uint32_t z,
+                                           uint32_t rw,
+                                           uint32_t rh,
+                                           uint32_t rd,
+                                           uint32_t base_layer,
+                                           uint32_t layer_count,
+                                           VkImageAspectFlags covered_aspects) {
+  if (!bk || mip >= bk->mip_levels) return false;
+  if ((covered_aspects & bk->aspect_mask) != bk->aspect_mask) return false;
+  uint32_t mw = bk->width >> mip; if (!mw) mw = 1u;
+  uint32_t mh = bk->height >> mip; if (!mh) mh = 1u;
+  uint32_t md = (bk->img_type == VK_IMAGE_TYPE_3D) ? (bk->depth >> mip) : 1u;
+  if (!md) md = 1u;
+  if (x != 0u || y != 0u || z != 0u) return false;
+  if (rw != mw || rh != mh || rd != md) return false;
+  if (bk->img_type != VK_IMAGE_TYPE_3D) {
+    if (base_layer != 0u || layer_count != bk->array_layers) return false;
+  }
+  return true;
+}
+
+bool cmd_ensure_backing_cleared(worker_t *w,
+                                       VkCommandBuffer cb,
+                                       vk_image_backing_t *bk,
+                                       uint32_t base_mip,
+                                       uint32_t mip_count,
+                                       vk_cmd_slot_t *slot) {
+  if (!w || !bk || mip_count == 0u || bk->needs_clear_mip_mask == 0u) return true;
+  if (base_mip >= bk->mip_levels || base_mip >= 16u) return true;
+  if (mip_count > bk->mip_levels - base_mip) mip_count = bk->mip_levels - base_mip;
+  if (base_mip + mip_count > 16u) mip_count = 16u - base_mip;
+  uint32_t range_mask = (((1u << mip_count) - 1u) << base_mip);
+  uint32_t mask = bk->needs_clear_mip_mask & range_mask;
+  if (mask == 0u) return true;
+
+  const kido_vk_pixfmt_t *pf = &bk->pixfmt;
+  if (!pf->is_compressed && bk->sample_count == 1u && (bk->vk_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+      (!((pf->is_depth || pf->is_stencil) && bk->img_type == VK_IMAGE_TYPE_3D))) {
+    uint32_t m = base_mip;
+    uint32_t end = base_mip + mip_count;
+    while (m < end) {
+      if (!(mask & (1u << m))) { m++; continue; }
+      uint32_t run = 1u;
+      while (m + run < end && (mask & (1u << (m + run)))) run++;
+      cmd_transition_image(w, cb, bk, m, run, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      VkImageSubresourceRange rng = {
+          .aspectMask = bk->aspect_mask,
+          .baseMipLevel = m,
+          .levelCount = run,
+          .baseArrayLayer = 0u,
+          .layerCount = bk->array_layers,
+      };
+      if (pf->is_depth || pf->is_stencil) {
+        VkClearDepthStencilValue zds = {.depth = 0.0f, .stencil = 0u};
+        vkCmdClearDepthStencilImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zds, 1u, &rng);
+      } else {
+        VkClearColorValue zc;
+        memset(&zc, 0, sizeof(zc));
+        vkCmdClearColorImage(cb, bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zc, 1u, &rng);
+      }
+      for (uint32_t k = 0; k < run; k++) bk->needs_clear_mip_mask &= ~(1u << (m + k));
+      m += run;
+    }
+    return true;
+  }
+
+  /* Inline dynamic rendering clear for MSAA or non-transfer-dst renderable attachments. */
+  bool is_ds = pf->is_depth || pf->is_stencil;
+  bool can_att = slot != NULL && w->has_dynamic_rendering && w->pfn_cmd_begin_rendering &&
+                 w->pfn_cmd_end_rendering && bk->img_type != VK_IMAGE_TYPE_3D &&
+                 (is_ds ? ((bk->vk_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0)
+                        : ((bk->vk_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0));
+  if (can_att) {
+    VkImageLayout att_layout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                     : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkImageViewType vtype = (bk->img_type == VK_IMAGE_TYPE_1D)
+                                ? ((bk->array_layers > 1u) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
+                                : ((bk->array_layers > 1u) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+    for (uint32_t m = base_mip; m < base_mip + mip_count; m++) {
+      if (!(mask & (1u << m))) continue;
+      uint32_t mw = bk->width >> m; if (!mw) mw = 1u;
+      uint32_t mh = bk->height >> m; if (!mh) mh = 1u;
+      VkImageViewCreateInfo ivci = {
+          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+          .image = bk->image,
+          .viewType = vtype,
+          .format = bk->vk_format,
+          .subresourceRange = {
+              .aspectMask = bk->aspect_mask,
+              .baseMipLevel = m,
+              .levelCount = 1u,
+              .baseArrayLayer = 0u,
+              .layerCount = bk->array_layers,
+          },
+      };
+      VkImageView view = VK_NULL_HANDLE;
+      if (vkCreateImageView(w->device, &ivci, NULL, &view) != VK_SUCCESS) return false;
+      if (!slot_push_deferred_view(slot, view)) {
+        vkDestroyImageView(w->device, view, NULL);
+        return false;
+      }
+      cmd_transition_image(w, cb, bk, m, 1u, att_layout);
+      VkRenderingAttachmentInfo att = {
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = view,
+          .imageLayout = att_layout,
+          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo ri = {
+          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+          .renderArea = {{0, 0}, {mw, mh}},
+          .layerCount = bk->array_layers,
+          .colorAttachmentCount = is_ds ? 0u : 1u,
+          .pColorAttachments = is_ds ? NULL : &att,
+          .pDepthAttachment = pf->is_depth ? &att : NULL,
+          .pStencilAttachment = pf->is_stencil ? &att : NULL,
+      };
+      w->pfn_cmd_begin_rendering(cb, &ri);
+      w->pfn_cmd_end_rendering(cb);
+      bk->needs_clear_mip_mask &= ~(1u << m);
+    }
+    return true;
+  }
+
+  /* Rare fallback (e.g. reading an uninitialized compressed texture before first upload):
+     clear only the requested uncleared mips via aux one-shot command buffer before cb submits. */
+  return zero_clear_image_backing_mips(w, bk, mask);
+}
+
+bool ensure_backing_cleared_aux(worker_t *w,
+                                       vk_image_backing_t *bk,
+                                       uint32_t base_mip,
+                                       uint32_t mip_count) {
+  if (!w || !bk || mip_count == 0u || bk->needs_clear_mip_mask == 0u) return true;
+  if (base_mip >= bk->mip_levels || base_mip >= 16u) return true;
+  if (mip_count > bk->mip_levels - base_mip) mip_count = bk->mip_levels - base_mip;
+  if (base_mip + mip_count > 16u) mip_count = 16u - base_mip;
+  uint32_t mask = bk->needs_clear_mip_mask & (((1u << mip_count) - 1u) << base_mip);
+  if (mask == 0u) return true;
+  return zero_clear_image_backing_mips(w, bk, mask);
 }
 
 bool create_ycbcr_plane1_backing(worker_t *w,
@@ -608,6 +785,8 @@ bool create_ycbcr_plane1_backing(worker_t *w,
   p1_bk->image = p1_img;
   p1_bk->memory = p1_mem;
   p1_bk->vk_format = pf->plane1_vk_format;
+  p1_bk->img_type = VK_IMAGE_TYPE_2D;
+  p1_bk->vk_usage = p1_ici.usage;
   p1_bk->aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
   p1_bk->width = p1_w;
   p1_bk->height = p1_h;
@@ -622,12 +801,8 @@ bool create_ycbcr_plane1_backing(worker_t *w,
   kido_vk_pixfmt_t p1_pf = *pf;
   p1_pf.vk_format = pf->plane1_vk_format;
   p1_pf.block_bytes = pf->plane1_block_bytes;
-  if (!zero_clear_image_backing(w, p1_bk, &p1_pf, VK_IMAGE_TYPE_2D, p1_ici.usage)) {
-    *fatal_out = w->aux_gpu_fault;
-    *err_code_out = *fatal_out ? KMTL_ERR_GPU : KMTL_ERR_INVAL;
-    *err_msg_out = "failed zero-initializing YCbCr plane 1";
-    return false;
-  }
+  p1_bk->pixfmt = p1_pf;
+  p1_bk->needs_clear_mip_mask = 1u;
   return true;
 }
 
@@ -864,35 +1039,57 @@ bool handle_create_texture(worker_t *w,
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "pixel format unsupported on Vulkan GPU", out_cap);
     }
 
+    bool is_transient = false;
     VkImageUsageFlags vk_usage = 0;
-    if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (sw_bc_mtl_fmt != 0u) {
-      if ((feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0u) {
-        return send_err(w->sock_fd, KMTL_ERR_INVAL, "decoded BC backing format lacks transfer dst support", out_cap);
-      }
-      vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    } else if (pf.is_depth || pf.is_stencil) {
-      if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
-        vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-      } else if (usage & 0x4u) {
-        return send_err(w->sock_fd, KMTL_ERR_INVAL, "depth-stencil format unsupported as attachment", out_cap);
-      }
-    } else if (!pf.is_compressed) {
-      if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
-          (usage == 0u || (usage & 0x4u) || sample_count > 1u)) {
-        vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    bool wants_transient = (storage_mode == KMTL_STORAGE_MODE_MEMORYLESS) &&
+                           !pf.is_compressed && sw_bc_mtl_fmt == 0u && !pf.is_ycbcr_2p &&
+                           ((usage & (0x1u | 0x2u)) == 0u);
+    if (wants_transient) {
+      if (pf.is_depth || pf.is_stencil) {
+        if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+          vk_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+          is_transient = true;
+        }
+      } else if (feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+        vk_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        is_transient = true;
       }
     }
-    if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
-        (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-      vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (!is_transient) {
+      if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      if (feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      if (sw_bc_mtl_fmt != 0u) {
+        if ((feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0u) {
+          return send_err(w->sock_fd, KMTL_ERR_INVAL, "decoded BC backing format lacks transfer dst support", out_cap);
+        }
+        vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      } else if (pf.is_depth || pf.is_stencil) {
+        if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+          vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        } else if (usage & 0x4u) {
+          return send_err(w->sock_fd, KMTL_ERR_INVAL, "depth-stencil format unsupported as attachment", out_cap);
+        }
+      } else if (!pf.is_compressed) {
+        if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+            (usage == 0u || (usage & 0x4u) || sample_count > 1u)) {
+          vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+          if (w->has_att_feedback_loop) {
+            vk_usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+          }
+        }
+      }
+      if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
+          (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      }
     }
     if (vk_usage == 0) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "no supported Vulkan image usage for texture", out_cap);
     }
-    can_linear_blit = (feats & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+    can_linear_blit = !is_transient &&
+                      (feats & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                       (feats & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
                       (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
 
@@ -932,7 +1129,19 @@ bool handle_create_texture(worker_t *w,
       vkDestroyImage(w->device, img, NULL);
       return send_err(w->sock_fd, KMTL_ERR_NOMEM, "GPU VRAM memory quota exhausted", out_cap);
     }
-    int mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    int mtype = -1;
+    if (is_transient) {
+      mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                   VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+      if (mtype < 0) {
+        mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+      }
+    }
+    if (mtype < 0) {
+      mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
     if (mtype < 0) mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, 0);
     if (mtype < 0) {
       vkDestroyImage(w->device, img, NULL);
@@ -964,6 +1173,10 @@ bool handle_create_texture(worker_t *w,
     bk->image = img;
     bk->memory = mem;
     bk->vk_format = pf.vk_format;
+    bk->img_type = img_type;
+    bk->vk_usage = vk_usage;
+    bk->pixfmt = pf;
+    bk->is_transient = is_transient;
     bk->is_cube_compatible = (create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
     bk->aspect_mask = pf.aspect_mask;
     bk->width = width;
@@ -976,17 +1189,10 @@ bool handle_create_texture(worker_t *w,
     bk->sw_bc_mtl_fmt = sw_bc_mtl_fmt;
     bk->create_desc = td;
     for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
+    /* Defer zero-initialization until first read or partial overwrite to avoid per-create GPU sync stalls. */
+    bk->needs_clear_mip_mask =
+        is_transient ? 0u : ((mip_levels >= 16u) ? 0xFFFFu : ((1u << mip_levels) - 1u));
     w->tex_vram_bytes += mr.size;
-    /* Zero-clear newly allocated DEVICE_LOCAL image memory before exposing to guest. */
-    if (!zero_clear_image_backing(w, bk, &pf, img_type, vk_usage)) {
-      bool fatal = w->aux_gpu_fault;
-      if (!fatal || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
-        backing_release(w, bk);
-      }
-      send_err(w->sock_fd, fatal ? KMTL_ERR_GPU : KMTL_ERR_INVAL,
-               "failed zero-initializing texture memory", out_cap);
-      return !fatal;
-    }
 
     if (pf.is_ycbcr_2p) {
       if (mtl_tex_type != 2u || sample_count != 1u || mip_levels != 1u) {
@@ -1234,12 +1440,21 @@ bool handle_texture_transfer(worker_t *w,
 
     uint32_t abs_mip = t->base_level + rr.mipmap_level;
     uint32_t abs_slice = (t->mtl_texture_type == 7u) ? 0u : (t->base_slice + rr.slice);
+    bool sw_bc_full_mip = backing_region_covers_full_mip(
+        t->backing, abs_mip, rr.x, rr.y, rr.z, rr.width, rr.height, rr.depth, abs_slice, 1u,
+        VK_IMAGE_ASPECT_COLOR_BIT);
     VkCommandBuffer cb = w->aux_cmd_buf;
     VkFence fence = w->aux_fence;
     uint64_t max_touched = 0ULL;
     bool ok = true;
 
-    if (dec_total <= slab_cap) {
+    if (sw_bc_full_mip) {
+      t->backing->needs_clear_mip_mask &= ~(1u << abs_mip);
+    } else if (dec_total > slab_cap) {
+      ok = ensure_backing_cleared_aux(w, t->backing, abs_mip, 1u);
+    }
+
+    if (ok && dec_total <= slab_cap) {
       if (!kido_bc_decode_region(t->sw_bc_mtl_fmt, bc_src, (size_t)rr.data_len, bc_bpr, bc_bpi,
                                  xfer_ptr, (size_t)dec_total, dec_row, dec_img,
                                  rr.width, rr.height, rr.depth)) {
@@ -1258,25 +1473,30 @@ bool handle_texture_transfer(worker_t *w,
       };
       ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
       if (ok) {
-        cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkBufferImageCopy reg = {
-            .bufferOffset = 0,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource = {
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                .mipLevel = abs_mip,
-                .baseArrayLayer = abs_slice,
-                .layerCount = 1u,
-            },
-            .imageOffset = {(int32_t)rr.x, (int32_t)rr.y, (int32_t)rr.z},
-            .imageExtent = {rr.width, rr.height, rr.depth},
-        };
-        vkCmdCopyBufferToImage(cb, xfer_buf, t->backing->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
-        cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        ok = submit_oneshot_sync_cmd(w, cb, fence);
+        if (!sw_bc_full_mip) {
+          ok = cmd_ensure_backing_cleared(w, cb, t->backing, abs_mip, 1u, NULL);
+        }
+        if (ok) {
+          cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+          VkBufferImageCopy reg = {
+              .bufferOffset = 0,
+              .bufferRowLength = 0,
+              .bufferImageHeight = 0,
+              .imageSubresource = {
+                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                  .mipLevel = abs_mip,
+                  .baseArrayLayer = abs_slice,
+                  .layerCount = 1u,
+              },
+              .imageOffset = {(int32_t)rr.x, (int32_t)rr.y, (int32_t)rr.z},
+              .imageExtent = {rr.width, rr.height, rr.depth},
+          };
+          vkCmdCopyBufferToImage(cb, xfer_buf, t->backing->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &reg);
+          cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+          ok = submit_oneshot_sync_cmd(w, cb, fence);
+        }
       }
-    } else {
+    } else if (ok) {
       uint64_t max_brows = slab_cap / dec_brow_bytes;
       if (max_brows == 0ULL) max_brows = 1ULL;
       for (uint32_t z = 0u; z < rr.depth && ok; z++) {
@@ -1469,39 +1689,59 @@ bool handle_texture_transfer(worker_t *w,
   uint32_t abs_slice = (t->mtl_texture_type == 7u || t->pixfmt.is_ycbcr_2p)
                            ? 0u
                            : (t->base_slice + rr.slice);
+  bool full_upload = is_upload &&
+                     backing_region_covers_full_mip(xfer_bk, abs_mip, rr.x, rr.y, rr.z,
+                                                    rr.width, rr.height, rr.depth,
+                                                    abs_slice, 1u, copy_aspect);
+  bool ok = true;
+  if (full_upload) {
+    xfer_bk->needs_clear_mip_mask &= ~(1u << abs_mip);
+  } else if ((xfer_bk->needs_clear_mip_mask & (1u << abs_mip)) != 0u &&
+             (xfer_bk->pixfmt.is_compressed || xfer_bk->sample_count > 1u ||
+              ((xfer_bk->pixfmt.is_depth || xfer_bk->pixfmt.is_stencil) &&
+               xfer_bk->img_type == VK_IMAGE_TYPE_3D))) {
+    ok = ensure_backing_cleared_aux(w, xfer_bk, abs_mip, 1u);
+  }
 
   VkCommandBuffer cb = w->aux_cmd_buf;
   VkFence fence = w->aux_fence;
-  vkResetCommandBuffer(cb, 0);
-  VkCommandBufferBeginInfo cbbi = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-  };
-  bool ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
   if (ok) {
-    cmd_transition_image(w, cb, xfer_bk, abs_mip, 1u,
-                         is_upload ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-                                   : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy reg = {
-        .bufferOffset = 0,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource = {
-            .aspectMask = copy_aspect,
-            .mipLevel = abs_mip,
-            .baseArrayLayer = abs_slice,
-            .layerCount = 1,
-        },
-        .imageOffset = {(int32_t)rr.x, (int32_t)rr.y, (int32_t)rr.z},
-        .imageExtent = {rr.width, rr.height, rr.depth},
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (is_upload) {
-      vkCmdCopyBufferToImage(cb, xfer_buf, xfer_bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
-    } else {
-      vkCmdCopyImageToBuffer(cb, xfer_bk->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xfer_buf, 1, &reg);
+    ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
+  }
+  if (ok) {
+    if (!full_upload) {
+      ok = cmd_ensure_backing_cleared(w, cb, xfer_bk, abs_mip, 1u, NULL);
     }
-    cmd_transition_image(w, cb, xfer_bk, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    ok = submit_oneshot_sync_cmd(w, cb, fence);
+    if (ok) {
+      cmd_transition_image(w, cb, xfer_bk, abs_mip, 1u,
+                           is_upload ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                                     : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      VkBufferImageCopy reg = {
+          .bufferOffset = 0,
+          .bufferRowLength = 0,
+          .bufferImageHeight = 0,
+          .imageSubresource = {
+              .aspectMask = copy_aspect,
+              .mipLevel = abs_mip,
+              .baseArrayLayer = abs_slice,
+              .layerCount = 1,
+          },
+          .imageOffset = {(int32_t)rr.x, (int32_t)rr.y, (int32_t)rr.z},
+          .imageExtent = {rr.width, rr.height, rr.depth},
+      };
+      if (is_upload) {
+        vkCmdCopyBufferToImage(cb, xfer_buf, xfer_bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+      } else {
+        vkCmdCopyImageToBuffer(cb, xfer_bk->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xfer_buf, 1, &reg);
+      }
+      cmd_transition_image(w, cb, xfer_bk, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      ok = submit_oneshot_sync_cmd(w, cb, fence);
+    }
   }
 
   if (!ok) {
@@ -1878,6 +2118,9 @@ bool alloc_swapchain_texture(worker_t *w,
   bk->image = img;
   bk->memory = mem;
   bk->vk_format = pf.vk_format;
+  bk->img_type = VK_IMAGE_TYPE_2D;
+  bk->vk_usage = vk_usage;
+  bk->pixfmt = pf;
   bk->aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
   bk->width = width;
   bk->height = height;
@@ -1887,11 +2130,8 @@ bool alloc_swapchain_texture(worker_t *w,
   bk->sample_count = 1u;
   bk->allocated_bytes = mr.size;
   for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
+  bk->needs_clear_mip_mask = 1u;
   w->tex_vram_bytes += mr.size;
-  if (!zero_clear_image_backing(w, bk, &pf, VK_IMAGE_TYPE_2D, vk_usage)) {
-    backing_release(w, bk);
-    return false;
-  }
 
   VkImageViewCreateInfo ivci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -2220,17 +2460,19 @@ bool handle_display_rpc(worker_t *w,
               .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
           };
           if (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS) {
-            cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            VkBufferImageCopy reg = {
-                .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1u},
-                .imageExtent = {tx->width, tx->height, 1u},
-            };
-            vkCmdCopyImageToBuffer(cb, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xbuf, 1u, &reg);
-            cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            if (submit_oneshot_sync_cmd(w, cb, w->aux_fence)) {
-              (void)kido_vk_display_publish(&w->display, tx->width, tx->height, wire_pf,
-                                            (uint32_t)row_bytes, xptr, (size_t)total_bytes,
-                                            monotonic_ns() / 1000ULL);
+            if (cmd_ensure_backing_cleared(w, cb, tx->backing, 0u, 1u, NULL)) {
+              cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+              VkBufferImageCopy reg = {
+                  .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1u},
+                  .imageExtent = {tx->width, tx->height, 1u},
+              };
+              vkCmdCopyImageToBuffer(cb, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xbuf, 1u, &reg);
+              cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+              if (submit_oneshot_sync_cmd(w, cb, w->aux_fence)) {
+                (void)kido_vk_display_publish(&w->display, tx->width, tx->height, wire_pf,
+                                              (uint32_t)row_bytes, xptr, (size_t)total_bytes,
+                                              monotonic_ns() / 1000ULL);
+              }
             }
           }
           if (owned) {

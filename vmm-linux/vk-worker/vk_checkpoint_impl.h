@@ -552,7 +552,8 @@ static bool ckpt_emit_tex_pixels(worker_t *w,
             !kmst_sink_w_u64(sink, si.bpr) || !kmst_sink_w_u64(sink, si.bpi)) {
           return false;
         }
-        if (m < 16u && bk->mip_layouts[m] == VK_IMAGE_LAYOUT_UNDEFINED) {
+        if (m < 16u && (bk->mip_layouts[m] == VK_IMAGE_LAYOUT_UNDEFINED ||
+                        (bk->needs_clear_mip_mask & (1u << m)) != 0u)) {
           if (!kmst_sink_w_u8(sink, (uint8_t)KMST_DATA_NONE) || !kmst_sink_w_u64(sink, 0ULL)) return false;
           continue;
         }
@@ -2230,28 +2231,49 @@ static bool rst_create_image_backing(worker_t *w,
   VkFormatFeatureFlags feats = fp.optimalTilingFeatures;
   if (feats == 0) return false;
 
+  bool is_transient = false;
   VkImageUsageFlags vk_usage = 0;
-  if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-  if (feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (sw_bc_mtl_fmt != 0u) {
-    if ((feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0u) return false;
-    vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  } else if (pf.is_depth || pf.is_stencil) {
-    if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
-      vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    } else if (usage & 0x4u) {
-      return false;
-    }
-  } else if (!pf.is_compressed) {
-    if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
-        (usage == 0u || (usage & 0x4u) || sample_count > 1u)) {
-      vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  bool wants_transient = (td->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS) &&
+                         !pf.is_compressed && sw_bc_mtl_fmt == 0u && !pf.is_ycbcr_2p &&
+                         ((usage & (0x1u | 0x2u)) == 0u);
+  if (wants_transient) {
+    if (pf.is_depth || pf.is_stencil) {
+      if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+        vk_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        is_transient = true;
+      }
+    } else if (feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+      vk_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+      is_transient = true;
     }
   }
-  if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
-      (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-    vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  if (!is_transient) {
+    if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (sw_bc_mtl_fmt != 0u) {
+      if ((feats & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0u) return false;
+      vk_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    } else if (pf.is_depth || pf.is_stencil) {
+      if (feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+        vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+      } else if (usage & 0x4u) {
+        return false;
+      }
+    } else if (!pf.is_compressed) {
+      if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+          (usage == 0u || (usage & 0x4u) || sample_count > 1u)) {
+        vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if (w->has_att_feedback_loop) {
+          vk_usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+        }
+      }
+    }
+    if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
+        (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+      vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
   }
   if (vk_usage == 0) return false;
 
@@ -2282,7 +2304,19 @@ static bool rst_create_image_backing(worker_t *w,
     vkDestroyImage(w->device, img, NULL);
     return false;
   }
-  int mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  int mtype = -1;
+  if (is_transient) {
+    mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                 VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    if (mtype < 0) {
+      mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    }
+  }
+  if (mtype < 0) {
+    mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  }
   if (mtype < 0) mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, 0);
   if (mtype < 0) {
     vkDestroyImage(w->device, img, NULL);
@@ -2313,6 +2347,10 @@ static bool rst_create_image_backing(worker_t *w,
   bk->image = img;
   bk->memory = mem;
   bk->vk_format = pf.vk_format;
+  bk->img_type = img_type;
+  bk->vk_usage = vk_usage;
+  bk->pixfmt = pf;
+  bk->is_transient = is_transient;
   bk->aspect_mask = pf.aspect_mask;
   bk->width = width;
   bk->height = height;
@@ -2325,21 +2363,16 @@ static bool rst_create_image_backing(worker_t *w,
   bk->sw_bc_mtl_fmt = sw_bc_mtl_fmt;
   bk->create_desc = *td;
   for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
+  bk->needs_clear_mip_mask =
+      is_transient ? 0u : ((mip_levels >= 16u) ? 0xFFFFu : ((1u << mip_levels) - 1u));
   w->tex_vram_bytes += mr.size;
-
-  /* Zero-initialize newly allocated device memory so omitted subimages never leak stale VRAM. */
-  if (!zero_clear_image_backing(w, bk, &pf, img_type, vk_usage)) {
-    if (!w->aux_gpu_fault || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
-      backing_release(w, bk);
-    }
-    return false;
-  }
 
   *out_bk = bk;
   if (out_pf) *out_pf = pf;
   if (out_vt) *out_vt = view_type;
   if (out_can_linear) {
-    *out_can_linear = (feats & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+    *out_can_linear = !is_transient &&
+                      (feats & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                       (feats & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
                       (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
   }
@@ -2411,6 +2444,14 @@ static bool rst_upload_tex_subimgs(worker_t *w,
     }
     if (dkind == KMST_DATA_RAW) {
       if (!raw || dlen != wire_si.total_bytes) return false;
+      bool full_sub = backing_region_covers_full_mip(bk, m, 0u, 0u, 0u, si.w, si.h, si.d, s, 1u,
+                                                     si.vk_aspect);
+      if (full_sub) {
+        bk->needs_clear_mip_mask &= ~(1u << m);
+      } else if (!ensure_backing_cleared_aux(w, bk, m, 1u)) {
+        if (out_gpu_fatal) *out_gpu_fatal = w->aux_gpu_fault;
+        return false;
+      }
       if (decode_on_restore) {
         if (si.total_bytes > (uint64_t)SIZE_MAX) return false;
         uint8_t *dec_buf = malloc((size_t)si.total_bytes);
@@ -2437,8 +2478,8 @@ static bool rst_upload_tex_subimgs(worker_t *w,
         }
         *zero_bytes_io += si.total_bytes;
       }
-      /* Fresh backing is already zero-cleared; only re-zero if an earlier RAW record touched it. */
-      if (any_raw &&
+      /* Untouched mips stay lazily zero-cleared; only re-zero if an earlier RAW record cleared the flag. */
+      if ((any_raw || (bk->needs_clear_mip_mask & (1u << m)) == 0u) &&
           !ckpt_upload_subimg_chunked(w, bk, td->texture_type, s, m, &si, NULL, out_gpu_fatal)) {
         return false;
       }
