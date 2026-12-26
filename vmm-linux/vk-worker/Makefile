@@ -145,8 +145,19 @@ endif
 
 all: $(OUT)
 
-kido-vk-worker.o: kido-vk-worker.c air2_bridge.h vk_bc_decode.h vk_display.h vk_gfx_align.h vk_gfx_util.h vk_kmst.h vk_raytracing.h vk_checkpoint_impl.h ../../vmm/kmtl_surface.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+WORKER_HDRS := vk_worker_internal.h air2_bridge.h vk_bc_decode.h vk_display.h vk_gfx_align.h vk_gfx_util.h vk_kmst.h vk_raytracing.h ../../vmm/kmtl_surface.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+
+kido-vk-worker.o: kido-vk-worker.c vk_checkpoint_impl.h $(WORKER_HDRS)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
+
+vk_pipeline.o: vk_pipeline.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_pipeline.c
+
+vk_texture.o: vk_texture.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_texture.c
+
+vk_render_pass.o: vk_render_pass.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_render_pass.c
 
 vk_display.o: vk_display.c vk_display.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_display.c
@@ -177,8 +188,8 @@ endif
 air2_bridge.o: air2_bridge.c air2_bridge.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
 
-$(OUT): kido-vk-worker.o vk_bc_decode.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o
-	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_bc_decode.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
+$(OUT): kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o
+	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
 
 test: vk_bc_decode_test vk_display_test vk_gfx_align_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
 	./vk_bc_decode_test
