@@ -674,35 +674,62 @@ void slot_clear_tracking(vk_cmd_slot_t *s) {
   s->n_used_rpsos = 0;
   s->n_used_as = 0;
   s->n_saved_tex_layouts = 0;
+  s->n_saved_buf_sync = 0;
 }
 
 bool slot_snapshot_tex_layouts(const worker_t *w, vk_cmd_slot_t *s) {
   s->n_saved_tex_layouts = 0u;
-  if (s->n_used_texs == 0u) return true;
-  if (s->n_used_texs > s->cap_saved_tex_layouts) {
-    if (s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_layouts) ||
-        s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_clear_masks)) {
-      return false;
+  s->n_saved_buf_sync = 0u;
+  if (s->n_used_texs > 0u) {
+    if (s->n_used_texs > s->cap_saved_tex_layouts) {
+      if (s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_layouts) ||
+          s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_sync) ||
+          s->n_used_texs > SIZE_MAX / sizeof(*s->saved_tex_clear_masks)) {
+        return false;
+      }
+      VkImageLayout (*nl)[16] = realloc(s->saved_tex_layouts, s->n_used_texs * sizeof(*nl));
+      if (!nl) return false;
+      s->saved_tex_layouts = nl;
+      vk_sync_state_t (*ns)[16] = realloc(s->saved_tex_sync, s->n_used_texs * sizeof(*ns));
+      if (!ns) return false;
+      s->saved_tex_sync = ns;
+      uint32_t *nc = realloc(s->saved_tex_clear_masks, s->n_used_texs * sizeof(*nc));
+      if (!nc) return false;
+      s->saved_tex_clear_masks = nc;
+      s->cap_saved_tex_layouts = s->n_used_texs;
     }
-    VkImageLayout (*nl)[16] = realloc(s->saved_tex_layouts, s->n_used_texs * sizeof(*nl));
-    if (!nl) return false;
-    s->saved_tex_layouts = nl;
-    uint32_t *nc = realloc(s->saved_tex_clear_masks, s->n_used_texs * sizeof(*nc));
-    if (!nc) return false;
-    s->saved_tex_clear_masks = nc;
-    s->cap_saved_tex_layouts = s->n_used_texs;
-  }
-  for (size_t i = 0; i < s->n_used_texs; i++) {
-    size_t tidx = s->used_tex_idx[i];
-    if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
-      memcpy(s->saved_tex_layouts[i], w->textures[tidx].backing->mip_layouts, sizeof(s->saved_tex_layouts[i]));
-      s->saved_tex_clear_masks[i] = w->textures[tidx].backing->needs_clear_mip_mask;
-    } else {
-      for (uint32_t m = 0; m < 16u; m++) s->saved_tex_layouts[i][m] = VK_IMAGE_LAYOUT_UNDEFINED;
-      s->saved_tex_clear_masks[i] = 0u;
+    for (size_t i = 0; i < s->n_used_texs; i++) {
+      size_t tidx = s->used_tex_idx[i];
+      if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
+        memcpy(s->saved_tex_layouts[i], w->textures[tidx].backing->mip_layouts, sizeof(s->saved_tex_layouts[i]));
+        memcpy(s->saved_tex_sync[i], w->textures[tidx].backing->mip_sync, sizeof(s->saved_tex_sync[i]));
+        s->saved_tex_clear_masks[i] = w->textures[tidx].backing->needs_clear_mip_mask;
+      } else {
+        for (uint32_t m = 0; m < 16u; m++) s->saved_tex_layouts[i][m] = VK_IMAGE_LAYOUT_UNDEFINED;
+        memset(s->saved_tex_sync[i], 0, sizeof(s->saved_tex_sync[i]));
+        s->saved_tex_clear_masks[i] = 0u;
+      }
     }
+    s->n_saved_tex_layouts = s->n_used_texs;
   }
-  s->n_saved_tex_layouts = s->n_used_texs;
+  if (s->n_touched > 0u) {
+    if (s->n_touched > s->cap_saved_buf_sync) {
+      if (s->n_touched > SIZE_MAX / sizeof(*s->saved_buf_sync)) return false;
+      vk_sync_state_t *nb = realloc(s->saved_buf_sync, s->n_touched * sizeof(*nb));
+      if (!nb) return false;
+      s->saved_buf_sync = nb;
+      s->cap_saved_buf_sync = s->n_touched;
+    }
+    for (size_t i = 0; i < s->n_touched; i++) {
+      size_t bidx = s->touched_idx[i];
+      if (bidx < w->buffers_cap && w->buffers[bidx].active) {
+        s->saved_buf_sync[i] = w->buffers[bidx].sync;
+      } else {
+        memset(&s->saved_buf_sync[i], 0, sizeof(s->saved_buf_sync[i]));
+      }
+    }
+    s->n_saved_buf_sync = s->n_touched;
+  }
   return true;
 }
 
@@ -711,7 +738,14 @@ void slot_restore_tex_layouts(worker_t *w, const vk_cmd_slot_t *s) {
     size_t tidx = s->used_tex_idx[i];
     if (tidx < w->textures_cap && w->textures[tidx].active && w->textures[tidx].backing) {
       memcpy(w->textures[tidx].backing->mip_layouts, s->saved_tex_layouts[i], sizeof(s->saved_tex_layouts[i]));
+      memcpy(w->textures[tidx].backing->mip_sync, s->saved_tex_sync[i], sizeof(s->saved_tex_sync[i]));
       w->textures[tidx].backing->needs_clear_mip_mask = s->saved_tex_clear_masks[i];
+    }
+  }
+  for (size_t i = 0; i < s->n_saved_buf_sync && i < s->n_touched; i++) {
+    size_t bidx = s->touched_idx[i];
+    if (bidx < w->buffers_cap && w->buffers[bidx].active) {
+      w->buffers[bidx].sync = s->saved_buf_sync[i];
     }
   }
 }
@@ -774,7 +808,9 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
   free(s->used_tex_idx);
   free(s->used_samp_idx);
   free(s->saved_tex_layouts);
+  free(s->saved_tex_sync);
   free(s->saved_tex_clear_masks);
+  free(s->saved_buf_sync);
   free(s->used_rpso_idx);
   free(s->used_as_idx);
   free(s->deferred_pipes);
@@ -1809,6 +1845,7 @@ static bool vk_init(worker_t *w) {
     return false;
   }
   vkGetDeviceQueue(w->device, w->queue_family, 0, &w->queue);
+  w->sync_epoch = 1ULL;
 
   {
     kido_vk_cache_key_t cache_key;
@@ -3324,47 +3361,20 @@ bool alloc_host_visible_vk_buffer(worker_t *w,
   return true;
 }
 
-void emit_full_barrier(const worker_t *w, VkCommandBuffer cb) {
-  if (w->queue_has_graphics) {
-    VkMemoryBarrier mb = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                         VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
-                         VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-    };
-    vkCmdPipelineBarrier(cb,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
-                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         0, 1, &mb, 0, NULL, 0, NULL);
-    return;
+void worker_bump_sync_epoch(worker_t *w) {
+  if (!w) return;
+  w->sync_epoch++;
+  if (w->sync_epoch == 0ULL) {
+    for (size_t i = 0; i < w->buffers_cap; i++) {
+      if (w->buffers[i].active) memset(&w->buffers[i].sync, 0, sizeof(w->buffers[i].sync));
+    }
+    for (size_t i = 0; i < w->textures_cap; i++) {
+      if (w->textures[i].active && w->textures[i].backing) {
+        memset(w->textures[i].backing->mip_sync, 0, sizeof(w->textures[i].backing->mip_sync));
+      }
+    }
+    w->sync_epoch = 1ULL;
   }
-  VkMemoryBarrier mb = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
-  };
-  vkCmdPipelineBarrier(cb,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                           VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                       0, 1, &mb, 0, NULL, 0, NULL);
 }
 
 #if defined(__aarch64__)
@@ -3855,7 +3865,10 @@ static bool retire_oldest_slot_deadline(worker_t *w,
 
   vk_cmd_slot_t *popped = inflight_pop(w);
   cmd_slot_release_idle(w, popped);
-  if (w->slots_in_flight == 0) w->deferred_flush_count = 0;
+  if (w->slots_in_flight == 0) {
+    w->deferred_flush_count = 0;
+    worker_bump_sync_epoch(w);
+  }
   publish_all_pending_completions(w);
   return true;
 }
@@ -4003,6 +4016,9 @@ bool submit_oneshot_sync_cmd(worker_t *w, VkCommandBuffer cb, VkFence fence) {
   if (vkWaitForFences(w->device, 1, &fence, VK_TRUE, worker_fence_timeout_ns(w)) != VK_SUCCESS) {
     w->aux_gpu_fault = true;
     return false;
+  }
+  if (w->slots_in_flight == 0u) {
+    worker_bump_sync_epoch(w);
   }
   return true;
 }

@@ -205,6 +205,26 @@ typedef struct {
 } vk_fn_spec_t;
 
 typedef struct {
+  uint64_t epoch;
+  uint64_t write_enc_id;
+  uint64_t read_enc_id;
+  VkPipelineStageFlags2 write_stage;
+  VkAccessFlags2 write_access;
+  VkPipelineStageFlags2 synced_read_stages;
+  VkAccessFlags2 synced_read_access;
+  VkPipelineStageFlags2 pending_read_stages;
+} vk_sync_state_t;
+
+#define KMTL_BARRIER_BATCH_CAP 64u
+
+typedef struct {
+  VkImageMemoryBarrier2 img[KMTL_BARRIER_BATCH_CAP];
+  uint32_t n_img;
+  VkBufferMemoryBarrier2 buf[KMTL_BARRIER_BATCH_CAP];
+  uint32_t n_buf;
+} vk_barrier_batch_t;
+
+typedef struct {
   bool active;
   bool pending_destroy;
   uint64_t handle;
@@ -223,6 +243,7 @@ typedef struct {
   uint32_t inflight_write_refs;
   uint64_t last_touch_gen;
   size_t last_touch_pos;
+  vk_sync_state_t sync;
   VkBuffer buffer;
   VkDeviceMemory memory;
   void *mapped;
@@ -320,6 +341,7 @@ typedef struct vk_image_backing {
   uint32_t array_layers;
   uint32_t sample_count;
   VkImageLayout mip_layouts[16];
+  vk_sync_state_t mip_sync[16];
   uint32_t needs_clear_mip_mask;
   bool is_transient;
   uint64_t allocated_bytes;
@@ -514,9 +536,13 @@ typedef struct {
   size_t cap_deferred_fbs;
 
   VkImageLayout (*saved_tex_layouts)[16];
+  vk_sync_state_t (*saved_tex_sync)[16];
   uint32_t *saved_tex_clear_masks;
   size_t n_saved_tex_layouts;
   size_t cap_saved_tex_layouts;
+  vk_sync_state_t *saved_buf_sync;
+  size_t n_saved_buf_sync;
+  size_t cap_saved_buf_sync;
 
   VkBuffer present_buf;
   VkDeviceMemory present_mem;
@@ -593,6 +619,7 @@ typedef struct {
   uint64_t next_buf_handle;
   bool handles_wrapped;
   uint64_t commit_gen;
+  uint64_t sync_epoch;
   char self_exe[4096];
   char glslang_path[4096];
   int air_sb_fd;
@@ -997,7 +1024,7 @@ bool alloc_host_visible_vk_buffer(worker_t *w,
                                          VkBuffer *out_buf,
                                          VkDeviceMemory *out_mem,
                                          void **out_mapped);
-void emit_full_barrier(const worker_t *w, VkCommandBuffer cb);
+void worker_bump_sync_epoch(worker_t *w);
 #if defined(__aarch64__)
 void arm64_clean_dcache_poc(const void *ptr, size_t len);
 #endif
@@ -1183,6 +1210,28 @@ void destroy_texture_slot(worker_t *w, vk_texture_t *t);
 void destroy_sampler_slot_now(worker_t *w, vk_sampler_t *s);
 void destroy_sampler_slot(worker_t *w, vk_sampler_t *s);
 void destroy_depth_stencil_slot(vk_depth_stencil_t *d);
+void vk_barrier_batch_flush(const worker_t *w, VkCommandBuffer cb, vk_barrier_batch_t *b);
+void vk_barrier_buf_access(worker_t *w,
+                           VkCommandBuffer cb,
+                           vk_barrier_batch_t *b,
+                           vk_buffer_t *buf,
+                           VkPipelineStageFlags2 dst_stage,
+                           VkAccessFlags2 dst_access,
+                           bool is_write,
+                           uint64_t enc_id,
+                           bool skip_same_enc);
+void vk_barrier_image_access(worker_t *w,
+                             VkCommandBuffer cb,
+                             vk_barrier_batch_t *b,
+                             vk_image_backing_t *bk,
+                             uint32_t base_mip,
+                             uint32_t mip_count,
+                             VkImageLayout new_layout,
+                             VkPipelineStageFlags2 dst_stage,
+                             VkAccessFlags2 dst_access,
+                             bool is_write,
+                             uint64_t enc_id,
+                             bool skip_same_enc);
 void layout_stage_access(VkImageLayout layout,
                                 VkPipelineStageFlags2 *out_stage,
                                 VkAccessFlags2 *out_access);

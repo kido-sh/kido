@@ -66,12 +66,281 @@ void destroy_depth_stencil_slot(vk_depth_stencil_t *d) {
   memset(d, 0, sizeof(*d));
 }
 
+#define KMTL_VK_WRITE_ACCESS_MASK                                                  \
+  (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |           \
+   VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |       \
+   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | \
+   VK_ACCESS_2_HOST_WRITE_BIT)
+
+static inline void sync_state_normalize(vk_sync_state_t *st, uint64_t epoch) {
+  if (st->epoch != epoch) {
+    memset(st, 0, sizeof(*st));
+    st->epoch = epoch;
+  }
+}
+
+void vk_barrier_batch_flush(const worker_t *w, VkCommandBuffer cb, vk_barrier_batch_t *b) {
+  if (!w || !b || (b->n_img == 0u && b->n_buf == 0u)) return;
+  if (w->has_sync2 && w->pfn_cmd_pipeline_barrier2) {
+    VkDependencyInfo dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .bufferMemoryBarrierCount = b->n_buf,
+        .pBufferMemoryBarriers = b->n_buf ? b->buf : NULL,
+        .imageMemoryBarrierCount = b->n_img,
+        .pImageMemoryBarriers = b->n_img ? b->img : NULL,
+    };
+    w->pfn_cmd_pipeline_barrier2(cb, &dep);
+  } else {
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cb,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+  }
+  b->n_img = 0u;
+  b->n_buf = 0u;
+}
+
+void vk_barrier_buf_access(worker_t *w,
+                           VkCommandBuffer cb,
+                           vk_barrier_batch_t *b,
+                           vk_buffer_t *buf,
+                           VkPipelineStageFlags2 dst_stage,
+                           VkAccessFlags2 dst_access,
+                           bool is_write,
+                           uint64_t enc_id,
+                           bool skip_same_enc) {
+  if (!w || !b || !buf || buf->buffer == VK_NULL_HANDLE) return;
+  vk_sync_state_t *st = &buf->sync;
+  sync_state_normalize(st, w->sync_epoch);
+
+  if (is_write) {
+    VkPipelineStageFlags2 src_wr =
+        (skip_same_enc && st->write_enc_id == enc_id) ? 0ULL : st->write_stage;
+    VkAccessFlags2 src_wr_acc =
+        (skip_same_enc && st->write_enc_id == enc_id) ? 0ULL : st->write_access;
+    VkPipelineStageFlags2 src_rd =
+        (skip_same_enc && st->read_enc_id == enc_id) ? 0ULL : st->pending_read_stages;
+    VkPipelineStageFlags2 src_stage = src_wr | src_rd;
+    if (src_stage != 0ULL) {
+      if (b->n_buf == KMTL_BARRIER_BATCH_CAP) vk_barrier_batch_flush(w, cb, b);
+      b->buf[b->n_buf++] = (VkBufferMemoryBarrier2){
+          .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+          .srcStageMask = src_stage,
+          .srcAccessMask = src_wr_acc,
+          .dstStageMask = dst_stage,
+          .dstAccessMask = dst_access,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .buffer = buf->buffer,
+          .offset = 0ULL,
+          .size = VK_WHOLE_SIZE,
+      };
+    }
+    VkAccessFlags2 wr_acc = dst_access & KMTL_VK_WRITE_ACCESS_MASK;
+    if (skip_same_enc && st->write_enc_id == enc_id) {
+      st->write_stage |= dst_stage;
+      st->write_access |= wr_acc;
+    } else {
+      st->write_stage = dst_stage;
+      st->write_access = wr_acc;
+      st->write_enc_id = enc_id;
+    }
+    st->synced_read_stages = 0ULL;
+    st->synced_read_access = 0ULL;
+    if (!(skip_same_enc && st->read_enc_id == enc_id)) {
+      st->pending_read_stages = 0ULL;
+      st->read_enc_id = 0ULL;
+    }
+  } else {
+    bool has_prior_write = (st->write_stage != 0ULL) &&
+                           !(skip_same_enc && st->write_enc_id == enc_id);
+    if (has_prior_write &&
+        (((st->synced_read_stages & dst_stage) != dst_stage) ||
+         ((st->synced_read_access & dst_access) != dst_access))) {
+      if (b->n_buf == KMTL_BARRIER_BATCH_CAP) vk_barrier_batch_flush(w, cb, b);
+      b->buf[b->n_buf++] = (VkBufferMemoryBarrier2){
+          .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+          .srcStageMask = st->write_stage,
+          .srcAccessMask = st->write_access,
+          .dstStageMask = dst_stage,
+          .dstAccessMask = dst_access,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .buffer = buf->buffer,
+          .offset = 0ULL,
+          .size = VK_WHOLE_SIZE,
+      };
+      st->synced_read_stages |= dst_stage;
+      st->synced_read_access |= dst_access;
+    }
+    st->pending_read_stages |= dst_stage;
+    st->read_enc_id = enc_id;
+  }
+}
+
+void vk_barrier_image_access(worker_t *w,
+                             VkCommandBuffer cb,
+                             vk_barrier_batch_t *b,
+                             vk_image_backing_t *bk,
+                             uint32_t base_mip,
+                             uint32_t mip_count,
+                             VkImageLayout new_layout,
+                             VkPipelineStageFlags2 dst_stage,
+                             VkAccessFlags2 dst_access,
+                             bool is_write,
+                             uint64_t enc_id,
+                             bool skip_same_enc) {
+  if (!w || !b || !bk || mip_count == 0u || base_mip >= bk->mip_levels || base_mip >= 16u) return;
+  if (mip_count > bk->mip_levels - base_mip) mip_count = bk->mip_levels - base_mip;
+  if (base_mip + mip_count > 16u) mip_count = 16u - base_mip;
+
+  uint32_t end = base_mip + mip_count;
+  for (uint32_t m = base_mip; m < end; m++) {
+    vk_sync_state_t *st = &bk->mip_sync[m];
+    sync_state_normalize(st, w->sync_epoch);
+    VkImageLayout old_l = bk->mip_layouts[m];
+    bool layout_change = (old_l != new_layout);
+
+    if (layout_change) {
+      VkPipelineStageFlags2 src_stage = st->write_stage | st->pending_read_stages;
+      VkAccessFlags2 src_access = st->write_access;
+      if (src_stage == 0ULL) {
+        src_stage = VK_PIPELINE_STAGE_2_NONE;
+        src_access = 0ULL;
+      }
+      if (b->n_img == KMTL_BARRIER_BATCH_CAP) vk_barrier_batch_flush(w, cb, b);
+      b->img[b->n_img++] = (VkImageMemoryBarrier2){
+          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+          .srcStageMask = src_stage,
+          .srcAccessMask = src_access,
+          .dstStageMask = dst_stage,
+          .dstAccessMask = dst_access,
+          .oldLayout = old_l,
+          .newLayout = new_layout,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = bk->image,
+          .subresourceRange = {
+              .aspectMask = bk->aspect_mask,
+              .baseMipLevel = m,
+              .levelCount = 1u,
+              .baseArrayLayer = 0u,
+              .layerCount = bk->array_layers,
+          },
+      };
+      bk->mip_layouts[m] = new_layout;
+      if (is_write) {
+        st->write_stage = dst_stage;
+        st->write_access = dst_access & KMTL_VK_WRITE_ACCESS_MASK;
+        st->write_enc_id = enc_id;
+        st->synced_read_stages = 0ULL;
+        st->synced_read_access = 0ULL;
+        st->pending_read_stages = 0ULL;
+        st->read_enc_id = 0ULL;
+      } else {
+        /* Layout transition completes before dst_stage and makes prior writes available. */
+        st->write_stage = dst_stage;
+        st->write_access = 0ULL;
+        st->write_enc_id = enc_id;
+        st->synced_read_stages = dst_stage;
+        st->synced_read_access = dst_access;
+        st->pending_read_stages = dst_stage;
+        st->read_enc_id = enc_id;
+      }
+    } else if (is_write) {
+      VkPipelineStageFlags2 src_wr =
+          (skip_same_enc && st->write_enc_id == enc_id) ? 0ULL : st->write_stage;
+      VkAccessFlags2 src_wr_acc =
+          (skip_same_enc && st->write_enc_id == enc_id) ? 0ULL : st->write_access;
+      VkPipelineStageFlags2 src_rd =
+          (skip_same_enc && st->read_enc_id == enc_id) ? 0ULL : st->pending_read_stages;
+      VkPipelineStageFlags2 src_stage = src_wr | src_rd;
+      if (src_stage != 0ULL) {
+        if (b->n_img == KMTL_BARRIER_BATCH_CAP) vk_barrier_batch_flush(w, cb, b);
+        b->img[b->n_img++] = (VkImageMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_wr_acc,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_l,
+            .newLayout = new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = bk->image,
+            .subresourceRange = {
+                .aspectMask = bk->aspect_mask,
+                .baseMipLevel = m,
+                .levelCount = 1u,
+                .baseArrayLayer = 0u,
+                .layerCount = bk->array_layers,
+            },
+        };
+      }
+      VkAccessFlags2 wr_acc = dst_access & KMTL_VK_WRITE_ACCESS_MASK;
+      if (skip_same_enc && st->write_enc_id == enc_id) {
+        st->write_stage |= dst_stage;
+        st->write_access |= wr_acc;
+      } else {
+        st->write_stage = dst_stage;
+        st->write_access = wr_acc;
+        st->write_enc_id = enc_id;
+      }
+      st->synced_read_stages = 0ULL;
+      st->synced_read_access = 0ULL;
+      if (!(skip_same_enc && st->read_enc_id == enc_id)) {
+        st->pending_read_stages = 0ULL;
+        st->read_enc_id = 0ULL;
+      }
+    } else {
+      bool has_prior_write = (st->write_stage != 0ULL) &&
+                             !(skip_same_enc && st->write_enc_id == enc_id);
+      if (has_prior_write &&
+          (((st->synced_read_stages & dst_stage) != dst_stage) ||
+           ((st->synced_read_access & dst_access) != dst_access))) {
+        if (b->n_img == KMTL_BARRIER_BATCH_CAP) vk_barrier_batch_flush(w, cb, b);
+        b->img[b->n_img++] = (VkImageMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = st->write_stage,
+            .srcAccessMask = st->write_access,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst_access,
+            .oldLayout = old_l,
+            .newLayout = new_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = bk->image,
+            .subresourceRange = {
+                .aspectMask = bk->aspect_mask,
+                .baseMipLevel = m,
+                .levelCount = 1u,
+                .baseArrayLayer = 0u,
+                .layerCount = bk->array_layers,
+            },
+        };
+        st->synced_read_stages |= dst_stage;
+        st->synced_read_access |= dst_access;
+      }
+      st->pending_read_stages |= dst_stage;
+      st->read_enc_id = enc_id;
+    }
+  }
+}
+
 void layout_stage_access(VkImageLayout layout,
                                 VkPipelineStageFlags2 *out_stage,
                                 VkAccessFlags2 *out_access) {
   switch ((uint32_t)layout) {
   case VK_IMAGE_LAYOUT_UNDEFINED:
-    *out_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    *out_stage = VK_PIPELINE_STAGE_2_NONE;
     *out_access = 0;
     break;
   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
@@ -83,8 +352,7 @@ void layout_stage_access(VkImageLayout layout,
     *out_access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     break;
   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-    *out_stage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    *out_stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     *out_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     break;
   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
@@ -113,61 +381,15 @@ void cmd_transition_image(worker_t *w,
                                  uint32_t base_mip,
                                  uint32_t mip_count,
                                  VkImageLayout new_layout) {
-  if (!w->pfn_cmd_pipeline_barrier2 || !bk || mip_count == 0) return;
-  if (base_mip >= bk->mip_levels) return;
-  if (mip_count > bk->mip_levels - base_mip) mip_count = bk->mip_levels - base_mip;
-
-  VkImageMemoryBarrier2 barriers[16];
-  uint32_t nb = 0;
-  VkPipelineStageFlags2 dst_stage = 0;
-  VkAccessFlags2 dst_access = 0;
+  if (!w || !bk || mip_count == 0u) return;
+  VkPipelineStageFlags2 dst_stage = 0ULL;
+  VkAccessFlags2 dst_access = 0ULL;
   layout_stage_access(new_layout, &dst_stage, &dst_access);
-
-  uint32_t m = base_mip;
-  uint32_t end = base_mip + mip_count;
-  while (m < end) {
-    VkImageLayout old_l = bk->mip_layouts[m];
-    uint32_t run = 1u;
-    while (m + run < end && bk->mip_layouts[m + run] == old_l) run++;
-    if (!(old_l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-          new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) &&
-        !(old_l == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
-          new_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) {
-      VkPipelineStageFlags2 src_stage = 0;
-      VkAccessFlags2 src_access = 0;
-      layout_stage_access(old_l, &src_stage, &src_access);
-      barriers[nb++] = (VkImageMemoryBarrier2){
-          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-          .srcStageMask = src_stage,
-          .srcAccessMask = src_access,
-          .dstStageMask = dst_stage,
-          .dstAccessMask = dst_access,
-          .oldLayout = old_l,
-          .newLayout = new_layout,
-          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .image = bk->image,
-          .subresourceRange = {
-              .aspectMask = bk->aspect_mask,
-              .baseMipLevel = m,
-              .levelCount = run,
-              .baseArrayLayer = 0,
-              .layerCount = bk->array_layers,
-          },
-      };
-    }
-    for (uint32_t k = 0; k < run; k++) bk->mip_layouts[m + k] = new_layout;
-    m += run;
-  }
-
-  if (nb > 0) {
-    VkDependencyInfo dep = {
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = nb,
-        .pImageMemoryBarriers = barriers,
-    };
-    w->pfn_cmd_pipeline_barrier2(cb, &dep);
-  }
+  bool is_write = (dst_access & KMTL_VK_WRITE_ACCESS_MASK) != 0ULL;
+  vk_barrier_batch_t batch = {0};
+  vk_barrier_image_access(w, cb, &batch, bk, base_mip, mip_count, new_layout,
+                          dst_stage, dst_access, is_write, 0ULL, false);
+  vk_barrier_batch_flush(w, cb, &batch);
 }
 
 VkImageView get_or_create_attachment_view(worker_t *w,

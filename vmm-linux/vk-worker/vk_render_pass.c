@@ -842,6 +842,7 @@ bool flush_commit_chunk(worker_t *w,
 
   if (w->slots_in_flight == 0) {
     slot_destroy_deferred(w, slot);
+    worker_bump_sync_epoch(w);
   }
 
   slot_reset_desc_pools(w, slot);
@@ -913,6 +914,194 @@ void fail_early_replied_queue(worker_t *w, vk_queue_t *q, uint64_t seq,
       __atomic_thread_fence(__ATOMIC_RELEASE);
     }
   }
+}
+
+typedef struct {
+  size_t bidx;
+  VkPipelineStageFlags2 stage;
+  VkAccessFlags2 access;
+  bool is_write;
+} rp_buf_sync_ent_t;
+
+typedef struct {
+  vk_image_backing_t *bk;
+  uint32_t mip;
+  VkImageLayout layout;
+  VkPipelineStageFlags2 stage;
+  VkAccessFlags2 access;
+  bool is_write;
+} rp_tex_sync_ent_t;
+
+static void rp_accum_buf_sync(worker_t *w,
+                              VkCommandBuffer cb,
+                              vk_barrier_batch_t *batch,
+                              rp_buf_sync_ent_t *ents,
+                              uint32_t *n_ents,
+                              uint32_t cap,
+                              size_t bidx,
+                              VkPipelineStageFlags2 stage,
+                              VkAccessFlags2 access,
+                              bool is_write,
+                              uint64_t enc_id) {
+  if (stage == 0ULL) return;
+  for (uint32_t i = 0u; i < *n_ents; i++) {
+    if (ents[i].bidx == bidx) {
+      ents[i].stage |= stage;
+      ents[i].access |= access;
+      if (is_write) ents[i].is_write = true;
+      return;
+    }
+  }
+  if (*n_ents < cap) {
+    ents[(*n_ents)++] = (rp_buf_sync_ent_t){
+        .bidx = bidx,
+        .stage = stage,
+        .access = access,
+        .is_write = is_write,
+    };
+  } else {
+    vk_barrier_buf_access(w, cb, batch, &w->buffers[bidx], stage, access, is_write, enc_id, false);
+  }
+}
+
+static void rp_accum_tex_sync(worker_t *w,
+                              VkCommandBuffer cb,
+                              vk_barrier_batch_t *batch,
+                              rp_tex_sync_ent_t *ents,
+                              uint32_t *n_ents,
+                              uint32_t cap,
+                              vk_image_backing_t *bk,
+                              uint32_t mip,
+                              VkImageLayout layout,
+                              VkPipelineStageFlags2 stage,
+                              VkAccessFlags2 access,
+                              bool is_write,
+                              uint64_t enc_id) {
+  for (uint32_t i = 0u; i < *n_ents; i++) {
+    if (ents[i].bk == bk && ents[i].mip == mip) {
+      ents[i].stage |= stage;
+      ents[i].access |= access;
+      if (is_write) {
+        ents[i].is_write = true;
+        ents[i].layout = VK_IMAGE_LAYOUT_GENERAL;
+      }
+      return;
+    }
+  }
+  if (*n_ents < cap) {
+    ents[(*n_ents)++] = (rp_tex_sync_ent_t){
+        .bk = bk,
+        .mip = mip,
+        .layout = layout,
+        .stage = stage,
+        .access = access,
+        .is_write = is_write,
+    };
+  } else {
+    vk_barrier_image_access(w, cb, batch, bk, mip, 1u, layout, stage, access, is_write, enc_id, false);
+  }
+}
+
+static bool sync_compute_dispatch_resources(worker_t *w,
+                                            vk_cmd_slot_t *slot,
+                                            VkCommandBuffer cmd_buf,
+                                            const vk_pipeline_t *cur_pso,
+                                            const ptrdiff_t *bound_buf_idx,
+                                            const bool *bound_is_bytes,
+                                            const ptrdiff_t *comp_tex_idx,
+                                            ptrdiff_t indirect_buf_idx,
+                                            uint64_t enc_id,
+                                            bool concurrent) {
+  vk_barrier_batch_t batch = {0};
+
+  if (indirect_buf_idx >= 0 && (size_t)indirect_buf_idx < w->buffers_cap &&
+      w->buffers[indirect_buf_idx].active) {
+    vk_barrier_buf_access(w, cmd_buf, &batch, &w->buffers[indirect_buf_idx],
+                          VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                          false, enc_id, concurrent);
+  }
+
+  /* Deduplicate bound buffers across slots before emitting barriers. */
+  size_t ub_idx[KMTL_MAX_BUFFER_SLOTS];
+  bool ub_wr[KMTL_MAX_BUFFER_SLOTS];
+  uint32_t n_ub = 0u;
+  uint32_t all_buf_mask = cur_pso->binding_mask | cur_pso->spv_info.buf_mask[0];
+  for (uint32_t s = 0u; s < KMTL_MAX_BUFFER_SLOTS; s++) {
+    if (!(all_buf_mask & (1u << s)) || bound_is_bytes[s] || bound_buf_idx[s] < 0) continue;
+    bool is_wr = (cur_pso->readonly_mask & (1u << s)) == 0u;
+    for (uint32_t bi = 0u; bi < cur_pso->spv_info.num_bindings; bi++) {
+      const kido_spv_binding_t *bd = &cur_pso->spv_info.bindings[bi];
+      if (bd->set == 0u && bd->binding == s &&
+          (bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+           bd->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
+        if (!bd->readonly) is_wr = true;
+      }
+    }
+    size_t bidx = (size_t)bound_buf_idx[s];
+    bool found = false;
+    for (uint32_t k = 0u; k < n_ub; k++) {
+      if (ub_idx[k] == bidx) {
+        if (is_wr) ub_wr[k] = true;
+        found = true;
+        break;
+      }
+    }
+    if (!found && n_ub < KMTL_MAX_BUFFER_SLOTS) {
+      ub_idx[n_ub] = bidx;
+      ub_wr[n_ub] = is_wr;
+      n_ub++;
+    }
+  }
+  for (uint32_t k = 0u; k < n_ub; k++) {
+    VkAccessFlags2 acc = ub_wr[k]
+                             ? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT)
+                             : VK_ACCESS_2_SHADER_READ_BIT;
+    vk_barrier_buf_access(w, cmd_buf, &batch, &w->buffers[ub_idx[k]],
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, acc, ub_wr[k],
+                          enc_id, concurrent);
+  }
+
+  /* Deduplicate bound textures and ensure deferred clears + layout transitions. */
+  vk_image_backing_t *ut_bk[KMTL_VK_MAX_GFX_TEXTURES];
+  uint32_t ut_base[KMTL_VK_MAX_GFX_TEXTURES];
+  uint32_t ut_cnt[KMTL_VK_MAX_GFX_TEXTURES];
+  bool ut_stor[KMTL_VK_MAX_GFX_TEXTURES];
+  uint32_t n_ut = 0u;
+  for (uint32_t t = 0u; t < KMTL_VK_MAX_GFX_TEXTURES; t++) {
+    if (!(cur_pso->spv_info.tex_mask[0] & (1u << t)) || comp_tex_idx[t] < 0) continue;
+    vk_texture_t *tx = &w->textures[comp_tex_idx[t]];
+    if (!cmd_ensure_backing_cleared(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, slot)) {
+      return false;
+    }
+    bool is_stor = (cur_pso->spv_info.storage_tex_mask[0] & (1u << t)) != 0u;
+    bool found = false;
+    for (uint32_t k = 0u; k < n_ut; k++) {
+      if (ut_bk[k] == tx->backing && ut_base[k] == tx->base_level && ut_cnt[k] == tx->mip_levels) {
+        if (is_stor) ut_stor[k] = true;
+        found = true;
+        break;
+      }
+    }
+    if (!found && n_ut < KMTL_VK_MAX_GFX_TEXTURES) {
+      ut_bk[n_ut] = tx->backing;
+      ut_base[n_ut] = tx->base_level;
+      ut_cnt[n_ut] = tx->mip_levels;
+      ut_stor[n_ut] = is_stor;
+      n_ut++;
+    }
+  }
+  for (uint32_t k = 0u; k < n_ut; k++) {
+    VkImageLayout want = ut_stor[k] ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAccessFlags2 acc = ut_stor[k]
+                             ? (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+                             : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    vk_barrier_image_access(w, cmd_buf, &batch, ut_bk[k], ut_base[k], ut_cnt[k], want,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, acc, ut_stor[k],
+                            enc_id, concurrent);
+  }
+  vk_barrier_batch_flush(w, cmd_buf, &batch);
+  return true;
 }
 
 bool handle_commit(worker_t *w,
@@ -2743,6 +2932,7 @@ bool handle_commit(worker_t *w,
   bool submitted_pending = false;
   uint64_t first_submit_ns = 0;
   bool gpu_fatal = false;
+  uint64_t cur_enc_id = 1ULL;
 
   size_t pos = 0;
   while (pos < stream_len && !bad) {
@@ -2753,6 +2943,7 @@ bool handle_commit(worker_t *w,
 
     switch (hdr.op) {
     case KMTL_CMD_BEGIN_COMPUTE:
+      cur_enc_id++;
       in_comp_concurrent = (hdr.flags == 1u);
       cur_pso_idx = -1;
       for (uint32_t s = 0; s < KMTL_MAX_BUFFER_SLOTS; s++) {
@@ -2765,12 +2956,11 @@ bool handle_commit(worker_t *w,
       memset(bound_is_bytes, 0, sizeof(bound_is_bytes));
       memset(bound_bytes_src, 0, sizeof(bound_bytes_src));
       memset(bound_bytes_len, 0, sizeof(bound_bytes_len));
-      if (any_gpu_cmd || w->slots_in_flight > 0) emit_full_barrier(w, cmd_buf);
       break;
 
     case KMTL_CMD_BEGIN_BLIT:
     case KMTL_CMD_BEGIN_ACCEL_STRUCT:
-      if (any_gpu_cmd || w->slots_in_flight > 0) emit_full_barrier(w, cmd_buf);
+      cur_enc_id++;
       break;
 
     case KMTL_CMD_BUILD_ACCEL_STRUCT: {
@@ -2787,6 +2977,12 @@ bool handle_commit(worker_t *w,
       vk_accel_struct_t *dst_as = &w->accel_structs[dst_idx];
       vk_buffer_t *scr_buf = &w->buffers[scr_idx];
       uint64_t scr_len = scr_buf->requested_len ? scr_buf->requested_len : scr_buf->aligned_len;
+      vk_barrier_batch_t as_batch = {0};
+      vk_barrier_buf_access(w, cmd_buf, &as_batch, scr_buf,
+                            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                            true, cur_enc_id, false);
 
       if (c.desc.kind == KMTL_AS_KIND_BOTTOM) {
         struct kmtl_accel_tri_geom geoms[KMTL_MAX_AS_GEOMETRIES];
@@ -2796,23 +2992,33 @@ bool handle_commit(worker_t *w,
           memcpy(&geoms[gi], rec + sizeof(c) + (size_t)gi * sizeof(struct kmtl_accel_tri_geom),
                  sizeof(struct kmtl_accel_tri_geom));
           ptrdiff_t vb = find_buffer_idx(w, geoms[gi].vertex_buf_handle, req->client_id);
+          vk_barrier_buf_access(w, cmd_buf, &as_batch, &w->buffers[vb],
+                                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT, false, cur_enc_id, false);
           gbufs[gi].vertex_buf = w->buffers[vb].buffer;
           gbufs[gi].vertex_buf_len = w->buffers[vb].requested_len ? w->buffers[vb].requested_len
                                                                   : w->buffers[vb].aligned_len;
           if (geoms[gi].index_buf_handle != 0u) {
             ptrdiff_t ib = find_buffer_idx(w, geoms[gi].index_buf_handle, req->client_id);
+            vk_barrier_buf_access(w, cmd_buf, &as_batch, &w->buffers[ib],
+                                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                  VK_ACCESS_2_SHADER_READ_BIT, false, cur_enc_id, false);
             gbufs[gi].index_buf = w->buffers[ib].buffer;
             gbufs[gi].index_buf_len = w->buffers[ib].requested_len ? w->buffers[ib].requested_len
                                                                    : w->buffers[ib].aligned_len;
           }
           if (geoms[gi].transform_buf_handle != 0u) {
             ptrdiff_t tb = find_buffer_idx(w, geoms[gi].transform_buf_handle, req->client_id);
+            vk_barrier_buf_access(w, cmd_buf, &as_batch, &w->buffers[tb],
+                                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                  VK_ACCESS_2_SHADER_READ_BIT, false, cur_enc_id, false);
             gbufs[gi].transform_buf = w->buffers[tb].buffer;
             gbufs[gi].transform_buf_len = w->buffers[tb].requested_len
                                               ? w->buffers[tb].requested_len
                                               : w->buffers[tb].aligned_len;
           }
         }
+        vk_barrier_batch_flush(w, cmd_buf, &as_batch);
         if (!vk_rt_record_build_blas(w->device, &w->rt_fn, &w->rt_limits, cmd_buf, w->has_sync2,
                                      w->pfn_cmd_pipeline_barrier2, dst_as, scr_buf->buffer,
                                      c.scratch_buf_offset, scr_len, &c.desc, geoms,
@@ -2827,10 +3033,14 @@ bool handle_commit(worker_t *w,
         uint64_t inst_len = 0u;
         if (c.desc.instance_count > 0u) {
           ptrdiff_t ib = find_buffer_idx(w, c.desc.instance_buf_handle, req->client_id);
+          vk_barrier_buf_access(w, cmd_buf, &as_batch, &w->buffers[ib],
+                                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT, false, cur_enc_id, false);
           inst_ptr = buf_cpu_read_ptr(w, &w->buffers[ib]);
           inst_len = w->buffers[ib].requested_len ? w->buffers[ib].requested_len
                                                   : w->buffers[ib].aligned_len;
         }
+        vk_barrier_batch_flush(w, cmd_buf, &as_batch);
         VkDeviceAddress blas_addrs[KMTL_MAX_AS_BLAS_REFS];
         bool blas_ok = true;
         for (uint32_t bi = 0; bi < c.desc.blas_count; bi++) {
@@ -2882,6 +3092,17 @@ bool handle_commit(worker_t *w,
           w->pfn_cmd_end_rendering(cmd_buf);
         }
         if (rs.occ_rec_count > 0u && slot->occ_query_pool) {
+          vk_barrier_batch_t occ_batch = {0};
+          for (uint32_t qi = 0u; qi < rs.occ_rec_count; qi++) {
+            ptrdiff_t bidx = rs.occ_rec_buf[qi];
+            if (bidx >= 0 && (size_t)bidx < w->buffers_cap && w->buffers[bidx].active) {
+              vk_barrier_buf_access(w, cmd_buf, &occ_batch, &w->buffers[bidx],
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    true, cur_enc_id, false);
+            }
+          }
+          vk_barrier_batch_flush(w, cmd_buf, &occ_batch);
           for (uint32_t qi = 0u; qi < rs.occ_rec_count; qi++) {
             ptrdiff_t bidx = rs.occ_rec_buf[qi];
             if (bidx >= 0 && (size_t)bidx < w->buffers_cap && w->buffers[bidx].active) {
@@ -2891,19 +3112,18 @@ bool handle_commit(worker_t *w,
                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             }
           }
-          emit_full_barrier(w, cmd_buf);
         }
         rs.active = false;
         rs.using_legacy_rp = false;
         rs.cur_rpso_idx = -1;
       } else {
-        if (in_comp_concurrent && any_gpu_cmd) emit_full_barrier(w, cmd_buf);
         in_comp_concurrent = false;
         cur_pso_idx = -1;
         memset(bound_is_bytes, 0, sizeof(bound_is_bytes));
         memset(bound_bytes_src, 0, sizeof(bound_bytes_src));
         memset(bound_bytes_len, 0, sizeof(bound_bytes_len));
       }
+      cur_enc_id++;
       break;
 
     case KMTL_CMD_SET_PIPELINE: {
@@ -3050,22 +3270,13 @@ bool handle_commit(worker_t *w,
         break;
       }
 
-      /* Transition any compute textures to SHADER_READ_ONLY_OPTIMAL or GENERAL. */
-      for (uint32_t t = 0; t < KMTL_VK_MAX_GFX_TEXTURES; t++) {
-        if (!(cur_pso->spv_info.tex_mask[0] & (1u << t)) || comp_tex_idx[t] < 0) continue;
-        vk_texture_t *tx = &w->textures[comp_tex_idx[t]];
-        if (!cmd_ensure_backing_cleared(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, slot)) {
-          bad = true;
-          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
-          bad_reason = "deferred texture clear failed before compute dispatch";
-          break;
-        }
-        VkImageLayout want = (cur_pso->spv_info.storage_tex_mask[0] & (1u << t))
-                                 ? VK_IMAGE_LAYOUT_GENERAL
-                                 : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        cmd_transition_image(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, want);
+      if (!sync_compute_dispatch_resources(w, slot, cmd_buf, cur_pso, bound_buf_idx, bound_is_bytes,
+                                           comp_tex_idx, -1, cur_enc_id, in_comp_concurrent)) {
+        bad = true;
+        gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+        bad_reason = "deferred texture clear failed before compute dispatch";
+        break;
       }
-      if (bad) break;
 
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
@@ -3120,7 +3331,6 @@ bool handle_commit(worker_t *w,
       }
       vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
       vkCmdDispatch(cmd_buf, (uint32_t)ngx, (uint32_t)ngy, (uint32_t)ngz);
-      if (!in_comp_concurrent) emit_full_barrier(w, cmd_buf);
       chunk_dispatches++;
       if (disp_wgs <= UINT64_MAX - chunk_workgroups) chunk_workgroups += disp_wgs;
       else chunk_workgroups = UINT64_MAX;
@@ -3154,21 +3364,13 @@ bool handle_commit(worker_t *w,
         bad_reason = "vkCreateComputePipelines failed";
         break;
       }
-      for (uint32_t t = 0; t < KMTL_VK_MAX_GFX_TEXTURES; t++) {
-        if (!(cur_pso->spv_info.tex_mask[0] & (1u << t)) || comp_tex_idx[t] < 0) continue;
-        vk_texture_t *tx = &w->textures[comp_tex_idx[t]];
-        if (!cmd_ensure_backing_cleared(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, slot)) {
-          bad = true;
-          gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
-          bad_reason = "deferred texture clear failed before indirect compute dispatch";
-          break;
-        }
-        VkImageLayout want = (cur_pso->spv_info.storage_tex_mask[0] & (1u << t))
-                                 ? VK_IMAGE_LAYOUT_GENERAL
-                                 : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        cmd_transition_image(w, cmd_buf, tx->backing, tx->base_level, tx->mip_levels, want);
+      if (!sync_compute_dispatch_resources(w, slot, cmd_buf, cur_pso, bound_buf_idx, bound_is_bytes,
+                                           comp_tex_idx, ibidx, cur_enc_id, in_comp_concurrent)) {
+        bad = true;
+        gpu_fatal = did_intermediate_flush || w->aux_gpu_fault;
+        bad_reason = "deferred texture clear failed before indirect compute dispatch";
+        break;
       }
-      if (bad) break;
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, cur_pso->immediate_size > 0u, &staging_cursor,
@@ -3221,7 +3423,6 @@ bool handle_commit(worker_t *w,
       }
       vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
       vkCmdDispatchIndirect(cmd_buf, w->buffers[ibidx].buffer, c.offset);
-      if (!in_comp_concurrent) emit_full_barrier(w, cmd_buf);
       chunk_dispatches++;
       if (KMTL_INDIRECT_WG_ESTIMATE <= UINT64_MAX - chunk_workgroups) {
         chunk_workgroups += KMTL_INDIRECT_WG_ESTIMATE;
@@ -3233,7 +3434,8 @@ bool handle_commit(worker_t *w,
     }
 
     case KMTL_CMD_MEMORY_BARRIER:
-      emit_full_barrier(w, cmd_buf);
+      /* Advance encoder epoch so subsequent concurrent dispatches sync any reused resources. */
+      cur_enc_id++;
       break;
 
     case KMTL_CMD_BLIT_COPY_BUFFER: {
@@ -3242,10 +3444,26 @@ bool handle_commit(worker_t *w,
       if (c.size > 0) {
         ptrdiff_t sidx = find_buffer_idx(w, c.src_handle, req->client_id);
         ptrdiff_t didx = find_buffer_idx(w, c.dst_handle, req->client_id);
+        vk_barrier_batch_t bb = {0};
+        if (sidx == didx) {
+          vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[sidx],
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                true, cur_enc_id, false);
+        } else {
+          vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[sidx],
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                VK_ACCESS_2_TRANSFER_READ_BIT,
+                                false, cur_enc_id, false);
+          vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[didx],
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                true, cur_enc_id, false);
+        }
+        vk_barrier_batch_flush(w, cmd_buf, &bb);
         VkBufferCopy region = {.srcOffset = c.src_offset, .dstOffset = c.dst_offset, .size = c.size};
         vkCmdCopyBuffer(cmd_buf, w->buffers[sidx].buffer, w->buffers[didx].buffer, 1, &region);
         kido_vk_align_cache_invalidate_handle(&slot->align_cache, c.dst_handle);
-        emit_full_barrier(w, cmd_buf);
         any_gpu_cmd = true;
       }
       break;
@@ -3258,9 +3476,14 @@ bool handle_commit(worker_t *w,
         ptrdiff_t didx = find_buffer_idx(w, c.dst_handle, req->client_id);
         kido_vk_align_cache_invalidate_handle(&slot->align_cache, c.dst_handle);
         if ((c.offset & 3ULL) == 0 && (c.size & 3ULL) == 0) {
+          vk_barrier_batch_t bb = {0};
+          vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[didx],
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                true, cur_enc_id, false);
+          vk_barrier_batch_flush(w, cmd_buf, &bb);
           uint32_t v32 = (uint32_t)c.value * 0x01010101u;
           vkCmdFillBuffer(cmd_buf, w->buffers[didx].buffer, c.offset, c.size, v32);
-          emit_full_barrier(w, cmd_buf);
           any_gpu_cmd = true;
         } else {
           if (!slot_ensure_staging(w, slot)) {
@@ -3270,6 +3493,12 @@ bool handle_commit(worker_t *w,
             bad_reason = "failed to allocate slot staging buffer";
             break;
           }
+          vk_barrier_batch_t bb = {0};
+          vk_barrier_buf_access(w, cmd_buf, &bb, &w->buffers[didx],
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                true, cur_enc_id, false);
+          vk_barrier_batch_flush(w, cmd_buf, &bb);
           uint64_t remaining = c.size;
           uint64_t dst_off = c.offset;
           while (remaining > 0) {
@@ -3287,6 +3516,12 @@ bool handle_commit(worker_t *w,
                 bad_reason = "intermediate command buffer chunk flush failed";
                 break;
               }
+              vk_barrier_batch_t rbb = {0};
+              vk_barrier_buf_access(w, cmd_buf, &rbb, &w->buffers[didx],
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    true, cur_enc_id, false);
+              vk_barrier_batch_flush(w, cmd_buf, &rbb);
               off = align_up(staging_cursor, 4);
               if (off >= w->slot_staging_bytes) {
                 bad = true;
@@ -3306,7 +3541,6 @@ bool handle_commit(worker_t *w,
             remaining -= chunk;
             any_gpu_cmd = true;
           }
-          if (!bad) emit_full_barrier(w, cmd_buf);
         }
       }
       break;
@@ -3500,8 +3734,7 @@ bool handle_commit(worker_t *w,
         }
 #endif
         if (!bad) {
-          cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-          emit_full_barrier(w, cmd_buf);
+          /* Leave in TRANSFER_DST_OPTIMAL; next consumer transitions directly with exact stage. */
         }
         break;
       }
@@ -3516,7 +3749,17 @@ bool handle_commit(worker_t *w,
         bad_reason = "deferred texture clear failed before buffer-texture blit";
         break;
       }
-      cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, xfer_layout);
+      {
+        vk_barrier_batch_t bb = {0};
+        vk_barrier_buf_access(w, cmd_buf, &bb, buf, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                              is_b2t ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              !is_b2t, cur_enc_id, false);
+        vk_barrier_image_access(w, cmd_buf, &bb, tex->backing, abs_mip, 1u, xfer_layout,
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                is_b2t ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_TRANSFER_READ_BIT,
+                                is_b2t, cur_enc_id, false);
+        vk_barrier_batch_flush(w, cmd_buf, &bb);
+      }
       VkBufferImageCopy reg = {
           .bufferOffset = c.buf_offset,
           .bufferRowLength = row_len,
@@ -3535,8 +3778,6 @@ bool handle_commit(worker_t *w,
       } else {
         vkCmdCopyImageToBuffer(cmd_buf, tex->backing->image, xfer_layout, buf->buffer, 1, &reg);
       }
-      cmd_transition_image(w, cmd_buf, tex->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-      emit_full_barrier(w, cmd_buf);
       any_gpu_cmd = true;
       /* Mask undefined top 8 bits of D24_UNORM_S8_UINT depth readbacks before guest exposure. */
       if (!is_b2t && tex->backing->vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
@@ -3615,13 +3856,24 @@ bool handle_commit(worker_t *w,
       }
       VkImageLayout src_l = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
       VkImageLayout dst_l = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-      if (src->backing == dst->backing && abs_smip == abs_dmip) {
-        src_l = VK_IMAGE_LAYOUT_GENERAL;
-        dst_l = VK_IMAGE_LAYOUT_GENERAL;
-        cmd_transition_image(w, cmd_buf, src->backing, abs_smip, 1u, VK_IMAGE_LAYOUT_GENERAL);
-      } else {
-        cmd_transition_image(w, cmd_buf, src->backing, abs_smip, 1u, src_l);
-        cmd_transition_image(w, cmd_buf, dst->backing, abs_dmip, 1u, dst_l);
+      {
+        vk_barrier_batch_t bb = {0};
+        if (src->backing == dst->backing && abs_smip == abs_dmip) {
+          src_l = VK_IMAGE_LAYOUT_GENERAL;
+          dst_l = VK_IMAGE_LAYOUT_GENERAL;
+          vk_barrier_image_access(w, cmd_buf, &bb, src->backing, abs_smip, 1u, VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                  VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  true, cur_enc_id, false);
+        } else {
+          vk_barrier_image_access(w, cmd_buf, &bb, src->backing, abs_smip, 1u, src_l,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                  false, cur_enc_id, false);
+          vk_barrier_image_access(w, cmd_buf, &bb, dst->backing, abs_dmip, 1u, dst_l,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  true, cur_enc_id, false);
+        }
+        vk_barrier_batch_flush(w, cmd_buf, &bb);
       }
       VkImageCopy reg = {
           .srcSubresource = {src->pixfmt.aspect_mask, abs_smip, abs_sslice, 1},
@@ -3631,10 +3883,6 @@ bool handle_commit(worker_t *w,
           .extent = {c.w, c.h, c.d},
       };
       vkCmdCopyImage(cmd_buf, src->backing->image, src_l, dst->backing->image, dst_l, 1, &reg);
-      cmd_transition_image(w, cmd_buf, src->backing, abs_smip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-      if (src->backing != dst->backing || abs_smip != abs_dmip) {
-        cmd_transition_image(w, cmd_buf, dst->backing, abs_dmip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-      }
       any_gpu_cmd = true;
       break;
     }
@@ -3666,8 +3914,18 @@ bool handle_commit(worker_t *w,
             bad_reason = "deferred texture clear failed during generateMipmaps";
             break;
           }
-          cmd_transition_image(w, cmd_buf, tex->backing, smip, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-          cmd_transition_image(w, cmd_buf, tex->backing, dmip, 1u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+          {
+            vk_barrier_batch_t bb = {0};
+            vk_barrier_image_access(w, cmd_buf, &bb, tex->backing, smip, 1u,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                                    false, cur_enc_id, false);
+            vk_barrier_image_access(w, cmd_buf, &bb, tex->backing, dmip, 1u,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    true, cur_enc_id, false);
+            vk_barrier_batch_flush(w, cmd_buf, &bb);
+          }
           int32_t sw = (int32_t)(tex->width >> (m - 1u)); if (sw < 1) sw = 1;
           int32_t sh = (int32_t)(tex->height >> (m - 1u)); if (sh < 1) sh = 1;
           int32_t sd = (int32_t)(tex->depth >> (m - 1u)); if (sd < 1) sd = 1;
@@ -3683,8 +3941,6 @@ bool handle_commit(worker_t *w,
           vkCmdBlitImage(cmd_buf, tex->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                          tex->backing->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filt);
         }
-        cmd_transition_image(w, cmd_buf, tex->backing, tex->base_level, tex->mip_levels,
-                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         any_gpu_cmd = true;
       }
       break;
@@ -3750,7 +4006,7 @@ bool handle_commit(worker_t *w,
         slot_scrub_staging(w, slot);
         staging_cursor = 0ULL;
       }
-      if (any_gpu_cmd || w->slots_in_flight > 0) emit_full_barrier(w, cmd_buf);
+      cur_enc_id++;
 
       struct kmtl_cmd_begin_render_pass rp;
       memcpy(&rp, rec, sizeof(rp));
@@ -3823,14 +4079,18 @@ bool handle_commit(worker_t *w,
         }
       }
 
-      /* Look ahead to matching END_ENCODER: transition sampled/storage textures BEFORE vkCmdBeginRendering,
-         detect framebuffer fetch input attachments & occlusion queries, and ensure eff_color_count
-         covers any pipeline bound in this pass (up to rp.color_count). */
+      /* Look ahead to matching END_ENCODER: collect narrow per-stage barriers for all sampled/storage
+         textures and buffers used in this pass, detect framebuffer fetch & occlusion queries, and
+         ensure eff_color_count covers any pipeline bound in this pass (up to rp.color_count). */
       uint32_t rp_input_att_mask = 0u;
       bool rp_uses_occ_query = false;
+      vk_barrier_batch_t rp_batch = {0};
       {
         size_t scan = pos;
-        uint32_t storage_mask[2] = {0, 0};
+        uint32_t storage_mask[2] = {0u, 0u};
+        uint32_t vtx_in_buf_mask = 0u;
+        uint32_t buf_read_mask[2] = {0u, 0u};
+        uint32_t buf_write_mask[2] = {0u, 0u};
         while (scan < stream_len) {
           struct kmtl_cmd_hdr sh;
           memcpy(&sh, stream + scan, sizeof(sh));
@@ -3847,16 +4107,39 @@ bool handle_commit(worker_t *w,
               if (rp_scan->color_count > eff_color_count && rp_scan->color_count <= rp.color_count) {
                 eff_color_count = rp_scan->color_count;
               }
+              vtx_in_buf_mask |= rp_scan->vtx_input_buf_mask;
               storage_mask[0] |= rp_scan->vtx_spv.storage_tex_mask[0];
+              for (uint32_t bi = 0u; bi < rp_scan->vtx_spv.num_bindings; bi++) {
+                const kido_spv_binding_t *bd = &rp_scan->vtx_spv.bindings[bi];
+                if (bd->set == 0u && bd->binding < KMTL_MAX_BUFFER_SLOTS &&
+                    (bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                     bd->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
+                  buf_read_mask[0] |= (1u << bd->binding);
+                  if (!bd->readonly) buf_write_mask[0] |= (1u << bd->binding);
+                }
+              }
               if (rp_scan->has_frag) {
                 storage_mask[1] |= rp_scan->frag_spv.storage_tex_mask[1];
                 rp_input_att_mask |= rp_scan->frag_spv.input_att_mask;
+                for (uint32_t bi = 0u; bi < rp_scan->frag_spv.num_bindings; bi++) {
+                  const kido_spv_binding_t *bd = &rp_scan->frag_spv.bindings[bi];
+                  if (bd->set == 1u && bd->binding < KMTL_MAX_BUFFER_SLOTS &&
+                      (bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                       bd->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
+                    buf_read_mask[1] |= (1u << bd->binding);
+                    if (!bd->readonly) buf_write_mask[1] |= (1u << bd->binding);
+                  }
+                }
               }
             }
           }
         }
+        rp_tex_sync_ent_t tex_ents[128];
+        rp_buf_sync_ent_t buf_ents[128];
+        uint32_t n_tex_ents = 0u;
+        uint32_t n_buf_ents = 0u;
         scan = pos;
-        while (scan < stream_len) {
+        while (scan < stream_len && !bad) {
           struct kmtl_cmd_hdr sh;
           memcpy(&sh, stream + scan, sizeof(sh));
           const uint8_t *srec = stream + scan;
@@ -3869,8 +4152,14 @@ bool handle_commit(worker_t *w,
             vk_texture_t *t = find_texture(w, c.tex_handle, req->client_id);
             if (!t || !t->backing || t->last_touch_gen != touch_gen) continue;
             uint32_t st = (sh.op == KMTL_CMD_SET_FRAGMENT_TEXTURE) ? 1u : 0u;
-            bool is_stor = ((storage_mask[st] & (1u << c.index)) != 0);
+            bool is_stor = ((storage_mask[st] & (1u << c.index)) != 0u);
             VkImageLayout want = is_stor ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkPipelineStageFlags2 dst_stage =
+                (st == 1u) ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                           : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+            VkAccessFlags2 dst_access =
+                is_stor ? (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+                        : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
             for (uint32_t m = 0; m < t->mip_levels; m++) {
               uint32_t amip = t->base_level + m;
               bool is_att = false;
@@ -3884,11 +4173,83 @@ bool handle_commit(worker_t *w,
                   bad_reason = "deferred texture clear failed before render pass";
                   break;
                 }
-                cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, want);
+                rp_accum_tex_sync(w, cmd_buf, &rp_batch, tex_ents, &n_tex_ents, 128u,
+                                  t->backing, amip, want, dst_stage, dst_access, is_stor, cur_enc_id);
               }
             }
-            if (bad) break;
+          } else if (sh.op == KMTL_CMD_SET_VERTEX_BUFFER || sh.op == KMTL_CMD_SET_FRAGMENT_BUFFER) {
+            struct kmtl_cmd_set_buffer c;
+            memcpy(&c, srec, sizeof(c));
+            if (c.buf_handle == 0ULL || c.index >= KMTL_MAX_BUFFER_SLOTS) continue;
+            ptrdiff_t bidx = find_buffer_idx(w, c.buf_handle, req->client_id);
+            if (bidx < 0) continue;
+            uint32_t st = (sh.op == KMTL_CMD_SET_FRAGMENT_BUFFER) ? 1u : 0u;
+            VkPipelineStageFlags2 bstage = 0ULL;
+            VkAccessFlags2 bacc = 0ULL;
+            bool bwr = false;
+            if (st == 0u && (vtx_in_buf_mask & (1u << c.index))) {
+              bstage |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+              bacc |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+            }
+            if (buf_read_mask[st] & (1u << c.index)) {
+              bstage |= (st == 1u) ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                                   : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+              bacc |= VK_ACCESS_2_SHADER_READ_BIT;
+            }
+            if (buf_write_mask[st] & (1u << c.index)) {
+              bstage |= (st == 1u) ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                                   : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+              bacc |= VK_ACCESS_2_SHADER_WRITE_BIT;
+              bwr = true;
+            }
+            if (bstage != 0ULL) {
+              rp_accum_buf_sync(w, cmd_buf, &rp_batch, buf_ents, &n_buf_ents, 128u,
+                                (size_t)bidx, bstage, bacc, bwr, cur_enc_id);
+            }
+          } else if (sh.op == KMTL_CMD_DRAW_INDEXED_PRIMITIVES) {
+            struct kmtl_cmd_draw_indexed c;
+            memcpy(&c, srec, sizeof(c));
+            ptrdiff_t ibidx = find_buffer_idx(w, c.index_buf_handle, req->client_id);
+            if (ibidx >= 0) {
+              rp_accum_buf_sync(w, cmd_buf, &rp_batch, buf_ents, &n_buf_ents, 128u,
+                                (size_t)ibidx, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                VK_ACCESS_2_INDEX_READ_BIT, false, cur_enc_id);
+            }
+          } else if (sh.op == KMTL_CMD_DRAW_PRIMITIVES_INDIRECT) {
+            struct kmtl_cmd_draw_indirect c;
+            memcpy(&c, srec, sizeof(c));
+            ptrdiff_t ibidx = find_buffer_idx(w, c.buf_handle, req->client_id);
+            if (ibidx >= 0) {
+              rp_accum_buf_sync(w, cmd_buf, &rp_batch, buf_ents, &n_buf_ents, 128u,
+                                (size_t)ibidx, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, false, cur_enc_id);
+            }
+          } else if (sh.op == KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+            struct kmtl_cmd_draw_indexed_indirect c;
+            memcpy(&c, srec, sizeof(c));
+            ptrdiff_t idx_b = find_buffer_idx(w, c.index_buf_handle, req->client_id);
+            ptrdiff_t ind_b = find_buffer_idx(w, c.indirect_buf_handle, req->client_id);
+            if (idx_b >= 0) {
+              rp_accum_buf_sync(w, cmd_buf, &rp_batch, buf_ents, &n_buf_ents, 128u,
+                                (size_t)idx_b, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                                VK_ACCESS_2_INDEX_READ_BIT, false, cur_enc_id);
+            }
+            if (ind_b >= 0) {
+              rp_accum_buf_sync(w, cmd_buf, &rp_batch, buf_ents, &n_buf_ents, 128u,
+                                (size_t)ind_b, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, false, cur_enc_id);
+            }
           }
+        }
+        for (uint32_t i = 0u; i < n_tex_ents && !bad; i++) {
+          vk_barrier_image_access(w, cmd_buf, &rp_batch, tex_ents[i].bk, tex_ents[i].mip, 1u,
+                                  tex_ents[i].layout, tex_ents[i].stage, tex_ents[i].access,
+                                  tex_ents[i].is_write, cur_enc_id, false);
+        }
+        for (uint32_t i = 0u; i < n_buf_ents && !bad; i++) {
+          vk_barrier_buf_access(w, cmd_buf, &rp_batch, &w->buffers[buf_ents[i].bidx],
+                                buf_ents[i].stage, buf_ents[i].access, buf_ents[i].is_write,
+                                cur_enc_id, false);
         }
       }
       if (bad) break;
@@ -3950,7 +4311,16 @@ bool handle_commit(worker_t *w,
           bad_reason = "deferred clear failed for color attachment";
           break;
         }
-        cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, color_att_layout);
+        {
+          VkPipelineStageFlags2 cstage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+          VkAccessFlags2 cacc = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+          if (rp_uses_fbfetch) {
+            cstage |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            cacc |= VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+          }
+          vk_barrier_image_access(w, cmd_buf, &rp_batch, t->backing, amip, 1u, color_att_layout,
+                                  cstage, cacc, true, cur_enc_id, false);
+        }
         VkImageView view = get_or_create_attachment_view(w, t, cas[i].level, cas[i].slice, cas[i].depth_plane,
                                                          layer_count, VK_IMAGE_ASPECT_COLOR_BIT, slot);
         if (view == VK_NULL_HANDLE) {
@@ -4004,7 +4374,11 @@ bool handle_commit(worker_t *w,
             bad_reason = "deferred clear failed for color resolve attachment";
             break;
           }
-          cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+          vk_barrier_image_access(w, cmd_buf, &rp_batch, rt->backing, rmip, 1u,
+                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                  true, cur_enc_id, false);
           VkImageView rview = get_or_create_attachment_view(w, rt, cas[i].resolve_level, cas[i].resolve_slice,
                                                             cas[i].resolve_depth_plane, layer_count,
                                                             VK_IMAGE_ASPECT_COLOR_BIT, slot);
@@ -4069,7 +4443,13 @@ bool handle_commit(worker_t *w,
           bad_reason = "deferred clear failed for depth attachment";
           break;
         }
-        cmd_transition_image(w, cmd_buf, dt->backing, amip, 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        vk_barrier_image_access(w, cmd_buf, &rp_batch, dt->backing, amip, 1u,
+                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                true, cur_enc_id, false);
         VkImageView dview = get_or_create_attachment_view(w, dt, rp.depth.level, rp.depth.slice,
                                                           rp.depth.depth_plane, layer_count,
                                                           dt->pixfmt.aspect_mask, slot);
@@ -4116,8 +4496,14 @@ bool handle_commit(worker_t *w,
             bad_reason = "deferred clear failed for depth resolve attachment";
             break;
           }
-          cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u,
-                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+          vk_barrier_image_access(w, cmd_buf, &rp_batch, rt->backing, rmip, 1u,
+                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                  true, cur_enc_id, false);
           VkImageView rview = get_or_create_attachment_view(
               w, rt, rp.depth.resolve_level, rp.depth.resolve_slice, rp.depth.resolve_depth_plane,
               layer_count, rt->pixfmt.aspect_mask, slot);
@@ -4165,8 +4551,13 @@ bool handle_commit(worker_t *w,
             bad_reason = "deferred clear failed for stencil attachment";
             break;
           }
-          cmd_transition_image(w, cmd_buf, st->backing, amip, 1u,
-                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+          vk_barrier_image_access(w, cmd_buf, &rp_batch, st->backing, amip, 1u,
+                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                  VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                  true, cur_enc_id, false);
           sview = get_or_create_attachment_view(w, st, rp.stencil.level, rp.stencil.slice,
                                                 rp.stencil.depth_plane, layer_count,
                                                 st->pixfmt.aspect_mask, slot);
@@ -4211,8 +4602,14 @@ bool handle_commit(worker_t *w,
               bad_reason = "deferred clear failed for stencil resolve attachment";
               break;
             }
-            cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u,
-                                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            vk_barrier_image_access(w, cmd_buf, &rp_batch, rt->backing, rmip, 1u,
+                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                                    true, cur_enc_id, false);
             rview = get_or_create_attachment_view(w, rt, rp.stencil.resolve_level, rp.stencil.resolve_slice,
                                                   rp.stencil.resolve_depth_plane, layer_count,
                                                   rt->pixfmt.aspect_mask, slot);
@@ -4230,6 +4627,8 @@ bool handle_commit(worker_t *w,
           stencil_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
       }
+
+      vk_barrier_batch_flush(w, cmd_buf, &rp_batch);
 
       if (rp_use_legacy_rp) {
         if (has_depth || has_stencil) {
@@ -4629,7 +5028,13 @@ bool handle_commit(worker_t *w,
               bad_reason = "deferred clear failed before presentDrawable";
               break;
             }
-            cmd_transition_image(w, cmd_buf, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vk_barrier_batch_t pbb = {0};
+            vk_barrier_image_access(w, cmd_buf, &pbb, tx->backing, 0u, 1u,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                    VK_ACCESS_2_TRANSFER_READ_BIT,
+                                    false, cur_enc_id, false);
+            vk_barrier_batch_flush(w, cmd_buf, &pbb);
             VkBufferImageCopy reg = {
                 .bufferOffset = 0,
                 .bufferRowLength = 0,
@@ -4645,7 +5050,6 @@ bool handle_commit(worker_t *w,
             };
             vkCmdCopyImageToBuffer(cmd_buf, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    slot->present_buf, 1u, &reg);
-            cmd_transition_image(w, cmd_buf, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             slot->present_width = tx->width;
             slot->present_height = tx->height;
             slot->present_mtl_pf = wire_pf;
