@@ -32,6 +32,7 @@ extern "C" {
 #define AIR2_SUBGROUP_BALLOT           (1u << 3)
 #define AIR2_SUBGROUP_SHUFFLE          (1u << 4)
 #define AIR2_SUBGROUP_SHUFFLE_RELATIVE (1u << 5)
+#define AIR2_SUBGROUP_CLUSTERED        (1u << 6)
 #define AIR2_SUBGROUP_ALL                                                      \
   (AIR2_SUBGROUP_BASIC | AIR2_SUBGROUP_VOTE | AIR2_SUBGROUP_ARITHMETIC |       \
    AIR2_SUBGROUP_BALLOT | AIR2_SUBGROUP_SHUFFLE |                              \
@@ -94,7 +95,8 @@ typedef struct air2_target_caps {
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
   bool has_ray_query;
-  uint8_t _pad[2];
+  bool has_subgroup_extended_types;
+  uint8_t _pad[1];
   uint32_t max_immediate_bytes;
   uint32_t reserved[7];
 } air2_target_caps_t;
@@ -169,6 +171,7 @@ typedef struct kido_air2_hw_info {
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
   bool has_ray_query;
+  bool has_subgroup_extended_types;
   uint32_t max_workgroup_memory;
   uint32_t subgroup_ops;
   uint32_t subgroup_size;

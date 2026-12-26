@@ -228,6 +228,7 @@ bool kido_air2_build_caps(const kido_air2_hw_info_t *hw, air2_target_caps_t *out
       hw->has_coop_matrix_fp16_8x8 && hw->has_float16 && hw->has_storage_16bit;
   out_caps->has_coop_matrix_fp32_8x8 = hw->has_coop_matrix_fp32_8x8;
   out_caps->has_ray_query = hw->has_ray_query;
+  out_caps->has_subgroup_extended_types = hw->has_subgroup_extended_types;
   if (hw->max_workgroup_memory > 0u) {
     out_caps->max_workgroup_memory = hw->max_workgroup_memory;
   }

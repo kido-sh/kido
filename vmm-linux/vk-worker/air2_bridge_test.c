@@ -402,8 +402,9 @@ static void test_caps_builder(void) {
   hw.has_int64 = false;
   hw.has_coop_matrix_fp16_8x8 = true;
   hw.has_coop_matrix_fp32_8x8 = true;
+  hw.has_subgroup_extended_types = true;
   hw.max_workgroup_memory = 49152u;
-  hw.subgroup_ops = AIR2_SUBGROUP_ALL;
+  hw.subgroup_ops = AIR2_SUBGROUP_ALL | AIR2_SUBGROUP_CLUSTERED;
   hw.subgroup_size = 32u;
   hw.ssbo_offset_align = 48u; /* Non-power-of-two sanitized to 32. */
 
@@ -418,6 +419,8 @@ static void test_caps_builder(void) {
   assert(!caps.has_int64);
   assert(caps.has_coop_matrix_fp16_8x8);
   assert(caps.has_coop_matrix_fp32_8x8);
+  assert(caps.has_subgroup_extended_types);
+  assert((caps.subgroup_ops & AIR2_SUBGROUP_CLUSTERED) != 0u);
   assert(caps.subgroup_size == 32u);
   assert(caps.ssbo_offset_align == 32u);
 

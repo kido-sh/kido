@@ -576,6 +576,7 @@ typedef struct {
   VkPhysicalDeviceMemoryProperties mem_props;
   uint32_t subgroup_size;
   uint32_t subgroup_ops;
+  bool has_subgroup_extended_types;
   bool small_gpu;
   uint32_t max_chunk_dispatches;
   uint64_t max_chunk_workgroups;
@@ -2094,6 +2095,7 @@ static bool vk_init(worker_t *w) {
     if (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) w->subgroup_ops |= (1u << 3);
     if (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) w->subgroup_ops |= (1u << 4);
     if (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) w->subgroup_ops |= (1u << 5);
+    if (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) w->subgroup_ops |= (1u << 6);
   }
   if (has_ext_host_ptr) {
     w->host_ptr_align = host_mem_props.minImportedHostPointerAlignment;
@@ -2228,6 +2230,7 @@ static bool vk_init(worker_t *w) {
   w->has_storage_16bit = feat11_avail.storageBuffer16BitAccess != VK_FALSE;
   w->has_storage_8bit = feat12_avail.storageBuffer8BitAccess != VK_FALSE;
   w->has_int64 = feat2_avail.features.shaderInt64 != VK_FALSE;
+  w->has_subgroup_extended_types = feat12_avail.shaderSubgroupExtendedTypes != VK_FALSE;
   w->has_mirror_clamp = feat12_avail.samplerMirrorClampToEdge != VK_FALSE;
   w->has_anisotropy = feat2_avail.features.samplerAnisotropy != VK_FALSE;
   w->has_fill_mode_non_solid = feat2_avail.features.fillModeNonSolid != VK_FALSE;
@@ -2473,6 +2476,7 @@ static bool vk_init(worker_t *w) {
       .shaderFloat16 = feat12_avail.shaderFloat16,
       .shaderInt8 = feat12_avail.shaderInt8,
       .storageBuffer8BitAccess = feat12_avail.storageBuffer8BitAccess,
+      .shaderSubgroupExtendedTypes = feat12_avail.shaderSubgroupExtendedTypes,
       .samplerMirrorClampToEdge = feat12_avail.samplerMirrorClampToEdge,
       .bufferDeviceAddress = w->has_raytracing ? VK_TRUE : VK_FALSE,
       .vulkanMemoryModel = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
@@ -5543,6 +5547,7 @@ static bool build_worker_air2_caps_for_stage(const worker_t *w,
       .has_coop_matrix_fp16_8x8 = w->has_coop_matrix_fp16_8x8,
       .has_coop_matrix_fp32_8x8 = w->has_coop_matrix_fp32_8x8,
       .has_ray_query = w->has_raytracing,
+      .has_subgroup_extended_types = w->has_subgroup_extended_types,
       .max_workgroup_memory = w->props.limits.maxComputeSharedMemorySize,
       .subgroup_ops = w->subgroup_ops,
       .subgroup_size = w->subgroup_size,
@@ -13701,7 +13706,7 @@ static bool handle_rpc(worker_t *w,
     p->num_consts = fn->num_consts;
     p->fn_spec = fn_spec_retain(fn->spec);
 
-    uint32_t eff_sg = (fn->is_binary && w->subgroup_size == 16u) ? 32u : w->subgroup_size;
+    uint32_t eff_sg = (fn->is_binary && w->subgroup_size != 32u) ? 32u : w->subgroup_size;
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     resp.handle = handle;
