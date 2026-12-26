@@ -1953,11 +1953,10 @@ pub fn build_seccomp_filter(
     prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
     prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
 
-    // 7. Filter SYS_prlimit64 / SYS_sched_setaffinity / SYS_sched_getaffinity:
-    //    restrict arg0 (pid) strictly to 0 (calling thread) or self_pid (high word == 0).
-    prog.push(bpf_jump(BPF_JMP_JEQ_K, syscalls.prlimit64, 2, 0));
-    prog.push(bpf_jump(BPF_JMP_JEQ_K, syscalls.sched_setaffinity, 1, 0));
-    prog.push(bpf_jump(BPF_JMP_JEQ_K, syscalls.sched_getaffinity, 0, 7));
+    // 7a. Filter SYS_prlimit64 / SYS_sched_setaffinity:
+    //     restrict arg0 (pid) strictly to 0 (calling thread) or self_pid (high word == 0).
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, syscalls.prlimit64, 1, 0));
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, syscalls.sched_setaffinity, 0, 7));
     prog.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARGS0_HI_OFFSET));
     prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 4));
     prog.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARGS0_LO_OFFSET));
@@ -1965,6 +1964,19 @@ pub fn build_seccomp_filter(
     prog.push(bpf_jump(BPF_JMP_JEQ_K, self_pid, 0, 1));
     prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
     prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+
+    // 7b. Filter SYS_sched_getaffinity:
+    //     allow arg0 (pid) 0 or self_pid (high word == 0) and fail closed with ENOSYS for
+    //     other PIDs/TIDs so glibc pthread_getattr_np(pthread_self()) on threads spawned
+    //     after seccomp(TSYNC) cleanly takes its ENOSYS fallback instead of SIGSYS.
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, syscalls.sched_getaffinity, 0, 7));
+    prog.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARGS0_HI_OFFSET));
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, 4));
+    prog.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARGS0_LO_OFFSET));
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 1, 0));
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, self_pid, 0, 1));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ENOSYS));
 
     // 8. Filter SYS_mmap / SYS_mprotect (W^X): require args[2] high word == 0 and deny
     //    mappings with both PROT_WRITE and PROT_EXEC set.
@@ -2948,8 +2960,14 @@ mod tests {
                 );
             }
 
-            // prlimit64, sched_setaffinity, sched_getaffinity allow pid 0 or self_pid only (hi == 0).
-            for nr in [prlimit, setaff, getaff] {
+            // prlimit64 and sched_setaffinity allow pid 0 or self_pid only (hi == 0), killing others.
+            // sched_getaffinity allows pid 0 or self_pid and returns ENOSYS for other PIDs/TIDs
+            // so glibc pthread_getattr_np on post-seccomp worker threads degrades cleanly.
+            for (nr, deny_action) in [
+                (prlimit, SECCOMP_RET_KILL_PROCESS),
+                (setaff, SECCOMP_RET_KILL_PROCESS),
+                (getaff, SECCOMP_RET_ENOSYS),
+            ] {
                 assert_eq!(
                     eval_seccomp_bpf_with_args(&prog, audit, nr, [0, 0, 0, 0, 0, 0]).unwrap().0,
                     SECCOMP_RET_ALLOW
@@ -2971,7 +2989,7 @@ mod tests {
                         eval_seccomp_bpf_with_args(&prog, audit, nr, [bad_pid, 0, 0, 0, 0, 0])
                             .unwrap()
                             .0,
-                        SECCOMP_RET_KILL_PROCESS
+                        deny_action
                     );
                 }
             }
@@ -3145,6 +3163,85 @@ mod tests {
         } else {
             assert_eq!(code, 2);
             assert!(libc::WIFEXITED(wstatus) && libc::WEXITSTATUS(wstatus) == 0);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn seccomp_allows_post_install_std_thread_spawn_and_denies_other_pid_affinity_with_enosys() {
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::close(pipe_fds[0]) };
+            let status = match apply_seccomp_filter_quiet(SeccompConfig::default()) {
+                Ok(s) => s,
+                Err(_) => unsafe { libc::_exit(10) },
+            };
+            // Spawning a named std::thread after seccomp(TSYNC) exercises glibc
+            // pthread_getattr_np -> sched_getaffinity(worker_tid) -> ENOSYS fallback.
+            let handle = match std::thread::Builder::new()
+                .name("seccomp-worker".to_string())
+                .spawn(|| {
+                    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                    let rc_self = unsafe {
+                        libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
+                    };
+                    if rc_self != 0 {
+                        return 21u8;
+                    }
+                    let rc_other = unsafe {
+                        libc::syscall(
+                            libc::SYS_sched_getaffinity,
+                            1 as libc::c_long,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &mut set as *mut libc::cpu_set_t,
+                        )
+                    };
+                    if rc_other == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+                    {
+                        0u8
+                    } else {
+                        22u8
+                    }
+                }) {
+                Ok(h) => h,
+                Err(_) => unsafe { libc::_exit(12) },
+            };
+            let thread_res = handle.join().unwrap_or(23);
+            let out: [u8; 2] = [
+                if matches!(status, SeccompStatus::Applied { .. }) {
+                    1
+                } else {
+                    2
+                },
+                thread_res,
+            ];
+            unsafe {
+                libc::write(pipe_fds[1], out.as_ptr().cast(), out.len());
+                libc::close(pipe_fds[1]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(pipe_fds[1]) };
+        let mut out = [0u8; 2];
+        let n = unsafe { libc::read(pipe_fds[0], out.as_mut_ptr().cast(), out.len()) };
+        unsafe { libc::close(pipe_fds[0]) };
+        let mut wstatus = 0i32;
+        unsafe { libc::waitpid(pid, &mut wstatus, 0) };
+        assert!(
+            libc::WIFEXITED(wstatus) && libc::WEXITSTATUS(wstatus) == 0,
+            "child exited abnormally: status={wstatus:#x}"
+        );
+        assert_eq!(n, 2);
+        if out[0] == 1 {
+            assert_eq!(
+                out[1], 0,
+                "post-seccomp thread spawn or other-pid sched_getaffinity ENOSYS check failed (code={})",
+                out[1]
+            );
         }
     }
 }
