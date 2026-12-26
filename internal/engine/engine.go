@@ -38,6 +38,9 @@ type CreateOptions struct {
 	GPUMinFamily      string
 	GPUMaxFamily      string
 	GPUDrainTimeoutMs *int64 // nil: default 30000 ms; 0: unlimited
+	NPU               bool
+	NPUMemoryMB       int
+	NPUWorker         string
 	Display           bool
 	DisplaySize       string
 	DisplayTitle      string
@@ -106,6 +109,9 @@ type Container struct {
 	GPUMinFamily      string
 	GPUMaxFamily      string
 	GPUDrainTimeoutMs *int64 `json:"gpuDrainTimeoutMs,omitempty"`
+	NPU               bool   `json:"npu,omitempty"`
+	NPUMemoryMB       int    `json:"npuMemoryMB,omitempty"`
+	NPUWorker         string `json:"npuWorker,omitempty"`
 	Display           bool
 	DisplaySize       string
 	DisplayTitle      string

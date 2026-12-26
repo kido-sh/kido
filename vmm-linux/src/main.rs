@@ -61,7 +61,12 @@ use crate::virtio::metal::{
     parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile, HotplugPolicy,
     DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
 };
+use crate::virtio::npu::{DEFAULT_NPU_SHM_MIB, MAX_NPU_SHM_MIB, MIN_NPU_SHM_MIB};
 
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) const PCI_SLOT_VIRTIO_NPU: u8 = 29;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+const KVM_SLOT_VIRTIO_NPU: u32 = 128;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const PCI_SLOT_VIRTIO_VSOCK: u8 = 30;
 pub(crate) const PCI_SLOT_VIRTIO_RNG: u8 = 31;
@@ -183,6 +188,11 @@ pub(crate) struct CliConfig {
     pub(crate) gpu_trace: Option<PathBuf>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_profile: GpuProfile,
+    pub(crate) npu: bool,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) npu_memory_mib: usize,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) npu_worker: Option<PathBuf>,
 }
 
 /// Derives the default Linux GPU shared memory size in MiB proportionally from
@@ -228,7 +238,8 @@ fn usage() -> ! {
          [--gpu] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
-         [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] [--version]"
+         [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] \
+         [--npu] [--npu-memory MIB] [--npu-worker PATH] [--version]"
     );
     std::process::exit(2);
 }
@@ -307,6 +318,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut gpu_trace: Option<PathBuf> = None;
     let mut gpu_profile = GpuProfile::default();
     let mut has_gpu_profile_flag = false;
+    let mut npu = false;
+    let mut npu_memory_mib: usize = 0;
+    let mut npu_worker: Option<PathBuf> = None;
 
     while let Some(flag) = iter.next() {
         if flag == "--restrict" {
@@ -315,6 +329,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         }
         if flag == "--gpu" {
             gpu = true;
+            continue;
+        }
+        if flag == "--npu" {
+            npu = true;
             continue;
         }
         if flag == "--hugepages" {
@@ -606,6 +624,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 gpu_profile.max_family = Some(fam);
                 has_gpu_profile_flag = true;
             }
+            "--npu-memory" => {
+                npu_memory_mib = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --npu-memory '{val}'"))?;
+            }
+            "--npu-worker" => npu_worker = Some(PathBuf::from(val)),
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -682,23 +706,47 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             ));
         }
     }
+    if npu_memory_mib != 0 && !npu {
+        return Err("--npu-memory requires --npu".to_string());
+    }
+    if npu_worker.is_some() && !npu {
+        return Err("--npu-worker requires --npu".to_string());
+    }
+    if npu {
+        if npu_memory_mib == 0 {
+            npu_memory_mib = DEFAULT_NPU_SHM_MIB;
+        }
+        if !(MIN_NPU_SHM_MIB..=MAX_NPU_SHM_MIB).contains(&npu_memory_mib) {
+            return Err(format!(
+                "--npu-memory {npu_memory_mib} MiB out of range ({MIN_NPU_SHM_MIB}..={MAX_NPU_SHM_MIB} MiB)"
+            ));
+        }
+        if restore.is_some() {
+            return Err("--npu cannot currently be combined with --restore".to_string());
+        }
+    }
     let mut seen_shares = std::collections::HashSet::new();
     for sh in &shares {
         if !seen_shares.insert(sh.name.as_str()) {
             return Err(format!("duplicate share name '{}'", sh.name));
         }
     }
-    // Slot 3 is reserved for dormant virtio-metal; slot 30 is optional virtio-vsock; slot 31 is virtio-rng.
-    let max_extra_disks = 27 - usize::from(!shares.is_empty()) - usize::from(vsock_cid.is_some());
+    // Slot 3 is reserved for dormant virtio-metal; slot 29 is optional virtio-npu;
+    // slot 30 is optional virtio-vsock; slot 31 is virtio-rng.
+    let max_extra_disks = 27
+        - usize::from(!shares.is_empty())
+        - usize::from(npu)
+        - usize::from(vsock_cid.is_some());
     if extra_disks.len() > max_extra_disks {
         return Err(format!(
             "too many extra disks ({}, max {max_extra_disks})",
             extra_disks.len()
         ));
     }
-    if slot_wait_fd.is_some() && (gpu || !shares.is_empty() || vsock_cid.is_some()) {
+    if slot_wait_fd.is_some() && (gpu || npu || !shares.is_empty() || vsock_cid.is_some()) {
         return Err(
-            "--slot-wait cannot be combined with --gpu, --share, or --vsock-cid".to_string(),
+            "--slot-wait cannot be combined with --gpu, --npu, --share, or --vsock-cid"
+                .to_string(),
         );
     }
     let mut disk_cow3_patch: Option<Cow3ConfigPatch> = if disk_conf_path.is_some()
@@ -871,6 +919,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         gpu_worker,
         gpu_trace,
         gpu_profile,
+        npu,
+        npu_memory_mib,
+        npu_worker,
     })
 }
 
@@ -2231,9 +2282,11 @@ fn run_prepared_vm(
     use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
     use crate::virtio::metal::{
-        peek_kmst_bar_size, AttachRequest, Bar4SliceMapper, VirtioMetal, VirtioMetalAdapter,
+        peek_kmst_bar_size, AttachRequest, Bar4SliceMapper, ShmBacking, ShmDirtySync, VirtioMetal,
+        VirtioMetalAdapter,
     };
     use crate::virtio::net::{NetChannel, VirtioNet};
+    use crate::virtio::npu::{VirtioNpu, VirtioNpuAdapter};
     use crate::virtio::pci::VirtioPciDevice;
     use crate::virtio::rng::VirtioRng;
     use crate::virtio::vsock::{VirtioVsock, VirtioVsockAdapter, VSOCK_EVENT_QUEUE};
@@ -2257,6 +2310,7 @@ fn run_prepared_vm(
     let mut notify_handle: Option<NotifyHandle> = None;
 
     let mut metal_dev: Option<Arc<VirtioMetal>> = None;
+    let mut npu_dev: Option<Arc<VirtioNpu>> = None;
     let mut vsock_dev: Option<Arc<VirtioVsock>> = None;
     let mut fs_dev = FsShutdownGuard(None);
     let pre_run = (|| -> Result<_, String> {
@@ -2354,12 +2408,13 @@ fn run_prepared_vm(
             cfg.gpu_worker.is_some(),
             pa_bits,
         )?;
-        // Fail closed before creating VirtioMetal or restoring any GPU worker subprocess.
+        // Fail closed before creating VirtioMetal/VirtioNPU or spawning external worker subprocesses.
         let _ = should_apply_linux_confinement(
             cfg.isolation,
             attach_metal_slot,
             cfg.gpu,
             cfg.gpu_worker.is_some(),
+            cfg.npu || cfg.npu_worker.is_some(),
         )?;
 
         let extra_disk_slot_base: usize = if attach_metal_slot {
@@ -2461,6 +2516,42 @@ fn run_prepared_vm(
                 spi_mux.line(spi, dev_num as u32),
             ));
             pci_bus.add_virtio_device(dev_num, vpci)?;
+        }
+
+        // Attach optional VirtioNPU at slot 29 when --npu is enabled.
+        if cfg.npu {
+            if pa_bits < 40 {
+                return Err(format!(
+                    "--npu requires at least 40-bit KVM IPA for 64-bit NPU shared memory BAR (got {pa_bits}-bit)"
+                ));
+            }
+            let shm_bytes = (cfg.npu_memory_mib as u64) << 20;
+            if shm_bytes > ecam.mmio64_size {
+                return Err(format!(
+                    "--npu-memory {} MiB exceeds 64-bit PCI MMIO window ({} MiB)",
+                    cfg.npu_memory_mib,
+                    ecam.mmio64_size >> 20
+                ));
+            }
+            let shm = ShmBacking::new_memfd(shm_bytes)?;
+            let shm_mapper = vm.shm_mapper(KVM_SLOT_VIRTIO_NPU, Arc::clone(&shm), false);
+            let dirty_sync: Arc<dyn ShmDirtySync> = Arc::clone(&shm_mapper) as Arc<dyn ShmDirtySync>;
+            let npu = VirtioNpu::spawn_linux(shm, cfg.npu_worker.as_deref(), Some(dirty_sync))?;
+            let npu_spi = pci_intx_spi(PCI_SLOT_VIRTIO_NPU, 1);
+            let npu_vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioNpuAdapter(Arc::clone(&npu))),
+                Arc::clone(&mem),
+                spi_mux.line(npu_spi, PCI_SLOT_VIRTIO_NPU as u32),
+            ));
+            npu.set_vpci(&npu_vpci);
+            let shm_cfg = ShmBarConfig::new_in_window(
+                shm_bytes,
+                ecam.mmio64_base,
+                ecam.mmio64_size,
+                shm_mapper as Arc<dyn crate::pci::ShmRegionMapper>,
+            )?;
+            pci_bus.add_virtio_device_with_shm(PCI_SLOT_VIRTIO_NPU, npu_vpci, Some(shm_cfg))?;
+            npu_dev = Some(npu);
         }
 
         // Attach optional Linux vhost-vsock at slot 30 only when requested (or present in snapshot).
@@ -2583,6 +2674,7 @@ fn run_prepared_vm(
             metal_dev.is_some(),
             cfg.gpu,
             cfg.gpu_worker.is_some(),
+            npu_dev.is_some() || cfg.npu || cfg.npu_worker.is_some(),
         )? {
             let landlock_policy = collect_vmm_landlock_policy(&cfg);
             apply_landlock_filesystem_confinement_for_profile(cfg.isolation, &landlock_policy)?;
@@ -2667,6 +2759,7 @@ fn run_prepared_vm(
             if let Some(metal) = metal_dev.take() {
                 metal.shutdown();
             }
+            drop(npu_dev.take());
             if let Some(vsock) = vsock_dev.take() {
                 vsock.shutdown();
             }
@@ -2994,6 +3087,14 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             &mut ready_fd,
             cfg.state_file.as_deref(),
             "--gpu on macOS uses the vz backend (KIDO_BACKEND=vz)".to_string(),
+        ));
+    }
+    if cfg.npu {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--npu (VirtioNPU) is only supported on Linux KVM".to_string(),
         ));
     }
     if cfg.vsock_cid.is_some() {
@@ -5294,5 +5395,54 @@ mod tests {
         assert!(!is_safe_landlock_dir(Path::new("/var/lib/../etc")));
         assert!(!is_safe_landlock_dir(Path::new("relative/path")));
         assert!(is_safe_landlock_dir(Path::new("/var/lib/kido/vm1")));
+    }
+
+    #[test]
+    fn parse_args_virtionpu_flags_and_validation() {
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/Image",
+                "--npu",
+                "--npu-memory",
+                "256",
+                "--npu-worker",
+                "/usr/local/libexec/kido/kido-npu-worker",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert!(cfg.npu);
+        assert_eq!(cfg.npu_memory_mib, 256);
+        assert_eq!(
+            cfg.npu_worker,
+            Some(PathBuf::from("/usr/local/libexec/kido/kido-npu-worker"))
+        );
+
+        // Default SHM size is DEFAULT_NPU_SHM_MIB (128 MiB).
+        let def_cfg = parse_args(
+            ["kido-vmm", "--kernel", "/tmp/Image", "--npu"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(def_cfg.npu_memory_mib, DEFAULT_NPU_SHM_MIB);
+
+        // Dependent flags and invalid ranges fail closed.
+        for bad in [
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--npu-memory", "128"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--npu-worker", "/bin/true"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--npu", "--npu-memory", "16"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--npu", "--npu-memory", "99999"],
+            vec!["kido-vmm", "--restore", "/tmp/snap", "--npu"],
+            vec!["kido-vmm", "--slot-wait", "5", "--npu"],
+        ] {
+            assert!(
+                parse_args(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid NPU args to fail: {bad:?}"
+            );
+        }
     }
 }

@@ -28,6 +28,7 @@ import (
 
 const (
 	vkWorkerComm         = "kido-vk-worker"
+	npuWorkerComm        = "kido-npu-worker"
 	workerManifestSubdir = "metal-workers.d"
 	workerDirEtc         = "/etc/kido/" + workerManifestSubdir
 	workerDirLocal       = "/usr/local/share/kido/" + workerManifestSubdir
@@ -380,12 +381,72 @@ func (r *Runtime) kvmPrepareDisk(info *Info, backing string) (*Info, error) {
 	return nil, err
 }
 
-func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool) []string {
-	var gpuArgs []string
-	if info.GPU {
-		gpuArgs = appendKVMGPUArgs(nil, info)
+func explicitNPUWorker(info *Info) string {
+	if info.NPUWorker != "" {
+		return info.NPUWorker
 	}
-	return rustVMMBootArgs(info, imgDir, mac, agentPort, pinCPUs, mountArgs, cow, gpuArgs)
+	if p := os.Getenv("KIDO_NPU_WORKER"); p != "" {
+		return p
+	}
+	return ""
+}
+
+func NPUWorkerPath() string {
+	if p := os.Getenv("KIDO_NPU_WORKER"); p != "" {
+		if isExecutableRegularFile(p) {
+			return p
+		}
+		return ""
+	}
+	var dirs []string
+	if vmm := VMMPath(); vmm != "" {
+		if real, err := filepath.EvalSymlinks(vmm); err == nil {
+			vmm = real
+		}
+		dirs = append(dirs, filepath.Dir(vmm))
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		d := filepath.Dir(exe)
+		dirs = append(dirs, d, filepath.Join(d, "..", "libexec", "kido"))
+	}
+	for _, d := range dirs {
+		p := filepath.Join(d, npuWorkerComm)
+		if isExecutableRegularFile(p) {
+			return p
+		}
+	}
+	if p, err := exec.LookPath(npuWorkerComm); err == nil {
+		return p
+	}
+	return ""
+}
+
+func appendKVMNPUArgs(args []string, info *Info) []string {
+	args = append(args, "--npu")
+	if info.NPUMemoryMB > 0 {
+		args = append(args, "--npu-memory", strconv.Itoa(info.NPUMemoryMB))
+	}
+	if w := explicitNPUWorker(info); w != "" {
+		if abs, err := filepath.Abs(w); err == nil {
+			w = abs
+		}
+		args = append(args, "--npu-worker", w)
+	}
+	return args
+}
+
+func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool) []string {
+	var accelArgs []string
+	if info.GPU {
+		accelArgs = appendKVMGPUArgs(accelArgs, info)
+	}
+	if info.NPU {
+		accelArgs = appendKVMNPUArgs(accelArgs, info)
+	}
+	return rustVMMBootArgs(info, imgDir, mac, agentPort, pinCPUs, mountArgs, cow, accelArgs)
 }
 
 func appendKVMGPUArgs(args []string, info *Info) []string {
@@ -542,11 +603,14 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 	mac := kvmMAC(info.ID)
-	var gpuArgs []string
+	var accelArgs []string
 	if info.GPU {
-		gpuArgs = appendKVMGPUArgs(nil, info)
+		accelArgs = appendKVMGPUArgs(accelArgs, info)
 	}
-	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, gpuArgs)
+	if info.NPU {
+		accelArgs = appendKVMNPUArgs(accelArgs, info)
+	}
+	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, accelArgs)
 	args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 	readyR, readyW, err := os.Pipe()
 	if err != nil {

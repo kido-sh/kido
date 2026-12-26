@@ -121,6 +121,20 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.GPUDrainTimeoutMs != nil && !opts.GPU {
 		return nil, errors.New("--gpu-drain-timeout requires --gpu")
 	}
+	if opts.NPUMemoryMB != 0 && !opts.NPU {
+		return nil, errors.New("--npu-memory requires --npu")
+	}
+	if opts.NPUWorker != "" && !opts.NPU {
+		return nil, errors.New("--npu-worker requires --npu")
+	}
+	if opts.NPU {
+		if backend != backendKVM {
+			return nil, errors.New("--npu requires the kvm backend on Linux")
+		}
+		if opts.NPUMemoryMB != 0 && (opts.NPUMemoryMB < 64 || opts.NPUMemoryMB > 4096) {
+			return nil, fmt.Errorf("--npu-memory %d: must be between 64 and 4096 MB", opts.NPUMemoryMB)
+		}
+	}
 	if opts.Display && !opts.GPU {
 		return nil, errors.New("--display requires --gpu")
 	}
@@ -256,6 +270,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if err != nil {
 		return nil, err
 	}
+	if opts.NPU && isHardenedIsolation(isolation) {
+		return nil, fmt.Errorf("--isolation=%s does not permit VirtioNPU (--npu/--npu-worker)", isolation)
+	}
 	netEgress, err := ResolveNetEgress(opts.NetEgress, "", "", isolation, opts.Network)
 	if err != nil {
 		return nil, err
@@ -294,6 +311,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.GPUMinFamily = opts.GPUMinFamily
 		info.GPUMaxFamily = opts.GPUMaxFamily
 		info.GPUDrainTimeoutMs = cloneInt64Ptr(opts.GPUDrainTimeoutMs)
+		info.NPU = opts.NPU
+		info.NPUMemoryMB = opts.NPUMemoryMB
+		info.NPUWorker = opts.NPUWorker
 		info.Display = opts.Display
 		info.DisplaySize = opts.DisplaySize
 		info.DisplayTitle = opts.DisplayTitle

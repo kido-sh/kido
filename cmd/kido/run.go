@@ -158,6 +158,9 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuMinFamily := fs.String("gpu-min-family", "", "minimum GPU family: apple1..apple10, common1..common3, mac2 (requires --gpu)")
 	gpuMaxFamily := fs.String("gpu-max-family", "", "maximum GPU family cap: apple1..apple10, common1..common3, mac2 (requires --gpu)")
 	gpuDrainTimeout := fs.String("gpu-drain-timeout", "", "GPU snapshot/fork quiesce drain timeout in ms or duration (default 30000, 0 = unlimited, requires --gpu)")
+	npu := fs.Bool("npu", false, "enable VirtioNPU accelerator passthrough (Linux kvm backend)")
+	npuMemory := fs.String("npu-memory", "", "NPU shared memory aperture in MB, or with an m/g suffix (requires --npu)")
+	npuWorker := fs.String("npu-worker", "", "path to a VirtioNPU worker binary (Linux kvm backend, requires --npu)")
 	display := fs.Bool("display", false, "open a live native macOS Metal display window (requires --gpu)")
 	displaySize := fs.String("display-size", "", "initial display window size as WxH, e.g. 1280x720 (requires --display)")
 	displayTitle := fs.String("display-title", "", "display window title (requires --display)")
@@ -175,7 +178,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard, tenant, or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "net-egress", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-preset", "disk-profile", "disk-conf", "disk-opt", "disk-ram-budget", "disk-quota", "isolation"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "net-egress", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "npu-memory", "npu-worker", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-preset", "disk-profile", "disk-conf", "disk-opt", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -207,6 +210,25 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	gpuMem, err := ctrMemoryFlag("--gpu-memory", *gpuMemory)
 	if err != nil {
 		return ctrFail(err)
+	}
+	npuMem, err := ctrMemoryFlag("--npu-memory", *npuMemory)
+	if err != nil {
+		return ctrFail(err)
+	}
+	npuWorkerPath := *npuWorker
+	if npuWorkerPath != "" {
+		npuWorkerPath, err = filepath.Abs(npuWorkerPath)
+		if err != nil {
+			return ctrFail(err)
+		}
+	}
+	if !*npu {
+		if npuMem != 0 {
+			return ctrFail(errors.New("--npu-memory requires --npu"))
+		}
+		if npuWorkerPath != "" {
+			return ctrFail(errors.New("--npu-worker requires --npu"))
+		}
 	}
 	gpuDrainMs, err := ctrGPUDrainTimeout(*gpuDrainTimeout)
 	if err != nil {
@@ -288,7 +310,9 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	}
 	opts := engine.CreateOptions{Name: *name, Image: fs.Arg(0), CPUs: *cpus, MemoryMB: mem, GPU: *gpu, GPUMemoryMB: gpuMem,
 		GPUWorker: workerPath, GPUTrace: tracePath, GPUMode: *gpuMode, GPUMinMetal: *gpuMinMetal, GPUMaxMetal: *gpuMaxMetal,
-		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, GPUDrainTimeoutMs: gpuDrainMs, Display: *display, DisplaySize: normDisplaySize,
+		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, GPUDrainTimeoutMs: gpuDrainMs,
+		NPU: *npu, NPUMemoryMB: npuMem, NPUWorker: npuWorkerPath,
+		Display: *display, DisplaySize: normDisplaySize,
 		DisplayTitle: *displayTitle, DisplayCapture: capturePath, Network: *network, NetEgress: *netEgress, CopyMounts: mounts.copyDirs,
 		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskPreset: *diskPreset, DiskConf: diskConfPath, DiskOpts: []string(diskOpts),
 		DiskRAMBudget: *diskRAMBudget, DiskQuota: *diskQuota, Hugepages: *hugepages, Isolation: *isolation}

@@ -3376,6 +3376,14 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             "--gpu (VirtioMetal) is not yet supported on x86_64 Linux KVM".to_string(),
         ));
     }
+    if cfg.npu {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--npu (VirtioNPU) is not yet supported on x86_64 Linux KVM".to_string(),
+        ));
+    }
     if let Some(ctrl_fd) = cfg.slot_wait_fd {
         return run_slot_wait(cfg, ctrl_fd);
     }

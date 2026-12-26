@@ -8,6 +8,8 @@ pub mod metal;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub mod metal_trace;
 pub mod net;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub mod npu;
 pub mod pci;
 pub mod queue;
 pub mod rng;

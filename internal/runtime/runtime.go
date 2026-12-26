@@ -158,6 +158,9 @@ type Info struct {
 	GPUMinFamily      string               `json:"gpuMinFamily,omitempty"`
 	GPUMaxFamily      string               `json:"gpuMaxFamily,omitempty"`
 	GPUDrainTimeoutMs *int64               `json:"gpuDrainTimeoutMs,omitempty"`
+	NPU               bool                 `json:"npu,omitempty"`
+	NPUMemoryMB       int                  `json:"npuMemoryMB,omitempty"`
+	NPUWorker         string               `json:"npuWorker,omitempty"`
 	Display           bool                 `json:"display,omitempty"`
 	DisplaySize       string               `json:"displaySize,omitempty"`
 	DisplayTitle      string               `json:"displayTitle,omitempty"`
@@ -219,6 +222,7 @@ func (i *Info) container() *engine.Container {
 		GPUWorker: i.GPUWorker, GPUTrace: i.GPUTrace, GPUMode: i.GPUMode, GPUMinMetal: i.GPUMinMetal,
 		GPUMaxMetal: i.GPUMaxMetal, GPUMinFamily: i.GPUMinFamily, GPUMaxFamily: i.GPUMaxFamily,
 		GPUDrainTimeoutMs: cloneInt64Ptr(i.GPUDrainTimeoutMs),
+		NPU:               i.NPU, NPUMemoryMB: i.NPUMemoryMB, NPUWorker: i.NPUWorker,
 		Display:           i.Display, DisplaySize: i.DisplaySize, DisplayTitle: i.DisplayTitle,
 		DisplayCapture: i.DisplayCapture, Labels: i.Labels,
 	}

@@ -277,10 +277,10 @@ pub const fn classify_seccomp_tsync_result(rc: i64, last_errno: i32) -> TsyncSys
 
 /// Decides whether Linux Landlock and seccomp-bpf confinement should be applied.
 ///
-/// An attached `VirtioMetal` device (via `--gpu`, `--gpu-worker`, or snapshot PCI
-/// slot 3 restore) relies on external worker management (`execve`, `memfd_create`,
-/// `kill(-pid, SIGKILL)`). Under hardened isolation (`tenant` and `strict`), bypassing
-/// confinement is unconditionally rejected fail-closed.
+/// Attached accelerator devices (`VirtioMetal` via `--gpu`/`--gpu-worker` or snapshot
+/// PCI slot 3 restore, and `VirtioNPU` via `--npu`/`--npu-worker`) rely on external
+/// worker management (`execve`, `memfd_create`, `kill`). Under hardened isolation
+/// (`tenant` and `strict`), bypassing confinement is unconditionally rejected fail-closed.
 #[cfg_attr(
     not(all(target_os = "linux", target_arch = "aarch64")),
     allow(dead_code)
@@ -290,12 +290,18 @@ pub fn should_apply_linux_confinement(
     has_metal_device: bool,
     gpu: bool,
     has_gpu_worker: bool,
+    has_npu: bool,
 ) -> Result<bool, String> {
-    if !has_metal_device && !gpu && !has_gpu_worker {
+    if !has_metal_device && !gpu && !has_gpu_worker && !has_npu {
         Ok(true)
     } else if profile.is_hardened() {
+        let what = if has_npu && !has_metal_device && !gpu && !has_gpu_worker {
+            "VirtioNPU (--npu/--npu-worker)"
+        } else {
+            "VirtioMetal (--gpu/--gpu-worker or GPU snapshot restore)"
+        };
         Err(format!(
-            "--isolation={} does not permit bypassing Landlock/seccomp confinement with VirtioMetal (--gpu/--gpu-worker or GPU snapshot restore)",
+            "--isolation={} does not permit bypassing Landlock/seccomp confinement with {what}",
             profile.as_str()
         ))
     } else {
@@ -2828,37 +2834,50 @@ mod tests {
 
     #[test]
     fn linux_confinement_gate_rejects_metal_snapshot_restore_under_strict() {
-        // Non-GPU VMs apply confinement across every profile.
+        // Non-GPU/NPU VMs apply confinement across every profile.
         for profile in [
             IsolationProfile::Standard,
             IsolationProfile::Tenant,
             IsolationProfile::Strict,
         ] {
-            assert!(should_apply_linux_confinement(profile, false, false, false).unwrap());
+            assert!(should_apply_linux_confinement(profile, false, false, false, false).unwrap());
         }
 
         // Restoring a VirtioMetal snapshot without --gpu/--gpu-worker MUST fail closed under strict.
-        let err = should_apply_linux_confinement(IsolationProfile::Strict, true, false, false)
-            .unwrap_err();
+        let err =
+            should_apply_linux_confinement(IsolationProfile::Strict, true, false, false, false)
+                .unwrap_err();
         assert!(err.contains("strict"), "unexpected err: {err}");
         assert!(err.contains("VirtioMetal"), "unexpected err: {err}");
 
         // Explicit --gpu or --gpu-worker also fails closed under strict.
-        assert!(should_apply_linux_confinement(IsolationProfile::Strict, false, true, false).is_err());
-        assert!(should_apply_linux_confinement(IsolationProfile::Strict, false, false, true).is_err());
+        assert!(should_apply_linux_confinement(IsolationProfile::Strict, false, true, false, false).is_err());
+        assert!(should_apply_linux_confinement(IsolationProfile::Strict, false, false, true, false).is_err());
+
+        // VirtioNPU (--npu/--npu-worker) MUST fail closed under strict and tenant.
+        let npu_strict =
+            should_apply_linux_confinement(IsolationProfile::Strict, false, false, false, true)
+                .unwrap_err();
+        assert!(npu_strict.contains("VirtioNPU"), "unexpected err: {npu_strict}");
+        let npu_tenant =
+            should_apply_linux_confinement(IsolationProfile::Tenant, false, false, false, true)
+                .unwrap_err();
+        assert!(npu_tenant.contains("VirtioNPU"), "unexpected err: {npu_tenant}");
 
         // Tenant isolation MUST also fail closed on VirtioMetal GPU boot or snapshot restore.
-        let tenant_err = should_apply_linux_confinement(IsolationProfile::Tenant, true, false, false)
-            .unwrap_err();
+        let tenant_err =
+            should_apply_linux_confinement(IsolationProfile::Tenant, true, false, false, false)
+                .unwrap_err();
         assert!(tenant_err.contains("tenant"), "unexpected err: {tenant_err}");
         assert!(tenant_err.contains("VirtioMetal"), "unexpected err: {tenant_err}");
-        assert!(should_apply_linux_confinement(IsolationProfile::Tenant, false, true, false).is_err());
-        assert!(should_apply_linux_confinement(IsolationProfile::Tenant, false, false, true).is_err());
+        assert!(should_apply_linux_confinement(IsolationProfile::Tenant, false, true, false, false).is_err());
+        assert!(should_apply_linux_confinement(IsolationProfile::Tenant, false, false, true, false).is_err());
 
-        // Under standard, attached VirtioMetal skips seccomp/Landlock for external worker management.
-        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, true, false, false).unwrap());
-        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, false, true, false).unwrap());
-        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, false, false, true).unwrap());
+        // Under standard, attached VirtioMetal or VirtioNPU skips seccomp/Landlock for external worker management.
+        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, true, false, false, false).unwrap());
+        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, false, true, false, false).unwrap());
+        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, false, false, true, false).unwrap());
+        assert!(!should_apply_linux_confinement(IsolationProfile::Standard, false, false, false, true).unwrap());
     }
 
     #[test]
