@@ -363,6 +363,11 @@ impl VirtioPciDevice {
             let rel = offset - VIRTIO_NOTIFY_OFF as u64;
             let q_idx = (rel / VIRTIO_NOTIFY_MULT as u64) as u16;
             self.handle_notify(q_idx);
+        } else if offset >= VIRTIO_DEVICE_OFF as u64
+            && end <= (VIRTIO_DEVICE_OFF + VIRTIO_DEVICE_LEN) as u64
+        {
+            self.device
+                .write_config(offset - VIRTIO_DEVICE_OFF as u64, data);
         }
     }
 

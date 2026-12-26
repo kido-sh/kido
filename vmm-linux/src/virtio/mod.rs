@@ -3,6 +3,7 @@ pub mod cow;
 #[allow(unused_imports)]
 pub use kido_vmm::cow3;
 pub mod fs;
+pub mod input;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub mod metal;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
@@ -43,6 +44,7 @@ pub trait VirtioDevice: Send + Sync {
     fn features(&self) -> u64;
     fn queue_max_sizes(&self) -> &[u16];
     fn read_config(&self, offset: u64, data: &mut [u8]);
+    fn write_config(&self, _offset: u64, _data: &[u8]) {}
     fn process_queue(
         &self,
         queue_index: u16,

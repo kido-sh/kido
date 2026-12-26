@@ -1,7 +1,7 @@
 //! Browser input decoding, pointer motion coalescing, and `KMTL_OP_POLL_INPUT` serialization.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::config::MAX_FRAME_DIM;
 
@@ -86,11 +86,15 @@ pub fn f64_to_q16(v: f64) -> Option<i32> {
     }
 }
 
+/// Optional sink invoked alongside `WebInputQueue` insertion (e.g., VirtIO-Input bridge).
+pub type InputEventListener = Arc<dyn Fn(KmtlInputEvent, u32, u32) + Send + Sync>;
+
 /// Thread-safe input buffer implementing `kmtl_input_ring_t` backpressure invariants:
 /// under load, consecutive pointer motion events are coalesced while discrete key/button
 /// press and release events are preserved.
 pub struct WebInputQueue {
     inner: Mutex<InputQueueInner>,
+    listener: Mutex<Option<InputEventListener>>,
 }
 
 struct InputQueueInner {
@@ -114,7 +118,24 @@ impl WebInputQueue {
                 total_pushed: 0,
                 last_ts_ns: 0,
             }),
+            listener: Mutex::new(None),
         }
+    }
+
+    /// Registers a listener notified for each incoming event with current display dimensions.
+    pub fn set_on_event(&self, cb: InputEventListener) {
+        *self.listener.lock().unwrap() = Some(cb);
+    }
+
+    /// Pushes an event into the ring and forwards it to any registered listener with
+    /// `(surface_w, surface_h)`.
+    pub fn push_with_size(&self, ev: KmtlInputEvent, surface_w: u32, surface_h: u32) -> bool {
+        let ok = self.push(ev);
+        let cb = self.listener.lock().unwrap().clone();
+        if let Some(listener) = cb {
+            listener(ev, surface_w, surface_h);
+        }
+        ok
     }
 
     pub fn push(&self, mut ev: KmtlInputEvent) -> bool {

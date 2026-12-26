@@ -61,12 +61,19 @@ use crate::virtio::cow::{
 };
 use crate::virtio::cow3::{Cow3ConfigPatch, Cow3Profile};
 use crate::virtio::fs::{parse_share_spec, ShareConfig};
+use crate::virtio::input::evdev::EvdevSpec;
 use crate::virtio::metal::{
     parse_gpu_bar_size, parse_metal_api_level, GpuFamily, GpuMode, GpuProfile, HotplugPolicy,
     DEFAULT_LINUX_GPU_MIB, DEFAULT_MAX_GPU_SLOTS, MAX_GPU_MIB, MIN_GPU_MIB,
 };
 use crate::virtio::npu::{DEFAULT_NPU_SHM_MIB, MAX_NPU_SHM_MIB, MIN_NPU_SHM_MIB};
 
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) const PCI_SLOT_VIRTIO_INPUT_KBD: u8 = 26;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) const PCI_SLOT_VIRTIO_INPUT_TABLET: u8 = 27;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) const PCI_SLOT_VIRTIO_INPUT_MOUSE: u8 = 28;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) const PCI_SLOT_VIRTIO_NPU: u8 = 29;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
@@ -198,6 +205,10 @@ pub(crate) struct CliConfig {
     pub(crate) web_display_token: Option<String>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) web_display_size: (u32, u32),
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) input_evdev: Vec<EvdevSpec>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) input_evdev_grab: bool,
     pub(crate) npu: bool,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) npu_memory_mib: usize,
@@ -250,6 +261,7 @@ fn usage() -> ! {
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
          [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] \
          [--web-display HOST:PORT] [--web-display-token TOKEN|auto] [--web-display-size WxH] \
+         [--input-evdev PATH|auto ...] [--input-evdev-grab] \
          [--npu] [--npu-memory MIB] [--npu-worker PATH] [--version]"
     );
     std::process::exit(2);
@@ -332,6 +344,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut web_display_raw: Option<String> = None;
     let mut web_display_token_raw: Option<String> = None;
     let mut web_display_size_raw: Option<String> = None;
+    let mut input_evdev: Vec<EvdevSpec> = Vec::new();
+    let mut input_evdev_grab = false;
     let mut npu = false;
     let mut npu_memory_mib: usize = 0;
     let mut npu_worker: Option<PathBuf> = None;
@@ -347,6 +361,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         }
         if flag == "--npu" {
             npu = true;
+            continue;
+        }
+        if flag == "--input-evdev-grab" {
+            input_evdev_grab = true;
             continue;
         }
         if flag == "--hugepages" {
@@ -641,6 +659,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             "--web-display" => web_display_raw = Some(val),
             "--web-display-token" => web_display_token_raw = Some(val),
             "--web-display-size" => web_display_size_raw = Some(val),
+            "--input-evdev" => {
+                if input_evdev.len() >= 16 {
+                    return Err("too many --input-evdev entries (max 16)".to_string());
+                }
+                input_evdev.push(EvdevSpec::parse(&val)?);
+            }
             "--npu-memory" => {
                 npu_memory_mib = val
                     .parse::<usize>()
@@ -751,6 +775,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     if web_display_size_raw.is_some() && web_display.is_none() {
         return Err("--web-display-size requires --web-display".to_string());
     }
+    if input_evdev_grab && input_evdev.is_empty() {
+        return Err("--input-evdev-grab requires at least one --input-evdev".to_string());
+    }
     let web_display_token = match web_display_token_raw {
         Some(ref raw) => Some(web_display::resolve_web_display_token(raw)?),
         None => None,
@@ -799,10 +826,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             return Err(format!("duplicate share name '{}'", sh.name));
         }
     }
-    // Slot 3 is reserved for dormant virtio-metal; slot 29 is optional virtio-npu;
-    // slot 30 is optional virtio-vsock; slot 31 is virtio-rng.
+    // Slot 3 is reserved for dormant virtio-metal; slots 26..=28 are optional virtio-input;
+    // slot 29 is optional virtio-npu; slot 30 is optional virtio-vsock; slot 31 is virtio-rng.
+    let input_slots = if !input_evdev.is_empty() {
+        3
+    } else if web_display.is_some() {
+        2
+    } else {
+        0
+    };
     let max_extra_disks = 27
         - usize::from(!shares.is_empty())
+        - input_slots
         - usize::from(npu)
         - usize::from(vsock_cid.is_some());
     if extra_disks.len() > max_extra_disks {
@@ -990,6 +1025,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         web_display,
         web_display_token,
         web_display_size,
+        input_evdev,
+        input_evdev_grab,
         npu,
         npu_memory_mib,
         npu_worker,
@@ -2350,8 +2387,8 @@ fn run_prepared_vm(
     use crate::net::NetEngine;
     use crate::notify::{close_raw_fd, NotifyHandle, PreparedNotify};
     use crate::pci::{
-        pci_intx_spi, PciBus, ShmBarConfig, PCI_DEVICE_VIRTIO_METAL, PCI_DEVICE_VIRTIO_RNG,
-        PCI_DEVICE_VIRTIO_VSOCK,
+        pci_intx_spi, PciBus, ShmBarConfig, PCI_DEVICE_VIRTIO_INPUT, PCI_DEVICE_VIRTIO_METAL,
+        PCI_DEVICE_VIRTIO_RNG, PCI_DEVICE_VIRTIO_VSOCK,
     };
     use crate::pl011::{ConsoleSink, Pl011};
     use crate::pl031::Pl031;
@@ -2360,6 +2397,8 @@ fn run_prepared_vm(
     };
     use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
     use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
+    use crate::virtio::input::evdev::{prepare_evdev_devices, spawn_evdev_readers, EvdevHostPool};
+    use crate::virtio::input::{VirtioInput, VirtioInputAdapter, WebToVirtioBridge};
     use crate::virtio::metal::{
         peek_kmst_bar_size, AttachRequest, Bar4SliceMapper, ShmBacking, ShmDirtySync, VirtioMetal,
         VirtioMetalAdapter,
@@ -2390,6 +2429,7 @@ fn run_prepared_vm(
 
     let mut metal_dev: Option<Arc<VirtioMetal>> = None;
     let mut web_display_srv: Option<Arc<web_display::WebDisplayServer>> = None;
+    let mut evdev_pool: Option<EvdevHostPool> = None;
     let mut npu_dev: Option<Arc<VirtioNpu>> = None;
     let mut vsock_dev: Option<Arc<VirtioVsock>> = None;
     let mut fs_dev = FsShutdownGuard(None);
@@ -2620,6 +2660,73 @@ fn run_prepared_vm(
             pci_bus.add_virtio_device(dev_num, vpci)?;
         }
 
+        // Attach VirtIO 1.1 Input devices (keyboard + absolute tablet, plus relative mouse
+        // when host evdev passthrough is configured) on slots 26..=28.
+        let snap_has_input_slot = |slot: u8| -> bool {
+            parsed_snap.as_ref().is_some_and(|p| {
+                p.state.devices.pci.slots.iter().any(|s| {
+                    s.dev_num == slot && s.pci_device_id == PCI_DEVICE_VIRTIO_INPUT
+                })
+            })
+        };
+        let prepared_evdev = if !cfg.input_evdev.is_empty() {
+            prepare_evdev_devices(&cfg.input_evdev, cfg.input_evdev_grab)?
+        } else {
+            Vec::new()
+        };
+        let attach_input_base = web_display_srv.is_some()
+            || !cfg.input_evdev.is_empty()
+            || snap_has_input_slot(PCI_SLOT_VIRTIO_INPUT_KBD)
+            || snap_has_input_slot(PCI_SLOT_VIRTIO_INPUT_TABLET);
+        let attach_input_mouse =
+            !cfg.input_evdev.is_empty() || snap_has_input_slot(PCI_SLOT_VIRTIO_INPUT_MOUSE);
+
+        let mut input_kbd_dev: Option<Arc<VirtioInput>> = None;
+        let mut input_tablet_dev: Option<Arc<VirtioInput>> = None;
+        let mut input_mouse_dev: Option<Arc<VirtioInput>> = None;
+        if attach_input_base {
+            let kbd = VirtioInput::keyboard();
+            let kbd_spi = pci_intx_spi(PCI_SLOT_VIRTIO_INPUT_KBD, 1);
+            let kbd_vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioInputAdapter(Arc::clone(&kbd))),
+                Arc::clone(&mem),
+                spi_mux.line(kbd_spi, PCI_SLOT_VIRTIO_INPUT_KBD as u32),
+            ));
+            kbd.set_vpci(&kbd_vpci);
+            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_INPUT_KBD, kbd_vpci)?;
+
+            let tablet = VirtioInput::tablet();
+            let tab_spi = pci_intx_spi(PCI_SLOT_VIRTIO_INPUT_TABLET, 1);
+            let tab_vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioInputAdapter(Arc::clone(&tablet))),
+                Arc::clone(&mem),
+                spi_mux.line(tab_spi, PCI_SLOT_VIRTIO_INPUT_TABLET as u32),
+            ));
+            tablet.set_vpci(&tab_vpci);
+            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_INPUT_TABLET, tab_vpci)?;
+
+            if let Some(ref srv) = web_display_srv {
+                let bridge = WebToVirtioBridge::new(Arc::clone(&kbd), Arc::clone(&tablet));
+                srv.input_queue().set_on_event(Arc::new(move |ev, w, h| {
+                    bridge.handle_web_event(ev, w, h);
+                }));
+            }
+            input_kbd_dev = Some(kbd);
+            input_tablet_dev = Some(tablet);
+        }
+        if attach_input_mouse {
+            let mouse = VirtioInput::mouse();
+            let mouse_spi = pci_intx_spi(PCI_SLOT_VIRTIO_INPUT_MOUSE, 1);
+            let mouse_vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioInputAdapter(Arc::clone(&mouse))),
+                Arc::clone(&mem),
+                spi_mux.line(mouse_spi, PCI_SLOT_VIRTIO_INPUT_MOUSE as u32),
+            ));
+            mouse.set_vpci(&mouse_vpci);
+            pci_bus.add_virtio_device(PCI_SLOT_VIRTIO_INPUT_MOUSE, mouse_vpci)?;
+            input_mouse_dev = Some(mouse);
+        }
+
         // Attach optional VirtioNPU at slot 29 when --npu is enabled.
         if cfg.npu {
             if pa_bits < 40 {
@@ -2805,6 +2912,13 @@ fn run_prepared_vm(
         if let Some((ref fs, ref fs_vpci)) = pending_fs_workers {
             fs.start_workers(Arc::clone(fs_vpci), Arc::clone(&mem))?;
         }
+        if !prepared_evdev.is_empty() {
+            if let (Some(kbd), Some(tab), Some(mouse)) =
+                (input_kbd_dev, input_tablet_dev, input_mouse_dev)
+            {
+                evdev_pool = Some(spawn_evdev_readers(prepared_evdev, kbd, tab, mouse)?);
+            }
+        }
         let net_shutdown = Arc::new(AtomicBool::new(false));
         let (net_pause, net_handle) = net_engine.spawn(Arc::clone(&net_shutdown))?;
 
@@ -2863,6 +2977,9 @@ fn run_prepared_vm(
             }
             if let Some(wd) = web_display_srv.take() {
                 wd.shutdown();
+            }
+            if let Some(mut ep) = evdev_pool.take() {
+                ep.shutdown();
             }
             drop(npu_dev.take());
             if let Some(vsock) = vsock_dev.take() {
@@ -2946,6 +3063,9 @@ fn run_prepared_vm(
     }
     if let Some(wd) = web_display_srv.take() {
         wd.shutdown();
+    }
+    if let Some(mut ep) = evdev_pool.take() {
+        ep.shutdown();
     }
     if let Some(vsock) = vsock_dev.take() {
         vsock.shutdown();
@@ -5801,6 +5921,41 @@ mod tests {
             assert!(
                 parse_args(bad.iter().map(|s| s.to_string())).is_err(),
                 "expected invalid web-display args to fail: {bad:?}"
+            );
+        }
+    }
+    #[test]
+    fn parse_input_evdev_flags() {
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--input-evdev",
+                "auto",
+                "--input-evdev",
+                "/dev/input/event0",
+                "--input-evdev-grab",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(cfg.input_evdev.len(), 2);
+        assert_eq!(cfg.input_evdev[0], EvdevSpec::Auto);
+        assert_eq!(
+            cfg.input_evdev[1],
+            EvdevSpec::Path(PathBuf::from("/dev/input/event0"))
+        );
+        assert!(cfg.input_evdev_grab);
+
+        for bad in [
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--input-evdev-grab"],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--input-evdev", "relative"],
+        ] {
+            assert!(
+                parse_args(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid evdev args to fail: {bad:?}"
             );
         }
     }

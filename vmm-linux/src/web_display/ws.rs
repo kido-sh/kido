@@ -466,7 +466,7 @@ fn ws_input_loop(
                 };
                 if let Some(ev) = parsed {
                     had_input = true;
-                    let _ = srv.input_queue().push(ev);
+                    let _ = srv.input_queue().push_with_size(ev, sw, sh);
                 }
             }
             Err(WsReadError::ProtocolError) => {
@@ -485,16 +485,21 @@ fn ws_input_loop(
 
     // Synthesize focus loss on viewer disconnect so held keys/buttons release cleanly.
     if had_input {
-        let _ = srv.input_queue().push(KmtlInputEvent {
-            timestamp_ns: monotonic_time_ns(),
-            ev_type: KMTL_IN_EV_FOCUS,
-            code: 0,
-            flags: KMTL_INPUT_FLAG_SYNTHETIC,
-            x_q16: 0,
-            y_q16: 0,
-            dx_q16: 0,
-            dy_q16: 0,
-        });
+        let (sw, sh) = srv.default_size();
+        let _ = srv.input_queue().push_with_size(
+            KmtlInputEvent {
+                timestamp_ns: monotonic_time_ns(),
+                ev_type: KMTL_IN_EV_FOCUS,
+                code: 0,
+                flags: KMTL_INPUT_FLAG_SYNTHETIC,
+                x_q16: 0,
+                y_q16: 0,
+                dx_q16: 0,
+                dy_q16: 0,
+            },
+            sw,
+            sh,
+        );
     }
 }
 
