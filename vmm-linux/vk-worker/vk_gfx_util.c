@@ -1902,6 +1902,7 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
       if (!inner) { ok = false; break; }
 
       VkDescriptorType dtype = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+      uint32_t img_dim = 1u;
       bool struct_all_nw = false;
       if (inner->kind == SPV_ID_STRUCT && inner->member_count > 0u && inner->member_count <= 64u) {
         uint64_t all_bits = (inner->member_count == 64u) ? ~0ULL : ((1ULL << inner->member_count) - 1ULL);
@@ -1927,9 +1928,11 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
         } else if (inner->kind == SPV_ID_SAMPLED_IMAGE) {
           const spv_id_meta_t *img = spv_map_find(&map, inner->type_id);
           if (!img || img->kind != SPV_ID_IMAGE || img->sampled != 1u) { ok = false; break; }
+          img_dim = img->dim;
           dtype = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
           readonly = true;
         } else if (inner->kind == SPV_ID_IMAGE) {
+          img_dim = inner->dim;
           if (inner->dim == 6u && inner->sampled == 2u) {
             dtype = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
             readonly = true;
@@ -1997,6 +2000,7 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
           .desc_type = dtype,
           .readonly = readonly,
           .input_att_index = (dtype == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) ? v->input_att_idx : 0u,
+          .image_dim = img_dim,
       };
     }
 

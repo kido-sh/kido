@@ -615,6 +615,15 @@ typedef struct {
   VkBuffer xfer_staging_buf;
   VkDeviceMemory xfer_staging_mem;
   uint8_t *xfer_staging_ptr;
+  VkSampler dummy_sampler;
+  VkBuffer dummy_buf;
+  VkDeviceMemory dummy_buf_mem;
+  VkImage dummy_img_2d;
+  VkDeviceMemory dummy_img_2d_mem;
+  VkImageView dummy_view_2d;
+  VkImage dummy_img_3d;
+  VkDeviceMemory dummy_img_3d_mem;
+  VkImageView dummy_view_3d;
   uint64_t slot_staging_bytes;
   uint64_t staging_align;
 
@@ -2919,6 +2928,175 @@ static bool vk_init(worker_t *w) {
     return false;
   }
 
+  /* Create fallback zero buffer, default linear/clamp sampler, and 1x1 2D/3D zero
+     textures so uber-shaders (e.g. CoreAnimation) with statically-unused unbound
+     descriptor slots execute cleanly like Apple Metal. */
+  {
+    VkSamplerCreateInfo dsci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .maxLod = 32.0f,
+    };
+    (void)vkCreateSampler(w->device, &dsci, NULL, &w->dummy_sampler);
+
+    VkBufferCreateInfo dbci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4096u,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (vkCreateBuffer(w->device, &dbci, NULL, &w->dummy_buf) == VK_SUCCESS) {
+      VkMemoryRequirements dmr;
+      vkGetBufferMemoryRequirements(w->device, w->dummy_buf, &dmr);
+      int mt = find_memory_type(&w->mem_props, dmr.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      if (mt < 0) mt = find_memory_type(&w->mem_props, dmr.memoryTypeBits,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+      if (mt >= 0) {
+        VkMemoryAllocateInfo dmai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = dmr.size,
+            .memoryTypeIndex = (uint32_t)mt,
+        };
+        if (vkAllocateMemory(w->device, &dmai, NULL, &w->dummy_buf_mem) == VK_SUCCESS &&
+            vkBindBufferMemory(w->device, w->dummy_buf, w->dummy_buf_mem, 0) == VK_SUCCESS) {
+          void *p = NULL;
+          if (vkMapMemory(w->device, w->dummy_buf_mem, 0, 4096u, 0, &p) == VK_SUCCESS) {
+            memset(p, 0, 4096u);
+            vkUnmapMemory(w->device, w->dummy_buf_mem);
+          }
+        } else {
+          vkDestroyBuffer(w->device, w->dummy_buf, NULL);
+          w->dummy_buf = VK_NULL_HANDLE;
+          if (w->dummy_buf_mem) {
+            vkFreeMemory(w->device, w->dummy_buf_mem, NULL);
+            w->dummy_buf_mem = VK_NULL_HANDLE;
+          }
+        }
+      }
+    }
+
+    for (int is3d = 0; is3d < 2; is3d++) {
+      VkImageCreateInfo dici = {
+          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+          .imageType = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+          .format = VK_FORMAT_R8G8B8A8_UNORM,
+          .extent = {1, 1, 1},
+          .mipLevels = 1,
+          .arrayLayers = 1,
+          .samples = VK_SAMPLE_COUNT_1_BIT,
+          .tiling = VK_IMAGE_TILING_OPTIMAL,
+          .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+          .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage img = VK_NULL_HANDLE;
+      VkDeviceMemory mem = VK_NULL_HANDLE;
+      VkImageView view = VK_NULL_HANDLE;
+      if (vkCreateImage(w->device, &dici, NULL, &img) == VK_SUCCESS) {
+        VkMemoryRequirements imr;
+        vkGetImageMemoryRequirements(w->device, img, &imr);
+        int mt = find_memory_type(&w->mem_props, imr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt < 0) mt = find_memory_type(&w->mem_props, imr.memoryTypeBits, 0);
+        if (mt >= 0) {
+          VkMemoryAllocateInfo imai = {
+              .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+              .allocationSize = imr.size,
+              .memoryTypeIndex = (uint32_t)mt,
+          };
+          if (vkAllocateMemory(w->device, &imai, NULL, &mem) == VK_SUCCESS &&
+              vkBindImageMemory(w->device, img, mem, 0) == VK_SUCCESS) {
+            VkImageViewCreateInfo ivci = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = img,
+                .viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            if (vkCreateImageView(w->device, &ivci, NULL, &view) == VK_SUCCESS) {
+              if (is3d) {
+                w->dummy_img_3d = img;
+                w->dummy_img_3d_mem = mem;
+                w->dummy_view_3d = view;
+              } else {
+                w->dummy_img_2d = img;
+                w->dummy_img_2d_mem = mem;
+                w->dummy_view_2d = view;
+              }
+              img = VK_NULL_HANDLE;
+              mem = VK_NULL_HANDLE;
+              view = VK_NULL_HANDLE;
+            }
+          }
+        }
+      }
+      if (view) vkDestroyImageView(w->device, view, NULL);
+      if (img) vkDestroyImage(w->device, img, NULL);
+      if (mem) vkFreeMemory(w->device, mem, NULL);
+    }
+
+    if ((w->dummy_img_2d || w->dummy_img_3d) && w->aux_cmd_buf && w->aux_fence) {
+      vkResetFences(w->device, 1, &w->aux_fence);
+      vkResetCommandBuffer(w->aux_cmd_buf, 0);
+      VkCommandBufferBeginInfo bi = {
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      if (vkBeginCommandBuffer(w->aux_cmd_buf, &bi) == VK_SUCCESS) {
+        VkImage imgs[2] = {w->dummy_img_2d, w->dummy_img_3d};
+        VkClearColorValue zero_col = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        VkImageSubresourceRange srr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (int k = 0; k < 2; k++) {
+          if (!imgs[k]) continue;
+          VkImageMemoryBarrier b1 = {
+              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+              .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+              .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+              .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .image = imgs[k],
+              .subresourceRange = srr,
+          };
+          vkCmdPipelineBarrier(w->aux_cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b1);
+          vkCmdClearColorImage(w->aux_cmd_buf, imgs[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               &zero_col, 1, &srr);
+          VkImageMemoryBarrier b2 = {
+              .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+              .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+              .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+              .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .image = imgs[k],
+              .subresourceRange = srr,
+          };
+          vkCmdPipelineBarrier(w->aux_cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b2);
+        }
+        if (vkEndCommandBuffer(w->aux_cmd_buf) == VK_SUCCESS) {
+          VkSubmitInfo si = {
+              .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+              .commandBufferCount = 1,
+              .pCommandBuffers = &w->aux_cmd_buf,
+          };
+          if (vkQueueSubmit(w->queue, 1, &si, w->aux_fence) == VK_SUCCESS) {
+            (void)vkWaitForFences(w->device, 1, &w->aux_fence, VK_TRUE, 5000000000ULL);
+          }
+        }
+      }
+    }
+  }
+
   /* Split compute/gfx chunks only on probed non-preemptive small GPUs (e.g. Broadcom V3D)
      or when an explicit control-plane quota flag is configured; preemptive GPUs run uncapped. */
   w->small_gpu = vk_is_small_gpu(&w->props, &w->mem_props);
@@ -2947,6 +3125,42 @@ static void vk_destroy_device_objects(worker_t *w) {
   if (w->device) {
     if (w->slots_in_flight > 0) drain_all_inflight(w);
     vkDeviceWaitIdle(w->device);
+    if (w->dummy_view_3d) {
+      vkDestroyImageView(w->device, w->dummy_view_3d, NULL);
+      w->dummy_view_3d = VK_NULL_HANDLE;
+    }
+    if (w->dummy_img_3d) {
+      vkDestroyImage(w->device, w->dummy_img_3d, NULL);
+      w->dummy_img_3d = VK_NULL_HANDLE;
+    }
+    if (w->dummy_img_3d_mem) {
+      vkFreeMemory(w->device, w->dummy_img_3d_mem, NULL);
+      w->dummy_img_3d_mem = VK_NULL_HANDLE;
+    }
+    if (w->dummy_view_2d) {
+      vkDestroyImageView(w->device, w->dummy_view_2d, NULL);
+      w->dummy_view_2d = VK_NULL_HANDLE;
+    }
+    if (w->dummy_img_2d) {
+      vkDestroyImage(w->device, w->dummy_img_2d, NULL);
+      w->dummy_img_2d = VK_NULL_HANDLE;
+    }
+    if (w->dummy_img_2d_mem) {
+      vkFreeMemory(w->device, w->dummy_img_2d_mem, NULL);
+      w->dummy_img_2d_mem = VK_NULL_HANDLE;
+    }
+    if (w->dummy_buf) {
+      vkDestroyBuffer(w->device, w->dummy_buf, NULL);
+      w->dummy_buf = VK_NULL_HANDLE;
+    }
+    if (w->dummy_buf_mem) {
+      vkFreeMemory(w->device, w->dummy_buf_mem, NULL);
+      w->dummy_buf_mem = VK_NULL_HANDLE;
+    }
+    if (w->dummy_sampler) {
+      vkDestroySampler(w->device, w->dummy_sampler, NULL);
+      w->dummy_sampler = VK_NULL_HANDLE;
+    }
     if (w->xfer_staging_ptr && w->xfer_staging_mem) {
       vkUnmapMemory(w->device, w->xfer_staging_mem);
       w->xfer_staging_ptr = NULL;
@@ -7734,8 +7948,11 @@ static bool bind_stage_descriptor_set(worker_t *w,
         if (is_bytes[s]) {
           if (!slot->staging_buf) return false;
           dbis[nbi] = (VkDescriptorBufferInfo){slot->staging_buf, bytes_off[s], bytes_len[s]};
+        } else if (buf_idx[s] < 0) {
+          if (!w->dummy_buf) return false;
+          dbis[nbi] = (VkDescriptorBufferInfo){w->dummy_buf, 0u, 4096u};
         } else {
-          if (buf_idx[s] < 0 || (size_t)buf_idx[s] >= w->buffers_cap) return false;
+          if ((size_t)buf_idx[s] >= w->buffers_cap) return false;
           const vk_buffer_t *vb = &w->buffers[buf_idx[s]];
           if (!vb->active) return false;
           uint64_t desc_off = buf_off[s];
@@ -7769,15 +7986,24 @@ static bool bind_stage_descriptor_set(worker_t *w,
           return false;
         }
         uint32_t tslot = bd->binding - KMTL_VK_TEX_BINDING_BASE;
-        if (!tex_idx || tex_idx[tslot] < 0 || (size_t)tex_idx[tslot] >= w->textures_cap) return false;
-        vk_texture_t *t = &w->textures[tex_idx[tslot]];
-        if (!t->active || t->sample_view == VK_NULL_HANDLE) return false;
+        VkImageView iv = VK_NULL_HANDLE;
+        VkImageLayout il = (bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                               ? VK_IMAGE_LAYOUT_GENERAL
+                               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (!tex_idx || tex_idx[tslot] < 0) {
+          iv = (bd->image_dim == 2u && w->dummy_view_3d) ? w->dummy_view_3d : w->dummy_view_2d;
+          if (iv == VK_NULL_HANDLE) return false;
+          il = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else {
+          if ((size_t)tex_idx[tslot] >= w->textures_cap) return false;
+          vk_texture_t *t = &w->textures[tex_idx[tslot]];
+          if (!t->active || t->sample_view == VK_NULL_HANDLE) return false;
+          iv = t->sample_view;
+        }
         diis[nii] = (VkDescriptorImageInfo){
             .sampler = VK_NULL_HANDLE,
-            .imageView = t->sample_view,
-            .imageLayout = (bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-                               ? VK_IMAGE_LAYOUT_GENERAL
-                               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .imageView = iv,
+            .imageLayout = il,
         };
         writes[nw] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -7795,12 +8021,19 @@ static bool bind_stage_descriptor_set(worker_t *w,
           return false;
         }
         uint32_t sslot = bd->binding - KMTL_VK_SAMP_BINDING_BASE;
-        if (!samp_idx || samp_idx[sslot] < 0 || (size_t)samp_idx[sslot] >= w->samplers_cap ||
-            !w->samplers[samp_idx[sslot]].active) {
-          return false;
+        VkSampler smp = VK_NULL_HANDLE;
+        if (!samp_idx || samp_idx[sslot] < 0) {
+          smp = w->dummy_sampler;
+          if (smp == VK_NULL_HANDLE) return false;
+        } else {
+          if ((size_t)samp_idx[sslot] >= w->samplers_cap ||
+              !w->samplers[samp_idx[sslot]].active) {
+            return false;
+          }
+          smp = w->samplers[samp_idx[sslot]].sampler;
         }
         diis[nii] = (VkDescriptorImageInfo){
-            .sampler = w->samplers[samp_idx[sslot]].sampler,
+            .sampler = smp,
             .imageView = VK_NULL_HANDLE,
             .imageLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
@@ -7820,16 +8053,25 @@ static bool bind_stage_descriptor_set(worker_t *w,
           return false;
         }
         uint32_t tslot = bd->binding - KMTL_VK_TEX_BINDING_BASE;
-        if (tslot >= KMTL_VK_MAX_GFX_SAMPLERS ||
-            !tex_idx || tex_idx[tslot] < 0 || (size_t)tex_idx[tslot] >= w->textures_cap ||
-            !samp_idx || samp_idx[tslot] < 0 || (size_t)samp_idx[tslot] >= w->samplers_cap ||
-            !w->textures[tex_idx[tslot]].active || !w->samplers[samp_idx[tslot]].active ||
-            w->textures[tex_idx[tslot]].sample_view == VK_NULL_HANDLE) {
-          return false;
+        if (tslot >= KMTL_VK_MAX_GFX_SAMPLERS) return false;
+        VkImageView iv = VK_NULL_HANDLE;
+        if (!tex_idx || tex_idx[tslot] < 0) {
+          iv = (bd->image_dim == 2u && w->dummy_view_3d) ? w->dummy_view_3d : w->dummy_view_2d;
+        } else if ((size_t)tex_idx[tslot] < w->textures_cap &&
+                   w->textures[tex_idx[tslot]].active) {
+          iv = w->textures[tex_idx[tslot]].sample_view;
         }
+        VkSampler smp = VK_NULL_HANDLE;
+        if (!samp_idx || samp_idx[tslot] < 0) {
+          smp = w->dummy_sampler;
+        } else if ((size_t)samp_idx[tslot] < w->samplers_cap &&
+                   w->samplers[samp_idx[tslot]].active) {
+          smp = w->samplers[samp_idx[tslot]].sampler;
+        }
+        if (iv == VK_NULL_HANDLE || smp == VK_NULL_HANDLE) return false;
         diis[nii] = (VkDescriptorImageInfo){
-            .sampler = w->samplers[samp_idx[tslot]].sampler,
-            .imageView = w->textures[tex_idx[tslot]].sample_view,
+            .sampler = smp,
+            .imageView = iv,
             .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
         writes[nw] = (VkWriteDescriptorSet){
@@ -9785,6 +10027,7 @@ static bool handle_commit(worker_t *w,
               uint32_t s = bd->binding;
               if (r_is_bytes[st][s]) continue;
               if (r_buf_idx[st][s] < 0) {
+                if (w->dummy_buf != VK_NULL_HANDLE) continue;
                 bad = true;
                 bad_reason = "missing shader buffer binding for draw";
                 break;
@@ -9809,6 +10052,9 @@ static bool handle_commit(worker_t *w,
               }
               uint32_t tslot = bd->binding - KMTL_VK_TEX_BINDING_BASE;
               if (r_tex_idx[st][tslot] < 0) {
+                if ((bd->image_dim == 2u ? w->dummy_view_3d : w->dummy_view_2d) != VK_NULL_HANDLE) {
+                  continue;
+                }
                 bad = true;
                 bad_reason = "missing shader texture binding for draw";
                 break;
@@ -9822,6 +10068,7 @@ static bool handle_commit(worker_t *w,
               }
               uint32_t sslot = bd->binding - KMTL_VK_SAMP_BINDING_BASE;
               if (r_samp_idx[st][sslot] < 0) {
+                if (w->dummy_sampler != VK_NULL_HANDLE) continue;
                 bad = true;
                 bad_reason = "missing shader sampler binding for draw";
                 break;
@@ -9834,13 +10081,24 @@ static bool handle_commit(worker_t *w,
                 break;
               }
               uint32_t tslot = bd->binding - KMTL_VK_TEX_BINDING_BASE;
-              if (r_tex_idx[st][tslot] < 0 || r_samp_idx[st][tslot] < 0) {
-                bad = true;
-                bad_reason = "missing combined texture/sampler binding for draw";
-                break;
+              if (r_tex_idx[st][tslot] < 0) {
+                if ((bd->image_dim == 2u ? w->dummy_view_3d : w->dummy_view_2d) == VK_NULL_HANDLE) {
+                  bad = true;
+                  bad_reason = "missing combined texture/sampler binding for draw";
+                  break;
+                }
+              } else {
+                TOUCH_TEX_IDX((size_t)r_tex_idx[st][tslot]);
               }
-              TOUCH_TEX_IDX((size_t)r_tex_idx[st][tslot]);
-              TOUCH_SAMP_IDX((size_t)r_samp_idx[st][tslot]);
+              if (r_samp_idx[st][tslot] < 0) {
+                if (w->dummy_sampler == VK_NULL_HANDLE) {
+                  bad = true;
+                  bad_reason = "missing combined texture/sampler binding for draw";
+                  break;
+                }
+              } else {
+                TOUCH_SAMP_IDX((size_t)r_samp_idx[st][tslot]);
+              }
             } else if (bd->desc_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
               if (st != 1u || bd->input_att_index >= KMTL_MAX_COLOR_ATTACHMENTS ||
                   (rp_color_att_mask & (1u << bd->input_att_index)) == 0u) {

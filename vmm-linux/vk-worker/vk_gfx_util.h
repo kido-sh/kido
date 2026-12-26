@@ -95,6 +95,7 @@ typedef struct {
   VkDescriptorType desc_type;
   bool readonly;
   uint32_t input_att_index;
+  uint32_t image_dim; /* SPIR-V Dim: 0=1D, 1=2D, 2=3D, 3=Cube */
 } kido_spv_binding_t;
 
 typedef struct {
