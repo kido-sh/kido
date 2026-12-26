@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -294,5 +295,124 @@ func TestKVMRestoreArgsAndPhase2Flags(t *testing.T) {
 		if !slices.Contains(gArgs, want) {
 			t.Errorf("kvmRestoreArgs(hasGPU=true) missing %q in %v", want, gArgs)
 		}
+	}
+}
+
+func TestEnsureLandlockSnapshotsDirAndArgs(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	rt, err := New(home)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snapsDir := rt.snapshotsDir()
+
+	// Remove snapshots/ to simulate a fresh or stripped runtime root.
+	if err := os.RemoveAll(snapsDir); err != nil {
+		t.Fatalf("remove snapshots: %v", err)
+	}
+	got, err := rt.ensureLandlockSnapshotsDir()
+	if err != nil {
+		t.Fatalf("ensureLandlockSnapshotsDir: %v", err)
+	}
+	if got != snapsDir {
+		t.Fatalf("ensureLandlockSnapshotsDir = %q, want %q", got, snapsDir)
+	}
+	fi, err := os.Lstat(got)
+	if err != nil {
+		t.Fatalf("lstat snapshots: %v", err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("snapshots mode = %o, want 0700", fi.Mode().Perm())
+	}
+
+	// Group-writable snapshots/ must be rejected fail-closed.
+	if err := os.Chmod(snapsDir, 0o775); err != nil {
+		t.Fatalf("chmod 0775: %v", err)
+	}
+	if _, err := rt.ensureLandlockSnapshotsDir(); err == nil {
+		t.Fatal("expected group-writable snapshots/ to be rejected")
+	}
+	if err := os.Chmod(snapsDir, 0o700); err != nil {
+		t.Fatalf("restore 0700: %v", err)
+	}
+
+	// Symlinked snapshots/ must be rejected fail-closed.
+	realTarget := filepath.Join(t.TempDir(), "outside-snaps")
+	if err := os.MkdirAll(realTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(snapsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, snapsDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.ensureLandlockSnapshotsDir(); err == nil {
+		t.Fatal("expected symlinked snapshots/ to be rejected")
+	}
+	if err := os.Remove(snapsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tenant-scoped runtime must isolate Landlock RW to <home>/tenants/<id>/snapshots.
+	tenantRT, err := rt.ForTenant("acme")
+	if err != nil {
+		t.Fatalf("ForTenant: %v", err)
+	}
+	tenantSnaps, err := tenantRT.ensureLandlockSnapshotsDir()
+	if err != nil {
+		t.Fatalf("tenant ensureLandlockSnapshotsDir: %v", err)
+	}
+	wantTenantSnaps := filepath.Join(home, "tenants", "acme", "snapshots")
+	if tenantSnaps != wantTenantSnaps {
+		t.Fatalf("tenant snapshots = %q, want %q", tenantSnaps, wantTenantSnaps)
+	}
+
+	// appendLandlockRWArgs appends --landlock-rw pairs cleanly and skips empty paths.
+	baseArgs := []string{"--kernel", "/img/kernel"}
+	withLL := appendLandlockRWArgs(baseArgs, "", tenantSnaps)
+	wantArgs := []string{"--kernel", "/img/kernel", "--landlock-rw", wantTenantSnaps}
+	if !slices.Equal(withLL, wantArgs) {
+		t.Fatalf("appendLandlockRWArgs = %v, want %v", withLL, wantArgs)
+	}
+}
+
+func TestKVMRestorePassesLandlockSnapshotsRWInBothModes(t *testing.T) {
+	origProbe := probeDevKVMCheck
+	probeDevKVMCheck = func() (int, error) { return 12, nil }
+	defer func() { probeDevKVMCheck = origProbe }()
+
+	// Mode A (--no-daemon): verify kido-vmm receives --landlock-rw <snapshotsDir>.
+	rtA, infoA, snapDirA, _, _ := setupRestoreRetryFixture(t, backendKVM)
+	argsFile := filepath.Join(t.TempDir(), "vmm-args.txt")
+	fakeVMM := filepath.Join(t.TempDir(), "fake-vmm-args.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nprintf 'ERR stop-after-capture\\n' >&3\nexit 1\n"
+	if err := os.WriteFile(fakeVMM, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rtA.vmmPath = fakeVMM
+	snap := &Snapshot{Backend: backendKVM, Arch: goruntime.GOARCH}
+	_ = rtA.kvmRestore(context.Background(), infoA, snap, snapDirA, ForkOptions{NoDaemon: true})
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured VMM args: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	idx := slices.Index(lines, "--landlock-rw")
+	if idx < 0 || idx+1 >= len(lines) || lines[idx+1] != rtA.snapshotsDir() {
+		t.Fatalf("Mode A missing --landlock-rw %q in %v", rtA.snapshotsDir(), lines)
+	}
+
+	// Mode B (daemon claim): verify SlotClaimRPC includes LandlockRW=[<snapshotsDir>].
+	rtB, infoB, snapDirB, _, _ := setupRestoreRetryFixture(t, backendKVM)
+	rtB.vmmPath = fakeVMM
+	var gotLandlock []string
+	rtB.slotClaimer = func(_ context.Context, req SlotClaimRPC) (*SlotClaimResponse, error) {
+		gotLandlock = slices.Clone(req.LandlockRW)
+		return nil, ErrStrictIsolationRequired
+	}
+	_ = rtB.kvmRestore(context.Background(), infoB, snap, snapDirB, ForkOptions{})
+	if !slices.Equal(gotLandlock, []string{rtB.snapshotsDir()}) {
+		t.Fatalf("Mode B claim LandlockRW = %v, want [%q]", gotLandlock, rtB.snapshotsDir())
 	}
 }

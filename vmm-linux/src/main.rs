@@ -1543,25 +1543,33 @@ pub(crate) fn collect_vmm_landlock_policy(cfg: &CliConfig) -> crate::hardening::
         }
     }
 
-    // For standalone invocations following the standard tenants/<id>/sandboxes/<sb> layout
-    // without explicit --landlock-rw flags, allow the tenant's own snapshots/, migrations/,
-    // and this sandbox's paused/<sb>/ directories (never sibling sandboxes/ or sibling tenants/).
+    // For standalone invocations following the standard <root>/containers/<id> or
+    // tenants/<id>/sandboxes/<sb> layout without explicit --landlock-rw flags, allow
+    // the runtime root's own snapshots/ directory (plus existing migrations/ and
+    // paused/<sb>/ directories for sandboxes), never sibling containers/sandboxes or
+    // sibling tenants.
     if cfg.landlock_rw.is_empty() {
         for wd in &inferred_work_dirs {
             if let Some(sb_parent) = wd.parent() {
-                if sb_parent.file_name().and_then(|s| s.to_str()) == Some("sandboxes") {
-                    if let Some(tenant_dir) = sb_parent.parent() {
-                        if is_safe_landlock_dir(tenant_dir) {
-                            for sub in ["snapshots", "migrations"] {
-                                let candidate = tenant_dir.join(sub);
-                                if candidate.is_dir() {
-                                    policy.push_rw(candidate);
-                                }
+                let parent_name = sb_parent.file_name().and_then(|s| s.to_str());
+                if matches!(parent_name, Some("sandboxes") | Some("containers")) {
+                    if let Some(root_dir) = sb_parent.parent() {
+                        if is_safe_landlock_dir(root_dir) {
+                            let snapshots_dir = root_dir.join("snapshots");
+                            if is_safe_landlock_dir(&snapshots_dir) {
+                                policy.push_rw(snapshots_dir);
                             }
-                            if let Some(sb_name) = wd.file_name() {
-                                let paused_sb = tenant_dir.join("paused").join(sb_name);
-                                if paused_sb.is_dir() {
-                                    policy.push_rw(paused_sb);
+                            if parent_name == Some("sandboxes") {
+                                let migrations_dir = root_dir.join("migrations");
+                                if migrations_dir.is_dir() && is_safe_landlock_dir(&migrations_dir)
+                                {
+                                    policy.push_rw(migrations_dir);
+                                }
+                                if let Some(sb_name) = wd.file_name() {
+                                    let paused_sb = root_dir.join("paused").join(sb_name);
+                                    if paused_sb.is_dir() && is_safe_landlock_dir(&paused_sb) {
+                                        policy.push_rw(paused_sb);
+                                    }
                                 }
                             }
                         }
@@ -5143,6 +5151,163 @@ mod tests {
                 .map(String::from),
         )
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_vmm_landlock_policy_auto_grants_snapshots_for_containers_and_sandboxes() {
+        let base = std::env::temp_dir().join(format!(
+            "kido-vmm-ll-auto-snap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Standard CLI layout: <home>/containers/<id>/ with missing snapshots/ dir.
+        let cli_root = base.join("cli-home");
+        let cli_ctr = cli_root.join("containers/c1");
+        let cli_sibling = cli_root.join("containers/c2");
+        let cli_snaps = cli_root.join("snapshots");
+        let cli_images = cli_root.join("images");
+        std::fs::create_dir_all(&cli_ctr).unwrap();
+        std::fs::create_dir_all(&cli_sibling).unwrap();
+        std::fs::create_dir_all(&cli_images).unwrap();
+        assert!(!cli_snaps.exists());
+
+        let cfg_missing = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--state-file",
+                cli_ctr.join("vmm.state").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let pol_missing = collect_vmm_landlock_policy(&cfg_missing);
+        assert!(pol_missing.rw_paths.contains(&cli_ctr));
+        assert!(
+            pol_missing.rw_paths.contains(&cli_snaps),
+            "containers layout must auto-grant snapshots/ even before dir exists"
+        );
+        assert!(!pol_missing.rw_paths.contains(&cli_root));
+        assert!(!pol_missing.rw_paths.contains(&cli_root.join("containers")));
+        assert!(!pol_missing.rw_paths.contains(&cli_sibling));
+        assert!(!pol_missing.rw_paths.contains(&cli_images));
+
+        // Existing snapshots/ dir on containers layout still grants only work_dir + snapshots/.
+        std::fs::create_dir_all(&cli_snaps).unwrap();
+        std::fs::create_dir_all(cli_root.join("migrations")).unwrap();
+        let pol_existing = collect_vmm_landlock_policy(&cfg_missing);
+        assert!(pol_existing.rw_paths.contains(&cli_snaps));
+        assert!(
+            !pol_existing.rw_paths.contains(&cli_root.join("migrations")),
+            "containers layout must not grant migrations/"
+        );
+
+        // 2. Tenant containers layout: <home>/tenants/t1/containers/c1/ grants only tenant t1 snapshots.
+        let t1_root = base.join("tenants/t1");
+        let t1_ctr = t1_root.join("containers/c1");
+        let t1_snaps = t1_root.join("snapshots");
+        let t2_snaps = base.join("tenants/t2/snapshots");
+        std::fs::create_dir_all(&t1_ctr).unwrap();
+        std::fs::create_dir_all(&t2_snaps).unwrap();
+        let cfg_tenant_ctr = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--state-file",
+                t1_ctr.join("vmm.state").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let pol_tenant_ctr = collect_vmm_landlock_policy(&cfg_tenant_ctr);
+        assert!(pol_tenant_ctr.rw_paths.contains(&t1_ctr));
+        assert!(pol_tenant_ctr.rw_paths.contains(&t1_snaps));
+        assert!(!pol_tenant_ctr.rw_paths.contains(&t2_snaps));
+        assert!(!pol_tenant_ctr.rw_paths.contains(&base.join("snapshots")));
+        assert!(!pol_tenant_ctr.rw_paths.contains(&t1_root));
+
+        // 3. Sandboxes layout: <root>/tenants/t3/sandboxes/sb1/ auto-grants snapshots (even missing),
+        //    plus existing migrations/ and paused/sb1/, never sibling sandboxes or paused/sb2.
+        let t3_root = base.join("tenants/t3");
+        let sb1 = t3_root.join("sandboxes/sb1");
+        let sb2 = t3_root.join("sandboxes/sb2");
+        let t3_snaps = t3_root.join("snapshots");
+        let t3_migrations = t3_root.join("migrations");
+        let t3_paused1 = t3_root.join("paused/sb1");
+        let t3_paused2 = t3_root.join("paused/sb2");
+        std::fs::create_dir_all(&sb1).unwrap();
+        std::fs::create_dir_all(&sb2).unwrap();
+        std::fs::create_dir_all(&t3_migrations).unwrap();
+        std::fs::create_dir_all(&t3_paused1).unwrap();
+        std::fs::create_dir_all(&t3_paused2).unwrap();
+        assert!(!t3_snaps.exists());
+
+        let cfg_sb = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--state-file",
+                sb1.join("vmm.state").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let pol_sb = collect_vmm_landlock_policy(&cfg_sb);
+        assert!(pol_sb.rw_paths.contains(&sb1));
+        assert!(pol_sb.rw_paths.contains(&t3_snaps));
+        assert!(pol_sb.rw_paths.contains(&t3_migrations));
+        assert!(pol_sb.rw_paths.contains(&t3_paused1));
+        assert!(!pol_sb.rw_paths.contains(&sb2));
+        assert!(!pol_sb.rw_paths.contains(&t3_paused2));
+        assert!(!pol_sb.rw_paths.contains(&t3_root));
+
+        // 4. Unrelated parent dir name must not auto-grant sibling snapshots/.
+        let other_root = base.join("other-home");
+        let other_work = other_root.join("misc/w1");
+        let other_snaps = other_root.join("snapshots");
+        std::fs::create_dir_all(&other_work).unwrap();
+        std::fs::create_dir_all(&other_snaps).unwrap();
+        let cfg_other = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--state-file",
+                other_work.join("vmm.state").to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let pol_other = collect_vmm_landlock_policy(&cfg_other);
+        assert!(pol_other.rw_paths.contains(&other_work));
+        assert!(!pol_other.rw_paths.contains(&other_snaps));
+
+        // 5. Broad root (/tmp/containers/c1) must never auto-grant /tmp/snapshots.
+        let cfg_broad = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--state-file",
+                "/tmp/containers/c1/vmm.state",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        let pol_broad = collect_vmm_landlock_policy(&cfg_broad);
+        assert!(!pol_broad.rw_paths.contains(&PathBuf::from("/tmp/snapshots")));
+        assert!(!pol_broad.rw_paths.contains(&PathBuf::from("/tmp")));
 
         let _ = std::fs::remove_dir_all(&base);
     }

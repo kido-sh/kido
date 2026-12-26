@@ -438,6 +438,33 @@ func appendKVMNPUArgs(args []string, info *Info) []string {
 	return args
 }
 
+func (r *Runtime) ensureLandlockSnapshotsDir() (string, error) {
+	dir := filepath.Clean(r.snapshotsDir())
+	if !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", fmt.Errorf("resolve snapshots dir: %w", err)
+		}
+		dir = abs
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create snapshots dir: %w", err)
+	}
+	if err := checkPrivateDir(dir, false); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func appendLandlockRWArgs(args []string, dirs ...string) []string {
+	for _, d := range dirs {
+		if d != "" {
+			args = append(args, "--landlock-rw", d)
+		}
+	}
+	return args
+}
+
 func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool) []string {
 	var accelArgs []string
 	if info.GPU {
@@ -602,6 +629,11 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		os.Remove(filepath.Join(dir, "boot-args"))
 		return err
 	}
+	snapsDir, err := r.ensureLandlockSnapshotsDir()
+	if err != nil {
+		os.Remove(filepath.Join(dir, "boot-args"))
+		return err
+	}
 	mac := kvmMAC(info.ID)
 	var accelArgs []string
 	if info.GPU {
@@ -611,6 +643,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		accelArgs = appendKVMNPUArgs(accelArgs, info)
 	}
 	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, accelArgs)
+	args = appendLandlockRWArgs(args, snapsDir)
 	args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 	readyR, readyW, err := os.Pipe()
 	if err != nil {

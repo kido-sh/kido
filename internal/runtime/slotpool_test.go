@@ -1499,3 +1499,76 @@ func TestSlotPoolAutoMaxRAMObservationDemandGrowthAndO1LRU(t *testing.T) {
 		t.Fatalf("lruCache.Stats() = (cnt=%d, hits=%d, misses=%d), want (2, 2, 4)", cnt, hits, misses)
 	}
 }
+
+func TestSlotClaimLandlockRWFormattingAndContainment(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	rt, err := New(home)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snapsDir := rt.snapshotsDir()
+
+	payload, err := formatSlotClaimPayload(SlotClaimRPC{
+		WorkDir:    filepath.Join(home, "containers", "c1"),
+		LandlockRW: []string{snapsDir},
+	}, false, "")
+	if err != nil {
+		t.Fatalf("formatSlotClaimPayload: %v", err)
+	}
+	if !strings.Contains(payload, "landlock_rw="+snapsDir+"\n") {
+		t.Fatalf("payload missing landlock_rw=%s:\n%s", snapsDir, payload)
+	}
+
+	if _, err := formatSlotClaimPayload(SlotClaimRPC{
+		WorkDir:    filepath.Join(home, "containers", "c1"),
+		LandlockRW: []string{"relative/snapshots"},
+	}, false, ""); err == nil {
+		t.Fatal("expected relative landlock_rw to fail formatting")
+	}
+
+	tooMany := make([]string, 33)
+	for i := range tooMany {
+		tooMany[i] = snapsDir
+	}
+	if _, err := formatSlotClaimPayload(SlotClaimRPC{
+		WorkDir:    filepath.Join(home, "containers", "c1"),
+		LandlockRW: tooMany,
+	}, false, ""); err == nil {
+		t.Fatal("expected >32 landlock_rw entries to fail formatting")
+	}
+
+	snapDir := filepath.Join(snapsDir, "s1")
+	if err := os.MkdirAll(snapDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(home, "containers", "c1")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewSlotPoolDaemon(SlotPoolConfig{Home: home, Shapes: []int{2}})
+	if err != nil {
+		t.Fatalf("NewSlotPoolDaemon: %v", err)
+	}
+	defer d.cache.Close()
+
+	// handleClaim must reject LandlockRW outside <home>/snapshots (including home root itself).
+	for _, bad := range []string{home, outsideDir, "/etc", "rel/snap"} {
+		resp := d.handleClaim(context.Background(), SlotClaimRPC{
+			Op:         "claim",
+			SnapDir:    snapDir,
+			WorkDir:    workDir,
+			CPUs:       2,
+			LandlockRW: []string{bad},
+		})
+		if resp.OK {
+			t.Fatalf("handleClaim unexpectedly accepted LandlockRW=%q", bad)
+		}
+		if !strings.Contains(resp.Error, "landlockRw") {
+			t.Fatalf("handleClaim(LandlockRW=%q) err = %q, want landlockRw rejection", bad, resp.Error)
+		}
+	}
+}

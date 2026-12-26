@@ -1438,4 +1438,86 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn landlock_containers_layout_allows_snapshot_dir_and_blocks_sibling_or_host_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "kido-vmm-landlock-ctr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ctr_dir = base.join("containers/c1");
+        let sibling_ctr = base.join("containers/c2");
+        let snap_dir = base.join("snapshots");
+        let snap_tmp = snap_dir.join(".snap-s0-test");
+        std::fs::create_dir_all(&ctr_dir).unwrap();
+        std::fs::create_dir_all(&sibling_ctr).unwrap();
+        std::fs::create_dir_all(&snap_tmp).unwrap();
+        let sibling_secret = sibling_ctr.join("key");
+        std::fs::write(&sibling_secret, b"sibling-key").unwrap();
+
+        let mut policy = LandlockPolicy::default();
+        policy.push_rw(ctr_dir.clone());
+        policy.push_rw(snap_dir.clone());
+
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::close(pipe_fds[0]) };
+            let ll = match apply_landlock_filesystem_confinement_quiet(&policy) {
+                Ok(status) => status,
+                Err(_) => unsafe { libc::_exit(11) },
+            };
+            if std::fs::write(ctr_dir.join("vmm.state"), "running\n").is_err() {
+                unsafe { libc::_exit(12) };
+            }
+            if std::fs::write(snap_tmp.join("state.bin"), b"snap-state").is_err() {
+                unsafe { libc::_exit(13) };
+            }
+            let blocked: u8 = match ll {
+                LandlockStatus::Applied { .. } => {
+                    let sib = matches!(
+                        std::fs::read(&sibling_secret),
+                        Err(e) if e.raw_os_error() == Some(libc::EACCES)
+                    );
+                    let host = matches!(
+                        std::fs::read("/etc/hostname"),
+                        Err(e) if e.raw_os_error() == Some(libc::EACCES)
+                    );
+                    let root_wr = matches!(
+                        std::fs::write(base.join("escape"), b"x"),
+                        Err(e) if e.raw_os_error() == Some(libc::EACCES)
+                    );
+                    if sib && host && root_wr { 1 } else { 0 }
+                }
+                LandlockStatus::Unsupported(_) | LandlockStatus::NotApplicable => 2,
+            };
+            let out = [blocked];
+            unsafe {
+                libc::write(pipe_fds[1], out.as_ptr().cast(), out.len());
+                libc::close(pipe_fds[1]);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(pipe_fds[1]) };
+        let mut out = [0u8; 1];
+        let n = unsafe { libc::read(pipe_fds[0], out.as_mut_ptr().cast(), out.len()) };
+        unsafe { libc::close(pipe_fds[0]) };
+        let mut status = 0i32;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child exited abnormally: status={status}"
+        );
+        assert_eq!(n, 1);
+        assert!(
+            out[0] == 1 || out[0] == 2,
+            "Landlock must block sibling container, parent root write, and /etc/hostname (got {})",
+            out[0]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

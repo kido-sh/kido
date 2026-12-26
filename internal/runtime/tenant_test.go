@@ -688,6 +688,14 @@ func TestSlotPoolDaemonTenantScopingAndCoreSchedAnchor(t *testing.T) {
 			req:  SlotClaimRPC{Op: "claim", TenantID: "tenant-a", SnapDir: snapA, WorkDir: workA1, CPUs: 2, ExtraDisks: []SnapshotDisk{{File: secretBFile}}},
 		},
 		{
+			name: "cross-tenant landlockRw",
+			req:  SlotClaimRPC{Op: "claim", TenantID: "tenant-a", SnapDir: snapA, WorkDir: workA1, CPUs: 2, LandlockRW: []string{filepath.Dir(snapB)}},
+		},
+		{
+			name: "root snapshots landlockRw rejected for tenant",
+			req:  SlotClaimRPC{Op: "claim", TenantID: "tenant-a", SnapDir: snapA, WorkDir: workA1, CPUs: 2, LandlockRW: []string{filepath.Join(home, "snapshots")}},
+		},
+		{
 			name: "strict rejects coreSchedSharePid",
 			req:  SlotClaimRPC{Op: "claim", TenantID: "tenant-a", SnapDir: snapA, WorkDir: workA1, CPUs: 2, Isolation: IsolationStrict, CoreSchedSharePID: 1234},
 		},

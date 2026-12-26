@@ -286,6 +286,7 @@ type SlotClaimRPC struct {
 	Hugepages         bool                `json:"hugepages,omitempty"`
 	Isolation         string              `json:"isolation,omitempty"`
 	CoreSchedSharePID int                 `json:"coreSchedSharePid,omitempty"`
+	LandlockRW        []string            `json:"landlockRw,omitempty"`
 	ExtraDisks        []SnapshotDisk      `json:"extraDisks,omitempty"`
 	Fork              *ForkRPCRequest     `json:"fork,omitempty"`
 	Rollback          *RollbackRPCRequest `json:"rollback,omitempty"`
@@ -1151,6 +1152,17 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) 
 		b.WriteString(strconv.Itoa(req.CoreSchedSharePID))
 		b.WriteByte('\n')
 	}
+	if len(req.LandlockRW) > 32 {
+		return "", fmt.Errorf("landlock_rw count %d exceeds maximum 32", len(req.LandlockRW))
+	}
+	for _, dir := range req.LandlockRW {
+		if !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("slot claim landlock_rw %q must be an absolute path", dir)
+		}
+		if err := writeKV("landlock_rw", dir); err != nil {
+			return "", err
+		}
+	}
 	if hasHotset {
 		b.WriteString("has_hotset=1\n")
 	} else {
@@ -1892,6 +1904,17 @@ func validateTenantClaimPaths(home, tenantID string, req SlotClaimRPC) error {
 			return fmt.Errorf("tenant %q extraDisk %q escapes tenant storage and shared images", tenantID, ed.File)
 		}
 	}
+	for _, dir := range req.LandlockRW {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return fmt.Errorf("tenant %q landlockRw %q must be an absolute path", tenantID, dir)
+		}
+		if _, err := VerifyContainedDir(snapsRoot, dir); err != nil {
+			return fmt.Errorf("tenant %q landlockRw containment: %w", tenantID, err)
+		}
+		if err := checkPrivateDir(dir, false); err != nil {
+			return fmt.Errorf("tenant %q landlockRw permissions: %w", tenantID, err)
+		}
+	}
 	return nil
 }
 
@@ -2304,6 +2327,23 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	if tenantID != "" {
 		if cerr := validateTenantClaimPaths(d.daemonHome(), tenantID, req); cerr != nil {
 			return SlotClaimResponse{OK: false, Error: cerr.Error()}
+		}
+	} else if len(req.LandlockRW) > 0 {
+		absHome, err := filepath.Abs(d.daemonHome())
+		if err != nil {
+			return SlotClaimResponse{OK: false, Error: err.Error()}
+		}
+		snapsRoot := filepath.Join(absHome, "snapshots")
+		for _, dir := range req.LandlockRW {
+			if dir == "" || !filepath.IsAbs(dir) {
+				return SlotClaimResponse{OK: false, Error: fmt.Sprintf("landlockRw %q must be an absolute path", dir)}
+			}
+			if _, cerr := VerifyContainedDir(snapsRoot, dir); cerr != nil {
+				return SlotClaimResponse{OK: false, Error: fmt.Sprintf("landlockRw containment: %v", cerr)}
+			}
+			if perr := checkPrivateDir(dir, false); perr != nil {
+				return SlotClaimResponse{OK: false, Error: fmt.Sprintf("landlockRw permissions: %v", perr)}
+			}
 		}
 	}
 	cached, ramFD, stateFD, hotsetFD, err := d.cache.OpenClaimFDs(req.SnapDir)

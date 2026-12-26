@@ -180,6 +180,11 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		}
 	}
 
+	snapsDir, err := r.ensureLandlockSnapshotsDir()
+	if err != nil {
+		return err
+	}
+
 	// Assign a fresh unique MAC address for this forked VM (recorded on Info & passed to VMM + OpForkInit).
 	forkMAC := kvmMAC(info.ID)
 	tryDaemon := !opts.NoDaemon && !hasGPUCheckpoint
@@ -279,6 +284,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				PinCPUs:          FormatCPUList(plan.PinCPUs),
 				Hugepages:        info.Hugepages,
 				Isolation:        claimIso,
+				LandlockRW:       []string{snapsDir},
 				ExtraDisks:       info.ExtraDisks,
 			}
 			if info.DiskFormat == DiskFormatCow3 {
@@ -358,6 +364,7 @@ func (r *Runtime) kvmRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				gpuArgs = appendKVMGPUArgs(nil, info)
 			}
 			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, plan.PinCPUs, info.ExtraDisks, cow, cow3DiskArgs, gpuArgs, 3)
+			args = appendLandlockRWArgs(args, snapsDir)
 			args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 			cmd := exec.Command(vmm, args...)
 			cmd.Dir = dir
