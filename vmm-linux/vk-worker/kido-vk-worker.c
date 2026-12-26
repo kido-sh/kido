@@ -10,6 +10,7 @@
 #include "air2_bridge.h"
 #include "vk_bc_decode.h"
 #include "vk_display.h"
+#include "vk_gfx_align.h"
 #include "vk_gfx_util.h"
 #include "vk_kmst.h"
 #include "vk_raytracing.h"
@@ -487,6 +488,7 @@ typedef struct {
   uint32_t present_mtl_pf;
   uint32_t present_bpr;
   uint32_t present_data_len;
+  kido_vk_align_cache_t align_cache;
 } vk_cmd_slot_t;
 
 typedef struct {
@@ -718,6 +720,7 @@ typedef struct {
   PFN_vkCmdSetStencilTestEnable pfn_cmd_set_stencil_test_enable;
   PFN_vkCmdSetStencilOp pfn_cmd_set_stencil_op;
   PFN_vkCmdSetDepthBiasEnable pfn_cmd_set_depth_bias_enable;
+  PFN_vkCmdSetPrimitiveRestartEnable pfn_cmd_set_primitive_restart_enable;
   PFN_vkCmdBindVertexBuffers2 pfn_cmd_bind_vertex_buffers2;
 
   vk_client_t *clients;
@@ -1423,7 +1426,9 @@ static inline void slot_note_staging_write(vk_cmd_slot_t *s, uint64_t end) {
 }
 
 static inline void slot_scrub_staging(const worker_t *w, vk_cmd_slot_t *s) {
-  if (!s || !s->staging_ptr || s->staging_hwm == 0ULL) return;
+  if (!s) return;
+  kido_vk_align_cache_reset(&s->align_cache);
+  if (!s->staging_ptr || s->staging_hwm == 0ULL) return;
   uint64_t n = s->staging_hwm;
   if (w && n > w->slot_staging_bytes) n = w->slot_staging_bytes;
   memset(s->staging_ptr, 0, (size_t)n);
@@ -2795,6 +2800,8 @@ static bool vk_init(worker_t *w) {
         w->device, dev_is_vk13 ? "vkCmdSetStencilOp" : "vkCmdSetStencilOpEXT");
     w->pfn_cmd_set_depth_bias_enable = (PFN_vkCmdSetDepthBiasEnable)vkGetDeviceProcAddr(
         w->device, dev_is_vk13 ? "vkCmdSetDepthBiasEnable" : "vkCmdSetDepthBiasEnableEXT");
+    w->pfn_cmd_set_primitive_restart_enable = (PFN_vkCmdSetPrimitiveRestartEnable)vkGetDeviceProcAddr(
+        w->device, dev_is_vk13 ? "vkCmdSetPrimitiveRestartEnable" : "vkCmdSetPrimitiveRestartEnableEXT");
     w->pfn_cmd_bind_vertex_buffers2 = (PFN_vkCmdBindVertexBuffers2)vkGetDeviceProcAddr(
         w->device, dev_is_vk13 ? "vkCmdBindVertexBuffers2" : "vkCmdBindVertexBuffers2EXT");
     w->has_ext_dyn_state =
@@ -7183,10 +7190,13 @@ static VkPipeline create_vk_render_pipeline_variant(worker_t *w,
       VK_DYNAMIC_STATE_DEPTH_BIAS,
       VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
       VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+      VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
   };
+  uint32_t dyn_count = (uint32_t)(sizeof(kDynStates) / sizeof(kDynStates[0]));
+  if (!w->pfn_cmd_set_primitive_restart_enable) dyn_count--;
   VkPipelineDynamicStateCreateInfo dyn = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-      .dynamicStateCount = (uint32_t)(sizeof(kDynStates) / sizeof(kDynStates[0])),
+      .dynamicStateCount = dyn_count,
       .pDynamicStates = kDynStates,
   };
 
@@ -7868,6 +7878,8 @@ static size_t count_client_accel_structs(const worker_t *w, uint32_t client_id) 
   return c;
 }
 
+static const uint8_t *buf_cpu_read_ptr(const worker_t *w, const vk_buffer_t *b);
+
 static bool bind_stage_descriptor_set(worker_t *w,
                                       vk_cmd_slot_t *slot,
                                       VkPipelineBindPoint bind_point,
@@ -7877,6 +7889,8 @@ static bool bind_stage_descriptor_set(worker_t *w,
                                       const kido_spv_info_t *spv,
                                       uint32_t extra_ssbo_mask,
                                       bool is_binary,
+                                      bool has_immediate,
+                                      uint64_t *io_staging_cursor,
                                       const ptrdiff_t *buf_idx,
                                       const uint64_t *buf_off,
                                       const bool *is_bytes,
@@ -7914,7 +7928,10 @@ static bool bind_stage_descriptor_set(worker_t *w,
       const vk_buffer_t *vb = &w->buffers[buf_idx[s]];
       if (!vb->active) return false;
       uint64_t desc_off = buf_off[s];
-      if (is_binary && s < 16u && w->staging_align > 1u) {
+      bool uses_ptr_pc = kido_vk_uses_ptr_pc_subalign(
+          is_binary, spv && spv->has_push_constants, has_immediate,
+          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, s, w->staging_align);
+      if (uses_ptr_pc) {
         desc_off = buf_off[s] - (buf_off[s] % w->staging_align);
       }
       if (desc_off >= vb->aligned_len) return false;
@@ -7956,18 +7973,47 @@ static bool bind_stage_descriptor_set(worker_t *w,
           const vk_buffer_t *vb = &w->buffers[buf_idx[s]];
           if (!vb->active) return false;
           uint64_t desc_off = buf_off[s];
-          if (is_binary && bd->desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && s < 16u &&
-              w->staging_align > 1u) {
+          uint64_t req_align = (bd->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                                   ? w->props.limits.minUniformBufferOffsetAlignment
+                                   : w->staging_align;
+          if (req_align < 1ULL) req_align = 1ULL;
+          bool uses_ptr_pc = kido_vk_uses_ptr_pc_subalign(
+              is_binary, spv && spv->has_push_constants, has_immediate,
+              bd->desc_type, s, w->staging_align);
+          VkBuffer desc_buf = vb->buffer;
+          uint64_t desc_range = 0ULL;
+          if (uses_ptr_pc) {
             desc_off = buf_off[s] - (buf_off[s] % w->staging_align);
+            if (desc_off >= vb->aligned_len) return false;
+            desc_range = vb->aligned_len - desc_off;
+          } else if (req_align > 1ULL && (desc_off % req_align) != 0ULL) {
+            kido_vk_align_result_t ar;
+            if (!io_staging_cursor ||
+                !kido_vk_align_cache_resolve(&slot->align_cache, vb->handle, vb->aligned_len,
+                                             desc_off, req_align, w->staging_align,
+                                             io_staging_cursor, w->slot_staging_bytes, &ar)) {
+              return false;
+            }
+            if (ar.need_copy) {
+              const uint8_t *cpu_src = buf_cpu_read_ptr(w, vb);
+              if (!cpu_src || !slot_ensure_staging(w, slot)) return false;
+              memcpy(slot->staging_ptr + ar.copy_dst_off, cpu_src + ar.copy_src_off,
+                     (size_t)ar.copy_len);
+              slot_note_staging_write(slot, *io_staging_cursor);
+            }
+            desc_buf = slot->staging_buf;
+            desc_off = ar.stage_off;
+            desc_range = ar.range;
+          } else {
+            if (desc_off >= vb->aligned_len) return false;
+            desc_range = vb->aligned_len - desc_off;
           }
-          if (desc_off >= vb->aligned_len) return false;
-          uint64_t desc_range = vb->aligned_len - desc_off;
           if (bd->desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
               w->props.limits.maxUniformBufferRange > 0u &&
               desc_range > w->props.limits.maxUniformBufferRange) {
             desc_range = w->props.limits.maxUniformBufferRange;
           }
-          dbis[nbi] = (VkDescriptorBufferInfo){vb->buffer, desc_off, desc_range};
+          dbis[nbi] = (VkDescriptorBufferInfo){desc_buf, desc_off, desc_range};
         }
         writes[nw] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -8165,6 +8211,7 @@ static const uint8_t *buf_cpu_read_ptr(const worker_t *w, const vk_buffer_t *b) 
 static bool prepare_draw_call(worker_t *w,
                               vk_cmd_slot_t *slot,
                               vk_render_enc_state_t *rs,
+                              uint64_t *io_staging_cursor,
                               uint32_t primitive_type,
                               const char **out_err) {
   VkCommandBuffer cmd_buf = slot->cmd_buf;
@@ -8264,6 +8311,10 @@ static bool prepare_draw_call(worker_t *w,
   w->pfn_cmd_set_cull_mode(cmd_buf, vk_cull);
   w->pfn_cmd_set_front_face(cmd_buf, vk_front);
   w->pfn_cmd_set_primitive_topology(cmd_buf, vk_topo);
+  if (w->pfn_cmd_set_primitive_restart_enable) {
+    w->pfn_cmd_set_primitive_restart_enable(
+        cmd_buf, kido_vk_topology_uses_prim_restart(vk_topo) ? VK_TRUE : VK_FALSE);
+  }
 
   bool eff_depth_test = rs->has_depth && rs->ds.depth_test;
   bool eff_depth_write = rs->has_depth && rs->ds.depth_write;
@@ -8353,6 +8404,7 @@ static bool prepare_draw_call(worker_t *w,
   }
   if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[0], 0u, &rpso->vtx_spv, 0u, rpso->vtx_is_binary,
+                                 rpso->vtx_immediate_size > 0u, io_staging_cursor,
                                  rs->buf_idx[0], rs->buf_off[0], rs->is_bytes[0], rs->bytes_off[0],
                                  rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0], NULL, NULL, NULL)) {
     *out_err = "failed to bind vertex descriptor set";
@@ -8361,6 +8413,7 @@ static bool prepare_draw_call(worker_t *w,
   if (rpso->has_frag &&
       !bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[1], 1u, &rpso->frag_spv, 0u, rpso->frag_is_binary,
+                                 false, io_staging_cursor,
                                  rs->buf_idx[1], rs->buf_off[1], rs->is_bytes[1], rs->bytes_off[1],
                                  rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1], NULL,
                                  rs->color_att_views, rs->color_att_layouts)) {
@@ -10323,6 +10376,7 @@ static bool handle_commit(worker_t *w,
   rs.cur_rpso_idx = -1;
 
   uint64_t staging_cursor = 0;
+  kido_vk_align_cache_reset(&slot->align_cache);
   uint32_t chunk_dispatches = 0;
   uint64_t chunk_workgroups = 0;
   bool any_gpu_cmd = false;
@@ -10649,7 +10703,8 @@ static bool handle_commit(worker_t *w,
 
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
-                                     cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
+                                     cur_pso->is_binary, cur_pso->immediate_size > 0u, &staging_cursor,
+                                     bound_buf_idx, bound_off, bound_is_bytes,
                                      bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
                                      comp_accel_idx, NULL, NULL)) {
         bad = true;
@@ -10743,7 +10798,8 @@ static bool handle_commit(worker_t *w,
       }
       if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pso->pipe_layout,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
-                                     cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
+                                     cur_pso->is_binary, cur_pso->immediate_size > 0u, &staging_cursor,
+                                     bound_buf_idx, bound_off, bound_is_bytes,
                                      bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
                                      comp_accel_idx, NULL, NULL)) {
         bad = true;
@@ -10815,6 +10871,7 @@ static bool handle_commit(worker_t *w,
         ptrdiff_t didx = find_buffer_idx(w, c.dst_handle, req->client_id);
         VkBufferCopy region = {.srcOffset = c.src_offset, .dstOffset = c.dst_offset, .size = c.size};
         vkCmdCopyBuffer(cmd_buf, w->buffers[sidx].buffer, w->buffers[didx].buffer, 1, &region);
+        kido_vk_align_cache_invalidate_handle(&slot->align_cache, c.dst_handle);
         emit_full_barrier(w, cmd_buf);
         any_gpu_cmd = true;
       }
@@ -10826,6 +10883,7 @@ static bool handle_commit(worker_t *w,
       memcpy(&c, rec, sizeof(c));
       if (c.size > 0) {
         ptrdiff_t didx = find_buffer_idx(w, c.dst_handle, req->client_id);
+        kido_vk_align_cache_invalidate_handle(&slot->align_cache, c.dst_handle);
         if ((c.offset & 3ULL) == 0 && (c.size & 3ULL) == 0) {
           uint32_t v32 = (uint32_t)c.value * 0x01010101u;
           vkCmdFillBuffer(cmd_buf, w->buffers[didx].buffer, c.offset, c.size, v32);
@@ -11209,10 +11267,11 @@ static bool handle_commit(worker_t *w,
     }
 
     case KMTL_CMD_BEGIN_RENDER_PASS: {
-      /* Compute cumulative setBytes staging needed by this render pass so we flush before beginRendering. */
+      /* Compute cumulative setBytes + unaligned-buffer staging needed by this render pass so we flush before beginRendering. */
       uint64_t rp_need_stage = 0ULL;
       {
         size_t sscan = pos;
+        bool rp_has_unaligned = false;
         while (sscan < stream_len) {
           struct kmtl_cmd_hdr sh;
           memcpy(&sh, stream + sscan, sizeof(sh));
@@ -11223,7 +11282,24 @@ static bool handle_commit(worker_t *w,
             struct kmtl_cmd_set_bytes sb;
             memcpy(&sb, srec, sizeof(sb));
             rp_need_stage = align_up(rp_need_stage, g_bytes_align) + sb.length;
+          } else if (sh.op == KMTL_CMD_SET_VERTEX_BUFFER || sh.op == KMTL_CMD_SET_FRAGMENT_BUFFER) {
+            struct kmtl_cmd_set_buffer sb;
+            memcpy(&sb, srec, sizeof(sb));
+            if (sb.buf_handle != 0ULL && w->staging_align > 1ULL &&
+                (sb.offset % w->staging_align) != 0ULL) {
+              rp_has_unaligned = true;
+            }
+          } else if (sh.op == KMTL_CMD_SET_VERTEX_BUFFER_OFFSET ||
+                     sh.op == KMTL_CMD_SET_FRAGMENT_BUFFER_OFFSET) {
+            struct kmtl_cmd_set_buffer_offset sb;
+            memcpy(&sb, srec, sizeof(sb));
+            if (w->staging_align > 1ULL && (sb.offset % w->staging_align) != 0ULL) {
+              rp_has_unaligned = true;
+            }
           }
+        }
+        if (rp_has_unaligned) {
+          rp_need_stage = align_up(rp_need_stage, g_bytes_align) + 3ULL * KIDO_VK_ALIGN_WIN_MAX;
         }
       }
       uint64_t aligned_cur = align_up(staging_cursor, g_bytes_align);
@@ -11875,7 +11951,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_primitives c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, &staging_cursor, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawPrimitives failed";
@@ -11893,7 +11969,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_indexed c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, &staging_cursor, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawIndexedPrimitives failed";
@@ -11914,7 +11990,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_indirect c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, &staging_cursor, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawPrimitives indirect failed";
@@ -11933,7 +12009,7 @@ static bool handle_commit(worker_t *w,
       struct kmtl_cmd_draw_indexed_indirect c;
       memcpy(&c, rec, sizeof(c));
       const char *derr = NULL;
-      if (!prepare_draw_call(w, slot, &rs, c.primitive_type, &derr)) {
+      if (!prepare_draw_call(w, slot, &rs, &staging_cursor, c.primitive_type, &derr)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = derr ? derr : "drawIndexedPrimitives indirect failed";
