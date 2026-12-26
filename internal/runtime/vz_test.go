@@ -79,7 +79,7 @@ func TestVMMCandidatesFollowSymlinks(t *testing.T) {
 
 func TestVZAddress(t *testing.T) {
 	t.Setenv("KIDO_VZ_SUBNET", "")
-	r, err := New(t.TempDir())
+	r, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestVZGPUDrainTimeoutArgsAndRequiresGPU(t *testing.T) {
 	}
 
 	// prepare() enforces --gpu-drain-timeout requires --gpu and rejects negative values.
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

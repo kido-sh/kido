@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -902,8 +903,17 @@ func TestServeOversizedFramesAndEOFCleanup(t *testing.T) {
 	}
 }
 
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod temp dir 0700: %v", err)
+	}
+	return dir
+}
+
 func TestRuntimeBackendUsesDirectDaemonFork(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := runtime.New(home)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)
@@ -989,7 +999,7 @@ func TestRuntimeBackendUsesDirectDaemonFork(t *testing.T) {
 }
 
 func TestRuntimeBackendUsesDirectDaemonRollbackResult(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := runtime.New(home)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)
@@ -1060,7 +1070,7 @@ func TestRuntimeBackendUsesDirectDaemonRollbackResult(t *testing.T) {
 }
 
 func TestRuntimeBackendRollbackFailClosedAndNoDaemon(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := runtime.New(home)
 	if err != nil {
 		t.Fatalf("runtime.New: %v", err)

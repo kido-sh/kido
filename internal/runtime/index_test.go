@@ -12,7 +12,7 @@ import (
 )
 
 func TestContainerIndexAllocateScaleAndConcurrency(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -97,7 +97,7 @@ func TestContainerIndexAllocateScaleAndConcurrency(t *testing.T) {
 }
 
 func TestContainerIndexDuplicateNameRaceAndPendingGuard(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -139,7 +139,7 @@ func TestContainerIndexDuplicateNameRaceAndPendingGuard(t *testing.T) {
 
 func TestContainerIndexStaleReconciliationAndLifecycle(t *testing.T) {
 	ctx := context.Background()
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -226,7 +226,7 @@ func TestContainerIndexStaleReconciliationAndLifecycle(t *testing.T) {
 func TestContainerIndexNonQuadraticUnnamedScaling(t *testing.T) {
 	// Verify that allocating containers with auto-generated names in a populated runtime
 	// performs zero full-directory scans per allocate() call.
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatalf("New: %v", err)

@@ -120,7 +120,7 @@ func makeFakeContainer(t *testing.T, rt *Runtime, id, name, backend string, runn
 }
 
 func TestCheckForkableInvariants(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +371,7 @@ func TestSafeSubpathAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("safeSubpath valid = %q, %v", got, err)
 	}
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)

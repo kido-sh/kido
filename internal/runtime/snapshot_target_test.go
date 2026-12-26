@@ -285,7 +285,7 @@ func TestSnapshotTargetPinnedCheckAndFailClosedMismatches(t *testing.T) {
 }
 
 func TestSnapshotRestoreAndSlotPoolFailClosedBeforeLaunchingVMM(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)

@@ -117,7 +117,7 @@ func makeTestStaticELF(machine elf.Machine) []byte {
 }
 
 func TestCLIImportOCINoKernelDownloadAndCustomVerifiedKernel(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	t.Setenv("KIDO_HOME", home)
 	t.Setenv("KIDO_LINUX_KERNEL", "")
 	t.Setenv("KIDO_LINUX_KERNEL_AMD64", "")

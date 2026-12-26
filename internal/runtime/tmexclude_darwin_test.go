@@ -21,7 +21,7 @@ func readTimeMachineExcludeXattr(t *testing.T, dir string) []byte {
 }
 
 func TestTimeMachineExcludeOnVMStateAndCacheDirs(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatalf("New(%q): %v", home, err)

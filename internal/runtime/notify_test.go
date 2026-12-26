@@ -414,7 +414,7 @@ func TestBudgetLog(t *testing.T) {
 }
 
 func TestNotifyDialUsesThePinnedAgent(t *testing.T) {
-	r, err := New(t.TempDir())
+	r, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

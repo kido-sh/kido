@@ -58,7 +58,7 @@ func TestValidateTenantID(t *testing.T) {
 }
 
 func TestRuntimeForTenantLayoutAndImmutability(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rootRT, err := NewWithTenant(home, "")
 	if err != nil {
 		t.Fatalf("NewWithTenant root: %v", err)
@@ -227,7 +227,7 @@ func seedTenantSnapshot(t *testing.T, rt *Runtime, snapName string) string {
 
 func TestCrossTenantResolveListSnapshotAndArenaIsolation(t *testing.T) {
 	ctx := context.Background()
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rootRT, err := New(home)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -525,7 +525,7 @@ func makeTenantSnapFixtures(t *testing.T, rt *Runtime, snapName string, ramSize 
 
 func TestSlotPoolDaemonTenantScopingAndCoreSchedAnchor(t *testing.T) {
 	const ramSize = 64 << 20
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rootRT, err := New(home)
 	if err != nil {
 		t.Fatal(err)

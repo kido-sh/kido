@@ -394,7 +394,7 @@ func writeTestSnapFiles(t *testing.T, dir string, ramSize uint64, cpus uint32) {
 
 func TestSlotPoolDaemonAttachesCgroupBeforeResumeAndCleansUpOnError(t *testing.T) {
 	const ramSize = 64 << 20
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rootRT, err := New(home)
 	if err != nil {
 		t.Fatal(err)

@@ -209,7 +209,7 @@ func TestEnsureLinuxKernelCustomURLVerifiedAndCached(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -437,7 +437,7 @@ func TestKernelFetchURLSecurityAndDigestValidation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -576,7 +576,7 @@ func TestImportOCIOfflineModeDisablesKernelDownload(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -636,7 +636,7 @@ func TestEnsureLinuxKernelConcurrentFlockSerialization(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -929,7 +929,7 @@ func TestKernelFetchSecurityHardeningRegressions(t *testing.T) {
 		_, _ = w.Write(bundle)
 	}))
 	defer qsSrv.Close()
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -951,7 +951,7 @@ func TestKernelFetchSecurityHardeningRegressions(t *testing.T) {
 	}
 
 	// 8. Symlinked or group-writable KIDO_HOME/kernels is refused fail-closed.
-	symHome := t.TempDir()
+	symHome := privateTempDir(t)
 	symRT, err := New(symHome)
 	if err != nil {
 		t.Fatal(err)

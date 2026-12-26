@@ -13,7 +13,7 @@ import (
 
 func lcRuntime(t *testing.T) *Runtime {
 	t.Helper()
-	r, err := New(t.TempDir())
+	r, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

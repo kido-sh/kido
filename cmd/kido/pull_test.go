@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -22,8 +23,17 @@ func TestCheckPullPolicy(t *testing.T) {
 	}
 }
 
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod temp dir 0700: %v", err)
+	}
+	return dir
+}
+
 func TestImageOrPull(t *testing.T) {
-	rt, err := runtime.New(t.TempDir())
+	rt, err := runtime.New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

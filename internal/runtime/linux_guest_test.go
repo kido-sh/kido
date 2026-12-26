@@ -151,7 +151,7 @@ func TestGuestBootArgs(t *testing.T) {
 }
 
 func TestImportLinuxAndSaveLoadRoundtrip(t *testing.T) {
-	home1 := t.TempDir()
+	home1 := privateTempDir(t)
 	rt1, err := New(home1)
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ func TestImportLinuxAndSaveLoadRoundtrip(t *testing.T) {
 	if err := rt1.SaveImages(context.Background(), &archive, []string{"linux-test:v1"}); err != nil {
 		t.Fatalf("SaveImages: %v", err)
 	}
-	home2 := t.TempDir()
+	home2 := privateTempDir(t)
 	rt2, err := New(home2)
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +212,7 @@ func TestImportLinuxAndSaveLoadRoundtrip(t *testing.T) {
 }
 
 func TestForkManyAndRollbackValidation(t *testing.T) {
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestForkManyAndRollbackValidation(t *testing.T) {
 }
 
 func TestWaitAgentForkUniqueInjectsUnixTimeAndDetectsUnsupported(t *testing.T) {
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +538,7 @@ func TestSnapshotPoolCacheConcurrentOpenClaimFDs(t *testing.T) {
 }
 
 func TestRollbackAtomicCutoverCancellationAndRace(t *testing.T) {
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestRollbackAtomicCutoverCancellationAndRace(t *testing.T) {
 }
 
 func TestRollbackBackendOSAndFixedPortValidation(t *testing.T) {
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +760,7 @@ func TestDetectExt4UUIDGPTOverflowAndFIFONonBlock(t *testing.T) {
 }
 
 func TestImportLinuxAutoDetectUUIDAndRejectInvalidImageOS(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -928,7 +928,7 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 		t.Fatalf("ociConfig(x86_64) = (%s, %v), want normalized amd64", raw, err)
 	}
 
-	rt1, err := New(t.TempDir())
+	rt1, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -953,7 +953,7 @@ func TestDetectLinuxKernelArchAndAMD64ImportSaveLoad(t *testing.T) {
 	if err := rt1.SaveImages(context.Background(), &tarBuf, []string{"linux-x86:v1"}); err != nil {
 		t.Fatalf("SaveImages(amd64): %v", err)
 	}
-	rt2, err := New(t.TempDir())
+	rt2, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1002,7 +1002,7 @@ func TestForkManyUncappedCountAndDynamicWorkers(t *testing.T) {
 		t.Errorf("maxForkWorkersForCPUs(MaxInt) = %d, want MaxInt", got)
 	}
 
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

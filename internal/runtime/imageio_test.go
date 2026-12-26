@@ -211,7 +211,7 @@ func ioAssertStore(t *testing.T, home string, want ...string) {
 
 func TestImageIORoundTrip(t *testing.T) {
 	ctx := context.Background()
-	src, err := New(t.TempDir())
+	src, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestImageIORoundTrip(t *testing.T) {
 		t.Errorf("the manifest and config do not come before the layers: %v", names)
 	}
 
-	dst, err := New(t.TempDir())
+	dst, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestImageIORoundTrip(t *testing.T) {
 
 func TestImageIORefusesHostileArchives(t *testing.T) {
 	ctx := context.Background()
-	src, err := New(t.TempDir())
+	src, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestImageIORefusesHostileArchives(t *testing.T) {
 			m.Layers[0].Annotations[ociAnnotationUncompressed] = strconv.Itoa(ioTestDiskSize + 4096)
 		})},
 	}
-	dst, err := New(t.TempDir())
+	dst, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

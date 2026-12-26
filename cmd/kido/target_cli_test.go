@@ -36,7 +36,7 @@ func captureCLIOut(t *testing.T, fn func()) string {
 }
 
 func TestImagesTargetColumnAndLegacyFormatCompat(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	t.Setenv("KIDO_HOME", home)
 	rt, err := runtime.New(home)
 	if err != nil {

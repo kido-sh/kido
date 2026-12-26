@@ -592,7 +592,7 @@ func TestWaitAgentForkUniqueTenConcurrentForks(t *testing.T) {
 	checkVMAlive = func(pid int, _ int64) bool { return pid == os.Getpid() }
 	t.Cleanup(func() { checkVMAlive = origAlive })
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)

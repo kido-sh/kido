@@ -158,7 +158,7 @@ func TestFormatSlotClaimPayloadCow3FieldsAndValidation(t *testing.T) {
 }
 
 func TestRustVMMArgsCow3AndLegacyBackwardCompat(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestCow3RuntimeIntegrationDepth14StrictAndTargetResolution(t *testing.T) {
 		t.Skip("Rust kido-vmm binary not built; skipping live cow3 CLI integration test")
 	}
 
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -476,7 +476,7 @@ func TestCow3RuntimeIntegrationDepth14StrictAndTargetResolution(t *testing.T) {
 }
 
 func TestRollbackRejectsStrictToStandardDowngrade(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)

@@ -223,7 +223,7 @@ func TestNetEgressPropagationVZDNSAndStrictDaemonEnforcement(t *testing.T) {
 	}
 
 	// Strict kido-d rejects standard egress downgrade even when inherited or NoDaemon=true.
-	home := t.TempDir()
+	home := privateTempDir(t)
 	d := &SlotPoolDaemon{
 		cfg:   SlotPoolConfig{Home: home, Isolation: IsolationStrict},
 		cache: NewSnapshotPoolCache(4),
@@ -264,7 +264,7 @@ func TestNetEgressPropagationVZDNSAndStrictDaemonEnforcement(t *testing.T) {
 	}
 
 	// QEMU backend fails closed on --net-egress, KIDO_NET_EGRESS, and --isolation=strict with outbound net.
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

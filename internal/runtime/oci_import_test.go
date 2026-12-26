@@ -520,7 +520,7 @@ func TestBinaryISAScanELFAndMachO(t *testing.T) {
 }
 
 func TestImportOCIZeroScanDefaultAndOptInScan(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -621,7 +621,7 @@ func TestImportOCIZeroScanDefaultAndOptInScan(t *testing.T) {
 }
 
 func TestImportOCIDockerSaveAndRemoteRegistry(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
@@ -913,7 +913,7 @@ func TestImportOCISecurityHardeningAndEdgeCases(t *testing.T) {
 	}
 
 	// 6. Missing local .tar path must fail locally without hitting remote registry.
-	rt, err := New(t.TempDir())
+	rt, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

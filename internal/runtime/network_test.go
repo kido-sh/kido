@@ -12,7 +12,7 @@ import (
 func newNetRuntime(t *testing.T) *Runtime {
 	t.Helper()
 	t.Setenv("KIDO_VZ_SUBNET", "")
-	r, err := New(t.TempDir())
+	r, err := New(privateTempDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

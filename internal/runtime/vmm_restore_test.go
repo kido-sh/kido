@@ -1080,7 +1080,7 @@ func TestForkManyPreservesTriggeringErrorOverSiblingCancel(t *testing.T) {
 }
 
 func TestWaitAgentWithReadyBypassesProcFDAndPropagatesError(t *testing.T) {
-	home := t.TempDir()
+	home := privateTempDir(t)
 	rt, err := New(home)
 	if err != nil {
 		t.Fatal(err)
