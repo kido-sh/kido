@@ -25,7 +25,7 @@
 
 CC ?= gcc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter
-LDFLAGS ?= -lvulkan -pthread
+LDFLAGS ?= -lvulkan -pthread -lm
 OUT ?= kido-vk-worker
 PKG_CONFIG ?= pkg-config
 LLVM_LINK_STATIC ?= 0

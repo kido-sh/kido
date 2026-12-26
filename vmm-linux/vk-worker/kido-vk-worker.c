@@ -38,10 +38,28 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+
+#ifndef VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME
+#define VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME "VK_KHR_dynamic_rendering_local_read"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR \
+  ((VkStructureType)1000232000)
+#define VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR ((VkImageLayout)1000232000)
+typedef struct VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR {
+  VkStructureType sType;
+  void *pNext;
+  VkBool32 dynamicRenderingLocalRead;
+} VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR;
+#endif
+#ifndef VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME
+#define VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME "VK_EXT_shader_stencil_export"
+#endif
+
+#define KMTL_OCC_QUERY_CAP 64u
 
 extern char **environ;
 
@@ -246,7 +264,7 @@ typedef struct {
   vk_fn_spec_t *fn_spec;
 } vk_pipeline_t;
 
-typedef struct {
+typedef struct vk_image_backing {
   uint32_t ref_count;
   VkImage image;
   VkDeviceMemory memory;
@@ -262,6 +280,7 @@ typedef struct {
   uint64_t allocated_bytes;
   bool is_cube_compatible;
   uint32_t sw_bc_mtl_fmt;
+  struct vk_image_backing *plane1_backing;
   struct kmtl_texture_desc create_desc;
 } vk_image_backing_t;
 
@@ -325,6 +344,7 @@ typedef struct {
   uint32_t topo_class;
   uint32_t fill_mode;
   uint32_t depth_clamp;
+  bool uses_legacy_rp;
   VkPipeline pipeline;
 } vk_rpso_variant_t;
 
@@ -349,6 +369,7 @@ typedef struct {
   bool frag_is_binary;
   VkDescriptorSetLayout ds_layouts[2];
   VkPipelineLayout pipe_layout;
+  VkRenderPass compat_render_pass;
   bool has_push_constants;
   uint32_t vtx_immediate_slot;
   uint32_t vtx_immediate_size;
@@ -392,6 +413,7 @@ typedef struct {
   size_t cap_desc_pools;
   size_t cur_desc_pool;
   VkQueryPool query_pool;
+  VkQueryPool occ_query_pool;
   VkBuffer staging_buf;
   VkDeviceMemory staging_mem;
   uint8_t *staging_ptr;
@@ -437,6 +459,14 @@ typedef struct {
   VkImageView *deferred_views;
   size_t n_deferred_views;
   size_t cap_deferred_views;
+
+  VkRenderPass *deferred_rps;
+  size_t n_deferred_rps;
+  size_t cap_deferred_rps;
+
+  VkFramebuffer *deferred_fbs;
+  size_t n_deferred_fbs;
+  size_t cap_deferred_fbs;
 
   VkImageLayout (*saved_tex_layouts)[16];
   size_t n_saved_tex_layouts;
@@ -617,6 +647,7 @@ typedef struct {
   bool has_graphics;
   bool queue_has_graphics;
   bool has_dynamic_rendering;
+  bool has_dynamic_rendering_local_read;
   bool has_sync2;
   bool has_ext_dyn_state;
   bool has_mirror_clamp;
@@ -628,6 +659,15 @@ typedef struct {
   bool has_multi_viewport;
   bool has_dual_src_blend;
   bool has_image_cube_array;
+  bool has_shader_output_layer;
+  bool has_shader_clip_distance;
+  bool has_sample_rate_shading;
+  bool has_stencil_export;
+  bool has_occlusion_query_precise;
+  VkResolveModeFlags supported_depth_resolve_modes;
+  VkResolveModeFlags supported_stencil_resolve_modes;
+  bool independent_ds_resolve;
+  bool independent_ds_resolve_none;
   bool has_texture_compression_bc;
   bool force_sw_bc;
   bool has_robust_buffer_access;
@@ -1371,19 +1411,20 @@ static bool slot_ensure_staging(worker_t *w, vk_cmd_slot_t *s) {
 }
 
 static bool create_vk_desc_pool(worker_t *w, VkDescriptorPool *out_pool) {
-  VkDescriptorPoolSize pool_szs[7] = {
+  VkDescriptorPoolSize pool_szs[8] = {
       {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = VK_POOL_SSBO_CAP},
       {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = VK_POOL_UBO_CAP},
       {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = VK_POOL_TEX_CAP},
       {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_POOL_IMG_CAP},
       {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = VK_POOL_SAMP_CAP},
       {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_POOL_COMB_CAP},
+      {.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1024u},
       {.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 512u},
   };
   VkDescriptorPoolCreateInfo dpci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = VK_POOL_MAX_SETS,
-      .poolSizeCount = w->has_raytracing ? 7u : 6u,
+      .poolSizeCount = w->has_raytracing ? 8u : 7u,
       .pPoolSizes = pool_szs,
   };
   return vkCreateDescriptorPool(w->device, &dpci, NULL, out_pool) == VK_SUCCESS;
@@ -1527,6 +1568,34 @@ static bool slot_push_deferred_view(vk_cmd_slot_t *s, VkImageView view) {
   return true;
 }
 
+static bool slot_push_deferred_rp(vk_cmd_slot_t *s, VkRenderPass rp) {
+  if (s->n_deferred_rps == s->cap_deferred_rps) {
+    if (s->cap_deferred_rps > SIZE_MAX / 2u) return false;
+    size_t ncap = s->cap_deferred_rps ? s->cap_deferred_rps * 2u : 8u;
+    if (ncap > SIZE_MAX / sizeof(*s->deferred_rps)) return false;
+    VkRenderPass *nr = realloc(s->deferred_rps, ncap * sizeof(*nr));
+    if (!nr) return false;
+    s->deferred_rps = nr;
+    s->cap_deferred_rps = ncap;
+  }
+  s->deferred_rps[s->n_deferred_rps++] = rp;
+  return true;
+}
+
+static bool slot_push_deferred_fb(vk_cmd_slot_t *s, VkFramebuffer fb) {
+  if (s->n_deferred_fbs == s->cap_deferred_fbs) {
+    if (s->cap_deferred_fbs > SIZE_MAX / 2u) return false;
+    size_t ncap = s->cap_deferred_fbs ? s->cap_deferred_fbs * 2u : 8u;
+    if (ncap > SIZE_MAX / sizeof(*s->deferred_fbs)) return false;
+    VkFramebuffer *nf = realloc(s->deferred_fbs, ncap * sizeof(*nf));
+    if (!nf) return false;
+    s->deferred_fbs = nf;
+    s->cap_deferred_fbs = ncap;
+  }
+  s->deferred_fbs[s->n_deferred_fbs++] = fb;
+  return true;
+}
+
 static void slot_clear_tracking(vk_cmd_slot_t *s) {
   s->n_touched = 0;
   s->n_used_psos = 0;
@@ -1573,6 +1642,14 @@ static void slot_destroy_deferred(worker_t *w, vk_cmd_slot_t *s) {
     vkDestroyPipeline(w->device, s->deferred_pipes[i], NULL);
   }
   s->n_deferred_pipes = 0;
+  for (size_t i = 0; i < s->n_deferred_fbs; i++) {
+    vkDestroyFramebuffer(w->device, s->deferred_fbs[i], NULL);
+  }
+  s->n_deferred_fbs = 0;
+  for (size_t i = 0; i < s->n_deferred_rps; i++) {
+    vkDestroyRenderPass(w->device, s->deferred_rps[i], NULL);
+  }
+  s->n_deferred_rps = 0;
   for (size_t i = 0; i < s->n_deferred_views; i++) {
     vkDestroyImageView(w->device, s->deferred_views[i], NULL);
   }
@@ -1595,6 +1672,7 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
       else w->staging_vram_bytes = 0ULL;
     }
     if (s->query_pool) vkDestroyQueryPool(w->device, s->query_pool, NULL);
+    if (s->occ_query_pool) vkDestroyQueryPool(w->device, s->occ_query_pool, NULL);
     for (size_t i = 0; i < s->n_desc_pools; i++) {
       if (s->desc_pools[i].pool) vkDestroyDescriptorPool(w->device, s->desc_pools[i].pool, NULL);
     }
@@ -1612,6 +1690,8 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
   free(s->used_as_idx);
   free(s->deferred_pipes);
   free(s->deferred_views);
+  free(s->deferred_rps);
+  free(s->deferred_fbs);
   free(s);
 }
 
@@ -1697,6 +1777,16 @@ static vk_cmd_slot_t *cmd_slot_create(worker_t *w, bool disable_ts_on_fail) {
           }
         }
       }
+    }
+  }
+  if (w->has_graphics) {
+    VkQueryPoolCreateInfo oqpci = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_OCCLUSION,
+        .queryCount = KMTL_OCC_QUERY_CAP,
+    };
+    if (vkCreateQueryPool(w->device, &oqpci, NULL, &s->occ_query_pool) != VK_SUCCESS) {
+      s->occ_query_pool = VK_NULL_HANDLE;
     }
   }
   w->all_slots[w->all_slots_len++] = s;
@@ -1814,6 +1904,7 @@ static bool rpso_push_variant(vk_render_pipeline_t *rp,
                               uint32_t topo_class,
                               uint32_t fill_mode,
                               uint32_t depth_clamp,
+                              bool uses_legacy_rp,
                               VkPipeline pipe) {
   if (rp->num_variants >= KMTL_DEF_MAX_RPSO_VARIANTS) return false;
   if (rp->num_variants == rp->variants_cap) {
@@ -1828,6 +1919,7 @@ static bool rpso_push_variant(vk_render_pipeline_t *rp,
       .topo_class = topo_class,
       .fill_mode = fill_mode,
       .depth_clamp = depth_clamp,
+      .uses_legacy_rp = uses_legacy_rp,
       .pipeline = pipe,
   };
   return true;
@@ -1862,6 +1954,37 @@ static vk_client_t *alloc_client_slot(worker_t *w, uint32_t cid, bool *out_quota
   c->client_id = cid;
   w->active_clients++;
   return c;
+}
+
+static bool linux_udmabuf_thp_bug_active(char *release_out, size_t release_cap,
+                                         const char **mode_out) {
+  /* Linux 6.11..7.1 udmabuf 2 MiB shmem THP folio scatterlist bug (commit 5bf888673e0d).
+     If shmem THP is globally forced ([always]/[force]) on an affected kernel, disable udmabuf
+     and fall back cleanly to host-ptr/staging unless explicitly overridden. */
+  if (getenv("KIDO_VK_ALLOW_UNSAFE_THP_UDMABUF") != NULL) return false;
+  struct utsname uts;
+  if (uname(&uts) != 0) return false;
+  int kmaj = 0, kmin = 0;
+  if (sscanf(uts.release, "%d.%d", &kmaj, &kmin) != 2) return false;
+  if (!((kmaj == 6 && kmin >= 11) || (kmaj == 7 && kmin <= 1))) return false;
+  FILE *tf = fopen("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "r");
+  if (!tf) return false;
+  char tbuf[128] = {0};
+  bool forced = false;
+  if (fgets(tbuf, sizeof(tbuf), tf) != NULL) {
+    if (strstr(tbuf, "[always]") != NULL) {
+      forced = true;
+      if (mode_out) *mode_out = "[always]";
+    } else if (strstr(tbuf, "[force]") != NULL) {
+      forced = true;
+      if (mode_out) *mode_out = "[force]";
+    }
+  }
+  fclose(tf);
+  if (forced && release_out && release_cap > 0u) {
+    snprintf(release_out, release_cap, "%s", uts.release);
+  }
+  return forced;
 }
 
 static bool vk_init(worker_t *w) {
@@ -1986,6 +2109,8 @@ static bool vk_init(worker_t *w) {
   bool has_ext_ray_query = false;
   bool has_ext_deferred_host = false;
   bool has_ext_buf_dev_addr = false;
+  bool has_ext_local_read = false;
+  bool has_ext_stencil_export = false;
   if (exts && ext_count > 0) {
     vkEnumerateDeviceExtensionProperties(w->phys_dev, NULL, &ext_count, exts);
     for (uint32_t i = 0; i < ext_count; i++) {
@@ -2022,6 +2147,12 @@ static bool vk_init(worker_t *w) {
 #ifdef VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME
       if (strcmp(exts[i].extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) has_ext_buf_dev_addr = true;
 #endif
+      if (strcmp(exts[i].extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME) == 0) {
+        has_ext_local_read = true;
+      }
+      if (strcmp(exts[i].extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0) {
+        has_ext_stencil_export = true;
+      }
     }
   }
   free(exts);
@@ -2033,9 +2164,15 @@ static bool vk_init(worker_t *w) {
   (void)has_ext_ray_query;
   (void)has_ext_deferred_host;
   (void)has_ext_buf_dev_addr;
+  (void)has_ext_local_read;
+  (void)has_ext_stencil_export;
 
   VkPhysicalDeviceSubgroupProperties sg_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+  };
+  VkPhysicalDeviceDepthStencilResolveProperties ds_resolve_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
+      .pNext = &sg_props,
   };
   VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_mem_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
@@ -2056,7 +2193,7 @@ static bool vk_init(worker_t *w) {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
   };
 #endif
-  void *props_chain = &sg_props;
+  void *props_chain = &ds_resolve_props;
   if (has_ext_host_ptr) {
     host_mem_props.pNext = props_chain;
     props_chain = &host_mem_props;
@@ -2087,6 +2224,10 @@ static bool vk_init(worker_t *w) {
   };
   vkGetPhysicalDeviceProperties2(w->phys_dev, &props2);
   w->subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 16;
+  w->supported_depth_resolve_modes = ds_resolve_props.supportedDepthResolveModes;
+  w->supported_stencil_resolve_modes = ds_resolve_props.supportedStencilResolveModes;
+  w->independent_ds_resolve = ds_resolve_props.independentResolve != VK_FALSE;
+  w->independent_ds_resolve_none = ds_resolve_props.independentResolveNone != VK_FALSE;
   w->subgroup_ops = 0;
   if (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) {
     if (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) w->subgroup_ops |= (1u << 0);
@@ -2210,6 +2351,13 @@ static bool vk_init(worker_t *w) {
     feat12_avail_next = &img_robust_avail;
   }
 #endif
+  VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+  };
+  if (has_ext_local_read) {
+    local_read_avail.pNext = feat12_avail_next;
+    feat12_avail_next = &local_read_avail;
+  }
   VkPhysicalDeviceVulkan12Features feat12_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = feat12_avail_next,
@@ -2240,6 +2388,10 @@ static bool vk_init(worker_t *w) {
   w->has_multi_viewport = feat2_avail.features.multiViewport != VK_FALSE;
   w->has_dual_src_blend = feat2_avail.features.dualSrcBlend != VK_FALSE;
   w->has_image_cube_array = feat2_avail.features.imageCubeArray != VK_FALSE;
+  w->has_shader_output_layer = feat12_avail.shaderOutputLayer != VK_FALSE;
+  w->has_shader_clip_distance = feat2_avail.features.shaderClipDistance != VK_FALSE;
+  w->has_sample_rate_shading = feat2_avail.features.sampleRateShading != VK_FALSE;
+  w->has_occlusion_query_precise = feat2_avail.features.occlusionQueryPrecise != VK_FALSE;
   {
     const char *sw_bc_env = getenv("KIDO_VK_FORCE_SW_BC");
     w->force_sw_bc = (sw_bc_env && strcmp(sw_bc_env, "1") == 0);
@@ -2469,6 +2621,23 @@ static bool vk_init(worker_t *w) {
   }
   w->has_robust_buffer_access = feat2_avail.features.robustBufferAccess != VK_FALSE;
 
+  VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
+  };
+  bool no_local_read_env = (getenv("KIDO_VK_NO_LOCAL_READ") != NULL);
+  if (!no_local_read_env && w->has_dynamic_rendering && has_ext_local_read &&
+      local_read_avail.dynamicRenderingLocalRead) {
+    enabled_exts[enabled_ext_count++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+    local_read_en.dynamicRenderingLocalRead = VK_TRUE;
+    local_read_en.pNext = feat12_en_next;
+    feat12_en_next = &local_read_en;
+    w->has_dynamic_rendering_local_read = true;
+  }
+  if (has_ext_stencil_export) {
+    enabled_exts[enabled_ext_count++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;
+    w->has_stencil_export = true;
+  }
+
   bool enable_vk_mem_model = w->has_coop_matrix_fp16_8x8 || w->has_coop_matrix_fp32_8x8;
   VkPhysicalDeviceVulkan12Features feat12_en = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -2478,6 +2647,7 @@ static bool vk_init(worker_t *w) {
       .storageBuffer8BitAccess = feat12_avail.storageBuffer8BitAccess,
       .shaderSubgroupExtendedTypes = feat12_avail.shaderSubgroupExtendedTypes,
       .samplerMirrorClampToEdge = feat12_avail.samplerMirrorClampToEdge,
+      .shaderOutputLayer = feat12_avail.shaderOutputLayer,
       .bufferDeviceAddress = w->has_raytracing ? VK_TRUE : VK_FALSE,
       .vulkanMemoryModel = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
       .vulkanMemoryModelDeviceScope = enable_vk_mem_model ? VK_TRUE : VK_FALSE,
@@ -2492,6 +2662,9 @@ static bool vk_init(worker_t *w) {
       .robustBufferAccess = w->has_robust_buffer_access ? VK_TRUE : VK_FALSE,
       .shaderInt16 = feat2_avail.features.shaderInt16,
       .shaderInt64 = feat2_avail.features.shaderInt64,
+      .shaderClipDistance = feat2_avail.features.shaderClipDistance,
+      .sampleRateShading = feat2_avail.features.sampleRateShading,
+      .occlusionQueryPrecise = feat2_avail.features.occlusionQueryPrecise,
       .samplerAnisotropy = feat2_avail.features.samplerAnisotropy,
       .fillModeNonSolid = feat2_avail.features.fillModeNonSolid,
       .depthClamp = feat2_avail.features.depthClamp,
@@ -2657,6 +2830,21 @@ static bool vk_init(worker_t *w) {
   }
 
   w->udmabuf_fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+  if (w->shm_base && w->shm_size > 0u) {
+    (void)madvise(w->shm_base, (size_t)w->shm_size, MADV_NOHUGEPAGE);
+  }
+  if (w->udmabuf_fd >= 0) {
+    char krel[128] = {0};
+    const char *thp_mode = NULL;
+    if (linux_udmabuf_thp_bug_active(krel, sizeof(krel), &thp_mode)) {
+      fprintf(stderr,
+              "kido-vk-worker: WARNING: Linux %s has shmem THP %s; disabling udmabuf to avoid "
+              "THP folio scatterlist corruption (commit 5bf888673e0d)\n",
+              krel, thp_mode ? thp_mode : "[forced]");
+      close(w->udmabuf_fd);
+      w->udmabuf_fd = -1;
+    }
+  }
   if (w->has_dmabuf_ext || w->has_host_ptr_ext) {
     VkExternalMemoryHandleTypeFlags probe_types[2];
     size_t n_probe_types = 0;
@@ -2986,6 +3174,10 @@ static void backing_release(worker_t *w, vk_image_backing_t *bk) {
     bk->ref_count--;
     return;
   }
+  if (bk->plane1_backing) {
+    backing_release(w, bk->plane1_backing);
+    bk->plane1_backing = NULL;
+  }
   if (w->tex_vram_bytes >= bk->allocated_bytes) w->tex_vram_bytes -= bk->allocated_bytes;
   else w->tex_vram_bytes = 0ULL;
   if (bk->image) vkDestroyImage(w->device, bk->image, NULL);
@@ -3043,6 +3235,7 @@ static void destroy_render_pipeline_slot_now(worker_t *w, vk_render_pipeline_t *
   }
   free(rp->variants);
   if (rp->pipe_layout) vkDestroyPipelineLayout(w->device, rp->pipe_layout, NULL);
+  if (rp->compat_render_pass) vkDestroyRenderPass(w->device, rp->compat_render_pass, NULL);
   for (uint32_t i = 0; i < 2; i++) {
     if (rp->ds_layouts[i]) vkDestroyDescriptorSetLayout(w->device, rp->ds_layouts[i], NULL);
   }
@@ -5548,6 +5741,7 @@ static bool build_worker_air2_caps_for_stage(const worker_t *w,
       .has_coop_matrix_fp32_8x8 = w->has_coop_matrix_fp32_8x8,
       .has_ray_query = w->has_raytracing,
       .has_subgroup_extended_types = w->has_subgroup_extended_types,
+      .has_stencil_export = w->has_stencil_export,
       .max_workgroup_memory = w->props.limits.maxComputeSharedMemorySize,
       .subgroup_ops = w->subgroup_ops,
       .subgroup_size = w->subgroup_size,
@@ -6201,7 +6395,7 @@ static size_t count_client_render_pipelines(worker_t *w, uint32_t cid) {
 static void layout_stage_access(VkImageLayout layout,
                                 VkPipelineStageFlags2 *out_stage,
                                 VkAccessFlags2 *out_access) {
-  switch (layout) {
+  switch ((uint32_t)layout) {
   case VK_IMAGE_LAYOUT_UNDEFINED:
     *out_stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
     *out_access = 0;
@@ -6222,6 +6416,11 @@ static void layout_stage_access(VkImageLayout layout,
   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
     *out_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     *out_access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    break;
+  case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR:
+    *out_stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    *out_access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                  VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
     break;
   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
     *out_stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
@@ -6302,9 +6501,11 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
                                                  uint32_t level,
                                                  uint32_t slice,
                                                  uint32_t depth_plane,
+                                                 uint32_t layer_count,
                                                  VkImageAspectFlags aspect,
                                                  vk_cmd_slot_t *slot) {
   if (!tex || !tex->backing) return VK_NULL_HANDLE;
+  if (layer_count == 0u) layer_count = 1u;
   uint32_t abs_mip = 0u;
   uint32_t abs_layer = 0u;
   if (!kido_vk_validate_attachment_coords(tex->mtl_texture_type, tex->mip_levels, tex->total_slices,
@@ -6314,8 +6515,24 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
                                             &abs_mip, &abs_layer)) {
     return VK_NULL_HANDLE;
   }
+  if (layer_count > 1u) {
+    if (tex->mtl_texture_type == 7u) {
+      uint32_t view_mip_d = (level < 32u) ? (tex->depth >> level) : 0u;
+      if (view_mip_d == 0u) view_mip_d = 1u;
+      uint32_t bk_mip_d = tex->backing->depth >> abs_mip;
+      if (bk_mip_d == 0u) bk_mip_d = 1u;
+      if (layer_count > view_mip_d - depth_plane || layer_count > bk_mip_d - abs_layer) {
+        return VK_NULL_HANDLE;
+      }
+    } else {
+      if (layer_count > tex->total_slices - slice ||
+          layer_count > tex->backing->array_layers - abs_layer) {
+        return VK_NULL_HANDLE;
+      }
+    }
+  }
 
-  if (abs_mip == 0 && abs_layer == 0 && tex->backing->mip_levels == 1 &&
+  if (layer_count == 1u && abs_mip == 0 && abs_layer == 0 && tex->backing->mip_levels == 1 &&
       tex->backing->array_layers == 1 && tex->backing->depth == 1 &&
       tex->view_type == VK_IMAGE_VIEW_TYPE_2D && aspect == tex->pixfmt.aspect_mask &&
       tex->attach_view != VK_NULL_HANDLE) {
@@ -6324,20 +6541,27 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
 
   VkImageViewType att_vtype =
       (tex->mtl_texture_type == 0u || tex->mtl_texture_type == 1u)
-          ? VK_IMAGE_VIEW_TYPE_1D
-          : VK_IMAGE_VIEW_TYPE_2D;
+          ? ((layer_count > 1u) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
+          : ((layer_count > 1u) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+  /* Vulkan requires identity component swizzle on all render pass attachment views. */
+  VkComponentMapping identity_swizzle = {
+      .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+  };
   VkImageViewCreateInfo ivci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = tex->backing->image,
       .viewType = att_vtype,
       .format = tex->pixfmt.vk_format,
-      .components = tex->swizzle,
+      .components = identity_swizzle,
       .subresourceRange = {
           .aspectMask = aspect,
           .baseMipLevel = abs_mip,
           .levelCount = 1,
           .baseArrayLayer = abs_layer,
-          .layerCount = 1,
+          .layerCount = layer_count,
       },
   };
   VkImageView view = VK_NULL_HANDLE;
@@ -6347,6 +6571,154 @@ static VkImageView get_or_create_attachment_view(worker_t *w,
     return VK_NULL_HANDLE;
   }
   return view;
+}
+
+static VkRenderPass create_fbfetch_render_pass(worker_t *w,
+                                               uint32_t color_count,
+                                               const VkFormat *color_formats,
+                                               const VkAttachmentLoadOp *color_loads,
+                                               const VkAttachmentStoreOp *color_stores,
+                                               VkFormat depth_format,
+                                               VkAttachmentLoadOp depth_load,
+                                               VkAttachmentStoreOp depth_store,
+                                               VkFormat stencil_format,
+                                               VkAttachmentLoadOp stencil_load,
+                                               VkAttachmentStoreOp stencil_store,
+                                               uint32_t sample_count) {
+  VkSampleCountFlagBits vk_samples = VK_SAMPLE_COUNT_1_BIT;
+  (void)kido_vk_map_sample_count(sample_count ? sample_count : 1u, &vk_samples);
+
+  VkAttachmentDescription atts[KMTL_MAX_COLOR_ATTACHMENTS + 1u];
+  VkAttachmentReference color_refs[KMTL_MAX_COLOR_ATTACHMENTS];
+  VkAttachmentReference input_refs[KMTL_MAX_COLOR_ATTACHMENTS];
+  uint32_t n_att = 0u;
+  for (uint32_t i = 0u; i < color_count; i++) {
+    if (color_formats[i] == VK_FORMAT_UNDEFINED) {
+      color_refs[i] = (VkAttachmentReference){.attachment = VK_ATTACHMENT_UNUSED, .layout = VK_IMAGE_LAYOUT_UNDEFINED};
+      input_refs[i] = (VkAttachmentReference){.attachment = VK_ATTACHMENT_UNUSED, .layout = VK_IMAGE_LAYOUT_UNDEFINED};
+      continue;
+    }
+    uint32_t aidx = n_att++;
+    atts[aidx] = (VkAttachmentDescription){
+        .format = color_formats[i],
+        .samples = vk_samples,
+        .loadOp = color_loads ? color_loads[i] : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = color_stores ? color_stores[i] : VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    color_refs[i] = (VkAttachmentReference){.attachment = aidx, .layout = VK_IMAGE_LAYOUT_GENERAL};
+    input_refs[i] = (VkAttachmentReference){.attachment = aidx, .layout = VK_IMAGE_LAYOUT_GENERAL};
+  }
+
+  bool has_ds = (depth_format != VK_FORMAT_UNDEFINED || stencil_format != VK_FORMAT_UNDEFINED);
+  VkAttachmentReference ds_ref = {.attachment = VK_ATTACHMENT_UNUSED, .layout = VK_IMAGE_LAYOUT_UNDEFINED};
+  if (has_ds) {
+    uint32_t ds_idx = n_att++;
+    VkFormat ds_fmt = (depth_format != VK_FORMAT_UNDEFINED) ? depth_format : stencil_format;
+    atts[ds_idx] = (VkAttachmentDescription){
+        .format = ds_fmt,
+        .samples = vk_samples,
+        .loadOp = depth_load,
+        .storeOp = depth_store,
+        .stencilLoadOp = stencil_load,
+        .stencilStoreOp = stencil_store,
+        .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    ds_ref = (VkAttachmentReference){
+        .attachment = ds_idx,
+        .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+  }
+
+  VkSubpassDescription subpass = {
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .inputAttachmentCount = color_count,
+      .pInputAttachments = color_count ? input_refs : NULL,
+      .colorAttachmentCount = color_count,
+      .pColorAttachments = color_count ? color_refs : NULL,
+      .pDepthStencilAttachment = has_ds ? &ds_ref : NULL,
+  };
+  VkSubpassDependency dep = {
+      .srcSubpass = 0u,
+      .dstSubpass = 0u,
+      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+  };
+  VkRenderPassCreateInfo rpci = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = n_att,
+      .pAttachments = n_att ? atts : NULL,
+      .subpassCount = 1u,
+      .pSubpasses = &subpass,
+      .dependencyCount = 1u,
+      .pDependencies = &dep,
+  };
+  VkRenderPass out = VK_NULL_HANDLE;
+  return (vkCreateRenderPass(w->device, &rpci, NULL, &out) == VK_SUCCESS) ? out : VK_NULL_HANDLE;
+}
+
+static bool begin_fbfetch_legacy_render_pass(worker_t *w,
+                                             vk_cmd_slot_t *slot,
+                                             VkCommandBuffer cmd_buf,
+                                             uint32_t color_count,
+                                             const VkFormat *color_fmts,
+                                             const VkAttachmentLoadOp *color_loads,
+                                             const VkAttachmentStoreOp *color_stores,
+                                             VkFormat depth_fmt,
+                                             VkAttachmentLoadOp depth_load,
+                                             VkAttachmentStoreOp depth_store,
+                                             VkFormat stencil_fmt,
+                                             VkAttachmentLoadOp stencil_load,
+                                             VkAttachmentStoreOp stencil_store,
+                                             uint32_t sample_count,
+                                             uint32_t fb_att_count,
+                                             const VkImageView *fb_views,
+                                             const VkClearValue *clears,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             uint32_t layer_count,
+                                             const char **err_out) {
+  VkRenderPass lrp = create_fbfetch_render_pass(
+      w, color_count, color_fmts, color_loads, color_stores,
+      depth_fmt, depth_load, depth_store, stencil_fmt, stencil_load, stencil_store, sample_count);
+  if (lrp == VK_NULL_HANDLE || !slot_push_deferred_rp(slot, lrp)) {
+    if (lrp != VK_NULL_HANDLE) vkDestroyRenderPass(w->device, lrp, NULL);
+    *err_out = "failed creating framebuffer-fetch fallback VkRenderPass";
+    return false;
+  }
+  VkFramebufferCreateInfo fbci = {
+      .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = lrp,
+      .attachmentCount = fb_att_count,
+      .pAttachments = fb_att_count ? fb_views : NULL,
+      .width = width,
+      .height = height,
+      .layers = layer_count,
+  };
+  VkFramebuffer lfb = VK_NULL_HANDLE;
+  if (vkCreateFramebuffer(w->device, &fbci, NULL, &lfb) != VK_SUCCESS ||
+      !slot_push_deferred_fb(slot, lfb)) {
+    if (lfb != VK_NULL_HANDLE) vkDestroyFramebuffer(w->device, lfb, NULL);
+    *err_out = "failed creating framebuffer-fetch fallback VkFramebuffer";
+    return false;
+  }
+  VkRenderPassBeginInfo rpbi = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = lrp,
+      .framebuffer = lfb,
+      .renderArea = {{0, 0}, {width, height}},
+      .clearValueCount = fb_att_count,
+      .pClearValues = fb_att_count ? clears : NULL,
+  };
+  vkCmdBeginRenderPass(cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+  return true;
 }
 
 static bool build_fn_spec_info(const vk_func_const_t *consts,
@@ -6394,7 +6766,8 @@ static VkPipeline create_vk_render_pipeline_variant(worker_t *w,
                                                     const vk_render_pipeline_t *rp,
                                                     uint32_t topo_class,
                                                     uint32_t fill_mode,
-                                                    uint32_t depth_clamp) {
+                                                    uint32_t depth_clamp,
+                                                    VkRenderPass legacy_rp) {
   VkSpecializationMapEntry *v_entries = NULL, *f_entries = NULL;
   uint8_t *v_data = NULL, *f_data = NULL;
   VkSpecializationInfo v_sinfo = {0}, f_sinfo = {0};
@@ -6564,7 +6937,7 @@ static VkPipeline create_vk_render_pipeline_variant(worker_t *w,
 
   VkGraphicsPipelineCreateInfo gpci = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-      .pNext = &rend,
+      .pNext = (legacy_rp != VK_NULL_HANDLE) ? NULL : &rend,
       .stageCount = n_stages,
       .pStages = stages,
       .pVertexInputState = &vi,
@@ -6576,7 +6949,7 @@ static VkPipeline create_vk_render_pipeline_variant(worker_t *w,
       .pColorBlendState = &cb,
       .pDynamicState = &dyn,
       .layout = rp->pipe_layout,
-      .renderPass = VK_NULL_HANDLE,
+      .renderPass = legacy_rp,
       .subpass = 0,
   };
 
@@ -6593,17 +6966,31 @@ static VkPipeline get_or_create_render_variant(worker_t *w,
                                                vk_render_pipeline_t *rp,
                                                uint32_t topo_class,
                                                uint32_t fill_mode,
-                                               uint32_t depth_clamp) {
+                                               uint32_t depth_clamp,
+                                               bool uses_legacy_rp) {
   for (size_t i = 0; i < rp->num_variants; i++) {
     if (rp->variants[i].topo_class == topo_class &&
         rp->variants[i].fill_mode == fill_mode &&
-        rp->variants[i].depth_clamp == depth_clamp) {
+        rp->variants[i].depth_clamp == depth_clamp &&
+        rp->variants[i].uses_legacy_rp == uses_legacy_rp) {
       return rp->variants[i].pipeline;
     }
   }
-  VkPipeline pipe = create_vk_render_pipeline_variant(w, rp, topo_class, fill_mode, depth_clamp);
+  VkRenderPass use_rp = VK_NULL_HANDLE;
+  if (uses_legacy_rp) {
+    if (rp->compat_render_pass == VK_NULL_HANDLE) {
+      rp->compat_render_pass = create_fbfetch_render_pass(
+          w, rp->color_count, rp->color_formats, NULL, NULL, rp->depth_format,
+          VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, rp->stencil_format,
+          VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, rp->sample_count);
+      if (rp->compat_render_pass == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    }
+    use_rp = rp->compat_render_pass;
+  }
+  VkPipeline pipe =
+      create_vk_render_pipeline_variant(w, rp, topo_class, fill_mode, depth_clamp, use_rp);
   if (pipe == VK_NULL_HANDLE) return VK_NULL_HANDLE;
-  if (!rpso_push_variant(rp, topo_class, fill_mode, depth_clamp, pipe)) {
+  if (!rpso_push_variant(rp, topo_class, fill_mode, depth_clamp, uses_legacy_rp, pipe)) {
     vkDestroyPipeline(w->device, pipe, NULL);
     return VK_NULL_HANDLE;
   }
@@ -7079,8 +7466,20 @@ typedef struct {
   uint32_t rt_w;
   uint32_t rt_h;
   uint32_t eff_color_count;
+  uint32_t layer_count;
   bool has_depth;
   bool has_stencil;
+  bool using_legacy_rp;
+  VkImageView color_att_views[KMTL_MAX_COLOR_ATTACHMENTS];
+  VkImageLayout color_att_layouts[KMTL_MAX_COLOR_ATTACHMENTS];
+
+  bool occ_active;
+  uint32_t occ_cur_query;
+  uint32_t occ_next_query;
+  uint32_t occ_rec_count;
+  uint32_t occ_rec_qidx[KMTL_OCC_QUERY_CAP];
+  ptrdiff_t occ_rec_buf[KMTL_OCC_QUERY_CAP];
+  uint64_t occ_rec_off[KMTL_OCC_QUERY_CAP];
 
   struct kmtl_viewport_data viewports[KMTL_MAX_VIEWPORTS];
   uint32_t num_viewports;
@@ -7201,7 +7600,9 @@ static bool bind_stage_descriptor_set(worker_t *w,
                                       const uint32_t *bytes_len,
                                       const ptrdiff_t *tex_idx,
                                       const ptrdiff_t *samp_idx,
-                                      const ptrdiff_t *accel_idx) {
+                                      const ptrdiff_t *accel_idx,
+                                      const VkImageView *input_att_views,
+                                      const VkImageLayout *input_att_layouts) {
   if (!stage_has_bindings(spv, target_set, extra_ssbo_mask)) return true;
 
   VkDescriptorSet dset = VK_NULL_HANDLE;
@@ -7371,6 +7772,27 @@ static bool bind_stage_descriptor_set(worker_t *w,
         };
         nii++;
         nw++;
+      } else if (bd->desc_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+        uint32_t aidx = bd->input_att_index;
+        if (target_set != 1u || aidx >= KMTL_MAX_COLOR_ATTACHMENTS ||
+            !input_att_views || !input_att_layouts || input_att_views[aidx] == VK_NULL_HANDLE) {
+          return false;
+        }
+        diis[nii] = (VkDescriptorImageInfo){
+            .sampler = VK_NULL_HANDLE,
+            .imageView = input_att_views[aidx],
+            .imageLayout = input_att_layouts[aidx],
+        };
+        writes[nw] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset,
+            .dstBinding = bd->binding,
+            .descriptorCount = 1u,
+            .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+            .pImageInfo = &diis[nii],
+        };
+        nii++;
+        nw++;
       } else if (bd->desc_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
         if (!w->has_raytracing || !accel_idx || bd->binding >= KMTL_MAX_BUFFER_SLOTS ||
             nas >= KMTL_MAX_BUFFER_SLOTS) {
@@ -7441,7 +7863,8 @@ static bool prepare_draw_call(worker_t *w,
     return false;
   }
   uint32_t topo_class = kido_vk_topology_class(vk_topo);
-  VkPipeline pipe = get_or_create_render_variant(w, rpso, topo_class, rs->fill_mode, rs->depth_clip_mode);
+  VkPipeline pipe = get_or_create_render_variant(
+      w, rpso, topo_class, rs->fill_mode, rs->depth_clip_mode, rs->using_legacy_rp);
   if (pipe == VK_NULL_HANDLE) {
     *out_err = "vkCreateGraphicsPipelines failed";
     return false;
@@ -7599,10 +8022,27 @@ static bool prepare_draw_call(worker_t *w,
   }
 
   /* Bind descriptor set 0 (vertex) and set 1 (fragment). */
+  if (rpso->has_frag && rpso->frag_spv.input_att_mask != 0u) {
+    /* Synchronize prior color writes/clears before fragment input attachment reads. */
+    VkMemoryBarrier2 fb_mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+    };
+    VkDependencyInfo fb_dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        .memoryBarrierCount = 1u,
+        .pMemoryBarriers = &fb_mb,
+    };
+    w->pfn_cmd_pipeline_barrier2(cmd_buf, &fb_dep);
+  }
   if (!bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[0], 0u, &rpso->vtx_spv, 0u, rpso->vtx_is_binary,
                                  rs->buf_idx[0], rs->buf_off[0], rs->is_bytes[0], rs->bytes_off[0],
-                                 rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0], NULL)) {
+                                 rs->bytes_len[0], rs->tex_idx[0], rs->samp_idx[0], NULL, NULL, NULL)) {
     *out_err = "failed to bind vertex descriptor set";
     return false;
   }
@@ -7610,7 +8050,8 @@ static bool prepare_draw_call(worker_t *w,
       !bind_stage_descriptor_set(w, slot, VK_PIPELINE_BIND_POINT_GRAPHICS, rpso->pipe_layout,
                                  rpso->ds_layouts[1], 1u, &rpso->frag_spv, 0u, rpso->frag_is_binary,
                                  rs->buf_idx[1], rs->buf_off[1], rs->is_bytes[1], rs->bytes_off[1],
-                                 rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1], NULL)) {
+                                 rs->bytes_len[1], rs->tex_idx[1], rs->samp_idx[1], NULL,
+                                 rs->color_att_views, rs->color_att_layouts)) {
     *out_err = "failed to bind fragment descriptor set";
     return false;
   }
@@ -7957,6 +8398,8 @@ static bool handle_commit(worker_t *w,
   /* Pass 1: Validate full stream and collect touched resources with zero GPU side effects. */
   {
     bool in_comp = false, in_blit = false, in_render = false, in_accel = false;
+    uint32_t rp_color_att_mask = 0u;
+    uint32_t rp_occ_queries = 0u;
     uint64_t rp_stage_cursor = 0ULL;
     ptrdiff_t cur_pso_idx = -1;
     ptrdiff_t cur_rpso_idx = -1;
@@ -8661,12 +9104,21 @@ static bool handle_commit(worker_t *w,
         size_t need = sizeof(rp) + (size_t)rp.color_count * sizeof(struct kmtl_rp_color_attach);
         if (hdr.size < need) { bad = true; break; }
         uint32_t rt_w = rp.rt_width, rt_h = rp.rt_height;
+        uint32_t rp_layers = (rp.rt_array_length > 1u) ? rp.rt_array_length : 1u;
+        if (rp_layers > 1u && w->props.limits.maxFramebufferLayers > 0u &&
+            rp_layers > w->props.limits.maxFramebufferLayers) {
+          bad = true;
+          bad_reason = "render pass rt_array_length exceeds maxFramebufferLayers";
+          break;
+        }
         uint32_t rp_samples = 0u;
+        uint32_t pass_color_mask = 0u;
         const uint8_t *ca_ptr = rec + sizeof(rp);
         for (uint32_t i = 0; i < rp.color_count && !bad; i++) {
           struct kmtl_rp_color_attach ca;
           memcpy(&ca, ca_ptr + (size_t)i * sizeof(ca), sizeof(ca));
           if (ca.tex_handle == 0) continue;
+          pass_color_mask |= (1u << i);
           VkAttachmentLoadOp lop;
           VkAttachmentStoreOp sop;
           bool res = false;
@@ -8678,7 +9130,7 @@ static bool handle_commit(worker_t *w,
           if (tidx < 0) { bad = true; bad_reason = "unknown color attachment texture"; break; }
           const vk_texture_t *t = &w->textures[tidx];
           if (!t->backing || t->pixfmt.is_depth || t->pixfmt.is_stencil || t->pixfmt.is_compressed ||
-              t->sw_bc_mtl_fmt != 0u ||
+              t->pixfmt.is_ycbcr_2p || t->sw_bc_mtl_fmt != 0u ||
               !kido_vk_validate_attachment_coords(t->mtl_texture_type, t->mip_levels, t->total_slices,
                                                     t->depth, t->base_level, t->base_slice,
                                                     t->backing->mip_levels, t->backing->array_layers,
@@ -8687,6 +9139,21 @@ static bool handle_commit(worker_t *w,
             bad = true;
             bad_reason = "invalid color attachment";
             break;
+          }
+          if (rp_layers > 1u) {
+            if (t->mtl_texture_type == 7u) {
+              uint32_t md = (ca.level < 32u) ? (t->depth >> ca.level) : 0u;
+              if (!md) md = 1u;
+              if (rp_layers > md - ca.depth_plane) {
+                bad = true;
+                bad_reason = "color 3D attachment depth smaller than rt_array_length";
+                break;
+              }
+            } else if (rp_layers > t->total_slices - ca.slice) {
+              bad = true;
+              bad_reason = "color attachment layers smaller than rt_array_length";
+              break;
+            }
           }
           if (rp_samples == 0u) rp_samples = t->sample_count;
           else if (rp_samples != t->sample_count) {
@@ -8864,6 +9331,8 @@ static bool handle_commit(worker_t *w,
         }
         if (!bad) {
           in_render = true;
+          rp_color_att_mask = pass_color_mask;
+          rp_occ_queries = 0u;
           rp_stage_cursor = 0ULL;
           cur_rpso_idx = -1;
           memset(r_buf_off, 0, sizeof(r_buf_off));
@@ -8954,6 +9423,35 @@ static bool handle_commit(worker_t *w,
 
       case KMTL_CMD_SET_BLEND_COLOR: {
         if (!in_render || hdr.size < sizeof(struct kmtl_cmd_set_blend_color)) { bad = true; break; }
+        break;
+      }
+
+      case KMTL_CMD_SET_VISIBILITY_RESULT_MODE: {
+        if (!in_render || hdr.size < sizeof(struct kmtl_cmd_set_visibility_mode)) { bad = true; break; }
+        struct kmtl_cmd_set_visibility_mode c;
+        memcpy(&c, rec, sizeof(c));
+        if (c.mode > KMTL_VISIBILITY_MODE_COUNTING) {
+          bad = true;
+          bad_reason = "invalid visibility result mode";
+          break;
+        }
+        if (c.mode != KMTL_VISIBILITY_MODE_DISABLED) {
+          if (rp_occ_queries >= KMTL_OCC_QUERY_CAP) {
+            bad = true;
+            bad_reason = "occlusion query count exceeds per-pass limit";
+            break;
+          }
+          ptrdiff_t bidx = find_buffer_idx(w, c.buf_handle, req->client_id);
+          if (bidx < 0 || (c.offset & 7ULL) != 0ULL ||
+              c.offset > w->buffers[bidx].aligned_len ||
+              w->buffers[bidx].aligned_len - c.offset < 8ULL) {
+            bad = true;
+            bad_reason = "invalid visibility result buffer or offset";
+            break;
+          }
+          TOUCH_BUF_IDX((size_t)bidx, true);
+          rp_occ_queries++;
+        }
         break;
       }
 
@@ -9273,6 +9771,13 @@ static bool handle_commit(worker_t *w,
               }
               TOUCH_TEX_IDX((size_t)r_tex_idx[st][tslot]);
               TOUCH_SAMP_IDX((size_t)r_samp_idx[st][tslot]);
+            } else if (bd->desc_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+              if (st != 1u || bd->input_att_index >= KMTL_MAX_COLOR_ATTACHMENTS ||
+                  (rp_color_att_mask & (1u << bd->input_att_index)) == 0u) {
+                bad = true;
+                bad_reason = "fragment framebuffer fetch references unbound color attachment";
+                break;
+              }
             }
           }
         }
@@ -9596,8 +10101,29 @@ static bool handle_commit(worker_t *w,
 
     case KMTL_CMD_END_ENCODER:
       if (rs.active) {
-        w->pfn_cmd_end_rendering(cmd_buf);
+        if (rs.occ_active && slot->occ_query_pool) {
+          vkCmdEndQuery(cmd_buf, slot->occ_query_pool, rs.occ_cur_query);
+          rs.occ_active = false;
+        }
+        if (rs.using_legacy_rp) {
+          vkCmdEndRenderPass(cmd_buf);
+        } else {
+          w->pfn_cmd_end_rendering(cmd_buf);
+        }
+        if (rs.occ_rec_count > 0u && slot->occ_query_pool) {
+          for (uint32_t qi = 0u; qi < rs.occ_rec_count; qi++) {
+            ptrdiff_t bidx = rs.occ_rec_buf[qi];
+            if (bidx >= 0 && (size_t)bidx < w->buffers_cap && w->buffers[bidx].active) {
+              vkCmdCopyQueryPoolResults(
+                  cmd_buf, slot->occ_query_pool, rs.occ_rec_qidx[qi], 1u,
+                  w->buffers[bidx].buffer, rs.occ_rec_off[qi], sizeof(uint64_t),
+                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            }
+          }
+          emit_full_barrier(w, cmd_buf);
+        }
         rs.active = false;
+        rs.using_legacy_rp = false;
         rs.cur_rpso_idx = -1;
       } else {
         if (in_comp_concurrent && any_gpu_cmd) emit_full_barrier(w, cmd_buf);
@@ -9767,7 +10293,7 @@ static bool handle_commit(worker_t *w,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
                                      bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
-                                     comp_accel_idx)) {
+                                     comp_accel_idx, NULL, NULL)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = "vkAllocateDescriptorSets failed";
@@ -9861,7 +10387,7 @@ static bool handle_commit(worker_t *w,
                                      cur_pso->ds_layout, 0u, &cur_pso->spv_info, cur_pso->binding_mask,
                                      cur_pso->is_binary, bound_buf_idx, bound_off, bound_is_bytes,
                                      bound_bytes_off, bound_bytes_len, comp_tex_idx, comp_samp_idx,
-                                     comp_accel_idx)) {
+                                     comp_accel_idx, NULL, NULL)) {
         bad = true;
         gpu_fatal = did_intermediate_flush;
         bad_reason = "vkAllocateDescriptorSets failed";
@@ -10440,7 +10966,10 @@ static bool handle_commit(worker_t *w,
       }
 
       /* Look ahead to matching END_ENCODER: transition sampled/storage textures BEFORE vkCmdBeginRendering,
-         and ensure eff_color_count covers any pipeline bound in this pass (up to rp.color_count). */
+         detect framebuffer fetch input attachments & occlusion queries, and ensure eff_color_count
+         covers any pipeline bound in this pass (up to rp.color_count). */
+      uint32_t rp_input_att_mask = 0u;
+      bool rp_uses_occ_query = false;
       {
         size_t scan = pos;
         uint32_t storage_mask[2] = {0, 0};
@@ -10450,7 +10979,9 @@ static bool handle_commit(worker_t *w,
           const uint8_t *srec = stream + scan;
           scan += sh.size;
           if (sh.op == KMTL_CMD_END_ENCODER) break;
-          if (sh.op == KMTL_CMD_SET_RENDER_PIPELINE) {
+          if (sh.op == KMTL_CMD_SET_VISIBILITY_RESULT_MODE) {
+            rp_uses_occ_query = true;
+          } else if (sh.op == KMTL_CMD_SET_RENDER_PIPELINE) {
             struct kmtl_cmd_set_state c;
             memcpy(&c, srec, sizeof(c));
             vk_render_pipeline_t *rp_scan = find_render_pipeline(w, c.state_handle, req->client_id);
@@ -10459,7 +10990,10 @@ static bool handle_commit(worker_t *w,
                 eff_color_count = rp_scan->color_count;
               }
               storage_mask[0] |= rp_scan->vtx_spv.storage_tex_mask[0];
-              if (rp_scan->has_frag) storage_mask[1] |= rp_scan->frag_spv.storage_tex_mask[1];
+              if (rp_scan->has_frag) {
+                storage_mask[1] |= rp_scan->frag_spv.storage_tex_mask[1];
+                rp_input_att_mask |= rp_scan->frag_spv.input_att_mask;
+              }
             }
           }
         }
@@ -10493,8 +11027,35 @@ static bool handle_commit(worker_t *w,
         }
       }
 
+      if (rp_uses_occ_query && slot->occ_query_pool) {
+        vkCmdResetQueryPool(cmd_buf, slot->occ_query_pool, 0u, KMTL_OCC_QUERY_CAP);
+      }
+
+      uint32_t layer_count = (rp.rt_array_length > 1u) ? rp.rt_array_length : 1u;
+      bool rp_uses_fbfetch = (rp_input_att_mask != 0u);
+      bool rp_use_legacy_rp = rp_uses_fbfetch && !w->has_dynamic_rendering_local_read;
+      VkImageLayout color_att_layout =
+          rp_uses_fbfetch
+              ? (w->has_dynamic_rendering_local_read ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+                                                     : VK_IMAGE_LAYOUT_GENERAL)
+              : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
       /* Build VkRenderingAttachmentInfo structs and transition all render pass attachments. */
       VkRenderingAttachmentInfo color_atts[KMTL_MAX_COLOR_ATTACHMENTS];
+      VkImageView pass_color_views[KMTL_MAX_COLOR_ATTACHMENTS] = {0};
+      VkImageLayout pass_color_layouts[KMTL_MAX_COLOR_ATTACHMENTS] = {0};
+      VkFormat legacy_color_fmts[KMTL_MAX_COLOR_ATTACHMENTS];
+      VkAttachmentLoadOp legacy_color_loads[KMTL_MAX_COLOR_ATTACHMENTS];
+      VkAttachmentStoreOp legacy_color_stores[KMTL_MAX_COLOR_ATTACHMENTS];
+      VkClearValue legacy_clears[KMTL_MAX_COLOR_ATTACHMENTS + 1u];
+      VkImageView legacy_fb_views[KMTL_MAX_COLOR_ATTACHMENTS + 1u];
+      uint32_t legacy_fb_count = 0u;
+      uint32_t pass_sample_count = 1u;
+      for (uint32_t i = 0; i < KMTL_MAX_COLOR_ATTACHMENTS; i++) {
+        legacy_color_fmts[i] = VK_FORMAT_UNDEFINED;
+        legacy_color_loads[i] = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        legacy_color_stores[i] = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      }
       for (uint32_t i = 0; i < eff_color_count && !bad; i++) {
         memset(&color_atts[i], 0, sizeof(color_atts[i]));
         color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -10503,16 +11064,19 @@ static bool handle_commit(worker_t *w,
           continue;
         }
         vk_texture_t *t = find_texture(w, cas[i].tex_handle, req->client_id);
+        pass_sample_count = t->sample_count;
         uint32_t amip = t->base_level + cas[i].level;
-        cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        cmd_transition_image(w, cmd_buf, t->backing, amip, 1u, color_att_layout);
         VkImageView view = get_or_create_attachment_view(w, t, cas[i].level, cas[i].slice, cas[i].depth_plane,
-                                                         VK_IMAGE_ASPECT_COLOR_BIT, slot);
+                                                         layer_count, VK_IMAGE_ASPECT_COLOR_BIT, slot);
         if (view == VK_NULL_HANDLE) {
           bad = true;
           gpu_fatal = did_intermediate_flush;
           bad_reason = "failed creating color attachment view";
           break;
         }
+        pass_color_views[i] = view;
+        pass_color_layouts[i] = color_att_layout;
         VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_STORE;
         bool wants_res = false;
@@ -10520,7 +11084,7 @@ static bool handle_commit(worker_t *w,
         (void)kido_vk_map_store_op(cas[i].store_action, &sop, &wants_res);
 
         color_atts[i].imageView = view;
-        color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_atts[i].imageLayout = color_att_layout;
         color_atts[i].loadOp = lop;
         color_atts[i].storeOp = sop;
         if (t->pixfmt.is_uint) {
@@ -10539,13 +11103,18 @@ static bool handle_commit(worker_t *w,
           color_atts[i].clearValue.color.float32[2] = clamp_clear_f32(cas[i].clear_b);
           color_atts[i].clearValue.color.float32[3] = clamp_clear_f32(cas[i].clear_a);
         }
+        legacy_color_fmts[i] = t->pixfmt.vk_format;
+        legacy_color_loads[i] = lop;
+        legacy_color_stores[i] = sop;
+        legacy_clears[legacy_fb_count] = color_atts[i].clearValue;
+        legacy_fb_views[legacy_fb_count++] = view;
         if (wants_res && cas[i].resolve_tex_handle != 0 && t->sample_count > 1u) {
           vk_texture_t *rt = find_texture(w, cas[i].resolve_tex_handle, req->client_id);
           uint32_t rmip = rt->base_level + cas[i].resolve_level;
           cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
           VkImageView rview = get_or_create_attachment_view(w, rt, cas[i].resolve_level, cas[i].resolve_slice,
-                                                            cas[i].resolve_depth_plane, VK_IMAGE_ASPECT_COLOR_BIT,
-                                                            slot);
+                                                            cas[i].resolve_depth_plane, layer_count,
+                                                            VK_IMAGE_ASPECT_COLOR_BIT, slot);
           if (rview == VK_NULL_HANDLE) {
             bad = true;
             gpu_fatal = did_intermediate_flush;
@@ -10565,13 +11134,22 @@ static bool handle_commit(worker_t *w,
       bool has_stencil = (rp.stencil.tex_handle != 0);
       VkImageView shared_ds_view = VK_NULL_HANDLE;
       VkImageView shared_ds_res_view = VK_NULL_HANDLE;
+      VkFormat legacy_depth_fmt = VK_FORMAT_UNDEFINED;
+      VkFormat legacy_stencil_fmt = VK_FORMAT_UNDEFINED;
+      VkAttachmentLoadOp legacy_depth_load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      VkAttachmentStoreOp legacy_depth_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      VkAttachmentLoadOp legacy_stencil_load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      VkAttachmentStoreOp legacy_stencil_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      VkResolveModeFlagBits chosen_depth_resolve = VK_RESOLVE_MODE_NONE;
 
       if (has_depth) {
         vk_texture_t *dt = find_texture(w, rp.depth.tex_handle, req->client_id);
+        pass_sample_count = dt->sample_count;
         uint32_t amip = dt->base_level + rp.depth.level;
         cmd_transition_image(w, cmd_buf, dt->backing, amip, 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkImageView dview = get_or_create_attachment_view(w, dt, rp.depth.level, rp.depth.slice,
-                                                          rp.depth.depth_plane, dt->pixfmt.aspect_mask, slot);
+                                                          rp.depth.depth_plane, layer_count,
+                                                          dt->pixfmt.aspect_mask, slot);
         if (dview == VK_NULL_HANDLE) {
           bad = true;
           gpu_fatal = did_intermediate_flush;
@@ -10590,6 +11168,9 @@ static bool handle_commit(worker_t *w,
         depth_att.storeOp = sop;
         depth_att.clearValue.depthStencil.depth = (float)rp.depth.clear_depth;
         depth_att.clearValue.depthStencil.stencil = rp.stencil.clear_stencil;
+        legacy_depth_fmt = dt->pixfmt.vk_format;
+        legacy_depth_load = lop;
+        legacy_depth_store = sop;
         if (wants_res && rp.depth.resolve_tex_handle != 0 && dt->sample_count > 1u) {
           vk_texture_t *rt = find_texture(w, rp.depth.resolve_tex_handle, req->client_id);
           uint32_t rmip = rt->base_level + rp.depth.resolve_level;
@@ -10597,7 +11178,7 @@ static bool handle_commit(worker_t *w,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
           VkImageView rview = get_or_create_attachment_view(
               w, rt, rp.depth.resolve_level, rp.depth.resolve_slice, rp.depth.resolve_depth_plane,
-              rt->pixfmt.aspect_mask, slot);
+              layer_count, rt->pixfmt.aspect_mask, slot);
           if (rview == VK_NULL_HANDLE) {
             bad = true;
             gpu_fatal = did_intermediate_flush;
@@ -10605,7 +11186,9 @@ static bool handle_commit(worker_t *w,
             break;
           }
           shared_ds_res_view = rview;
-          depth_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+          chosen_depth_resolve =
+              kido_vk_map_depth_resolve_mode(rp.depth.resolve_filter, w->supported_depth_resolve_modes);
+          depth_att.resolveMode = chosen_depth_resolve;
           depth_att.resolveImageView = rview;
           depth_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
@@ -10613,6 +11196,7 @@ static bool handle_commit(worker_t *w,
 
       if (has_stencil) {
         vk_texture_t *st = find_texture(w, rp.stencil.tex_handle, req->client_id);
+        pass_sample_count = st->sample_count;
         bool same_as_depth = has_depth && rp.stencil.tex_handle == rp.depth.tex_handle &&
                              rp.stencil.level == rp.depth.level && rp.stencil.slice == rp.depth.slice &&
                              rp.stencil.depth_plane == rp.depth.depth_plane;
@@ -10622,13 +11206,15 @@ static bool handle_commit(worker_t *w,
           cmd_transition_image(w, cmd_buf, st->backing, amip, 1u,
                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
           sview = get_or_create_attachment_view(w, st, rp.stencil.level, rp.stencil.slice,
-                                                rp.stencil.depth_plane, st->pixfmt.aspect_mask, slot);
+                                                rp.stencil.depth_plane, layer_count,
+                                                st->pixfmt.aspect_mask, slot);
           if (sview == VK_NULL_HANDLE) {
             bad = true;
             gpu_fatal = did_intermediate_flush;
             bad_reason = "failed creating stencil attachment view";
             break;
           }
+          shared_ds_view = sview;
         }
         VkAttachmentLoadOp lop = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         VkAttachmentStoreOp sop = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -10641,6 +11227,9 @@ static bool handle_commit(worker_t *w,
         stencil_att.storeOp = sop;
         stencil_att.clearValue.depthStencil.depth = (float)rp.depth.clear_depth;
         stencil_att.clearValue.depthStencil.stencil = rp.stencil.clear_stencil;
+        legacy_stencil_fmt = st->pixfmt.vk_format;
+        legacy_stencil_load = lop;
+        legacy_stencil_store = sop;
         if (wants_res && rp.stencil.resolve_tex_handle != 0 && st->sample_count > 1u) {
           bool same_res = (shared_ds_res_view != VK_NULL_HANDLE) &&
                           rp.stencil.resolve_tex_handle == rp.depth.resolve_tex_handle &&
@@ -10654,7 +11243,8 @@ static bool handle_commit(worker_t *w,
             cmd_transition_image(w, cmd_buf, rt->backing, rmip, 1u,
                                  VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             rview = get_or_create_attachment_view(w, rt, rp.stencil.resolve_level, rp.stencil.resolve_slice,
-                                                  rp.stencil.resolve_depth_plane, rt->pixfmt.aspect_mask, slot);
+                                                  rp.stencil.resolve_depth_plane, layer_count,
+                                                  rt->pixfmt.aspect_mask, slot);
             if (rview == VK_NULL_HANDLE) {
               bad = true;
               gpu_fatal = did_intermediate_flush;
@@ -10662,23 +11252,49 @@ static bool handle_commit(worker_t *w,
               break;
             }
           }
-          stencil_att.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+          stencil_att.resolveMode = kido_vk_map_stencil_resolve_mode(
+              rp.stencil.resolve_filter, chosen_depth_resolve,
+              w->supported_stencil_resolve_modes, w->independent_ds_resolve);
           stencil_att.resolveImageView = rview;
           stencil_att.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
       }
 
-      VkRenderingInfo ri = {
-          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-          .renderArea = {{0, 0}, {rt_w, rt_h}},
-          .layerCount = 1u,
-          .colorAttachmentCount = eff_color_count,
-          .pColorAttachments = eff_color_count ? color_atts : NULL,
-          .pDepthAttachment = has_depth ? &depth_att : NULL,
-          .pStencilAttachment = has_stencil ? &stencil_att : NULL,
-      };
-      w->pfn_cmd_begin_rendering(cmd_buf, &ri);
+      if (rp_use_legacy_rp) {
+        if (has_depth || has_stencil) {
+          legacy_clears[legacy_fb_count].depthStencil.depth = (float)rp.depth.clear_depth;
+          legacy_clears[legacy_fb_count].depthStencil.stencil = rp.stencil.clear_stencil;
+          legacy_fb_views[legacy_fb_count++] = shared_ds_view;
+        }
+        if (!begin_fbfetch_legacy_render_pass(
+                w, slot, cmd_buf, eff_color_count, legacy_color_fmts, legacy_color_loads,
+                legacy_color_stores, legacy_depth_fmt, legacy_depth_load, legacy_depth_store,
+                legacy_stencil_fmt, legacy_stencil_load, legacy_stencil_store, pass_sample_count,
+                legacy_fb_count, legacy_fb_views, legacy_clears, rt_w, rt_h, layer_count,
+                &bad_reason)) {
+          bad = true;
+          gpu_fatal = did_intermediate_flush;
+          break;
+        }
+      } else {
+        VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {rt_w, rt_h}},
+            .layerCount = layer_count,
+            .colorAttachmentCount = eff_color_count,
+            .pColorAttachments = eff_color_count ? color_atts : NULL,
+            .pDepthAttachment = has_depth ? &depth_att : NULL,
+            .pStencilAttachment = has_stencil ? &stencil_att : NULL,
+        };
+        w->pfn_cmd_begin_rendering(cmd_buf, &ri);
+      }
       render_enc_reset(&rs, rt_w, rt_h, eff_color_count, has_depth, has_stencil);
+      rs.layer_count = layer_count;
+      rs.using_legacy_rp = rp_use_legacy_rp;
+      for (uint32_t i = 0u; i < eff_color_count; i++) {
+        rs.color_att_views[i] = pass_color_views[i];
+        rs.color_att_layouts[i] = pass_color_layouts[i];
+      }
       any_gpu_cmd = true;
       break;
     }
@@ -10786,6 +11402,35 @@ static bool handle_commit(worker_t *w,
       rs.blend_color[1] = c.g;
       rs.blend_color[2] = c.b;
       rs.blend_color[3] = c.a;
+      break;
+    }
+
+    case KMTL_CMD_SET_VISIBILITY_RESULT_MODE: {
+      struct kmtl_cmd_set_visibility_mode c;
+      memcpy(&c, rec, sizeof(c));
+      if (rs.occ_active && slot->occ_query_pool) {
+        vkCmdEndQuery(cmd_buf, slot->occ_query_pool, rs.occ_cur_query);
+        rs.occ_active = false;
+      }
+      if (c.mode != KMTL_VISIBILITY_MODE_DISABLED && slot->occ_query_pool &&
+          rs.occ_next_query < KMTL_OCC_QUERY_CAP && rs.occ_rec_count < KMTL_OCC_QUERY_CAP) {
+        ptrdiff_t bidx = find_buffer_idx(w, c.buf_handle, req->client_id);
+        if (bidx >= 0) {
+          uint32_t qidx = rs.occ_next_query++;
+          VkQueryControlFlags qflags =
+              (c.mode == KMTL_VISIBILITY_MODE_COUNTING && w->has_occlusion_query_precise)
+                  ? VK_QUERY_CONTROL_PRECISE_BIT
+                  : 0u;
+          vkCmdBeginQuery(cmd_buf, slot->occ_query_pool, qidx, qflags);
+          rs.occ_active = true;
+          rs.occ_cur_query = qidx;
+          rs.occ_rec_qidx[rs.occ_rec_count] = qidx;
+          rs.occ_rec_buf[rs.occ_rec_count] = bidx;
+          rs.occ_rec_off[rs.occ_rec_count] = c.offset;
+          rs.occ_rec_count++;
+          any_gpu_cmd = true;
+        }
+      }
       break;
     }
 
@@ -11313,6 +11958,96 @@ static bool zero_clear_image_backing(worker_t *w,
   return true;
 }
 
+static bool create_ycbcr_plane1_backing(worker_t *w,
+                                        vk_image_backing_t *plane0_bk,
+                                        const kido_vk_pixfmt_t *pf,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        int32_t *err_code_out,
+                                        const char **err_msg_out,
+                                        bool *fatal_out) {
+  *fatal_out = false;
+  uint32_t p1_w = (width + 1u) / 2u;
+  uint32_t p1_h = (height + 1u) / 2u;
+  VkImageCreateInfo p1_ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = pf->plane1_vk_format,
+      .extent = {p1_w, p1_h, 1u},
+      .mipLevels = 1u,
+      .arrayLayers = 1u,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  VkImage p1_img = VK_NULL_HANDLE;
+  if (vkCreateImage(w->device, &p1_ici, NULL, &p1_img) != VK_SUCCESS) {
+    *err_code_out = KMTL_ERR_NOMEM;
+    *err_msg_out = "vkCreateImage(YCbCr plane 1) failed";
+    return false;
+  }
+  VkMemoryRequirements p1_mr;
+  vkGetImageMemoryRequirements(w->device, p1_img, &p1_mr);
+  if (!vram_budget_allows(w, p1_mr.size)) {
+    vkDestroyImage(w->device, p1_img, NULL);
+    *err_code_out = KMTL_ERR_NOMEM;
+    *err_msg_out = "GPU VRAM quota exhausted for YCbCr plane 1";
+    return false;
+  }
+  int p1_mt = find_memory_type(&w->mem_props, p1_mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (p1_mt < 0) p1_mt = find_memory_type(&w->mem_props, p1_mr.memoryTypeBits, 0);
+  VkDeviceMemory p1_mem = VK_NULL_HANDLE;
+  VkMemoryAllocateInfo p1_mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = p1_mr.size,
+      .memoryTypeIndex = (uint32_t)(p1_mt >= 0 ? p1_mt : 0),
+  };
+  if (p1_mt < 0 || vkAllocateMemory(w->device, &p1_mai, NULL, &p1_mem) != VK_SUCCESS ||
+      vkBindImageMemory(w->device, p1_img, p1_mem, 0) != VK_SUCCESS) {
+    if (p1_mem) vkFreeMemory(w->device, p1_mem, NULL);
+    vkDestroyImage(w->device, p1_img, NULL);
+    *err_code_out = KMTL_ERR_NOMEM;
+    *err_msg_out = "failed allocating YCbCr plane 1 memory";
+    return false;
+  }
+  vk_image_backing_t *p1_bk = calloc(1, sizeof(*p1_bk));
+  if (!p1_bk) {
+    vkFreeMemory(w->device, p1_mem, NULL);
+    vkDestroyImage(w->device, p1_img, NULL);
+    *err_code_out = KMTL_ERR_NOMEM;
+    *err_msg_out = "host OOM";
+    return false;
+  }
+  p1_bk->ref_count = 1u;
+  p1_bk->image = p1_img;
+  p1_bk->memory = p1_mem;
+  p1_bk->vk_format = pf->plane1_vk_format;
+  p1_bk->aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+  p1_bk->width = p1_w;
+  p1_bk->height = p1_h;
+  p1_bk->depth = 1u;
+  p1_bk->mip_levels = 1u;
+  p1_bk->array_layers = 1u;
+  p1_bk->sample_count = 1u;
+  p1_bk->allocated_bytes = p1_mr.size;
+  for (uint32_t m = 0; m < 16u; m++) p1_bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
+  w->tex_vram_bytes += p1_mr.size;
+  plane0_bk->plane1_backing = p1_bk;
+  kido_vk_pixfmt_t p1_pf = *pf;
+  p1_pf.vk_format = pf->plane1_vk_format;
+  p1_pf.block_bytes = pf->plane1_block_bytes;
+  if (!zero_clear_image_backing(w, p1_bk, &p1_pf, VK_IMAGE_TYPE_2D, p1_ici.usage)) {
+    *fatal_out = w->aux_gpu_fault;
+    *err_code_out = *fatal_out ? KMTL_ERR_GPU : KMTL_ERR_INVAL;
+    *err_msg_out = "failed zero-initializing YCbCr plane 1";
+    return false;
+  }
+  return true;
+}
+
 static bool handle_create_texture(worker_t *w,
                                   const struct kmtl_req_hdr *req,
                                   const uint8_t *in_payload,
@@ -11356,12 +12091,55 @@ static bool handle_create_texture(worker_t *w,
   uint32_t sw_bc_mtl_fmt = 0u;
   bool is_view = (td.flags & KMTL_TEX_DESC_FLAG_VIEW) != 0;
   bool can_linear_blit = false;
+  VkComponentMapping parent_swizzle = {
+      .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+      .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+  };
 
   if (is_view) {
     vk_texture_t *parent = find_texture(w, td.parent_handle, req->client_id);
     if (!parent || !parent->backing) {
       return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown parent texture handle", out_cap);
     }
+    parent_swizzle = parent->swizzle;
+    if (parent->pixfmt.is_ycbcr_2p) {
+      /* Per-plane view of a 2-plane YCbCr texture: base_slice 0 = Y plane, base_slice 1 = CbCr plane. */
+      if (td.base_slice > 1u || td.slice_count != 1u || td.base_level != 0u || td.level_count != 1u ||
+          mtl_tex_type != 2u) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid YCbCr plane texture view range", out_cap);
+      }
+      bool is_p10 = (parent->mtl_pixel_format == MTL_FMT_YCBCR10_420_2P);
+      uint32_t expected_fmt =
+          (td.base_slice == 0u) ? (is_p10 ? MTL_FMT_R16_UNORM : MTL_FMT_R8_UNORM)
+                                : (is_p10 ? MTL_FMT_RG16_UNORM : MTL_FMT_RG8_UNORM);
+      if (mtl_pixel_format == 0u) mtl_pixel_format = expected_fmt;
+      if (mtl_pixel_format != expected_fmt ||
+          !worker_resolve_tex_pixfmt(w, mtl_pixel_format, false, &pf, &sw_bc_mtl_fmt) ||
+          !kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "incompatible YCbCr plane view format", out_cap);
+      }
+      vk_image_backing_t *plane_bk =
+          (td.base_slice == 0u) ? parent->backing : parent->backing->plane1_backing;
+      if (!plane_bk || plane_bk->ref_count == UINT32_MAX) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "YCbCr plane backing unavailable", out_cap);
+      }
+      plane_bk->ref_count++;
+      bk = plane_bk;
+      base_level = 0u;
+      base_slice = 0u;
+      mip_levels = 1u;
+      total_slices = 1u;
+      array_length = 1u;
+      width = plane_bk->width;
+      height = plane_bk->height;
+      depth = 1u;
+      sample_count = 1u;
+      storage_mode = parent->storage_mode;
+      usage = parent->usage;
+      can_linear_blit = parent->can_linear_blit;
+    } else {
     if (mtl_pixel_format == 0) mtl_pixel_format = parent->mtl_pixel_format;
     if (!worker_resolve_tex_pixfmt(w, mtl_pixel_format, parent->sw_bc_mtl_fmt != 0u, &pf, &sw_bc_mtl_fmt) ||
         !kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
@@ -11426,6 +12204,7 @@ static bool handle_create_texture(worker_t *w,
     storage_mode = parent->storage_mode;
     usage = parent->usage;
     can_linear_blit = parent->can_linear_blit;
+    }
   } else {
     if (!worker_resolve_tex_pixfmt(w, mtl_pixel_format, false, &pf, &sw_bc_mtl_fmt) ||
         !kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
@@ -11520,7 +12299,7 @@ static bool handle_create_texture(worker_t *w,
     } else if (!pf.is_compressed) {
       if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
           (usage == 0u || (usage & 0x4u) || sample_count > 1u)) {
-        vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
       }
     }
     if (sw_bc_mtl_fmt == 0u && (usage & 0x2u) && sample_count == 1u &&
@@ -11625,6 +12404,23 @@ static bool handle_create_texture(worker_t *w,
                "failed zero-initializing texture memory", out_cap);
       return !fatal;
     }
+
+    if (pf.is_ycbcr_2p) {
+      if (mtl_tex_type != 2u || sample_count != 1u || mip_levels != 1u) {
+        backing_release(w, bk);
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "2-plane YCbCr requires 2D single-sample 1-mip texture", out_cap);
+      }
+      int32_t p1_err = KMTL_ERR_NOMEM;
+      const char *p1_msg = "failed creating YCbCr plane 1";
+      bool p1_fatal = false;
+      if (!create_ycbcr_plane1_backing(w, bk, &pf, width, height, &p1_err, &p1_msg, &p1_fatal)) {
+        if (!p1_fatal || vkDeviceWaitIdle(w->device) == VK_SUCCESS) {
+          backing_release(w, bk);
+        }
+        send_err(w->sock_fd, p1_err, p1_msg, out_cap);
+        return !p1_fatal;
+      }
+    }
   }
 
   VkComponentMapping swizzle = {
@@ -11634,10 +12430,15 @@ static bool handle_create_texture(worker_t *w,
       .a = VK_COMPONENT_SWIZZLE_IDENTITY,
   };
   if (td.flags & KMTL_TEX_DESC_FLAG_SWIZZLE) {
-    swizzle.r = kido_vk_map_swizzle(td.swizzle[0]);
-    swizzle.g = kido_vk_map_swizzle(td.swizzle[1]);
-    swizzle.b = kido_vk_map_swizzle(td.swizzle[2]);
-    swizzle.a = kido_vk_map_swizzle(td.swizzle[3]);
+    VkComponentMapping req_sw = {
+        .r = kido_vk_map_swizzle(td.swizzle[0]),
+        .g = kido_vk_map_swizzle(td.swizzle[1]),
+        .b = kido_vk_map_swizzle(td.swizzle[2]),
+        .a = kido_vk_map_swizzle(td.swizzle[3]),
+    };
+    swizzle = is_view ? kido_vk_compose_swizzle(parent_swizzle, req_sw) : req_sw;
+  } else if (is_view) {
+    swizzle = parent_swizzle;
   } else if (pf.is_a8_swizzle) {
     swizzle.r = VK_COMPONENT_SWIZZLE_ZERO;
     swizzle.g = VK_COMPONENT_SWIZZLE_ZERO;
@@ -11671,10 +12472,14 @@ static bool handle_create_texture(worker_t *w,
 
   VkImageView attach_view = VK_NULL_HANDLE;
   if (mip_levels == 1u && total_slices == 1u && depth == 1u && view_type == VK_IMAGE_VIEW_TYPE_2D) {
-    if (pf.aspect_mask == sample_aspect) {
+    if (pf.aspect_mask == sample_aspect && kido_vk_swizzle_is_identity(swizzle)) {
       attach_view = sample_view;
     } else {
       VkImageViewCreateInfo avci = svci;
+      avci.components = (VkComponentMapping){
+          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+      };
       avci.subresourceRange.aspectMask = pf.aspect_mask;
       if (vkCreateImageView(w->device, &avci, NULL, &attach_view) != VK_SUCCESS) {
         vkDestroyImageView(w->device, sample_view, NULL);
@@ -11966,7 +12771,30 @@ static bool handle_texture_transfer(worker_t *w,
     copy_aspect = (rr.flags & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
   }
   kido_vk_pixfmt_t eff_pf = t->pixfmt;
-  eff_pf.block_bytes = kido_vk_aspect_block_bytes(&t->pixfmt, copy_aspect);
+  vk_image_backing_t *xfer_bk = t->backing;
+  uint32_t xfer_tex_w = t->width;
+  uint32_t xfer_tex_h = t->height;
+  uint32_t xfer_total_slices = t->total_slices;
+  struct kmtl_tex_region_req eff_rr = rr;
+  if (t->pixfmt.is_ycbcr_2p) {
+    if (rr.slice > 1u || rr.mipmap_level != 0u || rr.depth != 1u) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid YCbCr 2-plane transfer plane/slice", out_cap);
+    }
+    if (rr.slice == 1u) {
+      if (!t->backing->plane1_backing) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "missing YCbCr plane 1 backing", out_cap);
+      }
+      xfer_bk = t->backing->plane1_backing;
+      xfer_tex_w = xfer_bk->width;
+      xfer_tex_h = xfer_bk->height;
+      eff_pf.vk_format = t->pixfmt.plane1_vk_format;
+      eff_pf.block_bytes = t->pixfmt.plane1_block_bytes;
+    }
+    xfer_total_slices = 1u;
+    eff_rr.slice = 0u;
+  } else {
+    eff_pf.block_bytes = kido_vk_aspect_block_bytes(&t->pixfmt, copy_aspect);
+  }
   if (eff_pf.block_bytes == 0u) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid texture transfer aspect format", out_cap);
   }
@@ -11975,15 +12803,15 @@ static bool handle_texture_transfer(worker_t *w,
   if (is_upload) {
     uint64_t avail = (uint64_t)in_len - sizeof(rr);
     if (rr.data_len > avail ||
-        !kido_vk_validate_tex_region(t->width, t->height, t->depth, t->mip_levels, t->total_slices,
-                                     &eff_pf, &rr, rr.data_len, &min_row)) {
+        !kido_vk_validate_tex_region(xfer_tex_w, xfer_tex_h, t->depth, t->mip_levels, xfer_total_slices,
+                                     &eff_pf, &eff_rr, rr.data_len, &min_row)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "replaceRegion bounds exceed texture or payload", out_cap);
     }
   } else {
     uint32_t max_out = (out_cap < KMTL_MAX_OUT_PAYLOAD) ? out_cap : KMTL_MAX_OUT_PAYLOAD;
     if (rr.data_len == 0 || rr.data_len > max_out ||
-        !kido_vk_validate_tex_region(t->width, t->height, t->depth, t->mip_levels, t->total_slices,
-                                     &eff_pf, &rr, rr.data_len, &min_row)) {
+        !kido_vk_validate_tex_region(xfer_tex_w, xfer_tex_h, t->depth, t->mip_levels, xfer_total_slices,
+                                     &eff_pf, &eff_rr, rr.data_len, &min_row)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "getBytes region or output buffer invalid", out_cap);
     }
   }
@@ -11998,12 +12826,17 @@ static bool handle_texture_transfer(worker_t *w,
   if (!t || !t->backing) {
     return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown texture handle", out_cap);
   }
+  xfer_bk = (t->pixfmt.is_ycbcr_2p && rr.slice == 1u) ? t->backing->plane1_backing : t->backing;
+  if (!xfer_bk) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "missing texture backing", out_cap);
+  }
 
   uint64_t blocks_h = ((uint64_t)rr.height + t->pixfmt.block_h - 1ULL) / t->pixfmt.block_h;
-  if (min_row > UINT64_MAX / blocks_h || min_row * blocks_h > UINT64_MAX / rr.depth) {
+  uint64_t stage_row = t->pixfmt.is_xr10 ? ((uint64_t)rr.width * 8ULL) : min_row;
+  if (stage_row > UINT64_MAX / blocks_h || stage_row * blocks_h > UINT64_MAX / rr.depth) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "texture transfer size overflow", out_cap);
   }
-  uint64_t packed_bytes = min_row * blocks_h * rr.depth;
+  uint64_t packed_bytes = stage_row * blocks_h * rr.depth;
   if (packed_bytes == 0 || packed_bytes > KMTL_MAX_IN_PAYLOAD) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid texture transfer size", out_cap);
   }
@@ -12037,14 +12870,22 @@ static bool handle_texture_transfer(worker_t *w,
     for (uint32_t z = 0; z < rr.depth; z++) {
       const uint8_t *slice_src = src + (uint64_t)z * bpi;
       for (uint64_t row = 0; row < blocks_h; row++) {
-        memcpy(dst, slice_src + row * bpr, (size_t)min_row);
-        dst += min_row;
+        if (t->pixfmt.is_xr10) {
+          kido_vk_xr10_to_rgba16f(t->mtl_pixel_format, slice_src + row * bpr,
+                                  (uint16_t *)dst, rr.width);
+          dst += stage_row;
+        } else {
+          memcpy(dst, slice_src + row * bpr, (size_t)min_row);
+          dst += min_row;
+        }
       }
     }
   }
 
-  uint32_t abs_mip = t->base_level + rr.mipmap_level;
-  uint32_t abs_slice = (t->mtl_texture_type == 7u) ? 0u : (t->base_slice + rr.slice);
+  uint32_t abs_mip = t->pixfmt.is_ycbcr_2p ? 0u : (t->base_level + rr.mipmap_level);
+  uint32_t abs_slice = (t->mtl_texture_type == 7u || t->pixfmt.is_ycbcr_2p)
+                           ? 0u
+                           : (t->base_slice + rr.slice);
 
   VkCommandBuffer cb = w->aux_cmd_buf;
   VkFence fence = w->aux_fence;
@@ -12055,7 +12896,7 @@ static bool handle_texture_transfer(worker_t *w,
   };
   bool ok = (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS);
   if (ok) {
-    cmd_transition_image(w, cb, t->backing, abs_mip, 1u,
+    cmd_transition_image(w, cb, xfer_bk, abs_mip, 1u,
                          is_upload ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                                    : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy reg = {
@@ -12072,11 +12913,11 @@ static bool handle_texture_transfer(worker_t *w,
         .imageExtent = {rr.width, rr.height, rr.depth},
     };
     if (is_upload) {
-      vkCmdCopyBufferToImage(cb, xfer_buf, t->backing->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+      vkCmdCopyBufferToImage(cb, xfer_buf, xfer_bk->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
     } else {
-      vkCmdCopyImageToBuffer(cb, t->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xfer_buf, 1, &reg);
+      vkCmdCopyImageToBuffer(cb, xfer_bk->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xfer_buf, 1, &reg);
     }
-    cmd_transition_image(w, cb, t->backing, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    cmd_transition_image(w, cb, xfer_bk, abs_mip, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     ok = submit_oneshot_sync_cmd(w, cb, fence);
   }
 
@@ -12113,22 +12954,27 @@ static bool handle_texture_transfer(worker_t *w,
     uint64_t bpr = rr.bytes_per_row ? rr.bytes_per_row : min_row;
     uint64_t bpi = rr.bytes_per_image ? rr.bytes_per_image : (bpr * blocks_h);
     const uint8_t *src = xfer_ptr;
-    bool mask_d24_top = (t->backing->vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
+    bool mask_d24_top = (xfer_bk->vk_format == VK_FORMAT_D24_UNORM_S8_UINT &&
                          copy_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
     for (uint32_t z = 0; z < rr.depth; z++) {
       uint8_t *slice_dst = out_buf + (uint64_t)z * bpi;
       for (uint64_t row = 0; row < blocks_h; row++) {
         uint8_t *rdst = slice_dst + row * bpr;
-        memcpy(rdst, src, (size_t)min_row);
-        if (mask_d24_top) {
-          for (uint64_t off = 0u; off + 4ULL <= min_row; off += 4ULL) {
-            uint32_t px = 0u;
-            memcpy(&px, rdst + off, 4u);
-            px &= 0x00FFFFFFu;
-            memcpy(rdst + off, &px, 4u);
+        if (t->pixfmt.is_xr10) {
+          kido_vk_rgba16f_to_xr10(t->mtl_pixel_format, (const uint16_t *)src, rdst, rr.width);
+          src += stage_row;
+        } else {
+          memcpy(rdst, src, (size_t)min_row);
+          if (mask_d24_top) {
+            for (uint64_t off = 0u; off + 4ULL <= min_row; off += 4ULL) {
+              uint32_t px = 0u;
+              memcpy(&px, rdst + off, 4u);
+              px &= 0x00FFFFFFu;
+              memcpy(rdst + off, &px, 4u);
+            }
           }
+          src += min_row;
         }
-        src += min_row;
       }
     }
     struct kmtl_resp_hdr resp = {0};
@@ -12550,6 +13396,21 @@ static bool handle_create_render_pipeline(worker_t *w,
     return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid vertex attribute or layout descriptor", out_cap);
   }
 
+  if ((vtx_fn->spv_info.uses_clip_distance && !w->has_shader_clip_distance) ||
+      (frag_fn && frag_fn->spv_info.uses_clip_distance && !w->has_shader_clip_distance)) {
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "shader uses ClipDistance unsupported on this GPU", out_cap);
+  }
+  if ((vtx_fn->spv_info.uses_shader_layer && !w->has_shader_output_layer) ||
+      (frag_fn && frag_fn->spv_info.uses_shader_layer && !w->has_shader_output_layer)) {
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "shader uses ShaderLayer unsupported on this GPU", out_cap);
+  }
+  if (frag_fn && frag_fn->spv_info.uses_stencil_export && !w->has_stencil_export) {
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "shader uses StencilExportEXT unsupported on this GPU", out_cap);
+  }
+  if (frag_fn && frag_fn->spv_info.uses_sample_shading && !w->has_sample_rate_shading) {
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "shader uses SampleRateShading unsupported on this GPU", out_cap);
+  }
+
   VkShaderModuleCreateInfo vsmci = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = vtx_fn->spirv_bytes,
@@ -12649,10 +13510,30 @@ static bool handle_create_render_pipeline(worker_t *w,
     tmp.frag_num_consts = frag_fn->num_consts;
   }
 
-  VkPipeline init_pipe = create_vk_render_pipeline_variant(w, &tmp, tmp.default_topo_class, 0u, 0u);
+  if (tmp.has_frag && tmp.frag_spv.input_att_mask != 0u && !w->has_dynamic_rendering_local_read) {
+    tmp.compat_render_pass = create_fbfetch_render_pass(
+        w, tmp.color_count, tmp.color_formats, NULL, NULL, tmp.depth_format,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, tmp.stencil_format,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, tmp.sample_count);
+    if (tmp.compat_render_pass == VK_NULL_HANDLE) {
+      free(tmp.vtx_consts);
+      free(tmp.frag_consts);
+      vkDestroyPipelineLayout(w->device, tmp.pipe_layout, NULL);
+      vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
+      vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
+      if (tmp.frag_shader) vkDestroyShaderModule(w->device, tmp.frag_shader, NULL);
+      vkDestroyShaderModule(w->device, tmp.vtx_shader, NULL);
+      return send_err(w->sock_fd, KMTL_ERR_COMPILE, "failed creating compat render pass for framebuffer fetch", out_cap);
+    }
+  }
+
+  bool init_legacy = (tmp.compat_render_pass != VK_NULL_HANDLE);
+  VkPipeline init_pipe = create_vk_render_pipeline_variant(
+      w, &tmp, tmp.default_topo_class, 0u, 0u, tmp.compat_render_pass);
   if (init_pipe == VK_NULL_HANDLE) {
     free(tmp.vtx_consts);
     free(tmp.frag_consts);
+    if (tmp.compat_render_pass) vkDestroyRenderPass(w->device, tmp.compat_render_pass, NULL);
     vkDestroyPipelineLayout(w->device, tmp.pipe_layout, NULL);
     vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
     vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
@@ -12660,7 +13541,7 @@ static bool handle_create_render_pipeline(worker_t *w,
     vkDestroyShaderModule(w->device, tmp.vtx_shader, NULL);
     return send_err(w->sock_fd, KMTL_ERR_COMPILE, "vkCreateGraphicsPipelines failed", out_cap);
   }
-  if (!rpso_push_variant(&tmp, tmp.default_topo_class, 0u, 0u, init_pipe)) {
+  if (!rpso_push_variant(&tmp, tmp.default_topo_class, 0u, 0u, init_legacy, init_pipe)) {
     vkDestroyPipeline(w->device, init_pipe, NULL);
     goto rpso_oom;
   }
@@ -12716,6 +13597,7 @@ rpso_oom:
   free(tmp.variants);
   free(tmp.vtx_consts);
   free(tmp.frag_consts);
+  if (tmp.compat_render_pass) vkDestroyRenderPass(w->device, tmp.compat_render_pass, NULL);
   vkDestroyPipelineLayout(w->device, tmp.pipe_layout, NULL);
   vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
   vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
@@ -14015,13 +14897,16 @@ static uint8_t *mmap_aligned_shm(int fd, uint64_t bytes, uint64_t align) {
         if (head > 0) munmap(raw, head);
         size_t tail = reserve - head - (size_t)bytes;
         if (tail > 0) munmap((uint8_t *)mapped + bytes, tail);
+        (void)madvise(mapped, (size_t)bytes, MADV_NOHUGEPAGE);
         return (uint8_t *)mapped;
       }
       munmap(raw, reserve);
     }
   }
   void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
+  if (p == MAP_FAILED) return NULL;
+  (void)madvise(p, (size_t)bytes, MADV_NOHUGEPAGE);
+  return (uint8_t *)p;
 }
 
 static bool selftest_gpu_heuristics(void) {
@@ -14166,7 +15051,7 @@ static bool selftest_uncapped_structures(void) {
   vk_render_pipeline_t trp;
   memset(&trp, 0, sizeof(trp));
   for (uint32_t i = 0; i < 32u; i++) {
-    if (!rpso_push_variant(&trp, i, i & 1u, (i >> 1) & 1u, VK_NULL_HANDLE)) {
+    if (!rpso_push_variant(&trp, i, i & 1u, (i >> 1) & 1u, false, VK_NULL_HANDLE)) {
       free(trp.variants);
       return false;
     }

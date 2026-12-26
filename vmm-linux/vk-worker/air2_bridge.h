@@ -52,6 +52,7 @@ extern "C" {
 
 #define AIR2_TEX_BIND_BASE       32u
 #define AIR2_SAMP_BIND_BASE      48u
+#define AIR2_INPUT_ATT_BIND_BASE 64u
 #define AIR2_LOCAL_SIZE_ID_BASE  65536u
 #define AIR2_MAX_IMMEDIATE_BYTES 256u
 
@@ -96,7 +97,7 @@ typedef struct air2_target_caps {
   bool has_coop_matrix_fp32_8x8;
   bool has_ray_query;
   bool has_subgroup_extended_types;
-  uint8_t _pad[1];
+  bool has_stencil_export;
   uint32_t max_immediate_bytes;
   uint32_t reserved[7];
 } air2_target_caps_t;
@@ -136,11 +137,13 @@ typedef struct air2_graphics_info {
   uint32_t varying_count;
   bool writes_depth;
   bool early_fragment_tests;
-  uint8_t _pad2[2];
+  bool writes_stencil;
+  bool uses_layer;
   uint32_t immediate_slot;
   uint32_t immediate_size;
   uint32_t accel_struct_mask;
-  uint32_t reserved[5];
+  uint32_t color_input_mask;
+  uint32_t reserved[4];
 } air2_graphics_info_t;
 
 typedef struct air2_msl_macro {
@@ -172,6 +175,7 @@ typedef struct kido_air2_hw_info {
   bool has_coop_matrix_fp32_8x8;
   bool has_ray_query;
   bool has_subgroup_extended_types;
+  bool has_stencil_export;
   uint32_t max_workgroup_memory;
   uint32_t subgroup_ops;
   uint32_t subgroup_size;

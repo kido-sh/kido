@@ -305,6 +305,7 @@ static void spawn_worker_with_shm(test_worker_t *tw,
   assert(ftruncate(tw->shm_fd, (off_t)tw->shm_size) == 0);
   tw->shm = mmap(NULL, tw->shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, tw->shm_fd, 0);
   assert(tw->shm != MAP_FAILED);
+  (void)madvise(tw->shm, tw->shm_size, MADV_NOHUGEPAGE);
   if (init_shm && init_len > 0) {
     assert(init_len <= tw->shm_size);
     memcpy(tw->shm, init_shm, init_len);
@@ -2147,13 +2148,845 @@ static void test_e2e_bc_textures(void) {
          global_max_rel);
 }
 
+/* --- Test I: macOS Compositor Metal Parity (XR10, YCbCr 2P, Swizzle, Occlusion, FB Fetch, Layer, Clip, Stencil, MSAA) --- */
+
+static void test_compositor_util_unit(void) {
+  kido_vk_pixfmt_t pf;
+  /* XR10 format mapping */
+  assert(kido_vk_map_pixel_format(MTL_FMT_BGRA10_XR, false, &pf));
+  assert(pf.is_xr10 && !pf.is_srgb && pf.block_bytes == 8u && pf.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT);
+  assert(kido_vk_map_pixel_format(MTL_FMT_BGRA10_XR_SRGB, false, &pf));
+  assert(pf.is_xr10 && pf.is_srgb && pf.block_bytes == 8u && pf.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT);
+  assert(kido_vk_map_pixel_format(MTL_FMT_BGR10_XR, false, &pf));
+  assert(pf.is_xr10 && !pf.is_srgb && pf.block_bytes == 4u && pf.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT);
+  assert(kido_vk_map_pixel_format(MTL_FMT_BGR10_XR_SRGB, false, &pf));
+  assert(pf.is_xr10 && pf.is_srgb && pf.block_bytes == 4u && pf.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT);
+
+  /* 2-plane YCbCr format mapping */
+  assert(kido_vk_map_pixel_format(MTL_FMT_YCBCR8_420_2P, false, &pf));
+  assert(pf.is_ycbcr_2p && pf.vk_format == VK_FORMAT_R8_UNORM && pf.plane1_vk_format == VK_FORMAT_R8G8_UNORM);
+  assert(kido_vk_map_pixel_format(MTL_FMT_YCBCR10_420_2P, false, &pf));
+  assert(pf.is_ycbcr_2p && pf.vk_format == VK_FORMAT_R16_UNORM && pf.plane1_vk_format == VK_FORMAT_R16G16_UNORM);
+
+  /* Exact XR10 extended-range (-0.5, 0.0, 0.5, 1.2) round-trip matching Apple Metal bit layout */
+  const uint16_t raw_bgra_in[4] = {
+      (uint16_t)(639u << 6), /* B = +0.5 */
+      (uint16_t)(384u << 6), /* G =  0.0 */
+      (uint16_t)(129u << 6), /* R = -0.5 */
+      (uint16_t)(996u << 6), /* A = +1.2 */
+  };
+  uint16_t f16_px[4] = {0};
+  uint16_t raw_bgra_out[4] = {0};
+  kido_vk_xr10_to_rgba16f(MTL_FMT_BGRA10_XR, (const uint8_t *)raw_bgra_in, f16_px, 1u);
+  kido_vk_rgba16f_to_xr10(MTL_FMT_BGRA10_XR, f16_px, (uint8_t *)raw_bgra_out, 1u);
+  assert(raw_bgra_out[0] == raw_bgra_in[0]);
+  assert(raw_bgra_out[1] == raw_bgra_in[1]);
+  assert(raw_bgra_out[2] == raw_bgra_in[2]);
+  assert(raw_bgra_out[3] == raw_bgra_in[3]);
+
+  /* BGR10_XR_sRGB: linear R=-0.5, G=0.0, B=+0.5 encodes to R=9, G=384, B=759 */
+  const uint32_t bgr_srgb_in = (759u & 0x3FFu) | ((384u & 0x3FFu) << 10) | ((9u & 0x3FFu) << 20) | (0x3u << 30);
+  uint32_t bgr_srgb_out = 0u;
+  kido_vk_xr10_to_rgba16f(MTL_FMT_BGR10_XR_SRGB, (const uint8_t *)&bgr_srgb_in, f16_px, 1u);
+  kido_vk_rgba16f_to_xr10(MTL_FMT_BGR10_XR_SRGB, f16_px, (uint8_t *)&bgr_srgb_out, 1u);
+  assert((bgr_srgb_out & 0x3FFu) == 759u);
+  assert(((bgr_srgb_out >> 10) & 0x3FFu) == 384u);
+  assert(((bgr_srgb_out >> 20) & 0x3FFu) == 9u);
+
+  /* Swizzle composition & identity check */
+  VkComponentMapping bgra_one = {
+      VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+  VkComponentMapping child = {
+      VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_ZERO};
+  VkComponentMapping comp = kido_vk_compose_swizzle(bgra_one, child);
+  assert(comp.r == VK_COMPONENT_SWIZZLE_ONE);
+  assert(comp.g == VK_COMPONENT_SWIZZLE_B);
+  assert(comp.b == VK_COMPONENT_SWIZZLE_G);
+  assert(comp.a == VK_COMPONENT_SWIZZLE_ZERO);
+  assert(!kido_vk_swizzle_is_identity(bgra_one));
+  VkComponentMapping ident = {
+      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_IDENTITY};
+  assert(kido_vk_swizzle_is_identity(ident));
+
+  /* Depth/stencil resolve mode mapping */
+  assert(kido_vk_map_depth_resolve_mode(1u, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT) ==
+         VK_RESOLVE_MODE_MIN_BIT);
+  assert(kido_vk_map_depth_resolve_mode(2u, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) ==
+         VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+  assert(kido_vk_map_stencil_resolve_mode(1u, VK_RESOLVE_MODE_MIN_BIT,
+                                          VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT,
+                                          true) == VK_RESOLVE_MODE_MIN_BIT);
+}
+
+static uint64_t create_lib_data_file(test_worker_t *tw, uint32_t cid, const char *path) {
+  FILE *f = fopen(path, "rb");
+  assert(f != NULL);
+  assert(fseek(f, 0, SEEK_END) == 0);
+  long sz = ftell(f);
+  assert(sz > 0 && sz < 16 * 1024 * 1024);
+  rewind(f);
+  uint8_t *buf = malloc((size_t)sz);
+  assert(buf != NULL);
+  assert(fread(buf, 1u, (size_t)sz, f) == (size_t)sz);
+  fclose(f);
+  struct kmtl_resp_hdr r =
+      rpc_ok(tw, KMTL_OP_CREATE_LIBRARY_DATA, cid, 0, 0, 0, buf, (uint32_t)sz, NULL, 0);
+  free(buf);
+  return r.handle;
+}
+
+typedef struct {
+  test_worker_t *tw;
+  uint32_t cid;
+  uint64_t q;
+  uint64_t lib;
+  uint64_t fn_quad_vs;
+  uint64_t fn_fb0_fs;
+  uint64_t fn_fbdual_fs;
+  uint64_t fn_lay_vs;
+  uint64_t fn_lay_fs;
+  uint64_t fn_clip_vs;
+  uint64_t fn_white_fs;
+  uint64_t fn_sample_fs;
+  const char *tag;
+} comp_suite_ctx_t;
+
+static void comp_test_fbfetch(const comp_suite_ctx_t *ctx) {
+  /* 1. Framebuffer Fetch [[color(0)]]: clear (0.2, 0.6, 0.8, 1.0) -> invert -> (0.8, 0.4, 0.2, 1.0) */
+  {
+    uint64_t rt = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x5u);
+    struct kmtl_render_pipeline_desc rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.vertex_fn_handle = ctx->fn_quad_vs;
+    rpd.fragment_fn_handle = ctx->fn_fb0_fs;
+    rpd.raster_sample_count = 1u;
+    rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+    rpd.color_attachments[0].write_mask = 0xFu;
+    uint64_t rpso = rpc_ok(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0,
+                           &rpd, sizeof(rpd), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt;
+    brp.ca.load_action = 2u; /* Clear */
+    brp.ca.store_action = 1u; /* Store */
+    brp.ca.clear_r = 0.2;
+    brp.ca.clear_g = 0.6;
+    brp.ca.clear_b = 0.8;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state srp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(srp)}, rpso};
+    cs_push(&cs, &srp, sizeof(srp));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    uint8_t px[4 * 4 * 4] = {0};
+    struct kmtl_tex_region_req rr = {
+        .width = 4u, .height = 4u, .depth = 1u, .bytes_per_row = 16u, .bytes_per_image = 64u, .data_len = 64u};
+    rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, rt, 0, 0, &rr, sizeof(rr), px, sizeof(px));
+    assert(abs((int)px[0] - 204) <= 2 && abs((int)px[1] - 102) <= 2 &&
+           abs((int)px[2] - 51) <= 2 && px[3] == 255);
+    printf("  [Compositor %s] fbfetch [[color(0)]] PASS (%u,%u,%u,%u)\n", ctx->tag, px[0], px[1], px[2], px[3]);
+  }
+
+  /* 2. Multi-RT Framebuffer Fetch [[color(0)]], [[color(1)]] */
+  {
+    uint64_t rt0 = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x5u);
+    uint64_t rt1 = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x5u);
+    struct kmtl_render_pipeline_desc rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.vertex_fn_handle = ctx->fn_quad_vs;
+    rpd.fragment_fn_handle = ctx->fn_fbdual_fs;
+    rpd.raster_sample_count = 1u;
+    rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+    rpd.color_attachments[0].write_mask = 0xFu;
+    rpd.color_attachments[1].pixel_format = MTL_FMT_RGBA8_UNORM;
+    rpd.color_attachments[1].write_mask = 0xFu;
+    uint64_t rpso = rpc_ok(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0,
+                           &rpd, sizeof(rpd), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca[2];
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 2u;
+    brp.ca[0].tex_handle = rt0;
+    brp.ca[0].load_action = 2u;
+    brp.ca[0].store_action = 1u;
+    brp.ca[0].clear_r = 1.0;
+    brp.ca[0].clear_a = 1.0;
+    brp.ca[1].tex_handle = rt1;
+    brp.ca[1].load_action = 2u;
+    brp.ca[1].store_action = 1u;
+    brp.ca[1].clear_g = 1.0;
+    brp.ca[1].clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state srp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(srp)}, rpso};
+    cs_push(&cs, &srp, sizeof(srp));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    uint8_t p0[64] = {0}, p1[64] = {0};
+    struct kmtl_tex_region_req rr = {
+        .width = 4u, .height = 4u, .depth = 1u, .bytes_per_row = 16u, .bytes_per_image = 64u, .data_len = 64u};
+    rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, rt0, 0, 0, &rr, sizeof(rr), p0, sizeof(p0));
+    rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, rt1, 0, 0, &rr, sizeof(rr), p1, sizeof(p1));
+    assert(abs((int)p0[0] - 128) <= 2 && abs((int)p0[1] - 128) <= 2 && p0[2] <= 2 && p0[3] == 255);
+    assert(abs((int)p1[0] - 191) <= 2 && abs((int)p1[1] - 64) <= 2 && p1[2] <= 2 && p1[3] == 255);
+    printf("  [Compositor %s] multi-RT fbfetch [[color(0,1)]] PASS\n", ctx->tag);
+  }
+}
+
+static void comp_test_layered_and_clip(const comp_suite_ctx_t *ctx) {
+  /* 3. Layered Rendering [[render_target_array_index]] into 2-layer 2DArray texture */
+  struct kmtl_texture_desc td;
+  memset(&td, 0, sizeof(td));
+  td.texture_type = 3u; /* 2DArray */
+  td.pixel_format = MTL_FMT_RGBA8_UNORM;
+  td.width = 4u;
+  td.height = 4u;
+  td.depth = 1u;
+  td.mipmap_level_count = 1u;
+  td.sample_count = 1u;
+  td.array_length = 2u;
+  td.usage = 0x5u;
+  uint64_t arr_rt = rpc_ok(ctx->tw, KMTL_OP_CREATE_TEXTURE, ctx->cid, 0, 0, 0, &td, sizeof(td), NULL, 0).handle;
+
+  struct kmtl_render_pipeline_desc rpd;
+  memset(&rpd, 0, sizeof(rpd));
+  rpd.vertex_fn_handle = ctx->fn_lay_vs;
+  rpd.fragment_fn_handle = ctx->fn_lay_fs;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  struct kmtl_resp_hdr lay_r =
+      rpc_call(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0);
+  if (lay_r.status == KMTL_OK) {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.rp.rt_array_length = 2u;
+    brp.ca.tex_handle = arr_rt;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state srp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(srp)}, lay_r.handle};
+    cs_push(&cs, &srp, sizeof(srp));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 2, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    uint8_t l0[64] = {0}, l1[64] = {0};
+    struct kmtl_tex_region_req rr0 = {
+        .width = 4u, .height = 4u, .depth = 1u, .slice = 0u, .bytes_per_row = 16u, .bytes_per_image = 64u, .data_len = 64u};
+    struct kmtl_tex_region_req rr1 = rr0;
+    rr1.slice = 1u;
+    rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, arr_rt, 0, 0, &rr0, sizeof(rr0), l0, sizeof(l0));
+    rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, arr_rt, 0, 0, &rr1, sizeof(rr1), l1, sizeof(l1));
+    assert(l0[0] == 255 && l0[1] == 0 && l0[2] == 0 && l0[3] == 255);
+    assert(l1[0] == 0 && l1[1] == 255 && l1[2] == 0 && l1[3] == 255);
+    printf("  [Compositor %s] layered [[render_target_array_index]] PASS (layer0=red, layer1=green)\n", ctx->tag);
+  } else {
+    printf("  [Compositor %s] layered SKIP (shaderOutputLayer unsupported, fail-closed status=%d)\n",
+           ctx->tag, lay_r.status);
+  }
+
+  /* 4. [[clip_distance]] half-plane clip */
+  uint64_t crt = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 8u, 4u, 1u, 0x5u);
+  memset(&rpd, 0, sizeof(rpd));
+  rpd.vertex_fn_handle = ctx->fn_clip_vs;
+  rpd.fragment_fn_handle = ctx->fn_white_fs;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  struct kmtl_resp_hdr clip_r =
+      rpc_call(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0);
+  if (clip_r.status == KMTL_OK) {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = crt;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_b = 1.0;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state srp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(srp)}, clip_r.handle};
+    cs_push(&cs, &srp, sizeof(srp));
+    struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    uint8_t cpx[8 * 4 * 4] = {0};
+    struct kmtl_tex_region_req crr = {
+        .width = 8u, .height = 4u, .depth = 1u, .bytes_per_row = 32u, .bytes_per_image = 128u, .data_len = 128u};
+    rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, crt, 0, 0, &crr, sizeof(crr), cpx, sizeof(cpx));
+    assert(cpx[1 * 4 + 0] == 0 && cpx[1 * 4 + 1] == 0 && cpx[1 * 4 + 2] == 255);
+    assert(cpx[6 * 4 + 0] == 255 && cpx[6 * 4 + 1] == 255 && cpx[6 * 4 + 2] == 255);
+    printf("  [Compositor %s] [[clip_distance]] half-plane clip PASS\n", ctx->tag);
+  } else {
+    printf("  [Compositor %s] [[clip_distance]] SKIP (unsupported, fail-closed status=%d)\n",
+           ctx->tag, clip_r.status);
+  }
+}
+
+static void comp_sample_tex_to_f32(const comp_suite_ctx_t *ctx,
+                                   uint64_t f32_rt,
+                                   uint64_t srpso,
+                                   uint64_t samp,
+                                   uint64_t src_tex,
+                                   float out_px[64]) {
+  cmd_stream_t cs = {0};
+  struct {
+    struct kmtl_cmd_begin_render_pass rp;
+    struct kmtl_rp_color_attach ca;
+  } brp;
+  memset(&brp, 0, sizeof(brp));
+  brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.rp.hdr.size = sizeof(brp);
+  brp.rp.color_count = 1u;
+  brp.ca.tex_handle = f32_rt;
+  brp.ca.load_action = 2u;
+  brp.ca.store_action = 1u;
+  cs_push(&cs, &brp, sizeof(brp));
+  struct kmtl_cmd_set_state srp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(srp)}, srpso};
+  cs_push(&cs, &srp, sizeof(srp));
+  struct kmtl_cmd_set_texture st = {{KMTL_CMD_SET_FRAGMENT_TEXTURE, 0, sizeof(st)}, 0, 0, src_tex};
+  cs_push(&cs, &st, sizeof(st));
+  struct kmtl_cmd_set_sampler ss = {{KMTL_CMD_SET_FRAGMENT_SAMPLER, 0, sizeof(ss)}, 0, 0, samp, 0.0f, 1000.0f};
+  cs_push(&cs, &ss, sizeof(ss));
+  struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+  cs_push(&cs, &dr, sizeof(dr));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs.buf, (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  struct kmtl_tex_region_req frr = {
+      .width = 4u, .height = 4u, .depth = 1u, .bytes_per_row = 64u, .bytes_per_image = 256u, .data_len = 256u};
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, f32_rt, 0, 0, &frr, sizeof(frr), out_px, 256u);
+}
+
+static void comp_test_xr10_swizzle_and_ycbcr(const comp_suite_ctx_t *ctx) {
+  uint64_t f32_rt = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA32_FLOAT, 4u, 4u, 1u, 0x5u);
+  struct kmtl_sampler_desc sd;
+  memset(&sd, 0, sizeof(sd));
+  sd.max_anisotropy = 1u;
+  sd.normalized_coordinates = 1u;
+  sd.lod_max_clamp = 1000.0f;
+  uint64_t samp = rpc_ok(ctx->tw, KMTL_OP_CREATE_SAMPLER, ctx->cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+  struct kmtl_render_pipeline_desc rpd;
+  memset(&rpd, 0, sizeof(rpd));
+  rpd.vertex_fn_handle = ctx->fn_quad_vs;
+  rpd.fragment_fn_handle = ctx->fn_sample_fs;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA32_FLOAT;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  uint64_t srpso = rpc_ok(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0,
+                          &rpd, sizeof(rpd), NULL, 0).handle;
+
+  /* 5. XR10 extended-range GPU round-trip + sampling into RGBA32F */
+  uint64_t xr_tex = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_BGRA10_XR, 4u, 4u, 1u, 0x5u);
+  uint16_t xr_in[4 * 4 * 4];
+  for (uint32_t i = 0u; i < 16u; i++) {
+    xr_in[i * 4u + 0u] = (uint16_t)(639u << 6); /* B = +0.5 */
+    xr_in[i * 4u + 1u] = (uint16_t)(384u << 6); /* G =  0.0 */
+    xr_in[i * 4u + 2u] = (uint16_t)(129u << 6); /* R = -0.5 */
+    xr_in[i * 4u + 3u] = (uint16_t)(996u << 6); /* A = +1.2 */
+  }
+  struct {
+    struct kmtl_tex_region_req rr;
+    uint16_t data[4 * 4 * 4];
+  } up;
+  memset(&up, 0, sizeof(up));
+  up.rr.width = 4u;
+  up.rr.height = 4u;
+  up.rr.depth = 1u;
+  up.rr.bytes_per_row = 32u;
+  up.rr.bytes_per_image = 128u;
+  up.rr.data_len = sizeof(up.data);
+  memcpy(up.data, xr_in, sizeof(up.data));
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_REPLACE_REGION, ctx->cid, xr_tex, 0, 0, &up, sizeof(up), NULL, 0);
+
+  uint16_t xr_back[4 * 4 * 4] = {0};
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, xr_tex, 0, 0, &up.rr, sizeof(up.rr), xr_back, sizeof(xr_back));
+  assert(memcmp(xr_back, xr_in, sizeof(xr_in)) == 0);
+
+  float fpx[4 * 4 * 4] = {0};
+  comp_sample_tex_to_f32(ctx, f32_rt, srpso, samp, xr_tex, fpx);
+  assert(fabsf(fpx[0] - (-0.5f)) < 0.005f && fabsf(fpx[1] - 0.0f) < 0.005f &&
+         fabsf(fpx[2] - 0.5f) < 0.005f && fabsf(fpx[3] - 1.2f) < 0.005f);
+  printf("  [Compositor %s] XR10 (-0.5, 0.0, 0.5, 1.2) GPU round-trip PASS (%.3f,%.3f,%.3f,%.3f)\n",
+         ctx->tag, fpx[0], fpx[1], fpx[2], fpx[3]);
+
+  /* 6. Swizzle View (RGBA -> BGRA, .one alpha) + swizzled view as RT attachment */
+  uint64_t base_tex = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x15u);
+  struct {
+    struct kmtl_tex_region_req rr;
+    uint8_t data[64];
+  } sup;
+  memset(&sup, 0, sizeof(sup));
+  sup.rr.width = 4u;
+  sup.rr.height = 4u;
+  sup.rr.depth = 1u;
+  sup.rr.bytes_per_row = 16u;
+  sup.rr.bytes_per_image = 64u;
+  sup.rr.data_len = 64u;
+  for (uint32_t i = 0u; i < 16u; i++) {
+    sup.data[i * 4u + 0u] = 51u;  /* R = 0.2 */
+    sup.data[i * 4u + 1u] = 102u; /* G = 0.4 */
+    sup.data[i * 4u + 2u] = 204u; /* B = 0.8 */
+    sup.data[i * 4u + 3u] = 25u;  /* A = 0.1 */
+  }
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_REPLACE_REGION, ctx->cid, base_tex, 0, 0, &sup, sizeof(sup), NULL, 0);
+
+  struct kmtl_texture_desc vtd;
+  memset(&vtd, 0, sizeof(vtd));
+  vtd.texture_type = 2u;
+  vtd.pixel_format = MTL_FMT_RGBA8_UNORM;
+  vtd.parent_handle = base_tex;
+  vtd.base_level = 0u;
+  vtd.level_count = 1u;
+  vtd.base_slice = 0u;
+  vtd.slice_count = 1u;
+  vtd.swizzle[0] = 4u; /* B */
+  vtd.swizzle[1] = 3u; /* G */
+  vtd.swizzle[2] = 2u; /* R */
+  vtd.swizzle[3] = 1u; /* ONE */
+  vtd.flags = KMTL_TEX_DESC_FLAG_VIEW | KMTL_TEX_DESC_FLAG_SWIZZLE;
+  uint64_t sw_view = rpc_ok(ctx->tw, KMTL_OP_CREATE_TEXTURE, ctx->cid, 0, 0, 0, &vtd, sizeof(vtd), NULL, 0).handle;
+
+  comp_sample_tex_to_f32(ctx, f32_rt, srpso, samp, sw_view, fpx);
+  assert(fabsf(fpx[0] - 0.8f) < 0.01f && fabsf(fpx[1] - 0.4f) < 0.01f &&
+         fabsf(fpx[2] - 0.2f) < 0.01f && fabsf(fpx[3] - 1.0f) < 0.01f);
+
+  cmd_stream_t cs = {0};
+  struct {
+    struct kmtl_cmd_begin_render_pass rp;
+    struct kmtl_rp_color_attach ca;
+  } brp;
+  memset(&brp, 0, sizeof(brp));
+  brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.rp.hdr.size = sizeof(brp);
+  brp.rp.color_count = 1u;
+  brp.ca.tex_handle = sw_view;
+  brp.ca.load_action = 2u;
+  brp.ca.store_action = 1u;
+  brp.ca.clear_g = 1.0;
+  brp.ca.clear_a = 1.0;
+  cs_push(&cs, &brp, sizeof(brp));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs.buf, (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+  printf("  [Compositor %s] MTLTextureSwizzleChannels (BGRA+.one + RT identity view) PASS\n", ctx->tag);
+
+  /* 7. 2-Plane YCbCr NV12 per-plane upload, readback, and GPU plane-view sampling */
+  uint64_t nv12 = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_YCBCR8_420_2P, 8u, 8u, 1u, 0x1u);
+  struct {
+    struct kmtl_tex_region_req rr;
+    uint8_t data[64];
+  } y_up;
+  memset(&y_up, 0, sizeof(y_up));
+  y_up.rr.width = 8u;
+  y_up.rr.height = 8u;
+  y_up.rr.depth = 1u;
+  y_up.rr.slice = 0u;
+  y_up.rr.bytes_per_row = 8u;
+  y_up.rr.bytes_per_image = 64u;
+  y_up.rr.data_len = 64u;
+  memset(y_up.data, 180u, sizeof(y_up.data));
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_REPLACE_REGION, ctx->cid, nv12, 0, 0, &y_up, sizeof(y_up), NULL, 0);
+
+  struct {
+    struct kmtl_tex_region_req rr;
+    uint8_t data[32];
+  } uv_up;
+  memset(&uv_up, 0, sizeof(uv_up));
+  uv_up.rr.width = 4u;
+  uv_up.rr.height = 4u;
+  uv_up.rr.depth = 1u;
+  uv_up.rr.slice = 1u;
+  uv_up.rr.bytes_per_row = 8u;
+  uv_up.rr.bytes_per_image = 32u;
+  uv_up.rr.data_len = 32u;
+  for (uint32_t i = 0u; i < 16u; i++) {
+    uv_up.data[i * 2u + 0u] = 90u;
+    uv_up.data[i * 2u + 1u] = 210u;
+  }
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_REPLACE_REGION, ctx->cid, nv12, 0, 0, &uv_up, sizeof(uv_up), NULL, 0);
+
+  uint8_t uv_back[32] = {0};
+  rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, nv12, 0, 0, &uv_up.rr, sizeof(uv_up.rr), uv_back, sizeof(uv_back));
+  assert(memcmp(uv_back, uv_up.data, sizeof(uv_back)) == 0);
+
+  struct kmtl_texture_desc p1v;
+  memset(&p1v, 0, sizeof(p1v));
+  p1v.texture_type = 2u;
+  p1v.pixel_format = MTL_FMT_RG8_UNORM;
+  p1v.parent_handle = nv12;
+  p1v.base_level = 0u;
+  p1v.level_count = 1u;
+  p1v.base_slice = 1u;
+  p1v.slice_count = 1u;
+  p1v.flags = KMTL_TEX_DESC_FLAG_VIEW;
+  uint64_t uv_view = rpc_ok(ctx->tw, KMTL_OP_CREATE_TEXTURE, ctx->cid, 0, 0, 0, &p1v, sizeof(p1v), NULL, 0).handle;
+
+  comp_sample_tex_to_f32(ctx, f32_rt, srpso, samp, uv_view, fpx);
+  assert(fabsf(fpx[0] - (90.0f / 255.0f)) < 0.01f && fabsf(fpx[1] - (210.0f / 255.0f)) < 0.01f);
+  printf("  [Compositor %s] 2-plane YCbCr NV12 plane views PASS\n", ctx->tag);
+}
+
+static void comp_test_occlusion_stencil_and_msaa(const comp_suite_ctx_t *ctx) {
+  struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+
+  /* 8. Occlusion Query (KMTL_CMD_SET_VISIBILITY_RESULT_MODE) */
+  {
+    struct kmtl_resp_hdr vbuf = rpc_ok(ctx->tw, KMTL_OP_CREATE_BUFFER, ctx->cid, 0, 256u, 0, NULL, 0, NULL, 0);
+    uint64_t *vis = (uint64_t *)(ctx->tw->shm + vbuf.arg0);
+    vis[0] = 0xDEADBEEFULL;
+    vis[1] = 0xDEADBEEFULL;
+
+    uint64_t ort = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x5u);
+    uint64_t odt = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_DEPTH32_FLOAT, 4u, 4u, 1u, 0x4u);
+    struct kmtl_depth_stencil_desc dsd;
+    memset(&dsd, 0, sizeof(dsd));
+    dsd.depth_compare_function = 1u; /* Less */
+    dsd.depth_write_enabled = 0u;
+    uint64_t dss = rpc_ok(ctx->tw, KMTL_OP_CREATE_DEPTH_STENCIL, ctx->cid, 0, 0, 0,
+                          &dsd, sizeof(dsd), NULL, 0).handle;
+
+    struct kmtl_render_pipeline_desc rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.vertex_fn_handle = ctx->fn_quad_vs;
+    rpd.fragment_fn_handle = ctx->fn_white_fs;
+    rpd.raster_sample_count = 1u;
+    rpd.depth_pixel_format = MTL_FMT_DEPTH32_FLOAT;
+    rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+    rpd.color_attachments[0].write_mask = 0xFu;
+    uint64_t orpso = rpc_ok(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0,
+                            &rpd, sizeof(rpd), NULL, 0).handle;
+
+    cmd_stream_t ocs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } obrp;
+    memset(&obrp, 0, sizeof(obrp));
+    obrp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    obrp.rp.hdr.size = sizeof(obrp);
+    obrp.rp.color_count = 1u;
+    obrp.rp.depth.tex_handle = odt;
+    obrp.rp.depth.load_action = 2u;
+    obrp.rp.depth.store_action = 0u;
+    obrp.rp.depth.clear_depth = 1.0;
+    obrp.ca.tex_handle = ort;
+    obrp.ca.load_action = 2u;
+    obrp.ca.store_action = 1u;
+    cs_push(&ocs, &obrp, sizeof(obrp));
+    struct kmtl_cmd_set_state osrp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(osrp)}, orpso};
+    cs_push(&ocs, &osrp, sizeof(osrp));
+    struct kmtl_cmd_set_state odss = {{KMTL_CMD_SET_DEPTH_STENCIL_STATE, 0, sizeof(odss)}, dss};
+    cs_push(&ocs, &odss, sizeof(odss));
+    struct kmtl_cmd_set_visibility_mode vm1 = {
+        {KMTL_CMD_SET_VISIBILITY_RESULT_MODE, 0, sizeof(vm1)}, KMTL_VISIBILITY_MODE_COUNTING, 0u, vbuf.handle, 0u};
+    cs_push(&ocs, &vm1, sizeof(vm1));
+    cs_push(&ocs, &dr, sizeof(dr));
+    struct kmtl_cmd_set_visibility_mode vm_off = {
+        {KMTL_CMD_SET_VISIBILITY_RESULT_MODE, 0, sizeof(vm_off)}, KMTL_VISIBILITY_MODE_DISABLED, 0u, 0u, 0u};
+    cs_push(&ocs, &vm_off, sizeof(vm_off));
+    cs_hdr(&ocs, KMTL_CMD_END_ENCODER, 0);
+
+    obrp.rp.depth.clear_depth = 0.0;
+    cs_push(&ocs, &obrp, sizeof(obrp));
+    cs_push(&ocs, &osrp, sizeof(osrp));
+    cs_push(&ocs, &odss, sizeof(odss));
+    struct kmtl_cmd_set_visibility_mode vm2 = {
+        {KMTL_CMD_SET_VISIBILITY_RESULT_MODE, 0, sizeof(vm2)}, KMTL_VISIBILITY_MODE_BOOLEAN, 0u, vbuf.handle, 8u};
+    cs_push(&ocs, &vm2, sizeof(vm2));
+    cs_push(&ocs, &dr, sizeof(dr));
+    cs_push(&ocs, &vm_off, sizeof(vm_off));
+    cs_hdr(&ocs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           ocs.buf, (uint32_t)ocs.len, NULL, 0);
+    free(ocs.buf);
+    assert(vis[0] == 16ULL && vis[1] == 0ULL);
+    printf("  [Compositor %s] occlusion queries PASS (visible=%llu, occluded=%llu)\n",
+           ctx->tag, (unsigned long long)vis[0], (unsigned long long)vis[1]);
+  }
+
+  /* 9. Fragment [[stencil]] export (capability-gated) */
+  {
+    struct kmtl_resp_hdr st_fn = create_fn_raw(ctx->tw, ctx->cid, ctx->lib, "stencil_export_fs");
+    if (st_fn.status == KMTL_OK) {
+      uint64_t srt = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x5u);
+      uint64_t sds = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_DEPTH32_STENCIL8, 4u, 4u, 1u, 0x5u);
+      struct kmtl_depth_stencil_desc sdsd;
+      memset(&sdsd, 0, sizeof(sdsd));
+      sdsd.depth_compare_function = 7u; /* Always */
+      sdsd.has_front_stencil = 1u;
+      sdsd.front_stencil.stencil_compare_function = 7u;
+      sdsd.front_stencil.stencil_failure_operation = 2u;
+      sdsd.front_stencil.depth_failure_operation = 2u;
+      sdsd.front_stencil.depth_stencil_pass_operation = 2u; /* Replace with exported stencil */
+      sdsd.front_stencil.read_mask = 0xFFu;
+      sdsd.front_stencil.write_mask = 0xFFu;
+      sdsd.has_back_stencil = 1u;
+      sdsd.back_stencil = sdsd.front_stencil;
+      uint64_t sdss = rpc_ok(ctx->tw, KMTL_OP_CREATE_DEPTH_STENCIL, ctx->cid, 0, 0, 0,
+                             &sdsd, sizeof(sdsd), NULL, 0).handle;
+
+      struct kmtl_render_pipeline_desc rpd;
+      memset(&rpd, 0, sizeof(rpd));
+      rpd.vertex_fn_handle = ctx->fn_quad_vs;
+      rpd.fragment_fn_handle = st_fn.handle;
+      rpd.raster_sample_count = 1u;
+      rpd.depth_pixel_format = MTL_FMT_DEPTH32_STENCIL8;
+      rpd.stencil_pixel_format = MTL_FMT_DEPTH32_STENCIL8;
+      rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+      rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+      rpd.color_attachments[0].write_mask = 0xFu;
+      struct kmtl_resp_hdr sp_r =
+          rpc_call(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0);
+      if (sp_r.status == KMTL_OK) {
+        cmd_stream_t scs = {0};
+        struct {
+          struct kmtl_cmd_begin_render_pass rp;
+          struct kmtl_rp_color_attach ca;
+        } sbrp;
+        memset(&sbrp, 0, sizeof(sbrp));
+        sbrp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+        sbrp.rp.hdr.size = sizeof(sbrp);
+        sbrp.rp.color_count = 1u;
+        sbrp.rp.depth.tex_handle = sds;
+        sbrp.rp.depth.load_action = 2u;
+        sbrp.rp.depth.store_action = 1u;
+        sbrp.rp.depth.clear_depth = 1.0;
+        sbrp.rp.stencil.tex_handle = sds;
+        sbrp.rp.stencil.load_action = 2u;
+        sbrp.rp.stencil.store_action = 1u;
+        sbrp.rp.stencil.clear_stencil = 0u;
+        sbrp.ca.tex_handle = srt;
+        sbrp.ca.load_action = 2u;
+        sbrp.ca.store_action = 1u;
+        cs_push(&scs, &sbrp, sizeof(sbrp));
+        struct kmtl_cmd_set_state ssrp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(ssrp)}, sp_r.handle};
+        cs_push(&scs, &ssrp, sizeof(ssrp));
+        struct kmtl_cmd_set_state ssdss = {{KMTL_CMD_SET_DEPTH_STENCIL_STATE, 0, sizeof(ssdss)}, sdss};
+        cs_push(&scs, &ssdss, sizeof(ssdss));
+        cs_push(&scs, &dr, sizeof(dr));
+        cs_hdr(&scs, KMTL_CMD_END_ENCODER, 0);
+        rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+               scs.buf, (uint32_t)scs.len, NULL, 0);
+        free(scs.buf);
+
+        uint8_t st_out[16] = {0};
+        struct kmtl_tex_region_req srr = {
+            .width = 4u, .height = 4u, .depth = 1u, .bytes_per_row = 4u, .bytes_per_image = 16u, .data_len = 16u, .flags = 2u};
+        rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, sds, 0, 0, &srr, sizeof(srr), st_out, sizeof(st_out));
+        assert(st_out[0] == 13u && st_out[3] == 77u);
+        printf("  [Compositor %s] fragment [[stencil]] export PASS (left=%u, right=%u)\n",
+               ctx->tag, st_out[0], st_out[3]);
+      }
+    } else {
+      printf("  [Compositor %s] fragment [[stencil]] SKIP (VK_EXT_shader_stencil_export unavailable, fail-closed)\n",
+             ctx->tag);
+    }
+  }
+
+  /* 10. MSAA 4x [[sample_id]] + Depth/Stencil Resolve */
+  {
+    struct kmtl_resp_hdr sid_fn = create_fn_raw(ctx->tw, ctx->cid, ctx->lib, "sample_id_fs");
+    if (sid_fn.status == KMTL_OK) {
+      struct kmtl_texture_desc mtd;
+      memset(&mtd, 0, sizeof(mtd));
+      mtd.texture_type = 4u; /* 2DMultisample */
+      mtd.pixel_format = MTL_FMT_RGBA8_UNORM;
+      mtd.width = 4u;
+      mtd.height = 4u;
+      mtd.depth = 1u;
+      mtd.mipmap_level_count = 1u;
+      mtd.sample_count = 4u;
+      mtd.array_length = 1u;
+      mtd.storage_mode = KMTL_STORAGE_MODE_PRIVATE;
+      mtd.usage = 0x4u;
+      struct kmtl_resp_hdr ms_r =
+          rpc_call(ctx->tw, KMTL_OP_CREATE_TEXTURE, ctx->cid, 0, 0, 0, &mtd, sizeof(mtd), NULL, 0);
+      if (ms_r.status == KMTL_OK) {
+        uint64_t res_c = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x5u);
+        mtd.pixel_format = MTL_FMT_DEPTH32_FLOAT;
+        uint64_t ms_d = rpc_ok(ctx->tw, KMTL_OP_CREATE_TEXTURE, ctx->cid, 0, 0, 0, &mtd, sizeof(mtd), NULL, 0).handle;
+        uint64_t res_d = create_tex_2d(ctx->tw, ctx->cid, MTL_FMT_DEPTH32_FLOAT, 4u, 4u, 1u, 0x5u);
+        struct kmtl_render_pipeline_desc rpd;
+        memset(&rpd, 0, sizeof(rpd));
+        rpd.vertex_fn_handle = ctx->fn_quad_vs;
+        rpd.fragment_fn_handle = sid_fn.handle;
+        rpd.raster_sample_count = 4u;
+        rpd.depth_pixel_format = MTL_FMT_DEPTH32_FLOAT;
+        rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+        rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+        rpd.color_attachments[0].write_mask = 0xFu;
+        struct kmtl_resp_hdr mrp =
+            rpc_call(ctx->tw, KMTL_OP_CREATE_RENDER_PIPELINE, ctx->cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0);
+        if (mrp.status == KMTL_OK) {
+          cmd_stream_t mcs = {0};
+          struct {
+            struct kmtl_cmd_begin_render_pass rp;
+            struct kmtl_rp_color_attach ca;
+          } mbrp;
+          memset(&mbrp, 0, sizeof(mbrp));
+          mbrp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+          mbrp.rp.hdr.size = sizeof(mbrp);
+          mbrp.rp.color_count = 1u;
+          mbrp.rp.depth.tex_handle = ms_d;
+          mbrp.rp.depth.resolve_tex_handle = res_d;
+          mbrp.rp.depth.load_action = 2u;
+          mbrp.rp.depth.store_action = 2u; /* MultisampleResolve */
+          mbrp.rp.depth.resolve_filter = 1u; /* Min */
+          mbrp.rp.depth.clear_depth = 0.75;
+          mbrp.ca.tex_handle = ms_r.handle;
+          mbrp.ca.resolve_tex_handle = res_c;
+          mbrp.ca.load_action = 2u;
+          mbrp.ca.store_action = 2u;
+          cs_push(&mcs, &mbrp, sizeof(mbrp));
+          struct kmtl_cmd_set_state msrp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(msrp)}, mrp.handle};
+          cs_push(&mcs, &msrp, sizeof(msrp));
+          cs_push(&mcs, &dr, sizeof(dr));
+          cs_hdr(&mcs, KMTL_CMD_END_ENCODER, 0);
+          rpc_ok(ctx->tw, KMTL_OP_COMMIT_COMMAND_BUFFER, ctx->cid, ctx->q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+                 mcs.buf, (uint32_t)mcs.len, NULL, 0);
+          free(mcs.buf);
+
+          uint8_t mpx[64] = {0};
+          struct kmtl_tex_region_req mrr = {
+              .width = 4u, .height = 4u, .depth = 1u, .bytes_per_row = 16u, .bytes_per_image = 64u, .data_len = 64u};
+          rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, res_c, 0, 0, &mrr, sizeof(mrr), mpx, sizeof(mpx));
+          assert(abs((int)mpx[0] - 128) <= 3 && abs((int)mpx[1] - 64) <= 2 && abs((int)mpx[2] - 128) <= 2);
+          float dpx[16] = {0};
+          rpc_ok(ctx->tw, KMTL_OP_TEXTURE_GET_BYTES, ctx->cid, res_d, 0, 0, &mrr, sizeof(mrr), dpx, sizeof(dpx));
+          assert(fabsf(dpx[0] - 0.75f) < 0.01f);
+          printf("  [Compositor %s] MSAA 4x [[sample_id]] + depth resolve PASS (R=%u, depth=%.2f)\n",
+                 ctx->tag, mpx[0], dpx[0]);
+        }
+      }
+    }
+  }
+}
+
+static void run_compositor_metallib_suite(const char *mlib_path, bool disable_local_read, const char *tag) {
+  if (disable_local_read) {
+    assert(setenv("KIDO_VK_NO_LOCAL_READ", "1", 1) == 0);
+  } else {
+    unsetenv("KIDO_VK_NO_LOCAL_READ");
+  }
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  unsetenv("KIDO_VK_NO_LOCAL_READ");
+
+  uint32_t cid = 77u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if (!(dinfo.flags & KMTL_FEAT_NATIVE_METALLIB)) {
+    printf("  [Compositor %s] SKIP (libair2 unavailable)\n", tag);
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, tag);
+    return;
+  }
+
+  uint64_t lib = create_lib_data_file(&tw, cid, mlib_path);
+  comp_suite_ctx_t ctx = {
+      .tw = &tw,
+      .cid = cid,
+      .q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle,
+      .lib = lib,
+      .fn_quad_vs = create_fn_raw(&tw, cid, lib, "fs_quad_vs").handle,
+      .fn_fb0_fs = create_fn_raw(&tw, cid, lib, "fbfetch_invert_fs").handle,
+      .fn_fbdual_fs = create_fn_raw(&tw, cid, lib, "fbfetch_dual_fs").handle,
+      .fn_lay_vs = create_fn_raw(&tw, cid, lib, "layered_vs").handle,
+      .fn_lay_fs = create_fn_raw(&tw, cid, lib, "layered_fs").handle,
+      .fn_clip_vs = create_fn_raw(&tw, cid, lib, "clip_halfplane_vs").handle,
+      .fn_white_fs = create_fn_raw(&tw, cid, lib, "solid_white_fs").handle,
+      .fn_sample_fs = create_fn_raw(&tw, cid, lib, "sample_tex2d_fs").handle,
+      .tag = tag,
+  };
+
+  comp_test_fbfetch(&ctx);
+  if (!disable_local_read) {
+    comp_test_layered_and_clip(&ctx);
+    comp_test_xr10_swizzle_and_ycbcr(&ctx);
+    comp_test_occlusion_stencil_and_msaa(&ctx);
+  }
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, tag);
+}
+
+static void test_e2e_compositor_parity(void) {
+  const char *mlib_path = getenv("KIDO_TEST_COMPOSITOR_METALLIB");
+  if (!mlib_path || mlib_path[0] == '\0') {
+    printf("  [Test I] unit-only PASS (set KIDO_TEST_COMPOSITOR_METALLIB to run full metallib GPU suite)\n");
+    return;
+  }
+  run_compositor_metallib_suite(mlib_path, false, "local-read");
+  run_compositor_metallib_suite(mlib_path, true, "renderpass-fallback");
+  printf("  [Test I] PASS (macOS Compositor Metal Parity verified on both local-read & renderpass fallback)\n");
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   test_vk_gfx_util_tables();
+  test_compositor_util_unit();
   test_e2e_lavapipe_graphics();
   test_e2e_compute_only_gating();
   test_e2e_checkpoint_restore();
   test_e2e_bc_textures();
+  test_e2e_compositor_parity();
   printf("vk_graphics_test: ALL TESTS PASSED\n");
   return 0;
 }

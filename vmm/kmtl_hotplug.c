@@ -46,7 +46,7 @@ bool kmtl_is_graphics_opcode(uint32_t opcode) {
 bool kmtl_is_graphics_cmd_op(uint16_t op) {
   if (op == KMTL_CMD_SET_COMPUTE_TEXTURE || op == KMTL_CMD_SET_COMPUTE_SAMPLER) return true;
   if (op >= KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE && op <= KMTL_CMD_BLIT_GENERATE_MIPMAPS) return true;
-  if (op >= KMTL_CMD_BEGIN_RENDER_PASS && op <= KMTL_CMD_SET_BLEND_COLOR) return true;
+  if (op >= KMTL_CMD_BEGIN_RENDER_PASS && op <= KMTL_CMD_SET_VISIBILITY_RESULT_MODE) return true;
   if (op >= KMTL_CMD_SET_VERTEX_BUFFER && op <= KMTL_CMD_SET_FRAGMENT_SAMPLER) return true;
   if (op >= KMTL_CMD_DRAW_PRIMITIVES && op <= KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) return true;
   return false;

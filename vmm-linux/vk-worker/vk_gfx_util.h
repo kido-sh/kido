@@ -23,19 +23,25 @@
 /* Shared Vulkan 1.3 Descriptor Binding ABI constants. */
 #define KMTL_VK_TEX_BINDING_BASE 32u
 #define KMTL_VK_SAMP_BINDING_BASE 48u
+#define KMTL_VK_INPUT_ATT_BINDING_BASE 64u
 #define KMTL_VK_MAX_GFX_TEXTURES 16u
 #define KMTL_VK_MAX_GFX_SAMPLERS 16u
+#define KMTL_VK_MAX_INPUT_ATT 8u
 #define KMTL_VK_MAX_SPV_BINDINGS 64u
 #define KIDO_VK_MAX_SPIRV_BYTES (8u * 1024u * 1024u)
 
+#define MTL_FMT_R8_UNORM 10u
 #define MTL_FMT_R8_UINT 13u
 #define MTL_FMT_R8_SINT 14u
+#define MTL_FMT_R16_UNORM 20u
 #define MTL_FMT_R16_UINT 23u
 #define MTL_FMT_R16_SINT 24u
+#define MTL_FMT_RG8_UNORM 30u
 #define MTL_FMT_RG8_UINT 33u
 #define MTL_FMT_RG8_SINT 34u
 #define MTL_FMT_R32_UINT 53u
 #define MTL_FMT_R32_SINT 54u
+#define MTL_FMT_RG16_UNORM 60u
 #define MTL_FMT_RG16_UINT 63u
 #define MTL_FMT_RG16_SINT 64u
 #define MTL_FMT_RGBA8_UNORM 70u
@@ -53,6 +59,15 @@
 #define MTL_FMT_RGBA16_FLOAT 115u
 #define MTL_FMT_RGBA32_UINT 123u
 #define MTL_FMT_RGBA32_SINT 124u
+#define MTL_FMT_RGBA32_FLOAT 125u
+#define MTL_FMT_DEPTH32_FLOAT 252u
+#define MTL_FMT_DEPTH32_STENCIL8 260u
+#define MTL_FMT_YCBCR8_420_2P 500u
+#define MTL_FMT_YCBCR10_420_2P 505u
+#define MTL_FMT_BGRA10_XR 552u
+#define MTL_FMT_BGRA10_XR_SRGB 553u
+#define MTL_FMT_BGR10_XR 554u
+#define MTL_FMT_BGR10_XR_SRGB 555u
 
 typedef struct {
   uint32_t mtl_format;
@@ -68,6 +83,10 @@ typedef struct {
   bool is_a8_swizzle;
   bool is_uint;
   bool is_sint;
+  bool is_xr10;
+  bool is_ycbcr_2p;
+  VkFormat plane1_vk_format;
+  uint32_t plane1_block_bytes;
 } kido_vk_pixfmt_t;
 
 typedef struct {
@@ -75,6 +94,7 @@ typedef struct {
   uint32_t binding;
   VkDescriptorType desc_type;
   bool readonly;
+  uint32_t input_att_index;
 } kido_spv_binding_t;
 
 typedef struct {
@@ -82,6 +102,10 @@ typedef struct {
   char entry_name[128];
   bool has_push_constants;
   bool uses_ray_query;
+  bool uses_clip_distance;
+  bool uses_shader_layer;
+  bool uses_stencil_export;
+  bool uses_sample_shading;
   uint32_t num_bindings;
   kido_spv_binding_t bindings[KMTL_VK_MAX_SPV_BINDINGS];
   uint32_t buf_mask[2];          /* set 0 / set 1: bits 0..30 for [[buffer(i)]] */
@@ -90,6 +114,7 @@ typedef struct {
   uint32_t tex_mask[2];          /* set 0 / set 1: bits 0..15 for [[texture(i)]] */
   uint32_t storage_tex_mask[2];  /* storage image subset of tex_mask */
   uint32_t samp_mask[2];         /* set 0 / set 1: bits 0..15 for [[sampler(i)]] */
+  uint32_t input_att_mask;       /* set 1: bits 0..7 for fragment [[color(i)]] input attachments */
 } kido_spv_info_t;
 
 /* Map Metal MTLPixelFormat -> Vulkan format and layout metadata.
@@ -162,6 +187,30 @@ bool kido_vk_map_texture_type(uint32_t mtl_type, VkImageType *out_img_type, VkIm
 
 /* Map Metal MTLTextureSwizzle (0..5) -> VkComponentSwizzle. */
 VkComponentSwizzle kido_vk_map_swizzle(uint8_t mtl_swizzle);
+
+/* Compose parent and child VkComponentMapping swizzles for chained texture views. */
+VkComponentMapping kido_vk_compose_swizzle(VkComponentMapping parent, VkComponentMapping child);
+
+/* Return true when all four swizzle channels are identity (required for render attachments). */
+bool kido_vk_swizzle_is_identity(VkComponentMapping m);
+
+/* Convert Apple XR10 (552..555) pixels to/from RGBA16F stand-in backing pixels. */
+void kido_vk_xr10_to_rgba16f(uint32_t mtl_format,
+                             const uint8_t *src,
+                             uint16_t *dst_rgba16f,
+                             uint32_t pixel_count);
+void kido_vk_rgba16f_to_xr10(uint32_t mtl_format,
+                             const uint16_t *src_rgba16f,
+                             uint8_t *dst,
+                             uint32_t pixel_count);
+
+/* Map Metal depth/stencil resolve filters to supported Vulkan VkResolveModeFlagBits. */
+VkResolveModeFlagBits kido_vk_map_depth_resolve_mode(uint32_t mtl_filter,
+                                                     VkResolveModeFlags supported);
+VkResolveModeFlagBits kido_vk_map_stencil_resolve_mode(uint32_t mtl_filter,
+                                                       VkResolveModeFlagBits depth_mode,
+                                                       VkResolveModeFlags supported,
+                                                       bool independent_resolve);
 
 /* Map Metal MTLColorWriteMask (Red=8, Green=4, Blue=2, Alpha=1) -> VkColorComponentFlags. */
 VkColorComponentFlags kido_vk_map_color_write_mask(uint32_t mtl_mask);

@@ -2773,9 +2773,19 @@ static bool rst_restore_render_pso(worker_t *w,
     }
   }
 
-  VkPipeline init_pipe = create_vk_render_pipeline_variant(w, &tmp, tmp.default_topo_class, 0u, 0u);
+  if (tmp.has_frag && tmp.frag_spv.input_att_mask != 0u && !w->has_dynamic_rendering_local_read) {
+    tmp.compat_render_pass = create_fbfetch_render_pass(
+        w, tmp.color_count, tmp.color_formats, NULL, NULL, tmp.depth_format,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, tmp.stencil_format,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, tmp.sample_count);
+    if (tmp.compat_render_pass == VK_NULL_HANDLE) goto fail_rpso;
+  }
+
+  bool init_legacy = (tmp.compat_render_pass != VK_NULL_HANDLE);
+  VkPipeline init_pipe = create_vk_render_pipeline_variant(
+      w, &tmp, tmp.default_topo_class, 0u, 0u, tmp.compat_render_pass);
   if (init_pipe == VK_NULL_HANDLE) goto fail_rpso;
-  if (!rpso_push_variant(&tmp, tmp.default_topo_class, 0u, 0u, init_pipe)) {
+  if (!rpso_push_variant(&tmp, tmp.default_topo_class, 0u, 0u, init_legacy, init_pipe)) {
     vkDestroyPipeline(w->device, init_pipe, NULL);
     goto fail_rpso;
   }
@@ -2824,6 +2834,7 @@ fail_rpso:
   free(tmp.variants);
   free(tmp.vtx_consts);
   free(tmp.frag_consts);
+  if (tmp.compat_render_pass) vkDestroyRenderPass(w->device, tmp.compat_render_pass, NULL);
   if (tmp.pipe_layout) vkDestroyPipelineLayout(w->device, tmp.pipe_layout, NULL);
   if (tmp.ds_layouts[0]) vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[0], NULL);
   if (tmp.ds_layouts[1]) vkDestroyDescriptorSetLayout(w->device, tmp.ds_layouts[1], NULL);
@@ -3696,10 +3707,14 @@ static bool handle_vmm_restore_buf(worker_t *w,
           }
           VkImageView attach_view = VK_NULL_HANDLE;
           if (mips == 1u && slices == 1u && depth == 1u && view_type == VK_IMAGE_VIEW_TYPE_2D) {
-            if (pf.aspect_mask == sasp) {
+            if (pf.aspect_mask == sasp && kido_vk_swizzle_is_identity(swizzle)) {
               attach_view = sample_view;
             } else {
               VkImageViewCreateInfo avci = svci;
+              avci.components = (VkComponentMapping){
+                  VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                  VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+              };
               avci.subresourceRange.aspectMask = pf.aspect_mask;
               if (vkCreateImageView(w->device, &avci, NULL, &attach_view) != VK_SUCCESS) {
                 vkDestroyImageView(w->device, sample_view, NULL);

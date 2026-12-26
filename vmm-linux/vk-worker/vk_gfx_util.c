@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -62,8 +63,14 @@
 #define SPV_DEC_NON_WRITABLE 24u
 #define SPV_DEC_BINDING 33u
 #define SPV_DEC_DESCRIPTOR_SET 34u
+#define SPV_DEC_INPUT_ATT_INDEX 43u
 
 #define SPV_CAP_SHADER 1u
+#define SPV_CAP_CLIP_DISTANCE 32u
+#define SPV_CAP_SAMPLE_RATE_SHADING 35u
+#define SPV_CAP_INPUT_ATTACHMENT 40u
+#define SPV_CAP_SHADER_LAYER 69u
+#define SPV_CAP_STENCIL_EXPORT_EXT 5013u
 
 #define SPV_MAX_TRACKED_IDS 131072u
 #define SPV_MAX_PROBE_LEN 1024u
@@ -420,6 +427,46 @@ bool kido_vk_map_pixel_format(uint32_t mtl_format, bool fallback_d32s8, kido_vk_
     out->aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     out->is_depth = true;
     out->is_stencil = true;
+    return true;
+
+  /* Apple XR10 extended-range sRGB formats (backed by RGBA16_SFLOAT stand-in). */
+  case MTL_FMT_BGRA10_XR:
+    out->vk_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    out->block_bytes = 8;
+    out->is_xr10 = true;
+    return true;
+  case MTL_FMT_BGRA10_XR_SRGB:
+    out->vk_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    out->block_bytes = 8;
+    out->is_srgb = true;
+    out->is_xr10 = true;
+    return true;
+  case MTL_FMT_BGR10_XR:
+    out->vk_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    out->block_bytes = 4;
+    out->is_xr10 = true;
+    return true;
+  case MTL_FMT_BGR10_XR_SRGB:
+    out->vk_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    out->block_bytes = 4;
+    out->is_srgb = true;
+    out->is_xr10 = true;
+    return true;
+
+  /* 2-plane YCbCr 4:2:0 formats (per-plane R8/RG8 or R16/RG16 backing). */
+  case MTL_FMT_YCBCR8_420_2P:
+    out->vk_format = VK_FORMAT_R8_UNORM;
+    out->block_bytes = 1;
+    out->is_ycbcr_2p = true;
+    out->plane1_vk_format = VK_FORMAT_R8G8_UNORM;
+    out->plane1_block_bytes = 2;
+    return true;
+  case MTL_FMT_YCBCR10_420_2P:
+    out->vk_format = VK_FORMAT_R16_UNORM;
+    out->block_bytes = 2;
+    out->is_ycbcr_2p = true;
+    out->plane1_vk_format = VK_FORMAT_R16G16_UNORM;
+    out->plane1_block_bytes = 4;
     return true;
   default:
     return false;
@@ -884,6 +931,215 @@ VkComponentSwizzle kido_vk_map_swizzle(uint8_t mtl_swizzle) {
   }
 }
 
+static VkComponentSwizzle resolve_swizzle_channel(VkComponentMapping parent,
+                                                  VkComponentSwizzle ch,
+                                                  VkComponentSwizzle slot_id) {
+  if (ch == VK_COMPONENT_SWIZZLE_IDENTITY) ch = slot_id;
+  switch (ch) {
+  case VK_COMPONENT_SWIZZLE_ZERO: return VK_COMPONENT_SWIZZLE_ZERO;
+  case VK_COMPONENT_SWIZZLE_ONE:  return VK_COMPONENT_SWIZZLE_ONE;
+  case VK_COMPONENT_SWIZZLE_R:
+    return (parent.r == VK_COMPONENT_SWIZZLE_IDENTITY) ? VK_COMPONENT_SWIZZLE_R : parent.r;
+  case VK_COMPONENT_SWIZZLE_G:
+    return (parent.g == VK_COMPONENT_SWIZZLE_IDENTITY) ? VK_COMPONENT_SWIZZLE_G : parent.g;
+  case VK_COMPONENT_SWIZZLE_B:
+    return (parent.b == VK_COMPONENT_SWIZZLE_IDENTITY) ? VK_COMPONENT_SWIZZLE_B : parent.b;
+  case VK_COMPONENT_SWIZZLE_A:
+    return (parent.a == VK_COMPONENT_SWIZZLE_IDENTITY) ? VK_COMPONENT_SWIZZLE_A : parent.a;
+  default:
+    return slot_id;
+  }
+}
+
+VkComponentMapping kido_vk_compose_swizzle(VkComponentMapping parent, VkComponentMapping child) {
+  VkComponentMapping out;
+  out.r = resolve_swizzle_channel(parent, child.r, VK_COMPONENT_SWIZZLE_R);
+  out.g = resolve_swizzle_channel(parent, child.g, VK_COMPONENT_SWIZZLE_G);
+  out.b = resolve_swizzle_channel(parent, child.b, VK_COMPONENT_SWIZZLE_B);
+  out.a = resolve_swizzle_channel(parent, child.a, VK_COMPONENT_SWIZZLE_A);
+  return out;
+}
+
+bool kido_vk_swizzle_is_identity(VkComponentMapping m) {
+  return (m.r == VK_COMPONENT_SWIZZLE_IDENTITY || m.r == VK_COMPONENT_SWIZZLE_R) &&
+         (m.g == VK_COMPONENT_SWIZZLE_IDENTITY || m.g == VK_COMPONENT_SWIZZLE_G) &&
+         (m.b == VK_COMPONENT_SWIZZLE_IDENTITY || m.b == VK_COMPONENT_SWIZZLE_B) &&
+         (m.a == VK_COMPONENT_SWIZZLE_IDENTITY || m.a == VK_COMPONENT_SWIZZLE_A);
+}
+
+static uint16_t kido_f32_to_f16(float f) {
+  uint32_t u = 0u;
+  memcpy(&u, &f, 4u);
+  uint32_t sign = (u >> 16) & 0x8000u;
+  uint32_t exp = (u >> 23) & 0xFFu;
+  uint32_t frac = u & 0x007FFFFFu;
+  if (exp == 0xFFu) {
+    if (frac != 0u) return (uint16_t)(sign | 0x7E00u | (frac >> 13));
+    return (uint16_t)(sign | 0x7C00u);
+  }
+  int32_t hexp = (int32_t)exp - 127 + 15;
+  if (hexp >= 31) return (uint16_t)(sign | 0x7C00u);
+  if (hexp <= 0) {
+    if (hexp < -10) return (uint16_t)sign;
+    uint32_t mant = frac | 0x00800000u;
+    uint32_t shift = (uint32_t)(14 - hexp);
+    uint32_t half_bit = 1u << (shift - 1u);
+    uint32_t out_f = mant >> shift;
+    if ((mant & (half_bit - 1u)) != 0u || (out_f & 1u) != 0u) {
+      if (mant & half_bit) out_f++;
+    }
+    return (uint16_t)(sign | out_f);
+  }
+  uint32_t round_bits = frac & 0x1FFFu;
+  uint32_t out_f = frac >> 13;
+  if (round_bits > 0x1000u || (round_bits == 0x1000u && (out_f & 1u) != 0u)) {
+    out_f++;
+    if (out_f == 0x0400u) {
+      out_f = 0u;
+      hexp++;
+      if (hexp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+  }
+  return (uint16_t)(sign | ((uint32_t)hexp << 10) | out_f);
+}
+
+static float kido_f16_to_f32(uint16_t h) {
+  uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t frac = h & 0x03FFu;
+  uint32_t u = 0u;
+  if (exp == 0u) {
+    if (frac == 0u) {
+      u = sign;
+    } else {
+      int32_t e = -14;
+      while ((frac & 0x0400u) == 0u) {
+        frac <<= 1;
+        e--;
+      }
+      frac &= 0x03FFu;
+      u = sign | ((uint32_t)(e + 127) << 23) | (frac << 13);
+    }
+  } else if (exp == 31u) {
+    u = sign | 0x7F800000u | (frac << 13);
+  } else {
+    u = sign | ((exp + 112u) << 23) | (frac << 13);
+  }
+  float f = 0.0f;
+  memcpy(&f, &u, 4u);
+  return f;
+}
+
+static float xr10_srgb_to_linear(float v) {
+  float a = fabsf(v);
+  float lin = (a <= 0.04045f) ? (a / 12.92f) : powf((a + 0.055f) / 1.055f, 2.4f);
+  return (v < 0.0f) ? -lin : lin;
+}
+
+static float xr10_linear_to_srgb(float v) {
+  float a = fabsf(v);
+  float s = (a <= 0.0031308f) ? (a * 12.92f) : (1.055f * powf(a, 1.0f / 2.4f) - 0.055f);
+  return (v < 0.0f) ? -s : s;
+}
+
+static inline float xr10_raw_to_float(uint32_t raw10, bool is_srgb) {
+  float v = ((float)raw10 - 384.0f) / 510.0f;
+  return is_srgb ? xr10_srgb_to_linear(v) : v;
+}
+
+static inline uint32_t xr10_float_to_raw(float v, bool is_srgb) {
+  if (!isfinite(v)) v = 0.0f;
+  float enc = is_srgb ? xr10_linear_to_srgb(v) : v;
+  float scaled = enc * 510.0f + 384.0f;
+  if (scaled <= 0.0f) return 0u;
+  if (scaled >= 1023.0f) return 1023u;
+  return (uint32_t)(scaled + 0.5f);
+}
+
+void kido_vk_xr10_to_rgba16f(uint32_t mtl_format,
+                             const uint8_t *src,
+                             uint16_t *dst_rgba16f,
+                             uint32_t pixel_count) {
+  bool is_srgb = (mtl_format == MTL_FMT_BGR10_XR_SRGB || mtl_format == MTL_FMT_BGRA10_XR_SRGB);
+  bool is_bgra = (mtl_format == MTL_FMT_BGRA10_XR || mtl_format == MTL_FMT_BGRA10_XR_SRGB);
+  for (uint32_t i = 0u; i < pixel_count; i++) {
+    float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+    if (is_bgra) {
+      uint16_t raw[4];
+      memcpy(raw, src + (size_t)i * 8u, 8u);
+      b = xr10_raw_to_float((uint32_t)(raw[0] >> 6) & 0x3FFu, is_srgb);
+      g = xr10_raw_to_float((uint32_t)(raw[1] >> 6) & 0x3FFu, is_srgb);
+      r = xr10_raw_to_float((uint32_t)(raw[2] >> 6) & 0x3FFu, is_srgb);
+      a = xr10_raw_to_float((uint32_t)(raw[3] >> 6) & 0x3FFu, false);
+    } else {
+      uint32_t px = 0u;
+      memcpy(&px, src + (size_t)i * 4u, 4u);
+      b = xr10_raw_to_float(px & 0x3FFu, is_srgb);
+      g = xr10_raw_to_float((px >> 10) & 0x3FFu, is_srgb);
+      r = xr10_raw_to_float((px >> 20) & 0x3FFu, is_srgb);
+      a = 1.0f;
+    }
+    dst_rgba16f[i * 4u + 0u] = kido_f32_to_f16(r);
+    dst_rgba16f[i * 4u + 1u] = kido_f32_to_f16(g);
+    dst_rgba16f[i * 4u + 2u] = kido_f32_to_f16(b);
+    dst_rgba16f[i * 4u + 3u] = kido_f32_to_f16(a);
+  }
+}
+
+void kido_vk_rgba16f_to_xr10(uint32_t mtl_format,
+                             const uint16_t *src_rgba16f,
+                             uint8_t *dst,
+                             uint32_t pixel_count) {
+  bool is_srgb = (mtl_format == MTL_FMT_BGR10_XR_SRGB || mtl_format == MTL_FMT_BGRA10_XR_SRGB);
+  bool is_bgra = (mtl_format == MTL_FMT_BGRA10_XR || mtl_format == MTL_FMT_BGRA10_XR_SRGB);
+  for (uint32_t i = 0u; i < pixel_count; i++) {
+    float r = kido_f16_to_f32(src_rgba16f[i * 4u + 0u]);
+    float g = kido_f16_to_f32(src_rgba16f[i * 4u + 1u]);
+    float b = kido_f16_to_f32(src_rgba16f[i * 4u + 2u]);
+    float a = kido_f16_to_f32(src_rgba16f[i * 4u + 3u]);
+    uint32_t rb = xr10_float_to_raw(b, is_srgb);
+    uint32_t rg = xr10_float_to_raw(g, is_srgb);
+    uint32_t rr = xr10_float_to_raw(r, is_srgb);
+    if (is_bgra) {
+      uint32_t ra = xr10_float_to_raw(a, false);
+      uint16_t raw[4] = {
+          (uint16_t)(rb << 6),
+          (uint16_t)(rg << 6),
+          (uint16_t)(rr << 6),
+          (uint16_t)(ra << 6),
+      };
+      memcpy(dst + (size_t)i * 8u, raw, 8u);
+    } else {
+      uint32_t px = (rb & 0x3FFu) | ((rg & 0x3FFu) << 10) | ((rr & 0x3FFu) << 20) | (0x3u << 30);
+      memcpy(dst + (size_t)i * 4u, &px, 4u);
+    }
+  }
+}
+
+VkResolveModeFlagBits kido_vk_map_depth_resolve_mode(uint32_t mtl_filter,
+                                                     VkResolveModeFlags supported) {
+  VkResolveModeFlagBits want = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+  if (mtl_filter == 1u) want = VK_RESOLVE_MODE_MIN_BIT;
+  else if (mtl_filter == 2u) want = VK_RESOLVE_MODE_MAX_BIT;
+  if (supported & want) return want;
+  return VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+}
+
+VkResolveModeFlagBits kido_vk_map_stencil_resolve_mode(uint32_t mtl_filter,
+                                                       VkResolveModeFlagBits depth_mode,
+                                                       VkResolveModeFlags supported,
+                                                       bool independent_resolve) {
+  VkResolveModeFlagBits want =
+      (mtl_filter == 1u && depth_mode != VK_RESOLVE_MODE_NONE)
+          ? depth_mode
+          : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+  if (!independent_resolve && depth_mode != VK_RESOLVE_MODE_NONE && (supported & depth_mode)) {
+    return depth_mode;
+  }
+  if (supported & want) return want;
+  return VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+}
+
 VkColorComponentFlags kido_vk_map_color_write_mask(uint32_t mtl_mask) {
   /* Metal MTLColorWriteMask: Red=0x8, Green=0x4, Blue=0x2, Alpha=0x1 (reversed vs Vulkan). */
   VkColorComponentFlags out = 0;
@@ -1144,6 +1400,7 @@ typedef struct {
   spv_id_kind_t kind;
   uint32_t type_id;        /* pointee for POINTER, image for SAMPLED_IMAGE, ptr_type for VARIABLE */
   uint32_t storage_class;
+  uint32_t dim;            /* for OpTypeImage */
   uint32_t sampled;        /* for OpTypeImage */
   uint32_t member_count;   /* for OpTypeStruct */
   uint64_t member_nw_mask; /* bit i = member i decorated NonWritable (i < 64) */
@@ -1152,8 +1409,10 @@ typedef struct {
   bool non_writable;
   bool has_set;
   bool has_binding;
+  bool has_input_att_idx;
   uint32_t set;
   uint32_t binding;
+  uint32_t input_att_idx;
 } spv_id_meta_t;
 
 typedef struct {
@@ -1246,6 +1505,7 @@ static bool spv_is_allowed_capability(uint32_t cap) {
   case 36u:   /* ImageRect */
   case 37u:   /* SampledRect */
   case 39u:   /* Int8 */
+  case SPV_CAP_INPUT_ATTACHMENT: /* InputAttachment */
   case 42u:   /* MinLod */
   case 43u:   /* Sampled1D */
   case 44u:   /* Image1D */
@@ -1279,6 +1539,7 @@ static bool spv_is_allowed_capability(uint32_t cap) {
   case 4465u: /* DenormFlushToZero */
   case 4466u: /* SignedZeroInfNanPreserve */
   case SPV_CAP_RAY_QUERY_KHR: /* RayQueryKHR */
+  case SPV_CAP_STENCIL_EXPORT_EXT: /* StencilExportEXT */
   case 5116u: /* BFloat16TypeKHR */
   case 5117u: /* BFloat16DotProductKHR */
   case 5118u: /* BFloat16CooperativeMatrixKHR */
@@ -1311,6 +1572,7 @@ static bool spv_is_allowed_extension(const char *ext) {
       "SPV_KHR_subgroup_ballot",
       "SPV_KHR_ray_query",
       "SPV_EXT_demote_to_helper_invocation",
+      "SPV_EXT_shader_stencil_export",
   };
   for (size_t i = 0; i < sizeof(k_allowed) / sizeof(k_allowed[0]); i++) {
     if (strcmp(ext, k_allowed[i]) == 0) return true;
@@ -1377,6 +1639,14 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
         has_shader_cap = true;
       } else if (words[i + 1u] == SPV_CAP_RAY_QUERY_KHR) {
         out->uses_ray_query = true;
+      } else if (words[i + 1u] == SPV_CAP_CLIP_DISTANCE) {
+        out->uses_clip_distance = true;
+      } else if (words[i + 1u] == SPV_CAP_SHADER_LAYER) {
+        out->uses_shader_layer = true;
+      } else if (words[i + 1u] == SPV_CAP_STENCIL_EXPORT_EXT) {
+        out->uses_stencil_export = true;
+      } else if (words[i + 1u] == SPV_CAP_SAMPLE_RATE_SHADING) {
+        out->uses_sample_shading = true;
       }
       break;
 
@@ -1461,14 +1731,18 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
       }
       uint32_t dim = words[i + 3u];
       uint32_t sampled = words[i + 7u];
-      /* Allow only 1D(0), 2D(1), 3D(2), Cube(3), Rect(4) and Sampled in {1, 2}. */
-      if (dim >= 5u || (sampled != 1u && sampled != 2u)) {
+      /* Allow 1D(0), 2D(1), 3D(2), Cube(3), Rect(4) with Sampled in {1, 2},
+         and SubpassData(6) with Sampled == 2 (input attachment). */
+      bool valid_img = (dim < 5u && (sampled == 1u || sampled == 2u)) ||
+                       (dim == 6u && sampled == 2u);
+      if (!valid_img) {
         ok = false;
         break;
       }
       spv_id_meta_t *m = spv_map_get_or_insert(&map, words[i + 1u]);
       if (!m || m->kind != SPV_ID_NONE) { ok = false; break; }
       m->kind = SPV_ID_IMAGE;
+      m->dim = dim;
       m->sampled = sampled;
       break;
     }
@@ -1550,8 +1824,9 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
       if (wc < 3u || words[i + 1u] == 0u || words[i + 1u] >= bound) { ok = false; break; }
       uint32_t dec = words[i + 2u];
       if (dec == SPV_DEC_BLOCK || dec == SPV_DEC_BUFFER_BLOCK || dec == SPV_DEC_NON_WRITABLE ||
-          dec == SPV_DEC_DESCRIPTOR_SET || dec == SPV_DEC_BINDING) {
-        if ((dec == SPV_DEC_DESCRIPTOR_SET || dec == SPV_DEC_BINDING) && wc != 4u) {
+          dec == SPV_DEC_DESCRIPTOR_SET || dec == SPV_DEC_BINDING || dec == SPV_DEC_INPUT_ATT_INDEX) {
+        if ((dec == SPV_DEC_DESCRIPTOR_SET || dec == SPV_DEC_BINDING ||
+             dec == SPV_DEC_INPUT_ATT_INDEX) && wc != 4u) {
           ok = false;
           break;
         }
@@ -1568,6 +1843,10 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
           if (m->has_binding) { ok = false; break; }
           m->has_binding = true;
           m->binding = words[i + 3u];
+        } else if (dec == SPV_DEC_INPUT_ATT_INDEX) {
+          if (m->has_input_att_idx) { ok = false; break; }
+          m->has_input_att_idx = true;
+          m->input_att_idx = words[i + 3u];
         }
       }
       break;
@@ -1651,7 +1930,10 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
           dtype = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
           readonly = true;
         } else if (inner->kind == SPV_ID_IMAGE) {
-          if (inner->sampled == 2u) {
+          if (inner->dim == 6u && inner->sampled == 2u) {
+            dtype = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            readonly = true;
+          } else if (inner->sampled == 2u) {
             dtype = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
           } else if (inner->sampled == 1u) {
             dtype = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -1700,6 +1982,13 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
         }
         uint32_t sslot = b - KMTL_VK_SAMP_BINDING_BASE;
         out->samp_mask[set] |= (1u << sslot);
+      } else if (dtype == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+        if (set != 1u || !v->has_input_att_idx || v->input_att_idx >= KMTL_VK_MAX_INPUT_ATT ||
+            b != KMTL_VK_INPUT_ATT_BINDING_BASE + v->input_att_idx) {
+          ok = false;
+          break;
+        }
+        out->input_att_mask |= (1u << v->input_att_idx);
       }
 
       out->bindings[out->num_bindings++] = (kido_spv_binding_t){
@@ -1707,6 +1996,7 @@ bool kido_spirv_reflect(const uint32_t *words, size_t bytes, kido_spv_info_t *ou
           .binding = b,
           .desc_type = dtype,
           .readonly = readonly,
+          .input_att_index = (dtype == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) ? v->input_att_idx : 0u,
       };
     }
 

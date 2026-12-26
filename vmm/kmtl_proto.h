@@ -224,6 +224,7 @@ enum kmtl_cmd_op {
   KMTL_CMD_SET_DEPTH_CLIP_MODE = 51,
   KMTL_CMD_SET_STENCIL_REF = 52,
   KMTL_CMD_SET_BLEND_COLOR = 53,
+  KMTL_CMD_SET_VISIBILITY_RESULT_MODE = 54,
 
   KMTL_CMD_SET_VERTEX_BUFFER = 60,
   KMTL_CMD_SET_VERTEX_BUFFER_OFFSET = 61,
@@ -645,6 +646,19 @@ struct kmtl_cmd_set_blend_color {
   float g;
   float b;
   float a;
+};
+
+/* Visibility result modes matching Apple MTLVisibilityResultMode. */
+#define KMTL_VISIBILITY_MODE_DISABLED 0u
+#define KMTL_VISIBILITY_MODE_BOOLEAN  1u
+#define KMTL_VISIBILITY_MODE_COUNTING 2u
+
+struct kmtl_cmd_set_visibility_mode {
+  struct kmtl_cmd_hdr hdr;
+  uint32_t mode;
+  uint32_t reserved;
+  uint64_t buf_handle;
+  uint64_t offset;
 };
 
 struct kmtl_cmd_draw_primitives {
