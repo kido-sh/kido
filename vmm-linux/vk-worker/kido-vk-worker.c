@@ -1116,6 +1116,7 @@ static bool vk_init(worker_t *w) {
   bool has_ext_buf_dev_addr = false;
   bool has_ext_local_read = false;
   bool has_ext_stencil_export = false;
+  bool has_ext_sg_size_ctrl = false;
   if (exts && ext_count > 0) {
     vkEnumerateDeviceExtensionProperties(w->phys_dev, NULL, &ext_count, exts);
     for (uint32_t i = 0; i < ext_count; i++) {
@@ -1158,6 +1159,11 @@ static bool vk_init(worker_t *w) {
       if (strcmp(exts[i].extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0) {
         has_ext_stencil_export = true;
       }
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0) {
+        has_ext_sg_size_ctrl = true;
+      }
+#endif
     }
   }
   free(exts);
@@ -1171,9 +1177,13 @@ static bool vk_init(worker_t *w) {
   (void)has_ext_buf_dev_addr;
   (void)has_ext_local_read;
   (void)has_ext_stencil_export;
+  (void)has_ext_sg_size_ctrl;
 
   VkPhysicalDeviceSubgroupProperties sg_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+  };
+  VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
   };
   VkPhysicalDeviceDepthStencilResolveProperties ds_resolve_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
@@ -1199,6 +1209,10 @@ static bool vk_init(worker_t *w) {
   };
 #endif
   void *props_chain = &ds_resolve_props;
+  if (dev_is_vk13 || has_ext_sg_size_ctrl) {
+    sg_ctrl_props.pNext = props_chain;
+    props_chain = &sg_ctrl_props;
+  }
   if (has_ext_host_ptr) {
     host_mem_props.pNext = props_chain;
     props_chain = &host_mem_props;
@@ -1229,6 +1243,12 @@ static bool vk_init(worker_t *w) {
   };
   vkGetPhysicalDeviceProperties2(w->phys_dev, &props2);
   w->subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 16;
+  if (dev_is_vk13 || has_ext_sg_size_ctrl) {
+    w->min_subgroup_size = sg_ctrl_props.minSubgroupSize;
+    w->max_subgroup_size = sg_ctrl_props.maxSubgroupSize;
+    w->max_compute_workgroup_subgroups = sg_ctrl_props.maxComputeWorkgroupSubgroups;
+    w->required_subgroup_size_stages = sg_ctrl_props.requiredSubgroupSizeStages;
+  }
   w->supported_depth_resolve_modes = ds_resolve_props.supportedDepthResolveModes;
   w->supported_stencil_resolve_modes = ds_resolve_props.supportedStencilResolveModes;
   w->independent_ds_resolve = ds_resolve_props.independentResolve != VK_FALSE;
@@ -1285,6 +1305,9 @@ static bool vk_init(worker_t *w) {
   VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
   };
+  VkPhysicalDeviceSubgroupSizeControlFeatures sg_ctrl_avail = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+  };
   if (dev_is_vk13) {
     feat13_avail.pNext = feat12_avail_next;
     feat12_avail_next = &feat13_avail;
@@ -1304,6 +1327,10 @@ static bool vk_init(worker_t *w) {
     if (has_ext_eds2) {
       eds2_avail.pNext = feat12_avail_next;
       feat12_avail_next = &eds2_avail;
+    }
+    if (has_ext_sg_size_ctrl) {
+      sg_ctrl_avail.pNext = feat12_avail_next;
+      feat12_avail_next = &sg_ctrl_avail;
     }
   }
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
@@ -1487,6 +1514,9 @@ static bool vk_init(worker_t *w) {
   VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_en = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
   };
+  VkPhysicalDeviceSubgroupSizeControlFeatures sg_ctrl_en = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+  };
   if (dev_is_vk13) {
     if (feat13_avail.dynamicRendering) {
       feat13_en.dynamicRendering = VK_TRUE;
@@ -1502,6 +1532,10 @@ static bool vk_init(worker_t *w) {
     if (feat13_avail.robustImageAccess) {
       feat13_en.robustImageAccess = VK_TRUE;
       w->has_robust_image_access = true;
+    }
+    if (feat13_avail.subgroupSizeControl) {
+      feat13_en.subgroupSizeControl = VK_TRUE;
+      w->has_subgroup_size_control = true;
     }
     feat13_en.pNext = feat12_en_next;
     feat12_en_next = &feat13_en;
@@ -1532,6 +1566,15 @@ static bool vk_init(worker_t *w) {
       eds2_en.pNext = feat12_en_next;
       feat12_en_next = &eds2_en;
     }
+#ifdef VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME
+    if (has_ext_sg_size_ctrl && sg_ctrl_avail.subgroupSizeControl) {
+      enabled_exts[enabled_ext_count++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+      sg_ctrl_en.subgroupSizeControl = VK_TRUE;
+      sg_ctrl_en.pNext = feat12_en_next;
+      feat12_en_next = &sg_ctrl_en;
+      w->has_subgroup_size_control = true;
+    }
+#endif
   }
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
   VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16_en = {

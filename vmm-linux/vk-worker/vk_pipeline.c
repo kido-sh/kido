@@ -2268,10 +2268,36 @@ VkPipeline get_or_create_vk_pipeline(worker_t *w,
       .dataSize = off,
       .pData = sdata,
   };
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_req = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+  };
+  void *stage_pnext = NULL;
+  if (w->has_subgroup_size_control &&
+      (w->required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+    uint32_t req_sg = w->subgroup_size;
+    bool pow2 = req_sg > 0u && (req_sg & (req_sg - 1u)) == 0u;
+    bool in_range = req_sg >= w->min_subgroup_size && req_sg <= w->max_subgroup_size;
+    bool fits_subgroups = true;
+    if (w->max_compute_workgroup_subgroups > 0u && pow2) {
+      uint64_t inv = (uint64_t)tx * (uint64_t)ty;
+      if (tz > 0u && inv > UINT64_MAX / (uint64_t)tz) {
+        fits_subgroups = false;
+      } else {
+        inv *= (uint64_t)tz;
+        fits_subgroups = inv <= (uint64_t)req_sg * (uint64_t)w->max_compute_workgroup_subgroups;
+      }
+    }
+    if (pow2 && in_range && fits_subgroups) {
+      sg_req.requiredSubgroupSize = req_sg;
+      stage_pnext = &sg_req;
+    }
+  }
+
   VkComputePipelineCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {
           .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .pNext = stage_pnext,
           .stage = VK_SHADER_STAGE_COMPUTE_BIT,
           .module = p->shader,
           .pName = p->spv_info.entry_name[0] ? p->spv_info.entry_name : "main",

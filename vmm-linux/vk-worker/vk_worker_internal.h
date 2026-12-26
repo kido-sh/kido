@@ -633,8 +633,13 @@ typedef struct {
   VkPhysicalDeviceProperties props;
   VkPhysicalDeviceMemoryProperties mem_props;
   uint32_t subgroup_size;
+  uint32_t min_subgroup_size;
+  uint32_t max_subgroup_size;
+  uint32_t max_compute_workgroup_subgroups;
+  VkShaderStageFlags required_subgroup_size_stages;
   uint32_t subgroup_ops;
   bool has_subgroup_extended_types;
+  bool has_subgroup_size_control;
   bool small_gpu;
   uint32_t max_chunk_dispatches;
   uint64_t max_chunk_workgroups;
