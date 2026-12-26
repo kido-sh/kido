@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kido Remote Display</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;background:#0c0e14;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:hidden}
+#viewport{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0c0e14}
+#screen{display:block;max-width:100vw;max-height:100vh;background:#000;outline:none;cursor:default;image-rendering:auto;touch-action:none}
+#hud{position:fixed;top:12px;left:12px;z-index:10;background:rgba(15,18,26,0.84);border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:8px 12px;font-size:12px;line-height:1.5;backdrop-filter:blur(8px);display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+#hud.hidden{display:none}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#f59e0b;margin-right:6px}
+.dot.ok{background:#22c55e}
+.dot.err{background:#ef4444}
+.sep{color:#4b5563}
+button,a.btn{background:#1f2937;color:#e5e7eb;border:1px solid rgba(255,255,255,0.16);border-radius:5px;padding:3px 8px;font:inherit;font-size:11px;cursor:pointer;text-decoration:none}
+button:hover,a.btn:hover{background:#374151}
+</style>
+</head>
+<body>
+<div id="hud">
+  <span><span id="dot" class="dot"></span><strong id="status">Connecting</strong></span>
+  <span class="sep">|</span>
+  <span id="res">0x0</span>
+  <span class="sep">|</span>
+  <span id="fps">0.0 FPS</span>
+  <span class="sep">|</span>
+  <span id="lat">0.0 ms</span>
+  <span class="sep">|</span>
+  <span id="seq">seq 0</span>
+  <span class="sep">|</span>
+  <button id="btn-fs" type="button">Fullscreen</button>
+  <a id="btn-snap" class="btn" href="/frame.png" target="_blank" rel="noopener">PNG</a>
+  <button id="btn-rec" type="button">Reconnect</button>
+  <button id="btn-hide" type="button">Hide HUD</button>
+</div>
+<div id="viewport"><canvas id="screen" tabindex="0"></canvas></div>
+<script>
+(() => {
+  const canvas = document.getElementById("screen");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const dot = document.getElementById("dot");
+  const stEl = document.getElementById("status");
+  const resEl = document.getElementById("res");
+  const fpsEl = document.getElementById("fps");
+  const latEl = document.getElementById("lat");
+  const seqEl = document.getElementById("seq");
+  const hud = document.getElementById("hud");
+  const snapLink = document.getElementById("btn-snap");
+
+  const params = new URLSearchParams(location.search);
+  const tok = params.get("token") || "";
+  if (tok) snapLink.href = "/frame.png?token=" + encodeURIComponent(tok);
+
+  let ws = null;
+  let imgData = null;
+  let imgU32 = null;
+  let fbW = 0, fbH = 0;
+  let frameCount = 0;
+  let fpsT0 = performance.now();
+  let lastX = 0, lastY = 0;
+
+  const MOD_SHIFT = 1 << 16, MOD_CTRL = 1 << 17, MOD_ALT = 1 << 18, MOD_META = 1 << 19, MOD_CAPS = 1 << 20;
+  const CODE_TO_KVK = {
+    KeyA:0,KeyS:1,KeyD:2,KeyF:3,KeyH:4,KeyG:5,KeyZ:6,KeyX:7,KeyC:8,KeyV:9,KeyB:11,KeyQ:12,KeyW:13,
+    KeyE:14,KeyR:15,KeyY:16,KeyT:17,Digit1:18,Digit2:19,Digit3:20,Digit4:21,Digit6:22,Digit5:23,
+    Equal:24,Digit9:25,Digit7:26,Minus:27,Digit8:28,Digit0:29,BracketRight:30,KeyO:31,KeyU:32,
+    BracketLeft:33,KeyI:34,KeyP:35,Enter:36,KeyL:37,KeyJ:38,Quote:39,KeyK:40,Semicolon:41,
+    Backslash:42,Comma:43,Slash:44,KeyN:45,KeyM:46,Period:47,Tab:48,Space:49,Backquote:50,
+    Backspace:51,Escape:53,MetaRight:54,MetaLeft:55,ShiftLeft:56,CapsLock:57,AltLeft:58,
+    ControlLeft:59,ShiftRight:60,AltRight:61,ControlRight:62,Delete:117,
+    ArrowLeft:123,ArrowRight:124,ArrowDown:125,ArrowUp:126,
+    F1:122,F2:120,F3:99,F4:118,F5:96,F6:97,F7:98,F8:100,F9:101,F10:109,F11:103,F12:111
+  };
+
+  function modBits(e) {
+    let m = 0;
+    if (e.shiftKey) m |= MOD_SHIFT;
+    if (e.ctrlKey) m |= MOD_CTRL;
+    if (e.altKey) m |= MOD_ALT;
+    if (e.metaKey) m |= MOD_META;
+    if (e.getModifierState && e.getModifierState("CapsLock")) m |= MOD_CAPS;
+    return m;
+  }
+
+  function mapCoords(e) {
+    const r = canvas.getBoundingClientRect();
+    const w = fbW || canvas.width || 1;
+    const h = fbH || canvas.height || 1;
+    const x = r.width > 0 ? Math.max(0, Math.min(w, (e.clientX - r.left) * (w / r.width))) : 0;
+    const y = r.height > 0 ? Math.max(0, Math.min(h, (e.clientY - r.top) * (h / r.height))) : 0;
+    return [x, y];
+  }
+
+  function sendInput(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function fitCanvas(w, h) {
+    if (fbW === w && fbH === h && imgData) return;
+    fbW = w; fbH = h;
+    canvas.width = w;
+    canvas.height = h;
+    imgData = ctx.createImageData(w, h);
+    imgU32 = new Uint32Array(imgData.data.buffer);
+    const dpr = window.devicePixelRatio || 1;
+    canvas.style.aspectRatio = w + " / " + h;
+    resEl.textContent = w + "x" + h + " @" + dpr.toFixed(1) + "x";
+  }
+
+  function decodeRle(src, off, len, dstU32, expectedPx) {
+    let sp = off, end = off + len, dp = 0;
+    while (sp < end && dp < expectedPx) {
+      const tag = src[sp++];
+      const count = (tag & 0x7f) + 1;
+      if (tag & 0x80) {
+        if (sp + 4 > end) return false;
+        const px = (src[sp] | (src[sp + 1] << 8) | (src[sp + 2] << 16) | (src[sp + 3] << 24)) >>> 0;
+        sp += 4;
+        const limit = Math.min(dp + count, expectedPx);
+        dstU32.fill(px, dp, limit);
+        dp = limit;
+      } else {
+        const bytes = count * 4;
+        if (sp + bytes > end) return false;
+        for (let k = 0; k < count && dp < expectedPx; k++) {
+          dstU32[dp++] = (src[sp] | (src[sp + 1] << 8) | (src[sp + 2] << 16) | (src[sp + 3] << 24)) >>> 0;
+          sp += 4;
+        }
+      }
+    }
+    return dp === expectedPx;
+  }
+
+  function handleBinaryFrame(buf) {
+    const t0 = performance.now();
+    if (buf.byteLength < 32) return;
+    const dv = new DataView(buf);
+    if (dv.getUint8(0) !== 0x4b || dv.getUint8(1) !== 0x44 || dv.getUint8(2) !== 0x46 || dv.getUint8(3) !== 0x31) return;
+    const enc = dv.getUint8(5);
+    const seq = Number(dv.getBigUint64(8, true));
+    const w = dv.getUint32(16, true);
+    const h = dv.getUint32(20, true);
+    const plen = dv.getUint32(28, true);
+    if (!w || !h || 32 + plen > buf.byteLength) return;
+    fitCanvas(w, h);
+    const expectedBytes = w * h * 4;
+    const bytes = new Uint8Array(buf);
+    if (enc === 0) {
+      if (plen !== expectedBytes) return;
+      imgData.data.set(bytes.subarray(32, 32 + plen));
+    } else if (enc === 1) {
+      if (!decodeRle(bytes, 32, plen, imgU32, w * h)) return;
+    } else {
+      return;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    const dt = performance.now() - t0;
+    latEl.textContent = dt.toFixed(1) + " ms";
+    seqEl.textContent = "seq " + seq + (enc === 1 ? " (rle)" : "");
+    frameCount++;
+    const now = performance.now();
+    if (now - fpsT0 >= 500) {
+      fpsEl.textContent = ((frameCount * 1000) / (now - fpsT0)).toFixed(1) + " FPS";
+      frameCount = 0;
+      fpsT0 = now;
+    }
+  }
+
+  function connect() {
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    dot.className = "dot";
+    stEl.textContent = "Connecting";
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    const url = proto + location.host + "/ws" + (tok ? "?token=" + encodeURIComponent(tok) : "");
+    ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      dot.className = "dot ok";
+      stEl.textContent = "Live";
+      canvas.focus();
+      sendInput({ t: "focus", f: true, mod: 0 });
+    };
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) handleBinaryFrame(ev.data);
+    };
+    ws.onclose = () => {
+      dot.className = "dot err";
+      stEl.textContent = "Disconnected";
+    };
+    ws.onerror = () => {
+      dot.className = "dot err";
+      stEl.textContent = "Error";
+    };
+  }
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("pointermove", (e) => {
+    const [x, y] = mapCoords(e);
+    const dx = e.movementX || (x - lastX);
+    const dy = e.movementY || (y - lastY);
+    lastX = x; lastY = y;
+    sendInput({ t: "move", x: +x.toFixed(2), y: +y.toFixed(2), dx: +dx.toFixed(2), dy: +dy.toFixed(2), mod: modBits(e) });
+  });
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.focus();
+    const [x, y] = mapCoords(e);
+    sendInput({ t: "btn", b: e.button, d: true, x: +x.toFixed(2), y: +y.toFixed(2), mod: modBits(e) });
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    const [x, y] = mapCoords(e);
+    sendInput({ t: "btn", b: e.button, d: false, x: +x.toFixed(2), y: +y.toFixed(2), mod: modBits(e) });
+  });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const [x, y] = mapCoords(e);
+    sendInput({ t: "wheel", dx: +e.deltaX.toFixed(2), dy: +e.deltaY.toFixed(2), x: +x.toFixed(2), y: +y.toFixed(2), p: e.deltaMode === 0, mod: modBits(e) });
+  }, { passive: false });
+  window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.altKey && e.code === "KeyH") { hud.classList.toggle("hidden"); return; }
+    const c = CODE_TO_KVK[e.code];
+    if (c === undefined) return;
+    e.preventDefault();
+    sendInput({ t: "key", c, d: true, r: !!e.repeat, mod: modBits(e) });
+  });
+  window.addEventListener("keyup", (e) => {
+    const c = CODE_TO_KVK[e.code];
+    if (c === undefined) return;
+    e.preventDefault();
+    sendInput({ t: "key", c, d: false, r: false, mod: modBits(e) });
+  });
+  window.addEventListener("blur", () => sendInput({ t: "focus", f: false, mod: 0 }));
+  window.addEventListener("focus", () => sendInput({ t: "focus", f: true, mod: 0 }));
+
+  document.getElementById("btn-fs").onclick = () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  };
+  document.getElementById("btn-rec").onclick = () => connect();
+  document.getElementById("btn-hide").onclick = () => hud.classList.add("hidden");
+
+  connect();
+})();
+</script>
+</body>
+</html>

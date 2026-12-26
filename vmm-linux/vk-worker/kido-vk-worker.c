@@ -6,8 +6,10 @@
 
 #include "kmtl_proto.h"
 #include "kmtl_shm.h"
+#include "kmtl_surface.h"
 #include "air2_bridge.h"
 #include "vk_bc_decode.h"
+#include "vk_display.h"
 #include "vk_gfx_util.h"
 #include "vk_kmst.h"
 #include "vk_raytracing.h"
@@ -471,6 +473,20 @@ typedef struct {
   VkImageLayout (*saved_tex_layouts)[16];
   size_t n_saved_tex_layouts;
   size_t cap_saved_tex_layouts;
+
+  VkBuffer present_buf;
+  VkDeviceMemory present_mem;
+  uint8_t *present_ptr;
+  uint64_t present_cap;
+  bool has_present;
+  uint64_t present_surface_handle;
+  uint32_t present_slot_idx;
+  uint32_t present_slot_gen;
+  uint32_t present_width;
+  uint32_t present_height;
+  uint32_t present_mtl_pf;
+  uint32_t present_bpr;
+  uint32_t present_data_len;
 } vk_cmd_slot_t;
 
 typedef struct {
@@ -718,6 +734,9 @@ typedef struct {
   size_t render_pipelines_cap;
   vk_accel_struct_t *accel_structs;
   size_t accel_structs_cap;
+  kido_vk_display_t display;
+  kmtl_surface_table_t surfaces;
+  bool surfaces_init;
 } worker_t;
 
 static uint64_t monotonic_ns(void) {
@@ -879,6 +898,9 @@ static bool handle_in_use(const worker_t *w, uint64_t h) {
     if (w->render_pipelines[i].active && w->render_pipelines[i].handle == h) return true;
   for (size_t i = 0; i < w->accel_structs_cap; i++)
     if (w->accel_structs[i].active && w->accel_structs[i].handle == h) return true;
+  if (w->surfaces_init && kmtl_surface_find((kmtl_surface_table_t *)&w->surfaces, h, 0u) != NULL) {
+    return true;
+  }
   return false;
 }
 
@@ -1671,6 +1693,15 @@ static void cmd_slot_destroy(worker_t *w, vk_cmd_slot_t *s) {
       if (w->staging_vram_bytes >= w->slot_staging_bytes) w->staging_vram_bytes -= w->slot_staging_bytes;
       else w->staging_vram_bytes = 0ULL;
     }
+    if (s->present_ptr && s->present_mem) {
+      vkUnmapMemory(w->device, s->present_mem);
+      s->present_ptr = NULL;
+    }
+    if (s->present_buf) vkDestroyBuffer(w->device, s->present_buf, NULL);
+    if (s->present_mem) vkFreeMemory(w->device, s->present_mem, NULL);
+    s->present_buf = VK_NULL_HANDLE;
+    s->present_mem = VK_NULL_HANDLE;
+    s->present_cap = 0ULL;
     if (s->query_pool) vkDestroyQueryPool(w->device, s->query_pool, NULL);
     if (s->occ_query_pool) vkDestroyQueryPool(w->device, s->occ_query_pool, NULL);
     for (size_t i = 0; i < s->n_desc_pools; i++) {
@@ -3261,9 +3292,24 @@ static void destroy_render_pipeline_slot(worker_t *w, vk_render_pipeline_t *rp) 
 
 static void air_sandbox_kill(worker_t *w);
 
+static void surface_drop_tex_cb(uint64_t tex_handle, void *ctx) {
+  worker_t *w = (worker_t *)ctx;
+  if (!w || tex_handle == 0u) return;
+  for (size_t i = 0; i < w->textures_cap; i++) {
+    if (w->textures[i].active && !w->textures[i].pending_destroy &&
+        w->textures[i].handle == tex_handle) {
+      destroy_texture_slot(w, &w->textures[i]);
+      return;
+    }
+  }
+}
+
 static bool close_client(worker_t *w, uint32_t cid, bool already_drained) {
   if (!already_drained) {
     if (!drain_client_inflight(w, cid)) return false;
+  }
+  if (w->surfaces_init) {
+    kmtl_surface_close_client(&w->surfaces, cid, surface_drop_tex_cb, w);
   }
   if (w->air_sb_pid > 0 && (cid == 0u || w->air_sb_client_id == cid)) {
     air_sandbox_kill(w);
@@ -3350,6 +3396,9 @@ static bool reset_all(worker_t *w) {
   }
   for (size_t i = 0; i < w->clients_cap; i++) {
     if (w->clients[i].active) close_client(w, w->clients[i].client_id, true);
+  }
+  if (w->surfaces_init) {
+    kmtl_surface_table_clear(&w->surfaces);
   }
   for (size_t i = 0; i < w->render_pipelines_cap; i++) {
     if (w->render_pipelines[i].active) {
@@ -7210,6 +7259,27 @@ static bool retire_oldest_slot_deadline(worker_t *w,
     q->timings[s->queue_seq & 63u].gpu_end_ns = t1;
   }
 
+  if (s->has_present) {
+    if (s->present_ptr && s->present_data_len > 0u) {
+      (void)kido_vk_display_publish(&w->display,
+                                    s->present_width,
+                                    s->present_height,
+                                    s->present_mtl_pf,
+                                    s->present_bpr,
+                                    s->present_ptr,
+                                    (size_t)s->present_data_len,
+                                    now / 1000ULL);
+    }
+    if (w->surfaces_init) {
+      kmtl_surface_t *psurf = kmtl_surface_find(&w->surfaces, s->present_surface_handle, s->client_id);
+      if (psurf) {
+        (void)kmtl_surface_finish_present(psurf, s->present_slot_idx, s->present_slot_gen);
+      }
+    }
+    s->has_present = false;
+    s->present_data_len = 0u;
+  }
+
   vk_cmd_slot_t *popped = inflight_pop(w);
   cmd_slot_release_idle(w, popped);
   if (w->slots_in_flight == 0) w->deferred_flush_count = 0;
@@ -9811,11 +9881,41 @@ static bool handle_commit(worker_t *w,
         break;
       }
 
-      case KMTL_CMD_PRESENT_DRAWABLE:
-        bad = true;
-        bad_status = KMTL_ERR_UNSUPP;
-        bad_reason = "display presentation not supported on worker";
+      case KMTL_CMD_PRESENT_DRAWABLE: {
+        if (!w->display.enabled || !w->has_graphics || !w->surfaces_init) {
+          bad = true;
+          bad_status = KMTL_ERR_UNSUPP;
+          bad_reason = "display presentation not supported on worker";
+          break;
+        }
+        if (hdr.size != sizeof(struct kmtl_cmd_present_drawable)) {
+          bad = true;
+          bad_reason = "invalid presentDrawable command size";
+          break;
+        }
+        struct kmtl_cmd_present_drawable pc;
+        memcpy(&pc, rec, sizeof(pc));
+        kmtl_surface_t *surf = kmtl_surface_find(&w->surfaces, pc.surface_handle, req->client_id);
+        uint32_t sidx = 0u;
+        uint64_t tex_h = 0u;
+        if (!surf || !kmtl_surface_validate_present(surf, pc.drawable_id, &sidx, &tex_h)) {
+          bad = true;
+          bad_status = KMTL_ERR_INVAL;
+          bad_reason = "invalid surface or drawable for presentDrawable";
+          break;
+        }
+        if ((pc.flags & KMTL_PRESENT_FLAG_DISCARD) == 0u) {
+          ptrdiff_t tidx = find_texture_idx(w, tex_h, req->client_id);
+          if (tidx < 0) {
+            bad = true;
+            bad_status = KMTL_ERR_INVAL;
+            bad_reason = "swapchain drawable texture missing";
+            break;
+          }
+          TOUCH_TEX_IDX((size_t)tidx);
+        }
         break;
+      }
 
       default:
         bad = true;
@@ -11593,6 +11693,94 @@ static bool handle_commit(worker_t *w,
       break;
     }
 
+    case KMTL_CMD_PRESENT_DRAWABLE: {
+      struct kmtl_cmd_present_drawable pc;
+      memcpy(&pc, rec, sizeof(pc));
+      kmtl_surface_t *surf = kmtl_surface_find(&w->surfaces, pc.surface_handle, req->client_id);
+      if (!surf) {
+        bad = true;
+        bad_status = KMTL_ERR_INVAL;
+        bad_reason = "presentDrawable surface disappeared";
+        break;
+      }
+      if ((pc.flags & KMTL_PRESENT_FLAG_DISCARD) != 0u) {
+        (void)kmtl_surface_discard(surf, pc.drawable_id);
+        break;
+      }
+      if (rs.active) {
+        w->pfn_cmd_end_rendering(cmd_buf);
+        rs.active = false;
+      }
+      uint32_t sidx = 0u;
+      uint32_t sgen = 0u;
+      uint64_t tex_h = 0u;
+      if (!kmtl_surface_begin_present(surf, pc.drawable_id, &sidx, &tex_h, &sgen)) {
+        bad = true;
+        bad_status = KMTL_ERR_INVAL;
+        bad_reason = "failed transitioning drawable to presenting";
+        break;
+      }
+      vk_texture_t *tx = find_texture(w, tex_h, req->client_id);
+      slot->has_present = true;
+      slot->present_surface_handle = pc.surface_handle;
+      slot->present_slot_idx = sidx;
+      slot->present_slot_gen = sgen;
+      slot->present_data_len = 0u;
+      if (tx && tx->backing && !tx->pixfmt.is_compressed && !tx->pixfmt.is_ycbcr_2p &&
+          tx->width > 0u && tx->height > 0u && tx->pixfmt.block_bytes > 0u) {
+        uint64_t stage_bpp = tx->pixfmt.is_xr10 ? 8ULL : (uint64_t)tx->pixfmt.block_bytes;
+        uint32_t wire_pf = tx->pixfmt.is_xr10 ? MTL_FMT_RGBA16_FLOAT : tx->mtl_pixel_format;
+        uint64_t row_bytes = (uint64_t)tx->width * stage_bpp;
+        uint64_t total_bytes = row_bytes * (uint64_t)tx->height;
+        uint64_t cap_limit = w->display.map_base ? (uint64_t)w->display.max_slot_bytes : 0ULL;
+        if (total_bytes > 0ULL && total_bytes <= cap_limit && total_bytes <= (uint64_t)UINT32_MAX) {
+          uint64_t need_alloc = align_up(total_bytes, 4096u);
+          if (need_alloc > 0ULL && slot->present_cap < need_alloc) {
+            if (slot->present_ptr && slot->present_mem) {
+              vkUnmapMemory(w->device, slot->present_mem);
+              slot->present_ptr = NULL;
+            }
+            if (slot->present_buf) vkDestroyBuffer(w->device, slot->present_buf, NULL);
+            if (slot->present_mem) vkFreeMemory(w->device, slot->present_mem, NULL);
+            slot->present_buf = VK_NULL_HANDLE;
+            slot->present_mem = VK_NULL_HANDLE;
+            slot->present_cap = 0ULL;
+            void *mapped = NULL;
+            if (alloc_host_visible_vk_buffer(w, need_alloc, &slot->present_buf, &slot->present_mem, &mapped)) {
+              slot->present_ptr = (uint8_t *)mapped;
+              slot->present_cap = need_alloc;
+            }
+          }
+          if (slot->present_buf && slot->present_ptr && slot->present_cap >= total_bytes) {
+            cmd_transition_image(w, cmd_buf, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy reg = {
+                .bufferOffset = 0,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = 0u,
+                    .baseArrayLayer = 0u,
+                    .layerCount = 1u,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {tx->width, tx->height, 1u},
+            };
+            vkCmdCopyImageToBuffer(cmd_buf, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   slot->present_buf, 1u, &reg);
+            cmd_transition_image(w, cmd_buf, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            slot->present_width = tx->width;
+            slot->present_height = tx->height;
+            slot->present_mtl_pf = wire_pf;
+            slot->present_bpr = (uint32_t)row_bytes;
+            slot->present_data_len = (uint32_t)total_bytes;
+            any_gpu_cmd = true;
+          }
+        }
+      }
+      break;
+    }
+
     default:
       break;
     }
@@ -11621,6 +11809,16 @@ static bool handle_commit(worker_t *w,
       return false;
     }
     slot_restore_tex_layouts(w, slot);
+    if (slot->has_present) {
+      if (w->surfaces_init) {
+        kmtl_surface_t *psurf = kmtl_surface_find(&w->surfaces, slot->present_surface_handle, req->client_id);
+        if (psurf) {
+          (void)kmtl_surface_finish_present(psurf, slot->present_slot_idx, slot->present_slot_gen);
+        }
+      }
+      slot->has_present = false;
+      slot->present_data_len = 0u;
+    }
     vkResetCommandBuffer(cmd_buf, 0);
     if ((slot->n_deferred_pipes > 0 || slot->n_deferred_views > 0) && w->slots_in_flight > 0) {
       if (!drain_all_inflight(w)) {
@@ -13614,6 +13812,459 @@ static bool handle_destroy_render_pipeline(worker_t *w, const struct kmtl_req_hd
   return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
 }
 
+static bool alloc_swapchain_texture(worker_t *w,
+                                    uint32_t client_id,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t mtl_pf,
+                                    bool framebuffer_only,
+                                    uint64_t *out_handle) {
+  if (!w || !out_handle) return false;
+  kido_vk_pixfmt_t pf;
+  if (!kido_vk_map_pixel_format(mtl_pf, w->fallback_d32s8, &pf) || pf.is_depth || pf.is_stencil ||
+      pf.is_compressed || pf.is_ycbcr_2p) {
+    return false;
+  }
+  VkFormatProperties fp;
+  vkGetPhysicalDeviceFormatProperties(w->phys_dev, pf.vk_format, &fp);
+  VkFormatFeatureFlags feats = fp.optimalTilingFeatures;
+  if ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0u ||
+      (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) == 0u) {
+    return false;
+  }
+  VkImageUsageFlags vk_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vk_usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+  if (!framebuffer_only && (feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+    vk_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
+  VkImageCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = pf.vk_format,
+      .extent = {width, height, 1u},
+      .mipLevels = 1u,
+      .arrayLayers = 1u,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = vk_usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  VkImage img = VK_NULL_HANDLE;
+  if (vkCreateImage(w->device, &ici, NULL, &img) != VK_SUCCESS) return false;
+  VkMemoryRequirements mr;
+  vkGetImageMemoryRequirements(w->device, img, &mr);
+  if (!vram_budget_allows(w, mr.size)) {
+    vkDestroyImage(w->device, img, NULL);
+    return false;
+  }
+  int mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (mtype < 0) mtype = find_memory_type(&w->mem_props, mr.memoryTypeBits, 0);
+  if (mtype < 0) {
+    vkDestroyImage(w->device, img, NULL);
+    return false;
+  }
+  VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = (uint32_t)mtype,
+  };
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  if (vkAllocateMemory(w->device, &mai, NULL, &mem) != VK_SUCCESS) {
+    vkDestroyImage(w->device, img, NULL);
+    return false;
+  }
+  if (vkBindImageMemory(w->device, img, mem, 0) != VK_SUCCESS) {
+    vkFreeMemory(w->device, mem, NULL);
+    vkDestroyImage(w->device, img, NULL);
+    return false;
+  }
+  vk_image_backing_t *bk = calloc(1, sizeof(*bk));
+  if (!bk) {
+    vkFreeMemory(w->device, mem, NULL);
+    vkDestroyImage(w->device, img, NULL);
+    return false;
+  }
+  bk->ref_count = 1u;
+  bk->image = img;
+  bk->memory = mem;
+  bk->vk_format = pf.vk_format;
+  bk->aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+  bk->width = width;
+  bk->height = height;
+  bk->depth = 1u;
+  bk->mip_levels = 1u;
+  bk->array_layers = 1u;
+  bk->sample_count = 1u;
+  bk->allocated_bytes = mr.size;
+  for (uint32_t m = 0; m < 16u; m++) bk->mip_layouts[m] = VK_IMAGE_LAYOUT_UNDEFINED;
+  w->tex_vram_bytes += mr.size;
+  if (!zero_clear_image_backing(w, bk, &pf, VK_IMAGE_TYPE_2D, vk_usage)) {
+    backing_release(w, bk);
+    return false;
+  }
+
+  VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = bk->image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = pf.vk_format,
+      .components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                     VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+      .subresourceRange = {
+          .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+          .baseMipLevel = 0u,
+          .levelCount = 1u,
+          .baseArrayLayer = 0u,
+          .layerCount = 1u,
+      },
+  };
+  VkImageView view = VK_NULL_HANDLE;
+  if (vkCreateImageView(w->device, &ivci, NULL, &view) != VK_SUCCESS) {
+    backing_release(w, bk);
+    return false;
+  }
+
+  size_t idx = w->textures_cap;
+  for (size_t i = 0; i < w->textures_cap; i++) {
+    if (!w->textures[i].active) { idx = i; break; }
+  }
+  if (idx == w->textures_cap) {
+    size_t ncap = 0u;
+    vk_texture_t *nt = (vk_texture_t *)safe_grow_array(w->textures, w->textures_cap, 64u, sizeof(*nt), &ncap, true);
+    if (!nt) {
+      vkDestroyImageView(w->device, view, NULL);
+      backing_release(w, bk);
+      return false;
+    }
+    w->textures = nt;
+    w->textures_cap = ncap;
+  }
+
+  uint64_t handle = 0u;
+  if (!alloc_handle(w, false, &handle)) {
+    vkDestroyImageView(w->device, view, NULL);
+    backing_release(w, bk);
+    return false;
+  }
+  vk_texture_t *t = &w->textures[idx];
+  memset(t, 0, sizeof(*t));
+  t->active = true;
+  t->handle = handle;
+  t->client_id = client_id;
+  t->backing = bk;
+  t->sample_view = view;
+  t->attach_view = view;
+  t->mtl_texture_type = 2u; /* MTLTextureType2D */
+  t->mtl_pixel_format = mtl_pf;
+  t->pixfmt = pf;
+  t->width = width;
+  t->height = height;
+  t->depth = 1u;
+  t->mip_levels = 1u;
+  t->array_length = 1u;
+  t->total_slices = 1u;
+  t->sample_count = 1u;
+  t->storage_mode = framebuffer_only ? KMTL_STORAGE_MODE_PRIVATE : KMTL_STORAGE_MODE_SHARED;
+  t->usage = framebuffer_only ? 0x5u : 0x7u;
+  t->view_type = VK_IMAGE_VIEW_TYPE_2D;
+  t->swizzle = ivci.components;
+  t->can_linear_blit = (feats & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                       (feats & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
+                       (feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+  t->desc.texture_type = 2u;
+  t->desc.pixel_format = mtl_pf;
+  t->desc.width = width;
+  t->desc.height = height;
+  t->desc.depth = 1u;
+  t->desc.mipmap_level_count = 1u;
+  t->desc.sample_count = 1u;
+  t->desc.array_length = 1u;
+  t->desc.storage_mode = t->storage_mode;
+  t->desc.usage = t->usage;
+  *out_handle = handle;
+  return true;
+}
+
+static bool alloc_swapchain_textures(worker_t *w,
+                                     uint32_t client_id,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t mtl_pf,
+                                     uint32_t count,
+                                     bool framebuffer_only,
+                                     uint64_t *handles_out) {
+  uint32_t created = 0u;
+  for (uint32_t i = 0; i < count; i++) {
+    if (!alloc_swapchain_texture(w, client_id, width, height, mtl_pf, framebuffer_only, &handles_out[i])) {
+      for (uint32_t j = 0; j < created; j++) {
+        surface_drop_tex_cb(handles_out[j], w);
+        handles_out[j] = 0u;
+      }
+      return false;
+    }
+    created++;
+  }
+  return true;
+}
+
+static void fill_surface_info(const worker_t *w, const kmtl_surface_t *s, struct kmtl_surface_info *out) {
+  memset(out, 0, sizeof(*out));
+  out->width = s ? s->width : w->display.default_width;
+  out->height = s ? s->height : w->display.default_height;
+  out->window_width = w->display.default_width;
+  out->window_height = w->display.default_height;
+  out->scale_milli = 1000u;
+  out->pixel_format = s ? s->pixel_format : MTL_FMT_BGRA8_UNORM;
+  out->drawable_count = s ? s->drawable_count : KMTL_SURFACE_DEFAULT_DRAWABLES;
+  out->state_flags = 0u;
+}
+
+static bool handle_display_rpc(worker_t *w,
+                               const struct kmtl_req_hdr *req,
+                               const uint8_t *in_payload,
+                               uint32_t in_len,
+                               uint32_t out_cap) {
+  if (!w->display.enabled || !w->has_graphics) {
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "display presentation not supported on worker", out_cap);
+  }
+  if (!has_client(w, req->client_id)) {
+    return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+  }
+  if (!w->surfaces_init) {
+    if (!kmtl_surface_table_init(&w->surfaces, NULL)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "surface table init failed", out_cap);
+    }
+    kmtl_surface_table_set_quota(&w->surfaces, KMTL_MAX_SURFACES_PER_CLIENT);
+    w->surfaces_init = true;
+  }
+  if (!poll_retire_completed(w)) {
+    send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+    return false;
+  }
+
+  switch (req->opcode) {
+  case KMTL_OP_CREATE_SURFACE: {
+    if (in_len != sizeof(struct kmtl_surface_desc)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid surface descriptor size", out_cap);
+    }
+    struct kmtl_surface_desc sd;
+    memcpy(&sd, in_payload, sizeof(sd));
+    uint32_t sw = sd.width ? sd.width : w->display.default_width;
+    uint32_t sh = sd.height ? sd.height : w->display.default_height;
+    uint32_t pf = sd.pixel_format ? sd.pixel_format : MTL_FMT_BGRA8_UNORM;
+    uint32_t dc = kmtl_surface_clamp_drawable_count(sd.drawable_count);
+    bool fb_only = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0u;
+    bool disp_sync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0u;
+    if (sw == 0u || sh == 0u || sw > KMTL_SURFACE_MAX_DIM || sh > KMTL_SURFACE_MAX_DIM ||
+        !kmtl_surface_valid_pixel_format(pf)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid surface parameters", out_cap);
+    }
+    if (kmtl_surface_count_client(&w->surfaces, req->client_id) >= KMTL_MAX_SURFACES_PER_CLIENT) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "surface limit reached", out_cap);
+    }
+    uint64_t shandle = 0u;
+    if (!alloc_handle(w, false, &shandle)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "surface handle space exhausted", out_cap);
+    }
+    uint64_t tex_handles[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+    if (!alloc_swapchain_textures(w, req->client_id, sw, sh, pf, dc, fb_only, tex_handles)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed creating swapchain textures", out_cap);
+    }
+    kmtl_surface_t *s = kmtl_surface_create(&w->surfaces, shandle, req->client_id, sw, sh, pf, dc,
+                                            fb_only, disp_sync, tex_handles);
+    if (!s) {
+      for (uint32_t i = 0; i < dc; i++) surface_drop_tex_cb(tex_handles[i], w);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed registering display surface", out_cap);
+    }
+    struct kmtl_surface_info info;
+    fill_surface_info(w, s, &info);
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = shandle;
+    resp.arg0 = ((uint64_t)sw & 0xFFFFFFFFULL) | (((uint64_t)sh & 0xFFFFFFFFULL) << 32);
+    resp.arg1 = dc;
+    return send_resp(w->sock_fd, resp, &info, (uint32_t)sizeof(info), out_cap);
+  }
+
+  case KMTL_OP_DESTROY_SURFACE: {
+    uint64_t old_tex[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+    uint32_t old_cnt = 0u;
+    if (!kmtl_surface_destroy(&w->surfaces, req->handle, req->client_id, old_tex, &old_cnt)) {
+      return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown surface handle", out_cap);
+    }
+    for (uint32_t i = 0; i < old_cnt; i++) surface_drop_tex_cb(old_tex[i], w);
+    struct kmtl_resp_hdr resp = {0};
+    return send_resp(w->sock_fd, resp, NULL, 0u, out_cap);
+  }
+
+  case KMTL_OP_CONFIGURE_SURFACE: {
+    kmtl_surface_t *s = kmtl_surface_find(&w->surfaces, req->handle, req->client_id);
+    if (!s) return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown surface handle", out_cap);
+    if (in_len != sizeof(struct kmtl_surface_desc)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid surface descriptor size", out_cap);
+    }
+    struct kmtl_surface_desc sd;
+    memcpy(&sd, in_payload, sizeof(sd));
+    if ((sd.flags & KMTL_SURFACE_FLAG_QUERY_ONLY) == 0u) {
+      uint32_t nw = sd.width ? sd.width : s->width;
+      uint32_t nh = sd.height ? sd.height : s->height;
+      uint32_t npf = sd.pixel_format ? sd.pixel_format : s->pixel_format;
+      uint32_t ndc = sd.drawable_count ? kmtl_surface_clamp_drawable_count(sd.drawable_count) : s->drawable_count;
+      bool nfb = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0u;
+      bool nsync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0u;
+      bool rebuild = (nw != s->width || nh != s->height || npf != s->pixel_format ||
+                      ndc != s->drawable_count || nfb != s->framebuffer_only);
+      if (rebuild) {
+        uint64_t new_tex[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+        uint64_t old_tex[KMTL_MAX_SWAPCHAIN_DRAWABLES] = {0};
+        uint32_t old_cnt = 0u;
+        if (!alloc_swapchain_textures(w, req->client_id, nw, nh, npf, ndc, nfb, new_tex)) {
+          return send_err(w->sock_fd, KMTL_ERR_NOMEM, "failed rebuilding swapchain textures", out_cap);
+        }
+        if (!kmtl_surface_reconfigure(s, nw, nh, npf, ndc, nfb, nsync, new_tex, old_tex, &old_cnt)) {
+          for (uint32_t i = 0; i < ndc; i++) surface_drop_tex_cb(new_tex[i], w);
+          return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid surface reconfigure", out_cap);
+        }
+        for (uint32_t i = 0; i < old_cnt; i++) surface_drop_tex_cb(old_tex[i], w);
+      } else {
+        (void)kmtl_surface_reconfigure(s, nw, nh, npf, ndc, nfb, nsync, NULL, NULL, NULL);
+      }
+    }
+    struct kmtl_surface_info info;
+    fill_surface_info(w, s, &info);
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = s->handle;
+    return send_resp(w->sock_fd, resp, &info, (uint32_t)sizeof(info), out_cap);
+  }
+
+  case KMTL_OP_ACQUIRE_DRAWABLE: {
+    kmtl_surface_t *s = kmtl_surface_find(&w->surfaces, req->handle, req->client_id);
+    if (!s) return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown surface handle", out_cap);
+    uint32_t sidx = 0u;
+    uint64_t did = 0u;
+    uint64_t tex_h = 0u;
+    if (!kmtl_surface_acquire(s, &sidx, &did, &tex_h)) {
+      if (w->slots_in_flight > 0 && kmtl_surface_has_presenting(s)) {
+        if (!retire_oldest_slot(w, NULL)) {
+          send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+          return false;
+        }
+        s = kmtl_surface_find(&w->surfaces, req->handle, req->client_id);
+        if (!s || !kmtl_surface_acquire(s, &sidx, &did, &tex_h)) {
+          return send_err(w->sock_fd, KMTL_ERR_BUSY, "no free swapchain drawable available", out_cap);
+        }
+      } else {
+        return send_err(w->sock_fd, KMTL_ERR_BUSY, "no free swapchain drawable available", out_cap);
+      }
+    }
+    struct kmtl_drawable_info dinfo = {
+        .drawable_id = did,
+        .texture_handle = tex_h,
+        .width = s->width,
+        .height = s->height,
+        .pixel_format = s->pixel_format,
+        .state_flags = 0u,
+    };
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = did;
+    resp.arg0 = tex_h;
+    resp.arg1 = ((uint64_t)s->width & 0xFFFFFFFFULL) | (((uint64_t)s->height & 0xFFFFFFFFULL) << 32);
+    return send_resp(w->sock_fd, resp, &dinfo, (uint32_t)sizeof(dinfo), out_cap);
+  }
+
+  case KMTL_OP_PRESENT_DRAWABLE: {
+    kmtl_surface_t *s = kmtl_surface_find(&w->surfaces, req->handle, req->client_id);
+    if (!s) return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown surface handle", out_cap);
+    if (in_len != sizeof(struct kmtl_present_req)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid present request size", out_cap);
+    }
+    struct kmtl_present_req pr;
+    memcpy(&pr, in_payload, sizeof(pr));
+    if ((pr.flags & KMTL_PRESENT_FLAG_DISCARD) != 0u) {
+      if (!kmtl_surface_discard(s, pr.drawable_id)) {
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid drawable_id for discard", out_cap);
+      }
+      struct kmtl_resp_hdr resp = {0};
+      return send_resp(w->sock_fd, resp, NULL, 0u, out_cap);
+    }
+    uint32_t sidx = 0u;
+    uint32_t sgen = 0u;
+    uint64_t tex_h = 0u;
+    if (!kmtl_surface_begin_present(s, pr.drawable_id, &sidx, &tex_h, &sgen)) {
+      return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid drawable_id for present", out_cap);
+    }
+    if (w->slots_in_flight > 0 && !drain_all_inflight(w)) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+      return false;
+    }
+    s = kmtl_surface_find(&w->surfaces, req->handle, req->client_id);
+    vk_texture_t *tx = find_texture(w, tex_h, req->client_id);
+    if (tx && tx->backing && w->display.map_base && tx->width > 0u && tx->height > 0u &&
+        tx->pixfmt.block_bytes > 0u) {
+      uint64_t stage_bpp = tx->pixfmt.is_xr10 ? 8ULL : (uint64_t)tx->pixfmt.block_bytes;
+      uint32_t wire_pf = tx->pixfmt.is_xr10 ? MTL_FMT_RGBA16_FLOAT : tx->mtl_pixel_format;
+      uint64_t row_bytes = (uint64_t)tx->width * stage_bpp;
+      uint64_t total_bytes = row_bytes * (uint64_t)tx->height;
+      if (total_bytes > 0ULL && total_bytes <= (uint64_t)w->display.max_slot_bytes) {
+        VkBuffer xbuf = w->xfer_staging_buf;
+        VkDeviceMemory xmem = VK_NULL_HANDLE;
+        uint8_t *xptr = w->xfer_staging_ptr;
+        bool owned = false;
+        if (total_bytes > w->slot_staging_bytes) {
+          uint64_t tmp_alloc = align_up(total_bytes, 4096u);
+          void *mapped = NULL;
+          if (tmp_alloc > 0ULL && alloc_host_visible_vk_buffer(w, tmp_alloc, &xbuf, &xmem, &mapped)) {
+            xptr = (uint8_t *)mapped;
+            owned = true;
+          } else {
+            xptr = NULL;
+          }
+        }
+        if (xptr) {
+          VkCommandBuffer cb = w->aux_cmd_buf;
+          vkResetCommandBuffer(cb, 0);
+          VkCommandBufferBeginInfo cbbi = {
+              .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+              .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+          };
+          if (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS) {
+            cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy reg = {
+                .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1u},
+                .imageExtent = {tx->width, tx->height, 1u},
+            };
+            vkCmdCopyImageToBuffer(cb, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xbuf, 1u, &reg);
+            cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (submit_oneshot_sync_cmd(w, cb, w->aux_fence)) {
+              (void)kido_vk_display_publish(&w->display, tx->width, tx->height, wire_pf,
+                                            (uint32_t)row_bytes, xptr, (size_t)total_bytes,
+                                            monotonic_ns() / 1000ULL);
+            }
+          }
+          if (owned) {
+            vkUnmapMemory(w->device, xmem);
+            vkDestroyBuffer(w->device, xbuf, NULL);
+            vkFreeMemory(w->device, xmem, NULL);
+          }
+        }
+      }
+    }
+    if (s) {
+      (void)kmtl_surface_finish_present(s, sidx, sgen);
+    }
+    struct kmtl_resp_hdr resp = {0};
+    return send_resp(w->sock_fd, resp, NULL, 0u, out_cap);
+  }
+
+  default:
+    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "unsupported display opcode", out_cap);
+  }
+}
+
 #include "vk_checkpoint_impl.h"
 
 static bool handle_rpc(worker_t *w,
@@ -13684,6 +14335,7 @@ static bool handle_rpc(worker_t *w,
                  | (w->has_bf16 ? KMTL_FEAT_BFLOAT16 : 0u)
                  | (w->vmm_dma_coherent ? KMTL_FEAT_DMA_COHERENT : 0u)
                  | (w->has_graphics ? KMTL_FEAT_GRAPHICS : 0u)
+                 | ((w->display.enabled && w->has_graphics) ? KMTL_FEAT_DISPLAY : 0u)
                  | ((has_air2 && w->has_raytracing) ? KMTL_FEAT_RAYTRACING : 0u)
                  | ((w->shm_base && w->shm_size >= KMTL_DARWIN_PAGE_SIZE)
                         ? KMTL_FEAT_COMPLETION_PAGE
@@ -14769,7 +15421,7 @@ static bool handle_rpc(worker_t *w,
   case KMTL_OP_CONFIGURE_SURFACE:
   case KMTL_OP_ACQUIRE_DRAWABLE:
   case KMTL_OP_PRESENT_DRAWABLE:
-    return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "display presentation not supported on worker", out_cap);
+    return handle_display_rpc(w, req, in_payload, in_len, out_cap);
 
   case KMTL_OP_GET_ACCEL_BUILD_SIZES: {
     if (!find_client(w, req->client_id)) {
@@ -15412,6 +16064,8 @@ static void print_usage(void) {
           "  --gpu-fence-timeout MS (default 10000 ms)\n"
           "  --gpu-compile-timeout MS (default 15000 ms)\n"
           "  --kmst-hmac-key-fd FD (32-byte shared HMAC-SHA256 key for KMST SPIR-V cache)\n"
+          "  --headless-display           --display-size WxH\n"
+          "  --display-frame-fd FD        --display-notify-fd FD\n"
           "  --unsafe-no-robust-buffer-access (dev-only escape hatch when GPU lacks robustBufferAccess)\n"
           "  --unsafe-trust-unkeyed-kmst-spirv (dev-only: allow unkeyed KMST SPIR-V cache entries)\n");
 }
@@ -15509,6 +16163,11 @@ int main(int argc, char **argv) {
   int sock_fd = -1;
   int shm_fd = -1;
   int kmst_key_fd = -1;
+  bool headless_display = false;
+  uint32_t display_w = KMTL_DISP_DEF_W;
+  uint32_t display_h = KMTL_DISP_DEF_H;
+  int display_frame_fd = -1;
+  int display_notify_fd = -1;
   uint64_t shm_bytes = 0;
   for (int i = 1; i < argc; i++) {
     const char *val = NULL;
@@ -15583,6 +16242,14 @@ int main(int argc, char **argv) {
           w.compile_timeout_ms > KMTL_CAP_TIMEOUT_MS) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--kmst-hmac-key-fd", &val)) {
       if (kmst_key_fd >= 0 || !parse_fd_arg(val, &kmst_key_fd)) { print_usage(); return 2; }
+    } else if (strcmp(argv[i], "--headless-display") == 0) {
+      headless_display = true;
+    } else if (match_flag_val(argc, argv, &i, "--display-size", &val)) {
+      if (!kmtl_display_parse_size(val, &display_w, &display_h)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--display-frame-fd", &val)) {
+      if (display_frame_fd >= 0 || !parse_fd_arg(val, &display_frame_fd)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--display-notify-fd", &val)) {
+      if (display_notify_fd >= 0 || !parse_fd_arg(val, &display_notify_fd)) { print_usage(); return 2; }
     } else if (strcmp(argv[i], "--unsafe-trust-unkeyed-kmst-spirv") == 0) {
       w.unsafe_trust_unkeyed_kmst_spirv = true;
     } else {
@@ -15614,6 +16281,17 @@ int main(int argc, char **argv) {
   w.sock_fd = sock_fd;
   w.shm_fd = shm_fd;
   w.shm_size = shm_bytes;
+  w.display.frame_fd = -1;
+  w.display.notify_fd = -1;
+  if (headless_display) {
+    if (!kido_vk_display_init(&w.display, display_w, display_h, display_frame_fd, display_notify_fd)) {
+      fprintf(stderr, "kido-vk-worker: headless display init failed\n");
+      return 2;
+    }
+  } else {
+    if (display_frame_fd >= 0) close(display_frame_fd);
+    if (display_notify_fd >= 0) close(display_notify_fd);
+  }
   w.host_page_size = (uint32_t)getpagesize();
   if (w.host_page_size < KMTL_DARWIN_PAGE_SIZE) w.host_page_size = KMTL_DARWIN_PAGE_SIZE;
   if (!init_worker_kmst_hmac_key(&w, kmst_key_fd)) {
@@ -15683,6 +16361,11 @@ int main(int argc, char **argv) {
   if (clean_reset) {
     vk_destroy_device_objects(&w);
   }
+  if (w.surfaces_init) {
+    kmtl_surface_table_destroy(&w.surfaces);
+    w.surfaces_init = false;
+  }
+  kido_vk_display_destroy(&w.display);
   free(w.clients);
   free(w.buffers);
   free(w.libraries);

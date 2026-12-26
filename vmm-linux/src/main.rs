@@ -37,6 +37,8 @@ mod slot;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod snapshot;
 mod virtio;
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+mod web_display;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 mod x86_64;
 
@@ -190,6 +192,12 @@ pub(crate) struct CliConfig {
     pub(crate) gpu_trace: Option<PathBuf>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) gpu_profile: GpuProfile,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) web_display: Option<std::net::SocketAddr>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) web_display_token: Option<String>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) web_display_size: (u32, u32),
     pub(crate) npu: bool,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) npu_memory_mib: usize,
@@ -241,6 +249,7 @@ fn usage() -> ! {
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-trace PATH] \
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
          [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] \
+         [--web-display HOST:PORT] [--web-display-token TOKEN|auto] [--web-display-size WxH] \
          [--npu] [--npu-memory MIB] [--npu-worker PATH] [--version]"
     );
     std::process::exit(2);
@@ -320,6 +329,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut gpu_trace: Option<PathBuf> = None;
     let mut gpu_profile = GpuProfile::default();
     let mut has_gpu_profile_flag = false;
+    let mut web_display_raw: Option<String> = None;
+    let mut web_display_token_raw: Option<String> = None;
+    let mut web_display_size_raw: Option<String> = None;
     let mut npu = false;
     let mut npu_memory_mib: usize = 0;
     let mut npu_worker: Option<PathBuf> = None;
@@ -626,6 +638,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 gpu_profile.max_family = Some(fam);
                 has_gpu_profile_flag = true;
             }
+            "--web-display" => web_display_raw = Some(val),
+            "--web-display-token" => web_display_token_raw = Some(val),
+            "--web-display-size" => web_display_size_raw = Some(val),
             "--npu-memory" => {
                 npu_memory_mib = val
                     .parse::<usize>()
@@ -696,6 +711,57 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 .to_string(),
         );
     }
+    if web_display_raw.is_none() {
+        if let Ok(env_addr) = std::env::var("KIDO_WEB_DISPLAY") {
+            if !env_addr.trim().is_empty() {
+                web_display_raw = Some(env_addr);
+            }
+        }
+    }
+    if web_display_token_raw.is_none() {
+        if let Ok(env_tok) = std::env::var("KIDO_WEB_DISPLAY_TOKEN") {
+            if !env_tok.trim().is_empty() {
+                web_display_token_raw = Some(env_tok);
+            }
+        }
+    }
+    if web_display_size_raw.is_none() {
+        if let Ok(env_sz) = std::env::var("KIDO_WEB_DISPLAY_SIZE") {
+            if !env_sz.trim().is_empty() {
+                web_display_size_raw = Some(env_sz);
+            }
+        }
+    }
+    let web_display = match web_display_raw {
+        Some(ref raw) => Some(web_display::parse_web_display_addr(raw)?),
+        None => None,
+    };
+    if web_display.is_some() && !gpu {
+        return Err("--web-display requires --gpu".to_string());
+    }
+    if web_display.is_some() && gpu_profile.mode == GpuMode::Compute {
+        return Err(
+            "--web-display requires graphics capability (cannot be combined with --gpu-mode compute)"
+                .to_string(),
+        );
+    }
+    if web_display_token_raw.is_some() && web_display.is_none() {
+        return Err("--web-display-token requires --web-display".to_string());
+    }
+    if web_display_size_raw.is_some() && web_display.is_none() {
+        return Err("--web-display-size requires --web-display".to_string());
+    }
+    let web_display_token = match web_display_token_raw {
+        Some(ref raw) => Some(web_display::resolve_web_display_token(raw)?),
+        None => None,
+    };
+    let web_display_size = match web_display_size_raw {
+        Some(ref raw) => web_display::parse_web_display_size(raw)?,
+        None => (
+            web_display::DEFAULT_DISPLAY_WIDTH,
+            web_display::DEFAULT_DISPLAY_HEIGHT,
+        ),
+    };
     gpu_profile.validate_config()?;
     let gpu_memory_explicit = gpu_memory_mib != 0;
     if gpu {
@@ -921,6 +987,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         gpu_worker,
         gpu_trace,
         gpu_profile,
+        web_display,
+        web_display_token,
+        web_display_size,
         npu,
         npu_memory_mib,
         npu_worker,
@@ -2320,6 +2389,7 @@ fn run_prepared_vm(
     let mut notify_handle: Option<NotifyHandle> = None;
 
     let mut metal_dev: Option<Arc<VirtioMetal>> = None;
+    let mut web_display_srv: Option<Arc<web_display::WebDisplayServer>> = None;
     let mut npu_dev: Option<Arc<VirtioNpu>> = None;
     let mut vsock_dev: Option<Arc<VirtioVsock>> = None;
     let mut fs_dev = FsShutdownGuard(None);
@@ -2450,6 +2520,28 @@ fn run_prepared_vm(
                 cfg.gpu_worker.clone(),
                 cfg.gpu_trace.clone(),
             )?;
+            if let Some(bind_addr) = cfg.web_display {
+                let (dw, dh) = cfg.web_display_size;
+                let srv = web_display::WebDisplayServer::start(web_display::WebDisplayConfig {
+                    bind_addr,
+                    token: cfg.web_display_token.clone(),
+                    width: dw,
+                    height: dh,
+                    max_viewers: web_display::DEFAULT_MAX_VIEWERS,
+                })?;
+                let actual = srv.local_addr();
+                if let Some(tok) = srv.token() {
+                    eprintln!(
+                        "kido-vmm: headless web display listening on http://{actual}/?token={tok} ({dw}x{dh}, auth=enabled)"
+                    );
+                } else {
+                    eprintln!(
+                        "kido-vmm: headless web display listening on http://{actual}/ ({dw}x{dh}, auth=disabled)"
+                    );
+                }
+                metal.set_web_display(Arc::clone(&srv));
+                web_display_srv = Some(srv);
+            }
             let metal_spi = pci_intx_spi(3, 1);
             let metal_vpci = Arc::new(VirtioPciDevice::new(
                 Box::new(VirtioMetalAdapter(Arc::clone(&metal))),
@@ -2769,6 +2861,9 @@ fn run_prepared_vm(
             if let Some(metal) = metal_dev.take() {
                 metal.shutdown();
             }
+            if let Some(wd) = web_display_srv.take() {
+                wd.shutdown();
+            }
             drop(npu_dev.take());
             if let Some(vsock) = vsock_dev.take() {
                 vsock.shutdown();
@@ -2848,6 +2943,9 @@ fn run_prepared_vm(
     }
     if let Some(metal) = metal_dev.take() {
         metal.shutdown();
+    }
+    if let Some(wd) = web_display_srv.take() {
+        wd.shutdown();
     }
     if let Some(vsock) = vsock_dev.take() {
         vsock.shutdown();
@@ -5611,6 +5709,98 @@ mod tests {
             assert!(
                 parse_args(bad.iter().map(|s| s.to_string())).is_err(),
                 "expected invalid NPU args to fail: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_web_display_flags_and_validation() {
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/Image",
+                "--gpu",
+                "--web-display",
+                "127.0.0.1:8080",
+                "--web-display-token",
+                "tok-abc-123",
+                "--web-display-size",
+                "1920x1080",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.web_display,
+            Some("127.0.0.1:8080".parse().unwrap())
+        );
+        assert_eq!(cfg.web_display_token.as_deref(), Some("tok-abc-123"));
+        assert_eq!(cfg.web_display_size, (1920, 1080));
+
+        // Bare port defaults to 127.0.0.1; auto token generates 32 hex chars.
+        let bare = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/Image",
+                "--gpu",
+                "--web-display",
+                "8089",
+                "--web-display-token",
+                "auto",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(bare.web_display, Some("127.0.0.1:8089".parse().unwrap()));
+        assert_eq!(bare.web_display_token.as_ref().map(String::len), Some(32));
+        assert_eq!(bare.web_display_size, (1280, 720));
+
+        for bad in [
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--web-display", "127.0.0.1:8080"],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--gpu-mode",
+                "compute",
+                "--web-display",
+                "127.0.0.1:8080",
+            ],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--web-display-token",
+                "abc",
+            ],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--web-display-size",
+                "1280x720",
+            ],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--web-display",
+                "127.0.0.1:8080",
+                "--web-display-size",
+                "16x16",
+            ],
+        ] {
+            assert!(
+                parse_args(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid web-display args to fail: {bad:?}"
             );
         }
     }

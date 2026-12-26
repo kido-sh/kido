@@ -72,6 +72,7 @@ pub const KMTL_OP_CONFIGURE_SURFACE: u32 = 62;
 pub const KMTL_OP_ACQUIRE_DRAWABLE: u32 = 63;
 #[allow(dead_code)]
 pub const KMTL_OP_PRESENT_DRAWABLE: u32 = 64;
+pub const KMTL_OP_POLL_INPUT: u32 = 83;
 
 pub const KMTL_CMD_END_ENCODER: u16 = 2;
 pub const KMTL_CMD_COMP_TEX: u16 = 12;
@@ -123,9 +124,12 @@ pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 #[allow(dead_code)]
 pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
-/// macOS display presentation bit; never advertised on Linux VMM.
+/// Display presentation bit (enabled when `--web-display` is active).
 #[allow(dead_code)]
 pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
+/// Event-driven host->guest input queue bit (enabled when `--web-display` is active).
+#[allow(dead_code)]
+pub const KMTL_FEAT_INPUT: u32 = 1 << 10;
 
 pub const KMTL_FAM_APPLE1: u64 = 1 << 0;
 pub const KMTL_FAM_APPLE2: u64 = 1 << 1;
@@ -476,6 +480,22 @@ impl GpuProfile {
             }
         }
 
+        (eff_feat, eff_fam)
+    }
+
+    pub fn apply_with_display(
+        &self,
+        hw_features: u64,
+        hw_family_mask: u64,
+        allow_display: bool,
+    ) -> (u64, u64) {
+        let (mut eff_feat, eff_fam) = self.apply(hw_features, hw_family_mask);
+        if allow_display
+            && self.mode != GpuMode::Compute
+            && (hw_features & KMTL_FEAT_DISPLAY as u64) != 0
+        {
+            eff_feat |= (KMTL_FEAT_DISPLAY | KMTL_FEAT_INPUT) as u64;
+        }
         (eff_feat, eff_fam)
     }
 }
@@ -3182,6 +3202,7 @@ struct SlotRuntime {
     shader_cache: Mutex<Option<IsolatedShaderCacheDir>>,
     tx: Mutex<Option<Sender<SlotJob>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    display_watcher: Mutex<Option<JoinHandle<()>>>,
     worker_done: (Mutex<bool>, Condvar),
     pending_list: Mutex<Vec<Arc<PendingCompletion>>>,
     tracked_buffers: Mutex<HashMap<(u32, u64), u64>>,
@@ -3344,6 +3365,13 @@ impl Drop for SlotRuntime {
                 }
             }
         }
+        if let Ok(mut watcher) = self.display_watcher.lock() {
+            if let Some(h) = watcher.take() {
+                if h.thread().id() != thread::current().id() {
+                    let _ = h.join();
+                }
+            }
+        }
         if let Ok(mut rs) = self.returned_sock.lock() {
             drop(rs.take());
         }
@@ -3492,6 +3520,7 @@ pub struct VirtioMetal {
     state_cv: Condvar,
     inflight_bytes: Arc<AtomicUsize>,
     vpci: Mutex<Option<Weak<VirtioPciDevice>>>,
+    web_display: Mutex<Option<Arc<crate::web_display::WebDisplayServer>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3502,6 +3531,7 @@ struct SpawnedWorker {
     dev_info: [u8; KMTL_DEV_INFO_LEN],
     device_name: String,
     shader_cache: Option<IsolatedShaderCacheDir>,
+    display_channel: Option<(Arc<crate::web_display::DisplayMailbox>, RawFd)>,
 }
 
 impl VirtioMetal {
@@ -3553,11 +3583,17 @@ impl VirtioMetal {
             state_cv: Condvar::new(),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             vpci: Mutex::new(None),
+            web_display: Mutex::new(None),
         }))
     }
 
     pub fn set_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
         *self.vpci.lock().unwrap() = Some(Arc::downgrade(vpci));
+    }
+
+    #[allow(dead_code)]
+    pub fn set_web_display(&self, srv: Arc<crate::web_display::WebDisplayServer>) {
+        *self.web_display.lock().unwrap() = Some(srv);
     }
 
     #[allow(dead_code)]
@@ -3695,6 +3731,7 @@ impl VirtioMetal {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn spawn_external_worker(
         worker_path: &Path,
         subspec: Option<&str>,
@@ -3703,6 +3740,7 @@ impl VirtioMetal {
         drain_timeout: Option<Duration>,
         strict_isolation: bool,
         shader_cache_root: Option<&Path>,
+        web_display: Option<&Arc<crate::web_display::WebDisplayServer>>,
     ) -> Result<SpawnedWorker, String> {
         let shm = ShmBacking::new_memfd(shm_bytes)?;
         Self::spawn_external_worker_with_shm(
@@ -3713,10 +3751,12 @@ impl VirtioMetal {
             drain_timeout,
             strict_isolation,
             shader_cache_root,
+            web_display,
         )
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn spawn_external_worker_with_shm(
         worker_path: &Path,
         subspec: Option<&str>,
@@ -3725,6 +3765,7 @@ impl VirtioMetal {
         drain_timeout: Option<Duration>,
         strict_isolation: bool,
         shader_cache_root: Option<&Path>,
+        web_display: Option<&Arc<crate::web_display::WebDisplayServer>>,
     ) -> Result<SpawnedWorker, String> {
         use std::os::unix::io::FromRawFd;
 
@@ -3791,6 +3832,33 @@ impl VirtioMetal {
             "--shm-bytes",
             &shm_bytes.to_string(),
         ]);
+        let mut display_channel: Option<(Arc<crate::web_display::DisplayMailbox>, RawFd)> = None;
+        let mut child_disp_frame_fd: Option<RawFd> = None;
+        let mut child_disp_notify_fd: Option<RawFd> = None;
+        if let Some(wd) = web_display {
+            if Self::is_kido_vk_worker(worker_path) {
+                let (dw, dh) = wd.default_size();
+                let mb = Arc::new(crate::web_display::DisplayMailbox::create(
+                    crate::web_display::DISP_MAILBOX_DEFAULT_SLOT_BYTES,
+                    dw,
+                    dh,
+                )?);
+                let (notify_r, notify_w) = crate::web_display::create_notify_pipe()?;
+                let frame_fd = mb.raw_fd();
+                cmd.args([
+                    "--headless-display".to_string(),
+                    "--display-size".to_string(),
+                    format!("{dw}x{dh}"),
+                    "--display-frame-fd".to_string(),
+                    frame_fd.to_string(),
+                    "--display-notify-fd".to_string(),
+                    notify_w.to_string(),
+                ]);
+                child_disp_frame_fd = Some(frame_fd);
+                child_disp_notify_fd = Some(notify_w);
+                display_channel = Some((mb, notify_r));
+            }
+        }
         let limit_args = Self::worker_resource_limit_args(worker_path, shm_bytes, drain_timeout);
         if !limit_args.is_empty() {
             cmd.args(&limit_args);
@@ -3817,14 +3885,24 @@ impl VirtioMetal {
                     return Err(io::Error::from_raw_os_error(libc::EBADF));
                 }
                 // Mark all FDs >= 3 CLOEXEC first, then clear CLOEXEC only on the parent-held
-                // socket and shm descriptors. Avoiding dup2 onto hardcoded FDs 3/4 guarantees
-                // Rust std's internal exec-error pipe cannot be overwritten.
+                // socket, shm, and optional display descriptors. Avoiding dup2 onto hardcoded
+                // FDs 3/4 guarantees Rust std's internal exec-error pipe cannot be overwritten.
                 mark_gpu_worker_fds_cloexec_from(3);
                 if libc::fcntl(child_sock_fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::fcntl(shm_src_fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(df) = child_disp_frame_fd {
+                    if df < 3 || libc::fcntl(df, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if let Some(dn) = child_disp_notify_fd {
+                    if dn < 3 || libc::fcntl(dn, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
@@ -3836,11 +3914,19 @@ impl VirtioMetal {
             if let Some(df) = shm_dup_fd {
                 libc::close(df);
             }
+            if let Some(dn) = child_disp_notify_fd {
+                libc::close(dn);
+            }
         }
         let mut child = match child_res {
             Ok(c) => c,
             Err(e) => {
-                unsafe { libc::close(parent_sock_fd) };
+                unsafe {
+                    libc::close(parent_sock_fd);
+                    if let Some((_, notify_r)) = display_channel.take() {
+                        libc::close(notify_r);
+                    }
+                }
                 return Err(format!("spawn '{}': {e}", worker_path.display()));
             }
         };
@@ -3854,10 +3940,14 @@ impl VirtioMetal {
                 dev_info,
                 device_name,
                 shader_cache,
+                display_channel,
             }),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some((_, notify_r)) = display_channel.take() {
+                    unsafe { libc::close(notify_r) };
+                }
                 drop(shader_cache);
                 Err(e)
             }
@@ -3927,12 +4017,14 @@ impl VirtioMetal {
                 shm,
                 child,
                 shader_cache,
+                None,
                 Some((dev_info, device_name)),
                 prewarm_key,
                 true,
             );
         }
 
+        let web_disp = self.web_display.lock().unwrap().clone();
         let spawned = Self::spawn_external_worker(
             &worker_path,
             subspec.as_deref(),
@@ -3941,6 +4033,7 @@ impl VirtioMetal {
             self.policy.effective_drain_timeout(),
             self.policy.strict_isolation,
             self.policy.shader_cache_root.as_deref(),
+            web_disp.as_ref(),
         )?;
         self.attach_slot_internal(
             req,
@@ -3948,6 +4041,7 @@ impl VirtioMetal {
             spawned.shm,
             Some(spawned.child),
             spawned.shader_cache,
+            spawned.display_channel,
             Some((spawned.dev_info, spawned.device_name)),
             prewarm_key,
             true,
@@ -3976,6 +4070,7 @@ impl VirtioMetal {
             None,
             None,
             None,
+            None,
             prewarm_key,
             true,
         )
@@ -4000,6 +4095,7 @@ impl VirtioMetal {
             .map(|(f, p)| (*f, p.as_path()));
         let (selection, subspec) = resolve_metal_worker_for_spec(&req.spec, explicit)?;
         let worker_path = selection.path().to_path_buf();
+        let web_disp = self.web_display.lock().unwrap().clone();
         let spawned = Self::spawn_external_worker(
             &worker_path,
             subspec.as_deref(),
@@ -4008,6 +4104,7 @@ impl VirtioMetal {
             self.policy.effective_drain_timeout(),
             self.policy.strict_isolation,
             self.policy.shader_cache_root.as_deref(),
+            web_disp.as_ref(),
         )?;
         self.attach_slot_internal(
             req,
@@ -4015,6 +4112,7 @@ impl VirtioMetal {
             spawned.shm,
             Some(spawned.child),
             spawned.shader_cache,
+            spawned.display_channel,
             Some((spawned.dev_info, spawned.device_name)),
             None,
             false,
@@ -4029,6 +4127,7 @@ impl VirtioMetal {
         shm: Arc<ShmBacking>,
         #[cfg(target_os = "linux")] mut child: Option<std::process::Child>,
         shader_cache: Option<IsolatedShaderCacheDir>,
+        mut display_channel: Option<(Arc<crate::web_display::DisplayMailbox>, RawFd)>,
         pre_handshaked: Option<([u8; KMTL_DEV_INFO_LEN], String)>,
         prewarm_key: Option<String>,
         consume_rate_token: bool,
@@ -4108,16 +4207,24 @@ impl VirtioMetal {
             },
         };
 
-        // Ensure multi-device flag is advertised and macOS-only KMTL_FEAT_DISPLAY is never exposed.
+        // Ensure multi-device flag is advertised; expose KMTL_FEAT_DISPLAY and KMTL_FEAT_INPUT
+        // only when headless web display is enabled and supported by the worker.
+        let web_disp = self.web_display.lock().unwrap().clone();
+        let allow_web_display = web_disp.is_some();
         let mut raw_dev_info = dev_info;
-        let raw_flags =
-            ((read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) & !KMTL_FEAT_DISPLAY)
-                as u64;
+        let raw_flags = if allow_web_display {
+            (read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) as u64
+        } else {
+            ((read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) & !KMTL_FEAT_DISPLAY) as u64
+        };
         raw_dev_info[188..192].copy_from_slice(&(raw_flags as u32).to_le_bytes());
         let raw_family_mask = read_u64_le(&raw_dev_info, 160);
         if let Err(e) = req.profile.validate_hardware(raw_flags, raw_family_mask) {
             let mut st = self.state.lock().unwrap();
             st.bar4.free(bar4_offset, shm_size);
+            if let Some((_, notify_r)) = display_channel.take() {
+                unsafe { libc::close(notify_r) };
+            }
             #[cfg(target_os = "linux")]
             if let Some(mut c) = child.take() {
                 let _ = c.kill();
@@ -4126,7 +4233,8 @@ impl VirtioMetal {
             return Err(e);
         }
         let (effective_features, effective_family_mask) =
-            req.profile.apply(raw_flags, raw_family_mask);
+            req.profile
+                .apply_with_display(raw_flags, raw_family_mask, allow_web_display);
         dev_info = raw_dev_info;
         dev_info[160..168].copy_from_slice(&effective_family_mask.to_le_bytes());
         dev_info[188..192].copy_from_slice(&(effective_features as u32).to_le_bytes());
@@ -4200,6 +4308,7 @@ impl VirtioMetal {
             shader_cache: Mutex::new(shader_cache),
             tx: Mutex::new(Some(tx)),
             worker: Mutex::new(None),
+            display_watcher: Mutex::new(None),
             worker_done: (Mutex::new(false), Condvar::new()),
             pending_list: Mutex::new(Vec::new()),
             tracked_buffers: Mutex::new(HashMap::new()),
@@ -4223,6 +4332,23 @@ impl VirtioMetal {
                 format!("spawn metal-slot-{slot_id} thread: {e}")
             })?;
         *slot.worker.lock().unwrap() = Some(handle);
+
+        if let Some((mailbox, notify_r)) = display_channel.take() {
+            if let Some(wd) = web_disp {
+                if let Ok(wh) = crate::web_display::spawn_mailbox_watcher(
+                    mailbox,
+                    notify_r,
+                    wd,
+                    Arc::clone(&slot.shutdown_flag),
+                ) {
+                    *slot.display_watcher.lock().unwrap() = Some(wh);
+                } else {
+                    unsafe { libc::close(notify_r) };
+                }
+            } else {
+                unsafe { libc::close(notify_r) };
+            }
+        }
 
         let summary = slot.summary();
         {
@@ -4901,6 +5027,7 @@ impl VirtioMetal {
             let worker_path = selection.path().to_path_buf();
             let shm = ShmBacking::new_memfd(bar4_size)?;
             load_fn(&shm)?;
+            let web_disp = self.web_display.lock().unwrap().clone();
             let spawned = Self::spawn_external_worker_with_shm(
                 &worker_path,
                 subspec.as_deref(),
@@ -4909,7 +5036,11 @@ impl VirtioMetal {
                 self.policy.effective_drain_timeout(),
                 self.policy.strict_isolation,
                 self.policy.shader_cache_root.as_deref(),
+                web_disp.as_ref(),
             )?;
+            if let Some((_, notify_r)) = spawned.display_channel {
+                unsafe { libc::close(notify_r) };
+            }
             Ok(RestoredWorker {
                 sock: Some(spawned.sock),
                 shm: Some(spawned.shm),
@@ -5213,6 +5344,7 @@ impl VirtioMetal {
                     shader_cache: Mutex::new(shader_cache),
                     tx: Mutex::new(Some(tx)),
                     worker: Mutex::new(None),
+                    display_watcher: Mutex::new(None),
                     worker_done: (Mutex::new(false), Condvar::new()),
                     pending_list: Mutex::new(Vec::new()),
                     tracked_buffers: Mutex::new(tracked_buffers),
@@ -7162,6 +7294,55 @@ impl VirtioDevice for VirtioMetalAdapter {
                     }
                     Ok(_) => make_error_resp(KMTL_ERR_INVAL).to_vec(),
                     Err(code) => make_error_resp(code).to_vec(),
+                };
+                let written = scatter_write(mem, &out_segs, &combined);
+                if queue.push_used(mem, chain.head_index, written) {
+                    raise_irq = true;
+                }
+                continue;
+            }
+
+            if opcode == KMTL_OP_POLL_INPUT {
+                let web_disp = self.0.web_display.lock().unwrap().clone();
+                let auth_res: Result<(), i32> = {
+                    let st = self.0.state.lock().unwrap();
+                    match st.clients.get(&client_id) {
+                        None => Err(KMTL_ERR_PERM),
+                        Some(b) if b.removed => Err(KMTL_ERR_DEV_REMOVED),
+                        Some(b) => match st.slots.get(&b.slot_id) {
+                            Some(slot)
+                                if (slot.effective_features & KMTL_FEAT_INPUT as u64) != 0
+                                    && web_disp.is_some() =>
+                            {
+                                Ok(())
+                            }
+                            _ => Err(KMTL_ERR_UNSUPP),
+                        },
+                    }
+                };
+                let combined = match (auth_res, web_disp) {
+                    (Ok(()), Some(wd)) => {
+                        let req_max = read_u64_le(&req_hdr, 24)
+                            .min(u64::from(crate::web_display::KMTL_MAX_INPUT_BATCH))
+                            as u32;
+                        match wd.input_queue().poll_wire_bytes(req_max, out_cap as usize) {
+                            Some((count, pending, payload)) => {
+                                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                                resp[4..8]
+                                    .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                                resp[16..24].copy_from_slice(&u64::from(count).to_le_bytes());
+                                resp[24..32].copy_from_slice(&u64::from(pending).to_le_bytes());
+                                let mut v =
+                                    Vec::with_capacity(KMTL_RESP_HDR_LEN + payload.len());
+                                v.extend_from_slice(&resp);
+                                v.extend_from_slice(&payload);
+                                v
+                            }
+                            None => make_error_resp(KMTL_ERR_INVAL).to_vec(),
+                        }
+                    }
+                    (Err(code), _) => make_error_resp(code).to_vec(),
+                    (Ok(()), None) => make_error_resp(KMTL_ERR_UNSUPP).to_vec(),
                 };
                 let written = scatter_write(mem, &out_segs, &combined);
                 if queue.push_used(mem, chain.head_index, written) {
@@ -11207,5 +11388,154 @@ exit 0\n",
         assert!(!gpu_blit_ok, "partial multi-chunk zeroize must report gpu_blit_executed=false");
         assert_eq!(blit_bytes, 16_384 * 4096);
         assert!(clean_reset);
+    }
+
+    #[test]
+    fn gpu_profile_apply_with_display_gating() {
+        let hw_feat = (KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY | KMTL_FEAT_MULTI_DEVICE) as u64;
+        let hw_fam = KMTL_FAM_COMMON3 | KMTL_FAM_METAL3;
+
+        let auto_prof = GpuProfile::default();
+        let (f_off, _) = auto_prof.apply_with_display(hw_feat, hw_fam, false);
+        assert_eq!(f_off & KMTL_FEAT_DISPLAY as u64, 0);
+        assert_eq!(f_off & KMTL_FEAT_INPUT as u64, 0);
+
+        let (f_on, _) = auto_prof.apply_with_display(hw_feat, hw_fam, true);
+        assert_ne!(f_on & KMTL_FEAT_DISPLAY as u64, 0);
+        assert_ne!(f_on & KMTL_FEAT_INPUT as u64, 0);
+
+        let compute_prof = GpuProfile {
+            mode: GpuMode::Compute,
+            ..Default::default()
+        };
+        let (f_comp, _) = compute_prof.apply_with_display(hw_feat, hw_fam, true);
+        assert_eq!(f_comp & KMTL_FEAT_DISPLAY as u64, 0);
+        assert_eq!(f_comp & KMTL_FEAT_INPUT as u64, 0);
+    }
+
+    #[test]
+    fn virtio_metal_inline_poll_input_bridge() {
+        use crate::web_display::{
+            KmtlInputEvent, WebDisplayConfig, WebDisplayServer, KMTL_INPUT_EVENT_LEN,
+            KMTL_INPUT_POLL_RESP_LEN, KMTL_INPUT_TIER_WEB_COALESCED, KMTL_IN_EV_KEY_DOWN,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let srv = WebDisplayServer::start(WebDisplayConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            token: None,
+            width: 320,
+            height: 240,
+            max_viewers: 2,
+        })
+        .unwrap();
+
+        let metal = VirtioMetal::new_dormant(
+            512u64 << 20,
+            HotplugPolicy::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        metal.set_web_display(Arc::clone(&srv));
+
+        let (vmm_sock, worker_sock) = UnixStream::pair().unwrap();
+        let worker_handle = thread::spawn(move || {
+            let mut ws = worker_sock;
+            let mut fhdr = [0u8; 1 + KMTL_REQ_HDR_LEN + 8];
+            loop {
+                if ws.read_exact(&mut fhdr).is_err() {
+                    break;
+                }
+                let kind = fhdr[0];
+                let req_hdr = &fhdr[1..1 + KMTL_REQ_HDR_LEN];
+                let in_len = u32::from_le_bytes(
+                    fhdr[1 + KMTL_REQ_HDR_LEN..1 + KMTL_REQ_HDR_LEN + 4]
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                let mut payload = vec![0u8; in_len];
+                if in_len > 0 && ws.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let op = u32::from_le_bytes(req_hdr[8..12].try_into().unwrap());
+                let mut resp = [0u8; KMTL_RESP_HDR_LEN];
+                if kind == KMTL_FRAME_GUEST_RPC && op == KMTL_OP_GET_DEVICE_INFO {
+                    let mut info = [0u8; KMTL_DEV_INFO_LEN];
+                    info[0..11].copy_from_slice(b"MockDisplay");
+                    info[160..168].copy_from_slice(&(KMTL_FAM_COMMON3 | KMTL_FAM_METAL3).to_le_bytes());
+                    let flags = KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY;
+                    info[188..192].copy_from_slice(&flags.to_le_bytes());
+                    resp[4..8].copy_from_slice(&(KMTL_DEV_INFO_LEN as u32).to_le_bytes());
+                    let _ = ws.write_all(&resp);
+                    let _ = ws.write_all(&info);
+                } else {
+                    let _ = ws.write_all(&resp);
+                }
+            }
+        });
+
+        let shm = ShmBacking::new_anonymous(4 << 20).unwrap();
+        let summary = metal
+            .attach_slot_with_stream(
+                AttachRequest {
+                    spec: "mock-display".to_string(),
+                    slot_id: Some(0),
+                    memory_bytes: 4 << 20,
+                    ..Default::default()
+                },
+                vmm_sock,
+                shm,
+                false,
+            )
+            .unwrap();
+        assert_ne!(summary.features & KMTL_FEAT_DISPLAY as u64, 0);
+        assert_ne!(summary.features & KMTL_FEAT_INPUT as u64, 0);
+
+        let harness = TestVirtioHarness::new(Arc::clone(&metal));
+        // Unregistered client fails with KMTL_ERR_PERM.
+        let (perm_resp, _) = harness.rpc(KMTL_OP_POLL_INPUT, 77, 0, 16, 0, &[], 512);
+        assert_eq!(
+            i32::from_le_bytes(perm_resp[0..4].try_into().unwrap()),
+            KMTL_ERR_PERM
+        );
+
+        // Open client 77 on slot 0.
+        let (open_resp, _) = harness.rpc(KMTL_OP_CLIENT_OPEN, 77, 0, 0, 0, &[], 0);
+        assert_eq!(i32::from_le_bytes(open_resp[0..4].try_into().unwrap()), 0);
+
+        // Push a synthetic key event into WebDisplayServer and poll it via VirtioMetal.
+        assert!(srv.input_queue().push(KmtlInputEvent {
+            timestamp_ns: 42_000,
+            ev_type: KMTL_IN_EV_KEY_DOWN,
+            code: 36,
+            flags: 0,
+            x_q16: 0,
+            y_q16: 0,
+            dx_q16: 0,
+            dy_q16: 0,
+        }));
+        let (poll_resp, poll_extra) = harness.rpc(KMTL_OP_POLL_INPUT, 77, 0, 16, 0, &[], 1024);
+        assert_eq!(i32::from_le_bytes(poll_resp[0..4].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(poll_resp[16..24].try_into().unwrap()), 1);
+        assert_eq!(poll_extra.len(), KMTL_INPUT_POLL_RESP_LEN + KMTL_INPUT_EVENT_LEN);
+        assert_eq!(
+            u32::from_le_bytes(poll_extra[0..4].try_into().unwrap()),
+            KMTL_INPUT_TIER_WEB_COALESCED
+        );
+        let ev_off = KMTL_INPUT_POLL_RESP_LEN;
+        assert_eq!(
+            u16::from_le_bytes(poll_extra[ev_off + 8..ev_off + 10].try_into().unwrap()),
+            KMTL_IN_EV_KEY_DOWN
+        );
+        assert_eq!(
+            u16::from_le_bytes(poll_extra[ev_off + 10..ev_off + 12].try_into().unwrap()),
+            36
+        );
+
+        metal.shutdown();
+        let _ = worker_handle.join();
+        srv.shutdown();
     }
 }

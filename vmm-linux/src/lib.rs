@@ -4,3 +4,4 @@
 pub mod cow3;
 pub mod cow_io;
 pub mod crypto;
+pub mod web_display;
