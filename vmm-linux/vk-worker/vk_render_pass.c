@@ -5128,6 +5128,7 @@ bool handle_commit(worker_t *w,
       vk_texture_t *tx = find_texture(w, tex_h, req->client_id);
       slot->has_present = true;
       slot->present_surface_handle = pc.surface_handle;
+      slot->present_tex_handle = tex_h;
       slot->present_slot_idx = sidx;
       slot->present_slot_gen = sgen;
       slot->present_data_len = 0u;
@@ -5289,11 +5290,42 @@ bool handle_commit(worker_t *w,
     }
   }
 
+  if (slot->has_present && w->kms.enabled) {
+    vk_texture_t *ptx = find_texture(w, slot->present_tex_handle, req->client_id);
+    if (ptx && ptx->backing && !ptx->pixfmt.is_compressed && !ptx->pixfmt.is_ycbcr_2p &&
+        ptx->width > 0u && ptx->height > 0u) {
+      if (ptx->backing->needs_clear_mip_mask & 1u) {
+        (void)ensure_backing_cleared_aux(w, ptx->backing, 0u, 1u);
+      }
+      (void)kido_vk_kms_present(&w->kms,
+                                ptx->backing->image,
+                                ptx->backing->vk_format,
+                                ptx->width,
+                                ptx->height,
+                                &ptx->backing->mip_layouts[0],
+                                w->has_sync2,
+                                w->pfn_cmd_pipeline_barrier2,
+                                worker_fence_timeout_ns(w));
+      ptx->backing->mip_sync[0].epoch = w->sync_epoch;
+      ptx->backing->mip_sync[0].pending_read_stages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    }
+  }
+
   if (!early_replied) {
     seq = ++q->submitted_seq;
   }
   w->last_submit_ns = submit_ns;
   if (!any_gpu_cmd && !did_intermediate_flush && w->slots_in_flight == 0) {
+    if (slot->has_present) {
+      if (w->surfaces_init) {
+        kmtl_surface_t *psurf = kmtl_surface_find(&w->surfaces, slot->present_surface_handle, req->client_id);
+        if (psurf) {
+          (void)kmtl_surface_finish_present(psurf, slot->present_slot_idx, slot->present_slot_gen);
+        }
+      }
+      slot->has_present = false;
+      slot->present_data_len = 0u;
+    }
     slot_destroy_deferred(w, slot);
     slot_reset_desc_pools(w, slot);
     cmd_slot_release_idle(w, slot);

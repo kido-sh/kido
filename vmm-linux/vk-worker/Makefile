@@ -145,7 +145,7 @@ endif
 
 all: $(OUT)
 
-WORKER_HDRS := vk_worker_internal.h air2_bridge.h vk_bc_decode.h vk_cache.h vk_display.h vk_gfx_align.h vk_gfx_util.h vk_iosurface.h vk_kmst.h vk_raytracing.h ../../vmm/kmtl_surface.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+WORKER_HDRS := vk_worker_internal.h air2_bridge.h vk_bc_decode.h vk_cache.h vk_display.h vk_gfx_align.h vk_gfx_util.h vk_iosurface.h vk_kms.h vk_kmst.h vk_raytracing.h ../../vmm/kmtl_surface.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
 
 kido-vk-worker.o: kido-vk-worker.c vk_checkpoint_impl.h $(WORKER_HDRS)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
@@ -183,6 +183,9 @@ vk_gfx_util.o: vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
 vk_iosurface.o: vk_iosurface.c vk_iosurface.h $(KMTL_PROTO_HDR)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_iosurface.c
 
+vk_kms.o: vk_kms.c vk_kms.h
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_kms.c
+
 vk_kmst.o: vk_kmst.c vk_kmst.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_kmst.c
 
@@ -194,15 +197,16 @@ endif
 air2_bridge.o: air2_bridge.c air2_bridge.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
 
-$(OUT): kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_cache.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_iosurface.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o
-	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_cache.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_iosurface.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
+$(OUT): kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_cache.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_iosurface.o vk_kms.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o
+	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_cache.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_iosurface.o vk_kms.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
 
-test: vk_bc_decode_test vk_cache_test vk_display_test vk_gfx_align_test vk_iosurface_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
+test: vk_bc_decode_test vk_cache_test vk_display_test vk_gfx_align_test vk_iosurface_test vk_kms_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
 	./vk_bc_decode_test
 	./vk_cache_test
 	./vk_display_test
 	./vk_gfx_align_test
 	./vk_iosurface_test
+	./vk_kms_test
 ifeq ($(ENABLE_AIR2),1)
 	./air2_bridge_test
 else
@@ -227,6 +231,9 @@ vk_gfx_align_test: vk_gfx_align_test.c vk_gfx_align.c vk_gfx_align.h
 vk_iosurface_test: vk_iosurface_test.c vk_iosurface.c vk_iosurface.h $(KMTL_PROTO_HDR)
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_iosurface_test.c vk_iosurface.c
 
+vk_kms_test: vk_kms_test.c vk_kms.c vk_kms.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -DKIDO_VK_KMS_NO_VULKAN $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_kms_test.c vk_kms.c
+
 vk_graphics_test: vk_graphics_test.c vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
 	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_graphics_test.c vk_gfx_util.c -lm
 
@@ -237,4 +244,4 @@ vk_raytracing_test: vk_raytracing_test.c vk_raytracing.c vk_raytracing.h vk_gfx_
 	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_raytracing_test.c vk_raytracing.c vk_gfx_util.c $(LDFLAGS) -lm
 
 clean:
-	rm -rf kido-vk-worker air2_bridge_test vk_bc_decode_test vk_cache_test vk_display_test vk_gfx_align_test vk_iosurface_test vk_graphics_test vk_uncap_test vk_raytracing_test *.o *.dSYM
+	rm -rf kido-vk-worker air2_bridge_test vk_bc_decode_test vk_cache_test vk_display_test vk_gfx_align_test vk_iosurface_test vk_kms_test vk_graphics_test vk_uncap_test vk_raytracing_test *.o *.dSYM

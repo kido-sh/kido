@@ -2908,71 +2908,104 @@ bool handle_display_rpc(worker_t *w,
       struct kmtl_resp_hdr resp = {0};
       return send_resp(w->sock_fd, resp, NULL, 0u, out_cap);
     }
+
+    bool direct_tex = (pr.drawable_id == 0u && req->arg0 != 0u);
     uint32_t sidx = 0u;
     uint32_t sgen = 0u;
     uint64_t tex_h = 0u;
-    if (!kmtl_surface_begin_present(s, pr.drawable_id, &sidx, &tex_h, &sgen)) {
+    if (direct_tex) {
+      tex_h = req->arg0;
+      if (!find_texture(w, tex_h, req->client_id)) {
+        return send_err(w->sock_fd, KMTL_ERR_INVALID_HANDLE, "unknown direct present texture handle", out_cap);
+      }
+    } else if (!kmtl_surface_begin_present(s, pr.drawable_id, &sidx, &tex_h, &sgen)) {
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid drawable_id for present", out_cap);
     }
-    if (w->slots_in_flight > 0 && !drain_all_inflight(w)) {
+
+    if (w->display.map_base != NULL) {
+      /* Web display readback needs prior GPU writes completed before staging copy. */
+      if (w->slots_in_flight > 0 && !drain_all_inflight(w)) {
+        send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+        return false;
+      }
+    } else if (!poll_retire_completed(w)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
       return false;
     }
+
     s = kmtl_surface_find(&w->surfaces, req->handle, req->client_id);
     vk_texture_t *tx = find_texture(w, tex_h, req->client_id);
-    if (tx && tx->backing && w->display.map_base && tx->width > 0u && tx->height > 0u &&
-        tx->pixfmt.block_bytes > 0u) {
-      uint64_t stage_bpp = tx->pixfmt.is_xr10 ? 8ULL : (uint64_t)tx->pixfmt.block_bytes;
-      uint32_t wire_pf = tx->pixfmt.is_xr10 ? MTL_FMT_RGBA16_FLOAT : tx->mtl_pixel_format;
-      uint64_t row_bytes = (uint64_t)tx->width * stage_bpp;
-      uint64_t total_bytes = row_bytes * (uint64_t)tx->height;
-      if (total_bytes > 0ULL && total_bytes <= (uint64_t)w->display.max_slot_bytes) {
-        VkBuffer xbuf = w->xfer_staging_buf;
-        VkDeviceMemory xmem = VK_NULL_HANDLE;
-        uint8_t *xptr = w->xfer_staging_ptr;
-        bool owned = false;
-        if (total_bytes > w->slot_staging_bytes) {
-          uint64_t tmp_alloc = align_up(total_bytes, 4096u);
-          void *mapped = NULL;
-          if (tmp_alloc > 0ULL && alloc_host_visible_vk_buffer(w, tmp_alloc, &xbuf, &xmem, &mapped)) {
-            xptr = (uint8_t *)mapped;
-            owned = true;
-          } else {
-            xptr = NULL;
-          }
+    if (tx && tx->backing && !tx->pixfmt.is_compressed && !tx->pixfmt.is_ycbcr_2p &&
+        tx->width > 0u && tx->height > 0u) {
+      if (w->kms.enabled) {
+        if (tx->backing->needs_clear_mip_mask & 1u) {
+          (void)ensure_backing_cleared_aux(w, tx->backing, 0u, 1u);
         }
-        if (xptr) {
-          VkCommandBuffer cb = w->aux_cmd_buf;
-          vkResetCommandBuffer(cb, 0);
-          VkCommandBufferBeginInfo cbbi = {
-              .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-              .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-          };
-          if (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS) {
-            if (cmd_ensure_backing_cleared(w, cb, tx->backing, 0u, 1u, NULL)) {
-              cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-              VkBufferImageCopy reg = {
-                  .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1u},
-                  .imageExtent = {tx->width, tx->height, 1u},
-              };
-              vkCmdCopyImageToBuffer(cb, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xbuf, 1u, &reg);
-              cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-              if (submit_oneshot_sync_cmd(w, cb, w->aux_fence)) {
-                (void)kido_vk_display_publish(&w->display, tx->width, tx->height, wire_pf,
-                                              (uint32_t)row_bytes, xptr, (size_t)total_bytes,
-                                              monotonic_ns() / 1000ULL);
-              }
+        (void)kido_vk_kms_present(&w->kms,
+                                  tx->backing->image,
+                                  tx->backing->vk_format,
+                                  tx->width,
+                                  tx->height,
+                                  &tx->backing->mip_layouts[0],
+                                  w->has_sync2,
+                                  w->pfn_cmd_pipeline_barrier2,
+                                  worker_fence_timeout_ns(w));
+        tx->backing->mip_sync[0].epoch = w->sync_epoch;
+        tx->backing->mip_sync[0].pending_read_stages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      }
+      if (w->display.map_base && tx->pixfmt.block_bytes > 0u) {
+        uint64_t stage_bpp = tx->pixfmt.is_xr10 ? 8ULL : (uint64_t)tx->pixfmt.block_bytes;
+        uint32_t wire_pf = tx->pixfmt.is_xr10 ? MTL_FMT_RGBA16_FLOAT : tx->mtl_pixel_format;
+        uint64_t row_bytes = (uint64_t)tx->width * stage_bpp;
+        uint64_t total_bytes = row_bytes * (uint64_t)tx->height;
+        if (total_bytes > 0ULL && total_bytes <= (uint64_t)w->display.max_slot_bytes) {
+          VkBuffer xbuf = w->xfer_staging_buf;
+          VkDeviceMemory xmem = VK_NULL_HANDLE;
+          uint8_t *xptr = w->xfer_staging_ptr;
+          bool owned = false;
+          if (total_bytes > w->slot_staging_bytes) {
+            uint64_t tmp_alloc = align_up(total_bytes, 4096u);
+            void *mapped = NULL;
+            if (tmp_alloc > 0ULL && alloc_host_visible_vk_buffer(w, tmp_alloc, &xbuf, &xmem, &mapped)) {
+              xptr = (uint8_t *)mapped;
+              owned = true;
+            } else {
+              xptr = NULL;
             }
           }
-          if (owned) {
-            vkUnmapMemory(w->device, xmem);
-            vkDestroyBuffer(w->device, xbuf, NULL);
-            vkFreeMemory(w->device, xmem, NULL);
+          if (xptr) {
+            VkCommandBuffer cb = w->aux_cmd_buf;
+            vkResetCommandBuffer(cb, 0);
+            VkCommandBufferBeginInfo cbbi = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            };
+            if (vkBeginCommandBuffer(cb, &cbbi) == VK_SUCCESS) {
+              if (cmd_ensure_backing_cleared(w, cb, tx->backing, 0u, 1u, NULL)) {
+                cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                VkBufferImageCopy reg = {
+                    .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1u},
+                    .imageExtent = {tx->width, tx->height, 1u},
+                };
+                vkCmdCopyImageToBuffer(cb, tx->backing->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xbuf, 1u, &reg);
+                cmd_transition_image(w, cb, tx->backing, 0u, 1u, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                if (submit_oneshot_sync_cmd(w, cb, w->aux_fence)) {
+                  (void)kido_vk_display_publish(&w->display, tx->width, tx->height, wire_pf,
+                                                (uint32_t)row_bytes, xptr, (size_t)total_bytes,
+                                                monotonic_ns() / 1000ULL);
+                }
+              }
+            }
+            if (owned) {
+              vkUnmapMemory(w->device, xmem);
+              vkDestroyBuffer(w->device, xbuf, NULL);
+              vkFreeMemory(w->device, xmem, NULL);
+            }
           }
         }
       }
     }
-    if (s) {
+    if (!direct_tex && s) {
       (void)kmtl_surface_finish_present(s, sidx, sgen);
     }
     struct kmtl_resp_hdr resp = {0};

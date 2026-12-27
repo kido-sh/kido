@@ -1145,6 +1145,9 @@ static bool vk_init(worker_t *w) {
   VkExtensionProperties *exts = calloc(ext_count ? ext_count : 1, sizeof(*exts));
   bool has_ext_mem_fd = false;
   bool has_ext_dmabuf = false;
+  bool has_ext_drm_mod = false;
+  bool has_ext_img_fmt_list = false;
+  bool has_ext_sem_fd = false;
   bool has_ext_host_ptr = false;
   bool has_ext_pci = false;
   bool has_ext_drm = false;
@@ -1172,6 +1175,9 @@ static bool vk_init(worker_t *w) {
     for (uint32_t i = 0; i < ext_count; i++) {
       if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) has_ext_mem_fd = true;
       if (strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_ext_dmabuf = true;
+      if (strcmp(exts[i].extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) has_ext_drm_mod = true;
+      if (strcmp(exts[i].extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) has_ext_img_fmt_list = true;
+      if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0) has_ext_sem_fd = true;
       if (strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) has_ext_host_ptr = true;
       if (strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) has_ext_pci = true;
       if (strcmp(exts[i].extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) == 0) has_ext_drm = true;
@@ -1578,6 +1584,17 @@ static bool vk_init(worker_t *w) {
     enabled_exts[enabled_ext_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
     enabled_exts[enabled_ext_count++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
     w->has_dmabuf_ext = true;
+    if (has_ext_drm_mod) {
+      if (has_ext_img_fmt_list) {
+        enabled_exts[enabled_ext_count++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME;
+      }
+      enabled_exts[enabled_ext_count++] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
+      w->has_drm_mod_ext = true;
+    }
+  }
+  if (has_ext_sem_fd) {
+    enabled_exts[enabled_ext_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+    w->has_ext_sem_fd = true;
   }
   if (has_ext_host_ptr) {
     enabled_exts[enabled_ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
@@ -1883,7 +1900,14 @@ static bool vk_init(worker_t *w) {
   if (w->has_dmabuf_ext) {
     w->pfn_get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(
         w->device, "vkGetMemoryFdPropertiesKHR");
+    w->pfn_get_mem_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(
+        w->device, "vkGetMemoryFdKHR");
     if (!w->pfn_get_mem_fd_props) w->has_dmabuf_ext = false;
+  }
+  if (w->has_ext_sem_fd) {
+    w->pfn_get_sem_fd = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(
+        w->device, "vkGetSemaphoreFdKHR");
+    if (!w->pfn_get_sem_fd) w->has_ext_sem_fd = false;
   }
   if (w->has_host_ptr_ext) {
     w->pfn_get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(
@@ -5159,6 +5183,7 @@ static int run_probe(void) {
 static bool wait_for_rpc_or_retire(worker_t *w) {
   while (w->slots_in_flight > 0) {
     if (!poll_retire_completed(w)) return false;
+    if (w->kms.enabled) kido_vk_kms_poll_events(&w->kms);
     if (w->slots_in_flight == 0) break;
 
     struct pollfd pfd = {.fd = w->sock_fd, .events = POLLIN, .revents = 0};
@@ -5249,6 +5274,7 @@ static void print_usage(void) {
           "  --kmst-hmac-key-fd FD (32-byte shared HMAC-SHA256 key for KMST SPIR-V cache)\n"
           "  --headless-display           --display-size WxH\n"
           "  --display-frame-fd FD        --display-notify-fd FD\n"
+          "  --kms-display auto|CARD[:CONNECTOR[:WxH[@HZ]]]\n"
           "  --unsafe-no-robust-buffer-access (dev-only escape hatch when GPU lacks robustBufferAccess)\n"
           "  --unsafe-trust-unkeyed-kmst-spirv (dev-only: allow unkeyed KMST SPIR-V cache entries)\n");
 }
@@ -5433,6 +5459,9 @@ int main(int argc, char **argv) {
       if (display_frame_fd >= 0 || !parse_fd_arg(val, &display_frame_fd)) { print_usage(); return 2; }
     } else if (match_flag_val(argc, argv, &i, "--display-notify-fd", &val)) {
       if (display_notify_fd >= 0 || !parse_fd_arg(val, &display_notify_fd)) { print_usage(); return 2; }
+    } else if (match_flag_val(argc, argv, &i, "--kms-display", &val)) {
+      if (!val || val[0] == '\0' || strlen(val) >= sizeof(w.kms_spec)) { print_usage(); return 2; }
+      snprintf(w.kms_spec, sizeof(w.kms_spec), "%s", val);
     } else if (strcmp(argv[i], "--unsafe-trust-unkeyed-kmst-spirv") == 0) {
       w.unsafe_trust_unkeyed_kmst_spirv = true;
     } else {
@@ -5498,6 +5527,22 @@ int main(int argc, char **argv) {
   if (!vk_init(&w)) {
     return 1;
   }
+  if (w.kms_spec[0] != '\0') {
+    if (!w.has_graphics || !w.has_dmabuf_ext || (!w.pfn_get_mem_fd && !w.pfn_get_mem_fd_props)) {
+      fprintf(stderr, "kido-vk-worker: --kms-display requires Vulkan graphics and DMA-BUF support\n");
+      return 1;
+    }
+    if (!kido_vk_kms_init(&w.kms, w.kms_spec, w.phys_dev, w.device, w.queue, w.queue_family,
+                          w.cmd_pool, &w.mem_props, w.has_drm_mod_ext, w.has_ext_sem_fd,
+                          w.pfn_get_mem_fd, w.pfn_get_mem_fd_props, w.pfn_get_sem_fd)) {
+      return 1;
+    }
+    if (!w.display.enabled) {
+      w.display.enabled = true;
+      w.display.default_width = w.kms.width;
+      w.display.default_height = w.kms.height;
+    }
+  }
 
   for (;;) {
     if (w.slots_in_flight > 0 && !wait_for_rpc_or_retire(&w)) break;
@@ -5542,6 +5587,7 @@ int main(int argc, char **argv) {
   flush_pool_destroy(&w);
 #endif
   if (clean_reset) {
+    kido_vk_kms_destroy(&w.kms);
     vk_destroy_device_objects(&w);
   }
   if (w.surfaces_init) {

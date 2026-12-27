@@ -15,6 +15,7 @@
 #include "vk_gfx_align.h"
 #include "vk_gfx_util.h"
 #include "vk_iosurface.h"
+#include "vk_kms.h"
 #include "vk_kmst.h"
 #include "vk_raytracing.h"
 
@@ -577,6 +578,7 @@ typedef struct {
   uint64_t present_cap;
   bool has_present;
   uint64_t present_surface_handle;
+  uint64_t present_tex_handle;
   uint32_t present_slot_idx;
   uint32_t present_slot_gen;
   uint32_t present_width;
@@ -743,6 +745,8 @@ typedef struct {
   uint64_t buf_extra_pad;
   uint64_t host_ptr_align;
   bool has_dmabuf_ext;
+  bool has_drm_mod_ext;
+  bool has_ext_sem_fd;
   bool has_host_ptr_ext;
   bool has_pci_bus_info;
   uint32_t pci_domain;
@@ -812,6 +816,8 @@ typedef struct {
   bool logged_buf_mode;
   bool logged_dmabuf_fallback;
   PFN_vkGetMemoryFdPropertiesKHR pfn_get_mem_fd_props;
+  PFN_vkGetMemoryFdKHR pfn_get_mem_fd;
+  PFN_vkGetSemaphoreFdKHR pfn_get_sem_fd;
   PFN_vkGetMemoryHostPointerPropertiesEXT pfn_get_mem_host_ptr_props;
   PFN_vkCmdBeginRendering pfn_cmd_begin_rendering;
   PFN_vkCmdEndRendering pfn_cmd_end_rendering;
@@ -855,6 +861,8 @@ typedef struct {
   vk_accel_struct_t *accel_structs;
   size_t accel_structs_cap;
   kido_vk_display_t display;
+  kido_vk_kms_t kms;
+  char kms_spec[160];
   kmtl_surface_table_t surfaces;
   bool surfaces_init;
   kido_vk_iosurf_table_t iosurfaces;

@@ -206,6 +206,8 @@ pub(crate) struct CliConfig {
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) web_display_size: (u32, u32),
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) kms_display: Option<String>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) input_evdev: Vec<EvdevSpec>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) input_evdev_grab: bool,
@@ -261,6 +263,7 @@ fn usage() -> ! {
          [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4] \
          [--gpu-min-family FAMILY] [--gpu-max-family FAMILY] \
          [--web-display HOST:PORT] [--web-display-token TOKEN|auto] [--web-display-size WxH] \
+         [--kms-display auto|CARD[:CONNECTOR[:WxH[@HZ]]]] \
          [--input-evdev PATH|auto ...] [--input-evdev-grab] \
          [--npu] [--npu-memory MIB] [--npu-worker PATH] [--version]"
     );
@@ -344,6 +347,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
     let mut web_display_raw: Option<String> = None;
     let mut web_display_token_raw: Option<String> = None;
     let mut web_display_size_raw: Option<String> = None;
+    let mut kms_display_raw: Option<String> = None;
     let mut input_evdev: Vec<EvdevSpec> = Vec::new();
     let mut input_evdev_grab = false;
     let mut npu = false;
@@ -659,6 +663,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
             "--web-display" => web_display_raw = Some(val),
             "--web-display-token" => web_display_token_raw = Some(val),
             "--web-display-size" => web_display_size_raw = Some(val),
+            "--kms-display" => kms_display_raw = Some(val),
             "--input-evdev" => {
                 if input_evdev.len() >= 16 {
                     return Err("too many --input-evdev entries (max 16)".to_string());
@@ -755,6 +760,32 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
                 web_display_size_raw = Some(env_sz);
             }
         }
+    }
+    if kms_display_raw.is_none() {
+        if let Ok(env_kms) = std::env::var("KIDO_KMS_DISPLAY") {
+            if !env_kms.trim().is_empty() {
+                kms_display_raw = Some(env_kms);
+            }
+        }
+    }
+    let kms_display = match kms_display_raw {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() >= 160 || trimmed.contains("..") {
+                return Err(format!("invalid --kms-display spec '{raw}'"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    if kms_display.is_some() && !gpu {
+        return Err("--kms-display requires --gpu".to_string());
+    }
+    if kms_display.is_some() && gpu_profile.mode == GpuMode::Compute {
+        return Err(
+            "--kms-display requires graphics capability (cannot be combined with --gpu-mode compute)"
+                .to_string(),
+        );
     }
     let web_display = match web_display_raw {
         Some(ref raw) => Some(web_display::parse_web_display_addr(raw)?),
@@ -1025,6 +1056,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliConfig, Stri
         web_display,
         web_display_token,
         web_display_size,
+        kms_display,
         input_evdev,
         input_evdev_grab,
         npu,
@@ -2582,6 +2614,9 @@ fn run_prepared_vm(
                 metal.set_web_display(Arc::clone(&srv));
                 web_display_srv = Some(srv);
             }
+            if let Some(ref kms_spec) = cfg.kms_display {
+                metal.set_kms_display(kms_spec.clone());
+            }
             let metal_spi = pci_intx_spi(3, 1);
             let metal_vpci = Arc::new(VirtioPciDevice::new(
                 Box::new(VirtioMetalAdapter(Arc::clone(&metal))),
@@ -2675,6 +2710,7 @@ fn run_prepared_vm(
             Vec::new()
         };
         let attach_input_base = web_display_srv.is_some()
+            || cfg.kms_display.is_some()
             || !cfg.input_evdev.is_empty()
             || snap_has_input_slot(PCI_SLOT_VIRTIO_INPUT_KBD)
             || snap_has_input_slot(PCI_SLOT_VIRTIO_INPUT_TABLET);
@@ -5956,6 +5992,63 @@ mod tests {
             assert!(
                 parse_args(bad.iter().map(|s| s.to_string())).is_err(),
                 "expected invalid evdev args to fail: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_kms_display_flags_and_validation() {
+        let cfg = parse_args(
+            [
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--kms-display",
+                "/dev/dri/card4:DP-4:1920x1080@120",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.kms_display.as_deref(),
+            Some("/dev/dri/card4:DP-4:1920x1080@120")
+        );
+
+        let auto = parse_args(
+            ["kido-vmm", "--kernel", "/tmp/k", "--gpu", "--kms-display", "auto"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(auto.kms_display.as_deref(), Some("auto"));
+
+        for bad in [
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--kms-display", "auto"],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--gpu-mode",
+                "compute",
+                "--kms-display",
+                "auto",
+            ],
+            vec!["kido-vmm", "--kernel", "/tmp/k", "--gpu", "--kms-display", ""],
+            vec![
+                "kido-vmm",
+                "--kernel",
+                "/tmp/k",
+                "--gpu",
+                "--kms-display",
+                "/dev/dri/../card0",
+            ],
+        ] {
+            assert!(
+                parse_args(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid kms-display args to fail: {bad:?}"
             );
         }
     }

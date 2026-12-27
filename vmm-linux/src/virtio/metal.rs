@@ -3530,6 +3530,7 @@ pub struct VirtioMetal {
     inflight_bytes: Arc<AtomicUsize>,
     vpci: Mutex<Option<Weak<VirtioPciDevice>>>,
     web_display: Mutex<Option<Arc<crate::web_display::WebDisplayServer>>>,
+    kms_display: Mutex<Option<String>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3593,6 +3594,7 @@ impl VirtioMetal {
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             vpci: Mutex::new(None),
             web_display: Mutex::new(None),
+            kms_display: Mutex::new(None),
         }))
     }
 
@@ -3603,6 +3605,11 @@ impl VirtioMetal {
     #[allow(dead_code)]
     pub fn set_web_display(&self, srv: Arc<crate::web_display::WebDisplayServer>) {
         *self.web_display.lock().unwrap() = Some(srv);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_kms_display(&self, spec: String) {
+        *self.kms_display.lock().unwrap() = Some(spec);
     }
 
     #[allow(dead_code)]
@@ -3750,6 +3757,7 @@ impl VirtioMetal {
         strict_isolation: bool,
         shader_cache_root: Option<&Path>,
         web_display: Option<&Arc<crate::web_display::WebDisplayServer>>,
+        kms_display: Option<&str>,
     ) -> Result<SpawnedWorker, String> {
         let shm = ShmBacking::new_memfd(shm_bytes)?;
         Self::spawn_external_worker_with_shm(
@@ -3761,6 +3769,7 @@ impl VirtioMetal {
             strict_isolation,
             shader_cache_root,
             web_display,
+            kms_display,
         )
     }
 
@@ -3775,6 +3784,7 @@ impl VirtioMetal {
         strict_isolation: bool,
         shader_cache_root: Option<&Path>,
         web_display: Option<&Arc<crate::web_display::WebDisplayServer>>,
+        kms_display: Option<&str>,
     ) -> Result<SpawnedWorker, String> {
         use std::os::unix::io::FromRawFd;
 
@@ -3866,6 +3876,11 @@ impl VirtioMetal {
                 child_disp_frame_fd = Some(frame_fd);
                 child_disp_notify_fd = Some(notify_w);
                 display_channel = Some((mb, notify_r));
+            }
+        }
+        if let Some(kms_spec) = kms_display {
+            if Self::is_kido_vk_worker(worker_path) {
+                cmd.args(["--kms-display", kms_spec]);
             }
         }
         let limit_args = Self::worker_resource_limit_args(worker_path, shm_bytes, drain_timeout);
@@ -4034,6 +4049,7 @@ impl VirtioMetal {
         }
 
         let web_disp = self.web_display.lock().unwrap().clone();
+        let kms_disp = self.kms_display.lock().unwrap().clone();
         let spawned = Self::spawn_external_worker(
             &worker_path,
             subspec.as_deref(),
@@ -4043,6 +4059,7 @@ impl VirtioMetal {
             self.policy.strict_isolation,
             self.policy.shader_cache_root.as_deref(),
             web_disp.as_ref(),
+            kms_disp.as_deref(),
         )?;
         self.attach_slot_internal(
             req,
@@ -4105,6 +4122,7 @@ impl VirtioMetal {
         let (selection, subspec) = resolve_metal_worker_for_spec(&req.spec, explicit)?;
         let worker_path = selection.path().to_path_buf();
         let web_disp = self.web_display.lock().unwrap().clone();
+        let kms_disp = self.kms_display.lock().unwrap().clone();
         let spawned = Self::spawn_external_worker(
             &worker_path,
             subspec.as_deref(),
@@ -4114,6 +4132,7 @@ impl VirtioMetal {
             self.policy.strict_isolation,
             self.policy.shader_cache_root.as_deref(),
             web_disp.as_ref(),
+            kms_disp.as_deref(),
         )?;
         self.attach_slot_internal(
             req,
@@ -4216,12 +4235,13 @@ impl VirtioMetal {
             },
         };
 
-        // Ensure multi-device flag is advertised; expose KMTL_FEAT_DISPLAY and KMTL_FEAT_INPUT
-        // only when headless web display is enabled and supported by the worker.
+        // Ensure multi-device flag is advertised; expose KMTL_FEAT_DISPLAY when
+        // either headless web display or direct KMS display is enabled and supported.
         let web_disp = self.web_display.lock().unwrap().clone();
-        let allow_web_display = web_disp.is_some();
+        let kms_disp = self.kms_display.lock().unwrap().clone();
+        let allow_display = web_disp.is_some() || kms_disp.is_some();
         let mut raw_dev_info = dev_info;
-        let raw_flags = if allow_web_display {
+        let raw_flags = if allow_display {
             (read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) as u64
         } else {
             ((read_u32_le(&raw_dev_info, 188) | KMTL_FEAT_MULTI_DEVICE) & !KMTL_FEAT_DISPLAY) as u64
@@ -4243,7 +4263,7 @@ impl VirtioMetal {
         }
         let (effective_features, effective_family_mask) =
             req.profile
-                .apply_with_display(raw_flags, raw_family_mask, allow_web_display);
+                .apply_with_display(raw_flags, raw_family_mask, allow_display);
         dev_info = raw_dev_info;
         dev_info[160..168].copy_from_slice(&effective_family_mask.to_le_bytes());
         dev_info[188..192].copy_from_slice(&(effective_features as u32).to_le_bytes());
@@ -5037,6 +5057,7 @@ impl VirtioMetal {
             let shm = ShmBacking::new_memfd(bar4_size)?;
             load_fn(&shm)?;
             let web_disp = self.web_display.lock().unwrap().clone();
+            let kms_disp = self.kms_display.lock().unwrap().clone();
             let spawned = Self::spawn_external_worker_with_shm(
                 &worker_path,
                 subspec.as_deref(),
@@ -5046,6 +5067,7 @@ impl VirtioMetal {
                 self.policy.strict_isolation,
                 self.policy.shader_cache_root.as_deref(),
                 web_disp.as_ref(),
+                kms_disp.as_deref(),
             )?;
             if let Some((_, notify_r)) = spawned.display_channel {
                 unsafe { libc::close(notify_r) };
