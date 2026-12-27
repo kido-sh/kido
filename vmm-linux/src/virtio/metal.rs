@@ -72,6 +72,10 @@ pub const KMTL_OP_CONFIGURE_SURFACE: u32 = 62;
 pub const KMTL_OP_ACQUIRE_DRAWABLE: u32 = 63;
 #[allow(dead_code)]
 pub const KMTL_OP_PRESENT_DRAWABLE: u32 = 64;
+#[allow(dead_code)]
+pub const KMTL_OP_EXPORT_IOSURFACE: u32 = 81;
+#[allow(dead_code)]
+pub const KMTL_OP_IMPORT_IOSURFACE: u32 = 82;
 pub const KMTL_OP_POLL_INPUT: u32 = 83;
 
 pub const KMTL_CMD_END_ENCODER: u16 = 2;
@@ -124,9 +128,12 @@ pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 #[allow(dead_code)]
 pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
-/// Display presentation bit (enabled when `--web-display` is active).
+/// Display presentation bit (enabled when `--web-display` or `--kms-display` is active).
 #[allow(dead_code)]
 pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
+/// Cross-process zero-copy IOSurface sharing bit.
+#[allow(dead_code)]
+pub const KMTL_FEAT_IOSURFACE: u32 = 1 << 9;
 /// Event-driven host->guest input queue bit (enabled when `--web-display` is active).
 #[allow(dead_code)]
 pub const KMTL_FEAT_INPUT: u32 = 1 << 10;
@@ -161,6 +168,8 @@ const KMTL_ALL_APPLE_FAMILY_MASK: u64 = KMTL_FAM_APPLE1
 
 fn is_graphics_opcode(opcode: u32) -> bool {
     (KMTL_OP_CREATE_TEXTURE..=KMTL_OP_DESTROY_RENDER_PIPELINE).contains(&opcode)
+        || opcode == KMTL_OP_EXPORT_IOSURFACE
+        || opcode == KMTL_OP_IMPORT_IOSURFACE
 }
 
 fn is_display_opcode(opcode: u32) -> bool {
@@ -441,7 +450,7 @@ impl GpuProfile {
         let mut eff_fam = hw_family_mask;
 
         if self.mode == GpuMode::Compute {
-            eff_feat &= !((KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY) as u64);
+            eff_feat &= !((KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY | KMTL_FEAT_IOSURFACE) as u64);
         }
 
         match self.max_metal {

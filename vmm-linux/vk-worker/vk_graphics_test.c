@@ -595,6 +595,7 @@ static void test_e2e_lavapipe_graphics(void) {
   rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
   printf("vk_graphics_test: device='%s' flags=0x%x\n", dinfo.name, dinfo.flags);
   assert((dinfo.flags & KMTL_FEAT_GRAPHICS) != 0);
+  assert((dinfo.flags & KMTL_FEAT_IOSURFACE) != 0);
   assert((dinfo.flags & KMTL_FEAT_DISPLAY) == 0);
 
   const uint32_t cid = 1u;
@@ -1449,6 +1450,66 @@ static void test_e2e_lavapipe_graphics(void) {
     printf("vk_graphics_test: Test F2 (deferred zero-clear + memoryless MSAA + narrow barriers + state cache) OK\n");
   }
 
+  /* Test F3: Cross-client zero-copy IOSurface export/import, CPU replaceRegion visibility, and lifetime. */
+  {
+    const uint32_t cid2 = 99u;
+    rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid2, 0, 0, 0, NULL, 0, NULL, 0);
+
+    uint64_t shared_a = create_tex_2d(&tw, cid, 70u, 8u, 8u, 1u, 0x5u);
+    uint8_t green[8 * 8 * 4];
+    for (size_t i = 0; i < sizeof(green); i += 4) {
+      green[i + 0] = 10; green[i + 1] = 220; green[i + 2] = 30; green[i + 3] = 255;
+    }
+    tex_put_rgba8(&tw, cid, shared_a, 0u, 8u, 8u, green);
+
+    struct kmtl_iosurface_info exp_info = {0};
+    struct kmtl_resp_hdr eresp = rpc_ok(&tw, KMTL_OP_EXPORT_IOSURFACE, cid, shared_a, 0, 0,
+                                        NULL, 0, &exp_info, sizeof(exp_info));
+    assert(eresp.extra_len == sizeof(exp_info));
+    assert(exp_info.width == 8u && exp_info.height == 8u && exp_info.pixel_format == 70u);
+
+    /* Forged token must fail closed with KMTL_ERR_INVALID_HANDLE. */
+    struct kmtl_iosurface_import_req bad_ir = {0};
+    memcpy(bad_ir.token, exp_info.token, KMTL_IOSURFACE_TOKEN_LEN);
+    bad_ir.token[0] ^= 0x01u;
+    assert(rpc_call(&tw, KMTL_OP_IMPORT_IOSURFACE, cid2, 0, 0, 0,
+                    &bad_ir, sizeof(bad_ir), NULL, 0).status == KMTL_ERR_INVALID_HANDLE);
+
+    /* Client 2 imports the exact same backing via token. */
+    struct kmtl_iosurface_import_req ok_ir = {0};
+    memcpy(ok_ir.token, exp_info.token, KMTL_IOSURFACE_TOKEN_LEN);
+    struct kmtl_iosurface_info imp_info = {0};
+    struct kmtl_resp_hdr iresp = rpc_ok(&tw, KMTL_OP_IMPORT_IOSURFACE, cid2, 0, 0, 0,
+                                        &ok_ir, sizeof(ok_ir), &imp_info, sizeof(imp_info));
+    uint64_t shared_b = iresp.handle;
+    assert(shared_b != 0u && shared_b != shared_a);
+    assert(memcmp(imp_info.token, exp_info.token, KMTL_IOSURFACE_TOKEN_LEN) == 0);
+
+    uint8_t got_b[8 * 8 * 4];
+    tex_get_rgba8(&tw, cid2, shared_b, 0, 8u, 8u, got_b);
+    assert_pixel_near(got_b, 8, 3, 3, 10, 220, 30, 255, 0, "iosurface-import-green");
+
+    /* Client 1 replaces pixels -> Client 2 sees them immediately with zero re-import. */
+    uint8_t cyan[8 * 8 * 4];
+    for (size_t i = 0; i < sizeof(cyan); i += 4) {
+      cyan[i + 0] = 0; cyan[i + 1] = 240; cyan[i + 2] = 250; cyan[i + 3] = 255;
+    }
+    tex_put_rgba8(&tw, cid, shared_a, 0u, 8u, 8u, cyan);
+    tex_get_rgba8(&tw, cid2, shared_b, 0, 8u, 8u, got_b);
+    assert_pixel_near(got_b, 8, 4, 4, 0, 240, 250, 255, 0, "iosurface-shared-replaceRegion");
+
+    /* Client 1 destroys its handle while Client 2 keeps using the shared backing. */
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, shared_a, 0, 0, NULL, 0, NULL, 0);
+    tex_get_rgba8(&tw, cid2, shared_b, 0, 8u, 8u, got_b);
+    assert_pixel_near(got_b, 8, 5, 5, 0, 240, 250, 255, 0, "iosurface-survives-exporter-destroy");
+
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid2, 0, 0, 0, NULL, 0, NULL, 0);
+    /* Token must be gone after all holders are released. */
+    assert(rpc_call(&tw, KMTL_OP_IMPORT_IOSURFACE, cid, 0, 0, 0,
+                    &ok_ir, sizeof(ok_ir), NULL, 0).status == KMTL_ERR_INVALID_HANDLE);
+    printf("vk_graphics_test: Test F3 (zero-copy cross-client IOSurface export/import + lifetime) OK\n");
+  }
+
   /* Clean client teardown must release all remaining resources without Vulkan leaks. */
   rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
   shutdown_worker_check_validation(&tw, "graphics-lavapipe");
@@ -1461,6 +1522,7 @@ static void test_e2e_compute_only_gating(void) {
   struct kmtl_device_info dinfo = {0};
   rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
   assert((dinfo.flags & KMTL_FEAT_GRAPHICS) == 0);
+  assert((dinfo.flags & KMTL_FEAT_IOSURFACE) == 0);
   assert((dinfo.flags & KMTL_FEAT_DISPLAY) == 0);
 
   const uint32_t cid = 2u;
@@ -1480,6 +1542,11 @@ static void test_e2e_compute_only_gating(void) {
          KMTL_ERR_UNSUPP);
   struct kmtl_render_pipeline_desc rpd = {0};
   assert(rpc_call(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).status ==
+         KMTL_ERR_UNSUPP);
+  assert(rpc_call(&tw, KMTL_OP_EXPORT_IOSURFACE, cid, 1u, 0, 0, NULL, 0, NULL, 0).status ==
+         KMTL_ERR_UNSUPP);
+  struct kmtl_iosurface_import_req comp_ir = {0};
+  assert(rpc_call(&tw, KMTL_OP_IMPORT_IOSURFACE, cid, 0, 0, 0, &comp_ir, sizeof(comp_ir), NULL, 0).status ==
          KMTL_ERR_UNSUPP);
 
   /* Render pass command in commit stream must return KMTL_ERR_UNSUPP. */

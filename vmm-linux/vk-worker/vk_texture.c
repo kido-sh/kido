@@ -35,8 +35,26 @@ void destroy_texture_slot_now(worker_t *w, vk_texture_t *t) {
   memset(t, 0, sizeof(*t));
 }
 
+void iosurf_drop_backing_cb(void *backing, void *ctx) {
+  backing_release((worker_t *)ctx, (vk_image_backing_t *)backing);
+}
+
+static bool texture_owned_by_surface(const worker_t *w, uint64_t tex_handle) {
+  if (!w || !w->surfaces_init || tex_handle == 0u) return false;
+  for (uint32_t i = 0u; i < w->surfaces.count; i++) {
+    const kmtl_surface_t *s = &w->surfaces.items[i];
+    for (uint32_t j = 0u; j < s->drawable_count && j < KMTL_MAX_SWAPCHAIN_DRAWABLES; j++) {
+      if (s->slots[j].tex_handle == tex_handle) return true;
+    }
+  }
+  return false;
+}
+
 void destroy_texture_slot(worker_t *w, vk_texture_t *t) {
   if (!t->active) return;
+  if (t->handle != 0u && w->iosurfaces.initialized) {
+    kido_vk_iosurf_release_handle(&w->iosurfaces, t->handle, iosurf_drop_backing_cb, w);
+  }
   if (t->inflight_refs > 0) {
     t->pending_destroy = true;
     t->handle = 0;
@@ -1562,6 +1580,253 @@ bool handle_create_texture(worker_t *w,
   return send_resp(w->sock_fd, resp, NULL, 0, out_cap);
 }
 
+bool handle_export_iosurface(worker_t *w, const struct kmtl_req_hdr *req, uint32_t out_cap) {
+  if (!has_client(w, req->client_id)) {
+    return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+  }
+  if (out_cap < sizeof(struct kmtl_iosurface_info)) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "output buffer too small for IOSurface info", out_cap);
+  }
+  vk_texture_t *t = find_texture(w, req->handle, req->client_id);
+  if (!t || !t->backing) {
+    return send_err(w->sock_fd, KMTL_ERR_INVALID_HANDLE, "unknown texture handle for IOSurface export", out_cap);
+  }
+  if (texture_owned_by_surface(w, req->handle)) {
+    return send_err(w->sock_fd, KMTL_ERR_PERM, "swapchain textures cannot be exported as IOSurface", out_cap);
+  }
+  if (t->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS || t->backing->is_transient) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "memoryless textures cannot be exported as IOSurface", out_cap);
+  }
+  if (!w->iosurfaces.initialized &&
+      !kido_vk_iosurf_table_init(&w->iosurfaces, KMTL_MAX_IOSURF_GLOBAL, KMTL_MAX_IOSURF_CLIENT)) {
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "IOSurface registry init failed", out_cap);
+  }
+
+  kido_vk_iosurf_meta_t meta;
+  memset(&meta, 0, sizeof(meta));
+  meta.width = t->width;
+  meta.height = t->height;
+  meta.depth = t->depth;
+  meta.mip_levels = t->mip_levels;
+  meta.sample_count = t->sample_count;
+  meta.array_length = t->array_length;
+  meta.pixel_format = t->mtl_pixel_format;
+  meta.bytes_per_row = kido_vk_iosurf_compute_bpr(
+      t->width, t->pixfmt.block_w, t->pixfmt.block_bytes, (uint32_t)req->arg1);
+  meta.texture_type = t->mtl_texture_type;
+  meta.storage_mode = t->storage_mode;
+  meta.usage = t->usage;
+  meta.flags = (uint32_t)req->arg0;
+  meta.sw_bc_mtl_fmt = t->sw_bc_mtl_fmt;
+  meta.has_swizzle = (t->desc.flags & KMTL_TEX_DESC_FLAG_SWIZZLE) != 0u;
+  memcpy(meta.swizzle, t->desc.swizzle, sizeof(meta.swizzle));
+  meta.can_linear_blit = t->can_linear_blit;
+
+  kido_vk_iosurf_entry_t *entry = NULL;
+  bool took_ref = false;
+  int32_t st = kido_vk_iosurf_export(&w->iosurfaces, req->handle, req->client_id, t->backing, &meta,
+                                     &entry, &took_ref);
+  if (st != KMTL_OK || !entry) {
+    return send_err(w->sock_fd, st != KMTL_OK ? st : KMTL_ERR_NOMEM, "IOSurface export failed", out_cap);
+  }
+  if (took_ref) {
+    t->backing->ref_count++;
+  }
+  t->is_iosurface = true;
+
+  struct kmtl_iosurface_info info;
+  kido_vk_iosurf_fill_info(entry, &info);
+  struct kmtl_resp_hdr resp = {0};
+  resp.status = KMTL_OK;
+  resp.handle = req->handle;
+  resp.arg0 = ((uint64_t)info.width & 0xFFFFFFFFULL) | (((uint64_t)info.height & 0xFFFFFFFFULL) << 32);
+  resp.arg1 = ((uint64_t)info.pixel_format & 0xFFFFFFFFULL) |
+              (((uint64_t)info.bytes_per_row & 0xFFFFFFFFULL) << 32);
+  return send_resp(w->sock_fd, resp, &info, (uint32_t)sizeof(info), out_cap);
+}
+
+bool handle_import_iosurface(worker_t *w,
+                             const struct kmtl_req_hdr *req,
+                             const uint8_t *in_payload,
+                             uint32_t in_len,
+                             uint32_t out_cap) {
+  if (!has_client(w, req->client_id)) {
+    return send_err(w->sock_fd, KMTL_ERR_PERM, "unknown client", out_cap);
+  }
+  if (!in_payload || in_len != sizeof(struct kmtl_iosurface_import_req)) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "invalid IOSurface import request size", out_cap);
+  }
+  if (!poll_retire_completed(w)) {
+    send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+    return false;
+  }
+  if (w->max_textures_per_client > 0u &&
+      count_client_textures(w, req->client_id) >= w->max_textures_per_client) {
+    if (w->slots_in_flight > 0u && !drain_all_inflight(w)) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
+      return false;
+    }
+    if (count_client_textures(w, req->client_id) >= w->max_textures_per_client) {
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture quota reached", out_cap);
+    }
+  }
+  if (!w->iosurfaces.initialized) {
+    return send_err(w->sock_fd, KMTL_ERR_INVALID_HANDLE, "unknown IOSurface token", out_cap);
+  }
+  if (w->iosurfaces.max_per_client > 0u &&
+      kido_vk_iosurf_count_client(&w->iosurfaces, req->client_id) >= w->iosurfaces.max_per_client) {
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "IOSurface per-client quota reached", out_cap);
+  }
+
+  struct kmtl_iosurface_import_req ir;
+  memcpy(&ir, in_payload, sizeof(ir));
+  kido_vk_iosurf_entry_t *entry = kido_vk_iosurf_lookup_token(&w->iosurfaces, ir.token);
+  if (!entry || !entry->backing) {
+    return send_err(w->sock_fd, KMTL_ERR_INVALID_HANDLE, "unknown IOSurface token", out_cap);
+  }
+
+  vk_image_backing_t *bk = (vk_image_backing_t *)entry->backing;
+  uint32_t mtl_tex_type = entry->meta.texture_type;
+  uint32_t array_len = entry->meta.array_length ? entry->meta.array_length : 1u;
+  uint32_t total_slices = bk->array_layers ? bk->array_layers : 1u;
+  VkImageType img_type = VK_IMAGE_TYPE_2D;
+  VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
+  if (!kido_vk_map_texture_type(mtl_tex_type, &img_type, &view_type)) {
+    view_type = VK_IMAGE_VIEW_TYPE_2D;
+  }
+
+  VkComponentMapping swizzle = {
+      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+  };
+  if (entry->meta.has_swizzle) {
+    swizzle.r = kido_vk_map_swizzle(entry->meta.swizzle[0]);
+    swizzle.g = kido_vk_map_swizzle(entry->meta.swizzle[1]);
+    swizzle.b = kido_vk_map_swizzle(entry->meta.swizzle[2]);
+    swizzle.a = kido_vk_map_swizzle(entry->meta.swizzle[3]);
+  } else if (bk->pixfmt.is_a8_swizzle) {
+    swizzle.r = VK_COMPONENT_SWIZZLE_ZERO;
+    swizzle.g = VK_COMPONENT_SWIZZLE_ZERO;
+    swizzle.b = VK_COMPONENT_SWIZZLE_ZERO;
+    swizzle.a = VK_COMPONENT_SWIZZLE_R;
+  }
+
+  VkImageAspectFlags sample_aspect = bk->pixfmt.is_depth     ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                     : bk->pixfmt.is_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                             : VK_IMAGE_ASPECT_COLOR_BIT;
+  VkImageViewCreateInfo svci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = bk->image,
+      .viewType = view_type,
+      .format = bk->vk_format,
+      .components = swizzle,
+      .subresourceRange = {
+          .aspectMask = sample_aspect,
+          .baseMipLevel = 0u,
+          .levelCount = bk->mip_levels,
+          .baseArrayLayer = 0u,
+          .layerCount = (mtl_tex_type == 7u) ? 1u : total_slices,
+      },
+  };
+  VkImageView sample_view = VK_NULL_HANDLE;
+  if (vkCreateImageView(w->device, &svci, NULL, &sample_view) != VK_SUCCESS) {
+    return send_err(w->sock_fd, KMTL_ERR_INVAL, "vkCreateImageView failed on IOSurface import", out_cap);
+  }
+
+  VkImageView attach_view = VK_NULL_HANDLE;
+  if (bk->mip_levels == 1u && total_slices == 1u && bk->depth == 1u && view_type == VK_IMAGE_VIEW_TYPE_2D) {
+    if (bk->aspect_mask == sample_aspect && kido_vk_swizzle_is_identity(swizzle)) {
+      attach_view = sample_view;
+    } else {
+      VkImageViewCreateInfo avci = svci;
+      avci.components = (VkComponentMapping){
+          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+          VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+      };
+      avci.subresourceRange.aspectMask = bk->aspect_mask;
+      if (vkCreateImageView(w->device, &avci, NULL, &attach_view) != VK_SUCCESS) {
+        vkDestroyImageView(w->device, sample_view, NULL);
+        return send_err(w->sock_fd, KMTL_ERR_INVAL, "vkCreateImageView(attach) failed on IOSurface import", out_cap);
+      }
+    }
+  }
+
+  size_t idx = w->textures_cap;
+  for (size_t i = 0u; i < w->textures_cap; i++) {
+    if (!w->textures[i].active) { idx = i; break; }
+  }
+  if (idx == w->textures_cap) {
+    size_t ncap = 0u;
+    vk_texture_t *nt =
+        (vk_texture_t *)safe_grow_array(w->textures, w->textures_cap, 64u, sizeof(*nt), &ncap, true);
+    if (!nt) {
+      if (attach_view && attach_view != sample_view) vkDestroyImageView(w->device, attach_view, NULL);
+      vkDestroyImageView(w->device, sample_view, NULL);
+      return send_err(w->sock_fd, KMTL_ERR_NOMEM, "host OOM", out_cap);
+    }
+    w->textures = nt;
+    w->textures_cap = ncap;
+  }
+
+  uint64_t new_handle = 0u;
+  if (!alloc_handle(w, false, &new_handle)) {
+    if (attach_view && attach_view != sample_view) vkDestroyImageView(w->device, attach_view, NULL);
+    vkDestroyImageView(w->device, sample_view, NULL);
+    return send_err(w->sock_fd, KMTL_ERR_NOMEM, "texture handle space exhausted", out_cap);
+  }
+
+  int32_t ast = kido_vk_iosurf_attach_holder(&w->iosurfaces, entry, new_handle, req->client_id);
+  if (ast != KMTL_OK) {
+    if (attach_view && attach_view != sample_view) vkDestroyImageView(w->device, attach_view, NULL);
+    vkDestroyImageView(w->device, sample_view, NULL);
+    return send_err(w->sock_fd, ast, "IOSurface import holder attach failed", out_cap);
+  }
+
+  bk->ref_count++;
+  vk_texture_t *t = &w->textures[idx];
+  memset(t, 0, sizeof(*t));
+  t->active = true;
+  t->handle = new_handle;
+  t->client_id = req->client_id;
+  t->backing = bk;
+  t->sample_view = sample_view;
+  t->attach_view = attach_view;
+  t->mtl_texture_type = mtl_tex_type;
+  t->mtl_pixel_format = entry->meta.pixel_format;
+  t->sw_bc_mtl_fmt = entry->meta.sw_bc_mtl_fmt;
+  t->pixfmt = bk->pixfmt;
+  t->width = bk->width;
+  t->height = bk->height;
+  t->depth = bk->depth;
+  t->mip_levels = bk->mip_levels;
+  t->array_length = array_len;
+  t->total_slices = total_slices;
+  t->sample_count = bk->sample_count;
+  t->storage_mode = entry->meta.storage_mode;
+  t->usage = ir.usage_override ? (entry->meta.usage | ir.usage_override) : entry->meta.usage;
+  t->base_level = 0u;
+  t->base_slice = 0u;
+  t->view_type = view_type;
+  t->swizzle = swizzle;
+  t->is_view = false;
+  t->is_iosurface = true;
+  t->can_linear_blit = entry->meta.can_linear_blit;
+  t->desc = bk->create_desc;
+
+  struct kmtl_iosurface_info info;
+  kido_vk_iosurf_fill_info(entry, &info);
+  struct kmtl_resp_hdr resp = {0};
+  resp.status = KMTL_OK;
+  resp.handle = new_handle;
+  resp.arg0 = bk->allocated_bytes;
+  resp.arg1 = ((uint64_t)bk->mip_levels & 0xFFFFFFFFULL) |
+              (((uint64_t)bk->sample_count & 0xFFFFFFFFULL) << 32);
+  if (out_cap >= sizeof(info)) {
+    return send_resp(w->sock_fd, resp, &info, (uint32_t)sizeof(info), out_cap);
+  }
+  return send_resp(w->sock_fd, resp, NULL, 0u, out_cap);
+}
+
 bool handle_destroy_texture(worker_t *w, const struct kmtl_req_hdr *req, uint32_t out_cap) {
   vk_texture_t *t = find_texture(w, req->handle, req->client_id);
   if (!t) return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown texture handle", out_cap);
@@ -1580,7 +1845,8 @@ bool handle_texture_transfer(worker_t *w,
   if (!t || !t->backing) {
     return send_err(w->sock_fd, KMTL_ERR_NOENT, "unknown texture handle", out_cap);
   }
-  if (t->storage_mode == KMTL_STORAGE_MODE_PRIVATE || t->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS) {
+  if (t->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS || t->backing->is_transient ||
+      (t->storage_mode == KMTL_STORAGE_MODE_PRIVATE && !(is_upload && t->is_iosurface))) {
     return send_err(w->sock_fd, KMTL_ERR_INVAL,
                     "texture CPU transfer is not permitted on private or memoryless textures", out_cap);
   }

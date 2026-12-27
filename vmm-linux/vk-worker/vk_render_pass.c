@@ -3004,7 +3004,7 @@ bool handle_commit(worker_t *w,
   bool submitted_pending = false;
   uint64_t first_submit_ns = 0;
   bool gpu_fatal = false;
-  uint64_t cur_enc_id = 1ULL;
+  uint64_t cur_enc_id = (w->commit_gen << 24) + 1ULL;
 
   size_t pos = 0;
   while (pos < stream_len && !bad) {

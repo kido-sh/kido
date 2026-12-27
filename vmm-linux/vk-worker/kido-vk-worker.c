@@ -2606,6 +2606,9 @@ static bool reset_all(worker_t *w) {
   if (w->surfaces_init) {
     kmtl_surface_table_clear(&w->surfaces);
   }
+  if (w->iosurfaces.initialized) {
+    kido_vk_iosurf_table_clear(&w->iosurfaces, iosurf_drop_backing_cb, w);
+  }
   for (size_t i = 0; i < w->render_pipelines_cap; i++) {
     if (w->render_pipelines[i].active) {
       w->render_pipelines[i].inflight_refs = 0;
@@ -4116,7 +4119,7 @@ static bool handle_rpc(worker_t *w,
                         : 0u)
                  | (w->has_bf16 ? KMTL_FEAT_BFLOAT16 : 0u)
                  | (w->vmm_dma_coherent ? KMTL_FEAT_DMA_COHERENT : 0u)
-                 | (w->has_graphics ? KMTL_FEAT_GRAPHICS : 0u)
+                 | (w->has_graphics ? (KMTL_FEAT_GRAPHICS | KMTL_FEAT_IOSURFACE) : 0u)
                  | ((w->display.enabled && w->has_graphics) ? KMTL_FEAT_DISPLAY : 0u)
                  | ((has_air2 && w->has_raytracing) ? KMTL_FEAT_RAYTRACING : 0u)
                  | ((w->shm_base && w->shm_size >= KMTL_DARWIN_PAGE_SIZE)
@@ -4588,6 +4591,14 @@ static bool handle_rpc(worker_t *w,
   case KMTL_OP_ACQUIRE_DRAWABLE:
   case KMTL_OP_PRESENT_DRAWABLE:
     return handle_display_rpc(w, req, in_payload, in_len, out_cap);
+
+  case KMTL_OP_EXPORT_IOSURFACE:
+    if (!w->has_graphics) return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "IOSurface export requires graphics", out_cap);
+    return handle_export_iosurface(w, req, out_cap);
+
+  case KMTL_OP_IMPORT_IOSURFACE:
+    if (!w->has_graphics) return send_err(w->sock_fd, KMTL_ERR_UNSUPP, "IOSurface import requires graphics", out_cap);
+    return handle_import_iosurface(w, req, in_payload, in_len, out_cap);
 
   case KMTL_OP_GET_ACCEL_BUILD_SIZES: {
     if (!find_client(w, req->client_id)) {
@@ -5536,6 +5547,9 @@ int main(int argc, char **argv) {
   if (w.surfaces_init) {
     kmtl_surface_table_destroy(&w.surfaces);
     w.surfaces_init = false;
+  }
+  if (w.iosurfaces.initialized) {
+    kido_vk_iosurf_table_destroy(&w.iosurfaces, iosurf_drop_backing_cb, &w);
   }
   kido_vk_display_destroy(&w.display);
   free(w.clients);

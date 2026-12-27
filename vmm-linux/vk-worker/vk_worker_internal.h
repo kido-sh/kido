@@ -14,6 +14,7 @@
 #include "vk_display.h"
 #include "vk_gfx_align.h"
 #include "vk_gfx_util.h"
+#include "vk_iosurface.h"
 #include "vk_kmst.h"
 #include "vk_raytracing.h"
 
@@ -402,6 +403,7 @@ typedef struct {
   VkImageViewType view_type;
   VkComponentMapping swizzle;
   bool is_view;
+  bool is_iosurface;
   bool can_linear_blit;
   uint64_t last_touch_gen;
   struct kmtl_texture_desc desc;
@@ -855,6 +857,7 @@ typedef struct {
   kido_vk_display_t display;
   kmtl_surface_table_t surfaces;
   bool surfaces_init;
+  kido_vk_iosurf_table_t iosurfaces;
 } worker_t;
 
 typedef enum {
@@ -1265,6 +1268,13 @@ bool handle_destroy_pipeline(worker_t *w, const struct kmtl_req_hdr *req, uint32
 
 /* Texture, sampler, depth-stencil & swapchain subsystem (vk_texture.c) */
 void backing_release(worker_t *w, vk_image_backing_t *bk);
+void iosurf_drop_backing_cb(void *backing, void *ctx);
+bool handle_export_iosurface(worker_t *w, const struct kmtl_req_hdr *req, uint32_t out_cap);
+bool handle_import_iosurface(worker_t *w,
+                             const struct kmtl_req_hdr *req,
+                             const uint8_t *in_payload,
+                             uint32_t in_len,
+                             uint32_t out_cap);
 void destroy_texture_slot_now(worker_t *w, vk_texture_t *t);
 void destroy_texture_slot(worker_t *w, vk_texture_t *t);
 void destroy_sampler_slot_now(worker_t *w, vk_sampler_t *s);
