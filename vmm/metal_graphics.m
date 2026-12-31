@@ -167,23 +167,6 @@ void kmtl_gfx_unregister_pipeline(kmtl_gfx_state_t *g, uint64_t handle) {
   (void)kmtl_ht_remove(&g->fast_pipelines, handle, 0);
 }
 
-static inline void kmtl_pin_buf_safe(kmtl_pin_list_t *pl,
-                                     NSMutableSet<KidoMetalBufferSlot *> *_Nullable *_Nonnull overflowOut,
-                                     KidoMetalBufferSlot *slot) {
-  for (size_t i = 0; i < pl->stack_count; i++) {
-    if (pl->stack[i] == slot) return;
-  }
-  if (pl->stack_count < KMTL_PIN_STACK_CAP) {
-    pl->stack[pl->stack_count++] = slot;
-    return;
-  }
-  if (!*overflowOut) {
-    *overflowOut = [NSMutableSet set];
-    pl->overflow = *overflowOut;
-  }
-  [*overflowOut addObject:slot];
-}
-
 bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
   out->block_w = 1;
   out->block_h = 1;
@@ -207,6 +190,10 @@ bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
   case MTLPixelFormatRG8Snorm:
   case MTLPixelFormatRG8Uint:
   case MTLPixelFormatRG8Sint:
+  case MTLPixelFormatB5G6R5Unorm:
+  case MTLPixelFormatA1BGR5Unorm:
+  case MTLPixelFormatABGR4Unorm:
+  case MTLPixelFormatBGR5A1Unorm:
   case MTLPixelFormatDepth16Unorm:
     out->block_bytes = 2;
     return true;
@@ -230,7 +217,11 @@ bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
   case MTLPixelFormatRG11B10Float:
   case MTLPixelFormatRGB9E5Float:
   case MTLPixelFormatBGR10A2Unorm:
+  case MTLPixelFormatBGR10_XR:
+  case MTLPixelFormatBGR10_XR_sRGB:
   case MTLPixelFormatDepth32Float:
+  case MTLPixelFormatDepth24Unorm_Stencil8:
+  case MTLPixelFormatX24_Stencil8:
     out->block_bytes = 4;
     return true;
   case MTLPixelFormatRG32Uint:
@@ -241,6 +232,8 @@ bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
   case MTLPixelFormatRGBA16Uint:
   case MTLPixelFormatRGBA16Sint:
   case MTLPixelFormatRGBA16Float:
+  case MTLPixelFormatBGRA10_XR:
+  case MTLPixelFormatBGRA10_XR_sRGB:
   case MTLPixelFormatDepth32Float_Stencil8:
   case MTLPixelFormatX32_Stencil8:
     out->block_bytes = 8;
@@ -252,12 +245,30 @@ bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
     return true;
   case MTLPixelFormatBC1_RGBA:
   case MTLPixelFormatBC1_RGBA_sRGB:
+  case MTLPixelFormatBC4_RUnorm:
+  case MTLPixelFormatBC4_RSnorm:
+  case MTLPixelFormatEAC_R11Unorm:
+  case MTLPixelFormatEAC_R11Snorm:
+  case MTLPixelFormatETC2_RGB8:
+  case MTLPixelFormatETC2_RGB8_sRGB:
+  case MTLPixelFormatETC2_RGB8A1:
+  case MTLPixelFormatETC2_RGB8A1_sRGB:
     out->block_w = 4;
     out->block_h = 4;
     out->block_bytes = 8;
     return true;
+  case MTLPixelFormatBC2_RGBA:
+  case MTLPixelFormatBC2_RGBA_sRGB:
+  case MTLPixelFormatBC3_RGBA:
+  case MTLPixelFormatBC3_RGBA_sRGB:
+  case MTLPixelFormatBC5_RGUnorm:
+  case MTLPixelFormatBC5_RGSnorm:
+  case MTLPixelFormatBC6H_RGBFloat:
+  case MTLPixelFormatBC6H_RGBUfloat:
   case MTLPixelFormatBC7_RGBAUnorm:
   case MTLPixelFormatBC7_RGBAUnorm_sRGB:
+  case MTLPixelFormatEAC_RG11Unorm:
+  case MTLPixelFormatEAC_RG11Snorm:
   case MTLPixelFormatEAC_RGBA8:
   case MTLPixelFormatEAC_RGBA8_sRGB:
   case MTLPixelFormatASTC_4x4_sRGB:
@@ -267,11 +278,95 @@ bool kmtl_pixel_format_layout(uint32_t fmt, kmtl_pixfmt_info_t *out) {
     out->block_h = 4;
     out->block_bytes = 16;
     return true;
+  case MTLPixelFormatASTC_5x4_sRGB:
+  case MTLPixelFormatASTC_5x4_LDR:
+  case MTLPixelFormatASTC_5x4_HDR:
+    out->block_w = 5;
+    out->block_h = 4;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_5x5_sRGB:
+  case MTLPixelFormatASTC_5x5_LDR:
+  case MTLPixelFormatASTC_5x5_HDR:
+    out->block_w = 5;
+    out->block_h = 5;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_6x5_sRGB:
+  case MTLPixelFormatASTC_6x5_LDR:
+  case MTLPixelFormatASTC_6x5_HDR:
+    out->block_w = 6;
+    out->block_h = 5;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_6x6_sRGB:
+  case MTLPixelFormatASTC_6x6_LDR:
+  case MTLPixelFormatASTC_6x6_HDR:
+    out->block_w = 6;
+    out->block_h = 6;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_8x5_sRGB:
+  case MTLPixelFormatASTC_8x5_LDR:
+  case MTLPixelFormatASTC_8x5_HDR:
+    out->block_w = 8;
+    out->block_h = 5;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_8x6_sRGB:
+  case MTLPixelFormatASTC_8x6_LDR:
+  case MTLPixelFormatASTC_8x6_HDR:
+    out->block_w = 8;
+    out->block_h = 6;
+    out->block_bytes = 16;
+    return true;
   case MTLPixelFormatASTC_8x8_sRGB:
   case MTLPixelFormatASTC_8x8_LDR:
   case MTLPixelFormatASTC_8x8_HDR:
     out->block_w = 8;
     out->block_h = 8;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_10x5_sRGB:
+  case MTLPixelFormatASTC_10x5_LDR:
+  case MTLPixelFormatASTC_10x5_HDR:
+    out->block_w = 10;
+    out->block_h = 5;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_10x6_sRGB:
+  case MTLPixelFormatASTC_10x6_LDR:
+  case MTLPixelFormatASTC_10x6_HDR:
+    out->block_w = 10;
+    out->block_h = 6;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_10x8_sRGB:
+  case MTLPixelFormatASTC_10x8_LDR:
+  case MTLPixelFormatASTC_10x8_HDR:
+    out->block_w = 10;
+    out->block_h = 8;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_10x10_sRGB:
+  case MTLPixelFormatASTC_10x10_LDR:
+  case MTLPixelFormatASTC_10x10_HDR:
+    out->block_w = 10;
+    out->block_h = 10;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_12x10_sRGB:
+  case MTLPixelFormatASTC_12x10_LDR:
+  case MTLPixelFormatASTC_12x10_HDR:
+    out->block_w = 12;
+    out->block_h = 10;
+    out->block_bytes = 16;
+    return true;
+  case MTLPixelFormatASTC_12x12_sRGB:
+  case MTLPixelFormatASTC_12x12_LDR:
+  case MTLPixelFormatASTC_12x12_HDR:
+    out->block_w = 12;
+    out->block_h = 12;
     out->block_bytes = 16;
     return true;
   default:
@@ -415,8 +510,8 @@ MTLTextureDescriptor *_Nullable kmtl_build_mtl_texture_desc(id<MTLDevice> dev,
 API_AVAILABLE(macos(27.0))
 MTLSamplerDescriptor *_Nullable kmtl_build_mtl_sampler_desc(const struct kmtl_sampler_desc *sd) {
   if (!sd) return nil;
-  if (sd->min_filter > (uint32_t)MTLSamplerMinMagFilterLinear ||
-      sd->mag_filter > (uint32_t)MTLSamplerMinMagFilterLinear ||
+  if (sd->min_filter > 2u ||
+      sd->mag_filter > 2u ||
       sd->mip_filter > (uint32_t)MTLSamplerMipFilterLinear ||
       sd->s_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
       sd->t_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
@@ -777,6 +872,11 @@ API_AVAILABLE(macos(27.0))
   }
 
   if (!tex) {
+    kido_vmm_logf("CREATE_TEXTURE nil: cid=%u flags=0x%x tt=%u pf=%u %ux%ux%u mips=%u samp=%u arr=%u sm=%u u=0x%x opt=%u par=%llu bl=%u lc=%u bs=%u sc=%u swz=%u,%u,%u,%u",
+                  req.client_id, td.flags, td.texture_type, td.pixel_format, td.width, td.height, td.depth,
+                  td.mipmap_level_count, td.sample_count, td.array_length, td.storage_mode, td.usage,
+                  td.allow_gpu_optimized, (unsigned long long)td.parent_handle, td.base_level, td.level_count,
+                  td.base_slice, td.slice_count, td.swizzle[0], td.swizzle[1], td.swizzle[2], td.swizzle[3]);
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"texture allocation failed");
     return;
   }
@@ -905,7 +1005,7 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"getBytes region or output buffer invalid");
     return;
   }
-  uint8_t *outBuf = (uint8_t *)malloc((size_t)rr.data_len);
+  uint8_t *outBuf = (uint8_t *)calloc(1, (size_t)rr.data_len);
   if (!outBuf) {
     kmtl_reply_error_now(elem, KMTL_ERR_NOMEM, @"out of memory");
     return;
@@ -961,8 +1061,8 @@ API_AVAILABLE(macos(27.0))
     kmtl_reply_error_now(elem, KMTL_ERR_IO, err.localizedDescription);
     return;
   }
-  if (sd.min_filter > (uint32_t)MTLSamplerMinMagFilterLinear ||
-      sd.mag_filter > (uint32_t)MTLSamplerMinMagFilterLinear ||
+  if (sd.min_filter > 2u ||
+      sd.mag_filter > 2u ||
       sd.mip_filter > (uint32_t)MTLSamplerMipFilterLinear ||
       sd.s_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
       sd.t_address_mode > (uint32_t)MTLSamplerAddressModeClampToBorderColor ||
@@ -970,6 +1070,10 @@ API_AVAILABLE(macos(27.0))
       sd.border_color > (uint32_t)MTLSamplerBorderColorOpaqueWhite ||
       !kmtl_valid_compare(sd.compare_function) ||
       sd.max_anisotropy == 0 || sd.max_anisotropy > 16u) {
+    kido_vmm_logf("CREATE_SAMPLER inval: cid=%u min=%u mag=%u mip=%u aniso=%u str=(%u,%u,%u) border=%u norm=%u cmp=%u",
+                  req.client_id, sd.min_filter, sd.mag_filter, sd.mip_filter, sd.max_anisotropy,
+                  sd.s_address_mode, sd.t_address_mode, sd.r_address_mode, sd.border_color,
+                  sd.normalized_coordinates, sd.compare_function);
     kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid sampler descriptor fields");
     return;
   }
@@ -1230,6 +1334,8 @@ static bool validateStencilDesc(const struct kmtl_stencil_desc *s) {
   MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
   desc.vertexFunction = vtxFn;
   desc.fragmentFunction = fragFn;
+  if (vtxEntry.linkedFunctions) desc.vertexLinkedFunctions = vtxEntry.linkedFunctions;
+  if (fragEntry && fragEntry.linkedFunctions) desc.fragmentLinkedFunctions = fragEntry.linkedFunctions;
   desc.rasterSampleCount = samples;
   desc.alphaToCoverageEnabled = (rpd.flags & KMTL_RPSO_FLAG_ALPHA_TO_COVERAGE) != 0;
   desc.alphaToOneEnabled = (rpd.flags & KMTL_RPSO_FLAG_ALPHA_TO_ONE) != 0;
@@ -1533,7 +1639,7 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
            destinationLevel:c.level
           destinationOrigin:MTLOriginMake(c.ox, c.oy, c.oz)
                     options:(MTLBlitOption)c.options];
-    kmtl_pin_buf_safe(pins, overflowOut, slot);
+    kmtl_pin_buffer_ro(pins, overflowOut, slot);
     if (traceCB) traceCB->blit_count++;
     return YES;
   }
@@ -1557,7 +1663,7 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
       destinationBytesPerRow:(NSUInteger)c.bytes_per_row
     destinationBytesPerImage:(NSUInteger)c.bytes_per_image
                      options:(MTLBlitOption)c.options];
-    kmtl_pin_buf_safe(pins, overflowOut, slot);
+    kmtl_pin_buffer(pins, overflowOut, slot);
     if (traceCB) traceCB->blit_count++;
     return YES;
   }
@@ -1864,7 +1970,7 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
       if (!slot || !mtlBuf || c.offset > alignedLen) return NO;
       st->vtx_bufs[c.index] = slot;
       [renderEnc setVertexBuffer:mtlBuf offset:(NSUInteger)c.offset atIndex:c.index];
-      kmtl_pin_buf_safe(pins, overflowOut, slot);
+      kmtl_pin_buffer(pins, overflowOut, slot);
     }
     return YES;
   }
@@ -1942,7 +2048,7 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
       if (!slot || !mtlBuf || c.offset > alignedLen) return NO;
       st->frag_bufs[c.index] = slot;
       [renderEnc setFragmentBuffer:mtlBuf offset:(NSUInteger)c.offset atIndex:c.index];
-      kmtl_pin_buf_safe(pins, overflowOut, slot);
+      kmtl_pin_buffer(pins, overflowOut, slot);
     }
     return YES;
   }
@@ -2046,7 +2152,7 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
                        instanceCount:(NSUInteger)c.instance_count
                           baseVertex:(NSInteger)c.base_vertex
                         baseInstance:(NSUInteger)c.base_instance];
-    kmtl_pin_buf_safe(pins, overflowOut, slot);
+    kmtl_pin_buffer_ro(pins, overflowOut, slot);
     if (traceCB) traceCB->draw_count++;
     return YES;
   }
@@ -2066,7 +2172,7 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
     [renderEnc drawPrimitives:(MTLPrimitiveType)c.primitive_type
                indirectBuffer:indBuf
          indirectBufferOffset:(NSUInteger)c.buf_offset];
-    kmtl_pin_buf_safe(pins, overflowOut, slot);
+    kmtl_pin_buffer_ro(pins, overflowOut, slot);
     if (traceCB) traceCB->draw_count++;
     return YES;
   }
@@ -2098,8 +2204,8 @@ static inline KidoMetalBufferSlot *_Nullable lookupBufferFast(const kmtl_gfx_sta
                    indexBufferOffset:(NSUInteger)c.index_buf_offset
                       indirectBuffer:indBuf
                 indirectBufferOffset:(NSUInteger)c.indirect_buf_offset];
-    kmtl_pin_buf_safe(pins, overflowOut, idxSlot);
-    kmtl_pin_buf_safe(pins, overflowOut, indSlot);
+    kmtl_pin_buffer_ro(pins, overflowOut, idxSlot);
+    kmtl_pin_buffer_ro(pins, overflowOut, indSlot);
     if (traceCB) traceCB->draw_count++;
     return YES;
   }

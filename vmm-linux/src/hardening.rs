@@ -215,6 +215,8 @@ enum LandlockAccessKind {
     ReadWrite,
     ShareReadOnly,
     ShareReadWrite,
+    DeviceIoctl,
+    ResolveUnix,
 }
 
 #[allow(dead_code)]
@@ -235,7 +237,9 @@ const fn landlock_rule_access_mask_for_entry(
 ) -> u64 {
     if is_sock && !is_dir {
         let raw = match kind {
-            LandlockAccessKind::ReadWrite => LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+            LandlockAccessKind::ReadWrite | LandlockAccessKind::ResolveUnix => {
+                LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+            }
             _ => 0,
         };
         return raw & handled;
@@ -292,6 +296,19 @@ const fn landlock_rule_access_mask_for_entry(
                 | LANDLOCK_ACCESS_FS_REFER
                 | LANDLOCK_ACCESS_FS_TRUNCATE
         }
+        (LandlockAccessKind::DeviceIoctl, false) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_IOCTL_DEV
+        }
+        (LandlockAccessKind::DeviceIoctl, true) => {
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+                | LANDLOCK_ACCESS_FS_IOCTL_DEV
+        }
+        (LandlockAccessKind::ResolveUnix, true) => LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+        (LandlockAccessKind::ResolveUnix, false) => 0,
     };
     raw & handled
 }
@@ -303,6 +320,8 @@ pub struct LandlockPolicy {
     pub ro_paths: Vec<PathBuf>,
     pub share_ro_paths: Vec<PathBuf>,
     pub share_rw_paths: Vec<PathBuf>,
+    pub device_ioctl_paths: Vec<PathBuf>,
+    pub unix_connect_paths: Vec<PathBuf>,
     pub no_host_net: bool,
 }
 
@@ -328,6 +347,20 @@ impl LandlockPolicy {
     pub fn push_share_rw(&mut self, path: PathBuf) {
         if !self.share_rw_paths.contains(&path) {
             self.share_rw_paths.push(path);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_device_ioctl(&mut self, path: PathBuf) {
+        if !self.device_ioctl_paths.contains(&path) {
+            self.device_ioctl_paths.push(path);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_unix_connect(&mut self, path: PathBuf) {
+        if !self.unix_connect_paths.contains(&path) {
+            self.unix_connect_paths.push(path);
         }
     }
 }
@@ -727,11 +760,13 @@ pub fn apply_landlock_filesystem_confinement_quiet(
     };
 
     let mut rules_added = 0usize;
-    let groups: [(&[PathBuf], LandlockAccessKind); 4] = [
+    let groups: [(&[PathBuf], LandlockAccessKind); 6] = [
         (&policy.rw_paths, LandlockAccessKind::ReadWrite),
         (&policy.ro_paths, LandlockAccessKind::ReadOnly),
         (&policy.share_rw_paths, LandlockAccessKind::ShareReadWrite),
         (&policy.share_ro_paths, LandlockAccessKind::ShareReadOnly),
+        (&policy.device_ioctl_paths, LandlockAccessKind::DeviceIoctl),
+        (&policy.unix_connect_paths, LandlockAccessKind::ResolveUnix),
     ];
     for (paths, kind) in groups {
         for path in paths {
@@ -859,13 +894,6 @@ pub fn apply_landlock_filesystem_confinement_for_profile(
     Ok(status)
 }
 
-#[allow(dead_code)]
-pub fn apply_landlock_filesystem_confinement(
-    policy: &LandlockPolicy,
-) -> Result<LandlockStatus, String> {
-    apply_landlock_filesystem_confinement_for_profile(IsolationProfile::Standard, policy)
-}
-
 /// Validates isolation hardening arguments before touching process state.
 pub fn validate_isolation_hardening_args(
     profile: IsolationProfile,
@@ -974,13 +1002,6 @@ pub fn apply_isolation_hardening(
     let report = apply_isolation_hardening_quiet(profile, core_sched_share_pid)?;
     eprintln!("kido-vmm: {} isolation active ({report})", profile.as_str());
     Ok(report)
-}
-
-/// Applies the full `--isolation=strict` process and CPU microarchitectural
-/// hardening suite before guest RAM population and vCPU thread creation.
-#[allow(dead_code)]
-pub fn apply_strict_hardening() -> Result<HardeningReport, String> {
-    apply_isolation_hardening(IsolationProfile::Strict, None)
 }
 
 #[cfg(test)]
@@ -1282,13 +1303,58 @@ mod tests {
         assert_eq!(dir_rw_v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
         assert_eq!(dir_rw_v1 & LANDLOCK_ACCESS_FS_EXECUTE, 0);
 
+        // DeviceIoctl grants strictly READ_FILE | WRITE_FILE | IOCTL_DEV (+ READ_DIR on dirs),
+        // never TRUNCATE/REMOVE/MAKE/EXECUTE/RESOLVE_UNIX.
+        let m4 = landlock_handled_fs_for_abi(4);
+        let m5 = landlock_handled_fs_for_abi(5);
+        let dev_dir_v4 = landlock_rule_access_mask(LandlockAccessKind::DeviceIoctl, true, m4);
+        let dev_dir_v5 = landlock_rule_access_mask(LandlockAccessKind::DeviceIoctl, true, m5);
+        let dev_file_v5 = landlock_rule_access_mask(LandlockAccessKind::DeviceIoctl, false, m5);
+        assert_eq!(
+            dev_dir_v4,
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+        );
+        assert_eq!(
+            dev_dir_v5,
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+                | LANDLOCK_ACCESS_FS_IOCTL_DEV
+        );
+        assert_eq!(
+            dev_file_v5,
+            LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_IOCTL_DEV
+        );
+        assert_eq!(
+            dev_dir_v5
+                & (LANDLOCK_ACCESS_FS_TRUNCATE
+                    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+                    | LANDLOCK_ACCESS_FS_REMOVE_DIR
+                    | LANDLOCK_ACCESS_FS_MAKE_REG
+                    | LANDLOCK_ACCESS_FS_EXECUTE
+                    | LANDLOCK_ACCESS_FS_RESOLVE_UNIX),
+            0
+        );
+        assert_eq!(
+            landlock_rule_access_mask(LandlockAccessKind::ReadWrite, true, m5)
+                & LANDLOCK_ACCESS_FS_IOCTL_DEV,
+            0
+        );
+
         let mut pol = LandlockPolicy::default();
         pol.push_rw(PathBuf::from("/tmp/sb1"));
         pol.push_rw(PathBuf::from("/tmp/sb1"));
         pol.push_ro(PathBuf::from("/tmp/sb1"));
         pol.push_ro(PathBuf::from("/tmp/snap1"));
+        pol.push_device_ioctl(PathBuf::from("/dev/snd"));
+        pol.push_device_ioctl(PathBuf::from("/dev/snd"));
         assert_eq!(pol.rw_paths, vec![PathBuf::from("/tmp/sb1")]);
         assert_eq!(pol.ro_paths, vec![PathBuf::from("/tmp/snap1")]);
+        assert_eq!(pol.device_ioctl_paths, vec![PathBuf::from("/dev/snd")]);
 
         let rep = BaselineHardeningReport {
             rlimit_core: ControlStatus::Applied,
@@ -1519,5 +1585,48 @@ mod tests {
             out[0]
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn landlock_resolve_unix_rule_grants_only_unix_resolve_bit() {
+        let handled_v9 = landlock_handled_fs_for_abi(9);
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnix,
+                true,
+                false,
+                handled_v9,
+            ),
+            LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnix,
+                false,
+                true,
+                handled_v9,
+            ),
+            LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnix,
+                false,
+                false,
+                handled_v9,
+            ),
+            0
+        );
+        // On kernels older than ABI v9 (no RESOLVE_UNIX bit), ResolveUnix adds no FS rights.
+        let handled_v6 = landlock_handled_fs_for_abi(6);
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnix,
+                true,
+                false,
+                handled_v6,
+            ),
+            0
+        );
     }
 }

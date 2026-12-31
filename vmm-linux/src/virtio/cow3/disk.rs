@@ -11,8 +11,9 @@ use std::sync::Arc;
 use crate::cow_io::{
     acquire_exclusive_flock, clear_nonblock, dup_fd_cloexec, open_dir_nofollow,
     open_file_in_dir_nofollow, open_regular_nofollow, open_rel_dir_nofollow, open_subdir_nofollow,
-    read_exact_at_retry, sync_all_retry, sync_dir_fd, write_all_at_retry, BaseDiskReader,
-    CowError, IsolationProfile, SpillStore, COW_BLOCK_SIZE, COW_BLOCK_SIZE_USIZE,
+    read_exact_at_retry, sha256_sidecar_write_in_dir_fd, sync_all_retry, sync_dir_fd,
+    write_all_at_retry, BaseDiskReader, CowError, IsolationProfile, SpillStore,
+    COW_BLOCK_SIZE, COW_BLOCK_SIZE_USIZE,
 };
 use crate::cow3::config::{Cow3Config, Cow3ConfigPatch};
 use crate::cow3::format::{
@@ -58,6 +59,37 @@ pub(super) fn validate_single_filename<'a>(path: &'a Path, label: &str) -> Resul
 }
 
 pub const HEADER_FILE_NAME: &str = "header.kc3";
+pub const BASE_DIGEST_CACHE_FILE: &str = "base.sha256.cache";
+
+/// Streaming output sink for zero-copy `Cow3Disk` reads directly into guest RAM.
+pub trait Cow3ReadSink {
+    fn pread_from_file(&mut self, file: &File, file_offset: u64, len: usize) -> Result<(), CowError>;
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), CowError>;
+    fn write_zeros(&mut self, len: usize) -> Result<(), CowError>;
+}
+
+/// Coalesced lock-free read segment resolved from clean base, segment, or zero `Cow3Disk` extents.
+#[derive(Debug, Clone)]
+pub enum DirectReadExtent {
+    Base { file_off: u64, len: usize },
+    Seg { file: Arc<File>, file_off: u64, len: usize },
+    Zero { len: usize },
+}
+
+/// Self-contained read plan allowing callers to release the `Cow3Disk` lock before `pread(2)`.
+pub struct DirectReadPlan {
+    pub base_file: Arc<File>,
+    pub extents: Vec<DirectReadExtent>,
+    seg_bytes_read: Arc<AtomicU64>,
+}
+
+impl DirectReadPlan {
+    pub fn record_seg_bytes_read(&self, bytes: u64) {
+        if bytes > 0 {
+            self.seg_bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
 pub const MANIFEST_FILE_NAME: &str = "manifest.log";
 pub const SEGS_DIR_NAME: &str = "segs";
 pub const LEASES_DIR_NAME: &str = "leases";
@@ -283,21 +315,48 @@ pub fn zeroize_and_unlink_key_file(path: &Path) {
     }
 }
 
-/// Atomically persists a container's owned `KIDOCOW3` tip `snap_id` to `path`.
-pub fn write_tip_file_atomic(path: &Path, snap_id: u64) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TipWriteError {
+    PreRename(String),
+    PostRenameSync(String),
+}
+
+impl TipWriteError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::PreRename(msg) | Self::PostRenameSync(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for TipWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreRename(msg) | Self::PostRenameSync(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn write_tip_body_atomic_inner(
+    path: &Path,
+    body: &[u8],
+    #[cfg(test)] fail_post_rename_sync: bool,
+) -> Result<(), TipWriteError> {
     let parent = parent_dir_or_dot(path);
-    let parent_fd = open_dir_nofollow(parent, "KIDOCOW3 tip parent")?;
-    let dst_name = validate_single_filename(path, "KIDOCOW3 tip")?;
+    let parent_fd = open_dir_nofollow(parent, "KIDOCOW3 tip parent")
+        .map_err(TipWriteError::PreRename)?;
+    let dst_name =
+        validate_single_filename(path, "KIDOCOW3 tip").map_err(TipWriteError::PreRename)?;
     let seq = TIP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".tip.tmp.{}.{seq}", std::process::id());
-    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| "invalid NUL in tip temp".to_string())?;
-    let c_dst = CString::new(dst_name.as_bytes()).map_err(|_| "invalid NUL in tip name".to_string())?;
+    let c_tmp = CString::new(tmp_name.as_bytes())
+        .map_err(|_| TipWriteError::PreRename("invalid NUL in tip temp".to_string()))?;
+    let c_dst = CString::new(dst_name.as_bytes())
+        .map_err(|_| TipWriteError::PreRename("invalid NUL in tip name".to_string()))?;
     let f = open_file_in_dir_nofollow(parent_fd.as_raw_fd(), &tmp_name, true, true, false, 0o600)
-        .map_err(|e| format!("create KIDOCOW3 tip temp '{}': {e}", tmp_name))?;
-    let body = format!("{snap_id}\n");
-    let res = (|| -> Result<(), String> {
-        write_all_at_retry(&f, body.as_bytes(), 0)
-            .map_err(|e| format!("write KIDOCOW3 tip: {e}"))?;
+        .map_err(|e| TipWriteError::PreRename(format!("create KIDOCOW3 tip temp '{tmp_name}': {e}")))?;
+    let pre_rename = (|| -> Result<(), String> {
+        write_all_at_retry(&f, body, 0).map_err(|e| format!("write KIDOCOW3 tip: {e}"))?;
         sync_all_retry(&f).map_err(|e| format!("sync KIDOCOW3 tip: {e}"))?;
         let rc = unsafe {
             libc::renameat(
@@ -314,16 +373,44 @@ pub fn write_tip_file_atomic(path: &Path, snap_id: u64) -> Result<(), String> {
                 io::Error::last_os_error()
             ));
         }
-        sync_dir_fd(parent_fd.as_raw_fd()).map_err(|e| format!("sync KIDOCOW3 tip dir: {e}"))?;
         Ok(())
     })();
-    if res.is_err() {
+    if let Err(e) = pre_rename {
         drop(f);
         unsafe {
             libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
+        return Err(TipWriteError::PreRename(e));
     }
-    res
+
+    #[cfg(test)]
+    if fail_post_rename_sync {
+        return Err(TipWriteError::PostRenameSync(
+            "injected post-rename tip dir sync error".to_string(),
+        ));
+    }
+
+    sync_dir_fd(parent_fd.as_raw_fd())
+        .map_err(|e| TipWriteError::PostRenameSync(format!("sync KIDOCOW3 tip dir: {e}")))?;
+    Ok(())
+}
+
+/// Atomically persists a container's owned `KIDOCOW3` tip `snap_id` to `path`, distinguishing
+/// pre-rename errors (safe to roll back `snap_id`) from post-rename dir-sync errors (where
+/// `renameat` already published `snap_id` and it MUST NOT be deleted).
+pub fn write_tip_file_atomic_typed(path: &Path, snap_id: u64) -> Result<(), TipWriteError> {
+    let body = format!("{snap_id}\n");
+    write_tip_body_atomic_inner(
+        path,
+        body.as_bytes(),
+        #[cfg(test)]
+        false,
+    )
+}
+
+/// Atomically persists a container's owned `KIDOCOW3` tip `snap_id` to `path`.
+pub fn write_tip_file_atomic(path: &Path, snap_id: u64) -> Result<(), String> {
+    write_tip_file_atomic_typed(path, snap_id).map_err(TipWriteError::into_message)
 }
 
 /// Counts active flocked leases in `leases/` strictly read-only (never unlinks stale files).
@@ -595,6 +682,29 @@ impl Drop for DirtyBlock {
     }
 }
 
+fn flush_radix_node_batch(
+    segments: &mut SegmentStore,
+    radix_cache: &mut RadixCache,
+    parent_slots: &mut [u64],
+    pending: &mut Vec<(usize, RadixNode)>,
+    buf: &mut ZeroizingBytes,
+) -> Result<(), CowError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let base_phys = segments.append_pages(&buf.0)?;
+    let PhysAddr::Alloc { seg_id, byte_off } = PhysAddr::decode(base_phys)? else {
+        return Err(CowError::InvalidFormat);
+    };
+    for (i, (slot_idx, node)) in pending.drain(..).enumerate() {
+        let ptr = PhysAddr::encode_alloc(seg_id, byte_off + (i as u64) * COW_BLOCK_SIZE)?;
+        radix_cache.insert(ptr, Arc::new(node));
+        parent_slots[slot_idx] = ptr;
+    }
+    buf.clear_zeroized();
+    Ok(())
+}
+
 pub struct Cow3Arena {
     arena_dir: PathBuf,
     arena_dir_fd: OwnedFd,
@@ -650,6 +760,15 @@ impl Cow3Arena {
             .create(arena_dir)
             .map_err(|e| format!("create KIDOCOW3 arena '{}': {e}", arena_dir.display()))?;
         let arena_dir_fd = open_dir_nofollow(arena_dir, "KIDOCOW3 arena")?;
+        if !cfg.isolation.is_strict() {
+            sha256_sidecar_write_in_dir_fd(
+                arena_dir_fd.as_raw_fd(),
+                BASE_DIGEST_CACHE_FILE,
+                "v3",
+                base.open_key(),
+                &base_sha256,
+            );
+        }
 
         let segs_dir = arena_dir.join(SEGS_DIR_NAME);
         DirBuilder::new()
@@ -799,6 +918,7 @@ impl Cow3Arena {
             manifest.state.next_seg_id,
             manifest.state.active_seg_id,
             manifest.state.active_seg_tail,
+            false,
         )?;
         let radix_cache = RadixCache::new(cfg.radix_cache_entries);
 
@@ -994,9 +1114,12 @@ impl Cow3Arena {
                 ));
             }
             let base_sha = if hdr.has_sparse_base_hash() {
-                base.sparse_sha256()?
+                base.sparse_sha256_with_sidecar(
+                    Some(arena_dir_fd.as_raw_fd()),
+                    BASE_DIGEST_CACHE_FILE,
+                )?
             } else {
-                base.sha256()?
+                base.sha256_with_sidecar(Some(arena_dir_fd.as_raw_fd()), BASE_DIGEST_CACHE_FILE)?
             };
             if !constant_time_eq32(&base_sha, &hdr.base_sha256) {
                 return Err("KIDOCOW3 base disk SHA-256 does not match volume header".to_string());
@@ -1256,9 +1379,12 @@ impl Cow3Arena {
                 ));
             }
             let base_sha = if hdr.has_sparse_base_hash() {
-                b.sparse_sha256()?
+                b.sparse_sha256_with_sidecar(
+                    Some(arena_dir_fd.as_raw_fd()),
+                    BASE_DIGEST_CACHE_FILE,
+                )?
             } else {
-                b.sha256()?
+                b.sha256_with_sidecar(Some(arena_dir_fd.as_raw_fd()), BASE_DIGEST_CACHE_FILE)?
             };
             if !constant_time_eq32(&base_sha, &hdr.base_sha256) {
                 return Err("KIDOCOW3 base disk SHA-256 does not match volume header".to_string());
@@ -1329,6 +1455,10 @@ impl Cow3Arena {
                 manifest.state.next_seg_id,
                 manifest.state.active_seg_id,
                 manifest.state.active_seg_tail,
+                manifest
+                    .state
+                    .quarantined
+                    .contains_key(&manifest.state.active_seg_id),
             )?
         };
         let radix_cache = RadixCache::new(cfg.radix_cache_entries);
@@ -1476,12 +1606,26 @@ impl Cow3Arena {
         self.segments.phys_bytes_written()
     }
 
+    #[allow(dead_code)]
+    pub fn prealloc_bytes_written(&self) -> u64 {
+        self.segments
+            .prealloc_bytes_written()
+            .saturating_add(self.manifest.prealloc_bytes_written())
+    }
+
+    #[allow(dead_code)]
+    pub fn total_phys_bytes_written(&self) -> u64 {
+        self.phys_bytes_written()
+            .saturating_add(self.prealloc_bytes_written())
+    }
+
     pub fn phys_bytes_read(&self) -> u64 {
         self.segments.phys_bytes_read()
     }
 
     pub fn reset_io_counters(&self) {
         self.segments.reset_counters();
+        self.manifest.reset_counters();
     }
 
     pub fn radix_cache_ram_bytes(&self) -> usize {
@@ -1653,7 +1797,7 @@ impl Cow3Arena {
     ) -> Result<(), CowError> {
         let coalesce_max = self.cfg.read_coalesce_bytes.max(COW_BLOCK_SIZE_USIZE);
         let mut pos = 0usize;
-        let mut blk_scratch = ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed();
+        let mut blk_scratch: Option<ZeroizingBuf<COW_BLOCK_SIZE_USIZE>> = None;
 
         while pos < dst.len() {
             let blk = offset / COW_BLOCK_SIZE;
@@ -1720,25 +1864,194 @@ impl Cow3Arena {
             let chunk = remain.min(COW_BLOCK_SIZE_USIZE - in_blk);
             match src0 {
                 BlockSource::Base => {
-                    self.base
-                        .as_mut()
-                        .ok_or(CowError::Io(libc::EINVAL))?
-                        .read_block(blk, &mut blk_scratch.0)?;
-                    dst[pos..pos + chunk].copy_from_slice(&blk_scratch.0[in_blk..in_blk + chunk]);
+                    let base = self.base.as_mut().ok_or(CowError::Io(libc::EINVAL))?;
+                    if !base.uses_direct_io() {
+                        base.read_range(offset, &mut dst[pos..pos + chunk])?;
+                    } else {
+                        let scratch =
+                            blk_scratch.get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
+                        base.read_block(blk, &mut scratch.0)?;
+                        dst[pos..pos + chunk].copy_from_slice(&scratch.0[in_blk..in_blk + chunk]);
+                    }
                 }
                 BlockSource::Zero => {
                     dst[pos..pos + chunk].fill(0);
                 }
                 BlockSource::Seg { seg_id, byte_off } => {
+                    let scratch =
+                        blk_scratch.get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
                     self.segments
-                        .read_seg_pages(seg_id, byte_off, &mut blk_scratch.0)?;
-                    dst[pos..pos + chunk].copy_from_slice(&blk_scratch.0[in_blk..in_blk + chunk]);
+                        .read_seg_pages(seg_id, byte_off, &mut scratch.0)?;
+                    dst[pos..pos + chunk].copy_from_slice(&scratch.0[in_blk..in_blk + chunk]);
                 }
             }
             offset += chunk as u64;
             pos += chunk;
         }
         Ok(())
+    }
+
+    fn read_range_from_l0_into_sink(
+        &mut self,
+        l0: &[u64],
+        mut offset: u64,
+        mut remain: usize,
+        sink: &mut impl Cow3ReadSink,
+    ) -> Result<(), CowError> {
+        let coalesce_max = self.cfg.read_coalesce_bytes.max(COW_BLOCK_SIZE_USIZE);
+        let mut blk_scratch: Option<ZeroizingBuf<COW_BLOCK_SIZE_USIZE>> = None;
+        let mut seg_scratch: Vec<u8> = Vec::new();
+        let scrub_seg_scratch = self.cfg.isolation.is_hardened();
+
+        let res = (|| -> Result<(), CowError> {
+            while remain > 0 {
+                let blk = offset / COW_BLOCK_SIZE;
+                let in_blk = (offset % COW_BLOCK_SIZE) as usize;
+                let src0 = self.resolve_block_in_l0(l0, blk)?;
+
+                if in_blk == 0 && remain >= COW_BLOCK_SIZE_USIZE {
+                    let max_blocks = (remain.min(coalesce_max)) / COW_BLOCK_SIZE_USIZE;
+                    let mut run_blocks = 1usize;
+                    match src0 {
+                        BlockSource::Base => {
+                            while run_blocks < max_blocks {
+                                if self.resolve_block_in_l0(l0, blk + run_blocks as u64)?
+                                    != BlockSource::Base
+                                {
+                                    break;
+                                }
+                                run_blocks += 1;
+                            }
+                            let span = run_blocks * COW_BLOCK_SIZE_USIZE;
+                            let base = self.base.as_mut().ok_or(CowError::Io(libc::EINVAL))?;
+                            if !base.uses_direct_io() {
+                                if offset >= base.len() {
+                                    sink.write_zeros(span)?;
+                                } else {
+                                    let valid = ((base.len() - offset) as usize).min(span);
+                                    if valid > 0 {
+                                        sink.pread_from_file(base.file(), offset, valid)?;
+                                    }
+                                    if valid < span {
+                                        sink.write_zeros(span - valid)?;
+                                    }
+                                }
+                            } else {
+                                let scratch = blk_scratch
+                                    .get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
+                                for b in 0..run_blocks {
+                                    base.read_block(blk + b as u64, &mut scratch.0)?;
+                                    sink.write_bytes(&scratch.0)?;
+                                }
+                            }
+                            offset += span as u64;
+                            remain -= span;
+                        }
+                        BlockSource::Zero => {
+                            while run_blocks < max_blocks {
+                                if self.resolve_block_in_l0(l0, blk + run_blocks as u64)?
+                                    != BlockSource::Zero
+                                {
+                                    break;
+                                }
+                                run_blocks += 1;
+                            }
+                            let span = run_blocks * COW_BLOCK_SIZE_USIZE;
+                            sink.write_zeros(span)?;
+                            offset += span as u64;
+                            remain -= span;
+                        }
+                        BlockSource::Seg { seg_id, byte_off } => {
+                            while run_blocks < max_blocks {
+                                let expected = BlockSource::Seg {
+                                    seg_id,
+                                    byte_off: byte_off + (run_blocks as u64) * COW_BLOCK_SIZE,
+                                };
+                                if self.resolve_block_in_l0(l0, blk + run_blocks as u64)? != expected
+                                {
+                                    break;
+                                }
+                                run_blocks += 1;
+                            }
+                            let span = run_blocks * COW_BLOCK_SIZE_USIZE;
+                            if !self.segments.is_encrypted() && !self.segments.uses_direct_io() {
+                                self.segments.with_unencrypted_seg_file(
+                                    seg_id,
+                                    byte_off,
+                                    span,
+                                    |file, off, len| sink.pread_from_file(file, off, len),
+                                )?;
+                            } else {
+                                if seg_scratch.len() < span {
+                                    seg_scratch.resize(span, 0);
+                                }
+                                self.segments.read_seg_pages(
+                                    seg_id,
+                                    byte_off,
+                                    &mut seg_scratch[..span],
+                                )?;
+                                sink.write_bytes(&seg_scratch[..span])?;
+                            }
+                            offset += span as u64;
+                            remain -= span;
+                        }
+                    }
+                    continue;
+                }
+
+                let chunk = remain.min(COW_BLOCK_SIZE_USIZE - in_blk);
+                match src0 {
+                    BlockSource::Base => {
+                        let base = self.base.as_mut().ok_or(CowError::Io(libc::EINVAL))?;
+                        if !base.uses_direct_io() {
+                            if offset >= base.len() {
+                                sink.write_zeros(chunk)?;
+                            } else {
+                                let valid = ((base.len() - offset) as usize).min(chunk);
+                                if valid > 0 {
+                                    sink.pread_from_file(base.file(), offset, valid)?;
+                                }
+                                if valid < chunk {
+                                    sink.write_zeros(chunk - valid)?;
+                                }
+                            }
+                        } else {
+                            let scratch = blk_scratch
+                                .get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
+                            base.read_block(blk, &mut scratch.0)?;
+                            sink.write_bytes(&scratch.0[in_blk..in_blk + chunk])?;
+                        }
+                    }
+                    BlockSource::Zero => {
+                        sink.write_zeros(chunk)?;
+                    }
+                    BlockSource::Seg { seg_id, byte_off } => {
+                        if !self.segments.is_encrypted() && !self.segments.uses_direct_io() {
+                            self.segments.with_unencrypted_seg_file(
+                                seg_id,
+                                byte_off + in_blk as u64,
+                                chunk,
+                                |file, off, len| sink.pread_from_file(file, off, len),
+                            )?;
+                        } else {
+                            let scratch = blk_scratch
+                                .get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
+                            self.segments
+                                .read_seg_pages(seg_id, byte_off, &mut scratch.0)?;
+                            sink.write_bytes(&scratch.0[in_blk..in_blk + chunk])?;
+                        }
+                    }
+                }
+                offset += chunk as u64;
+                remain -= chunk;
+            }
+            Ok(())
+        })();
+
+        if scrub_seg_scratch && !seg_scratch.is_empty() {
+            zeroize_bytes(&mut seg_scratch);
+        }
+        res
     }
 
     pub fn commit_dirty_blocks(
@@ -1820,8 +2133,30 @@ impl Cow3Arena {
         parent_snap_id: u64,
         parent_l0: Vec<u64>,
         sorted_entries: &[(u64, bool)],
+        load_block: F,
+        force_sync: bool,
+    ) -> Result<(u64, Vec<u64>), String>
+    where
+        F: FnMut(u64, &mut [u8; COW_BLOCK_SIZE_USIZE]) -> Result<(), CowError>,
+    {
+        self.commit_streaming_with_l0_and_retire(
+            parent_snap_id,
+            parent_l0,
+            sorted_entries,
+            load_block,
+            force_sync,
+            &[],
+        )
+    }
+
+    fn commit_streaming_with_l0_and_retire<F>(
+        &mut self,
+        parent_snap_id: u64,
+        parent_l0: Vec<u64>,
+        sorted_entries: &[(u64, bool)],
         mut load_block: F,
         force_sync: bool,
+        retire_snaps: &[u64],
     ) -> Result<(u64, Vec<u64>), String>
     where
         F: FnMut(u64, &mut [u8; COW_BLOCK_SIZE_USIZE]) -> Result<(), CowError>,
@@ -1877,8 +2212,9 @@ impl Cow3Arena {
             l0_ptrs: new_l0.clone(),
         };
         self.manifest
-            .append_create_snap(
+            .append_create_snap_and_retire(
                 rec,
+                retire_snaps,
                 self.segments.next_seg_id(),
                 self.segments.active_seg_id(),
                 self.segments.active_tail(),
@@ -2200,7 +2536,21 @@ impl Cow3Arena {
                 .push((leaf_idx, ptr));
         }
 
+        let max_batch_pages = (self
+            .cfg
+            .read_coalesce_bytes
+            .min((self.hdr.segment_max_bytes - SEG_HDR_BYTES as u64) as usize)
+            .max(COW_BLOCK_SIZE_USIZE))
+            / COW_BLOCK_SIZE_USIZE;
+
         let mut new_l0 = parent_l0.to_vec();
+        let mut pending_l1s: Vec<(usize, RadixNode)> = Vec::with_capacity(by_l0.len());
+        let mut l1_buf = ZeroizingBytes::with_capacity(
+            by_l0.len().min(max_batch_pages) * COW_BLOCK_SIZE_USIZE,
+        );
+
+        let mut pending_leaves: Vec<(usize, RadixNode)> = Vec::new();
+        let mut leaf_buf = ZeroizingBytes::new();
         for (l0_idx, l1_groups) in by_l0 {
             let mut l1_node = if new_l0[l0_idx] != PHYS_UNALLOC {
                 (*load_radix_node(
@@ -2235,17 +2585,47 @@ impl Cow3Arena {
                 for (leaf_idx, ptr) in leaf_updates {
                     leaf_arr[leaf_idx] = ptr;
                 }
+                if pending_leaves.len() >= max_batch_pages {
+                    flush_radix_node_batch(
+                        &mut self.segments,
+                        &mut self.radix_cache,
+                        l1_arr.as_mut_slice(),
+                        &mut pending_leaves,
+                        &mut leaf_buf,
+                    )?;
+                }
                 let encoded = leaf_node.encode();
-                let new_leaf_ptr = self.segments.append_pages(&encoded)?;
-                self.radix_cache.insert(new_leaf_ptr, Arc::new(leaf_node));
-                l1_arr[l1_idx] = new_leaf_ptr;
+                leaf_buf.0.extend_from_slice(&encoded);
+                pending_leaves.push((l1_idx, leaf_node));
             }
+            flush_radix_node_batch(
+                &mut self.segments,
+                &mut self.radix_cache,
+                l1_arr.as_mut_slice(),
+                &mut pending_leaves,
+                &mut leaf_buf,
+            )?;
 
+            if pending_l1s.len() >= max_batch_pages {
+                flush_radix_node_batch(
+                    &mut self.segments,
+                    &mut self.radix_cache,
+                    &mut new_l0,
+                    &mut pending_l1s,
+                    &mut l1_buf,
+                )?;
+            }
             let encoded = l1_node.encode();
-            let new_l1_ptr = self.segments.append_pages(&encoded)?;
-            self.radix_cache.insert(new_l1_ptr, Arc::new(l1_node));
-            new_l0[l0_idx] = new_l1_ptr;
+            l1_buf.0.extend_from_slice(&encoded);
+            pending_l1s.push((l0_idx, l1_node));
         }
+        flush_radix_node_batch(
+            &mut self.segments,
+            &mut self.radix_cache,
+            &mut new_l0,
+            &mut pending_l1s,
+            &mut l1_buf,
+        )?;
         Ok(new_l0)
     }
 
@@ -2266,7 +2646,21 @@ impl Cow3Arena {
                 .push((leaf_idx, entry));
         }
 
+        let max_batch_pages = (self
+            .cfg
+            .read_coalesce_bytes
+            .min((self.hdr.segment_max_bytes - SEG_HDR_BYTES as u64) as usize)
+            .max(COW_BLOCK_SIZE_USIZE))
+            / COW_BLOCK_SIZE_USIZE;
+
         let mut new_l0 = parent_l0.to_vec();
+        let mut pending_l1s: Vec<(usize, RadixNode)> = Vec::with_capacity(by_l0.len());
+        let mut l1_buf = ZeroizingBytes::with_capacity(
+            by_l0.len().min(max_batch_pages) * COW_BLOCK_SIZE_USIZE,
+        );
+
+        let mut pending_leaves: Vec<(usize, RadixNode)> = Vec::new();
+        let mut leaf_buf = ZeroizingBytes::new();
         for (l0_idx, l1_groups) in by_l0 {
             let mut l1_node = if new_l0[l0_idx] != PHYS_UNALLOC {
                 (*load_radix_node(
@@ -2301,17 +2695,47 @@ impl Cow3Arena {
                 for (leaf_idx, entry) in leaf_updates {
                     leaf_arr[leaf_idx] = entry;
                 }
+                if pending_leaves.len() >= max_batch_pages {
+                    flush_radix_node_batch(
+                        &mut self.segments,
+                        &mut self.radix_cache,
+                        l1_arr.as_mut_slice(),
+                        &mut pending_leaves,
+                        &mut leaf_buf,
+                    )?;
+                }
                 let encoded = leaf_node.encode();
-                let new_leaf_ptr = self.segments.append_pages(&encoded)?;
-                self.radix_cache.insert(new_leaf_ptr, Arc::new(leaf_node));
-                l1_arr[l1_idx] = new_leaf_ptr;
+                leaf_buf.0.extend_from_slice(&encoded);
+                pending_leaves.push((l1_idx, leaf_node));
             }
+            flush_radix_node_batch(
+                &mut self.segments,
+                &mut self.radix_cache,
+                l1_arr.as_mut_slice(),
+                &mut pending_leaves,
+                &mut leaf_buf,
+            )?;
 
+            if pending_l1s.len() >= max_batch_pages {
+                flush_radix_node_batch(
+                    &mut self.segments,
+                    &mut self.radix_cache,
+                    &mut new_l0,
+                    &mut pending_l1s,
+                    &mut l1_buf,
+                )?;
+            }
             let encoded = l1_node.encode();
-            let new_l1_ptr = self.segments.append_pages(&encoded)?;
-            self.radix_cache.insert(new_l1_ptr, Arc::new(l1_node));
-            new_l0[l0_idx] = new_l1_ptr;
+            l1_buf.0.extend_from_slice(&encoded);
+            pending_l1s.push((l0_idx, l1_node));
         }
+        flush_radix_node_batch(
+            &mut self.segments,
+            &mut self.radix_cache,
+            &mut new_l0,
+            &mut pending_l1s,
+            &mut l1_buf,
+        )?;
         Ok(new_l0)
     }
 
@@ -2320,15 +2744,36 @@ impl Cow3Arena {
     }
 
     fn delete_snapshot_with_sync(&mut self, snap_id: u64, force_sync: bool) -> Result<(), String> {
+        self.delete_snapshot_sync_mode(snap_id, force_sync || self.cfg.sync_on_commit)
+    }
+
+    fn delete_snapshot_sync_mode(&mut self, snap_id: u64, sync: bool) -> Result<(), String> {
         if self.read_only {
             return Err("cannot delete snapshot on read-only KIDOCOW3 arena".to_string());
         }
         self.manifest
-            .append_delete_snap(snap_id, force_sync || self.cfg.sync_on_commit)
+            .append_delete_snap(snap_id, sync)
             .map_err(|e| match e {
                 CowError::Io(libc::ENOENT) => format!("KIDOCOW3 snapshot {snap_id} not found"),
                 other => format!("delete KIDOCOW3 snapshot {snap_id}: {other}"),
             })?;
+        if let Some(ref mut l) = self.arena_lease {
+            let _ = l.update_epoch(self.manifest.state.epoch);
+        }
+        Ok(())
+    }
+
+    fn delete_snapshots_batch(&mut self, snap_ids: &[u64], force_sync: bool) -> Result<(), String> {
+        if self.read_only {
+            return Err("cannot delete snapshot on read-only KIDOCOW3 arena".to_string());
+        }
+        if snap_ids.is_empty() {
+            return Ok(());
+        }
+        let sync = force_sync || self.cfg.sync_on_commit;
+        self.manifest
+            .append_delete_snaps_batch(snap_ids, sync)
+            .map_err(|e| format!("delete KIDOCOW3 snapshots batch: {e}"))?;
         if let Some(ref mut l) = self.arena_lease {
             let _ = l.update_epoch(self.manifest.state.epoch);
         }
@@ -2340,8 +2785,44 @@ impl Cow3Arena {
     }
 
     #[cfg(test)]
+    pub fn manifest_sync_count(&self) -> u64 {
+        self.manifest.sync_count()
+    }
+
+    #[cfg(test)]
     pub fn set_manifest_auto_ckpt_bytes(&mut self, bytes: u64) {
         self.manifest.set_auto_ckpt_bytes(bytes);
+    }
+
+    #[cfg(test)]
+    pub fn set_manifest_prezero_fail_after_for_test(&mut self, limit: Option<usize>) {
+        self.manifest.set_prezero_fail_after_for_test(limit);
+    }
+
+    #[cfg(test)]
+    pub fn set_manifest_fail_sync_once_for_test(&mut self, fail: bool) {
+        self.manifest.set_fail_sync_once_for_test(fail);
+    }
+
+    #[cfg(test)]
+    pub fn set_segment_prezero_fail_after_for_test(&mut self, limit: Option<usize>) {
+        self.segments.set_prezero_fail_after_for_test(limit);
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_open_ro_with_emfile_after(&mut self, opens_before_fail: Option<usize>) {
+        self.segments
+            .fail_next_open_ro_with_emfile_after(opens_before_fail);
+    }
+
+    #[cfg(test)]
+    pub fn is_active_segment_dirty_for_test(&self) -> bool {
+        self.segments.is_active_dirty_for_test()
+    }
+
+    #[cfg(test)]
+    pub fn manifest_file_id_is_pinned_for_test(&self) -> bool {
+        self.manifest.file_id_is_pinned_for_test()
     }
 
     pub fn run_gc(&mut self) -> Result<GcStats, String> {
@@ -2652,14 +3133,14 @@ impl Cow3Arena {
             return Err("KIDOCOW3 volume header changed unexpectedly on disk".to_string());
         }
 
-        let rw_manifest = ManifestLog::open(
+        let rw_manifest = ManifestLog::open_rw_incremental(
+            &self.manifest,
             self.arena_dir_fd.as_raw_fd(),
             MANIFEST_FILE_NAME,
             self.geom.l0_slots,
             self.hdr.disk_bytes,
             self.hdr.block_bytes,
             self.hdr.subcluster_bits,
-            false,
         )?;
         let cipher = match self.hdr.isolation {
             IsolationProfile::Standard => None,
@@ -2673,7 +3154,7 @@ impl Cow3Arena {
                 Some(Aes256Xts::from_ephemeral_master_key(key.0))
             }
         };
-        let rw_segments = SegmentStore::open(
+        let rw_segments = SegmentStore::open_rw_fast(
             self.arena_dir_fd.as_raw_fd(),
             self.arena_dir.join(SEGS_DIR_NAME),
             SEGS_DIR_NAME,
@@ -2681,11 +3162,14 @@ impl Cow3Arena {
             self.hdr.segment_max_bytes,
             self.cfg.fd_lru_cap,
             self.cfg.isolation,
-            false,
             cipher,
             rw_manifest.state.next_seg_id,
             rw_manifest.state.active_seg_id,
             rw_manifest.state.active_seg_tail,
+            rw_manifest
+                .state
+                .quarantined
+                .contains_key(&rw_manifest.state.active_seg_id),
         )?;
 
         let mut saved_manifest = std::mem::replace(&mut self.manifest, rw_manifest);
@@ -2698,10 +3182,17 @@ impl Cow3Arena {
 
         let committed_epoch = self.manifest.state.epoch;
         let seal_res = self.segments.seal_active();
-        // Keep in-memory RO manifest state in sync with disk after releasing the writer lock.
-        saved_manifest.state = self.manifest.state.clone();
+        if res.is_ok() && seal_res.is_ok() {
+            saved_manifest.sync_cached_state_from(&mut self.manifest);
+        } else {
+            // Drop any radix entries speculatively cached before a failed commit and force
+            // a clean manifest/segment reload on the next writer lock acquisition.
+            self.radix_cache.clear();
+            saved_manifest.invalidate_cached_identity();
+        }
         std::mem::swap(&mut self.manifest, &mut saved_manifest);
         std::mem::swap(&mut self.segments, &mut saved_segments);
+        self.segments.absorb_write_counters_from(&saved_segments);
         self.arena_lease = saved_lease;
         self.read_only = prev_ro;
         drop(saved_segments);
@@ -2727,24 +3218,66 @@ impl Cow3Arena {
 // Active Read/Write `Cow3Disk` (RAM-First Write Buffer + AES-256-XTS Spill + Arena)
 // ============================================================================
 
+struct RamBlock {
+    buf: Box<[u8; COW_BLOCK_SIZE_USIZE]>,
+    zeroize_on_drop: bool,
+}
+
+impl RamBlock {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    #[inline]
+    fn as_array(&self) -> &[u8; COW_BLOCK_SIZE_USIZE] {
+        &self.buf
+    }
+
+    #[inline]
+    fn as_array_mut(&mut self) -> &mut [u8; COW_BLOCK_SIZE_USIZE] {
+        &mut self.buf
+    }
+}
+
+impl std::ops::Deref for RamBlock {
+    type Target = [u8; COW_BLOCK_SIZE_USIZE];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for RamBlock {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl Drop for RamBlock {
+    fn drop(&mut self) {
+        if self.zeroize_on_drop {
+            zeroize_bytes(self.buf.as_mut_slice());
+        }
+    }
+}
+
 enum ActiveEntry {
     InRam {
-        data: Box<[u8; COW_BLOCK_SIZE_USIZE]>,
+        data: RamBlock,
         gen: u64,
     },
     Spilled {
         slot: u64,
+        tweak: u64,
     },
     Tombstone,
 }
 
-impl Drop for ActiveEntry {
-    fn drop(&mut self) {
-        if let Self::InRam { data, .. } = self {
-            zeroize_bytes(data.as_mut_slice());
-        }
-    }
-}
+const FREE_RAM_BLOCK_POOL_CAP: usize = 128;
+const EVICT_BATCH_MIN_BUDGET: u64 = 4 * 1024 * 1024;
+const EVICT_BATCH_MAX_BLOCKS: usize = 64;
 
 pub struct Cow3Disk {
     arena: Cow3Arena,
@@ -2755,12 +3288,24 @@ pub struct Cow3Disk {
     /// Tracks an internal snapshot owned exclusively by this disk instance (flush tip or
     /// container branch tip) so subsequent flushes replace it without leaking manifest entries.
     ephemeral_flush_tip: Option<u64>,
+    /// Published tip IDs retained after a `PostRenameSync` tip dir-sync error so the container
+    /// stays bootable; retired once a subsequent tip publish succeeds durably.
+    pending_retire_tips: Vec<u64>,
+    /// Superseded flush tip IDs whose `cow3.tip` already durably moved to a newer snapshot;
+    /// piggybacked onto the next commit's manifest sync (eliminating a separate manifest
+    /// `fdatasync` per flush) and drained on `Drop`, user snapshot, or GC.
+    deferred_retire_tips: Vec<u64>,
     read_only: bool,
     shared_writer: bool,
     ephemeral_overlay: bool,
     strict_ephemeral_over_standard: bool,
     strict_key: Option<ZeroizingKey>,
+    base_path: Option<PathBuf>,
     tip_file: Option<PathBuf>,
+    #[cfg(test)]
+    fail_tip_post_rename_sync: bool,
+    #[cfg(test)]
+    fail_spill_open: bool,
     auto_commit_on_flush: bool,
     needs_durable_sync: bool,
     ram_budget: u64,
@@ -2779,6 +3324,7 @@ pub struct Cow3Disk {
     snapshot_committed_bytes: u64,
     /// Per-snapshot quota charge recorded on commit and reclaimed on delete_snapshot.
     snapshot_charges: HashMap<u64, u64>,
+    free_ram_blocks: Vec<RamBlock>,
     spill: Option<SpillStore>,
 }
 
@@ -2811,12 +3357,19 @@ impl Cow3Disk {
             active_snap_id,
             active_l0,
             ephemeral_flush_tip: None,
+            pending_retire_tips: Vec::new(),
+            deferred_retire_tips: Vec::new(),
             read_only,
             shared_writer: false,
             ephemeral_overlay: false,
             strict_ephemeral_over_standard: false,
             strict_key: None,
+            base_path: None,
             tip_file: None,
+            #[cfg(test)]
+            fail_tip_post_rename_sync: false,
+            #[cfg(test)]
+            fail_spill_open: false,
             auto_commit_on_flush: true,
             needs_durable_sync: false,
             ram_budget,
@@ -2832,6 +3385,7 @@ impl Cow3Disk {
             flush_committed_bytes: 0,
             snapshot_committed_bytes: 0,
             snapshot_charges: HashMap::new(),
+            free_ram_blocks: Vec::new(),
             spill: None,
         })
     }
@@ -2883,12 +3437,19 @@ impl Cow3Disk {
             active_snap_id: snap_id,
             active_l0,
             ephemeral_flush_tip: owned_tip,
+            pending_retire_tips: Vec::new(),
+            deferred_retire_tips: Vec::new(),
             read_only,
             shared_writer: true,
             ephemeral_overlay,
             strict_ephemeral_over_standard,
             strict_key,
+            base_path: Some(base_path.to_path_buf()),
             tip_file,
+            #[cfg(test)]
+            fail_tip_post_rename_sync: false,
+            #[cfg(test)]
+            fail_spill_open: false,
             auto_commit_on_flush: !ephemeral_overlay,
             needs_durable_sync: false,
             ram_budget,
@@ -2904,6 +3465,7 @@ impl Cow3Disk {
             flush_committed_bytes: 0,
             snapshot_committed_bytes: 0,
             snapshot_charges: HashMap::new(),
+            free_ram_blocks: Vec::new(),
             spill: None,
         })
     }
@@ -3052,6 +3614,7 @@ impl Cow3Disk {
         self.snapshot_committed_bytes
             .saturating_add(self.flush_committed_bytes)
             .saturating_add(self.allocated_bytes)
+            .saturating_add(Self::tombstone_meta_bytes(self.tombstone_count))
     }
 
     pub fn disk_quota(&self) -> u64 {
@@ -3062,14 +3625,100 @@ impl Cow3Disk {
         self.lru.len()
     }
 
+    pub fn is_encrypted(&self) -> bool {
+        self.arena.segments.is_encrypted() || self.arena.cfg.isolation.is_hardened()
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_tip_post_rename_sync_for_test(&mut self, fail: bool) {
+        self.fail_tip_post_rename_sync = fail;
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_spill_open_for_test(&mut self, fail: bool) {
+        self.fail_spill_open = fail;
+    }
+
+    #[cfg(test)]
+    pub fn dirty_len_for_test(&self) -> usize {
+        self.dirty.len()
+    }
+
+    #[cfg(test)]
+    pub fn ram_used_bytes_for_test(&self) -> u64 {
+        self.ram_used_bytes
+    }
+
+    #[cfg(test)]
+    pub fn free_ram_blocks_len_for_test(&self) -> usize {
+        self.free_ram_blocks.len()
+    }
+
+    #[cfg(test)]
+    pub fn lru_live_block_order_for_test(&self) -> Vec<u64> {
+        self.lru
+            .iter()
+            .filter_map(|&(blk, gen)| {
+                matches!(self.dirty.get(&blk), Some(ActiveEntry::InRam { gen: g, .. }) if *g == gen)
+                    .then_some(blk)
+            })
+            .collect()
+    }
+
     fn ensure_spill(&mut self) -> Result<&mut SpillStore, CowError> {
         if self.spill.is_none() {
-            self.spill = Some(SpillStore::create(
-                &self.spill_dir,
-                self.arena.config().isolation,
-            )?);
+            #[cfg(test)]
+            if self.fail_spill_open {
+                return Err(CowError::Io(libc::EMFILE));
+            }
+            let iso = self.arena.config().isolation;
+            let arena_fd = self.arena.arena_dir_fd();
+            // Persistent arenas and standard ephemeral overlays prefer the already-opened
+            // arena directory FD so spill always lands on the arena's volume (inside the
+            // Landlock RW allowlist) rather than an unwritable or space-constrained cwd.
+            // Hardened ephemeral overlays prefer their private spill_dir first and fall back
+            // to arena_dir_fd only if spill_dir is inaccessible.
+            let prefer_arena = !self.ephemeral_overlay || !iso.is_hardened();
+            let store = if prefer_arena {
+                match SpillStore::create_in_dir_fd(arena_fd, iso) {
+                    Ok(s) => s,
+                    Err(arena_err) => match SpillStore::create(&self.spill_dir, iso) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            if let Some(tip_dir) = self.tip_file.as_deref().and_then(Path::parent)
+                            {
+                                if !tip_dir.as_os_str().is_empty() {
+                                    SpillStore::create(tip_dir, iso).map_err(|_| arena_err)?
+                                } else {
+                                    return Err(arena_err);
+                                }
+                            } else {
+                                return Err(arena_err);
+                            }
+                        }
+                    },
+                }
+            } else {
+                match SpillStore::create(&self.spill_dir, iso) {
+                    Ok(s) => s,
+                    Err(spill_err) => {
+                        SpillStore::create_in_dir_fd(arena_fd, iso).map_err(|_| spill_err)?
+                    }
+                }
+            };
+            self.spill = Some(store);
         }
         Ok(self.spill.as_mut().unwrap())
+    }
+
+    fn map_commit_err(op: &str, err: String) -> CowError {
+        eprintln!("kido-vmm: KIDOCOW3 {op} failed: {err}");
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("enospc") || lower.contains("no space") || lower.contains("quota") {
+            CowError::NoSpace
+        } else {
+            CowError::Io(libc::EIO)
+        }
     }
 
     fn compact_lru_if_needed(&mut self) {
@@ -3089,45 +3738,168 @@ impl Cow3Disk {
         }
     }
 
-    fn evict_cold_until(&mut self, target_ram_bytes: u64) -> Result<(), CowError> {
-        while self.ram_used_bytes > target_ram_bytes {
-            let Some((blk, gen)) = self.lru.pop_front() else {
-                break;
-            };
-            let live = matches!(
-                self.dirty.get(&blk),
-                Some(ActiveEntry::InRam { gen: g, .. }) if *g == gen
-            );
-            if !live {
-                continue;
+    #[inline]
+    fn zeroize_ram_blocks(&self) -> bool {
+        self.arena.cfg.isolation.is_hardened()
+    }
+
+    fn alloc_ram_block(&mut self) -> RamBlock {
+        let zeroize_on_drop = self.zeroize_ram_blocks();
+        match self.free_ram_blocks.pop() {
+            Some(mut blk) => {
+                blk.zeroize_on_drop = zeroize_on_drop;
+                blk
             }
-            let old = self.dirty.remove(&blk).unwrap();
-            if let ActiveEntry::InRam { ref data, .. } = old {
-                let spill_res = (|| -> Result<u64, CowError> {
-                    let store = self.ensure_spill()?;
-                    let slot = store.alloc_slot();
-                    if let Err(e) = store.write_slot(slot, blk, data) {
-                        store.release_slot(slot);
-                        return Err(e);
+            None => RamBlock {
+                buf: Box::new([0u8; COW_BLOCK_SIZE_USIZE]),
+                zeroize_on_drop,
+            },
+        }
+    }
+
+    fn free_ram_pool_cap(&self) -> usize {
+        let avail = self.ram_budget.saturating_sub(self.ram_used_bytes);
+        ((avail / COW_BLOCK_SIZE) as usize).min(FREE_RAM_BLOCK_POOL_CAP)
+    }
+
+    fn trim_free_ram_pool(&mut self) {
+        let cap = self.free_ram_pool_cap();
+        if self.free_ram_blocks.len() > cap {
+            self.free_ram_blocks.truncate(cap);
+        }
+    }
+
+    fn recycle_ram_block(&mut self, mut blk: RamBlock) {
+        if self.zeroize_ram_blocks() {
+            zeroize_bytes(blk.as_array_mut());
+            blk.zeroize_on_drop = true;
+        } else {
+            blk.zeroize_on_drop = false;
+        }
+        if self.free_ram_blocks.len() < self.free_ram_pool_cap() {
+            self.free_ram_blocks.push(blk);
+        }
+    }
+
+    fn evict_cold_outside_range_until(
+        &mut self,
+        target_ram_bytes: u64,
+        skip_range: Option<(u64, u64)>,
+    ) -> Result<(), CowError> {
+        if self.ram_used_bytes <= target_ram_bytes {
+            return Ok(());
+        }
+        // On large RAM budgets (>= 4 MiB), apply a small 256 KiB hysteresis so eviction
+        // writes contiguous spill batches instead of one 4 KiB syscall per guest write.
+        let effective_target = if self.ram_budget >= EVICT_BATCH_MIN_BUDGET {
+            let hyst = ((EVICT_BATCH_MAX_BLOCKS as u64) * COW_BLOCK_SIZE)
+                .min(self.ram_budget / 32);
+            target_ram_bytes.saturating_sub(hyst)
+        } else {
+            target_ram_bytes
+        };
+
+        enum BatchPopped {
+            Deferred(u64, u64),
+            Victim(usize),
+        }
+
+        let mut deferred: Vec<(u64, u64)> = Vec::new();
+        let res = (|| -> Result<(), CowError> {
+            while self.ram_used_bytes > effective_target {
+                let want_bytes = self.ram_used_bytes.saturating_sub(effective_target);
+                let batch_cap = (want_bytes.div_ceil(COW_BLOCK_SIZE) as usize)
+                    .clamp(1, EVICT_BATCH_MAX_BLOCKS);
+                let deferred_before = deferred.len();
+                let mut victims: Vec<Option<(u64, u64, ActiveEntry)>> =
+                    Vec::with_capacity(batch_cap);
+                let mut batch_popped: Vec<BatchPopped> = Vec::with_capacity(batch_cap);
+
+                while victims.len() < batch_cap {
+                    let Some((blk, gen)) = self.lru.pop_front() else {
+                        break;
+                    };
+                    let live = matches!(
+                        self.dirty.get(&blk),
+                        Some(ActiveEntry::InRam { gen: g, .. }) if *g == gen
+                    );
+                    if !live {
+                        continue;
                     }
-                    Ok(slot)
-                })();
+                    if let Some((skip_start, skip_end)) = skip_range {
+                        if blk >= skip_start && blk <= skip_end {
+                            deferred.push((blk, gen));
+                            batch_popped.push(BatchPopped::Deferred(blk, gen));
+                            continue;
+                        }
+                    }
+                    let old = self.dirty.remove(&blk).unwrap();
+                    let idx = victims.len();
+                    victims.push(Some((blk, gen, old)));
+                    batch_popped.push(BatchPopped::Victim(idx));
+                }
+
+                if victims.is_empty() {
+                    break;
+                }
+
+                let spill_res = {
+                    let mut refs: Vec<&[u8; COW_BLOCK_SIZE_USIZE]> =
+                        Vec::with_capacity(victims.len());
+                    for slot in &victims {
+                        if let Some((_, _, ActiveEntry::InRam { ref data, .. })) = slot {
+                            refs.push(data.as_array());
+                        }
+                    }
+                    self.ensure_spill()
+                        .and_then(|store| store.write_batch_blocks(&refs))
+                };
+
                 match spill_res {
-                    Ok(slot) => {
-                        drop(old);
-                        self.ram_used_bytes = self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
-                        self.dirty.insert(blk, ActiveEntry::Spilled { slot });
+                    Ok(slots) => {
+                        for (victim_opt, (slot, tweak)) in
+                            victims.into_iter().zip(slots.into_iter())
+                        {
+                            let (blk, _, old) = victim_opt.unwrap();
+                            self.ram_used_bytes =
+                                self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
+                            if let ActiveEntry::InRam { data, .. } = old {
+                                self.recycle_ram_block(data);
+                            }
+                            self.dirty.insert(blk, ActiveEntry::Spilled { slot, tweak });
+                        }
                     }
                     Err(e) => {
-                        // Restore BOTH dirty map entry and LRU queue entry so block is never stranded.
-                        self.dirty.insert(blk, old);
-                        self.lru.push_front((blk, gen));
+                        // Restore ALL victim dirty entries and deferred entries in exact
+                        // original LRU order without permuting interleaved skipped blocks.
+                        deferred.truncate(deferred_before);
+                        for item in batch_popped.into_iter().rev() {
+                            match item {
+                                BatchPopped::Deferred(blk, gen) => {
+                                    self.lru.push_front((blk, gen));
+                                }
+                                BatchPopped::Victim(idx) => {
+                                    if let Some((blk, gen, old)) = victims[idx].take() {
+                                        self.dirty.insert(blk, old);
+                                        self.lru.push_front((blk, gen));
+                                    }
+                                }
+                            }
+                        }
                         return Err(e);
                     }
                 }
             }
+            Ok(())
+        })();
+        for entry in deferred.into_iter().rev() {
+            self.lru.push_front(entry);
         }
-        Ok(())
+        res
+    }
+
+    fn evict_cold_until(&mut self, target_ram_bytes: u64) -> Result<(), CowError> {
+        self.evict_cold_outside_range_until(target_ram_bytes, None)
     }
 
     fn read_single_block(
@@ -3140,10 +3912,10 @@ impl Cow3Disk {
                 dst.copy_from_slice(data.as_slice());
                 Ok(())
             }
-            Some(ActiveEntry::Spilled { slot }) => {
-                let slot = *slot;
+            Some(ActiveEntry::Spilled { slot, tweak }) => {
+                let (slot, tweak) = (*slot, *tweak);
                 let store = self.spill.as_ref().ok_or(CowError::Io(libc::EIO))?;
-                store.read_slot(slot, blk, dst)
+                store.read_slot(slot, tweak, dst)
             }
             Some(ActiveEntry::Tombstone) => {
                 dst.fill(0);
@@ -3165,12 +3937,23 @@ impl Cow3Disk {
         blk: u64,
         mut data: Box<[u8; COW_BLOCK_SIZE_USIZE]>,
     ) -> Result<(), CowError> {
+        let existing = self.dirty.get(&blk);
         let already_alloc = matches!(
-            self.dirty.get(&blk),
+            existing,
             Some(ActiveEntry::InRam { .. } | ActiveEntry::Spilled { .. })
         );
         if !already_alloc {
-            let Some(next_alloc) = self.quota_used_bytes().checked_add(COW_BLOCK_SIZE) else {
+            let freed_tomb_meta = if matches!(existing, Some(ActiveEntry::Tombstone)) {
+                Self::tombstone_meta_bytes(self.tombstone_count)
+                    .saturating_sub(Self::tombstone_meta_bytes(self.tombstone_count.saturating_sub(1)))
+            } else {
+                0
+            };
+            let Some(next_alloc) = self
+                .quota_used_bytes()
+                .saturating_sub(freed_tomb_meta)
+                .checked_add(COW_BLOCK_SIZE)
+            else {
                 zeroize_bytes(data.as_mut_slice());
                 return Err(CowError::NoSpace);
             };
@@ -3180,33 +3963,40 @@ impl Cow3Disk {
             }
         }
 
-        // Direct spill path when ram_budget < 4 KiB: always zeroize `data` after spill.
+        // Direct spill path when ram_budget < 4 KiB: write to a fresh slot with a unique
+        // XTS tweak before releasing any prior slot, and always zeroize `data` afterward.
         if self.ram_budget < COW_BLOCK_SIZE {
-            let existing_slot = match self.dirty.get(&blk) {
-                Some(ActiveEntry::Spilled { slot }) => Some(*slot),
-                _ => None,
-            };
-            let res = (|| -> Result<u64, CowError> {
+            let res = (|| -> Result<(u64, u64), CowError> {
                 let store = self.ensure_spill()?;
-                let slot = existing_slot.unwrap_or_else(|| store.alloc_slot());
-                if let Err(e) = store.write_slot(slot, blk, &data) {
-                    if existing_slot.is_none() {
+                let slot = store.alloc_slot();
+                let tweak = match store.alloc_tweak() {
+                    Ok(t) => t,
+                    Err(e) => {
                         store.release_slot(slot);
+                        return Err(e);
                     }
+                };
+                if let Err(e) = store.write_slot(slot, tweak, &data) {
+                    store.release_slot(slot);
                     return Err(e);
                 }
-                Ok(slot)
+                Ok((slot, tweak))
             })();
             zeroize_bytes(data.as_mut_slice());
-            let slot = res?;
-            match self.dirty.insert(blk, ActiveEntry::Spilled { slot }) {
+            let (slot, tweak) = res?;
+            match self.dirty.insert(blk, ActiveEntry::Spilled { slot, tweak }) {
                 Some(ActiveEntry::InRam { .. }) => {
                     self.ram_used_bytes = self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
+                }
+                Some(ActiveEntry::Spilled { slot: old_slot, .. }) => {
+                    if let Some(ref mut store) = self.spill {
+                        store.release_slot(old_slot);
+                    }
                 }
                 Some(ActiveEntry::Tombstone) => {
                     self.tombstone_count = self.tombstone_count.saturating_sub(1);
                 }
-                _ => {}
+                None => {}
             }
             if !already_alloc {
                 self.allocated_bytes += COW_BLOCK_SIZE;
@@ -3225,7 +4015,7 @@ impl Cow3Disk {
             }
         }
 
-        if let Some(ActiveEntry::Spilled { slot }) = self.dirty.get(&blk) {
+        if let Some(ActiveEntry::Spilled { slot, .. }) = self.dirty.get(&blk) {
             let slot = *slot;
             if let Some(ref mut store) = self.spill {
                 store.release_slot(slot);
@@ -3233,18 +4023,241 @@ impl Cow3Disk {
         }
         self.lru_clock = self.lru_clock.wrapping_add(1);
         let gen = self.lru_clock;
-        if let Some(ActiveEntry::Tombstone) = self.dirty.insert(blk, ActiveEntry::InRam { data, gen })
-        {
+        let zeroize_on_drop = self.zeroize_ram_blocks();
+        if let Some(ActiveEntry::Tombstone) = self.dirty.insert(
+            blk,
+            ActiveEntry::InRam {
+                data: RamBlock {
+                    buf: data,
+                    zeroize_on_drop,
+                },
+                gen,
+            },
+        ) {
             self.tombstone_count = self.tombstone_count.saturating_sub(1);
         }
         self.lru.push_back((blk, gen));
         if !was_in_ram {
             self.ram_used_bytes += COW_BLOCK_SIZE;
+            self.trim_free_ram_pool();
         }
         if !already_alloc {
             self.allocated_bytes += COW_BLOCK_SIZE;
         }
         self.compact_lru_if_needed();
+        Ok(())
+    }
+
+    /// Plans a lock-free direct `preadv(2)` sequence across clean base, unencrypted buffered
+    /// segment, zero, and tombstone extents so callers can drop the `Cow3Disk` mutex before
+    /// issuing NVMe syscalls. Returns `Ok(None)` when any block requires locked in-RAM, spilled,
+    /// encrypted, or `O_DIRECT` I/O.
+    pub fn plan_direct_read(
+        &mut self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<DirectReadPlan>, CowError> {
+        if len == 0 {
+            return Ok(None);
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(CowError::Io(libc::EINVAL))?;
+        if end > self.disk_bytes() {
+            return Err(CowError::Io(libc::EINVAL));
+        }
+        let (base_file, base_len) = match self.arena.base() {
+            Some(base) if !base.uses_direct_io() => (base.file_arc(), base.len()),
+            _ => return Ok(None),
+        };
+        let seg_direct_ok =
+            !self.arena.segments.is_encrypted() && !self.arena.segments.uses_direct_io();
+        let max_seg_handles = (self.arena.segments.fd_lru_cap() / 2).clamp(1, 16);
+        let mut seen_segs: Vec<(u32, Arc<File>)> = Vec::with_capacity(max_seg_handles.min(4));
+
+        let mut extents: Vec<DirectReadExtent> = Vec::with_capacity(4);
+        let mut cur_off = offset;
+        let mut remain = len;
+        while remain > 0 {
+            let blk = cur_off / COW_BLOCK_SIZE;
+            let in_blk = (cur_off % COW_BLOCK_SIZE) as usize;
+            let chunk = remain.min(COW_BLOCK_SIZE_USIZE - in_blk);
+            if let Some(entry) = self.dirty.get(&blk) {
+                match entry {
+                    ActiveEntry::Tombstone => match extents.last_mut() {
+                        Some(DirectReadExtent::Zero { len: zlen }) => *zlen += chunk,
+                        _ => extents.push(DirectReadExtent::Zero { len: chunk }),
+                    },
+                    ActiveEntry::InRam { .. } | ActiveEntry::Spilled { .. } => return Ok(None),
+                }
+                cur_off += chunk as u64;
+                remain -= chunk;
+                continue;
+            }
+            let source = match self.arena.resolve_block_in_l0(&self.active_l0, blk) {
+                Ok(src) => src,
+                Err(CowError::Io(libc::EMFILE | libc::ENFILE)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            match source {
+                BlockSource::Base => {
+                    if cur_off >= base_len {
+                        match extents.last_mut() {
+                            Some(DirectReadExtent::Zero { len: zlen }) => *zlen += chunk,
+                            _ => extents.push(DirectReadExtent::Zero { len: chunk }),
+                        }
+                    } else {
+                        let valid = ((base_len - cur_off) as usize).min(chunk);
+                        if valid > 0 {
+                            match extents.last_mut() {
+                                Some(DirectReadExtent::Base {
+                                    file_off,
+                                    len: blen,
+                                }) if *file_off + (*blen as u64) == cur_off => {
+                                    *blen += valid;
+                                }
+                                _ => extents.push(DirectReadExtent::Base {
+                                    file_off: cur_off,
+                                    len: valid,
+                                }),
+                            }
+                        }
+                        if valid < chunk {
+                            let tail = chunk - valid;
+                            match extents.last_mut() {
+                                Some(DirectReadExtent::Zero { len: zlen }) => *zlen += tail,
+                                _ => extents.push(DirectReadExtent::Zero { len: tail }),
+                            }
+                        }
+                    }
+                }
+                BlockSource::Zero => match extents.last_mut() {
+                    Some(DirectReadExtent::Zero { len: zlen }) => *zlen += chunk,
+                    _ => extents.push(DirectReadExtent::Zero { len: chunk }),
+                },
+                BlockSource::Seg { seg_id, byte_off } => {
+                    if !seg_direct_ok {
+                        return Ok(None);
+                    }
+                    let seg_off = byte_off + in_blk as u64;
+                    let file =
+                        if let Some((_, existing)) = seen_segs.iter().find(|(id, _)| *id == seg_id)
+                        {
+                            self.arena
+                                .segments
+                                .validate_unencrypted_seg_range(seg_off, chunk)?;
+                            Arc::clone(existing)
+                        } else {
+                            if seen_segs.len() >= max_seg_handles {
+                                return Ok(None);
+                            }
+                            let opened = match self
+                                .arena
+                                .segments
+                                .open_unencrypted_seg_file_arc(seg_id, seg_off, chunk)
+                            {
+                                Ok(f) => f,
+                                Err(CowError::Io(libc::EMFILE | libc::ENFILE)) => return Ok(None),
+                                Err(e) => return Err(e),
+                            };
+                            seen_segs.push((seg_id, Arc::clone(&opened)));
+                            opened
+                        };
+                    match extents.last_mut() {
+                        Some(DirectReadExtent::Seg {
+                            file: prev_file,
+                            file_off,
+                            len: slen,
+                        }) if Arc::ptr_eq(prev_file, &file)
+                            && *file_off + (*slen as u64) == seg_off =>
+                        {
+                            *slen += chunk;
+                        }
+                        _ => extents.push(DirectReadExtent::Seg {
+                            file,
+                            file_off: seg_off,
+                            len: chunk,
+                        }),
+                    }
+                }
+            }
+            cur_off += chunk as u64;
+            remain -= chunk;
+        }
+        Ok(Some(DirectReadPlan {
+            base_file,
+            extents,
+            seg_bytes_read: self.arena.segments.phys_bytes_read_counter(),
+        }))
+    }
+
+    /// Streams `[offset, offset + len)` directly into `sink` without heap scratch allocations
+    /// or clean-path stack zero-fills.
+    pub fn read_into_sink(
+        &mut self,
+        offset: u64,
+        len: usize,
+        sink: &mut impl Cow3ReadSink,
+    ) -> Result<(), CowError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(CowError::Io(libc::EINVAL))?;
+        if end > self.disk_bytes() {
+            return Err(CowError::Io(libc::EINVAL));
+        }
+
+        if self.dirty.is_empty() {
+            return self
+                .arena
+                .read_range_from_l0_into_sink(&self.active_l0, offset, len, sink);
+        }
+
+        let mut cur_off = offset;
+        let mut remain = len;
+        let mut spill_buf: Option<ZeroizingBuf<COW_BLOCK_SIZE_USIZE>> = None;
+        while remain > 0 {
+            let blk = cur_off / COW_BLOCK_SIZE;
+            if !self.dirty.contains_key(&blk) {
+                let mut clean_end = ((blk + 1) * COW_BLOCK_SIZE).min(end);
+                while clean_end < end {
+                    let next_blk = clean_end / COW_BLOCK_SIZE;
+                    if self.dirty.contains_key(&next_blk) {
+                        break;
+                    }
+                    clean_end = ((next_blk + 1) * COW_BLOCK_SIZE).min(end);
+                }
+                let span = (clean_end - cur_off) as usize;
+                self.arena
+                    .read_range_from_l0_into_sink(&self.active_l0, cur_off, span, sink)?;
+                cur_off = clean_end;
+                remain -= span;
+                continue;
+            }
+            let in_blk = (cur_off % COW_BLOCK_SIZE) as usize;
+            let chunk = remain.min(COW_BLOCK_SIZE_USIZE - in_blk);
+            match self.dirty.get(&blk) {
+                Some(ActiveEntry::InRam { data, .. }) => {
+                    sink.write_bytes(&data[in_blk..in_blk + chunk])?;
+                }
+                Some(ActiveEntry::Tombstone) => {
+                    sink.write_zeros(chunk)?;
+                }
+                Some(ActiveEntry::Spilled { slot, tweak }) => {
+                    let (slot, tweak) = (*slot, *tweak);
+                    let store = self.spill.as_ref().ok_or(CowError::Io(libc::EIO))?;
+                    let scratch =
+                        spill_buf.get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
+                    store.read_slot(slot, tweak, &mut scratch.0)?;
+                    sink.write_bytes(&scratch.0[in_blk..in_blk + chunk])?;
+                }
+                None => unreachable!(),
+            }
+            cur_off += chunk as u64;
+            remain -= chunk;
+        }
         Ok(())
     }
 
@@ -3265,7 +4278,7 @@ impl Cow3Disk {
 
         let mut cur_off = offset;
         let mut pos = 0usize;
-        let mut blk_buf = ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed();
+        let mut blk_buf: Option<ZeroizingBuf<COW_BLOCK_SIZE_USIZE>> = None;
         while pos < dst.len() {
             let blk = cur_off / COW_BLOCK_SIZE;
             if !self.dirty.contains_key(&blk) {
@@ -3286,8 +4299,21 @@ impl Cow3Disk {
             }
             let in_blk = (cur_off % COW_BLOCK_SIZE) as usize;
             let chunk = (dst.len() - pos).min(COW_BLOCK_SIZE_USIZE - in_blk);
-            self.read_single_block(blk, &mut blk_buf.0)?;
-            dst[pos..pos + chunk].copy_from_slice(&blk_buf.0[in_blk..in_blk + chunk]);
+            match self.dirty.get(&blk) {
+                Some(ActiveEntry::InRam { data, .. }) => {
+                    dst[pos..pos + chunk].copy_from_slice(&data[in_blk..in_blk + chunk]);
+                }
+                Some(ActiveEntry::Tombstone) => {
+                    dst[pos..pos + chunk].fill(0);
+                }
+                Some(ActiveEntry::Spilled { .. }) => {
+                    let scratch =
+                        blk_buf.get_or_insert_with(ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed);
+                    self.read_single_block(blk, &mut scratch.0)?;
+                    dst[pos..pos + chunk].copy_from_slice(&scratch.0[in_blk..in_blk + chunk]);
+                }
+                None => unreachable!(),
+            }
             cur_off += chunk as u64;
             pos += chunk;
         }
@@ -3295,40 +4321,324 @@ impl Cow3Disk {
     }
 
     pub fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), CowError> {
+        self.write_at_from_fn(offset, src.len(), |src_pos, dst| {
+            dst.copy_from_slice(&src[src_pos..src_pos + dst.len()]);
+            Ok(())
+        })
+    }
+
+    /// Atomically writes `len` bytes at `offset` using a fallible reader callback
+    /// `read_src(src_offset, dst_slice)` so multi-block scatter-gather guest writes
+    /// execute as a single all-or-nothing transaction with zero intermediate full copy.
+    pub fn write_at_from_fn<F>(
+        &mut self,
+        offset: u64,
+        len: usize,
+        mut read_src: F,
+    ) -> Result<(), CowError>
+    where
+        F: FnMut(usize, &mut [u8]) -> Result<(), CowError>,
+    {
         if self.read_only {
             return Err(CowError::ReadOnly);
         }
-        if src.is_empty() {
+        if len == 0 {
             return Ok(());
         }
         let end = offset
-            .checked_add(src.len() as u64)
+            .checked_add(len as u64)
             .ok_or(CowError::Io(libc::EINVAL))?;
-        if end > self.disk_bytes() {
+        let disk_bytes = self.disk_bytes();
+        if end > disk_bytes {
             return Err(CowError::Io(libc::EINVAL));
         }
-        let mut cur_off = offset;
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let blk = cur_off / COW_BLOCK_SIZE;
-            let blk_off = blk * COW_BLOCK_SIZE;
-            let blk_len = (self.disk_bytes() - blk_off).min(COW_BLOCK_SIZE) as usize;
-            let in_blk = (cur_off - blk_off) as usize;
-            let chunk = (src.len() - pos).min(blk_len - in_blk);
 
-            let mut block_buf = Box::new([0u8; COW_BLOCK_SIZE_USIZE]);
-            if in_blk != 0 || chunk != blk_len {
-                if let Err(e) = self.read_single_block(blk, &mut block_buf) {
-                    zeroize_bytes(block_buf.as_mut_slice());
+        let start_blk = offset / COW_BLOCK_SIZE;
+        let end_blk = (end - 1) / COW_BLOCK_SIZE;
+        let block_count = usize::try_from(end_blk - start_blk + 1)
+            .map_err(|_| CowError::Io(libc::EINVAL))?;
+
+        // Zero-allocation fast path for single-block writes hitting an existing InRam block.
+        if block_count == 1 && self.ram_budget >= COW_BLOCK_SIZE {
+            let first_blk_off = start_blk * COW_BLOCK_SIZE;
+            let first_in_blk = (offset - first_blk_off) as usize;
+            if matches!(self.dirty.get(&start_blk), Some(ActiveEntry::InRam { .. })) {
+                let mut tmp = [0u8; COW_BLOCK_SIZE_USIZE];
+                let read_res = read_src(0, &mut tmp[..len]);
+                if let Err(e) = read_res {
+                    if self.zeroize_ram_blocks() {
+                        zeroize_bytes(&mut tmp[..len]);
+                    }
+                    return Err(e);
+                }
+                self.lru_clock = self.lru_clock.wrapping_add(1);
+                let next_gen = self.lru_clock;
+                if let Some(ActiveEntry::InRam { data, gen, .. }) = self.dirty.get_mut(&start_blk) {
+                    data[first_in_blk..first_in_blk + len].copy_from_slice(&tmp[..len]);
+                    *gen = next_gen;
+                }
+                if self.zeroize_ram_blocks() {
+                    zeroize_bytes(&mut tmp[..len]);
+                }
+                self.lru.push_back((start_blk, next_gen));
+                self.compact_lru_if_needed();
+                return Ok(());
+            }
+        }
+
+        // 1. Pre-validate disk_quota across the entire request before mutating dirty state.
+        let mut new_alloc_blocks: u64 = 0;
+        let mut replaced_tombstones: usize = 0;
+        for blk in start_blk..=end_blk {
+            match self.dirty.get(&blk) {
+                Some(ActiveEntry::InRam { .. } | ActiveEntry::Spilled { .. }) => {}
+                Some(ActiveEntry::Tombstone) => {
+                    new_alloc_blocks += 1;
+                    replaced_tombstones += 1;
+                }
+                None => {
+                    new_alloc_blocks += 1;
+                }
+            }
+        }
+        if new_alloc_blocks > 0 {
+            let add_bytes = new_alloc_blocks
+                .checked_mul(COW_BLOCK_SIZE)
+                .ok_or(CowError::NoSpace)?;
+            let freed_tomb_meta = Self::tombstone_meta_bytes(self.tombstone_count).saturating_sub(
+                Self::tombstone_meta_bytes(self.tombstone_count.saturating_sub(replaced_tombstones)),
+            );
+            let next_alloc = self
+                .quota_used_bytes()
+                .saturating_sub(freed_tomb_meta)
+                .checked_add(add_bytes)
+                .ok_or(CowError::NoSpace)?;
+            if self.disk_quota > 0 && next_alloc > self.disk_quota {
+                return Err(CowError::NoSpace);
+            }
+        }
+
+        // 2. Complete any unaligned head/tail RMW reads before mutating dirty state.
+        let first_blk_off = start_blk * COW_BLOCK_SIZE;
+        let first_blk_len = (disk_bytes - first_blk_off).min(COW_BLOCK_SIZE) as usize;
+        let first_in_blk = (offset - first_blk_off) as usize;
+        let first_chunk = len.min(first_blk_len - first_in_blk);
+        let head_rmw = if first_in_blk != 0 || first_chunk != first_blk_len {
+            let mut buf = ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed();
+            self.read_single_block(start_blk, &mut buf.0)?;
+            read_src(0, &mut buf.0[first_in_blk..first_in_blk + first_chunk])?;
+            Some(buf)
+        } else {
+            None
+        };
+
+        let tail_rmw = if end_blk > start_blk {
+            let last_blk_off = end_blk * COW_BLOCK_SIZE;
+            let last_blk_len = (disk_bytes - last_blk_off).min(COW_BLOCK_SIZE) as usize;
+            let last_chunk = (end - last_blk_off) as usize;
+            if last_chunk != last_blk_len {
+                let mut buf = ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed();
+                self.read_single_block(end_blk, &mut buf.0)?;
+                let src_start = len - last_chunk;
+                read_src(src_start, &mut buf.0[..last_chunk])?;
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut fill_block_payload =
+            |i: usize, dst: &mut [u8; COW_BLOCK_SIZE_USIZE]| -> Result<(), CowError> {
+                if i == 0 {
+                    if let Some(ref h) = head_rmw {
+                        dst.copy_from_slice(&h.0);
+                        return Ok(());
+                    }
+                }
+                if i + 1 == block_count && end_blk > start_blk {
+                    if let Some(ref t) = tail_rmw {
+                        dst.copy_from_slice(&t.0);
+                        return Ok(());
+                    }
+                }
+                let blk = start_blk + i as u64;
+                let blk_off = blk * COW_BLOCK_SIZE;
+                let blk_len = (disk_bytes - blk_off).min(COW_BLOCK_SIZE) as usize;
+                let src_pos = (blk_off - offset) as usize;
+                read_src(src_pos, &mut dst[..blk_len])?;
+                if blk_len < COW_BLOCK_SIZE_USIZE {
+                    dst[blk_len..].fill(0);
+                }
+                Ok(())
+            };
+
+        // 3. Stage any blocks that exceed ram_budget directly into fresh spill slots first.
+        //    Any failure releases only these fresh slots, leaving all existing state intact.
+        let max_ram_blks = (self.ram_budget / COW_BLOCK_SIZE) as usize;
+        let ram_start_idx = block_count.saturating_sub(max_ram_blks);
+        let mut staged_spills: Vec<(u64, u64, u64)> = Vec::with_capacity(ram_start_idx);
+        if ram_start_idx > 0 {
+            let mut tmp = ZeroizingBuf::<COW_BLOCK_SIZE_USIZE>::zeroed();
+            for i in 0..ram_start_idx {
+                let blk = start_blk + i as u64;
+                if let Err(e) = fill_block_payload(i, &mut tmp.0) {
+                    if let Some(ref mut store) = self.spill {
+                        for &(_, s, _) in &staged_spills {
+                            store.release_slot(s);
+                        }
+                    }
+                    return Err(e);
+                }
+                let spill_res = (|| -> Result<(u64, u64), CowError> {
+                    let store = self.ensure_spill()?;
+                    let slot = store.alloc_slot();
+                    let tweak = match store.alloc_tweak() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            store.release_slot(slot);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = store.write_slot(slot, tweak, &tmp.0) {
+                        store.release_slot(slot);
+                        return Err(e);
+                    }
+                    Ok((slot, tweak))
+                })();
+                match spill_res {
+                    Ok((slot, tweak)) => staged_spills.push((blk, slot, tweak)),
+                    Err(e) => {
+                        if let Some(ref mut store) = self.spill {
+                            for &(_, s, _) in &staged_spills {
+                                store.release_slot(s);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // 3b. Materialize RAM-window target blocks before mutating `self.dirty` so a read_src
+        //     error cannot leave partial state behind.
+        let mut staged_ram: Vec<(u64, RamBlock)> =
+            Vec::with_capacity(block_count - ram_start_idx);
+        for i in ram_start_idx..block_count {
+            let blk = start_blk + i as u64;
+            let mut block_buf = self.alloc_ram_block();
+            if let Err(e) = fill_block_payload(i, block_buf.as_array_mut()) {
+                self.recycle_ram_block(block_buf);
+                for (_, b) in staged_ram {
+                    self.recycle_ram_block(b);
+                }
+                if let Some(ref mut store) = self.spill {
+                    for &(_, s, _) in &staged_spills {
+                        store.release_slot(s);
+                    }
+                }
+                return Err(e);
+            }
+            staged_ram.push((blk, block_buf));
+        }
+
+        // 4. Evict enough cold InRam blocks strictly outside [start_blk..=end_blk] so the
+        //    RAM window commits within ram_budget without touching target blocks beforehand.
+        let ram_window_start = start_blk + ram_start_idx as u64;
+        if ram_start_idx < block_count {
+            let mut needed_new_ram_blks: u64 = 0;
+            for blk in ram_window_start..=end_blk {
+                if !matches!(self.dirty.get(&blk), Some(ActiveEntry::InRam { .. })) {
+                    needed_new_ram_blks += 1;
+                }
+            }
+            let mut freed_in_spill_prefix: u64 = 0;
+            for blk in start_blk..ram_window_start {
+                if matches!(self.dirty.get(&blk), Some(ActiveEntry::InRam { .. })) {
+                    freed_in_spill_prefix += 1;
+                }
+            }
+            let net_add_bytes = needed_new_ram_blks
+                .saturating_sub(freed_in_spill_prefix)
+                .saturating_mul(COW_BLOCK_SIZE);
+            if self.ram_used_bytes.saturating_add(net_add_bytes) > self.ram_budget {
+                let target_ram = self.ram_budget.saturating_sub(net_add_bytes);
+                if let Err(e) =
+                    self.evict_cold_outside_range_until(target_ram, Some((start_blk, end_blk)))
+                {
+                    for (_, b) in staged_ram {
+                        self.recycle_ram_block(b);
+                    }
+                    if let Some(ref mut store) = self.spill {
+                        for &(_, s, _) in &staged_spills {
+                            store.release_slot(s);
+                        }
+                    }
                     return Err(e);
                 }
             }
-            block_buf[in_blk..in_blk + chunk].copy_from_slice(&src[pos..pos + chunk]);
-            self.put_dirty_block(blk, block_buf)?;
-
-            cur_off += chunk as u64;
-            pos += chunk;
         }
+
+        // 5. Commit all target blocks atomically in memory (infallible).
+        for (blk, slot, tweak) in staged_spills {
+            let old = self
+                .dirty
+                .insert(blk, ActiveEntry::Spilled { slot, tweak });
+            match old {
+                Some(ActiveEntry::InRam { data, .. }) => {
+                    self.ram_used_bytes = self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);
+                    self.recycle_ram_block(data);
+                }
+                Some(ActiveEntry::Spilled { slot: old_slot, .. }) => {
+                    if let Some(ref mut store) = self.spill {
+                        store.release_slot(old_slot);
+                    }
+                }
+                Some(ActiveEntry::Tombstone) => {
+                    self.tombstone_count = self.tombstone_count.saturating_sub(1);
+                    self.allocated_bytes += COW_BLOCK_SIZE;
+                }
+                None => {
+                    self.allocated_bytes += COW_BLOCK_SIZE;
+                }
+            }
+        }
+
+        for (blk, block_buf) in staged_ram {
+            self.lru_clock = self.lru_clock.wrapping_add(1);
+            let gen = self.lru_clock;
+            let old = self.dirty.insert(
+                blk,
+                ActiveEntry::InRam {
+                    data: block_buf,
+                    gen,
+                },
+            );
+            self.lru.push_back((blk, gen));
+            match old {
+                Some(ActiveEntry::InRam { data, .. }) => {
+                    self.recycle_ram_block(data);
+                }
+                Some(ActiveEntry::Spilled { slot: old_slot, .. }) => {
+                    if let Some(ref mut store) = self.spill {
+                        store.release_slot(old_slot);
+                    }
+                    self.ram_used_bytes += COW_BLOCK_SIZE;
+                }
+                Some(ActiveEntry::Tombstone) => {
+                    self.tombstone_count = self.tombstone_count.saturating_sub(1);
+                    self.ram_used_bytes += COW_BLOCK_SIZE;
+                    self.allocated_bytes += COW_BLOCK_SIZE;
+                }
+                None => {
+                    self.ram_used_bytes += COW_BLOCK_SIZE;
+                    self.allocated_bytes += COW_BLOCK_SIZE;
+                }
+            }
+        }
+        self.trim_free_ram_pool();
+        self.compact_lru_if_needed();
         Ok(())
     }
 
@@ -3349,20 +4659,36 @@ impl Cow3Disk {
             if in_blk == 0 && remain >= blk_len {
                 let was_tomb = matches!(self.dirty.get(&blk), Some(ActiveEntry::Tombstone));
                 if !was_tomb {
+                    if self.disk_quota > 0 {
+                        let cur_meta = Self::tombstone_meta_bytes(self.tombstone_count);
+                        let next_meta = Self::tombstone_meta_bytes(self.tombstone_count + 1);
+                        let add_meta = next_meta.saturating_sub(cur_meta);
+                        if add_meta > 0
+                            && self.quota_used_bytes().saturating_add(add_meta)
+                                > self.disk_quota.saturating_add(COW_BLOCK_SIZE * 16)
+                        {
+                            return Err(CowError::NoSpace);
+                        }
+                    }
                     if self.ephemeral_overlay {
                         if self.tombstone_count >= MAX_EPHEMERAL_TOMBSTONES {
                             return Err(CowError::NoSpace);
                         }
                     } else if self.tombstone_count >= self.max_pending_tombstones {
-                        if self.disk_quota > 0
-                            && self.quota_used_bytes()
-                                >= self.disk_quota.saturating_add(COW_BLOCK_SIZE * 16)
-                        {
-                            return Err(CowError::NoSpace);
+                        let hit_hard_cap = self.tombstone_count >= MAX_EPHEMERAL_TOMBSTONES;
+                        if self.allocated_bytes == 0 || hit_hard_cap {
+                            if self.disk_quota > 0
+                                && self.quota_used_bytes()
+                                    >= self.disk_quota.saturating_add(COW_BLOCK_SIZE * 16)
+                            {
+                                return Err(CowError::NoSpace);
+                            }
+                            // Auto-flush pure-tombstone sets at max_pending_tombstones, and flush
+                            // dirty+tombstone sets at MAX_EPHEMERAL_TOMBSTONES (4 GiB) so large
+                            // write-back fstrim passes never fail with NoSpace.
+                            self.commit_internal_flush_tip(false)
+                                .map_err(|e| Self::map_commit_err("discard flush", e))?;
                         }
-                        // Flush internal tip to keep pending tombstone RAM strictly bounded.
-                        self.commit_internal_flush_tip(false)
-                            .map_err(|_| CowError::Io(libc::EIO))?;
                     }
                 }
                 if let Some(old) = self.dirty.insert(blk, ActiveEntry::Tombstone) {
@@ -3374,7 +4700,7 @@ impl Cow3Disk {
                                 self.allocated_bytes.saturating_sub(COW_BLOCK_SIZE);
                             self.tombstone_count += 1;
                         }
-                        ActiveEntry::Spilled { slot } => {
+                        ActiveEntry::Spilled { slot, .. } => {
                             if let Some(ref mut store) = self.spill {
                                 store.release_slot(slot);
                             }
@@ -3406,15 +4732,19 @@ impl Cow3Disk {
         Ok(())
     }
 
-    fn pending_committed_delta_bytes(&self) -> u64 {
-        let tomb_meta = if self.tombstone_count > 0 {
-            ((self.tombstone_count as u64).saturating_mul(16))
+    fn tombstone_meta_bytes(tombstone_count: usize) -> u64 {
+        if tombstone_count > 0 {
+            ((tombstone_count as u64).saturating_mul(16))
                 .div_ceil(COW_BLOCK_SIZE)
                 .saturating_mul(COW_BLOCK_SIZE)
         } else {
             0
-        };
-        self.allocated_bytes.saturating_add(tomb_meta)
+        }
+    }
+
+    fn pending_committed_delta_bytes(&self) -> u64 {
+        self.allocated_bytes
+            .saturating_add(Self::tombstone_meta_bytes(self.tombstone_count))
     }
 
     fn clear_dirty_state(&mut self, committed_user_snap: Option<u64>, retain_committed: bool) {
@@ -3435,10 +4765,27 @@ impl Cow3Disk {
                     .saturating_add(committed_delta);
             }
         }
-        self.dirty.clear();
+        self.ram_used_bytes = 0;
+        let pool_cap = self.free_ram_pool_cap();
+        if self.free_ram_blocks.len() > pool_cap {
+            self.free_ram_blocks.truncate(pool_cap);
+        }
+        let zeroize = self.zeroize_ram_blocks();
+        for (_, entry) in self.dirty.drain() {
+            if let ActiveEntry::InRam { mut data, .. } = entry {
+                if self.free_ram_blocks.len() < pool_cap {
+                    if zeroize {
+                        zeroize_bytes(data.as_array_mut());
+                        data.zeroize_on_drop = true;
+                    } else {
+                        data.zeroize_on_drop = false;
+                    }
+                    self.free_ram_blocks.push(data);
+                }
+            }
+        }
         self.tombstone_count = 0;
         self.lru.clear();
-        self.ram_used_bytes = 0;
         self.allocated_bytes = 0;
         self.spill = None;
     }
@@ -3457,6 +4804,7 @@ impl Cow3Disk {
         &mut self,
         force_sync: bool,
         is_user_snapshot: bool,
+        retire_snaps: &[u64],
     ) -> Result<u64, String> {
         if self.read_only {
             return Err("cannot commit snapshot on read-only KIDOCOW3 disk".to_string());
@@ -3468,7 +4816,7 @@ impl Cow3Disk {
             .arena
             .l0_for_snap(self.active_snap_id)
             .map_err(|e| format!("resolve parent snapshot {}: {e}", self.active_snap_id))?;
-        let (new_snap, new_l0) = self.arena.commit_streaming_with_l0(
+        let (new_snap, new_l0) = self.arena.commit_streaming_with_l0_and_retire(
             self.active_snap_id,
             parent_l0,
             &sorted,
@@ -3477,18 +4825,47 @@ impl Cow3Disk {
                     dst.copy_from_slice(data.as_slice());
                     Ok(())
                 }
-                Some(ActiveEntry::Spilled { slot }) => {
+                Some(ActiveEntry::Spilled { slot, tweak }) => {
                     let store = spill_ref.as_ref().ok_or(CowError::Io(libc::EIO))?;
-                    store.read_slot(*slot, blk, dst)
+                    store.read_slot(*slot, *tweak, dst)
                 }
                 _ => Err(CowError::InvalidFormat),
             },
             force_sync,
+            retire_snaps,
         )?;
         self.active_snap_id = new_snap;
         self.active_l0 = new_l0;
         self.clear_dirty_state(is_user_snapshot.then_some(new_snap), true);
         Ok(new_snap)
+    }
+
+    fn drain_deferred_retire_tips_shared(&mut self) {
+        if !self.shared_writer || self.deferred_retire_tips.is_empty() {
+            return;
+        }
+        let active = self.active_snap_id;
+        let to_retire: Vec<u64> = self
+            .deferred_retire_tips
+            .iter()
+            .copied()
+            .filter(|&id| id != 0 && id != active)
+            .collect();
+        if to_retire.is_empty() {
+            self.deferred_retire_tips.clear();
+            return;
+        }
+        let strict_key = self.strict_key.as_ref();
+        if self
+            .arena
+            .with_shared_writer_lock(strict_key, |arena| {
+                arena.delete_snapshots_batch(&to_retire, true)
+            })
+            .is_ok()
+        {
+            self.deferred_retire_tips
+                .retain(|id| !to_retire.contains(id));
+        }
     }
 
     fn commit_shared_inner(
@@ -3504,21 +4881,45 @@ impl Cow3Disk {
                 "cannot commit strict ephemeral overlay into a standard KIDOCOW3 arena".to_string(),
             );
         }
+        if self.ephemeral_overlay && self.disk_quota > 0 {
+            // Detached ephemeral snapshots keep the live dirty overlay intact
+            // (`replace_active == false`) while also charging `pending_committed_delta_bytes()`
+            // to `snapshot_committed_bytes`, so post-commit `quota_used_bytes()` will be
+            // `quota_used_bytes() + pending_committed_delta_bytes()`.
+            let projected = self
+                .quota_used_bytes()
+                .saturating_add(self.pending_committed_delta_bytes());
+            if projected > self.disk_quota.saturating_add(COW_BLOCK_SIZE * 16) {
+                return Err(format!(
+                    "KIDOCOW3 detached snapshot exceeds disk quota ({projected} > {})",
+                    self.disk_quota
+                ));
+            }
+        }
         let sorted = self.sorted_dirty_entries();
         let dirty_ref = &self.dirty;
         let spill_ref = &self.spill;
         let active_snap_id = self.active_snap_id;
         let fallback_l0 = &self.active_l0;
         let prev_owned_tip = self.ephemeral_flush_tip;
+        let mut pending_retire = std::mem::take(&mut self.pending_retire_tips);
+        let deferred_batch: Vec<u64> = self
+            .deferred_retire_tips
+            .iter()
+            .copied()
+            .filter(|&id| id != 0 && id != active_snap_id)
+            .collect();
         let ephemeral_overlay = self.ephemeral_overlay;
         let tip_file = self.tip_file.as_deref();
+        #[cfg(test)]
+        let fail_tip_post_rename_sync = self.fail_tip_post_rename_sync;
         let strict_key = self.strict_key.as_ref();
 
         let effective_sync = force_sync
             || is_user_snapshot
             || (!ephemeral_overlay && tip_file.is_some());
 
-        let ((ret_snap, next_active, next_owned, next_l0, replace_active), committed_epoch) =
+        let commit_res =
             self.arena.with_shared_writer_lock(strict_key, |arena| {
                 let parent_l0 = if active_snap_id == 0 {
                     vec![PHYS_UNALLOC; arena.geom.l0_slots]
@@ -3540,7 +4941,7 @@ impl Cow3Disk {
                     ));
                 };
 
-                let (committed_id, committed_l0) = arena.commit_streaming_with_l0(
+                let (committed_id, committed_l0) = arena.commit_streaming_with_l0_and_retire(
                     active_snap_id,
                     parent_l0,
                     &sorted,
@@ -3549,13 +4950,14 @@ impl Cow3Disk {
                             dst.copy_from_slice(data.as_slice());
                             Ok(())
                         }
-                        Some(ActiveEntry::Spilled { slot }) => {
+                        Some(ActiveEntry::Spilled { slot, tweak }) => {
                             let store = spill_ref.as_ref().ok_or(CowError::Io(libc::EIO))?;
-                            store.read_slot(*slot, blk, dst)
+                            store.read_slot(*slot, *tweak, dst)
                         }
                         _ => Err(CowError::InvalidFormat),
                     },
                     effective_sync,
+                    &deferred_batch,
                 )?;
 
                 if ephemeral_overlay {
@@ -3585,35 +4987,100 @@ impl Cow3Disk {
                         }
                     };
                     if let Some(tf) = tip_file {
-                        if let Err(e) = write_tip_file_atomic(tf, next_tip_id) {
-                            let _ = arena.delete_snapshot_with_sync(next_tip_id, true);
-                            let _ = arena.delete_snapshot_with_sync(committed_id, true);
-                            return Err(e);
+                        let body = format!("{next_tip_id}\n");
+                        match write_tip_body_atomic_inner(
+                            tf,
+                            body.as_bytes(),
+                            #[cfg(test)]
+                            fail_tip_post_rename_sync,
+                        ) {
+                            Ok(()) => {
+                                // Newer tip is now durably published; retire any prior
+                                // PostRenameSync orphaned tips and superseded old tip in
+                                // a single batched manifest sync.
+                                let mut batch_del: Vec<u64> = pending_retire
+                                    .iter()
+                                    .copied()
+                                    .filter(|&id| {
+                                        id != committed_id
+                                            && id != next_tip_id
+                                            && id != active_snap_id
+                                            && arena.snapshot_record(id).is_some()
+                                    })
+                                    .collect();
+                                if let Some(old_tip) = prev_owned_tip {
+                                    if old_tip != committed_id
+                                        && old_tip != next_tip_id
+                                        && arena.snapshot_record(old_tip).is_some()
+                                        && !batch_del.contains(&old_tip)
+                                    {
+                                        batch_del.push(old_tip);
+                                    }
+                                }
+                                if batch_del.is_empty()
+                                    || arena.delete_snapshots_batch(&batch_del, true).is_ok()
+                                {
+                                    pending_retire.retain(|id| !batch_del.contains(id));
+                                } else if let Some(old_tip) = prev_owned_tip {
+                                    if old_tip != committed_id
+                                        && old_tip != next_tip_id
+                                        && !pending_retire.contains(&old_tip)
+                                    {
+                                        pending_retire.push(old_tip);
+                                    }
+                                }
+                            }
+                            Err(TipWriteError::PreRename(e)) => {
+                                let _ = arena.delete_snapshots_batch(&[next_tip_id, committed_id], true);
+                                return Err(e);
+                            }
+                            Err(TipWriteError::PostRenameSync(e)) => {
+                                // renameat already published next_tip_id to cow3.tip; retain
+                                // both snapshots until a later tip publish succeeds durably.
+                                if !pending_retire.contains(&next_tip_id) {
+                                    pending_retire.push(next_tip_id);
+                                }
+                                if !pending_retire.contains(&committed_id) {
+                                    pending_retire.push(committed_id);
+                                }
+                                return Err(e);
+                            }
                         }
-                    }
-                    if let Some(old_tip) = prev_owned_tip {
-                        if old_tip != committed_id && old_tip != next_tip_id {
-                            let _ = arena.delete_snapshot_with_sync(old_tip, true);
+                    } else if let Some(old_tip) = prev_owned_tip {
+                        if old_tip != committed_id
+                            && old_tip != next_tip_id
+                            && arena.snapshot_record(old_tip).is_some()
+                            && arena.delete_snapshot_with_sync(old_tip, true).is_err()
+                            && !pending_retire.contains(&old_tip)
+                        {
+                            pending_retire.push(old_tip);
                         }
                     }
                     let owned_after = tip_file.map(|_| next_tip_id);
                     Ok((committed_id, next_tip_id, owned_after, next_tip_l0, true))
                 } else {
-                    if let Some(tf) = tip_file {
-                        if let Err(e) = write_tip_file_atomic(tf, committed_id) {
-                            let _ = arena.delete_snapshot_with_sync(committed_id, true);
-                            return Err(e);
-                        }
-                    }
                     if let Some(old_tip) = prev_owned_tip {
-                        if old_tip == active_snap_id && old_tip != committed_id {
-                            let _ = arena.delete_snapshot_with_sync(old_tip, effective_sync);
+                        if old_tip == active_snap_id
+                            && old_tip != committed_id
+                            && arena.snapshot_record(old_tip).is_some()
+                            && arena
+                                .delete_snapshot_with_sync(old_tip, effective_sync)
+                                .is_err()
+                            && !pending_retire.contains(&old_tip)
+                        {
+                            pending_retire.push(old_tip);
                         }
                     }
-                    let owned_after = tip_file.map(|_| committed_id);
-                    Ok((committed_id, committed_id, owned_after, committed_l0, true))
+                    Ok((committed_id, committed_id, None, committed_l0, true))
                 }
-            })?;
+            });
+        self.pending_retire_tips = pending_retire;
+        if commit_res.is_ok() {
+            self.deferred_retire_tips
+                .retain(|id| !deferred_batch.contains(id));
+        }
+        let ((ret_snap, next_active, next_owned, next_l0, replace_active), committed_epoch) =
+            commit_res?;
 
         if replace_active {
             self.active_snap_id = next_active;
@@ -3646,10 +5113,184 @@ impl Cow3Disk {
         if self.shared_writer {
             return self.commit_shared_inner(true, true);
         }
-        let new_snap = self.commit_overlay_inner(false, true)?;
+        let new_snap = self.commit_overlay_inner(false, true, &[])?;
         // Explicit user snapshot becomes permanent (not auto-deleted by later flushes).
         self.ephemeral_flush_tip = None;
         Ok(new_snap)
+    }
+
+    /// Prepares a shared-arena tip-file flush by committing dirty blocks to segment + manifest
+    /// (piggybacking previously superseded flush tip deletions onto the same manifest sync)
+    /// and releasing `flock(header.kc3)` BEFORE publishing `cow3.tip`.
+    ///
+    /// Returns `Ok(Some(prep))` when the caller must run
+    /// [`Cow3Disk::publish_shared_flush_tip`] WITHOUT holding `Mutex<Cow3Disk>` and then pass
+    /// the outcome to [`Cow3Disk::finish_shared_flush`]. For all other modes (ephemeral,
+    /// read-only, exclusive, clean, or no tip file), finishes inline and returns `Ok(None)`.
+    pub fn prepare_shared_flush(
+        &mut self,
+        sync: bool,
+    ) -> Result<Option<PreparedSharedFlushTip>, CowError> {
+        if self.read_only || self.ephemeral_overlay {
+            return Ok(None);
+        }
+        if !self.dirty.is_empty() && (sync || self.auto_commit_on_flush) {
+            if self.shared_writer && self.tip_file.is_some() {
+                if self.strict_ephemeral_over_standard {
+                    return Err(Self::map_commit_err(
+                        "flush commit",
+                        "cannot commit strict ephemeral overlay into a standard KIDOCOW3 arena"
+                            .to_string(),
+                    ));
+                }
+                let sorted = self.sorted_dirty_entries();
+                let dirty_ref = &self.dirty;
+                let spill_ref = &self.spill;
+                let active_snap_id = self.active_snap_id;
+                let prev_owned_tip = self.ephemeral_flush_tip;
+                let tip_path = self.tip_file.clone().unwrap();
+                let deferred_batch: Vec<u64> = self
+                    .deferred_retire_tips
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != 0 && id != active_snap_id)
+                    .collect();
+                let strict_key = self.strict_key.as_ref();
+                let effective_sync = true;
+
+                let ((committed_id, committed_l0), committed_epoch) = self
+                    .arena
+                    .with_shared_writer_lock(strict_key, |arena| {
+                        let parent_l0 = if active_snap_id == 0 {
+                            vec![PHYS_UNALLOC; arena.geom.l0_slots]
+                        } else if let Some(rec) = arena.snapshot_record(active_snap_id) {
+                            rec.l0_ptrs.clone()
+                        } else {
+                            return Err(format!(
+                                "KIDOCOW3 container tip snapshot {active_snap_id} missing from manifest"
+                            ));
+                        };
+                        arena.commit_streaming_with_l0_and_retire(
+                            active_snap_id,
+                            parent_l0,
+                            &sorted,
+                            |blk, dst| match dirty_ref.get(&blk) {
+                                Some(ActiveEntry::InRam { data, .. }) => {
+                                    dst.copy_from_slice(data.as_slice());
+                                    Ok(())
+                                }
+                                Some(ActiveEntry::Spilled { slot, tweak }) => {
+                                    let store = spill_ref.as_ref().ok_or(CowError::Io(libc::EIO))?;
+                                    store.read_slot(*slot, *tweak, dst)
+                                }
+                                _ => Err(CowError::InvalidFormat),
+                            },
+                            effective_sync,
+                            &deferred_batch,
+                        )
+                    })
+                    .map_err(|e| Self::map_commit_err("flush commit", e))?;
+
+                // Previously superseded tips were durably retired inside the manifest sync above.
+                self.deferred_retire_tips
+                    .retain(|id| !deferred_batch.contains(id));
+
+                return Ok(Some(PreparedSharedFlushTip {
+                    committed_id,
+                    committed_l0,
+                    committed_epoch,
+                    tip_path,
+                    prev_owned_tip,
+                    effective_sync,
+                    #[cfg(test)]
+                    fail_tip_post_rename_sync: self.fail_tip_post_rename_sync,
+                }));
+            }
+            self.commit_internal_flush_tip(sync)
+                .map_err(|e| Self::map_commit_err("flush commit", e))?;
+        } else if sync && self.shared_writer && self.needs_durable_sync {
+            let strict_key = self.strict_key.as_ref();
+            self.arena
+                .with_shared_writer_lock(strict_key, |arena| {
+                    arena.sync_durable().map_err(|e| format!("sync KIDOCOW3: {e}"))
+                })
+                .map_err(|e| Self::map_commit_err("durable sync", e))?;
+            self.needs_durable_sync = false;
+        }
+        if sync && !self.shared_writer {
+            self.arena.sync_durable()?;
+        }
+        Ok(None)
+    }
+
+    /// Publishes `cow3.tip` atomically without holding `flock(header.kc3)` or `Mutex<Cow3Disk>`.
+    pub fn publish_shared_flush_tip(prep: &PreparedSharedFlushTip) -> Result<(), TipWriteError> {
+        let body = format!("{}\n", prep.committed_id);
+        write_tip_body_atomic_inner(
+            &prep.tip_path,
+            body.as_bytes(),
+            #[cfg(test)]
+            prep.fail_tip_post_rename_sync,
+        )
+    }
+
+    /// Finalizes a prepared shared-arena flush after [`Cow3Disk::publish_shared_flush_tip`].
+    ///
+    /// On success, advances `active_snap_id`/`active_l0`/`EpochLease`, clears dirty blocks,
+    /// and queues superseded tips into `deferred_retire_tips` so they retire inside the next
+    /// commit's manifest sync with zero extra `fdatasync(2)`.
+    pub fn finish_shared_flush(
+        &mut self,
+        prep: PreparedSharedFlushTip,
+        publish_res: Result<(), TipWriteError>,
+    ) -> Result<(), CowError> {
+        match publish_res {
+            Ok(()) => {
+                let prev_active = self.active_snap_id;
+                // Any prior PostRenameSync orphans and the superseded flush tip are now safely
+                // unreachable from `cow3.tip`; defer their manifest deletion to the next commit
+                // (or clean Drop / GC) to avoid a second manifest fdatasync per flush.
+                let mut prior_orphans = std::mem::take(&mut self.pending_retire_tips);
+                for orphan_id in prior_orphans.drain(..) {
+                    if orphan_id != 0
+                        && orphan_id != prep.committed_id
+                        && !self.deferred_retire_tips.contains(&orphan_id)
+                    {
+                        self.deferred_retire_tips.push(orphan_id);
+                    }
+                }
+                if let Some(old_tip) = prep.prev_owned_tip {
+                    if old_tip == prev_active
+                        && old_tip != prep.committed_id
+                        && !self.deferred_retire_tips.contains(&old_tip)
+                    {
+                        self.deferred_retire_tips.push(old_tip);
+                    }
+                }
+                self.active_snap_id = prep.committed_id;
+                self.ephemeral_flush_tip = Some(prep.committed_id);
+                self.active_l0 = prep.committed_l0;
+                self.clear_dirty_state(None, true);
+                self.needs_durable_sync = !prep.effective_sync && !self.arena.cfg.sync_on_commit;
+                self.arena.advance_arena_lease(prep.committed_epoch);
+                Ok(())
+            }
+            Err(TipWriteError::PreRename(e)) => {
+                let strict_key = self.strict_key.as_ref();
+                let _ = self.arena.with_shared_writer_lock(strict_key, |arena| {
+                    arena.delete_snapshot_with_sync(prep.committed_id, true)
+                });
+                Err(Self::map_commit_err("flush commit", e))
+            }
+            Err(TipWriteError::PostRenameSync(e)) => {
+                // renameat already published committed_id to cow3.tip; retain it until a
+                // subsequent tip publish succeeds durably.
+                if !self.pending_retire_tips.contains(&prep.committed_id) {
+                    self.pending_retire_tips.push(prep.committed_id);
+                }
+                Err(Self::map_commit_err("flush commit", e))
+            }
+        }
     }
 
     fn commit_internal_flush_tip(&mut self, force_sync: bool) -> Result<u64, String> {
@@ -3657,16 +5298,32 @@ impl Cow3Disk {
             if self.ephemeral_overlay {
                 return Ok(self.active_snap_id);
             }
+            if self.tip_file.is_some() {
+                if let Some(prep) = self
+                    .prepare_shared_flush(force_sync)
+                    .map_err(|e| format!("flush commit: {e}"))?
+                {
+                    let committed_id = prep.committed_id;
+                    let pub_res = Self::publish_shared_flush_tip(&prep);
+                    self.finish_shared_flush(prep, pub_res)
+                        .map_err(|e| format!("flush commit: {e}"))?;
+                    return Ok(committed_id);
+                }
+                return Ok(self.active_snap_id);
+            }
             return self.commit_shared_inner(force_sync, false);
         }
         let prev_ephemeral = self.ephemeral_flush_tip;
         let prev_active = self.active_snap_id;
-        let new_snap = self.commit_overlay_inner(force_sync, false)?;
-        if let Some(old_tip) = prev_ephemeral {
-            if old_tip == prev_active && old_tip != new_snap {
-                let _ = self.arena.delete_snapshot_with_sync(old_tip, force_sync);
+        let retire_slice: [u64; 1];
+        let retire: &[u64] = match prev_ephemeral {
+            Some(old_tip) if old_tip == prev_active && old_tip != 0 => {
+                retire_slice = [old_tip];
+                &retire_slice
             }
-        }
+            _ => &[],
+        };
+        let new_snap = self.commit_overlay_inner(force_sync, false, retire)?;
         self.ephemeral_flush_tip = Some(new_snap);
         Ok(new_snap)
     }
@@ -3686,12 +5343,21 @@ impl Cow3Disk {
         Ok(())
     }
 
-    pub fn delete_snapshot(&mut self, snap_id: u64) -> Result<(), String> {
-        if snap_id == self.active_snap_id && snap_id != 0 {
-            return Err("cannot delete currently active snapshot".to_string());
+    pub fn has_deferred_retire_tips(&self) -> bool {
+        !self.deferred_retire_tips.is_empty()
+    }
+
+    pub fn drain_deferred_retire_tips(&mut self) {
+        if self.shared_writer {
+            self.drain_deferred_retire_tips_shared();
         }
-        if self.ephemeral_flush_tip == Some(snap_id) {
-            self.ephemeral_flush_tip = None;
+    }
+
+    pub fn delete_snapshot(&mut self, snap_id: u64) -> Result<(), String> {
+        if (snap_id == self.active_snap_id && snap_id != 0)
+            || self.pending_retire_tips.contains(&snap_id)
+        {
+            return Err("cannot delete currently active or published tip snapshot".to_string());
         }
         if self.shared_writer {
             let strict_key = self.strict_key.as_ref();
@@ -3703,6 +5369,10 @@ impl Cow3Disk {
         } else {
             self.arena.delete_snapshot(snap_id)?;
         }
+        if self.ephemeral_flush_tip == Some(snap_id) {
+            self.ephemeral_flush_tip = None;
+        }
+        self.deferred_retire_tips.retain(|&id| id != snap_id);
         if let Some(charged) = self.snapshot_charges.remove(&snap_id) {
             self.snapshot_committed_bytes = self.snapshot_committed_bytes.saturating_sub(charged);
         }
@@ -3711,6 +5381,7 @@ impl Cow3Disk {
 
     pub fn run_gc(&mut self) -> Result<GcStats, String> {
         if self.shared_writer {
+            self.drain_deferred_retire_tips_shared();
             let strict_key = self.strict_key.as_ref();
             let (stats, _) = self
                 .arena
@@ -3751,9 +5422,9 @@ impl Cow3Disk {
                     dst.copy_from_slice(data.as_slice());
                     Ok(())
                 }
-                Some(ActiveEntry::Spilled { slot }) => {
+                Some(ActiveEntry::Spilled { slot, tweak }) => {
                     let store = spill_ref.as_ref().ok_or(CowError::Io(libc::EIO))?;
-                    store.read_slot(*slot, blk, dst)
+                    store.read_slot(*slot, *tweak, dst)
                 }
                 _ => Err(CowError::InvalidFormat),
             },
@@ -3773,39 +5444,113 @@ impl Cow3Disk {
             .export_delta(target_snap_id, parent_snap_id, dst_path)
     }
 
+    /// Returns an independent read-only shared-arena export handle when this disk is attached
+    /// to a shared arena, enabling lock-free snapshot-to-snapshot delta export during live
+    /// migration pre-copy rounds without holding `Mutex<Cow3Disk>` or stalling guest I/O.
+    pub fn ro_export_handle(&self) -> Option<Cow3RoExportHandle> {
+        if !self.shared_writer {
+            return None;
+        }
+        let base_path = self.base_path.clone()?;
+        Some(Cow3RoExportHandle {
+            arena_dir: self.arena.arena_dir().to_path_buf(),
+            base_path,
+            strict_key: self.strict_key.as_ref().map(|k| ZeroizingKey(k.0)),
+            allow_strict_ro_standard: self.ephemeral_overlay,
+        })
+    }
+
     pub fn flush(&mut self, sync: bool) -> Result<(), CowError> {
-        if self.read_only || self.ephemeral_overlay {
-            return Ok(());
-        }
-        if !self.dirty.is_empty() && (sync || self.auto_commit_on_flush) {
-            self.commit_internal_flush_tip(sync)
-                .map_err(|_| CowError::Io(libc::EIO))?;
-        } else if sync && self.shared_writer && self.needs_durable_sync {
-            let strict_key = self.strict_key.as_ref();
-            self.arena
-                .with_shared_writer_lock(strict_key, |arena| {
-                    arena.sync_durable().map_err(|e| format!("sync KIDOCOW3: {e}"))
-                })
-                .map_err(|_| CowError::Io(libc::EIO))?;
-            self.needs_durable_sync = false;
-        }
-        if sync && !self.shared_writer {
-            self.arena.sync_durable()?;
+        if let Some(prep) = self.prepare_shared_flush(sync)? {
+            let pub_res = Self::publish_shared_flush_tip(&prep);
+            self.finish_shared_flush(prep, pub_res)?;
         }
         Ok(())
     }
 }
 
+/// Independent read-only handle for exporting immutable committed `KIDOCOW3` snapshots
+/// without holding the live VM's `Mutex<Cow3Disk>` or arena writer lock.
+pub struct Cow3RoExportHandle {
+    arena_dir: PathBuf,
+    base_path: PathBuf,
+    strict_key: Option<ZeroizingKey>,
+    allow_strict_ro_standard: bool,
+}
+
+impl Cow3RoExportHandle {
+    pub fn export_delta_snapshot(
+        &self,
+        target_snap_id: u64,
+        parent_snap_id: u64,
+        dst_path: &Path,
+    ) -> Result<crate::cow3::delta::DeltaExportStats, String> {
+        let mut ro_arena = Cow3Arena::open_ro_shared(
+            &self.arena_dir,
+            &self.base_path,
+            None,
+            self.allow_strict_ro_standard,
+            self.strict_key.as_ref(),
+        )?;
+        ro_arena.export_delta(target_snap_id, parent_snap_id, dst_path)
+    }
+}
+
+/// Prepared shared-arena flush awaiting unlocked atomic `cow3.tip` publication.
+pub struct PreparedSharedFlushTip {
+    pub(super) committed_id: u64,
+    committed_l0: Vec<u64>,
+    committed_epoch: u64,
+    tip_path: PathBuf,
+    prev_owned_tip: Option<u64>,
+    effective_sync: bool,
+    #[cfg(test)]
+    fail_tip_post_rename_sync: bool,
+}
+
+impl Drop for Cow3Arena {
+    fn drop(&mut self) {
+        if !self.read_only {
+            let _ = self.manifest.trim_prealloc_tail();
+        }
+    }
+}
+
 impl Drop for Cow3Disk {
     fn drop(&mut self) {
-        if !self.read_only
-            && !self.ephemeral_overlay
-            && !self.dirty.is_empty()
-            && self.auto_commit_on_flush
-        {
-            let _ = self.commit_internal_flush_tip(self.shared_writer);
+        if !self.read_only && !self.ephemeral_overlay {
+            if !self.dirty.is_empty() && self.auto_commit_on_flush {
+                let sync = self.shared_writer || self.arena.config().sync_on_commit;
+                if let Err(e) = self.commit_internal_flush_tip(sync) {
+                    eprintln!("kido-vmm: KIDOCOW3 drop flush failed: {e}");
+                }
+            } else if self.shared_writer && self.needs_durable_sync {
+                let strict_key = self.strict_key.as_ref();
+                if let Err(e) = self.arena.with_shared_writer_lock(strict_key, |arena| {
+                    arena.sync_durable().map_err(|e| format!("sync KIDOCOW3: {e}"))
+                }) {
+                    eprintln!("kido-vmm: KIDOCOW3 drop durable sync failed: {e}");
+                } else {
+                    self.needs_durable_sync = false;
+                }
+            }
+            if self.shared_writer && !self.deferred_retire_tips.is_empty() {
+                self.drain_deferred_retire_tips_shared();
+            }
+            if self.shared_writer && self.arena.manifest.has_prealloc_tail() {
+                let strict_key = self.strict_key.as_ref();
+                if let Err(e) = self.arena.with_shared_writer_lock(strict_key, |arena| {
+                    arena
+                        .manifest
+                        .trim_prealloc_tail()
+                        .map_err(|e| format!("trim KIDOCOW3 manifest tail: {e}"))
+                }) {
+                    eprintln!("kido-vmm: KIDOCOW3 drop manifest trim failed: {e}");
+                }
+            }
         }
         self.dirty.clear();
+        self.free_ram_blocks.clear();
         self.spill.take();
     }
 }
@@ -4002,6 +5747,141 @@ mod quota_tests {
         }
         let _ = edisk.run_gc().unwrap();
         drop(edisk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow3_tombstone_metadata_accumulates_against_disk_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-tomb-quota-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        // 5000 blocks (20 MiB sparse base image) so we can discard > 4096 blocks.
+        let base_f = std::fs::File::create(&base_path).unwrap();
+        base_f.set_len(5000 * COW_BLOCK_SIZE).unwrap();
+        drop(base_f);
+
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        cfg.disk_quota = COW_BLOCK_SIZE; // 4 KiB quota + 64 KiB slack = 68 KiB cap.
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Write 1 dirty block (4 KiB), filling the base quota; remaining slack is 64 KiB = 4096 tombstones.
+        disk.write_at(0, &[0x5Au8; 4096]).unwrap();
+        assert_eq!(disk.quota_used_bytes(), COW_BLOCK_SIZE);
+
+        // Discard 4096 distinct blocks (64 KiB of tombstone metadata -> total 68 KiB == cap).
+        disk.discard_range(COW_BLOCK_SIZE, 4096 * COW_BLOCK_SIZE)
+            .unwrap();
+        assert_eq!(disk.quota_used_bytes(), COW_BLOCK_SIZE * 17);
+
+        // The 4097th tombstone pushes tombstone metadata to 68 KiB (total 72 KiB > 68 KiB) -> NoSpace.
+        assert_eq!(
+            disk.discard_range(4097 * COW_BLOCK_SIZE, COW_BLOCK_SIZE),
+            Err(CowError::NoSpace)
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow3_detached_ephemeral_snapshot_rejects_quota_overshoot() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-detached-overshoot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        std::fs::write(&base_path, vec![0x33u8; 64 * 4096]).unwrap();
+
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        cfg.disk_quota = 20 * COW_BLOCK_SIZE; // 80 KiB quota (+ 64 KiB slack = 144 KiB).
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        drop(arena);
+        let patch = Cow3ConfigPatch {
+            disk_quota: Some(20 * COW_BLOCK_SIZE),
+            ..Default::default()
+        };
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            0,
+            Some(&patch),
+            false,
+            true,
+            None,
+            dir.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Fill 20 dirty blocks (80 KiB). Detached snapshot would charge another 80 KiB -> 160 KiB > 144 KiB.
+        for blk in 0..20u64 {
+            disk.write_at(blk * COW_BLOCK_SIZE, &[0x44u8; 4096]).unwrap();
+        }
+        assert_eq!(disk.quota_used_bytes(), 20 * COW_BLOCK_SIZE);
+        let err = disk.commit_snapshot().unwrap_err();
+        assert!(
+            err.contains("exceeds disk quota"),
+            "expected quota rejection, got: {err}"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow3_rewrite_after_discard_reclaims_tombstone_metadata_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-tomb-rewrite-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        std::fs::write(&base_path, vec![0x11u8; 4 * 4096]).unwrap();
+
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.sync_on_commit = false;
+        cfg.disk_quota = COW_BLOCK_SIZE; // Exact 4 KiB quota.
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Write block 0 (4 KiB), discard block 0 (4 KiB tombstone meta), then rewrite block 0.
+        disk.write_at(0, &[0xAAu8; 4096]).unwrap();
+        disk.discard_range(0, COW_BLOCK_SIZE).unwrap();
+        assert_eq!(disk.quota_used_bytes(), COW_BLOCK_SIZE);
+        // Full-block rewrite (write_at_from_fn) must reclaim tombstone meta and succeed.
+        disk.write_at(0, &[0xBBu8; 4096]).unwrap();
+        assert_eq!(disk.quota_used_bytes(), COW_BLOCK_SIZE);
+        // Partial-block discard -> put_dirty_block rewrite of a tombstone must also succeed.
+        disk.discard_range(0, COW_BLOCK_SIZE).unwrap();
+        disk.discard_range(0, 512).unwrap();
+        assert_eq!(disk.quota_used_bytes(), COW_BLOCK_SIZE);
+
+        drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

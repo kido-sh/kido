@@ -158,14 +158,17 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 	binary.LittleEndian.PutUint64(x86Payload[37:45], ramSize)
 	binary.LittleEndian.PutUint64(x86Payload[45:53], 4)
 	binary.LittleEndian.PutUint32(x86Payload[53:57], 2)
-	buildState := func(p []byte) []byte {
+	buildStateVer := func(p []byte, ver uint32) []byte {
 		out := make([]byte, snapshotStateHeaderSize+len(p))
 		copy(out[0:8], snapshotStateMagic)
-		binary.LittleEndian.PutUint32(out[8:12], snapshotStateVersion)
+		binary.LittleEndian.PutUint32(out[8:12], ver)
 		binary.LittleEndian.PutUint32(out[12:16], uint32(len(p)))
 		binary.LittleEndian.PutUint32(out[16:20], crc32.Checksum(p, castagnoliTable))
 		copy(out[snapshotStateHeaderSize:], p)
 		return out
+	}
+	buildState := func(p []byte) []byte {
+		return buildStateVer(p, snapshotStateVersion)
 	}
 	x86State := buildState(x86Payload)
 	meta, err := validateSnapshotStateHeaderAndMetaForHost(x86State, "linux", GuestArchAMD64)
@@ -174,6 +177,29 @@ func TestSnapshotPoolCacheValidationAndAdversarial(t *testing.T) {
 	}
 	if meta.gicVersion != "apic" || meta.ipaBits != 46 || meta.numCPUs != 2 {
 		t.Fatalf("unexpected x86_64 meta: %+v", meta)
+	}
+	// x86_64 PCI MSI-X snapshots emit KIDOSNP1 v2 and must validate on linux/amd64 while
+	// non-x86_64 arches and unsupported versions (>2) must fail closed.
+	x86StateV2 := buildStateVer(x86Payload, snapshotStateVersionX86MSIX)
+	metaV2, err := validateSnapshotStateHeaderAndMetaForHost(x86StateV2, "linux", GuestArchAMD64)
+	if err != nil {
+		t.Fatalf("validate x86_64 v2 MSI-X state on linux/amd64: %v", err)
+	}
+	if metaV2.gicVersion != "apic" || metaV2.ipaBits != 46 || metaV2.numCPUs != 2 {
+		t.Fatalf("unexpected x86_64 v2 meta: %+v", metaV2)
+	}
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(buildStateVer(x86Payload, 3), "linux", GuestArchAMD64); err == nil {
+		t.Fatal("expected unsupported snapshot version 3 to fail closed")
+	}
+	armPayloadV2 := make([]byte, len(armState)-snapshotStateHeaderSize)
+	copy(armPayloadV2, armState[snapshotStateHeaderSize:])
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(buildStateVer(armPayloadV2, snapshotStateVersionX86MSIX), "linux", GuestArchARM64); err == nil {
+		t.Fatal("expected arm64 snapshot with version 2 to fail closed")
+	}
+	hvfPayloadV2 := make([]byte, len(hvfState)-snapshotStateHeaderSize)
+	copy(hvfPayloadV2, hvfState[snapshotStateHeaderSize:])
+	if _, err := validateSnapshotStateHeaderAndMetaForHost(buildStateVer(hvfPayloadV2, snapshotStateVersionX86MSIX), "darwin", GuestArchARM64); err == nil {
+		t.Fatal("expected HVF arm64 snapshot with version 2 to fail closed")
 	}
 	if _, err := validateSnapshotStateHeaderAndMetaForHost(x86State, "linux", GuestArchARM64); err == nil {
 		t.Fatal("expected x86_64 state (arch=3) to fail on linux/arm64 host")

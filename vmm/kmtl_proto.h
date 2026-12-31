@@ -61,8 +61,16 @@
 #define KMTL_FEAT_IOSURFACE (1u << 9)
 #define KMTL_FEAT_INPUT (1u << 10)
 #define KMTL_FEAT_RAYTRACING (1u << 11)
+#define KMTL_FEAT_GUEST_DMABUF (1u << 12)
+#define KMTL_FEAT_SHARED_OVERFLOW (1u << 13)
+#define KMTL_FEAT_GPU_ADDRESS (1u << 14)
 
-/* Sentinel shm_offset indicating zero-BAR4 MTLStorageModePrivate allocation. */
+/* Client capability bits passed in KMTL_OP_CLIENT_OPEN req.handle (legacy v1 passes 0). */
+#define KMTL_CLIENT_CAP_SHARED_OVERFLOW (1ULL << 0)
+#define KMTL_CLIENT_CAP_GUEST_DMABUF (1ULL << 1)
+#define KMTL_CLIENT_CAP_GPU_ADDRESS (1ULL << 2)
+
+/* Sentinel shm_offset indicating zero-BAR4 buffer allocation (Private, Shared overflow, or guest-pages). */
 #define KMTL_SHM_OFFSET_NONE UINT64_MAX
 
 /* Metal MTLResourceOptions storage mode bits carried in CREATE_BUFFER arg1. */
@@ -112,8 +120,22 @@ enum kmtl_opcode {
   KMTL_OP_LIST_DEVICES = 4,
   KMTL_OP_GET_COMPLETION_PAGE = 5,
 
+  /*
+   * KMTL_OP_WRITE_BUFFER:
+   *   req.handle = buffer_handle, req.arg0 = byte_offset, req.arg1 = byte_length.
+   *   in_buf = byte_length bytes (<= KMTL_MAX_IN_PAYLOAD), out_buf empty.
+   * KMTL_OP_READ_BUFFER:
+   *   req.handle = buffer_handle, req.arg0 = byte_offset, req.arg1 = byte_length.
+   *   in_buf empty, out_buf receives resp.extra_len >= byte_length bytes (<= KMTL_MAX_OUT_PAYLOAD).
+   * KMTL_OP_DIFF_BUFFER:
+   *   req.handle = buffer_handle, in_buf = struct kmtl_buf_diff_req + chunk hashes (see below).
+   */
   KMTL_OP_CREATE_BUFFER = 10,
   KMTL_OP_DESTROY_BUFFER = 11,
+  KMTL_OP_WRITE_BUFFER = 12,
+  KMTL_OP_READ_BUFFER = 13,
+  KMTL_OP_DIFF_BUFFER = 14,
+  KMTL_OP_CREATE_BUFFER_GUEST_PAGES = 15,
 
   KMTL_OP_CREATE_LIBRARY_SOURCE = 20,
   KMTL_OP_CREATE_LIBRARY_DATA = 21,
@@ -159,6 +181,10 @@ enum kmtl_opcode {
   KMTL_OP_DESTROY_ACCEL_STRUCT = 92,
 };
 
+#define KMTL_OP_WRITE_BUFFER KMTL_OP_WRITE_BUFFER
+#define KMTL_OP_READ_BUFFER KMTL_OP_READ_BUFFER
+#define KMTL_OP_DIFF_BUFFER KMTL_OP_DIFF_BUFFER
+#define KMTL_OP_CREATE_BUFFER_GUEST_PAGES KMTL_OP_CREATE_BUFFER_GUEST_PAGES
 #define KMTL_CMD_EXPORT_IOSURFACE KMTL_OP_EXPORT_IOSURFACE
 #define KMTL_CMD_IMPORT_IOSURFACE KMTL_OP_IMPORT_IOSURFACE
 #define KMTL_CMD_POLL_INPUT KMTL_OP_POLL_INPUT
@@ -249,6 +275,10 @@ enum kmtl_cmd_op {
   KMTL_CMD_BEGIN_ACCEL_STRUCT = 90,
   KMTL_CMD_BUILD_ACCEL_STRUCT = 91,
   KMTL_CMD_SET_COMPUTE_ACCEL_STRUCT = 92,
+
+  /* Explicit resource residency declarations for indirect argument buffers (gated by KMTL_FEAT_GPU_ADDRESS). */
+  KMTL_CMD_USE_RESOURCE = 100,
+  KMTL_CMD_USE_HEAP = 101,
 };
 
 /* VirtIO device-specific PCI configuration space (80 bytes; first 64 bytes v1 compatible). */
@@ -301,7 +331,8 @@ struct kmtl_device_info {
   uint32_t max_threadgroup_memory_length;
   uint32_t host_page_size;
   uint32_t flags;
-  uint32_t reserved[16];
+  uint32_t dmabuf_guard_bytes;
+  uint32_t reserved[15];
 };
 
 /* Header placed at the start of KMTL_OP_LIST_DEVICES extra payload (16 bytes). */
@@ -901,6 +932,7 @@ struct kmtl_queue_completion {
 /* IOUserClient open types and externalMethod selectors. */
 #define KMTL_UC_TYPE_DEFAULT 0u
 #define KMTL_UC_TYPE_SLOT_DEFERRED 1u
+#define KMTL_UC_TYPE_GL_SURFACE 0x20u
 #define KMTL_UC_TYPE_CONTROL 0x4B4D544Cu
 
 #define KMTL_UC_SELECTOR_RPC 0u
@@ -909,6 +941,46 @@ struct kmtl_queue_completion {
 #define KMTL_UC_SELECTOR_OPEN_SLOT 3u
 #define KMTL_UC_SELECTOR_WAIT_TOPOLOGY 4u
 #define KMTL_UC_SELECTOR_MAP_COMPLETION 5u
+#define KMTL_UC_SELECTOR_MARK_IOSURFACE_DIRTY 6u
+#define KMTL_UC_SELECTOR_GET_PAGEOFF_STATS 7u
+/* IOAccelerator message-filter allowlisted selector aliases for sandboxed GPU processes. */
+#define KMTL_UC_SELECTOR_MAP_BUFFER_FILTERED 8u
+#define KMTL_UC_SELECTOR_OPEN_SLOT_FILTERED 9u
+#define KMTL_UC_SELECTOR_WAIT_TOPOLOGY_FILTERED 10u
+/* Legacy OpenGL-on-Metal drawable <-> IOAccelSurface backing surface bridge. */
+#define KMTL_UC_SELECTOR_GL_SURFACE_OP 14u
+/* Guest-pages zero-copy buffer creation (pinned IOMemoryDescriptor -> host udmabuf). */
+#define KMTL_UC_SELECTOR_CREATE_GUEST_BUFFER 15u
+
+#define KMTL_MAX_GUEST_DMABUF_EXTENTS 65536u
+
+struct kmtl_gpa_extent {
+  uint64_t gpa;
+  uint64_t len;
+};
+
+struct kmtl_create_buffer_guest_pages_req {
+  uint64_t length;       /* logical Metal buffer byte length */
+  uint64_t options;      /* MTLResourceOptions */
+  uint32_t page_size;    /* guest page size (4096 or 16384) */
+  uint32_t extent_count; /* number of following kmtl_gpa_extent entries */
+  uint32_t page_offset;  /* sub-page byte offset into first extent (< page_size) */
+  uint32_t reserved;     /* must be 0 */
+};
+
+/* Input for KMTL_UC_SELECTOR_CREATE_GUEST_BUFFER (32 bytes). */
+struct kmtl_uc_create_guest_buf_req {
+  uint64_t user_addr;
+  uint64_t length;
+  uint64_t options;
+  uint32_t flags;
+  uint32_t reserved;
+};
+
+#define KMTL_GL_SURF_OP_QUERY 0u
+#define KMTL_GL_SURF_OP_BIND_IOSURFACE 1u
+#define KMTL_GL_SURF_OP_CLEAR 2u
+#define KMTL_GL_SURF_MAX_BUFFERS 4u
 
 struct kmtl_uc_call {
   struct kmtl_req_hdr req;
@@ -938,6 +1010,33 @@ struct kmtl_iosurface_import_req {
   uint8_t token[KMTL_IOSURFACE_TOKEN_LEN];
   uint32_t usage_override;
   uint32_t flags;
+};
+
+/* Input for KMTL_UC_SELECTOR_MARK_IOSURFACE_DIRTY (48 bytes). */
+struct kmtl_iosurface_dirty_req {
+  uint32_t surface_id;
+  uint32_t plane;
+  uint32_t pixel_format;
+  uint32_t width;
+  uint32_t height;
+  uint32_t bytes_per_row;
+  uint32_t bytes_per_element;
+  uint32_t flags;
+  uint8_t token[KMTL_IOSURFACE_TOKEN_LEN];
+};
+
+/* Output for KMTL_UC_SELECTOR_GET_PAGEOFF_STATS (64 bytes). */
+struct kmtl_pageoff_stats {
+  uint32_t enabled;
+  uint32_t active_dirty;
+  uint32_t active_entries;
+  uint32_t max_entries;
+  uint64_t registrations;
+  uint64_t pageoff_hits;
+  uint64_t pageoff_bytes;
+  uint64_t pageoff_errors;
+  uint64_t orphan_drops;
+  uint64_t lru_evictions;
 };
 
 /* --- Host->Guest Event-Driven Raw Input Structs (8-byte aligned) --- */
@@ -1097,4 +1196,73 @@ struct kmtl_cmd_set_accel_struct {
   uint32_t index;
   uint32_t reserved;
   uint64_t as_handle;
+};
+
+/* Chunked buffer diff constants and request payload for KMTL_OP_DIFF_BUFFER (32 bytes). */
+#define KMTL_BUF_HASH_CHUNK_BYTES (64u * 1024u)
+#define KMTL_BUF_DIFF_MAX_CHUNKS  (1024u * 1024u)
+
+/*
+ * Input payload for KMTL_OP_DIFF_BUFFER:
+ *   struct kmtl_buf_diff_req header followed by chunk_count little-endian uint64_t guest chunk digests.
+ * Chunk digest format (64-bit dual-CRC32, little-endian):
+ *   low  32 bits [31:0]  = reflected Castagnoli CRC32C (poly 0x82F63B78, init ~0u, final XOR ~0u)
+ *   high 32 bits [63:32] = reflected IEEE 802.3 CRC32  (poly 0xEDB88320, init ~0u, final XOR ~0u)
+ *   Known-answer vectors:
+ *     "" (0 bytes)           -> 0x0000000000000000ULL
+ *     "123456789" (9 bytes)  -> 0xCBF43926E3069283ULL (IEEE 0xCBF43926, CRC32C 0xE3069283)
+ *     65536 zero bytes       -> 0xD7978EEB72C0C4A4ULL (IEEE 0xD7978EEB, CRC32C 0x72C0C4A4)
+ * Output payload:
+ *   ceil(chunk_count / 8) dirty-chunk bitmap bytes (bit (i & 7) of byte (i >> 3)) when resp.arg0 > 0,
+ *   else 0 bytes.
+ * Response:
+ *   resp.arg0 = dirty_chunk_count (0 when range matches guest hashes or known_write_gen)
+ *   resp.arg1 = monotonic non-zero host GPU-write generation for this buffer.
+ */
+struct kmtl_buf_diff_req {
+  uint64_t offset;
+  uint64_t length;
+  uint32_t chunk_bytes;
+  uint32_t chunk_count;
+  uint64_t known_write_gen;
+};
+
+/* --- Host-Authoritative GPU Address & Indirect Residency (gated by KMTL_FEAT_GPU_ADDRESS) --- */
+
+#define KMTL_RES_KIND_BUFFER       1u
+#define KMTL_RES_KIND_TEXTURE      2u
+#define KMTL_RES_KIND_ACCEL_STRUCT 3u
+#define KMTL_RES_KIND_HEAP         4u
+
+#define KMTL_RES_USAGE_READ        (1u << 0)
+#define KMTL_RES_USAGE_WRITE       (1u << 1)
+#define KMTL_RES_USAGE_SAMPLE      (1u << 2)
+
+#define KMTL_RES_STAGE_VERTEX      (1u << 0)
+#define KMTL_RES_STAGE_FRAGMENT    (1u << 1)
+#define KMTL_RES_STAGE_COMPUTE     (1u << 2)
+
+#define KMTL_MAX_USE_RESOURCES_PER_ENC 1024u
+#define KMTL_MAX_USE_RESOURCES_PER_CB  65536u
+
+/*
+ * Optional 16-byte extra response for KMTL_OP_CREATE_BUFFER / KMTL_OP_CREATE_BUFFER_GUEST_PAGES
+ * / KMTL_OP_CREATE_ACCEL_STRUCT when client advertises KMTL_CLIENT_CAP_GPU_ADDRESS.
+ */
+struct kmtl_gpu_address_resp {
+  uint64_t guest_va;
+  uint64_t reserved;
+};
+
+/*
+ * Explicit residency command for KMTL_CMD_USE_RESOURCE (100) and KMTL_CMD_USE_HEAP (101) (32 bytes).
+ * hdr.flags and reserved MUST be 0.
+ */
+struct kmtl_cmd_use_resource {
+  struct kmtl_cmd_hdr hdr;
+  uint64_t handle;
+  uint32_t kind;
+  uint32_t usage;
+  uint32_t stages;
+  uint32_t reserved;
 };

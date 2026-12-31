@@ -6,7 +6,7 @@ use crate::pci::PCI_DEVICE_VIRTIO_RNG;
 use crate::virtio::queue::{QueueError, VirtQueue};
 use crate::virtio::{QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1};
 
-const QUEUE_MAX_SIZES: [u16; 1] = [64];
+const QUEUE_MAX_SIZES: [u16; 1] = [256];
 const MAX_RNG_REQUEST_BYTES: usize = 4096;
 const MAX_RNG_CHAIN_BYTES: usize = 64 * 1024;
 const MAX_RNG_KICK_BYTES: usize = 256 * 1024;

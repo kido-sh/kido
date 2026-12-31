@@ -96,6 +96,25 @@ pub fn format_slot_ready(
     )
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub fn format_slot_ready_with_ipa_granule(
+    cpus: usize,
+    gic: &str,
+    ipa_bits: u32,
+    page_size: u32,
+    max_ram_mib: usize,
+    ipa_granule: &str,
+) -> String {
+    let base = format_slot_ready(cpus, gic, ipa_bits, page_size, max_ram_mib);
+    format!(
+        "{} ipa_granule={ipa_granule}\n",
+        base.trim_end_matches('\n')
+    )
+}
+
 pub fn write_fd_line(fd: RawFd, line: &str) -> Result<(), String> {
     let bytes = line.as_bytes();
     let mut done = 0usize;
@@ -700,5 +719,24 @@ mod tests {
                 "slot claim vsock_cid={bad} must fail"
             );
         }
+    }
+
+    #[test]
+    fn format_slot_ready_with_ipa_granule_includes_suffix() {
+        let base = format_slot_ready(2, "v3", 40, 16384, 4096);
+        assert_eq!(
+            base,
+            "SLOT_READY cpus=2 gic=v3 ipa_bits=40 page_size=16384 max_ram_mib=4096\n"
+        );
+        let with_4k = format_slot_ready_with_ipa_granule(2, "v3", 40, 16384, 4096, "4k");
+        assert_eq!(
+            with_4k,
+            "SLOT_READY cpus=2 gic=v3 ipa_bits=40 page_size=16384 max_ram_mib=4096 ipa_granule=4k\n"
+        );
+        let with_16k = format_slot_ready_with_ipa_granule(4, "v3", 42, 16384, 8192, "16k");
+        assert_eq!(
+            with_16k,
+            "SLOT_READY cpus=4 gic=v3 ipa_bits=42 page_size=16384 max_ram_mib=8192 ipa_granule=16k\n"
+        );
     }
 }

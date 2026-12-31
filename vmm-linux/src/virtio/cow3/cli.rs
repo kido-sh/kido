@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::capabilities::json_escape;
 use crate::cow_io::IsolationProfile;
 use crate::cow3::config::{Cow3Config, Cow3ConfigPatch, Cow3Profile};
 use crate::cow3::disk::{
@@ -9,26 +10,6 @@ use crate::cow3::disk::{
 };
 use crate::cow3::format::HDR_FLAG_ENC;
 use crate::crypto::{sha256_hex, ZeroizingKey};
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
 
 fn hex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);

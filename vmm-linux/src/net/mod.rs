@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -30,7 +31,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant as StdInstant};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{
+    Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, PacketMeta, RxToken,
+    SegmentationCapabilities, TxToken,
+};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
@@ -41,7 +45,11 @@ use smoltcp::wire::{
 
 use crate::boot::read_urandom_seed;
 use crate::net::poll::{PollEvent, Poller, Wakeup, Waker, EV_READ, EV_WRITE};
-use crate::virtio::net::{NetChannel, VIRTIO_NET_MAX_FRAME};
+use crate::virtio::net::{
+    NetChannel, NetPacket, VirtioNetHdr, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_TSO4,
+    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE,
+    VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_MAX_FRAME, VIRTIO_NET_MAX_GSO_FRAME,
+};
 
 pub const DEFAULT_GUEST_MAC: [u8; 6] = [0x02, 0xdc, 0x72, 0x00, 0x00, 0x01];
 pub const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
@@ -172,8 +180,8 @@ impl NetMetrics {
     }
 
     #[inline]
-    fn inc_rx_packet(&self) {
-        self.rx_packets.fetch_add(1, Ordering::Relaxed);
+    fn add_rx_packets(&self, count: u64) {
+        self.rx_packets.fetch_add(count, Ordering::Relaxed);
     }
 
     #[inline]
@@ -215,6 +223,8 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const TCP_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
+const TCP_RX_SCRATCH_BYTES: usize = 65536;
 const MAX_FRAME_LEN: usize = 1514;
 const MAX_UNIX_SOCK_PATH_LEN: usize = {
     #[cfg(target_os = "macos")]
@@ -350,6 +360,8 @@ const KIND_UDP_FWD: u64 = 3 << TOKEN_KIND_SHIFT;
 const KIND_TCP_CONN: u64 = 4 << TOKEN_KIND_SHIFT;
 const KIND_UDP_OUT: u64 = 5 << TOKEN_KIND_SHIFT;
 const KIND_UNIX_FWD: u64 = 6 << TOKEN_KIND_SHIFT;
+#[cfg(target_os = "linux")]
+const KIND_TX_IOEVENT: u64 = 7 << TOKEN_KIND_SHIFT;
 const TOKEN_KIND_MASK: u64 = 0xfu64 << TOKEN_KIND_SHIFT;
 
 const TOKEN_WAKE: u64 = KIND_WAKE;
@@ -639,17 +651,50 @@ impl NetPauseControl {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PhyEgressMeta {
+    gso_size: u16,
+    needs_tcp_csum: bool,
+}
+
 struct VirtioPhy {
+    offload: bool,
     ingress: VecDeque<Vec<u8>>,
     egress: VecDeque<Vec<u8>>,
+    egress_meta: VecDeque<PhyEgressMeta>,
 }
 
 impl VirtioPhy {
+    #[cfg(test)]
     fn new() -> Self {
         Self {
+            offload: false,
             ingress: VecDeque::with_capacity(64),
             egress: VecDeque::with_capacity(64),
+            egress_meta: VecDeque::new(),
         }
+    }
+
+    fn new_with_offload() -> Self {
+        Self {
+            offload: true,
+            ingress: VecDeque::with_capacity(64),
+            egress: VecDeque::with_capacity(64),
+            egress_meta: VecDeque::with_capacity(64),
+        }
+    }
+
+    fn push_egress_complete(&mut self, buf: Vec<u8>) {
+        self.egress.push_back(buf);
+        if self.offload {
+            self.egress_meta.push_back(PhyEgressMeta::default());
+        }
+    }
+
+    #[cfg(test)]
+    fn clear_egress(&mut self) {
+        self.egress.clear();
+        self.egress_meta.clear();
     }
 }
 
@@ -667,7 +712,10 @@ impl RxToken for PhyRxToken {
 }
 
 struct PhyTxToken<'a> {
+    offload: bool,
+    gso_size: u16,
     egress: &'a mut VecDeque<Vec<u8>>,
+    egress_meta: &'a mut VecDeque<PhyEgressMeta>,
 }
 
 impl<'a> TxToken for PhyTxToken<'a> {
@@ -678,7 +726,17 @@ impl<'a> TxToken for PhyTxToken<'a> {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
         self.egress.push_back(buf);
+        if self.offload {
+            self.egress_meta.push_back(PhyEgressMeta {
+                gso_size: self.gso_size,
+                needs_tcp_csum: true,
+            });
+        }
         res
+    }
+
+    fn set_meta(&mut self, meta: PacketMeta) {
+        self.gso_size = meta.segmentation_offload_size.map_or(0, NonZeroU16::get);
     }
 }
 
@@ -691,14 +749,20 @@ impl Device for VirtioPhy {
         Some((
             PhyRxToken { frame },
             PhyTxToken {
+                offload: self.offload,
+                gso_size: 0,
                 egress: &mut self.egress,
+                egress_meta: &mut self.egress_meta,
             },
         ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
         Some(PhyTxToken {
+            offload: self.offload,
+            gso_size: 0,
             egress: &mut self.egress,
+            egress_meta: &mut self.egress_meta,
         })
     }
 
@@ -707,8 +771,261 @@ impl Device for VirtioPhy {
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = MAX_FRAME_LEN;
         caps.checksum = ChecksumCapabilities::default();
+        if self.offload {
+            caps.checksum.ipv4 = Checksum::Tx;
+            caps.checksum.tcp = Checksum::None;
+            let mut seg = SegmentationCapabilities::default();
+            seg.tcpv4 = NonZeroUsize::new(VIRTIO_NET_MAX_GSO_FRAME);
+            caps.segmentation = seg;
+        }
         caps
     }
+}
+
+#[inline]
+fn ones_complement_sum(mut acc: u32, bytes: &[u8]) -> u32 {
+    let mut chunks = bytes.chunks_exact(2);
+    for pair in &mut chunks {
+        acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        acc += u32::from(last) << 8;
+    }
+    acc
+}
+
+#[inline]
+fn fold_ones_complement(mut acc: u32) -> u16 {
+    while (acc >> 16) != 0 {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
+/// Returns the uncomplemented 1's-complement sum of the IPv4 transport pseudo-header.
+/// Pass the exact transport length (`ip_total_len - ip_hdr_len`) for both non-GSO and RX
+/// `VIRTIO_NET_HDR_GSO_TCPV4` + `VIRTIO_NET_HDR_F_NEEDS_CSUM` frames so Linux
+/// `tcp_gso_segment` and `skb_checksum_help` produce valid checksums when forwarding.
+#[inline]
+fn ipv4_pseudo_header_partial_sum(
+    src: [u8; 4],
+    dst: [u8; 4],
+    proto: u8,
+    transport_len: u16,
+) -> u16 {
+    let mut acc = 0u32;
+    acc += u32::from(u16::from_be_bytes([src[0], src[1]]));
+    acc += u32::from(u16::from_be_bytes([src[2], src[3]]));
+    acc += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
+    acc += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
+    acc += u32::from(proto);
+    acc += u32::from(transport_len);
+    fold_ones_complement(acc)
+}
+
+fn complete_partial_checksum(frame: &mut [u8], csum_start: usize, csum_offset: usize) -> bool {
+    let Some(csum_pos) = csum_start.checked_add(csum_offset) else {
+        return false;
+    };
+    if csum_pos.checked_add(2).is_none_or(|end| end > frame.len()) {
+        return false;
+    }
+    let sum = fold_ones_complement(ones_complement_sum(0, &frame[csum_start..]));
+    let mut csum = !sum;
+    // RFC 768: UDP checksum 0x0000 (csum_offset == 6) is encoded as 0xFFFF.
+    if csum == 0 && csum_offset == 6 {
+        csum = 0xffff;
+    }
+    frame[csum_pos..csum_pos + 2].copy_from_slice(&csum.to_be_bytes());
+    true
+}
+
+fn segment_tso4_frame(frame: &[u8], gso_size: u16, guest_csum: bool, out: &mut Vec<NetPacket>) {
+    let Ok(eth) = EthernetFrame::new_checked(frame) else {
+        return;
+    };
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return;
+    }
+    let eth_len = EthernetFrame::<&[u8]>::header_len();
+    let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
+        return;
+    };
+    if ip.next_header() != IpProtocol::Tcp {
+        return;
+    }
+    let ip_hdr_len = ip.header_len() as usize;
+    let ip_total_len = ip.total_len() as usize;
+    let src_ip = ip.src_addr();
+    let dst_ip = ip.dst_addr();
+    let base_ident = ip.ident();
+    let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+        return;
+    };
+    let tcp_hdr_len = tcp.header_len() as usize;
+    let base_seq = tcp.seq_number().0;
+    let hdr_len = eth_len + ip_hdr_len + tcp_hdr_len;
+    let Some(payload_len) = ip_total_len.checked_sub(ip_hdr_len + tcp_hdr_len) else {
+        return;
+    };
+    if payload_len == 0 || hdr_len + payload_len > frame.len() {
+        return;
+    }
+    let mss = usize::from(gso_size).max(1);
+    let payload = &frame[hdr_len..hdr_len + payload_len];
+    let num_segs = payload_len.div_ceil(mss);
+    let src_addr = IpAddress::Ipv4(src_ip);
+    let dst_addr = IpAddress::Ipv4(dst_ip);
+
+    for (seg_idx, chunk) in payload.chunks(mss).enumerate() {
+        let is_last = seg_idx + 1 == num_segs;
+        let seg_ip_total = ip_hdr_len + tcp_hdr_len + chunk.len();
+        if eth_len + seg_ip_total > VIRTIO_NET_MAX_FRAME {
+            continue;
+        }
+        let mut seg = Vec::with_capacity(hdr_len + chunk.len());
+        seg.extend_from_slice(&frame[..hdr_len]);
+        seg.extend_from_slice(chunk);
+
+        let mut seg_eth = EthernetFrame::new_unchecked(&mut seg);
+        let mut seg_ip = Ipv4Packet::new_unchecked(seg_eth.payload_mut());
+        seg_ip.set_total_len(seg_ip_total as u16);
+        seg_ip.set_ident(base_ident.wrapping_add(seg_idx as u16));
+        seg_ip.fill_checksum();
+        let mut seg_tcp = TcpPacket::new_unchecked(seg_ip.payload_mut());
+        seg_tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(
+            base_seq.wrapping_add((seg_idx * mss) as i32),
+        ));
+        if !is_last {
+            seg_tcp.set_fin(false);
+            seg_tcp.set_psh(false);
+        }
+        let hdr = if guest_csum {
+            let tcp_len = (tcp_hdr_len + chunk.len()) as u16;
+            let partial =
+                ipv4_pseudo_header_partial_sum(src_ip.octets(), dst_ip.octets(), 6, tcp_len);
+            seg_tcp.set_checksum(partial);
+            VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start: (eth_len + ip_hdr_len) as u16,
+                csum_offset: 16,
+                num_buffers: 0,
+            }
+        } else {
+            seg_tcp.fill_checksum(&src_addr, &dst_addr);
+            VirtioNetHdr::default()
+        };
+        out.push(NetPacket { hdr, data: seg });
+    }
+}
+
+fn prepare_egress_packets(
+    mut bytes: Vec<u8>,
+    meta: PhyEgressMeta,
+    guest_features: u64,
+    out: &mut Vec<NetPacket>,
+) {
+    let guest_csum = (guest_features & VIRTIO_NET_F_GUEST_CSUM) != 0;
+    let guest_tso4 = guest_csum && (guest_features & VIRTIO_NET_F_GUEST_TSO4) != 0;
+
+    if meta.gso_size > 0 {
+        if guest_tso4 {
+            if bytes.len() > VIRTIO_NET_MAX_GSO_FRAME {
+                return;
+            }
+            let eth_len = EthernetFrame::<&[u8]>::header_len();
+            let parsed = EthernetFrame::new_checked(&mut bytes).ok().and_then(|mut eth| {
+                if eth.ethertype() != EthernetProtocol::Ipv4 {
+                    return None;
+                }
+                let mut ip = Ipv4Packet::new_checked(eth.payload_mut()).ok()?;
+                if ip.next_header() != IpProtocol::Tcp {
+                    return None;
+                }
+                let ip_hdr_len = ip.header_len() as usize;
+                let tcp_len = (ip.total_len() as usize).saturating_sub(ip_hdr_len) as u16;
+                let src = ip.src_addr().octets();
+                let dst = ip.dst_addr().octets();
+                let mut tcp = TcpPacket::new_checked(ip.payload_mut()).ok()?;
+                let tcp_hdr_len = tcp.header_len() as usize;
+                // Linux RX `tcp_gso_segment` adjusts from `skb->len` (`tcp_len`) in the
+                // pseudo-header checksum seed, and `skb_checksum_help` sums directly over it.
+                tcp.set_checksum(ipv4_pseudo_header_partial_sum(src, dst, 6, tcp_len));
+                Some((ip_hdr_len, tcp_hdr_len))
+            });
+            if let Some((ip_hdr_len, tcp_hdr_len)) = parsed {
+                out.push(NetPacket {
+                    hdr: VirtioNetHdr {
+                        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                        gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                        hdr_len: (eth_len + ip_hdr_len + tcp_hdr_len) as u16,
+                        gso_size: meta.gso_size,
+                        csum_start: (eth_len + ip_hdr_len) as u16,
+                        csum_offset: 16,
+                        num_buffers: 0,
+                    },
+                    data: bytes,
+                });
+            }
+        } else {
+            segment_tso4_frame(&bytes, meta.gso_size, guest_csum, out);
+        }
+        return;
+    }
+
+    if bytes.len() > VIRTIO_NET_MAX_FRAME {
+        return;
+    }
+
+    if meta.needs_tcp_csum {
+        let eth_len = EthernetFrame::<&[u8]>::header_len();
+        let tcp_csum_start = EthernetFrame::new_checked(&mut bytes).ok().and_then(|mut eth| {
+            if eth.ethertype() != EthernetProtocol::Ipv4 {
+                return None;
+            }
+            let mut ip = Ipv4Packet::new_checked(eth.payload_mut()).ok()?;
+            if ip.next_header() != IpProtocol::Tcp {
+                return None;
+            }
+            let ip_hdr_len = ip.header_len() as usize;
+            let tcp_len = (ip.total_len() as usize).saturating_sub(ip_hdr_len) as u16;
+            let src_ip = ip.src_addr();
+            let dst_ip = ip.dst_addr();
+            let mut tcp = TcpPacket::new_checked(ip.payload_mut()).ok()?;
+            if guest_csum {
+                tcp.set_checksum(ipv4_pseudo_header_partial_sum(
+                    src_ip.octets(),
+                    dst_ip.octets(),
+                    6,
+                    tcp_len,
+                ));
+                Some((eth_len + ip_hdr_len) as u16)
+            } else {
+                tcp.fill_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip));
+                None
+            }
+        });
+        if let Some(csum_start) = tcp_csum_start {
+            out.push(NetPacket {
+                hdr: VirtioNetHdr {
+                    flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                    gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                    hdr_len: 0,
+                    gso_size: 0,
+                    csum_start,
+                    csum_offset: 16,
+                    num_buffers: 0,
+                },
+                data: bytes,
+            });
+            return;
+        }
+    }
+
+    out.push(NetPacket::plain(bytes));
 }
 
 struct TcpForwardListener {
@@ -869,6 +1186,8 @@ struct TcpSession {
     http_body_gate: Option<HttpBodyFraming>,
     host: Option<HostStream>,
     host_fd: RawFd,
+    poller_interest: u32,
+    host_readable: bool,
     host_connecting: bool,
     connecting_since: Option<StdInstant>,
     listen_since: Option<StdInstant>,
@@ -920,6 +1239,7 @@ pub struct NetEngine {
     egress_pacer: BandwidthPacer,
     ingress_pacer: BandwidthPacer,
     egress_ceiling_exceeded: bool,
+    egress_ceiling_swept: bool,
     egress_throttled: bool,
     ingress_throttled: bool,
     domain_ip_cache: DomainIpCache,
@@ -933,11 +1253,22 @@ pub struct NetEngine {
     sockets: SocketSet<'static>,
     poller: Poller,
     wakeup: Wakeup,
+    #[cfg(target_os = "linux")]
+    tx_ioevent: Option<(std::os::unix::io::OwnedFd, Arc<dyn Fn() -> bool + Send + Sync>)>,
+    #[cfg(target_os = "linux")]
+    tx_ioevent_more: bool,
     tcp_forwards: Vec<TcpForwardListener>,
     udp_forwards: Vec<UdpForwardListener>,
     unix_forwards: Vec<UnixForwardListener>,
     tcp_sessions: HashMap<u64, TcpSession>,
     tcp_by_tuple: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u64>,
+    dirty_tcp_sessions: HashSet<u64>,
+    timed_tcp_sessions: HashSet<u64>,
+    tcp_pump_tokens: Vec<u64>,
+    tcp_rx_buf: Vec<u8>,
+    last_tcp_housekeeping: StdInstant,
+    #[cfg(test)]
+    tcp_pump_visits: u64,
     tcp_buf_bytes_used: usize,
     used_ephem_ports: HashSet<u16>,
     next_tcp_seq: u64,
@@ -955,6 +1286,10 @@ pub struct NetEngine {
 impl Drop for NetEngine {
     fn drop(&mut self) {
         self.channel.clear_wake_net();
+        #[cfg(target_os = "linux")]
+        if let Some((ref fd, _)) = self.tx_ioevent {
+            self.poller.deregister(fd.as_raw_fd());
+        }
         for fwd in &self.unix_forwards {
             self.poller.deregister(fwd.listener.as_raw_fd());
         }
@@ -1374,7 +1709,7 @@ impl NetEngine {
         let ephem_start = 32768u16 + (u16::from_le_bytes([seed_bytes[8], seed_bytes[9]]) % 27000);
         let init_ip_id = u16::from_le_bytes([seed_bytes[10], seed_bytes[11]]).max(1);
         let start_instant = StdInstant::now();
-        let mut phy = VirtioPhy::new();
+        let mut phy = VirtioPhy::new_with_offload();
         let mut cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(ROUTER_MAC)));
         cfg.random_seed = random_seed;
         let mut iface = Interface::new(cfg, &mut phy, SmolInstant::from_millis(0));
@@ -1400,6 +1735,7 @@ impl NetEngine {
             egress_pacer,
             ingress_pacer,
             egress_ceiling_exceeded: false,
+            egress_ceiling_swept: false,
             egress_throttled: false,
             ingress_throttled: false,
             domain_ip_cache: DomainIpCache::new(),
@@ -1413,11 +1749,22 @@ impl NetEngine {
             sockets: SocketSet::new(vec![]),
             poller,
             wakeup,
+            #[cfg(target_os = "linux")]
+            tx_ioevent: None,
+            #[cfg(target_os = "linux")]
+            tx_ioevent_more: false,
             tcp_forwards,
             udp_forwards,
             unix_forwards,
             tcp_sessions: HashMap::new(),
             tcp_by_tuple: HashMap::new(),
+            dirty_tcp_sessions: HashSet::new(),
+            timed_tcp_sessions: HashSet::new(),
+            tcp_pump_tokens: Vec::with_capacity(64),
+            tcp_rx_buf: vec![0u8; TCP_RX_SCRATCH_BYTES],
+            last_tcp_housekeeping: start_instant,
+            #[cfg(test)]
+            tcp_pump_visits: 0,
             tcp_buf_bytes_used: 0,
             used_ephem_ports: HashSet::new(),
             next_tcp_seq: 1,
@@ -1436,32 +1783,6 @@ impl NetEngine {
     }
 
     #[allow(dead_code)]
-    pub fn start_with_quotas(
-        channel: Arc<NetChannel>,
-        guest_mac: [u8; 6],
-        forwards: &[ForwardSpec],
-        restrict: bool,
-        quotas: NetQuotaConfig,
-        shutdown: Arc<AtomicBool>,
-    ) -> Result<(Arc<NetPauseControl>, JoinHandle<()>), String> {
-        let eng = Self::bind_with_quotas(channel, guest_mac, forwards, restrict, quotas)?;
-        eng.spawn(shutdown)
-    }
-
-    #[allow(dead_code)]
-    pub fn start_with_policy(
-        channel: Arc<NetChannel>,
-        guest_mac: [u8; 6],
-        forwards: &[ForwardSpec],
-        quotas: NetQuotaConfig,
-        egress: EgressPolicy,
-        shutdown: Arc<AtomicBool>,
-    ) -> Result<(Arc<NetPauseControl>, JoinHandle<()>), String> {
-        let eng = Self::bind_with_policy(channel, guest_mac, forwards, quotas, egress)?;
-        eng.spawn(shutdown)
-    }
-
-    #[allow(dead_code)]
     pub fn egress_policy(&self) -> &EgressPolicy {
         &self.egress
     }
@@ -1474,6 +1795,59 @@ impl NetEngine {
     #[allow(dead_code)]
     pub fn metrics(&self) -> Arc<NetMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    /// Registers a Linux KVM `ioeventfd` for VirtIO-net TX queue 1 directly on the
+    /// `NetEngine` epoll loop so guest TX kicks wake the net thread without a vCPU MMIO exit.
+    /// `drain_cb` drains one bounded TX ring slice and returns `true` if more descriptors remain.
+    #[cfg(target_os = "linux")]
+    pub fn attach_tx_ioevent(
+        &mut self,
+        fd: std::os::unix::io::OwnedFd,
+        drain_cb: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), String> {
+        self.poller
+            .register(fd.as_raw_fd(), KIND_TX_IOEVENT, EV_READ)
+            .map_err(|e| format!("register net tx ioeventfd: {e}"))?;
+        if let Some((old_fd, _)) = self.tx_ioevent.replace((fd, drain_cb)) {
+            self.poller.deregister(old_fd.as_raw_fd());
+        }
+        self.tx_ioevent_more = false;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_and_drain_tx_ioevent(&mut self) -> bool {
+        let Some((ref fd, ref drain_cb)) = self.tx_ioevent else {
+            return false;
+        };
+        let mut count = 0u64;
+        let mut signaled = false;
+        loop {
+            let n = unsafe {
+                libc::read(
+                    fd.as_raw_fd(),
+                    (&mut count as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if n < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if n as usize == std::mem::size_of::<u64>() && count > 0 {
+                signaled = true;
+            }
+            break;
+        }
+        if !signaled && !self.tx_ioevent_more {
+            return false;
+        }
+        let cb = Arc::clone(drain_cb);
+        self.tx_ioevent_more = cb();
+        true
     }
 
     #[inline]
@@ -1549,6 +1923,8 @@ impl NetEngine {
     }
 
     fn remove_tcp_session(&mut self, token: u64) {
+        self.dirty_tcp_sessions.remove(&token);
+        self.timed_tcp_sessions.remove(&token);
         if let Some(sess) = self.tcp_sessions.remove(&token) {
             if self.tcp_by_tuple.get(&sess.session_tuple) == Some(&token) {
                 self.tcp_by_tuple.remove(&sess.session_tuple);
@@ -1720,7 +2096,43 @@ impl NetEngine {
         let mut last_gc = StdInstant::now();
 
         while !shutdown.load(Ordering::Acquire) {
-            {
+            if pause_ctrl.state.lock().unwrap().pause_requested {
+                // Drain any pending TX queue work (KVM ioeventfd or budget-paused non-ioeventfd
+                // TX queue) before parking the net thread so snapshot capture does not strand
+                // unconsumed descriptors behind EVENT_IDX.
+                for _ in 0..16 {
+                    tx_batch.clear();
+                    self.channel.drain_tx_packets_to_net(&mut tx_batch);
+                    for pkt in tx_batch.drain(..) {
+                        self.ingest_guest_packet(pkt);
+                    }
+                    #[cfg(target_os = "linux")]
+                    let drained_ioevent = self.poll_and_drain_tx_ioevent();
+                    #[cfg(not(target_os = "linux"))]
+                    let drained_ioevent = false;
+                    let drained_budget = if drained_ioevent {
+                        let _ = self.channel.take_tx_budget_paused();
+                        false
+                    } else if self.channel.take_tx_budget_paused() {
+                        self.channel.wake_guest_tx()
+                    } else {
+                        false
+                    };
+                    if !drained_ioevent && !drained_budget {
+                        break;
+                    }
+                    // step() drains tx_to_net before checking tx_ioevent_more or tx_budget_paused.
+                    self.step(&mut events, &mut tx_batch, &mut last_gc, false);
+                    #[cfg(target_os = "linux")]
+                    let more_ioevent = self.tx_ioevent_more;
+                    #[cfg(not(target_os = "linux"))]
+                    let more_ioevent = false;
+                    let more_budget = self.channel.is_tx_budget_paused()
+                        && self.channel.has_wake_guest_tx();
+                    if !more_ioevent && !more_budget {
+                        break;
+                    }
+                }
                 let mut st = pause_ctrl.state.lock().unwrap();
                 if st.pause_requested {
                     let pause_start = StdInstant::now();
@@ -1741,24 +2153,77 @@ impl NetEngine {
         }
     }
 
+    #[inline]
+    fn set_session_interest(poller: &mut Poller, sess: &mut TcpSession, interest: u32) {
+        if sess.poller_interest != interest
+            && poller.modify(sess.host_fd, sess.token, interest).is_ok()
+        {
+            sess.poller_interest = interest;
+        }
+    }
+
+    #[inline]
+    fn deregister_session_host(poller: &mut Poller, sess: &mut TcpSession) {
+        if sess.host.is_some() {
+            poller.deregister(sess.host_fd);
+            sess.host = None;
+            sess.poller_interest = 0;
+            sess.host_readable = false;
+        }
+    }
+
+    #[inline]
+    fn has_tcp_pump_work(&self) -> bool {
+        !self.dirty_tcp_sessions.is_empty()
+            || !self.timed_tcp_sessions.is_empty()
+            || (self.egress.max_egress_bytes > 0
+                && self.egress_ceiling_exceeded
+                && !self.egress_ceiling_swept)
+            || (!self.tcp_sessions.is_empty()
+                && self.last_tcp_housekeeping.elapsed() >= TCP_HOUSEKEEPING_INTERVAL)
+    }
+
     pub fn step(
         &mut self,
         events: &mut Vec<PollEvent>,
-        tx_batch: &mut Vec<Vec<u8>>,
+        tx_batch: &mut Vec<NetPacket>,
         last_gc: &mut StdInstant,
         block: bool,
     ) {
+        // Always drain already-queued TX packets BEFORE pulling another bounded virtqueue
+        // slice via `tx_ioevent_more` or a budget-paused non-ioeventfd TX queue so consecutive
+        // producer slices never stack in NetChannel.
         tx_batch.clear();
-        self.channel.drain_tx_to_net(tx_batch);
-        for frame in tx_batch.drain(..) {
-            self.ingest_guest_frame(frame);
+        self.channel.drain_tx_packets_to_net(tx_batch);
+        for pkt in tx_batch.drain(..) {
+            self.ingest_guest_packet(pkt);
+        }
+        #[cfg(target_os = "linux")]
+        let drained_via_ioevent = self.tx_ioevent_more && self.poll_and_drain_tx_ioevent();
+        #[cfg(not(target_os = "linux"))]
+        let drained_via_ioevent = false;
+        if drained_via_ioevent {
+            let _ = self.channel.take_tx_budget_paused();
+            tx_batch.clear();
+            self.channel.drain_tx_packets_to_net(tx_batch);
+            for pkt in tx_batch.drain(..) {
+                self.ingest_guest_packet(pkt);
+            }
+        } else if self.channel.take_tx_budget_paused() && self.channel.wake_guest_tx() {
+            tx_batch.clear();
+            self.channel.drain_tx_packets_to_net(tx_batch);
+            for pkt in tx_batch.drain(..) {
+                self.ingest_guest_packet(pkt);
+            }
         }
 
         let now = self.now_smol();
         self.iface.poll(now, &mut self.phy, &mut self.sockets);
-        self.pump_tcp_sessions();
-        let now = self.now_smol();
-        self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        if self.has_tcp_pump_work() {
+            self.pump_tcp_sessions();
+            let now = self.now_smol();
+            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        }
         self.flush_egress_to_guest();
 
         if last_gc.elapsed() >= Duration::from_secs(5) {
@@ -1767,7 +2232,14 @@ impl NetEngine {
             *last_gc = StdInstant::now();
         }
 
-        let mut timeout_ms = if !block {
+        #[cfg(target_os = "linux")]
+        let tx_ioevent_more = self.tx_ioevent_more;
+        #[cfg(not(target_os = "linux"))]
+        let tx_ioevent_more = false;
+        let tx_more = tx_ioevent_more
+            || (self.channel.is_tx_budget_paused() && self.channel.has_wake_guest_tx());
+
+        let mut timeout_ms = if !block || tx_more {
             0
         } else if let Some(delay) = self.iface.poll_delay(now, &self.sockets) {
             let ms = delay.total_millis();
@@ -1777,7 +2249,7 @@ impl NetEngine {
         } else {
             100
         };
-        if block && (self.egress_throttled || self.ingress_throttled) {
+        if block && !tx_more && (self.egress_throttled || self.ingress_throttled) {
             let wake_now = StdInstant::now();
             if self.egress_throttled {
                 if let Some(d) = self.egress_pacer.delay_until_available_at(1460, wake_now) {
@@ -1798,6 +2270,14 @@ impl NetEngine {
         for ev in events.iter().copied() {
             match ev.token & TOKEN_KIND_MASK {
                 KIND_WAKE => self.wakeup.drain(),
+                #[cfg(target_os = "linux")]
+                KIND_TX_IOEVENT => {
+                    if self.poll_and_drain_tx_ioevent() {
+                        // Drain wakeup signaled by the TX batch push we are about to consume
+                        // below; keep wakeup untouched when draining from top of step().
+                        self.wakeup.drain();
+                    }
+                }
                 KIND_TCP_FWD => {
                     let idx = (ev.token & TOKEN_ID_MASK) as usize;
                     self.accept_tcp_forward(idx);
@@ -1817,28 +2297,58 @@ impl NetEngine {
         }
 
         tx_batch.clear();
-        self.channel.drain_tx_to_net(tx_batch);
-        for frame in tx_batch.drain(..) {
-            self.ingest_guest_frame(frame);
+        self.channel.drain_tx_packets_to_net(tx_batch);
+        for pkt in tx_batch.drain(..) {
+            self.ingest_guest_packet(pkt);
         }
         let now = self.now_smol();
         self.iface.poll(now, &mut self.phy, &mut self.sockets);
-        self.pump_tcp_sessions();
-        let now = self.now_smol();
-        self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        if self.has_tcp_pump_work() {
+            self.pump_tcp_sessions();
+            let now = self.now_smol();
+            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+        }
         self.flush_egress_to_guest();
     }
 
     fn flush_egress_to_guest(&mut self) {
-        while let Some(frame) = self.phy.egress.pop_front() {
-            if frame.len() <= VIRTIO_NET_MAX_FRAME {
-                self.channel.push_rx_to_guest(frame);
-                self.metrics.inc_rx_packet();
-            }
+        if self.phy.egress.is_empty() {
+            self.phy.egress_meta.clear();
+            return;
+        }
+        let (guest_features, reset_gen) = self.channel.guest_features_and_gen();
+        let mut out = Vec::with_capacity(self.phy.egress.len());
+        while let Some(bytes) = self.phy.egress.pop_front() {
+            let meta = self.phy.egress_meta.pop_front().unwrap_or_default();
+            prepare_egress_packets(bytes, meta, guest_features, &mut out);
+        }
+        let sent = self.channel.push_rx_packets_for_gen(reset_gen, out);
+        if sent > 0 {
+            self.metrics.add_rx_packets(sent as u64);
         }
     }
 
+    #[cfg(test)]
     fn ingest_guest_frame(&mut self, frame: Vec<u8>) {
+        self.ingest_guest_packet(NetPacket::plain(frame));
+    }
+
+    fn ingest_guest_packet(&mut self, mut pkt: NetPacket) {
+        let tx_needs_csum = (pkt.hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
+        let tx_gso_tcpv4 =
+            (pkt.hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN) == VIRTIO_NET_HDR_GSO_TCPV4;
+
+        // Linux TSO4 drivers may leave IPv4 total_len == 0 on offloaded superframes.
+        if tx_gso_tcpv4 && pkt.data.len() >= 34 && pkt.data[12..14] == [0x08, 0x00] {
+            let ip_payload_total = pkt.data.len() - 14;
+            if ip_payload_total <= usize::from(u16::MAX)
+                && u16::from_be_bytes([pkt.data[16], pkt.data[17]]) == 0
+            {
+                pkt.data[16..18].copy_from_slice(&(ip_payload_total as u16).to_be_bytes());
+            }
+        }
+
+        let frame = pkt.data;
         let Ok(eth) = EthernetFrame::new_checked(&frame) else {
             return;
         };
@@ -1876,14 +2386,39 @@ impl NetEngine {
                 let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
                     return;
                 };
-                if ip.more_frags() || ip.frag_offset() != 0 || !ip.verify_checksum() {
+                if ip.more_frags() || ip.frag_offset() != 0 {
+                    return;
+                }
+                if !tx_gso_tcpv4 && !tx_needs_csum && !ip.verify_checksum() {
                     return;
                 }
                 let src_ip = std_ipv4(ip.src_addr());
                 let dst_ip = std_ipv4(ip.dst_addr());
                 match ip.next_header() {
                     IpProtocol::Udp => {
-                        if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
+                        let udp_payload_off = 14usize + usize::from(ip.header_len()) + 8usize;
+                        if tx_needs_csum && usize::from(pkt.hdr.csum_start) >= udp_payload_off {
+                            let mut udp_frame = frame;
+                            if !complete_partial_checksum(
+                                &mut udp_frame,
+                                usize::from(pkt.hdr.csum_start),
+                                usize::from(pkt.hdr.csum_offset),
+                            ) {
+                                return;
+                            }
+                            if let Ok(eth2) = EthernetFrame::new_checked(&udp_frame) {
+                                if let Ok(ip2) = Ipv4Packet::new_checked(eth2.payload()) {
+                                    if let Ok(udp) = UdpPacket::new_checked(ip2.payload()) {
+                                        let src_port = udp.src_port();
+                                        let dst_port = udp.dst_port();
+                                        let payload = udp.payload().to_vec();
+                                        self.handle_guest_udp(
+                                            src_ip, src_port, dst_ip, dst_port, &payload,
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
                             let src_port = udp.src_port();
                             let dst_port = udp.dst_port();
                             let payload = udp.payload().to_vec();
@@ -1892,17 +2427,30 @@ impl NetEngine {
                     }
                     IpProtocol::Icmp => {
                         if dst_ip == GATEWAY_IP || dst_ip == DNS_IP {
-                            self.phy.ingress.push_back(frame);
+                            let mut icmp_frame = frame;
+                            if tx_needs_csum
+                                && !complete_partial_checksum(
+                                    &mut icmp_frame,
+                                    usize::from(pkt.hdr.csum_start),
+                                    usize::from(pkt.hdr.csum_offset),
+                                )
+                            {
+                                return;
+                            }
+                            self.phy.ingress.push_back(icmp_frame);
                         }
                     }
                     IpProtocol::Tcp => {
                         let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                             return;
                         };
-                        if !tcp.verify_checksum(
-                            &IpAddress::Ipv4(ip.src_addr()),
-                            &IpAddress::Ipv4(ip.dst_addr()),
-                        ) {
+                        if !tx_needs_csum
+                            && !tx_gso_tcpv4
+                            && !tcp.verify_checksum(
+                                &IpAddress::Ipv4(ip.src_addr()),
+                                &IpAddress::Ipv4(ip.dst_addr()),
+                            )
+                        {
                             return;
                         }
                         let src_port = tcp.src_port();
@@ -1918,6 +2466,7 @@ impl NetEngine {
                                     if existing.host_connecting {
                                         return;
                                     }
+                                    self.dirty_tcp_sessions.insert(tok);
                                     self.phy.ingress.push_back(frame);
                                     return;
                                 }
@@ -2071,6 +2620,7 @@ impl NetEngine {
                                 if self.tcp_sessions.get(&tok).is_some_and(|s| s.handle.is_none()) {
                                     self.remove_tcp_session(tok);
                                 } else {
+                                    self.dirty_tcp_sessions.insert(tok);
                                     self.phy.ingress.push_back(frame);
                                 }
                             }
@@ -2080,6 +2630,7 @@ impl NetEngine {
                                     sess.last_guest_ack = Some(tcp.ack_number().0);
                                 }
                                 if sess.handle.is_some() {
+                                    self.dirty_tcp_sessions.insert(tok);
                                     self.phy.ingress.push_back(frame);
                                 }
                             }
@@ -2202,6 +2753,8 @@ impl NetEngine {
                 http_body_gate: None,
                 host: Some(host_stream),
                 host_fd,
+                poller_interest: EV_READ,
+                host_readable: true,
                 host_connecting: false,
                 connecting_since: None,
                 listen_since: None,
@@ -2217,6 +2770,8 @@ impl NetEngine {
                 closing_drain_since: None,
             },
         );
+        self.dirty_tcp_sessions.insert(token);
+        self.timed_tcp_sessions.insert(token);
         self.sync_active_tcp();
     }
 
@@ -2328,6 +2883,8 @@ impl NetEngine {
                 http_body_gate: None,
                 host: None,
                 host_fd: -1,
+                poller_interest: 0,
+                host_readable: false,
                 host_connecting: false,
                 connecting_since: None,
                 listen_since: Some(now),
@@ -2343,6 +2900,8 @@ impl NetEngine {
                 closing_drain_since: None,
             },
         );
+        self.dirty_tcp_sessions.insert(token);
+        self.timed_tcp_sessions.insert(token);
         self.sync_active_tcp();
         true
     }
@@ -2508,6 +3067,8 @@ impl NetEngine {
                 http_body_gate: None,
                 host: Some(HostStream::Tcp(stream)),
                 host_fd,
+                poller_interest: interest,
+                host_readable: !connecting,
                 host_connecting: connecting,
                 connecting_since: if connecting {
                     Some(StdInstant::now())
@@ -2527,6 +3088,8 @@ impl NetEngine {
                 closing_drain_since: None,
             },
         );
+        self.dirty_tcp_sessions.insert(token);
+        self.timed_tcp_sessions.insert(token);
         self.sync_active_tcp();
         true
     }
@@ -2561,9 +3124,11 @@ impl NetEngine {
                     if let Some(sess) = self.tcp_sessions.get_mut(&ev.token) {
                         sess.host_connecting = false;
                         sess.connecting_since = None;
+                        sess.host_readable = true;
                         let want_write = !sess.pending_to_host.is_empty();
                         let interest = EV_READ | if want_write { EV_WRITE } else { 0 };
-                        let _ = self.poller.modify(sess.host_fd, sess.token, interest);
+                        Self::set_session_interest(&mut self.poller, sess, interest);
+                        self.dirty_tcp_sessions.insert(ev.token);
                     }
                 } else {
                     if let Some(sess) = self.tcp_sessions.get_mut(&ev.token) {
@@ -2604,8 +3169,11 @@ impl NetEngine {
                             sess.buf_bytes = buf_sz * 2 + dns_overhead;
                             self.tcp_buf_bytes_used += sess.buf_bytes;
                             sess.listen_since = Some(StdInstant::now());
+                            sess.host_readable = true;
                             feed_syn = Some((ev.token, syn_frame));
-                            let _ = self.poller.modify(sess.host_fd, sess.token, EV_READ);
+                            Self::set_session_interest(&mut self.poller, sess, EV_READ);
+                            self.dirty_tcp_sessions.insert(ev.token);
+                            self.timed_tcp_sessions.insert(ev.token);
                             promoted = true;
                         } else {
                             rst_target =
@@ -2635,6 +3203,10 @@ impl NetEngine {
             let Some(sess) = self.tcp_sessions.get_mut(&ev.token) else {
                 return;
             };
+            self.dirty_tcp_sessions.insert(ev.token);
+            if ev.readable || ev.hup_or_err {
+                sess.host_readable = true;
+            }
             let Some(handle) = sess.handle else {
                 return;
             };
@@ -2642,8 +3214,7 @@ impl NetEngine {
                 let err = get_socket_error(sess.host_fd);
                 if err != 0 {
                     self.sockets.get_mut::<TcpSocket>(handle).abort();
-                    self.poller.deregister(sess.host_fd);
-                    sess.host = None;
+                    Self::deregister_session_host(&mut self.poller, sess);
                     sess.pending_to_host.clear();
                     return;
                 }
@@ -2668,14 +3239,14 @@ impl NetEngine {
                                 self.egress_ceiling_exceeded = true;
                                 self.metrics.inc_blocked_conn();
                                 self.sockets.get_mut::<TcpSocket>(handle).abort();
-                                self.poller.deregister(sess.host_fd);
-                                sess.host = None;
+                                Self::deregister_session_host(&mut self.poller, sess);
                                 sess.pending_to_host.clear();
                                 return;
                             }
                             let pacer_avail = self.egress_pacer.available_at(now);
                             if pacer_avail == 0 {
                                 self.egress_throttled = true;
+                                self.timed_tcp_sessions.insert(ev.token);
                                 break;
                             }
                             pacer_avail.min(ceiling_rem)
@@ -2687,8 +3258,7 @@ impl NetEngine {
                         match stream.write(chunk) {
                             Ok(0) => {
                                 self.sockets.get_mut::<TcpSocket>(handle).abort();
-                                self.poller.deregister(sess.host_fd);
-                                sess.host = None;
+                                Self::deregister_session_host(&mut self.poller, sess);
                                 sess.pending_to_host.clear();
                                 return;
                             }
@@ -2703,8 +3273,7 @@ impl NetEngine {
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                             Err(_) => {
                                 self.sockets.get_mut::<TcpSocket>(handle).abort();
-                                self.poller.deregister(sess.host_fd);
-                                sess.host = None;
+                                Self::deregister_session_host(&mut self.poller, sess);
                                 sess.pending_to_host.clear();
                                 return;
                             }
@@ -2746,20 +3315,56 @@ impl NetEngine {
     }
 
     fn pump_tcp_sessions(&mut self) {
-        let tokens: Vec<u64> = self.tcp_sessions.keys().copied().collect();
+        let now = StdInstant::now();
+        let ceiling_sweep = self.egress.max_egress_bytes > 0
+            && self.egress_ceiling_exceeded
+            && !self.egress_ceiling_swept;
+        let housekeeping_sweep = !self.tcp_sessions.is_empty()
+            && now.saturating_duration_since(self.last_tcp_housekeeping)
+                >= TCP_HOUSEKEEPING_INTERVAL;
+        let do_full_sweep = ceiling_sweep || housekeeping_sweep;
+
+        let mut tokens = std::mem::take(&mut self.tcp_pump_tokens);
+        tokens.clear();
+        if do_full_sweep {
+            tokens.extend(self.tcp_sessions.keys().copied());
+            self.dirty_tcp_sessions.clear();
+            self.last_tcp_housekeeping = now;
+            if ceiling_sweep {
+                self.egress_ceiling_swept = true;
+            }
+        } else {
+            if self.dirty_tcp_sessions.is_empty() && self.timed_tcp_sessions.is_empty() {
+                self.tcp_pump_tokens = tokens;
+                return;
+            }
+            for &tok in &self.timed_tcp_sessions {
+                self.dirty_tcp_sessions.insert(tok);
+            }
+            tokens.extend(self.dirty_tcp_sessions.drain());
+        }
+
         let mut dead = Vec::new();
         let mut rst_targets: Vec<(Ipv4Addr, u16, Ipv4Addr, u16, i32, Option<i32>)> = Vec::new();
-        let mut rx_buf = vec![0u8; 65536];
-        let now = StdInstant::now();
+        let mut rx_buf = std::mem::take(&mut self.tcp_rx_buf);
+        if rx_buf.len() != TCP_RX_SCRATCH_BYTES {
+            rx_buf.resize(TCP_RX_SCRATCH_BYTES, 0);
+        }
         self.egress_throttled = false;
         self.ingress_throttled = false;
         let prev_ceiling_exceeded = self.egress_ceiling_exceeded;
 
-        for token in tokens {
+        for &token in &tokens {
             let host_fds_full = self.active_host_fds() >= self.limits.fd_budget;
             let Some(sess) = self.tcp_sessions.get_mut(&token) else {
+                self.timed_tcp_sessions.remove(&token);
                 continue;
             };
+            #[cfg(test)]
+            {
+                self.tcp_pump_visits += 1;
+            }
+            let mut sess_throttled = false;
             let is_public = sess.traffic_class == TrafficClass::OutboundPublic;
 
             if is_public && self.egress.max_egress_bytes > 0 && self.egress_ceiling_exceeded {
@@ -2806,6 +3411,8 @@ impl NetEngine {
                         self.sockets.get_mut::<TcpSocket>(h).abort();
                     }
                     dead.push(token);
+                } else {
+                    self.timed_tcp_sessions.insert(token);
                 }
                 continue;
             }
@@ -2824,6 +3431,8 @@ impl NetEngine {
                 {
                     sock.abort();
                     dead.push(token);
+                } else {
+                    self.timed_tcp_sessions.insert(token);
                 }
                 continue;
             }
@@ -2942,7 +3551,10 @@ impl NetEngine {
                     }
                 }
                 match inspect_action {
-                    None => continue,
+                    None => {
+                        self.timed_tcp_sessions.insert(token);
+                        continue;
+                    }
                     Some(Err(count_blocked)) => {
                         if count_blocked {
                             self.metrics.inc_blocked_conn();
@@ -2997,9 +3609,12 @@ impl NetEngine {
                                 }
                                 sess.host = Some(HostStream::Tcp(stream));
                                 sess.host_fd = fd;
+                                sess.poller_interest = interest;
+                                sess.host_readable = !connecting;
                                 sess.host_connecting = connecting;
                                 sess.connecting_since = if connecting { Some(now) } else { None };
                                 if connecting {
+                                    self.timed_tcp_sessions.insert(token);
                                     continue;
                                 }
                             }
@@ -3106,7 +3721,8 @@ impl NetEngine {
                         let since = *sess.closing_drain_since.get_or_insert_with(StdInstant::now);
                         if since.elapsed() < TCP_CLOSE_DRAIN_TIMEOUT {
                             let interest = if throttled { 0 } else { EV_WRITE };
-                            let _ = self.poller.modify(sess.host_fd, sess.token, interest);
+                            Self::set_session_interest(&mut self.poller, sess, interest);
+                            self.timed_tcp_sessions.insert(token);
                             continue;
                         }
                     }
@@ -3221,6 +3837,7 @@ impl NetEngine {
                             let avail = self.egress_pacer.available_at(now);
                             if avail == 0 {
                                 self.egress_throttled = true;
+                                sess_throttled = true;
                                 break;
                             }
                             avail.min(ceiling_rem)
@@ -3286,6 +3903,7 @@ impl NetEngine {
                         let avail = self.egress_pacer.available_at(now);
                         if avail == 0 {
                             self.egress_throttled = true;
+                            sess_throttled = true;
                             break;
                         }
                         avail.min(ceiling_rem)
@@ -3395,7 +4013,7 @@ impl NetEngine {
             if !sess.host_eof {
                 if let Some(ref mut stream) = sess.host {
                     if state == State::SynSent {
-                        if !sess.syn_sent_has_data {
+                        if !sess.syn_sent_has_data && sess.host_readable {
                             let mut peek = [0u8; 1];
                             loop {
                                 match stream.peek(&mut peek) {
@@ -3409,7 +4027,10 @@ impl NetEngine {
                                         break;
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        sess.host_readable = false;
+                                        break;
+                                    }
                                     Err(_) => {
                                         sock.abort();
                                         dead.push(token);
@@ -3419,7 +4040,10 @@ impl NetEngine {
                             }
                         }
                     } else if sess.dns_inspect && sock.can_send() {
-                        sess.syn_sent_has_data = false;
+                        if sess.syn_sent_has_data {
+                            sess.syn_sent_has_data = false;
+                            sess.host_readable = true;
+                        }
                         // Drain at most one decoded DNS frame at a time into dns_tx_buf so
                         // per-session buffering never exceeds TCP_DNS_INSPECT_OVERHEAD_BYTES.
                         while sess.dns_tx_buf.is_empty() {
@@ -3498,10 +4122,14 @@ impl NetEngine {
                                 break;
                             }
                             if !processed_buffered {
+                                if !sess.host_readable {
+                                    break;
+                                }
                                 let ingress_limit = if is_public {
                                     let avail = self.ingress_pacer.available_at(now);
                                     if avail == 0 {
                                         self.ingress_throttled = true;
+                                        sess_throttled = true;
                                         break;
                                     }
                                     avail
@@ -3519,6 +4147,7 @@ impl NetEngine {
                                 match stream.read(&mut rx_buf[..want]) {
                                     Ok(0) => {
                                         sess.host_eof = true;
+                                        sess.host_readable = false;
                                         sess.dns_rx_buf.clear();
                                         break;
                                     }
@@ -3531,7 +4160,10 @@ impl NetEngine {
                                         continue;
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        sess.host_readable = false;
+                                        break;
+                                    }
                                     Err(_) => {
                                         sock.abort();
                                         dead.push(token);
@@ -3558,45 +4190,55 @@ impl NetEngine {
                             }
                         }
                     } else if sock.can_send() {
-                        sess.syn_sent_has_data = false;
-                        loop {
-                            let avail = sock.send_capacity().saturating_sub(sock.send_queue());
-                            if avail == 0 {
-                                break;
-                            }
-                            let ingress_limit = if is_public {
-                                let pacer_avail = self.ingress_pacer.available_at(now);
-                                if pacer_avail == 0 {
-                                    self.ingress_throttled = true;
+                        if sess.syn_sent_has_data {
+                            sess.syn_sent_has_data = false;
+                            sess.host_readable = true;
+                        }
+                        if sess.host_readable {
+                            loop {
+                                let avail = sock.send_capacity().saturating_sub(sock.send_queue());
+                                if avail == 0 {
                                     break;
                                 }
-                                pacer_avail
-                            } else {
-                                usize::MAX
-                            };
-                            let want = avail.min(rx_buf.len()).min(ingress_limit);
-                            match stream.read(&mut rx_buf[..want]) {
-                                Ok(0) => {
-                                    sess.host_eof = true;
-                                    break;
-                                }
-                                Ok(n) => {
-                                    self.metrics.record_rx(sess.traffic_class, n as u64);
-                                    if is_public {
-                                        self.ingress_pacer.consume_at(n, now);
+                                let ingress_limit = if is_public {
+                                    let pacer_avail = self.ingress_pacer.available_at(now);
+                                    if pacer_avail == 0 {
+                                        self.ingress_throttled = true;
+                                        sess_throttled = true;
+                                        break;
                                     }
-                                    if sock.send_slice(&rx_buf[..n]).is_err() {
+                                    pacer_avail
+                                } else {
+                                    usize::MAX
+                                };
+                                let want = avail.min(rx_buf.len()).min(ingress_limit);
+                                match stream.read(&mut rx_buf[..want]) {
+                                    Ok(0) => {
+                                        sess.host_eof = true;
+                                        sess.host_readable = false;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        self.metrics.record_rx(sess.traffic_class, n as u64);
+                                        if is_public {
+                                            self.ingress_pacer.consume_at(n, now);
+                                        }
+                                        if sock.send_slice(&rx_buf[..n]).is_err() {
+                                            sock.abort();
+                                            dead.push(token);
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                        sess.host_readable = false;
+                                        break;
+                                    }
+                                    Err(_) => {
                                         sock.abort();
                                         dead.push(token);
                                         break;
                                     }
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    sock.abort();
-                                    dead.push(token);
-                                    break;
                                 }
                             }
                         }
@@ -3634,7 +4276,7 @@ impl NetEngine {
                 let want_write = !sess.pending_to_host.is_empty() && !egress_paused;
                 let interest = (if want_read { EV_READ } else { 0 })
                     | (if want_write { EV_WRITE } else { 0 });
-                let _ = self.poller.modify(sess.host_fd, sess.token, interest);
+                Self::set_session_interest(&mut self.poller, sess, interest);
             }
 
             if sess.host_eof
@@ -3642,24 +4284,41 @@ impl NetEngine {
                 && sess.pending_to_host.is_empty()
                 && sess.dns_tx_buf.is_empty()
             {
-                if sess.host.is_some() {
-                    self.poller.deregister(sess.host_fd);
-                    sess.host = None;
-                }
+                Self::deregister_session_host(&mut self.poller, sess);
                 if sock.state() == State::TimeWait {
                     let since = *sess.time_wait_since.get_or_insert_with(StdInstant::now);
                     if since.elapsed() >= Duration::from_secs(2) {
                         sock.abort();
                         dead.push(token);
+                        continue;
                     }
                 }
             }
+
+            let cur_state = sock.state();
+            let keep_timed = sess_throttled
+                || matches!(
+                    cur_state,
+                    State::Listen | State::Closed | State::TimeWait | State::SynSent
+                )
+                || (sess.dns_inspect
+                    && sock.can_send()
+                    && (!sess.dns_tx_buf.is_empty() || sess.dns_rx_buf.len() >= 2));
+            if keep_timed {
+                self.timed_tcp_sessions.insert(token);
+            } else {
+                self.timed_tcp_sessions.remove(&token);
+            }
         }
+
+        self.tcp_rx_buf = rx_buf;
+        self.tcp_pump_tokens = tokens;
 
         // If the cumulative public egress byte ceiling tripped mid-pass, terminate any
         // remaining active public egress sessions on this tick as well.
         if !prev_ceiling_exceeded && self.egress_ceiling_exceeded && self.egress.max_egress_bytes > 0
         {
+            self.egress_ceiling_swept = true;
             for (&tok, sess) in self.tcp_sessions.iter_mut() {
                 if sess.traffic_class == TrafficClass::OutboundPublic && !dead.contains(&tok) {
                     if let Some((src_ip, src_port, dst_ip, dst_port)) = sess.outbound_tuple {
@@ -4194,7 +4853,7 @@ impl NetEngine {
             |p| p.copy_from_slice(payload),
             &ChecksumCapabilities::default(),
         );
-        self.phy.egress.push_back(buf);
+        self.phy.push_egress_complete(buf);
     }
 
     fn emit_tcp_rst(
@@ -4271,7 +4930,7 @@ impl NetEngine {
             &IpAddress::Ipv4(ip_repr.dst_addr),
             &ChecksumCapabilities::default(),
         );
-        self.phy.egress.push_back(buf);
+        self.phy.push_egress_complete(buf);
     }
 }
 
@@ -5309,7 +5968,7 @@ mod tests {
         let check_rst = |eng: &mut NetEngine,
                          ch: &Arc<NetChannel>,
                          ev: &mut Vec<PollEvent>,
-                         tx: &mut Vec<Vec<u8>>,
+                         tx: &mut Vec<NetPacket>,
                          gc: &mut StdInstant,
                          frame: Vec<u8>,
                          expect_src_ip: Ipv4Addr,
@@ -5766,7 +6425,7 @@ mod tests {
         assert!(eng.choose_tcp_buf_size().is_none(), "budget should be saturated");
 
         // 2b. Deferred connecting session completing under saturated max_tcp_mem_bytes MUST emit RST!
-        eng.phy.egress.clear();
+        eng.phy.clear_egress();
         while ch.pop_rx_for_guest().is_some() {}
         let (sat_stream, _) = connect_nonblocking_tcp(Ipv4Addr::LOCALHOST, srv_port).unwrap();
         if let Ok((a, _)) = srv.accept() {
@@ -5789,6 +6448,7 @@ mod tests {
             .unwrap();
         eng.handle_tcp_host_event(PollEvent {
             token: sat_tok,
+            readable: false,
             writable: true,
             hup_or_err: false,
         });
@@ -6207,7 +6867,7 @@ mod tests {
                          guest_phy: &mut VirtioPhy,
                          guest_socks: &mut SocketSet<'static>,
                          ev: &mut Vec<PollEvent>,
-                         tx: &mut Vec<Vec<u8>>,
+                         tx: &mut Vec<NetPacket>,
                          gc: &mut StdInstant,
                          tick: &mut i64| {
             eng.step(ev, tx, gc, false);
@@ -6328,7 +6988,7 @@ mod tests {
                                 guest_phy: &mut VirtioPhy,
                                 guest_socks: &mut SocketSet<'static>,
                                 ev: &mut Vec<PollEvent>,
-                                tx: &mut Vec<Vec<u8>>,
+                                tx: &mut Vec<NetPacket>,
                                 gc: &mut StdInstant,
                                 tick: &mut i64,
                                 dst_ip: Ipv4Addr,
@@ -6824,7 +7484,7 @@ mod tests {
                              guest_phy: &mut VirtioPhy,
                              guest_socks: &mut SocketSet<'static>,
                              ev: &mut Vec<PollEvent>,
-                             tx: &mut Vec<Vec<u8>>,
+                             tx: &mut Vec<NetPacket>,
                              gc: &mut StdInstant,
                              tick: &mut i64,
                              src_port: u16,
@@ -7937,5 +8597,940 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         pause_ctrl.wake_shutdown();
         let _ = handle.join();
+    }
+
+    #[test]
+    fn pump_tcp_sessions_reuses_scratch_skips_idle_and_avoids_redundant_poller_modify() {
+        let ch = NetChannel::new();
+        let fwd = parse_forward("tcp:127.0.0.1:0:2025").unwrap();
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true).unwrap();
+        let host_port = eng.bound_tcp_port(0).unwrap();
+
+        let mut guest_phy = VirtioPhy::new();
+        let mut gcfg =
+            IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(DEFAULT_GUEST_MAC)));
+        gcfg.random_seed = 0x55aa;
+        let mut guest_iface = Interface::new(gcfg, &mut guest_phy, SmolInstant::from_millis(0));
+        guest_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(smol_ipv4(GUEST_IP)), 24));
+        });
+        let _ = guest_iface
+            .routes_mut()
+            .add_default_ipv4_route(smol_ipv4(GATEWAY_IP));
+        let mut guest_socks = SocketSet::new(vec![]);
+
+        const NUM_CONNS: usize = 17; // 16 idle + 1 active
+        let mut guest_handles = Vec::with_capacity(NUM_CONNS);
+        for _ in 0..NUM_CONNS {
+            let mut s = TcpSocket::new(
+                TcpSocketBuffer::new(vec![0u8; 8192]),
+                TcpSocketBuffer::new(vec![0u8; 8192]),
+            );
+            s.listen(2025).unwrap();
+            guest_handles.push(guest_socks.add(s));
+        }
+
+        let mut host_streams = Vec::with_capacity(NUM_CONNS);
+        for _ in 0..NUM_CONNS {
+            let s = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host_port)).unwrap();
+            s.set_nonblocking(true).unwrap();
+            host_streams.push(s);
+        }
+
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+        let start = StdInstant::now();
+
+        let drive_once = |eng: &mut NetEngine,
+                          ch: &Arc<NetChannel>,
+                          guest_phy: &mut VirtioPhy,
+                          guest_iface: &mut Interface,
+                          guest_socks: &mut SocketSet<'static>,
+                          ev: &mut Vec<PollEvent>,
+                          tx: &mut Vec<NetPacket>,
+                          gc: &mut StdInstant| {
+            eng.step(ev, tx, gc, false);
+            while let Some(frame) = ch.pop_rx_for_guest() {
+                guest_phy.ingress.push_back(frame);
+            }
+            let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+            guest_iface.poll(now, guest_phy, guest_socks);
+            while let Some(frame) = guest_phy.egress.pop_front() {
+                ch.push_tx_from_guest(frame);
+            }
+        };
+
+        // Drive all 17 connections to steady-state Established.
+        let hs_deadline = StdInstant::now() + Duration::from_secs(3);
+        while StdInstant::now() < hs_deadline {
+            drive_once(
+                &mut eng,
+                &ch,
+                &mut guest_phy,
+                &mut guest_iface,
+                &mut guest_socks,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+            );
+            let all_est = guest_handles
+                .iter()
+                .all(|&h| guest_socks.get::<TcpSocket>(h).state() == State::Established);
+            if all_est && eng.tcp_sessions.len() == NUM_CONNS && eng.timed_tcp_sessions.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(eng.tcp_sessions.len(), NUM_CONNS);
+        assert!(
+            eng.timed_tcp_sessions.is_empty(),
+            "all established sessions must exit timed_tcp_sessions"
+        );
+
+        // Settle any residual handshake dirty flags with one extra step.
+        drive_once(
+            &mut eng,
+            &ch,
+            &mut guest_phy,
+            &mut guest_iface,
+            &mut guest_socks,
+            &mut ev,
+            &mut tx,
+            &mut gc,
+        );
+        // Push housekeeping timestamp to now so no periodic sweep runs during the idle check.
+        eng.last_tcp_housekeeping = StdInstant::now();
+
+        let rx_buf_ptr = eng.tcp_rx_buf.as_ptr();
+        let rx_buf_len = eng.tcp_rx_buf.len();
+        assert_eq!(rx_buf_len, TCP_RX_SCRATCH_BYTES);
+        let modify_before = eng.poller.modify_calls();
+        let visits_before = eng.tcp_pump_visits;
+
+        // 1. Completely idle steps MUST visit 0 sessions and issue 0 poller.modify calls.
+        for _ in 0..10 {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+        }
+        assert_eq!(
+            eng.tcp_pump_visits, visits_before,
+            "idle steps must not scan idle TCP sessions"
+        );
+        assert_eq!(
+            eng.poller.modify_calls(),
+            modify_before,
+            "idle steps must issue zero poller.modify calls"
+        );
+        assert_eq!(
+            eng.tcp_rx_buf.as_ptr(),
+            rx_buf_ptr,
+            "scratch rx_buf must be reused without reallocation"
+        );
+
+        // 2. Drive bidirectional traffic on ONLY 1 active connection (index 0) while 16 stay idle.
+        host_streams[0].write_all(b"ping-active-0").unwrap();
+        let mut guest_active_idx: Option<usize> = None;
+        let mut guest_received = Vec::new();
+        let active_deadline = StdInstant::now() + Duration::from_secs(2);
+        while guest_received.len() < b"ping-active-0".len() && StdInstant::now() < active_deadline {
+            drive_once(
+                &mut eng,
+                &ch,
+                &mut guest_phy,
+                &mut guest_iface,
+                &mut guest_socks,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+            );
+            for (idx, &h) in guest_handles.iter().enumerate() {
+                let gs = guest_socks.get_mut::<TcpSocket>(h);
+                if gs.can_recv() {
+                    let mut tmp = [0u8; 64];
+                    if let Ok(n) = gs.recv_slice(&mut tmp) {
+                        if n > 0 {
+                            guest_active_idx = Some(idx);
+                            guest_received.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(guest_received, b"ping-active-0");
+
+        let active_h = guest_handles[guest_active_idx.unwrap()];
+        guest_socks
+            .get_mut::<TcpSocket>(active_h)
+            .send_slice(b"pong-active-0")
+            .unwrap();
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+        guest_iface.poll(now, &mut guest_phy, &mut guest_socks);
+        while let Some(frame) = guest_phy.egress.pop_front() {
+            ch.push_tx_from_guest(frame);
+        }
+
+        let mut host_received = Vec::new();
+        let mut tmp = [0u8; 64];
+        let pong_deadline = StdInstant::now() + Duration::from_secs(2);
+        while host_received.len() < b"pong-active-0".len() && StdInstant::now() < pong_deadline {
+            drive_once(
+                &mut eng,
+                &ch,
+                &mut guest_phy,
+                &mut guest_iface,
+                &mut guest_socks,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+            );
+            if let Ok(n) = host_streams[0].read(&mut tmp) {
+                host_received.extend_from_slice(&tmp[..n]);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host_received, b"pong-active-0");
+
+        assert_eq!(
+            eng.tcp_rx_buf.as_ptr(),
+            rx_buf_ptr,
+            "active TCP traffic must reuse pre-allocated scratch rx_buf"
+        );
+        assert_eq!(
+            eng.poller.modify_calls(),
+            modify_before,
+            "steady-state active session with unchanged EV_READ interest must issue 0 poller.modify calls"
+        );
+        let active_visits = eng.tcp_pump_visits - visits_before;
+        assert!(
+            active_visits > 0 && active_visits < (NUM_CONNS as u64),
+            "expected O(1) visits for 1 active connection among {NUM_CONNS}, got {active_visits}"
+        );
+
+        // 3. Previously idle connection (index 10) wakes immediately when host sends data.
+        host_streams[10].write_all(b"wake-idle-10").unwrap();
+        let mut idle_woke = Vec::new();
+        let wake_deadline = StdInstant::now() + Duration::from_secs(2);
+        while idle_woke.len() < b"wake-idle-10".len() && StdInstant::now() < wake_deadline {
+            drive_once(
+                &mut eng,
+                &ch,
+                &mut guest_phy,
+                &mut guest_iface,
+                &mut guest_socks,
+                &mut ev,
+                &mut tx,
+                &mut gc,
+            );
+            for &h in &guest_handles {
+                let gs = guest_socks.get_mut::<TcpSocket>(h);
+                if gs.can_recv() {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = gs.recv_slice(&mut buf) {
+                        if n > 0 {
+                            idle_woke.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(idle_woke, b"wake-idle-10");
+    }
+
+    #[test]
+    fn tcp_tso4_and_checksum_offload_egress_segmentation_and_guest_tx_ingest() {
+        use crate::virtio::net::{
+            VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_MRG_RXBUF,
+        };
+
+        // 1. Unit-test `prepare_egress_packets` across all 4 offload feature modes.
+        let payload: Vec<u8> = (0..5000usize).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        let make_tso4_frame = |data: &[u8], fin: bool, psh: bool| -> Vec<u8> {
+            let ip_total = 20 + 20 + data.len();
+            let mut frame = vec![0u8; 14 + ip_total];
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            eth.set_src_addr(EthernetAddress(ROUTER_MAC));
+            eth.set_dst_addr(EthernetAddress(DEFAULT_GUEST_MAC));
+            eth.set_ethertype(EthernetProtocol::Ipv4);
+            let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(ip_total as u16);
+            ip.set_ident(0x1234);
+            ip.set_dont_frag(true);
+            ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Tcp);
+            ip.set_src_addr(smol_ipv4(GATEWAY_IP));
+            ip.set_dst_addr(smol_ipv4(GUEST_IP));
+            ip.fill_checksum();
+            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+            tcp.set_src_port(443);
+            tcp.set_dst_port(50001);
+            tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(1000));
+            tcp.set_ack_number(smoltcp::wire::TcpSeqNumber(2000));
+            tcp.set_header_len(20);
+            tcp.set_ack(true);
+            tcp.set_fin(fin);
+            tcp.set_psh(psh);
+            tcp.set_window_len(32768);
+            tcp.payload_mut().copy_from_slice(data);
+            tcp.set_checksum(0);
+            frame
+        };
+
+        // 1a. GUEST_CSUM | GUEST_TSO4: single GSO_TCPV4 superframe with full tcp_len seed.
+        let mut out = Vec::new();
+        prepare_egress_packets(
+            make_tso4_frame(&payload, true, true),
+            PhyEgressMeta {
+                gso_size: 1460,
+                needs_tcp_csum: true,
+            },
+            VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_GUEST_TSO4,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(out[0].hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(out[0].hdr.hdr_len, 54);
+        assert_eq!(out[0].hdr.gso_size, 1460);
+        assert_eq!(out[0].hdr.csum_start, 34);
+        assert_eq!(out[0].hdr.csum_offset, 16);
+        let eth0 = EthernetFrame::new_checked(&out[0].data).unwrap();
+        let ip0 = Ipv4Packet::new_checked(eth0.payload()).unwrap();
+        let tcp0 = TcpPacket::new_checked(ip0.payload()).unwrap();
+        let expected_tcp_len = (20 + payload.len()) as u16;
+        assert_eq!(
+            tcp0.checksum(),
+            ipv4_pseudo_header_partial_sum(
+                GATEWAY_IP.octets(),
+                GUEST_IP.octets(),
+                6,
+                expected_tcp_len,
+            )
+        );
+        // Completing the partial checksum directly (as `skb_checksum_help` does when forwarding)
+        // must produce a valid TCP checksum across the full superframe.
+        let mut completed_superframe = out[0].data.clone();
+        assert!(complete_partial_checksum(
+            &mut completed_superframe,
+            usize::from(out[0].hdr.csum_start),
+            usize::from(out[0].hdr.csum_offset),
+        ));
+        {
+            let ceth = EthernetFrame::new_checked(&completed_superframe).unwrap();
+            let cip = Ipv4Packet::new_checked(ceth.payload()).unwrap();
+            let ctcp = TcpPacket::new_checked(cip.payload()).unwrap();
+            assert!(ctcp.verify_checksum(
+                &IpAddress::Ipv4(cip.src_addr()),
+                &IpAddress::Ipv4(cip.dst_addr()),
+            ));
+        }
+
+        // 1b. GUEST_CSUM only (no GUEST_TSO4): segmented into 4 frames with NEEDS_CSUM.
+        out.clear();
+        prepare_egress_packets(
+            make_tso4_frame(&payload, true, true),
+            PhyEgressMeta {
+                gso_size: 1460,
+                needs_tcp_csum: true,
+            },
+            VIRTIO_NET_F_GUEST_CSUM,
+            &mut out,
+        );
+        assert_eq!(out.len(), 4);
+        let mut reassembled = Vec::new();
+        for (idx, pkt) in out.iter_mut().enumerate() {
+            assert_eq!(pkt.hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+            assert_eq!(pkt.hdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+            assert_eq!(pkt.hdr.csum_start, 34);
+            assert_eq!(pkt.hdr.csum_offset, 16);
+            assert!(complete_partial_checksum(
+                &mut pkt.data,
+                usize::from(pkt.hdr.csum_start),
+                usize::from(pkt.hdr.csum_offset),
+            ));
+            let eth = EthernetFrame::new_checked(&pkt.data).unwrap();
+            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+            assert!(ip.verify_checksum());
+            assert_eq!(ip.ident(), 0x1234u16.wrapping_add(idx as u16));
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.verify_checksum(
+                &IpAddress::Ipv4(ip.src_addr()),
+                &IpAddress::Ipv4(ip.dst_addr()),
+            ));
+            assert_eq!(tcp.seq_number().0, 1000 + (idx * 1460) as i32);
+            assert_eq!(tcp.fin(), idx == 3);
+            assert_eq!(tcp.psh(), idx == 3);
+            reassembled.extend_from_slice(tcp.payload());
+        }
+        assert_eq!(reassembled, payload);
+
+        // 1c. Legacy guest (features == 0): segmented into 4 plain frames with full checksums.
+        out.clear();
+        prepare_egress_packets(
+            make_tso4_frame(&payload, false, true),
+            PhyEgressMeta {
+                gso_size: 1460,
+                needs_tcp_csum: true,
+            },
+            0,
+            &mut out,
+        );
+        assert_eq!(out.len(), 4);
+        for (idx, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.hdr, VirtioNetHdr::default());
+            let eth = EthernetFrame::new_checked(&pkt.data).unwrap();
+            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+            assert!(ip.verify_checksum());
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.verify_checksum(
+                &IpAddress::Ipv4(ip.src_addr()),
+                &IpAddress::Ipv4(ip.dst_addr()),
+            ));
+            assert_eq!(tcp.psh(), idx == 3);
+        }
+
+        // 1d. Non-GSO TCP frame: GUEST_CSUM sets partial checksum, legacy sets full checksum.
+        out.clear();
+        prepare_egress_packets(
+            make_tso4_frame(&payload[..200], false, true),
+            PhyEgressMeta {
+                gso_size: 0,
+                needs_tcp_csum: true,
+            },
+            VIRTIO_NET_F_GUEST_CSUM,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert!(complete_partial_checksum(&mut out[0].data, 34, 16));
+        {
+            let eth = EthernetFrame::new_checked(&out[0].data).unwrap();
+            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.verify_checksum(
+                &IpAddress::Ipv4(ip.src_addr()),
+                &IpAddress::Ipv4(ip.dst_addr()),
+            ));
+        }
+
+        // 2. End-to-end NetEngine TSO4 egress + guest HOST_TSO4 superframe TX ingest.
+        let ch = NetChannel::new();
+        ch.set_guest_features(
+            VIRTIO_NET_F_CSUM
+                | VIRTIO_NET_F_GUEST_CSUM
+                | VIRTIO_NET_F_HOST_TSO4
+                | VIRTIO_NET_F_GUEST_TSO4
+                | VIRTIO_NET_F_MRG_RXBUF,
+        );
+        let fwd = parse_forward("tcp:127.0.0.1:0:4040").unwrap();
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true).unwrap();
+        let host_port = eng.bound_tcp_port(0).unwrap();
+
+        let mut host_sock =
+            TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host_port)).unwrap();
+        host_sock.set_nonblocking(true).unwrap();
+
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+
+        // Wait for SYN from NetEngine to guest port 4040.
+        let mut syn_pkt = None;
+        let deadline = StdInstant::now() + Duration::from_secs(2);
+        while syn_pkt.is_none() && StdInstant::now() < deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            if let Some(pkt) = ch.pop_rx_packet_for_guest() {
+                let eth = EthernetFrame::new_checked(&pkt.data).unwrap();
+                if eth.ethertype() == EthernetProtocol::Ipv4 {
+                    let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+                    if ip.next_header() == IpProtocol::Tcp {
+                        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                        if tcp.syn() && tcp.dst_port() == 4040 {
+                            syn_pkt = Some(pkt);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let syn_pkt = syn_pkt.expect("expected inbound SYN to guest port 4040");
+        assert_eq!(syn_pkt.hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        let (peer_ip, peer_port, peer_isn) = {
+            let eth = EthernetFrame::new_checked(&syn_pkt.data).unwrap();
+            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            (std_ipv4(ip.src_addr()), tcp.src_port(), tcp.seq_number().0)
+        };
+
+        // Send guest SYN-ACK (with NEEDS_CSUM and zero TCP checksum) to complete handshake.
+        let guest_isn: i32 = 50000;
+        let build_guest_tcp = |seq: i32, ack: i32, syn: bool, data: &[u8], zero_ip_len: bool| {
+            let tcp_hdr_len = if syn { 24 } else { 20 };
+            let ip_total = 20 + tcp_hdr_len + data.len();
+            let mut frame = vec![0u8; 14 + ip_total];
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            eth.set_src_addr(EthernetAddress(DEFAULT_GUEST_MAC));
+            eth.set_dst_addr(EthernetAddress(ROUTER_MAC));
+            eth.set_ethertype(EthernetProtocol::Ipv4);
+            let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(ip_total as u16);
+            ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Tcp);
+            ip.set_src_addr(smol_ipv4(GUEST_IP));
+            ip.set_dst_addr(smol_ipv4(peer_ip));
+            ip.set_checksum(0);
+            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+            tcp.set_src_port(4040);
+            tcp.set_dst_port(peer_port);
+            tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(seq));
+            tcp.set_ack_number(smoltcp::wire::TcpSeqNumber(ack));
+            tcp.set_header_len(tcp_hdr_len as u8);
+            tcp.set_syn(syn);
+            tcp.set_ack(true);
+            tcp.set_window_len(65535);
+            if syn {
+                // Standard TCP MSS=1460 option so smoltcp negotiates 1460-byte TSO4 segments.
+                tcp.options_mut()[..4].copy_from_slice(&[2, 4, 0x05, 0xb4]);
+            }
+            tcp.payload_mut().copy_from_slice(data);
+            tcp.set_checksum(0);
+            if zero_ip_len {
+                frame[16..18].copy_from_slice(&0u16.to_be_bytes());
+            }
+            frame
+        };
+
+        ch.push_tx_packets_from_guest(std::iter::once(NetPacket {
+            hdr: VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 54,
+                gso_size: 0,
+                csum_start: 34,
+                csum_offset: 16,
+                num_buffers: 0,
+            },
+            data: build_guest_tcp(guest_isn, peer_isn.wrapping_add(1), true, &[], false),
+        }));
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+
+        // Drain handshake ACK from NetEngine and write 32 KiB from host -> guest.
+        while ch.pop_rx_packet_for_guest().is_some() {}
+        let host_tx_data: Vec<u8> = (0..32_768usize)
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xff) as u8)
+            .collect();
+        host_sock.write_all(&host_tx_data).unwrap();
+
+        let mut saw_tso4_egress = false;
+        let mut guest_rx_bytes = Vec::new();
+        let mut next_peer_seq = peer_isn.wrapping_add(1);
+        let tso_deadline = StdInstant::now() + Duration::from_secs(2);
+        while guest_rx_bytes.len() < host_tx_data.len() && StdInstant::now() < tso_deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            let mut progressed = false;
+            while let Some(pkt) = ch.pop_rx_packet_for_guest() {
+                let eth = EthernetFrame::new_checked(&pkt.data).unwrap();
+                if eth.ethertype() != EthernetProtocol::Ipv4 {
+                    continue;
+                }
+                let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+                if ip.next_header() != IpProtocol::Tcp {
+                    continue;
+                }
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                if !tcp.payload().is_empty() {
+                    if pkt.hdr.gso_type == VIRTIO_NET_HDR_GSO_TCPV4 && pkt.data.len() > MAX_FRAME_LEN
+                    {
+                        assert_eq!(pkt.hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+                        assert_eq!(pkt.hdr.gso_size, 1460);
+                        saw_tso4_egress = true;
+                    }
+                    if tcp.seq_number().0 == next_peer_seq {
+                        guest_rx_bytes.extend_from_slice(tcp.payload());
+                        next_peer_seq = next_peer_seq.wrapping_add(tcp.payload().len() as i32);
+                        progressed = true;
+                    }
+                }
+            }
+            if progressed {
+                ch.push_tx_packets_from_guest(std::iter::once(NetPacket {
+                    hdr: VirtioNetHdr {
+                        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                        gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                        hdr_len: 54,
+                        gso_size: 0,
+                        csum_start: 34,
+                        csum_offset: 16,
+                        num_buffers: 0,
+                    },
+                    data: build_guest_tcp(guest_isn.wrapping_add(1), next_peer_seq, false, &[], false),
+                }));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            saw_tso4_egress,
+            "expected smoltcp segmentation-offload to emit GSO_TCPV4 superframes >1514 bytes"
+        );
+        assert_eq!(guest_rx_bytes, host_tx_data);
+
+        // Guest sends a 16 KiB HOST_TSO4 + NEEDS_CSUM superframe with IPv4 total_len == 0.
+        let guest_tx_data: Vec<u8> = (0..16_384usize)
+            .map(|i| ((i.wrapping_mul(41).wrapping_add(9)) & 0xff) as u8)
+            .collect();
+        ch.push_tx_packets_from_guest(std::iter::once(NetPacket {
+            hdr: VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                hdr_len: 54,
+                gso_size: 1460,
+                csum_start: 34,
+                csum_offset: 16,
+                num_buffers: 0,
+            },
+            data: build_guest_tcp(
+                guest_isn.wrapping_add(1),
+                next_peer_seq,
+                false,
+                &guest_tx_data,
+                true,
+            ),
+        }));
+
+        let mut host_rx = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let rx_deadline = StdInstant::now() + Duration::from_secs(2);
+        while host_rx.len() < guest_tx_data.len() && StdInstant::now() < rx_deadline {
+            eng.step(&mut ev, &mut tx, &mut gc, false);
+            loop {
+                match host_sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => host_rx.extend_from_slice(&tmp[..n]),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("host read failed: {e}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host_rx, guest_tx_data);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tx_ioevent_wakes_net_engine_and_drains_virtio_tx_callback() {
+        let ch = NetChannel::new();
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], true).unwrap();
+        let efd = crate::virtio::blk::create_nonblock_eventfd().unwrap();
+        let raw_efd = efd.as_raw_fd();
+        let fired = Arc::new(AtomicU64::new(0));
+        let fired_cb = Arc::clone(&fired);
+        eng.attach_tx_ioevent(
+            efd,
+            Arc::new(move || {
+                fired_cb.fetch_add(1, Ordering::AcqRel);
+                false
+            }),
+        )
+        .unwrap();
+
+        let one: u64 = 1;
+        let written = unsafe {
+            libc::write(
+                raw_efd,
+                (&one as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        assert_eq!(written as usize, std::mem::size_of::<u64>());
+
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        assert_eq!(fired.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn udp_tunneled_tx_with_inner_needs_csum_completes_inner_checksum() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let srv_port = srv.local_addr().unwrap().port();
+
+        let ch = NetChannel::new();
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false).unwrap();
+        let ext_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let out_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        out_sock.set_nonblocking(true).unwrap();
+        out_sock
+            .connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, srv_port))
+            .unwrap();
+        let utok = eng.alloc_udp_token();
+        eng.udp_outbound_by_token.insert(
+            utok,
+            UdpOutboundSession {
+                guest_src_ip: GUEST_IP,
+                guest_src_port: 54789,
+                virtual_dst_ip: ext_ip,
+                virtual_dst_port: 4789,
+                expected_peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, srv_port),
+                traffic_class: TrafficClass::OutboundPublic,
+                is_dns: false,
+                pending_dns: PendingDnsTracker::default(),
+                socket: out_sock,
+                last_active: StdInstant::now(),
+            },
+        );
+        eng.udp_outbound_by_key
+            .insert((GUEST_IP, 54789, ext_ip, 4789), utok);
+
+        // Construct an outer IPv4/UDP packet carrying an 8-byte VXLAN header + inner IPv4/TCP
+        // frame whose TCP checksum is seeded with its pseudo-header partial sum and marked via
+        // VIRTIO_NET_HDR_F_NEEDS_CSUM pointing inside the outer UDP payload.
+        let inner_src = Ipv4Addr::new(10, 99, 0, 1);
+        let inner_dst = Ipv4Addr::new(10, 99, 0, 2);
+        let inner_payload = b"vxlan-inner-tcp-data";
+        let inner_ip_total = 20 + 20 + inner_payload.len();
+        let mut inner = vec![0u8; 8 + inner_ip_total];
+        inner[0] = 0x08; // VXLAN I-flag
+        {
+            let mut iip = Ipv4Packet::new_unchecked(&mut inner[8..]);
+            iip.set_version(4);
+            iip.set_header_len(20);
+            iip.set_total_len(inner_ip_total as u16);
+            iip.set_hop_limit(64);
+            iip.set_next_header(IpProtocol::Tcp);
+            iip.set_src_addr(smol_ipv4(inner_src));
+            iip.set_dst_addr(smol_ipv4(inner_dst));
+            iip.fill_checksum();
+            let mut itcp = TcpPacket::new_unchecked(iip.payload_mut());
+            itcp.set_src_port(12345);
+            itcp.set_dst_port(8080);
+            itcp.set_header_len(20);
+            itcp.set_ack(true);
+            itcp.payload_mut().copy_from_slice(inner_payload);
+            let partial = ipv4_pseudo_header_partial_sum(
+                inner_src.octets(),
+                inner_dst.octets(),
+                6,
+                (20 + inner_payload.len()) as u16,
+            );
+            itcp.set_checksum(partial);
+        }
+
+        let outer_udp_len = 8 + inner.len();
+        let outer_ip_total = 20 + outer_udp_len;
+        let mut frame = vec![0u8; 14 + outer_ip_total];
+        {
+            let mut eth = EthernetFrame::new_unchecked(&mut frame);
+            eth.set_src_addr(EthernetAddress(DEFAULT_GUEST_MAC));
+            eth.set_dst_addr(EthernetAddress(ROUTER_MAC));
+            eth.set_ethertype(EthernetProtocol::Ipv4);
+            let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(outer_ip_total as u16);
+            ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Udp);
+            ip.set_src_addr(smol_ipv4(GUEST_IP));
+            ip.set_dst_addr(smol_ipv4(ext_ip));
+            ip.fill_checksum();
+            let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+            udp.set_src_port(54789);
+            udp.set_dst_port(4789);
+            udp.set_len(outer_udp_len as u16);
+            udp.payload_mut().copy_from_slice(&inner);
+            udp.set_checksum(0);
+        }
+
+        // csum_start = 14 (eth) + 20 (outer ip) + 8 (outer udp) + 8 (vxlan) + 20 (inner ip) = 70.
+        let pkt = NetPacket {
+            hdr: VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start: 70,
+                csum_offset: 16,
+                num_buffers: 0,
+            },
+            data: frame,
+        };
+        eng.ingest_guest_packet(pkt);
+
+        let mut got = vec![0u8; 256];
+        let (n, _) = srv.recv_from(&mut got).unwrap();
+        assert_eq!(n, inner.len());
+        let rx_ip = Ipv4Packet::new_checked(&got[8..n]).unwrap();
+        let rx_tcp = TcpPacket::new_checked(rx_ip.payload()).unwrap();
+        assert!(
+            rx_tcp.verify_checksum(
+                &IpAddress::Ipv4(rx_ip.src_addr()),
+                &IpAddress::Ipv4(rx_ip.dst_addr()),
+            ),
+            "outer UDP tunnel TX must complete inner NEEDS_CSUM before forwarding"
+        );
+        assert_eq!(rx_tcp.payload(), inner_payload);
+    }
+
+    #[test]
+    fn non_ioeventfd_saturated_tx_resumes_after_channel_drain_without_guest_kick() {
+        use crate::irq::{SpiBackend, SpiMux};
+        use crate::memory::{GuestMemory, RAM_BASE};
+        use crate::virtio::net::{
+            VirtioNet, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN,
+        };
+        use crate::virtio::pci::{
+            VirtioPciDevice, COMMON_DEVICE_STATUS, COMMON_DRIVER_FEATURE,
+            COMMON_DRIVER_FEATURE_SELECT, COMMON_QUEUE_DESC, COMMON_QUEUE_DEVICE,
+            COMMON_QUEUE_DRIVER, COMMON_QUEUE_ENABLE, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE,
+        };
+        use crate::virtio::{
+            VIRTIO_F_VERSION_1, VIRTIO_RING_F_EVENT_IDX, VIRTIO_STATUS_ACKNOWLEDGE,
+            VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK,
+        };
+
+        struct NoopIrq;
+        impl SpiBackend for NoopIrq {
+            fn set_spi_level(&self, _spi: u32, _level: bool) {}
+        }
+
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let ch = NetChannel::new();
+        let dev = VirtioNet::new(DEFAULT_GUEST_MAC, Arc::clone(&ch));
+        let mux = SpiMux::new(Arc::new(NoopIrq));
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(dev),
+            Arc::clone(&mem),
+            mux.line(5, 0),
+        ));
+
+        let feats = VIRTIO_F_VERSION_1
+            | VIRTIO_RING_F_EVENT_IDX
+            | VIRTIO_NET_F_CSUM
+            | VIRTIO_NET_F_HOST_TSO4;
+        vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &0u32.to_le_bytes());
+        vpci.bar_write(COMMON_DRIVER_FEATURE, &(feats as u32).to_le_bytes());
+        vpci.bar_write(COMMON_DRIVER_FEATURE_SELECT, &1u32.to_le_bytes());
+        vpci.bar_write(COMMON_DRIVER_FEATURE, &((feats >> 32) as u32).to_le_bytes());
+        vpci.bar_write(
+            COMMON_DEVICE_STATUS,
+            &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
+        );
+
+        let desc_gpa = RAM_BASE + 0x1000;
+        let avail_gpa = RAM_BASE + 0x3000;
+        let used_gpa = RAM_BASE + 0x5000;
+        let q_size: u16 = 256;
+        vpci.bar_write(COMMON_QUEUE_SELECT, &1u16.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_SIZE, &q_size.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_DESC, &desc_gpa.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_DRIVER, &avail_gpa.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_DEVICE, &used_gpa.to_le_bytes());
+        vpci.bar_write(COMMON_QUEUE_ENABLE, &1u16.to_le_bytes());
+        vpci.bar_write(
+            COMMON_DEVICE_STATUS,
+            &[VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK],
+        );
+
+        let vpci_tx = Arc::clone(&vpci);
+        let ch_tx = Arc::clone(&ch);
+        ch.set_wake_guest_tx(Arc::new(move || {
+            if vpci_tx.inject_queue_bounded(1, 1) {
+                ch_tx.set_tx_budget_paused();
+            }
+        }));
+
+        // Bind NetEngine without attaching any KVM ioeventfd (same path as HVF / non-ioeventfd).
+        let mut eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[], false).unwrap();
+
+        // Saturate NetChannel so a 65,000-byte TSO4 descriptor exceeds remaining TX budget.
+        let fill_frame = vec![0x44u8; 64 * 1024];
+        while ch.tx_remaining_bytes() > 64 * 1024 + VIRTIO_NET_HDR_LEN {
+            ch.push_tx_packets_from_guest(std::iter::once(NetPacket::plain(fill_frame.clone())));
+        }
+
+        // Post 160 x 65,000-byte TSO4 descriptors (~10.4 MiB > 8 MiB per-slice TX cap) in ring 1.
+        let pkt_buf = RAM_BASE + 0x10000;
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 54,
+            gso_size: 1460,
+            csum_start: 34,
+            csum_offset: 16,
+            num_buffers: 0,
+        };
+        let mut raw = Vec::with_capacity(VIRTIO_NET_HDR_LEN + 65000);
+        raw.extend_from_slice(&hdr.to_le_bytes());
+        raw.resize(VIRTIO_NET_HDR_LEN + 65000, 0x5a);
+        mem.write_slice(pkt_buf, &raw).unwrap();
+
+        let total_descs: u16 = 160;
+        for i in 0..total_descs {
+            let mut d = [0u8; 16];
+            d[0..8].copy_from_slice(&pkt_buf.to_le_bytes());
+            d[8..12].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+            mem.write_slice(desc_gpa + (i as u64) * 16, &d).unwrap();
+            mem.store_u16_le(avail_gpa + 4 + (i as u64) * 2, i, Ordering::Release)
+                .unwrap();
+        }
+        mem.store_u16_le(avail_gpa + 2, total_descs, Ordering::Release)
+            .unwrap();
+        let avail_event_gpa = used_gpa + 4 + (q_size as u64) * 8;
+        mem.store_u16_le(avail_event_gpa, 0, Ordering::Release)
+            .unwrap();
+
+        // Single guest MMIO kick while channel is saturated must pause without consuming descriptors.
+        vpci.inject_queue(1);
+        assert_eq!(
+            mem.load_u16_le(used_gpa + 2, Ordering::Acquire).unwrap(),
+            0,
+            "saturated TX channel must pause before consuming descriptors"
+        );
+        assert!(
+            ch.is_tx_budget_paused(),
+            "saturated non-ioeventfd TX kick must arm tx_budget_paused"
+        );
+
+        // Without any new guest kick, step() drains NetChannel and resumes TX slice 1.
+        let mut ev = Vec::new();
+        let mut tx = Vec::new();
+        let mut gc = StdInstant::now();
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        let used_after_slice1 = mem.load_u16_le(used_gpa + 2, Ordering::Acquire).unwrap();
+        assert!(
+            used_after_slice1 > 0 && used_after_slice1 < total_descs,
+            "first resumed TX slice should consume a bounded subset, got {used_after_slice1}/{total_descs}"
+        );
+        assert!(
+            ch.is_tx_budget_paused(),
+            "remaining descriptors beyond slice budget must keep tx_budget_paused armed"
+        );
+
+        // Second step() resumes slice 2 without any guest kick and drains the rest cleanly.
+        eng.step(&mut ev, &mut tx, &mut gc, false);
+        assert_eq!(
+            mem.load_u16_le(used_gpa + 2, Ordering::Acquire).unwrap(),
+            total_descs,
+            "resumed non-ioeventfd TX queue must drain all remaining descriptors without another kick"
+        );
+        assert!(
+            !ch.is_tx_budget_paused(),
+            "fully drained TX queue must clear tx_budget_paused"
+        );
+        assert_eq!(
+            mem.load_u16_le(avail_event_gpa, Ordering::Acquire).unwrap(),
+            total_descs,
+            "fully drained TX queue must realign EVENT_IDX avail_event"
+        );
     }
 }

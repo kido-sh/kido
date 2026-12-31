@@ -255,6 +255,19 @@ API_AVAILABLE(macos(27.0))
                            stats:(kmst_stats_t *_Nullable)statsOut
                            error:(NSError **)errorOut;
 
+/* External UDS worker lifecycle helpers (contiguous BAR4 SHM, FD-based KMST). */
+- (BOOL)resetForWorkerWithError:(NSError **)errorOut;
+- (BOOL)checkpointForWorkerFD:(int)fd
+                       slotId:(uint32_t)slotId
+                      slotGen:(uint32_t)slotGen
+               drainTimeoutMs:(uint64_t)drainTimeoutMs
+                        stats:(kmst_stats_t *_Nullable)statsOut
+                        error:(NSError **)errorOut;
+- (BOOL)restoreForWorkerFD:(int)fd
+                    slotId:(uint32_t)slotId
+                     stats:(kmst_stats_t *_Nullable)statsOut
+                     error:(NSError **)errorOut;
+
 /* Host-side shared event registration (persisted across checkpoint/restore). */
 - (uint64_t)createHostEventForClient:(uint32_t)clientId
                         initialValue:(uint64_t)initialValue

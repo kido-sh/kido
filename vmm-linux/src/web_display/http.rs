@@ -32,6 +32,13 @@ impl HttpRequest {
             .map(|(_, v)| v.as_str())
     }
 
+    pub(super) fn header_count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .count()
+    }
+
     pub(super) fn query_param(&self, key: &str) -> Option<String> {
         for pair in self.query.split('&') {
             if pair.is_empty() {
@@ -169,6 +176,98 @@ pub(super) fn write_http_response(
     Ok(())
 }
 
+fn parse_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let addr = &rest[..close];
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let tail = &rest[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(port_str.parse::<u16>().ok()?)
+        } else {
+            return None;
+        };
+        return Some((format!("[{}]", addr.to_ascii_lowercase()), port));
+    }
+    let (host, port) = match s.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p.parse::<u16>().ok()?))
+        }
+        None => (s, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+pub(super) fn validate_origin_and_host(
+    req: &HttpRequest,
+) -> Result<(), (u16, &'static str, &'static [u8])> {
+    if req.header_count("host") != 1 {
+        return Err((400, "Bad Request", b"missing or duplicate Host header"));
+    }
+    let Some(host_raw) = req.header("host") else {
+        return Err((400, "Bad Request", b"missing Host header"));
+    };
+    let Some((host_name, host_port)) = parse_authority(host_raw) else {
+        return Err((400, "Bad Request", b"invalid Host header"));
+    };
+
+    let origin_count = req.header_count("origin");
+    if origin_count == 0 {
+        return Ok(());
+    }
+    if origin_count > 1 {
+        return Err((403, "Forbidden", b"multiple Origin headers"));
+    }
+    let origin_raw = req.header("origin").unwrap_or("").trim();
+    let Some((scheme, authority)) = origin_raw.split_once("://") else {
+        return Err((403, "Forbidden", b"origin mismatch"));
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80u16
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443u16
+    } else {
+        return Err((403, "Forbidden", b"origin scheme not allowed"));
+    };
+    let Some((origin_host, origin_port)) = parse_authority(authority) else {
+        return Err((403, "Forbidden", b"invalid Origin header"));
+    };
+    if origin_host != host_name
+        || origin_port.unwrap_or(default_port) != host_port.unwrap_or(default_port)
+    {
+        return Err((403, "Forbidden", b"cross-origin request rejected"));
+    }
+    Ok(())
+}
+
 fn check_auth(expected_token: Option<&str>, req: &HttpRequest) -> bool {
     let Some(expected) = expected_token else {
         return true;
@@ -227,6 +326,11 @@ pub(super) fn handle_connection(srv: &Arc<WebDisplayServer>, mut stream: TcpStre
             b"only GET and HEAD are supported",
             &[("Allow", "GET, HEAD")],
         );
+        return;
+    }
+
+    if let Err((status, reason, body)) = validate_origin_and_host(&req) {
+        let _ = write_http_response(&mut stream, status, reason, "text/plain", body, &[]);
         return;
     }
 
@@ -291,15 +395,18 @@ pub(super) fn handle_connection(srv: &Arc<WebDisplayServer>, mut stream: TcpStre
             let (w, h, pf, seq, fps_x10) = srv.meta_snapshot();
             let body = format!(
                 "{{\"width\":{w},\"height\":{h},\"pixel_format\":{pf},\"frame_seq\":{seq},\
-                 \"fps\":{}.{},\"viewers\":{},\"max_viewers\":{},\"input_events\":{},\
-                 \"dropped_frames\":{},\"auth_required\":{}}}",
+                 \"fps\":{}.{},\"viewers\":{},\"video_viewers\":{},\"max_viewers\":{},\
+                 \"input_events\":{},\"dropped_frames\":{},\"auth_required\":{},\
+                 \"input_only\":{}}}",
                 fps_x10 / 10,
                 fps_x10 % 10,
                 srv.active_viewers(),
+                srv.video_viewers(),
                 srv.max_viewers(),
                 srv.input_queue().total_pushed(),
                 srv.dropped_frames(),
-                srv.token().is_some()
+                srv.token().is_some(),
+                srv.default_input_only()
             );
             let payload = if req.method == "HEAD" {
                 &[][..]
@@ -316,7 +423,7 @@ pub(super) fn handle_connection(srv: &Arc<WebDisplayServer>, mut stream: TcpStre
             );
         }
         "/frame.bmp" => {
-            let Some(frame) = srv.latest_frame() else {
+            let Some(frame) = srv.capture_snapshot_frame(Duration::from_millis(180)) else {
                 let _ = write_http_response(
                     &mut stream,
                     503,
@@ -360,7 +467,7 @@ pub(super) fn handle_connection(srv: &Arc<WebDisplayServer>, mut stream: TcpStre
             }
         }
         "/frame.png" => {
-            let Some(frame) = srv.latest_frame() else {
+            let Some(frame) = srv.capture_snapshot_frame(Duration::from_millis(180)) else {
                 let _ = write_http_response(
                     &mut stream,
                     503,

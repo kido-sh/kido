@@ -158,7 +158,7 @@ main() {
 	if [ -f "$tmp/x/bin/kido-d" ] && [ ! -L "$tmp/x/bin/kido-d" ]; then
 		install -m 0755 "$tmp/x/bin/kido-d" "$prefix/bin/kido-d"
 	fi
-	for helper in kido-agent kido-agent-linux kido-agent-linux-arm64 kido-agent-linux-amd64 kido-vmm kido-vmm-hvf kido-vk-worker kido-probe; do
+	for helper in kido-agent kido-agent-linux kido-agent-linux-arm64 kido-agent-linux-amd64 kido-vmm kido-vmm-hvf kido-metal-worker kido-vk-worker kido-probe; do
 		if [ -f "$tmp/x/libexec/kido/$helper" ] && [ ! -L "$tmp/x/libexec/kido/$helper" ]; then
 			install -m 0755 "$tmp/x/libexec/kido/$helper" "$prefix/libexec/kido/$helper"
 		fi

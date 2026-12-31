@@ -1,16 +1,80 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![allow(dead_code)]
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
+use std::sync::OnceLock;
 
 pub type HvReturn = i32;
 pub type HvIpa = u64;
 pub type HvMemoryFlags = u64;
 pub type HvVcpu = u64;
+pub type HvIpaGranule = u32;
 pub type HvVmConfig = *mut c_void;
 pub type HvVcpuConfig = *mut c_void;
 pub type HvGicConfig = *mut c_void;
 pub type HvGicState = *mut c_void;
+
+// IPA granule values from <Hypervisor/hv_vm_config.h> (macOS 26.0+).
+pub const HV_IPA_GRANULE_4KB: HvIpaGranule = 0;
+pub const HV_IPA_GRANULE_16KB: HvIpaGranule = 1;
+
+// ACTLR_EL1 bit 1 (EnTSO): Apple Silicon hardware Total Store Ordering (macOS 15.0+).
+pub const HV_ACTLR_ENTSO: u64 = 1 << 1;
+
+// TLB invalidation operations from <Hypervisor/hv_vcpu_types.h> (macOS 27.0+).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HvTlbiOp {
+    Rvae1is = 0x11,
+    Rvaae1is = 0x13,
+    Rvale1is = 0x15,
+    Rvaale1is = 0x17,
+    Vmalle1is = 0x18,
+    Vae1is = 0x19,
+    Aside1is = 0x1a,
+    Vaae1is = 0x1b,
+    Vale1is = 0x1d,
+    Vaale1is = 0x1f,
+}
+
+pub const HV_TLBI_ALL_OPS: [HvTlbiOp; 10] = [
+    HvTlbiOp::Rvae1is,
+    HvTlbiOp::Rvaae1is,
+    HvTlbiOp::Rvale1is,
+    HvTlbiOp::Rvaale1is,
+    HvTlbiOp::Vmalle1is,
+    HvTlbiOp::Vae1is,
+    HvTlbiOp::Aside1is,
+    HvTlbiOp::Vaae1is,
+    HvTlbiOp::Vale1is,
+    HvTlbiOp::Vaale1is,
+];
+
+/// Encodes the parameter operand for `HV_TLBI_OP_VMALLE1IS`.
+#[inline]
+pub const fn tlbi_vmall_param() -> u64 {
+    0
+}
+
+/// Encodes the parameter operand for `HV_TLBI_OP_ASIDE1IS` (`Xt[63:48] = ASID`).
+#[inline]
+pub const fn tlbi_asid_param(asid: u16) -> u64 {
+    (asid as u64) << 48
+}
+
+/// Encodes the parameter operand for `HV_TLBI_OP_VAAE1IS` / `HV_TLBI_OP_VAALE1IS`
+/// (`Xt[43:0] = VA[55:12]`).
+#[inline]
+pub const fn tlbi_vaa_param(va: u64) -> u64 {
+    (va >> 12) & 0x0000_0fff_ffff_ffff
+}
+
+/// Encodes the parameter operand for `HV_TLBI_OP_VAE1IS` / `HV_TLBI_OP_VALE1IS`
+/// (`Xt[63:48] = ASID`, `Xt[43:0] = VA[55:12]`).
+#[inline]
+pub const fn tlbi_va_param(va: u64, asid: u16) -> u64 {
+    tlbi_asid_param(asid) | tlbi_vaa_param(va)
+}
 
 // Return codes from <arm64/hv/hv_kern_types.h>.
 pub const HV_SUCCESS: HvReturn = 0;
@@ -275,4 +339,212 @@ pub unsafe fn hv_vcpu_set_simd_fp_reg(vcpu: HvVcpu, reg: u32, bytes: &[u8; 16]) 
         clobber_abi("C"),
     );
     rc as u32 as HvReturn
+}
+
+// Dynamic symbol resolution for macOS 26+ (IPA granule) and macOS 27+ (vCPU TLBI) APIs
+// so binaries remain load-compatible across macOS 15, 26, and 27 without hard weak-bind issues.
+
+type FnGetDefaultIpaGranule = unsafe extern "C" fn(*mut HvIpaGranule) -> HvReturn;
+type FnGetIpaGranule = unsafe extern "C" fn(HvVmConfig, *mut HvIpaGranule) -> HvReturn;
+type FnSetIpaGranule = unsafe extern "C" fn(HvVmConfig, HvIpaGranule) -> HvReturn;
+type FnVcpuInvalidateTlb = unsafe extern "C" fn(HvVcpu, u16, u64) -> HvReturn;
+
+struct DynamicHvSymbols {
+    get_default_ipa_granule: Option<FnGetDefaultIpaGranule>,
+    get_ipa_granule: Option<FnGetIpaGranule>,
+    set_ipa_granule: Option<FnSetIpaGranule>,
+    vcpu_invalidate_tlb: Option<FnVcpuInvalidateTlb>,
+}
+
+// Function pointers resolved from system Hypervisor.framework are process-lifetime immutable.
+unsafe impl Send for DynamicHvSymbols {}
+unsafe impl Sync for DynamicHvSymbols {}
+
+static DYNAMIC_HV_SYMS: OnceLock<DynamicHvSymbols> = OnceLock::new();
+
+fn resolve_hv_sym(name: &CStr) -> *mut c_void {
+    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    if !ptr.is_null() {
+        return ptr;
+    }
+    let handle = unsafe {
+        libc::dlopen(
+            c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_NOLOAD,
+        )
+    };
+    if !handle.is_null() {
+        let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+        unsafe {
+            libc::dlclose(handle);
+        }
+        return sym;
+    }
+    std::ptr::null_mut()
+}
+
+fn dynamic_hv_syms() -> &'static DynamicHvSymbols {
+    DYNAMIC_HV_SYMS.get_or_init(|| unsafe {
+        let p_def = resolve_hv_sym(c"hv_vm_config_get_default_ipa_granule");
+        let p_get = resolve_hv_sym(c"hv_vm_config_get_ipa_granule");
+        let p_set = resolve_hv_sym(c"hv_vm_config_set_ipa_granule");
+        let p_tlbi = resolve_hv_sym(c"hv_vcpu_invalidate_tlb");
+        DynamicHvSymbols {
+            get_default_ipa_granule: (!p_def.is_null())
+                .then(|| std::mem::transmute::<*mut c_void, FnGetDefaultIpaGranule>(p_def)),
+            get_ipa_granule: (!p_get.is_null())
+                .then(|| std::mem::transmute::<*mut c_void, FnGetIpaGranule>(p_get)),
+            set_ipa_granule: (!p_set.is_null())
+                .then(|| std::mem::transmute::<*mut c_void, FnSetIpaGranule>(p_set)),
+            vcpu_invalidate_tlb: (!p_tlbi.is_null())
+                .then(|| std::mem::transmute::<*mut c_void, FnVcpuInvalidateTlb>(p_tlbi)),
+        }
+    })
+}
+
+/// Returns true when macOS 26+ `hv_vm_config_set_ipa_granule` is exported by Hypervisor.framework.
+pub fn supports_ipa_granule_api() -> bool {
+    dynamic_hv_syms().set_ipa_granule.is_some()
+}
+
+/// Returns true when macOS 27+ `hv_vcpu_invalidate_tlb` is exported by Hypervisor.framework.
+pub fn supports_vcpu_invalidate_tlb() -> bool {
+    dynamic_hv_syms().vcpu_invalidate_tlb.is_some()
+}
+
+pub unsafe fn hv_vm_config_get_default_ipa_granule(granule: *mut HvIpaGranule) -> HvReturn {
+    match dynamic_hv_syms().get_default_ipa_granule {
+        Some(f) => f(granule),
+        None => HV_UNSUPPORTED,
+    }
+}
+
+pub unsafe fn hv_vm_config_get_ipa_granule(
+    config: HvVmConfig,
+    granule: *mut HvIpaGranule,
+) -> HvReturn {
+    match dynamic_hv_syms().get_ipa_granule {
+        Some(f) => f(config, granule),
+        None => HV_UNSUPPORTED,
+    }
+}
+
+pub unsafe fn hv_vm_config_set_ipa_granule(
+    config: HvVmConfig,
+    granule: HvIpaGranule,
+) -> HvReturn {
+    match dynamic_hv_syms().set_ipa_granule {
+        Some(f) => f(config, granule),
+        None => HV_UNSUPPORTED,
+    }
+}
+
+/// Invalidates EL1 TLB entries for `vcpu` using macOS 27+ `hv_vcpu_invalidate_tlb`.
+/// Must be called by the owning thread of `vcpu`. Returns `HV_UNSUPPORTED` on macOS < 27.
+#[inline]
+pub unsafe fn hv_vcpu_invalidate_tlb(vcpu: HvVcpu, op: HvTlbiOp, param: u64) -> HvReturn {
+    match dynamic_hv_syms().vcpu_invalidate_tlb {
+        Some(f) => f(vcpu, op as u16, param),
+        None => HV_UNSUPPORTED,
+    }
+}
+
+fn read_sysctl_u64(name: &CStr) -> Option<u64> {
+    let mut val: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut u64).cast::<c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<u64>() && val > 0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Converts a power-of-two IPA address space byte limit (for example `1 TiB` = `1 << 40`)
+/// into its IPA bit length (`40`). Rejects zero, non-power-of-two, and sub-4 GiB values.
+pub fn ipa_bytes_to_bits(bytes: u64) -> Option<u32> {
+    if bytes >= (1u64 << 32) && bytes.is_power_of_two() {
+        Some(bytes.trailing_zeros())
+    } else {
+        None
+    }
+}
+
+/// Probes host `kern.hv.ipa_size_4k` or `kern.hv.ipa_size_16k` sysctl ceiling in IPA bits.
+pub fn probe_sysctl_ipa_bits(granule: HvIpaGranule) -> Option<u32> {
+    let name = match granule {
+        HV_IPA_GRANULE_4KB => c"kern.hv.ipa_size_4k",
+        HV_IPA_GRANULE_16KB => c"kern.hv.ipa_size_16k",
+        _ => return None,
+    };
+    read_sysctl_u64(name).and_then(ipa_bytes_to_bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hvf_ffi_constants_and_tlbi_param_encodings() {
+        assert_eq!(HV_SYS_ACTLR, 0xc081);
+        assert_eq!(HV_ACTLR_ENTSO, 1u64 << 1);
+        assert_eq!(HV_IPA_GRANULE_4KB, 0);
+        assert_eq!(HV_IPA_GRANULE_16KB, 1);
+
+        assert_eq!(std::mem::size_of::<HvTlbiOp>(), 2);
+        assert_eq!(HvTlbiOp::Rvae1is as u16, 0x11);
+        assert_eq!(HvTlbiOp::Rvaae1is as u16, 0x13);
+        assert_eq!(HvTlbiOp::Rvale1is as u16, 0x15);
+        assert_eq!(HvTlbiOp::Rvaale1is as u16, 0x17);
+        assert_eq!(HvTlbiOp::Vmalle1is as u16, 0x18);
+        assert_eq!(HvTlbiOp::Vae1is as u16, 0x19);
+        assert_eq!(HvTlbiOp::Aside1is as u16, 0x1a);
+        assert_eq!(HvTlbiOp::Vaae1is as u16, 0x1b);
+        assert_eq!(HvTlbiOp::Vale1is as u16, 0x1d);
+        assert_eq!(HvTlbiOp::Vaale1is as u16, 0x1f);
+
+        assert_eq!(tlbi_vmall_param(), 0);
+        assert_eq!(tlbi_asid_param(0x1234), 0x1234_0000_0000_0000);
+        assert_eq!(tlbi_vaa_param(0x0000_ffff_8000_1234), 0x0000_000f_fff8_0001);
+        assert_eq!(
+            tlbi_va_param(0xffff_8000_0000_4000, 0x00ab),
+            0x00ab_0ff8_0000_0004
+        );
+
+        assert_eq!(ipa_bytes_to_bits(1u64 << 40), Some(40));
+        assert_eq!(ipa_bytes_to_bits(1u64 << 42), Some(42));
+        assert_eq!(ipa_bytes_to_bits(1u64 << 36), Some(36));
+        assert_eq!(ipa_bytes_to_bits(0), None);
+        assert_eq!(ipa_bytes_to_bits(4096), None);
+        assert_eq!(ipa_bytes_to_bits((1u64 << 40) + 4096), None);
+    }
+
+    #[test]
+    fn hvf_dynamic_symbols_and_sysctl_probe_consistency() {
+        // On macOS 26+, kern.hv.ipa_size_4k and kern.hv.ipa_size_16k report valid ceilings.
+        if supports_ipa_granule_api() {
+            let mut def_g = u32::MAX;
+            let rc = unsafe { hv_vm_config_get_default_ipa_granule(&mut def_g) };
+            assert_eq!(rc, HV_SUCCESS);
+            assert!(
+                def_g == HV_IPA_GRANULE_4KB || def_g == HV_IPA_GRANULE_16KB,
+                "unexpected default granule {def_g}"
+            );
+            if let Some(bits_4k) = probe_sysctl_ipa_bits(HV_IPA_GRANULE_4KB) {
+                assert!((36..=48).contains(&bits_4k), "unexpected 4k bits {bits_4k}");
+            }
+            if let Some(bits_16k) = probe_sysctl_ipa_bits(HV_IPA_GRANULE_16KB) {
+                assert!((36..=48).contains(&bits_16k), "unexpected 16k bits {bits_16k}");
+            }
+        }
+        assert_eq!(probe_sysctl_ipa_bits(99), None);
+    }
 }

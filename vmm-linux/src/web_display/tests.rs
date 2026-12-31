@@ -159,6 +159,188 @@ fn addr_size_token_parsing_and_ct_eq() {
     assert!(ct_eq(b"secret-123", b"secret-123"));
     assert!(!ct_eq(b"secret-123", b"secret-124"));
     assert!(!ct_eq(b"secret-123", b"secret-12"));
+
+    let loopback_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+    let loopback_v6: SocketAddr = "[::1]:8080".parse().unwrap();
+    let wildcard_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080);
+
+    // Omitting token defaults to a 32-char random hex token on any bind address.
+    let def_tok = resolve_web_display_token_for_bind(None, loopback_v4)
+        .unwrap()
+        .expect("default auto token");
+    assert_eq!(def_tok.len(), 32);
+    assert!(def_tok.bytes().all(|b| b.is_ascii_hexdigit()));
+    let pub_tok = resolve_web_display_token_for_bind(None, wildcard_v4)
+        .unwrap()
+        .expect("default auto token on non-loopback");
+    assert_eq!(pub_tok.len(), 32);
+
+    // Explicit "none" is permitted only on loopback addresses.
+    assert_eq!(
+        resolve_web_display_token_for_bind(Some("none"), loopback_v4).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_web_display_token_for_bind(Some("NONE"), loopback_v6).unwrap(),
+        None
+    );
+    assert!(resolve_web_display_token_for_bind(Some("none"), wildcard_v4).is_err());
+
+    // Server start rejects unauthenticated non-loopback bind as defense-in-depth.
+    assert!(WebDisplayServer::start(WebDisplayConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        token: None,
+        width: 64,
+        height: 64,
+        max_viewers: 1,
+        default_input_only: false,
+    })
+    .is_err());
+}
+
+#[test]
+fn http_and_ws_enforce_host_and_origin_validation() {
+    let srv = WebDisplayServer::start(WebDisplayConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        token: None,
+        width: 64,
+        height: 64,
+        max_viewers: 2,
+        default_input_only: false,
+    })
+    .expect("start server");
+    let addr = srv.local_addr();
+    let port = addr.port();
+
+    // Missing Host header -> 400 Bad Request.
+    let (st_no_host, _, _) = http_get(addr, "GET /meta HTTP/1.1\r\n\r\n");
+    assert_eq!(st_no_host, 400);
+
+    // Duplicate Host header -> 400 Bad Request.
+    let (st_dup_host, _, _) = http_get(
+        addr,
+        &format!("GET /meta HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert_eq!(st_dup_host, 400);
+
+    // Malformed Host header -> 400 Bad Request.
+    let (st_bad_host, _, _) = http_get(addr, "GET /meta HTTP/1.1\r\nHost: 127.0.0.1/evil\r\n\r\n");
+    assert_eq!(st_bad_host, 400);
+
+    // Cross-origin HTTP requests -> 403 Forbidden.
+    for bad_origin in [
+        "http://evil.example",
+        &format!("http://evil.example:{port}"),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1",
+        &format!("http://localhost:{port}"),
+        "null",
+        "file://",
+        &format!("http://127.0.0.1:{port}/path"),
+    ] {
+        let (st, _, _) = http_get(
+            addr,
+            &format!(
+                "GET /meta HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {bad_origin}\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 403, "expected 403 for HTTP Origin '{bad_origin}'");
+    }
+
+    // Duplicate Origin headers -> 403 Forbidden.
+    let (st_dup_orig, _, _) = http_get(
+        addr,
+        &format!(
+            "GET /meta HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_dup_orig, 403);
+
+    // Matching Origin on HTTP endpoint -> 200 OK (including case-insensitive host and IPv6).
+    let (st_ok_http, _, _) = http_get(
+        addr,
+        &format!(
+            "GET /meta HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_ok_http, 200);
+    let (st_ok_ci, _, _) = http_get(
+        addr,
+        &format!(
+            "GET /meta HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nOrigin: http://localhost:{port}\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_ok_ci, 200);
+    let (st_ok_v6, _, _) = http_get(
+        addr,
+        &format!("GET /meta HTTP/1.1\r\nHost: [::1]:{port}\r\nOrigin: http://[::1]:{port}\r\n\r\n"),
+    );
+    assert_eq!(st_ok_v6, 200);
+    let (st_ok_def_port, _, _) = http_get(
+        addr,
+        "GET /meta HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:80\r\n\r\n",
+    );
+    assert_eq!(st_ok_def_port, 200);
+
+    // Cross-origin WebSocket upgrade -> 403 Forbidden.
+    for bad_origin in [
+        "http://evil.example",
+        &format!("http://evil.example:{port}"),
+        "http://127.0.0.1:1",
+        "null",
+    ] {
+        let (st_ws, _, _) = http_get(
+            addr,
+            &format!(
+                "GET /ws HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: {bad_origin}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            ),
+        );
+        assert_eq!(st_ws, 403, "expected 403 for WS Origin '{bad_origin}'");
+    }
+
+    // Matching Origin WebSocket upgrade -> 101 Switching Protocols.
+    let mut ws = TcpStream::connect(addr).expect("ws connect");
+    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    ws.write_all(
+        format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut resp = Vec::new();
+    let mut b = [0u8; 1];
+    while !resp.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).unwrap();
+        resp.push(b[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"),
+        "expected 101 for same-origin WS upgrade, got: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    ws.write_all(&ws_client_frame(
+        WS_OP_CLOSE,
+        true,
+        true,
+        &1000u16.to_be_bytes(),
+    ))
+    .unwrap();
+    drop(ws);
+    srv.shutdown();
 }
 
 #[test]
@@ -224,6 +406,29 @@ fn rle_roundtrip_and_compression() {
     assert!(enc.len() < solid.len(), "expected RLE compression on solid half");
     let dec = decode_rle_rgba8(&enc, solid.len()).unwrap();
     assert_eq!(dec, solid);
+
+    // Mixed run/literal lengths across SIMD (4-pixel) and 128-pixel chunk boundaries.
+    for n_px in [1usize, 2, 3, 4, 5, 7, 8, 9, 127, 128, 129, 255, 256, 257, 1024] {
+        let mut pat = Vec::with_capacity(n_px * 4);
+        let mut st = (n_px as u32).wrapping_mul(0x27d4_eb2d) ^ 0x1656_67b1;
+        let mut i = 0;
+        while i < n_px {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            let px = st.to_le_bytes();
+            let rep = if (st & 3) == 0 {
+                (((st >> 8) & 15) as usize + 1).min(n_px - i)
+            } else {
+                1
+            };
+            for _ in 0..rep {
+                pat.extend_from_slice(&px);
+            }
+            i += rep;
+        }
+        let rle = encode_rle_rgba8(&pat);
+        let dec = decode_rle_rgba8(&rle, pat.len()).unwrap();
+        assert_eq!(dec, pat, "RLE roundtrip mismatch for n_px={n_px}");
+    }
 }
 
 #[test]
@@ -301,6 +506,7 @@ fn e2e_loopback_http_snapshots_ws_streaming_auth_drop_and_input() {
         width: 64,
         height: 64,
         max_viewers: 2,
+        default_input_only: false,
     })
     .expect("start web display server");
     let addr = srv.local_addr();
@@ -495,6 +701,7 @@ fn http_bounds_method_and_max_viewers_cap() {
         width: 64,
         height: 64,
         max_viewers: 1,
+        default_input_only: false,
     })
     .expect("start server");
     let addr = srv.local_addr();
@@ -586,6 +793,7 @@ fn mailbox_watcher_streams_to_ws_client_end_to_end() {
         width: 64,
         height: 64,
         max_viewers: 2,
+        default_input_only: false,
     })
     .expect("start server");
     let addr = srv.local_addr();
@@ -644,6 +852,97 @@ fn mailbox_watcher_streams_to_ws_client_end_to_end() {
 }
 
 #[test]
+fn input_only_mode_skips_video_readback_and_toggles_dynamically() {
+    let srv = WebDisplayServer::start(WebDisplayConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        token: None,
+        width: 64,
+        height: 64,
+        max_viewers: 2,
+        default_input_only: false,
+    })
+    .expect("start server");
+    let addr = srv.local_addr();
+
+    let mb = Arc::new(DisplayMailbox::create(65536, 64, 64).unwrap());
+    srv.attach_mailbox(Arc::clone(&mb));
+    assert_eq!(mb.video_viewers(), 0);
+
+    // Connect a viewer in input-only mode: active_viewers == 1, video_viewers == 0.
+    let mut ws = TcpStream::connect(addr).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    ws.write_all(
+        b"GET /ws?mode=input HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .unwrap();
+    let mut resp = Vec::new();
+    let mut b = [0u8; 1];
+    while !resp.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).unwrap();
+        resp.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"));
+
+    // Send input event while in input-only mode; must be delivered immediately with 0 video viewers.
+    let ev_json = br#"{"t":"move","x":12,"y":34,"dx":1,"dy":2,"mod":0}"#;
+    ws.write_all(&ws_client_frame(WS_OP_TEXT, true, true, ev_json))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while srv.input_queue().total_pushed() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.active_viewers(), 1);
+    assert_eq!(srv.video_viewers(), 0);
+    assert_eq!(mb.video_viewers(), 0);
+    assert!(srv.input_queue().total_pushed() >= 1);
+
+    // Request one-shot snapshot while in input-only mode: mailbox snapshot_req must advance.
+    let before_req = mb.request_snapshot();
+    assert!(before_req >= 1);
+
+    // Dynamically enable video over the same WebSocket connection.
+    let toggle_on = br#"{"t":"video","enabled":true}"#;
+    ws.write_all(&ws_client_frame(WS_OP_TEXT, true, true, toggle_on))
+        .unwrap();
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    while mb.video_viewers() == 0 && std::time::Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.video_viewers(), 1);
+    assert_eq!(mb.video_viewers(), 1);
+
+    // Publish a frame now and verify the toggled viewer receives it.
+    let rgba = vec![0x88u8; 64 * 64 * 4];
+    srv.publish_frame(64, 64, MTL_PF_RGBA8_UNORM, &rgba, 64 * 4)
+        .unwrap();
+    let (op, pkt) = ws_read_server_frame(&mut ws);
+    assert_eq!(op, WS_OP_BINARY);
+    assert_eq!(&pkt[0..4], &FRAME_WIRE_MAGIC);
+
+    // Toggle back to input-only and verify video_viewers drops back to 0.
+    let toggle_off = br#"{"t":"video","enabled":false}"#;
+    ws.write_all(&ws_client_frame(WS_OP_TEXT, true, true, toggle_off))
+        .unwrap();
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(2);
+    while mb.video_viewers() != 0 && std::time::Instant::now() < deadline3 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.video_viewers(), 0);
+    assert_eq!(mb.video_viewers(), 0);
+
+    ws.write_all(&ws_client_frame(
+        WS_OP_CLOSE,
+        true,
+        true,
+        &1000u16.to_be_bytes(),
+    ))
+    .unwrap();
+    drop(ws);
+    srv.shutdown();
+}
+
+#[test]
 #[ignore]
 fn web_display_frame_publish_throughput_benchmark() {
     let srv = WebDisplayServer::start(WebDisplayConfig {
@@ -652,6 +951,7 @@ fn web_display_frame_publish_throughput_benchmark() {
         width: 1280,
         height: 720,
         max_viewers: 4,
+        default_input_only: false,
     })
     .unwrap();
 
@@ -678,7 +978,7 @@ fn web_display_frame_publish_throughput_benchmark() {
     }
     let dt_desktop = t0.elapsed();
     let latest = srv.latest_frame().unwrap();
-    let desktop_wire_kb = latest.wire_packet.len() as f64 / 1024.0;
+    let desktop_wire_kb = latest.wire_len() as f64 / 1024.0;
     let desktop_fps = f64::from(iters) / dt_desktop.as_secs_f64();
 
     // Noisy 1280x720 BGRA8 frame (triggers raw fallback).
@@ -695,7 +995,7 @@ fn web_display_frame_publish_throughput_benchmark() {
     }
     let dt_noisy = t1.elapsed();
     let noisy_latest = srv.latest_frame().unwrap();
-    let noisy_wire_kb = noisy_latest.wire_packet.len() as f64 / 1024.0;
+    let noisy_wire_kb = noisy_latest.wire_len() as f64 / 1024.0;
     let noisy_fps = f64::from(iters) / dt_noisy.as_secs_f64();
 
     let t_png = Instant::now();
@@ -709,12 +1009,12 @@ fn web_display_frame_publish_throughput_benchmark() {
     println!(
         "BENCH 720p desktop: {desktop_fps:.1} FPS ({:.2} ms/frame, wire={desktop_wire_kb:.1} KiB, enc={})",
         dt_desktop.as_secs_f64() * 1000.0 / f64::from(iters),
-        latest.wire_packet[5]
+        latest.wire_encoding()
     );
     println!(
         "BENCH 720p noisy:   {noisy_fps:.1} FPS ({:.2} ms/frame, wire={noisy_wire_kb:.1} KiB, enc={})",
         dt_noisy.as_secs_f64() * 1000.0 / f64::from(iters),
-        noisy_latest.wire_packet[5]
+        noisy_latest.wire_encoding()
     );
     println!(
         "BENCH 720p snap:    PNG={:.2} ms ({:.1} KiB), BMP={:.2} ms ({:.1} KiB)",
@@ -747,6 +1047,7 @@ fn live_vk_worker_headless_web_display_e2e() {
         width,
         height,
         max_viewers: 4,
+        default_input_only: false,
     })
     .expect("start WebDisplayServer");
     let addr = srv.local_addr();
@@ -930,7 +1231,7 @@ fn live_vk_worker_headless_web_display_e2e() {
             )
         };
 
-        let mut cmds = Vec::with_capacity(224 + 48);
+        let mut cmds = Vec::with_capacity(224 + 8 + 48);
         // KMTL_CMD_BEGIN_RENDER_PASS (144B header + 80B color attach = 224B)
         let mut rp = [0u8; 144];
         rp[0..4].copy_from_slice(&40u32.to_le_bytes()); // KMTL_CMD_BEGIN_RENDER_PASS
@@ -951,6 +1252,12 @@ fn live_vk_worker_headless_web_display_e2e() {
         ca[64..72].copy_from_slice(&cb.to_le_bytes());
         ca[72..80].copy_from_slice(&1.0f64.to_le_bytes());
         cmds.extend_from_slice(&ca);
+
+        // KMTL_CMD_END_ENCODER (8B)
+        let mut end_enc = [0u8; 8];
+        end_enc[0..4].copy_from_slice(&2u32.to_le_bytes()); // KMTL_CMD_END_ENCODER
+        end_enc[4..8].copy_from_slice(&8u32.to_le_bytes());
+        cmds.extend_from_slice(&end_enc);
 
         // KMTL_CMD_PRESENT_DRAWABLE (48B)
         let mut pr = [0u8; 48];
@@ -1086,5 +1393,367 @@ fn live_vk_worker_headless_web_display_e2e() {
     stop.store(true, Ordering::Release);
     drop(ws);
     watcher.join().unwrap();
+    srv.shutdown();
+}
+
+#[test]
+fn display_mailbox_slot_sizing_covers_4k_padded_and_rgba16f() {
+    assert_eq!(DISP_MAILBOX_DEFAULT_SLOT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(display_mailbox_slot_bytes(1920, 1080), 64 * 1024 * 1024);
+    let slot_4k = display_mailbox_slot_bytes(3840, 2160);
+    assert!(
+        slot_4k >= 3840 * 2160 * 8,
+        "4K mailbox slot {slot_4k} must hold 4K RGBA16Float (66,355,200 B)"
+    );
+    assert!(slot_4k <= DISP_MAILBOX_MAX_SLOT_BYTES);
+    assert_eq!(
+        display_mailbox_slot_bytes(8192, 8192),
+        DISP_MAILBOX_MAX_SLOT_BYTES
+    );
+
+    let mb = DisplayMailbox::create(slot_4k, 3840, 2160).expect("create 4K mailbox");
+    assert!(mb.slot_bytes() >= 3840 * 2160 * 8);
+}
+
+#[test]
+fn bgra8_simd_swizzle_rle_early_abort_and_raw_vectored_ws_delivery() {
+    // 1. Verify BGRA8 -> RGBA8 across non-multiple-of-16 widths (exercises 64B, 16B, and 4B tails).
+    for w in [1u32, 3, 4, 15, 16, 17, 31, 63, 64, 67, 1920] {
+        let h = 2u32;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(&[
+                    (x & 0xFF) as u8,
+                    ((x ^ y) & 0xFF) as u8,
+                    (y.wrapping_mul(37).wrapping_add(x) & 0xFF) as u8,
+                    0xEE,
+                ]);
+            }
+        }
+        let rgba = convert_to_rgba8(w, h, MTL_PF_BGRA8_UNORM, &bgra, (w * 4) as usize).unwrap();
+        assert_eq!(rgba.len(), bgra.len());
+        for (bp, rp) in bgra.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+            assert_eq!(rp, &[bp[2], bp[1], bp[0], bp[3]]);
+        }
+    }
+
+    // 2. Verify incompressible noisy frames bail out of RLE early, fall back to RAW, and
+    //    stream bit-identically via vectored WebSocket writes.
+    let srv = WebDisplayServer::start(WebDisplayConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        token: None,
+        width: 128,
+        height: 64,
+        max_viewers: 2,
+        default_input_only: false,
+    })
+    .unwrap();
+    let addr = srv.local_addr();
+
+    let mut ws = TcpStream::connect(addr).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    ws.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .unwrap();
+    let mut resp = Vec::new();
+    let mut b = [0u8; 1];
+    while !resp.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).unwrap();
+        resp.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"));
+
+    let mut noisy = vec![0u8; 128 * 64 * 4];
+    let mut st: u32 = 0x9E37_79B9;
+    for px in noisy.chunks_exact_mut(4) {
+        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+        px.copy_from_slice(&st.to_le_bytes());
+    }
+    let seq = srv
+        .publish_frame(128, 64, MTL_PF_RGBA8_UNORM, &noisy, 128 * 4)
+        .unwrap();
+    assert_eq!(seq, 1);
+    let latest = srv.latest_frame().unwrap();
+    assert_eq!(latest.wire_encoding(), FRAME_ENC_RAW_RGBA8);
+    assert!(latest.wire_rle.is_none());
+    assert_eq!(latest.wire_len(), FRAME_WIRE_HEADER_LEN + noisy.len());
+
+    let (op, pkt) = ws_read_server_frame(&mut ws);
+    assert_eq!(op, WS_OP_BINARY);
+    assert_eq!(&pkt[0..4], &FRAME_WIRE_MAGIC);
+    assert_eq!(pkt[5], FRAME_ENC_RAW_RGBA8);
+    assert_eq!(&pkt[FRAME_WIRE_HEADER_LEN..], noisy.as_slice());
+
+    drop(ws);
+    srv.shutdown();
+}
+
+#[test]
+fn gamepad_json_and_binary_parsing_and_ws_disconnect_neutral_reset() {
+    // JSON parsing + clamping + malformed rejection
+    let ok = parse_gamepad_json(
+        r#"{"t":"gamepad","lx":-32768,"ly":12345,"rx":-500,"ry":32767,"l2":1000,"r2":65535,"hat":3,"b":4097}"#,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        ok,
+        WebGamepadState {
+            lx: -32767,
+            ly: 12345,
+            rx: -500,
+            ry: 32767,
+            l2: 1000,
+            r2: 65535,
+            hat: 3,
+            buttons: 4097,
+        }
+    );
+    // Defaults for omitted fields produce neutral centered state
+    assert_eq!(
+        parse_gamepad_json(r#"{"t":"gamepad"}"#).unwrap().unwrap(),
+        WebGamepadState::default()
+    );
+    // Non-gamepad event returns Ok(None)
+    assert_eq!(
+        parse_gamepad_json(r#"{"t":"focus","f":true}"#).unwrap(),
+        None
+    );
+    // Out-of-range fields fail closed
+    assert!(parse_gamepad_json(r#"{"t":"gamepad","lx":40000}"#).is_err());
+    assert!(parse_gamepad_json(r#"{"t":"gamepad","l2":70000}"#).is_err());
+    assert!(parse_gamepad_json(r#"{"t":"gamepad","hat":16}"#).is_err());
+    assert!(parse_gamepad_json(r#"{"t":"gamepad","b":70000}"#).is_err());
+
+    // 18-byte binary frame parsing + clamping + rejection
+    let mut bin = [0u8; WEB_GAMEPAD_BINARY_LEN];
+    bin[0..2].copy_from_slice(&WEB_GAMEPAD_BINARY_MAGIC);
+    bin[2] = WEB_GAMEPAD_BINARY_VERSION;
+    bin[3..5].copy_from_slice(&i16::MIN.to_le_bytes());
+    bin[5..7].copy_from_slice(&1000i16.to_le_bytes());
+    bin[7..9].copy_from_slice(&(-2000i16).to_le_bytes());
+    bin[9..11].copy_from_slice(&3000i16.to_le_bytes());
+    bin[11..13].copy_from_slice(&4000u16.to_le_bytes());
+    bin[13..15].copy_from_slice(&5000u16.to_le_bytes());
+    bin[15] = 6; // West
+    bin[16..18].copy_from_slice(&0x0015u16.to_le_bytes());
+    let parsed_bin = parse_gamepad_binary(&bin).unwrap();
+    assert_eq!(
+        parsed_bin,
+        WebGamepadState {
+            lx: -32767,
+            ly: 1000,
+            rx: -2000,
+            ry: 3000,
+            l2: 4000,
+            r2: 5000,
+            hat: 6,
+            buttons: 0x0015,
+        }
+    );
+    assert!(parse_gamepad_binary(&bin[..17]).is_err());
+    let mut bad_ver = bin;
+    bad_ver[2] = 2;
+    assert!(parse_gamepad_binary(&bad_ver).is_err());
+    let mut bad_hat = bin;
+    bad_hat[15] = 16;
+    assert!(parse_gamepad_binary(&bad_hat).is_err());
+
+    // Live loopback WebSocket test: JSON + Binary frames dispatch to listener, and disconnect
+    // automatically dispatches a neutral centered state so no stick/button sticks held down.
+    let srv = WebDisplayServer::start(WebDisplayConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        token: None,
+        width: 128,
+        height: 64,
+        max_viewers: 2,
+        default_input_only: true,
+    })
+    .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<WebGamepadState>::new()));
+    let seen_c = Arc::clone(&seen);
+    srv.set_on_gamepad(Arc::new(move |gp| {
+        seen_c.lock().unwrap().push(gp);
+    }));
+
+    let mut ws = TcpStream::connect(srv.local_addr()).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    ws.write_all(
+        b"GET /ws?mode=input HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .unwrap();
+    let mut resp = Vec::new();
+    let mut b = [0u8; 1];
+    while !resp.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).unwrap();
+        resp.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"));
+
+    let json_frame = ws_client_frame(
+        WS_OP_TEXT,
+        true,
+        true,
+        br#"{"t":"gamepad","lx":8000,"b":1,"hat":0}"#,
+    );
+    ws.write_all(&json_frame).unwrap();
+    let bin_frame = ws_client_frame(WS_OP_BINARY, true, true, &bin);
+    ws.write_all(&bin_frame).unwrap();
+    ws.flush().unwrap();
+    drop(ws);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if seen.lock().unwrap().len() >= 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got.len(), 3);
+    assert_eq!(
+        got[0],
+        WebGamepadState {
+            lx: 8000,
+            hat: 0,
+            buttons: 1,
+            ..WebGamepadState::default()
+        }
+    );
+    assert_eq!(got[1], parsed_bin);
+    assert_eq!(got[2], WebGamepadState::default());
+
+    srv.shutdown();
+}
+
+#[test]
+fn gamepad_json_ignores_nested_and_escaped_keys_and_stale_ws_disconnect_preserves_active_owner() {
+    // Nested objects/arrays and escaped strings must never shadow top-level gamepad fields.
+    let nested = parse_gamepad_json(
+        r#"{"t":"gamepad","metadata":{"b":1,"lx":9999,"hat":2},"arr":[{"r2":500}],"note":"\"b\":99","ly":1234}"#,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        nested,
+        WebGamepadState {
+            ly: 1234,
+            ..WebGamepadState::default()
+        }
+    );
+    let after_nested = parse_gamepad_json(
+        r#"{"t":"gamepad","metadata":{"b":1},"b":7}"#,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(after_nested.buttons, 7);
+
+    // Two concurrent WS viewers: Viewer A sends input, Viewer B takes ownership and holds input,
+    // Viewer A disconnects -> Viewer B's active state MUST NOT be zeroed!
+    let srv = WebDisplayServer::start(WebDisplayConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        token: None,
+        width: 128,
+        height: 64,
+        max_viewers: 4,
+        default_input_only: true,
+    })
+    .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<WebGamepadState>::new()));
+    let seen_c = Arc::clone(&seen);
+    srv.set_on_gamepad(Arc::new(move |gp| {
+        seen_c.lock().unwrap().push(gp);
+    }));
+
+    let connect_ws = || -> TcpStream {
+        let mut ws = TcpStream::connect(srv.local_addr()).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        ws.write_all(
+            b"GET /ws?mode=input HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut b).unwrap();
+            resp.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"));
+        ws
+    };
+
+    let wait_len = |target: usize| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if seen.lock().unwrap().len() >= target {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {target} gamepad events");
+    };
+
+    let mut ws_a = connect_ws();
+    let mut ws_b = connect_ws();
+
+    // 1. Viewer A sends gamepad input
+    ws_a.write_all(&ws_client_frame(
+        WS_OP_TEXT,
+        true,
+        true,
+        br#"{"t":"gamepad","lx":1000,"b":1,"hat":0}"#,
+    ))
+    .unwrap();
+    ws_a.flush().unwrap();
+    wait_len(1);
+
+    // 2. Viewer B takes ownership with held state
+    ws_b.write_all(&ws_client_frame(
+        WS_OP_TEXT,
+        true,
+        true,
+        br#"{"t":"gamepad","lx":9000,"b":4,"hat":2}"#,
+    ))
+    .unwrap();
+    ws_b.flush().unwrap();
+    wait_len(2);
+
+    // 3. Viewer A disconnects (active_viewers drops 2 -> 1); Viewer B MUST NOT be zeroed.
+    drop(ws_a);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && srv.active_viewers() > 1 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.active_viewers(), 1);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "stale viewer A disconnect must not inject neutral reset over active viewer B"
+    );
+
+    // 4. Viewer B sends another update, then disconnects -> neutral reset fires once for B.
+    ws_b.write_all(&ws_client_frame(
+        WS_OP_TEXT,
+        true,
+        true,
+        br#"{"t":"gamepad","lx":9500,"b":4,"hat":2}"#,
+    ))
+    .unwrap();
+    ws_b.flush().unwrap();
+    wait_len(3);
+
+    drop(ws_b);
+    wait_len(4);
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got[0].lx, 1000);
+    assert_eq!(got[1].lx, 9000);
+    assert_eq!(got[2].lx, 9500);
+    assert_eq!(got[3], WebGamepadState::default());
+
     srv.shutdown();
 }

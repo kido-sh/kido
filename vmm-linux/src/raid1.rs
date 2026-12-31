@@ -14,7 +14,8 @@
 //!   patch byte limits (no redundant full guest-RAM shadow copy and zero temp-file bounce).
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kido_vmm::crypto::{crc32c, crc32c_update, Sha256};
 
@@ -27,6 +28,7 @@ use crate::migration::{
 };
 use crate::snapshot::SNAPSHOT_MAGIC;
 use crate::virtio::blk::VirtioBlk;
+use crate::virtio::metal::{VirtioMetal, KMST_BAR4_FILE_NAME, KMST_FILE_NAME};
 
 /// Binary magic identifying a continuous RAID-1 epoch frame.
 pub const RAID1_EPOCH_MAGIC: [u8; 8] = *b"KIDOR1E1";
@@ -345,13 +347,40 @@ pub fn decode_and_verify_epoch_frame(raw: &[u8]) -> Result<DecodedEpochFrame<'_>
     })
 }
 
-/// Computes the deterministic SHA-256 digest written into `epoch-<N>.meta.json`.
+/// Authenticated live GPU checkpoint artifact references attached to a RAID-1 epoch.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raid1MetalCheckpointMeta {
+    pub state_filename: String,
+    pub state_bytes: u64,
+    pub state_sha256: [u8; 32],
+    pub bar4_filename: String,
+    pub bar4_bytes: u64,
+    pub bar4_sha256: [u8; 32],
+}
+
+/// Computes the deterministic SHA-256 digest written into `epoch-<N>.meta.json` when no
+/// live GPU checkpoint is attached.
 #[allow(dead_code)]
 pub fn compute_epoch_bundle_sha256(
     epoch_id: u64,
     ram_sha256: &[u8; 32],
     state_sha256: &[u8; 32],
     disk_sha256: Option<&[u8; 32]>,
+) -> [u8; 32] {
+    compute_epoch_bundle_sha256_with_metal(epoch_id, ram_sha256, state_sha256, disk_sha256, None)
+}
+
+/// Computes the deterministic SHA-256 digest written into `epoch-<N>.meta.json`, folding
+/// authenticated `metal-state.kmst` and `metal-bar4.shm` digests when present while keeping
+/// non-GPU epoch digests byte-for-byte identical.
+#[allow(dead_code)]
+pub fn compute_epoch_bundle_sha256_with_metal(
+    epoch_id: u64,
+    ram_sha256: &[u8; 32],
+    state_sha256: &[u8; 32],
+    disk_sha256: Option<&[u8; 32]>,
+    metal_meta: Option<&Raid1MetalCheckpointMeta>,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(RAID1_BUNDLE_DOMAIN);
@@ -364,6 +393,13 @@ pub fn compute_epoch_bundle_sha256(
             h.update(d);
         }
         None => h.update(&[0u8]),
+    }
+    if let Some(m) = metal_meta {
+        h.update(b"METAL1\0");
+        h.update(&m.state_bytes.to_le_bytes());
+        h.update(&m.state_sha256);
+        h.update(&m.bar4_bytes.to_le_bytes());
+        h.update(&m.bar4_sha256);
     }
     h.finalize()
 }
@@ -379,22 +415,171 @@ pub struct Raid1EpochMeta {
     pub pause_us: u64,
     pub total_us: u64,
     pub sha256: [u8; 32],
+    pub metal_checkpoint: Option<Raid1MetalCheckpointMeta>,
 }
 
 impl Raid1EpochMeta {
     #[allow(dead_code)]
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"epoch_id\":{},\"dirty_pages\":{},\"ram_bytes\":{},\"disk_bytes\":{},\"pause_us\":{},\"total_us\":{},\"sha256\":\"{}\"}}",
-            self.epoch_id,
-            self.dirty_pages,
-            self.ram_bytes,
-            self.disk_bytes,
-            self.pause_us,
-            self.total_us,
-            format_hex32(&self.sha256),
-        )
+        match self.metal_checkpoint {
+            Some(ref m) => format!(
+                "{{\"epoch_id\":{},\"dirty_pages\":{},\"ram_bytes\":{},\"disk_bytes\":{},\"pause_us\":{},\"total_us\":{},\"sha256\":\"{}\",\"metal_state\":\"{}\",\"metal_state_bytes\":{},\"metal_state_sha256\":\"{}\",\"metal_bar4\":\"{}\",\"metal_bar4_bytes\":{},\"metal_bar4_sha256\":\"{}\"}}",
+                self.epoch_id,
+                self.dirty_pages,
+                self.ram_bytes,
+                self.disk_bytes,
+                self.pause_us,
+                self.total_us,
+                format_hex32(&self.sha256),
+                m.state_filename,
+                m.state_bytes,
+                format_hex32(&m.state_sha256),
+                m.bar4_filename,
+                m.bar4_bytes,
+                format_hex32(&m.bar4_sha256),
+            ),
+            None => format!(
+                "{{\"epoch_id\":{},\"dirty_pages\":{},\"ram_bytes\":{},\"disk_bytes\":{},\"pause_us\":{},\"total_us\":{},\"sha256\":\"{}\"}}",
+                self.epoch_id,
+                self.dirty_pages,
+                self.ram_bytes,
+                self.disk_bytes,
+                self.pause_us,
+                self.total_us,
+                format_hex32(&self.sha256),
+            ),
+        }
     }
+}
+
+/// Staged live GPU checkpoint produced inside a RAID-1 micro-pause before atomic publish.
+/// Automatically removes its staging directory if dropped before publishing.
+#[allow(dead_code)]
+pub(crate) struct CapturedEpochMetal {
+    stage_dir: PathBuf,
+    disarmed: bool,
+}
+
+impl CapturedEpochMetal {
+    fn publish_into(
+        mut self,
+        dir: &Path,
+        epoch_id: u64,
+    ) -> Result<Raid1MetalCheckpointMeta, String> {
+        let state_filename = format!("epoch-{epoch_id}.{KMST_FILE_NAME}");
+        let bar4_filename = format!("epoch-{epoch_id}.{KMST_BAR4_FILE_NAME}");
+        let dst_state = dir.join(&state_filename);
+        let dst_bar4 = dir.join(&bar4_filename);
+        let src_state = self.stage_dir.join(KMST_FILE_NAME);
+        let src_bar4 = self.stage_dir.join(KMST_BAR4_FILE_NAME);
+
+        std::fs::rename(&src_state, &dst_state).map_err(|e| {
+            format!(
+                "publish RAID1 GPU state '{}' -> '{}': {e}",
+                src_state.display(),
+                dst_state.display()
+            )
+        })?;
+        if let Err(e) = std::fs::rename(&src_bar4, &dst_bar4) {
+            let _ = std::fs::remove_file(&dst_state);
+            return Err(format!(
+                "publish RAID1 GPU bar4 '{}' -> '{}': {e}",
+                src_bar4.display(),
+                dst_bar4.display()
+            ));
+        }
+        let _ = std::fs::remove_dir(&self.stage_dir);
+        self.disarmed = true;
+
+        let (state_bytes, state_sha256) = match sha256_path(&dst_state) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dst_state);
+                let _ = std::fs::remove_file(&dst_bar4);
+                return Err(e);
+            }
+        };
+        let (bar4_bytes, bar4_sha256) = match sha256_path(&dst_bar4) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&dst_state);
+                let _ = std::fs::remove_file(&dst_bar4);
+                return Err(e);
+            }
+        };
+        Ok(Raid1MetalCheckpointMeta {
+            state_filename,
+            state_bytes,
+            state_sha256,
+            bar4_filename,
+            bar4_bytes,
+            bar4_sha256,
+        })
+    }
+}
+
+impl Drop for CapturedEpochMetal {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = std::fs::remove_dir_all(&self.stage_dir);
+        }
+    }
+}
+
+/// Captures a live GPU checkpoint into an isolated per-epoch staging directory using `run_ckpt`
+/// (matching `VirtioMetal::checkpoint_to_dir`). Fails closed if the checkpoint returns an error
+/// or succeeds with `true` without emitting both `metal-state.kmst` and `metal-bar4.shm`.
+#[allow(dead_code)]
+pub(crate) fn capture_metal_checkpoint_for_epoch_with(
+    dir: &Path,
+    epoch_id: u64,
+    run_ckpt: impl FnOnce(&Path, bool) -> Result<bool, String>,
+) -> Result<Option<CapturedEpochMetal>, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = dir.join(format!(
+        ".epoch-{epoch_id}-gpu-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&stage_dir)
+        .map_err(|e| format!("create RAID1 GPU staging dir '{}': {e}", stage_dir.display()))?;
+    let staged = CapturedEpochMetal {
+        stage_dir: stage_dir.clone(),
+        disarmed: false,
+    };
+    let wrote = run_ckpt(&stage_dir, true)
+        .map_err(|e| format!("checkpoint live GPU state for RAID1 epoch {epoch_id}: {e}"))?;
+    if !wrote {
+        drop(staged);
+        return Ok(None);
+    }
+    let src_state = stage_dir.join(KMST_FILE_NAME);
+    let src_bar4 = stage_dir.join(KMST_BAR4_FILE_NAME);
+    if !src_state.is_file() || !src_bar4.is_file() {
+        drop(staged);
+        return Err(format!(
+            "live GPU checkpoint for RAID1 epoch {epoch_id} missing {KMST_FILE_NAME} or {KMST_BAR4_FILE_NAME}"
+        ));
+    }
+    Ok(Some(staged))
+}
+
+#[allow(dead_code)]
+pub(crate) fn capture_metal_checkpoint_for_epoch(
+    metal: Option<&VirtioMetal>,
+    dir: &Path,
+    epoch_id: u64,
+) -> Result<Option<CapturedEpochMetal>, String> {
+    let Some(metal) = metal else {
+        return Ok(None);
+    };
+    capture_metal_checkpoint_for_epoch_with(dir, epoch_id, |stage_dir, durable| {
+        metal.checkpoint_to_dir(stage_dir, durable)
+    })
 }
 
 /// Rotates internal incremental `KIDOCOW3` snapshot anchors across RAID-1 epochs so disk
@@ -650,6 +835,7 @@ pub(crate) fn finalize_captured_epoch(
     page_sz: usize,
     dirty_pages: u64,
     captured_ram: CapturedEpochRam,
+    captured_metal: Option<CapturedEpochMetal>,
     state_blob: &[u8],
     root_blk: Option<&VirtioBlk>,
     prev_snap_id: u64,
@@ -667,6 +853,7 @@ pub(crate) fn finalize_captured_epoch(
     let state_path = dir.join(format!("epoch-{epoch_id}.state"));
     let disk_path = dir.join(format!("epoch-{epoch_id}.kc3d"));
     let meta_path = dir.join(format!("epoch-{epoch_id}.meta.json"));
+    let mut published_metal_paths: Option<(PathBuf, PathBuf)> = None;
 
     let commit_res = (|| -> Result<String, String> {
         let ram_stats = match captured_ram {
@@ -694,12 +881,25 @@ pub(crate) fn finalize_captured_epoch(
             _ => (0u64, None),
         };
 
+        let metal_checkpoint = match captured_metal {
+            Some(staged) => {
+                let meta = staged.publish_into(dir, epoch_id)?;
+                published_metal_paths = Some((
+                    dir.join(&meta.state_filename),
+                    dir.join(&meta.bar4_filename),
+                ));
+                Some(meta)
+            }
+            None => None,
+        };
+
         let total_us = total_start.elapsed().as_micros() as u64;
-        let bundle_sha = compute_epoch_bundle_sha256(
+        let bundle_sha = compute_epoch_bundle_sha256_with_metal(
             epoch_id,
             &ram_stats.file_sha256,
             &state_sha,
             disk_sha.as_ref(),
+            metal_checkpoint.as_ref(),
         );
         let meta = Raid1EpochMeta {
             epoch_id,
@@ -709,6 +909,7 @@ pub(crate) fn finalize_captured_epoch(
             pause_us,
             total_us,
             sha256: bundle_sha,
+            metal_checkpoint,
         };
         let meta_json = meta.to_json();
         write_atomic_bytes(&meta_path, "RAID1 epoch metadata", meta_json.as_bytes())?;
@@ -734,6 +935,10 @@ pub(crate) fn finalize_captured_epoch(
             Ok(meta_json)
         }
         Err(e) => {
+            if let Some((st_p, b4_p)) = published_metal_paths {
+                let _ = std::fs::remove_file(st_p);
+                let _ = std::fs::remove_file(b4_p);
+            }
             if let Some(new_snap_id) = committed_snap_id {
                 session.record_or_delete_failed_snap(root_blk, new_snap_id);
             }
@@ -1235,6 +1440,7 @@ mod tests {
             page,
             2,
             CapturedEpochRam::DeferredPages(vec![(page as u64, Some(vec![0x11; page]))]),
+            None,
             &fake_state(1),
             None,
             0,
@@ -1262,6 +1468,7 @@ mod tests {
             page,
             3,
             CapturedEpochRam::DeferredPages(vec![(page as u64, Some(vec![0x22; page]))]),
+            None,
             &fake_state(2),
             None,
             0,
@@ -1430,9 +1637,135 @@ mod tests {
             pause_us: 78,
             total_us: 90,
             sha256: compute_epoch_bundle_sha256(2, &[1u8; 32], &[2u8; 32], Some(&[3u8; 32])),
+            metal_checkpoint: None,
         };
         let mj = meta.to_json();
         assert!(mj.contains("\"epoch_id\":2") && mj.contains("\"pause_us\":78"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raid1_epoch_gpu_checkpoint_records_artifacts_and_fails_closed() {
+        let dir = unique_tmp("gpu-epoch");
+        let page = host_page_size();
+        let mem = GuestMemory::allocate(RAM_BASE, 4 * page).unwrap();
+
+        // 1. Active GPU checkpoint stages, publishes epoch-0.metal-state.kmst and
+        // epoch-0.metal-bar4.shm, and authenticates both digests in epoch-0.meta.json.
+        let mut sess = Raid1EpochSession::new(2).unwrap();
+        let staged = capture_metal_checkpoint_for_epoch_with(&dir, 0, |stage, durable| {
+            assert!(durable);
+            std::fs::write(stage.join(KMST_FILE_NAME), b"EPOCH0-KMST-STATE").unwrap();
+            std::fs::write(stage.join(KMST_BAR4_FILE_NAME), b"EPOCH0-BAR4-SHM").unwrap();
+            Ok(true)
+        })
+        .unwrap();
+        assert!(staged.is_some());
+
+        let meta_json = finalize_captured_epoch(
+            &mut sess,
+            &dir,
+            mem.len() as u64,
+            page,
+            1,
+            CapturedEpochRam::DeferredPages(vec![(0, Some(vec![0xAB; page]))]),
+            staged,
+            &fake_state(0x10),
+            None,
+            0,
+            None,
+            25,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(sess.next_epoch_id, 1);
+        assert!(meta_json.contains("\"metal_state\":\"epoch-0.metal-state.kmst\""));
+        assert!(meta_json.contains("\"metal_bar4\":\"epoch-0.metal-bar4.shm\""));
+        assert_eq!(
+            std::fs::read(dir.join("epoch-0.metal-state.kmst")).unwrap(),
+            b"EPOCH0-KMST-STATE"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("epoch-0.metal-bar4.shm")).unwrap(),
+            b"EPOCH0-BAR4-SHM"
+        );
+
+        // Bundle hash with GPU checkpoint MUST differ from bundle hash without GPU checkpoint.
+        let base_sha = compute_epoch_bundle_sha256(0, &[1u8; 32], &[2u8; 32], None);
+        let gpu_meta = Raid1MetalCheckpointMeta {
+            state_filename: "epoch-0.metal-state.kmst".to_string(),
+            state_bytes: 17,
+            state_sha256: [3u8; 32],
+            bar4_filename: "epoch-0.metal-bar4.shm".to_string(),
+            bar4_bytes: 15,
+            bar4_sha256: [4u8; 32],
+        };
+        let gpu_sha = compute_epoch_bundle_sha256_with_metal(
+            0,
+            &[1u8; 32],
+            &[2u8; 32],
+            None,
+            Some(&gpu_meta),
+        );
+        assert_ne!(base_sha, gpu_sha);
+
+        // 2. Dormant GPU (Ok(false)) cleans staging dir and emits no GPU files.
+        let dormant = capture_metal_checkpoint_for_epoch_with(&dir, 1, |_, _| Ok(false)).unwrap();
+        assert!(dormant.is_none());
+
+        // 3. GPU checkpoint error fails closed and removes temp staging dir.
+        let err = capture_metal_checkpoint_for_epoch_with(&dir, 1, |stage, _| {
+            std::fs::write(stage.join(KMST_FILE_NAME), b"partial").unwrap();
+            Err("EBUSY: GPU dmabuf active".to_string())
+        })
+        .err()
+        .expect("GPU error must fail closed");
+        assert!(err.contains("EBUSY"));
+
+        // 4. Missing metal-bar4.shm fails closed.
+        let err_missing = capture_metal_checkpoint_for_epoch_with(&dir, 1, |stage, _| {
+            std::fs::write(stage.join(KMST_FILE_NAME), b"only-state").unwrap();
+            Ok(true)
+        })
+        .err()
+        .expect("missing bar4 must fail closed");
+        assert!(err_missing.contains(KMST_BAR4_FILE_NAME));
+
+        // 5. Downstream finalize failure preserves pending_dirty_bitmap and cleans up staged GPU.
+        let staged_fail = capture_metal_checkpoint_for_epoch_with(&dir, 1, |stage, _| {
+            std::fs::write(stage.join(KMST_FILE_NAME), b"rollback-kmst").unwrap();
+            std::fs::write(stage.join(KMST_BAR4_FILE_NAME), b"rollback-bar4").unwrap();
+            Ok(true)
+        })
+        .unwrap();
+        sess.merge_harvested_bitmap(&[1u64 << 2]);
+        let missing_dir = dir.join("nonexistent-subdir");
+        assert!(finalize_captured_epoch(
+            &mut sess,
+            &missing_dir,
+            mem.len() as u64,
+            page,
+            1,
+            CapturedEpochRam::DeferredPages(vec![(0, Some(vec![0xCD; page]))]),
+            staged_fail,
+            &fake_state(0x20),
+            None,
+            0,
+            None,
+            10,
+            std::time::Instant::now(),
+        )
+        .is_err());
+        assert_eq!(sess.pending_bitmap(), Some(&[1u64 << 2][..]));
+        // Verify no leftover .epoch-*-gpu-*.tmp staging directories exist in `dir`.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".epoch-"),
+                "leftover GPU staging dir found: {name}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,11 +2,20 @@
 
 use std::io;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
 use std::thread::{self, JoinHandle};
 
-use super::{create_cloexec_nonblock_pipe, monotonic_time_ns, WebDisplayServer};
+use super::encode::{
+    convert_row_to_rgba8, validate_frame_layout, MTL_PF_RGBA8_UNORM, MTL_PF_RGBA8_UNORM_SRGB,
+};
+use super::create_cloexec_nonblock_pipe;
+#[cfg(test)]
+use super::{monotonic_time_ns, WebDisplayServer};
 
 /// Shared memory frame mailbox constants matching `vk_display.h`.
 pub const DISP_MAILBOX_MAGIC: u32 = 0x4B44_4D42; // "KDMB"
@@ -14,8 +23,22 @@ pub const DISP_MAILBOX_VERSION: u32 = 1;
 pub const DISP_MAILBOX_HEADER_LEN: usize = 64;
 pub const DISP_SLOT_HEADER_LEN: usize = 64;
 pub const DISP_MAILBOX_SLOTS: usize = 2;
-/// Default per-slot pixel payload capacity (32 MiB supports up to 4K RGBA8 or 2K RGBA16F).
-pub const DISP_MAILBOX_DEFAULT_SLOT_BYTES: usize = 32 * 1024 * 1024;
+/// Feature flag in mailbox header offset 20 enabling viewer-driven readback and on-demand snapshots.
+pub const DISP_MAILBOX_FLAG_DEMAND_AWARE: u32 = 1 << 0;
+/// Default per-slot pixel payload capacity (64 MiB supports padded 4K BGRA8 and 4K RGBA16F/XR10).
+pub const DISP_MAILBOX_DEFAULT_SLOT_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound for dynamic per-slot pixel payload sizing (256 MiB).
+pub const DISP_MAILBOX_MAX_SLOT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Computes the per-slot mailbox byte capacity needed for `width x height` at up to
+/// 8 bytes/pixel (`RGBA16Float` / `BGRA10_XR`) plus 4 KiB row-stride alignment slack,
+/// floored at `DISP_MAILBOX_DEFAULT_SLOT_BYTES` (64 MiB).
+pub fn display_mailbox_slot_bytes(width: u32, height: u32) -> usize {
+    let row_padded = (width as usize).saturating_mul(8).saturating_add(4095) & !4095;
+    let needed = row_padded.saturating_mul(height as usize);
+    let aligned = needed.saturating_add(4095) & !4095;
+    aligned.clamp(DISP_MAILBOX_DEFAULT_SLOT_BYTES, DISP_MAILBOX_MAX_SLOT_BYTES)
+}
 
 /// Double-buffered seqlock shared memory mailbox shared between `kido-vk-worker` (writer)
 /// and `kido-vmm` (reader). Layout matches `vmm-linux/vk-worker/vk_display.h` byte-for-byte.
@@ -66,7 +89,7 @@ impl DisplayMailbox {
             write_u32_ptr(base, 8, aligned_slot as u32);
             write_u32_ptr(base, 12, default_width);
             write_u32_ptr(base, 16, default_height);
-            write_u32_ptr(base, 20, 0);
+            write_u32_ptr(base, 20, DISP_MAILBOX_FLAG_DEMAND_AWARE);
             let off0 = DISP_MAILBOX_HEADER_LEN as u64;
             let off1 = (DISP_MAILBOX_HEADER_LEN + slot_stride) as u64;
             write_u64_ptr(base, 32, off0);
@@ -90,14 +113,55 @@ impl DisplayMailbox {
         self.slot_bytes
     }
 
-    /// Reads the latest consistent frame with `seq > last_seq` from the double-buffered
-    /// seqlock mailbox. Returns `Ok(Some((seq, w, h, pf, bpr, pixels)))` when a new untorn
-    /// frame is available, or `Ok(None)` if no newer frame exists yet.
-    #[allow(clippy::type_complexity)]
-    pub fn read_latest(
+    /// Updates the shared active video viewer count (`offset 48`) read by `kido-vk-worker`.
+    /// When zero, `kido-vk-worker` skips continuous GPU->CPU frame readback completely.
+    pub fn set_video_viewers(&self, count: u32) {
+        unsafe {
+            let a = &*(self.ptr.add(48) as *const AtomicU32);
+            a.store(count, Ordering::Release);
+        }
+    }
+
+    /// Returns the shared active video viewer count currently advertised in the mailbox header.
+    #[allow(dead_code)]
+    pub fn video_viewers(&self) -> u32 {
+        unsafe {
+            let a = &*(self.ptr.add(48) as *const AtomicU32);
+            a.load(Ordering::Acquire)
+        }
+    }
+
+    /// Bumps the one-shot snapshot request counter (`offset 52`) so `kido-vk-worker` captures
+    /// the next presented frame even while `video_viewers == 0` (input-only mode).
+    pub fn request_snapshot(&self) -> u32 {
+        unsafe {
+            let a = &*(self.ptr.add(52) as *const AtomicU32);
+            let prev = a.fetch_add(1, Ordering::AcqRel);
+            let next = prev.wrapping_add(1);
+            if next == 0 {
+                a.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+            } else {
+                next
+            }
+        }
+    }
+
+    /// Returns the latest completed snapshot request ID (`offset 56`) written by `kido-vk-worker`.
+    #[allow(dead_code)]
+    pub fn snapshot_done(&self) -> u64 {
+        unsafe {
+            let a = &*(self.ptr.add(56) as *const AtomicU64);
+            a.load(Ordering::Acquire)
+        }
+    }
+
+    /// Shared seqlock reader loop: validates the active slot header and invokes `read_payload`
+    /// with the slot metadata and payload base pointer, retrying up to 3 times on writer races.
+    fn read_consistent_slot<T>(
         &self,
         last_seq: u64,
-    ) -> Result<Option<(u64, u32, u32, u32, usize, Vec<u8>)>, String> {
+        mut read_payload: impl FnMut(u64, u32, u32, u32, usize, usize, *const u8) -> Option<T>,
+    ) -> Result<Option<T>, String> {
         let latest_seq = unsafe {
             let a = &*(self.ptr.add(24) as *const AtomicU64);
             a.load(Ordering::Acquire)
@@ -147,14 +211,12 @@ impl DisplayMailbox {
                 continue;
             }
 
-            let mut pixels = vec![0u8; data_len];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    sp.add(DISP_SLOT_HEADER_LEN),
-                    pixels.as_mut_ptr(),
-                    data_len,
-                );
-            }
+            let src_base = unsafe { sp.add(DISP_SLOT_HEADER_LEN) as *const u8 };
+            let Some(val) = read_payload(cur_seq, width, height, mtl_pf, bpr, data_len, src_base)
+            else {
+                continue;
+            };
+
             std::sync::atomic::fence(Ordering::Acquire);
             let seq_end = unsafe {
                 let a = &*(sp.add(40) as *const AtomicU64);
@@ -165,15 +227,100 @@ impl DisplayMailbox {
                 a.load(Ordering::Acquire)
             };
             if seq_begin == seq_end && seq_begin == seq_begin_after {
-                return Ok(Some((cur_seq, width, height, mtl_pf, bpr, pixels)));
+                return Ok(Some(val));
             }
         }
         Ok(None)
     }
 
+    /// Reads the latest consistent frame with `seq > last_seq` from the double-buffered
+    /// seqlock mailbox, converting directly into `rgba_out` (reusing its allocation and a
+    /// small L1-resident `row_scratch` buffer) so steady-state 1080p/4K streaming performs
+    /// zero heap allocations and only one DRAM pass over the framebuffer.
+    #[allow(clippy::type_complexity)]
+    pub fn read_latest_rgba8_into(
+        &self,
+        last_seq: u64,
+        row_scratch: &mut Vec<u8>,
+        rgba_out: &mut Vec<u8>,
+    ) -> Result<Option<(u64, u32, u32, u32)>, String> {
+        self.read_consistent_slot(
+            last_seq,
+            |cur_seq, width, height, mtl_pf, bpr, data_len, src_base| {
+                let (min_row, stride, out_len) =
+                    validate_frame_layout(width, height, mtl_pf, data_len, bpr).ok()?;
+                if rgba_out.len() != out_len {
+                    rgba_out.resize(out_len, 0);
+                }
+                if matches!(mtl_pf, MTL_PF_RGBA8_UNORM | MTL_PF_RGBA8_UNORM_SRGB)
+                    && stride == min_row
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src_base, rgba_out.as_mut_ptr(), out_len);
+                    }
+                } else {
+                    if row_scratch.len() != min_row {
+                        row_scratch.resize(min_row, 0);
+                    }
+                    let w_bytes = (width as usize) * 4;
+                    for y in 0..(height as usize) {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src_base.add(y * stride),
+                                row_scratch.as_mut_ptr(),
+                                min_row,
+                            );
+                        }
+                        let drow = &mut rgba_out[y * w_bytes..(y + 1) * w_bytes];
+                        convert_row_to_rgba8(mtl_pf, row_scratch, drow);
+                    }
+                }
+                Some((cur_seq, width, height, mtl_pf))
+            },
+        )
+    }
+
+    /// Reads the latest consistent frame with `seq > last_seq` into `pixels_out` (reusing
+    /// its existing allocation across frames).
+    #[allow(clippy::type_complexity)]
+    pub fn read_latest_into(
+        &self,
+        last_seq: u64,
+        pixels_out: &mut Vec<u8>,
+    ) -> Result<Option<(u64, u32, u32, u32, usize)>, String> {
+        self.read_consistent_slot(
+            last_seq,
+            |cur_seq, width, height, mtl_pf, bpr, data_len, src_base| {
+                if pixels_out.len() != data_len {
+                    pixels_out.resize(data_len, 0);
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_base, pixels_out.as_mut_ptr(), data_len);
+                }
+                Some((cur_seq, width, height, mtl_pf, bpr))
+            },
+        )
+    }
+
+    /// Reads the latest consistent frame with `seq > last_seq` from the double-buffered
+    /// seqlock mailbox. Returns `Ok(Some((seq, w, h, pf, bpr, pixels)))` when a new untorn
+    /// frame is available, or `Ok(None)` if no newer frame exists yet.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn read_latest(
+        &self,
+        last_seq: u64,
+    ) -> Result<Option<(u64, u32, u32, u32, usize, Vec<u8>)>, String> {
+        let mut pixels = Vec::new();
+        match self.read_latest_into(last_seq, &mut pixels)? {
+            Some((seq, w, h, pf, bpr)) => Ok(Some((seq, w, h, pf, bpr, pixels))),
+            None => Ok(None),
+        }
+    }
+
     /// Writes a frame into the mailbox using the exact seqlock protocol used by `vk_display.c`.
     /// Exposed for cross-language and loopback unit tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn write_frame_seqlock(
         &self,
         width: u32,
@@ -199,6 +346,7 @@ impl DisplayMailbox {
             let sb = &*(sp as *const AtomicU64);
             let se = &*(sp.add(40) as *const AtomicU64);
             sb.store(odd_tag, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
             write_u32_ptr(sp, 8, width);
             write_u32_ptr(sp, 12, height);
             write_u32_ptr(sp, 16, mtl_pixel_format);
@@ -235,17 +383,20 @@ impl Drop for DisplayMailbox {
 
 /// Spawns a lightweight background watcher thread that wakes on `notify_read_fd` and publishes
 /// completed frames from `mailbox` into `web_display` until `shutdown` is set or EOF occurs.
+#[cfg(test)]
 pub fn spawn_mailbox_watcher(
     mailbox: Arc<DisplayMailbox>,
     notify_read_fd: RawFd,
     web_display: Arc<WebDisplayServer>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
+    web_display.attach_mailbox(Arc::clone(&mailbox));
     thread::Builder::new()
         .name("kido-disp-watch".to_string())
         .spawn(move || {
             let mut last_seq = 0u64;
             let mut drain_buf = [0u8; 64];
+            let mut row_scratch: Vec<u8> = Vec::new();
             let mut pfd = libc::pollfd {
                 fd: notify_read_fd,
                 events: libc::POLLIN,
@@ -274,16 +425,14 @@ pub fn spawn_mailbox_watcher(
                             break;
                         }
                     }
-                    if let Ok(Some((seq, w, h, pf, bpr, pixels))) = mailbox.read_latest(last_seq) {
+                    if let Ok(Some((seq, _, _))) =
+                        web_display.publish_from_mailbox(&mailbox, last_seq, &mut row_scratch)
+                    {
                         last_seq = seq;
-                        let _ = web_display.publish_frame(w, h, pf, &pixels, bpr);
                     }
                 }
                 if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                    // Drain one final frame before exiting on EOF.
-                    if let Ok(Some((_seq, w, h, pf, bpr, pixels))) = mailbox.read_latest(last_seq) {
-                        let _ = web_display.publish_frame(w, h, pf, &pixels, bpr);
-                    }
+                    let _ = web_display.publish_from_mailbox(&mailbox, last_seq, &mut row_scratch);
                     break;
                 }
             }

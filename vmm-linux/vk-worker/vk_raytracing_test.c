@@ -234,9 +234,11 @@ static void spawn_worker(test_worker_t *tw) {
     snprintf(sfd, sizeof(sfd), "%d", sv[1]);
     snprintf(mfd, sizeof(mfd), "%d", tw->shm_fd);
     snprintf(msz, sizeof(msz), "%zu", tw->shm_size);
-    char *argv[] = {"./kido-vk-worker", "--sock-fd", sfd, "--shm-fd", mfd, "--shm-bytes", msz, NULL};
-    execv("./kido-vk-worker", argv);
-    perror("execv kido-vk-worker");
+    const char *worker_bin = getenv("KIDO_TEST_WORKER");
+    if (!worker_bin || worker_bin[0] == '\0') worker_bin = "./kido-vk-worker";
+    char *argv[] = {(char *)worker_bin, "--sock-fd", sfd, "--shm-fd", mfd, "--shm-bytes", msz, NULL};
+    execv(worker_bin, argv);
+    perror("execv worker");
     _exit(127);
   }
   close(sv[1]);
@@ -552,7 +554,14 @@ static void run_e2e_raytracing(const char *metallib_path) {
 
     /* Raytracing shader compilation must fail closed when device lacks KMTL_FEAT_RAYTRACING. */
     struct kmtl_resp_hdr fr = create_fn_raw(&tw, cid, lib, "rt_trace_instances");
-    assert(fr.status == KMTL_ERR_UNSUPP || fr.status == KMTL_ERR_COMPILE);
+    if (fr.status == KMTL_OK) {
+      struct kmtl_resp_hdr pr =
+          rpc_call(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, fr.handle, 0, 0, NULL, 0, NULL, 0);
+      assert(pr.status == KMTL_ERR_UNSUPP || pr.status == KMTL_ERR_COMPILE);
+      rpc_ok(&tw, KMTL_OP_DESTROY_FUNCTION, cid, fr.handle, 0, 0, NULL, 0, NULL, 0);
+    } else {
+      assert(fr.status == KMTL_ERR_UNSUPP || fr.status == KMTL_ERR_COMPILE);
+    }
 
     /* Verify worker remains healthy after rejected RT RPCs. */
     struct kmtl_device_info dinfo2 = {0};

@@ -1,4 +1,5 @@
 [workspace]
+members = [".", "audio-ipc", "audio-worker", "display-ipc", "wl-sink"]
 
 [package]
 name = "kido-vmm"
@@ -15,14 +16,18 @@ path = "src/lib.rs"
 name = "kido-vmm"
 path = "src/main.rs"
 
+
 [[example]]
 name = "cow3_bench"
 path = "examples/cow3_bench.rs"
 
+
 [dependencies]
+kido-audio-ipc = { path = "audio-ipc" }
 libc = "0.2"
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "auto-icmp-echo-reply"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "auto-icmp-echo-reply", "segmentation-offload"] }
 vm-fdt = "0.3"
+kido-display-ipc = { path = "display-ipc" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 kvm-bindings = "0.14"
@@ -33,4 +38,5 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
-strip = true
+debug = false
+strip = "symbols"

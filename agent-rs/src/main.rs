@@ -385,6 +385,16 @@ fn parse_flags() -> CliFlags {
         if stripped.is_empty() {
             continue;
         }
+        if !tolerant && (stripped == "version" || stripped == "V") {
+            println!("kido-agent {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        if !tolerant && (stripped == "help" || stripped == "h") {
+            println!(
+                "usage: kido-agent [--listen ADDR] [--vsock-port PORT] [--default-user USER] [--init] [--require-pq] [--strict] [--version]"
+            );
+            std::process::exit(0);
+        }
         if stripped == "init" {
             flags.init = true;
             continue;
@@ -1338,6 +1348,11 @@ impl Server {
             };
 
             inject_guest_entropy(&req.entropy)?;
+            #[cfg(target_os = "linux")]
+            if let Some(mid_path) = resolve_machine_id_path() {
+                linux_init::rotate_machine_id_at(&mid_path)
+                    .map_err(|e| format!("fork_init machine-id rotation: {e}"))?;
+            }
             if linux_init::is_sane_unix_time(req.unix_time) {
                 set_guest_time(req.unix_time);
             }
@@ -1687,6 +1702,21 @@ fn set_guest_time(unix_secs: i64) {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_machine_id_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = env::var_os("KIDO_AGENT_MACHINE_ID_PATH") {
+        if p.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(p));
+    }
+    // Never touch the host's /etc/machine-id when running tests.
+    if cfg!(test) || env::var_os("KIDO_AGENT_TEST_MAIN").is_some() {
+        return None;
+    }
+    Some(std::path::PathBuf::from("/etc/machine-id"))
 }
 
 fn inject_guest_entropy(entropy: &[u8]) -> Result<(), String> {
@@ -2309,12 +2339,20 @@ mod tests {
 
         let mut seen_entropy: HashSet<Vec<u8>> = HashSet::new();
         let mut seen_agent_keys: HashSet<Vec<u8>> = HashSet::new();
+        #[cfg(target_os = "linux")]
+        let mut seen_machine_ids: HashSet<String> = HashSet::new();
 
         for i in 0..10u8 {
             let ent_path = dir.join(format!("entropy-{i}.bin"));
             std::fs::File::create(&ent_path).unwrap();
+            #[cfg(target_os = "linux")]
+            let mid_path = dir.join(format!("machine-id-{i}"));
+            #[cfg(target_os = "linux")]
+            std::fs::write(&mid_path, "00000000000000000000000000000000\n").unwrap();
             unsafe {
                 std::env::set_var("KIDO_AGENT_ENTROPY_PATH", &ent_path);
+                #[cfg(target_os = "linux")]
+                std::env::set_var("KIDO_AGENT_MACHINE_ID_PATH", &mid_path);
             }
 
             let srv = Arc::new(Server {
@@ -2426,12 +2464,26 @@ mod tests {
             let written = std::fs::read(&ent_path).unwrap();
             assert_eq!(written.as_slice(), &ent);
             assert!(seen_entropy.insert(written));
+
+            // Linux machine-id rotated atomically to a distinct 32-hex-char v4 ID.
+            #[cfg(target_os = "linux")]
+            {
+                let mid_val = std::fs::read_to_string(&mid_path).unwrap();
+                assert_eq!(mid_val.len(), 33);
+                assert!(mid_val.ends_with('\n'));
+                assert_ne!(mid_val, "00000000000000000000000000000000\n");
+                assert!(seen_machine_ids.insert(mid_val));
+            }
         }
         unsafe {
             std::env::remove_var("KIDO_AGENT_ENTROPY_PATH");
+            #[cfg(target_os = "linux")]
+            std::env::remove_var("KIDO_AGENT_MACHINE_ID_PATH");
         }
         assert_eq!(seen_entropy.len(), 10);
         assert_eq!(seen_agent_keys.len(), 10);
+        #[cfg(target_os = "linux")]
+        assert_eq!(seen_machine_ids.len(), 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

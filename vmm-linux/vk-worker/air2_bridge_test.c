@@ -403,10 +403,16 @@ static void test_caps_builder(void) {
   hw.has_coop_matrix_fp16_8x8 = true;
   hw.has_coop_matrix_fp32_8x8 = true;
   hw.has_subgroup_extended_types = true;
+  hw.has_robust_buffer_access2 = true;
+  hw.has_storage_image_read_without_format = true;
+  hw.has_clip_distance = true;
+  hw.has_vertex_stores_and_atomics = true;
   hw.max_workgroup_memory = 49152u;
   hw.subgroup_ops = AIR2_SUBGROUP_ALL | AIR2_SUBGROUP_CLUSTERED;
   hw.subgroup_size = 32u;
   hw.ssbo_offset_align = 48u; /* Non-power-of-two sanitized to 32. */
+  hw.max_storage_buffer_range = 256u * 1024u * 1024u;
+  hw.quirk_flags = AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL;
 
   air2_target_caps_t caps;
   assert(kido_air2_build_caps(&hw, &caps));
@@ -420,11 +426,35 @@ static void test_caps_builder(void) {
   assert(caps.has_coop_matrix_fp16_8x8);
   assert(caps.has_coop_matrix_fp32_8x8);
   assert(caps.has_subgroup_extended_types);
+  assert(caps.has_robust_buffer_access2);
+  assert(caps.has_storage_image_read_without_format);
+  assert(caps.has_clip_distance);
+  assert(caps.has_vertex_stores_and_atomics);
+  assert(caps.max_storage_buffer_range == 256u * 1024u * 1024u);
+  assert(caps.quirk_flags_lo == (uint32_t)AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL);
+  assert(caps.quirk_flags_hi == 0u);
   assert((caps.subgroup_ops & AIR2_SUBGROUP_CLUSTERED) != 0u);
   assert(caps.subgroup_size == 32u);
   assert(caps.ssbo_offset_align == 32u);
 
+  /* Quirk flags conservatively disable restricted device capabilities in out_caps. */
+  hw.quirk_flags = AIR2_QUIRK_REQUIRE_EXPLICIT_STORAGE_IMAGE_FMT |
+                   AIR2_QUIRK_DISABLE_CLIP_DISTANCE |
+                   AIR2_QUIRK_DISABLE_VERTEX_STORES;
+  assert(kido_air2_build_caps(&hw, &caps));
+  assert(!caps.has_storage_image_read_without_format);
+  assert(!caps.has_clip_distance);
+  assert(!caps.has_vertex_stores_and_atomics);
+
+  /* Driver quirk resolution populates conservative flags for known GPUs (e.g. Broadcom V3D). */
+  uint64_t v3d_quirks = 0ULL;
+  assert(kido_air2_resolve_gpu_quirks(0x14e4u, 19u, "V3D 7.1", "Mesa 26.2.8", &v3d_quirks));
+  assert((v3d_quirks & AIR2_QUIRK_DISABLE_CLIP_DISTANCE) != 0ULL);
+  assert((v3d_quirks & AIR2_QUIRK_DISABLE_VERTEX_STORES) != 0ULL);
+  assert((v3d_quirks & AIR2_QUIRK_REQUIRE_EXPLICIT_STORAGE_IMAGE_FMT) != 0ULL);
+
   /* Disabling storage_16bit forces has_coop_matrix_fp16_8x8 off. */
+  hw.quirk_flags = 0ULL;
   hw.has_storage_16bit = false;
   hw.subgroup_size = 0u;
   assert(kido_air2_build_caps(&hw, &caps));
@@ -434,6 +464,113 @@ static void test_caps_builder(void) {
 
   assert(!kido_air2_build_caps(NULL, &caps));
   assert(!kido_air2_build_caps(&hw, NULL));
+}
+
+static void test_func_const_conversion_and_metallib_fc(void) {
+  air2_func_const_t fc;
+  uint8_t b_true = 1u;
+  assert(kido_air2_convert_func_const(0u, 53u, &b_true, 1u, &fc));
+  assert(fc.index == 0u && fc.type == AIR2_FC_TYPE_BOOL && fc.value_bits == 1ULL);
+
+  int8_t c_neg = -5;
+  assert(kido_air2_convert_func_const(1u, 45u, (const uint8_t *)&c_neg, 1u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_I32 && (int32_t)(uint32_t)fc.value_bits == -5);
+
+  uint8_t uc = 200u;
+  assert(kido_air2_convert_func_const(2u, 49u, &uc, 1u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_U32 && fc.value_bits == 200ULL);
+
+  int16_t s_neg = -1024;
+  assert(kido_air2_convert_func_const(3u, 37u, (const uint8_t *)&s_neg, 2u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_I32 && (int32_t)(uint32_t)fc.value_bits == -1024);
+
+  uint16_t us = 50000u;
+  assert(kido_air2_convert_func_const(4u, 41u, (const uint8_t *)&us, 2u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_U32 && fc.value_bits == 50000ULL);
+
+  /* IEEE-754 half 1.5 (0x3E00) and smallest subnormal (0x0001 -> 2^-24). */
+  uint16_t h_one_half = 0x3E00u;
+  assert(kido_air2_convert_func_const(5u, 16u, (const uint8_t *)&h_one_half, 2u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_F32 && fc.value_bits == 0x3FC00000ULL);
+
+  uint16_t h_sub = 0x0001u;
+  assert(kido_air2_convert_func_const(6u, 16u, (const uint8_t *)&h_sub, 2u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_F32 && fc.value_bits == 0x33800000ULL);
+
+  /* BFloat16 2.0 (0x4000 -> 0x40000000). */
+  uint16_t bf_two = 0x4000u;
+  assert(kido_air2_convert_func_const(7u, 121u, (const uint8_t *)&bf_two, 2u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_F32 && fc.value_bits == 0x40000000ULL);
+
+  int32_t i_neg = -42;
+  assert(kido_air2_convert_func_const(8u, 29u, (const uint8_t *)&i_neg, 4u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_I32 && (int32_t)(uint32_t)fc.value_bits == -42);
+
+  uint32_t u_val = 0xCAFEBABEu;
+  assert(kido_air2_convert_func_const(9u, 33u, (const uint8_t *)&u_val, 4u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_U32 && fc.value_bits == 0xCAFEBABEULL);
+
+  float f_val = 3.25f;
+  uint32_t f_bits = 0u;
+  memcpy(&f_bits, &f_val, 4u);
+  assert(kido_air2_convert_func_const(10u, 3u, (const uint8_t *)&f_val, 4u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_F32 && fc.value_bits == (uint64_t)f_bits);
+
+  int64_t l_neg = -0x100000001LL;
+  assert(kido_air2_convert_func_const(11u, 81u, (const uint8_t *)&l_neg, 8u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_I64 && (int64_t)fc.value_bits == l_neg);
+
+  uint64_t ul_val = 0x123456789ABCDEF0ULL;
+  assert(kido_air2_convert_func_const(12u, 85u, (const uint8_t *)&ul_val, 8u, &fc));
+  assert(fc.type == AIR2_FC_TYPE_U64 && fc.value_bits == ul_val);
+
+  /* Reject vector types, mismatched byte lengths, and out-of-range spec IDs fail-closed. */
+  uint8_t dummy[16] = {0};
+  assert(!kido_air2_convert_func_const(0u, 4u, dummy, 8u, &fc)); /* Float2 vector */
+  assert(!kido_air2_convert_func_const(0u, 33u, dummy, 2u, &fc)); /* Wrong len */
+  assert(!kido_air2_convert_func_const(AIR2_MAX_FC_SPEC_ID + 1u, 53u, &b_true, 1u, &fc));
+
+  /* Real Apple metallib function-constant specialization produces distinct SPIR-V. */
+  const char *fc_fixture = "../../../air2/crates/air2-naga/tests/fixtures/real_apple_kernels.metallib";
+  if (access(fc_fixture, R_OK) == 0) {
+    size_t fc_len = 0u;
+    uint8_t *fc_mlib = read_file_all(fc_fixture, &fc_len);
+    kido_air2_session_t sess;
+    assert(kido_air2_session_init(&sess));
+
+    kido_air2_hw_info_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.has_float16 = true;
+    hw.has_int16 = true;
+    hw.has_storage_16bit = true;
+    hw.has_int64 = true;
+    hw.has_storage_image_read_without_format = true;
+    hw.has_clip_distance = true;
+    hw.has_vertex_stores_and_atomics = true;
+    hw.max_workgroup_memory = 32768u;
+    hw.subgroup_ops = AIR2_SUBGROUP_ALL;
+    hw.subgroup_size = 32u;
+    hw.ssbo_offset_align = 64u;
+    air2_target_caps_t caps;
+    assert(kido_air2_build_caps(&hw, &caps));
+
+    air2_func_const_t fc_true = {.index = 0u, .type = AIR2_FC_TYPE_BOOL, .value_bits = 1ULL};
+    air2_func_const_t fc_false = {.index = 0u, .type = AIR2_FC_TYPE_BOOL, .value_bits = 0ULL};
+    kido_air2_spirv_t spv_t = {0}, spv_f = {0};
+    char err[512] = {0};
+    assert(kido_air2_compile_metallib_with_fc(&sess, fc_mlib, fc_len, "saxpy_fc", &fc_true, 1u,
+                                              &caps, &spv_t, err, sizeof(err)));
+    assert(kido_air2_compile_metallib_with_fc(&sess, fc_mlib, fc_len, "saxpy_fc", &fc_false, 1u,
+                                              &caps, &spv_f, err, sizeof(err)));
+    assert((spv_t.binding_mask & ~KIDO_AIR2_VALID_BUF_SLOT_MASK) == 0u);
+    assert((spv_f.binding_mask & ~KIDO_AIR2_VALID_BUF_SLOT_MASK) == 0u);
+    assert(spv_t.bytes != spv_f.bytes || memcmp(spv_t.words, spv_f.words, spv_t.bytes) != 0);
+    kido_air2_spirv_free(&spv_t);
+    kido_air2_spirv_free(&spv_f);
+    kido_air2_session_destroy(&sess);
+    free(fc_mlib);
+    printf("air2_bridge_test: metallib function-constant specialization OK\n");
+  }
 }
 
 static const char *kIrVecAdd =
@@ -642,6 +779,7 @@ int main(int argc, char **argv) {
 
   test_coop_mode_evaluation();
   test_caps_builder();
+  test_func_const_conversion_and_metallib_fc();
   test_msl_frontend_via_air2();
 
   char llvm_as[4096] = {0};
@@ -897,6 +1035,76 @@ int main(int argc, char **argv) {
     printf("air2_bridge_test: Metal 4.1 immediate push-constant promotion & fallback OK\n");
   }
 
+  /* 6b. Typed metallib function-index encoding, decoding, O(log N) lookup, and truncation. */
+  {
+    air2_metallib_func_t mock_funcs[4] = {
+        {.name = (char *)"z_frag", .fn_type = AIR2_FN_FRAGMENT, .bitcode_len = 16u},
+        {.name = (char *)"a_kern", .fn_type = AIR2_FN_COMPUTE, .bitcode_len = 16u},
+        {.name = (char *)"m_vert", .fn_type = AIR2_FN_VERTEX, .bitcode_len = 16u},
+        {.name = (char *)"b_unk", .fn_type = 99u, .bitcode_len = 16u},
+    };
+    air2_metallib_index_t mock_idx = {.funcs = mock_funcs, .count = 4u};
+    bool trunc = false;
+    size_t need = kido_air2_encode_typed_index(&mock_idx, NULL, 0u, &trunc);
+    assert(need > 0u && !trunc);
+    uint8_t *tblob = (uint8_t *)malloc(need);
+    assert(tblob != NULL);
+    size_t wrote = kido_air2_encode_typed_index(&mock_idx, tblob, need, &trunc);
+    assert(wrote == need && !trunc);
+
+    /* Graphics-enabled name list preserves original order and drops unknown fn_type. */
+    char *gnames = NULL;
+    size_t gnames_len = 0u;
+    assert(kido_air2_typed_index_to_names(tblob, wrote, true, &gnames, &gnames_len, 4096u));
+    const char exp_gfx[] = "z_frag\0a_kern\0m_vert";
+    assert(gnames_len == sizeof(exp_gfx) && memcmp(gnames, exp_gfx, gnames_len) == 0);
+    free(gnames);
+
+    /* Compute-only name list filters strictly to kernels. */
+    char *cnames = NULL;
+    size_t cnames_len = 0u;
+    assert(kido_air2_typed_index_to_names(tblob, wrote, false, &cnames, &cnames_len, 4096u));
+    const char exp_comp[] = "a_kern";
+    assert(cnames_len == sizeof(exp_comp) && memcmp(cnames, exp_comp, cnames_len) == 0);
+    free(cnames);
+
+    /* Sorted O(log N) table lookup returns exact MTLFunctionType for every entry. */
+    kido_air2_fn_table_t tbl;
+    assert(kido_air2_fn_table_parse(tblob, wrote, true, &tbl));
+    assert(tbl.count == 4u && tbl.complete);
+    uint32_t ft = 0u;
+    assert(kido_air2_fn_table_find(&tbl, "m_vert", &ft) && ft == 1u);
+    assert(kido_air2_fn_table_find(&tbl, "z_frag", &ft) && ft == 2u);
+    assert(kido_air2_fn_table_find(&tbl, "a_kern", &ft) && ft == 3u);
+    assert(kido_air2_fn_table_find(&tbl, "b_unk", &ft) && ft == 0u);
+    assert(!kido_air2_fn_table_find(&tbl, "does_not_exist", &ft) && ft == 0u);
+    kido_air2_fn_table_free(&tbl);
+
+    /* Truncated encoding sets *out_truncated = true and rejects malformed trailing bytes. */
+    uint8_t small_buf[12];
+    size_t small_w = kido_air2_encode_typed_index(&mock_idx, small_buf, sizeof(small_buf), &trunc);
+    assert(trunc && small_w < need);
+    assert(kido_air2_fn_table_parse(small_buf, small_w, false, &tbl));
+    assert(!tbl.complete && tbl.count == 1u);
+    kido_air2_fn_table_free(&tbl);
+    assert(!kido_air2_fn_table_parse(tblob, wrote - 1u, true, &tbl));
+    free(tblob);
+
+    /* Real metallib archive typed-index inspection matches libair2 metadata. */
+    uint8_t *real_tblob = NULL;
+    size_t real_tlen = 0u;
+    bool real_trunc = false;
+    assert(kido_air2_inspect_metallib_typed_index(mlib, mlib_len, &real_tblob, &real_tlen,
+                                                  65536u, &real_trunc, err, sizeof(err)));
+    assert(!real_trunc && real_tblob != NULL && real_tlen > 0u);
+    assert(kido_air2_fn_table_parse(real_tblob, real_tlen, !real_trunc, &tbl));
+    assert(kido_air2_fn_table_find(&tbl, "vec_add", &ft) && ft == 3u);
+    assert(!kido_air2_fn_table_find(&tbl, "missing_kernel_xyz", &ft));
+    kido_air2_fn_table_free(&tbl);
+    free(real_tblob);
+    printf("air2_bridge_test: typed metallib function index & O(log N) lookup OK\n");
+  }
+
   /* 7. Optional real .metallib verification when passed on argv[1]. */
   if (argc > 1) {
     size_t real_len = 0;
@@ -928,6 +1136,103 @@ int main(int argc, char **argv) {
     free(real_names);
     free(real_mlib);
     printf("air2_bridge_test: compiled %zu real kernels from %s\n", compiled_count, argv[1]);
+  }
+
+  /* End-to-end kmtl_core_air_cache + real libair2 persistent disk cache test. */
+  {
+    kmtl_air_cache_vtable_t vt;
+    assert(kido_air2_bind_cache_vtable(&vt));
+    assert(kmtl_air_cache_vtable_valid(&vt));
+
+    char cdir[256];
+    snprintf(cdir, sizeof(cdir), "/tmp/kido-air2-bridge-cache-%ld", (long)getpid());
+
+    kmtl_core_air_cache_t cache;
+    kmtl_core_air_cache_open(&cache, &vt, KMTL_AIR_CACHE_RW, cdir, 0ULL, false);
+    assert(cache.enabled && !cache.degraded);
+    uint64_t pre_purged = 0u;
+    assert(kmtl_core_air_cache_purge(&cache, &pre_purged));
+
+    assert(kido_air2_compile_metallib(&sess, mlib, mlib_len, "vec_add", &caps, &spv, err,
+                                      sizeof(err)));
+
+    kmtl_air2_cache_key_desc_t kdesc;
+    memset(&kdesc, 0, sizeof(kdesc));
+    kdesc.struct_size = (uint32_t)sizeof(kdesc);
+    kdesc.abi_version = KMTL_AIR_CACHE_ABI_VERSION;
+    kdesc.input_format = AIR2_INPUT_METALLIB;
+    kdesc.target_format = AIR2_TARGET_SPIRV;
+    kdesc.input = mlib;
+    kdesc.input_len = mlib_len;
+    kdesc.entry_point = "vec_add";
+    kdesc.caps = &caps;
+
+    uint8_t *hit_bytes = NULL;
+    size_t hit_len = 0u;
+    assert(!kmtl_core_air_cache_lookup(&cache, &kdesc, &hit_bytes, &hit_len, NULL, NULL, NULL,
+                                       NULL, 0u, NULL, NULL));
+
+    kmtl_air2_graphics_info_t gi_in;
+    memset(&gi_in, 0, sizeof(gi_in));
+    gi_in.struct_size = (uint32_t)sizeof(gi_in);
+    gi_in.abi_version = KMTL_AIR_CACHE_ABI_VERSION;
+    gi_in.fn_type = AIR2_FN_COMPUTE;
+    assert(kmtl_core_air_cache_store(&cache, &kdesc, (const uint8_t *)spv.words, spv.bytes,
+                                     AIR2_TARGET_SPIRV, spv.binding_mask, spv.readonly_mask, NULL,
+                                     "main", &gi_in, NULL, 0u, false));
+
+    uint32_t bmask = 0u, rmask = 0u;
+    kmtl_air2_graphics_info_t gi_out;
+    bool has_gi = false;
+    assert(kmtl_core_air_cache_lookup(&cache, &kdesc, &hit_bytes, &hit_len, &bmask, &rmask, NULL,
+                                      NULL, 0u, &gi_out, &has_gi));
+    assert(hit_len == spv.bytes && memcmp(hit_bytes, spv.words, spv.bytes) == 0);
+    assert(bmask == spv.binding_mask && rmask == spv.readonly_mask);
+    assert(has_gi && gi_out.fn_type == AIR2_FN_COMPUTE);
+    free(hit_bytes);
+
+    /* Pre-hashed input_digest lookup hits the exact same entry without passing input bytes. */
+    kmtl_air2_cache_key_desc_t kdesc_pre = kdesc;
+    kdesc_pre.input = NULL;
+    kdesc_pre.input_len = 0u;
+    assert(kmtl_core_air_cache_hash_input(&cache, mlib, mlib_len, kdesc_pre.input_digest));
+    kdesc_pre.has_input_digest = true;
+    assert(kmtl_core_air_cache_lookup(&cache, &kdesc_pre, &hit_bytes, &hit_len, NULL, NULL, NULL,
+                                      NULL, 0u, NULL, NULL));
+    assert(hit_len == spv.bytes && memcmp(hit_bytes, spv.words, spv.bytes) == 0);
+    free(hit_bytes);
+
+    kmtl_air2_cache_stats_t st;
+    assert(kmtl_core_air_cache_stats(&cache, &st));
+    assert(st.hits == 2u && st.misses == 1u && st.puts == 1u);
+
+    /* ReadOnly handle serves same hit without writing. */
+    kmtl_core_air_cache_t ro_cache;
+    kmtl_core_air_cache_open(&ro_cache, &vt, KMTL_AIR_CACHE_RO, cdir, 0ULL, false);
+    assert(ro_cache.enabled);
+    assert(kmtl_core_air_cache_lookup(&ro_cache, &kdesc, &hit_bytes, &hit_len, NULL, NULL, NULL,
+                                      NULL, 0u, NULL, NULL));
+    assert(hit_len == spv.bytes && memcmp(hit_bytes, spv.words, spv.bytes) == 0);
+    free(hit_bytes);
+    kmtl_core_air_cache_close(&ro_cache);
+
+    uint64_t purged = 0u;
+    assert(kmtl_core_air_cache_purge(&cache, &purged));
+    assert(purged >= 1u);
+    kmtl_core_air_cache_close(&cache);
+    kido_air2_spirv_free(&spv);
+    {
+      char v1_dir[300];
+      snprintf(v1_dir, sizeof(v1_dir), "%s/v1", cdir);
+      for (unsigned s = 0u; s < 256u; ++s) {
+        char sdir[320];
+        snprintf(sdir, sizeof(sdir), "%s/%02x", v1_dir, s);
+        (void)rmdir(sdir);
+      }
+      (void)rmdir(v1_dir);
+      (void)rmdir(cdir);
+    }
+    printf("air2_bridge_test: persistent kmtl_core_air_cache round-trip passed\n");
   }
 
   kido_air2_session_destroy(&sess);

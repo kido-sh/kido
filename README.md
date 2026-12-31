@@ -93,7 +93,7 @@ encrypted and authenticated channel. [docs/security.md](docs/security.md) explai
 
 KidoDarwin is built from source out of Apple's published open-source Darwin code (XNU, dyld,
 libSystem, launchd, and standard libraries) plus our own open-source drivers and userland. It does
-not ship or patch proprietary macOS binaries or IPSW images. Every component's license (APSL-2.0,
+not ship or patch proprietary macOS binaries or system installer images. Every component's license (APSL-2.0,
 BSD, Apache-2.0, MPL-2.0) is listed in
 [KidoDarwin's LICENSING.md](https://github.com/kido-sh/darwin/blob/main/LICENSING.md).
 

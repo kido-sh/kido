@@ -24,7 +24,7 @@ pub const DEFAULT_FS_TAG: &str = "kido";
 
 const TAG_LEN: usize = 36;
 const DEV_CONFIG_LEN: usize = 40;
-const HIPRIO_QUEUE_SIZE: u16 = 64;
+const HIPRIO_QUEUE_SIZE: u16 = 256;
 const REQ_QUEUE_SIZE: u16 = 1024;
 const MIN_FS_WORKERS: usize = 4;
 const MAX_FS_WORKERS: usize = 32;
@@ -4659,7 +4659,7 @@ mod tests {
         assert_eq!(adapter.pci_device_id(), PCI_DEVICE_VIRTIO_FS);
         assert_eq!(adapter.pci_subsystem_id(), 26);
         assert_eq!(adapter.pci_class_code(), 0x018000);
-        assert_eq!(adapter.queue_max_sizes(), &[64, 1024]);
+        assert_eq!(adapter.queue_max_sizes(), &[256, 1024]);
         let mut cfg = [0u8; 40];
         adapter.read_config(0, &mut cfg);
         assert_eq!(&cfg[0..5], b"kido\0");
@@ -5429,7 +5429,7 @@ mod tests {
         fs::create_dir(&ro_share).unwrap();
         fs::write(share.join("existing.txt"), b"abc").unwrap();
 
-        // H2: dynamic FD quota splits shared RLIMIT_NOFILE cleanly, never exceeds small limits,
+        // Dynamic FD quota splits shared RLIMIT_NOFILE cleanly, never exceeds small limits,
         // and scales far past legacy caps on high-NOFILE hosts.
         let lim_small = FsLimits::from_nofile(64);
         assert!(lim_small.max_inodes + lim_small.max_open_files + lim_small.max_open_dirs <= 32);
@@ -5455,7 +5455,7 @@ mod tests {
         let workers = default_worker_count();
         assert!((MIN_FS_WORKERS..=MAX_FS_WORKERS).contains(&workers));
 
-        // H3 (Linux): open_share_root rejects paths with an intermediate symlink.
+        // On Linux, open_share_root rejects paths with an intermediate symlink.
         #[cfg(target_os = "linux")]
         {
             let real_parent = dir.path().join("real_parent");

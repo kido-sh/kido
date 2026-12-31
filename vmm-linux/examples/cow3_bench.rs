@@ -135,7 +135,7 @@ fn bench_small_file_hell(
         disk.commit_snapshot().unwrap();
     }
     let npm_ms = t_npm.elapsed().as_secs_f64() * 1000.0;
-    let npm_phys = disk.arena().phys_bytes_written();
+    let npm_phys = disk.arena().total_phys_bytes_written();
     let npm_waf = npm_phys as f64 / npm_logical.max(1) as f64;
 
     // 2. cargo_build: incremental 8K..64K object artifacts + small metadata updates.
@@ -157,7 +157,7 @@ fn bench_small_file_hell(
         disk.commit_snapshot().unwrap();
     }
     let cargo_ms = t_cargo.elapsed().as_secs_f64() * 1000.0;
-    let cargo_phys = disk.arena().phys_bytes_written();
+    let cargo_phys = disk.arena().total_phys_bytes_written();
     let cargo_waf = cargo_phys as f64 / cargo_logical.max(1) as f64;
 
     // 3. git_branch_checkout: sparse 4K-8K overwrites across working tree + branch switches.
@@ -179,7 +179,7 @@ fn bench_small_file_hell(
         disk.commit_snapshot().unwrap();
     }
     let git_ms = t_git.elapsed().as_secs_f64() * 1000.0;
-    let git_phys = disk.arena().phys_bytes_written();
+    let git_phys = disk.arena().total_phys_bytes_written();
     let git_waf = git_phys as f64 / git_logical.max(1) as f64;
 
     // 4. sqlite_4k_txns: random 4 KiB page transactions with durable commit (worst-case WAF).
@@ -197,7 +197,7 @@ fn bench_small_file_hell(
         disk.commit_snapshot().unwrap();
     }
     let sql_ms = t_sql.elapsed().as_secs_f64() * 1000.0;
-    let sql_phys = disk.arena().phys_bytes_written();
+    let sql_phys = disk.arena().total_phys_bytes_written();
     let sql_waf = sql_phys as f64 / sql_logical.max(1) as f64;
 
     // 5. Small-file 4 KiB random reads (warm and cold radix cache).
@@ -254,7 +254,7 @@ fn bench_large_blob(
     }
     let w_s = t_w.elapsed().as_secs_f64().max(1e-9);
     let seq_w_mibs = (blob_mib as f64) / w_s;
-    let seq_w_waf = disk.arena().phys_bytes_written() as f64 / total_bytes as f64;
+    let seq_w_waf = disk.arena().total_phys_bytes_written() as f64 / total_bytes as f64;
 
     // Sequential read of the full blob in 1 MiB coalesced calls.
     let head = disk.active_snap_id();
@@ -292,7 +292,7 @@ fn bench_large_blob(
     }
     disk.commit_snapshot().unwrap();
     let rw_ms = t_rw.elapsed().as_secs_f64() * 1000.0;
-    let rw_waf = disk.arena().phys_bytes_written() as f64 / (rw_cnt * 4096) as f64;
+    let rw_waf = disk.arena().total_phys_bytes_written() as f64 / (rw_cnt * 4096) as f64;
 
     drop(disk);
     let _ = fs::remove_dir_all(&arena_dir);
@@ -351,7 +351,7 @@ fn bench_mixed(
     }
     let write_s = t0.elapsed().as_secs_f64().max(1e-9);
     let write_mibs = (logical_total as f64 / (1024.0 * 1024.0)) / write_s;
-    let waf = disk.arena().phys_bytes_written() as f64 / logical_total as f64;
+    let waf = disk.arena().total_phys_bytes_written() as f64 / logical_total as f64;
 
     let head = disk.active_snap_id();
     let rd_cnt = if is_sd { 1000 } else { 3000 };

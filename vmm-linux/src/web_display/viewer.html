@@ -31,6 +31,7 @@ button:hover,a.btn:hover{background:#374151}
   <span class="sep">|</span>
   <span id="seq">seq 0</span>
   <span class="sep">|</span>
+  <button id="btn-mode" type="button">Video: ON</button>
   <button id="btn-fs" type="button">Fullscreen</button>
   <a id="btn-snap" class="btn" href="/frame.png" target="_blank" rel="noopener">PNG</a>
   <button id="btn-rec" type="button">Reconnect</button>
@@ -49,9 +50,12 @@ button:hover,a.btn:hover{background:#374151}
   const seqEl = document.getElementById("seq");
   const hud = document.getElementById("hud");
   const snapLink = document.getElementById("btn-snap");
+  const modeBtn = document.getElementById("btn-mode");
 
   const params = new URLSearchParams(location.search);
   const tok = params.get("token") || "";
+  const urlMode = (params.get("mode") || "").toLowerCase();
+  let inputOnly = urlMode === "input";
   if (tok) snapLink.href = "/frame.png?token=" + encodeURIComponent(tok);
 
   let ws = null;
@@ -59,6 +63,7 @@ button:hover,a.btn:hover{background:#374151}
   let imgU32 = null;
   let fbW = 0, fbH = 0;
   let frameCount = 0;
+  let inputCount = 0;
   let fpsT0 = performance.now();
   let lastX = 0, lastY = 0;
 
@@ -98,6 +103,39 @@ button:hover,a.btn:hover{background:#374151}
   function sendInput(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
+      if (obj.t !== "video") {
+        inputCount++;
+        if (inputOnly) seqEl.textContent = "ev " + inputCount;
+      }
+    }
+  }
+
+  function drawInputPad(w, h) {
+    fitCanvas(w, h);
+    ctx.fillStyle = "#0b0f17";
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = "rgba(148,163,184,0.14)";
+    ctx.lineWidth = 1;
+    const step = Math.max(64, Math.round(w / 16));
+    ctx.beginPath();
+    for (let x = step; x < w; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+    for (let y = step; y < h; y += step) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+    ctx.stroke();
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "600 22px ui-monospace,SFMono-Regular,Menlo,monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("INPUT-ONLY CONTROL PAD (ZERO GPU READBACK)", w / 2, h / 2 - 14);
+    ctx.fillStyle = "#64748b";
+    ctx.font = "15px ui-monospace,SFMono-Regular,Menlo,monospace";
+    ctx.fillText("Move, click, scroll, and type here for direct 4K60 KMS display  |  Click 'Video: OFF' to mirror", w / 2, h / 2 + 18);
+  }
+
+  function updateModeUi() {
+    modeBtn.textContent = inputOnly ? "Video: OFF (Input-Only)" : "Video: ON";
+    if (inputOnly) {
+      fpsEl.textContent = "Input-Only";
+      latEl.textContent = "0 MB/s";
+      drawInputPad(fbW || 1920, fbH || 1080);
     }
   }
 
@@ -177,17 +215,21 @@ button:hover,a.btn:hover{background:#374151}
     dot.className = "dot";
     stEl.textContent = "Connecting";
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
-    const url = proto + location.host + "/ws" + (tok ? "?token=" + encodeURIComponent(tok) : "");
+    const qs = [];
+    if (tok) qs.push("token=" + encodeURIComponent(tok));
+    qs.push("mode=" + (inputOnly ? "input" : "video"));
+    const url = proto + location.host + "/ws?" + qs.join("&");
     ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       dot.className = "dot ok";
-      stEl.textContent = "Live";
+      stEl.textContent = inputOnly ? "Input-Only" : "Live";
+      updateModeUi();
       canvas.focus();
       sendInput({ t: "focus", f: true, mod: 0 });
     };
     ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) handleBinaryFrame(ev.data);
+      if (!inputOnly && ev.data instanceof ArrayBuffer) handleBinaryFrame(ev.data);
     };
     ws.onclose = () => {
       dot.className = "dot err";
@@ -237,6 +279,12 @@ button:hover,a.btn:hover{background:#374151}
   window.addEventListener("blur", () => sendInput({ t: "focus", f: false, mod: 0 }));
   window.addEventListener("focus", () => sendInput({ t: "focus", f: true, mod: 0 }));
 
+  modeBtn.onclick = () => {
+    inputOnly = !inputOnly;
+    stEl.textContent = inputOnly ? "Input-Only" : "Live";
+    updateModeUi();
+    sendInput({ t: "video", enabled: !inputOnly });
+  };
   document.getElementById("btn-fs").onclick = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
     else document.exitFullscreen().catch(() => {});
@@ -244,7 +292,18 @@ button:hover,a.btn:hover{background:#374151}
   document.getElementById("btn-rec").onclick = () => connect();
   document.getElementById("btn-hide").onclick = () => hud.classList.add("hidden");
 
-  connect();
+  const metaUrl = "/meta" + (tok ? "?token=" + encodeURIComponent(tok) : "");
+  fetch(metaUrl).then((r) => r.ok ? r.json() : null).then((m) => {
+    if (m) {
+      if (m.width && m.height) fitCanvas(m.width, m.height);
+      if (!urlMode && m.input_only) inputOnly = true;
+    }
+    updateModeUi();
+    connect();
+  }).catch(() => {
+    updateModeUi();
+    connect();
+  });
 })();
 </script>
 </body>

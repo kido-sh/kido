@@ -63,6 +63,7 @@ var payload = []struct {
 	{"libexec/kido/kido-agent-linux-amd64", 0o755},
 	{"libexec/kido/kido-vmm", 0o755},
 	{"libexec/kido/kido-vmm-hvf", 0o755},
+	{"libexec/kido/kido-metal-worker", 0o755},
 	{"libexec/kido/kido-vk-worker", 0o755},
 	{"libexec/kido/kido-probe", 0o755},
 	{"share/doc/kido/README.md", 0o644},

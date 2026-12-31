@@ -13,6 +13,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1138,9 +1139,12 @@ API_AVAILABLE(macos(27.0))
   if (hitOut) *hitOut = NO;
   id<MTLFunction> fn = [self functionForDevice:dev journal:journal.fnJournal cacheHit:NULL error:errorOut];
   if (!fn) return nil;
+  id<MTLLibrary> fnLib = [self libraryForDevice:dev journal:journal.fnJournal.libJournal cacheHit:NULL error:nil];
 
   MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
   desc.computeFunction = fn;
+  MTLLinkedFunctions *lf = kmtl_linked_functions_for_library(fnLib, journal.fnJournal.name);
+  if (lf) desc.linkedFunctions = lf;
   if (journal.maxTG > 0) desc.maxTotalThreadsPerThreadgroup = (NSUInteger)journal.maxTG;
   if (journal.flags & 1ULL) desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
 
@@ -1218,10 +1222,13 @@ API_AVAILABLE(macos(27.0))
   if (hitOut) *hitOut = NO;
   id<MTLFunction> vtxFn = [self functionForDevice:dev journal:journal.vtxFnJournal cacheHit:NULL error:errorOut];
   if (!vtxFn) return nil;
+  id<MTLLibrary> vtxLib = [self libraryForDevice:dev journal:journal.vtxFnJournal.libJournal cacheHit:NULL error:nil];
   id<MTLFunction> fragFn = nil;
+  id<MTLLibrary> fragLib = nil;
   if (journal.fragFnJournal) {
     fragFn = [self functionForDevice:dev journal:journal.fragFnJournal cacheHit:NULL error:errorOut];
     if (!fragFn) return nil;
+    fragLib = [self libraryForDevice:dev journal:journal.fragFnJournal.libJournal cacheHit:NULL error:nil];
   }
   NSString *descErr = nil;
   MTLRenderPipelineDescriptor *desc =
@@ -1229,6 +1236,12 @@ API_AVAILABLE(macos(27.0))
   if (!desc) {
     if (errorOut) *errorOut = kmst_err(21, descErr ?: @"render PSO descriptor rebuild failed");
     return nil;
+  }
+  MTLLinkedFunctions *vtxLF = kmtl_linked_functions_for_library(vtxLib, journal.vtxFnJournal.name);
+  if (vtxLF) desc.vertexLinkedFunctions = vtxLF;
+  if (journal.fragFnJournal) {
+    MTLLinkedFunctions *fragLF = kmtl_linked_functions_for_library(fragLib, journal.fragFnJournal.name);
+    if (fragLF) desc.fragmentLinkedFunctions = fragLF;
   }
   NSArray<id<MTLBinaryArchive>> *archs = [self binaryArchivesForDevice:dev];
   BOOL archiveHit = NO;
@@ -1807,8 +1820,12 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
 }
 
 /* Serialize quiesced Metal state to statePath + sparse BAR4 backing file shmPath (runs on deviceQueue). */
-- (BOOL)serializeStateLockedToPath:(NSString *)statePath
-                           shmPath:(NSString *)shmPath
+- (BOOL)serializeStateLockedToPath:(nullable NSString *)statePath
+                           stateFD:(int)stateFD
+                           shmPath:(nullable NSString *)shmPath
+                    overrideSlotId:(uint32_t)overrideSlotId
+                   overrideSlotGen:(uint32_t)overrideSlotGen
+                   hasOverrideSlot:(BOOL)hasOverrideSlot
                              stats:(kmst_stats_t *_Nullable)statsOut
                              error:(NSError **)errorOut {
   if (self->_gfx.accel_structs.count > 0) {
@@ -1820,58 +1837,60 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
   uint64_t tSerStart = kmst_now_ns();
   uint64_t shmCopied = 0;
 
-  /* 1. Write sparse BAR4 SHM backing file atomically via tmp + rename. */
+  /* 1. Write sparse BAR4 SHM backing file atomically via tmp + rename (VZ path mode only). */
   uint64_t tShm0 = kmst_now_ns();
-  NSString *tmpShm = [shmPath stringByAppendingFormat:@".tmp.%d.%llu",
-                                                      getpid(), (unsigned long long)tShm0];
-  int sfd = open(tmpShm.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (sfd < 0) {
-    if (errorOut) *errorOut = kmst_err(errno, [NSString stringWithFormat:@"create %@: %s", shmPath, strerror(errno)]);
-    return NO;
-  }
-  if (ftruncate(sfd, (off_t)self.memoryLimitBytes) != 0) {
-    int se = errno;
-    close(sfd);
-    unlink(tmpShm.fileSystemRepresentation);
-    if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"ftruncate %@: %s", shmPath, strerror(se)]);
-    return NO;
-  }
-  kmst_shm_map_t *maps = NULL;
-  size_t mapCount = 0;
-  [self collectLiveSHMMappingsLocked:&maps count:&mapCount];
-  BOOL shmOk = YES;
-  int shmErr = 0;
-  for (size_t i = 0; i < mapCount; i++) {
-    if (maps[i].offset > self.memoryLimitBytes || maps[i].len > self.memoryLimitBytes - maps[i].offset) {
-      shmErr = EINVAL;
-      shmOk = NO;
-      break;
+  if (shmPath.length > 0) {
+    NSString *tmpShm = [shmPath stringByAppendingFormat:@".tmp.%d.%llu",
+                                                        getpid(), (unsigned long long)tShm0];
+    int sfd = open(tmpShm.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (sfd < 0) {
+      if (errorOut) *errorOut = kmst_err(errno, [NSString stringWithFormat:@"create %@: %s", shmPath, strerror(errno)]);
+      return NO;
     }
-    if (!kmst_is_all_zero((const uint8_t *)maps[i].ptr, (size_t)maps[i].len)) {
-      if (!kmst_pwrite_all(sfd, maps[i].ptr, (size_t)maps[i].len, (off_t)maps[i].offset)) {
-        shmErr = errno ? errno : EIO;
+    if (ftruncate(sfd, (off_t)self.memoryLimitBytes) != 0) {
+      int se = errno;
+      close(sfd);
+      unlink(tmpShm.fileSystemRepresentation);
+      if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"ftruncate %@: %s", shmPath, strerror(se)]);
+      return NO;
+    }
+    kmst_shm_map_t *maps = NULL;
+    size_t mapCount = 0;
+    [self collectLiveSHMMappingsLocked:&maps count:&mapCount];
+    BOOL shmOk = YES;
+    int shmErr = 0;
+    for (size_t i = 0; i < mapCount; i++) {
+      if (maps[i].offset > self.memoryLimitBytes || maps[i].len > self.memoryLimitBytes - maps[i].offset) {
+        shmErr = EINVAL;
         shmOk = NO;
         break;
       }
-      shmCopied += maps[i].len;
+      if (!kmst_is_all_zero((const uint8_t *)maps[i].ptr, (size_t)maps[i].len)) {
+        if (!kmst_pwrite_all(sfd, maps[i].ptr, (size_t)maps[i].len, (off_t)maps[i].offset)) {
+          shmErr = errno ? errno : EIO;
+          shmOk = NO;
+          break;
+        }
+        shmCopied += maps[i].len;
+      }
     }
-  }
-  free(maps);
-  if (close(sfd) != 0 && shmOk) {
-    shmErr = errno ? errno : EIO;
-    shmOk = NO;
-  }
-  if (!shmOk) {
-    int se = shmErr ? shmErr : EIO;
-    unlink(tmpShm.fileSystemRepresentation);
-    if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"write BAR4 SHM %@: %s", shmPath, strerror(se)]);
-    return NO;
-  }
-  if (rename(tmpShm.fileSystemRepresentation, shmPath.fileSystemRepresentation) != 0) {
-    int se = errno;
-    unlink(tmpShm.fileSystemRepresentation);
-    if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"rename BAR4 SHM %@: %s", shmPath, strerror(se)]);
-    return NO;
+    free(maps);
+    if (close(sfd) != 0 && shmOk) {
+      shmErr = errno ? errno : EIO;
+      shmOk = NO;
+    }
+    if (!shmOk) {
+      int se = shmErr ? shmErr : EIO;
+      unlink(tmpShm.fileSystemRepresentation);
+      if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"write BAR4 SHM %@: %s", shmPath, strerror(se)]);
+      return NO;
+    }
+    if (rename(tmpShm.fileSystemRepresentation, shmPath.fileSystemRepresentation) != 0) {
+      int se = errno;
+      unlink(tmpShm.fileSystemRepresentation);
+      if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"rename BAR4 SHM %@: %s", shmPath, strerror(se)]);
+      return NO;
+    }
   }
   uint64_t tShm1 = kmst_now_ns();
   if (statsOut) {
@@ -1950,19 +1969,19 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     id<MTLTexture> tex = (__bridge id<MTLTexture>)e->obj;
     KidoMetalTexJournal *tj = self.textureJournals[@(e->handle)];
     if ((e->flags & KMTL_TEX_ENTRY_FLAG_SWAPCHAIN) != 0) {
-      BOOL isAcquired = NO;
-      if (self->_surfacesInitialized) {
-        for (uint32_t si = 0; si < self->_surfaces.count && !isAcquired; si++) {
+      BOOL needDump = (self.lastPresentedTexHandle != 0 && e->handle == self.lastPresentedTexHandle);
+      if (!needDump && self->_surfacesInitialized) {
+        for (uint32_t si = 0; si < self->_surfaces.count && !needDump; si++) {
           const kmtl_surface_t *sf = &self->_surfaces.items[si];
           for (uint32_t k = 0; k < sf->drawable_count; k++) {
             if (sf->slots[k].tex_handle == e->handle && sf->slots[k].state == KMTL_SWAP_SLOT_ACQUIRED) {
-              isAcquired = YES;
+              needDump = YES;
               break;
             }
           }
         }
       }
-      if (isAcquired && texNeedsPixelDump(tex)) {
+      if (needDump && texNeedsPixelDump(tex)) {
         allDumpTex[@(e->handle)] = tex;
       }
       continue;
@@ -2106,18 +2125,30 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     regFn(rj.fragFnJournal);
   }
 
-  /* 5. Stream top-level KMST binary image directly to atomic temp file (no multi-GiB RAM buffer). */
-  NSString *tmpState = [statePath stringByAppendingFormat:@".tmp.%d.%llu",
-                                                          getpid(), (unsigned long long)kmst_now_ns()];
-  int fd = open(tmpState.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0) {
-    if (errorOut) *errorOut = kmst_err(errno, [NSString stringWithFormat:@"create %@: %s", statePath, strerror(errno)]);
-    return NO;
+  /* 5. Stream top-level KMST binary image directly to passed FD or atomic temp file. */
+  BOOL usingPassedFD = (stateFD >= 0);
+  NSString *tmpState = nil;
+  int fd = stateFD;
+  if (usingPassedFD) {
+    if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) {
+      if (errorOut) *errorOut = kmst_err(errno, @"rewind checkpoint fd failed");
+      return NO;
+    }
+  } else {
+    tmpState = [statePath stringByAppendingFormat:@".tmp.%d.%llu",
+                                                  getpid(), (unsigned long long)kmst_now_ns()];
+    fd = open(tmpState.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      if (errorOut) *errorOut = kmst_err(errno, [NSString stringWithFormat:@"create %@: %s", statePath, strerror(errno)]);
+      return NO;
+    }
   }
   kmst_writer_t w;
   if (!kw_init(&w, fd)) {
-    close(fd);
-    unlink(tmpState.fileSystemRepresentation);
+    if (!usingPassedFD) {
+      close(fd);
+      unlink(tmpState.fileSystemRepresentation);
+    }
     if (errorOut) *errorOut = kmst_err(ENOMEM, @"checkpoint stream buffer allocation failed");
     return NO;
   }
@@ -2205,11 +2236,15 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     for (NSNumber *cid in self.clients) {
       if (!streamOk) break;
       KidoMetalClientState *cs = self.clients[cid];
-      uint32_t cflags = (cs.removed ? 1u : 0u) | (cs.allowGraphics ? 2u : 0u) | (cs.allowDisplay ? 4u : 0u);
+      uint32_t cflags = (cs.removed ? 1u : 0u) | (cs.allowGraphics ? 2u : 0u) |
+                        (cs.allowDisplay ? 4u : 0u) | (cs.allowRaytracing ? 16u : 0u) |
+                        ((cs.clientCaps & KMTL_CLIENT_CAP_SHARED_OVERFLOW) ? 32u : 0u);
       KidoMetalCompletionPage *cp = cs.compPage;
       BOOL hasCP = (cp != nil && !cp.destroyed && cp->_hostPtr != NULL && cp->_len > 0);
       if (hasCP) cflags |= 8u;
-      streamOk = kw_u32(&w, cs.clientId) && kw_u32(&w, cs.slotId) && kw_u32(&w, cs.slotGeneration) &&
+      uint32_t outSlotId = hasOverrideSlot ? overrideSlotId : cs.slotId;
+      uint32_t outSlotGen = hasOverrideSlot ? overrideSlotGen : cs.slotGeneration;
+      streamOk = kw_u32(&w, cs.clientId) && kw_u32(&w, outSlotId) && kw_u32(&w, outSlotGen) &&
                  kw_u32(&w, cflags) && kw_u64(&w, cs.sessionToken);
       if (streamOk && hasCP) {
         streamOk = kw_u64(&w, cp->_shmOffset) && kw_u64(&w, cp->_len) && kw_u32(&w, cp->_slotCount) &&
@@ -2338,7 +2373,8 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
       if (!streamOk) break;
       KidoMetalBufferSlot *slot = self.buffers[k];
       if (slot.destroyed) continue;
-      streamOk = kw_u64(&w, slot.handle) && kw_u32(&w, slot.clientId) && kw_u32(&w, slot.slotId) &&
+      uint32_t outSlotId = hasOverrideSlot ? overrideSlotId : slot.slotId;
+      streamOk = kw_u64(&w, slot.handle) && kw_u32(&w, slot.clientId) && kw_u32(&w, outSlotId) &&
                  kw_u32(&w, slot.isPrivate ? 1u : 0u) && kw_u64(&w, slot.resourceOptions) &&
                  kw_u64(&w, slot.shmOffset) && kw_u64(&w, slot.alignedLen) && kw_u64(&w, slot.requestedLen);
       if (!streamOk) break;
@@ -2499,9 +2535,10 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
           streamOk = kw_u64(&w, sf->slots[k].tex_handle) && kw_u64(&w, sf->slots[k].drawable_id) &&
                      kw_u32(&w, sf->slots[k].state) && kw_u32(&w, sf->slots[k].generation);
           if (!streamOk) break;
-          id<MTLTexture> stex = (sf->slots[k].state == KMTL_SWAP_SLOT_ACQUIRED)
-                                    ? allDumpTex[@(sf->slots[k].tex_handle)]
-                                    : nil;
+          BOOL dumpSlot = (sf->slots[k].state == KMTL_SWAP_SLOT_ACQUIRED) ||
+                          (self.lastPresentedTexHandle != 0 &&
+                           sf->slots[k].tex_handle == self.lastPresentedTexHandle);
+          id<MTLTexture> stex = dumpSlot ? allDumpTex[@(sf->slots[k].tex_handle)] : nil;
           if (stex) {
             streamOk = emitTexPixels(&w, @(sf->slots[k].tex_handle), stex);
           } else {
@@ -2545,6 +2582,7 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     }
     streamOk = kw_u32(&w, hasDisp) && kw_u32(&w, bw) && kw_u32(&w, bh) && kw_u32(&w, ww) &&
                kw_u32(&w, wh) && kw_u32(&w, sm) && kw_u64(&w, presentVal) &&
+               kw_u64(&w, self.lastPresentedTexHandle) &&
                kw_end_sec(&w, &mark, 1u, &secCount);
   } else {
     streamOk = NO;
@@ -2606,25 +2644,29 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
   uint64_t totalStateBytes = w.pos;
   int wErr = w.err;
   kw_destroy(&w);
-  if (close(fd) != 0 && streamOk) {
-    wErr = errno ? errno : EIO;
-    streamOk = NO;
+  if (!usingPassedFD) {
+    if (close(fd) != 0 && streamOk) {
+      wErr = errno ? errno : EIO;
+      streamOk = NO;
+    }
   }
   if (!streamOk) {
-    unlink(tmpState.fileSystemRepresentation);
+    if (!usingPassedFD && tmpState) unlink(tmpState.fileSystemRepresentation);
     if (errorOut) {
       *errorOut = texStreamErr ?: streamErr ?: kmst_err(wErr ? wErr : EIO,
                                                         [NSString stringWithFormat:@"stream write %@: %s",
-                                                                                   statePath,
+                                                                                   statePath ?: @"<fd>",
                                                                                    strerror(wErr ? wErr : EIO)]);
     }
     return NO;
   }
-  if (rename(tmpState.fileSystemRepresentation, statePath.fileSystemRepresentation) != 0) {
-    int se = errno;
-    unlink(tmpState.fileSystemRepresentation);
-    if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"rename %@: %s", statePath, strerror(se)]);
-    return NO;
+  if (!usingPassedFD) {
+    if (rename(tmpState.fileSystemRepresentation, statePath.fileSystemRepresentation) != 0) {
+      int se = errno;
+      unlink(tmpState.fileSystemRepresentation);
+      if (errorOut) *errorOut = kmst_err(se, [NSString stringWithFormat:@"rename %@: %s", statePath, strerror(se)]);
+      return NO;
+    }
   }
   uint64_t tSerEnd = kmst_now_ns();
   if (statsOut) {
@@ -2632,6 +2674,20 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     statsOut->state_bytes = totalStateBytes;
   }
   return YES;
+}
+
+- (BOOL)serializeStateLockedToPath:(NSString *)statePath
+                           shmPath:(NSString *)shmPath
+                             stats:(kmst_stats_t *_Nullable)statsOut
+                             error:(NSError **)errorOut {
+  return [self serializeStateLockedToPath:statePath
+                                  stateFD:-1
+                                  shmPath:shmPath
+                           overrideSlotId:0
+                          overrideSlotGen:0
+                          hasOverrideSlot:NO
+                                    stats:statsOut
+                                    error:errorOut];
 }
 
 - (void)unmapAllSHMLockedWithStats:(kmst_stats_t *_Nullable)statsOut
@@ -2787,6 +2843,9 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
 /* Clear device tables before replaying a checkpoint (runs on deviceQueue). */
 - (void)resetStateForRestoreLocked {
   self.drainingForSnapshot = NO;
+  self.lastPresentedTexHandle = 0;
+  self.producerSyncEvent = nil;
+  self.producerSyncSeq = 0;
   for (NSNumber *k in self.queues) {
     KidoMetalQueueState *qs = (KidoMetalQueueState *)self.queues[k].obj;
     qs->_compSlot = NULL;
@@ -2818,7 +2877,7 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
     slot.destroyed = YES;
     slot.mtlBuffer = nil;
     if (slot.hostPtr) {
-      munmap(slot.hostPtr, (size_t)slot.alignedLen);
+      if (!slot.externalShm) munmap(slot.hostPtr, (size_t)slot.alignedLen);
       slot.hostPtr = NULL;
     }
   }
@@ -2827,6 +2886,7 @@ static bool streamPrivBufToWriter(kmst_writer_t *w,
   [self.drainingCompPages removeAllObjects];
   [self.slotGPUs removeAllObjects];
   self.usedBytes = 0;
+  self.overflowVramBytes = 0;
 
   if (self.shmBackingFD >= 0) {
     close(self.shmBackingFD);
@@ -3038,35 +3098,39 @@ static bool restoreTexPixels(kmst_reader_t *r,
   return true;
 }
 
-/* Replay statePath + shmPath into this device (runs on deviceQueue). */
-- (void)restoreLockedFromStatePath:(NSString *)statePath
-                           shmPath:(NSString *)shmPath
+/* Replay statePath (or stateFD >= 0) + shmPath (or externalShmBase) into this device (runs on deviceQueue). */
+- (void)restoreLockedFromStatePath:(nullable NSString *)statePath
+                           stateFD:(int)stateFD
+                           shmPath:(nullable NSString *)shmPath
                              mapVZ:(BOOL)mapVZ
+                      targetSlotId:(uint32_t)targetSlotId
+                     hasTargetSlot:(BOOL)hasTargetSlot
                              stats:(kmst_stats_t *_Nullable)statsOut
                         completion:(void (^)(NSError *_Nullable err))completion {
   uint64_t tStart = kmst_now_ns();
-  int cfd = open(statePath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  BOOL usingPassedFD = (stateFD >= 0);
+  int cfd = usingPassedFD ? stateFD : open(statePath.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (cfd < 0) {
     completion(kmst_err(errno, [NSString stringWithFormat:@"open %@: %s", statePath, strerror(errno)]));
     return;
   }
   struct stat cst;
   if (fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode) || cst.st_size < (off_t)sizeof(kmst_header_t)) {
-    close(cfd);
+    if (!usingPassedFD) close(cfd);
     completion(kmst_err(EINVAL, @"invalid or unreadable metal checkpoint file"));
     return;
   }
   uint64_t fileLenU64 = (uint64_t)cst.st_size;
   if (fileLenU64 > (uint64_t)SIZE_MAX) {
-    close(cfd);
+    if (!usingPassedFD) close(cfd);
     completion(kmst_err(EFBIG, @"checkpoint file exceeds address space"));
     return;
   }
   size_t fileLen = (size_t)fileLenU64;
   __block void *mapped = mmap(NULL, fileLen, PROT_READ, MAP_PRIVATE, cfd, 0);
-  close(cfd);
+  if (!usingPassedFD) close(cfd);
   if (mapped == MAP_FAILED) {
-    completion(kmst_err(errno, [NSString stringWithFormat:@"mmap %@: %s", statePath, strerror(errno)]));
+    completion(kmst_err(errno, [NSString stringWithFormat:@"mmap %@: %s", statePath ?: @"<fd>", strerror(errno)]));
     return;
   }
   (void)madvise(mapped, fileLen, MADV_SEQUENTIAL);
@@ -3094,28 +3158,42 @@ static bool restoreTexPixels(kmst_reader_t *r,
     finish(kmst_err(EINVAL, @"invalid KMST checkpoint header"));
     return;
   }
-  if (hdr.shm_limit_bytes != self.memoryLimitBytes) {
+  BOOL useExtShm = (self.externalShmBase != NULL);
+  if (!useExtShm && hdr.shm_limit_bytes != self.memoryLimitBytes) {
     finish(kmst_err(EINVAL, [NSString stringWithFormat:@"checkpoint SHM limit %llu != device limit %llu",
                                                        (unsigned long long)hdr.shm_limit_bytes,
                                                        (unsigned long long)self.memoryLimitBytes]));
     return;
   }
 
-  int sfd = open(shmPath.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-  if (sfd < 0) {
-    finish(kmst_err(errno, [NSString stringWithFormat:@"open BAR4 SHM %@: %s", shmPath, strerror(errno)]));
-    return;
+  int sfd = -1;
+  if (!useExtShm) {
+    sfd = open(shmPath.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) {
+      finish(kmst_err(errno, [NSString stringWithFormat:@"open BAR4 SHM %@: %s", shmPath, strerror(errno)]));
+      return;
+    }
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || (uint64_t)sst.st_size < hdr.shm_limit_bytes) {
+      close(sfd);
+      finish(kmst_err(EINVAL, @"BAR4 SHM backing file is invalid or truncated"));
+      return;
+    }
   }
-  struct stat sst;
-  if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || (uint64_t)sst.st_size < hdr.shm_limit_bytes) {
-    close(sfd);
-    finish(kmst_err(EINVAL, @"BAR4 SHM backing file is invalid or truncated"));
-    return;
+
+  kmtl_hotplug_slot_t savedSlot0 = {0};
+  BOOL hadSlot0 = NO;
+  if (useExtShm) {
+    const kmtl_hotplug_slot_t *s0 = kmtl_hotplug_find_slot_const(&self->_hotplug, 0u);
+    if (s0) {
+      savedSlot0 = *s0;
+      hadSlot0 = YES;
+    }
   }
 
   [self resetStateForRestoreLocked];
   self.shmBackingFD = sfd;
-  self.shmBackingPath = [shmPath copy];
+  self.shmBackingPath = shmPath ? [shmPath copy] : nil;
   self.nextHandle = hdr.next_handle > 0 ? hdr.next_handle : 1;
   self.nextSessionToken = hdr.next_session_tok > 0 ? hdr.next_session_tok : 1;
   self->_hotplug.topology_epoch = hdr.topology_epoch;
@@ -3186,6 +3264,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
           return;
         }
         spec[sizeof(spec) - 1] = '\0';
+        if (hasTargetSlot && slotId != targetSlotId) {
+          continue;
+        }
         id<MTLDevice> dev = kmtl_resolve_host_gpu_for_spec(@(spec)) ?: MTLCreateSystemDefaultDevice();
         if (!dev) {
           finish(kmst_err(ENODEV, @"no host Metal GPU available for restore"));
@@ -3202,15 +3283,16 @@ static bool restoreTexPixels(kmst_reader_t *r,
           self->_hotplug.slots = grown;
           self->_hotplug.cap = ncap;
         }
+        uint32_t localSlotId = (useExtShm && hasTargetSlot) ? 0u : slotId;
         kmtl_hotplug_slot_t *dst = &self->_hotplug.slots[self->_hotplug.count++];
         memset(dst, 0, sizeof(*dst));
         dst->in_use = true;
-        dst->slot_id = slotId;
+        dst->slot_id = localSlotId;
         dst->generation = gen;
         dst->state = state;
         dst->flags = flags;
-        dst->bar4_offset = bar4Off;
-        dst->bar4_size = bar4Sz;
+        dst->bar4_offset = (useExtShm && hasTargetSlot) ? 0u : bar4Off;
+        dst->bar4_size = (useExtShm && hasTargetSlot) ? self.memoryLimitBytes : bar4Sz;
         dst->private_vram_bytes = privVram;
         dst->lease_min_ns = leaseNs ? leaseNs : KMTL_MIN_LEASE_NS;
         dst->attached_at_ns = kmst_now_ns();
@@ -3218,7 +3300,7 @@ static bool restoreTexPixels(kmst_reader_t *r,
         dst->effective_family_mask = effFam;
         memcpy(dst->spec, spec, sizeof(dst->spec));
         dst->info = dinfo;
-        self.slotGPUs[@(slotId)] = dev;
+        self.slotGPUs[@(localSlotId)] = dev;
         if (!self.gpu) self.gpu = dev;
       }
       atomic_store(&self->_activeDeviceCount, kmtl_hotplug_active_count(&self->_hotplug));
@@ -3234,14 +3316,32 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated client section"));
           return;
         }
+        if (hasTargetSlot && slotId != targetSlotId) {
+          if (cflags & 8u) {
+            uint64_t skipOff = 0, skipLen = 0, skipMask = 0;
+            uint32_t skipCnt = 0;
+            uint32_t skipGen[KMTL_MAX_COMPLETION_SLOTS];
+            if (!kr_u64(&sr, &skipOff) || !kr_u64(&sr, &skipLen) || !kr_u32(&sr, &skipCnt) ||
+                !kr_u64(&sr, &skipMask) || !kr_bytes(&sr, skipGen, sizeof(skipGen))) {
+              finish(kmst_err(EINVAL, @"truncated client completion page metadata"));
+              return;
+            }
+          }
+          continue;
+        }
+        uint32_t localSlotId = (useExtShm && hasTargetSlot) ? 0u : slotId;
+        const kmtl_hotplug_slot_t *hs = kmtl_hotplug_find_slot_const(&self->_hotplug, localSlotId);
         KidoMetalClientState *cs = [KidoMetalClientState new];
         cs.clientId = cid;
-        cs.slotId = slotId;
+        cs.slotId = localSlotId;
         cs.slotGeneration = slotGen;
         cs.removed = (cflags & 1u) != 0;
         cs.allowGraphics = (cflags & 2u) != 0;
         cs.allowDisplay = (cflags & 4u) != 0;
-        cs.slotGpu = cs.removed ? nil : (self.slotGPUs[@(slotId)] ?: self.gpu);
+        cs.allowRaytracing = ((cflags & 16u) != 0) ||
+                             (!cs.removed && hs != NULL && (hs->effective_features & KMTL_FEAT_RAYTRACING) != 0);
+        cs.clientCaps = (cflags & 32u) ? KMTL_CLIENT_CAP_SHARED_OVERFLOW : 0ULL;
+        cs.slotGpu = cs.removed ? nil : (self.slotGPUs[@(localSlotId)] ?: self.gpu);
         cs.sessionToken = tok;
 
         if (cflags & 8u) {
@@ -3253,9 +3353,12 @@ static bool restoreTexPixels(kmst_reader_t *r,
             finish(kmst_err(EINVAL, @"truncated client completion page metadata"));
             return;
           }
+          uint64_t pg = self.hostPageSize;
           if (cpLen == 0 || slotCount > KMTL_MAX_COMPLETION_SLOTS ||
               (uint64_t)slotCount * sizeof(struct kmtl_queue_completion) > cpLen ||
-              cpOff > self.memoryLimitBytes || cpLen > self.memoryLimitBytes - cpOff) {
+              cpOff > self.memoryLimitBytes || cpLen > self.memoryLimitBytes - cpOff ||
+              (cpOff % pg) != 0 || (cpLen % pg) != 0 ||
+              (useExtShm && (((uintptr_t)self.externalShmBase % (uintptr_t)pg) != 0))) {
             finish(kmst_err(EINVAL, @"invalid client completion page bounds on restore"));
             return;
           }
@@ -3263,15 +3366,21 @@ static bool restoreTexPixels(kmst_reader_t *r,
             finish(kmst_err(EINVAL, @"completion page SHM range conflict on restore"));
             return;
           }
-          void *ptr = mmap(NULL, (size_t)cpLen, PROT_READ | PROT_WRITE, MAP_PRIVATE,
-                           self.shmBackingFD, (off_t)cpOff);
-          if (ptr == MAP_FAILED) {
-            finish(kmst_err(errno, @"mmap completion page failed on restore"));
-            return;
+          void *ptr = NULL;
+          if (useExtShm) {
+            ptr = (uint8_t *)self.externalShmBase + cpOff;
+          } else {
+            ptr = mmap(NULL, (size_t)cpLen, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                       self.shmBackingFD, (off_t)cpOff);
+            if (ptr == MAP_FAILED) {
+              finish(kmst_err(errno, @"mmap completion page failed on restore"));
+              return;
+            }
           }
           self.usedBytes += cpLen;
           KidoMetalCompletionPage *cp = [KidoMetalCompletionPage new];
           cp.clientId = cid;
+          cp.externalShm = useExtShm;
           cp->_hostPtr = ptr;
           cp->_shmOffset = cpOff;
           cp->_len = cpLen;
@@ -3338,6 +3447,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated libraries section"));
           return;
         }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
+        }
         KidoMetalLibJournal *lj = libBlobs[[NSData dataWithBytes:libHash length:KMST_SHA256_LEN]];
         id<MTLDevice> dev = devForClient(cid);
         if (!lj || !dev) { finish(kmst_err(EINVAL, @"cannot resolve library on restore")); return; }
@@ -3367,6 +3479,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated functions section"));
           return;
         }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
+        }
         KidoMetalFnJournal *fj = fnSpecs[[NSData dataWithBytes:fnHash length:KMST_SHA256_LEN]];
         id<MTLDevice> dev = devForClient(cid);
         if (!fj || !dev) { finish(kmst_err(EINVAL, @"cannot resolve function on restore")); return; }
@@ -3379,6 +3494,8 @@ static bool restoreTexPixels(kmst_reader_t *r,
         ent.obj = fn;
         ent.debugName = dbgName;
         ent.journal = fj;
+        id<MTLLibrary> fnLib = [cache libraryForDevice:dev journal:fj.libJournal cacheHit:NULL error:nil];
+        ent.linkedFunctions = kmtl_linked_functions_for_library(fnLib, fj.name);
         self.functions[@(h)] = ent;
       }
       break;
@@ -3394,6 +3511,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
             !kr_u64(&sr, &maxTG) || !kr_u64(&sr, &pflags) || !kr_str(&sr, &dbgName)) {
           finish(kmst_err(EINVAL, @"truncated compute PSO section"));
           return;
+        }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
         }
         KidoMetalFnJournal *fj = fnSpecs[[NSData dataWithBytes:fnHash length:KMST_SHA256_LEN]];
         id<MTLDevice> dev = devForClient(cid);
@@ -3428,6 +3548,17 @@ static bool restoreTexPixels(kmst_reader_t *r,
             !kr_bytes(&sr, timings, sizeof(timings)) || !kr_u32(&sr, &errCnt) || errCnt > KMST_MAX_ERRORS) {
           finish(kmst_err(EINVAL, @"truncated queues section"));
           return;
+        }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          for (uint32_t ei = 0; ei < errCnt; ei++) {
+            uint64_t eseq = 0;
+            NSString *emsg = nil;
+            if (!kr_u64(&sr, &eseq) || !kr_str(&sr, &emsg)) {
+              finish(kmst_err(EINVAL, @"truncated queue error entry"));
+              return;
+            }
+          }
+          continue;
         }
         id<MTLDevice> dev = devForClient(cid);
         id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
@@ -3483,23 +3614,41 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated buffers section"));
           return;
         }
+        if (hasTargetSlot && (slotId != targetSlotId || !self.clients[@(cid)])) {
+          if (dataLen > sr.len - sr.pos) {
+            finish(kmst_err(EINVAL, @"truncated buffer payload"));
+            return;
+          }
+          sr.pos += (size_t)dataLen;
+          continue;
+        }
         id<MTLDevice> dev = devForClient(cid);
         if (!dev) { finish(kmst_err(ENODEV, @"GPU unavailable restoring buffer")); return; }
 
         KidoMetalBufferSlot *slot = [KidoMetalBufferSlot new];
         slot.handle = h;
         slot.clientId = cid;
-        slot.slotId = slotId;
+        slot.slotId = (useExtShm && hasTargetSlot) ? 0u : slotId;
         slot.isPrivate = (isPriv != 0);
         slot.resourceOptions = resOpts;
         slot.shmOffset = shmOff;
         slot.alignedLen = alignedLen;
         slot.requestedLen = reqLen;
+        slot.gpuWriteGen = 0x8000000000000000ULL | (mach_absolute_time() & 0x7FFFFFFFFFFFFFFFULL);
 
         if (slot.isPrivate) {
-          id<MTLBuffer> pmb = [dev newBufferWithLength:(NSUInteger)alignedLen options:MTLResourceStorageModePrivate];
+          uint32_t sm = (uint32_t)((resOpts & KMTL_RESOURCE_STORAGE_MODE_MASK) >>
+                                   KMTL_RESOURCE_STORAGE_MODE_SHIFT);
+          MTLResourceOptions mtlOpts = (sm == KMTL_STORAGE_MODE_PRIVATE)
+              ? MTLResourceStorageModePrivate
+              : MTLResourceStorageModeShared;
+          id<MTLBuffer> pmb = [dev newBufferWithLength:(NSUInteger)alignedLen options:mtlOpts];
           if (!pmb) { finish(kmst_err(ENOMEM, @"private buffer alloc failed on restore")); return; }
           slot.mtlBuffer = pmb;
+          if (sm != KMTL_STORAGE_MODE_PRIVATE) {
+            slot.overflowCharged = YES;
+            self.overflowVramBytes += alignedLen;
+          }
           if (dataKind == KMST_DATA_RAW && dataLen > 0) {
             if (dataLen > sr.len - sr.pos || dataLen > alignedLen) {
               finish(kmst_err(EINVAL, @"truncated private buffer payload"));
@@ -3532,7 +3681,10 @@ static bool restoreTexPixels(kmst_reader_t *r,
             if (dataLen > sr.len - sr.pos) { finish(kmst_err(EINVAL, @"truncated shared buffer")); return; }
             sr.pos += (size_t)dataLen;
           }
-          if (alignedLen == 0 || shmOff > self.memoryLimitBytes || alignedLen > self.memoryLimitBytes - shmOff) {
+          uint64_t pg = self.hostPageSize;
+          if (alignedLen == 0 || shmOff > self.memoryLimitBytes || alignedLen > self.memoryLimitBytes - shmOff ||
+              (shmOff % pg) != 0 || (alignedLen % pg) != 0 ||
+              (useExtShm && (((uintptr_t)self.externalShmBase % (uintptr_t)pg) != 0))) {
             finish(kmst_err(EINVAL, @"shared buffer SHM bounds invalid on restore"));
             return;
           }
@@ -3540,22 +3692,28 @@ static bool restoreTexPixels(kmst_reader_t *r,
             finish(kmst_err(EINVAL, @"shared buffer SHM range conflict on restore"));
             return;
           }
-          void *ptr = mmap(NULL, (size_t)alignedLen, PROT_READ | PROT_WRITE, MAP_PRIVATE,
-                           self.shmBackingFD, (off_t)shmOff);
-          if (ptr == MAP_FAILED) {
-            finish(kmst_err(errno, @"mmap shared buffer failed on restore"));
-            return;
+          void *ptr = NULL;
+          if (useExtShm) {
+            ptr = (uint8_t *)self.externalShmBase + shmOff;
+          } else {
+            ptr = mmap(NULL, (size_t)alignedLen, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                       self.shmBackingFD, (off_t)shmOff);
+            if (ptr == MAP_FAILED) {
+              finish(kmst_err(errno, @"mmap shared buffer failed on restore"));
+              return;
+            }
           }
           id<MTLBuffer> mb = [dev newBufferWithBytesNoCopy:ptr
                                                     length:(NSUInteger)alignedLen
                                                    options:MTLResourceStorageModeShared
                                                deallocator:nil];
           if (!mb) {
-            munmap(ptr, (size_t)alignedLen);
+            if (!useExtShm) munmap(ptr, (size_t)alignedLen);
             finish(kmst_err(ENOMEM, @"newBufferWithBytesNoCopy failed on restore"));
             return;
           }
           self.usedBytes += alignedLen;
+          slot.externalShm = useExtShm;
           slot.hostPtr = ptr;
           slot.mtlBuffer = mb;
         }
@@ -3574,6 +3732,14 @@ static bool restoreTexPixels(kmst_reader_t *r,
             !kr_bytes(&sr, &td, sizeof(td))) {
           finish(kmst_err(EINVAL, @"truncated textures section"));
           return;
+        }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          NSError *skipErr = nil;
+          if (!restoreTexPixels(&sr, nil, nil, getUploadEnc, keepAliveStaging, &batchUploadBytes, &skipErr)) {
+            finish(skipErr ?: kmst_err(EINVAL, @"truncated foreign texture pixel payload"));
+            return;
+          }
+          continue;
         }
         id<MTLDevice> dev = devForClient(cid);
         if (!dev) { finish(kmst_err(ENODEV, @"GPU unavailable restoring texture")); return; }
@@ -3677,6 +3843,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated samplers section"));
           return;
         }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
+        }
         id<MTLDevice> dev = devForClient(cid);
         MTLSamplerDescriptor *desc = kmtl_build_mtl_sampler_desc(&sd);
         id<MTLSamplerState> samp = (dev && desc) ? [dev newSamplerStateWithDescriptor:desc] : nil;
@@ -3705,6 +3874,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
         if (!kr_u64(&sr, &h) || !kr_u32(&sr, &cid) || !kr_bytes(&sr, &dsd, sizeof(dsd))) {
           finish(kmst_err(EINVAL, @"truncated depth-stencil section"));
           return;
+        }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
         }
         id<MTLDevice> dev = devForClient(cid);
         MTLDepthStencilDescriptor *desc = kmtl_build_mtl_depth_stencil_desc(&dsd);
@@ -3739,6 +3911,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated render PSO section"));
           return;
         }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
+        }
         KidoMetalFnJournal *vf = fnSpecs[[NSData dataWithBytes:vtxHash length:KMST_SHA256_LEN]];
         KidoMetalFnJournal *ff = hasFrag ? fnSpecs[[NSData dataWithBytes:fragHash length:KMST_SHA256_LEN]] : nil;
         id<MTLDevice> dev = devForClient(cid);
@@ -3770,17 +3945,6 @@ static bool restoreTexPixels(kmst_reader_t *r,
     }
 
     case KMST_SEC_SURFACES: {
-      if (sh.count > 0) {
-        [self ensureSurfaceTableInit];
-        if (!self.display) {
-          id<MTLDevice> dgpu = self.gpu ?: MTLCreateSystemDefaultDevice();
-          self.display = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dgpu
-                                                                    width:KMTL_DISP_DEF_W
-                                                                   height:KMTL_DISP_DEF_H
-                                                              capturePath:nil
-                                                                    error:nil];
-        }
-      }
       for (uint32_t i = 0; i < sh.count; i++) {
         kmtl_surface_t srec = {0};
         uint32_t sflags = 0;
@@ -3795,6 +3959,30 @@ static bool restoreTexPixels(kmst_reader_t *r,
         if (srec.drawable_count < 2u || srec.drawable_count > KMTL_MAX_SWAPCHAIN_DRAWABLES) {
           finish(kmst_err(EINVAL, @"invalid surface drawable_count on restore"));
           return;
+        }
+        if (hasTargetSlot && !self.clients[@(srec.client_id)]) {
+          for (uint32_t k = 0; k < srec.drawable_count; k++) {
+            if (!kr_u64(&sr, &srec.slots[k].tex_handle) || !kr_u64(&sr, &srec.slots[k].drawable_id) ||
+                !kr_u32(&sr, &srec.slots[k].state) || !kr_u32(&sr, &srec.slots[k].generation)) {
+              finish(kmst_err(EINVAL, @"truncated surface swap slot"));
+              return;
+            }
+            NSError *skipErr = nil;
+            if (!restoreTexPixels(&sr, nil, nil, getUploadEnc, keepAliveStaging, &batchUploadBytes, &skipErr)) {
+              finish(skipErr ?: kmst_err(EINVAL, @"truncated foreign swapchain pixel payload"));
+              return;
+            }
+          }
+          continue;
+        }
+        [self ensureSurfaceTableInit];
+        if (!self.display) {
+          id<MTLDevice> dgpu = self.gpu ?: MTLCreateSystemDefaultDevice();
+          self.display = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dgpu
+                                                                    width:KMTL_DISP_DEF_W
+                                                                   height:KMTL_DISP_DEF_H
+                                                              capturePath:nil
+                                                                    error:nil];
         }
         srec.framebuffer_only = (sflags & 1u) != 0;
         srec.display_sync = (sflags & 2u) != 0;
@@ -3847,6 +4035,9 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated events section"));
           return;
         }
+        if (hasTargetSlot && !self.clients[@(cid)]) {
+          continue;
+        }
         id<MTLDevice> dev = devForClient(cid);
         id<MTLSharedEvent> ev = dev ? [dev newSharedEvent] : nil;
         if (!ev) { finish(kmst_err(ENOMEM, @"shared event restore failed")); return; }
@@ -3870,16 +4061,42 @@ static bool restoreTexPixels(kmst_reader_t *r,
           finish(kmst_err(EINVAL, @"truncated display section"));
           return;
         }
-        if (hasDisp && !self.display) {
-          id<MTLDevice> dgpu = self.gpu ?: MTLCreateSystemDefaultDevice();
-          self.display = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dgpu
-                                                                    width:ww ? ww : KMTL_DISP_DEF_W
-                                                                   height:wh ? wh : KMTL_DISP_DEF_H
-                                                              capturePath:nil
-                                                                    error:nil];
-        }
-        if (self.display && presentVal > 0) {
-          [self.display restorePresentEventValue:presentVal];
+        uint64_t lastPresTex = 0;
+        BOOL hasLastField = (sr.len - sr.pos >= sizeof(uint64_t) && kr_u64(&sr, &lastPresTex));
+        if (hasTargetSlot) {
+          BOOL ownsLastTex = (hasLastField && lastPresTex != 0 &&
+                              kmtl_ht_find(&self->_gfx.textures, lastPresTex) != NULL);
+          if (hasLastField && lastPresTex != 0 && !ownsLastTex) {
+            break;
+          }
+          BOOL slotHasDisplayState = ownsLastTex || (self->_surfacesInitialized && self->_surfaces.count > 0);
+          if (hasDisp && !self.display && slotHasDisplayState) {
+            id<MTLDevice> dgpu = self.gpu ?: MTLCreateSystemDefaultDevice();
+            self.display = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dgpu
+                                                                      width:ww ? ww : KMTL_DISP_DEF_W
+                                                                     height:wh ? wh : KMTL_DISP_DEF_H
+                                                                capturePath:nil
+                                                                      error:nil];
+          }
+          if (self.display && presentVal > [self.display presentEventValue] && slotHasDisplayState) {
+            [self.display restorePresentEventValue:presentVal];
+          }
+          if (ownsLastTex) {
+            self.lastPresentedTexHandle = lastPresTex;
+          }
+        } else {
+          if (hasDisp && !self.display) {
+            id<MTLDevice> dgpu = self.gpu ?: MTLCreateSystemDefaultDevice();
+            self.display = [[KidoMetalDisplay alloc] initHeadlessWithDevice:dgpu
+                                                                      width:ww ? ww : KMTL_DISP_DEF_W
+                                                                     height:wh ? wh : KMTL_DISP_DEF_H
+                                                                capturePath:nil
+                                                                      error:nil];
+          }
+          if (self.display && presentVal > 0) {
+            [self.display restorePresentEventValue:presentVal];
+          }
+          self.lastPresentedTexHandle = hasLastField ? lastPresTex : 0;
         }
       }
       break;
@@ -3904,9 +4121,15 @@ static bool restoreTexPixels(kmst_reader_t *r,
             finish(kmst_err(EINVAL, @"truncated iosurface holder entry"));
             return;
           }
+          if (hasTargetSlot && !self.clients[@(hcid)]) {
+            continue;
+          }
           holders[@(hh)] = @(hcid);
           kmtl_handle_entry_t *he = kmtl_ht_find(&self->_gfx.textures, hh);
           if (he) he->flags |= KMTL_TEX_FLAG_IOSURF;
+        }
+        if (hasTargetSlot && holders.count == 0) {
+          continue;
         }
         kmtl_handle_entry_t *ce = kmtl_ht_find(&self->_gfx.textures, canonH);
         if (!ce || !ce->obj) {
@@ -3965,11 +4188,50 @@ static bool restoreTexPixels(kmst_reader_t *r,
     return;
   }
 
+  /* Ensure worker slot 0 stays addressable even when checkpoint came from a different slot ID. */
+  if (useExtShm && hadSlot0 && !kmtl_hotplug_find_slot_const(&self->_hotplug, 0u)) {
+    uint32_t outSid = 0, outGen = 0;
+    int32_t attachRc = kmtl_hotplug_attach(&self->_hotplug, kmst_now_ns(), true, 0u, savedSlot0.lease_min_ns,
+                                           0u, self.memoryLimitBytes, savedSlot0.private_vram_bytes, 0u,
+                                           savedSlot0.spec, &savedSlot0.info, &outSid, &outGen);
+    if (attachRc != KMTL_OK) {
+      completion(kmst_err(EIO, [NSString stringWithFormat:@"failed to reattach worker slot 0 on restore (rc=%d)", attachRc]));
+      return;
+    }
+    if (self.gpu) self.slotGPUs[@(0)] = self.gpu;
+    atomic_store(&self->_activeDeviceCount, kmtl_hotplug_active_count(&self->_hotplug));
+  }
+
   for (NSNumber *sid in self.slotGPUs) {
     [cache flushBinaryArchiveForDevice:self.slotGPUs[sid]];
   }
   if (self.gpu) {
     [cache flushBinaryArchiveForDevice:self.gpu];
+  }
+
+  /* If a headless mailbox display is attached, publish the last presented frame immediately. */
+  if (useExtShm && self.display && self.display.onReadbackPixels != nil) {
+    BOOL published = NO;
+    if (self.lastPresentedTexHandle != 0) {
+      kmtl_handle_entry_t *lte = kmtl_ht_find(&self->_gfx.textures, self.lastPresentedTexHandle);
+      if (lte && lte->obj) {
+        [self.display publishTextureNow:(__bridge id<MTLTexture>)lte->obj];
+        published = YES;
+      }
+    }
+    if (!published && self->_surfacesInitialized && self->_surfaces.count > 0) {
+      for (uint32_t si = 0; si < self->_surfaces.count; si++) {
+        const kmtl_surface_t *s = &self->_surfaces.items[si];
+        if (s->drawable_count == 0) continue;
+        uint32_t pick = (s->cursor > 0 && s->cursor <= s->drawable_count) ? (s->cursor - 1u) : 0u;
+        uint64_t th = s->slots[pick].tex_handle;
+        kmtl_handle_entry_t *te = th ? kmtl_ht_find(&self->_gfx.textures, th) : NULL;
+        if (te && te->obj) {
+          [self.display publishTextureNow:(__bridge id<MTLTexture>)te->obj];
+          break;
+        }
+      }
+    }
   }
 
   if (statsOut) {
@@ -3979,6 +4241,21 @@ static bool restoreTexPixels(kmst_reader_t *r,
     statsOut->pso_cache_hits = psoHits;
   }
   completion(nil);
+}
+
+- (void)restoreLockedFromStatePath:(NSString *)statePath
+                           shmPath:(NSString *)shmPath
+                             mapVZ:(BOOL)mapVZ
+                             stats:(kmst_stats_t *_Nullable)statsOut
+                        completion:(void (^)(NSError *_Nullable err))completion {
+  [self restoreLockedFromStatePath:statePath
+                           stateFD:-1
+                           shmPath:shmPath
+                             mapVZ:mapVZ
+                      targetSlotId:0
+                     hasTargetSlot:NO
+                             stats:statsOut
+                        completion:completion];
 }
 
 - (void)restoreFromStatePath:(NSString *)statePath
@@ -4052,6 +4329,123 @@ static bool restoreTexPixels(kmst_reader_t *r,
     [self restoreLockedFromStatePath:statePath
                              shmPath:shmPath
                                mapVZ:NO
+                               stats:&local
+                          completion:^(NSError *_Nullable err) {
+                            resErr = err;
+                            dispatch_semaphore_signal(sem);
+                          }];
+  });
+  dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+  if (statsOut) *statsOut = local;
+  if (errorOut && resErr) *errorOut = resErr;
+  return resErr == nil;
+}
+
+- (BOOL)resetForWorkerWithError:(NSError **)errorOut {
+  if (![self quiesceOffDeviceQueueWithTimeoutMs:self.gpuDrainTimeoutMs error:errorOut]) {
+    return NO;
+  }
+  dispatch_sync(self.deviceQueue, ^{
+    kmtl_hotplug_slot_t savedSlot0 = {0};
+    BOOL hadSlot0 = NO;
+    const kmtl_hotplug_slot_t *s0 = kmtl_hotplug_find_slot_const(&self->_hotplug, 0u);
+    if (s0) {
+      savedSlot0 = *s0;
+      hadSlot0 = YES;
+    }
+    [self resetStateForRestoreLocked];
+    self.nextHandle = 1;
+    self.nextSessionToken = 1;
+    self.deviceGeneration++;
+    self.stopped = NO;
+    if (hadSlot0 && self.gpu) {
+      uint32_t outSid = 0, outGen = 0;
+      kmtl_hotplug_attach(&self->_hotplug, kmst_now_ns(), true, 0u, savedSlot0.lease_min_ns,
+                          0u, self.memoryLimitBytes, savedSlot0.private_vram_bytes, 0u,
+                          savedSlot0.spec, &savedSlot0.info, &outSid, &outGen);
+      self.slotGPUs[@(0)] = self.gpu;
+      atomic_store(&self->_activeDeviceCount, kmtl_hotplug_active_count(&self->_hotplug));
+    }
+  });
+  return YES;
+}
+
+- (BOOL)checkpointForWorkerFD:(int)fd
+                       slotId:(uint32_t)slotId
+                      slotGen:(uint32_t)slotGen
+               drainTimeoutMs:(uint64_t)drainTimeoutMs
+                        stats:(kmst_stats_t *_Nullable)statsOut
+                        error:(NSError **)errorOut {
+  if (fd < 0) {
+    if (errorOut) *errorOut = kmst_err(EBADF, @"invalid checkpoint fd");
+    return NO;
+  }
+  __block kmst_stats_t local = {0};
+  __block BOOL alreadyDraining = NO;
+  __block uint64_t effTimeoutMs = 0;
+  dispatch_sync(self.deviceQueue, ^{
+    if (self.drainingForSnapshot) {
+      alreadyDraining = YES;
+    } else {
+      self.drainingForSnapshot = YES;
+      if (drainTimeoutMs == UINT64_MAX) {
+        effTimeoutMs = 0;
+      } else if (drainTimeoutMs > 0) {
+        effTimeoutMs = drainTimeoutMs;
+      } else {
+        effTimeoutMs = self.gpuDrainTimeoutMs;
+      }
+    }
+  });
+  if (alreadyDraining) {
+    if (errorOut) *errorOut = kmst_err(EBUSY, @"EBUSY: GPU snapshot drain already in progress");
+    return NO;
+  }
+  uint64_t tq0 = kmst_now_ns();
+  if (![self quiesceOffDeviceQueueWithTimeoutMs:effTimeoutMs error:errorOut]) {
+    dispatch_sync(self.deviceQueue, ^{
+      self.drainingForSnapshot = NO;
+    });
+    return NO;
+  }
+  local.quiesce_ns = kmst_now_ns() - tq0;
+
+  __block BOOL ok = NO;
+  __block NSError *serErr = nil;
+  dispatch_sync(self.deviceQueue, ^{
+    ok = [self serializeStateLockedToPath:nil
+                                  stateFD:fd
+                                  shmPath:nil
+                           overrideSlotId:slotId
+                          overrideSlotGen:slotGen
+                          hasOverrideSlot:YES
+                                    stats:&local
+                                    error:&serErr];
+    self.drainingForSnapshot = NO;
+  });
+  if (statsOut) *statsOut = local;
+  if (errorOut && serErr) *errorOut = serErr;
+  return ok;
+}
+
+- (BOOL)restoreForWorkerFD:(int)fd
+                    slotId:(uint32_t)slotId
+                     stats:(kmst_stats_t *_Nullable)statsOut
+                     error:(NSError **)errorOut {
+  if (fd < 0) {
+    if (errorOut) *errorOut = kmst_err(EBADF, @"invalid restore fd");
+    return NO;
+  }
+  __block NSError *resErr = nil;
+  __block kmst_stats_t local = {0};
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  dispatch_async(self.deviceQueue, ^{
+    [self restoreLockedFromStatePath:nil
+                             stateFD:fd
+                             shmPath:nil
+                               mapVZ:NO
+                        targetSlotId:slotId
+                       hasTargetSlot:YES
                                stats:&local
                           completion:^(NSError *_Nullable err) {
                             resErr = err;

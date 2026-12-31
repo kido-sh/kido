@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include "kmtl_proto.h"
+#include "kmtl_chunk_hash.h"
 #include "vk_kmst.h"
 
 #include <assert.h>
@@ -35,6 +36,24 @@
 #define KMTL_FRAME_CHECKPOINT_FD 5u
 #define KMTL_FRAME_RESTORE_FD 6u
 #define KMTL_FN_TYPE_KERNEL 3u
+#ifndef KMTL_OP_WRITE_BUFFER
+#define KMTL_OP_WRITE_BUFFER 12u
+#endif
+#ifndef KMTL_OP_READ_BUFFER
+#define KMTL_OP_READ_BUFFER 13u
+#endif
+#ifndef KMTL_OP_DIFF_BUFFER
+#define KMTL_OP_DIFF_BUFFER 14u
+#define KMTL_BUF_HASH_CHUNK_BYTES (64u * 1024u)
+#define KMTL_BUF_DIFF_MAX_CHUNKS (1024u * 1024u)
+struct kmtl_buf_diff_req {
+  uint64_t offset;
+  uint64_t length;
+  uint32_t chunk_bytes;
+  uint32_t chunk_count;
+  uint64_t known_write_gen;
+};
+#endif
 
 static uint64_t now_ms(void) {
   struct timespec ts;
@@ -1199,6 +1218,568 @@ static void test_malformed_kmst_and_legacy_cap(const char *worker_bin) {
   printf("vk_uncap_test: Test 8 (legacy >out_cap NOMEM, malformed KMST OOB mip/view/comp_page rejected) PASS\n");
 }
 
+/* Test 9: MTLStorageModePrivate buffers use DEVICE_LOCAL VkDeviceMemory without consuming BAR4 SHM,
+ * support blit fill/copy roundtrips, zero-initialization, and survive FD-streamed KMST checkpoint/restore. */
+static void test_private_vram_buffers_and_kmst(const char *worker_bin) {
+  const uint64_t shm_size = 64ULL << 20;
+  const uint64_t priv_opts = (uint64_t)KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+  const char *extra_args[] = {"--max-vram-bytes", "536870912"}; /* 512 MiB explicit VRAM quota */
+
+  test_worker_t w1;
+  start_worker_ex(&w1, worker_bin, shm_size, -1, extra_args, 2);
+
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&w1, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  assert(dinfo.shm_aperture_bytes == shm_size);
+  assert(dinfo.recommended_max_working_set_size == (512ULL << 20));
+  assert(dinfo.max_buffer_length >= (64ULL << 20));
+
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, 9u, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&w1, KMTL_OP_CREATE_QUEUE, 9u, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* Allocate two 64 MiB private buffers (128 MiB total > 64 MiB BAR4 SHM aperture). */
+  const uint64_t big_priv_len = 64ULL << 20;
+  struct kmtl_resp_hdr rp1 =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 9u, 0, big_priv_len, priv_opts, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr rp2 =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 9u, 0, big_priv_len, priv_opts, NULL, 0, NULL, 0);
+  assert(rp1.handle != 0 && rp1.arg0 == KMTL_SHM_OFFSET_NONE && rp1.arg1 == big_priv_len);
+  assert(rp2.handle != 0 && rp2.arg0 == KMTL_SHM_OFFSET_NONE && rp2.arg1 == big_priv_len);
+
+  /* BAR4 SHM aperture must still have room for a 48 MiB shared buffer! */
+  uint64_t sh_off = 0;
+  uint64_t sh_big = create_buf(&w1, 9u, 48ULL << 20, &sh_off);
+  assert(sh_big != 0 && sh_off != KMTL_SHM_OFFSET_NONE);
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 9u, sh_big, 0, 0, NULL, 0, NULL, 0);
+
+  /* Create 1 MiB shared src/dst + 1 MiB untouched private zero buffer for blit & KMST checks. */
+  const uint64_t test_len = 1ULL << 20;
+  uint64_t src_off = 0, dst_off = 0, zout_off = 0;
+  uint64_t src_sh = create_buf(&w1, 9u, test_len, &src_off);
+  uint64_t dst_sh = create_buf(&w1, 9u, test_len, &dst_off);
+  uint64_t zout_sh = create_buf(&w1, 9u, test_len, &zout_off);
+  struct kmtl_resp_hdr rp_zero =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 9u, 0, test_len, priv_opts, NULL, 0, NULL, 0);
+  assert(rp_zero.arg0 == KMTL_SHM_OFFSET_NONE);
+
+  for (size_t i = 0; i < (size_t)test_len; i++) {
+    w1.shm[src_off + i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+  }
+  memset(w1.shm + zout_off, 0xCC, (size_t)test_len);
+
+  /* Blit: fill rp1 tail with 0xA5, copy src_sh -> rp1[0..1MiB] -> rp2[0..1MiB] -> dst_sh,
+   * and copy untouched rp_zero -> zout_sh to verify deferred GPU zero-init. */
+  cs_t cs = {0};
+  cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_fill bf = {
+      .hdr = {KMTL_CMD_BLIT_FILL_BUFFER, 0, sizeof(bf)},
+      .dst_handle = rp1.handle,
+      .offset = big_priv_len - 4096u,
+      .size = 4096u,
+      .value = 0xA5u,
+  };
+  cs_push(&cs, &bf, sizeof(bf));
+  struct kmtl_cmd_blit_copy cp1 = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(cp1)},
+      .src_handle = src_sh,
+      .dst_handle = rp1.handle,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = test_len,
+  };
+  cs_push(&cs, &cp1, sizeof(cp1));
+  struct kmtl_cmd_blit_copy cp2 = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(cp2)},
+      .src_handle = rp1.handle,
+      .dst_handle = rp2.handle,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = test_len,
+  };
+  cs_push(&cs, &cp2, sizeof(cp2));
+  struct kmtl_cmd_blit_copy cp3 = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(cp3)},
+      .src_handle = rp2.handle,
+      .dst_handle = dst_sh,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = test_len,
+  };
+  cs_push(&cs, &cp3, sizeof(cp3));
+  struct kmtl_cmd_blit_copy cpz = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(cpz)},
+      .src_handle = rp_zero.handle,
+      .dst_handle = zout_sh,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = test_len,
+  };
+  cs_push(&cs, &cpz, sizeof(cpz));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, 9u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs.buf, (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  assert(memcmp(w1.shm + src_off, w1.shm + dst_off, (size_t)test_len) == 0);
+  for (size_t i = 0; i < (size_t)test_len; i++) {
+    assert(w1.shm[zout_off + i] == 0u);
+  }
+
+  /* Destroy the 64 MiB rp2 so KMST streams the remaining 64 MiB rp1 (with 1 MiB head + 4K tail)
+   * and untouched/zeroed rp_zero cleanly, then restore into worker #2 and verify bit-exact! */
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 9u, rp2.handle, 0, 0, NULL, 0, NULL, 0);
+
+  int ckpt_fd = memfd_create("vk-priv-ckpt", MFD_CLOEXEC);
+  assert(ckpt_fd >= 0);
+  struct kmtl_resp_hdr cr = send_frame_raw(&w1, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0, 0, 2u,
+                                           NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(cr.status == KMTL_OK && cr.arg0 > (64ULL << 20));
+
+  test_worker_t w2;
+  start_worker_ex(&w2, worker_bin, shm_size, w1.shm_fd, extra_args, 2);
+  memset(w2.shm + dst_off, 0x00, (size_t)test_len);
+  struct kmtl_resp_hdr rr = send_frame_raw(&w2, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, cr.arg0,
+                                           NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(rr.status == KMTL_OK);
+  close(ckpt_fd);
+
+  /* Copy restored rp1 head (1 MiB) and tail (4 KiB filled with 0xA5) into dst_sh and verify. */
+  cs_t cs2 = {0};
+  cs_hdr(&cs2, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_copy rcp_head = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(rcp_head)},
+      .src_handle = rp1.handle,
+      .dst_handle = dst_sh,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = test_len,
+  };
+  cs_push(&cs2, &rcp_head, sizeof(rcp_head));
+  struct kmtl_cmd_blit_copy rcp_tail = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(rcp_tail)},
+      .src_handle = rp1.handle,
+      .dst_handle = zout_sh,
+      .src_offset = big_priv_len - 4096u,
+      .dst_offset = 0u,
+      .size = 4096u,
+  };
+  cs_push(&cs2, &rcp_tail, sizeof(rcp_tail));
+  cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&w2, KMTL_OP_COMMIT_COMMAND_BUFFER, 9u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs2.buf, (uint32_t)cs2.len, NULL, 0);
+  free(cs2.buf);
+
+  assert(memcmp(w2.shm + src_off, w2.shm + dst_off, (size_t)test_len) == 0);
+  for (size_t i = 0; i < 4096u; i++) {
+    assert(w2.shm[zout_off + i] == 0xA5u);
+  }
+  /* Reject KMST_DATA_NONE for MTLStorageModePrivate buffers (must be ZERO or RAW). */
+  {
+    kmst_buf_t out, sec;
+    kmst_buf_init(&out);
+    kmst_buf_init(&sec);
+    kmst_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = KMST_MAGIC;
+    hdr.version = KMST_VERSION;
+    hdr.host_page_size = 16384u;
+    hdr.shm_limit_bytes = shm_size;
+    hdr.next_handle = 100u;
+    assert(kmst_w_bytes(&out, &hdr, sizeof(hdr)));
+    uint32_t sc = 0;
+    assert(kmst_w_u32(&sec, 9u) && kmst_w_u32(&sec, 0u) && kmst_w_u32(&sec, 1u) &&
+           kmst_w_u32(&sec, 2u) && kmst_w_u64(&sec, 0ULL));
+    assert(kmst_append_sec(&out, KMST_SEC_CLIENTS, 1u, &sec, &sc));
+    sec.len = 0;
+    assert(kmst_w_u64(&sec, 42u) && kmst_w_u32(&sec, 9u) && kmst_w_u32(&sec, 0u) &&
+           kmst_w_u32(&sec, 1u) && kmst_w_u64(&sec, priv_opts) &&
+           kmst_w_u64(&sec, KMTL_SHM_OFFSET_NONE) && kmst_w_u64(&sec, 65536ULL) &&
+           kmst_w_u64(&sec, 65536ULL) && kmst_w_u8(&sec, (uint8_t)KMST_DATA_NONE) &&
+           kmst_w_u64(&sec, 0ULL));
+    assert(kmst_append_sec(&out, KMST_SEC_BUFFERS, 1u, &sec, &sc));
+    hdr.section_count = sc;
+    memcpy(out.data, &hdr, sizeof(hdr));
+    uint64_t blen = 0;
+    int bad_fd = write_kmst_memfd(&out, &blen);
+    struct kmtl_resp_hdr br = send_frame_raw(&w2, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, blen,
+                                             NULL, 0, NULL, 0, &bad_fd, 1);
+    close(bad_fd);
+    assert(br.status == KMTL_ERR_IO);
+    kmst_buf_free(&sec);
+    kmst_buf_free(&out);
+  }
+
+  stop_worker(&w2);
+  stop_worker(&w1);
+  printf("vk_uncap_test: Test 9 (MTLStorageModePrivate DEVICE_LOCAL >BAR4 + blit + zero-init + KMST) PASS\n");
+}
+
+/* Test 10: FD-streamed KMST checkpoint/restore of a >512 MiB non-zero private VRAM buffer. */
+static void test_private_vram_streaming_kmst_over_512m(const char *worker_bin) {
+  const uint64_t shm_size = 64ULL << 20;
+  const uint64_t priv_len = 520ULL << 20;
+  const uint64_t priv_opts = (uint64_t)KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+  const char *extra_args[] = {"--max-vram-bytes", "1073741824"}; /* 1 GiB explicit VRAM quota */
+
+  test_worker_t w1;
+  start_worker_ex(&w1, worker_bin, shm_size, -1, extra_args, 2);
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, 10u, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&w1, KMTL_OP_CREATE_QUEUE, 10u, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  struct kmtl_resp_hdr rp =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 10u, 0, priv_len, priv_opts, NULL, 0, NULL, 0);
+  assert(rp.handle != 0 && rp.arg0 == KMTL_SHM_OFFSET_NONE && rp.arg1 == priv_len);
+
+  uint64_t out_off = 0;
+  uint64_t out_sh = create_buf(&w1, 10u, 16384ULL, &out_off);
+
+  /* Stamp non-zero markers at head (0), mid (260 MiB), and tail (520 MiB - 4 KiB) so the
+   * streamed KMST file exceeds 512 MiB and exercises slab-by-slab pread restore. */
+  cs_t cs = {0};
+  cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_fill f_head = {
+      .hdr = {KMTL_CMD_BLIT_FILL_BUFFER, 0, sizeof(f_head)},
+      .dst_handle = rp.handle,
+      .offset = 0u,
+      .size = 4096u,
+      .value = 0x3Cu,
+  };
+  struct kmtl_cmd_blit_fill f_mid = {
+      .hdr = {KMTL_CMD_BLIT_FILL_BUFFER, 0, sizeof(f_mid)},
+      .dst_handle = rp.handle,
+      .offset = 260ULL << 20,
+      .size = 4096u,
+      .value = 0x5Au,
+  };
+  struct kmtl_cmd_blit_fill f_tail = {
+      .hdr = {KMTL_CMD_BLIT_FILL_BUFFER, 0, sizeof(f_tail)},
+      .dst_handle = rp.handle,
+      .offset = priv_len - 4096u,
+      .size = 4096u,
+      .value = 0x96u,
+  };
+  cs_push(&cs, &f_head, sizeof(f_head));
+  cs_push(&cs, &f_mid, sizeof(f_mid));
+  cs_push(&cs, &f_tail, sizeof(f_tail));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, 10u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs.buf, (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  int ckpt_fd = memfd_create("vk-priv-520m-ckpt", MFD_CLOEXEC);
+  assert(ckpt_fd >= 0);
+  struct kmtl_resp_hdr cr = send_frame_raw(&w1, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0, 0, 2u,
+                                           NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(cr.status == KMTL_OK && cr.arg0 > (512ULL << 20));
+
+  test_worker_t w2;
+  start_worker_ex(&w2, worker_bin, shm_size, w1.shm_fd, extra_args, 2);
+  struct kmtl_resp_hdr rr = send_frame_raw(&w2, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, cr.arg0,
+                                           NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(rr.status == KMTL_OK);
+  close(ckpt_fd);
+
+  memset(w2.shm + out_off, 0x00, 16384u);
+  cs_t cs2 = {0};
+  cs_hdr(&cs2, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_copy c_head = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(c_head)},
+      .src_handle = rp.handle,
+      .dst_handle = out_sh,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = 4096u,
+  };
+  struct kmtl_cmd_blit_copy c_mid = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(c_mid)},
+      .src_handle = rp.handle,
+      .dst_handle = out_sh,
+      .src_offset = 260ULL << 20,
+      .dst_offset = 4096u,
+      .size = 4096u,
+  };
+  struct kmtl_cmd_blit_copy c_tail = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(c_tail)},
+      .src_handle = rp.handle,
+      .dst_handle = out_sh,
+      .src_offset = priv_len - 4096u,
+      .dst_offset = 8192u,
+      .size = 4096u,
+  };
+  cs_push(&cs2, &c_head, sizeof(c_head));
+  cs_push(&cs2, &c_mid, sizeof(c_mid));
+  cs_push(&cs2, &c_tail, sizeof(c_tail));
+  cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&w2, KMTL_OP_COMMIT_COMMAND_BUFFER, 10u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         cs2.buf, (uint32_t)cs2.len, NULL, 0);
+  free(cs2.buf);
+
+  for (size_t i = 0; i < 4096u; i++) {
+    assert(w2.shm[out_off + i] == 0x3Cu);
+    assert(w2.shm[out_off + 4096u + i] == 0x5Au);
+    assert(w2.shm[out_off + 8192u + i] == 0x96u);
+  }
+  stop_worker(&w2);
+  stop_worker(&w1);
+  printf("vk_uncap_test: Test 10 (FD-streamed KMST >512 MiB private VRAM buffer restore) PASS\n");
+}
+
+/* Test 11: Unaligned 4-byte KMTL_CMD_SET_TG_MEM validation + Shared BAR4-overflow fallback,
+ * KMTL_OP_WRITE_BUFFER / KMTL_OP_READ_BUFFER chunked sync, VRAM quota, and KMST restore. */
+static void test_tgmem_alignment_and_shared_overflow(const char *worker_bin) {
+  const uint64_t shm_size = 64ULL << 20;
+  const uint64_t fill_shm_len = 48ULL << 20;
+  const uint64_t ov_len = 32ULL << 20;
+  const uint64_t priv_opts = (uint64_t)KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT;
+  const char *extra_args[] = {"--max-vram-bytes", "167772160"}; /* 160 MiB VRAM budget */
+
+  test_worker_t w1;
+  start_worker_ex(&w1, worker_bin, shm_size, -1, extra_args, 2);
+
+  /* Verify KMTL_FEAT_SHARED_OVERFLOW advertised and legacy client (caps=0) gets KMTL_ERR_NOSPC. */
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  struct kmtl_resp_hdr di =
+      rpc_ok(&w1, KMTL_OP_GET_DEVICE_INFO, 0u, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  assert(di.extra_len >= sizeof(dinfo) && (dinfo.flags & KMTL_FEAT_SHARED_OVERFLOW) != 0u);
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, 10u, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t leg_off = 0;
+  uint64_t leg_buf = create_buf(&w1, 10u, fill_shm_len, &leg_off);
+  assert(leg_buf != 0 && leg_off != KMTL_SHM_OFFSET_NONE);
+  struct kmtl_resp_hdr leg_nospc =
+      rpc_call(&w1, KMTL_OP_CREATE_BUFFER, 10u, 0, ov_len, 0u, NULL, 0, NULL, 0);
+  assert(leg_nospc.status == KMTL_ERR_NOSPC);
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 10u, leg_buf, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_CLIENT_CLOSE, 10u, 0, 0, 0, NULL, 0, NULL, 0);
+
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, 11u, KMTL_CLIENT_CAP_SHARED_OVERFLOW, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&w1, KMTL_OP_CREATE_QUEUE, 11u, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* 1. Unaligned 4-byte KMTL_CMD_SET_TG_MEM must validate and round up to 16 bytes;
+   *    wraparound / oversized threadgroup memory must still fail with KMTL_ERR_INVAL. */
+  cs_t tg_ok = {0};
+  cs_hdr(&tg_ok, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_tg_mem tg4 = {
+      .hdr = {KMTL_CMD_SET_TG_MEM, 0, sizeof(tg4)},
+      .index = 1u,
+      .length = 4u,
+  };
+  cs_push(&tg_ok, &tg4, sizeof(tg4));
+  cs_hdr(&tg_ok, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, 11u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         tg_ok.buf, (uint32_t)tg_ok.len, NULL, 0);
+  free(tg_ok.buf);
+
+  cs_t tg_bad = {0};
+  cs_hdr(&tg_bad, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_tg_mem tg_wrap = {
+      .hdr = {KMTL_CMD_SET_TG_MEM, 0, sizeof(tg_wrap)},
+      .index = 1u,
+      .length = UINT32_MAX - 3u,
+  };
+  cs_push(&tg_bad, &tg_wrap, sizeof(tg_wrap));
+  cs_hdr(&tg_bad, KMTL_CMD_END_ENCODER, 0);
+  struct kmtl_resp_hdr tg_bad_r = rpc_call(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, 11u, q,
+                                           KMTL_COMMIT_WAIT_COMPLETED, 0,
+                                           tg_bad.buf, (uint32_t)tg_bad.len, NULL, 0);
+  assert(tg_bad_r.status == KMTL_ERR_INVAL);
+  free(tg_bad.buf);
+
+  /* 2. Occupy 48 MiB of the 64 MiB BAR4 SHM window, then allocate two 32 MiB Shared buffers
+   *    that overflow BAR4 cleanly into off-BAR4 VkDeviceMemory (KMTL_SHM_OFFSET_NONE). */
+  uint64_t shm_off = 0;
+  uint64_t shm_buf = create_buf(&w1, 11u, fill_shm_len, &shm_off);
+  assert(shm_buf != 0 && shm_off != KMTL_SHM_OFFSET_NONE);
+
+  struct kmtl_resp_hdr ov1 =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 11u, 0, ov_len, 0u, NULL, 0, NULL, 0);
+  assert(ov1.handle != 0 && ov1.arg0 == KMTL_SHM_OFFSET_NONE && ov1.arg1 == ov_len);
+
+  struct kmtl_resp_hdr ov2 =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 11u, 0, ov_len, 0u, NULL, 0, NULL, 0);
+  assert(ov2.handle != 0 && ov2.arg0 == KMTL_SHM_OFFSET_NONE && ov2.arg1 == ov_len);
+
+  /* Exceeding --max-vram-bytes (160 MiB) must still fail closed with KMTL_ERR_NOMEM. */
+  struct kmtl_resp_hdr ov_oom =
+      rpc_call(&w1, KMTL_OP_CREATE_BUFFER, 11u, 0, 96ULL << 20, 0u, NULL, 0, NULL, 0);
+  assert(ov_oom.status == KMTL_ERR_NOMEM);
+
+  /* Private buffer must reject KMTL_OP_WRITE_BUFFER / KMTL_OP_READ_BUFFER with KMTL_ERR_PERM. */
+  struct kmtl_resp_hdr priv =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 11u, 0, 16384ULL, priv_opts, NULL, 0, NULL, 0);
+  uint8_t probe[64] = {0x42};
+  assert(rpc_call(&w1, KMTL_OP_WRITE_BUFFER, 11u, priv.handle, 0u, sizeof(probe),
+                  probe, sizeof(probe), NULL, 0).status == KMTL_ERR_PERM);
+  assert(rpc_call(&w1, KMTL_OP_READ_BUFFER, 11u, priv.handle, 0u, sizeof(probe),
+                  NULL, 0, probe, sizeof(probe)).status == KMTL_ERR_PERM);
+
+  /* Untouched overflow buffer reads back all zeros via needs_clear fast path. */
+  uint8_t zero_chk[4096];
+  memset(zero_chk, 0xEE, sizeof(zero_chk));
+  rpc_ok(&w1, KMTL_OP_READ_BUFFER, 11u, ov1.handle, 0u, sizeof(zero_chk),
+         NULL, 0, zero_chk, sizeof(zero_chk));
+  for (size_t i = 0; i < sizeof(zero_chk); i++) assert(zero_chk[i] == 0u);
+
+  /* Partial write at non-zero offset must zero-init the rest and preserve written bytes. */
+  uint8_t pat[4096];
+  for (size_t i = 0; i < sizeof(pat); i++) pat[i] = (uint8_t)((i * 13u + 7u) & 0xFFu);
+  rpc_ok(&w1, KMTL_OP_WRITE_BUFFER, 11u, ov1.handle, 8192u, sizeof(pat),
+         pat, sizeof(pat), NULL, 0);
+
+  /* Out-of-bounds write/read must fail with KMTL_ERR_INVAL. */
+  assert(rpc_call(&w1, KMTL_OP_WRITE_BUFFER, 11u, ov1.handle, ov_len - 16u, 32u,
+                  pat, 32u, NULL, 0).status == KMTL_ERR_INVAL);
+  assert(rpc_call(&w1, KMTL_OP_READ_BUFFER, 11u, ov1.handle, ov_len - 16u, 32u,
+                  NULL, 0, zero_chk, 32u).status == KMTL_ERR_INVAL);
+
+  /* GPU blit from ov1 (including untouched head + written middle) into ov2, then readback ov2. */
+  cs_t bcs = {0};
+  cs_hdr(&bcs, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_copy bcp = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(bcp)},
+      .src_handle = ov1.handle,
+      .dst_handle = ov2.handle,
+      .src_offset = 0u,
+      .dst_offset = 0u,
+      .size = 16384u,
+  };
+  cs_push(&bcs, &bcp, sizeof(bcp));
+  cs_hdr(&bcs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, 11u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+         bcs.buf, (uint32_t)bcs.len, NULL, 0);
+  free(bcs.buf);
+
+  uint8_t rb[16384];
+  memset(rb, 0xCC, sizeof(rb));
+  rpc_ok(&w1, KMTL_OP_READ_BUFFER, 11u, ov2.handle, 0u, sizeof(rb), NULL, 0, rb, sizeof(rb));
+  for (size_t i = 0; i < 8192u; i++) assert(rb[i] == 0u);
+  assert(memcmp(rb + 8192u, pat, sizeof(pat)) == 0);
+  for (size_t i = 12288u; i < 16384u; i++) assert(rb[i] == 0u);
+
+  /* KMTL_OP_DIFF_BUFFER: hash parity, private rejection, single-chunk dirty bitmap, and
+   * read-only known_write_gen fast-skip on DEVICE_LOCAL overflow buffers. */
+  {
+    const uint32_t nchunks = (uint32_t)(ov_len / KMTL_BUF_HASH_CHUNK_BYTES); /* 512 chunks */
+    const uint32_t bm_bytes = (nchunks + 7u) / 8u;
+    size_t diff_in_len = sizeof(struct kmtl_buf_diff_req) + (size_t)nchunks * sizeof(uint64_t);
+    uint8_t *diff_in = (uint8_t *)malloc(diff_in_len);
+    uint8_t *bm = (uint8_t *)malloc(bm_bytes);
+    assert(diff_in != NULL && bm != NULL);
+
+    /* Verify HW vs SW dual-CRC32 parity. */
+    assert(vk_chunk_hash64(pat, sizeof(pat)) == vk_chunk_hash_sw64(pat, sizeof(pat)));
+    assert(vk_chunk_hash64(pat, 7u) == vk_chunk_hash_sw64(pat, 7u));
+
+    /* Private buffer rejects KMTL_OP_DIFF_BUFFER with KMTL_ERR_PERM. */
+    struct kmtl_buf_diff_req preq = {0ULL, 16384ULL, KMTL_BUF_HASH_CHUNK_BYTES, 1u, 0ULL};
+    uint64_t z16k = vk_zero_chunk_hash64(16384u);
+    uint8_t ppay[sizeof(preq) + sizeof(uint64_t)];
+    memcpy(ppay, &preq, sizeof(preq));
+    memcpy(ppay + sizeof(preq), &z16k, sizeof(z16k));
+    uint8_t bm1 = 0u;
+    assert(rpc_call(&w1, KMTL_OP_DIFF_BUFFER, 11u, priv.handle, 0u, 0u,
+                    ppay, (uint32_t)sizeof(ppay), &bm1, 1u).status == KMTL_ERR_PERM);
+
+    /* ov1 was only written via WRITE_BUFFER + read by blit src -> gpu_write_gen is still 1! */
+    struct kmtl_buf_diff_req dreq = {0ULL, ov_len, KMTL_BUF_HASH_CHUNK_BYTES, nchunks, 1ULL};
+    memcpy(diff_in, &dreq, sizeof(dreq));
+    uint64_t z64 = vk_zero_chunk_hash64(KMTL_BUF_HASH_CHUNK_BYTES);
+    uint64_t *hashes = (uint64_t *)(diff_in + sizeof(dreq));
+    for (uint32_t i = 0u; i < nchunks; i++) hashes[i] = z64;
+    struct kmtl_resp_hdr dr = rpc_ok(&w1, KMTL_OP_DIFF_BUFFER, 11u, ov1.handle, 0u, 0u,
+                                     diff_in, (uint32_t)diff_in_len, bm, bm_bytes);
+    assert(dr.arg0 == 0ULL && dr.arg1 == 1ULL && dr.extra_len == 0u);
+
+    /* ov2 was written by blit dst in chunk 0 -> gpu_write_gen >= 2, ONLY chunk 0 is dirty. */
+    dreq.known_write_gen = 1ULL;
+    memcpy(diff_in, &dreq, sizeof(dreq));
+    memset(bm, 0xAA, bm_bytes);
+    dr = rpc_ok(&w1, KMTL_OP_DIFF_BUFFER, 11u, ov2.handle, 0u, 0u,
+                diff_in, (uint32_t)diff_in_len, bm, bm_bytes);
+    assert(dr.arg0 == 1ULL && dr.arg1 >= 2ULL && dr.extra_len == bm_bytes);
+    assert(bm[0] == 0x01u);
+    for (uint32_t i = 1u; i < bm_bytes; i++) assert(bm[i] == 0u);
+    uint64_t ov2_gen = dr.arg1;
+
+    /* Update chunk 0 hash to match ov2, verify forced compare returns 0 dirty chunks. */
+    uint8_t *c0 = (uint8_t *)calloc(1u, KMTL_BUF_HASH_CHUNK_BYTES);
+    assert(c0 != NULL);
+    memcpy(c0 + 8192u, pat, sizeof(pat));
+    hashes[0] = vk_chunk_hash64(c0, KMTL_BUF_HASH_CHUNK_BYTES);
+    free(c0);
+
+    dreq.known_write_gen = 0ULL;
+    memcpy(diff_in, &dreq, sizeof(dreq));
+    dr = rpc_ok(&w1, KMTL_OP_DIFF_BUFFER, 11u, ov2.handle, 0u, 0u,
+                diff_in, (uint32_t)diff_in_len, bm, bm_bytes);
+    assert(dr.arg0 == 0ULL && dr.arg1 == ov2_gen && dr.extra_len == 0u);
+
+    /* Blit-fill chunk 17 of ov2: DIFF_BUFFER must flag ONLY bit 17 and bump gpu_write_gen. */
+    cs_t fcs = {0};
+    cs_hdr(&fcs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_blit_fill bfl = {
+        .hdr = {KMTL_CMD_BLIT_FILL_BUFFER, 0, sizeof(bfl)},
+        .dst_handle = ov2.handle,
+        .offset = 17ULL * KMTL_BUF_HASH_CHUNK_BYTES + 256ULL,
+        .size = 64ULL,
+        .value = 0x3Cu,
+    };
+    cs_push(&fcs, &bfl, sizeof(bfl));
+    cs_hdr(&fcs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&w1, KMTL_OP_COMMIT_COMMAND_BUFFER, 11u, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           fcs.buf, (uint32_t)fcs.len, NULL, 0);
+    free(fcs.buf);
+
+    dreq.known_write_gen = ov2_gen;
+    memcpy(diff_in, &dreq, sizeof(dreq));
+    memset(bm, 0, bm_bytes);
+    dr = rpc_ok(&w1, KMTL_OP_DIFF_BUFFER, 11u, ov2.handle, 0u, 0u,
+                diff_in, (uint32_t)diff_in_len, bm, bm_bytes);
+    assert(dr.arg0 == 1ULL && dr.arg1 > ov2_gen && dr.extra_len == bm_bytes);
+    for (uint32_t i = 0u; i < nchunks; i++) {
+      int bit = (bm[i >> 3] >> (i & 7u)) & 1;
+      assert(bit == (i == 17u ? 1 : 0));
+    }
+
+    free(bm);
+    free(diff_in);
+  }
+
+  /* KMST checkpoint/restore preserves overflow Shared buffer contents and readback. */
+  int ckpt_fd = memfd_create("vk-shared-ov-ckpt", MFD_CLOEXEC);
+  assert(ckpt_fd >= 0);
+  struct kmtl_resp_hdr cr = send_frame_raw(&w1, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0, 0, 2u,
+                                           NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(cr.status == KMTL_OK && cr.arg0 > 0u);
+
+  test_worker_t w2;
+  start_worker_ex(&w2, worker_bin, shm_size, w1.shm_fd, extra_args, 2);
+  struct kmtl_resp_hdr rr = send_frame_raw(&w2, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, cr.arg0,
+                                           NULL, 0, NULL, 0, &ckpt_fd, 1);
+  assert(rr.status == KMTL_OK);
+  close(ckpt_fd);
+
+  uint8_t rb2[4096];
+  memset(rb2, 0, sizeof(rb2));
+  rpc_ok(&w2, KMTL_OP_READ_BUFFER, 11u, ov2.handle, 8192u, sizeof(rb2), NULL, 0, rb2, sizeof(rb2));
+  assert(memcmp(rb2, pat, sizeof(pat)) == 0);
+
+  /* Destroy overflow buffers and verify VRAM quota is reclaimed cleanly. */
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 11u, ov1.handle, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 11u, ov2.handle, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 11u, priv.handle, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr ov_reclaimed =
+      rpc_ok(&w1, KMTL_OP_CREATE_BUFFER, 11u, 0, 64ULL << 20, 0u, NULL, 0, NULL, 0);
+  assert(ov_reclaimed.handle != 0 && ov_reclaimed.arg0 == KMTL_SHM_OFFSET_NONE);
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 11u, ov_reclaimed.handle, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_DESTROY_BUFFER, 11u, shm_buf, 0, 0, NULL, 0, NULL, 0);
+
+  stop_worker(&w2);
+  stop_worker(&w1);
+  printf("vk_uncap_test: Test 11 (4B SET_TG_MEM + Shared BAR4-overflow + WRITE/READ_BUFFER + KMST) PASS\n");
+}
+
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   const char *worker_bin = (argc > 1) ? argv[1] : "./kido-vk-worker";
@@ -1212,6 +1793,11 @@ int main(int argc, char **argv) {
     test_monotonic_drain_timeout(worker_bin);
   }
   test_malformed_kmst_and_legacy_cap(worker_bin);
+  test_private_vram_buffers_and_kmst(worker_bin);
+  test_tgmem_alignment_and_shared_overflow(worker_bin);
+  if (test_256m) {
+    test_private_vram_streaming_kmst_over_512m(worker_bin);
+  }
   printf("vk_uncap_test: ALL TESTS PASSED!\n");
   return 0;
 }

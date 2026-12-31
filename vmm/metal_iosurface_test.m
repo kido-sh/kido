@@ -413,6 +413,48 @@ static int runTests(void) API_AVAILABLE(macos(27.0)) {
     assert([child.iosurfaceRegistry countForClient:2u] == 1);
   });
 
+  /* 10. Verify KDSP v2 4K@120Hz HiDPI wire encoding and KidoMetalDisplay metadata fill. */
+  {
+    kido_display_info_wire_v2_t wire = {0};
+    const char mfg[3] = {'A', 'P', 'P'};
+    kido_display_info_encode_v2(&wire, "Studio Display", mfg, 0x0610u, 0xae32u,
+                                60u, 34u, 3840u, 2160u, 120000u,
+                                KIDO_DISPLAY_SCALE_2X, KIDO_DISPLAY_TRANSPORT_DP);
+    assert(wire.magic == KIDO_DISPLAY_INFO_MAGIC);
+    assert(wire.version == KIDO_DISPLAY_INFO_VERSION_V2);
+    assert(wire.preferred_w == 3840u && wire.preferred_h == 2160u);
+    assert(wire.preferred_refresh_mhz == 120000u);
+    assert(wire.scale_120 == KIDO_DISPLAY_SCALE_2X);
+    assert(wire.transport == KIDO_DISPLAY_TRANSPORT_DP);
+    assert(strcmp(wire.mfg_id, "APP") == 0);
+    assert(strcmp(wire.product_name, "Studio Display") == 0);
+
+    KidoMetalDisplay *disp4k = [[KidoMetalDisplay alloc] initHeadlessWithDevice:gpu
+                                                                          width:3840
+                                                                         height:2160
+                                                                    capturePath:nil
+                                                                          error:&err];
+    assert(disp4k != nil);
+    [disp4k setPreferredScale:2u refreshHz:120u];
+    assert(disp4k.maxRefreshHz == 120u);
+    uint32_t bw4k = 0u, bh4k = 0u, ww4k = 0u, wh4k = 0u, sm4k = 0u;
+    [disp4k getGeometryOutWidth:&bw4k height:&bh4k windowWidth:&ww4k windowHeight:&wh4k
+                     scaleMilli:&sm4k stateFlags:NULL];
+    assert(bw4k == 3840u && bh4k == 2160u);
+    assert(ww4k == 1920u && wh4k == 1080u);
+    assert(sm4k == 2000u);
+    kido_display_info_wire_v2_t filled = {0};
+    [disp4k fillDisplayInfoV2:&filled];
+    assert(filled.magic == KIDO_DISPLAY_INFO_MAGIC);
+    assert(filled.version == KIDO_DISPLAY_INFO_VERSION_V2);
+    assert(filled.preferred_w == 3840u && filled.preferred_h == 2160u);
+    assert(filled.preferred_refresh_mhz == 120000u);
+    assert(filled.scale_120 == KIDO_DISPLAY_SCALE_2X);
+    assert(filled.transport == KIDO_DISPLAY_TRANSPORT_DP);
+    assert(strcmp(filled.mfg_id, "KDO") == 0);
+    [disp4k shutdown];
+  }
+
   [child shutdown];
   [parent shutdown];
   [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];

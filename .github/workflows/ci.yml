@@ -31,7 +31,7 @@ jobs:
       - name: build and sign
         run: make sign
       - name: check shell scripts
-        run: sh -n install.sh && bash -n install.sh && bash -n test/e2e-linux.sh
+        run: sh -n install.sh && bash -n install.sh && bash -n test/e2e-linux.sh && bash scripts/check-release-strip.sh --self-test && bash scripts/check-vmm-deps.sh --self-test
 
   linux:
     runs-on: ubuntu-latest
@@ -67,6 +67,8 @@ jobs:
         run: |
           make -C vmm-linux/vk-worker ENABLE_AIR2=0 all vk_graphics_test vk_uncap_test
           (cd vmm-linux/vk-worker && ./vk_graphics_test && VK_UNCAP_SKIP_256M=1 ./vk_uncap_test)
+      - name: build and test vmm-linux/gpu-worker
+        run: make -C vmm-linux/gpu-worker test
       - name: test sdk/python/kido_fork
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s sdk/python/kido_fork/tests -v
       - name: vet (linux/arm64 and linux/amd64)

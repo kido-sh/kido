@@ -10,7 +10,9 @@
 #import "metal_graphics.h"
 #import "metal_iosurface.h"
 #import "metal_raytracing.h"
+#include "kmtl_chunk_hash.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -29,7 +31,7 @@ _Static_assert(KMTL_MAX_COMPLETION_SLOTS == 64u, "completion page usedMask requi
 
 @implementation KidoMetalCompletionPage
 - (void)dealloc {
-  if (_hostPtr && !_quarantined) {
+  if (_hostPtr && !_quarantined && !_externalShm) {
     munmap(_hostPtr, (size_t)_len);
     _hostPtr = NULL;
   }
@@ -48,6 +50,13 @@ _Static_assert(KMTL_MAX_COMPLETION_SLOTS == 64u, "completion page usedMask requi
 @end
 
 @implementation KidoMetalBufferSlot
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _gpuWriteGen = 1ULL;
+  }
+  return self;
+}
 @end
 
 @implementation KidoMetalQueueWaiter
@@ -100,31 +109,21 @@ static uint64_t secondsToNsSafe(double t) {
 }
 
 static uint64_t probeGPUFamilyMask(id<MTLDevice> gpu) {
+  /*
+   * Advertise only Metal GPU families whose full feature contract is transported
+   * by kmtl_proto.h (Common1..3 + Metal3, matching kido-vk-worker). Apple TBDR
+   * families (Apple1..10), Mac2, and Metal4 imply tile shaders, imageblocks,
+   * raster order groups, or Metal 4 encoders not present in kmtl_proto.h;
+   * advertising them causes guest QuartzCore/WindowServer to select unsupported
+   * Liquid Glass backdrop and corner-mask compositing paths. Compute host
+   * capabilities (simdgroup_matrix, bfloat16, raytracing) are still probed and
+   * advertised independently via KMTL_FEAT_* flags.
+   */
   uint64_t m = 0;
-  if ([gpu supportsFamily:MTLGPUFamilyApple1]) m |= KMTL_FAM_APPLE1;
-  if ([gpu supportsFamily:MTLGPUFamilyApple2]) m |= KMTL_FAM_APPLE2;
-  if ([gpu supportsFamily:MTLGPUFamilyApple3]) m |= KMTL_FAM_APPLE3;
-  if ([gpu supportsFamily:MTLGPUFamilyApple4]) m |= KMTL_FAM_APPLE4;
-  if ([gpu supportsFamily:MTLGPUFamilyApple5]) m |= KMTL_FAM_APPLE5;
-  if ([gpu supportsFamily:MTLGPUFamilyApple6]) m |= KMTL_FAM_APPLE6;
-  if ([gpu supportsFamily:MTLGPUFamilyApple7]) m |= KMTL_FAM_APPLE7;
-  if ([gpu supportsFamily:MTLGPUFamilyApple8]) m |= KMTL_FAM_APPLE8;
-  if ([gpu supportsFamily:MTLGPUFamilyApple9]) m |= KMTL_FAM_APPLE9;
-#if defined(__MAC_26_0)
-  if (@available(macOS 26.0, *)) {
-    if ([gpu supportsFamily:MTLGPUFamilyApple10]) m |= KMTL_FAM_APPLE10;
-  }
-#endif
   if ([gpu supportsFamily:MTLGPUFamilyCommon1]) m |= KMTL_FAM_COMMON1;
   if ([gpu supportsFamily:MTLGPUFamilyCommon2]) m |= KMTL_FAM_COMMON2;
   if ([gpu supportsFamily:MTLGPUFamilyCommon3]) m |= KMTL_FAM_COMMON3;
-  if ([gpu supportsFamily:MTLGPUFamilyMac2]) m |= KMTL_FAM_MAC2;
   if ([gpu supportsFamily:MTLGPUFamilyMetal3]) m |= KMTL_FAM_METAL3;
-#if defined(__MAC_26_0)
-  if (@available(macOS 26.0, *)) {
-    if ([gpu supportsFamily:MTLGPUFamilyMetal4]) m |= KMTL_FAM_METAL4;
-  }
-#endif
   return m;
 }
 
@@ -160,6 +159,7 @@ void kmtl_reply_elem_now(VZVirtioQueueElement *elem,
 
 API_AVAILABLE(macos(27.0))
 void kmtl_reply_error_now(VZVirtioQueueElement *elem, int32_t status, NSString *_Nullable msg) {
+  kido_vmm_logf("reply_error status=%d msg=%s", status, msg.UTF8String ?: "(null)");
   struct kmtl_resp_hdr resp = {0};
   resp.status = status;
   if (msg.length > 0) {
@@ -186,6 +186,34 @@ static inline void replyErrorNow(VZVirtioQueueElement *elem, int32_t status, NSS
   kmtl_reply_error_now(elem, status, msg);
 }
 
+API_AVAILABLE(macos(27.0))
+MTLLinkedFunctions *_Nullable kmtl_linked_functions_for_library(id<MTLLibrary> _Nullable lib,
+                                                                NSString *_Nullable excludeName) {
+  if (!lib) return nil;
+  NSArray<NSString *> *names = lib.functionNames;
+  if (names.count <= 1) return nil;
+  NSMutableArray<id<MTLFunction>> *priv = nil;
+  for (NSString *n in names) {
+    if (excludeName && [n isEqualToString:excludeName]) continue;
+    id<MTLFunction> f = nil;
+    @try {
+      f = [lib newFunctionWithName:n];
+    } @catch (NSException *ex) {
+      (void)ex;
+      continue;
+    }
+    if (!f) continue;
+    if (f.functionType == MTLFunctionTypeVisible || f.functionType == MTLFunctionTypeIntersection) {
+      if (!priv) priv = [NSMutableArray array];
+      [priv addObject:f];
+    }
+  }
+  if (priv.count == 0) return nil;
+  MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+  lf.privateFunctions = priv;
+  return lf;
+}
+
 static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxBytes) {
   if (maxBytes == 0) return nil;
   NSArray<NSString *> *names = lib.functionNames;
@@ -205,8 +233,9 @@ static NSData *_Nullable encodeFunctionNames(id<MTLLibrary> lib, uint32_t maxByt
 static uint32_t featureFlagsForGPU(id<MTLDevice> _Nullable gpu) {
   uint32_t f = KMTL_FEAT_MULTI_DEVICE;
   if (!gpu) return f;
-  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE | KMTL_FEAT_IOSURFACE;
-  if (gpu.hasUnifiedMemory) f |= KMTL_FEAT_UNIFIED_MEMORY;
+  f |= KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE |
+       KMTL_FEAT_IOSURFACE | KMTL_FEAT_SHARED_OVERFLOW;
+  if (gpu.hasUnifiedMemory) f |= KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_DMA_COHERENT;
   if ([gpu supportsFamily:MTLGPUFamilyApple7]) f |= KMTL_FEAT_SIMDGROUP_MATRIX;
   if ([gpu supportsFamily:MTLGPUFamilyApple9] || [gpu supportsFamily:MTLGPUFamilyMetal3]) f |= KMTL_FEAT_BFLOAT16;
   if ([gpu supportsRaytracing]) f |= KMTL_FEAT_RAYTRACING;
@@ -1065,7 +1094,19 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   [slot.releaseGroups addObject:group];
 }
 
+- (void)signalBufferIdleWaiters:(KidoMetalBufferSlot *)slot {
+  if (!slot || slot.inFlightRefs > 0 || slot.idleWaiters.count == 0) return;
+  NSArray<void (^)(void)> *waiters = [slot.idleWaiters copy];
+  [slot.idleWaiters removeAllObjects];
+  for (void (^blk)(void) in waiters) {
+    blk();
+  }
+}
+
 - (void)maybeReleaseBufferSlot:(KidoMetalBufferSlot *)slot {
+  if (slot.inFlightRefs == 0) {
+    [self signalBufferIdleWaiters:slot];
+  }
   if (!slot.destroyed) return;
   if (slot.quarantined) {
     [self.drainingBuffers removeObject:slot];
@@ -1079,6 +1120,11 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   slot.unmapping = YES;
   [self.drainingBuffers addObject:slot];
   if (slot.isPrivate) {
+    if (slot.overflowCharged) {
+      if (self.overflowVramBytes >= slot.alignedLen) self.overflowVramBytes -= slot.alignedLen;
+      else self.overflowVramBytes = 0;
+      slot.overflowCharged = NO;
+    }
     slot.mtlBuffer = nil;
     [self.drainingBuffers removeObject:slot];
     [self signalBufferReleaseGroups:slot];
@@ -1090,7 +1136,14 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   slot.hostPtr = NULL;
 
   VZVirtioSharedMemoryRegion *shm = self.shmRegion;
-  if (shm && !self.vmStopped) {
+  if (slot.externalShm) {
+    slot.mtlBuffer = nil;
+    [self.drainingBuffers removeObject:slot];
+    if (self.usedBytes >= len) self.usedBytes -= len;
+    else self.usedBytes = 0;
+    kmtl_shm_free(&self->_shmAlloc, off, len);
+    [self signalBufferReleaseGroups:slot];
+  } else if (shm && !self.vmStopped) {
     [shm unmapMemoryAtOffset:off
                         size:len
            completionHandler:^(NSError *_Nullable err) {
@@ -1155,7 +1208,13 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   uint64_t off = page->_shmOffset;
   uint64_t len = page->_len;
   VZVirtioSharedMemoryRegion *shm = self.shmRegion;
-  if (shm && !self.vmStopped) {
+  if (page.externalShm) {
+    [self.drainingCompPages removeObject:page];
+    if (self.usedBytes >= len) self.usedBytes -= len;
+    else self.usedBytes = 0;
+    kmtl_shm_free(&self->_shmAlloc, off, len);
+    [self signalCompPageReleaseGroups:page];
+  } else if (shm && !self.vmStopped) {
     /* Strong ARC capture of page ensures munmap in dealloc runs strictly AFTER VZ unmap finishes. */
     [shm unmapMemoryAtOffset:off
                         size:len
@@ -1433,7 +1492,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
       slot.unmapping = YES;
       slot.mtlBuffer = nil;
       if (slot.hostPtr) {
-        munmap(slot.hostPtr, (size_t)slot.alignedLen);
+        if (!slot.externalShm) munmap(slot.hostPtr, (size_t)slot.alignedLen);
         slot.hostPtr = NULL;
       }
       [self signalBufferReleaseGroups:slot];
@@ -1445,7 +1504,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
       slot.unmapping = YES;
       slot.mtlBuffer = nil;
       if (slot.hostPtr) {
-        munmap(slot.hostPtr, (size_t)slot.alignedLen);
+        if (!slot.externalShm) munmap(slot.hostPtr, (size_t)slot.alignedLen);
         slot.hostPtr = NULL;
       }
       [self signalBufferReleaseGroups:slot];
@@ -1468,7 +1527,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
         slot.unmapping = YES;
         slot.mtlBuffer = nil;
         if (slot.hostPtr) {
-          munmap(slot.hostPtr, (size_t)slot.alignedLen);
+          if (!slot.externalShm) munmap(slot.hostPtr, (size_t)slot.alignedLen);
           slot.hostPtr = NULL;
         }
         [self signalBufferReleaseGroups:slot];
@@ -1480,7 +1539,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
         slot.unmapping = YES;
         slot.mtlBuffer = nil;
         if (slot.hostPtr) {
-          munmap(slot.hostPtr, (size_t)slot.alignedLen);
+          if (!slot.externalShm) munmap(slot.hostPtr, (size_t)slot.alignedLen);
           slot.hostPtr = NULL;
         }
       }
@@ -1721,6 +1780,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     cs.allowGraphics = ((hs->effective_features & KMTL_FEAT_GRAPHICS) != 0);
     cs.allowDisplay = ((hs->effective_features & KMTL_FEAT_DISPLAY) != 0);
     cs.allowRaytracing = ((hs->effective_features & KMTL_FEAT_RAYTRACING) != 0);
+    cs.clientCaps = req.handle;
     cs.slotGpu = self.slotGPUs[@(hs->slot_id)] ?: _gpu;
     cs.sessionToken = self.nextSessionToken++;
     self.clients[@(req.client_id)] = cs;
@@ -1790,6 +1850,21 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     struct kmtl_resp_hdr resp = {0};
     resp.status = KMTL_OK;
     replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+
+  case KMTL_OP_WRITE_BUFFER: {
+    [self handleWriteBuffer:req element:elem];
+    return;
+  }
+
+  case KMTL_OP_READ_BUFFER: {
+    [self handleReadBuffer:req element:elem];
+    return;
+  }
+
+  case KMTL_OP_DIFF_BUFFER: {
+    [self handleDiffBuffer:req element:elem];
     return;
   }
 
@@ -1976,7 +2051,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     replyErrorNow(elem, KMTL_ERR_DEV_REMOVED, @"GPU device removed");
     return;
   }
-  if (!self.shmRegion) {
+  if (!self.shmRegion && !self.externalShmBase) {
     replyErrorNow(elem, KMTL_ERR_UNSUPP, @"shared memory region unavailable");
     return;
   }
@@ -1986,6 +2061,41 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     resp.handle = cs.compPage->_slotCount;
     resp.arg0 = cs.compPage->_shmOffset;
     resp.arg1 = cs.compPage->_len;
+    replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+
+  if (self.externalShmBase) {
+    uint64_t len = (uint64_t)_hostPageSize;
+    uint32_t maxByLen = (uint32_t)(len / sizeof(struct kmtl_queue_completion));
+    uint32_t slotCount = maxByLen < KMTL_MAX_COMPLETION_SLOTS ? maxByLen : KMTL_MAX_COMPLETION_SLOTS;
+    if (len == 0 || slotCount == 0 || self.usedBytes > _memoryLimitBytes - len) {
+      replyErrorNow(elem, KMTL_ERR_NOMEM, @"GPU memory quota exhausted");
+      return;
+    }
+    uint64_t shmOffset = 0;
+    if (!kmtl_shm_alloc(&_shmAlloc, len, &shmOffset)) {
+      replyErrorNow(elem, KMTL_ERR_NOSPC, @"GPU shared memory aperture full");
+      return;
+    }
+    void *ptr = (uint8_t *)self.externalShmBase + shmOffset;
+    memset(ptr, 0, (size_t)len);
+    self.usedBytes += len;
+
+    KidoMetalCompletionPage *page = [KidoMetalCompletionPage new];
+    page.clientId = req.client_id;
+    page.externalShm = YES;
+    page->_hostPtr = ptr;
+    page->_shmOffset = shmOffset;
+    page->_len = len;
+    page->_slotCount = slotCount;
+    cs.compPage = page;
+
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = slotCount;
+    resp.arg0 = shmOffset;
+    resp.arg1 = len;
     replyElemNow(elem, resp, NULL, 0);
     return;
   }
@@ -2153,22 +2263,111 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     replyElemNow(elem, resp, NULL, 0);
     return;
   }
-  if (!self.shmRegion) {
-    replyErrorNow(elem, KMTL_ERR_IO, @"shared memory region unavailable");
-    return;
-  }
-  if (alignedLen == 0 || alignedLen > _memoryLimitBytes || alignedLen > (uint64_t)dev.maxBufferLength) {
+  if (alignedLen == 0 || alignedLen > (uint64_t)dev.maxBufferLength) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"buffer exceeds GPU memory limit");
     return;
   }
-  if (self.usedBytes > _memoryLimitBytes - alignedLen) {
+  uint64_t maxVram = (uint64_t)dev.recommendedMaxWorkingSetSize;
+  if (maxVram < _memoryLimitBytes) maxVram = _memoryLimitBytes;
+  if (maxVram > 0 &&
+      (self.usedBytes > maxVram ||
+       self.overflowVramBytes > maxVram - self.usedBytes ||
+       alignedLen > maxVram - self.usedBytes - self.overflowVramBytes)) {
     replyErrorNow(elem, KMTL_ERR_NOMEM, @"GPU memory quota exhausted");
     return;
   }
 
   uint64_t shmOffset = 0;
-  if (!kmtl_shm_alloc(&_shmAlloc, alignedLen, &shmOffset)) {
-    replyErrorNow(elem, KMTL_ERR_NOSPC, @"GPU shared memory aperture fragmented or full");
+  BOOL canUseShm = (self.shmRegion != nil || self.externalShmBase != NULL) &&
+                   alignedLen <= _memoryLimitBytes &&
+                   self.usedBytes <= _memoryLimitBytes - alignedLen &&
+                   kmtl_shm_alloc(&_shmAlloc, alignedLen, &shmOffset);
+
+  if (!canUseShm) {
+    /* Only spill Shared/Managed buffers to KMTL_SHM_OFFSET_NONE when the client
+     * explicitly negotiated KMTL_CLIENT_CAP_SHARED_OVERFLOW at CLIENT_OPEN. */
+    if ((cs.clientCaps & KMTL_CLIENT_CAP_SHARED_OVERFLOW) == 0ULL) {
+      replyErrorNow(elem, KMTL_ERR_NOSPC, @"BAR4 SHM aperture exhausted");
+      return;
+    }
+    /* BAR4 SHM window is full, fragmented, or smaller than request: spill Shared/Managed
+     * buffer into host-side Metal buffer (KMTL_SHM_OFFSET_NONE) within VRAM budget. */
+    id<MTLBuffer> omb = [dev newBufferWithLength:(NSUInteger)alignedLen options:MTLResourceStorageModeShared];
+    if (!omb) {
+      replyErrorNow(elem, KMTL_ERR_NOMEM, @"overflow shared Metal buffer allocation failed");
+      return;
+    }
+    uint64_t handle = self.nextHandle++;
+    if (handle > 0xFFFFFFFFULL) {
+      omb = nil;
+      replyErrorNow(elem, KMTL_ERR_NOMEM, @"buffer handle space exhausted");
+      return;
+    }
+    self.overflowVramBytes += alignedLen;
+    KidoMetalBufferSlot *slot = [KidoMetalBufferSlot new];
+    slot.handle = handle;
+    slot.clientId = req.client_id;
+    slot.slotId = cs.slotId;
+    slot.isPrivate = YES;
+    slot.overflowCharged = YES;
+    slot.shmOffset = KMTL_SHM_OFFSET_NONE;
+    slot.alignedLen = alignedLen;
+    slot.requestedLen = reqLen;
+    slot.resourceOptions = req.arg1;
+    slot.hostPtr = NULL;
+    slot.mtlBuffer = omb;
+    self.buffers[@(handle)] = slot;
+    kmtl_gfx_register_buffer(&self->_gfx, handle, req.client_id, slot);
+
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = handle;
+    resp.arg0 = KMTL_SHM_OFFSET_NONE;
+    resp.arg1 = alignedLen;
+    replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+
+  if (self.externalShmBase) {
+    void *ptr = (uint8_t *)self.externalShmBase + shmOffset;
+    memset(ptr, 0, (size_t)alignedLen);
+    id<MTLBuffer> mb = [dev newBufferWithBytesNoCopy:ptr
+                                              length:(NSUInteger)alignedLen
+                                             options:MTLResourceStorageModeShared
+                                         deallocator:nil];
+    if (!mb) {
+      kmtl_shm_free(&_shmAlloc, shmOffset, alignedLen);
+      replyErrorNow(elem, KMTL_ERR_NOMEM, @"newBufferWithBytesNoCopy failed");
+      return;
+    }
+    uint64_t handle = self.nextHandle++;
+    if (handle > 0xFFFFFFFFULL) {
+      mb = nil;
+      kmtl_shm_free(&_shmAlloc, shmOffset, alignedLen);
+      replyErrorNow(elem, KMTL_ERR_NOMEM, @"buffer handle space exhausted");
+      return;
+    }
+    self.usedBytes += alignedLen;
+    KidoMetalBufferSlot *slot = [KidoMetalBufferSlot new];
+    slot.handle = handle;
+    slot.clientId = req.client_id;
+    slot.slotId = cs.slotId;
+    slot.externalShm = YES;
+    slot.shmOffset = shmOffset;
+    slot.alignedLen = alignedLen;
+    slot.requestedLen = reqLen;
+    slot.resourceOptions = req.arg1;
+    slot.hostPtr = ptr;
+    slot.mtlBuffer = mb;
+    self.buffers[@(handle)] = slot;
+    kmtl_gfx_register_buffer(&self->_gfx, handle, req.client_id, slot);
+
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.handle = handle;
+    resp.arg0 = shmOffset;
+    resp.arg1 = alignedLen;
+    replyElemNow(elem, resp, NULL, 0);
     return;
   }
 
@@ -2268,6 +2467,324 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
             resp.arg1 = alignedLen;
             [self completePendingElem:pe resp:resp extra:NULL extraLen:0];
           }];
+}
+
+- (void)handleWriteBuffer:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  if (!cs) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"unknown client");
+    return;
+  }
+  KidoMetalBufferSlot *slot = self.buffers[@(req.handle)];
+  if (!slot || slot.clientId != req.client_id || slot.destroyed) {
+    replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown buffer handle");
+    return;
+  }
+  uint32_t sm = (uint32_t)((slot.resourceOptions & KMTL_RESOURCE_STORAGE_MODE_MASK) >>
+                           KMTL_RESOURCE_STORAGE_MODE_SHIFT);
+  if (sm == KMTL_STORAGE_MODE_PRIVATE || sm == KMTL_STORAGE_MODE_MEMORYLESS) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"buffer is not CPU-writable");
+    return;
+  }
+  uint64_t offset = req.arg0;
+  uint64_t len = req.arg1;
+  NSUInteger avail = elem.readBuffersAvailableByteCount;
+  if (len != (uint64_t)avail || len > KMTL_MAX_IN_PAYLOAD ||
+      offset > slot.alignedLen || len > slot.alignedLen - offset) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid write_buffer offset or length");
+    return;
+  }
+  if (len == 0) {
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+  NSError *err = nil;
+  NSData *payload = [elem readBytesWithExactLength:(NSUInteger)len error:&err];
+  if (!payload || payload.length != (NSUInteger)len) {
+    replyErrorNow(elem, KMTL_ERR_IO, err.localizedDescription ?: @"truncated write_buffer payload");
+    return;
+  }
+  if (slot.inFlightRefs == 0) {
+    void *dstBase = slot.hostPtr ?: slot.mtlBuffer.contents;
+    if (!dstBase) {
+      replyErrorNow(elem, KMTL_ERR_IO, @"buffer backing unavailable");
+      return;
+    }
+    memcpy((uint8_t *)dstBase + offset, payload.bytes, (size_t)len);
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+  uint64_t sessionToken = cs.sessionToken;
+  uint64_t gen = self.deviceGeneration;
+  KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:req.client_id sessionToken:sessionToken];
+  if (!slot.idleWaiters) slot.idleWaiters = [NSMutableArray array];
+  __weak KidoMetalDevice *weakSelf = self;
+  __weak KidoMetalBufferSlot *weakSlot = slot;
+  [slot.idleWaiters addObject:^{
+    KidoMetalDevice *strongSelf = weakSelf;
+    KidoMetalBufferSlot *strongSlot = weakSlot;
+    if (!strongSelf) return;
+    if (![strongSelf isSessionValid:req.client_id token:sessionToken generation:gen]) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_DEV_REMOVED message:@"client closed during write_buffer"];
+      return;
+    }
+    if (!strongSlot || strongSlot.destroyed) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_NOENT message:@"buffer destroyed during write_buffer"];
+      return;
+    }
+    void *dstBase = strongSlot.hostPtr ?: strongSlot.mtlBuffer.contents;
+    if (!dstBase) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_IO message:@"buffer backing unavailable"];
+      return;
+    }
+    memcpy((uint8_t *)dstBase + offset, payload.bytes, (size_t)len);
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    [strongSelf completePendingElem:pe resp:resp extra:NULL extraLen:0];
+  }];
+}
+
+- (void)handleReadBuffer:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  if (!cs) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"unknown client");
+    return;
+  }
+  KidoMetalBufferSlot *slot = self.buffers[@(req.handle)];
+  if (!slot || slot.clientId != req.client_id || slot.destroyed) {
+    replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown buffer handle");
+    return;
+  }
+  uint32_t sm = (uint32_t)((slot.resourceOptions & KMTL_RESOURCE_STORAGE_MODE_MASK) >>
+                           KMTL_RESOURCE_STORAGE_MODE_SHIFT);
+  if (sm == KMTL_STORAGE_MODE_PRIVATE || sm == KMTL_STORAGE_MODE_MEMORYLESS) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"buffer is not CPU-readable");
+    return;
+  }
+  uint64_t offset = req.arg0;
+  uint64_t len = req.arg1;
+  uint32_t maxExtra = maxExtraBytesForElem(elem);
+  if (len > (uint64_t)maxExtra || len > KMTL_MAX_OUT_PAYLOAD ||
+      offset > slot.alignedLen || len > slot.alignedLen - offset) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid read_buffer offset or length");
+    return;
+  }
+  if (len == 0) {
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    replyElemNow(elem, resp, NULL, 0);
+    return;
+  }
+  if (slot.inFlightRefs == 0) {
+    const void *srcBase = slot.hostPtr ?: slot.mtlBuffer.contents;
+    if (!srcBase) {
+      replyErrorNow(elem, KMTL_ERR_IO, @"buffer backing unavailable");
+      return;
+    }
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    replyElemNow(elem, resp, (const uint8_t *)srcBase + offset, (uint32_t)len);
+    return;
+  }
+  uint64_t sessionToken = cs.sessionToken;
+  uint64_t gen = self.deviceGeneration;
+  KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:req.client_id sessionToken:sessionToken];
+  if (!slot.idleWaiters) slot.idleWaiters = [NSMutableArray array];
+  __weak KidoMetalDevice *weakSelf = self;
+  __weak KidoMetalBufferSlot *weakSlot = slot;
+  [slot.idleWaiters addObject:^{
+    KidoMetalDevice *strongSelf = weakSelf;
+    KidoMetalBufferSlot *strongSlot = weakSlot;
+    if (!strongSelf) return;
+    if (![strongSelf isSessionValid:req.client_id token:sessionToken generation:gen]) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_DEV_REMOVED message:@"client closed during read_buffer"];
+      return;
+    }
+    if (!strongSlot || strongSlot.destroyed) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_NOENT message:@"buffer destroyed during read_buffer"];
+      return;
+    }
+    const void *srcBase = strongSlot.hostPtr ?: strongSlot.mtlBuffer.contents;
+    if (!srcBase) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_IO message:@"buffer backing unavailable"];
+      return;
+    }
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    [strongSelf completePendingElem:pe resp:resp extra:((const uint8_t *)srcBase + offset) extraLen:(uint32_t)len];
+  }];
+}
+
+static uint64_t computeBufferChunkDiff(const uint8_t *srcBase,
+                                       struct kmtl_buf_diff_req dreq,
+                                       const uint8_t *expHashes,
+                                       uint8_t *bitmap) {
+  uint64_t dirty = 0ULL;
+  uint64_t chunkCount = (uint64_t)dreq.chunk_count;
+  for (uint64_t ci = 0ULL; ci < chunkCount; ci++) {
+    uint64_t coff = ci * (uint64_t)KMTL_BUF_HASH_CHUNK_BYTES;
+    uint64_t clen = dreq.length - coff;
+    if (clen > (uint64_t)KMTL_BUF_HASH_CHUNK_BYTES) clen = (uint64_t)KMTL_BUF_HASH_CHUNK_BYTES;
+    uint64_t expH = 0ULL;
+    memcpy(&expH, expHashes + ci * sizeof(uint64_t), sizeof(expH));
+    uint64_t curH = kmtl_chunk_hash64(srcBase + dreq.offset + coff, (size_t)clen);
+    if (curH != expH) {
+      bitmap[ci >> 3] |= (uint8_t)(1u << (ci & 7u));
+      dirty++;
+    }
+  }
+  return dirty;
+}
+
+- (void)handleDiffBuffer:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
+  KidoMetalClientState *cs = self.clients[@(req.client_id)];
+  if (!cs) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"unknown client");
+    return;
+  }
+  KidoMetalBufferSlot *slot = self.buffers[@(req.handle)];
+  if (!slot || slot.clientId != req.client_id || slot.destroyed) {
+    replyErrorNow(elem, KMTL_ERR_NOENT, @"unknown buffer handle");
+    return;
+  }
+  uint32_t sm = (uint32_t)((slot.resourceOptions & KMTL_RESOURCE_STORAGE_MODE_MASK) >>
+                           KMTL_RESOURCE_STORAGE_MODE_SHIFT);
+  if (sm == KMTL_STORAGE_MODE_PRIVATE || sm == KMTL_STORAGE_MODE_MEMORYLESS) {
+    replyErrorNow(elem, KMTL_ERR_PERM, @"buffer is not CPU-readable");
+    return;
+  }
+  NSUInteger avail = elem.readBuffersAvailableByteCount;
+  if (avail < sizeof(struct kmtl_buf_diff_req) || avail > KMTL_MAX_IN_PAYLOAD) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid diff_buffer payload size");
+    return;
+  }
+  NSError *err = nil;
+  NSData *payload = [elem readBytesWithExactLength:avail error:&err];
+  if (!payload || payload.length != avail) {
+    replyErrorNow(elem, KMTL_ERR_IO, err.localizedDescription ?: @"truncated diff_buffer payload");
+    return;
+  }
+  struct kmtl_buf_diff_req dreq;
+  memcpy(&dreq, payload.bytes, sizeof(dreq));
+  if (dreq.chunk_bytes != KMTL_BUF_HASH_CHUNK_BYTES ||
+      dreq.offset > slot.alignedLen || dreq.length > slot.alignedLen - dreq.offset) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid diff_buffer range or chunk size");
+    return;
+  }
+  if (dreq.length == 0ULL) {
+    if (dreq.chunk_count != 0u || avail != sizeof(dreq)) {
+      replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid empty diff_buffer request");
+      return;
+    }
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.arg0 = 0ULL;
+    resp.arg1 = slot.gpuWriteGen;
+    replyElemNow(elem, resp, NULL, 0u);
+    return;
+  }
+  uint64_t expectedChunks =
+      (dreq.length + (uint64_t)dreq.chunk_bytes - 1ULL) / (uint64_t)dreq.chunk_bytes;
+  if (expectedChunks == 0ULL || expectedChunks > KMTL_BUF_DIFF_MAX_CHUNKS ||
+      dreq.chunk_count != (uint32_t)expectedChunks) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid diff_buffer chunk count");
+    return;
+  }
+  uint64_t expectedIn = (uint64_t)sizeof(dreq) + expectedChunks * sizeof(uint64_t);
+  if (expectedIn > KMTL_MAX_IN_PAYLOAD || (uint64_t)avail != expectedIn) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"invalid diff_buffer payload length");
+    return;
+  }
+  uint64_t bitmapBytes64 = (expectedChunks + 7ULL) / 8ULL;
+  uint32_t maxExtra = maxExtraBytesForElem(elem);
+  if (bitmapBytes64 > (uint64_t)maxExtra || bitmapBytes64 > KMTL_MAX_OUT_PAYLOAD) {
+    replyErrorNow(elem, KMTL_ERR_INVAL, @"diff_buffer output buffer too small");
+    return;
+  }
+  uint32_t bitmapBytes = (uint32_t)bitmapBytes64;
+
+  if (slot.inFlightRefs == 0) {
+    if (dreq.known_write_gen != 0ULL && slot.gpuWriteGen == dreq.known_write_gen) {
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      resp.arg0 = 0ULL;
+      resp.arg1 = slot.gpuWriteGen;
+      replyElemNow(elem, resp, NULL, 0u);
+      return;
+    }
+    const uint8_t *srcBase = (const uint8_t *)(slot.hostPtr ?: slot.mtlBuffer.contents);
+    if (!srcBase) {
+      replyErrorNow(elem, KMTL_ERR_IO, @"buffer backing unavailable");
+      return;
+    }
+    uint8_t *bitmap = (uint8_t *)calloc(bitmapBytes, 1u);
+    if (!bitmap) {
+      replyErrorNow(elem, KMTL_ERR_NOMEM, @"out of memory allocating diff_buffer bitmap");
+      return;
+    }
+    const uint8_t *expHashes = (const uint8_t *)payload.bytes + sizeof(dreq);
+    uint64_t dirty = computeBufferChunkDiff(srcBase, dreq, expHashes, bitmap);
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.arg0 = dirty;
+    resp.arg1 = slot.gpuWriteGen;
+    replyElemNow(elem, resp, dirty > 0ULL ? bitmap : NULL, dirty > 0ULL ? bitmapBytes : 0u);
+    free(bitmap);
+    return;
+  }
+
+  uint64_t sessionToken = cs.sessionToken;
+  uint64_t gen = self.deviceGeneration;
+  KidoMetalPendingElem *pe = [self trackPendingElem:elem clientId:req.client_id sessionToken:sessionToken];
+  if (!slot.idleWaiters) slot.idleWaiters = [NSMutableArray array];
+  __weak KidoMetalDevice *weakSelf = self;
+  __weak KidoMetalBufferSlot *weakSlot = slot;
+  [slot.idleWaiters addObject:^{
+    KidoMetalDevice *strongSelf = weakSelf;
+    KidoMetalBufferSlot *strongSlot = weakSlot;
+    if (!strongSelf) return;
+    if (![strongSelf isSessionValid:req.client_id token:sessionToken generation:gen]) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_DEV_REMOVED message:@"client closed during diff_buffer"];
+      return;
+    }
+    if (!strongSlot || strongSlot.destroyed) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_NOENT message:@"buffer destroyed during diff_buffer"];
+      return;
+    }
+    if (dreq.known_write_gen != 0ULL && strongSlot.gpuWriteGen == dreq.known_write_gen) {
+      struct kmtl_resp_hdr resp = {0};
+      resp.status = KMTL_OK;
+      resp.arg0 = 0ULL;
+      resp.arg1 = strongSlot.gpuWriteGen;
+      [strongSelf completePendingElem:pe resp:resp extra:NULL extraLen:0u];
+      return;
+    }
+    const uint8_t *srcBase = (const uint8_t *)(strongSlot.hostPtr ?: strongSlot.mtlBuffer.contents);
+    if (!srcBase) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_IO message:@"buffer backing unavailable"];
+      return;
+    }
+    uint8_t *bitmap = (uint8_t *)calloc(bitmapBytes, 1u);
+    if (!bitmap) {
+      [strongSelf failPendingElem:pe status:KMTL_ERR_NOMEM message:@"out of memory allocating diff_buffer bitmap"];
+      return;
+    }
+    const uint8_t *expHashes = (const uint8_t *)payload.bytes + sizeof(dreq);
+    uint64_t dirty = computeBufferChunkDiff(srcBase, dreq, expHashes, bitmap);
+    struct kmtl_resp_hdr resp = {0};
+    resp.status = KMTL_OK;
+    resp.arg0 = dirty;
+    resp.arg1 = strongSlot.gpuWriteGen;
+    [strongSelf completePendingElem:pe
+                               resp:resp
+                              extra:(dirty > 0ULL ? bitmap : NULL)
+                           extraLen:(dirty > 0ULL ? bitmapBytes : 0u)];
+    free(bitmap);
+  }];
 }
 
 #pragma mark - Shaders & Pipelines
@@ -2435,6 +2952,282 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   }
 }
 
+static inline uint16_t kmtl_rd_le16(const uint8_t *p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t kmtl_rd_le32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t kmtl_rd_le64(const uint8_t *p) {
+  return (uint64_t)kmtl_rd_le32(p) | ((uint64_t)kmtl_rd_le32(p + 4) << 32);
+}
+
+static inline void kmtl_wr_le16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void kmtl_wr_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+  p[2] = (uint8_t)((v >> 16) & 0xFFu);
+  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline void kmtl_wr_le64(uint8_t *p, uint64_t v) {
+  kmtl_wr_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+  kmtl_wr_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+/*
+ * Repackage a minimal synthetic MTLB v1.x container (such as KidoVirtioMetal wrapping
+ * QuartzCore runtime AIR bitcode) into a spec-compliant MTLB v2.7 container with
+ * HASH/VERS tags, trailing function-list ENDT, and per-function pub/priv ENDT records
+ * accepted natively by macOS 27+ Metal runtimes.
+ */
+NSData *_Nullable kmtl_upgrade_synthetic_mtlb_v1_to_v2(NSData *src) {
+  if (!src || src.length < 88u) return nil;
+  const uint8_t *b = (const uint8_t *)src.bytes;
+  size_t len = src.length;
+  if (memcmp(b, "MTLB", 4) != 0) return nil;
+  if (kmtl_rd_le16(b + 6) != 1u) return nil;
+
+  uint64_t fn_off = kmtl_rd_le64(b + 24);
+  uint64_t fn_sz = kmtl_rd_le64(b + 32);
+  uint64_t bc_off = kmtl_rd_le64(b + 72);
+  uint64_t bc_sz = kmtl_rd_le64(b + 80);
+  if (fn_off < 88u || fn_off > len - 4u || fn_sz > len - fn_off - 4u) return nil;
+  if (bc_off > len || bc_sz > len - bc_off) return nil;
+
+  uint32_t count = kmtl_rd_le32(b + fn_off);
+  if (count == 0u || count > 256u) return nil;
+
+  typedef struct {
+    const uint8_t *name;
+    uint16_t name_len;
+    uint8_t type;
+    uint64_t bc_rel;
+    const uint8_t *bc;
+    size_t bc_len;
+    bool needs_wrapper;
+    size_t wrapped_len;
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+  } mtlb_fn_rec_t;
+
+  mtlb_fn_rec_t *recs = (mtlb_fn_rec_t *)calloc(count, sizeof(*recs));
+  if (!recs) return nil;
+
+  size_t p = (size_t)fn_off + 4u;
+  size_t fn_end = (size_t)fn_off + 4u + (size_t)fn_sz;
+  size_t new_fn_sz = 0u;
+  size_t new_bc_sz = 0u;
+  bool ok = true;
+
+  for (uint32_t i = 0; i < count; i++) {
+    if (p + 4u > fn_end) { ok = false; break; }
+    uint32_t esz = kmtl_rd_le32(b + p);
+    if (esz < 8u || esz > fn_end - p) { ok = false; break; }
+    size_t q = p + 4u;
+    size_t eend = p + esz;
+    uint64_t bc_rel = 0, mdsz = 0;
+    bool has_name = false, has_offt = false, has_mdsz = false;
+    recs[i].type = 2u;
+    while (q + 4u <= eend) {
+      const uint8_t *tag = b + q;
+      q += 4u;
+      if (memcmp(tag, "ENDT", 4) == 0) break;
+      if (q + 2u > eend) { ok = false; break; }
+      uint16_t tlen = kmtl_rd_le16(b + q);
+      q += 2u;
+      if (tlen > eend - q) { ok = false; break; }
+      if (memcmp(tag, "NAME", 4) == 0 && tlen > 1u) {
+        recs[i].name = b + q;
+        recs[i].name_len = tlen;
+        has_name = true;
+      } else if (memcmp(tag, "TYPE", 4) == 0 && tlen == 1u) {
+        recs[i].type = b[q];
+      } else if (memcmp(tag, "OFFT", 4) == 0 && tlen == 24u) {
+        bc_rel = kmtl_rd_le64(b + q + 16u);
+        has_offt = true;
+      } else if (memcmp(tag, "MDSZ", 4) == 0 && tlen == 8u) {
+        mdsz = kmtl_rd_le64(b + q);
+        has_mdsz = true;
+      }
+      q += tlen;
+    }
+    if (!ok || !has_name || !has_offt || !has_mdsz || mdsz < 4u ||
+        bc_rel > bc_sz || mdsz > bc_sz - bc_rel || mdsz > (uint64_t)(SIZE_MAX - 24u)) {
+      ok = false;
+      break;
+    }
+    /* Reject overlapping bitcode ranges to prevent OOM amplification across functions. */
+    for (uint32_t j = 0; j < i; j++) {
+      uint64_t a0 = bc_rel;
+      uint64_t a1 = bc_rel + mdsz;
+      uint64_t b0 = recs[j].bc_rel;
+      uint64_t b1 = recs[j].bc_rel + (uint64_t)recs[j].bc_len;
+      if (a0 < b1 && b0 < a1) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
+    recs[i].bc_rel = bc_rel;
+    recs[i].bc = b + bc_off + bc_rel;
+    recs[i].bc_len = (size_t)mdsz;
+    bool is_wrapped = (recs[i].bc_len >= 20u && recs[i].bc[0] == 0xDEu && recs[i].bc[1] == 0xC0u &&
+                       recs[i].bc[2] == 0x17u && recs[i].bc[3] == 0x0Bu);
+    recs[i].needs_wrapper = !is_wrapped;
+    size_t raw_total = is_wrapped ? recs[i].bc_len : (20u + recs[i].bc_len);
+    recs[i].wrapped_len = (raw_total + 3u) & ~3u;
+    size_t entry_sz = 4u + (6u + recs[i].name_len) + (6u + 1u) + (6u + 32u) +
+                      (6u + 8u) + (6u + 24u) + (6u + 8u) + 4u;
+    if (entry_sz > SIZE_MAX - new_fn_sz || recs[i].wrapped_len > SIZE_MAX - new_bc_sz) {
+      ok = false;
+      break;
+    }
+    new_fn_sz += entry_sz;
+    new_bc_sz += recs[i].wrapped_len;
+    p += esz;
+  }
+
+  size_t max_wrapped_bc = (bc_sz <= (uint64_t)(SIZE_MAX - (size_t)count * 24u))
+                              ? ((size_t)bc_sz + (size_t)count * 24u)
+                              : SIZE_MAX;
+  if (!ok || new_bc_sz > max_wrapped_bc) {
+    free(recs);
+    return nil;
+  }
+
+  size_t new_fn_off = 88u;
+  size_t new_pub_sz = (size_t)count * 8u;
+  size_t new_priv_sz = (size_t)count * 8u;
+  if (new_fn_sz > SIZE_MAX - (new_fn_off + 8u)) {
+    free(recs);
+    return nil;
+  }
+  size_t new_pub_off = new_fn_off + 4u + new_fn_sz + 4u;
+  if (new_pub_sz > SIZE_MAX - new_pub_off || new_priv_sz > SIZE_MAX - (new_pub_off + new_pub_sz)) {
+    free(recs);
+    return nil;
+  }
+  size_t new_priv_off = new_pub_off + new_pub_sz;
+  size_t new_bc_off = new_priv_off + new_priv_sz;
+  if (new_bc_sz > SIZE_MAX - new_bc_off) {
+    free(recs);
+    return nil;
+  }
+  size_t total_sz = new_bc_off + new_bc_sz;
+  if (total_sz > (size_t)KMTL_MAX_IN_PAYLOAD) {
+    free(recs);
+    return nil;
+  }
+
+  uint8_t *dst = (uint8_t *)calloc(1u, total_sz);
+  if (!dst) {
+    free(recs);
+    return nil;
+  }
+
+  /* Write bitcode payloads first and compute exact SHA-256 hashes. */
+  size_t cur_bc = 0u;
+  for (uint32_t i = 0; i < count; i++) {
+    uint8_t *bp = dst + new_bc_off + cur_bc;
+    if (recs[i].needs_wrapper) {
+      kmtl_wr_le32(bp + 0, 0x0B17C0DEu);
+      kmtl_wr_le32(bp + 4, 0u);
+      kmtl_wr_le32(bp + 8, 20u);
+      kmtl_wr_le32(bp + 12, (uint32_t)recs[i].bc_len);
+      kmtl_wr_le32(bp + 16, 0xFFFFFFFFu);
+      memcpy(bp + 20, recs[i].bc, recs[i].bc_len);
+    } else {
+      memcpy(bp, recs[i].bc, recs[i].bc_len);
+    }
+    CC_SHA256(bp, (CC_LONG)recs[i].wrapped_len, recs[i].hash);
+    cur_bc += recs[i].wrapped_len;
+  }
+
+  /* 88-byte MTLB v2.7 header */
+  memcpy(dst, "MTLB", 4);
+  kmtl_wr_le16(dst + 4, 0x8001u);
+  kmtl_wr_le16(dst + 6, 2u);
+  kmtl_wr_le16(dst + 8, 7u);
+  dst[10] = 0u;
+  dst[11] = 0x81u;
+  kmtl_wr_le16(dst + 12, 15u);
+  kmtl_wr_le16(dst + 14, 0u);
+  kmtl_wr_le64(dst + 16, (uint64_t)total_sz);
+  kmtl_wr_le64(dst + 24, (uint64_t)new_fn_off);
+  kmtl_wr_le64(dst + 32, (uint64_t)new_fn_sz);
+  kmtl_wr_le64(dst + 40, (uint64_t)new_pub_off);
+  kmtl_wr_le64(dst + 48, (uint64_t)new_pub_sz);
+  kmtl_wr_le64(dst + 56, (uint64_t)new_priv_off);
+  kmtl_wr_le64(dst + 64, (uint64_t)new_priv_sz);
+  kmtl_wr_le64(dst + 72, (uint64_t)new_bc_off);
+  kmtl_wr_le64(dst + 80, (uint64_t)new_bc_sz);
+
+  /* Function list */
+  size_t wp = new_fn_off;
+  kmtl_wr_le32(dst + wp, count); wp += 4u;
+  cur_bc = 0u;
+  for (uint32_t i = 0; i < count; i++) {
+    size_t entry_sz = 4u + (6u + recs[i].name_len) + (6u + 1u) + (6u + 32u) +
+                      (6u + 8u) + (6u + 24u) + (6u + 8u) + 4u;
+    kmtl_wr_le32(dst + wp, (uint32_t)entry_sz); wp += 4u;
+
+    memcpy(dst + wp, "NAME", 4); wp += 4u;
+    kmtl_wr_le16(dst + wp, recs[i].name_len); wp += 2u;
+    memcpy(dst + wp, recs[i].name, recs[i].name_len); wp += recs[i].name_len;
+
+    memcpy(dst + wp, "TYPE", 4); wp += 4u;
+    kmtl_wr_le16(dst + wp, 1u); wp += 2u;
+    dst[wp++] = recs[i].type;
+
+    memcpy(dst + wp, "HASH", 4); wp += 4u;
+    kmtl_wr_le16(dst + wp, 32u); wp += 2u;
+    memcpy(dst + wp, recs[i].hash, 32u); wp += 32u;
+
+    memcpy(dst + wp, "MDSZ", 4); wp += 4u;
+    kmtl_wr_le16(dst + wp, 8u); wp += 2u;
+    kmtl_wr_le64(dst + wp, (uint64_t)recs[i].wrapped_len); wp += 8u;
+
+    memcpy(dst + wp, "OFFT", 4); wp += 4u;
+    kmtl_wr_le16(dst + wp, 24u); wp += 2u;
+    kmtl_wr_le64(dst + wp, (uint64_t)i * 8ULL); wp += 8u;
+    kmtl_wr_le64(dst + wp, (uint64_t)i * 8ULL); wp += 8u;
+    kmtl_wr_le64(dst + wp, (uint64_t)cur_bc); wp += 8u;
+
+    memcpy(dst + wp, "VERS", 4); wp += 4u;
+    kmtl_wr_le16(dst + wp, 8u); wp += 2u;
+    kmtl_wr_le16(dst + wp, 2u); wp += 2u;
+    kmtl_wr_le16(dst + wp, 7u); wp += 2u;
+    kmtl_wr_le16(dst + wp, 3u); wp += 2u;
+    kmtl_wr_le16(dst + wp, 2u); wp += 2u;
+
+    memcpy(dst + wp, "ENDT", 4); wp += 4u;
+    cur_bc += recs[i].wrapped_len;
+  }
+  memcpy(dst + wp, "ENDT", 4); wp += 4u;
+
+  /* Per-function empty pub & priv metadata records */
+  for (uint32_t i = 0; i < count; i++) {
+    kmtl_wr_le32(dst + new_pub_off + (size_t)i * 8u, 4u);
+    memcpy(dst + new_pub_off + (size_t)i * 8u + 4u, "ENDT", 4);
+    kmtl_wr_le32(dst + new_priv_off + (size_t)i * 8u, 4u);
+    memcpy(dst + new_priv_off + (size_t)i * 8u + 4u, "ENDT", 4);
+  }
+
+  free(recs);
+  NSData *out = [[NSData alloc] initWithBytesNoCopy:dst length:total_sz freeWhenDone:YES];
+  if (!out) {
+    free(dst);
+    return nil;
+  }
+  return out;
+}
+
 - (void)handleCreateLibraryData:(struct kmtl_req_hdr)req element:(VZVirtioQueueElement *)elem {
   KidoMetalClientState *cs = self.clients[@(req.client_id)];
   if (!cs) {
@@ -2464,9 +3257,23 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
   }
   uint64_t compileStartNs = _tracer ? kmtl_trace_now_ns() : 0;
   id<MTLLibrary> lib = nil;
+  NSData *effectivePayload = payload;
   @try {
     dispatch_data_t dd = dispatch_data_create(payload.bytes, payload.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     lib = [dev newLibraryWithData:dd error:&err];
+    if (!lib) {
+      NSData *upgraded = kmtl_upgrade_synthetic_mtlb_v1_to_v2(payload);
+      if (upgraded) {
+        NSError *retryErr = nil;
+        dispatch_data_t rdd = dispatch_data_create(upgraded.bytes, upgraded.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id<MTLLibrary> rlib = [dev newLibraryWithData:rdd error:&retryErr];
+        if (rlib) {
+          lib = rlib;
+          err = nil;
+          effectivePayload = upgraded;
+        }
+      }
+    }
   } @catch (NSException *ex) {
     NSString *msg = ex.reason ?: @"newLibraryWithData threw exception";
     if (_tracer) {
@@ -2488,7 +3295,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     return;
   }
   uint64_t h = self.nextHandle++;
-  KidoMetalLibJournal *libJournal = [[KidoMetalLibJournal alloc] initWithKind:KMST_LIB_DATA payload:payload];
+  KidoMetalLibJournal *libJournal = [[KidoMetalLibJournal alloc] initWithKind:KMST_LIB_DATA payload:effectivePayload];
   KidoMetalObjEntry *entry = [KidoMetalObjEntry new];
   entry.handle = h;
   entry.clientId = req.client_id;
@@ -2581,6 +3388,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
     entry.clientId = req.client_id;
     entry.obj = fn;
     entry.journal = fnJournal;
+    entry.linkedFunctions = kmtl_linked_functions_for_library(lib, fnName);
     if (_tracer) entry.debugName = fnName;
     self.functions[@(h)] = entry;
     if (dev && fnJournal) {
@@ -2660,6 +3468,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
                entry.clientId = cid;
                entry.obj = fn;
                entry.journal = fnJournal;
+               entry.linkedFunctions = kmtl_linked_functions_for_library(lib, fnName);
                if (self->_tracer) entry.debugName = fnName;
                self.functions[@(h)] = entry;
                if (dev && fnJournal) {
@@ -2713,6 +3522,7 @@ static const void *kMetalDevQueueKey = &kMetalDevQueueKey;
 
   MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
   desc.computeFunction = fn;
+  if (fnEntry.linkedFunctions) desc.linkedFunctions = fnEntry.linkedFunctions;
   if (req.arg0 > 0) desc.maxTotalThreadsPerThreadgroup = (NSUInteger)req.arg0;
   if (req.arg1 & 1ULL) desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
 
@@ -3161,21 +3971,28 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
           }
           struct kmtl_cmd_set_tg_mem c;
           memcpy(&c, rec, sizeof(c));
-          if (c.index >= KMTL_MAX_BUFFER_SLOTS || (c.length & 15u) != 0 ||
-              c.length > dev.maxThreadgroupMemoryLength) {
+          uint64_t alignedTg = alignUpU64((uint64_t)c.length, 16ULL);
+          if (c.index >= KMTL_MAX_BUFFER_SLOTS ||
+              (c.length > 0u && alignedTg == 0ULL) ||
+              alignedTg > dev.maxThreadgroupMemoryLength) {
             bad = YES;
             break;
           }
           uint64_t totalTg = 0;
           for (uint32_t i = 0; i < KMTL_MAX_BUFFER_SLOTS; i++) {
-            totalTg += (i == c.index) ? c.length : tgMemLengths[i];
+            uint64_t slotLen = (i == c.index) ? alignedTg : tgMemLengths[i];
+            if (totalTg > UINT64_MAX - slotLen) {
+              bad = YES;
+              break;
+            }
+            totalTg += slotLen;
           }
-          if (totalTg > dev.maxThreadgroupMemoryLength) {
+          if (bad || totalTg > dev.maxThreadgroupMemoryLength) {
             bad = YES;
             break;
           }
-          tgMemLengths[c.index] = c.length;
-          [compEnc setThreadgroupMemoryLength:c.length atIndex:c.index];
+          tgMemLengths[c.index] = (uint32_t)alignedTg;
+          [compEnc setThreadgroupMemoryLength:(NSUInteger)alignedTg atIndex:c.index];
           break;
         }
 
@@ -3277,7 +4094,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
           [compEnc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)be->aux1
                                      indirectBufferOffset:(NSUInteger)c.offset
                                     threadsPerThreadgroup:MTLSizeMake((NSUInteger)c.tx, (NSUInteger)c.ty, (NSUInteger)c.tz)];
-          kmtl_pin_buffer(&pinList, &pinnedOverflow, slot);
+          kmtl_pin_buffer_ro(&pinList, &pinnedOverflow, slot);
           if (traceCB) {
             if (traceCB->recorded_dispatches < KMTL_TRACE_MAX_DISPATCHES) {
               kmtl_trace_dispatch_t *d = &traceCB->dispatches[traceCB->recorded_dispatches++];
@@ -3344,7 +4161,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
                            toBuffer:(__bridge id<MTLBuffer>)(void *)(uintptr_t)de->aux1
                   destinationOffset:(NSUInteger)c.dst_offset
                                size:(NSUInteger)c.size];
-            kmtl_pin_buffer(&pinList, &pinnedOverflow, src);
+            kmtl_pin_buffer_ro(&pinList, &pinnedOverflow, src);
             kmtl_pin_buffer(&pinList, &pinnedOverflow, dst);
             if (traceCB) traceCB->blit_count++;
           }
@@ -3537,6 +4354,7 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
       for (size_t i = 0; i < pinList.stack_count; i++) {
         KidoMetalBufferSlot *slot = pinList.stack[i];
         slot.inFlightRefs++;
+        if (pinList.stack_written[i]) kmtl_bump_slot_write_gen(slot);
         switch (i) {
         case 0: pin0 = slot; break;
         case 1: pin1 = slot; break;
@@ -3549,10 +4367,12 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
       for (size_t i = 0; i < pinList.stack_count; i++) {
         KidoMetalBufferSlot *slot = pinList.stack[i];
         slot.inFlightRefs++;
+        if (pinList.stack_written[i]) kmtl_bump_slot_write_gen(slot);
         [pinnedBuffers addObject:slot];
       }
       for (KidoMetalBufferSlot *slot in pinnedOverflow) {
         slot.inFlightRefs++;
+        if (pinList.overflow_has_write) kmtl_bump_slot_write_gen(slot);
         [pinnedBuffers addObject:slot];
       }
     }
@@ -3687,6 +4507,9 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
         }
         free(traceCB);
       }
+      if (!ok) {
+        kido_vmm_logf("GPU CB failed seq=%llu err=%s", (unsigned long long)seq, errMsg.UTF8String ?: "(null)");
+      }
       if (!ok && !syncCompleted) {
         [self recordQueueError:qs seq:seq message:errMsg];
       }
@@ -3740,6 +4563,13 @@ static BOOL validateThreadgroupDims(id<MTLDevice> gpu,
     resp.status = KMTL_OK;
     resp.arg0 = seq;
     replyElemNow(elem, resp, NULL, 0);
+  }
+  if (!self.producerSyncEvent && cb.device) {
+    self.producerSyncEvent = [cb.device newEvent];
+  }
+  if (self.producerSyncEvent && cb.device == self.producerSyncEvent.device) {
+    self.producerSyncSeq += 1ULL;
+    [cb encodeSignalEvent:self.producerSyncEvent value:self.producerSyncSeq];
   }
   [cb commit];
 }

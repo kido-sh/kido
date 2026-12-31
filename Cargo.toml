@@ -11,7 +11,7 @@ rust-version = "1.85"
 repository = "https://github.com/kido-sh/kido"
 
 [workspace.dependencies]
-kido-trust = { path = "crates/kido-trust", default-features = false }
+kido-trust = { path = "crates/kido-trust" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -61,5 +61,6 @@ opt-level = 3
 [profile.release]
 lto = true
 codegen-units = 1
-strip = true
+debug = false
+strip = "symbols"
 panic = "abort"

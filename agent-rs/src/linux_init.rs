@@ -83,6 +83,15 @@ pub(crate) fn should_write_hosts(path: &Path) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn write_file_atomic_no_follow(path: &Path, content: &[u8]) -> io::Result<()> {
+    write_file_atomic_no_follow_mode(path, content, 0o644)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn write_file_atomic_no_follow_mode(
+    path: &Path,
+    content: &[u8],
+    mode: libc::mode_t,
+) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -96,7 +105,7 @@ pub(crate) fn write_file_atomic_no_follow(path: &Path, content: &[u8]) -> io::Re
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let raw_fd = unsafe { libc::open(c_tmp.as_ptr(), flags, 0o644 as libc::c_uint) };
+        let raw_fd = unsafe { libc::open(c_tmp.as_ptr(), flags, 0o600 as libc::c_uint) };
         if raw_fd < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EEXIST) {
@@ -106,14 +115,14 @@ pub(crate) fn write_file_atomic_no_follow(path: &Path, content: &[u8]) -> io::Re
             return Err(err);
         }
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        if unsafe { libc::fchmod(owned.as_raw_fd(), 0o644) } != 0 {
-            let err = io::Error::last_os_error();
-            drop(owned);
+        let mut file = fs::File::from(owned);
+        if let Err(err) = file.write_all(content) {
+            drop(file);
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        let mut file = fs::File::from(owned);
-        if let Err(err) = file.write_all(content) {
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+            let err = io::Error::last_os_error();
             drop(file);
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -150,6 +159,77 @@ pub(crate) fn is_distinct_mountpoint(path: &Path, parent: &Path) -> io::Result<b
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn should_preserve_existing_run_mount(run_path: &Path, root_path: &Path) -> bool {
     is_distinct_mountpoint(run_path, root_path).unwrap_or(false)
+}
+
+/// Formats 16 CSPRNG bytes into a 32-hex-char RFC 4122 v4 `machine-id(5)` line (`33` bytes).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn format_machine_id_hex(mut raw: [u8; 16]) -> [u8; 33] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    let mut out = [0u8; 33];
+    for (i, &b) in raw.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out[32] = b'\n';
+    out
+}
+
+/// Atomically rotates a regular non-symlink `machine-id` file using fresh OS CSPRNG bytes,
+/// preserving its existing file mode.
+///
+/// Compatibility policy:
+/// - Absent file (`NotFound`), non-regular file/symlink, or read-only root filesystem
+///   (`ReadOnlyFilesystem`) returns `Ok(false)` without mutating or creating the path.
+/// - OS CSPRNG failure, all-zero CSPRNG output, or unexpected filesystem I/O failure returns
+///   `Err` so `fork_init` fails closed.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn rotate_machine_id_at(path: &Path) -> io::Result<bool> {
+    use rand_core::{OsRng, RngCore};
+    rotate_machine_id_at_with_rng(path, |buf| {
+        OsRng
+            .try_fill_bytes(buf)
+            .map_err(|e| io::Error::other(format!("os csprng failed: {e}")))
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rotate_machine_id_at_with_rng<F>(path: &Path, mut rng: F) -> io::Result<bool>
+where
+    F: FnMut(&mut [u8]) -> io::Result<()>,
+{
+    use std::os::unix::fs::PermissionsExt;
+    use zeroize::Zeroize;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let existing_mode = (meta.permissions().mode() & 0o777) as libc::mode_t;
+    let mode = if existing_mode == 0 {
+        0o444
+    } else {
+        existing_mode
+    };
+    let mut raw = [0u8; 16];
+    rng(&mut raw)?;
+    if raw == [0u8; 16] {
+        return Err(io::Error::other("os csprng returned all-zero machine-id"));
+    }
+    let mut formatted = format_machine_id_hex(raw);
+    raw.zeroize();
+    let res = write_file_atomic_no_follow_mode(path, &formatted, mode);
+    formatted.zeroize();
+    match res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -793,6 +873,64 @@ mod tests {
                 dev_m.dev() != root_m.dev()
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_machine_id_rotation_preserves_mode_skips_symlinks_and_fails_closed_on_csprng_error() {
+        let dir = std::env::temp_dir().join(format!("kido-vmgenid-mid-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Absent file is not created.
+        let missing = dir.join("machine-id");
+        assert!(!rotate_machine_id_at(&missing).unwrap());
+        assert!(!missing.exists());
+
+        // Symlink is never followed or replaced.
+        let target = dir.join("target-mid");
+        fs::write(&target, "0123456789abcdef0123456789abcdef\n").unwrap();
+        let sym = dir.join("sym-mid");
+        symlink(&target, &sym).unwrap();
+        assert!(!rotate_machine_id_at(&sym).unwrap());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "0123456789abcdef0123456789abcdef\n"
+        );
+
+        // Regular 0444 file rotates atomically to distinct 32-hex-char v4 IDs and preserves 0444.
+        let mid = dir.join("etc-machine-id");
+        fs::write(&mid, "00000000000000000000000000000000\n").unwrap();
+        fs::set_permissions(&mid, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // CSPRNG error and all-zero RNG both fail closed without modifying the file.
+        assert!(
+            rotate_machine_id_at_with_rng(&mid, |_| Err(io::Error::other("csprng eio"))).is_err()
+        );
+        assert!(rotate_machine_id_at_with_rng(&mid, |buf| {
+            buf.fill(0);
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&mid).unwrap(),
+            "00000000000000000000000000000000\n"
+        );
+
+        assert!(rotate_machine_id_at(&mid).unwrap());
+        let first = fs::read_to_string(&mid).unwrap();
+        assert_eq!(first.len(), 33);
+        assert!(first.ends_with('\n'));
+        assert!(first[..32].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(first, "00000000000000000000000000000000\n");
+        assert_eq!(fs::symlink_metadata(&mid).unwrap().permissions().mode() & 0o777, 0o444);
+
+        assert!(rotate_machine_id_at(&mid).unwrap());
+        let second = fs::read_to_string(&mid).unwrap();
+        assert_eq!(second.len(), 33);
+        assert_ne!(second, first);
+        assert_eq!(fs::symlink_metadata(&mid).unwrap().permissions().mode() & 0o777, 0o444);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -19,9 +19,8 @@
 #
 # KMTL-PROTO discovery precedence:
 #   1. Explicit KMTL_PROTO_DIR
-#   2. Auto-detected sibling checkout at ../../../kmtl-proto
-#   3. pkg-config kmtl-proto
-#   4. In-tree fallback ../../vmm
+#   2. Canonical in-tree ../../vmm (always preferred over stale sibling checkouts)
+#   3. pkg-config kmtl-proto (fallback if ../../vmm/kmtl_proto.h is absent)
 
 CC ?= gcc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter
@@ -33,7 +32,12 @@ LLVM_LINK_STATIC ?= 0
 UNAME_S := $(shell uname -s)
 OPT_FLAGS := $(filter -O1 -O2 -O3 -Os -Og -Ofast,$(CFLAGS))
 FORTIFY_CFLAGS := $(if $(OPT_FLAGS),-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3,)
-HARDEN_CFLAGS ?= -fstack-protector-strong $(FORTIFY_CFLAGS) -fPIE
+KIDO_ROOT := $(abspath ../..)
+WS_ROOT := $(abspath ../../..)
+RELEASE_STRIP_CFLAGS ?= -fvisibility=hidden -ffile-prefix-map=$(HOME)=/build -ffile-prefix-map=$(WS_ROOT)=/ws -ffile-prefix-map=$(KIDO_ROOT)=/src
+STRIP ?= strip
+ELF_OBJCOPY := $(shell command -v llvm-objcopy 2>/dev/null || (test "$(UNAME_S)" = "Linux" && command -v objcopy 2>/dev/null) || true)
+HARDEN_CFLAGS ?= -fstack-protector-strong $(FORTIFY_CFLAGS) -fPIE $(RELEASE_STRIP_CFLAGS)
 ifeq ($(UNAME_S),Darwin)
   AIR2_CXXSTDLIB := -lc++
   AIR2_DL_LIB :=
@@ -46,29 +50,28 @@ endif
 
 # --- kmtl-proto discovery ---
 KMTL_PROTO_DIR ?=
-KMTL_PROTO_ROOT := $(if $(KMTL_PROTO_DIR),$(KMTL_PROTO_DIR),$(if $(wildcard ../../../kmtl-proto/include/kmtl_proto.h),../../../kmtl-proto,))
+HAS_KMTL_IN_TREE := $(if $(wildcard ../../vmm/kmtl_proto.h),1,0)
 HAS_KMTL_PKGCONFIG := $(shell $(PKG_CONFIG) --exists kmtl-proto 2>/dev/null && echo 1 || echo 0)
 
-ifneq ($(KMTL_PROTO_ROOT),)
-  KMTL_CFLAGS := -I$(KMTL_PROTO_ROOT)/include
-  KMTL_PROTO_HDR := $(KMTL_PROTO_ROOT)/include/kmtl_proto.h
-  KMTL_SHM_HDR := $(KMTL_PROTO_ROOT)/include/kmtl_shm.h
-  KMTL_SHM_SRC := $(KMTL_PROTO_ROOT)/src/kmtl_shm.c
-  KMTL_SHM_OBJ := kmtl_shm.o
+ifneq ($(KMTL_PROTO_DIR),)
+  KMTL_CFLAGS := -I$(KMTL_PROTO_DIR)/include -I../../vmm
+  KMTL_PROTO_HDR := $(KMTL_PROTO_DIR)/include/kmtl_proto.h
+  KMTL_SHM_HDR := $(KMTL_PROTO_DIR)/include/kmtl_shm.h
+  KMTL_LIBS :=
+else ifeq ($(HAS_KMTL_IN_TREE),1)
+  KMTL_CFLAGS := -I../../vmm
+  KMTL_PROTO_HDR := ../../vmm/kmtl_proto.h
+  KMTL_SHM_HDR := ../../vmm/kmtl_shm.h
   KMTL_LIBS :=
 else ifeq ($(HAS_KMTL_PKGCONFIG),1)
-  KMTL_CFLAGS := $(shell $(PKG_CONFIG) --cflags kmtl-proto)
+  KMTL_CFLAGS := $(shell $(PKG_CONFIG) --cflags kmtl-proto) -I../../vmm
   KMTL_PROTO_HDR :=
   KMTL_SHM_HDR :=
-  KMTL_SHM_SRC :=
-  KMTL_SHM_OBJ :=
   KMTL_LIBS := $(shell $(PKG_CONFIG) --libs kmtl-proto)
 else
   KMTL_CFLAGS := -I../../vmm
   KMTL_PROTO_HDR := ../../vmm/kmtl_proto.h
   KMTL_SHM_HDR := ../../vmm/kmtl_shm.h
-  KMTL_SHM_SRC := ../../vmm/kmtl_shm.c
-  KMTL_SHM_OBJ := kmtl_shm.o
   KMTL_LIBS :=
 endif
 
@@ -98,14 +101,15 @@ HAS_AIR2_LOCAL := $(if $(and $(wildcard $(AIR2_INCDIR)/air2.h),$(wildcard $(AIR2
 HAS_AIR2_PKGCONFIG := $(shell $(PKG_CONFIG) --exists air2 2>/dev/null && echo 1 || echo 0)
 
 # Auto-detect whether libair2.a requires LLVM (pure-Rust --no-default-features builds do not).
+# Match undefined LLVM/air2spv symbols rather than Rust CGU ".llvm.<hash>" suffixes.
 ifeq ($(HAS_AIR2_LOCAL),1)
-  AIR2_NEEDS_LLVM ?= $(shell nm -u "$(AIR2_LIBDIR)/libair2.a" 2>/dev/null | grep -Eq 'llvm|LLVMContext|LLVMModule|air2spv_compile_bitcode' && echo 1 || echo 0)
+  AIR2_NEEDS_LLVM ?= $(shell nm -u "$(AIR2_LIBDIR)/libair2.a" 2>/dev/null | grep -Eq '(^|[[:space:]]U[[:space:]]+)_?(_ZNK?4llvm|LLVM|air2spv_compile_bitcode)' && echo 1 || echo 0)
 else
   AIR2_NEEDS_LLVM ?= 0
 endif
 
 AIR2_LOCAL_LINKABLE := $(if $(filter 1,$(HAS_AIR2_LOCAL)),$(if $(filter 1,$(AIR2_NEEDS_LLVM)),$(if $(LLVM_CONFIG),1,0),1),0)
-ENABLE_AIR2 ?= $(if $(or $(filter 1,$(AIR2_LOCAL_LINKABLE)),$(filter 1,$(HAS_AIR2_PKGCONFIG))),1,0)
+ENABLE_AIR2 ?= 0
 
 ifeq ($(ENABLE_AIR2),1)
   ifeq ($(HAS_AIR2_LOCAL),1)
@@ -145,103 +149,188 @@ endif
 
 all: $(OUT)
 
-WORKER_HDRS := vk_worker_internal.h air2_bridge.h vk_bc_decode.h vk_cache.h vk_display.h vk_gfx_align.h vk_gfx_util.h vk_iosurface.h vk_kms.h vk_kmst.h vk_raytracing.h ../../vmm/kmtl_surface.h $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+CORE_DIR := ../gpu-worker
+CORE_LIB := $(CORE_DIR)/libkmtl_worker_core.a
+VK_COMMON_DIR := $(CORE_DIR)/backends/vk_common
+VK_COMMON_LIB := $(CORE_DIR)/libkido_vk_common.a
+VK_COMMON_INC := -I$(VK_COMMON_DIR) -I$(CORE_DIR)/core
+CORE_HDRS := $(wildcard $(CORE_DIR)/core/*.h)
+VK_COMMON_HDRS := $(wildcard $(VK_COMMON_DIR)/*.h)
+VK_COMMON_GFX_SRCS := $(VK_COMMON_DIR)/vk_common_gfx_format.c $(VK_COMMON_DIR)/vk_common_gfx_state.c $(VK_COMMON_DIR)/vk_common_gfx_spv.c
 
-kido-vk-worker.o: kido-vk-worker.c vk_checkpoint_impl.h $(WORKER_HDRS)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
+WORKER_HDRS := vk_worker_internal.h vk_gpu_profile.h air2_bridge.h vk_a8_alias.h vk_bc_decode.h vk_cache.h vk_display.h vk_dmabuf_sync.h vk_gfx_align.h vk_gfx_util.h vk_iosurface.h vk_kms.h vk_kmst.h vk_raytracing.h vk_readback_sync.h vk_sb_lib_cache.h vk_spec_const.h vk_spv_link.h vk_spv_storage_fmt.h vk_tg_spec.h vk_tlas_ref_journal.h ../../vmm/kmtl_surface.h $(CORE_HDRS) $(VK_COMMON_HDRS) $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+COMMIT_HDRS := vk_commit_internal.h $(WORKER_HDRS)
+CKPT_HDRS := vk_checkpoint_internal.h $(WORKER_HDRS)
+CORE_OBJS := kido-vk-worker.o vk_device.o vk_gpu_profile.o vk_buffer.o vk_cmd_slot.o vk_selftest.o vk_air_sandbox.o vk_spv_link.o
+EXTRA_WORKER_TESTS :=
+CKPT_OBJS := vk_checkpoint_save.o vk_checkpoint_restore.o
+COMMIT_OBJS := vk_draw_state.o vk_cmd_validate.o vk_cmd_compute.o vk_cmd_blit.o vk_render_hoist.o vk_cmd_render.o vk_commit.o
+
+kido-vk-worker.o: kido-vk-worker.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ kido-vk-worker.c
+
+vk_device.o: vk_device.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_device.c
+
+vk_gpu_profile.o: vk_gpu_profile.c vk_gpu_profile.h
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_gpu_profile.c
+
+vk_buffer.o: vk_buffer.c ../../vmm/kmtl_chunk_hash.h $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_buffer.c
+
+vk_cmd_slot.o: vk_cmd_slot.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_cmd_slot.c
+
+vk_selftest.o: vk_selftest.c ../../vmm/kmtl_chunk_hash.h $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_selftest.c
+
+vk_air_sandbox.o: vk_air_sandbox.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_air_sandbox.c
+
+vk_spv_link.o: vk_spv_link.c vk_spv_link.h
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_spv_link.c
+
+
+vk_checkpoint_save.o: vk_checkpoint_save.c $(CKPT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_checkpoint_save.c
+
+vk_checkpoint_restore.o: vk_checkpoint_restore.c $(CKPT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_checkpoint_restore.c
 
 vk_pipeline.o: vk_pipeline.c $(WORKER_HDRS)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_pipeline.c
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_pipeline.c
 
 vk_texture.o: vk_texture.c $(WORKER_HDRS)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_texture.c
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_texture.c
 
-vk_render_pass.o: vk_render_pass.c $(WORKER_HDRS)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_render_pass.c
+vk_draw_state.o: vk_draw_state.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_draw_state.c
 
-vk_display.o: vk_display.c vk_display.h
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_display.c
+vk_cmd_validate.o: vk_cmd_validate.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_cmd_validate.c
 
-kmtl_surface.o: ../../vmm/kmtl_surface.c ../../vmm/kmtl_surface.h $(KMTL_PROTO_HDR)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm -c -o $@ ../../vmm/kmtl_surface.c
+vk_cmd_compute.o: vk_cmd_compute.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_cmd_compute.c
 
-vk_raytracing.o: vk_raytracing.c vk_raytracing.h $(KMTL_PROTO_HDR)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_raytracing.c
+vk_cmd_blit.o: vk_cmd_blit.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_cmd_blit.c
 
-vk_bc_decode.o: vk_bc_decode.c vk_bc_decode.h
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_bc_decode.c
+vk_render_hoist.o: vk_render_hoist.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_render_hoist.c
+
+vk_cmd_render.o: vk_cmd_render.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_cmd_render.c
+
+vk_commit.o: vk_commit.c $(COMMIT_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_commit.c
 
 vk_cache.o: vk_cache.c vk_cache.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_cache.c
 
-vk_gfx_align.o: vk_gfx_align.c vk_gfx_align.h
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_gfx_align.c
+vk_tg_spec.o: vk_tg_spec.c vk_tg_spec.h $(KMTL_PROTO_HDR)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -c -o $@ vk_tg_spec.c
 
-vk_gfx_util.o: vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_gfx_util.c
+air2_bridge.o: air2_bridge.c air2_bridge.h $(CORE_DIR)/core/kmtl_core_air_cache.h
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
 
-vk_iosurface.o: vk_iosurface.c vk_iosurface.h $(KMTL_PROTO_HDR)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ vk_iosurface.c
+$(CORE_LIB): $(wildcard $(CORE_DIR)/core/*.c $(CORE_DIR)/core/*.h) $(CORE_DIR)/Makefile ../../vmm/kmtl_surface.c ../../vmm/kmtl_surface.h
+	$(MAKE) -C $(CORE_DIR) CC="$(CC)" KMTL_PROTO_DIR="$(KMTL_PROTO_DIR)" libkmtl_worker_core.a
 
-vk_kms.o: vk_kms.c vk_kms.h
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_kms.c
+$(VK_COMMON_LIB): $(wildcard $(VK_COMMON_DIR)/*.c $(VK_COMMON_DIR)/*.h) $(CORE_HDRS) $(CORE_DIR)/Makefile
+	$(MAKE) -C $(CORE_DIR) CC="$(CC)" KMTL_PROTO_DIR="$(KMTL_PROTO_DIR)" libkido_vk_common.a
 
-vk_kmst.o: vk_kmst.c vk_kmst.h
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_kmst.c
-
-ifneq ($(KMTL_SHM_OBJ),)
-$(KMTL_SHM_OBJ): $(KMTL_SHM_SRC) $(KMTL_SHM_HDR)
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -c -o $@ $(KMTL_SHM_SRC)
+$(OUT): $(CORE_OBJS) $(CKPT_OBJS) vk_pipeline.o vk_texture.o $(COMMIT_OBJS) vk_cache.o vk_tg_spec.o air2_bridge.o $(VK_COMMON_LIB) $(CORE_LIB)
+	$(CC) $(HARDEN_LDFLAGS) -o $@ $(CORE_OBJS) $(CKPT_OBJS) vk_pipeline.o vk_texture.o $(COMMIT_OBJS) vk_cache.o vk_tg_spec.o air2_bridge.o $(VK_COMMON_LIB) $(CORE_LIB) $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
+ifeq ($(UNAME_S),Linux)
+	@if [ -n "$(ELF_OBJCOPY)" ]; then "$(ELF_OBJCOPY)" --strip-all --remove-section=.comment --remove-section=.note.gnu.build-id $@; else $(STRIP) --strip-all $@; fi
 endif
 
-air2_bridge.o: air2_bridge.c air2_bridge.h
-	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(AIR_CFLAGS) -c -o $@ air2_bridge.c
-
-$(OUT): kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_cache.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_iosurface.o vk_kms.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o
-	$(CC) $(HARDEN_LDFLAGS) -o $@ kido-vk-worker.o vk_pipeline.o vk_texture.o vk_render_pass.o vk_bc_decode.o vk_cache.o vk_display.o kmtl_surface.o vk_gfx_align.o vk_gfx_util.o vk_iosurface.o vk_kms.o vk_kmst.o vk_raytracing.o $(KMTL_SHM_OBJ) air2_bridge.o $(KMTL_LIBS) $(AIR2_LIBS) $(LDFLAGS)
-
-test: vk_bc_decode_test vk_cache_test vk_display_test vk_gfx_align_test vk_iosurface_test vk_kms_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
+test: vk_a8_alias_test vk_astc_decode_test vk_bc_decode_test vk_cache_test $(EXTRA_WORKER_TESTS) vk_compiler_sandbox_test vk_display_test vk_dmabuf_sync_test vk_gfx_align_test vk_iosurface_test vk_kms_test vk_readback_sync_test vk_sb_lib_cache_test vk_spv_link_test vk_spv_storage_fmt_test vk_spec_const_test vk_tg_spec_test $(if $(filter 1,$(ENABLE_AIR2)),air2_bridge_test)
+	./vk_a8_alias_test
+	./vk_astc_decode_test
 	./vk_bc_decode_test
 	./vk_cache_test
+	./vk_compiler_sandbox_test
 	./vk_display_test
+	./vk_dmabuf_sync_test
 	./vk_gfx_align_test
 	./vk_iosurface_test
 	./vk_kms_test
+	./vk_readback_sync_test
+	./vk_sb_lib_cache_test
+	./vk_spv_link_test
+	./vk_spv_storage_fmt_test
+	./vk_spec_const_test
+	./vk_tg_spec_test
 ifeq ($(ENABLE_AIR2),1)
 	./air2_bridge_test
 else
 	@echo "air2_bridge_test skipped (ENABLE_AIR2=0; set AIR2_DIR or install pkg-config air2)"
 endif
 
-vk_bc_decode_test: vk_bc_decode_test.c vk_bc_decode.c vk_bc_decode.h
-	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_bc_decode_test.c vk_bc_decode.c
+vk_a8_alias_test: vk_a8_alias_test.c $(VK_COMMON_DIR)/vk_common_a8_alias.c $(VK_COMMON_DIR)/vk_common_a8_alias.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_a8_alias_test.c $(VK_COMMON_DIR)/vk_common_a8_alias.c -lm
 
-vk_cache_test: vk_cache_test.c vk_cache.c vk_cache.h
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_cache_test.c vk_cache.c $(LDFLAGS)
+vk_astc_decode_test: vk_astc_decode_test.c $(VK_COMMON_DIR)/vk_astc_decode.c $(VK_COMMON_DIR)/vk_astc_decode.h $(VK_COMMON_DIR)/vk_common_bc_decode.c $(VK_COMMON_DIR)/vk_common_bc_decode.h
+	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_astc_decode_test.c $(VK_COMMON_DIR)/vk_astc_decode.c $(VK_COMMON_DIR)/vk_common_bc_decode.c -lm
 
-vk_display_test: vk_display_test.c vk_display.c vk_display.h
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_display_test.c vk_display.c
+vk_bc_decode_test: vk_bc_decode_test.c $(VK_COMMON_DIR)/vk_common_bc_decode.c $(VK_COMMON_DIR)/vk_common_bc_decode.h
+	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_bc_decode_test.c $(VK_COMMON_DIR)/vk_common_bc_decode.c
 
-air2_bridge_test: air2_bridge_test.c air2_bridge.c air2_bridge.h
-	$(CC) -O1 -g -std=c99 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(AIR_CFLAGS) $(HARDEN_LDFLAGS) -o $@ air2_bridge_test.c air2_bridge.c $(AIR2_LIBS) -pthread
+vk_cache_test: vk_cache_test.c vk_cache.c vk_cache.h $(CORE_DIR)/core/kmtl_core_cache.c $(CORE_DIR)/core/kmtl_core_cache.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_cache_test.c vk_cache.c $(CORE_DIR)/core/kmtl_core_cache.c $(LDFLAGS)
 
-vk_gfx_align_test: vk_gfx_align_test.c vk_gfx_align.c vk_gfx_align.h
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_gfx_align_test.c vk_gfx_align.c
 
-vk_iosurface_test: vk_iosurface_test.c vk_iosurface.c vk_iosurface.h $(KMTL_PROTO_HDR)
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_iosurface_test.c vk_iosurface.c
+vk_compiler_sandbox_test: vk_compiler_sandbox_test.c $(VK_COMMON_DIR)/vk_common_compiler_seccomp.c $(VK_COMMON_DIR)/vk_common_compiler_seccomp.h $(VK_COMMON_DIR)/vk_common_compiler_sandbox.c $(VK_COMMON_DIR)/vk_common_compiler_sandbox.h $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_compiler_sandbox_test.c $(VK_COMMON_DIR)/vk_common_compiler_seccomp.c $(VK_COMMON_DIR)/vk_common_compiler_sandbox.c
 
-vk_kms_test: vk_kms_test.c vk_kms.c vk_kms.h
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -DKIDO_VK_KMS_NO_VULKAN $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_kms_test.c vk_kms.c
+vk_display_test: vk_display_test.c $(CORE_DIR)/core/kmtl_core_display.c $(CORE_DIR)/core/kmtl_core_display.h vk_display.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_display_test.c $(CORE_DIR)/core/kmtl_core_display.c
 
-vk_graphics_test: vk_graphics_test.c vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
-	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_graphics_test.c vk_gfx_util.c -lm
+air2_bridge_test: air2_bridge_test.c air2_bridge.c air2_bridge.h $(CORE_DIR)/core/kmtl_core_air_cache.c $(CORE_DIR)/core/kmtl_core_air_cache.h $(CORE_DIR)/core/kmtl_core_cache.c $(CORE_DIR)/core/kmtl_core_cache.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(AIR_CFLAGS) $(HARDEN_LDFLAGS) -o $@ air2_bridge_test.c air2_bridge.c $(CORE_DIR)/core/kmtl_core_air_cache.c $(CORE_DIR)/core/kmtl_core_cache.c $(AIR2_LIBS) -pthread
 
-vk_uncap_test: vk_uncap_test.c vk_kmst.c vk_kmst.h $(KMTL_PROTO_HDR)
-	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_uncap_test.c vk_kmst.c
+vk_gfx_align_test: vk_gfx_align_test.c $(VK_COMMON_DIR)/vk_common_gfx_align.c $(VK_COMMON_DIR)/vk_common_gfx_align.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_gfx_align_test.c $(VK_COMMON_DIR)/vk_common_gfx_align.c
 
-vk_raytracing_test: vk_raytracing_test.c vk_raytracing.c vk_raytracing.h vk_gfx_util.c vk_gfx_util.h $(KMTL_PROTO_HDR)
-	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_raytracing_test.c vk_raytracing.c vk_gfx_util.c $(LDFLAGS) -lm
+vk_iosurface_test: vk_iosurface_test.c $(CORE_DIR)/core/kmtl_core_iosurface.c $(CORE_DIR)/core/kmtl_core_iosurface.h vk_iosurface.h $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_iosurface_test.c $(CORE_DIR)/core/kmtl_core_iosurface.c
+
+vk_kms_test: vk_kms_test.c $(VK_COMMON_DIR)/vk_common_kms_core.c $(VK_COMMON_DIR)/vk_common_kms_scan.c $(VK_COMMON_DIR)/vk_common_kms.h $(CORE_DIR)/core/kmtl_core_kms.c $(CORE_DIR)/core/kmtl_core_kms.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -DKIDO_VK_KMS_NO_VULKAN $(HARDEN_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_kms_test.c $(VK_COMMON_DIR)/vk_common_kms_core.c $(VK_COMMON_DIR)/vk_common_kms_scan.c $(CORE_DIR)/core/kmtl_core_kms.c
+
+vk_readback_sync_test: vk_readback_sync_test.c vk_readback_sync.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_readback_sync_test.c
+
+vk_dmabuf_sync_test: vk_dmabuf_sync_test.c vk_dmabuf_sync.h vk_readback_sync.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_dmabuf_sync_test.c
+
+vk_sb_lib_cache_test: vk_sb_lib_cache_test.c vk_sb_lib_cache.h vk_tlas_ref_journal.h $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c $(VK_COMMON_HDRS) $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_sb_lib_cache_test.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c -lm
+
+vk_spv_link_test: vk_spv_link_test.c vk_spv_link.c vk_spv_link.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_spv_link_test.c vk_spv_link.c
+
+vk_spv_storage_fmt_test: vk_spv_storage_fmt_test.c $(VK_COMMON_DIR)/vk_common_spv_storage_fmt.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c $(VK_COMMON_HDRS) $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_spv_storage_fmt_test.c $(VK_COMMON_DIR)/vk_common_spv_storage_fmt.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c -lm
+
+vk_spec_const_test: vk_spec_const_test.c $(VK_COMMON_DIR)/vk_common_spec_const.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c $(VK_COMMON_HDRS) $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_spec_const_test.c $(VK_COMMON_DIR)/vk_common_spec_const.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c -lm
+
+vk_tg_spec_test: vk_tg_spec_test.c vk_tg_spec.c vk_tg_spec.h $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_tg_spec_test.c vk_tg_spec.c
+
+vk_graphics_test: vk_graphics_test.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c $(VK_COMMON_HDRS) ../../vmm/kmtl_chunk_hash.h $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_graphics_test.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c -lm -pthread
+
+vk_uncap_test: vk_uncap_test.c vk_kmst.c vk_kmst.h ../../vmm/kmtl_chunk_hash.h $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(HARDEN_LDFLAGS) -o $@ vk_uncap_test.c vk_kmst.c -pthread
+
+vk_raytracing_test: vk_raytracing_test.c $(VK_COMMON_DIR)/vk_common_raytracing.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c $(VK_COMMON_HDRS) $(KMTL_PROTO_HDR)
+	$(CC) -O1 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_raytracing_test.c $(VK_COMMON_DIR)/vk_common_raytracing.c $(VK_COMMON_GFX_SRCS) $(VK_COMMON_DIR)/vk_common_a8_alias.c $(LDFLAGS) -lm
+
+vk_dmabuf_test: vk_dmabuf_test.c vk_kmst.c vk_kmst.h ../../vmm/kmtl_chunk_hash.h $(KMTL_PROTO_HDR)
+	$(CC) -O2 -g -std=gnu11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) -I../../vmm $(HARDEN_LDFLAGS) -o $@ vk_dmabuf_test.c vk_kmst.c -pthread
 
 clean:
-	rm -rf kido-vk-worker air2_bridge_test vk_bc_decode_test vk_cache_test vk_display_test vk_gfx_align_test vk_iosurface_test vk_kms_test vk_graphics_test vk_uncap_test vk_raytracing_test *.o *.dSYM
+	rm -rf kido-vk-worker air2_bridge_test vk_a8_alias_test vk_astc_decode_test vk_bc_decode_test vk_cache_test $(EXTRA_WORKER_TESTS) vk_compiler_sandbox_test vk_display_test vk_dmabuf_sync_test vk_gfx_align_test vk_iosurface_test vk_kms_test vk_readback_sync_test vk_sb_lib_cache_test vk_spv_link_test vk_spv_storage_fmt_test vk_spec_const_test vk_tg_spec_test vk_graphics_test vk_uncap_test vk_raytracing_test vk_dmabuf_test *.o *.dSYM

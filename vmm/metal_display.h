@@ -6,6 +6,91 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <stdint.h>
+#include <string.h>
+
+#define KIDO_DISPLAY_INFO_MAGIC      0x5053444bu /* "KDSP" LE */
+#define KIDO_DISPLAY_INFO_VERSION_V1 1u
+#define KIDO_DISPLAY_INFO_VERSION_V2 2u
+#define KIDO_DISPLAY_INFO_V1_LEN     88u
+#define KIDO_DISPLAY_INFO_V2_LEN     108u
+#define KIDO_DISPLAY_SCALE_1X        120u
+#define KIDO_DISPLAY_SCALE_2X        240u
+#define KIDO_DISPLAY_TRANSPORT_AUTO  0u
+#define KIDO_DISPLAY_TRANSPORT_HDMI  1u
+#define KIDO_DISPLAY_TRANSPORT_DP    2u
+#define KIDO_DISPLAY_TRANSPORT_INT   3u
+
+typedef struct {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t legacy_mfg_id;
+  uint16_t product_id;
+  uint16_t width_cm;
+  uint16_t height_cm;
+  uint16_t year;
+  uint16_t week;
+  uint16_t reserved;
+  char     mfg_id[4];
+  char     product_name[64];
+  uint32_t preferred_w;
+  uint32_t preferred_h;
+  uint32_t preferred_refresh_mhz;
+  uint32_t scale_120;
+  uint32_t transport;
+} kido_display_info_wire_v2_t;
+
+_Static_assert(sizeof(kido_display_info_wire_v2_t) == KIDO_DISPLAY_INFO_V2_LEN,
+               "kido_display_info_wire_v2_t must be 108 bytes");
+
+static inline void kido_display_info_encode_v2(kido_display_info_wire_v2_t *_Nullable out,
+                                               const char *_Nullable product_name,
+                                               const char *_Nullable mfg_id,
+                                               uint16_t legacy_mfg_id,
+                                               uint16_t product_id,
+                                               uint16_t width_cm,
+                                               uint16_t height_cm,
+                                               uint32_t preferred_w,
+                                               uint32_t preferred_h,
+                                               uint32_t preferred_refresh_mhz,
+                                               uint32_t scale_120,
+                                               uint32_t transport) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->magic = KIDO_DISPLAY_INFO_MAGIC;
+  out->version = KIDO_DISPLAY_INFO_VERSION_V2;
+  out->legacy_mfg_id = legacy_mfg_id ? legacy_mfg_id : 0x2c8fu;
+  out->product_id = product_id ? product_id : 0x1090u;
+  out->width_cm = width_cm ? width_cm : 60u;
+  out->height_cm = height_cm ? height_cm : 34u;
+  out->year = 2026u;
+  out->week = 1u;
+  if (mfg_id && mfg_id[0] && mfg_id[1] && mfg_id[2]) {
+    out->mfg_id[0] = mfg_id[0];
+    out->mfg_id[1] = mfg_id[1];
+    out->mfg_id[2] = mfg_id[2];
+  } else {
+    out->mfg_id[0] = 'K';
+    out->mfg_id[1] = 'D';
+    out->mfg_id[2] = 'O';
+  }
+  out->mfg_id[3] = '\0';
+  const char *name = (product_name && product_name[0]) ? product_name : "Kido Virtual Display";
+  size_t nlen = strlen(name);
+  if (nlen > sizeof(out->product_name) - 1u) {
+    nlen = sizeof(out->product_name) - 1u;
+    while (nlen > 0u && (((unsigned char)name[nlen]) & 0xc0u) == 0x80u) {
+      nlen--;
+    }
+  }
+  memcpy(out->product_name, name, nlen);
+  out->product_name[nlen] = '\0';
+  out->preferred_w = preferred_w;
+  out->preferred_h = preferred_h;
+  out->preferred_refresh_mhz = preferred_refresh_mhz;
+  out->scale_120 = scale_120;
+  out->transport = transport;
+}
 
 #if defined(__MAC_27_0)
 
@@ -21,10 +106,20 @@ API_AVAILABLE(macos(27.0))
 
 @property (nonatomic, readonly) uint32_t initialWidth;
 @property (nonatomic, readonly) uint32_t initialHeight;
+@property (nonatomic, readonly) uint32_t maxRefreshHz;
 @property (nonatomic, readonly) BOOL isClosed;
 @property (nonatomic, readonly) BOOL isHeadless;
 @property (nonatomic, readonly) BOOL isGCMouseActive;
 @property (nonatomic, readonly) uint32_t gcMouseCount;
+/* Optional headless mailbox readback callbacks (used by kido-metal-worker for --web-display). */
+@property (nonatomic, copy, nullable) BOOL (^shouldReadbackFrame)(uint64_t nowNs, BOOL *syncNeededOut);
+@property (nonatomic, copy, nullable) void (^onReadbackPixels)(uint32_t width,
+                                                           uint32_t height,
+                                                           uint32_t mtlPixelFormat,
+                                                           uint32_t bytesPerRow,
+                                                           const uint8_t *pixels,
+                                                           size_t dataLen,
+                                                           uint64_t timestampUs);
 
 /* Must be called on the main thread after NSApplication is initialized. */
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
@@ -57,6 +152,8 @@ API_AVAILABLE(macos(27.0))
 
 - (void)clearResizedFlag;
 - (void)setDisplaySyncEnabled:(BOOL)enabled;
+- (void)setPreferredScale:(uint32_t)scaleFactor refreshHz:(uint32_t)refreshHz;
+- (void)fillDisplayInfoV2:(kido_display_info_wire_v2_t *)outInfo;
 
 /* Event-driven raw input ring (host AppKit / HID / synthetic -> guest). */
 - (BOOL)pushInputEvent:(kmtl_input_event_t)ev;
@@ -78,8 +175,20 @@ API_AVAILABLE(macos(27.0))
       minDurationNs:(uint64_t)minDurationNs
          completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion;
 
+- (void)presentTexture:(id<MTLTexture>)srcTex
+       afterGuestCB:(nullable id<MTLCommandBuffer>)guestCB
+         afterEvent:(nullable id<MTLEvent>)waitEvent
+         eventValue:(uint64_t)waitValue
+        displaySync:(BOOL)displaySync
+              flags:(uint32_t)presentFlags
+       targetTimeNs:(uint64_t)targetTimeNs
+      minDurationNs:(uint64_t)minDurationNs
+         completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion;
+
 - (void)beginShutdown;
 - (void)shutdown;
+/* Synchronously read back and publish one completed texture through onReadbackPixels. */
+- (void)publishTextureNow:(id<MTLTexture>)srcTex;
 
 @end
 

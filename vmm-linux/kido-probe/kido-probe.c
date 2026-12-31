@@ -1874,7 +1874,7 @@ static void print_json(const probe_info_t *p) {
     snprintf(zc_det, sizeof(zc_det), "No Vulkan GPU detected");
   } else if (strcmp(p->zero_copy_tier, "dmabuf") == 0) {
     zc_st = hw_ok;
-    snprintf(zc_val, sizeof(zc_val), "udmabuf (Tier 1)");
+    snprintf(zc_val, sizeof(zc_val), "udmabuf (dmabuf zero-copy)");
     if (p->udmabuf_limit_mb > 0) {
       snprintf(zc_det, sizeof(zc_det), "Zero-copy BAR4 import (pad %llu B, udmabuf limit %d MiB)",
                (unsigned long long)p->buf_extra_pad, p->udmabuf_limit_mb);
@@ -1884,11 +1884,11 @@ static void print_json(const probe_info_t *p) {
     }
   } else if (strcmp(p->zero_copy_tier, "host_ptr") == 0) {
     zc_st = hw_ok;
-    snprintf(zc_val, sizeof(zc_val), "external_memory_host (Tier 2)");
+    snprintf(zc_val, sizeof(zc_val), "external_memory_host (host-ptr zero-copy)");
     snprintf(zc_det, sizeof(zc_det), "Zero-copy host pointer import (align %llu B)", (unsigned long long)p->host_ptr_align);
   } else {
     zc_st = "software";
-    snprintf(zc_val, sizeof(zc_val), "Staging memcpy (Tier 3)");
+    snprintf(zc_val, sizeof(zc_val), "Staging memcpy (fallback)");
     snprintf(zc_det, sizeof(zc_det), "Host-visible Vulkan staging fallback");
   }
   json_cap("zero_copy_tier", zc_st, zc_val, zc_det, true);

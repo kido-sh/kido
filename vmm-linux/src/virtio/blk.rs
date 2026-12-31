@@ -1,13 +1,14 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::thread::{self, JoinHandle};
 
-use crate::boot::zeroize_bytes;
 use crate::memory::GuestMemory;
 use crate::pci::PCI_DEVICE_VIRTIO_BLK;
 use crate::virtio::cow::{
@@ -17,10 +18,14 @@ use crate::virtio::cow::{
 use crate::virtio::cow3::{
     constant_time_eq32, generate_strict_key_file, resolve_cow3_cli_patch, write_tip_file_atomic,
     zeroize_and_unlink_key_file, Cow3Arena, Cow3Config, Cow3ConfigPatch, Cow3Disk, Cow3Profile,
-    ZeroizingKey, COW3_MAGIC,
+    Cow3ReadSink, DirectReadExtent, ZeroizingKey, COW3_MAGIC,
 };
+use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::queue::{DescriptorChain, QueueError, VirtQueue};
-use crate::virtio::{QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1};
+use crate::virtio::{
+    QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_RING_F_EVENT_IDX,
+    VIRTIO_RING_F_INDIRECT_DESC,
+};
 
 const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
 const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
@@ -293,13 +298,15 @@ impl CowDisk {
         Ok(())
     }
 
-    fn read_into_guest(
+    fn read_into_guest_sg(
         &self,
         mut file_off: u64,
-        mut gpa: u64,
+        segs: &[(u64, usize)],
         mut remain: usize,
         mem: &GuestMemory,
     ) -> Result<(), ()> {
+        let mut cursor = SgCursor::new(segs);
+        let mut sub = [(0u64, 0usize); DEFAULT_SEG_MAX as usize];
         while remain > 0 {
             let blk = file_off / COW_BLOCK_SIZE;
             let dirty = self.is_dirty(blk);
@@ -313,28 +320,30 @@ impl CowDisk {
                 run_end = ((next_blk + 1) * COW_BLOCK_SIZE).min(self.disk_bytes);
             }
             let chunk = (run_end.min(target_end) - file_off) as usize;
+            let n = cursor.take_subsegs(chunk, &mut sub).ok_or(())?;
             let res = if dirty {
-                mem.pread_into_guest(&self.overlay, self.data_offset + file_off, gpa, chunk)
+                mem.preadv_into_guest(&self.overlay, self.data_offset + file_off, &sub[..n])
             } else {
-                mem.pread_into_guest(&self.base, file_off, gpa, chunk)
+                mem.preadv_into_guest(&self.base, file_off, &sub[..n])
             };
             if res.is_err() {
                 return Err(());
             }
             file_off += chunk as u64;
-            gpa += chunk as u64;
             remain -= chunk;
         }
         Ok(())
     }
 
-    fn write_from_guest(
+    fn write_from_guest_sg(
         &mut self,
         mut file_off: u64,
-        mut gpa: u64,
+        segs: &[(u64, usize)],
         mut remain: usize,
         mem: &GuestMemory,
     ) -> Result<(), ()> {
+        let mut cursor = SgCursor::new(segs);
+        let mut sub = [(0u64, 0usize); DEFAULT_SEG_MAX as usize];
         let mut blk_buf = [0u8; COW_BLOCK_SIZE as usize];
         while remain > 0 {
             let blk = file_off / COW_BLOCK_SIZE;
@@ -345,21 +354,22 @@ impl CowDisk {
             if in_blk == 0 && remain >= COW_BLOCK_SIZE as usize {
                 let full_blocks = (remain as u64) / COW_BLOCK_SIZE;
                 let chunk = (full_blocks * COW_BLOCK_SIZE) as usize;
+                let n = cursor.take_subsegs(chunk, &mut sub).ok_or(())?;
                 if mem
-                    .pwrite_from_guest(&self.overlay, self.data_offset + file_off, gpa, chunk)
+                    .pwritev_from_guest(&self.overlay, self.data_offset + file_off, &sub[..n])
                     .is_err()
                 {
                     return Err(());
                 }
                 self.mark_dirty_range(blk, full_blocks);
                 file_off += chunk as u64;
-                gpa += chunk as u64;
                 remain -= chunk;
             } else {
                 let chunk = remain.min(blk_len - in_blk);
                 if self.is_dirty(blk) || (in_blk == 0 && chunk == blk_len) {
+                    let n = cursor.take_subsegs(chunk, &mut sub).ok_or(())?;
                     if mem
-                        .pwrite_from_guest(&self.overlay, self.data_offset + file_off, gpa, chunk)
+                        .pwritev_from_guest(&self.overlay, self.data_offset + file_off, &sub[..n])
                         .is_err()
                     {
                         return Err(());
@@ -367,12 +377,7 @@ impl CowDisk {
                     self.mark_dirty_range(blk, 1);
                 } else {
                     read_exact_at_retry(&self.base, blk_off, &mut blk_buf[..blk_len])?;
-                    if mem
-                        .read_slice(gpa, &mut blk_buf[in_blk..in_blk + chunk])
-                        .is_err()
-                    {
-                        return Err(());
-                    }
+                    cursor.read_slice(mem, &mut blk_buf[in_blk..in_blk + chunk])?;
                     write_all_at_retry(
                         &self.overlay,
                         &blk_buf[..blk_len],
@@ -381,7 +386,6 @@ impl CowDisk {
                     self.mark_dirty_range(blk, 1);
                 }
                 file_off += chunk as u64;
-                gpa += chunk as u64;
                 remain -= chunk;
             }
         }
@@ -477,70 +481,1106 @@ enum DiskBackend {
     MemCow(Box<Mutex<MemCowDisk>>),
 }
 
-const COW3_IO_CHUNK: usize = 1024 * 1024;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const DEFAULT_BLK_WORKERS: usize = 4;
+pub const MAX_BLK_WORKERS: usize = 16;
+pub const ENV_BLK_WORKERS: &str = "KIDO_BLK_WORKERS";
+const MAX_BLK_QUEUE_DEPTH: usize = QUEUE_MAX_SIZE as usize;
+const INLINE_JOB_BATCH_CAP: usize = 32;
 
-struct StrictZeroBuf {
-    buf: Vec<u8>,
-    strict: bool,
+/// Controls the number of asynchronous I/O worker threads spawned per `VirtioBlk`.
+/// `Fixed(0)` executes requests synchronously on the queue-kick path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlkWorkerCount {
+    #[default]
+    Auto,
+    Fixed(usize),
 }
 
-impl StrictZeroBuf {
-    fn new(len: usize, strict: bool) -> Self {
+/// Configuration for `VirtioBlk` asynchronous I/O worker threads and post-I/O adaptive spinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlkWorkerConfig {
+    pub count: BlkWorkerCount,
+    /// Explicit post-I/O adaptive spin iterations before sleeping (`None` selects the backend
+    /// default: `BLK_IDLE_SPIN_ITERS` when Linux `ioeventfd` is attached, `0` otherwise;
+    /// `Some(0)` disables adaptive spinning even with `ioeventfd`).
+    pub idle_spin_iters: Option<usize>,
+}
+
+impl BlkWorkerConfig {
+    pub const AUTO: Self = Self {
+        count: BlkWorkerCount::Auto,
+        idle_spin_iters: None,
+    };
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn fixed(n: usize) -> Self {
         Self {
-            buf: vec![0u8; len],
-            strict,
+            count: BlkWorkerCount::Fixed(n),
+            idle_spin_iters: None,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn with_idle_spin_iters(mut self, iters: usize) -> Self {
+        self.idle_spin_iters = Some(iters);
+        self
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub const fn with_default_idle_spin_iters(mut self, iters: usize) -> Self {
+        if self.idle_spin_iters.is_none() {
+            self.idle_spin_iters = Some(iters);
+        }
+        self
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::AUTO);
+        }
+        let n = trimmed.parse::<usize>().map_err(|_| {
+            format!("invalid --blk-workers '{raw}' (expected auto or 0..={MAX_BLK_WORKERS})")
+        })?;
+        if n > MAX_BLK_WORKERS {
+            return Err(format!(
+                "invalid --blk-workers '{raw}' (expected auto or 0..={MAX_BLK_WORKERS})"
+            ));
+        }
+        Ok(Self {
+            count: BlkWorkerCount::Fixed(n),
+            idle_spin_iters: None,
+        })
+    }
+
+    pub fn resolve(cli: Option<Self>, env_val: Option<&str>) -> Result<Self, String> {
+        if let Some(cfg) = cli {
+            return Ok(cfg);
+        }
+        if let Some(raw) = env_val {
+            if !raw.trim().is_empty() {
+                return Self::parse(raw);
+            }
+        }
+        Ok(Self::AUTO)
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn effective_count(self) -> usize {
+        match self.count {
+            BlkWorkerCount::Auto => std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(DEFAULT_BLK_WORKERS)
+                .clamp(1, DEFAULT_BLK_WORKERS),
+            BlkWorkerCount::Fixed(n) => n.min(MAX_BLK_WORKERS),
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn effective_idle_spin_iters(self, has_ioevent: bool) -> usize {
+        match self.idle_spin_iters {
+            Some(explicit) => explicit,
+            None => {
+                if has_ioevent {
+                    BLK_IDLE_SPIN_ITERS
+                } else {
+                    0
+                }
+            }
         }
     }
 }
 
-impl Drop for StrictZeroBuf {
+/// Zero-allocation cursor walking a slice of `(gpa, len)` scatter-gather segments.
+struct SgCursor<'a> {
+    segs: &'a [(u64, usize)],
+    idx: usize,
+    off: usize,
+}
+
+impl<'a> SgCursor<'a> {
+    #[inline]
+    fn new(segs: &'a [(u64, usize)]) -> Self {
+        Self {
+            segs,
+            idx: 0,
+            off: 0,
+        }
+    }
+
+    fn take_subsegs(&mut self, mut len: usize, out: &mut [(u64, usize)]) -> Option<usize> {
+        let mut count = 0usize;
+        while len > 0 {
+            let &(gpa, seg_len) = self.segs.get(self.idx)?;
+            let avail = seg_len - self.off;
+            if avail == 0 {
+                self.idx += 1;
+                self.off = 0;
+                continue;
+            }
+            let take = len.min(avail);
+            if count >= out.len() {
+                return None;
+            }
+            out[count] = (gpa.checked_add(self.off as u64)?, take);
+            count += 1;
+            self.off += take;
+            if self.off == seg_len {
+                self.idx += 1;
+                self.off = 0;
+            }
+            len -= take;
+        }
+        Some(count)
+    }
+
+    fn read_slice(&mut self, mem: &GuestMemory, mut dst: &mut [u8]) -> Result<(), ()> {
+        while !dst.is_empty() {
+            let &(gpa, seg_len) = self.segs.get(self.idx).ok_or(())?;
+            let avail = seg_len - self.off;
+            if avail == 0 {
+                self.idx += 1;
+                self.off = 0;
+                continue;
+            }
+            let take = dst.len().min(avail);
+            let cur_gpa = gpa.checked_add(self.off as u64).ok_or(())?;
+            mem.read_slice(cur_gpa, &mut dst[..take]).map_err(|_| ())?;
+            dst = &mut dst[take..];
+            self.off += take;
+            if self.off == seg_len {
+                self.idx += 1;
+                self.off = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_slice(&mut self, mem: &GuestMemory, mut data: &[u8]) -> Result<(), ()> {
+        while !data.is_empty() {
+            let &(gpa, seg_len) = self.segs.get(self.idx).ok_or(())?;
+            let avail = seg_len - self.off;
+            if avail == 0 {
+                self.idx += 1;
+                self.off = 0;
+                continue;
+            }
+            let take = data.len().min(avail);
+            let cur_gpa = gpa.checked_add(self.off as u64).ok_or(())?;
+            mem.write_slice(cur_gpa, &data[..take]).map_err(|_| ())?;
+            data = &data[take..];
+            self.off += take;
+            if self.off == seg_len {
+                self.idx += 1;
+                self.off = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_range(&mut self, mem: &GuestMemory, mut len: usize) -> Result<(), ()> {
+        while len > 0 {
+            let &(gpa, seg_len) = self.segs.get(self.idx).ok_or(())?;
+            let avail = seg_len - self.off;
+            if avail == 0 {
+                self.idx += 1;
+                self.off = 0;
+                continue;
+            }
+            let take = len.min(avail);
+            let cur_gpa = gpa.checked_add(self.off as u64).ok_or(())?;
+            mem.zero_range(cur_gpa, take).map_err(|_| ())?;
+            len -= take;
+            self.off += take;
+            if self.off == seg_len {
+                self.idx += 1;
+                self.off = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedBlkHeader {
+    req_type: u32,
+    sector: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlkJobKind {
+    Read,
+    Flush,
+    Write,
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+struct BlkJob {
+    queue_index: u16,
+    head_index: u16,
+    expected_gen: u64,
+    kind: BlkJobKind,
+    oversized: bool,
+    header: Option<ParsedBlkHeader>,
+    chain: DescriptorChain,
+}
+
+#[cfg(target_os = "linux")]
+const BLK_EPOLL_TAG_IOEVENT: u64 = 1;
+#[cfg(target_os = "linux")]
+const BLK_EPOLL_TAG_JOB: u64 = 2;
+#[cfg(target_os = "linux")]
+const BLK_EPOLL_TAG_STOP: u64 = 3;
+
+pub const BLK_IDLE_SPIN_ITERS: usize = 256;
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn create_nonblock_eventfd() -> Result<OwnedFd, String> {
+    let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if raw < 0 {
+        return Err(format!(
+            "eventfd(EFD_CLOEXEC|EFD_NONBLOCK) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(target_os = "linux")]
+fn signal_eventfd(fd: RawFd) {
+    let val: u64 = 1;
+    loop {
+        let rc = unsafe {
+            libc::write(
+                fd,
+                (&val as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if rc >= 0 {
+            return;
+        }
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::EINTR {
+            continue;
+        }
+        return;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_eventfd(fd: RawFd) -> bool {
+    let mut val: u64 = 0;
+    loop {
+        let rc = unsafe {
+            libc::read(
+                fd,
+                (&mut val as *mut u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if rc == std::mem::size_of::<u64>() as isize {
+            return val > 0;
+        }
+        if rc < 0 {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn epoll_add_fd(epfd: RawFd, fd: RawFd, events: u32, tag: u64) -> Result<(), String> {
+    let mut ev = libc::epoll_event {
+        events,
+        u64: tag,
+    };
+    let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if (events & (libc::EPOLLEXCLUSIVE as u32)) != 0 && err.raw_os_error() == Some(libc::EINVAL) {
+        let mut fallback = libc::epoll_event {
+            events: events & !(libc::EPOLLEXCLUSIVE as u32),
+            u64: tag,
+        };
+        let rc2 = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut fallback) };
+        if rc2 == 0 {
+            return Ok(());
+        }
+        return Err(format!(
+            "epoll_ctl(ADD) fallback failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Err(format!("epoll_ctl(ADD) failed: {err}"))
+}
+
+#[cfg(target_os = "linux")]
+struct BlkEpollWaiter {
+    epfd: OwnedFd,
+    ioevent_fd: Arc<OwnedFd>,
+    job_efd: OwnedFd,
+    stop_efd: OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl BlkEpollWaiter {
+    fn new(ioevent_fd: Arc<OwnedFd>) -> Result<Self, String> {
+        let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if ep_raw < 0 {
+            return Err(format!(
+                "epoll_create1(EPOLL_CLOEXEC) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let epfd = unsafe { OwnedFd::from_raw_fd(ep_raw) };
+        let job_efd = create_nonblock_eventfd()?;
+        let stop_efd = create_nonblock_eventfd()?;
+        let excl = (libc::EPOLLIN | libc::EPOLLEXCLUSIVE) as u32;
+        epoll_add_fd(epfd.as_raw_fd(), ioevent_fd.as_raw_fd(), excl, BLK_EPOLL_TAG_IOEVENT)?;
+        epoll_add_fd(epfd.as_raw_fd(), job_efd.as_raw_fd(), excl, BLK_EPOLL_TAG_JOB)?;
+        epoll_add_fd(
+            epfd.as_raw_fd(),
+            stop_efd.as_raw_fd(),
+            libc::EPOLLIN as u32,
+            BLK_EPOLL_TAG_STOP,
+        )?;
+        Ok(Self {
+            epfd,
+            ioevent_fd,
+            job_efd,
+            stop_efd,
+        })
+    }
+}
+
+#[derive(Default)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+struct BlkSchedulerState {
+    queue: VecDeque<BlkJob>,
+    active_reads: usize,
+    active_write: bool,
+    active_flush: bool,
+    inflight_total: usize,
+    /// Number of workers currently consuming a drained `ioeventfd` kick (or polling
+    /// `ioeventfd` in the adaptive spin window) before pushing decoded chains into `queue`.
+    /// `drain()` waits for `kick_consumers == 0` so pause/snapshot/migration quiescence
+    /// can never miss a kick already popped from `ioeventfd`.
+    kick_consumers: usize,
+    /// Non-zero while `VirtioBlk::reset()` is draining pre-reset jobs; suppresses new
+    /// `ioeventfd` queue-drain handoffs so concurrent vCPU BAR0 kicks cannot livelock reset.
+    reset_in_progress: usize,
+    sleeping_workers: usize,
+    drain_waiters: usize,
+    /// Non-zero while a control-plane operation holds a starvation-free quiesce gate;
+    /// prevents workers from popping newly queued jobs or consuming new `ioeventfd` kicks
+    /// while waiting only for already-in-flight jobs to finish.
+    quiesce_waiters: usize,
+    #[cfg(target_os = "linux")]
+    job_efd_armed: bool,
+    closed: bool,
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+impl BlkSchedulerState {
+    #[inline]
+    fn is_quiescent(&self) -> bool {
+        self.queue.is_empty() && self.inflight_total == 0 && self.kick_consumers == 0
+    }
+
+    #[inline]
+    fn is_inflight_quiescent(&self) -> bool {
+        self.inflight_total == 0 && self.kick_consumers == 0
+    }
+}
+
+struct KickConsumerGuard<'a>(&'a BlkJobQueue);
+
+impl Drop for KickConsumerGuard<'_> {
     fn drop(&mut self) {
-        if self.strict {
-            zeroize_bytes(&mut self.buf);
+        let mut st = self.0.mu.lock().unwrap();
+        st.kick_consumers = st.kick_consumers.saturating_sub(1);
+        if (st.drain_waiters > 0 && st.is_quiescent())
+            || (st.quiesce_waiters > 0 && st.is_inflight_quiescent())
+        {
+            self.0.drain_cv.notify_all();
         }
     }
 }
 
-fn cow3_read_into_guest(
-    cow3: &mut Cow3Disk,
-    mut file_off: u64,
-    mut gpa: u64,
-    mut remain: usize,
-    mem: &GuestMemory,
-) -> Result<(), CowError> {
-    let strict = cow3.arena().config().isolation == IsolationProfile::Strict;
-    let mut scratch = StrictZeroBuf::new(remain.min(COW3_IO_CHUNK), strict);
-    while remain > 0 {
-        let chunk = remain.min(scratch.buf.len());
-        cow3.read_at(file_off, &mut scratch.buf[..chunk])?;
-        mem.write_slice(gpa, &scratch.buf[..chunk])
-            .map_err(|_| CowError::Io(libc::EIO))?;
-        file_off += chunk as u64;
-        gpa += chunk as u64;
-        remain -= chunk;
+struct BlkQuiesceGuard<'a>(&'a BlkJobQueue);
+
+impl Drop for BlkQuiesceGuard<'_> {
+    fn drop(&mut self) {
+        let notify = {
+            let mut st = self.0.mu.lock().unwrap();
+            st.quiesce_waiters = st.quiesce_waiters.saturating_sub(1);
+            let done = st.quiesce_waiters == 0;
+            #[cfg(target_os = "linux")]
+            if done && !st.queue.is_empty() {
+                if let Some(ep) = self.0.epoll.get() {
+                    if !st.job_efd_armed {
+                        signal_eventfd(ep.job_efd.as_raw_fd());
+                        st.job_efd_armed = true;
+                    }
+                }
+            }
+            done
+        };
+        if notify {
+            self.0.work_cv.notify_all();
+        }
     }
-    Ok(())
 }
 
-fn cow3_write_from_guest(
+enum WorkerWake {
+    Job(BlkJob),
+    IdleRetireTick,
+    Closed,
+}
+
+struct ResetInProgressGuard<'a>(&'a BlkJobQueue);
+
+impl Drop for ResetInProgressGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.mu.lock().unwrap();
+        st.reset_in_progress = st.reset_in_progress.saturating_sub(1);
+    }
+}
+
+struct BlkJobQueue {
+    mu: Mutex<BlkSchedulerState>,
+    work_cv: Condvar,
+    drain_cv: Condvar,
+    work_seq: AtomicU64,
+    idle_spin_iters: AtomicUsize,
+    spinner_active: AtomicBool,
+    retire_timer_armed: AtomicBool,
+    worker_drainers: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    epoll: OnceLock<BlkEpollWaiter>,
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+impl BlkJobQueue {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(BlkSchedulerState::default()),
+            work_cv: Condvar::new(),
+            drain_cv: Condvar::new(),
+            work_seq: AtomicU64::new(0),
+            idle_spin_iters: AtomicUsize::new(0),
+            spinner_active: AtomicBool::new(false),
+            retire_timer_armed: AtomicBool::new(false),
+            worker_drainers: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            epoll: OnceLock::new(),
+        }
+    }
+
+    fn has_ioevent(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.epoll.get().is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attach_ioevent(&self, ioevent_fd: Arc<OwnedFd>) -> Result<(), String> {
+        if self.epoll.get().is_some() {
+            return Err("virtio-blk ioeventfd epoll waiter already attached".to_string());
+        }
+        let waiter = BlkEpollWaiter::new(ioevent_fd)?;
+        self.epoll
+            .set(waiter)
+            .map_err(|_| "virtio-blk ioeventfd epoll waiter already attached".to_string())?;
+        Ok(())
+    }
+
+    fn set_idle_spin_iters(&self, iters: usize) {
+        self.idle_spin_iters.store(iters, Ordering::Release);
+    }
+
+    fn push_batch_inline(&self, inline: &mut [Option<BlkJob>], overflow: &mut Vec<BlkJob>) {
+        if inline.is_empty() && overflow.is_empty() {
+            return;
+        }
+        let wake_mode: u8 = {
+            let mut st = self.mu.lock().unwrap();
+            if st.closed {
+                for slot in inline.iter_mut() {
+                    *slot = None;
+                }
+                overflow.clear();
+                return;
+            }
+            for slot in inline.iter_mut() {
+                if let Some(job) = slot.take() {
+                    st.queue.push_back(job);
+                }
+            }
+            for job in overflow.drain(..) {
+                st.queue.push_back(job);
+            }
+            self.work_seq.fetch_add(1, Ordering::Release);
+            if st.sleeping_workers == 0 || st.active_write || st.quiesce_waiters > 0 {
+                0
+            } else {
+                let awake_drainers = self.worker_drainers.load(Ordering::Acquire);
+                let scan_cap = awake_drainers
+                    .saturating_add(st.sleeping_workers)
+                    .saturating_add(2);
+                let runnable_need = match st.queue.front().map(|j| j.kind) {
+                    Some(BlkJobKind::Write) => {
+                        usize::from(!st.active_flush && st.active_reads == 0)
+                    }
+                    Some(BlkJobKind::Flush) => {
+                        if st.active_flush {
+                            0
+                        } else {
+                            // Flush plus any immediately trailing Read jobs can run concurrently.
+                            1 + st
+                                .queue
+                                .iter()
+                                .skip(1)
+                                .take(scan_cap)
+                                .take_while(|j| j.kind == BlkJobKind::Read)
+                                .count()
+                        }
+                    }
+                    Some(BlkJobKind::Read) => {
+                        let reads = st
+                            .queue
+                            .iter()
+                            .take(scan_cap)
+                            .take_while(|j| j.kind == BlkJobKind::Read)
+                            .count();
+                        let trailing_flush = usize::from(
+                            !st.active_flush
+                                && st
+                                    .queue
+                                    .get(reads)
+                                    .is_some_and(|j| j.kind == BlkJobKind::Flush),
+                        );
+                        reads + trailing_flush
+                    }
+                    None => 0,
+                };
+                if runnable_need <= awake_drainers {
+                    0
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(ep) = self.epoll.get() {
+                        if !st.job_efd_armed {
+                            signal_eventfd(ep.job_efd.as_raw_fd());
+                            st.job_efd_armed = true;
+                        }
+                        0
+                    } else if st.sleeping_workers > 1
+                        && runnable_need.saturating_sub(awake_drainers) > 1
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if st.sleeping_workers > 1
+                        && runnable_need.saturating_sub(awake_drainers) > 1
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            }
+        };
+        if wake_mode == 2 {
+            self.work_cv.notify_all();
+        } else if wake_mode == 1 {
+            self.work_cv.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    fn finish_and_pop_next(
+        &self,
+        prev_kind: Option<BlkJobKind>,
+        vpci_weak: &Weak<VirtioPciDevice>,
+    ) -> Option<BlkJob> {
+        match self.finish_and_pop_next_or_retire(prev_kind, vpci_weak, None) {
+            WorkerWake::Job(j) => Some(j),
+            WorkerWake::IdleRetireTick | WorkerWake::Closed => None,
+        }
+    }
+
+    /// Atomically accounts for completion of the previous job (if any) and pops
+    /// the next runnable job under a single mutex acquisition, using a brief
+    /// single-worker adaptive spin, a starvation-free quiesce gate, optional
+    /// 100 ms idle deferred-retire ticks, and Linux `epoll_wait` (`EPOLLEXCLUSIVE`).
+    fn finish_and_pop_next_or_retire(
+        &self,
+        prev_kind: Option<BlkJobKind>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] vpci_weak: &Weak<
+            VirtioPciDevice,
+        >,
+        idle_retire_pending: Option<&AtomicBool>,
+    ) -> WorkerWake {
+        const IDLE_RETIRE_TIMEOUT_MS: i32 = 100;
+
+        let mut st = self.mu.lock().unwrap();
+        if let Some(kind) = prev_kind {
+            match kind {
+                BlkJobKind::Write => st.active_write = false,
+                BlkJobKind::Flush => st.active_flush = false,
+                BlkJobKind::Read => st.active_reads = st.active_reads.saturating_sub(1),
+            }
+            st.inflight_total = st.inflight_total.saturating_sub(1);
+            if (st.drain_waiters > 0 && st.is_quiescent())
+                || (st.quiesce_waiters > 0 && st.is_inflight_quiescent())
+            {
+                self.drain_cv.notify_all();
+            }
+            if kind != BlkJobKind::Read && !st.queue.is_empty() {
+                self.work_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+        let mut allow_spin = prev_kind.is_some();
+        loop {
+            if st.quiesce_waiters > 0 {
+                if st.closed && st.queue.is_empty() {
+                    return WorkerWake::Closed;
+                }
+                st.sleeping_workers += 1;
+                st = self.work_cv.wait(st).unwrap();
+                st.sleeping_workers = st.sleeping_workers.saturating_sub(1);
+                continue;
+            }
+            if let Some(front) = st.queue.front() {
+                let can_run = match front.kind {
+                    BlkJobKind::Read => !st.active_write,
+                    BlkJobKind::Flush => !st.active_write && !st.active_flush,
+                    BlkJobKind::Write => !st.active_write && !st.active_flush && st.active_reads == 0,
+                };
+                if can_run {
+                    let job = st.queue.pop_front().unwrap();
+                    match job.kind {
+                        BlkJobKind::Write => st.active_write = true,
+                        BlkJobKind::Flush => st.active_flush = true,
+                        BlkJobKind::Read => st.active_reads += 1,
+                    }
+                    st.inflight_total += 1;
+                    let next_runnable = st.queue.front().is_some_and(|next| match next.kind {
+                        BlkJobKind::Read => !st.active_write,
+                        BlkJobKind::Flush => !st.active_write && !st.active_flush,
+                        BlkJobKind::Write => {
+                            !st.active_write && !st.active_flush && st.active_reads == 0
+                        }
+                    });
+                    let more_parallel_runnable = st.sleeping_workers > 0 && next_runnable;
+                    let wake_mode: u8 = if !more_parallel_runnable {
+                        0
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        if let Some(ep) = self.epoll.get() {
+                            if !st.job_efd_armed {
+                                signal_eventfd(ep.job_efd.as_raw_fd());
+                                st.job_efd_armed = true;
+                            }
+                            0
+                        } else if st.sleeping_workers > 1 && st.queue.len() > 1 {
+                            2
+                        } else {
+                            1
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        if st.sleeping_workers > 1 && st.queue.len() > 1 {
+                            2
+                        } else {
+                            1
+                        }
+                    };
+                    drop(st);
+                    if wake_mode == 2 {
+                        self.work_cv.notify_all();
+                    } else if wake_mode == 1 {
+                        self.work_cv.notify_one();
+                    }
+                    return WorkerWake::Job(job);
+                }
+            } else if st.closed {
+                return WorkerWake::Closed;
+            }
+
+            // Brief single-worker adaptive spin right after finishing an I/O to
+            // catch back-to-back QD1 submissions before paying a kernel sleep/wake.
+            let spin_iters = self.idle_spin_iters.load(Ordering::Acquire);
+            if spin_iters > 0
+                && allow_spin
+                && !st.closed
+                && st.reset_in_progress == 0
+                && st.quiesce_waiters == 0
+                && !st.active_write
+                && !st.active_flush
+                && !self.spinner_active.swap(true, Ordering::AcqRel)
+            {
+                allow_spin = false;
+                let seen_seq = self.work_seq.load(Ordering::Acquire);
+                st.kick_consumers += 1;
+                drop(st);
+                let _kick_guard = KickConsumerGuard(self);
+                #[cfg(target_os = "linux")]
+                let mut kicked_io = false;
+                for iter in 0..spin_iters {
+                    if self.work_seq.load(Ordering::Acquire) != seen_seq {
+                        break;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if (iter & 15) == 0 {
+                        if let Some(ep) = self.epoll.get() {
+                            if drain_eventfd(ep.ioevent_fd.as_raw_fd()) {
+                                kicked_io = true;
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = iter;
+                    std::hint::spin_loop();
+                }
+                self.spinner_active.store(false, Ordering::Release);
+                #[cfg(target_os = "linux")]
+                if kicked_io {
+                    self.drain_ioevent_into_queue(vpci_weak);
+                }
+                drop(_kick_guard);
+                st = self.mu.lock().unwrap();
+                continue;
+            }
+
+            let armed_retire_timer = idle_retire_pending
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                && st.queue.is_empty()
+                && st.inflight_total == 0
+                && !st.closed
+                && !self.retire_timer_armed.swap(true, Ordering::AcqRel);
+
+            #[cfg(target_os = "linux")]
+            if let Some(ep) = self.epoll.get() {
+                if st.job_efd_armed {
+                    drain_eventfd(ep.job_efd.as_raw_fd());
+                    st.job_efd_armed = false;
+                }
+                st.sleeping_workers += 1;
+                drop(st);
+
+                let timeout_ms = if armed_retire_timer {
+                    IDLE_RETIRE_TIMEOUT_MS
+                } else {
+                    -1
+                };
+                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+                let n = loop {
+                    let rc = unsafe {
+                        libc::epoll_wait(
+                            ep.epfd.as_raw_fd(),
+                            events.as_mut_ptr(),
+                            events.len() as libc::c_int,
+                            timeout_ms,
+                        )
+                    };
+                    if rc >= 0 {
+                        break rc as usize;
+                    }
+                    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if errno == libc::EINTR {
+                        continue;
+                    }
+                    break 0;
+                };
+                if armed_retire_timer {
+                    self.retire_timer_armed.store(false, Ordering::Release);
+                }
+
+                let mut got_ioevent = false;
+                let mut got_job = false;
+                for ev in &events[..n] {
+                    match ev.u64 {
+                        BLK_EPOLL_TAG_IOEVENT => got_ioevent = true,
+                        BLK_EPOLL_TAG_JOB => got_job = true,
+                        _ => {}
+                    }
+                }
+                st = self.mu.lock().unwrap();
+                st.sleeping_workers = st.sleeping_workers.saturating_sub(1);
+                if got_job && st.job_efd_armed {
+                    drain_eventfd(ep.job_efd.as_raw_fd());
+                    st.job_efd_armed = false;
+                }
+                if armed_retire_timer
+                    && n == 0
+                    && st.queue.is_empty()
+                    && st.inflight_total == 0
+                    && st.quiesce_waiters == 0
+                    && !st.closed
+                    && idle_retire_pending.is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return WorkerWake::IdleRetireTick;
+                }
+                if got_ioevent && !st.closed {
+                    if st.reset_in_progress > 0 {
+                        let _ = drain_eventfd(ep.ioevent_fd.as_raw_fd());
+                    } else if st.quiesce_waiters == 0 && drain_eventfd(ep.ioevent_fd.as_raw_fd()) {
+                        st.kick_consumers += 1;
+                        drop(st);
+                        let _kick_guard = KickConsumerGuard(self);
+                        self.drain_ioevent_into_queue(vpci_weak);
+                        drop(_kick_guard);
+                        st = self.mu.lock().unwrap();
+                    }
+                }
+                continue;
+            }
+
+            st.sleeping_workers += 1;
+            if armed_retire_timer {
+                let (guard, wait_res) = self
+                    .work_cv
+                    .wait_timeout(
+                        st,
+                        std::time::Duration::from_millis(IDLE_RETIRE_TIMEOUT_MS as u64),
+                    )
+                    .unwrap();
+                st = guard;
+                st.sleeping_workers = st.sleeping_workers.saturating_sub(1);
+                self.retire_timer_armed.store(false, Ordering::Release);
+                if wait_res.timed_out()
+                    && st.queue.is_empty()
+                    && st.inflight_total == 0
+                    && st.quiesce_waiters == 0
+                    && !st.closed
+                    && idle_retire_pending.is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return WorkerWake::IdleRetireTick;
+                }
+            } else {
+                st = self.work_cv.wait(st).unwrap();
+                st.sleeping_workers = st.sleeping_workers.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Acquires a starvation-free quiesce gate: stops workers from starting newly queued
+    /// jobs and waits only for already-in-flight jobs and active kick consumers to finish.
+    fn acquire_quiesce(&self) -> BlkQuiesceGuard<'_> {
+        let mut st = self.mu.lock().unwrap();
+        st.quiesce_waiters = st.quiesce_waiters.saturating_add(1);
+        while !st.is_inflight_quiescent() {
+            st = self.drain_cv.wait(st).unwrap();
+        }
+        BlkQuiesceGuard(self)
+    }
+
+    fn drain_ioevent_into_queue(&self, vpci_weak: &Weak<VirtioPciDevice>) {
+        struct DrainerGuard<'a>(&'a AtomicUsize);
+        impl Drop for DrainerGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.worker_drainers.fetch_add(1, Ordering::AcqRel);
+        let _guard = DrainerGuard(&self.worker_drainers);
+        if let Some(vpci) = vpci_weak.upgrade() {
+            vpci.inject_queue(0);
+        }
+    }
+
+    /// Waits under a SINGLE `mu` acquisition until the scheduler is quiescent
+    /// (`queue.is_empty() && inflight_total == 0 && kick_consumers == 0`). When
+    /// `claim_ioevent` is true on Linux with an attached `ioeventfd`, atomically checks
+    /// `drain_eventfd` BEFORE unlocking `mu`:
+    /// - Returns `false` ONLY when BOTH `st.is_quiescent()` AND empty `ioeventfd` hold
+    ///   simultaneously under the same lock (closing the worker-handoff race).
+    /// - Returns `true` with `st.kick_consumers` already incremented by 1 if a pending
+    ///   kick was claimed (caller MUST wrap in `KickConsumerGuard`).
+    fn drain_quiescent_or_claim_ioevent(
+        &self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] claim_ioevent: bool,
+    ) -> bool {
+        let mut st = self.mu.lock().unwrap();
+        if !st.is_quiescent() {
+            st.drain_waiters += 1;
+            while !st.is_quiescent() {
+                st = self.drain_cv.wait(st).unwrap();
+            }
+            st.drain_waiters = st.drain_waiters.saturating_sub(1);
+        }
+        #[cfg(target_os = "linux")]
+        if claim_ioevent {
+            if let Some(ep) = self.epoll.get() {
+                if !st.closed
+                    && st.reset_in_progress == 0
+                    && drain_eventfd(ep.ioevent_fd.as_raw_fd())
+                {
+                    st.kick_consumers += 1;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn drain_for_reset(&self) {
+        {
+            let mut st = self.mu.lock().unwrap();
+            st.reset_in_progress = st.reset_in_progress.saturating_add(1);
+            #[cfg(target_os = "linux")]
+            if let Some(ep) = self.epoll.get() {
+                let _ = drain_eventfd(ep.ioevent_fd.as_raw_fd());
+            }
+        }
+        let _reset_guard = ResetInProgressGuard(self);
+        let mut st = self.mu.lock().unwrap();
+        if !st.is_quiescent() {
+            st.drain_waiters += 1;
+            while !st.is_quiescent() {
+                st = self.drain_cv.wait(st).unwrap();
+            }
+            st.drain_waiters = st.drain_waiters.saturating_sub(1);
+        }
+    }
+
+    fn drain(&self) {
+        let _ = self.drain_quiescent_or_claim_ioevent(false);
+    }
+
+    fn close(&self) {
+        let mut st = self.mu.lock().unwrap();
+        st.closed = true;
+        self.work_seq.fetch_add(1, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Some(ep) = self.epoll.get() {
+            signal_eventfd(ep.stop_efd.as_raw_fd());
+        }
+        drop(st);
+        self.work_cv.notify_all();
+    }
+
+    fn pending_len(&self) -> usize {
+        self.mu.lock().unwrap().queue.len()
+    }
+}
+
+struct ScatterGatherReadSink<'a> {
+    mem: &'a GuestMemory,
+    cursor: SgCursor<'a>,
+}
+
+impl Cow3ReadSink for ScatterGatherReadSink<'_> {
+    fn pread_from_file(
+        &mut self,
+        file: &File,
+        file_offset: u64,
+        len: usize,
+    ) -> Result<(), CowError> {
+        let mut sub = [(0u64, 0usize); DEFAULT_SEG_MAX as usize];
+        let n = self
+            .cursor
+            .take_subsegs(len, &mut sub)
+            .ok_or(CowError::Io(libc::EIO))?;
+        self.mem
+            .preadv_into_guest(file, file_offset, &sub[..n])
+            .map_err(|_| CowError::Io(libc::EIO))?;
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), CowError> {
+        self.cursor
+            .write_slice(self.mem, data)
+            .map_err(|_| CowError::Io(libc::EIO))
+    }
+
+    fn write_zeros(&mut self, len: usize) -> Result<(), CowError> {
+        self.cursor
+            .zero_range(self.mem, len)
+            .map_err(|_| CowError::Io(libc::EIO))
+    }
+}
+
+fn cow3_read_into_guest_sg(
     cow3: &mut Cow3Disk,
-    mut file_off: u64,
-    mut gpa: u64,
-    mut remain: usize,
+    file_off: u64,
+    segs: &[(u64, usize)],
+    remain: usize,
     mem: &GuestMemory,
 ) -> Result<(), CowError> {
-    let strict = cow3.arena().config().isolation == IsolationProfile::Strict;
-    let mut scratch = StrictZeroBuf::new(remain.min(COW3_IO_CHUNK), strict);
-    while remain > 0 {
-        let chunk = remain.min(scratch.buf.len());
-        mem.read_slice(gpa, &mut scratch.buf[..chunk])
+    let mut sink = ScatterGatherReadSink {
+        mem,
+        cursor: SgCursor::new(segs),
+    };
+    cow3.read_into_sink(file_off, remain, &mut sink)
+}
+
+fn read_range_from_guest_sg(
+    segs: &[(u64, usize)],
+    mem: &GuestMemory,
+    mut skip: usize,
+    mut dst: &mut [u8],
+) -> Result<(), CowError> {
+    for &(gpa, seg_len) in segs {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if skip >= seg_len {
+            skip -= seg_len;
+            continue;
+        }
+        let take = dst.len().min(seg_len - skip);
+        let addr = gpa
+            .checked_add(skip as u64)
+            .ok_or(CowError::Io(libc::EIO))?;
+        mem.read_slice(addr, &mut dst[..take])
             .map_err(|_| CowError::Io(libc::EIO))?;
-        cow3.write_at(file_off, &scratch.buf[..chunk])?;
-        file_off += chunk as u64;
-        gpa += chunk as u64;
-        remain -= chunk;
+        dst = &mut dst[take..];
+        skip = 0;
     }
-    Ok(())
+    if dst.is_empty() {
+        Ok(())
+    } else {
+        Err(CowError::Io(libc::EIO))
+    }
+}
+
+fn cow3_write_from_guest_sg(
+    cow3: &mut Cow3Disk,
+    file_off: u64,
+    segs: &[(u64, usize)],
+    remain: usize,
+    mem: &GuestMemory,
+) -> Result<(), CowError> {
+    let mut cursor = SgCursor::new(segs);
+    let mut cursor_off: usize = 0;
+    cow3.write_at_from_fn(file_off, remain, |src_off, dst| {
+        if src_off == cursor_off {
+            cursor
+                .read_slice(mem, dst)
+                .map_err(|()| CowError::Io(libc::EIO))?;
+            cursor_off = cursor_off.saturating_add(dst.len());
+            Ok(())
+        } else {
+            read_range_from_guest_sg(segs, mem, src_off, dst)
+        }
+    })
 }
 
 fn validate_abs_control_path<'a>(raw: &'a str, label: &str) -> Result<&'a Path, String> {
@@ -593,6 +1633,10 @@ impl VirtioDevice for VirtioBlkAdapter {
         mem: &GuestMemory,
     ) -> QueueOutcome {
         self.0.process_queue(queue_index, queue, mem)
+    }
+
+    fn drain_async(&self) -> Result<(), String> {
+        self.0.drain_async()
     }
 
     fn reset(&self) {
@@ -654,12 +1698,27 @@ impl BlkMetrics {
 
 pub struct VirtioBlk {
     backend: RwLock<DiskBackend>,
+    /// Serializes all COW3 metadata/tip mutators (`handle_flush`, `commit_cow3_snapshot`,
+    /// `delete_cow3_snapshot`, `run_cow3_gc`, `VirtioBlk::flush`, idle retire drain) while
+    /// leaving concurrent `Read`s unblocked across unlocked `publish_shared_flush_tip`.
+    cow3_commit_mu: Mutex<()>,
+    cow3_deferred_retire_pending: Arc<AtomicBool>,
     disk_bytes: u64,
     read_only: bool,
     sync_mode: DiskSyncMode,
     disk_id: [u8; 20],
     config: [u8; 64],
     metrics: Arc<BlkMetrics>,
+    dirty_write_seq: AtomicU64,
+    flushed_write_seq: AtomicU64,
+    flush_executed: AtomicU64,
+    flush_coalesced: AtomicU64,
+    vpci: OnceLock<Weak<VirtioPciDevice>>,
+    jobs: Arc<BlkJobQueue>,
+    deferred_notify: AtomicBool,
+    workers_started: AtomicBool,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    worker_pin_cpus: Mutex<Vec<usize>>,
 }
 
 impl VirtioBlk {
@@ -969,17 +2028,35 @@ impl VirtioBlk {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
+    pub fn is_cow3_ephemeral_overlay(&self) -> bool {
+        self.backend
+            .read()
+            .ok()
+            .is_some_and(|g| match &*g {
+                DiskBackend::Cow3(cow3) => cow3.lock().is_ok_and(|c| c.is_ephemeral_overlay()),
+                _ => false,
+            })
+    }
+
     pub fn commit_cow3_snapshot(&self) -> Result<u64, String> {
+        let _quiesce = self.jobs.acquire_quiesce();
         let guard = self
             .backend
             .read()
             .map_err(|_| "disk backend lock poisoned".to_string())?;
+        let _commit_guard = self
+            .cow3_commit_mu
+            .lock()
+            .map_err(|_| "KIDOCOW3 commit lock poisoned".to_string())?;
         match &*guard {
             DiskBackend::Cow3(cow3) => {
                 let mut g = cow3
                     .lock()
                     .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?;
                 let res = g.commit_snapshot();
+                self.cow3_deferred_retire_pending
+                    .store(g.has_deferred_retire_tips(), Ordering::Release);
                 self.metrics.sync_cow3(&g);
                 res
             }
@@ -988,31 +2065,48 @@ impl VirtioBlk {
     }
 
     pub fn delete_cow3_snapshot(&self, snap_id: u64) -> Result<(), String> {
+        let _quiesce = self.jobs.acquire_quiesce();
         let guard = self
             .backend
             .read()
             .map_err(|_| "disk backend lock poisoned".to_string())?;
+        let _commit_guard = self
+            .cow3_commit_mu
+            .lock()
+            .map_err(|_| "KIDOCOW3 commit lock poisoned".to_string())?;
         match &*guard {
-            DiskBackend::Cow3(cow3) => cow3
-                .lock()
-                .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
-                .delete_snapshot(snap_id),
+            DiskBackend::Cow3(cow3) => {
+                let mut g = cow3
+                    .lock()
+                    .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?;
+                let res = g.delete_snapshot(snap_id);
+                self.cow3_deferred_retire_pending
+                    .store(g.has_deferred_retire_tips(), Ordering::Release);
+                res
+            }
             _ => Err("KIDOCOW3 snapshot delete requires a KIDOCOW3 disk backend".to_string()),
         }
     }
 
     #[allow(dead_code)]
     pub fn run_cow3_gc(&self) -> Result<(), String> {
+        let _quiesce = self.jobs.acquire_quiesce();
         let guard = self
             .backend
             .read()
             .map_err(|_| "disk backend lock poisoned".to_string())?;
+        let _commit_guard = self
+            .cow3_commit_mu
+            .lock()
+            .map_err(|_| "KIDOCOW3 commit lock poisoned".to_string())?;
         match &*guard {
             DiskBackend::Cow3(cow3) => {
                 let mut g = cow3
                     .lock()
                     .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?;
                 let _ = g.run_gc()?;
+                self.cow3_deferred_retire_pending
+                    .store(g.has_deferred_retire_tips(), Ordering::Release);
                 self.metrics.sync_cow3(&g);
                 Ok(())
             }
@@ -1020,12 +2114,50 @@ impl VirtioBlk {
         }
     }
 
+    fn drain_cow3_deferred_retire_tips(&self) {
+        let Ok(guard) = self.backend.read() else {
+            return;
+        };
+        let Ok(_commit_guard) = self.cow3_commit_mu.lock() else {
+            return;
+        };
+        if let DiskBackend::Cow3(cow3) = &*guard {
+            if let Ok(mut g) = cow3.lock() {
+                g.drain_deferred_retire_tips();
+                self.cow3_deferred_retire_pending
+                    .store(g.has_deferred_retire_tips(), Ordering::Release);
+            }
+        }
+    }
+
     /// Commits a `KIDOCOW3` snapshot and records `<snap_id>\n` atomically at `dst_path`.
+    /// Only rolls back `snap_id` on pre-rename errors; once `renameat` may have published
+    /// `dst_path`, preserves `snap_id` so the promoted tip never references a deleted snapshot.
     pub fn commit_cow3_snapshot_to_file(&self, dst_path: &Path) -> Result<u64, String> {
+        self.commit_cow3_snapshot_to_file_with(
+            dst_path,
+            crate::virtio::cow3::write_tip_file_atomic_typed,
+        )
+    }
+
+    fn commit_cow3_snapshot_to_file_with<F>(
+        &self,
+        dst_path: &Path,
+        write_tip: F,
+    ) -> Result<u64, String>
+    where
+        F: FnOnce(&Path, u64) -> Result<(), crate::virtio::cow3::TipWriteError>,
+    {
         let snap_id = self.commit_cow3_snapshot()?;
-        if let Err(e) = crate::virtio::cow3::write_tip_file_atomic(dst_path, snap_id) {
-            let _ = self.delete_cow3_snapshot(snap_id);
-            return Err(format!("write KIDOCOW3 snapshot metadata '{}': {e}", dst_path.display()));
+        if let Err(e) = write_tip(dst_path, snap_id) {
+            if matches!(e, crate::virtio::cow3::TipWriteError::PreRename(_)) {
+                let _ = self.delete_cow3_snapshot(snap_id);
+            }
+            return Err(format!(
+                "write KIDOCOW3 snapshot metadata '{}': {}",
+                dst_path.display(),
+                e.into_message()
+            ));
         }
         Ok(snap_id)
     }
@@ -1037,16 +2169,35 @@ impl VirtioBlk {
         parent_snap_id: u64,
         dst_path: &Path,
     ) -> Result<crate::virtio::cow3::DeltaExportStats, String> {
+        let _quiesce = self.jobs.acquire_quiesce();
         let guard = self
             .backend
             .read()
             .map_err(|_| "disk backend lock poisoned".to_string())?;
+        let _commit_guard = self
+            .cow3_commit_mu
+            .lock()
+            .map_err(|_| "KIDOCOW3 commit lock poisoned".to_string())?;
         match &*guard {
             DiskBackend::Cow3(cow3) => cow3
                 .lock()
                 .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
                 .export_delta_live(parent_snap_id, dst_path),
             _ => Err("KC3DLT01 delta export requires a KIDOCOW3 disk backend".to_string()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[allow(dead_code)]
+    pub fn cow3_active_snap_id(&self) -> Option<u64> {
+        let guard = self.backend.read().ok()?;
+        match &*guard {
+            DiskBackend::Cow3(cow3) => cow3.lock().ok().map(|g| g.active_snap_id()),
+            _ => None,
         }
     }
 
@@ -1059,16 +2210,55 @@ impl VirtioBlk {
         parent_snap_id: u64,
         dst_path: &Path,
     ) -> Result<crate::virtio::cow3::DeltaExportStats, String> {
+        let _quiesce = self.jobs.acquire_quiesce();
         let guard = self
             .backend
             .read()
             .map_err(|_| "disk backend lock poisoned".to_string())?;
+        let _commit_guard = self
+            .cow3_commit_mu
+            .lock()
+            .map_err(|_| "KIDOCOW3 commit lock poisoned".to_string())?;
         match &*guard {
             DiskBackend::Cow3(cow3) => cow3
                 .lock()
                 .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
                 .export_delta_snapshot(target_snap_id, parent_snap_id, dst_path),
             _ => Err("KC3DLT01 delta export requires a KIDOCOW3 disk backend".to_string()),
+        }
+    }
+
+    /// Exports an immutable committed `KIDOCOW3` snapshot delta during a live VM pre-copy
+    /// round. On shared arenas, opens an independent read-only arena handle after releasing
+    /// `Mutex<Cow3Disk>` so live guest disk I/O proceeds concurrently without stalling.
+    #[allow(dead_code)]
+    pub fn export_cow3_snapshot_delta_live(
+        &self,
+        target_snap_id: u64,
+        parent_snap_id: u64,
+        dst_path: &Path,
+    ) -> Result<crate::virtio::cow3::DeltaExportStats, String> {
+        let ro_handle = {
+            let guard = self
+                .backend
+                .read()
+                .map_err(|_| "disk backend lock poisoned".to_string())?;
+            match &*guard {
+                DiskBackend::Cow3(cow3) => cow3
+                    .lock()
+                    .map_err(|_| "KIDOCOW3 backend lock poisoned".to_string())?
+                    .ro_export_handle(),
+                _ => {
+                    return Err(
+                        "KC3DLT01 delta export requires a KIDOCOW3 disk backend".to_string()
+                    );
+                }
+            }
+        };
+        if let Some(handle) = ro_handle {
+            handle.export_delta_snapshot(target_snap_id, parent_snap_id, dst_path)
+        } else {
+            self.export_cow3_snapshot_delta(target_snap_id, parent_snap_id, dst_path)
         }
     }
 
@@ -1122,6 +2312,7 @@ impl VirtioBlk {
 
     /// Promotes an ephemeral `MemCowDisk` overlay into an immutable `KIDOCOW2` layer file.
     pub fn promote_to_cow2(&self, dst_path: &Path) -> Result<u64, String> {
+        self.drain_inflight();
         let guard = self
             .backend
             .read()
@@ -1152,6 +2343,7 @@ impl VirtioBlk {
         tip_file: Option<&Path>,
     ) -> Result<u64, String> {
         cfg.validate()?;
+        self.drain_inflight();
         let mut backend_guard = self
             .backend
             .write()
@@ -1305,6 +2497,7 @@ impl VirtioBlk {
         drop(mem_cow);
         self.metrics.sync_cow3(&cow3);
         *backend_guard = DiskBackend::Cow3(Box::new(Mutex::new(cow3)));
+        self.dirty_write_seq.fetch_add(1, Ordering::AcqRel);
         Ok(snap_id)
     }
 
@@ -1534,13 +2727,274 @@ impl VirtioBlk {
 
         Self {
             backend: RwLock::new(backend),
+            cow3_commit_mu: Mutex::new(()),
+            cow3_deferred_retire_pending: Arc::new(AtomicBool::new(false)),
             disk_bytes,
             read_only,
             sync_mode,
             disk_id,
             config,
             metrics,
+            dirty_write_seq: AtomicU64::new(0),
+            flushed_write_seq: AtomicU64::new(0),
+            flush_executed: AtomicU64::new(0),
+            flush_coalesced: AtomicU64::new(0),
+            vpci: OnceLock::new(),
+            jobs: Arc::new(BlkJobQueue::new()),
+            deferred_notify: AtomicBool::new(false),
+            workers_started: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
+            worker_pin_cpus: Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub fn set_worker_pin_cpus(&self, cpus: Vec<usize>) {
+        *self.worker_pin_cpus.lock().unwrap() = cpus;
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub fn is_encrypted(&self) -> bool {
+        let Ok(guard) = self.backend.read() else {
+            return false;
+        };
+        match &*guard {
+            DiskBackend::Raw(_) | DiskBackend::Cow(_) | DiskBackend::Cow2(_) => false,
+            DiskBackend::Cow3(cow3) => cow3.lock().is_ok_and(|g| g.is_encrypted()),
+            DiskBackend::MemCow(mem) => mem.lock().is_ok_and(|g| g.is_encrypted()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn start_workers(
+        self: &Arc<Self>,
+        vpci: Arc<VirtioPciDevice>,
+        mem: Arc<GuestMemory>,
+    ) -> Result<(), String> {
+        self.start_workers_with_config(vpci, mem, BlkWorkerConfig::AUTO)
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn start_workers_with_config(
+        self: &Arc<Self>,
+        vpci: Arc<VirtioPciDevice>,
+        mem: Arc<GuestMemory>,
+        worker_cfg: BlkWorkerConfig,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.start_workers_with_config_and_ioevent(vpci, mem, worker_cfg, None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.start_workers_inner(vpci, mem, worker_cfg)
+        }
+    }
+
+    /// Creates and attaches the Linux `epoll` waiter + `ioeventfd` BEFORE any `KVM_IOEVENTFD`
+    /// is registered with `PciBus`/KVM, so initialization failure cleanly falls back to MMIO +
+    /// condvar without ever arming an unread kernel `ioeventfd`.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn prepare_ioevent(&self) -> Result<Arc<OwnedFd>, String> {
+        let efd = Arc::new(create_nonblock_eventfd()?);
+        self.jobs.attach_ioevent(Arc::clone(&efd))?;
+        Ok(efd)
+    }
+
+    #[cfg(test)]
+    pub fn set_idle_spin_iters(&self, iters: usize) {
+        self.jobs.set_idle_spin_iters(iters);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn start_workers_with_config_and_ioevent(
+        self: &Arc<Self>,
+        vpci: Arc<VirtioPciDevice>,
+        mem: Arc<GuestMemory>,
+        worker_cfg: BlkWorkerConfig,
+        ioevent_fd: Option<Arc<OwnedFd>>,
+    ) -> Result<(), String> {
+        let worker_count = worker_cfg.effective_count();
+        if worker_count == 0 {
+            return Ok(());
+        }
+        if let Some(efd) = ioevent_fd {
+            self.jobs.attach_ioevent(efd)?;
+        }
+        self.start_workers_inner(vpci, mem, worker_cfg)
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    fn start_workers_inner(
+        self: &Arc<Self>,
+        vpci: Arc<VirtioPciDevice>,
+        mem: Arc<GuestMemory>,
+        worker_cfg: BlkWorkerConfig,
+    ) -> Result<(), String> {
+        let worker_count = worker_cfg.effective_count();
+        if worker_count == 0 {
+            return Ok(());
+        }
+        let mut workers = self.workers.lock().unwrap();
+        if !workers.is_empty() {
+            return Err("VirtioBlk workers already started".to_string());
+        }
+        let _ = self.vpci.set(Arc::downgrade(&vpci));
+        self.jobs
+            .set_idle_spin_iters(worker_cfg.effective_idle_spin_iters(self.jobs.has_ioevent()));
+        let pin_cpus: Arc<[usize]> = Arc::from(self.worker_pin_cpus.lock().unwrap().as_slice());
+        let mut spawn_err: Option<String> = None;
+        for idx in 0..worker_count {
+            let blk_weak = Arc::downgrade(self);
+            let jobs = Arc::clone(&self.jobs);
+            let vpci_weak = Arc::downgrade(&vpci);
+            let mem_arc = Arc::clone(&mem);
+            let t_pin = Arc::clone(&pin_cpus);
+            let retire_pending = Arc::clone(&self.cow3_deferred_retire_pending);
+            match thread::Builder::new()
+                .name(format!("virtioblk-{idx}"))
+                .spawn(move || {
+                    Self::worker_loop(blk_weak, jobs, vpci_weak, mem_arc, t_pin, retire_pending)
+                })
+            {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    spawn_err = Some(format!("spawn virtioblk worker {idx}: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = spawn_err {
+            drop(workers);
+            self.shutdown();
+            return Err(err);
+        }
+        self.workers_started.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn drain_inflight(&self) {
+        if self.workers_started.load(Ordering::Acquire) || !self.workers.lock().unwrap().is_empty()
+        {
+            #[cfg(target_os = "linux")]
+            if self.jobs.has_ioevent() {
+                const MAX_DRAIN_ROUNDS: usize = MAX_BLK_QUEUE_DEPTH * 4;
+                for _ in 0..MAX_DRAIN_ROUNDS {
+                    if !self.jobs.drain_quiescent_or_claim_ioevent(true) {
+                        return;
+                    }
+                    let kick_guard = KickConsumerGuard(&self.jobs);
+                    let progressed = self
+                        .vpci
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|vpci| vpci.queue_ready(0) && vpci.inject_queue_checked(0));
+                    drop(kick_guard);
+                    if !progressed {
+                        self.jobs.drain();
+                        return;
+                    }
+                }
+                self.jobs.drain();
+                return;
+            }
+            self.jobs.drain();
+        }
+    }
+
+    fn drain_for_reset(&self) {
+        if self.workers_started.load(Ordering::Acquire) || !self.workers.lock().unwrap().is_empty()
+        {
+            self.jobs.drain_for_reset();
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn shutdown(&self) {
+        self.workers_started.store(false, Ordering::Release);
+        self.jobs.drain();
+        self.jobs.close();
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.workers.lock().unwrap());
+        let me = thread::current().id();
+        for h in handles {
+            if h.thread().id() != me {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    fn worker_loop(
+        blk_weak: Weak<Self>,
+        jobs: Arc<BlkJobQueue>,
+        vpci_weak: Weak<VirtioPciDevice>,
+        mem: Arc<GuestMemory>,
+        pin_cpus: Arc<[usize]>,
+        retire_pending: Arc<AtomicBool>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if !pin_cpus.is_empty() {
+            let _ = crate::affinity::pin_current_thread(&pin_cpus);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pin_cpus;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        crate::hvf_qos::apply_role(crate::hvf_qos::QosRole::IoFast);
+        let mut prev_kind: Option<BlkJobKind> = None;
+        loop {
+            match jobs.finish_and_pop_next_or_retire(prev_kind, &vpci_weak, Some(&retire_pending)) {
+                WorkerWake::Closed => break,
+                WorkerWake::IdleRetireTick => {
+                    if let Some(blk) = blk_weak.upgrade() {
+                        blk.drain_cow3_deferred_retire_tips();
+                    }
+                    prev_kind = None;
+                }
+                WorkerWake::Job(job) => {
+                    let kind = job.kind;
+                    if let (Some(blk), Some(vpci)) = (blk_weak.upgrade(), vpci_weak.upgrade()) {
+                        if vpci.reset_generation() == job.expected_gen {
+                            let (status_gpa, status, used_len) = if job.oversized {
+                                let status_gpa = job
+                                    .chain
+                                    .descriptors
+                                    .last()
+                                    .filter(|d| d.is_write() && d.len >= 1)
+                                    .map(|d| d.addr);
+                                let used_len = u32::from(status_gpa.is_some());
+                                (status_gpa, VIRTIO_BLK_S_IOERR, used_len)
+                            } else {
+                                blk.execute_chain_deferred_status(&job.chain, job.header, &mem)
+                            };
+                            vpci.complete_used_status(
+                                job.queue_index,
+                                job.head_index,
+                                job.expected_gen,
+                                status_gpa,
+                                status,
+                                used_len,
+                            );
+                            if vpci.reset_generation() == job.expected_gen
+                                && blk.deferred_notify.swap(false, Ordering::AcqRel)
+                            {
+                                vpci.inject_queue(job.queue_index);
+                            }
+                        }
+                    }
+                    prev_kind = Some(kind);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn flush_counts(&self) -> (u64, u64) {
+        (
+            self.flush_executed.load(Ordering::Relaxed),
+            self.flush_coalesced.load(Ordering::Relaxed),
+        )
     }
 
     #[allow(dead_code)]
@@ -1561,25 +3015,61 @@ impl VirtioBlk {
         self.disk_bytes / SECTOR_SIZE
     }
 
-    fn execute_chain(&self, chain: &DescriptorChain, mem: &GuestMemory) -> (u8, u32) {
+    #[inline]
+    fn parse_chain_header(chain: &DescriptorChain, mem: &GuestMemory) -> Option<ParsedBlkHeader> {
         if chain.descriptors.len() < 2 {
-            return (VIRTIO_BLK_S_IOERR, 0);
+            return None;
+        }
+        let hdr_desc = chain.descriptors[0];
+        if hdr_desc.is_write() || hdr_desc.len < 16 {
+            return None;
+        }
+        let mut hdr = [0u8; 16];
+        if mem.read_slice(hdr_desc.addr, &mut hdr).is_err() {
+            return None;
+        }
+        Some(ParsedBlkHeader {
+            req_type: u32::from_le_bytes(hdr[0..4].try_into().unwrap()),
+            sector: u64::from_le_bytes(hdr[8..16].try_into().unwrap()),
+        })
+    }
+
+    #[inline]
+    fn header_job_kind(header: Option<ParsedBlkHeader>) -> BlkJobKind {
+        match header.map(|h| h.req_type) {
+            Some(VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_DISCARD) => BlkJobKind::Write,
+            Some(VIRTIO_BLK_T_FLUSH) => BlkJobKind::Flush,
+            _ => BlkJobKind::Read,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn header_is_exclusive(header: Option<ParsedBlkHeader>) -> bool {
+        Self::header_job_kind(header) != BlkJobKind::Read
+    }
+
+    fn execute_chain_deferred_status(
+        &self,
+        chain: &DescriptorChain,
+        header: Option<ParsedBlkHeader>,
+        mem: &GuestMemory,
+    ) -> (Option<u64>, u8, u32) {
+        if chain.descriptors.len() < 2 {
+            return (None, VIRTIO_BLK_S_IOERR, 0);
         }
         let hdr_desc = chain.descriptors[0];
         let status_desc = *chain.descriptors.last().unwrap();
         if hdr_desc.is_write() || hdr_desc.len < 16 {
-            return (VIRTIO_BLK_S_IOERR, 0);
+            return (None, VIRTIO_BLK_S_IOERR, 0);
         }
         if !status_desc.is_write() || status_desc.len < 1 {
-            return (VIRTIO_BLK_S_IOERR, 0);
+            return (None, VIRTIO_BLK_S_IOERR, 0);
         }
 
-        let mut hdr = [0u8; 16];
-        if mem.read_slice(hdr_desc.addr, &mut hdr).is_err() {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-        let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let Some(ParsedBlkHeader { req_type, sector }) = header else {
+            return (None, VIRTIO_BLK_S_IOERR, 0);
+        };
         let data_descs = &chain.descriptors[1..chain.descriptors.len() - 1];
 
         let (status, data_written) = match req_type {
@@ -1591,8 +3081,17 @@ impl VirtioBlk {
             _ => (VIRTIO_BLK_S_UNSUPP, 0),
         };
 
-        let _ = mem.write_u8(status_desc.addr, status);
-        (status, data_written.saturating_add(1))
+        (Some(status_desc.addr), status, data_written.saturating_add(1))
+    }
+
+    fn execute_chain(&self, chain: &DescriptorChain, mem: &GuestMemory) -> (u8, u32) {
+        let header = Self::parse_chain_header(chain, mem);
+        let (status_gpa, status, used_len) =
+            self.execute_chain_deferred_status(chain, header, mem);
+        if let Some(gpa) = status_gpa {
+            let _ = mem.write_u8(gpa, status);
+        }
+        (status, used_len)
     }
 
     fn handle_read(
@@ -1604,6 +3103,8 @@ impl VirtioBlk {
         if descs.len() > DEFAULT_SEG_MAX as usize {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
+        let mut segs = [(0u64, 0usize); DEFAULT_SEG_MAX as usize];
+        let mut seg_count = 0usize;
         let mut total_req_bytes: u64 = 0;
         for d in descs {
             if !d.is_write()
@@ -1616,53 +3117,136 @@ impl VirtioBlk {
                 Some(t) if t <= MAX_BLK_IO_BYTES => t,
                 _ => return (VIRTIO_BLK_S_IOERR, 0),
             };
+            if d.len > 0 {
+                segs[seg_count] = (d.addr, d.len as usize);
+                seg_count += 1;
+            }
         }
-        let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
+        let Some(file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
+        let Some(end_off) = file_off.checked_add(total_req_bytes) else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
+        if end_off > self.disk_bytes {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        if total_req_bytes == 0 {
+            return (VIRTIO_BLK_S_OK, 0);
+        }
+        let active_segs = &segs[..seg_count];
+        let total_len = total_req_bytes as usize;
         let Ok(backend) = self.backend.read() else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
-        let mut written: u32 = 0;
-        for d in descs {
-            let len = d.len as u64;
-            let Some(end_off) = file_off.checked_add(len) else {
-                return (VIRTIO_BLK_S_IOERR, written);
-            };
-            if end_off > self.disk_bytes {
-                return (VIRTIO_BLK_S_IOERR, written);
+        let ok = match &*backend {
+            DiskBackend::Raw(file) => mem.preadv_into_guest(file, file_off, active_segs).is_ok(),
+            DiskBackend::Cow(cow) => cow
+                .lock()
+                .map(|g| g.read_into_guest_sg(file_off, active_segs, total_len, mem).is_ok())
+                .unwrap_or(false),
+            DiskBackend::Cow2(cow2) => cow2
+                .lock()
+                .map(|mut g| {
+                    let mut cur_off = file_off;
+                    for &(gpa, len) in active_segs {
+                        if g.read_into_guest(cur_off, gpa, len, mem).is_err() {
+                            return false;
+                        }
+                        cur_off += len as u64;
+                    }
+                    true
+                })
+                .unwrap_or(false),
+            DiskBackend::Cow3(cow3) => {
+                let direct_plan = {
+                    let Ok(mut g) = cow3.lock() else {
+                        return (VIRTIO_BLK_S_IOERR, 0);
+                    };
+                    match g.plan_direct_read(file_off, total_len) {
+                        Ok(Some(plan)) => Ok(Some(plan)),
+                        Ok(None) => cow3_read_into_guest_sg(
+                            &mut g,
+                            file_off,
+                            active_segs,
+                            total_len,
+                            mem,
+                        )
+                        .map(|()| None),
+                        Err(e) => Err(e),
+                    }
+                };
+                match direct_plan {
+                    Ok(None) => true,
+                    Ok(Some(plan)) => {
+                        let mut cursor = SgCursor::new(active_segs);
+                        let mut sub = [(0u64, 0usize); DEFAULT_SEG_MAX as usize];
+                        let mut all_ok = true;
+                        for ext in &plan.extents {
+                            let step_ok = match ext {
+                                DirectReadExtent::Base {
+                                    file_off: ext_off,
+                                    len: ext_len,
+                                } => cursor
+                                    .take_subsegs(*ext_len, &mut sub)
+                                    .is_some_and(|n| {
+                                        mem.preadv_into_guest(
+                                            &plan.base_file,
+                                            *ext_off,
+                                            &sub[..n],
+                                        )
+                                        .is_ok()
+                                    }),
+                                DirectReadExtent::Seg {
+                                    file,
+                                    file_off: ext_off,
+                                    len: ext_len,
+                                } => cursor
+                                    .take_subsegs(*ext_len, &mut sub)
+                                    .is_some_and(|n| {
+                                        let ok = mem
+                                            .preadv_into_guest(file, *ext_off, &sub[..n])
+                                            .is_ok();
+                                        if ok {
+                                            plan.record_seg_bytes_read(*ext_len as u64);
+                                        }
+                                        ok
+                                    }),
+                                DirectReadExtent::Zero { len: ext_len } => {
+                                    cursor.zero_range(mem, *ext_len).is_ok()
+                                }
+                            };
+                            if !step_ok {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        all_ok
+                    }
+                    Err(_) => false,
+                }
             }
-            let ok = match &*backend {
-                DiskBackend::Raw(file) => mem
-                    .pread_into_guest(file, file_off, d.addr, d.len as usize)
-                    .is_ok(),
-                DiskBackend::Cow(cow) => cow
-                    .lock()
-                    .map(|g| g.read_into_guest(file_off, d.addr, d.len as usize, mem).is_ok())
-                    .unwrap_or(false),
-                DiskBackend::Cow2(cow2) => cow2
-                    .lock()
-                    .map(|mut g| g.read_into_guest(file_off, d.addr, d.len as usize, mem).is_ok())
-                    .unwrap_or(false),
-                DiskBackend::Cow3(cow3) => cow3
-                    .lock()
-                    .map(|mut g| {
-                        cow3_read_into_guest(&mut g, file_off, d.addr, d.len as usize, mem).is_ok()
-                    })
-                    .unwrap_or(false),
-                DiskBackend::MemCow(mcow) => mcow
-                    .lock()
-                    .map(|mut g| g.read_into_guest(file_off, d.addr, d.len as usize, mem).is_ok())
-                    .unwrap_or(false),
-            };
-            if !ok {
-                return (VIRTIO_BLK_S_IOERR, written);
-            }
-            self.metrics.read_bytes.fetch_add(len, Ordering::Relaxed);
-            file_off = end_off;
-            written = written.saturating_add(d.len);
+            DiskBackend::MemCow(mcow) => mcow
+                .lock()
+                .map(|mut g| {
+                    let mut cur_off = file_off;
+                    for &(gpa, len) in active_segs {
+                        if g.read_into_guest(cur_off, gpa, len, mem).is_err() {
+                            return false;
+                        }
+                        cur_off += len as u64;
+                    }
+                    true
+                })
+                .unwrap_or(false),
+        };
+        if !ok {
+            return (VIRTIO_BLK_S_IOERR, 0);
         }
-        (VIRTIO_BLK_S_OK, written)
+        self.metrics
+            .read_bytes
+            .fetch_add(total_req_bytes, Ordering::Relaxed);
+        (VIRTIO_BLK_S_OK, total_req_bytes as u32)
     }
 
     fn handle_write(
@@ -1677,6 +3261,8 @@ impl VirtioBlk {
         if descs.len() > DEFAULT_SEG_MAX as usize {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
+        let mut segs = [(0u64, 0usize); DEFAULT_SEG_MAX as usize];
+        let mut seg_count = 0usize;
         let mut total_req_bytes: u64 = 0;
         for d in descs {
             if d.is_write()
@@ -1689,59 +3275,91 @@ impl VirtioBlk {
                 Some(t) if t <= MAX_BLK_IO_BYTES => t,
                 _ => return (VIRTIO_BLK_S_IOERR, 0),
             };
+            if d.len > 0 {
+                segs[seg_count] = (d.addr, d.len as usize);
+                seg_count += 1;
+            }
         }
-        let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
+        let Some(file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
+        let Some(end_off) = file_off.checked_add(total_req_bytes) else {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        };
+        if end_off > self.disk_bytes {
+            return (VIRTIO_BLK_S_IOERR, 0);
+        }
+        if total_req_bytes == 0 {
+            return (VIRTIO_BLK_S_OK, 0);
+        }
+        let active_segs = &segs[..seg_count];
+        let total_len = total_req_bytes as usize;
         let Ok(backend) = self.backend.read() else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
-        for d in descs {
-            let len = d.len as u64;
-            let Some(end_off) = file_off.checked_add(len) else {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            };
-            if end_off > self.disk_bytes {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            }
-            let ok = match &*backend {
-                DiskBackend::Raw(file) => mem
-                    .pwrite_from_guest(file, file_off, d.addr, d.len as usize)
-                    .is_ok(),
-                DiskBackend::Cow(cow) => cow
-                    .lock()
-                    .map(|mut g| g.write_from_guest(file_off, d.addr, d.len as usize, mem).is_ok())
-                    .unwrap_or(false),
-                DiskBackend::Cow2(cow2) => cow2
-                    .lock()
-                    .map(|mut g| g.write_from_guest(file_off, d.addr, d.len as usize, mem).is_ok())
-                    .unwrap_or(false),
-                DiskBackend::Cow3(cow3) => cow3
-                    .lock()
-                    .map(|mut g| {
-                        let res =
-                            cow3_write_from_guest(&mut g, file_off, d.addr, d.len as usize, mem)
-                                .is_ok();
-                        self.metrics.sync_cow3(&g);
-                        res
-                    })
-                    .unwrap_or(false),
-                DiskBackend::MemCow(mcow) => mcow
-                    .lock()
-                    .map(|mut g| g.write_from_guest(file_off, d.addr, d.len as usize, mem).is_ok())
-                    .unwrap_or(false),
-            };
-            if !ok {
-                return (VIRTIO_BLK_S_IOERR, 0);
-            }
-            self.metrics.write_bytes.fetch_add(len, Ordering::Relaxed);
-            file_off = end_off;
+        self.dirty_write_seq.fetch_add(1, Ordering::AcqRel);
+        let ok = match &*backend {
+            DiskBackend::Raw(file) => mem.pwritev_from_guest(file, file_off, active_segs).is_ok(),
+            DiskBackend::Cow(cow) => cow
+                .lock()
+                .map(|mut g| {
+                    g.write_from_guest_sg(file_off, active_segs, total_len, mem)
+                        .is_ok()
+                })
+                .unwrap_or(false),
+            DiskBackend::Cow2(cow2) => cow2
+                .lock()
+                .map(|mut g| {
+                    let mut cur_off = file_off;
+                    for &(gpa, len) in active_segs {
+                        if g.write_from_guest(cur_off, gpa, len, mem).is_err() {
+                            return false;
+                        }
+                        cur_off += len as u64;
+                    }
+                    true
+                })
+                .unwrap_or(false),
+            DiskBackend::Cow3(cow3) => cow3
+                .lock()
+                .map(|mut g| {
+                    let res =
+                        cow3_write_from_guest_sg(&mut g, file_off, active_segs, total_len, mem)
+                            .is_ok();
+                    self.metrics.sync_cow3(&g);
+                    res
+                })
+                .unwrap_or(false),
+            DiskBackend::MemCow(mcow) => mcow
+                .lock()
+                .map(|mut g| {
+                    let mut cur_off = file_off;
+                    for &(gpa, len) in active_segs {
+                        if g.write_from_guest(cur_off, gpa, len, mem).is_err() {
+                            return false;
+                        }
+                        cur_off += len as u64;
+                    }
+                    true
+                })
+                .unwrap_or(false),
+        };
+        if !ok {
+            return (VIRTIO_BLK_S_IOERR, 0);
         }
+        self.metrics
+            .write_bytes
+            .fetch_add(total_req_bytes, Ordering::Relaxed);
         (VIRTIO_BLK_S_OK, 0)
     }
 
     fn handle_flush(&self) -> (u8, u32) {
         if self.read_only {
+            return (VIRTIO_BLK_S_OK, 0);
+        }
+        let target_seq = self.dirty_write_seq.load(Ordering::Acquire);
+        if target_seq == self.flushed_write_seq.load(Ordering::Acquire) {
+            self.flush_coalesced.fetch_add(1, Ordering::Relaxed);
             return (VIRTIO_BLK_S_OK, 0);
         }
         let Ok(backend) = self.backend.read() else {
@@ -1754,17 +3372,50 @@ impl VirtioBlk {
             DiskBackend::Cow2(cow2) => {
                 cow2.lock().map(|mut g| g.flush(sync).is_ok()).unwrap_or(false)
             }
-            DiskBackend::Cow3(cow3) => cow3
-                .lock()
-                .map(|mut g| {
-                    let res = g.flush(sync).is_ok();
-                    self.metrics.sync_cow3(&g);
-                    res
-                })
-                .unwrap_or(false),
+            DiskBackend::Cow3(cow3) => {
+                // Serialize all COW3 tip/snapshot mutators via `cow3_commit_mu` while still
+                // releasing `Mutex<Cow3Disk>` across `publish_shared_flush_tip` so concurrent
+                // guest `Read`s proceed without blocking on rename/fsync.
+                let Ok(_commit_guard) = self.cow3_commit_mu.lock() else {
+                    return (VIRTIO_BLK_S_IOERR, 0);
+                };
+                let prepared = match cow3.lock() {
+                    Ok(mut g) => {
+                        let res = g.prepare_shared_flush(sync);
+                        if res.as_ref().is_ok_and(Option::is_none) {
+                            self.cow3_deferred_retire_pending
+                                .store(g.has_deferred_retire_tips(), Ordering::Release);
+                            self.metrics.sync_cow3(&g);
+                        }
+                        res
+                    }
+                    Err(_) => return (VIRTIO_BLK_S_IOERR, 0),
+                };
+                match prepared {
+                    Ok(None) => true,
+                    Ok(Some(prep)) => {
+                        // Publish cow3.tip unlocked so concurrent reads on this VM and sibling
+                        // VMs sharing the arena proceed without blocking on rename/fsync.
+                        let pub_res = Cow3Disk::publish_shared_flush_tip(&prep);
+                        // Re-acquire the cow3 lock to advance active_l0 / clear dirty or roll back.
+                        cow3.lock()
+                            .map(|mut g| {
+                                let res = g.finish_shared_flush(prep, pub_res).is_ok();
+                                self.cow3_deferred_retire_pending
+                                    .store(g.has_deferred_retire_tips(), Ordering::Release);
+                                self.metrics.sync_cow3(&g);
+                                res
+                            })
+                            .unwrap_or(false)
+                    }
+                    Err(_) => false,
+                }
+            }
             DiskBackend::MemCow(_) => true,
         };
         if ok {
+            self.flushed_write_seq.fetch_max(target_seq, Ordering::AcqRel);
+            self.flush_executed.fetch_add(1, Ordering::Relaxed);
             (VIRTIO_BLK_S_OK, 0)
         } else {
             (VIRTIO_BLK_S_IOERR, 0)
@@ -1804,7 +3455,11 @@ impl VirtioBlk {
         if self.read_only {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        const INLINE_DISCARD_RANGES: usize = 16;
+        let mut inline_ranges = [(0u64, 0u64); INLINE_DISCARD_RANGES];
+        let mut inline_len = 0usize;
+        let mut overflow_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut total_ranges = 0usize;
         let mut total_sectors = 0u64;
         for d in descs {
             if d.is_write() || d.len == 0 || (d.len % 16) != 0 {
@@ -1812,7 +3467,7 @@ impl VirtioBlk {
             }
             let mut pos = 0u64;
             while pos < d.len as u64 {
-                if ranges.len() >= MAX_DISCARD_SEGS {
+                if total_ranges >= MAX_DISCARD_SEGS {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
                 let Some(seg_gpa) = d.addr.checked_add(pos) else {
@@ -1824,6 +3479,11 @@ impl VirtioBlk {
                 }
                 let sector = u64::from_le_bytes(seg[0..8].try_into().unwrap());
                 let num_sectors = u32::from_le_bytes(seg[8..12].try_into().unwrap());
+                let seg_flags = u32::from_le_bytes(seg[12..16].try_into().unwrap());
+                if seg_flags != 0 {
+                    // VirtIO 1.2 Section 5.2.6.2: reject UNMAP or unknown flags on DISCARD.
+                    return (VIRTIO_BLK_S_UNSUPP, 0);
+                }
                 if num_sectors > MAX_DISCARD_SECTORS {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
@@ -1843,59 +3503,85 @@ impl VirtioBlk {
                 if end > self.disk_bytes {
                     return (VIRTIO_BLK_S_IOERR, 0);
                 }
-                ranges.push((off, bytes));
+                if inline_len < INLINE_DISCARD_RANGES {
+                    inline_ranges[inline_len] = (off, bytes);
+                    inline_len += 1;
+                } else {
+                    overflow_ranges.push((off, bytes));
+                }
+                total_ranges += 1;
                 pos += 16;
             }
         }
         let Ok(backend) = self.backend.read() else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
-        for (off, bytes) in ranges {
-            if bytes > 0 {
-                let res = match &*backend {
-                    DiskBackend::Raw(file) => punch_hole_range(file, off, bytes),
-                    DiskBackend::Cow(cow) => cow
-                        .lock()
-                        .map_err(|_| DiscardErr::Io)
-                        .and_then(|mut g| g.discard_range(off, bytes)),
-                    DiskBackend::Cow2(cow2) => cow2
-                        .lock()
-                        .map_err(|_| DiscardErr::Io)
-                        .and_then(|mut g| {
-                            g.discard_range(off, bytes).map_err(|e| match e {
-                                CowError::Unsupported => DiscardErr::Unsupported,
-                                _ => DiscardErr::Io,
-                            })
-                        }),
-                    DiskBackend::Cow3(cow3) => cow3
-                        .lock()
-                        .map_err(|_| DiscardErr::Io)
-                        .and_then(|mut g| {
-                            let res = g.discard_range(off, bytes).map_err(|e| match e {
-                                CowError::Unsupported => DiscardErr::Unsupported,
-                                _ => DiscardErr::Io,
-                            });
-                            self.metrics.sync_cow3(&g);
-                            res
-                        }),
-                    DiskBackend::MemCow(mcow) => mcow
-                        .lock()
-                        .map_err(|_| DiscardErr::Io)
-                        .and_then(|mut g| {
-                            g.discard_range(off, bytes).map_err(|e| match e {
-                                CowError::Unsupported => DiscardErr::Unsupported,
-                                _ => DiscardErr::Io,
-                            })
-                        }),
-                };
-                match res {
-                    Ok(()) => {}
-                    Err(DiscardErr::Unsupported) => return (VIRTIO_BLK_S_UNSUPP, 0),
-                    Err(DiscardErr::Io) => return (VIRTIO_BLK_S_IOERR, 0),
-                }
-            }
+        let iter_ranges = || {
+            inline_ranges[..inline_len]
+                .iter()
+                .chain(overflow_ranges.iter())
+                .copied()
+                .filter(|&(_, bytes)| bytes > 0)
+        };
+        if iter_ranges().next().is_none() {
+            return (VIRTIO_BLK_S_OK, 0);
         }
-        (VIRTIO_BLK_S_OK, 0)
+        self.dirty_write_seq.fetch_add(1, Ordering::AcqRel);
+        let res: Result<(), DiscardErr> = match &*backend {
+            DiskBackend::Raw(file) => {
+                let mut r = Ok(());
+                for (off, bytes) in iter_ranges() {
+                    if let Err(e) = punch_hole_range(file, off, bytes) {
+                        r = Err(e);
+                        break;
+                    }
+                }
+                r
+            }
+            DiskBackend::Cow(cow) => cow.lock().map_err(|_| DiscardErr::Io).and_then(|mut g| {
+                for (off, bytes) in iter_ranges() {
+                    g.discard_range(off, bytes)?;
+                }
+                Ok(())
+            }),
+            DiskBackend::Cow2(cow2) => cow2.lock().map_err(|_| DiscardErr::Io).and_then(|mut g| {
+                for (off, bytes) in iter_ranges() {
+                    g.discard_range(off, bytes).map_err(|e| match e {
+                        CowError::Unsupported => DiscardErr::Unsupported,
+                        _ => DiscardErr::Io,
+                    })?;
+                }
+                Ok(())
+            }),
+            DiskBackend::Cow3(cow3) => cow3.lock().map_err(|_| DiscardErr::Io).and_then(|mut g| {
+                let mut r = Ok(());
+                for (off, bytes) in iter_ranges() {
+                    if let Err(e) = g.discard_range(off, bytes) {
+                        r = Err(match e {
+                            CowError::Unsupported => DiscardErr::Unsupported,
+                            _ => DiscardErr::Io,
+                        });
+                        break;
+                    }
+                }
+                self.metrics.sync_cow3(&g);
+                r
+            }),
+            DiskBackend::MemCow(mcow) => mcow.lock().map_err(|_| DiscardErr::Io).and_then(|mut g| {
+                for (off, bytes) in iter_ranges() {
+                    g.discard_range(off, bytes).map_err(|e| match e {
+                        CowError::Unsupported => DiscardErr::Unsupported,
+                        _ => DiscardErr::Io,
+                    })?;
+                }
+                Ok(())
+            }),
+        };
+        match res {
+            Ok(()) => (VIRTIO_BLK_S_OK, 0),
+            Err(DiscardErr::Unsupported) => (VIRTIO_BLK_S_UNSUPP, 0),
+            Err(DiscardErr::Io) => (VIRTIO_BLK_S_IOERR, 0),
+        }
     }
 }
 
@@ -1914,6 +3600,8 @@ impl VirtioDevice for VirtioBlk {
 
     fn features(&self) -> u64 {
         let mut feats = VIRTIO_F_VERSION_1
+            | VIRTIO_RING_F_INDIRECT_DESC
+            | VIRTIO_RING_F_EVENT_IDX
             | VIRTIO_BLK_F_SIZE_MAX
             | VIRTIO_BLK_F_SEG_MAX
             | VIRTIO_BLK_F_BLK_SIZE
@@ -1947,13 +3635,106 @@ impl VirtioDevice for VirtioBlk {
             return outcome;
         }
         let budget = queue.size() as usize;
+        let async_gen = if self.workers_started.load(Ordering::Acquire) {
+            self.vpci
+                .get()
+                .and_then(Weak::upgrade)
+                .map(|v| v.reset_generation())
+        } else {
+            None
+        };
+        if let Some(expected_gen) = async_gen {
+            for attempt in 0..2 {
+                let mut inline: [Option<BlkJob>; INLINE_JOB_BATCH_CAP] =
+                    std::array::from_fn(|_| None);
+                let mut inline_len = 0usize;
+                let mut overflow: Vec<BlkJob> = Vec::new();
+                let mut kick_bytes: u64 = 0;
+                let pending_start = self.jobs.pending_len();
+                let mut hit_backpressure = false;
+                for _ in 0..budget {
+                    let queued_now = inline_len + overflow.len();
+                    if kick_bytes >= MAX_BLK_KICK_BYTES
+                        || pending_start.saturating_add(queued_now) >= MAX_BLK_QUEUE_DEPTH
+                    {
+                        if queue.has_pending_avail(mem) {
+                            hit_backpressure = true;
+                        }
+                        break;
+                    }
+                    match queue.pop_avail_deferred_event(mem, crate::virtio::queue::MAX_CHAIN_BYTES)
+                    {
+                        Ok(Some(chain)) => {
+                            let chain_bytes: u64 = chain
+                                .descriptors
+                                .iter()
+                                .fold(0u64, |acc, d| acc.saturating_add(d.len as u64));
+                            kick_bytes = kick_bytes
+                                .saturating_add(chain_bytes.clamp(SECTOR_SIZE, MAX_BLK_CHAIN_BYTES));
+                            let oversized = chain_bytes > MAX_BLK_CHAIN_BYTES;
+                            let header = if oversized {
+                                None
+                            } else {
+                                Self::parse_chain_header(&chain, mem)
+                            };
+                            let kind = Self::header_job_kind(header);
+                            let head_index = chain.head_index;
+                            let job = BlkJob {
+                                queue_index,
+                                head_index,
+                                expected_gen,
+                                kind,
+                                oversized,
+                                header,
+                                chain,
+                            };
+                            if inline_len < INLINE_JOB_BATCH_CAP {
+                                inline[inline_len] = Some(job);
+                                inline_len += 1;
+                            } else {
+                                overflow.push(job);
+                            }
+                        }
+                        Ok(None) | Err(QueueError::NotReady) => break,
+                        Err(_) => {
+                            outcome.needs_reset = true;
+                            break;
+                        }
+                    }
+                }
+                queue.publish_avail_event(mem);
+                if !outcome.needs_reset && !hit_backpressure && queue.has_pending_avail(mem) {
+                    hit_backpressure = true;
+                }
+                let pushed_any = inline_len > 0 || !overflow.is_empty();
+                if hit_backpressure {
+                    self.deferred_notify.store(true, Ordering::SeqCst);
+                }
+                self.jobs
+                    .push_batch_inline(&mut inline[..inline_len], &mut overflow);
+                if hit_backpressure
+                    && !pushed_any
+                    && attempt == 0
+                    && self.jobs.pending_len() < MAX_BLK_QUEUE_DEPTH
+                {
+                    // Workers drained below queue depth while we were arming deferred_notify;
+                    // retry popping directly inside process_queue so zero-progress return
+                    // never strands the ring.
+                    self.deferred_notify.store(false, Ordering::Release);
+                    continue;
+                }
+                break;
+            }
+            return outcome;
+        }
+
         let mut kick_bytes: u64 = 0;
         for _ in 0..budget {
             if kick_bytes >= MAX_BLK_KICK_BYTES {
                 outcome.more_pending = queue.has_pending_avail(mem);
                 break;
             }
-            match queue.pop_avail(mem) {
+            match queue.pop_avail_deferred_event(mem, crate::virtio::queue::MAX_CHAIN_BYTES) {
                 Ok(Some(chain)) => {
                     let chain_bytes: u64 = chain
                         .descriptors
@@ -1985,45 +3766,61 @@ impl VirtioDevice for VirtioBlk {
                 }
             }
         }
+        queue.publish_avail_event(mem);
         if !outcome.needs_reset && !outcome.more_pending && queue.has_pending_avail(mem) {
             outcome.more_pending = true;
         }
         outcome
     }
 
+    fn drain_async(&self) -> Result<(), String> {
+        self.drain_inflight();
+        Ok(())
+    }
+
+    fn reset(&self) {
+        self.drain_for_reset();
+        self.deferred_notify.store(false, Ordering::Release);
+    }
+
     fn flush(&self) {
+        self.drain_inflight();
         if self.read_only {
             return;
         }
+        let target_seq = self.dirty_write_seq.load(Ordering::Acquire);
         let Ok(backend) = self.backend.read() else {
             return;
         };
         let sync = self.sync_mode != DiskSyncMode::None;
-        match &*backend {
-            DiskBackend::Raw(file) => {
-                if sync {
-                    let _ = sync_data_retry(file);
-                }
-            }
-            DiskBackend::Cow(cow) => {
-                if let Ok(mut g) = cow.lock() {
-                    let _ = g.flush(sync);
-                }
-            }
+        let ok = match &*backend {
+            DiskBackend::Raw(file) => !sync || sync_data_retry(file).is_ok(),
+            DiskBackend::Cow(cow) => cow.lock().map(|mut g| g.flush(sync).is_ok()).unwrap_or(false),
             DiskBackend::Cow2(cow2) => {
-                if let Ok(mut g) = cow2.lock() {
-                    let _ = g.flush(sync);
-                }
+                cow2.lock().map(|mut g| g.flush(sync).is_ok()).unwrap_or(false)
             }
             DiskBackend::Cow3(cow3) => {
-                if let Ok(mut g) = cow3.lock() {
-                    if let Err(e) = g.flush(sync) {
-                        eprintln!("kido-vmm: KIDOCOW3 disk flush failed: {e}");
-                    }
-                    self.metrics.sync_cow3(&g);
-                }
+                let Ok(_commit_guard) = self.cow3_commit_mu.lock() else {
+                    return;
+                };
+                cow3.lock()
+                    .map(|mut g| {
+                        let res = g.flush(sync);
+                        if let Err(ref e) = res {
+                            eprintln!("kido-vmm: KIDOCOW3 disk flush failed: {e}");
+                        }
+                        g.drain_deferred_retire_tips();
+                        self.cow3_deferred_retire_pending
+                            .store(g.has_deferred_retire_tips(), Ordering::Release);
+                        self.metrics.sync_cow3(&g);
+                        res.is_ok()
+                    })
+                    .unwrap_or(false)
             }
-            DiskBackend::MemCow(_) => {}
+            DiskBackend::MemCow(_) => true,
+        };
+        if ok {
+            self.flushed_write_seq.fetch_max(target_seq, Ordering::AcqRel);
         }
     }
 }
@@ -2117,7 +3914,8 @@ mod tests {
                     flags: VRING_DESC_F_WRITE,
                     next: 0,
                 },
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -3368,7 +5166,8 @@ mod tests {
                     next: 2,
                 },
                 Descriptor { addr: status_gpa, len: 1, flags: VRING_DESC_F_WRITE, next: 0 },
-            ],
+            ]
+            .into(),
         };
         assert_eq!(blk.execute_chain(&oversize_seg, &mem).0, VIRTIO_BLK_S_IOERR);
 
@@ -3395,7 +5194,14 @@ mod tests {
             next: 0,
         });
         assert_eq!(
-            blk.execute_chain(&DescriptorChain { head_index: 0, descriptors: over_4m }, &mem).0,
+            blk.execute_chain(
+                &DescriptorChain {
+                    head_index: 0,
+                    descriptors: over_4m.into()
+                },
+                &mem
+            )
+            .0,
             VIRTIO_BLK_S_IOERR
         );
 
@@ -3422,7 +5228,14 @@ mod tests {
             next: 0,
         });
         assert_eq!(
-            blk.execute_chain(&DescriptorChain { head_index: 0, descriptors: sg32 }, &mem).0,
+            blk.execute_chain(
+                &DescriptorChain {
+                    head_index: 0,
+                    descriptors: sg32.into()
+                },
+                &mem
+            )
+            .0,
             VIRTIO_BLK_S_OK
         );
 
@@ -3458,7 +5271,14 @@ mod tests {
             next: 0,
         });
         assert_eq!(
-            blk.execute_chain(&DescriptorChain { head_index: 0, descriptors: too_many_segs }, &mem).0,
+            blk.execute_chain(
+                &DescriptorChain {
+                    head_index: 0,
+                    descriptors: too_many_segs.into()
+                },
+                &mem
+            )
+            .0,
             VIRTIO_BLK_S_IOERR
         );
 
@@ -3542,5 +5362,1280 @@ mod tests {
         assert_eq!(mem.load_u16_le(used_gpa + 2, std::sync::atomic::Ordering::Acquire).unwrap(), 18);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn async_worker_pool_cow3_parallel_reads_write_flush_ordering_and_reset() {
+        use crate::irq::{test_util::MockSpiBackend, SpiMux};
+        use crate::pci::{
+            VIRTIO_COMMON_OFF, VIRTIO_NOTIFY_OFF,
+        };
+        use crate::virtio::{
+            VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+            VIRTIO_STATUS_FEATURES_OK,
+        };
+
+        let root = unique_tmp("async-cow3");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base_path = root.join("base.img");
+        let arena_dir = root.join("arena");
+
+        // 256 KiB base image with deterministic block patterns (block b filled with (b ^ 0x5A)).
+        let num_blocks = 64usize;
+        let mut base_bytes = vec![0u8; num_blocks * 4096];
+        for blk in 0..num_blocks {
+            base_bytes[blk * 4096..(blk + 1) * 4096].fill(((blk as u8) ^ 0x5A).wrapping_add(1));
+        }
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(Cow3Arena::create(&arena_dir, &base_path, Cow3Config::layout_4k(), None).unwrap());
+
+        let blk = Arc::new(
+            VirtioBlk::open_cow3_shared(
+                &arena_dir,
+                &base_path,
+                0,
+                None,
+                false,
+                false,
+                DiskSyncMode::Full,
+                true,
+                IsolationProfile::Standard,
+                None,
+                root.clone(),
+                None,
+                0,
+            )
+            .unwrap(),
+        );
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 2 * 1024 * 1024]));
+        let irq_backend = MockSpiBackend::new();
+        let spi_mux = SpiMux::new(irq_backend);
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+            Arc::clone(&mem),
+            spi_mux.line(33, 1),
+        ));
+        blk.start_workers(Arc::clone(&vpci), Arc::clone(&mem))
+            .unwrap();
+
+        // Standard VirtIO 1.1 device setup via BAR0.
+        let desc_gpa = RAM_BASE + 0x1_0000;
+        let avail_gpa = RAM_BASE + 0x2_0000;
+        let used_gpa = RAM_BASE + 0x3_0000;
+        let common = VIRTIO_COMMON_OFF as u64;
+        vpci.bar_write(common + 0x14, &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER]);
+        vpci.bar_write(common + 0x08, &0u32.to_le_bytes());
+        vpci.bar_write(common + 0x0c, &((1u32 << 6) | (1u32 << 9)).to_le_bytes());
+        vpci.bar_write(common + 0x08, &1u32.to_le_bytes());
+        vpci.bar_write(common + 0x0c, &1u32.to_le_bytes());
+        vpci.bar_write(
+            common + 0x14,
+            &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
+        );
+        vpci.bar_write(common + 0x16, &0u16.to_le_bytes());
+        vpci.bar_write(common + 0x18, &256u16.to_le_bytes());
+        vpci.bar_write(common + 0x20, &desc_gpa.to_le_bytes());
+        vpci.bar_write(common + 0x28, &avail_gpa.to_le_bytes());
+        vpci.bar_write(common + 0x30, &used_gpa.to_le_bytes());
+        vpci.bar_write(common + 0x1c, &1u16.to_le_bytes());
+        vpci.bar_write(
+            common + 0x14,
+            &[VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK],
+        );
+
+        let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            raw[14..16].copy_from_slice(&next.to_le_bytes());
+            mem.write_slice(desc_gpa + (idx as u64) * 16, &raw).unwrap();
+        };
+
+        // Submit 16 concurrent reads (blocks 0..16), then a WRITE to block 5, then a FLUSH,
+        // then a READ of block 5 -- all in one single batch! Ordering MUST guarantee:
+        // - The first read of block 5 sees the OLD base pattern.
+        // - The write + flush persist the NEW pattern (0xEE).
+        // - The final read of block 5 sees the NEW pattern (0xEE).
+        let hdr_base = RAM_BASE + 0x4_0000;
+        let status_base = RAM_BASE + 0x5_0000;
+        let data_base = RAM_BASE + 0x6_0000;
+        let write_src = RAM_BASE + 0x10_0000;
+        mem.write_slice(write_src, &[0xEEu8; 4096]).unwrap();
+
+        let mut next_desc = 0u16;
+        let mut avail_idx = 0u16;
+        let mut push_req = |req_type: u32, sector: u64, data_gpa: Option<(u64, u32, bool)>| -> u64 {
+            let id = avail_idx as u64;
+            let hdr_gpa = hdr_base + id * 16;
+            let st_gpa = status_base + id * 4;
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&req_type.to_le_bytes());
+            hdr[8..16].copy_from_slice(&sector.to_le_bytes());
+            mem.write_slice(hdr_gpa, &hdr).unwrap();
+            mem.write_u8(st_gpa, 0xFF).unwrap();
+
+            let head = next_desc;
+            if let Some((dgpa, dlen, is_write)) = data_gpa {
+                let dflags = if is_write {
+                    VRING_DESC_F_WRITE | VRING_DESC_F_NEXT
+                } else {
+                    VRING_DESC_F_NEXT
+                };
+                put_desc(next_desc, hdr_gpa, 16, VRING_DESC_F_NEXT, next_desc + 1);
+                put_desc(next_desc + 1, dgpa, dlen, dflags, next_desc + 2);
+                put_desc(next_desc + 2, st_gpa, 1, VRING_DESC_F_WRITE, 0);
+                next_desc += 3;
+            } else {
+                put_desc(next_desc, hdr_gpa, 16, VRING_DESC_F_NEXT, next_desc + 1);
+                put_desc(next_desc + 1, st_gpa, 1, VRING_DESC_F_WRITE, 0);
+                next_desc += 2;
+            }
+            mem.store_u16_le(avail_gpa + 4 + id * 2, head, Ordering::Release)
+                .unwrap();
+            avail_idx += 1;
+            st_gpa
+        };
+
+        let mut status_gpas = Vec::new();
+        for blk_i in 0..16u64 {
+            status_gpas.push(push_req(
+                VIRTIO_BLK_T_IN,
+                blk_i * 8,
+                Some((data_base + blk_i * 4096, 4096, true)),
+            ));
+        }
+        status_gpas.push(push_req(VIRTIO_BLK_T_OUT, 5 * 8, Some((write_src, 4096, false))));
+        status_gpas.push(push_req(VIRTIO_BLK_T_FLUSH, 0, None));
+        let post_read_gpa = data_base + 16 * 4096;
+        status_gpas.push(push_req(
+            VIRTIO_BLK_T_IN,
+            5 * 8,
+            Some((post_read_gpa, 4096, true)),
+        ));
+        mem.store_u16_le(avail_gpa + 2, avail_idx, Ordering::Release)
+            .unwrap();
+
+        // Kick notify and wait for all 19 requests to drain cleanly.
+        vpci.bar_write(VIRTIO_NOTIFY_OFF as u64, &0u16.to_le_bytes());
+        blk.drain_inflight();
+
+        assert_eq!(
+            mem.load_u16_le(used_gpa + 2, Ordering::Acquire).unwrap(),
+            avail_idx
+        );
+        for st_gpa in status_gpas {
+            assert_eq!(mem.read_u8(st_gpa).unwrap(), VIRTIO_BLK_S_OK);
+        }
+        for blk_i in 0..16usize {
+            let mut got = [0u8; 4096];
+            mem.read_slice(data_base + (blk_i as u64) * 4096, &mut got)
+                .unwrap();
+            let expected = ((blk_i as u8) ^ 0x5A).wrapping_add(1);
+            assert!(
+                got.iter().all(|&b| b == expected),
+                "pre-write read of block {blk_i} mismatch"
+            );
+        }
+        let mut post_got = [0u8; 4096];
+        mem.read_slice(post_read_gpa, &mut post_got).unwrap();
+        assert!(
+            post_got.iter().all(|&b| b == 0xEE),
+            "post-write read of block 5 must observe 0xEE"
+        );
+
+        // Snapshot + device reset must drain cleanly with zero deadlock.
+        let _snap = vpci.snapshot().unwrap();
+        vpci.bar_write(common + 0x14, &[0]);
+
+        blk.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captured_header_prevents_post_enqueue_req_type_mutation() {
+        use crate::virtio::queue::{Descriptor, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+        let path = std::env::temp_dir().join(format!(
+            "kido-vmm-blk-hdr-snapshot-{}.raw",
+            std::process::id()
+        ));
+        let initial = vec![0xA5u8; 4096];
+        std::fs::write(&path, &initial).unwrap();
+        let blk = VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap();
+
+        let mem = GuestMemory::from_vec(0x4000_0000, vec![0u8; 64 * 1024]);
+        let hdr_gpa = 0x4000_1000u64;
+        let data_gpa = 0x4000_2000u64;
+        let status_gpa = 0x4000_3000u64;
+
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+        mem.write_slice(hdr_gpa, &hdr).unwrap();
+        mem.write_slice(data_gpa, &[0x11u8; 512]).unwrap();
+
+        let chain = DescriptorChain {
+            head_index: 0,
+            descriptors: vec![
+                Descriptor {
+                    addr: hdr_gpa,
+                    len: 16,
+                    flags: VRING_DESC_F_NEXT,
+                    next: 1,
+                },
+                Descriptor {
+                    addr: data_gpa,
+                    len: 512,
+                    flags: VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                    next: 2,
+                },
+                Descriptor {
+                    addr: status_gpa,
+                    len: 1,
+                    flags: VRING_DESC_F_WRITE,
+                    next: 0,
+                },
+            ]
+            .into(),
+        };
+
+        let captured = VirtioBlk::parse_chain_header(&chain, &mem);
+        assert!(!VirtioBlk::header_is_exclusive(captured));
+
+        // Mutate the guest request header in place to WRITE after enqueue classification.
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        mem.write_slice(hdr_gpa, &hdr).unwrap();
+
+        let (got_st_gpa, status, used_len) =
+            blk.execute_chain_deferred_status(&chain, captured, &mem);
+        assert_eq!(got_st_gpa, Some(status_gpa));
+        assert_eq!(status, VIRTIO_BLK_S_OK);
+        assert_eq!(used_len, 513);
+
+        // Must have executed as READ (filled guest buffer with 0xA5, left disk intact).
+        let mut got = [0u8; 512];
+        mem.read_slice(data_gpa, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0xA5));
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(on_disk.iter().all(|&b| b == 0xA5));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn virtio_blk_scatter_gather_raw_cow_and_cow3_roundtrip() {
+        use crate::virtio::queue::Descriptor;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kido-vmm-blk-sg-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let disk_bytes = 256 * 1024usize;
+        let base_path = dir.join("base.raw");
+        let mut base_data = vec![0u8; disk_bytes];
+        for (idx, chunk) in base_data.chunks_exact_mut(4096).enumerate() {
+            chunk.fill(((idx as u8).wrapping_mul(7)) ^ 0x3C);
+        }
+        std::fs::write(&base_path, &base_data).unwrap();
+
+        let raw_path = dir.join("raw.img");
+        std::fs::write(&raw_path, &base_data).unwrap();
+        let cow_path = dir.join("overlay.cow");
+        create_test_cow(&cow_path, disk_bytes as u64);
+        let arena_dir = dir.join("arena");
+        let cfg = Cow3Config::for_profile(Cow3Profile::Balanced);
+        let arena = Cow3Arena::create_with_key(&arena_dir, &base_path, cfg, None).unwrap();
+        drop(arena);
+
+        let raw_blk = VirtioBlk::open(&raw_path, false, DiskSyncMode::None, 0).unwrap();
+        let cow_blk = VirtioBlk::open_cow(&base_path, &cow_path, false, DiskSyncMode::None, 1).unwrap();
+        let cow3_blk = VirtioBlk::open_cow3_shared(
+            &arena_dir,
+            &base_path,
+            0,
+            None,
+            false,
+            true,
+            DiskSyncMode::None,
+            true,
+            IsolationProfile::Standard,
+            None,
+            dir.join("spill"),
+            None,
+            2,
+        )
+        .unwrap();
+
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 512 * 1024]);
+        let hdr_gpa = RAM_BASE + 0x1000;
+        let status_gpa = RAM_BASE + 0x1100;
+
+        let build_sg = |req_type: u32, sector: u64, segs: &[(u64, u32)], write_to_guest: bool| {
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&req_type.to_le_bytes());
+            hdr[8..16].copy_from_slice(&sector.to_le_bytes());
+            mem.write_slice(hdr_gpa, &hdr).unwrap();
+            mem.write_u8(status_gpa, 0xff).unwrap();
+            let mut descs = Vec::with_capacity(segs.len() + 2);
+            descs.push(Descriptor {
+                addr: hdr_gpa,
+                len: 16,
+                flags: VRING_DESC_F_NEXT,
+                next: 1,
+            });
+            let data_flags = if write_to_guest {
+                VRING_DESC_F_WRITE | VRING_DESC_F_NEXT
+            } else {
+                VRING_DESC_F_NEXT
+            };
+            for (i, &(addr, len)) in segs.iter().enumerate() {
+                descs.push(Descriptor {
+                    addr,
+                    len,
+                    flags: data_flags,
+                    next: (i + 2) as u16,
+                });
+            }
+            descs.push(Descriptor {
+                addr: status_gpa,
+                len: 1,
+                flags: VRING_DESC_F_WRITE,
+                next: 0,
+            });
+            DescriptorChain {
+                head_index: 0,
+                descriptors: descs.into(),
+            }
+        };
+
+        // 5 scatter-gather segments (16 KiB total: 4K + 4K contiguous + 2K + 2K + 4K disjoint).
+        let wr_segs = [
+            (RAM_BASE + 0x10000, 4096),
+            (RAM_BASE + 0x11000, 4096),
+            (RAM_BASE + 0x15000, 2048),
+            (RAM_BASE + 0x19000, 2048),
+            (RAM_BASE + 0x1d000, 4096),
+        ];
+        let rd_segs = [
+            (RAM_BASE + 0x30000, 2048),
+            (RAM_BASE + 0x34000, 6144),
+            (RAM_BASE + 0x38000, 4096),
+            (RAM_BASE + 0x3c000, 4096),
+        ];
+        let mut expected = Vec::with_capacity(16384);
+        for (idx, &(gpa, len)) in wr_segs.iter().enumerate() {
+            let pattern: Vec<u8> = (0..len as usize)
+                .map(|j| ((idx as u8).wrapping_mul(31)).wrapping_add((j & 0xff) as u8))
+                .collect();
+            mem.write_slice(gpa, &pattern).unwrap();
+            expected.extend_from_slice(&pattern);
+        }
+
+        for (label, blk) in [("raw", &raw_blk), ("cow", &cow_blk), ("cow3", &cow3_blk)] {
+            // 1. Clean scatter-gather read from base (exercises Cow3 direct-read preadv path).
+            let clean_rd = build_sg(VIRTIO_BLK_T_IN, 16, &rd_segs, true);
+            let (st, used) = blk.execute_chain(&clean_rd, &mem);
+            assert_eq!(st, VIRTIO_BLK_S_OK, "{label} clean sg read failed");
+            assert_eq!(used, 16385);
+            let mut got_clean = Vec::with_capacity(16384);
+            for &(gpa, len) in &rd_segs {
+                let mut tmp = vec![0u8; len as usize];
+                mem.read_slice(gpa, &mut tmp).unwrap();
+                got_clean.extend_from_slice(&tmp);
+            }
+            assert_eq!(
+                got_clean,
+                base_data[8192..8192 + 16384],
+                "{label} clean sg read mismatch"
+            );
+
+            // 2. Scatter-gather write spanning 4 blocks starting at sector 24 (12 KiB).
+            let sg_wr = build_sg(VIRTIO_BLK_T_OUT, 24, &wr_segs, false);
+            let (st, used) = blk.execute_chain(&sg_wr, &mem);
+            assert_eq!(st, VIRTIO_BLK_S_OK, "{label} sg write failed");
+            assert_eq!(used, 1);
+
+            // 3. Mixed dirty + clean scatter-gather read across sector 16..48 (starts in clean
+            //    block 2, crosses dirty blocks 3..6) to exercise locked sink and CoW run splitting.
+            let mixed_segs = [
+                (RAM_BASE + 0x40000, 4096),
+                (RAM_BASE + 0x44000, 8192),
+                (RAM_BASE + 0x48000, 8192),
+            ];
+            let sg_rd = build_sg(VIRTIO_BLK_T_IN, 16, &mixed_segs, true);
+            let (st, used) = blk.execute_chain(&sg_rd, &mem);
+            assert_eq!(st, VIRTIO_BLK_S_OK, "{label} mixed sg read failed");
+            assert_eq!(used, 20481);
+
+            let mut got_mixed = Vec::with_capacity(20480);
+            for &(gpa, len) in &mixed_segs {
+                let mut tmp = vec![0u8; len as usize];
+                mem.read_slice(gpa, &mut tmp).unwrap();
+                got_mixed.extend_from_slice(&tmp);
+            }
+            assert_eq!(
+                &got_mixed[..4096],
+                &base_data[8192..12288],
+                "{label} leading clean block mismatch"
+            );
+            assert_eq!(
+                &got_mixed[4096..],
+                &expected[..],
+                "{label} written scatter-gather payload mismatch"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtio_blk_offers_indirect_desc_and_event_idx_and_executes_indirect_chain() {
+        use crate::irq::test_util::MockSpiBackend;
+        use crate::irq::SpiMux;
+        use crate::pci::{VIRTIO_COMMON_OFF, VIRTIO_NOTIFY_OFF};
+        use crate::virtio::queue::VRING_DESC_F_INDIRECT;
+        use crate::virtio::{
+            VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+            VIRTIO_STATUS_FEATURES_OK,
+        };
+
+        let path = unique_tmp("blk-indirect-event-idx");
+        std::fs::write(&path, vec![0x5Au8; 64 * 1024]).unwrap();
+        let blk = Arc::new(VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap());
+
+        let feats = blk.features();
+        assert_ne!(feats & VIRTIO_RING_F_INDIRECT_DESC, 0);
+        assert_ne!(feats & VIRTIO_RING_F_EVENT_IDX, 0);
+
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 256 * 1024]));
+        let spi_mux = SpiMux::new(MockSpiBackend::new());
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+            Arc::clone(&mem),
+            spi_mux.line(33, 1),
+        ));
+        blk.start_workers_with_config(
+            Arc::clone(&vpci),
+            Arc::clone(&mem),
+            BlkWorkerConfig::fixed(2),
+        )
+        .unwrap();
+
+        let common = VIRTIO_COMMON_OFF as u64;
+        vpci.bar_write(common + 0x14, &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER]);
+        let negotiated = VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
+        vpci.bar_write(common + 0x08, &0u32.to_le_bytes());
+        vpci.bar_write(common + 0x0c, &(negotiated as u32).to_le_bytes());
+        vpci.bar_write(common + 0x08, &1u32.to_le_bytes());
+        vpci.bar_write(common + 0x0c, &((negotiated >> 32) as u32).to_le_bytes());
+        vpci.bar_write(
+            common + 0x14,
+            &[VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK],
+        );
+
+        let desc_gpa = RAM_BASE + 0x2000;
+        let avail_gpa = RAM_BASE + 0x4000;
+        let used_gpa = RAM_BASE + 0x6000;
+        let qsize: u16 = 16;
+        vpci.bar_write(common + 0x16, &0u16.to_le_bytes());
+        vpci.bar_write(common + 0x18, &qsize.to_le_bytes());
+        vpci.bar_write(common + 0x20, &desc_gpa.to_le_bytes());
+        vpci.bar_write(common + 0x28, &avail_gpa.to_le_bytes());
+        vpci.bar_write(common + 0x30, &used_gpa.to_le_bytes());
+        vpci.bar_write(common + 0x1c, &1u16.to_le_bytes());
+        vpci.bar_write(
+            common + 0x14,
+            &[VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK],
+        );
+
+        // Build an indirect 4-descriptor write chain (header + 2 data segs + status).
+        let ind_table = RAM_BASE + 0x10000;
+        let hdr_gpa = RAM_BASE + 0x12000;
+        let seg0_gpa = RAM_BASE + 0x14000;
+        let seg1_gpa = RAM_BASE + 0x16000;
+        let st_gpa = RAM_BASE + 0x18000;
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        hdr[8..16].copy_from_slice(&8u64.to_le_bytes());
+        mem.write_slice(hdr_gpa, &hdr).unwrap();
+        mem.write_slice(seg0_gpa, &[0xC1u8; 2048]).unwrap();
+        mem.write_slice(seg1_gpa, &[0xD2u8; 2048]).unwrap();
+        mem.write_u8(st_gpa, 0xff).unwrap();
+
+        write_desc(&mem, ind_table, 0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mem, ind_table, 1, seg0_gpa, 2048, VRING_DESC_F_NEXT, 2);
+        write_desc(&mem, ind_table, 2, seg1_gpa, 2048, VRING_DESC_F_NEXT, 3);
+        write_desc(&mem, ind_table, 3, st_gpa, 1, VRING_DESC_F_WRITE, 0);
+        // Single main-ring entry pointing to the indirect table.
+        write_desc(&mem, desc_gpa, 0, ind_table, 4 * 16, VRING_DESC_F_INDIRECT, 0);
+        mem.store_u16_le(avail_gpa + 4, 0, Ordering::Release).unwrap();
+        mem.store_u16_le(avail_gpa + 2, 1, Ordering::Release).unwrap();
+
+        vpci.bar_write(VIRTIO_NOTIFY_OFF as u64, &0u16.to_le_bytes());
+        blk.drain_inflight();
+
+        assert_eq!(mem.load_u16_le(used_gpa + 2, Ordering::Acquire).unwrap(), 1);
+        assert_eq!(mem.read_u8(st_gpa).unwrap(), VIRTIO_BLK_S_OK);
+        // EVENT_IDX avail_event at used_gpa + 4 + qsize * 8 must advance to 1.
+        let avail_event_gpa = used_gpa + 4 + (qsize as u64) * 8;
+        assert_eq!(
+            mem.load_u16_le(avail_event_gpa, Ordering::Acquire).unwrap(),
+            1
+        );
+
+        let disk = std::fs::read(&path).unwrap();
+        assert!(disk[4096..6144].iter().all(|&b| b == 0xC1));
+        assert!(disk[6144..8192].iter().all(|&b| b == 0xD2));
+
+        blk.shutdown();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn virtio_blk_coalesces_redundant_flushes_until_next_mutation() {
+        let path = unique_tmp("blk-flush-coalesce");
+        std::fs::write(&path, vec![0u8; 32 * 1024]).unwrap();
+        let blk = VirtioBlk::open(&path, false, DiskSyncMode::Full, 0).unwrap();
+        let mem = GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]);
+        let data_gpa = RAM_BASE + 0x4000;
+        let status_gpa = RAM_BASE + 0x8000;
+
+        let flush_chain = |mem: &GuestMemory| {
+            let hdr_gpa = RAM_BASE + 0x1000;
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_FLUSH.to_le_bytes());
+            mem.write_slice(hdr_gpa, &hdr).unwrap();
+            mem.write_u8(status_gpa, 0xff).unwrap();
+            DescriptorChain {
+                head_index: 0,
+                descriptors: vec![
+                    crate::virtio::queue::Descriptor {
+                        addr: hdr_gpa,
+                        len: 16,
+                        flags: VRING_DESC_F_NEXT,
+                        next: 1,
+                    },
+                    crate::virtio::queue::Descriptor {
+                        addr: status_gpa,
+                        len: 1,
+                        flags: VRING_DESC_F_WRITE,
+                        next: 0,
+                    },
+                ]
+                .into(),
+            }
+        };
+
+        // 1. Clean disk flush coalesces with zero fdatasync syscalls.
+        assert_eq!(blk.execute_chain(&flush_chain(&mem), &mem).0, VIRTIO_BLK_S_OK);
+        assert_eq!(blk.flush_counts(), (0, 1));
+
+        // 2. Write marks disk dirty -> next flush executes, following flush coalesces.
+        mem.write_slice(data_gpa, &[0xABu8; 4096]).unwrap();
+        let wr = make_chain(&mem, VIRTIO_BLK_T_OUT, 0, data_gpa, 4096, false, status_gpa);
+        assert_eq!(blk.execute_chain(&wr, &mem).0, VIRTIO_BLK_S_OK);
+        assert_eq!(blk.execute_chain(&flush_chain(&mem), &mem).0, VIRTIO_BLK_S_OK);
+        assert_eq!(blk.flush_counts(), (1, 1));
+        assert_eq!(blk.execute_chain(&flush_chain(&mem), &mem).0, VIRTIO_BLK_S_OK);
+        assert_eq!(blk.flush_counts(), (1, 2));
+
+        // 3. Discard also marks disk dirty -> subsequent flush executes again.
+        let mut disc = [0u8; 16];
+        disc[0..8].copy_from_slice(&0u64.to_le_bytes());
+        disc[8..12].copy_from_slice(&8u32.to_le_bytes());
+        mem.write_slice(data_gpa, &disc).unwrap();
+        let dc = make_chain(&mem, VIRTIO_BLK_T_DISCARD, 0, data_gpa, 16, false, status_gpa);
+        let disc_st = blk.execute_chain(&dc, &mem).0;
+        assert!(disc_st == VIRTIO_BLK_S_OK || disc_st == VIRTIO_BLK_S_UNSUPP);
+        assert_eq!(blk.execute_chain(&flush_chain(&mem), &mem).0, VIRTIO_BLK_S_OK);
+        assert_eq!(blk.flush_counts(), (2, 2));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blk_worker_config_parsing_and_sync_zero_mode() {
+        assert_eq!(BlkWorkerConfig::parse("auto").unwrap(), BlkWorkerConfig::AUTO);
+        assert_eq!(BlkWorkerConfig::parse(" AUTO ").unwrap(), BlkWorkerConfig::AUTO);
+        assert_eq!(BlkWorkerConfig::parse("0").unwrap(), BlkWorkerConfig::fixed(0));
+        assert_eq!(BlkWorkerConfig::parse("4").unwrap(), BlkWorkerConfig::fixed(4));
+        assert_eq!(
+            BlkWorkerConfig::parse("16").unwrap(),
+            BlkWorkerConfig::fixed(16)
+        );
+        assert!(BlkWorkerConfig::parse("17").is_err());
+        assert!(BlkWorkerConfig::parse("-1").is_err());
+        assert!(BlkWorkerConfig::parse("fast").is_err());
+        assert_eq!(BlkWorkerConfig::fixed(0).effective_count(), 0);
+        assert_eq!(BlkWorkerConfig::fixed(8).effective_count(), 8);
+        assert!((1..=DEFAULT_BLK_WORKERS).contains(&BlkWorkerConfig::AUTO.effective_count()));
+        assert_eq!(BlkWorkerConfig::AUTO.effective_idle_spin_iters(false), 0);
+        assert_eq!(
+            BlkWorkerConfig::AUTO.effective_idle_spin_iters(true),
+            BLK_IDLE_SPIN_ITERS
+        );
+        assert_eq!(
+            BlkWorkerConfig::AUTO
+                .with_idle_spin_iters(0)
+                .effective_idle_spin_iters(true),
+            0
+        );
+
+        let path = unique_tmp("blk-sync-zero-workers");
+        std::fs::write(&path, vec![0x33u8; 16 * 1024]).unwrap();
+        let blk = Arc::new(VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap());
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+        let spi_mux = crate::irq::SpiMux::new(crate::irq::test_util::MockSpiBackend::new());
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+            Arc::clone(&mem),
+            spi_mux.line(33, 1),
+        ));
+        blk.start_workers_with_config(
+            Arc::clone(&vpci),
+            Arc::clone(&mem),
+            BlkWorkerConfig::fixed(0),
+        )
+        .unwrap();
+        assert!(!blk.workers_started.load(Ordering::Acquire));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blk_job_queue_drain_waits_for_active_kick_consumers_before_returning() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let queue = Arc::new(BlkJobQueue::new());
+        {
+            let mut st = queue.mu.lock().unwrap();
+            st.kick_consumers = 1;
+        }
+        let guard = KickConsumerGuard(&queue);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let q_bg = Arc::clone(&queue);
+        let handle = thread::spawn(move || {
+            q_bg.drain();
+            let _ = done_tx.send(());
+        });
+
+        // While kick_consumers > 0 (even with empty queue and zero inflight_total),
+        // drain() must NOT return prematurely.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "drain() returned while a kick consumer was still active"
+        );
+
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain() must unblock immediately once kick_consumers drops to 0");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn blk_drain_inflight_single_lock_waits_for_worker_kick_handoff() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let path = unique_tmp("blk-drain-single-lock-handoff");
+        std::fs::write(&path, vec![0x55u8; 32 * 1024]).unwrap();
+        let blk = Arc::new(VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap());
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+        let spi_mux = crate::irq::SpiMux::new(crate::irq::test_util::MockSpiBackend::new());
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+            Arc::clone(&mem),
+            spi_mux.line(33, 1),
+        ));
+        #[cfg(target_os = "linux")]
+        let efd = blk.prepare_ioevent().expect("prepare_ioevent");
+        blk.start_workers_with_config(
+            Arc::clone(&vpci),
+            Arc::clone(&mem),
+            BlkWorkerConfig::fixed(1).with_idle_spin_iters(0),
+        )
+        .unwrap();
+
+        // Simulate a worker that has already popped ioeventfd under `mu` and holds
+        // `kick_consumers == 1` while decoding descriptors (ioeventfd itself is empty).
+        // `drain_inflight()` MUST NOT return until that consumer drops its guard.
+        {
+            let mut st = blk.jobs.mu.lock().unwrap();
+            #[cfg(target_os = "linux")]
+            let _ = drain_eventfd(efd.as_raw_fd());
+            st.kick_consumers += 1;
+        }
+        let guard = KickConsumerGuard(&blk.jobs);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let blk_bg = Arc::clone(&blk);
+        let handle = thread::spawn(move || {
+            blk_bg.drain_inflight();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "drain_inflight() returned prematurely during active kick_consumers handoff"
+        );
+
+        // On Linux, also verify that a kick arriving before the consumer drops is drained
+        // cleanly under the same single-lock quiescence pass.
+        #[cfg(target_os = "linux")]
+        signal_eventfd(efd.as_raw_fd());
+        drop(guard);
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain_inflight() must complete promptly once kick consumer finishes");
+        handle.join().unwrap();
+        blk.shutdown();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blk_reset_terminates_promptly_under_concurrent_bar0_kick_storm() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let path = unique_tmp("blk-reset-kick-storm");
+        std::fs::write(&path, vec![0x66u8; 32 * 1024]).unwrap();
+        let blk = Arc::new(VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap());
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+        let spi_mux = crate::irq::SpiMux::new(crate::irq::test_util::MockSpiBackend::new());
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+            Arc::clone(&mem),
+            spi_mux.line(33, 1),
+        ));
+        #[cfg(target_os = "linux")]
+        let efd = blk.prepare_ioevent().expect("prepare_ioevent");
+        blk.start_workers_with_config(
+            Arc::clone(&vpci),
+            Arc::clone(&mem),
+            BlkWorkerConfig::fixed(2).with_idle_spin_iters(0),
+        )
+        .unwrap();
+
+        // Spawn an adversarial vCPU thread continuously hammering BAR0 kicks while another
+        // vCPU writes device_status = 0 (VirtioPciDevice -> VirtioBlk::reset()).
+        let stop_storm = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_storm);
+        let vpci_storm = Arc::clone(&vpci);
+        #[cfg(target_os = "linux")]
+        let efd_storm = Arc::clone(&efd);
+        let storm = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                #[cfg(target_os = "linux")]
+                signal_eventfd(efd_storm.as_raw_fd());
+                vpci_storm.inject_queue(0);
+                std::hint::spin_loop();
+            }
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let vpci_reset = Arc::clone(&vpci);
+        let reset_thr = thread::spawn(move || {
+            // Write COMMON_DEVICE_STATUS = 0 to trigger full VirtioPciDevice::reset() ->
+            // VirtioBlk::reset() while the kick storm runs concurrently.
+            let common = crate::pci::VIRTIO_COMMON_OFF as u64;
+            vpci_reset.bar_write(common + 0x14, &[0u8]);
+            let _ = done_tx.send(());
+        });
+
+        let res = done_rx.recv_timeout(Duration::from_secs(2));
+        stop_storm.store(true, Ordering::Release);
+        storm.join().unwrap();
+        res.expect("VirtioBlk::reset() livelocked under concurrent BAR0 kick storm");
+        reset_thr.join().unwrap();
+        blk.shutdown();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blk_commit_cow3_snapshot_to_file_preserves_snapshot_on_post_rename_sync_error() {
+        let dir = unique_tmp("blk-commit-cow3-tip-err");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        std::fs::write(&base_path, vec![0x10u8; 256 * 1024]).unwrap();
+
+        let mut cfg = crate::virtio::cow3::Cow3Config::layout_4k();
+        cfg.sync_on_commit = true;
+        drop(
+            crate::virtio::cow3::Cow3Arena::create(&arena_dir, &base_path, cfg, None)
+                .unwrap(),
+        );
+        let blk = VirtioBlk::open_cow3_shared(
+            &arena_dir,
+            &base_path,
+            0,
+            None,
+            false,
+            true,
+            DiskSyncMode::Full,
+            true,
+            IsolationProfile::Standard,
+            None,
+            dir.join("spill"),
+            None,
+            0,
+        )
+        .unwrap();
+
+        // 1. Pre-rename error (non-existent parent directory) MUST delete the uncommitted snapshot.
+        let before_snaps =
+            crate::virtio::cow3::Cow3Arena::open(&arena_dir, &base_path, None, true, None)
+                .unwrap()
+                .snapshot_count();
+        let bad_dst = dir.join("no-such-dir").join("snap.tip");
+        assert!(blk.commit_cow3_snapshot_to_file(&bad_dst).is_err());
+        let after_pre_err =
+            crate::virtio::cow3::Cow3Arena::open(&arena_dir, &base_path, None, true, None)
+                .unwrap()
+                .snapshot_count();
+        assert_eq!(
+            after_pre_err, before_snaps,
+            "pre-rename tip write error must roll back the newly committed snapshot"
+        );
+
+        // 2. Post-rename dir sync error MUST preserve the published snapshot in the arena
+        //    so `dst_path` never points to a deleted snapshot ID.
+        let good_dst = dir.join("promoted.tip");
+        assert!(blk
+            .commit_cow3_snapshot_to_file_with(&good_dst, |path, id| {
+                crate::virtio::cow3::write_tip_file_atomic_typed(path, id)?;
+                Err(crate::virtio::cow3::TipWriteError::PostRenameSync(
+                    "injected post-rename dir sync error".to_string(),
+                ))
+            })
+            .is_err());
+        let published_id = std::fs::read_to_string(&good_dst)
+            .expect("renameat already published promoted.tip")
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        let verify =
+            crate::virtio::cow3::Cow3Arena::open(&arena_dir, &base_path, None, true, None)
+                .unwrap();
+        assert!(
+            verify.snapshot_record(published_id).is_some(),
+            "post-rename dir sync error must NOT delete published snapshot {published_id}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blk_is_encrypted_detects_encrypted_cow3_and_respects_explicit_zero_spin() {
+        let dir = unique_tmp("blk-enc-spin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        let std_arena = dir.join("arena-std");
+        let enc_arena = dir.join("arena-tenant");
+        std::fs::write(&base_path, vec![0x20u8; 256 * 1024]).unwrap();
+
+        let std_cfg = crate::virtio::cow3::Cow3Config::layout_4k();
+        drop(
+            crate::virtio::cow3::Cow3Arena::create(&std_arena, &base_path, std_cfg, None).unwrap(),
+        );
+        let std_blk = VirtioBlk::open_cow3_shared(
+            &std_arena,
+            &base_path,
+            0,
+            None,
+            false,
+            true,
+            DiskSyncMode::None,
+            false,
+            IsolationProfile::Standard,
+            None,
+            dir.join("spill-std"),
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(!std_blk.is_encrypted());
+
+        let mut enc_cfg = crate::virtio::cow3::Cow3Config::layout_4k();
+        enc_cfg.isolation = IsolationProfile::Tenant;
+        let key = [0xA5u8; 32];
+        drop(
+            crate::virtio::cow3::Cow3Arena::create(&enc_arena, &base_path, enc_cfg, Some(key))
+                .unwrap(),
+        );
+        // Even with `--isolation=standard` opening an existing Tenant arena with its master
+        // key, `is_encrypted()` must return true so multi-core I/O pinning is preserved.
+        let enc_blk = VirtioBlk::open_cow3_shared(
+            &enc_arena,
+            &base_path,
+            0,
+            None,
+            false,
+            true,
+            DiskSyncMode::None,
+            false,
+            IsolationProfile::Standard,
+            Some(crate::virtio::cow3::ZeroizingKey(key)),
+            dir.join("spill-enc"),
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(enc_blk.is_encrypted());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blk_ioevent_prepare_rejects_duplicate_attach_and_propagates_startup_error() {
+        let path = unique_tmp("blk-ioevent-prepare");
+        std::fs::write(&path, vec![0x44u8; 16 * 1024]).unwrap();
+        let blk = Arc::new(VirtioBlk::open(&path, false, DiskSyncMode::None, 0).unwrap());
+
+        // Non-ioevent workers default to zero post-I/O adaptive spinning.
+        assert_eq!(blk.jobs.idle_spin_iters.load(Ordering::Acquire), 0);
+        blk.set_idle_spin_iters(32);
+        assert_eq!(blk.jobs.idle_spin_iters.load(Ordering::Acquire), 32);
+
+        #[cfg(target_os = "linux")]
+        {
+            blk.set_idle_spin_iters(0);
+            let efd = blk.prepare_ioevent().expect("first prepare_ioevent must succeed");
+            // attach_ioevent must NOT overwrite an explicit 0 spin setting.
+            assert_eq!(blk.jobs.idle_spin_iters.load(Ordering::Acquire), 0);
+            // Duplicate attach must fail closed rather than silently falling back to condvar.
+            assert!(blk.prepare_ioevent().is_err());
+
+            let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 64 * 1024]));
+            let spi_mux = crate::irq::SpiMux::new(crate::irq::test_util::MockSpiBackend::new());
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+                Arc::clone(&mem),
+                spi_mux.line(33, 1),
+            ));
+            let err = blk
+                .start_workers_with_config_and_ioevent(
+                    Arc::clone(&vpci),
+                    Arc::clone(&mem),
+                    BlkWorkerConfig::fixed(1).with_idle_spin_iters(0),
+                    Some(efd),
+                )
+                .unwrap_err();
+            assert!(err.contains("already attached"));
+            assert!(!blk.workers_started.load(Ordering::Acquire));
+
+            // Starting with explicit `Some(0)` spin budget keeps idle_spin_iters == 0.
+            blk.start_workers_with_config(
+                Arc::clone(&vpci),
+                Arc::clone(&mem),
+                BlkWorkerConfig::fixed(1).with_idle_spin_iters(0),
+            )
+            .unwrap();
+            assert_eq!(blk.jobs.idle_spin_iters.load(Ordering::Acquire), 0);
+            blk.shutdown();
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blk_job_queue_allows_reads_concurrent_with_flush_and_serializes_writes() {
+        use std::time::Duration;
+        let queue = Arc::new(BlkJobQueue::new());
+        let dummy_vpci = Weak::<VirtioPciDevice>::new();
+        let make_job = |head: u16, kind: BlkJobKind| BlkJob {
+            queue_index: 0,
+            head_index: head,
+            expected_gen: 0,
+            kind,
+            oversized: false,
+            header: None,
+            chain: DescriptorChain {
+                head_index: head,
+                descriptors: crate::virtio::queue::DescriptorList::Heap(Vec::new()),
+            },
+        };
+
+        // Enqueue Flush -> Read -> Write.
+        let mut inline = [
+            Some(make_job(1, BlkJobKind::Flush)),
+            Some(make_job(2, BlkJobKind::Read)),
+            Some(make_job(3, BlkJobKind::Write)),
+        ];
+        let mut overflow = Vec::new();
+        queue.push_batch_inline(&mut inline, &mut overflow);
+
+        // Worker 1 pops Flush.
+        let j1 = queue.finish_and_pop_next(None, &dummy_vpci).unwrap();
+        assert_eq!(j1.head_index, 1);
+        assert!(j1.kind == BlkJobKind::Flush);
+
+        // Worker 2 pops Read immediately while Flush is still active.
+        let j2 = queue.finish_and_pop_next(None, &dummy_vpci).unwrap();
+        assert_eq!(j2.head_index, 2);
+        assert!(j2.kind == BlkJobKind::Read);
+
+        // Worker 3 must block on Write until both Flush and Read complete.
+        let q_w3 = Arc::clone(&queue);
+        let w3_started = Arc::new(AtomicBool::new(false));
+        let w3_flag = Arc::clone(&w3_started);
+        let w3 = thread::spawn(move || {
+            let vpci = Weak::<VirtioPciDevice>::new();
+            let job = q_w3.finish_and_pop_next(None, &vpci).unwrap();
+            w3_flag.store(true, Ordering::Release);
+            assert_eq!(job.head_index, 3);
+            assert!(job.kind == BlkJobKind::Write);
+            // Finish Write and observe close.
+            assert!(q_w3.finish_and_pop_next(Some(job.kind), &vpci).is_none());
+        });
+
+        thread::sleep(Duration::from_millis(10));
+        assert!(
+            !w3_started.load(Ordering::Acquire),
+            "Write must wait while Flush and Read are active"
+        );
+
+        // Finishing Flush alone still keeps Write blocked while Read is active.
+        {
+            let mut st = queue.mu.lock().unwrap();
+            st.active_flush = false;
+            st.inflight_total -= 1;
+        }
+        queue.work_cv.notify_all();
+        thread::sleep(Duration::from_millis(10));
+        assert!(
+            !w3_started.load(Ordering::Acquire),
+            "Write must wait while Read is still active"
+        );
+
+        // Finishing Read unblocks Write.
+        {
+            let mut st = queue.mu.lock().unwrap();
+            st.active_reads -= 1;
+            st.inflight_total -= 1;
+        }
+        queue.work_cv.notify_all();
+        queue.close();
+        w3.join().unwrap();
+        assert!(w3_started.load(Ordering::Acquire));
+
+        // Verify Read -> Flush starts Flush immediately without waiting for Read.
+        let q2 = Arc::new(BlkJobQueue::new());
+        let mut inline2 = [
+            Some(make_job(10, BlkJobKind::Read)),
+            Some(make_job(11, BlkJobKind::Flush)),
+        ];
+        q2.push_batch_inline(&mut inline2, &mut overflow);
+        let r_job = q2.finish_and_pop_next(None, &dummy_vpci).unwrap();
+        assert_eq!(r_job.head_index, 10);
+        let f_job = q2.finish_and_pop_next(None, &dummy_vpci).unwrap();
+        assert_eq!(f_job.head_index, 11);
+        q2.close();
+    }
+
+    #[test]
+    fn blk_job_queue_quiesce_gate_is_starvation_free_and_ephemeral_flag_matches() {
+        use crate::pci::pci_intx_spi;
+        use crate::virtio::queue::DescriptorList;
+        use std::time::Duration;
+
+        let queue = Arc::new(BlkJobQueue::new());
+        let dummy_vpci = Weak::<VirtioPciDevice>::new();
+        let make_job = |head: u16, kind: BlkJobKind| BlkJob {
+            queue_index: 0,
+            head_index: head,
+            expected_gen: 1,
+            chain: DescriptorChain {
+                head_index: head,
+                descriptors: DescriptorList::Heap(Vec::new()),
+            },
+            header: None,
+            kind,
+            oversized: false,
+        };
+
+        // Enqueue 1 in-flight Read and 20 queued Reads.
+        let mut overflow = Vec::new();
+        let mut first = [Some(make_job(0, BlkJobKind::Read))];
+        queue.push_batch_inline(&mut first, &mut overflow);
+        let inflight = queue.finish_and_pop_next(None, &dummy_vpci).unwrap();
+        assert_eq!(inflight.head_index, 0);
+
+        for i in 1..=20u16 {
+            let mut batch = [Some(make_job(i, BlkJobKind::Read))];
+            queue.push_batch_inline(&mut batch, &mut overflow);
+        }
+
+        // Acquire quiesce on a background thread while continuous new jobs are pushed;
+        // once the single already-in-flight job finishes, acquire_quiesce MUST return
+        // promptly even though 20+ queued jobs remain pending.
+        let q_bg = Arc::clone(&queue);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let quiesce_thr = thread::spawn(move || {
+            let guard = q_bg.acquire_quiesce();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            drop(guard);
+        });
+
+        // Wait briefly for acquire_quiesce to register quiesce_waiters > 0, then complete inflight.
+        for _ in 0..100 {
+            if queue.mu.lock().unwrap().quiesce_waiters > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(queue.mu.lock().unwrap().quiesce_waiters > 0);
+        // Push more jobs while quiesce is waiting; they must NOT starve acquire_quiesce.
+        for i in 21..=40u16 {
+            let mut batch = [Some(make_job(i, BlkJobKind::Read))];
+            queue.push_batch_inline(&mut batch, &mut overflow);
+        }
+        {
+            let mut st = queue.mu.lock().unwrap();
+            st.active_reads = 0;
+            st.inflight_total = 0;
+        }
+        queue.drain_cv.notify_all();
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("acquire_quiesce must return promptly without waiting for queued jobs");
+        assert!(
+            queue.pending_len() >= 40,
+            "queued jobs must stay deferred while quiesce gate is held"
+        );
+        quiesce_thr.join().unwrap();
+
+        // After quiesce guard drops, queued jobs resume cleanly.
+        let next = queue.finish_and_pop_next(None, &dummy_vpci).unwrap();
+        assert_eq!(next.head_index, 1);
+        queue.close();
+
+        // Verify `is_cow3_ephemeral_overlay` distinguishes ephemeral vs persistent shared COW3
+        // and verify idle worker timer drains deferred_retire_tips after shared flushes.
+        let dir = std::env::temp_dir().join(format!(
+            "kido-blk-quiesce-retire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base_path = dir.join("base.img");
+        let arena_dir = dir.join("arena");
+        let tip_path = dir.join("cow3.tip");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&base_path, vec![0x11u8; 128 * 1024]).unwrap();
+        let mut cfg = crate::virtio::cow3::Cow3Config::layout_4k();
+        cfg.sync_on_commit = true;
+        drop(crate::virtio::cow3::Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap());
+
+        let spill_a = dir.join("spill-a");
+        let spill_b = dir.join("spill-b");
+        std::fs::create_dir_all(&spill_a).unwrap();
+        std::fs::create_dir_all(&spill_b).unwrap();
+        let persistent = VirtioBlk::open_cow3_shared(
+            &arena_dir,
+            &base_path,
+            0,
+            None,
+            false,
+            false,
+            DiskSyncMode::Full,
+            true,
+            crate::virtio::cow::IsolationProfile::Standard,
+            None,
+            spill_a,
+            Some(tip_path.clone()),
+            0,
+        )
+        .unwrap();
+        assert!(!persistent.is_cow3_ephemeral_overlay());
+
+        let ephemeral = VirtioBlk::open_cow3_shared(
+            &arena_dir,
+            &base_path,
+            0,
+            None,
+            false,
+            true,
+            DiskSyncMode::Full,
+            true,
+            crate::virtio::cow::IsolationProfile::Standard,
+            None,
+            spill_b,
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(ephemeral.is_cow3_ephemeral_overlay());
+        drop(ephemeral);
+
+        // Start 1 async worker on `persistent`, trigger 2 shared flushes so a superseded tip
+        // sits in deferred_retire_tips, then wait ~300 ms idle and verify it is retired.
+        let blk = Arc::new(persistent);
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 128 * 1024]));
+        let mux = crate::irq::SpiMux::new(crate::irq::test_util::MockSpiBackend::new());
+        let vpci = Arc::new(VirtioPciDevice::new(
+            Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+            Arc::clone(&mem),
+            mux.line(pci_intx_spi(1, 1), 1),
+        ));
+        blk.start_workers_with_config(
+            Arc::clone(&vpci),
+            Arc::clone(&mem),
+            BlkWorkerConfig {
+                count: BlkWorkerCount::Fixed(1),
+                idle_spin_iters: Some(0),
+            },
+        )
+        .unwrap();
+
+        // Write + flush twice via Cow3 handle_flush path by dirtying via backend and triggering flush.
+        for round in 1u8..=2 {
+            {
+                let bg = blk.backend.read().unwrap();
+                if let DiskBackend::Cow3(ref c3) = *bg {
+                    c3.lock().unwrap().write_at(0, &[round; 4096]).unwrap();
+                }
+            }
+            blk.dirty_write_seq.fetch_add(1, Ordering::AcqRel);
+            let (status, _) = blk.handle_flush();
+            assert_eq!(status, VIRTIO_BLK_S_OK);
+        }
+        assert!(
+            blk.cow3_deferred_retire_pending.load(Ordering::Acquire),
+            "second shared flush should leave superseded tip queued for idle retirement"
+        );
+        // Kick worker so it enters the idle 100 ms retire wait after flush completion.
+        blk.jobs.work_cv.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while blk.cow3_deferred_retire_pending.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !blk.cow3_deferred_retire_pending.load(Ordering::Acquire),
+            "idle worker must drain deferred_retire_tips within timeout"
+        );
+        blk.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

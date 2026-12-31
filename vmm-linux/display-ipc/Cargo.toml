@@ -1,0 +1,9 @@
+[package]
+name = "kido-display-ipc"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-desktop-dependency KDSP v1 display IPC wire protocol and SCM_RIGHTS transport"
+
+[dependencies]
+libc = "0.2"

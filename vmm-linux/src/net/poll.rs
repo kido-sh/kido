@@ -12,6 +12,7 @@ const POLL_BATCH: usize = 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct PollEvent {
     pub token: u64,
+    pub readable: bool,
     pub writable: bool,
     pub hup_or_err: bool,
 }
@@ -170,6 +171,8 @@ pub struct Poller {
     #[cfg(target_os = "macos")]
     raw: KeventBuf,
     entries: HashMap<RawFd, (u64, u32)>,
+    #[cfg(test)]
+    modify_calls: u64,
 }
 
 impl Poller {
@@ -184,6 +187,8 @@ impl Poller {
                 epfd: unsafe { OwnedFd::from_raw_fd(epfd) },
                 raw: vec![libc::epoll_event { events: 0, u64: 0 }; POLL_BATCH],
                 entries: HashMap::new(),
+                #[cfg(test)]
+                modify_calls: 0,
             })
         }
         #[cfg(target_os = "macos")]
@@ -199,14 +204,23 @@ impl Poller {
                 kqfd: unsafe { OwnedFd::from_raw_fd(kqfd) },
                 raw: KeventBuf(vec![unsafe { std::mem::zeroed() }; POLL_BATCH]),
                 entries: HashMap::new(),
+                #[cfg(test)]
+                modify_calls: 0,
             })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Ok(Self {
                 entries: HashMap::new(),
+                #[cfg(test)]
+                modify_calls: 0,
             })
         }
+    }
+
+    #[cfg(test)]
+    pub fn modify_calls(&self) -> u64 {
+        self.modify_calls
     }
 
     pub fn register(&mut self, fd: RawFd, token: u64, interest: u32) -> io::Result<()> {
@@ -289,6 +303,10 @@ impl Poller {
     }
 
     pub fn modify(&mut self, fd: RawFd, token: u64, interest: u32) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.modify_calls += 1;
+        }
         let Some(&(old_token, cur)) = self.entries.get(&fd) else {
             return Ok(());
         };
@@ -394,6 +412,7 @@ impl Poller {
                 let bits = ev.events;
                 out.push(PollEvent {
                     token: ev.u64,
+                    readable: (bits & ((libc::EPOLLIN | libc::EPOLLRDHUP) as u32)) != 0,
                     writable: (bits & (libc::EPOLLOUT as u32)) != 0,
                     hup_or_err: (bits & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0,
                 });
@@ -438,26 +457,31 @@ impl Poller {
             };
             for ev in &self.raw.0[..count] {
                 let token = ev.udata as usize as u64;
+                let readable = ev.filter == libc::EVFILT_READ;
                 let writable = ev.filter == libc::EVFILT_WRITE;
                 let hup_or_err = (ev.flags & (libc::EV_EOF | libc::EV_ERROR)) != 0;
                 if let Some(ref mut map) = seen {
                     if let Some(&idx) = map.get(&token) {
+                        out[idx].readable |= readable;
                         out[idx].writable |= writable;
                         out[idx].hup_or_err |= hup_or_err;
                     } else {
                         map.insert(token, out.len());
                         out.push(PollEvent {
                             token,
+                            readable,
                             writable,
                             hup_or_err,
                         });
                     }
                 } else if let Some(existing) = out.iter_mut().find(|e| e.token == token) {
+                    existing.readable |= readable;
                     existing.writable |= writable;
                     existing.hup_or_err |= hup_or_err;
                 } else {
                     out.push(PollEvent {
                         token,
+                        readable,
                         writable,
                         hup_or_err,
                     });
@@ -503,6 +527,7 @@ impl Poller {
                 }
                 out.push(PollEvent {
                     token: *token,
+                    readable: (pfd.revents & libc::POLLIN) != 0,
                     writable: (pfd.revents & libc::POLLOUT) != 0,
                     hup_or_err: (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
                         != 0,

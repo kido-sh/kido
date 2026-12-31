@@ -75,7 +75,7 @@ pub const VIRTIO_INPUT_CONFIG_MAX_PAYLOAD: usize = 128;
 pub const VIRTIO_INPUT_ABSINFO_SIZE: usize = 20;
 const BUS_VIRTUAL: u16 = 0x06;
 
-const QUEUE_MAX_SIZES: [u16; 2] = [64, 64];
+const QUEUE_MAX_SIZES: [u16; 2] = [256, 256];
 const EVENT_QUEUE_IDX: u16 = 0;
 const STATUS_QUEUE_IDX: u16 = 1;
 const MAX_PENDING_EVENTS: usize = 4096;
@@ -249,6 +249,15 @@ fn bitset_from_codes(codes: &[u16]) -> Vec<u8> {
     bits
 }
 
+/// Serializable VirtIO-Input config selector and LED state for a PCI slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioInputSnapshot {
+    pub dev_num: u8,
+    pub select: u8,
+    pub subsel: u8,
+    pub led_state: u32,
+}
+
 struct InputInner {
     select: u8,
     subsel: u8,
@@ -291,6 +300,26 @@ impl VirtioInput {
 
     pub fn set_vpci(&self, vpci: &Arc<VirtioPciDevice>) {
         *self.vpci.lock().unwrap() = Some(Arc::downgrade(vpci));
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn snapshot_state(&self, dev_num: u8) -> VirtioInputSnapshot {
+        let st = self.inner.lock().unwrap();
+        VirtioInputSnapshot {
+            dev_num,
+            select: st.select,
+            subsel: st.subsel,
+            led_state: st.led_state,
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn restore_state(&self, snap: &VirtioInputSnapshot) {
+        let mut st = self.inner.lock().unwrap();
+        st.select = snap.select;
+        st.subsel = snap.subsel;
+        st.led_state = snap.led_state;
+        st.pending.clear();
     }
 
     #[cfg(test)]

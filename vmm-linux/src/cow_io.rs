@@ -7,8 +7,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::crypto::{
     parse_sha256_hex, sha256_hex, zeroize_bytes, Aes256Xts, Sha256, ZeroizingBuf,
@@ -30,6 +30,10 @@ pub const SPARSE_ROOT_GROUP_LEAVES: usize = 64;
 pub const SPARSE_ROOT_GROUP_BYTES: u64 =
     (SPARSE_ROOT_LEAF_BYTES as u64) * (SPARSE_ROOT_GROUP_LEAVES as u64);
 const SPARSE_ROOT_BATCH_LEAVES: usize = 16; // 1 MiB aligned O_DIRECT I/O batch
+const SPARSE_ROOT_PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024;
+const SPARSE_ROOT_PARALLEL_MIN_GROUPS: usize = 4;
+const SPARSE_ROOT_MAX_WORKERS: usize = 8;
+const SPARSE_ROOT_MAX_PARALLEL_EXTENTS: usize = 262_144;
 const SPARSE_ROOT_LEAF_DOMAIN: &[u8; 16] = b"KIDOBLK-LEAF0001";
 const SPARSE_ROOT_GROUP_DOMAIN: &[u8; 16] = b"KIDOBLK-GRP00001";
 const SPARSE_ROOT_DOMAIN: &[u8; 16] = b"KIDOBLK-SPARSE01";
@@ -518,6 +522,131 @@ pub fn sha256_cache_write_tag(dir: &Path, tag: &str, key: Sha256CacheKey, digest
     }
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn dir_fd_is_private_owned(dir_fd: RawFd) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd, &mut st) } != 0 {
+        return false;
+    }
+    let mode = st.st_mode as u32;
+    let euid = unsafe { libc::geteuid() };
+    (mode & (libc::S_IFMT as u32)) == (libc::S_IFDIR as u32)
+        && st.st_uid == euid
+        && (mode & 0o022) == 0
+}
+
+pub fn sha256_sidecar_read_in_dir_fd(
+    dir_fd: RawFd,
+    fname: &str,
+    tag: &str,
+    key: Sha256CacheKey,
+) -> Option<[u8; 32]> {
+    if !dir_fd_is_private_owned(dir_fd) {
+        return None;
+    }
+    let c_name = CString::new(fname.as_bytes()).ok()?;
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let f = unsafe { File::from_raw_fd(raw_fd) };
+    let meta = f.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || (meta.mode() & 0o022) != 0
+    {
+        return None;
+    }
+    let mut raw = [0u8; 256];
+    let n = f.read_at(&mut raw, 0).ok()?;
+    let text = std::str::from_utf8(&raw[..n]).ok()?.trim();
+    let mut parts = text.split_ascii_whitespace();
+    if parts.next()? != tag {
+        return None;
+    }
+    if parts.next()?.parse::<u64>().ok()? != key.dev {
+        return None;
+    }
+    if parts.next()?.parse::<u64>().ok()? != key.ino {
+        return None;
+    }
+    if parts.next()?.parse::<u64>().ok()? != key.size {
+        return None;
+    }
+    if parts.next()?.parse::<i64>().ok()? != key.mtime {
+        return None;
+    }
+    if parts.next()?.parse::<i64>().ok()? != key.mtime_ns {
+        return None;
+    }
+    let digest = parse_sha256_hex(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(digest)
+}
+
+pub fn sha256_sidecar_write_in_dir_fd(
+    dir_fd: RawFd,
+    fname: &str,
+    tag: &str,
+    key: Sha256CacheKey,
+    digest: &[u8; 32],
+) {
+    if !dir_fd_is_private_owned(dir_fd) {
+        return;
+    }
+    let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{fname}.tmp.{}.{seq}", std::process::id());
+    let (Ok(c_final), Ok(c_tmp)) = (
+        CString::new(fname.as_bytes()),
+        CString::new(tmp_name.as_bytes()),
+    ) else {
+        return;
+    };
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return;
+    }
+    let f = unsafe { File::from_raw_fd(raw_fd) };
+    let line = format!(
+        "{tag} {} {} {} {} {} {}\n",
+        key.dev,
+        key.ino,
+        key.size,
+        key.mtime,
+        key.mtime_ns,
+        sha256_hex(digest)
+    );
+    let wrote = write_all_at_retry(&f, line.as_bytes(), 0).is_ok();
+    drop(f);
+    if wrote {
+        let rc = unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_final.as_ptr()) };
+        if rc != 0 {
+            unsafe {
+                libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+            }
+        }
+    } else {
+        unsafe {
+            libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+        }
+    }
+}
+
 pub fn sha256_cache_key(file: &File) -> Result<Sha256CacheKey, String> {
     let meta = file
         .metadata()
@@ -866,6 +995,218 @@ fn read_aligned_exact(file: &File, offset: u64, buf: &mut [u8], want: usize) -> 
     Ok(())
 }
 
+fn hash_partial_zero_group(group_byte_start: u64, expected_len: u64, zleaf: &[u8; 32]) -> [u8; 32] {
+    let leaf_bytes_u64 = SPARSE_ROOT_LEAF_BYTES as u64;
+    let group_len = expected_len.saturating_sub(group_byte_start).min(SPARSE_ROOT_GROUP_BYTES);
+    let group_leaf_count = group_len.div_ceil(leaf_bytes_u64) as usize;
+    let mut gh = Sha256::new();
+    gh.update(SPARSE_ROOT_GROUP_DOMAIN);
+    gh.update(&(group_leaf_count as u32).to_le_bytes());
+    for li in 0..group_leaf_count {
+        let lstart = group_byte_start + (li as u64) * leaf_bytes_u64;
+        let llen = (expected_len - lstart).min(leaf_bytes_u64) as usize;
+        if llen == SPARSE_ROOT_LEAF_BYTES {
+            gh.update(zleaf);
+        } else {
+            gh.update(&hash_sparse_zero_partial_leaf(llen));
+        }
+    }
+    gh.finalize()
+}
+
+fn hash_sparse_group_from_extents(
+    file: &File,
+    expected_len: u64,
+    extents: &[(u64, u64)],
+    first_ext_idx: usize,
+    g: u64,
+    zleaf: &[u8; 32],
+    pages: &mut [AlignedBlock],
+) -> Result<[u8; 32], String> {
+    let leaf_bytes_u64 = SPARSE_ROOT_LEAF_BYTES as u64;
+    let total_leaves = expected_len.div_ceil(leaf_bytes_u64);
+    let group_byte_start = g * SPARSE_ROOT_GROUP_BYTES;
+    let group_byte_end = (group_byte_start + SPARSE_ROOT_GROUP_BYTES).min(expected_len);
+    let group_leaf_start = g * (SPARSE_ROOT_GROUP_LEAVES as u64);
+    let group_leaf_count =
+        (total_leaves - group_leaf_start).min(SPARSE_ROOT_GROUP_LEAVES as u64) as usize;
+    let io_buf_len = pages.len() * COW_BLOCK_SIZE_USIZE;
+
+    let mut gh = Sha256::new();
+    gh.update(SPARSE_ROOT_GROUP_DOMAIN);
+    gh.update(&(group_leaf_count as u32).to_le_bytes());
+
+    let mut ei = first_ext_idx;
+    let mut li = 0usize;
+    while li < group_leaf_count {
+        let leaf_byte_start = group_byte_start + (li as u64) * leaf_bytes_u64;
+        let leaf_byte_end = (leaf_byte_start + leaf_bytes_u64).min(expected_len);
+        while ei < extents.len() && extents[ei].1 <= leaf_byte_start {
+            ei += 1;
+        }
+        if ei >= extents.len() || extents[ei].0 >= leaf_byte_end {
+            let llen = (leaf_byte_end - leaf_byte_start) as usize;
+            if llen == SPARSE_ROOT_LEAF_BYTES {
+                gh.update(zleaf);
+            } else {
+                gh.update(&hash_sparse_zero_partial_leaf(llen));
+            }
+            li += 1;
+            continue;
+        }
+
+        let covered_end = extents[ei].1.min(group_byte_end);
+        let max_batch = SPARSE_ROOT_BATCH_LEAVES.min(group_leaf_count - li);
+        let batch_leaves = ((covered_end - leaf_byte_start).div_ceil(leaf_bytes_u64) as usize)
+            .clamp(1, max_batch);
+        let batch_end = (leaf_byte_start + (batch_leaves as u64) * leaf_bytes_u64).min(expected_len);
+        let batch_bytes = (batch_end - leaf_byte_start) as usize;
+        let io_buf: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), io_buf_len)
+        };
+        read_aligned_exact(file, leaf_byte_start, io_buf, batch_bytes)?;
+        for k in 0..batch_leaves {
+            let off = k * SPARSE_ROOT_LEAF_BYTES;
+            let end = (off + SPARSE_ROOT_LEAF_BYTES).min(batch_bytes);
+            let lh = hash_sparse_leaf(&io_buf[off..end]);
+            gh.update(&lh);
+        }
+        li += batch_leaves;
+    }
+    Ok(gh.finalize())
+}
+
+fn sha256_file_sparse_root_parallel(
+    file: &File,
+    expected_len: u64,
+    extents: &[(u64, u64)],
+    worker_count: usize,
+) -> Result<[u8; 32], String> {
+    let zleaf = zero_sparse_leaf_digest();
+    let zgroup = zero_sparse_group_digest();
+    let leaf_bytes_u64 = SPARSE_ROOT_LEAF_BYTES as u64;
+    let total_leaves = expected_len.div_ceil(leaf_bytes_u64);
+    let total_groups = total_leaves.div_ceil(SPARSE_ROOT_GROUP_LEAVES as u64);
+
+    let mut non_hole_groups: Vec<(u64, usize)> = Vec::new();
+    let mut next_g = 0u64;
+    for (idx, &(s, e)) in extents.iter().enumerate() {
+        if e <= s {
+            continue;
+        }
+        let g_start = (s / SPARSE_ROOT_GROUP_BYTES).max(next_g);
+        let g_end = ((e - 1) / SPARSE_ROOT_GROUP_BYTES).min(total_groups - 1);
+        if g_start <= g_end {
+            for g in g_start..=g_end {
+                non_hole_groups.push((g, idx));
+            }
+            next_g = g_end.saturating_add(1);
+        }
+    }
+
+    let mut group_digests = vec![[0u8; 32]; non_hole_groups.len()];
+    let batch_pages = (SPARSE_ROOT_BATCH_LEAVES * SPARSE_ROOT_LEAF_BYTES) / COW_BLOCK_SIZE_USIZE;
+
+    if worker_count <= 1 || non_hole_groups.len() < SPARSE_ROOT_PARALLEL_MIN_GROUPS {
+        let mut pages = vec![AlignedBlock([0u8; COW_BLOCK_SIZE_USIZE]); batch_pages];
+        for (slot, &(g, first_ext)) in non_hole_groups.iter().enumerate() {
+            group_digests[slot] = hash_sparse_group_from_extents(
+                file,
+                expected_len,
+                extents,
+                first_ext,
+                g,
+                &zleaf,
+                &mut pages,
+            )?;
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let threads = worker_count.min(non_hole_groups.len());
+        let nh_slice = &non_hole_groups[..];
+
+        type GroupDigestBatch = Vec<(usize, [u8; 32])>;
+        let thread_results: Vec<Result<GroupDigestBatch, String>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    handles.push(scope.spawn(|| {
+                        let mut pages =
+                            vec![AlignedBlock([0u8; COW_BLOCK_SIZE_USIZE]); batch_pages];
+                        let mut local = Vec::new();
+                        loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= nh_slice.len() {
+                                break;
+                            }
+                            let (g, first_ext) = nh_slice[idx];
+                            match hash_sparse_group_from_extents(
+                                file,
+                                expected_len,
+                                extents,
+                                first_ext,
+                                g,
+                                &zleaf,
+                                &mut pages,
+                            ) {
+                                Ok(digest) => local.push((idx, digest)),
+                                Err(e) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("sparse hash worker panicked".to_string()))
+                    })
+                    .collect()
+            });
+
+        for res in thread_results {
+            for (idx, digest) in res? {
+                group_digests[idx] = digest;
+            }
+        }
+    }
+
+    let mut root = init_sparse_root_hasher(expected_len);
+    let full_group_count = expected_len / SPARSE_ROOT_GROUP_BYTES;
+    let mut g = 0u64;
+    for (slot, &(nh_g, _)) in non_hole_groups.iter().enumerate() {
+        while g < nh_g {
+            if g < full_group_count {
+                root.update(&zgroup);
+            } else {
+                let partial = hash_partial_zero_group(g * SPARSE_ROOT_GROUP_BYTES, expected_len, &zleaf);
+                root.update(&partial);
+            }
+            g += 1;
+        }
+        root.update(&group_digests[slot]);
+        g += 1;
+    }
+    while g < total_groups {
+        if g < full_group_count {
+            root.update(&zgroup);
+        } else {
+            let partial = hash_partial_zero_group(g * SPARSE_ROOT_GROUP_BYTES, expected_len, &zleaf);
+            root.update(&partial);
+        }
+        g += 1;
+    }
+    Ok(root.finalize())
+}
+
 fn sha256_file_sparse_root_inner(
     file: &File,
     expected_len: u64,
@@ -881,14 +1222,48 @@ fn sha256_file_sparse_root_inner(
             before_key.size
         ));
     }
-    let mut root = init_sparse_root_hasher(expected_len);
     if expected_len == 0 {
+        let root = init_sparse_root_hasher(0);
         if sha256_cache_key(file)? != before_key {
             return Err("base disk was modified concurrently during integrity verification".to_string());
         }
         return Ok(root.finalize());
     }
 
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, SPARSE_ROOT_MAX_WORKERS);
+
+    if worker_count > 1 && expected_len >= SPARSE_ROOT_PARALLEL_MIN_BYTES {
+        let mut extents: Vec<(u64, u64)> = Vec::new();
+        let mut total_data_bytes = 0u64;
+        let mut overflowed = false;
+        {
+            let mut cursor = SparseExtentCursor::new(file.as_raw_fd(), expected_len, allow_seek)?;
+            let mut pos = 0u64;
+            while let Some((s, e)) = cursor.advance_to(pos)? {
+                if extents.len() >= SPARSE_ROOT_MAX_PARALLEL_EXTENTS {
+                    overflowed = true;
+                    break;
+                }
+                extents.push((s, e));
+                total_data_bytes = total_data_bytes.saturating_add(e.saturating_sub(s));
+                pos = e;
+            }
+        }
+        if !overflowed && total_data_bytes >= SPARSE_ROOT_PARALLEL_MIN_BYTES {
+            let digest = sha256_file_sparse_root_parallel(file, expected_len, &extents, worker_count)?;
+            if sha256_cache_key(file)? != before_key {
+                return Err(
+                    "base disk was modified concurrently during integrity verification".to_string(),
+                );
+            }
+            return Ok(digest);
+        }
+    }
+
+    let mut root = init_sparse_root_hasher(expected_len);
     let zleaf = zero_sparse_leaf_digest();
     let zgroup = zero_sparse_group_digest();
     let leaf_bytes_u64 = SPARSE_ROOT_LEAF_BYTES as u64;
@@ -1152,6 +1527,13 @@ pub fn open_file_in_dir_nofollow(
     if fd < 0 && try_direct {
         let err = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
         if matches!(err, libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) {
+            if create_new {
+                // On filesystems without O_DIRECT (e.g. older tmpfs), openat(O_CREAT|O_EXCL|O_DIRECT)
+                // can create the dentry before failing EINVAL; unlink so the retry does not hit EEXIST.
+                unsafe {
+                    libc::unlinkat(dir_fd, c_name.as_ptr(), 0);
+                }
+            }
             fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode as libc::c_uint) };
         }
     }
@@ -1427,7 +1809,7 @@ impl Drop for AlignedBlock {
 
 /// Read-only raw base disk reader with optional `--isolation=strict` O_DIRECT + small per-VM userspace LRU cache.
 pub struct BaseDiskReader {
-    file: File,
+    file: Arc<File>,
     len: u64,
     open_key: Sha256CacheKey,
     sha256: Option<[u8; 32]>,
@@ -1458,7 +1840,7 @@ impl BaseDiskReader {
             ));
         }
         let mut reader = Self {
-            file,
+            file: Arc::new(file),
             len,
             open_key,
             sha256: None,
@@ -1485,6 +1867,14 @@ impl BaseDiskReader {
 
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    pub fn file_arc(&self) -> Arc<File> {
+        Arc::clone(&self.file)
+    }
+
+    pub fn uses_direct_io(&self) -> bool {
+        self.isolation.uses_direct_io()
     }
 
     pub fn open_key(&self) -> Sha256CacheKey {
@@ -1533,6 +1923,14 @@ impl BaseDiskReader {
     }
 
     pub fn sha256(&mut self) -> Result<[u8; 32], String> {
+        self.sha256_with_sidecar(None, "")
+    }
+
+    pub fn sha256_with_sidecar(
+        &mut self,
+        sidecar_dir_fd: Option<RawFd>,
+        sidecar_name: &str,
+    ) -> Result<[u8; 32], String> {
         if let Some(cached) = self.sha256 {
             return Ok(cached);
         }
@@ -1540,6 +1938,27 @@ impl BaseDiskReader {
             return Err("base disk was modified after open".to_string());
         }
         let use_cache = !self.isolation.is_strict();
+        if use_cache {
+            if let Some(dir) = sha256_cache_dir() {
+                if let Some(hit) = sha256_cache_read_tag(&dir, "v1", self.open_key) {
+                    if let Some(dfd) = sidecar_dir_fd {
+                        sha256_sidecar_write_in_dir_fd(dfd, sidecar_name, "v1", self.open_key, &hit);
+                    }
+                    self.sha256 = Some(hit);
+                    return Ok(hit);
+                }
+            }
+            if let Some(dfd) = sidecar_dir_fd {
+                if let Some(hit) = sha256_sidecar_read_in_dir_fd(dfd, sidecar_name, "v1", self.open_key)
+                {
+                    if let Some(dir) = sha256_cache_dir() {
+                        sha256_cache_write_tag(&dir, "v1", self.open_key, &hit);
+                    }
+                    self.sha256 = Some(hit);
+                    return Ok(hit);
+                }
+            }
+        }
         let digest = if self.isolation.uses_direct_io() {
             // Hash the already-opened FD directly with 4 KiB-aligned reads (zero path-reopen TOCTOU
             // and full O_DIRECT compatibility on Linux + F_NOCACHE on macOS).
@@ -1552,6 +1971,11 @@ impl BaseDiskReader {
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
         }
+        if use_cache {
+            if let Some(dfd) = sidecar_dir_fd {
+                sha256_sidecar_write_in_dir_fd(dfd, sidecar_name, "v1", self.open_key, &digest);
+            }
+        }
         self.sha256 = Some(digest);
         Ok(digest)
     }
@@ -1560,6 +1984,16 @@ impl BaseDiskReader {
     /// Under `--isolation=strict`, bypasses all host digest caches, reads allocated extents via
     /// `O_DIRECT`/`F_NOCACHE`, and re-verifies `fstat` invariance before and after hashing.
     pub fn sparse_sha256(&mut self) -> Result<[u8; 32], String> {
+        self.sparse_sha256_with_sidecar(None, "")
+    }
+
+    /// Computes or loads the canonical `KIDOBLK-SPARSE01` root digest, additionally checking and
+    /// populating a verified per-arena sidecar cache file when `!isolation.is_strict()`.
+    pub fn sparse_sha256_with_sidecar(
+        &mut self,
+        sidecar_dir_fd: Option<RawFd>,
+        sidecar_name: &str,
+    ) -> Result<[u8; 32], String> {
         if let Some(cached) = self.sparse_sha256 {
             return Ok(cached);
         }
@@ -1567,9 +2001,35 @@ impl BaseDiskReader {
             return Err("base disk was modified after open".to_string());
         }
         let use_cache = !self.isolation.is_strict();
+        if use_cache {
+            if let Some(dir) = sha256_cache_dir() {
+                if let Some(hit) = sha256_cache_read_tag(&dir, "v3", self.open_key) {
+                    if let Some(dfd) = sidecar_dir_fd {
+                        sha256_sidecar_write_in_dir_fd(dfd, sidecar_name, "v3", self.open_key, &hit);
+                    }
+                    self.sparse_sha256 = Some(hit);
+                    return Ok(hit);
+                }
+            }
+            if let Some(dfd) = sidecar_dir_fd {
+                if let Some(hit) = sha256_sidecar_read_in_dir_fd(dfd, sidecar_name, "v3", self.open_key)
+                {
+                    if let Some(dir) = sha256_cache_dir() {
+                        sha256_cache_write_tag(&dir, "v3", self.open_key, &hit);
+                    }
+                    self.sparse_sha256 = Some(hit);
+                    return Ok(hit);
+                }
+            }
+        }
         let digest = sha256_file_sparse_root_cached(&self.file, self.len, use_cache)?;
         if sha256_cache_key(&self.file)? != self.open_key {
             return Err("base disk was modified after open".to_string());
+        }
+        if use_cache {
+            if let Some(dfd) = sidecar_dir_fd {
+                sha256_sidecar_write_in_dir_fd(dfd, sidecar_name, "v3", self.open_key, &digest);
+            }
         }
         self.sparse_sha256 = Some(digest);
         Ok(digest)
@@ -1744,22 +2204,42 @@ pub struct SpillStore {
     cipher: Option<Aes256Xts>,
     next_slot: u64,
     free_slots: Vec<u64>,
+    next_tweak: u64,
+    #[cfg(test)]
+    fail_batch_after_bytes: Option<usize>,
 }
 
 impl SpillStore {
-    pub fn create(spill_dir: &Path, isolation: IsolationProfile) -> Result<Self, CowError> {
+    fn from_file(file: File, isolation: IsolationProfile) -> Result<Self, CowError> {
         let cipher = if isolation.is_hardened() {
             Some(Aes256Xts::generate_ephemeral().map_err(|_| CowError::Io(libc::EIO))?)
         } else {
             None
         };
-        let file = open_unlinked_spill_file(spill_dir)?;
         Ok(Self {
             file,
             cipher,
             next_slot: 0,
             free_slots: Vec::new(),
+            next_tweak: 1,
+            #[cfg(test)]
+            fail_batch_after_bytes: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_batch_after_bytes_for_test(&mut self, limit: Option<usize>) {
+        self.fail_batch_after_bytes = limit;
+    }
+
+    pub fn create(spill_dir: &Path, isolation: IsolationProfile) -> Result<Self, CowError> {
+        let file = open_unlinked_spill_file(spill_dir)?;
+        Self::from_file(file, isolation)
+    }
+
+    pub fn create_in_dir_fd(dir_fd: RawFd, isolation: IsolationProfile) -> Result<Self, CowError> {
+        let file = open_unlinked_spill_in_dir_fd(dir_fd)?;
+        Self::from_file(file, isolation)
     }
 
     pub fn raw_file(&self) -> &File {
@@ -1774,47 +2254,223 @@ impl SpillStore {
         })
     }
 
+    pub fn alloc_tweak(&mut self) -> Result<u64, CowError> {
+        let t = self.next_tweak;
+        self.next_tweak = t.checked_add(1).ok_or(CowError::NoSpace)?;
+        Ok(t)
+    }
+
     pub fn release_slot(&mut self, slot: u64) {
-        let _ = punch_hole_range(&self.file, slot * COW_BLOCK_SIZE, COW_BLOCK_SIZE);
+        // Under hardened isolation (encrypted spill), reclaim freed ciphertext
+        // slots immediately via hole punching. Under standard isolation, recycle
+        // slots inside the unlinked temporary file to avoid ext4 extent-tree churn.
+        if self.cipher.is_some() {
+            if let Some(off) = slot.checked_mul(COW_BLOCK_SIZE) {
+                let _ = punch_hole_range(&self.file, off, COW_BLOCK_SIZE);
+            }
+        }
         self.free_slots.push(slot);
+    }
+
+    /// Allocates and writes a contiguous run of 4 KiB blocks in a single `pwrite`
+    /// syscall when `free_slots` is empty, returning `(slot, tweak)` per block.
+    /// Falls back cleanly to per-slot allocation when recycling free slots.
+    pub fn write_batch_blocks(
+        &mut self,
+        blocks: &[&[u8; COW_BLOCK_SIZE_USIZE]],
+    ) -> Result<Vec<(u64, u64)>, CowError> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = blocks.len();
+        if count == 1 || !self.free_slots.is_empty() {
+            let mut out = Vec::with_capacity(count);
+            for &plain in blocks {
+                let slot = self.alloc_slot();
+                let tweak = match self.alloc_tweak() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.release_slot(slot);
+                        for &(s, _) in &out {
+                            self.release_slot(s);
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self.write_slot(slot, tweak, plain) {
+                    self.release_slot(slot);
+                    for &(s, _) in &out {
+                        self.release_slot(s);
+                    }
+                    return Err(e);
+                }
+                out.push((slot, tweak));
+            }
+            return Ok(out);
+        }
+
+        let count_u64 = count as u64;
+        let start_slot = self.next_slot;
+        let end_slot = start_slot.checked_add(count_u64).ok_or(CowError::NoSpace)?;
+        let start_off = start_slot
+            .checked_mul(COW_BLOCK_SIZE)
+            .ok_or(CowError::Io(libc::EINVAL))?;
+        let first_tweak = self.next_tweak;
+        let end_tweak = first_tweak.checked_add(count_u64).ok_or(CowError::NoSpace)?;
+
+        let total_bytes = count
+            .checked_mul(COW_BLOCK_SIZE_USIZE)
+            .ok_or(CowError::Io(libc::EINVAL))?;
+        start_off
+            .checked_add(total_bytes as u64)
+            .ok_or(CowError::Io(libc::EINVAL))?;
+
+        // Reserve tweaks monotonically BEFORE encryption and I/O so a partial write
+        // failure can never cause AES-256-XTS key+tweak reuse on subsequent spills.
+        self.next_tweak = end_tweak;
+
+        let mut buf = vec![0u8; total_bytes];
+        for (i, &plain) in blocks.iter().enumerate() {
+            let off = i * COW_BLOCK_SIZE_USIZE;
+            buf[off..off + COW_BLOCK_SIZE_USIZE].copy_from_slice(plain);
+            if let Some(ref cipher) = self.cipher {
+                cipher.encrypt_unit(first_tweak + i as u64, &mut buf[off..off + COW_BLOCK_SIZE_USIZE]);
+            }
+        }
+        #[cfg(test)]
+        let write_res = if let Some(limit) = self.fail_batch_after_bytes {
+            let partial = limit.min(buf.len());
+            if partial > 0 {
+                let _ = write_all_at_retry(&self.file, &buf[..partial], start_off);
+            }
+            Err(CowError::NoSpace)
+        } else {
+            write_all_at_retry(&self.file, &buf, start_off)
+        };
+        #[cfg(not(test))]
+        let write_res = write_all_at_retry(&self.file, &buf, start_off);
+        if self.cipher.is_some() {
+            zeroize_bytes(&mut buf);
+        }
+        if let Err(e) = write_res {
+            if self.cipher.is_some() {
+                let _ = punch_hole_range(&self.file, start_off, total_bytes as u64);
+            }
+            return Err(e);
+        }
+
+        self.next_slot = end_slot;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count_u64 {
+            out.push((start_slot + i, first_tweak + i));
+        }
+        Ok(out)
     }
 
     pub fn write_slot(
         &self,
         slot: u64,
-        block_idx: u64,
+        tweak: u64,
         plain: &[u8; COW_BLOCK_SIZE_USIZE],
     ) -> Result<(), CowError> {
+        let off = slot
+            .checked_mul(COW_BLOCK_SIZE)
+            .ok_or(CowError::Io(libc::EINVAL))?;
         if let Some(ref cipher) = self.cipher {
             let mut enc = *plain;
-            cipher.encrypt_unit(block_idx, &mut enc);
-            let res = write_all_at_retry(&self.file, &enc, slot * COW_BLOCK_SIZE);
+            cipher.encrypt_unit(tweak, &mut enc);
+            let res = write_all_at_retry(&self.file, &enc, off);
             zeroize_bytes(&mut enc);
             res
         } else {
-            write_all_at_retry(&self.file, plain, slot * COW_BLOCK_SIZE)
+            write_all_at_retry(&self.file, plain, off)
         }
     }
 
     pub fn read_slot(
         &self,
         slot: u64,
-        block_idx: u64,
+        tweak: u64,
         dst: &mut [u8; COW_BLOCK_SIZE_USIZE],
     ) -> Result<(), CowError> {
-        read_exact_at_retry(&self.file, slot * COW_BLOCK_SIZE, dst)?;
+        let off = slot
+            .checked_mul(COW_BLOCK_SIZE)
+            .ok_or(CowError::Io(libc::EINVAL))?;
+        read_exact_at_retry(&self.file, off, dst)?;
         if let Some(ref cipher) = self.cipher {
-            cipher.decrypt_unit(block_idx, dst);
+            cipher.decrypt_unit(tweak, dst);
         }
         Ok(())
     }
 }
 
+fn map_spill_open_errno(errno: i32) -> CowError {
+    match errno {
+        libc::ENOSPC => CowError::NoSpace,
+        libc::EROFS => CowError::ReadOnly,
+        other => CowError::Io(other),
+    }
+}
+
+/// Creates an unlinked temporary spill file anchored to an already-opened directory FD
+/// (`O_TMPFILE` on Linux, falling back to `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `unlinkat`).
+pub fn open_unlinked_spill_in_dir_fd(dir_fd: RawFd) -> Result<File, CowError> {
+    #[cfg(target_os = "linux")]
+    {
+        let dot = c".";
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                dot.as_ptr(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+    }
+    let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    for attempt in 0..16u64 {
+        let name = format!(".kido-spill-{pid}-{seq}-{attempt}");
+        let c_name = CString::new(name.as_bytes()).map_err(|_| CowError::InvalidFormat)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            let file = unsafe { File::from_raw_fd(fd) };
+            let unlink_rc = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) };
+            if unlink_rc != 0 {
+                let err = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if err != libc::ENOENT {
+                    drop(file);
+                    return Err(map_spill_open_errno(err));
+                }
+            }
+            return Ok(file);
+        }
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if errno == libc::EEXIST {
+            continue;
+        }
+        return Err(map_spill_open_errno(errno));
+    }
+    Err(CowError::Io(libc::EIO))
+}
+
 pub fn open_unlinked_spill_file(dir: &Path) -> Result<File, CowError> {
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
         if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
             let fd = unsafe {
                 libc::open(
@@ -1841,11 +2497,14 @@ pub fn open_unlinked_spill_file(dir: &Path) -> Result<File, CowError> {
             .open(&cand)
         {
             Ok(file) => {
-                let _ = std::fs::remove_file(&cand);
+                if let Err(e) = std::fs::remove_file(&cand) {
+                    drop(file);
+                    return Err(map_spill_open_errno(e.raw_os_error().unwrap_or(libc::EIO)));
+                }
                 return Ok(file);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(CowError::Io(e.raw_os_error().unwrap_or(libc::EIO))),
+            Err(e) => return Err(map_spill_open_errno(e.raw_os_error().unwrap_or(libc::EIO))),
         }
     }
     Err(CowError::Io(libc::EIO))
@@ -2337,6 +2996,159 @@ mod tests {
         );
         sha256_cache_write_tag(Path::new("rel-sha256-cache"), "v3", key, &digest);
         assert!(!Path::new("rel-sha256-cache").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_sparse_root_matches_reference_and_sidecar_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "kido-vmm-parallel-sparse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 24 MiB + 12 KiB (6 full 4 MiB groups + partial tail group) with both dense regions and
+        // multi-group sparse holes so parallel worker scheduling exercises every path.
+        let total_len: usize = 24 * 1024 * 1024 + 12 * 1024;
+        let mut expected_bytes = vec![0u8; total_len];
+        let p = root.join("sparse24m.img");
+        {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap();
+            f.set_len(total_len as u64).unwrap();
+            // Group 0: full 4 MiB dense
+            for (i, b) in expected_bytes[0..4 * 1024 * 1024].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(17)) ^ 0x5a) as u8;
+            }
+            write_all_at_retry(&f, &expected_bytes[0..4 * 1024 * 1024], 0).unwrap();
+            // Group 1: pure hole (all zeros)
+            // Groups 2..5: 16 MiB dense (crosses SPARSE_ROOT_PARALLEL_MIN_BYTES)
+            let mid_start = 8 * 1024 * 1024;
+            let mid_end = 24 * 1024 * 1024;
+            for (i, b) in expected_bytes[mid_start..mid_end].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31)) ^ 0xa3) as u8;
+            }
+            write_all_at_retry(&f, &expected_bytes[mid_start..mid_end], mid_start as u64).unwrap();
+            // Tail partial group 6: write only final 4 KiB
+            let tail_off = total_len - 4096;
+            for (i, b) in expected_bytes[tail_off..].iter_mut().enumerate() {
+                *b = (i as u8).wrapping_add(7);
+            }
+            write_all_at_retry(&f, &expected_bytes[tail_off..], tail_off as u64).unwrap();
+        }
+
+        let reference = sha256_bytes_sparse_root(&expected_bytes);
+        let f = File::open(&p).unwrap();
+        let parallel_seek = sha256_file_sparse_root_inner(&f, total_len as u64, true).unwrap();
+        let parallel_noseek = sha256_file_sparse_root_inner(&f, total_len as u64, false).unwrap();
+        let forced_4w = sha256_file_sparse_root_parallel(
+            &f,
+            total_len as u64,
+            &[(0, total_len as u64)],
+            4,
+        )
+        .unwrap();
+        let forced_1w = sha256_file_sparse_root_parallel(
+            &f,
+            total_len as u64,
+            &[(0, total_len as u64)],
+            1,
+        )
+        .unwrap();
+        assert_eq!(parallel_seek, reference);
+        assert_eq!(parallel_noseek, reference);
+        assert_eq!(forced_4w, reference);
+        assert_eq!(forced_1w, reference);
+
+        // Verify per-dir sidecar read/write checks dev, ino, size, mtime, and tag strictly.
+        let dir_fd = open_dir_nofollow(&root, "sidecar test dir").unwrap();
+        let key = sha256_cache_key(&f).unwrap();
+        sha256_sidecar_write_in_dir_fd(dir_fd.as_raw_fd(), "base.sha256.cache", "v3", key, &reference);
+        assert_eq!(
+            sha256_sidecar_read_in_dir_fd(dir_fd.as_raw_fd(), "base.sha256.cache", "v3", key),
+            Some(reference)
+        );
+        assert_eq!(
+            sha256_sidecar_read_in_dir_fd(dir_fd.as_raw_fd(), "base.sha256.cache", "v1", key),
+            None
+        );
+        assert_eq!(
+            sha256_sidecar_read_in_dir_fd(
+                dir_fd.as_raw_fd(),
+                "base.sha256.cache",
+                "v3",
+                Sha256CacheKey { ino: key.ino ^ 1, ..key }
+            ),
+            None
+        );
+        assert_eq!(
+            sha256_sidecar_read_in_dir_fd(
+                dir_fd.as_raw_fd(),
+                "base.sha256.cache",
+                "v3",
+                Sha256CacheKey { mtime: key.mtime + 1, ..key }
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spill_write_batch_advances_tweak_and_punches_ciphertext_on_partial_error() {
+        let root = std::env::temp_dir().join(format!(
+            "kido-spill-batch-xts-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut spill = SpillStore::create(&root, IsolationProfile::Strict).unwrap();
+        let blk_a = [0xA5u8; COW_BLOCK_SIZE_USIZE];
+        let blk_b = [0x5Au8; COW_BLOCK_SIZE_USIZE];
+
+        // Simulate a partial 4 KiB ciphertext write followed by ENOSPC on the second block.
+        spill.set_fail_batch_after_bytes_for_test(Some(COW_BLOCK_SIZE_USIZE));
+        let err = spill.write_batch_blocks(&[&blk_a, &blk_b]).unwrap_err();
+        assert_eq!(err, CowError::NoSpace);
+
+        // Partial ciphertext written before failure must be punched/zeroed on disk.
+        let mut on_disk = [0xFFu8; COW_BLOCK_SIZE_USIZE * 2];
+        let n = spill.raw_file().read_at(&mut on_disk, 0).unwrap_or(0);
+        assert!(
+            on_disk[..n].iter().all(|&b| b == 0),
+            "failed encrypted batch write leaked non-zero ciphertext on disk"
+        );
+
+        // Next successful batch must NOT reuse tweaks 1..=2 consumed by the failed attempt.
+        spill.set_fail_batch_after_bytes_for_test(None);
+        let slots = spill.write_batch_blocks(&[&blk_a, &blk_b]).unwrap();
+        assert_eq!(slots, vec![(0, 3), (1, 4)]);
+
+        let mut out_a = [0u8; COW_BLOCK_SIZE_USIZE];
+        let mut out_b = [0u8; COW_BLOCK_SIZE_USIZE];
+        spill.read_slot(slots[0].0, slots[0].1, &mut out_a).unwrap();
+        spill.read_slot(slots[1].0, slots[1].1, &mut out_b).unwrap();
+        assert_eq!(out_a, blk_a);
+        assert_eq!(out_b, blk_b);
 
         let _ = std::fs::remove_dir_all(&root);
     }

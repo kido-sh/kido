@@ -360,15 +360,6 @@ pub fn is_private_or_reserved_v6(ip: Ipv6Addr) -> bool {
         || s[0] == 0x5f00
 }
 
-#[inline]
-#[allow(dead_code)]
-pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_private_or_reserved_v4(v4),
-        IpAddr::V6(v6) => is_private_or_reserved_v6(v6),
-    }
-}
-
 const ALWAYS_FORBIDDEN_CIDRS_V4: [CidrV4; 7] = [
     CidrV4::from_octets_unchecked(0, 0, 0, 0, 8),
     CidrV4::from_octets_unchecked(127, 0, 0, 0, 8),
@@ -736,13 +727,6 @@ pub fn try_enumerate_host_local_ipv4s() -> Result<Vec<Ipv4Addr>, i32> {
         unsafe { libc::freeifaddrs(ifap) };
     }
     Ok(out)
-}
-
-/// Best-effort helper returning enumerated local host IPv4 addresses on Linux.
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-pub fn enumerate_host_local_ipv4s() -> Vec<Ipv4Addr> {
-    try_enumerate_host_local_ipv4s().unwrap_or_default()
 }
 
 /// Fail-closed outbound egress policy for guest networking.
@@ -1527,14 +1511,6 @@ impl EgressPolicy {
             EgressMode::PublicOnly => !is_private_or_reserved_v6(ip) || self.matches_allow_v6(ip),
             EgressMode::Allowlist => self.matches_allow_v6(ip),
             EgressMode::None => false,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn allows_ip(&self, ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => self.allows_ipv4(v4),
-            IpAddr::V6(v6) => self.allows_ipv6(v6),
         }
     }
 

@@ -15,6 +15,8 @@ pub const GICD_BASE: u64 = 0x0800_0000;
 pub const GICD_SIZE: u64 = 0x0001_0000;
 pub const GICC_BASE: u64 = 0x0801_0000;
 pub const GICC_SIZE: u64 = 0x0001_0000;
+pub const GIC_ITS_BASE: u64 = 0x0808_0000;
+pub const GIC_ITS_SIZE: u64 = 0x0002_0000;
 pub const GICR_BASE: u64 = 0x080a_0000;
 pub const GICR_SIZE: u64 = 0x00f6_0000;
 pub const GICR_FRAME_SIZE: u64 = 0x0002_0000;
@@ -47,6 +49,13 @@ pub enum GicVersion {
     V3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm64MsiMode {
+    None,
+    Gicv2m,
+    Gicv3Its,
+}
+
 pub const PL011_BASE: u64 = 0x0900_0000;
 pub const PL011_SIZE: u64 = 0x1000;
 pub const PL011_SPI: u32 = 1;
@@ -70,6 +79,8 @@ pub const PCIE_ECAM_LOW_BASE: u64 = 0x3f00_0000;
 pub const PCIE_ECAM_LOW_SIZE: u64 = 0x0100_0000;
 
 pub const GIC_PHANDLE: u32 = 0x8001;
+pub const V2M_PHANDLE: u32 = 0x8002;
+pub const ITS_PHANDLE: u32 = 0x8003;
 const CLK_PHANDLE: u32 = 0x8000;
 
 const ARM64_IMAGE_MAGIC: u32 = 0x644d_5241;
@@ -348,13 +359,25 @@ pub struct FdtConfig<'a> {
     pub initrd_start: u64,
     pub initrd_end: u64,
     pub rng_seed: [u8; 32],
+    pub vmgenid: Option<crate::vmgenid::VmGenIdFdtInfo>,
 }
 
 pub use kido_vmm::crypto::{read_urandom_seed, zeroize_bytes};
 
+#[allow(dead_code)]
 pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
+    build_fdt_with_msi(cfg, Arm64MsiMode::None)
+}
+
+pub fn build_fdt_with_msi(
+    cfg: &FdtConfig<'_>,
+    msi_mode: Arm64MsiMode,
+) -> Result<Vec<u8>, String> {
     if cfg.cpu_mpidrs.is_empty() {
         return Err("cannot build FDT with zero CPUs".to_string());
+    }
+    if msi_mode == Arm64MsiMode::Gicv3Its && cfg.gic_version != GicVersion::V3 {
+        return Err("GICv3 ITS requires GicVersion::V3".to_string());
     }
     if cfg.boot_args.len() > MAX_BOOTARGS_LEN {
         return Err(format!(
@@ -402,6 +425,59 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
     fdt.end_node(aliases)
         .map_err(|e| format!("end aliases: {e}"))?;
 
+    // Validate optional VMGenID reserved region before building FDT and round the
+    // advertised /memory end down to a 2 MiB boundary so Darwin's xnu-loader never
+    // maps a partial final 2 MiB block as Device memory while allocating top-down.
+    let usable_ram_size = if let Some(vg) = cfg.vmgenid {
+        if vg.size != crate::vmgenid::VMGENID_DEFAULT_REGION_SIZE
+            || (vg.gpa & (vg.size - 1)) != 0
+        {
+            return Err(format!(
+                "invalid FDT VMGenID region {:#x}+{:#x}",
+                vg.gpa, vg.size
+            ));
+        }
+        if !crate::vmgenid::is_valid_vmgenid_spi(vg.spi) {
+            return Err(format!("invalid FDT VMGenID SPI {}", vg.spi));
+        }
+        let ram_end = cfg
+            .ram_base
+            .checked_add(cfg.ram_size)
+            .ok_or_else(|| "FDT RAM end overflow".to_string())?;
+        let vg_end = vg
+            .gpa
+            .checked_add(vg.size)
+            .ok_or_else(|| "FDT VMGenID end overflow".to_string())?;
+        if vg.gpa < cfg.ram_base || vg_end != ram_end {
+            return Err(format!(
+                "FDT VMGenID region {:#x}..{vg_end:#x} must sit at top of RAM {:#x}..{ram_end:#x}",
+                vg.gpa, cfg.ram_base
+            ));
+        }
+        let advertised_ram_end = crate::vmgenid::advertised_memory_end_for_vmgenid(vg.gpa);
+        if advertised_ram_end <= cfg.ram_base {
+            return Err(format!(
+                "FDT VMGenID 2 MiB carve {advertised_ram_end:#x} leaves no usable RAM above {:#x}",
+                cfg.ram_base
+            ));
+        }
+        let fdt_end = FDT_GPA + FDT_MAX_SIZE as u64;
+        if advertised_ram_end < fdt_end {
+            return Err(format!(
+                "FDT VMGenID 2 MiB carve {advertised_ram_end:#x} overlaps FDT window {FDT_GPA:#x}..{fdt_end:#x}"
+            ));
+        }
+        if cfg.initrd_end > cfg.initrd_start && advertised_ram_end < cfg.initrd_end {
+            return Err(format!(
+                "FDT VMGenID 2 MiB carve {advertised_ram_end:#x} overlaps initrd ending at {:#x}",
+                cfg.initrd_end
+            ));
+        }
+        advertised_ram_end - cfg.ram_base
+    } else {
+        cfg.ram_size
+    };
+
     // /memory@40000000
     let mem_name = format!("memory@{:x}", cfg.ram_base);
     let memory = fdt
@@ -409,7 +485,7 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("begin memory: {e}"))?;
     fdt.property_string("device_type", "memory")
         .map_err(|e| format!("memory device_type: {e}"))?;
-    fdt.property_array_u64("reg", &[cfg.ram_base, cfg.ram_size])
+    fdt.property_array_u64("reg", &[cfg.ram_base, usable_ram_size])
         .map_err(|e| format!("memory reg: {e}"))?;
     fdt.end_node(memory)
         .map_err(|e| format!("end memory: {e}"))?;
@@ -552,6 +628,46 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("intc reg: {e}"))?;
         }
     }
+    match msi_mode {
+        Arm64MsiMode::None => {}
+        Arm64MsiMode::Gicv2m => {
+            let v2m_name = format!("v2m@{:x}", crate::pci_msi::GICV2M_BASE);
+            let v2m = fdt
+                .begin_node(&v2m_name)
+                .map_err(|e| format!("begin {v2m_name}: {e}"))?;
+            fdt.property_string("compatible", "arm,gic-v2m-frame")
+                .map_err(|e| format!("v2m compatible: {e}"))?;
+            fdt.property_null("msi-controller")
+                .map_err(|e| format!("v2m msi-controller: {e}"))?;
+            fdt.property_array_u64(
+                "reg",
+                &[crate::pci_msi::GICV2M_BASE, crate::pci_msi::GICV2M_SIZE],
+            )
+            .map_err(|e| format!("v2m reg: {e}"))?;
+            fdt.property_phandle(V2M_PHANDLE)
+                .map_err(|e| format!("v2m phandle: {e}"))?;
+            fdt.end_node(v2m)
+                .map_err(|e| format!("end {v2m_name}: {e}"))?;
+        }
+        Arm64MsiMode::Gicv3Its => {
+            let its_name = format!("its@{GIC_ITS_BASE:x}");
+            let its = fdt
+                .begin_node(&its_name)
+                .map_err(|e| format!("begin {its_name}: {e}"))?;
+            fdt.property_string("compatible", "arm,gic-v3-its")
+                .map_err(|e| format!("its compatible: {e}"))?;
+            fdt.property_null("msi-controller")
+                .map_err(|e| format!("its msi-controller: {e}"))?;
+            fdt.property_u32("#msi-cells", 1)
+                .map_err(|e| format!("its #msi-cells: {e}"))?;
+            fdt.property_array_u64("reg", &[GIC_ITS_BASE, GIC_ITS_SIZE])
+                .map_err(|e| format!("its reg: {e}"))?;
+            fdt.property_phandle(ITS_PHANDLE)
+                .map_err(|e| format!("its phandle: {e}"))?;
+            fdt.end_node(its)
+                .map_err(|e| format!("end {its_name}: {e}"))?;
+        }
+    }
     fdt.end_node(intc).map_err(|e| format!("end intc: {e}"))?;
 
     // /pl011@9000000
@@ -662,7 +778,36 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
     }
     fdt.property_array_u32("interrupt-map", &irq_map)
         .map_err(|e| format!("pcie interrupt-map: {e}"))?;
+    match msi_mode {
+        Arm64MsiMode::None => {}
+        Arm64MsiMode::Gicv2m => {
+            fdt.property_u32("msi-parent", V2M_PHANDLE)
+                .map_err(|e| format!("pcie msi-parent: {e}"))?;
+        }
+        Arm64MsiMode::Gicv3Its => {
+            // Identity-map 16-bit PCI requester IDs (bus << 8 | dev << 3 | fn) to ITS DeviceIDs.
+            fdt.property_array_u32("msi-map", &[0x0, ITS_PHANDLE, 0x0, 0x1_0000])
+                .map_err(|e| format!("pcie msi-map: {e}"))?;
+        }
+    }
     fdt.end_node(pcie).map_err(|e| format!("end pcie: {e}"))?;
+
+    // Optional /vmgenid@<gpa> standard Linux microsoft,vmgenid DT node (drivers/virt/vmgenid.c).
+    if let Some(vg) = cfg.vmgenid {
+        let vg_name = format!("vmgenid@{:x}", vg.gpa);
+        let vg_node = fdt
+            .begin_node(&vg_name)
+            .map_err(|e| format!("begin {vg_name}: {e}"))?;
+        fdt.property_string("compatible", "microsoft,vmgenid")
+            .map_err(|e| format!("vmgenid compatible: {e}"))?;
+        fdt.property_array_u64("reg", &[vg.gpa, vg.size])
+            .map_err(|e| format!("vmgenid reg: {e}"))?;
+        // GIC_SPI (0), vg.spi, IRQ_TYPE_EDGE_RISING (1)
+        fdt.property_array_u32("interrupts", &[0, vg.spi, 1])
+            .map_err(|e| format!("vmgenid interrupts: {e}"))?;
+        fdt.end_node(vg_node)
+            .map_err(|e| format!("end {vg_name}: {e}"))?;
+    }
 
     fdt.end_node(root).map_err(|e| format!("end root: {e}"))?;
     let dtb = fdt.finish().map_err(|e| format!("FdtWriter::finish: {e}"))?;
@@ -794,6 +939,7 @@ mod tests {
             initrd_start: loaded.initrd_gpa,
             initrd_end: loaded.initrd_end,
             rng_seed: [0x11; 32],
+            vmgenid: None,
         })
         .unwrap();
         let props = collect_fdt_paths_and_props(&dtb);
@@ -825,6 +971,7 @@ mod tests {
             initrd_start: 0x4040_0000,
             initrd_end: 0x43b0_0000,
             rng_seed: [0x42; 32],
+            vmgenid: None,
         })
         .unwrap();
 
@@ -889,6 +1036,7 @@ mod tests {
             initrd_start: 0x4040_0000,
             initrd_end: 0x4050_0000,
             rng_seed: [0x11; 32],
+            vmgenid: None,
         })
         .unwrap();
         let props_low = collect_fdt_paths_and_props(&dtb_low);
@@ -988,6 +1136,7 @@ mod tests {
                 initrd_start: 0x4040_0000,
                 initrd_end: 0x4050_0000,
                 rng_seed: [0x22; 32],
+                vmgenid: None,
             })
             .unwrap();
             let props = collect_fdt_paths_and_props(&dtb);
@@ -1056,6 +1205,7 @@ mod tests {
             initrd_start: 0,
             initrd_end: 0,
             rng_seed: [0x77; 32],
+            vmgenid: None,
         })
         .unwrap();
         let props = collect_fdt_paths_and_props(&dtb);
@@ -1111,6 +1261,7 @@ mod tests {
             initrd_start: 0,
             initrd_end: 0,
             rng_seed: [0x55; 32],
+            vmgenid: None,
         })
         .unwrap();
         let props = collect_fdt_paths_and_props(&dtb);
@@ -1156,5 +1307,197 @@ mod tests {
             (GICR_HIGH_BASE, GICR_HIGH_SIZE)
         );
         const _: () = assert!(GICR_HIGH_BASE + GICR_HIGH_SIZE <= PCIE_MMIO32_BASE);
+    }
+
+    #[test]
+    fn fdt_emits_microsoft_vmgenid_and_carves_reserved_ram_top() {
+        use crate::vmgenid::{
+            plan_vmgenid_ram_region, VmGenIdFdtInfo, FDT_MEMORY_BLOCK_ALIGN,
+            VMGENID_DEFAULT_REGION_SIZE, VMGENID_SPI,
+        };
+
+        let ram_size = 512 * 1024 * 1024u64;
+        let region = plan_vmgenid_ram_region(RAM_BASE, ram_size, RAM_BASE + 0x0100_0000, 16384)
+            .unwrap();
+        let dtb = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size,
+            cpu_mpidrs: &[0x8000_0000],
+            gic_version: GicVersion::V3,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
+            ecam: ecam_layout_for_pa_bits(40),
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: 0,
+            initrd_end: 0,
+            rng_seed: [0x99; 32],
+            vmgenid: Some(VmGenIdFdtInfo {
+                gpa: region.gpa,
+                size: region.size,
+                spi: VMGENID_SPI,
+            }),
+        })
+        .unwrap();
+
+        let props = collect_fdt_paths_and_props(&dtb);
+        let find = |path: &str, name: &str| -> Option<Vec<u8>> {
+            props
+                .iter()
+                .find(|(p, n, _)| p == path && n == name)
+                .map(|(_, _, v)| v.clone())
+        };
+
+        let mem_reg = find("/memory@40000000", "reg").unwrap();
+        let advertised_size = u64::from_be_bytes(mem_reg[8..16].try_into().unwrap());
+        assert_eq!(
+            u64::from_be_bytes(mem_reg[0..8].try_into().unwrap()),
+            RAM_BASE
+        );
+        // /memory end must stay 2 MiB-aligned for Darwin xnu-loader while excluding the 64 KiB VMGenID page.
+        assert_eq!(advertised_size, ram_size - FDT_MEMORY_BLOCK_ALIGN);
+        assert_eq!((RAM_BASE + advertised_size) % FDT_MEMORY_BLOCK_ALIGN, 0);
+        assert!(RAM_BASE + advertised_size <= region.gpa);
+
+        // Initrd extending past the 2 MiB carve boundary must fail closed.
+        let overlap = build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size,
+            cpu_mpidrs: &[0x8000_0000],
+            gic_version: GicVersion::V3,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
+            ecam: ecam_layout_for_pa_bits(40),
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: RAM_BASE + 0x0100_0000,
+            initrd_end: RAM_BASE + ram_size - FDT_MEMORY_BLOCK_ALIGN + 0x1000,
+            rng_seed: [0x99; 32],
+            vmgenid: Some(VmGenIdFdtInfo {
+                gpa: region.gpa,
+                size: region.size,
+                spi: VMGENID_SPI,
+            }),
+        });
+        assert!(overlap.is_err());
+
+        let vg_path = format!("/vmgenid@{:x}", region.gpa);
+        assert_eq!(
+            find(&vg_path, "compatible").unwrap(),
+            b"microsoft,vmgenid\0"
+        );
+        let vg_reg = find(&vg_path, "reg").unwrap();
+        assert_eq!(
+            u64::from_be_bytes(vg_reg[0..8].try_into().unwrap()),
+            region.gpa
+        );
+        assert_eq!(
+            u64::from_be_bytes(vg_reg[8..16].try_into().unwrap()),
+            VMGENID_DEFAULT_REGION_SIZE
+        );
+        let vg_irq = find(&vg_path, "interrupts").unwrap();
+        assert_eq!(be32(&vg_irq, 0), 0); // GIC_SPI
+        assert_eq!(be32(&vg_irq, 4), VMGENID_SPI);
+        assert_eq!(be32(&vg_irq, 8), 1); // IRQ_TYPE_EDGE_RISING
+
+        // Invalid VMGenID SPI fails closed.
+        assert!(build_fdt(&FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size,
+            cpu_mpidrs: &[0x8000_0000],
+            gic_version: GicVersion::V3,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
+            ecam: ecam_layout_for_pa_bits(40),
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: 0,
+            initrd_end: 0,
+            rng_seed: [0x99; 32],
+            vmgenid: Some(VmGenIdFdtInfo {
+                gpa: region.gpa,
+                size: region.size,
+                spi: PL011_SPI,
+            }),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn fdt_emits_gicv2m_and_gicv3_its_msi_bindings() {
+        let base_v2 = FdtConfig {
+            ram_base: RAM_BASE,
+            ram_size: 256 * 1024 * 1024,
+            cpu_mpidrs: &[0x8000_0000, 0x8000_0001],
+            gic_version: GicVersion::V2,
+            gicr_base: GICR_BASE,
+            gicr_size: GICR_SIZE,
+            ecam: ecam_layout_for_pa_bits(40),
+            boot_args: "console=ttyAMA0,115200",
+            initrd_start: 0,
+            initrd_end: 0,
+            rng_seed: [0x33; 32],
+            vmgenid: None,
+        };
+        let dtb_v2m = build_fdt_with_msi(&base_v2, Arm64MsiMode::Gicv2m).unwrap();
+        let props_v2m = collect_fdt_paths_and_props(&dtb_v2m);
+        let find_v2m = |path: &str, name: &str| {
+            props_v2m
+                .iter()
+                .find(|(p, n, _)| p == path && n == name)
+                .map(|(_, _, v)| v.clone())
+        };
+        let v2m_path = format!("/intc@8000000/v2m@{:x}", crate::pci_msi::GICV2M_BASE);
+        assert_eq!(
+            find_v2m(&v2m_path, "compatible").unwrap(),
+            b"arm,gic-v2m-frame\0"
+        );
+        assert!(find_v2m(&v2m_path, "msi-controller").is_some());
+        let v2m_reg = find_v2m(&v2m_path, "reg").unwrap();
+        assert_eq!(
+            u64::from_be_bytes(v2m_reg[0..8].try_into().unwrap()),
+            crate::pci_msi::GICV2M_BASE
+        );
+        assert_eq!(
+            u64::from_be_bytes(v2m_reg[8..16].try_into().unwrap()),
+            crate::pci_msi::GICV2M_SIZE
+        );
+        assert_eq!(be32(&find_v2m("/pcie@10000000", "msi-parent").unwrap(), 0), V2M_PHANDLE);
+        assert!(find_v2m("/pcie@10000000", "msi-map").is_none());
+
+        // GICv3 ITS must fail closed on GICv2.
+        assert!(build_fdt_with_msi(&base_v2, Arm64MsiMode::Gicv3Its).is_err());
+
+        let base_v3 = FdtConfig {
+            gic_version: GicVersion::V3,
+            ..base_v2
+        };
+        let dtb_its = build_fdt_with_msi(&base_v3, Arm64MsiMode::Gicv3Its).unwrap();
+        let props_its = collect_fdt_paths_and_props(&dtb_its);
+        let find_its = |path: &str, name: &str| {
+            props_its
+                .iter()
+                .find(|(p, n, _)| p == path && n == name)
+                .map(|(_, _, v)| v.clone())
+        };
+        let its_path = format!("/intc@8000000/its@{GIC_ITS_BASE:x}");
+        assert_eq!(
+            find_its(&its_path, "compatible").unwrap(),
+            b"arm,gic-v3-its\0"
+        );
+        assert!(find_its(&its_path, "msi-controller").is_some());
+        assert_eq!(be32(&find_its(&its_path, "#msi-cells").unwrap(), 0), 1);
+        let its_reg = find_its(&its_path, "reg").unwrap();
+        assert_eq!(
+            u64::from_be_bytes(its_reg[0..8].try_into().unwrap()),
+            GIC_ITS_BASE
+        );
+        assert_eq!(
+            u64::from_be_bytes(its_reg[8..16].try_into().unwrap()),
+            GIC_ITS_SIZE
+        );
+        let msi_map = find_its("/pcie@10000000", "msi-map").unwrap();
+        assert_eq!(be32(&msi_map, 0), 0);
+        assert_eq!(be32(&msi_map, 4), ITS_PHANDLE);
+        assert_eq!(be32(&msi_map, 8), 0);
+        assert_eq!(be32(&msi_map, 12), 0x1_0000);
+        assert!(find_its("/pcie@10000000", "msi-parent").is_none());
     }
 }

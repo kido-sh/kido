@@ -1221,7 +1221,7 @@ mod tests {
         assert!(seen_a_replace, "did not observe IN_MOVED_TO replace event for a.txt");
         assert!(seen_b, "did not observe nested subdir b.txt event");
 
-        // Verify H1: renaming a watched subdir keeps watching it under its new path,
+        // Verify that renaming a watched subdir keeps watching it under its new path,
         // and moving a watched subdir outside the root cleans up its watches.
         let sub_renamed = root.join("sub_renamed");
         std::fs::rename(root.join("sub"), &sub_renamed).unwrap();

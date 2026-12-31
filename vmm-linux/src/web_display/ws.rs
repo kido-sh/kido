@@ -1,16 +1,16 @@
 //! Pure-Rust SHA-1/Base64 RFC 6455 WebSocket handshake, framing, and viewer streaming loop.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::http::{write_http_response, HttpRequest};
+use super::http::{validate_origin_and_host, write_http_response, HttpRequest};
 use super::input::{
-    parse_input_binary, parse_input_json, KmtlInputEvent, KMTL_INPUT_FLAG_SYNTHETIC,
-    KMTL_IN_EV_FOCUS,
+    parse_gamepad_binary, parse_gamepad_json, parse_input_binary, parse_input_json, KmtlInputEvent,
+    KMTL_INPUT_FLAG_SYNTHETIC, KMTL_IN_EV_FOCUS, WEB_GAMEPAD_BINARY_LEN, WEB_GAMEPAD_BINARY_MAGIC,
 };
 use super::{monotonic_time_ns, WebDisplayServer};
 
@@ -220,27 +220,80 @@ pub fn ws_read_frame<R: Read>(
     }))
 }
 
-/// Writes an unmasked server-to-client RFC 6455 WebSocket frame.
-pub fn ws_write_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> io::Result<()> {
+fn write_all_vectored_3<W: Write>(writer: &mut W, mut bufs: [&[u8]; 3]) -> io::Result<()> {
+    let mut start = 0usize;
+    while start < 3 {
+        if bufs[start].is_empty() {
+            start += 1;
+            continue;
+        }
+        let mut io_slices = [IoSlice::new(&[]); 3];
+        let mut count = 0usize;
+        for b in &bufs[start..] {
+            if !b.is_empty() {
+                io_slices[count] = IoSlice::new(b);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let written = match writer.write_vectored(&io_slices[..count]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole WebSocket frame",
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut rem = written;
+        while start < 3 && rem > 0 {
+            let len = bufs[start].len();
+            if rem >= len {
+                rem -= len;
+                bufs[start] = &[];
+                start += 1;
+            } else {
+                bufs[start] = &bufs[start][rem..];
+                rem = 0;
+            }
+        }
+    }
+    writer.flush()
+}
+
+/// Writes an unmasked server-to-client RFC 6455 WebSocket frame from up to two payload slices
+/// using vectored I/O so raw frames avoid an extra multi-megabyte packet copy.
+pub(super) fn ws_write_frame_parts<W: Write>(
+    writer: &mut W,
+    opcode: u8,
+    part0: &[u8],
+    part1: &[u8],
+) -> io::Result<()> {
+    let total_len = part0.len() + part1.len();
     let mut hdr = [0u8; 10];
     hdr[0] = 0x80 | (opcode & 0x0F);
-    let hdr_len = if payload.len() <= 125 {
-        hdr[1] = payload.len() as u8;
+    let hdr_len = if total_len <= 125 {
+        hdr[1] = total_len as u8;
         2
-    } else if payload.len() <= 65535 {
+    } else if total_len <= 65535 {
         hdr[1] = 126;
-        hdr[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
         4
     } else {
         hdr[1] = 127;
-        hdr[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        hdr[2..10].copy_from_slice(&(total_len as u64).to_be_bytes());
         10
     };
-    writer.write_all(&hdr[..hdr_len])?;
-    if !payload.is_empty() {
-        writer.write_all(payload)?;
-    }
-    writer.flush()
+    write_all_vectored_3(writer, [&hdr[..hdr_len], part0, part1])
+}
+
+/// Writes an unmasked server-to-client RFC 6455 WebSocket frame.
+pub fn ws_write_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    ws_write_frame_parts(writer, opcode, payload, &[])
 }
 
 pub fn ws_write_close<W: Write>(writer: &mut W, code: u16) -> io::Result<()> {
@@ -252,6 +305,10 @@ pub(super) fn handle_websocket(
     mut stream: TcpStream,
     req: &HttpRequest,
 ) {
+    if let Err((status, reason, body)) = validate_origin_and_host(req) {
+        let _ = write_http_response(&mut stream, status, reason, "text/plain", body, &[]);
+        return;
+    }
     let upgrade_ok = req
         .header("upgrade")
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
@@ -328,31 +385,66 @@ pub(super) fn handle_websocket(
     let writer = Arc::new(Mutex::new(write_stream_raw));
     let conn_closed = Arc::new(AtomicBool::new(false));
 
+    let initial_video = match req.query_param("mode").as_deref() {
+        Some("input") => false,
+        Some("video") => true,
+        _ => !srv.default_input_only(),
+    };
+    let video_enabled = Arc::new(AtomicBool::new(initial_video));
+    if initial_video {
+        srv.add_video_viewer();
+    }
+    struct VideoSubGuard<'a> {
+        srv: &'a WebDisplayServer,
+        enabled: Arc<AtomicBool>,
+    }
+    impl Drop for VideoSubGuard<'_> {
+        fn drop(&mut self) {
+            if self.enabled.swap(false, Ordering::AcqRel) {
+                self.srv.remove_video_viewer();
+            }
+        }
+    }
+    let _video_guard = VideoSubGuard {
+        srv,
+        enabled: Arc::clone(&video_enabled),
+    };
+
     // Spawn reader thread for incoming WebSocket control/input frames so frame pushing and
     // input ingestion operate full-duplex without head-of-line blocking.
+    let conn_id = srv.alloc_ws_conn_id();
     let srv_in = Arc::clone(srv);
     let writer_in = Arc::clone(&writer);
     let closed_in = Arc::clone(&conn_closed);
+    let video_in = Arc::clone(&video_enabled);
     let reader_handle = thread::Builder::new()
         .name("kido-web-ws-in".to_string())
         .spawn(move || {
-            ws_input_loop(&srv_in, stream, &writer_in, &closed_in);
+            ws_input_loop(&srv_in, conn_id, stream, &writer_in, &closed_in, &video_in);
             closed_in.store(true, Ordering::Release);
             srv_in.notify_slot_waiters();
         });
 
-    // Push latest frames as they arrive; skip intermediate frames if viewer falls behind.
+    // Push latest frames as they arrive while video subscription is enabled; skip
+    // intermediate frames if viewer falls behind.
     let mut last_sent_seq = 0u64;
     while !srv.is_shutting_down() && !conn_closed.load(Ordering::Acquire) {
-        let Some(frame) = srv.wait_next_frame(last_sent_seq, &conn_closed) else {
+        let Some(frame) = srv.wait_next_frame(last_sent_seq, &conn_closed, &video_enabled) else {
             continue;
         };
+        if !video_enabled.load(Ordering::Acquire) {
+            continue;
+        }
         if last_sent_seq > 0 && frame.seq > last_sent_seq + 1 {
             srv.record_dropped_frames(frame.seq - last_sent_seq - 1);
         }
         let send_ok = {
             let mut w = writer.lock().unwrap();
-            ws_write_frame(&mut *w, WS_OP_BINARY, &frame.wire_packet).is_ok()
+            if let Some(ref rle_pkt) = frame.wire_rle {
+                ws_write_frame(&mut *w, WS_OP_BINARY, rle_pkt).is_ok()
+            } else {
+                ws_write_frame_parts(&mut *w, WS_OP_BINARY, &frame.wire_header, &frame.rgba).is_ok()
+            }
         };
         if !send_ok {
             conn_closed.store(true, Ordering::Release);
@@ -372,15 +464,31 @@ pub(super) fn handle_websocket(
     }
 }
 
+fn parse_video_mode_toggle(txt: &str) -> Option<bool> {
+    if !txt.contains("\"t\"") || !txt.contains("\"video\"") {
+        return None;
+    }
+    if txt.contains("true") {
+        Some(true)
+    } else if txt.contains("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn ws_input_loop(
     srv: &WebDisplayServer,
+    conn_id: u64,
     mut stream: TcpStream,
     writer: &Mutex<TcpStream>,
     conn_closed: &AtomicBool,
+    video_enabled: &AtomicBool,
 ) {
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
     let mut had_input = false;
+    let mut had_gamepad = false;
 
     while !srv.is_shutting_down() && !conn_closed.load(Ordering::Acquire) {
         match ws_read_frame(&mut stream, MAX_WS_PAYLOAD_BYTES) {
@@ -457,6 +565,40 @@ fn ws_input_loop(
 
                 let now_ns = monotonic_time_ns();
                 let (sw, sh) = srv.default_size();
+                if msg_opcode == WS_OP_TEXT {
+                    if let Ok(txt) = std::str::from_utf8(&msg_payload) {
+                        if let Some(want_video) = parse_video_mode_toggle(txt) {
+                            let prev = video_enabled.swap(want_video, Ordering::AcqRel);
+                            if want_video && !prev {
+                                srv.add_video_viewer();
+                                srv.notify_slot_waiters();
+                            } else if !want_video && prev {
+                                srv.remove_video_viewer();
+                            }
+                            continue;
+                        }
+                        match parse_gamepad_json(txt) {
+                            Ok(Some(gp)) => {
+                                had_gamepad = true;
+                                srv.dispatch_gamepad(conn_id, gp);
+                                continue;
+                            }
+                            Err(_) if txt.contains("\"gamepad\"") => {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if msg_opcode == WS_OP_BINARY
+                    && msg_payload.len() == WEB_GAMEPAD_BINARY_LEN
+                    && msg_payload.starts_with(&WEB_GAMEPAD_BINARY_MAGIC)
+                {
+                    if let Ok(gp) = parse_gamepad_binary(&msg_payload) {
+                        had_gamepad = true;
+                        srv.dispatch_gamepad(conn_id, gp);
+                    }
+                    continue;
+                }
                 let parsed = match msg_opcode {
                     WS_OP_TEXT => std::str::from_utf8(&msg_payload)
                         .ok()
@@ -483,6 +625,10 @@ fn ws_input_loop(
         }
     }
 
+    // Synthesize neutral gamepad state on disconnect only if this connection still owns it.
+    if had_gamepad {
+        srv.release_gamepad(conn_id);
+    }
     // Synthesize focus loss on viewer disconnect so held keys/buttons release cleanly.
     if had_input {
         let (sw, sh) = srv.default_size();

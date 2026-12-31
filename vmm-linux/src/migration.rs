@@ -7,20 +7,28 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kido_vmm::cow_io::{
-    open_dir_nofollow, open_file_in_dir_nofollow, open_regular_nofollow, read_exact_at_retry,
-    sha256_file, sync_all_retry, sync_dir_fd, write_all_at_retry,
+    open_dir_nofollow, open_regular_nofollow, read_exact_at_retry, sha256_file, sync_all_retry,
+    write_all_at_retry,
 };
 use kido_vmm::cow3::constant_time_eq32;
 use kido_vmm::crypto::{crc32c, Sha256, ZeroizingBytes};
+use kido_vmm::snapshot_codec::atomic_io::with_atomic_output_file as atomic_write_file;
+use kido_vmm::snapshot_codec::cli as codec_cli;
+use kido_vmm::snapshot_codec::lz4_block::{
+    compress_if_smaller_with_scratch, decompress_into, max_compressed_len, Lz4Scratch,
+};
+use kido_vmm::snapshot_codec::zero_scan::is_all_zero;
 
 use crate::memory::{
-    host_page_size, page_is_all_zero, GuestMemory, MAX_HOST_PAGE_SIZE, MIN_HOST_PAGE_SIZE,
+    host_page_size, GuestMemory, MAX_HOST_PAGE_SIZE, MIN_HOST_PAGE_SIZE,
 };
 use crate::snapshot::{current_host_page_size, MAX_SNAP_VCPUS, SNAPSHOT_MAGIC};
 
 pub const MIGRATION_MAGIC: [u8; 8] = *b"KIDOMIG1";
 pub const MIGRATION_TRAILER_MAGIC: [u8; 8] = *b"KMIGEND1";
 pub const MIGRATION_VERSION: u32 = 1;
+pub const MIGRATION_VERSION_GPU: u32 = 2;
+pub const MIGRATION_VERSION_MULTI_DISK: u32 = 3;
 pub const MIGRATION_FILE_NAME: &str = "migration.kmig";
 
 pub const RAM_STREAM_MAGIC: [u8; 8] = *b"KIDORAM1";
@@ -39,6 +47,7 @@ pub const RAM_EXTENT_ZERO: u8 = 2;
 
 pub const RAM_CODEC_NONE: u8 = 0;
 pub const RAM_CODEC_RLE_ZERO: u8 = 1;
+pub const RAM_CODEC_LZ4: u8 = 2;
 
 const MAX_RAM_EXTENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RAM_EXTENTS: u64 = 16 * 1024 * 1024;
@@ -50,8 +59,6 @@ const MAX_ARTIFACT_NAME_BYTES: usize = 255;
 const RAM_BODY_DOMAIN: &[u8; 16] = b"KIDORAM1-BODY001";
 const RAM_STREAM_DOMAIN: &[u8; 16] = b"KIDORAM1-FULL001";
 const MIG_STREAM_DOMAIN: &[u8; 16] = b"KIDOMIG1-FULL001";
-
-static MIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Host Profile & Cross-Node Compatibility Verification
@@ -498,79 +505,142 @@ impl PrecopyConvergenceConfig {
 
     /// Parses an optional strict JSON object for `MIGRATE_PRECOPY_START <json>`, rejecting
     /// unknown keys, duplicate keys, control bytes, non-integer values, and trailing bytes.
+    #[allow(dead_code)]
     pub fn parse_json(raw: &str) -> Result<Self, String> {
-        if raw.len() > MAX_PRECOPY_CONFIG_JSON_BYTES {
-            return Err(format!(
-                "MIGRATE_PRECOPY_START JSON exceeds {MAX_PRECOPY_CONFIG_JSON_BYTES} bytes"
-            ));
+        parse_precopy_json(raw).map(|o| o.convergence)
+    }
+}
+
+/// Parsed options for `MIGRATE_PRECOPY_START` (convergence config, RAM compression, and
+/// optional incremental COW3 disk pre-copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecopyStartOptions {
+    pub convergence: PrecopyConvergenceConfig,
+    pub compression: RamCompression,
+    pub disk_precopy: bool,
+}
+
+impl Default for PrecopyStartOptions {
+    fn default() -> Self {
+        Self {
+            convergence: PrecopyConvergenceConfig::default(),
+            compression: RamCompression::RleZero,
+            disk_precopy: false,
         }
-        if raw
-            .bytes()
-            .any(|b| b == 0 || (b < 0x20 && !matches!(b, b' ' | b'\t')) || b >= 0x7f)
-        {
-            return Err(
-                "MIGRATE_PRECOPY_START JSON contains disallowed control or non-ASCII bytes"
-                    .to_string(),
-            );
+    }
+}
+
+fn parse_precopy_json(raw: &str) -> Result<PrecopyStartOptions, String> {
+    if raw.len() > MAX_PRECOPY_CONFIG_JSON_BYTES {
+        return Err(format!(
+            "MIGRATE_PRECOPY_START JSON exceeds {MAX_PRECOPY_CONFIG_JSON_BYTES} bytes"
+        ));
+    }
+    if raw
+        .bytes()
+        .any(|b| b == 0 || (b < 0x20 && !matches!(b, b' ' | b'\t')) || b >= 0x7f)
+    {
+        return Err(
+            "MIGRATE_PRECOPY_START JSON contains disallowed control or non-ASCII bytes".to_string(),
+        );
+    }
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t') {
+            *p += 1;
         }
-        let bytes = raw.as_bytes();
-        let mut pos = 0usize;
-        let skip_ws = |p: &mut usize| {
-            while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t') {
-                *p += 1;
-            }
-        };
+    };
+    skip_ws(&mut pos);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return Err("MIGRATE_PRECOPY_START payload must be a JSON object".to_string());
+    }
+    pos += 1;
+    skip_ws(&mut pos);
+
+    let mut opts = PrecopyStartOptions::default();
+    let mut seen_max_rounds = false;
+    let mut seen_target_dirty = false;
+    let mut seen_min_progress = false;
+    let mut seen_max_stall = false;
+    let mut seen_compression = false;
+    let mut seen_disk_precopy = false;
+
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        pos += 1;
         skip_ws(&mut pos);
-        if pos >= bytes.len() || bytes[pos] != b'{' {
-            return Err("MIGRATE_PRECOPY_START payload must be a JSON object".to_string());
+        if pos != bytes.len() {
+            return Err("trailing bytes after MIGRATE_PRECOPY_START JSON object".to_string());
+        }
+        opts.convergence.validate()?;
+        return Ok(opts);
+    }
+
+    loop {
+        skip_ws(&mut pos);
+        if pos >= bytes.len() || bytes[pos] != b'"' {
+            return Err("expected quoted field name in MIGRATE_PRECOPY_START JSON".to_string());
+        }
+        pos += 1;
+        let key_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'"' {
+            if bytes[pos] == b'\\' || bytes[pos] < 0x20 {
+                return Err("control or escape characters not allowed in field name".to_string());
+            }
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err("unterminated field name in MIGRATE_PRECOPY_START JSON".to_string());
+        }
+        let key = &raw[key_start..pos];
+        pos += 1;
+
+        skip_ws(&mut pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err(format!("expected ':' after field '{key}'"));
         }
         pos += 1;
         skip_ws(&mut pos);
 
-        let mut cfg = Self::default();
-        let mut seen_max_rounds = false;
-        let mut seen_target_dirty = false;
-        let mut seen_min_progress = false;
-        let mut seen_max_stall = false;
-
-        if pos < bytes.len() && bytes[pos] == b'}' {
-            pos += 1;
-            skip_ws(&mut pos);
-            if pos != bytes.len() {
-                return Err("trailing bytes after MIGRATE_PRECOPY_START JSON object".to_string());
+        if key == "compression" {
+            if seen_compression {
+                return Err("duplicate field 'compression'".to_string());
             }
-            cfg.validate()?;
-            return Ok(cfg);
-        }
-
-        loop {
-            skip_ws(&mut pos);
+            seen_compression = true;
             if pos >= bytes.len() || bytes[pos] != b'"' {
-                return Err(
-                    "expected quoted field name in MIGRATE_PRECOPY_START JSON".to_string()
-                );
+                return Err("field 'compression' must be a JSON string".to_string());
             }
             pos += 1;
-            let key_start = pos;
+            let val_start = pos;
             while pos < bytes.len() && bytes[pos] != b'"' {
-                if bytes[pos] == b'\\' {
-                    return Err("escape sequences not allowed in field name".to_string());
+                if bytes[pos] == b'\\' || bytes[pos] < 0x20 {
+                    return Err(
+                        "control or escape characters not allowed in field 'compression'"
+                            .to_string(),
+                    );
                 }
                 pos += 1;
             }
             if pos >= bytes.len() {
-                return Err("unterminated field name in MIGRATE_PRECOPY_START JSON".to_string());
+                return Err("unterminated string value for field 'compression'".to_string());
             }
-            let key = &raw[key_start..pos];
+            opts.compression = RamCompression::parse(&raw[val_start..pos])?;
             pos += 1;
-
-            skip_ws(&mut pos);
-            if pos >= bytes.len() || bytes[pos] != b':' {
-                return Err(format!("expected ':' after field '{key}'"));
+        } else if key == "disk_precopy" {
+            if seen_disk_precopy {
+                return Err("duplicate field 'disk_precopy'".to_string());
             }
-            pos += 1;
-            skip_ws(&mut pos);
-
+            seen_disk_precopy = true;
+            if raw[pos..].starts_with("true") {
+                opts.disk_precopy = true;
+                pos += 4;
+            } else if raw[pos..].starts_with("false") {
+                opts.disk_precopy = false;
+                pos += 5;
+            } else {
+                return Err("field 'disk_precopy' must be a JSON boolean".to_string());
+            }
+        } else {
             let num_start = pos;
             if pos >= bytes.len() || !bytes[pos].is_ascii_digit() {
                 return Err(format!("field '{key}' must be an unsigned JSON integer"));
@@ -594,7 +664,7 @@ impl PrecopyConvergenceConfig {
                         return Err("duplicate field 'max_rounds'".to_string());
                     }
                     seen_max_rounds = true;
-                    cfg.max_rounds = u32::try_from(val_u64)
+                    opts.convergence.max_rounds = u32::try_from(val_u64)
                         .map_err(|_| format!("max_rounds {val_u64} out of range"))?;
                 }
                 "target_dirty_bytes" => {
@@ -602,14 +672,14 @@ impl PrecopyConvergenceConfig {
                         return Err("duplicate field 'target_dirty_bytes'".to_string());
                     }
                     seen_target_dirty = true;
-                    cfg.target_dirty_bytes = val_u64;
+                    opts.convergence.target_dirty_bytes = val_u64;
                 }
                 "min_progress_pct" => {
                     if seen_min_progress {
                         return Err("duplicate field 'min_progress_pct'".to_string());
                     }
                     seen_min_progress = true;
-                    cfg.min_progress_pct = u32::try_from(val_u64)
+                    opts.convergence.min_progress_pct = u32::try_from(val_u64)
                         .map_err(|_| format!("min_progress_pct {val_u64} out of range"))?;
                 }
                 "max_stall_rounds" => {
@@ -617,7 +687,7 @@ impl PrecopyConvergenceConfig {
                         return Err("duplicate field 'max_stall_rounds'".to_string());
                     }
                     seen_max_stall = true;
-                    cfg.max_stall_rounds = u32::try_from(val_u64)
+                    opts.convergence.max_stall_rounds = u32::try_from(val_u64)
                         .map_err(|_| format!("max_stall_rounds {val_u64} out of range"))?;
                 }
                 other => {
@@ -626,45 +696,51 @@ impl PrecopyConvergenceConfig {
                     ));
                 }
             }
-
-            skip_ws(&mut pos);
-            if pos >= bytes.len() {
-                return Err("unterminated MIGRATE_PRECOPY_START JSON object".to_string());
-            }
-            match bytes[pos] {
-                b',' => {
-                    pos += 1;
-                }
-                b'}' => {
-                    pos += 1;
-                    break;
-                }
-                _ => {
-                    return Err("expected ',' or '}' in MIGRATE_PRECOPY_START JSON".to_string());
-                }
-            }
         }
 
         skip_ws(&mut pos);
-        if pos != bytes.len() {
-            return Err("trailing bytes after MIGRATE_PRECOPY_START JSON object".to_string());
+        if pos >= bytes.len() {
+            return Err("unterminated MIGRATE_PRECOPY_START JSON object".to_string());
         }
-        cfg.validate()?;
-        Ok(cfg)
+        match bytes[pos] {
+            b',' => {
+                pos += 1;
+            }
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            _ => {
+                return Err("expected ',' or '}' in MIGRATE_PRECOPY_START JSON".to_string());
+            }
+        }
     }
+
+    skip_ws(&mut pos);
+    if pos != bytes.len() {
+        return Err("trailing bytes after MIGRATE_PRECOPY_START JSON object".to_string());
+    }
+    opts.convergence.validate()?;
+    Ok(opts)
 }
 
-/// Parses optional JSON payload after `MIGRATE_PRECOPY_START` (`None` -> defaults).
+/// Parses optional JSON payload after `MIGRATE_PRECOPY_START` (`None` -> defaults),
+/// supporting optional `"compression":"rle"|"lz4"|"none"` alongside convergence fields.
 #[allow(dead_code)]
-pub fn parse_precopy_start_arg(arg: Option<&str>) -> Result<PrecopyConvergenceConfig, String> {
+pub fn parse_precopy_start_options(arg: Option<&str>) -> Result<PrecopyStartOptions, String> {
     match arg {
-        None => Ok(PrecopyConvergenceConfig::default()),
+        None => Ok(PrecopyStartOptions::default()),
         Some(raw) => {
+            if raw.len() > MAX_PRECOPY_CONFIG_JSON_BYTES {
+                return Err(format!(
+                    "MIGRATE_PRECOPY_START JSON exceeds {MAX_PRECOPY_CONFIG_JSON_BYTES} bytes"
+                ));
+            }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err("empty argument after MIGRATE_PRECOPY_START".to_string());
             }
-            PrecopyConvergenceConfig::parse_json(trimmed)
+            parse_precopy_json(trimmed)
         }
     }
 }
@@ -759,6 +835,29 @@ impl PrecopyConvergence {
 pub enum RamCompression {
     None,
     RleZero,
+    Lz4,
+}
+
+impl RamCompression {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "raw" => Ok(Self::None),
+            "rle" | "rle-zero" => Ok(Self::RleZero),
+            "lz4" => Ok(Self::Lz4),
+            other => Err(format!(
+                "invalid RAM compression '{other}' (expected none, rle, or lz4)"
+            )),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RleZero => "rle",
+            Self::Lz4 => "lz4",
+        }
+    }
 }
 
 fn encode_rle_zero(src: &[u8]) -> Option<Vec<u8>> {
@@ -1060,6 +1159,8 @@ struct RamStreamWriter<'a> {
     pending_off: u64,
     pending_raw_len: usize,
     pending_buf: ZeroizingBytes,
+    lz4_scratch: Lz4Scratch,
+    lz4_buf: ZeroizingBytes,
 }
 
 impl<'a> RamStreamWriter<'a> {
@@ -1083,6 +1184,8 @@ impl<'a> RamStreamWriter<'a> {
             pending_off: 0,
             pending_raw_len: 0,
             pending_buf: ZeroizingBytes::with_capacity(MAX_RAM_EXTENT_BYTES.min(256 * 1024)),
+            lz4_scratch: Lz4Scratch::new(),
+            lz4_buf: ZeroizingBytes::new(),
         })
     }
 
@@ -1093,20 +1196,44 @@ impl<'a> RamStreamWriter<'a> {
         let raw_len_u64 = self.pending_raw_len as u64;
         let pages = (self.pending_raw_len / self.page_size) as u64;
 
-        let (codec, payload_owned): (u8, Option<Vec<u8>>) =
-            if self.pending_kind == RAM_EXTENT_DATA && self.compression == RamCompression::RleZero {
-                if let Some(comp) = encode_rle_zero(&self.pending_buf.0) {
-                    self.used_compression = true;
-                    (RAM_CODEC_RLE_ZERO, Some(comp))
-                } else {
-                    (RAM_CODEC_NONE, None)
+        let mut lz4_len = 0usize;
+        let (codec, payload_owned): (u8, Option<Vec<u8>>) = if self.pending_kind == RAM_EXTENT_DATA
+        {
+            match self.compression {
+                RamCompression::RleZero => {
+                    if let Some(comp) = encode_rle_zero(&self.pending_buf.0) {
+                        self.used_compression = true;
+                        (RAM_CODEC_RLE_ZERO, Some(comp))
+                    } else {
+                        (RAM_CODEC_NONE, None)
+                    }
                 }
-            } else {
-                (RAM_CODEC_NONE, None)
-            };
+                RamCompression::Lz4 => {
+                    if self.lz4_buf.0.len() < self.pending_buf.0.len() {
+                        self.lz4_buf.resize_zeroized(self.pending_buf.0.len());
+                    }
+                    if let Some(n) = compress_if_smaller_with_scratch(
+                        &self.pending_buf.0,
+                        &mut self.lz4_buf.0,
+                        &mut self.lz4_scratch,
+                    ) {
+                        self.used_compression = true;
+                        lz4_len = n;
+                        (RAM_CODEC_LZ4, None)
+                    } else {
+                        (RAM_CODEC_NONE, None)
+                    }
+                }
+                RamCompression::None => (RAM_CODEC_NONE, None),
+            }
+        } else {
+            (RAM_CODEC_NONE, None)
+        };
 
         let payload_slice: &[u8] = if self.pending_kind == RAM_EXTENT_ZERO {
             &[]
+        } else if codec == RAM_CODEC_LZ4 {
+            &self.lz4_buf.0[..lz4_len]
         } else if let Some(ref c) = payload_owned {
             c.as_slice()
         } else {
@@ -1239,44 +1366,7 @@ pub(crate) fn with_atomic_output_file<T, F>(
 where
     F: FnOnce(&File) -> Result<T, String>,
 {
-    let (parent, dst_name) = split_parent_and_name(dst_path, label)?;
-    let parent_fd = open_dir_nofollow(parent, label)?;
-    let seq = MIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".kido-mig.tmp.{}.{seq}", std::process::id());
-    let c_tmp =
-        CString::new(tmp_name.as_bytes()).map_err(|_| format!("invalid NUL in {label} temp"))?;
-    let c_dst =
-        CString::new(dst_name.as_bytes()).map_err(|_| format!("invalid NUL in {label} name"))?;
-    let out_file =
-        open_file_in_dir_nofollow(parent_fd.as_raw_fd(), &tmp_name, true, true, false, 0o600)
-            .map_err(|e| format!("create {label} temp '{tmp_name}': {e}"))?;
-    let res = f(&out_file).and_then(|val| {
-        let rc = unsafe {
-            libc::renameat(
-                parent_fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                parent_fd.as_raw_fd(),
-                c_dst.as_ptr(),
-            )
-        };
-        if rc != 0 {
-            return Err(format!(
-                "rename {label} '{}': {}",
-                dst_path.display(),
-                io::Error::last_os_error()
-            ));
-        }
-        sync_dir_fd(parent_fd.as_raw_fd()).map_err(|e| format!("sync {label} dir: {e}"))?;
-        Ok(val)
-    });
-    if res.is_err() {
-        let _ = out_file.set_len(0);
-        drop(out_file);
-        unsafe {
-            libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-        }
-    }
-    res
+    atomic_write_file(dst_path, label, "mig", f)
 }
 
 /// Atomically writes `data` to `dst_path` (`0o600`, `O_NOFOLLOW`, `fsync` file + parent dir)
@@ -1336,7 +1426,7 @@ pub(crate) fn export_ram_from_captured_pages(
                             bytes.len()
                         ));
                     }
-                    if bytes.iter().all(|&b| b == 0) {
+                    if is_all_zero(bytes) {
                         if is_delta {
                             writer.push_zero_page(*off)?;
                         }
@@ -1392,7 +1482,7 @@ pub fn export_ram_sparse_from_file(
                 read_exact_at_retry(&src_file, off, &mut scratch[..chunk])
                     .map_err(|e| format!("read source RAM at {off:#x}: {e}"))?;
                 for (i, page) in scratch[..chunk].chunks_exact(page_size).enumerate() {
-                    if !page_is_all_zero(page) {
+                    if !is_all_zero(page) {
                         writer.push_data_page(off + (i * page_size) as u64, page)?;
                     }
                 }
@@ -1454,7 +1544,7 @@ pub fn export_ram_sparse_from_file(
                 read_exact_at_retry(&src_file, off, &mut scratch.0[..chunk])
                     .map_err(|e| format!("read source RAM at {off:#x}: {e}"))?;
                 for (i, page) in scratch.0[..chunk].chunks_exact(page_size).enumerate() {
-                    if !page_is_all_zero(page) {
+                    if !is_all_zero(page) {
                         writer.push_data_page(off + (i * page_size) as u64, page)?;
                     }
                 }
@@ -1488,7 +1578,7 @@ pub fn export_ram_from_guest_memory(
         for page_idx in 0..total_pages {
             let off = page_idx * page_size;
             copy_live_guest_page(base_ptr, off, &mut page_copy.0);
-            if !page_is_all_zero(&page_copy.0) {
+            if !is_all_zero(&page_copy.0) {
                 writer.push_data_page(off as u64, &page_copy.0)?;
             }
         }
@@ -1537,7 +1627,7 @@ pub fn export_ram_dirty_round(
                 }
                 let off = page_idx * page_size;
                 copy_live_guest_page(base_ptr, off, &mut page_copy.0);
-                if page_is_all_zero(&page_copy.0) {
+                if is_all_zero(&page_copy.0) {
                     writer.push_zero_page(off as u64)?;
                 } else {
                     writer.push_data_page(off as u64, &page_copy.0)?;
@@ -1638,6 +1728,15 @@ fn verify_ram_stream_file(
                         if payload_len == 0 || payload_len as u64 > raw_len {
                             return Err(format!(
                                 "KIDORAM1 RLE extent {idx} invalid payload_len {payload_len}"
+                            ));
+                        }
+                    }
+                    RAM_CODEC_LZ4 => {
+                        let max_comp = max_compressed_len(raw_len as usize)
+                            .ok_or_else(|| format!("KIDORAM1 LZ4 extent {idx} size overflow"))?;
+                        if payload_len == 0 || payload_len > max_comp {
+                            return Err(format!(
+                                "KIDORAM1 LZ4 extent {idx} invalid payload_len {payload_len}"
                             ));
                         }
                     }
@@ -1838,6 +1937,15 @@ where
                             ));
                         }
                     }
+                    RAM_CODEC_LZ4 => {
+                        let max_comp = max_compressed_len(raw_len as usize)
+                            .ok_or_else(|| format!("KIDORAM1 LZ4 extent {idx} size overflow"))?;
+                        if payload_len == 0 || payload_len > max_comp {
+                            return Err(format!(
+                                "KIDORAM1 LZ4 extent {idx} invalid payload_len {payload_len}"
+                            ));
+                        }
+                    }
                     other => {
                         return Err(format!(
                             "unknown KIDORAM1 codec {other} at extent {idx}"
@@ -1868,7 +1976,7 @@ where
 
                 if codec == RAM_CODEC_NONE {
                     on_extent(offset, raw_len, Some(&enc_buf.0[..payload_len]))?;
-                } else {
+                } else if codec == RAM_CODEC_RLE_ZERO {
                     let raw_usize = raw_len as usize;
                     if raw_buf.0.len() < raw_usize {
                         raw_buf.resize_zeroized(raw_usize);
@@ -1878,6 +1986,22 @@ where
                         raw_usize,
                         &mut raw_buf.0[..raw_usize],
                     )?;
+                    on_extent(offset, raw_len, Some(&raw_buf.0[..raw_usize]))?;
+                } else {
+                    let raw_usize = raw_len as usize;
+                    if raw_buf.0.len() < raw_usize {
+                        raw_buf.resize_zeroized(raw_usize);
+                    }
+                    let decoded = decompress_into(
+                        &enc_buf.0[..payload_len],
+                        &mut raw_buf.0[..raw_usize],
+                    )
+                    .map_err(|e| format!("KIDORAM1 LZ4 extent {idx} decode failed: {e}"))?;
+                    if decoded != raw_usize {
+                        return Err(format!(
+                            "KIDORAM1 LZ4 extent {idx} decoded length {decoded} != expected {raw_usize}"
+                        ));
+                    }
                     on_extent(offset, raw_len, Some(&raw_buf.0[..raw_usize]))?;
                 }
             }
@@ -2094,7 +2218,7 @@ fn clone_or_sparse_copy_file(src: &File, dst: &File, copy_len: u64) -> Result<()
                 let chunk = ((copy_len - cur) as usize).min(buf.0.len());
                 read_exact_at_retry(src, cur, &mut buf.0[..chunk])
                     .map_err(|e| format!("read existing RAM at {cur:#x}: {e}"))?;
-                if buf.0[..chunk].iter().any(|&b| b != 0) {
+                if !is_all_zero(&buf.0[..chunk]) {
                     write_all_at_retry(dst, &buf.0[..chunk], cur)
                         .map_err(|e| format!("copy existing RAM at {cur:#x}: {e}"))?;
                 }
@@ -2286,6 +2410,12 @@ pub struct MigrationDiskDeltaRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationMetalCheckpointRef {
+    pub state: MigrationArtifactRef,
+    pub bar4: MigrationArtifactRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationManifest {
     pub host: MigrationHostProfile,
     pub ram_size: u64,
@@ -2295,6 +2425,10 @@ pub struct MigrationManifest {
     pub ram_streams: Vec<MigrationArtifactRef>,
     pub disk_delta: Option<MigrationDiskDeltaRef>,
     pub hotset: Option<MigrationArtifactRef>,
+    pub metal_checkpoint: Option<MigrationMetalCheckpointRef>,
+    /// Ordered incremental `KC3DLT01` deltas exported during live pre-copy rounds BEFORE
+    /// `disk_delta`. Applied strictly in order `[precopy_disk_deltas..., disk_delta]` on target.
+    pub precopy_disk_deltas: Vec<MigrationDiskDeltaRef>,
 }
 
 struct BinWriter {
@@ -2419,7 +2553,105 @@ impl MigrationManifest {
             ram_streams,
             disk_delta,
             hotset,
+            metal_checkpoint: None,
+            precopy_disk_deltas: Vec::new(),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn with_metal_checkpoint(
+        mut self,
+        metal_checkpoint: Option<MigrationMetalCheckpointRef>,
+    ) -> Self {
+        self.metal_checkpoint = metal_checkpoint;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_precopy_disk_deltas(
+        mut self,
+        precopy_disk_deltas: Vec<MigrationDiskDeltaRef>,
+    ) -> Self {
+        self.precopy_disk_deltas = precopy_disk_deltas;
+        self
+    }
+
+    /// Returns all `KC3DLT01` disk deltas in strict application order
+    /// (`precopy_disk_deltas` followed by the final `disk_delta`).
+    pub fn all_disk_deltas(&self) -> Vec<&MigrationDiskDeltaRef> {
+        let mut out = Vec::with_capacity(
+            self.precopy_disk_deltas.len() + usize::from(self.disk_delta.is_some()),
+        );
+        for d in &self.precopy_disk_deltas {
+            out.push(d);
+        }
+        if let Some(ref d) = self.disk_delta {
+            out.push(d);
+        }
+        out
+    }
+
+    fn validate_disk_delta_chain(&self) -> Result<(), String> {
+        let ver = if !self.precopy_disk_deltas.is_empty() {
+            MIGRATION_VERSION_MULTI_DISK
+        } else {
+            MIGRATION_VERSION
+        };
+        self.validate_disk_delta_chain_for_version(ver)
+    }
+
+    fn validate_disk_delta_chain_for_version(&self, ver: u32) -> Result<(), String> {
+        if self.precopy_disk_deltas.is_empty() {
+            if ver >= MIGRATION_VERSION_MULTI_DISK {
+                if let Some(ref d) = self.disk_delta {
+                    if d.parent_snap_id != 0 {
+                        return Err(format!(
+                            "KIDOMIG1 v{ver} disk_delta '{}' with empty precopy_disk_deltas must have parent_snap_id 0 (got {})",
+                            d.filename, d.parent_snap_id
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.precopy_disk_deltas.len() > MAX_RAM_STREAMS {
+            return Err(format!(
+                "KIDOMIG1 precopy_disk_deltas count {} exceeds limit {MAX_RAM_STREAMS}",
+                self.precopy_disk_deltas.len()
+            ));
+        }
+        if self.disk_delta.is_none() {
+            return Err(
+                "KIDOMIG1 precopy_disk_deltas requires a closing final disk_delta".to_string(),
+            );
+        }
+        let ordered = self.all_disk_deltas();
+        let first = ordered[0];
+        if first.parent_snap_id != 0 {
+            return Err(format!(
+                "KIDOMIG1 first disk_delta '{}' must start at parent_snap_id 0 (got {})",
+                first.filename, first.parent_snap_id
+            ));
+        }
+        let mut prev_source = first.source_snap_id;
+        for d in &ordered[1..] {
+            if prev_source == 0 || d.parent_snap_id != prev_source {
+                return Err(format!(
+                    "KIDOMIG1 disk_delta '{}' parent_snap_id {} != previous source_snap_id {prev_source}",
+                    d.filename, d.parent_snap_id
+                ));
+            }
+            if !constant_time_eq32(&d.base_sha256, &first.base_sha256)
+                || d.disk_bytes != first.disk_bytes
+            {
+                return Err(format!(
+                    "KIDOMIG1 disk_delta '{}' base/disk_bytes mismatch with initial delta",
+                    d.filename
+                ));
+            }
+            prev_source = d.source_snap_id;
+        }
+        Ok(())
     }
 
     pub fn validate_for_target(&self, target: &MigrationHostProfile) -> Result<(), String> {
@@ -2453,6 +2685,7 @@ impl MigrationManifest {
                 self.ram_streams.len()
             ));
         }
+        self.validate_disk_delta_chain()?;
 
         let mut w = BinWriter::new();
         // Host profile
@@ -2505,6 +2738,45 @@ impl MigrationManifest {
             w.push_u8(0);
         }
 
+        // Optional VirtioMetal live GPU checkpoint refs (v2+) and incremental pre-copy
+        // disk delta list (v3): emit the lowest wire version needed so v1/v2 consumers remain
+        // byte-compatible when newer fields are absent and fail closed when present.
+        let wire_version = if !self.precopy_disk_deltas.is_empty() {
+            if let Some(ref mc) = self.metal_checkpoint {
+                w.push_u8(1);
+                w.push_name(&mc.state.filename, "metal_state")?;
+                w.push_u64(mc.state.byte_len);
+                w.push_bytes(&mc.state.sha256);
+                w.push_name(&mc.bar4.filename, "metal_bar4")?;
+                w.push_u64(mc.bar4.byte_len);
+                w.push_bytes(&mc.bar4.sha256);
+            } else {
+                w.push_u8(0);
+            }
+            w.push_u32(self.precopy_disk_deltas.len() as u32);
+            for d in &self.precopy_disk_deltas {
+                w.push_name(&d.filename, "precopy_disk_delta")?;
+                w.push_u64(d.byte_len);
+                w.push_bytes(&d.sha256);
+                w.push_bytes(&d.base_sha256);
+                w.push_u64(d.source_snap_id);
+                w.push_u64(d.parent_snap_id);
+                w.push_u64(d.disk_bytes);
+            }
+            MIGRATION_VERSION_MULTI_DISK
+        } else if let Some(ref mc) = self.metal_checkpoint {
+            w.push_u8(1);
+            w.push_name(&mc.state.filename, "metal_state")?;
+            w.push_u64(mc.state.byte_len);
+            w.push_bytes(&mc.state.sha256);
+            w.push_name(&mc.bar4.filename, "metal_bar4")?;
+            w.push_u64(mc.bar4.byte_len);
+            w.push_bytes(&mc.bar4.sha256);
+            MIGRATION_VERSION_GPU
+        } else {
+            MIGRATION_VERSION
+        };
+
         let payload = w.buf;
         let total = 20 + payload.len() + 40;
         if total > MAX_MIGRATION_BYTES {
@@ -2516,7 +2788,7 @@ impl MigrationManifest {
         let crc = crc32c(&payload);
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&MIGRATION_MAGIC);
-        out.extend_from_slice(&MIGRATION_VERSION.to_le_bytes());
+        out.extend_from_slice(&wire_version.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&payload);
@@ -2540,7 +2812,10 @@ impl MigrationManifest {
             return Err("invalid KIDOMIG1 manifest magic".to_string());
         }
         let ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        if ver != MIGRATION_VERSION {
+        if ver != MIGRATION_VERSION
+            && ver != MIGRATION_VERSION_GPU
+            && ver != MIGRATION_VERSION_MULTI_DISK
+        {
             return Err(format!("unsupported KIDOMIG1 manifest version {ver}"));
         }
         let payload_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
@@ -2681,8 +2956,68 @@ impl MigrationManifest {
             other => return Err(format!("invalid KIDOMIG1 hotset tag {other}")),
         };
 
+        let metal_checkpoint = if ver >= MIGRATION_VERSION_GPU {
+            match r.read_u8()? {
+                0 => None,
+                1 => {
+                    let state_name = r.read_name("metal_state")?;
+                    let state_len = r.read_u64()?;
+                    let state_sha = r.read_bytes32()?;
+                    let bar4_name = r.read_name("metal_bar4")?;
+                    let bar4_len = r.read_u64()?;
+                    let bar4_sha = r.read_bytes32()?;
+                    Some(MigrationMetalCheckpointRef {
+                        state: MigrationArtifactRef {
+                            filename: state_name,
+                            byte_len: state_len,
+                            sha256: state_sha,
+                        },
+                        bar4: MigrationArtifactRef {
+                            filename: bar4_name,
+                            byte_len: bar4_len,
+                            sha256: bar4_sha,
+                        },
+                    })
+                }
+                other => return Err(format!("invalid KIDOMIG1 metal_checkpoint tag {other}")),
+            }
+        } else {
+            None
+        };
+
+        let precopy_disk_deltas = if ver >= MIGRATION_VERSION_MULTI_DISK {
+            let count = r.read_u32()? as usize;
+            if count > MAX_RAM_STREAMS {
+                return Err(format!(
+                    "KIDOMIG1 precopy_disk_deltas count {count} exceeds limit {MAX_RAM_STREAMS}"
+                ));
+            }
+            let mut deltas = Vec::with_capacity(count);
+            for _ in 0..count {
+                let filename = r.read_name("precopy_disk_delta")?;
+                let byte_len = r.read_u64()?;
+                let sha256 = r.read_bytes32()?;
+                let base_sha256 = r.read_bytes32()?;
+                let source_snap_id = r.read_u64()?;
+                let parent_snap_id = r.read_u64()?;
+                let disk_bytes = r.read_u64()?;
+                deltas.push(MigrationDiskDeltaRef {
+                    filename,
+                    byte_len,
+                    sha256,
+                    base_sha256,
+                    source_snap_id,
+                    parent_snap_id,
+                    disk_bytes,
+                });
+            }
+            deltas
+        } else {
+            Vec::new()
+        };
+
         r.finish()?;
-        Ok(Self {
+        let manifest = Self {
             host,
             ram_size,
             num_cpus,
@@ -2691,7 +3026,11 @@ impl MigrationManifest {
             ram_streams,
             disk_delta,
             hotset,
-        })
+            metal_checkpoint,
+            precopy_disk_deltas,
+        };
+        manifest.validate_disk_delta_chain_for_version(ver)?;
+        Ok(manifest)
     }
 
     pub fn write_to_file(&self, path: &Path) -> Result<[u8; 32], String> {
@@ -2799,7 +3138,7 @@ pub fn verify_bundle_dir(
     for stream_ref in &manifest.ram_streams {
         verify_bundle_artifact_ref(&dir_fd, stream_ref, "ram_stream")?;
     }
-    if let Some(ref disk_ref) = manifest.disk_delta {
+    for disk_ref in manifest.all_disk_deltas() {
         let art = MigrationArtifactRef {
             filename: disk_ref.filename.clone(),
             byte_len: disk_ref.byte_len,
@@ -2810,7 +3149,114 @@ pub fn verify_bundle_dir(
     if let Some(ref hot_ref) = manifest.hotset {
         verify_bundle_artifact_ref(&dir_fd, hot_ref, "hotset")?;
     }
+    if let Some(ref mc) = manifest.metal_checkpoint {
+        verify_bundle_artifact_ref(&dir_fd, &mc.state, "metal_state")?;
+        verify_bundle_artifact_ref(&dir_fd, &mc.bar4, "metal_bar4")?;
+    }
     Ok(manifest)
+}
+
+#[inline]
+pub(crate) fn normalize_dir_path(p: &Path) -> &Path {
+    if p.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        p
+    }
+}
+
+pub(crate) fn same_dir_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (
+        std::fs::metadata(normalize_dir_path(a)),
+        std::fs::metadata(normalize_dir_path(b)),
+    ) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+struct StagedBundleArtifact {
+    tmp_path: std::path::PathBuf,
+    published: bool,
+}
+
+impl StagedBundleArtifact {
+    fn publish(mut self, dst_path: &Path) -> Result<(), String> {
+        std::fs::rename(&self.tmp_path, dst_path).map_err(|e| {
+            format!(
+                "publish staged artifact '{}' -> '{}': {e}",
+                self.tmp_path.display(),
+                dst_path.display()
+            )
+        })?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedBundleArtifact {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+fn stage_verified_bundle_artifact(
+    dir_fd: &OwnedFd,
+    art: &MigrationArtifactRef,
+    dst_dir: &Path,
+    label: &str,
+) -> Result<StagedBundleArtifact, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let (src_file, src_len) = open_bundle_file_ro(dir_fd, &art.filename)?;
+    if src_len != art.byte_len {
+        return Err(format!(
+            "KIDOMIG1 {label} '{}' length {src_len} != declared {}",
+            art.filename, art.byte_len
+        ));
+    }
+    let norm_dir = normalize_dir_path(dst_dir);
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = norm_dir.join(format!(
+        ".{label}.atomic-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("create staged KIDOMIG1 {label} '{}': {e}", tmp_path.display()))?;
+    let staged = StagedBundleArtifact {
+        tmp_path: tmp_path.clone(),
+        published: false,
+    };
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut off = 0u64;
+    while off < src_len {
+        let chunk = ((src_len - off) as usize).min(buf.len());
+        read_exact_at_retry(&src_file, off, &mut buf[..chunk])
+            .map_err(|e| format!("read KIDOMIG1 {label} '{}': {e}", art.filename))?;
+        h.update(&buf[..chunk]);
+        write_all_at_retry(&dst_file, &buf[..chunk], off)
+            .map_err(|e| format!("write KIDOMIG1 {label} '{}': {e}", tmp_path.display()))?;
+        off += chunk as u64;
+    }
+    let actual = h.finalize();
+    if !constant_time_eq32(&actual, &art.sha256) {
+        return Err(format!(
+            "KIDOMIG1 {label} '{}' SHA-256 mismatch",
+            art.filename
+        ));
+    }
+    sync_all_retry(&dst_file)
+        .map_err(|e| format!("sync KIDOMIG1 {label} '{}': {e}", tmp_path.display()))?;
+    Ok(staged)
 }
 
 /// Validates a control-socket output file path (absolute, no `..`, no NUL/CR/LF, valid filename).
@@ -2855,19 +3301,23 @@ fn default_local_irqchip() -> IrqchipKind {
     }
 }
 
-/// CLI entrypoint for `kido-vmm migration <verify|export-ram|apply-ram>`.
+/// CLI entrypoint for `kido-vmm migration <verify|export-ram|apply-ram|archive-ram|extract-ram|codec-policy>`.
 pub fn run_migration_cli(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "usage: kido-vmm migration <verify|export-ram|apply-ram> [flags]".to_string(),
+            "usage: kido-vmm migration <verify|export-ram|apply-ram|archive-ram|extract-ram|codec-policy> [flags]"
+                .to_string(),
         );
     };
     match sub {
         "verify" => cmd_migration_verify(&args[1..]),
         "export-ram" => cmd_migration_export_ram(&args[1..]),
         "apply-ram" => cmd_migration_apply_ram(&args[1..]),
+        "archive-ram" => codec_cli::cmd_archive_ram(&args[1..], host_page_size()),
+        "extract-ram" => codec_cli::cmd_extract_ram(&args[1..]),
+        "codec-policy" => codec_cli::cmd_codec_policy(&args[1..]),
         other => Err(format!(
-            "unknown migration subcommand '{other}' (expected verify, export-ram, or apply-ram)"
+            "unknown migration subcommand '{other}' (expected verify, export-ram, apply-ram, archive-ram, extract-ram, or codec-policy)"
         )),
     }
 }
@@ -2924,7 +3374,7 @@ fn cmd_migration_verify(args: &[String]) -> Result<(), String> {
     let target = probe_local_host_profile(irqchip, phys_bits, tsc_khz, tsc_scaling);
     let manifest = verify_bundle_dir(&bundle_dir, &target)?;
     println!(
-        "{{\"arch\":\"{}\",\"cpu_vendor\":\"{}\",\"irqchip\":\"{}\",\"host_page_size\":{},\"ram_size\":{},\"num_cpus\":{},\"ram_streams\":{},\"has_disk_delta\":{},\"has_hotset\":{}}}",
+        "{{\"arch\":\"{}\",\"cpu_vendor\":\"{}\",\"irqchip\":\"{}\",\"host_page_size\":{},\"ram_size\":{},\"num_cpus\":{},\"ram_streams\":{},\"has_disk_delta\":{},\"disk_deltas\":{},\"has_hotset\":{},\"has_metal_checkpoint\":{}}}",
         manifest.host.arch.as_str(),
         manifest.host.cpu_vendor.as_str(),
         manifest.host.irqchip.as_str(),
@@ -2933,7 +3383,9 @@ fn cmd_migration_verify(args: &[String]) -> Result<(), String> {
         manifest.num_cpus,
         manifest.ram_streams.len(),
         manifest.disk_delta.is_some(),
+        manifest.all_disk_deltas().len(),
         manifest.hotset.is_some(),
+        manifest.metal_checkpoint.is_some(),
     );
     Ok(())
 }
@@ -2968,6 +3420,13 @@ fn cmd_migration_export_ram(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --page-size '{s}'"))?;
             }
+            "--compress" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --compress".to_string())?;
+                compression = RamCompression::parse(s)?;
+            }
             "--no-compress" => {
                 compression = RamCompression::None;
             }
@@ -2996,6 +3455,7 @@ fn cmd_migration_apply_ram(args: &[String]) -> Result<(), String> {
     let mut stream: Option<std::path::PathBuf> = None;
     let mut out_path: Option<std::path::PathBuf> = None;
     let mut state_out: Option<std::path::PathBuf> = None;
+    let mut metal_out_dir: Option<std::path::PathBuf> = None;
     let mut ram_size: Option<u64> = None;
     let mut page_size = current_host_page_size();
     let mut irqchip = default_local_irqchip();
@@ -3029,6 +3489,13 @@ fn cmd_migration_apply_ram(args: &[String]) -> Result<(), String> {
                 i += 1;
                 state_out = Some(std::path::PathBuf::from(
                     args.get(i).ok_or_else(|| "missing value for --state-out".to_string())?,
+                ));
+            }
+            "--metal-out-dir" => {
+                i += 1;
+                metal_out_dir = Some(std::path::PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --metal-out-dir".to_string())?,
                 ));
             }
             "--ram-size" => {
@@ -3093,7 +3560,7 @@ fn cmd_migration_apply_ram(args: &[String]) -> Result<(), String> {
             // RAM streams are hashed and verified against art.byte_len + art.sha256 in a single
             // streaming pass below; verify non-RAM optional artifacts once here unless caller
             // already verified manifest.auth.json and all bundle digests.
-            if let Some(ref disk_ref) = manifest.disk_delta {
+            for disk_ref in manifest.all_disk_deltas() {
                 let art = MigrationArtifactRef {
                     filename: disk_ref.filename.clone(),
                     byte_len: disk_ref.byte_len,
@@ -3103,6 +3570,10 @@ fn cmd_migration_apply_ram(args: &[String]) -> Result<(), String> {
             }
             if let Some(ref hot_ref) = manifest.hotset {
                 verify_bundle_artifact_ref(&dir_fd, hot_ref, "hotset")?;
+            }
+            if let Some(ref mc) = manifest.metal_checkpoint {
+                verify_bundle_artifact_ref(&dir_fd, &mc.state, "metal_state")?;
+                verify_bundle_artifact_ref(&dir_fd, &mc.bar4, "metal_bar4")?;
             }
         }
         let mut applied_streams = 0usize;
@@ -3129,12 +3600,38 @@ fn cmd_migration_apply_ram(args: &[String]) -> Result<(), String> {
             sync_all_retry(dst_file)
                 .map_err(|e| format!("sync destination RAM '{}': {e}", out.display()))
         })?;
+        let target_metal_dir = metal_out_dir.or_else(|| {
+            state_out
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|p| normalize_dir_path(p).to_path_buf())
+        });
+        if let Some(ref mc) = manifest.metal_checkpoint {
+            if let Some(ref dst_dir) = target_metal_dir {
+                let norm_dst = normalize_dir_path(dst_dir);
+                if !same_dir_inode(&bundle_dir, norm_dst) {
+                    let staged_state =
+                        stage_verified_bundle_artifact(&dir_fd, &mc.state, norm_dst, "metal_state")?;
+                    let staged_bar4 =
+                        stage_verified_bundle_artifact(&dir_fd, &mc.bar4, norm_dst, "metal_bar4")?;
+                    let dst_state = norm_dst.join(&mc.state.filename);
+                    let dst_bar4 = norm_dst.join(&mc.bar4.filename);
+                    staged_state.publish(&dst_state)?;
+                    staged_bar4.publish(&dst_bar4)?;
+                    if let Ok(d) = std::fs::File::open(norm_dst) {
+                        let _ = sync_all_retry(&d);
+                    }
+                }
+            }
+        }
         if let Some(state_dst) = state_out {
             write_atomic_bytes(&state_dst, "KIDOSNP1 state", &manifest.state_blob)?;
         }
         println!(
-            "{{\"applied_streams\":{applied_streams},\"ram_size\":{},\"page_size\":{}}}",
-            manifest.ram_size, manifest.host.host_page_size
+            "{{\"applied_streams\":{applied_streams},\"ram_size\":{},\"page_size\":{},\"has_metal_checkpoint\":{}}}",
+            manifest.ram_size,
+            manifest.host.host_page_size,
+            manifest.metal_checkpoint.is_some()
         );
         return Ok(());
     }
@@ -3252,80 +3749,79 @@ mod tests {
 
     #[test]
     fn kidoram1_live_guest_memory_precopy_rounds_and_zero_page_clearing() {
-        let dir = unique_mig_tmp("live-precopy");
-        let page = host_page_size();
-        let total_pages = 24usize;
-        let ram_len = total_pages * page;
-
-        let src_mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
-        src_mem.enable_dma_dirty_tracking();
-        // Initial non-zero state before round 0.
-        src_mem
-            .write_slice(RAM_BASE + (2 * page) as u64, &vec![0x11u8; page])
-            .unwrap();
-        src_mem
-            .write_slice(RAM_BASE + (5 * page) as u64, &vec![0x22u8; page])
-            .unwrap();
-        src_mem
-            .write_slice(RAM_BASE + (19 * page) as u64, &[0x33u8; 64])
-            .unwrap();
-
-        // Round 0: clear dirty bits first, then export full sparse RAM.
-        let _ = src_mem.swap_dma_dirty_pages();
-        let r0_path = dir.join("ram-r0.kram");
-        let st0 =
-            export_ram_from_guest_memory(&src_mem, &r0_path, RamCompression::RleZero).unwrap();
-        assert_eq!(st0.round_index, 0);
-        assert_eq!(st0.data_pages, 3);
-
-        // Concurrent guest/DMA mutations during pre-copy:
-        // - Overwrite page 5 with new pattern
-        // - Zero page 2 completely (must emit RAM_EXTENT_ZERO!)
-        // - Dirty a brand-new page 12
-        src_mem
-            .write_slice(RAM_BASE + (5 * page) as u64, &vec![0x44u8; page])
-            .unwrap();
-        src_mem
-            .zero_range(RAM_BASE + (2 * page) as u64, page)
-            .unwrap();
-        src_mem
-            .write_slice(RAM_BASE + (12 * page) as u64, &[0x77u8; 128])
-            .unwrap();
-
-        // Round 1: harvest dirty bitmap via swap_dma_dirty_pages() strictly before reading RAM.
-        let dirty_r1 = src_mem.swap_dma_dirty_pages();
-        assert_eq!(count_dirty_pages(&dirty_r1, total_pages), 3);
-        let r1_path = dir.join("ram-r1.kram");
-        let st1 = export_ram_dirty_round(
-            &src_mem,
-            &dirty_r1,
-            page,
-            1,
-            &r1_path,
+        for &compression in &[
+            RamCompression::None,
             RamCompression::RleZero,
-        )
-        .unwrap();
-        assert_eq!(st1.round_index, 1);
-        assert_eq!(st1.data_pages, 2);
-        assert_eq!(st1.zero_pages, 1);
+            RamCompression::Lz4,
+        ] {
+            let dir = unique_mig_tmp(&format!("live-precopy-{}", compression.as_str()));
+            let page = host_page_size();
+            let total_pages = 24usize;
+            let ram_len = total_pages * page;
 
-        // Reconstruct into destination file AND into a destination GuestMemory mapping.
-        let dst_file = dir.join("dst-ram.bin");
-        apply_ram_stream_to_file(&r0_path, &dst_file, ram_len as u64, page as u32).unwrap();
-        apply_ram_stream_to_file(&r1_path, &dst_file, ram_len as u64, page as u32).unwrap();
+            let src_mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
+            src_mem.enable_dma_dirty_tracking();
+            // Initial non-zero state before round 0.
+            src_mem
+                .write_slice(RAM_BASE + (2 * page) as u64, &vec![0x11u8; page])
+                .unwrap();
+            src_mem
+                .write_slice(RAM_BASE + (5 * page) as u64, &vec![0x22u8; page])
+                .unwrap();
+            src_mem
+                .write_slice(RAM_BASE + (19 * page) as u64, &[0x33u8; 64])
+                .unwrap();
 
-        let dst_mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
-        apply_ram_stream_to_guest_memory(&r0_path, &dst_mem).unwrap();
-        apply_ram_stream_to_guest_memory(&r1_path, &dst_mem).unwrap();
+            // Round 0: clear dirty bits first, then export full sparse RAM.
+            let _ = src_mem.swap_dma_dirty_pages();
+            let r0_path = dir.join("ram-r0.kram");
+            let st0 = export_ram_from_guest_memory(&src_mem, &r0_path, compression).unwrap();
+            assert_eq!(st0.round_index, 0);
+            assert_eq!(st0.data_pages, 3);
 
-        let mut expected = vec![0u8; ram_len];
-        src_mem.read_slice(RAM_BASE, &mut expected).unwrap();
-        let mut got_mem = vec![0u8; ram_len];
-        dst_mem.read_slice(RAM_BASE, &mut got_mem).unwrap();
-        assert_eq!(std::fs::read(&dst_file).unwrap(), expected);
-        assert_eq!(got_mem, expected);
+            // Concurrent guest/DMA mutations during pre-copy:
+            // - Overwrite page 5 with new pattern
+            // - Zero page 2 completely (must emit RAM_EXTENT_ZERO)
+            // - Dirty a brand-new page 12
+            src_mem
+                .write_slice(RAM_BASE + (5 * page) as u64, &vec![0x44u8; page])
+                .unwrap();
+            src_mem
+                .zero_range(RAM_BASE + (2 * page) as u64, page)
+                .unwrap();
+            src_mem
+                .write_slice(RAM_BASE + (12 * page) as u64, &[0x77u8; 128])
+                .unwrap();
 
-        let _ = std::fs::remove_dir_all(&dir);
+            // Round 1: harvest dirty bitmap via swap_dma_dirty_pages() strictly before reading RAM.
+            let dirty_r1 = src_mem.swap_dma_dirty_pages();
+            assert_eq!(count_dirty_pages(&dirty_r1, total_pages), 3);
+            let r1_path = dir.join("ram-r1.kram");
+            let st1 =
+                export_ram_dirty_round(&src_mem, &dirty_r1, page, 1, &r1_path, compression)
+                    .unwrap();
+            assert_eq!(st1.round_index, 1);
+            assert_eq!(st1.data_pages, 2);
+            assert_eq!(st1.zero_pages, 1);
+
+            // Reconstruct into destination file AND into a destination GuestMemory mapping.
+            let dst_file = dir.join("dst-ram.bin");
+            apply_ram_stream_to_file(&r0_path, &dst_file, ram_len as u64, page as u32).unwrap();
+            apply_ram_stream_to_file(&r1_path, &dst_file, ram_len as u64, page as u32).unwrap();
+
+            let dst_mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
+            apply_ram_stream_to_guest_memory(&r0_path, &dst_mem).unwrap();
+            apply_ram_stream_to_guest_memory(&r1_path, &dst_mem).unwrap();
+
+            let mut expected = vec![0u8; ram_len];
+            src_mem.read_slice(RAM_BASE, &mut expected).unwrap();
+            let mut got_mem = vec![0u8; ram_len];
+            dst_mem.read_slice(RAM_BASE, &mut got_mem).unwrap();
+            assert_eq!(std::fs::read(&dst_file).unwrap(), expected);
+            assert_eq!(got_mem, expected);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -3670,27 +4166,35 @@ mod tests {
 
     #[test]
     fn precopy_convergence_json_parsing_and_bounds() {
-        let def = parse_precopy_start_arg(None).unwrap();
-        assert_eq!(def, PrecopyConvergenceConfig::default());
-        assert_eq!(parse_precopy_start_arg(Some("{}")).unwrap(), def);
+        let def = parse_precopy_start_options(None).unwrap();
+        assert_eq!(def, PrecopyStartOptions::default());
+        assert_eq!(parse_precopy_start_options(Some("{}")).unwrap(), def);
 
-        let custom = parse_precopy_start_arg(Some(
-            r#"{"max_rounds":16,"target_dirty_bytes":4194304,"min_progress_pct":10,"max_stall_rounds":3}"#,
+        let custom = parse_precopy_start_options(Some(
+            r#"{"max_rounds":16,"target_dirty_bytes":4194304,"min_progress_pct":10,"max_stall_rounds":3,"compression":"lz4"}"#,
         ))
         .unwrap();
-        assert_eq!(custom.max_rounds, 16);
-        assert_eq!(custom.target_dirty_bytes, 4 * 1024 * 1024);
-        assert_eq!(custom.min_progress_pct, 10);
-        assert_eq!(custom.max_stall_rounds, 3);
+        assert_eq!(custom.convergence.max_rounds, 16);
+        assert_eq!(custom.convergence.target_dirty_bytes, 4 * 1024 * 1024);
+        assert_eq!(custom.convergence.min_progress_pct, 10);
+        assert_eq!(custom.convergence.max_stall_rounds, 3);
+        assert_eq!(custom.compression, RamCompression::Lz4);
 
-        let partial = parse_precopy_start_arg(Some(
+        let partial = parse_precopy_start_options(Some(
             r#" { "max_rounds" : 1 , "min_progress_pct" : 0 } "#,
         ))
         .unwrap();
-        assert_eq!(partial.max_rounds, 1);
-        assert_eq!(partial.min_progress_pct, 0);
-        assert_eq!(partial.target_dirty_bytes, def.target_dirty_bytes);
-        assert_eq!(partial.max_stall_rounds, def.max_stall_rounds);
+        assert_eq!(partial.convergence.max_rounds, 1);
+        assert_eq!(partial.convergence.min_progress_pct, 0);
+        assert_eq!(
+            partial.convergence.target_dirty_bytes,
+            def.convergence.target_dirty_bytes
+        );
+        assert_eq!(
+            partial.convergence.max_stall_rounds,
+            def.convergence.max_stall_rounds
+        );
+        assert_eq!(partial.compression, RamCompression::RleZero);
 
         let bad_cases = [
             "",
@@ -3710,15 +4214,21 @@ mod tests {
             r#"{"max_rounds":04}"#,
             r#"{"max_rounds":4} trailing"#,
             "{\"max_rounds\":4\n}",
+            r#"{"compression":"invalid"}"#,
+            r#"{"compression":"lz4","compression":"rle"}"#,
+            "{\"max\trounds\":4}",
+            "{\"compression\":\"lz\t4\"}",
         ];
         for bad in bad_cases {
             assert!(
-                parse_precopy_start_arg(Some(bad)).is_err(),
+                parse_precopy_start_options(Some(bad)).is_err(),
                 "expected rejection for '{bad}'"
             );
         }
         let oversized = format!("{{\"max_rounds\":{}}}", "1".repeat(1100));
-        assert!(parse_precopy_start_arg(Some(&oversized)).is_err());
+        assert!(parse_precopy_start_options(Some(&oversized)).is_err());
+        let ws_oversized = format!("{}{{\"max_rounds\":4}}", " ".repeat(1024));
+        assert!(parse_precopy_start_options(Some(&ws_oversized)).is_err());
     }
 
     #[test]
@@ -3869,6 +4379,492 @@ mod tests {
             assert!(!name.starts_with(".kido-mig.tmp."), "leaked temp {name}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_mixed_test_ram(page: usize, total_pages: usize) -> Vec<u8> {
+        let mut raw = vec![0u8; total_pages * page];
+        for p in [1usize, 2, 3, 12, 13, 27] {
+            if p < total_pages {
+                for (i, b) in raw[p * page..(p + 1) * page].iter_mut().enumerate() {
+                    *b = ((i % 16) as u8).wrapping_mul(7).wrapping_add(p as u8);
+                }
+            }
+        }
+        if 20 < total_pages {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            for w in raw[20 * page..21 * page].chunks_exact_mut(8) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                w.copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn kidoram1_lz4_codec_roundtrip_and_tamper_rejection() {
+        let dir = unique_mig_tmp("lz4-stream");
+        let page = host_page_size();
+        let raw = build_mixed_test_ram(page, 32);
+        let ram_len = raw.len();
+
+        let src_ram = dir.join("src-ram.bin");
+        std::fs::write(&src_ram, &raw).unwrap();
+
+        let kram_raw = dir.join("raw.kram");
+        let kram_lz4 = dir.join("lz4.kram");
+        let st_raw =
+            export_ram_sparse_from_file(&src_ram, &kram_raw, page, RamCompression::None).unwrap();
+        let st_lz4 =
+            export_ram_sparse_from_file(&src_ram, &kram_lz4, page, RamCompression::Lz4).unwrap();
+        assert_eq!(st_lz4.data_pages, 7);
+        assert!(st_lz4.bytes_written < st_raw.bytes_written);
+
+        let applied_lz4 = dir.join("applied-lz4.bin");
+        let applied_stats =
+            apply_ram_stream_to_file(&kram_lz4, &applied_lz4, ram_len as u64, page as u32).unwrap();
+        assert_eq!(applied_stats.file_sha256, st_lz4.file_sha256);
+        assert_eq!(std::fs::read(&applied_lz4).unwrap(), raw);
+
+        // CLI export-ram --compress lz4.
+        let kram_cli_lz4 = dir.join("cli-lz4.kram");
+        run_migration_cli(&[
+            "export-ram".to_string(),
+            "--ram".to_string(),
+            src_ram.to_string_lossy().to_string(),
+            "--out".to_string(),
+            kram_cli_lz4.to_string_lossy().to_string(),
+            "--page-size".to_string(),
+            page.to_string(),
+            "--compress".to_string(),
+            "lz4".to_string(),
+        ])
+        .unwrap();
+        let applied_cli = dir.join("applied-cli-lz4.bin");
+        apply_ram_stream_to_file(&kram_cli_lz4, &applied_cli, ram_len as u64, page as u32).unwrap();
+        assert_eq!(std::fs::read(&applied_cli).unwrap(), raw);
+
+        // Tampered KIDORAM1 LZ4 payload fails closed and leaves no destination file.
+        let mut bad_lz4 = std::fs::read(&kram_lz4).unwrap();
+        bad_lz4[RAM_STREAM_HDR_BYTES + RAM_STREAM_EXT_HDR_BYTES + 4] ^= 0xff;
+        let bad_lz4_path = dir.join("bad-lz4.kram");
+        std::fs::write(&bad_lz4_path, &bad_lz4).unwrap();
+        let bad_out = dir.join("bad-lz4-out.bin");
+        assert!(
+            apply_ram_stream_to_file(&bad_lz4_path, &bad_out, ram_len as u64, page as u32).is_err()
+        );
+        assert!(!bad_out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_cli_klsn_archive_extract_and_policy_roundtrip() {
+        let dir = unique_mig_tmp("klsn-cli");
+        let page = host_page_size();
+        let raw = build_mixed_test_ram(page, 32);
+
+        let src_ram = dir.join("src-ram.bin");
+        std::fs::write(&src_ram, &raw).unwrap();
+        let state_path = dir.join("state.bin");
+        let state_blob = fake_state_blob();
+        std::fs::write(&state_path, &state_blob).unwrap();
+
+        let klsn_path = dir.join("ram.klsn");
+        run_migration_cli(&[
+            "archive-ram".to_string(),
+            "--ram".to_string(),
+            src_ram.to_string_lossy().to_string(),
+            "--out".to_string(),
+            klsn_path.to_string_lossy().to_string(),
+            "--state".to_string(),
+            state_path.to_string_lossy().to_string(),
+            "--page-size".to_string(),
+            page.to_string(),
+            "--threads".to_string(),
+            "4".to_string(),
+            "--no-sync".to_string(),
+        ])
+        .unwrap();
+
+        let ext_ram = dir.join("extracted-ram.bin");
+        let ext_state = dir.join("extracted-state.bin");
+        run_migration_cli(&[
+            "extract-ram".to_string(),
+            "--archive".to_string(),
+            klsn_path.to_string_lossy().to_string(),
+            "--out".to_string(),
+            ext_ram.to_string_lossy().to_string(),
+            "--state-out".to_string(),
+            ext_state.to_string_lossy().to_string(),
+            "--threads".to_string(),
+            "4".to_string(),
+            "--no-sync".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(std::fs::read(&ext_ram).unwrap(), raw);
+        assert_eq!(std::fs::read(&ext_state).unwrap(), state_blob);
+
+        run_migration_cli(&[
+            "codec-policy".to_string(),
+            "--target".to_string(),
+            "local-fork".to_string(),
+            "--ram-mib".to_string(),
+            "4096".to_string(),
+        ])
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kidomig_gpu_checkpoint_v2_verify_tamper_and_apply_ram() {
+        use crate::virtio::metal::{KMST_BAR4_FILE_NAME, KMST_FILE_NAME};
+
+        let bundle_dir = unique_mig_tmp("gpu-v2-bundle");
+        let target_dir = unique_mig_tmp("gpu-v2-target");
+        let page = host_page_size();
+        let ram_len = 4 * page;
+
+        let mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
+        mem.write_slice(RAM_BASE, &vec![0x7Du8; page]).unwrap();
+        let ram_name = "ram-final.kram";
+        let ram_stats = export_ram_from_guest_memory(
+            &mem,
+            &bundle_dir.join(ram_name),
+            RamCompression::RleZero,
+        )
+        .unwrap();
+
+        let kmst_bytes = b"KMST-LIVE-GPU-CHECKPOINT-DATA";
+        let bar4_bytes = b"BAR4-SPARSE-SHM-CONTENTS-0123456789";
+        let kmst_path = bundle_dir.join(KMST_FILE_NAME);
+        let bar4_path = bundle_dir.join(KMST_BAR4_FILE_NAME);
+        std::fs::write(&kmst_path, kmst_bytes).unwrap();
+        std::fs::write(&bar4_path, bar4_bytes).unwrap();
+        let (kmst_len, kmst_sha) = sha256_path(&kmst_path).unwrap();
+        let (bar4_len, bar4_sha) = sha256_path(&bar4_path).unwrap();
+
+        let host = probe_local_host_profile(default_local_irqchip(), 40, 0, false);
+        let state_blob = fake_state_blob();
+
+        // Non-GPU manifest MUST stay on wire version 1 for backward compatibility.
+        let v1_manifest = MigrationManifest::new(
+            host.clone(),
+            ram_len as u64,
+            1,
+            state_blob.clone(),
+            vec![MigrationArtifactRef {
+                filename: ram_name.to_string(),
+                byte_len: ram_stats.bytes_written,
+                sha256: ram_stats.file_sha256,
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+        let v1_raw = v1_manifest.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(v1_raw[8..12].try_into().unwrap()),
+            MIGRATION_VERSION
+        );
+        assert_eq!(MigrationManifest::decode(&v1_raw).unwrap(), v1_manifest);
+
+        // GPU manifest emits wire version 2 with authenticated metal-state.kmst & metal-bar4.shm.
+        let gpu_manifest = v1_manifest.with_metal_checkpoint(Some(MigrationMetalCheckpointRef {
+            state: MigrationArtifactRef {
+                filename: KMST_FILE_NAME.to_string(),
+                byte_len: kmst_len,
+                sha256: kmst_sha,
+            },
+            bar4: MigrationArtifactRef {
+                filename: KMST_BAR4_FILE_NAME.to_string(),
+                byte_len: bar4_len,
+                sha256: bar4_sha,
+            },
+        }));
+        let v2_raw = gpu_manifest.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(v2_raw[8..12].try_into().unwrap()),
+            MIGRATION_VERSION_GPU
+        );
+        assert_eq!(MigrationManifest::decode(&v2_raw).unwrap(), gpu_manifest);
+        gpu_manifest
+            .write_to_file(&bundle_dir.join(MIGRATION_FILE_NAME))
+            .unwrap();
+
+        let verified = verify_bundle_dir(&bundle_dir, &host).unwrap();
+        assert_eq!(verified, gpu_manifest);
+
+        // Tampering with metal-state.kmst or metal-bar4.shm MUST fail verification.
+        let mut bad_kmst = kmst_bytes.to_vec();
+        bad_kmst[0] ^= 0xff;
+        std::fs::write(&kmst_path, &bad_kmst).unwrap();
+        assert!(verify_bundle_dir(&bundle_dir, &host)
+            .unwrap_err()
+            .contains("metal_state"));
+        std::fs::write(&kmst_path, kmst_bytes).unwrap();
+
+        let mut bad_bar4 = bar4_bytes.to_vec();
+        bad_bar4[0] ^= 0xff;
+        std::fs::write(&bar4_path, &bad_bar4).unwrap();
+        assert!(verify_bundle_dir(&bundle_dir, &host)
+            .unwrap_err()
+            .contains("metal_bar4"));
+        std::fs::write(&bar4_path, bar4_bytes).unwrap();
+
+        // apply-ram --bundle --out --state-out materializes RAM, state, AND verified GPU files.
+        let dst_ram = target_dir.join("ram.bin");
+        let dst_state = target_dir.join("state.bin");
+        run_migration_cli(&[
+            "apply-ram".to_string(),
+            "--bundle".to_string(),
+            bundle_dir.to_string_lossy().to_string(),
+            "--out".to_string(),
+            dst_ram.to_string_lossy().to_string(),
+            "--state-out".to_string(),
+            dst_state.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+        assert_eq!(std::fs::read(&dst_state).unwrap(), state_blob);
+        assert_eq!(
+            std::fs::read(target_dir.join(KMST_FILE_NAME)).unwrap(),
+            kmst_bytes
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join(KMST_BAR4_FILE_NAME)).unwrap(),
+            bar4_bytes
+        );
+
+        // Removing metal-bar4.shm fails verification closed.
+        std::fs::remove_file(&bar4_path).unwrap();
+        assert!(verify_bundle_dir(&bundle_dir, &host).is_err());
+
+        let _ = std::fs::remove_dir_all(&bundle_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    #[test]
+    fn migration_manifest_v3_encodes_chained_precopy_disk_deltas_and_rejects_broken_chains() {
+        let dir = unique_mig_tmp("mig-v3-multi-disk");
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = current_host_page_size() as usize;
+        let mem = GuestMemory::allocate(0x4000_0000, page * 4).unwrap();
+        let ram_name = "ram-final.kram";
+        let ram_stats =
+            export_ram_from_guest_memory(&mem, &dir.join(ram_name), RamCompression::RleZero)
+                .unwrap();
+
+        let d0_bytes = b"KC3DLT01-precopy-round-0";
+        let d1_bytes = b"KC3DLT01-precopy-round-1";
+        let df_bytes = b"KC3DLT01-final-delta";
+        std::fs::write(dir.join("disk-r0.kc3d"), d0_bytes).unwrap();
+        std::fs::write(dir.join("disk-r1.kc3d"), d1_bytes).unwrap();
+        std::fs::write(dir.join("disk.kc3d"), df_bytes).unwrap();
+
+        let base_sha = [0x42u8; 32];
+        let mk_ref = |name: &str, bytes: &[u8], parent: u64, src: u64| MigrationDiskDeltaRef {
+            filename: name.to_string(),
+            byte_len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes),
+            base_sha256: base_sha,
+            source_snap_id: src,
+            parent_snap_id: parent,
+            disk_bytes: 1024 * 1024,
+        };
+
+        let host = probe_local_host_profile(default_local_irqchip(), 40, 0, false);
+        let mut state_blob = Vec::from(SNAPSHOT_MAGIC);
+        state_blob.extend_from_slice(&[0x11u8; 32]);
+
+        let manifest = MigrationManifest::new(
+            host.clone(),
+            (page * 4) as u64,
+            1,
+            state_blob,
+            vec![MigrationArtifactRef {
+                filename: ram_name.to_string(),
+                byte_len: ram_stats.bytes_written,
+                sha256: ram_stats.file_sha256,
+            }],
+            Some(mk_ref("disk.kc3d", df_bytes, 2, 0)),
+            None,
+        )
+        .unwrap()
+        .with_precopy_disk_deltas(vec![
+            mk_ref("disk-r0.kc3d", d0_bytes, 0, 1),
+            mk_ref("disk-r1.kc3d", d1_bytes, 1, 2),
+        ]);
+
+        let encoded = manifest.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            MIGRATION_VERSION_MULTI_DISK
+        );
+        let decoded = MigrationManifest::decode(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+        assert_eq!(decoded.all_disk_deltas().len(), 3);
+        assert_eq!(decoded.all_disk_deltas()[0].filename, "disk-r0.kc3d");
+        assert_eq!(decoded.all_disk_deltas()[1].filename, "disk-r1.kc3d");
+        assert_eq!(decoded.all_disk_deltas()[2].filename, "disk.kc3d");
+
+        manifest
+            .write_to_file(&dir.join(MIGRATION_FILE_NAME))
+            .unwrap();
+        assert_eq!(verify_bundle_dir(&dir, &host).unwrap(), manifest);
+
+        // Tampering with an intermediate pre-copy disk delta fails bundle verification.
+        std::fs::write(dir.join("disk-r1.kc3d"), b"KC3DLT01-TAMPERED-round1").unwrap();
+        assert!(verify_bundle_dir(&dir, &host)
+            .unwrap_err()
+            .contains("disk-r1.kc3d"));
+
+        // Broken parent->source chain fails encode closed.
+        let mut broken = manifest.clone();
+        broken.disk_delta.as_mut().unwrap().parent_snap_id = 99;
+        assert!(broken.encode().unwrap_err().contains("parent_snap_id"));
+
+        // Pre-copy deltas without a closing final disk_delta fail encode closed.
+        let mut no_final = manifest.clone();
+        no_final.disk_delta = None;
+        assert!(no_final.encode().unwrap_err().contains("final disk_delta"));
+
+        // v3 manifest with empty precopy_disk_deltas and nonzero disk_delta.parent_snap_id
+        // must fail decode closed.
+        let mut v3_orphan_parent = manifest.clone();
+        v3_orphan_parent.precopy_disk_deltas.clear();
+        // Force v3 wire header with count=0 and disk_delta.parent_snap_id == 2.
+        let raw_v1 = v3_orphan_parent.encode().unwrap();
+        let orig_payload_len = u32::from_le_bytes(raw_v1[12..16].try_into().unwrap()) as usize;
+        let mut payload = raw_v1[20..20 + orig_payload_len].to_vec();
+        payload.push(0); // metal_checkpoint = None (v2 field)
+        payload.extend_from_slice(&0u32.to_le_bytes()); // precopy_disk_deltas count = 0 (v3 field)
+        let new_crc = crc32c(&payload);
+        let mut forged_v3 = Vec::new();
+        forged_v3.extend_from_slice(&MIGRATION_MAGIC);
+        forged_v3.extend_from_slice(&MIGRATION_VERSION_MULTI_DISK.to_le_bytes());
+        forged_v3.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        forged_v3.extend_from_slice(&new_crc.to_le_bytes());
+        forged_v3.extend_from_slice(&payload);
+        let mut th = Sha256::new();
+        th.update(MIG_STREAM_DOMAIN);
+        th.update(&forged_v3);
+        let forged_sha = th.finalize();
+        forged_v3.extend_from_slice(&MIGRATION_TRAILER_MAGIC);
+        forged_v3.extend_from_slice(&forged_sha);
+        assert!(MigrationManifest::decode(&forged_v3)
+            .unwrap_err()
+            .contains("must have parent_snap_id 0"));
+
+        // `MIGRATE_PRECOPY_START` defaults `disk_precopy` to false and validates boolean opt-in.
+        assert!(!parse_precopy_start_options(None).unwrap().disk_precopy);
+        assert!(
+            parse_precopy_start_options(Some(r#"{"disk_precopy":true}"#))
+                .unwrap()
+                .disk_precopy
+        );
+        assert!(
+            !parse_precopy_start_options(Some(r#"{"disk_precopy":false}"#))
+                .unwrap()
+                .disk_precopy
+        );
+        assert!(parse_precopy_start_options(Some(r#"{"disk_precopy":1}"#)).is_err());
+        assert!(
+            parse_precopy_start_options(Some(r#"{"disk_precopy":true,"disk_precopy":false}"#))
+                .is_err()
+        );
+
+        // `cmd_migration_apply_ram` must verify ALL precopy_disk_deltas (not just final disk_delta).
+        // `disk-r1.kc3d` was tampered above; apply-ram without --skip-manifest-reverify must fail.
+        let out_ram = dir.join("applied.ram");
+        let apply_err = cmd_migration_apply_ram(&[
+            "--bundle".to_string(),
+            dir.to_string_lossy().to_string(),
+            "--out".to_string(),
+            out_ram.to_string_lossy().to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            apply_err.contains("disk-r1.kc3d"),
+            "apply-ram must fail on tampered precopy disk delta, got: {apply_err}"
+        );
+
+        // Empty parent path normalization matches "." in `same_dir_inode` so relative
+        // `--state-out state.bin` inside `--bundle .` never misclassifies source as foreign.
+        assert_eq!(normalize_dir_path(Path::new("")), Path::new("."));
+        assert!(same_dir_inode(Path::new("."), Path::new("")));
+
+        // Staged GPU copy in `apply-ram` preserves pre-existing target metal-state.kmst when
+        // copying metal-bar4.shm fails verification.
+        use crate::virtio::metal::{KMST_BAR4_FILE_NAME, KMST_FILE_NAME};
+        let gpu_bundle = unique_mig_tmp("mig-apply-gpu-atomic-src");
+        let gpu_dst = unique_mig_tmp("mig-apply-gpu-atomic-dst");
+        std::fs::create_dir_all(&gpu_bundle).unwrap();
+        std::fs::create_dir_all(&gpu_dst).unwrap();
+        let ram_s2 = export_ram_from_guest_memory(
+            &mem,
+            &gpu_bundle.join(ram_name),
+            RamCompression::RleZero,
+        )
+        .unwrap();
+        let kmst_bytes = b"NEW-KMST-BYTES";
+        let bar4_bytes = b"NEW-BAR4-BYTES";
+        std::fs::write(gpu_bundle.join(KMST_FILE_NAME), kmst_bytes).unwrap();
+        std::fs::write(gpu_bundle.join(KMST_BAR4_FILE_NAME), bar4_bytes).unwrap();
+        let gpu_manifest = MigrationManifest::new(
+            host,
+            (page * 4) as u64,
+            1,
+            manifest.state_blob.clone(),
+            vec![MigrationArtifactRef {
+                filename: ram_name.to_string(),
+                byte_len: ram_s2.bytes_written,
+                sha256: ram_s2.file_sha256,
+            }],
+            None,
+            None,
+        )
+        .unwrap()
+        .with_metal_checkpoint(Some(MigrationMetalCheckpointRef {
+            state: MigrationArtifactRef {
+                filename: KMST_FILE_NAME.to_string(),
+                byte_len: kmst_bytes.len() as u64,
+                sha256: Sha256::digest(kmst_bytes),
+            },
+            bar4: MigrationArtifactRef {
+                filename: KMST_BAR4_FILE_NAME.to_string(),
+                byte_len: bar4_bytes.len() as u64,
+                sha256: Sha256::digest(bar4_bytes),
+            },
+        }));
+        gpu_manifest
+            .write_to_file(&gpu_bundle.join(MIGRATION_FILE_NAME))
+            .unwrap();
+        // Corrupt bar4 in bundle, pre-seed destination with a valid existing metal-state.kmst,
+        // and pass --skip-manifest-reverify so failure happens during staged GPU copy.
+        std::fs::write(gpu_bundle.join(KMST_BAR4_FILE_NAME), b"BAD-BAR4-BYTES").unwrap();
+        std::fs::write(gpu_dst.join(KMST_FILE_NAME), b"EXISTING-PROTECTED-KMST").unwrap();
+        let gpu_err = cmd_migration_apply_ram(&[
+            "--bundle".to_string(),
+            gpu_bundle.to_string_lossy().to_string(),
+            "--out".to_string(),
+            gpu_dst.join("out.ram").to_string_lossy().to_string(),
+            "--state-out".to_string(),
+            gpu_dst.join("state.bin").to_string_lossy().to_string(),
+            "--skip-manifest-reverify".to_string(),
+        ])
+        .unwrap_err();
+        assert!(gpu_err.contains("metal_bar4"));
+        assert_eq!(
+            std::fs::read(gpu_dst.join(KMST_FILE_NAME)).unwrap(),
+            b"EXISTING-PROTECTED-KMST",
+            "staged GPU copy failure must not overwrite or unlink existing destination metal-state.kmst"
+        );
+
+        let _ = std::fs::remove_dir_all(&gpu_bundle);
+        let _ = std::fs::remove_dir_all(&gpu_dst);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

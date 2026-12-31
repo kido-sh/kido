@@ -20,8 +20,10 @@ pub use delta::{
 };
 pub use disk::{
     generate_strict_key_file, read_strict_key_file, write_tip_file_atomic,
-    zeroize_and_unlink_key_file, CompactStats, Cow3Arena, Cow3Disk, Cow3InspectInfo,
-    Cow3SnapSummary, DirtyBlock, EpochLease, HEADER_FILE_NAME, MANIFEST_FILE_NAME,
+    write_tip_file_atomic_typed, zeroize_and_unlink_key_file, CompactStats, Cow3Arena, Cow3Disk,
+    Cow3InspectInfo, Cow3ReadSink, Cow3RoExportHandle, Cow3SnapSummary, DirectReadExtent,
+    DirectReadPlan, DirtyBlock, EpochLease, PreparedSharedFlushTip, TipWriteError,
+    HEADER_FILE_NAME, MANIFEST_FILE_NAME,
 };
 pub use format::{
     constant_time_eq32, Cow3Descriptor, Cow3VolumeHeader, PhysAddr, COW3_HDR_BYTES, COW3_MAGIC,

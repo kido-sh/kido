@@ -1,56 +1,57 @@
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kvm_bindings::{
     kvm_clock_data, kvm_cpuid_entry2, kvm_debugregs, kvm_device_attr, kvm_fpu, kvm_irqchip,
-    kvm_lapic_state, kvm_mp_state, kvm_msr_entry, kvm_pit_config, kvm_pit_state2, kvm_regs,
-    kvm_segment, kvm_sregs, kvm_userspace_memory_region, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
-    CpuId, Msrs, Xsave, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY, KVM_SYSTEM_EVENT_RESET,
-    KVM_SYSTEM_EVENT_SHUTDOWN,
+    kvm_lapic_state, kvm_mp_state, kvm_msi, kvm_msr_entry, kvm_pit_config, kvm_pit_state2,
+    kvm_regs, kvm_segment, kvm_sregs, kvm_userspace_memory_region, kvm_vcpu_events, kvm_xcrs,
+    kvm_xsave, CpuId, Msrs, Xsave, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
+    KVM_IRQCHIP_PIC_SLAVE, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
+    KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
-use crate::affinity::{pin_current_thread, resolve_and_pin_process, vcpu_affinity_cpus};
+use crate::affinity::pin_current_thread;
+use crate::cpu_topology::{
+    plan_vcpu_pinning, plan_vcpu_pinning_default_pool, probe_host_cpu_topology, PinPolicy,
+};
 use crate::boot::zeroize_bytes;
 use crate::hardening::{
     apply_baseline_process_hardening, apply_early_slot_strict_hardening,
     apply_isolation_hardening, apply_landlock_filesystem_confinement_for_profile,
 };
 use crate::irq::{SpiBackend, SpiMux};
+use crate::kvm_migration::{
+    enable_manual_dirty_log_protect, trigger_vcpu_snapshot_capture,
+    try_dispatch_kvm_migration_command, KvmGuestDirtyTracker, KvmLiveSessionConfig,
+    KvmLiveSessionManager, KvmMigrationControlHandlers, KvmQueueNotifyIoevent, VcpuCaptureState,
+    KVM_CHECK_EXTENSION,
+};
 use crate::memory::{
     clamp_hot_extents, file_identity_of_file, host_page_size, FileIdentity, GuestMemory,
     MemoryMappingOptions, ReservedMemory, SYNC_HOTSET_PREFAULT_MAX_BYTES,
 };
-use crate::migration::{
-    count_dirty_pages, export_ram_dirty_round, export_ram_from_guest_memory, format_hex32,
-    merge_dirty_bitmaps, or_slot_bitmap_into_ram_bitmap, parse_precopy_start_arg,
-    probe_local_host_profile, sha256_path, validate_control_output_file, IrqchipKind,
-    MigrationArtifactRef, MigrationDiskDeltaRef, MigrationManifest, PrecopyConvergence,
-    RamCompression, MIGRATION_FILE_NAME,
-};
-use crate::raid1::{
-    capture_epoch_ram_under_pause, cleanup_stopped_raid1_session, finalize_captured_epoch,
-    parse_raid1_start_arg, Raid1EpochSession,
-};
+use crate::migration::{probe_local_host_profile, IrqchipKind};
 use crate::net::NetEngine;
 use crate::notify::{close_raw_fd, NotifyHandle, PreparedNotify};
-use crate::pci::{PciBus, PCI_DEVICE_VIRTIO_RNG, PCI_DEVICE_VIRTIO_VSOCK};
+use crate::pci::{
+    PciBus, QueueNotifyIoevent, SlotNotifyIoevent, PCI_DEVICE_VIRTIO_RNG, PCI_DEVICE_VIRTIO_VSOCK,
+};
+use crate::pci_msi::{classify_kvm_signal_msi_rc, MsiDeliveryStatus, MsiMessageSink};
 use crate::pl011::ConsoleSink;
 use crate::seccomp::{apply_seccomp_filter_for_profile, SeccompConfig};
 use crate::slot::{format_slot_ready, recv_slot_claim, signal_ready_fd, write_fd_line};
 use crate::snapshot::{
     clamp_resumed_clock_ns, compute_resumed_tsc, current_host_page_size,
     split_x86_msrs_for_tsc_sync, validate_snapshot_dir, HotSet, SnapshotDir,
-    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, MAX_RESUME_CLOCK_ADVANCE_NS,
-    RAM_FILE_NAME, STATE_FILE_NAME,
+    MAX_RESUME_CLOCK_ADVANCE_NS, RAM_FILE_NAME,
 };
 use crate::virtio::blk::{VirtioBlk, VirtioBlkAdapter};
 use crate::virtio::fs::{VirtioFs, VirtioFsAdapter, DEFAULT_FS_TAG};
@@ -76,24 +77,19 @@ use crate::x86_64::snapshot::{
     X86VmStateSnapshot,
 };
 use crate::{
-    open_root_disk, parse_snapshot_cmd, raise_nofile_limit, resolve_boot_args, write_state,
-    CliConfig, FsShutdownGuard, PCI_SLOT_VIRTIO_RNG, PCI_SLOT_VIRTIO_VSOCK,
+    open_root_disk, parse_snapshot_cmd, raise_nofile_limit, resolve_blk_worker_config_and_pin,
+    resolve_boot_args, resolve_x86_msix_enabled, write_state, CliConfig, FsShutdownGuard,
+    PCI_SLOT_VIRTIO_RNG, PCI_SLOT_VIRTIO_VSOCK,
 };
 
 const KVM_API_VERSION: i32 = 12;
 const KVM_SET_SIGNAL_MASK: libc::c_ulong = 0x4004_ae8b;
-const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 const KVM_CAP_NR_VCPUS: libc::c_ulong = 9;
 const KVM_CAP_TSC_CONTROL: libc::c_ulong = 60;
 const KVM_CAP_MAX_VCPUS: libc::c_ulong = 66;
-const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: libc::c_ulong = 168;
+const KVM_CAP_SIGNAL_MSI: libc::c_ulong = 77;
 const KVM_CAP_PRE_FAULT_MEM: libc::c_ulong = 236;
-const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1 << 0;
-const KVM_CHECK_EXTENSION: libc::Ioctl = 0x0000_ae03u32 as libc::Ioctl;
-const KVM_GET_DIRTY_LOG: libc::Ioctl = 0x4010_ae42u32 as libc::Ioctl;
-const KVM_ENABLE_CAP: libc::Ioctl = 0x4068_aea3u32 as libc::Ioctl;
 const KVM_GET_TSC_KHZ: libc::Ioctl = 0x0000_aea3u32 as libc::Ioctl;
-const KVM_CLEAR_DIRTY_LOG: libc::Ioctl = 0xc018_aec0u32 as libc::Ioctl;
 const KVM_PRE_FAULT_MEM: libc::Ioctl = 0xc040_aed5u32 as libc::Ioctl;
 const KVM_SET_DEVICE_ATTR: libc::Ioctl = 0x4018_aee1u32 as libc::Ioctl;
 const KVM_GET_DEVICE_ATTR: libc::Ioctl = 0x4018_aee2u32 as libc::Ioctl;
@@ -213,35 +209,6 @@ struct KvmPreFaultMemory {
 const _: () = assert!(std::mem::size_of::<KvmPreFaultMemory>() == 0x40);
 
 #[repr(C)]
-struct KvmEnableCap {
-    cap: u32,
-    flags: u32,
-    args: [u64; 4],
-    pad: [u8; 64],
-}
-
-const _: () = assert!(std::mem::size_of::<KvmEnableCap>() == 0x68);
-
-#[repr(C)]
-struct KvmDirtyLog {
-    slot: u32,
-    padding1: u32,
-    dirty_bitmap: *mut libc::c_void,
-}
-
-const _: () = assert!(std::mem::size_of::<KvmDirtyLog>() == 0x10);
-
-#[repr(C)]
-struct KvmClearDirtyLog {
-    slot: u32,
-    num_pages: u32,
-    first_page: u64,
-    dirty_bitmap: *mut libc::c_void,
-}
-
-const _: () = assert!(std::mem::size_of::<KvmClearDirtyLog>() == 0x18);
-
-#[repr(C)]
 struct KvmSignalMask {
     len: u32,
     sigset: [u8; 8],
@@ -287,6 +254,45 @@ impl SpiBackend for KvmIrqBackend {
                 Err(_) => break,
             }
         }
+    }
+}
+
+struct X86KvmMsiSink {
+    vm: Arc<VmFd>,
+    msi_count: AtomicU64,
+}
+
+impl MsiMessageSink for X86KvmMsiSink {
+    fn send_msi(&self, addr: u64, data: u32) -> bool {
+        self.send_msi_devid_status(addr, data, 0) == MsiDeliveryStatus::Delivered
+    }
+
+    fn send_msi_devid_status(&self, addr: u64, data: u32, _devid: u32) -> MsiDeliveryStatus {
+        let msi = kvm_msi {
+            address_lo: addr as u32,
+            address_hi: (addr >> 32) as u32,
+            data,
+            flags: 0,
+            devid: 0,
+            pad: [0; 12],
+        };
+        loop {
+            match self.vm.signal_msi(msi) {
+                Ok(rc) => {
+                    let status = classify_kvm_signal_msi_rc(rc);
+                    if status == MsiDeliveryStatus::Delivered {
+                        self.msi_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return status;
+                }
+                Err(e) if e.errno() == libc::EINTR => continue,
+                Err(_) => return MsiDeliveryStatus::Failed,
+            }
+        }
+    }
+
+    fn msi_count(&self) -> u64 {
+        self.msi_count.load(Ordering::Relaxed)
     }
 }
 
@@ -906,273 +912,6 @@ pub fn max_vcpus() -> usize {
     }
 }
 
-struct X86DirtyTrackState {
-    enabled: bool,
-    slot_bitmaps: Vec<Vec<u64>>,
-    vsock: Option<Arc<VirtioVsock>>,
-}
-
-/// Manages x86_64 KVM multi-slot guest RAM dirty-page logging (`KVM_MEM_LOG_DIRTY_PAGES`,
-/// `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` + `KVM_GET_DIRTY_LOG` + `KVM_CLEAR_DIRTY_LOG`)
-/// merged atomically with `GuestMemory`'s lock-free `DmaDirtyTracker`.
-struct X86GuestDirtyTracker {
-    vm: Arc<VmFd>,
-    mem: Arc<GuestMemory>,
-    host_page_size: usize,
-    manual_dirty_clear: bool,
-    state: Mutex<X86DirtyTrackState>,
-}
-
-impl X86GuestDirtyTracker {
-    fn new(vm: Arc<VmFd>, mem: Arc<GuestMemory>, manual_dirty_clear: bool) -> Self {
-        Self {
-            vm,
-            mem,
-            host_page_size: host_page_size(),
-            manual_dirty_clear,
-            state: Mutex::new(X86DirtyTrackState {
-                enabled: false,
-                slot_bitmaps: Vec::new(),
-                vsock: None,
-            }),
-        }
-    }
-
-    fn attach_vsock(&self, vsock: Option<Arc<VirtioVsock>>) {
-        self.state.lock().unwrap().vsock = vsock;
-    }
-
-    fn set_region_retry(&self, region: kvm_userspace_memory_region) -> Result<(), String> {
-        loop {
-            match unsafe { self.vm.set_user_memory_region(region) } {
-                Ok(()) => return Ok(()),
-                Err(e) if e.errno() == libc::EINTR => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "KVM_SET_USER_MEMORY_REGION(slot={}, flags={:#x}): {e}",
-                        region.slot, region.flags
-                    ));
-                }
-            }
-        }
-    }
-
-    fn ioctl_get_dirty_log(&self, slot: u32, bitmap: &mut [u64]) -> Result<(), String> {
-        let log = KvmDirtyLog {
-            slot,
-            padding1: 0,
-            dirty_bitmap: bitmap.as_mut_ptr() as *mut libc::c_void,
-        };
-        loop {
-            let rc = unsafe { libc::ioctl(self.vm.as_raw_fd(), KVM_GET_DIRTY_LOG, &log) };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(format!("KVM_GET_DIRTY_LOG(slot={slot}): {err}"));
-        }
-    }
-
-    fn ioctl_clear_dirty_log(
-        &self,
-        slot: u32,
-        first_page: u64,
-        num_pages: u32,
-        sub_bitmap: &mut [u64],
-    ) -> Result<(), String> {
-        let mut clear = KvmClearDirtyLog {
-            slot,
-            num_pages,
-            first_page,
-            dirty_bitmap: sub_bitmap.as_mut_ptr() as *mut libc::c_void,
-        };
-        loop {
-            let rc = unsafe { libc::ioctl(self.vm.as_raw_fd(), KVM_CLEAR_DIRTY_LOG, &mut clear) };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(format!(
-                "KVM_CLEAR_DIRTY_LOG(slot={slot}, first={first_page}, n={num_pages}): {err}"
-            ));
-        }
-    }
-
-    fn enable_dirty_tracking(&self) -> Result<bool, String> {
-        let mut st = self.state.lock().unwrap();
-        if st.enabled {
-            return Ok(self.manual_dirty_clear);
-        }
-        if self.host_page_size == 0 || !self.mem.len().is_multiple_of(self.host_page_size) {
-            return Err("guest RAM size is not aligned to host page size".to_string());
-        }
-        let regions = self.mem.regions();
-        let mut bitmaps = Vec::with_capacity(regions.len());
-        for (slot_idx, &(gpa, host_off, byte_len)) in regions.iter().enumerate() {
-            if !byte_len.is_multiple_of(self.host_page_size) {
-                for (rb_idx, &(rb_gpa, rb_off, rb_len)) in regions.iter().take(slot_idx).enumerate() {
-                    let _ = self.set_region_retry(kvm_userspace_memory_region {
-                        slot: rb_idx as u32,
-                        flags: 0,
-                        guest_phys_addr: rb_gpa,
-                        memory_size: rb_len as u64,
-                        userspace_addr: unsafe { self.mem.host_ptr().add(rb_off) } as u64,
-                    });
-                }
-                return Err(format!(
-                    "KVM memslot {slot_idx} length {byte_len:#x} not page aligned"
-                ));
-            }
-            let region = kvm_userspace_memory_region {
-                slot: slot_idx as u32,
-                flags: KVM_MEM_LOG_DIRTY_PAGES,
-                guest_phys_addr: gpa,
-                memory_size: byte_len as u64,
-                userspace_addr: unsafe { self.mem.host_ptr().add(host_off) } as u64,
-            };
-            if let Err(e) = self.set_region_retry(region) {
-                for (rb_idx, &(rb_gpa, rb_off, rb_len)) in regions.iter().take(slot_idx).enumerate() {
-                    let _ = self.set_region_retry(kvm_userspace_memory_region {
-                        slot: rb_idx as u32,
-                        flags: 0,
-                        guest_phys_addr: rb_gpa,
-                        memory_size: rb_len as u64,
-                        userspace_addr: unsafe { self.mem.host_ptr().add(rb_off) } as u64,
-                    });
-                }
-                return Err(e);
-            }
-            let slot_pages = byte_len / self.host_page_size;
-            bitmaps.push(vec![0u64; slot_pages.div_ceil(64)]);
-        }
-        self.mem.enable_dma_dirty_tracking();
-        let _ = self.mem.swap_dma_dirty_pages();
-        if let Some(ref vsock) = st.vsock {
-            if let Err(e) = vsock.enable_dirty_log(&self.mem) {
-                self.mem.disable_dma_dirty_tracking();
-                for (rb_idx, &(rb_gpa, rb_off, rb_len)) in regions.iter().enumerate() {
-                    let _ = self.set_region_retry(kvm_userspace_memory_region {
-                        slot: rb_idx as u32,
-                        flags: 0,
-                        guest_phys_addr: rb_gpa,
-                        memory_size: rb_len as u64,
-                        userspace_addr: unsafe { self.mem.host_ptr().add(rb_off) } as u64,
-                    });
-                }
-                return Err(e);
-            }
-        }
-        st.slot_bitmaps = bitmaps;
-        st.enabled = true;
-        Ok(self.manual_dirty_clear)
-    }
-
-    fn harvest_dirty_bitmap(&self) -> Result<Vec<u64>, String> {
-        let mut st = self.state.lock().unwrap();
-        if !st.enabled {
-            return Err("KVM dirty tracking is not enabled".to_string());
-        }
-        let total_pages = self.mem.len() / self.host_page_size;
-        let mut merged = vec![0u64; total_pages.div_ceil(64)];
-        let regions = self.mem.regions();
-        if st.slot_bitmaps.len() != regions.len() {
-            return Err("KVM dirty tracker slot layout mismatch".to_string());
-        }
-        for (slot_idx, &(_gpa, host_off, byte_len)) in regions.iter().enumerate() {
-            let slot_pages = byte_len / self.host_page_size;
-            let bm = &mut st.slot_bitmaps[slot_idx];
-            bm.fill(0);
-            self.ioctl_get_dirty_log(slot_idx as u32, bm)?;
-
-            if self.manual_dirty_clear {
-                let mut first_nz: Option<usize> = None;
-                let mut last_nz: usize = 0;
-                for (w_idx, &word) in bm.iter().enumerate() {
-                    if word != 0 {
-                        if first_nz.is_none() {
-                            first_nz = Some(w_idx);
-                        }
-                        last_nz = w_idx;
-                    }
-                }
-                if let Some(first_w) = first_nz {
-                    let mut cur_w = first_w;
-                    let max_chunk_words = 65_536usize;
-                    while cur_w <= last_nz {
-                        let end_w = (cur_w + max_chunk_words - 1).min(last_nz);
-                        let first_page = (cur_w * 64) as u64;
-                        let max_pages =
-                            ((end_w + 1 - cur_w) * 64).min(slot_pages - cur_w * 64);
-                        let num_pages = u32::try_from(max_pages)
-                            .map_err(|_| "dirty log clear range overflows u32".to_string())?;
-                        self.ioctl_clear_dirty_log(
-                            slot_idx as u32,
-                            first_page,
-                            num_pages,
-                            &mut bm[cur_w..=end_w],
-                        )?;
-                        cur_w = end_w + 1;
-                    }
-                }
-            }
-
-            or_slot_bitmap_into_ram_bitmap(
-                &mut merged,
-                bm,
-                host_off / self.host_page_size,
-                slot_pages,
-            );
-        }
-
-        let dma_dirty = self.mem.swap_dma_dirty_pages();
-        merge_dirty_bitmaps(&mut merged, &dma_dirty);
-        if let Some(ref vsock) = st.vsock {
-            vsock.harvest_dirty_into_ram_bitmap(&self.mem, self.host_page_size, &mut merged);
-        }
-        Ok(merged)
-    }
-
-    fn disable_dirty_tracking(&self) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
-        if !st.enabled {
-            return Ok(());
-        }
-        self.mem.disable_dma_dirty_tracking();
-        let mut first_err: Option<String> = None;
-        if let Some(ref vsock) = st.vsock {
-            if let Err(e) = vsock.disable_dirty_log() {
-                first_err = Some(e);
-            }
-        }
-        for (slot_idx, (gpa, host_off, byte_len)) in self.mem.regions().into_iter().enumerate() {
-            let region = kvm_userspace_memory_region {
-                slot: slot_idx as u32,
-                flags: 0,
-                guest_phys_addr: gpa,
-                memory_size: byte_len as u64,
-                userspace_addr: unsafe { self.mem.host_ptr().add(host_off) } as u64,
-            };
-            if let Err(e) = self.set_region_retry(region) {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-        st.slot_bitmaps.clear();
-        st.enabled = false;
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
-
 struct X86KvmVm {
     _kvm: Kvm,
     vm: Arc<VmFd>,
@@ -1181,9 +920,10 @@ struct X86KvmVm {
     xsave_size: usize,
     msr_indices: Arc<[u32]>,
     manual_dirty_clear: bool,
+    supports_signal_msi: bool,
     tsc_khz: u64,
     tsc_scaling_supported: bool,
-    dirty_tracker: Option<Arc<X86GuestDirtyTracker>>,
+    dirty_tracker: Option<Arc<KvmGuestDirtyTracker>>,
     _mem: Option<Arc<GuestMemory>>,
 }
 
@@ -1205,25 +945,9 @@ impl X86KvmVm {
                 .map_err(|e| format!("KVM_CREATE_VM: {e}"))?,
         );
 
-        let mut manual_dirty_clear = false;
-        let cap_bits = unsafe {
-            libc::ioctl(
-                vm.as_raw_fd(),
-                KVM_CHECK_EXTENSION,
-                KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
-            )
-        };
-        if cap_bits > 0 && ((cap_bits as u64) & KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE) != 0 {
-            let enable = KvmEnableCap {
-                cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 as u32,
-                flags: 0,
-                args: [KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE, 0, 0, 0],
-                pad: [0u8; 64],
-            };
-            if unsafe { libc::ioctl(vm.as_raw_fd(), KVM_ENABLE_CAP, &enable) } == 0 {
-                manual_dirty_clear = true;
-            }
-        }
+        let manual_dirty_clear = enable_manual_dirty_log_protect(&vm);
+        let supports_signal_msi =
+            unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_SIGNAL_MSI) } > 0;
         let tsc_scaling_supported =
             unsafe { libc::ioctl(vm.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) } > 0;
 
@@ -1277,11 +1001,27 @@ impl X86KvmVm {
             xsave_size,
             msr_indices,
             manual_dirty_clear,
+            supports_signal_msi,
             tsc_khz,
             tsc_scaling_supported,
             dirty_tracker: None,
             _mem: None,
         })
+    }
+
+    fn supports_signal_msi(&self) -> bool {
+        self.supports_signal_msi
+    }
+
+    fn msi_sink(&self) -> Arc<dyn MsiMessageSink> {
+        Arc::new(X86KvmMsiSink {
+            vm: Arc::clone(&self.vm),
+            msi_count: AtomicU64::new(0),
+        })
+    }
+
+    fn ioevent_backend(&self) -> Arc<dyn QueueNotifyIoevent> {
+        Arc::new(KvmQueueNotifyIoevent::new(Arc::clone(&self.vm)))
     }
 
     fn attach_memory(&mut self, mem: Arc<GuestMemory>) -> Result<(), String> {
@@ -1307,7 +1047,7 @@ impl X86KvmVm {
                 )
             })?;
         }
-        self.dirty_tracker = Some(Arc::new(X86GuestDirtyTracker::new(
+        self.dirty_tracker = Some(Arc::new(KvmGuestDirtyTracker::new(
             Arc::clone(&self.vm),
             Arc::clone(&mem),
             self.manual_dirty_clear,
@@ -1596,9 +1336,7 @@ impl X86KvmVm {
 struct PauseState {
     paused: bool,
     parked: usize,
-    capture_epoch: u64,
-    captured: usize,
-    vcpu_snaps: Vec<Option<Result<X86VcpuSnapshot, String>>>,
+    capture: VcpuCaptureState<X86VcpuSnapshot>,
     paused_at: Option<Instant>,
     paused_clock_ns: Option<u64>,
     vcpu0_paused_tsc: Option<u64>,
@@ -1793,18 +1531,9 @@ fn bind_control_socket(path: &Path) -> Result<UnixListener, String> {
 struct X86ControlHandlers<'a> {
     do_pause: &'a dyn Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
     do_resume: &'a dyn Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
-    do_snapshot: &'a dyn Fn(&str, bool) -> Result<(), String>,
+    do_snapshot: &'a dyn Fn(&str, bool, bool) -> Result<(), String>,
     do_promote_disk: &'a dyn Fn(&str, bool) -> Result<(), String>,
-    do_cow3_export_delta: &'a dyn Fn(&str, bool) -> Result<String, String>,
-    do_migrate_precopy_start: &'a dyn Fn(Option<&str>) -> Result<String, String>,
-    do_migrate_precopy_round: &'a dyn Fn(&str) -> Result<String, String>,
-    do_migrate_precopy_abort: &'a dyn Fn() -> Result<(), String>,
-    do_migrate_finalize:
-        &'a dyn Fn(&str, &mut bool, &mut crate::metrics::VmRuntimeClock) -> Result<String, String>,
-    do_raid1_epoch_start: &'a dyn Fn(Option<&str>) -> Result<String, String>,
-    do_raid1_epoch_capture:
-        &'a dyn Fn(&str, &mut bool, &mut crate::metrics::VmRuntimeClock) -> Result<String, String>,
-    do_raid1_epoch_stop: &'a dyn Fn() -> Result<(), String>,
+    migration: KvmMigrationControlHandlers<'a>,
     do_metrics: &'a dyn Fn(&crate::metrics::VmRuntimeClock) -> String,
 }
 
@@ -1814,95 +1543,27 @@ fn dispatch_x86_control_command(
     vm_clock: &mut crate::metrics::VmRuntimeClock,
     h: &X86ControlHandlers<'_>,
 ) -> (String, Duration) {
-    let mut timeout = Duration::from_secs(5);
-    let reply = if trimmed == "PAUSE" {
-        (h.do_pause)(is_paused, vm_clock);
-        if *is_paused {
-            "OK\n".to_string()
-        } else {
-            "ERR failed to pause VM\n".to_string()
-        }
-    } else if trimmed == "RESUME" {
-        (h.do_resume)(is_paused, vm_clock);
-        "OK\n".to_string()
-    } else if trimmed == "STATUS" {
-        if *is_paused {
-            "OK paused\n".to_string()
-        } else {
-            "OK running\n".to_string()
-        }
-    } else if trimmed == "METRICS" {
-        format!("OK {}\n", (h.do_metrics)(vm_clock))
-    } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
-        match (h.do_snapshot)(dir, *is_paused) {
-            Ok(()) => "OK\n".to_string(),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
-        match (h.do_promote_disk)(dst, *is_paused) {
-            Ok(()) => "OK\n".to_string(),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(arg) = trimmed.strip_prefix("COW3_EXPORT_DELTA ") {
-        timeout = Duration::from_secs(300);
-        match (h.do_cow3_export_delta)(arg, *is_paused) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if trimmed == "MIGRATE_PRECOPY_START" {
-        match (h.do_migrate_precopy_start)(None) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(cfg_json) = trimmed.strip_prefix("MIGRATE_PRECOPY_START ") {
-        match (h.do_migrate_precopy_start)(Some(cfg_json)) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(out_path) = trimmed.strip_prefix("MIGRATE_PRECOPY_ROUND ") {
-        timeout = Duration::from_secs(300);
-        match (h.do_migrate_precopy_round)(out_path) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if trimmed == "MIGRATE_PRECOPY_ABORT" {
-        match (h.do_migrate_precopy_abort)() {
-            Ok(()) => "OK\n".to_string(),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(out_dir) = trimmed.strip_prefix("MIGRATE_FINALIZE ") {
-        timeout = Duration::from_secs(300);
-        match (h.do_migrate_finalize)(out_dir, is_paused, vm_clock) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if trimmed == "RAID1_EPOCH_START" {
-        match (h.do_raid1_epoch_start)(None) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(cfg_json) = trimmed.strip_prefix("RAID1_EPOCH_START ") {
-        match (h.do_raid1_epoch_start)(Some(cfg_json)) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(out_dir) = trimmed.strip_prefix("RAID1_EPOCH_CAPTURE ") {
-        timeout = Duration::from_secs(300);
-        match (h.do_raid1_epoch_capture)(out_dir, is_paused, vm_clock) {
-            Ok(json) => format!("OK {json}\n"),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if trimmed == "RAID1_EPOCH_STOP" {
-        match (h.do_raid1_epoch_stop)() {
-            Ok(()) => "OK\n".to_string(),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if trimmed == "GPU_LS" {
-        "OK []\n".to_string()
-    } else {
-        "ERR unknown command\n".to_string()
+    let timeout = Duration::from_secs(5);
+    let core = crate::CoreControlHandlers {
+        do_pause: h.do_pause,
+        do_resume: h.do_resume,
+        do_snapshot: h.do_snapshot,
+        allow_snapshot_fast: true,
+        do_promote_disk: h.do_promote_disk,
+        do_metrics: h.do_metrics,
+        metal: None,
     };
-    (reply, timeout)
+    if let Some(reply) =
+        crate::try_dispatch_core_control_command(trimmed, is_paused, vm_clock, &core)
+    {
+        return (reply, timeout);
+    }
+    if let Some(res) =
+        try_dispatch_kvm_migration_command(trimmed, is_paused, vm_clock, &h.migration)
+    {
+        return res;
+    }
+    ("ERR unknown command\n".to_string(), timeout)
 }
 
 fn handle_control_client(
@@ -1912,35 +1573,18 @@ fn handle_control_client(
     vm_clock: &mut crate::metrics::VmRuntimeClock,
     h: &X86ControlHandlers<'_>,
 ) {
-    if !crate::check_control_peer_cred(&stream, expected_peer_pid) {
-        return;
-    }
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let Ok(reader_stream) = stream.try_clone() else {
+    let Some(item) = crate::read_control_client_line(&stream, expected_peer_pid) else {
         return;
     };
-    let mut reader = BufReader::new(std::io::Read::take(
-        reader_stream,
-        crate::MAX_CONTROL_CMD_BYTES as u64,
-    ));
-    let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line) else {
-        return;
-    };
-    if n == 0 {
-        return;
-    }
-    let reply = if line.contains('\0') {
-        "ERR invalid command\n".to_string()
-    } else if n >= crate::MAX_CONTROL_CMD_BYTES && !line.ends_with('\n') {
-        "ERR command too long\n".to_string()
-    } else {
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-        let (reply, timeout) = dispatch_x86_control_command(trimmed, is_paused, vm_clock, h);
-        let _ = stream.set_write_timeout(Some(timeout));
-        reply
+    let reply = match item {
+        crate::ControlFdLine::Invalid => "ERR invalid command\n".to_string(),
+        crate::ControlFdLine::TooLong => "ERR command too long\n".to_string(),
+        crate::ControlFdLine::Command(line) => {
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let (reply, timeout) = dispatch_x86_control_command(trimmed, is_paused, vm_clock, h);
+            let _ = stream.set_write_timeout(Some(timeout));
+            reply
+        }
     };
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.flush();
@@ -1950,7 +1594,7 @@ impl X86KvmVm {
     #[allow(clippy::too_many_arguments)]
     fn run<FP, FR>(
         self,
-        pin_cpus: &[usize],
+        vcpu_pin_masks: &[Vec<usize>],
         sig_fd: &OwnedFd,
         snap_ctx: X86SnapCtx,
         ready_fd: &mut Option<OwnedFd>,
@@ -2000,7 +1644,7 @@ impl X86KvmVm {
         let tsc_khz = self.tsc_khz;
         let tsc_scaling_supported = self.tsc_scaling_supported;
         let dirty_tracker = self.dirty_tracker.unwrap_or_else(|| {
-            Arc::new(X86GuestDirtyTracker::new(
+            Arc::new(KvmGuestDirtyTracker::new(
                 Arc::clone(&self.vm),
                 Arc::clone(&snap_ctx.mem),
                 self.manual_dirty_clear,
@@ -2016,9 +1660,7 @@ impl X86KvmVm {
             Mutex::new(PauseState {
                 paused: false,
                 parked: 0,
-                capture_epoch: 0,
-                captured: 0,
-                vcpu_snaps: (0..num_vcpus).map(|_| None).collect(),
+                capture: VcpuCaptureState::new(num_vcpus),
                 paused_at: None,
                 paused_clock_ns: None,
                 vcpu0_paused_tsc: None,
@@ -2055,7 +1697,6 @@ impl X86KvmVm {
             }
         }
 
-        let vcpu_pin_mask: Arc<[usize]> = Arc::from(vcpu_affinity_cpus(pin_cpus));
         let mut handles = Vec::with_capacity(num_vcpus);
         for (cpu_idx, mut vcpu) in self.vcpus.into_iter().enumerate() {
             let t_bus = Arc::clone(&snap_ctx.bus);
@@ -2067,7 +1708,10 @@ impl X86KvmVm {
             let t_alive = Arc::clone(&alive);
             let t_first_err = Arc::clone(&first_err);
             let wake_fd_thread = Arc::clone(&wake_fd);
-            let t_pin_mask = Arc::clone(&vcpu_pin_mask);
+            let t_pin_mask: Arc<[usize]> = vcpu_pin_masks
+                .get(cpu_idx)
+                .map(|m| Arc::from(m.as_slice()))
+                .unwrap_or_else(|| Arc::from(&[][..]));
 
             *alive.0.lock().unwrap() += 1;
             let spawn_res = thread::Builder::new()
@@ -2115,13 +1759,13 @@ impl X86KvmVm {
                             st.parked += 1;
                             cv.notify_all();
                             while st.paused && !t_shutdown.load(Ordering::Acquire) {
-                                if st.capture_epoch != last_capture_epoch {
-                                    last_capture_epoch = st.capture_epoch;
+                                if st.capture.capture_epoch != last_capture_epoch {
+                                    last_capture_epoch = st.capture.capture_epoch;
                                     drop(st);
                                     let cap = capture_vcpu_state(&vcpu, &t_msrs, xsave_size);
                                     st = mu.lock().unwrap();
-                                    st.vcpu_snaps[cpu_idx] = Some(cap);
-                                    st.captured += 1;
+                                    st.capture.snaps[cpu_idx] = Some(cap);
+                                    st.capture.captured += 1;
                                     cv.notify_all();
                                     continue;
                                 }
@@ -2315,9 +1959,9 @@ impl X86KvmVm {
             }
             drop(st);
             if !shutdown.load(Ordering::Acquire) {
+                clock.on_pause();
                 on_pause();
                 *is_paused = true;
-                clock.on_pause();
             }
         };
         let do_resume = |is_paused: &mut bool, clock: &mut crate::metrics::VmRuntimeClock| {
@@ -2427,7 +2071,43 @@ impl X86KvmVm {
             })
         };
 
-        let do_snapshot = |cmd_arg: &str, is_paused: bool| -> Result<(), String> {
+        let capture_vm_snapshot = |nonzero_pages: u64, op_name: &str| -> Result<X86VmSnapshot, String> {
+            let vcpu_snaps = trigger_vcpu_snapshot_capture(
+                &pause_sync,
+                num_vcpus,
+                &shutdown,
+                op_name,
+                |st| &mut st.capture,
+            )?;
+            let vm_state = capture_vm_state()?;
+            let pci_snap = snap_ctx.bus.pci.snapshot()?;
+            let devices = X86DevicesSnapshot {
+                irq_sources: snap_ctx.irq_mux.snapshot(),
+                serial: snap_ctx.bus.serial.snapshot(),
+                pci_cfg_addr: snap_ctx.bus.pci_cfg_addr.load(Ordering::Relaxed),
+                pci: pci_snap,
+                domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
+            };
+            Ok(X86VmSnapshot {
+                meta: X86SnapshotMeta {
+                    host_page_size: current_host_page_size(),
+                    phys_bits,
+                    ecam_base: X86_ECAM_BASE,
+                    ecam_size: X86_ECAM_SIZE,
+                    ram_base: X86_RAM_BASE,
+                    ram_size: snap_ctx.mem.len() as u64,
+                    ram_nonzero_pages: nonzero_pages,
+                    num_cpus: num_vcpus as u32,
+                    guest_mac: snap_ctx.net_pause.guest_mac(),
+                    disk_sizes: snap_ctx.disk_sizes.clone(),
+                },
+                vm: vm_state,
+                vcpus: vcpu_snaps,
+                devices,
+            })
+        };
+
+        let do_snapshot = |cmd_arg: &str, is_paused: bool, durable: bool| -> Result<(), String> {
             if !snap_ctx.allow_snapshot {
                 return Err("cannot snapshot VM with live virtio-fs shares".to_string());
             }
@@ -2445,640 +2125,83 @@ impl X86KvmVm {
                     "expected {num_vcpus} live vCPU threads, found {expected_alive}"
                 ));
             }
-            let vcpu_snaps = {
-                let (mu, cv) = &*pause_sync;
-                let mut st = mu.lock().unwrap();
-                st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
-                st.captured = 0;
-                st.vcpu_snaps.fill(None);
-                cv.notify_all();
-                while st.captured < num_vcpus && !shutdown.load(Ordering::Acquire) {
-                    let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
-                    st = g;
-                }
-                if shutdown.load(Ordering::Acquire) {
-                    return Err("VM shut down during snapshot".to_string());
-                }
-                let mut out = Vec::with_capacity(num_vcpus);
-                for (idx, slot) in st.vcpu_snaps.iter_mut().enumerate() {
-                    match slot.take() {
-                        Some(Ok(v)) => out.push(v),
-                        Some(Err(e)) => return Err(format!("capture vcpu{idx}: {e}")),
-                        None => return Err(format!("missing vcpu{idx} snapshot")),
-                    }
-                }
-                out
-            };
+            let mut vm_snap = capture_vm_snapshot(0, "snapshot")?;
 
-            let vm_state = capture_vm_state()?;
-            let pci_snap = snap_ctx.bus.pci.snapshot()?;
-            let devices = X86DevicesSnapshot {
-                irq_sources: snap_ctx.irq_mux.snapshot(),
-                serial: snap_ctx.bus.serial.snapshot(),
-                pci_cfg_addr: snap_ctx.bus.pci_cfg_addr.load(Ordering::Relaxed),
-                pci: pci_snap,
-                domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
-            };
-
-            let ram_path = dir.join(RAM_FILE_NAME);
-            let state_path = dir.join(STATE_FILE_NAME);
-            let hotset_path = dir.join(HOTSET_FILE_NAME);
-            let hot_extents = snap_ctx
-                .mem
-                .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
-            let parent_ref = match explicit_parent {
-                Some(p) => {
-                    let id = snap_ctx
-                        .parent_ram
-                        .as_ref()
-                        .filter(|(known, _)| known.as_path() == p)
-                        .and_then(|(_, id)| *id);
-                    Some((p, id))
-                }
-                None => snap_ctx
-                    .parent_ram
-                    .as_ref()
-                    .map(|(p, id)| (p.as_path(), *id)),
-            };
-            let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
-
-            if !hot_extents.is_empty() {
-                let hotset = HotSet {
-                    extents: hot_extents,
-                };
-                if let Err(e) = hotset.write_to_file(&hotset_path) {
-                    let _ = std::fs::remove_file(&ram_path);
-                    return Err(e);
-                }
-            }
-
-            let mut committed_cow3_snap: Option<u64> = None;
-            if let Some(ref blk) = snap_ctx.root_blk {
-                if blk.is_cow3() {
-                    let snap_dst = dir.join("cow3.snap");
-                    match blk.commit_cow3_snapshot_to_file(&snap_dst) {
-                        Ok(snap_id) => committed_cow3_snap = Some(snap_id),
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&ram_path);
-                            let _ = std::fs::remove_file(&hotset_path);
-                            return Err(format!("commit KIDOCOW3 root disk snapshot: {e}"));
-                        }
-                    }
-                } else if blk.is_ephemeral() {
-                    let cow_dst = dir.join("disk.cow");
-                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
-                        let _ = std::fs::remove_file(&ram_path);
-                        let _ = std::fs::remove_file(&hotset_path);
-                        return Err(format!("promote ephemeral root disk: {e}"));
-                    }
-                }
-            }
-
-            let vm_snap = X86VmSnapshot {
-                meta: X86SnapshotMeta {
-                    host_page_size: current_host_page_size(),
-                    phys_bits,
-                    ecam_base: X86_ECAM_BASE,
-                    ecam_size: X86_ECAM_SIZE,
-                    ram_base: X86_RAM_BASE,
-                    ram_size: snap_ctx.mem.len() as u64,
-                    ram_nonzero_pages: nonzero_pages,
-                    num_cpus: num_vcpus as u32,
-                    guest_mac: snap_ctx.net_pause.guest_mac(),
-                    disk_sizes: snap_ctx.disk_sizes.clone(),
+            crate::persist_snapshot_artifacts(
+                &dir,
+                &snap_ctx.mem,
+                snap_ctx.parent_ram.as_ref(),
+                explicit_parent,
+                durable,
+                None,
+                snap_ctx.root_blk.as_ref(),
+                |state_path, nonzero_pages| {
+                    vm_snap.meta.ram_nonzero_pages = nonzero_pages;
+                    vm_snap.write_to_file_with_sync(state_path, durable)
                 },
-                vm: vm_state,
-                vcpus: vcpu_snaps,
-                devices,
-            };
-            if let Err(e) = vm_snap.write_to_file(&state_path) {
-                let _ = std::fs::remove_file(&ram_path);
-                let _ = std::fs::remove_file(&hotset_path);
-                let _ = std::fs::remove_file(dir.join("disk.cow"));
-                let _ = std::fs::remove_file(dir.join("cow3.snap"));
-                if let (Some(snap_id), Some(blk)) =
-                    (committed_cow3_snap, snap_ctx.root_blk.as_ref())
-                {
-                    let _ = blk.delete_cow3_snapshot(snap_id);
-                }
-                return Err(e);
-            }
-            Ok(())
+            )
         };
 
         let do_promote_disk = |dst_str: &str, is_paused: bool| -> Result<(), String> {
-            if !is_paused {
-                return Err("VM must be paused before PROMOTE_DISK".to_string());
-            }
-            let Some(ref blk) = snap_ctx.root_blk else {
-                return Err("VM has no root disk attached".to_string());
-            };
-            blk.handle_promote_disk_cmd(dst_str)
+            crate::promote_root_disk(snap_ctx.root_blk.as_ref(), dst_str, is_paused)
         };
 
-        let do_cow3_export_delta = |arg: &str, is_paused: bool| -> Result<String, String> {
-            if !is_paused {
-                return Err("VM must be paused before COW3_EXPORT_DELTA".to_string());
-            }
-            let Some(ref blk) = snap_ctx.root_blk else {
-                return Err("VM has no root disk attached".to_string());
-            };
-            let stats = blk.handle_export_delta_cmd(arg)?;
-            Ok(format!(
-                "{{\"source_snap_id\":{},\"parent_snap_id\":{},\"extent_count\":{},\"data_blocks\":{},\"tombstone_blocks\":{},\"bytes\":{},\"stream_sha256\":\"{}\"}}",
-                stats.source_snap_id,
-                stats.parent_snap_id,
-                stats.extent_count,
-                stats.data_blocks,
-                stats.tombstone_blocks,
-                stats.bytes_written,
-                format_hex32(&stats.stream_sha256)
-            ))
-        };
-
-        struct PrecopySession {
-            next_round: u32,
-            convergence: PrecopyConvergence,
-            ram_streams: Vec<MigrationArtifactRef>,
-        }
-        let precopy_session: Mutex<Option<PrecopySession>> = Mutex::new(None);
-        let raid1_session: Mutex<Option<Raid1EpochSession>> = Mutex::new(None);
-
-        let do_migrate_precopy_start = |arg: Option<&str>| -> Result<String, String> {
-            if !snap_ctx.allow_snapshot {
-                return Err("cannot migrate VM with live virtio-fs shares".to_string());
-            }
-            if shutdown.load(Ordering::Acquire) {
-                return Err("VM is shutting down".to_string());
-            }
-            let cfg = parse_precopy_start_arg(arg)?;
-            let mut guard = precopy_session.lock().unwrap();
-            let raid1_guard = raid1_session.lock().unwrap();
-            if raid1_guard.is_some() {
-                return Err(
-                    "cannot start migration pre-copy while RAID1 epoch session is active"
-                        .to_string(),
-                );
-            }
-            if guard.is_some() {
-                return Err("migration pre-copy session is already active".to_string());
-            }
-            let manual_clear = dirty_tracker.enable_dirty_tracking()?;
-            *guard = Some(PrecopySession {
-                next_round: 0,
-                convergence: PrecopyConvergence::new(cfg),
-                ram_streams: Vec::new(),
-            });
-            Ok(format!(
-                "{{\"manual_dirty_clear\":{manual_clear},\"page_size\":{},\"ram_size\":{},\"max_rounds\":{},\"target_dirty_bytes\":{},\"min_progress_pct\":{},\"max_stall_rounds\":{}}}",
-                current_host_page_size(),
-                snap_ctx.mem.len(),
-                cfg.max_rounds,
-                cfg.target_dirty_bytes,
-                cfg.min_progress_pct,
-                cfg.max_stall_rounds,
-            ))
-        };
-
-        let do_migrate_precopy_round = |arg: &str| -> Result<String, String> {
-            if shutdown.load(Ordering::Acquire) {
-                return Err("VM is shutting down".to_string());
-            }
-            let out_path = validate_control_output_file(arg, "KIDORAM1 pre-copy round")?;
-            let filename = out_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| "invalid pre-copy output filename".to_string())?
-                .to_string();
-            let mut guard = precopy_session.lock().unwrap();
-            let Some(session) = guard.as_mut() else {
-                return Err(
-                    "no active pre-copy session; call MIGRATE_PRECOPY_START first".to_string(),
-                );
-            };
-            let round = session.next_round;
-            let page_sz = host_page_size();
-            let total_pages = snap_ctx.mem.len() / page_sz;
-            let (dirty_pages, stats) = if round == 0 {
-                let _ = dirty_tracker.harvest_dirty_bitmap()?;
-                let s =
-                    export_ram_from_guest_memory(&snap_ctx.mem, &out_path, RamCompression::RleZero)?;
-                (s.data_pages, s)
-            } else {
-                let bitmap = dirty_tracker.harvest_dirty_bitmap()?;
-                let dirty = count_dirty_pages(&bitmap, total_pages);
-                let s = export_ram_dirty_round(
-                    &snap_ctx.mem,
-                    &bitmap,
-                    page_sz,
-                    round,
-                    &out_path,
-                    RamCompression::RleZero,
-                )?;
-                (dirty, s)
-            };
-            let decision = session.convergence.record_round(dirty_pages, stats.bytes_written);
-            session.ram_streams.push(MigrationArtifactRef {
-                filename,
-                byte_len: stats.bytes_written,
-                sha256: stats.file_sha256,
-            });
-            session.next_round = round.saturating_add(1);
-            Ok(format!(
-                "{{\"round\":{},\"dirty_pages\":{dirty_pages},\"data_pages\":{},\"zero_pages\":{},\"extent_count\":{},\"bytes\":{},\"decision\":\"{}\",\"sha256\":\"{}\"}}",
-                stats.round_index,
-                stats.data_pages,
-                stats.zero_pages,
-                stats.extent_count,
-                stats.bytes_written,
-                decision.as_str(),
-                format_hex32(&stats.file_sha256)
-            ))
-        };
-
-        let do_migrate_precopy_abort = || -> Result<(), String> {
-            let mut guard = precopy_session.lock().unwrap();
-            let raid1_guard = raid1_session.lock().unwrap();
-            let had_precopy = guard.take().is_some();
-            if had_precopy && raid1_guard.is_none() {
-                dirty_tracker.disable_dirty_tracking()
-            } else {
-                Ok(())
-            }
-        };
+        let live_sessions = KvmLiveSessionManager::new(KvmLiveSessionConfig {
+            dirty_tracker: Arc::clone(&dirty_tracker),
+            mem: Arc::clone(&snap_ctx.mem),
+            root_blk: snap_ctx.root_blk.clone(),
+            metal: None,
+            num_vcpus,
+            allow_snapshot: snap_ctx.allow_snapshot,
+            snapshot_block_reason: None,
+            shutdown: Arc::clone(&shutdown),
+            alive: Arc::clone(&alive),
+        });
 
         let do_migrate_finalize = |arg: &str,
                                    is_paused: &mut bool,
                                    clock: &mut crate::metrics::VmRuntimeClock|
          -> Result<String, String> {
-            if !snap_ctx.allow_snapshot {
-                return Err("cannot migrate VM with live virtio-fs shares".to_string());
-            }
-            if shutdown.load(Ordering::Acquire) {
-                return Err("VM is shutting down".to_string());
-            }
-            let dir = validate_snapshot_dir(arg)?;
-            if !*is_paused {
-                do_pause(is_paused, clock);
-                if !*is_paused {
-                    return Err("failed to pause VM for MIGRATE_FINALIZE".to_string());
-                }
-            }
-            let expected_alive = *alive.0.lock().unwrap();
-            if expected_alive != num_vcpus {
-                return Err(format!(
-                    "expected {num_vcpus} live vCPU threads, found {expected_alive}"
-                ));
-            }
-
-            let final_ram_name = "ram-final.kram";
-            let final_ram_path = dir.join(final_ram_name);
-            let page_sz = host_page_size();
-            let (active_session, has_raid1) = {
-                let mut pg = precopy_session.lock().unwrap();
-                let rg = raid1_session.lock().unwrap();
-                (pg.take(), rg.is_some())
-            };
-            let (mut ram_streams, final_stats) = match active_session {
-                Some(sess) if sess.next_round > 0 => {
-                    let final_bitmap = dirty_tracker.harvest_dirty_bitmap()?;
-                    if !has_raid1 {
-                        let _ = dirty_tracker.disable_dirty_tracking();
-                    }
-                    let stats = export_ram_dirty_round(
-                        &snap_ctx.mem,
-                        &final_bitmap,
-                        page_sz,
-                        sess.next_round,
-                        &final_ram_path,
-                        RamCompression::RleZero,
-                    )?;
-                    (sess.ram_streams, stats)
-                }
-                other => {
-                    if other.is_some() && !has_raid1 {
-                        let _ = dirty_tracker.disable_dirty_tracking();
-                    }
-                    let stats = export_ram_from_guest_memory(
-                        &snap_ctx.mem,
-                        &final_ram_path,
-                        RamCompression::RleZero,
-                    )?;
-                    (Vec::new(), stats)
-                }
-            };
-            ram_streams.push(MigrationArtifactRef {
-                filename: final_ram_name.to_string(),
-                byte_len: final_stats.bytes_written,
-                sha256: final_stats.file_sha256,
-            });
-
-            let vcpu_snaps = {
-                let (mu, cv) = &*pause_sync;
-                let mut st = mu.lock().unwrap();
-                st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
-                st.captured = 0;
-                st.vcpu_snaps.fill(None);
-                cv.notify_all();
-                while st.captured < num_vcpus && !shutdown.load(Ordering::Acquire) {
-                    let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
-                    st = g;
-                }
-                if shutdown.load(Ordering::Acquire) {
-                    return Err("VM shut down during MIGRATE_FINALIZE".to_string());
-                }
-                let mut out = Vec::with_capacity(num_vcpus);
-                for (idx, slot) in st.vcpu_snaps.iter_mut().enumerate() {
-                    match slot.take() {
-                        Some(Ok(v)) => out.push(v),
-                        Some(Err(e)) => return Err(format!("capture vcpu{idx}: {e}")),
-                        None => return Err(format!("missing vcpu{idx} snapshot")),
-                    }
-                }
-                out
-            };
-
-            let vm_state = capture_vm_state()?;
-            let pci_snap = snap_ctx.bus.pci.snapshot()?;
-            let devices = X86DevicesSnapshot {
-                irq_sources: snap_ctx.irq_mux.snapshot(),
-                serial: snap_ctx.bus.serial.snapshot(),
-                pci_cfg_addr: snap_ctx.bus.pci_cfg_addr.load(Ordering::Relaxed),
-                pci: pci_snap,
-                domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
-            };
-
-            let hotset_path = dir.join(HOTSET_FILE_NAME);
-            let hot_extents = snap_ctx
-                .mem
-                .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
-            let hotset_ref = if !hot_extents.is_empty() {
-                let hotset = HotSet {
-                    extents: hot_extents,
-                };
-                hotset.write_to_file(&hotset_path)?;
-                let (byte_len, sha256) = sha256_path(&hotset_path)?;
-                Some(MigrationArtifactRef {
-                    filename: HOTSET_FILE_NAME.to_string(),
-                    byte_len,
-                    sha256,
-                })
-            } else {
-                None
-            };
-
-            let disk_delta_ref = if let Some(ref blk) = snap_ctx.root_blk {
-                if blk.is_cow3() {
-                    let disk_name = "disk.kc3d";
-                    let disk_path = dir.join(disk_name);
-                    let stats = blk.export_cow3_delta(0, &disk_path)?;
-                    let (byte_len, sha256) = sha256_path(&disk_path)?;
-                    Some(MigrationDiskDeltaRef {
-                        filename: disk_name.to_string(),
-                        byte_len,
-                        sha256,
-                        base_sha256: stats.base_sha256,
-                        source_snap_id: stats.source_snap_id,
-                        parent_snap_id: stats.parent_snap_id,
-                        disk_bytes: stats.disk_bytes,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let vm_snap = X86VmSnapshot {
-                meta: X86SnapshotMeta {
-                    host_page_size: current_host_page_size(),
-                    phys_bits,
-                    ecam_base: X86_ECAM_BASE,
-                    ecam_size: X86_ECAM_SIZE,
-                    ram_base: X86_RAM_BASE,
-                    ram_size: snap_ctx.mem.len() as u64,
-                    ram_nonzero_pages: final_stats.data_pages,
-                    num_cpus: num_vcpus as u32,
-                    guest_mac: snap_ctx.net_pause.guest_mac(),
-                    disk_sizes: snap_ctx.disk_sizes.clone(),
-                },
-                vm: vm_state,
-                vcpus: vcpu_snaps,
-                devices,
-            };
-            // State is embedded in migration.kmig with state_sha256 (extracted by apply-ram
-            // --state-out); do not emit a redundant loose state.bin file in the bundle directory.
-            let state_blob = vm_snap.encode()?;
-
             let host = probe_local_host_profile(
                 IrqchipKind::X86Apic,
                 phys_bits,
                 tsc_khz,
                 tsc_scaling_supported,
             );
-            let manifest = MigrationManifest::new(
+            live_sessions.migrate_finalize(
+                arg,
+                is_paused,
+                clock,
                 host,
-                snap_ctx.mem.len() as u64,
-                num_vcpus as u32,
-                state_blob,
-                ram_streams,
-                disk_delta_ref,
-                hotset_ref,
-            )?;
-            let manifest_path = dir.join(MIGRATION_FILE_NAME);
-            let manifest_sha = manifest.write_to_file(&manifest_path)?;
-            Ok(format!(
-                "{{\"manifest\":\"{MIGRATION_FILE_NAME}\",\"final_ram\":\"{final_ram_name}\",\"final_data_pages\":{},\"final_zero_pages\":{},\"manifest_sha256\":\"{}\"}}",
-                final_stats.data_pages,
-                final_stats.zero_pages,
-                format_hex32(&manifest_sha)
-            ))
-        };
-
-        let do_raid1_epoch_start = |arg: Option<&str>| -> Result<String, String> {
-            if !snap_ctx.allow_snapshot {
-                return Err("cannot run RAID1 epoch capture with live virtio-fs shares".to_string());
-            }
-            if shutdown.load(Ordering::Acquire) {
-                return Err("VM is shutting down".to_string());
-            }
-            let max_retained = parse_raid1_start_arg(arg)?;
-            let precopy_guard = precopy_session.lock().unwrap();
-            let mut guard = raid1_session.lock().unwrap();
-            if precopy_guard.is_some() {
-                return Err(
-                    "cannot start RAID1 epoch session while migration pre-copy is active"
-                        .to_string(),
-                );
-            }
-            if guard.is_some() {
-                return Err("RAID1 epoch session is already active".to_string());
-            }
-            let sess = Raid1EpochSession::new(max_retained)?;
-            let manual_clear = dirty_tracker.enable_dirty_tracking()?;
-            if let Err(e) = dirty_tracker.harvest_dirty_bitmap() {
-                let _ = dirty_tracker.disable_dirty_tracking();
-                return Err(e);
-            }
-            *guard = Some(sess);
-            Ok(format!(
-                "{{\"epoch_id\":0,\"manual_dirty_clear\":{manual_clear},\"page_size\":{},\"ram_size\":{},\"max_retained_epochs\":{max_retained}}}",
-                current_host_page_size(),
-                snap_ctx.mem.len(),
-            ))
+                |p, c| do_pause(p, c),
+                || {
+                    let mut vm_snap = capture_vm_snapshot(0, "MIGRATE_FINALIZE")?;
+                    Ok(move |nonzero_pages| {
+                        vm_snap.meta.ram_nonzero_pages = nonzero_pages;
+                        vm_snap.encode()
+                    })
+                },
+            )
         };
 
         let do_raid1_epoch_capture = |arg: &str,
                                       is_paused: &mut bool,
                                       clock: &mut crate::metrics::VmRuntimeClock|
          -> Result<String, String> {
-            if !snap_ctx.allow_snapshot {
-                return Err("cannot run RAID1 epoch capture with live virtio-fs shares".to_string());
-            }
-            if shutdown.load(Ordering::Acquire) {
-                return Err("VM is shutting down".to_string());
-            }
-            let dir = validate_snapshot_dir(arg)?;
-            let mut sess_guard = raid1_session.lock().unwrap();
-            let Some(session) = sess_guard.as_mut() else {
-                return Err(
-                    "no active RAID1 epoch session; call RAID1_EPOCH_START first".to_string(),
-                );
-            };
-            let epoch_id = session.next_epoch_id;
-            let _ = session.current_round_index_u32()?;
-            let _ = epoch_id
-                .checked_add(1)
-                .ok_or_else(|| "RAID1 epoch_id overflow".to_string())?;
-            let prev_snap_id = session.anchors.parent_snap_id();
-            let total_start = std::time::Instant::now();
-            let ram_path = dir.join(format!("epoch-{epoch_id}.kram"));
-            let page_sz = host_page_size();
-
-            let was_paused = *is_paused;
-            let pause_start = std::time::Instant::now();
-            if !was_paused {
-                do_pause(is_paused, clock);
-                if !*is_paused {
-                    return Err("failed to pause VM for RAID1_EPOCH_CAPTURE".to_string());
-                }
-            }
-
-            let captured_res = (|| -> Result<_, String> {
-                let expected_alive = *alive.0.lock().unwrap();
-                if expected_alive != num_vcpus {
-                    return Err(format!(
-                        "expected {num_vcpus} live vCPU threads, found {expected_alive}"
-                    ));
-                }
-                // Harvest and immediately merge into session.pending_dirty_bitmap before any
-                // fallible operation so a failed capture never drops dirty RAM pages on retry.
-                let bitmap = dirty_tracker.harvest_dirty_bitmap()?;
-                let (dirty_pages, captured_ram) = capture_epoch_ram_under_pause(
-                    session,
-                    &bitmap,
-                    &snap_ctx.mem,
-                    page_sz,
-                    &ram_path,
-                )?;
-
-                let vcpu_snaps = {
-                    let (mu, cv) = &*pause_sync;
-                    let mut st = mu.lock().unwrap();
-                    st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
-                    st.captured = 0;
-                    st.vcpu_snaps.fill(None);
-                    cv.notify_all();
-                    while st.captured < num_vcpus && !shutdown.load(Ordering::Acquire) {
-                        let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
-                        st = g;
-                    }
-                    if shutdown.load(Ordering::Acquire) {
-                        return Err("VM shut down during RAID1_EPOCH_CAPTURE".to_string());
-                    }
-                    let mut out = Vec::with_capacity(num_vcpus);
-                    for (idx, slot) in st.vcpu_snaps.iter_mut().enumerate() {
-                        match slot.take() {
-                            Some(Ok(v)) => out.push(v),
-                            Some(Err(e)) => return Err(format!("capture vcpu{idx}: {e}")),
-                            None => return Err(format!("missing vcpu{idx} snapshot")),
-                        }
-                    }
-                    out
-                };
-                let vm_state = capture_vm_state()?;
-                let pci_snap = snap_ctx.bus.pci.snapshot()?;
-                let devices = X86DevicesSnapshot {
-                    irq_sources: snap_ctx.irq_mux.snapshot(),
-                    serial: snap_ctx.bus.serial.snapshot(),
-                    pci_cfg_addr: snap_ctx.bus.pci_cfg_addr.load(Ordering::Relaxed),
-                    pci: pci_snap,
-                    domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
-                };
-                let vm_snap = X86VmSnapshot {
-                    meta: X86SnapshotMeta {
-                        host_page_size: current_host_page_size(),
-                        phys_bits,
-                        ecam_base: X86_ECAM_BASE,
-                        ecam_size: X86_ECAM_SIZE,
-                        ram_base: X86_RAM_BASE,
-                        ram_size: snap_ctx.mem.len() as u64,
-                        ram_nonzero_pages: dirty_pages,
-                        num_cpus: num_vcpus as u32,
-                        guest_mac: snap_ctx.net_pause.guest_mac(),
-                        disk_sizes: snap_ctx.disk_sizes.clone(),
-                    },
-                    vm: vm_state,
-                    vcpus: vcpu_snaps,
-                    devices,
-                };
-                let state_blob = vm_snap.encode()?;
-                // Commit CoW3 anchor last inside the pause so earlier errors leave no anchor.
-                let committed_snap_id = if let Some(ref blk) = snap_ctx.root_blk {
-                    if blk.is_cow3() {
-                        Some(blk.commit_cow3_snapshot()?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                Ok((dirty_pages, captured_ram, state_blob, committed_snap_id))
-            })();
-
-            if !was_paused && *is_paused {
-                do_resume(is_paused, clock);
-            }
-            let pause_us = pause_start.elapsed().as_micros() as u64;
-            let (dirty_pages, captured_ram, state_blob, committed_snap_id) = captured_res?;
-            finalize_captured_epoch(
-                session,
-                &dir,
-                snap_ctx.mem.len() as u64,
-                page_sz,
-                dirty_pages,
-                captured_ram,
-                &state_blob,
-                snap_ctx.root_blk.as_deref(),
-                prev_snap_id,
-                committed_snap_id,
-                pause_us,
-                total_start,
+            live_sessions.raid1_epoch_capture(
+                arg,
+                is_paused,
+                clock,
+                |p, c| do_pause(p, c),
+                |p, c| do_resume(p, c),
+                || {
+                    let mut vm_snap = capture_vm_snapshot(0, "RAID1_EPOCH_CAPTURE")?;
+                    Ok(move |dirty_pages| {
+                        vm_snap.meta.ram_nonzero_pages = dirty_pages;
+                        vm_snap.encode()
+                    })
+                },
             )
-        };
-
-        let do_raid1_epoch_stop = || -> Result<(), String> {
-            let precopy_guard = precopy_session.lock().unwrap();
-            let prev = raid1_session.lock().unwrap().take();
-            let Some(mut sess) = prev else {
-                return Ok(());
-            };
-            cleanup_stopped_raid1_session(&mut sess, snap_ctx.root_blk.as_deref());
-            if precopy_guard.is_none() {
-                dirty_tracker.disable_dirty_tracking()
-            } else {
-                Ok(())
-            }
         };
 
         let mut fds = vec![
@@ -3151,14 +2274,12 @@ impl X86KvmVm {
                     do_resume: &do_resume,
                     do_snapshot: &do_snapshot,
                     do_promote_disk: &do_promote_disk,
-                    do_cow3_export_delta: &do_cow3_export_delta,
-                    do_migrate_precopy_start: &do_migrate_precopy_start,
-                    do_migrate_precopy_round: &do_migrate_precopy_round,
-                    do_migrate_precopy_abort: &do_migrate_precopy_abort,
-                    do_migrate_finalize: &do_migrate_finalize,
-                    do_raid1_epoch_start: &do_raid1_epoch_start,
-                    do_raid1_epoch_capture: &do_raid1_epoch_capture,
-                    do_raid1_epoch_stop: &do_raid1_epoch_stop,
+                    migration: KvmMigrationControlHandlers {
+                        sessions: &live_sessions,
+                        root_blk: snap_ctx.root_blk.as_ref(),
+                        do_migrate_finalize: &do_migrate_finalize,
+                        do_raid1_epoch_capture: &do_raid1_epoch_capture,
+                    },
                     do_metrics: &do_metrics,
                 };
                 if let Some(ref mut ch) = ctrl_channel {
@@ -3325,14 +2446,21 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         let parent_ram = claim_parent_ram
             .clone()
             .map(|p| (p, file_identity_of_file(&received.ram_file)));
-        let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, eff_isolation);
+        let map_opts =
+            MemoryMappingOptions::fork_restore(cfg.hugepages, eff_isolation).with_thp(cfg.thp);
         let mem = Arc::new(
             reserved
                 .map_private_fixed(received.ram_file.as_raw_fd(), ram_size, map_opts)?
                 .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
         );
         if let Some(ref p) = claim_parent_ram {
-            let _ = mem.apply_ram_weave_for_ram_path(p, map_opts)?;
+            if !map_opts.isolation.is_hardened() {
+                let _ = mem.apply_ram_weave_for_ram_path(p, map_opts)?;
+            } else if !map_opts.isolation.forces_anonymous_ram() {
+                if let Some(snap_dir) = p.parent() {
+                    let _ = mem.apply_ram_weave_for_ram_path_in_root(p, snap_dir, map_opts)?;
+                }
+            }
         }
         drop(received.ram_file);
 
@@ -3354,6 +2482,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
 
     run_prepared_vm(
         cfg,
+        None,
         sig_fd,
         mem,
         vm,
@@ -3368,12 +2497,13 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    if cfg.gpu {
+    if cfg.gpu || cfg.gpu_worker.is_some() || cfg.gpu_backend_explicit {
         let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
         return Err(report_startup_err(
             &mut ready_fd,
             cfg.state_file.as_deref(),
-            "--gpu (VirtioMetal) is not yet supported on x86_64 Linux KVM".to_string(),
+            "--gpu/--gpu-worker/--gpu-backend (VirtioMetal) is not yet supported on x86_64 Linux KVM"
+                .to_string(),
         ));
     }
     if cfg.npu {
@@ -3382,6 +2512,46 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             &mut ready_fd,
             cfg.state_file.as_deref(),
             "--npu (VirtioNPU) is not yet supported on x86_64 Linux KVM".to_string(),
+        ));
+    }
+    if matches!(
+        cfg.audio,
+        Some(
+            crate::virtio::sound::AudioMode::Auto
+                | crate::virtio::sound::AudioMode::Null
+                | crate::virtio::sound::AudioMode::Ipc
+        )
+    ) {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--audio/--sound (VirtioSound) is not yet supported on x86_64 Linux KVM".to_string(),
+        ));
+    }
+    if cfg.wants_usb_xhci() {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--usb-xhci/--usb-gamepad/--usb-passthrough is not yet supported on x86_64 Linux KVM"
+                .to_string(),
+        ));
+    }
+    if cfg.tso {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--tso is only supported on macOS Apple Silicon HVF".to_string(),
+        ));
+    }
+    if cfg.ipa_granule != crate::cli::IpaGranule::Auto {
+        let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
+        return Err(report_startup_err(
+            &mut ready_fd,
+            cfg.state_file.as_deref(),
+            "--ipa-granule is only supported on macOS Apple Silicon HVF".to_string(),
         ));
     }
     if let Some(ctrl_fd) = cfg.slot_wait_fd {
@@ -3396,6 +2566,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
     let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
 
     struct X86VmSetup {
+        power_guard: crate::power_profile::PowerProfileGuard,
         sig_fd: OwnedFd,
         mem: Arc<GuestMemory>,
         vm: X86KvmVm,
@@ -3410,6 +2581,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             apply_baseline_process_hardening()?;
         }
         let sig_fd = setup_control_signalfd()?;
+        let power_guard = crate::power_profile::PowerProfileGuard::activate(cfg.power_profile);
         let (mem, vm, parsed_snap, parent_ram) = if let Some(ref snap_dir_path) = cfg.restore {
             let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
             let parsed = ParsedX86Snapshot::load_from_dir(&snap_dir)?;
@@ -3427,12 +2599,21 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 .map_err(|e| format!("open snapshot '{RAM_FILE_NAME}': {e}"))?;
             let ram_path = snap_dir_path.join(RAM_FILE_NAME);
             let parent_ram = Some((ram_path.clone(), file_identity_of_file(&ram_file)));
-            let map_opts = MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation);
+            let map_opts =
+                MemoryMappingOptions::fork_restore(cfg.hugepages, cfg.isolation).with_thp(cfg.thp);
             let mem = Arc::new(
                 GuestMemory::map_private_opened_file(X86_RAM_BASE, &ram_file, ram_size, map_opts)?
                     .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
             );
-            let _ = mem.apply_ram_weave_for_ram_path(&ram_path, map_opts)?;
+            if !map_opts.isolation.is_hardened() {
+                let _ = mem.apply_ram_weave_for_ram_path(&ram_path, map_opts)?;
+            } else if !map_opts.isolation.forces_anonymous_ram() {
+                let _ = mem.apply_ram_weave_for_ram_path_in_root(
+                    &ram_path,
+                    snap_dir_path,
+                    map_opts,
+                )?;
+            }
             drop(ram_file);
             drop(snap_dir);
 
@@ -3442,9 +2623,9 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
         } else {
             let mut boot_args = resolve_boot_args(&cfg)?;
             let ram_size = cfg.memory_mib * 1024 * 1024;
-            let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation);
+            let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation).with_thp(cfg.thp);
             let mem = Arc::new(
-                GuestMemory::allocate_with_options(X86_RAM_BASE, ram_size, map_opts)
+                GuestMemory::allocate_cold_boot(X86_RAM_BASE, ram_size, map_opts)
                     .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?
                     .with_hole(X86_HOLE_START, X86_HOLE_SIZE),
             );
@@ -3466,6 +2647,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
             (mem, vm, None, None)
         };
         Ok(X86VmSetup {
+            power_guard,
             sig_fd,
             mem,
             vm,
@@ -3475,6 +2657,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
     })();
 
     let X86VmSetup {
+        power_guard,
         sig_fd,
         mem,
         vm,
@@ -3487,6 +2670,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
 
     run_prepared_vm(
         cfg,
+        Some(power_guard),
         sig_fd,
         mem,
         vm,
@@ -3500,6 +2684,7 @@ pub(crate) fn run_vm(cfg: CliConfig) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn run_prepared_vm(
     cfg: CliConfig,
+    power_guard: Option<crate::power_profile::PowerProfileGuard>,
     sig_fd: OwnedFd,
     mem: Arc<GuestMemory>,
     vm: X86KvmVm,
@@ -3526,10 +2711,40 @@ fn run_prepared_vm(
     };
     let mut notify_handle: Option<NotifyHandle> = None;
 
+    // Activate host power profile BEFORE Landlock/seccomp confinement so sysfs write FDs
+    // and multi-VM flock handles are pre-opened and restore cleanly on Drop.
+    let _power_guard = power_guard
+        .unwrap_or_else(|| crate::power_profile::PowerProfileGuard::activate(cfg.power_profile));
+
     let mut vsock_dev: Option<Arc<VirtioVsock>> = None;
     let mut fs_dev = FsShutdownGuard(None);
+    let mut started_blks: Vec<Arc<VirtioBlk>> = Vec::new();
     let pre_run = (|| -> Result<_, String> {
-        let pin_cpus = resolve_and_pin_process(cfg.pin_cpus.as_deref())?;
+        let cpu_topo = probe_host_cpu_topology();
+        let pin_plan = match cfg.pin_cpus.as_deref() {
+            Some(spec) => {
+                let policy = PinPolicy::parse(spec)?;
+                plan_vcpu_pinning(&cpu_topo, vm.vcpus.len(), &policy)
+            }
+            None => plan_vcpu_pinning_default_pool(&cpu_topo, vm.vcpus.len()),
+        };
+        if matches!(pin_plan.policy, PinPolicy::Explicit(_)) && !pin_plan.guest_vcpu_cpus.is_empty()
+        {
+            pin_current_thread(&pin_plan.guest_vcpu_cpus)?;
+        }
+        if !pin_plan.host_io_cpus.is_empty() {
+            let _ = pin_current_thread(&pin_plan.host_io_cpus);
+        } else if !pin_plan.guest_vcpu_cpus.is_empty() {
+            let _ = pin_current_thread(&pin_plan.guest_vcpu_cpus);
+        }
+        if cpu_topo.has_multiple_perf_levels() || cfg.pin_cpus.is_some() {
+            eprintln!(
+                "[kido-vmm] {}",
+                pin_plan.format_summary(&cpu_topo, &pin_plan.worker_cpus, &pin_plan.host_io_cpus)
+            );
+        }
+        let io_pin_cpus = pin_plan.host_io_cpus.clone();
+        let vcpu_pin_masks = pin_plan.per_vcpu_masks;
 
         if let Some(ref parsed) = parsed_snap {
             if let Some(ref hotset) = parsed.hotset {
@@ -3569,22 +2784,76 @@ fn run_prepared_vm(
         };
         let serial = Arc::new(Serial16550::new(sink, vm.irq_pulse_fn(X86_COM1_IRQ)));
 
-        let mut pci_bus = PciBus::new_with_mmio32(X86_MMIO32_BASE, X86_MMIO32_SIZE);
+        let snap_has_msix = parsed_snap
+            .as_ref()
+            .map(|p| p.state.devices.pci.slots.iter().any(|s| s.msix.is_some()));
+        let use_msix = resolve_x86_msix_enabled(snap_has_msix, vm.supports_signal_msi())?;
+        let mut pci_bus = if use_msix {
+            PciBus::new_with_msix_and_host_bridge(X86_MMIO32_BASE, X86_MMIO32_SIZE, vm.msi_sink())
+        } else {
+            PciBus::new_with_mmio32(X86_MMIO32_BASE, X86_MMIO32_SIZE)
+        };
         let mut disk_sizes: Vec<u64> = Vec::new();
         let mut root_blk_arc: Option<Arc<VirtioBlk>> = None;
+        let mut pending_blk_workers: Vec<(
+            Arc<VirtioBlk>,
+            Arc<VirtioPciDevice>,
+            crate::virtio::blk::BlkWorkerConfig,
+        )> = Vec::new();
+
+        let attach_x86_blk = |dev_num: u8,
+                              blk: Arc<VirtioBlk>,
+                              pci_bus: &mut PciBus,
+                              pending: &mut Vec<(
+                                  Arc<VirtioBlk>,
+                                  Arc<VirtioPciDevice>,
+                                  crate::virtio::blk::BlkWorkerConfig,
+                              )>|
+         -> Result<(), String> {
+            let gsi = pci_intx_gsi(dev_num, 1);
+            let vpci = Arc::new(VirtioPciDevice::new(
+                Box::new(VirtioBlkAdapter(Arc::clone(&blk))),
+                Arc::clone(&mem),
+                irq_mux.line(gsi, dev_num as u32),
+            ));
+            let slot_ioevent = if cfg.blk_workers.effective_count() > 0 {
+                match blk.prepare_ioevent() {
+                    Ok(efd) => Some(SlotNotifyIoevent {
+                        queue_index: 0,
+                        event_fd: efd,
+                        backend: vm.ioevent_backend(),
+                    }),
+                    Err(e) => {
+                        eprintln!(
+                            "kido-vmm: slot {dev_num} virtio-blk ioeventfd init failed ({e}); using MMIO + condvar"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let (blk_worker_cfg, blk_io_pin_cpus) = resolve_blk_worker_config_and_pin(
+                cfg.blk_workers,
+                slot_ioevent.is_some(),
+                cfg.isolation.is_hardened(),
+                blk.is_encrypted(),
+                &cpu_topo,
+                &io_pin_cpus,
+            );
+            if !blk_io_pin_cpus.is_empty() {
+                blk.set_worker_pin_cpus(blk_io_pin_cpus);
+            }
+            pending.push((blk, Arc::clone(&vpci), blk_worker_cfg));
+            pci_bus.add_virtio_device_with_ioevent(dev_num, vpci, slot_ioevent)
+        };
 
         let mut disk_idx = 0usize;
         if let Some(blk) = open_root_disk(&cfg, disk_idx)? {
             disk_sizes.push(blk.disk_bytes());
             root_blk_arc = Some(Arc::clone(&blk));
             disk_idx += 1;
-            let gsi = pci_intx_gsi(1, 1);
-            let vpci = Arc::new(VirtioPciDevice::new(
-                Box::new(VirtioBlkAdapter(blk)),
-                Arc::clone(&mem),
-                irq_mux.line(gsi, 1),
-            ));
-            pci_bus.add_virtio_device(1, vpci)?;
+            attach_x86_blk(1, blk, &mut pci_bus, &mut pending_blk_workers)?;
         }
 
         let vnet = VirtioNet::new(device_mac, Arc::clone(&net_channel));
@@ -3598,7 +2867,36 @@ fn run_prepared_vm(
         net_channel.set_wake_guest_rx(Arc::new(move || {
             net_vpci_rx.inject_queue(0);
         }));
-        pci_bus.add_virtio_device(2, net_vpci)?;
+        let net_tx_ioevent = crate::virtio::blk::create_nonblock_eventfd()
+            .ok()
+            .and_then(|tx_efd| {
+                let net_efd = kido_vmm::cow_io::dup_fd_cloexec(tx_efd.as_raw_fd()).ok()?;
+                let net_vpci_tx = Arc::clone(&net_vpci);
+                net_engine
+                    .attach_tx_ioevent(
+                        net_efd,
+                        Arc::new(move || net_vpci_tx.inject_queue_bounded(1, 1)),
+                    )
+                    .ok()?;
+                Some(crate::pci::SlotNotifyIoevent {
+                    queue_index: 1,
+                    event_fd: Arc::new(tx_efd),
+                    backend: vm.ioevent_backend(),
+                })
+            });
+        if net_tx_ioevent.is_none() {
+            let net_vpci_tx = Arc::clone(&net_vpci);
+            let net_ch_tx = Arc::clone(&net_channel);
+            net_channel.set_wake_guest_tx(Arc::new(move || {
+                if net_vpci_tx.inject_queue_bounded(1, 1) {
+                    net_ch_tx.set_tx_budget_paused();
+                }
+            }));
+        }
+        let net_tx_ioevent_fd = net_tx_ioevent
+            .as_ref()
+            .map(|ioev| Arc::clone(&ioev.event_fd));
+        pci_bus.add_virtio_device_with_ioevent(2, Arc::clone(&net_vpci), net_tx_ioevent)?;
 
         let mut next_slot = 3usize;
         let mut pending_fs_workers: Option<(Arc<VirtioFs>, Arc<VirtioPciDevice>)> = None;
@@ -3619,16 +2917,15 @@ fn run_prepared_vm(
 
         for (i, spec) in cfg.extra_disks.iter().enumerate() {
             let dev_num = (next_slot + i) as u8;
-            let blk = VirtioBlk::open(&spec.path, spec.read_only, cfg.disk_sync, disk_idx)?;
+            let blk = Arc::new(VirtioBlk::open(
+                &spec.path,
+                spec.read_only,
+                cfg.disk_sync,
+                disk_idx,
+            )?);
             disk_sizes.push(blk.disk_bytes());
             disk_idx += 1;
-            let gsi = pci_intx_gsi(dev_num, 1);
-            let vpci = Arc::new(VirtioPciDevice::new(
-                Box::new(blk),
-                Arc::clone(&mem),
-                irq_mux.line(gsi, dev_num as u32),
-            ));
-            pci_bus.add_virtio_device(dev_num, vpci)?;
+            attach_x86_blk(dev_num, blk, &mut pci_bus, &mut pending_blk_workers)?;
         }
 
         let snap_has_vsock = parsed_snap.as_ref().is_some_and(|p| {
@@ -3717,6 +3014,20 @@ fn run_prepared_vm(
             pci_bus.restore(&snap.devices.pci)?;
             vm.restore_state(snap)?;
             irq_mux.sync_active_levels();
+            // Kick VirtioNet TX queue 1 on restore so any pre-snapshot avail descriptors
+            // behind EVENT_IDX are drained in bounded slices once NetEngine starts.
+            if let Some(ref efd) = net_tx_ioevent_fd {
+                let one: u64 = 1;
+                let _ = unsafe {
+                    libc::write(
+                        efd.as_raw_fd(),
+                        (&one as *const u64).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
+                    )
+                };
+            } else if net_vpci.inject_queue_bounded(1, 1) {
+                net_channel.set_tx_budget_paused();
+            }
             if let Some(ref vpci) = rng_vpci {
                 vpci.inject_queue(0);
             }
@@ -3770,6 +3081,10 @@ fn run_prepared_vm(
         if let (Some(ref vsock), Some(ref vpci)) = (&vsock_dev, &vsock_vpci) {
             vsock.attach_vpci(vpci);
         }
+        for (blk, blk_vpci, blk_worker_cfg) in pending_blk_workers {
+            blk.start_workers_with_config(Arc::clone(&blk_vpci), Arc::clone(&mem), blk_worker_cfg)?;
+            started_blks.push(blk);
+        }
         if let Some((ref fs, ref fs_vpci)) = pending_fs_workers {
             fs.start_workers(Arc::clone(fs_vpci), Arc::clone(&mem))?;
         }
@@ -3777,7 +3092,7 @@ fn run_prepared_vm(
         let (net_pause, net_handle) = net_engine.spawn(Arc::clone(&net_shutdown))?;
 
         Ok((
-            pin_cpus,
+            vcpu_pin_masks,
             disk_sizes,
             root_blk_arc,
             irq_mux,
@@ -3796,7 +3111,7 @@ fn run_prepared_vm(
     drop(parsed_snap);
 
     let (
-        pin_cpus,
+        vcpu_pin_masks,
         disk_sizes,
         root_blk_arc,
         irq_mux,
@@ -3817,6 +3132,9 @@ fn run_prepared_vm(
                 if let Some(ref p) = cfg.control_sock {
                     let _ = std::fs::remove_file(p);
                 }
+            }
+            for blk in started_blks {
+                blk.shutdown();
             }
             if let Some(fs) = fs_dev.0.take() {
                 fs.shutdown();
@@ -3864,7 +3182,7 @@ fn run_prepared_vm(
     };
 
     let res = vm.run(
-        &pin_cpus,
+        &vcpu_pin_masks,
         &sig_fd,
         snap_ctx,
         &mut ready_fd,
@@ -3889,6 +3207,9 @@ fn run_prepared_vm(
     net_shutdown.store(true, Ordering::Release);
     net_pause.wake_shutdown();
     let _ = net_handle.join();
+    for blk in started_blks {
+        blk.shutdown();
+    }
     if let Some(fs) = fs_dev.0.take() {
         fs.shutdown();
     }

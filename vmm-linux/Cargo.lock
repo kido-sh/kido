@@ -77,14 +77,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "kido-audio-ipc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "kido-audio-worker"
+version = "0.1.0"
+dependencies = [
+ "kido-audio-ipc",
+ "libc",
+]
+
+[[package]]
+name = "kido-display-ipc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "kido-vmm"
 version = "0.1.0"
 dependencies = [
+ "kido-audio-ipc",
+ "kido-display-ipc",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
  "smoltcp",
  "vm-fdt",
+]
+
+[[package]]
+name = "kido-wl-sink"
+version = "0.1.0"
+dependencies = [
+ "kido-display-ipc",
+ "libc",
 ]
 
 [[package]]
@@ -200,6 +232,7 @@ name = "vm-fdt"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e21282841a059bb62627ce8441c491f09603622cd5a21c43bfedc85a2952f23"
+
 
 [[package]]
 name = "vmm-sys-util"

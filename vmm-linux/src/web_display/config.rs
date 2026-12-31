@@ -20,6 +20,7 @@ pub struct WebDisplayConfig {
     pub width: u32,
     pub height: u32,
     pub max_viewers: usize,
+    pub default_input_only: bool,
 }
 
 impl Default for WebDisplayConfig {
@@ -30,6 +31,7 @@ impl Default for WebDisplayConfig {
             width: DEFAULT_DISPLAY_WIDTH,
             height: DEFAULT_DISPLAY_HEIGHT,
             max_viewers: DEFAULT_MAX_VIEWERS,
+            default_input_only: false,
         }
     }
 }
@@ -80,6 +82,20 @@ pub fn parse_web_display_size(raw: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+/// Generates a cryptographically random 128-bit (32 lowercase hex chars) bearer/query token.
+pub fn generate_web_display_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom for web display token: {e}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("read /dev/urandom for web display token: {e}"))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
 /// Validates or generates (`auto`) a bearer/query authentication token.
 pub fn resolve_web_display_token(raw: &str) -> Result<String, String> {
     let s = raw.trim();
@@ -87,16 +103,7 @@ pub fn resolve_web_display_token(raw: &str) -> Result<String, String> {
         return Err("--web-display-token must not be empty".to_string());
     }
     if s.eq_ignore_ascii_case("auto") {
-        let mut bytes = [0u8; 16];
-        let mut f = std::fs::File::open("/dev/urandom")
-            .map_err(|e| format!("open /dev/urandom for web display token: {e}"))?;
-        f.read_exact(&mut bytes)
-            .map_err(|e| format!("read /dev/urandom for web display token: {e}"))?;
-        let mut out = String::with_capacity(32);
-        for b in bytes {
-            out.push_str(&format!("{b:02x}"));
-        }
-        return Ok(out);
+        return generate_web_display_token();
     }
     if s.len() > 256 {
         return Err("--web-display-token exceeds 256 bytes".to_string());
@@ -111,6 +118,29 @@ pub fn resolve_web_display_token(raw: &str) -> Result<String, String> {
         );
     }
     Ok(s.to_string())
+}
+
+/// Resolves `--web-display-token` for a target bind address.
+///
+/// When omitted, generates a random 32-hex token by default. Explicit `none` disables
+/// token auth only on loopback addresses (`127.0.0.1`, `::1`).
+pub fn resolve_web_display_token_for_bind(
+    raw: Option<&str>,
+    bind_addr: SocketAddr,
+) -> Result<Option<String>, String> {
+    let Some(raw_val) = raw else {
+        return Ok(Some(generate_web_display_token()?));
+    };
+    let s = raw_val.trim();
+    if s.eq_ignore_ascii_case("none") {
+        if !bind_addr.ip().is_loopback() {
+            return Err(format!(
+                "--web-display-token none is only allowed on loopback addresses (got {bind_addr})"
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(resolve_web_display_token(s)?))
 }
 
 /// Constant-time byte slice comparison (never short-circuits on content mismatch).

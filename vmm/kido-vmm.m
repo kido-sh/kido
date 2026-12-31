@@ -1587,22 +1587,26 @@ static bool notifyStart(int fd, NSArray<NSString *> *roots) {
 }
 @end
 
+static void printUsage(FILE *out) {
+  fprintf(out, "usage: kido-vmm --kernel IMAGE --initrd CPIO --disk RAW [--cmdline-file FILE | --restore-state FILE]\n"
+               "               [--cpus N] [--memory MB] [--mac MAC] [--machine-id FILE] [--control-sock PATH]\n"
+               "               [--console FILE [--console-max BYTES]] [--state-file FILE] [--disk-sync full|fsync|none]\n"
+               "               [--network FILE] [--net-proxy ORIG_IP:ORIG_GW:ORIG_MASK:EXT_IP:EXT_GW] [--net-egress SPEC]\n"
+               "               [--forward tcp|udp:HOSTIP:HOSTPORT:GUESTIP:GUESTPORT ...]\n"
+               "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
+               "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
+               "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE] [--gpu-drain-timeout MS]\n"
+               "               [--gpu-max-inflight-per-queue N] [--gpu-max-inflight-global N] [--gpu-max-clients N]\n"
+               "               [--gpu-max-slots N] [--gpu-hotplug-rate R] [--gpu-hotplug-burst B]\n"
+               "               [--gpu-checkpoint FILE] [--gpu-shm FILE] [--gpu-cache-dir DIR] [--gpu-base-archive PATH]\n"
+               "               [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4]\n"
+               "               [--gpu-min-family FAMILY] [--gpu-max-family FAMILY]\n"
+               "               [--display|--display-headless [--display-size WxH] [--display-scale 1|2] [--display-refresh 60|120] [--display-title TEXT] [--display-capture PATH]]\n"
+               "       kido-vmm hold-network --subnet A.B.C.D/N [--host-only] --network FILE --users FILE\n");
+}
+
 static void usage(void) {
-  fprintf(stderr, "usage: kido-vmm --kernel IMAGE --initrd CPIO --disk RAW [--cmdline-file FILE | --restore-state FILE]\n"
-                  "               [--cpus N] [--memory MB] [--mac MAC] [--machine-id FILE] [--control-sock PATH]\n"
-                  "               [--console FILE [--console-max BYTES]] [--state-file FILE] [--disk-sync full|fsync|none]\n"
-                  "               [--network FILE] [--net-proxy ORIG_IP:ORIG_GW:ORIG_MASK:EXT_IP:EXT_GW] [--net-egress SPEC]\n"
-                  "               [--forward tcp|udp:HOSTIP:HOSTPORT:GUESTIP:GUESTPORT ...]\n"
-                  "               [--extra-disk RAW ...] [--extra-disk-ro RAW ...]\n"
-                  "               [--share NAME=DIR ...] [--share-ro NAME=DIR ...] [--notify-fd N --watch DIR ...]\n"
-                  "               [--gpu] [--gpu-memory MB] [--gpu-trace FILE] [--gpu-drain-timeout MS]\n"
-                  "               [--gpu-max-inflight-per-queue N] [--gpu-max-inflight-global N] [--gpu-max-clients N]\n"
-                  "               [--gpu-max-slots N] [--gpu-hotplug-rate R] [--gpu-hotplug-burst B]\n"
-                  "               [--gpu-checkpoint FILE] [--gpu-shm FILE] [--gpu-cache-dir DIR] [--gpu-base-archive PATH]\n"
-                  "               [--gpu-mode auto|compute|graphics] [--gpu-min-metal 2|3|4] [--gpu-max-metal 2|3|4]\n"
-                  "               [--gpu-min-family FAMILY] [--gpu-max-family FAMILY]\n"
-                  "               [--display|--display-headless [--display-size WxH] [--display-title TEXT] [--display-capture PATH]]\n"
-                  "       kido-vmm hold-network --subnet A.B.C.D/N [--host-only] --network FILE --users FILE\n");
+  printUsage(stderr);
   exit(2);
 }
 
@@ -1656,6 +1660,10 @@ static dispatch_source_t onSignal(int sig, void (^handler)(void)) {
 }
 
 int main(int argc, const char **argv) {
+  if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    printUsage(stdout);
+    return 0;
+  }
   @autoreleasepool {
     id activity = [NSProcessInfo.processInfo
         beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
@@ -1683,6 +1691,8 @@ int main(int argc, const char **argv) {
     BOOL hasDisplaySize = NO;
     uint32_t displayWidth = KMTL_DISP_DEF_W;
     uint32_t displayHeight = KMTL_DISP_DEF_H;
+    uint32_t displayScale = 0u;
+    uint32_t displayRefresh = 0u;
     kmtl_gpu_profile_t gpuProfile = {0};
     uint64_t gpuMemoryMB = 0;
     uint64_t gpuDrainTimeoutMs = KMTL_DEF_DRAIN_MS;
@@ -1827,6 +1837,20 @@ int main(int argc, const char **argv) {
           return 2;
         }
         hasDisplaySize = YES;
+      } else if (!strcmp(a, "--display-scale")) {
+        uint32_t parsed = 0u;
+        if (!parseU32Arg(v.UTF8String, &parsed) || (parsed != 1u && parsed != 2u)) {
+          fprintf(stderr, "kido-vmm: bad --display-scale %s (expected 1 or 2)\n", v.UTF8String);
+          return 2;
+        }
+        displayScale = parsed;
+      } else if (!strcmp(a, "--display-refresh")) {
+        uint32_t parsed = 0u;
+        if (!parseU32Arg(v.UTF8String, &parsed) || (parsed != 60u && parsed != 120u)) {
+          fprintf(stderr, "kido-vmm: bad --display-refresh %s (expected 60 or 120)\n", v.UTF8String);
+          return 2;
+        }
+        displayRefresh = parsed;
       } else if (!strcmp(a, "--display-title")) {
         displayTitle = v;
       } else if (!strcmp(a, "--display-capture")) {
@@ -2110,8 +2134,9 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "kido-vmm: --display/--display-headless require --gpu\n");
       return 2;
     }
-    if ((hasDisplaySize || displayTitle || displayCapture) && !useDisplay && !useDisplayHeadless) {
-      fprintf(stderr, "kido-vmm: --display-size/--display-title/--display-capture require --display or --display-headless\n");
+    if ((hasDisplaySize || displayScale != 0u || displayRefresh != 0u || displayTitle || displayCapture) &&
+        !useDisplay && !useDisplayHeadless) {
+      fprintf(stderr, "kido-vmm: --display-size/--display-scale/--display-refresh/--display-title/--display-capture require --display or --display-headless\n");
       return 2;
     }
     if ((useDisplay || useDisplayHeadless) && gpuProfile.mode == KMTL_GPU_MODE_COMPUTE) {
@@ -2178,6 +2203,16 @@ int main(int argc, const char **argv) {
             return 1;
           }
         }
+        if (gMetalDisplay) {
+          if (displayScale != 0u || displayRefresh != 0u) {
+            [gMetalDisplay setPreferredScale:displayScale refreshHz:displayRefresh];
+          }
+          kido_display_info_wire_v2_t dinfo = {0};
+          [gMetalDisplay fillDisplayInfoV2:&dinfo];
+          logf_("display info v2: %ux%u@%uHz scale_120=%u tr=%u (%s)",
+                dinfo.preferred_w, dinfo.preferred_h, dinfo.preferred_refresh_mhz / 1000u,
+                dinfo.scale_120, dinfo.transport, dinfo.product_name);
+        }
         gMetalDevice = [[KidoMetalDevice alloc] initWithMemoryLimitBytes:limitBytes
                                                                  dormant:effectiveDormant
                                                                  profile:gpuProfile
@@ -2227,6 +2262,8 @@ int main(int argc, const char **argv) {
       (void)gpuBaseArchive;
       (void)displayWidth;
       (void)displayHeight;
+      (void)displayScale;
+      (void)displayRefresh;
       (void)displayTitle;
       (void)displayCapture;
       if (useGPU) {

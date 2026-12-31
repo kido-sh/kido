@@ -33,19 +33,20 @@ const (
 	DefaultSlotIdleTimeout = 10 * time.Minute
 	DefaultSlotMaxRAMMiB   = 65536
 
-	snapshotStateMagic      = "KIDOSNP1"
-	snapshotStateVersion    = 1
-	snapshotStateHeaderSize = 20
-	snapshotMaxStatePayload = 16 << 20
-	snapshotArchAArch64     = 1
-	snapshotArchHVFAArch64  = 2
-	snapshotArchX86_64      = 3
-	snapshotIrqChipAPIC     = 4
-	snapshotRAMBase         = 0x4000_0000
-	snapshotX86RAMBase      = 0
-	snapshotMinRAMBytes     = 64 << 20
-	snapshotMaxRAMBytes     = 256 << 40
-	snapshotMaxCPUs         = 4096
+	snapshotStateMagic          = "KIDOSNP1"
+	snapshotStateVersion        = 1
+	snapshotStateVersionX86MSIX = 2
+	snapshotStateHeaderSize     = 20
+	snapshotMaxStatePayload     = 16 << 20
+	snapshotArchAArch64         = 1
+	snapshotArchHVFAArch64      = 2
+	snapshotArchX86_64          = 3
+	snapshotIrqChipAPIC         = 4
+	snapshotRAMBase             = 0x4000_0000
+	snapshotX86RAMBase          = 0
+	snapshotMinRAMBytes         = 64 << 20
+	snapshotMaxRAMBytes         = 256 << 40
+	snapshotMaxCPUs             = 4096
 
 	arm64EcamHighBase  = 0x40_1000_0000
 	arm64EcamHighSize  = 0x1000_0000
@@ -838,7 +839,7 @@ func validateSnapshotStateHeaderAndMetaForHost(raw []byte, hostOS, hostArch stri
 		return parsedSnapMeta{}, errors.New("invalid snapshot magic (expected KIDOSNP1)")
 	}
 	ver := binary.LittleEndian.Uint32(raw[8:12])
-	if ver != snapshotStateVersion {
+	if ver != snapshotStateVersion && ver != snapshotStateVersionX86MSIX {
 		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot version %d", ver)
 	}
 	payloadLen := binary.LittleEndian.Uint32(raw[12:16])
@@ -867,6 +868,9 @@ func validateSnapshotStateHeaderAndMetaForHost(raw []byte, hostOS, hostArch stri
 		return parsedSnapMeta{}, err
 	}
 	archID := binary.LittleEndian.Uint32(payload[0:4])
+	if ver == snapshotStateVersionX86MSIX && archID != snapshotArchX86_64 {
+		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot version %d for arch %d", ver, archID)
+	}
 	if archID != wantArch {
 		return parsedSnapMeta{}, fmt.Errorf("unsupported snapshot arch %d for %s/%s host (expected %d)", archID, hostOS, hostArch, wantArch)
 	}

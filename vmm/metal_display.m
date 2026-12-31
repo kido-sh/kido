@@ -428,6 +428,13 @@ API_AVAILABLE(macos(27.0))
   uint32_t _backingWidth;
   uint32_t _backingHeight;
   uint32_t _scaleMilli;
+  uint32_t _maxRefreshHz;
+  uint32_t _preferredScaleOverride;
+  uint32_t _preferredRefreshOverride;
+  uint16_t _physWidthCm;
+  uint16_t _physHeightCm;
+  uint16_t _legacyMfgId;
+  uint16_t _productId;
   BOOL _windowClosed;
   BOOL _windowResized;
   BOOL _lastDisplaySync;
@@ -451,6 +458,10 @@ API_AVAILABLE(macos(27.0))
   int _mbLatestIdx;
   uint64_t _mbLatestSeq;
   BOOL _mbDrainScheduled;
+
+  os_unfair_lock _rbLock;
+  NSMutableArray<id<MTLBuffer>> *_rbPool;
+  NSUInteger _rbPoolBufLen;
 
   os_unfair_lock _inputLock;
   kmtl_input_ring_t _inputRing;
@@ -481,10 +492,27 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong, nullable) id<NSObject> gcConnectObs;
 @property (nonatomic, strong, nullable) id<NSObject> gcDisconnectObs;
 @property (nonatomic, copy) NSString *baseTitle;
+@property (nonatomic, copy) NSString *screenProductName;
 @property (nonatomic, copy, nullable) NSString *capturePath;
 @end
 
-@implementation KidoMetalDisplay
+@implementation KidoMetalDisplay {
+  BOOL (^_shouldReadbackFrame)(uint64_t nowNs, BOOL *syncNeededOut);
+}
+
+- (BOOL (^_Nullable)(uint64_t nowNs, BOOL *syncNeededOut))shouldReadbackFrame {
+  os_unfair_lock_lock(&_geomLock);
+  BOOL (^cb)(uint64_t, BOOL *) = _shouldReadbackFrame;
+  os_unfair_lock_unlock(&_geomLock);
+  return cb;
+}
+
+- (void)setShouldReadbackFrame:(BOOL (^_Nullable)(uint64_t nowNs, BOOL *syncNeededOut))block {
+  os_unfair_lock_lock(&_geomLock);
+  _shouldReadbackFrame = [block copy];
+  [self syncStateFlagsLocked];
+  os_unfair_lock_unlock(&_geomLock);
+}
 
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
                                   width:(uint32_t)width
@@ -513,7 +541,9 @@ API_AVAILABLE(macos(27.0))
 
   _geomLock = OS_UNFAIR_LOCK_INIT;
   _mbLock = OS_UNFAIR_LOCK_INIT;
+  _rbLock = OS_UNFAIR_LOCK_INIT;
   _inputLock = OS_UNFAIR_LOCK_INIT;
+  _rbPool = [NSMutableArray arrayWithCapacity:2];
   _mbPresentingIdx = -1;
   _mbLatestIdx = -1;
   _device = device;
@@ -641,12 +671,13 @@ API_AVAILABLE(macos(27.0))
   _displayView = view;
   _metalLayer = view.metalLayer;
 
+  [self probeHostScreen:win.screen ?: NSScreen.mainScreen];
   [self updateGeometryWithPoints:rect.size scale:scale markResized:NO];
   [self setupGCMouse];
 
-  kido_vmm_logf("virtio-metal display ready: %ux%u pt (%ux%u px @ %.2fx) title=\"%s\"%s%s",
+  kido_vmm_logf("virtio-metal display ready: %ux%u pt (%ux%u px @ %.2fx, %uHz) title=\"%s\"%s%s",
                 _windowWidth, _windowHeight, _backingWidth, _backingHeight,
-                (double)_scaleMilli / 1000.0, _baseTitle.UTF8String,
+                (double)_scaleMilli / 1000.0, _maxRefreshHz, _baseTitle.UTF8String,
                 _capturePath ? " capture=" : "", _capturePath ? _capturePath.UTF8String : "");
   return self;
 }
@@ -677,7 +708,9 @@ API_AVAILABLE(macos(27.0))
 
   _geomLock = OS_UNFAIR_LOCK_INIT;
   _mbLock = OS_UNFAIR_LOCK_INIT;
+  _rbLock = OS_UNFAIR_LOCK_INIT;
   _inputLock = OS_UNFAIR_LOCK_INIT;
+  _rbPool = [NSMutableArray arrayWithCapacity:2];
   _mbPresentingIdx = -1;
   _mbLatestIdx = -1;
   _device = device;
@@ -749,11 +782,135 @@ API_AVAILABLE(macos(27.0))
   _presentGroup = dispatch_group_create();
   _captureGroup = dispatch_group_create();
 
+  _maxRefreshHz = 60u;
+  _physWidthCm = (width >= 3840u) ? 60u : 53u;
+  _physHeightCm = (width >= 3840u) ? 34u : 30u;
+  _legacyMfgId = 0x2c8fu;
+  _productId = 0x1090u;
+  _screenProductName = @"Kido Headless Display";
   [self updateGeometryWithPoints:CGSizeMake(width, height) scale:1.0 markResized:NO];
   kido_vmm_logf("virtio-metal headless Black-Hole display ready: %ux%u px%s%s",
                 _backingWidth, _backingHeight,
                 _capturePath ? " capture=" : "", _capturePath ? _capturePath.UTF8String : "");
   return self;
+}
+
+- (void)probeHostScreen:(nullable NSScreen *)screen {
+  uint32_t maxHz = 60u;
+  uint16_t wCm = 60u;
+  uint16_t hCm = 34u;
+  uint16_t vendor = 0x2c8fu;
+  uint16_t prod = 0x1090u;
+  NSString *prodName = @"Host Display";
+
+  if (screen) {
+    NSInteger fps = screen.maximumFramesPerSecond;
+    if (fps >= 24 && fps <= 360) {
+      maxHz = (uint32_t)fps;
+    }
+    if (screen.localizedName.length > 0) {
+      prodName = [screen.localizedName copy];
+    }
+    NSNumber *screenNum = screen.deviceDescription[@"NSScreenNumber"];
+    if (screenNum) {
+      CGDirectDisplayID did = (CGDirectDisplayID)screenNum.unsignedIntValue;
+      CGSize mm = CGDisplayScreenSize(did);
+      if (isfinite(mm.width) && mm.width >= 100.0 && isfinite(mm.height) && mm.height >= 100.0) {
+        double wc = floor((mm.width + 5.0) / 10.0);
+        double hc = floor((mm.height + 5.0) / 10.0);
+        if (wc >= 10.0 && wc <= 65535.0) wCm = (uint16_t)wc;
+        if (hc >= 10.0 && hc <= 65535.0) hCm = (uint16_t)hc;
+      }
+      uint32_t v = CGDisplayVendorNumber(did);
+      uint32_t m = CGDisplayModelNumber(did);
+      if (v != 0u) vendor = (uint16_t)(v & 0xffffu);
+      if (m != 0u) prod = (uint16_t)(m & 0xffffu);
+    }
+  }
+
+  os_unfair_lock_lock(&_geomLock);
+  _maxRefreshHz = maxHz;
+  _physWidthCm = wCm;
+  _physHeightCm = hCm;
+  _legacyMfgId = vendor;
+  _productId = prod;
+  _screenProductName = prodName;
+  os_unfair_lock_unlock(&_geomLock);
+}
+
+- (uint32_t)maxRefreshHz {
+  os_unfair_lock_lock(&_geomLock);
+  uint32_t hz = _preferredRefreshOverride ? _preferredRefreshOverride : (_maxRefreshHz ? _maxRefreshHz : 60u);
+  os_unfair_lock_unlock(&_geomLock);
+  return hz;
+}
+
+- (void)setPreferredScale:(uint32_t)scaleFactor refreshHz:(uint32_t)refreshHz {
+  os_unfair_lock_lock(&_geomLock);
+  if (scaleFactor == 1u || scaleFactor == 2u) {
+    _preferredScaleOverride = scaleFactor;
+    uint32_t sm = scaleFactor * 1000u;
+    _scaleMilli = sm;
+    if (_headless) {
+      uint32_t bw = _backingWidth ? _backingWidth : _initialWidth;
+      uint32_t bh = _backingHeight ? _backingHeight : _initialHeight;
+      _backingWidth = bw;
+      _backingHeight = bh;
+      _windowWidth = (bw >= scaleFactor) ? (bw / scaleFactor) : 1u;
+      _windowHeight = (bh >= scaleFactor) ? (bh / scaleFactor) : 1u;
+    }
+  }
+  if (refreshHz == 60u || refreshHz == 120u) {
+    _preferredRefreshOverride = refreshHz;
+  }
+  os_unfair_lock_unlock(&_geomLock);
+  if (!_headless && (scaleFactor == 1u || scaleFactor == 2u) && _metalLayer) {
+    _metalLayer.contentsScale = (CGFloat)scaleFactor;
+    [_displayView syncLayerGeometry];
+  }
+}
+
+- (void)fillDisplayInfoV2:(kido_display_info_wire_v2_t *)outInfo {
+  if (!outInfo) return;
+  os_unfair_lock_lock(&_geomLock);
+  uint32_t bw = _backingWidth ? _backingWidth : _initialWidth;
+  uint32_t bh = _backingHeight ? _backingHeight : _initialHeight;
+  uint32_t sm = _scaleMilli ? _scaleMilli : 1000u;
+  uint32_t hz = _preferredRefreshOverride ? _preferredRefreshOverride : (_maxRefreshHz ? _maxRefreshHz : 60u);
+  uint32_t scOverride = _preferredScaleOverride;
+  uint16_t wCm = _physWidthCm ? _physWidthCm : 60u;
+  uint16_t hCm = _physHeightCm ? _physHeightCm : 34u;
+  uint16_t vendor = _legacyMfgId;
+  uint16_t prod = _productId;
+  NSString *name = _screenProductName ?: _baseTitle;
+  os_unfair_lock_unlock(&_geomLock);
+
+  uint32_t scale120 = 0u;
+  if (scOverride == 2u) {
+    scale120 = KIDO_DISPLAY_SCALE_2X;
+  } else if (scOverride == 1u) {
+    scale120 = KIDO_DISPLAY_SCALE_1X;
+  } else if (sm >= 1500u || (bw >= 3840u && bh >= 2160u)) {
+    scale120 = KIDO_DISPLAY_SCALE_2X;
+  } else {
+    scale120 = KIDO_DISPLAY_SCALE_1X;
+  }
+
+  const char mfg_app[3] = {'A', 'P', 'P'};
+  const char mfg_kdo[3] = {'K', 'D', 'O'};
+  const char *mfg = (vendor == 0x0610u) ? mfg_app : mfg_kdo;
+  kido_display_info_encode_v2(outInfo,
+                              name.UTF8String,
+                              mfg,
+                              vendor,
+                              prod,
+                              wCm,
+                              hCm,
+                              bw,
+                              bh,
+                              hz * 1000u,
+                              scale120,
+                              KIDO_DISPLAY_TRANSPORT_DP);
 }
 
 - (BOOL)isHeadless {
@@ -1166,11 +1323,17 @@ API_AVAILABLE(macos(27.0))
   uint32_t sf = 0;
   if (_windowClosed) sf |= KMTL_SURFACE_STATE_CLOSED;
   if (_windowResized) sf |= KMTL_SURFACE_STATE_RESIZED;
-  if (_headless) sf |= KMTL_SURFACE_STATE_HIDDEN;
+  if (_headless && _shouldReadbackFrame == nil) sf |= KMTL_SURFACE_STATE_HIDDEN;
   atomic_store_explicit(&_stateFlagsAtomic, sf, memory_order_release);
 }
 
 - (void)updateGeometryWithPoints:(CGSize)pts scale:(CGFloat)scale markResized:(BOOL)markResized {
+  os_unfair_lock_lock(&_geomLock);
+  uint32_t scOverride = _preferredScaleOverride;
+  os_unfair_lock_unlock(&_geomLock);
+  if (scOverride == 1u || scOverride == 2u) {
+    scale = (CGFloat)scOverride;
+  }
   if (scale < 1.0) scale = 1.0;
   if (scale > 4.0) scale = 4.0;
   uint32_t ww = (uint32_t)lround(MAX(1.0, pts.width));
@@ -1231,7 +1394,7 @@ API_AVAILABLE(macos(27.0))
     uint32_t sf = 0;
     if (_windowClosed) sf |= KMTL_SURFACE_STATE_CLOSED;
     if (_windowResized) sf |= KMTL_SURFACE_STATE_RESIZED;
-    if (_headless) sf |= KMTL_SURFACE_STATE_HIDDEN;
+    if (_headless && _shouldReadbackFrame == nil) sf |= KMTL_SURFACE_STATE_HIDDEN;
     *stateFlags = sf;
   }
   os_unfair_lock_unlock(&_geomLock);
@@ -1271,6 +1434,13 @@ API_AVAILABLE(macos(27.0))
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification {
   (void)notification;
+  [self probeHostScreen:_window.screen ?: NSScreen.mainScreen];
+  [_displayView syncLayerGeometry];
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+  (void)notification;
+  [self probeHostScreen:_window.screen ?: NSScreen.mainScreen];
   [_displayView syncLayerGeometry];
 }
 
@@ -1459,8 +1629,140 @@ API_AVAILABLE(macos(27.0))
   }
 }
 
+- (nullable id<MTLBuffer>)borrowReadbackBufferOfLength:(NSUInteger)len {
+  if (len == 0 || !_device) return nil;
+  os_unfair_lock_lock(&_rbLock);
+  if (_rbPoolBufLen != len) {
+    [_rbPool removeAllObjects];
+    _rbPoolBufLen = len;
+  }
+  id<MTLBuffer> buf = nil;
+  if (_rbPool.count > 0) {
+    buf = _rbPool.lastObject;
+    [_rbPool removeLastObject];
+  }
+  os_unfair_lock_unlock(&_rbLock);
+  if (!buf) {
+    buf = [_device newBufferWithLength:len options:MTLResourceStorageModeShared];
+  }
+  return buf;
+}
+
+- (void)returnReadbackBuffer:(id<MTLBuffer>)buf {
+  if (!buf) return;
+  os_unfair_lock_lock(&_rbLock);
+  if (buf.length == _rbPoolBufLen && _rbPool.count < 2) {
+    [_rbPool addObject:buf];
+  }
+  os_unfair_lock_unlock(&_rbLock);
+}
+
+static BOOL kmtl_is_presentable_texture(id<MTLTexture> tex) {
+  if (!tex) return NO;
+  if (tex.textureType != MTLTextureType2D) return NO;
+  if (tex.sampleCount != 1) return NO;
+  if (tex.storageMode == MTLStorageModeMemoryless) return NO;
+  if (!kmtl_surface_valid_pixel_format((uint32_t)tex.pixelFormat)) return NO;
+  NSUInteger w = tex.width;
+  NSUInteger h = tex.height;
+  if (w == 0 || h == 0 || w > KMTL_SURFACE_MAX_DIM || h > KMTL_SURFACE_MAX_DIM) return NO;
+  return YES;
+}
+
+static BOOL kmtl_validate_readback_texture(id<MTLTexture> srcTex,
+                                           uint32_t *wOut,
+                                           uint32_t *hOut,
+                                           uint32_t *bprOut,
+                                           uint64_t *totalBytesOut) {
+  if (!kmtl_is_presentable_texture(srcTex)) return NO;
+  kmtl_pixfmt_info_t pfi = {1, 1, 0};
+  if (!kmtl_pixel_format_layout((uint32_t)srcTex.pixelFormat, &pfi)) return NO;
+  if (pfi.block_w != 1 || pfi.block_h != 1 || pfi.block_bytes == 0) return NO;
+  uint32_t w = (uint32_t)srcTex.width;
+  uint32_t h = (uint32_t)srcTex.height;
+  uint64_t rawRow = (uint64_t)w * (uint64_t)pfi.block_bytes;
+  if (rawRow == 0 || rawRow > (uint64_t)UINT32_MAX - 255ULL) return NO;
+  uint32_t bpr = (uint32_t)((rawRow + 255ULL) & ~255ULL);
+  uint64_t totalBytes = (uint64_t)bpr * (uint64_t)h;
+  if (totalBytes == 0 || totalBytes > (64ULL << 20)) return NO;
+  if (wOut) *wOut = w;
+  if (hOut) *hOut = h;
+  if (bprOut) *bprOut = bpr;
+  if (totalBytesOut) *totalBytesOut = totalBytes;
+  return YES;
+}
+
+- (void)publishTextureNow:(id<MTLTexture>)srcTex {
+  void (^onPixels)(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t *, size_t, uint64_t) =
+      self.onReadbackPixels;
+  if (!srcTex || !onPixels || !_presentQueue) return;
+  uint32_t w = 0, h = 0, bpr = 0;
+  uint64_t totalBytes = 0;
+  if (!kmtl_validate_readback_texture(srcTex, &w, &h, &bpr, &totalBytes)) return;
+  id<MTLBuffer> rbBuf = [self borrowReadbackBufferOfLength:(NSUInteger)totalBytes];
+  if (!rbBuf) return;
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [_presentQueue commandBuffer];
+    id<MTLBlitCommandEncoder> benc = cb ? [cb blitCommandEncoder] : nil;
+    if (!benc) {
+      [self returnReadbackBuffer:rbBuf];
+      return;
+    }
+    BOOL encoded = YES;
+    @try {
+      [benc copyFromTexture:srcTex
+                sourceSlice:0
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(w, h, 1)
+                   toBuffer:rbBuf
+          destinationOffset:0
+     destinationBytesPerRow:bpr
+   destinationBytesPerImage:0];
+    } @catch (NSException *ex) {
+      kido_vmm_logf("virtio-metal display: publishTextureNow readback rejected: %s",
+                    ex.reason.UTF8String ?: "exception");
+      encoded = NO;
+    } @finally {
+      [benc endEncoding];
+    }
+    if (!encoded) {
+      [self returnReadbackBuffer:rbBuf];
+      return;
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted) {
+      onPixels(w, h, (uint32_t)srcTex.pixelFormat, bpr,
+               (const uint8_t *)rbBuf.contents, (size_t)totalBytes,
+               kmtl_display_now_ns() / 1000ULL);
+    }
+    [self returnReadbackBuffer:rbBuf];
+  }
+}
+
 - (void)presentTexture:(id<MTLTexture>)srcTex
           afterGuestCB:(nullable id<MTLCommandBuffer>)guestCB
+           displaySync:(BOOL)displaySync
+                 flags:(uint32_t)presentFlags
+          targetTimeNs:(uint64_t)targetTimeNs
+         minDurationNs:(uint64_t)minDurationNs
+            completion:(void (^)(uint64_t presentedTimeNs, uint32_t stateFlags))completion {
+  [self presentTexture:srcTex
+          afterGuestCB:guestCB
+            afterEvent:nil
+            eventValue:0
+           displaySync:displaySync
+                 flags:presentFlags
+          targetTimeNs:targetTimeNs
+         minDurationNs:minDurationNs
+            completion:completion];
+}
+
+- (void)presentTexture:(id<MTLTexture>)srcTex
+          afterGuestCB:(nullable id<MTLCommandBuffer>)guestCB
+            afterEvent:(nullable id<MTLEvent>)waitEvent
+            eventValue:(uint64_t)waitValue
            displaySync:(BOOL)displaySync
                  flags:(uint32_t)presentFlags
           targetTimeNs:(uint64_t)targetTimeNs
@@ -1479,6 +1781,72 @@ API_AVAILABLE(macos(27.0))
                      (frameIdx == KMTL_CAP_FIRST_FRAME || frameIdx == KMTL_CAP_WARMUP_FRAME ||
                       (frameIdx % _captureEvery == 0)) &&
                      !atomic_exchange(&_captureBusy, true);
+
+  /* Headless mailbox readback path (used by kido-metal-worker for --web-display). */
+  BOOL (^shouldRB)(uint64_t, BOOL *) = self.shouldReadbackFrame;
+  void (^onPixels)(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t *, size_t, uint64_t) =
+      self.onReadbackPixels;
+  if (_headless && shouldRB != nil && onPixels != nil) {
+    BOOL syncNeeded = NO;
+    BOOL wantRB = shouldRB(kmtl_display_now_ns(), &syncNeeded);
+    if (wantRB) {
+      uint32_t w = 0, h = 0, bpr = 0;
+      uint64_t totalBytes = 0;
+      id<MTLBuffer> rbBuf =
+          kmtl_validate_readback_texture(srcTex, &w, &h, &bpr, &totalBytes)
+              ? [self borrowReadbackBufferOfLength:(NSUInteger)totalBytes]
+              : nil;
+      if (rbBuf) {
+        id<MTLCommandBuffer> targetCB = guestCB ?: [_presentQueue commandBuffer];
+        if (!guestCB && targetCB && waitEvent && waitValue > 0 &&
+            targetCB.device == waitEvent.device) {
+          [targetCB encodeWaitForEvent:waitEvent value:waitValue];
+        }
+        id<MTLBlitCommandEncoder> benc = targetCB ? [targetCB blitCommandEncoder] : nil;
+        if (benc) {
+          BOOL encoded = YES;
+          @try {
+            [benc copyFromTexture:srcTex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rbBuf
+                destinationOffset:0
+           destinationBytesPerRow:bpr
+         destinationBytesPerImage:0];
+          } @catch (NSException *ex) {
+            kido_vmm_logf("virtio-metal display: presentTexture readback rejected: %s",
+                          ex.reason.UTF8String ?: "exception");
+            encoded = NO;
+          } @finally {
+            [benc endEncoding];
+          }
+          if (encoded) {
+            uint32_t pf = (uint32_t)srcTex.pixelFormat;
+            dispatch_group_enter(_presentGroup);
+            [targetCB addCompletedHandler:^(id<MTLCommandBuffer> done) {
+              if (done.status == MTLCommandBufferStatusCompleted &&
+                  !atomic_load_explicit(&self->_shuttingDown, memory_order_acquire)) {
+                onPixels(w, h, pf, bpr,
+                         (const uint8_t *)rbBuf.contents, (size_t)totalBytes,
+                         kmtl_display_now_ns() / 1000ULL);
+              }
+              [self returnReadbackBuffer:rbBuf];
+              uint32_t doneFlags = atomic_load_explicit(&self->_stateFlagsAtomic, memory_order_acquire);
+              if (completion) completion(kmtl_display_uptime_ns(), doneFlags);
+              dispatch_group_leave(self->_presentGroup);
+            }];
+            if (!guestCB) {
+              [targetCB commit];
+            }
+            return;
+          }
+        }
+        [self returnReadbackBuffer:rbBuf];
+      }
+    }
+  }
 
   /* Headless fast path (no capture): avoid extra presentQueue syncCB round-trip. */
   if (_headless && !wantCapture) {
@@ -1631,6 +1999,8 @@ API_AVAILABLE(macos(27.0))
       id<MTLCommandBuffer> pcb = [self->_presentQueue commandBuffer];
       if (waitSeq > 0) {
         [pcb encodeWaitForEvent:self->_presentEvent value:waitSeq];
+      } else if (waitEvent && waitValue > 0 && pcb.device == waitEvent.device) {
+        [pcb encodeWaitForEvent:waitEvent value:waitValue];
       }
 
       if (hostDrawable) {
@@ -2374,20 +2744,29 @@ fail:
     return;
   }
 
+  BOOL directTex = (pr.drawable_id == 0 && req.arg0 != 0);
   uint32_t slotIdx = 0;
   uint64_t texHandle = 0;
   uint32_t slotGen = 0;
-  if (!kmtl_surface_begin_present(s, pr.drawable_id, &slotIdx, &texHandle, &slotGen)) {
-    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid or already presented drawable");
-    return;
+  if (directTex) {
+    texHandle = req.arg0;
+  } else {
+    if (!kmtl_surface_begin_present(s, pr.drawable_id, &slotIdx, &texHandle, &slotGen)) {
+      kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"invalid or already presented drawable");
+      return;
+    }
   }
   kmtl_handle_entry_t *te = kmtl_ht_find(&self->_gfx.textures, texHandle);
   id<MTLTexture> tex = (te && te->client_id == req.client_id && te->obj)
                            ? (__bridge id<MTLTexture>)te->obj
                            : nil;
   if (!tex) {
-    (void)kmtl_surface_finish_present(s, slotIdx, slotGen);
+    if (!directTex) (void)kmtl_surface_finish_present(s, slotIdx, slotGen);
     kmtl_reply_error_now(elem, KMTL_ERR_NOENT, @"drawable texture missing");
+    return;
+  }
+  if (directTex && !kmtl_is_presentable_texture(tex)) {
+    kmtl_reply_error_now(elem, KMTL_ERR_INVAL, @"texture is not valid for direct display present");
     return;
   }
 
@@ -2401,16 +2780,19 @@ fail:
 
   dispatch_group_enter(self.inFlightGroup);
   if (presentsGrp) dispatch_group_enter(presentsGrp);
+  self.lastPresentedTexHandle = texHandle;
 
   [self.display presentTexture:tex
                   afterGuestCB:nil
+                    afterEvent:self.producerSyncEvent
+                    eventValue:self.producerSyncSeq
                    displaySync:dispSync
                          flags:pr.flags
                   targetTimeNs:pr.target_time_ns
                  minDurationNs:pr.min_duration_ns
                     completion:^(uint64_t presentedTimeNs, uint32_t stateFlags) {
                       dispatch_async(self.deviceQueue, ^{
-                        if ([self isSessionValid:cid token:token generation:devGen]) {
+                        if (!directTex && [self isSessionValid:cid token:token generation:devGen]) {
                           kmtl_surface_t *cur = kmtl_surface_find(&self->_surfaces, shandle, cid);
                           if (cur && kmtl_surface_finish_present(cur, slotIdx, slotGen)) {
                             [self wakeNextWaiterForSurface:cur];
@@ -2493,6 +2875,7 @@ fail:
     BOOL dispSync = s->display_sync;
     dispatch_group_enter(self.inFlightGroup);
     if (presentsGrp) dispatch_group_enter(presentsGrp);
+    self.lastPresentedTexHandle = texHandle;
 
     [self.display presentTexture:tex
                     afterGuestCB:cb

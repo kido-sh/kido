@@ -1,0 +1,18 @@
+[package]
+name = "kido-audio-worker"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Out-of-process multi-VM full-duplex audio mixer and microphone router for Kido"
+
+[lib]
+name = "kido_audio_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kido-audio-worker"
+path = "src/main.rs"
+
+[dependencies]
+kido-audio-ipc = { path = "../audio-ipc" }
+libc = "0.2"

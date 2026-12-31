@@ -10,10 +10,11 @@ use crate::memory::{
 use crate::net::egress::DomainIpSnapshotEntry;
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
 use crate::snapshot::{
-    append_domain_ip_cache_tlv, crc32c, decode_snapshot_extension_tlvs, HotSet, SnapshotDir,
-    HOTSET_FILE_NAME, MAX_SNAP_VCPUS, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, STATE_FILE_NAME,
+    append_domain_ip_cache_tlv, append_pci_msix_tlv, crc32c, decode_snapshot_extension_tlvs,
+    HotSet, SnapshotDir, HOTSET_FILE_NAME, MAX_SNAP_VCPUS, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+    STATE_FILE_NAME,
 };
-use crate::virtio::pci::VirtioPciSnapshot;
+use crate::virtio::pci::{VirtioPciSnapshot, MSIX_NO_VECTOR};
 use crate::virtio::queue::VirtQueueSnapshot;
 use crate::x86_64::boot::{X86_ECAM_BASE, X86_ECAM_SIZE, X86_PCI_GSI_BASE, X86_RAM_BASE};
 use crate::x86_64::serial::Serial16550Snapshot;
@@ -201,6 +202,8 @@ impl<'a> Reader<'a> {
     }
 }
 
+const X86_SNAPSHOT_VERSION_MSIX: u32 = 2;
+
 impl X86VmSnapshot {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let mut w = Writer::new();
@@ -299,6 +302,18 @@ impl X86VmSnapshot {
         }
 
         append_domain_ip_cache_tlv(&mut w.buf, &self.devices.domain_ip_cache)?;
+        let has_pci_msix = self.devices.pci.slots.iter().any(|s| {
+            s.msix.is_some()
+                || s.virtio.config_generation != 0
+                || s.virtio.msix_config_vec != MSIX_NO_VECTOR
+                || s.virtio
+                    .queue_msix_vectors
+                    .iter()
+                    .any(|&v| v != MSIX_NO_VECTOR)
+        });
+        if has_pci_msix {
+            append_pci_msix_tlv(&mut w.buf, &self.devices.pci.slots)?;
+        }
 
         let payload = w.buf;
         if payload.len() > MAX_STATE_PAYLOAD {
@@ -307,10 +322,15 @@ impl X86VmSnapshot {
                 payload.len()
             ));
         }
+        let version = if has_pci_msix {
+            X86_SNAPSHOT_VERSION_MSIX
+        } else {
+            SNAPSHOT_VERSION
+        };
         let crc = crc32c(&payload);
         let mut out = Vec::with_capacity(HEADER_BYTES + payload.len());
         out.extend_from_slice(&SNAPSHOT_MAGIC);
-        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&payload);
@@ -328,7 +348,7 @@ impl X86VmSnapshot {
             return Err("invalid snapshot magic (expected KIDOSNP1)".to_string());
         }
         let ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        if ver != SNAPSHOT_VERSION {
+        if ver != SNAPSHOT_VERSION && ver != X86_SNAPSHOT_VERSION_MSIX {
             return Err(format!("unsupported snapshot version {ver}"));
         }
         let payload_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
@@ -536,18 +556,54 @@ impl X86VmSnapshot {
                     driver_feature_select,
                     driver_features,
                     device_status,
+                    config_generation: 0,
                     queue_select,
+                    msix_config_vec: MSIX_NO_VECTOR,
+                    queue_msix_vectors: Vec::new(),
                     isr_status,
                     intx_disabled,
                     bus_master,
                     queues,
                 },
+                msix: None,
             });
         }
         let tail_len = r.remaining();
         let domain_ip_cache = if tail_len > 0 {
             let tail = r.read_exact(tail_len)?;
-            decode_snapshot_extension_tlvs(tail)?
+            let mut exts = decode_snapshot_extension_tlvs(tail)?;
+            if ver == SNAPSHOT_VERSION && !exts.pci_msix.is_empty() {
+                return Err(
+                    "x86_64 snapshot v1 must not carry PCI_MSIX extension TLV (requires v2)"
+                        .to_string(),
+                );
+            }
+            for entry in exts.pci_msix.drain(..) {
+                let slot = slots
+                    .iter_mut()
+                    .find(|s| s.dev_num == entry.dev_num)
+                    .ok_or_else(|| {
+                        format!(
+                            "pci_msix snapshot TLV references unknown PCI slot {}",
+                            entry.dev_num
+                        )
+                    })?;
+                if !entry.queue_msix_vectors.is_empty()
+                    && entry.queue_msix_vectors.len() != slot.virtio.queues.len()
+                {
+                    return Err(format!(
+                        "pci_msix snapshot TLV slot {} queue vector count {} != queue count {}",
+                        entry.dev_num,
+                        entry.queue_msix_vectors.len(),
+                        slot.virtio.queues.len()
+                    ));
+                }
+                slot.virtio.config_generation = entry.config_generation;
+                slot.virtio.msix_config_vec = entry.msix_config_vec;
+                slot.virtio.queue_msix_vectors = entry.queue_msix_vectors;
+                slot.msix = entry.msix;
+            }
+            exts.domain_ip_cache
         } else {
             Vec::new()
         };
@@ -570,7 +626,12 @@ impl X86VmSnapshot {
         })
     }
 
+    #[allow(dead_code)]
     pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        self.write_to_file_with_sync(path, true)
+    }
+
+    pub fn write_to_file_with_sync(&self, path: &Path, durable: bool) -> Result<(), String> {
         let bytes = self.encode()?;
         let mut f = OpenOptions::new()
             .write(true)
@@ -581,7 +642,10 @@ impl X86VmSnapshot {
             .map_err(|e| format!("create snapshot state '{}': {e}", path.display()))?;
         let res = (|| -> io::Result<()> {
             f.write_all(&bytes)?;
-            f.sync_all()
+            if durable {
+                f.sync_all()?;
+            }
+            Ok(())
         })();
         if let Err(e) = res {
             let _ = std::fs::remove_file(path);
@@ -734,6 +798,71 @@ mod tests {
         let ext_enc = with_dns.encode().unwrap();
         assert!(ext_enc.len() > encoded.len());
         assert_eq!(X86VmSnapshot::decode(&ext_enc).unwrap(), with_dns);
+
+        // Optional trailing pci_msix TLV roundtrips MSI-X table, PBA, and queue vectors on x86_64.
+        let mut with_msix = snap.clone();
+        with_msix.devices.pci.slots.push(PciSlotSnapshot {
+            dev_num: 1,
+            pci_device_id: crate::pci::PCI_DEVICE_VIRTIO_BLK,
+            config: [0u8; 256],
+            virtio: VirtioPciSnapshot {
+                device_feature_select: 0,
+                driver_feature_select: 0,
+                driver_features: crate::virtio::VIRTIO_F_VERSION_1,
+                device_status: 0x0f,
+                config_generation: 2,
+                queue_select: 0,
+                msix_config_vec: 0,
+                queue_msix_vectors: vec![1],
+                isr_status: 0,
+                intx_disabled: false,
+                bus_master: true,
+                queues: vec![VirtQueueSnapshot {
+                    size: 256,
+                    enabled: true,
+                    desc_table: 0x1000,
+                    avail_ring: 0x2000,
+                    used_ring: 0x3000,
+                    next_avail: 4,
+                    next_used: 4,
+                }],
+            },
+            msix: Some(crate::pci_msi::MsixSnapshot {
+                enabled: true,
+                func_mask: false,
+                table: [
+                    [0xfee0_0000, 0, 0x41, 0],
+                    [0xfee0_1000, 0, 0x42, 0],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 1],
+                    [0, 0, 0, 1],
+                ],
+                pba: 0x02,
+            }),
+        });
+        let msix_enc = with_msix.encode().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            SNAPSHOT_VERSION,
+            "legacy INTx x86_64 snapshot must keep version 1"
+        );
+        assert_eq!(
+            u32::from_le_bytes(msix_enc[8..12].try_into().unwrap()),
+            X86_SNAPSHOT_VERSION_MSIX,
+            "x86_64 snapshot emitting PCI_MSIX state must bump version to 2"
+        );
+        assert!(msix_enc.len() > encoded.len());
+        assert_eq!(X86VmSnapshot::decode(&msix_enc).unwrap(), with_msix);
+
+        // Downgrading the version header of an MSI-X snapshot back to v1 must fail closed.
+        let mut bad_v1_msix = msix_enc.clone();
+        bad_v1_msix[8..12].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        assert!(X86VmSnapshot::decode(&bad_v1_msix)
+            .unwrap_err()
+            .contains("must not carry PCI_MSIX"));
 
         // Corrupt 1 bit and ensure CRC rejects it.
         let last = encoded.len() - 1;

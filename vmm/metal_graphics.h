@@ -184,7 +184,9 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) BOOL destroyed;
 @property (nonatomic) BOOL unmapping;
 @property (nonatomic) BOOL quarantined;
+@property (nonatomic) BOOL externalShm;
 @property (nonatomic, strong, nullable) NSMutableArray<dispatch_group_t> *releaseGroups;
+@property (nonatomic, strong, nullable) NSMutableArray<void (^)(void)> *idleWaiters;
 @end
 
 API_AVAILABLE(macos(27.0))
@@ -196,6 +198,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) BOOL allowGraphics;
 @property (nonatomic) BOOL allowDisplay;
 @property (nonatomic) BOOL allowRaytracing;
+@property (nonatomic) uint64_t clientCaps;
 @property (nonatomic, strong, nullable) id<MTLDevice> slotGpu;
 @property (nonatomic) uint64_t sessionToken;
 @property (nonatomic) NSUInteger pendingBuffers;
@@ -215,6 +218,7 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic) uint32_t clientId;
 @property (nonatomic) uint32_t slotId;
 @property (nonatomic) BOOL isPrivate;
+@property (nonatomic) BOOL overflowCharged;
 @property (nonatomic) uint64_t shmOffset;
 @property (nonatomic) uint64_t alignedLen;
 @property (nonatomic) uint64_t requestedLen;
@@ -222,10 +226,13 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, nullable) void *hostPtr;
 @property (nonatomic, strong, nullable) id<MTLBuffer> mtlBuffer;
 @property (nonatomic) uint64_t inFlightRefs;
+@property (nonatomic) uint64_t gpuWriteGen;
 @property (nonatomic) BOOL destroyed;
 @property (nonatomic) BOOL unmapping;
 @property (nonatomic) BOOL quarantined;
+@property (nonatomic) BOOL externalShm;
 @property (nonatomic, strong, nullable) NSMutableArray<dispatch_group_t> *releaseGroups;
+@property (nonatomic, strong, nullable) NSMutableArray<void (^)(void)> *idleWaiters;
 @end
 
 API_AVAILABLE(macos(27.0))
@@ -267,7 +274,13 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong) id obj;
 @property (nonatomic, copy, nullable) NSString *debugName;
 @property (nonatomic, strong, nullable) id journal;
+@property (nonatomic, strong, nullable) MTLLinkedFunctions *linkedFunctions;
 @end
+
+/* Build private MTLLinkedFunctions from sibling visible/intersection functions in a library. */
+API_AVAILABLE(macos(27.0))
+MTLLinkedFunctions *_Nullable kmtl_linked_functions_for_library(id<MTLLibrary> _Nullable lib,
+                                                                NSString *_Nullable excludeName);
 
 typedef struct {
   kmtl_handle_table_t textures;
@@ -283,25 +296,53 @@ typedef struct {
 
 typedef struct {
   KidoMetalBufferSlot *__unsafe_unretained _Nullable stack[KMTL_PIN_STACK_CAP];
+  bool stack_written[KMTL_PIN_STACK_CAP];
   size_t stack_count;
+  bool overflow_has_write;
   NSMutableSet<KidoMetalBufferSlot *> *__unsafe_unretained _Nullable overflow;
 } kmtl_pin_list_t;
 
-static inline void kmtl_pin_buffer(kmtl_pin_list_t *pl,
-                                   NSMutableSet<KidoMetalBufferSlot *> *_Nullable *_Nonnull overflowOut,
-                                   KidoMetalBufferSlot *slot) {
+static inline void kmtl_bump_slot_write_gen(KidoMetalBufferSlot *slot) {
+  if (!slot) return;
+  uint64_t g = slot.gpuWriteGen + 1ULL;
+  if (g < 2ULL) g = 2ULL;
+  slot.gpuWriteGen = g;
+}
+
+static inline void kmtl_pin_buffer_ex(kmtl_pin_list_t *pl,
+                                      NSMutableSet<KidoMetalBufferSlot *> *_Nullable *_Nonnull overflowOut,
+                                      KidoMetalBufferSlot *slot,
+                                      bool isWrite) {
   for (size_t i = 0; i < pl->stack_count; i++) {
-    if (pl->stack[i] == slot) return;
+    if (pl->stack[i] == slot) {
+      if (isWrite) pl->stack_written[i] = true;
+      return;
+    }
   }
   if (pl->stack_count < KMTL_PIN_STACK_CAP) {
-    pl->stack[pl->stack_count++] = slot;
+    pl->stack[pl->stack_count] = slot;
+    pl->stack_written[pl->stack_count] = isWrite;
+    pl->stack_count++;
     return;
   }
   if (!*overflowOut) {
     *overflowOut = [NSMutableSet set];
     pl->overflow = *overflowOut;
   }
+  if (isWrite) pl->overflow_has_write = true;
   [*overflowOut addObject:slot];
+}
+
+static inline void kmtl_pin_buffer(kmtl_pin_list_t *pl,
+                                   NSMutableSet<KidoMetalBufferSlot *> *_Nullable *_Nonnull overflowOut,
+                                   KidoMetalBufferSlot *slot) {
+  kmtl_pin_buffer_ex(pl, overflowOut, slot, true);
+}
+
+static inline void kmtl_pin_buffer_ro(kmtl_pin_list_t *pl,
+                                      NSMutableSet<KidoMetalBufferSlot *> *_Nullable *_Nonnull overflowOut,
+                                      KidoMetalBufferSlot *slot) {
+  kmtl_pin_buffer_ex(pl, overflowOut, slot, false);
 }
 
 typedef struct {
@@ -330,9 +371,14 @@ API_AVAILABLE(macos(27.0))
 @property (nonatomic, strong) dispatch_group_t inFlightGroup;
 @property (nonatomic, strong, nullable) VZCustomVirtioDevice *virtioDevice;
 @property (nonatomic, strong, nullable) VZVirtioSharedMemoryRegion *shmRegion;
+@property (nonatomic, nullable) void *externalShmBase;
+@property (nonatomic) uint64_t lastPresentedTexHandle;
+@property (nonatomic, strong, nullable) id<MTLEvent> producerSyncEvent;
+@property (nonatomic) uint64_t producerSyncSeq;
 @property (nonatomic) uint32_t hostPageSize;
 @property (nonatomic) uint64_t memoryLimitBytes;
 @property (nonatomic) uint64_t usedBytes;
+@property (nonatomic) uint64_t overflowVramBytes;
 @property (nonatomic) uint64_t nextHandle;
 @property (nonatomic) uint64_t nextSessionToken;
 @property (nonatomic) uint64_t deviceGeneration;

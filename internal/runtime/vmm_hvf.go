@@ -268,6 +268,13 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	if err := requireRegularFile(filepath.Join(snapDir, "state.bin")); err != nil {
 		return fmt.Errorf("snapshot state.bin: %w", err)
 	}
+	hasGPUCheckpoint, err := detectSnapshotGPUCheckpoint(snapDir)
+	if err != nil {
+		return err
+	}
+	if hasGPUCheckpoint {
+		info.GPU = true
+	}
 
 	cow := false
 	var cow3DiskArgs []string
@@ -286,7 +293,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 	}
 
 	forkMAC := kvmMAC(info.ID)
-	tryDaemon := !opts.NoDaemon
+	tryDaemon := !opts.NoDaemon && !hasGPUCheckpoint
 
 	for attempt := 0; attempt < vmmRestoreAttempts; attempt++ {
 		if attempt > 0 {
@@ -454,7 +461,11 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				return fmt.Errorf("create readiness pipe: %w", err)
 			}
 
-			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, cow3DiskArgs, nil, 3)
+			var gpuArgs []string
+			if hasGPUCheckpoint {
+				gpuArgs = appendHVFGPUArgs(nil, info)
+			}
+			args := rustVMMRestoreArgsWithDisk(info, snapDir, forkMAC, agentPort, nil, info.ExtraDisks, cow, cow3DiskArgs, gpuArgs, 3)
 			args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 			cmd := exec.Command(vmm, args...)
 			cmd.Dir = dir
@@ -543,4 +554,60 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 		return vzFailure(vmm, dir, msg)
 	}
 	return errors.New("VMM restore exhausted retry attempts")
+}
+
+func detectSnapshotGPUCheckpoint(snapDir string) (bool, error) {
+	kmstPath := filepath.Join(snapDir, "metal-state.kmst")
+	if _, err := os.Lstat(kmstPath); err == nil {
+		if err := requireRegularFile(kmstPath); err != nil {
+			return false, fmt.Errorf("snapshot metal-state.kmst: %w", err)
+		}
+		if err := requireRegularFile(filepath.Join(snapDir, "metal-bar4.shm")); err != nil {
+			return false, fmt.Errorf("snapshot metal-bar4.shm: %w", err)
+		}
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("snapshot metal-state.kmst: %w", err)
+	}
+	return false, nil
+}
+
+func appendHVFGPUArgs(args []string, info *Info) []string {
+	args = append(args, "--gpu")
+	if info.GPUMemoryMB > 0 {
+		args = append(args, "--gpu-memory", strconv.Itoa(info.GPUMemoryMB))
+	}
+	if info.GPUWorker != "" {
+		w := info.GPUWorker
+		if abs, err := filepath.Abs(w); err == nil {
+			w = abs
+		}
+		args = append(args, "--gpu-worker", w)
+	}
+	if info.GPUTrace != "" {
+		tracePath := info.GPUTrace
+		if abs, err := filepath.Abs(tracePath); err == nil {
+			tracePath = abs
+		}
+		args = append(args, "--gpu-trace", tracePath)
+	}
+	if info.GPUMode != "" {
+		args = append(args, "--gpu-mode", info.GPUMode)
+	}
+	if info.GPUMinMetal != "" {
+		args = append(args, "--gpu-min-metal", info.GPUMinMetal)
+	}
+	if info.GPUMaxMetal != "" {
+		args = append(args, "--gpu-max-metal", info.GPUMaxMetal)
+	}
+	if info.GPUMinFamily != "" {
+		args = append(args, "--gpu-min-family", info.GPUMinFamily)
+	}
+	if info.GPUMaxFamily != "" {
+		args = append(args, "--gpu-max-family", info.GPUMaxFamily)
+	}
+	if info.GPUDrainTimeoutMs != nil {
+		args = append(args, "--gpu-drain-timeout", strconv.FormatInt(*info.GPUDrainTimeoutMs, 10))
+	}
+	return args
 }

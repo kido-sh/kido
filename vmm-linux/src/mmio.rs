@@ -6,12 +6,16 @@ use crate::boot::{
 use crate::pci::PciBus;
 use crate::pl011::Pl011;
 use crate::pl031::Pl031;
+use crate::pci_msi::{Gicv2mFrame, GICV2M_BASE, GICV2M_SIZE};
+use crate::vmgenid::{VmGenId, VMGENID_MMIO_BASE, VMGENID_MMIO_SIZE};
 
 pub struct MmioBus {
     pl011: Arc<Pl011>,
     pl031: Arc<Pl031>,
     pci: Arc<PciBus>,
     ecam: EcamLayout,
+    gicv2m: Option<Arc<Gicv2mFrame>>,
+    vmgenid: Option<Arc<VmGenId>>,
 }
 
 impl MmioBus {
@@ -21,8 +25,23 @@ impl MmioBus {
             pl031,
             pci,
             ecam,
+            gicv2m: None,
+            vmgenid: None,
         }
     }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn with_vmgenid(mut self, vmgenid: Arc<VmGenId>) -> Self {
+        self.vmgenid = Some(vmgenid);
+        self
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn with_gicv2m(mut self, gicv2m: Arc<Gicv2mFrame>) -> Self {
+        self.gicv2m = Some(gicv2m);
+        self
+    }
+
 
     #[inline]
     fn in_range(addr: u64, len: usize, base: u64, size: u64) -> Option<u64> {
@@ -49,6 +68,20 @@ impl MmioBus {
             self.pl011.read(off, data);
         } else if let Some(off) = Self::in_range(addr, data.len(), PL031_BASE, PL031_SIZE) {
             self.pl031.read(off, data);
+        } else if let Some(off) = Self::in_range(addr, data.len(), GICV2M_BASE, GICV2M_SIZE) {
+            if let Some(ref gicv2m) = self.gicv2m {
+                gicv2m.read(off, data);
+            } else {
+                data.fill(0);
+            }
+        } else if let Some(off) =
+            Self::in_range(addr, data.len(), VMGENID_MMIO_BASE, VMGENID_MMIO_SIZE)
+        {
+            if let Some(ref vmgenid) = self.vmgenid {
+                vmgenid.mmio_read(off, data);
+            } else {
+                data.fill(0);
+            }
         } else if let Some(off) = Self::in_range(addr, data.len(), self.ecam.base, self.ecam.size) {
             self.pci.ecam_read(off, data);
         } else if Self::in_range(addr, data.len(), PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE).is_some() {
@@ -66,6 +99,12 @@ impl MmioBus {
             self.pl011.write(off, data);
         } else if let Some(off) = Self::in_range(addr, data.len(), PL031_BASE, PL031_SIZE) {
             self.pl031.write(off, data);
+        } else if let Some(off) = Self::in_range(addr, data.len(), GICV2M_BASE, GICV2M_SIZE) {
+            if let Some(ref gicv2m) = self.gicv2m {
+                gicv2m.write(off, data);
+            }
+        } else if Self::in_range(addr, data.len(), VMGENID_MMIO_BASE, VMGENID_MMIO_SIZE).is_some() {
+            // VMGenID MMIO aperture is strictly read-only; guest writes are ignored.
         } else if let Some(off) = Self::in_range(addr, data.len(), self.ecam.base, self.ecam.size) {
             self.pci.ecam_write(off, data);
         } else if Self::in_range(addr, data.len(), PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE).is_some() {

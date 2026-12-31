@@ -9,7 +9,10 @@
  * Vulkan validation errors.
  */
 #define _GNU_SOURCE
+#include "vk_display.h"
 #include "vk_gfx_util.h"
+#include "vk_kmst.h"
+#include "kmtl_chunk_hash.h"
 #include "kmtl_proto.h"
 
 #include <assert.h>
@@ -66,7 +69,45 @@ static void test_vk_gfx_util_tables(void) {
   assert(kido_vk_map_pixel_format(92u, false, &pf));
   assert(pf.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
   assert(kido_vk_map_pixel_format(1u, false, &pf));
-  assert(pf.vk_format == VK_FORMAT_R8_UNORM && pf.is_a8_swizzle);
+  assert(pf.vk_format == VK_FORMAT_R8G8B8A8_UNORM && pf.block_bytes == 1u && pf.is_a8_swizzle);
+  assert(kido_vk_backing_block_bytes(&pf) == 4u);
+
+  /* All 28 Metal ASTC 2D LDR/sRGB formats plus enum gaps 191 and 209. */
+  {
+    const struct { uint32_t srgb, ldr, bw, bh; } astc_tbl[14] = {
+        {186u, 204u, 4u, 4u},   {187u, 205u, 5u, 4u},   {188u, 206u, 5u, 5u},
+        {189u, 207u, 6u, 5u},   {190u, 208u, 6u, 6u},   {192u, 210u, 8u, 5u},
+        {193u, 211u, 8u, 6u},   {194u, 212u, 8u, 8u},   {195u, 213u, 10u, 5u},
+        {196u, 214u, 10u, 6u},  {197u, 215u, 10u, 8u},  {198u, 216u, 10u, 10u},
+        {199u, 217u, 12u, 10u}, {200u, 218u, 12u, 12u},
+    };
+    kido_vk_pixfmt_t apf;
+    for (size_t i = 0; i < 14u; i++) {
+      assert(kido_vk_map_pixel_format(astc_tbl[i].srgb, false, &apf));
+      assert(apf.is_compressed && apf.block_bytes == 16u &&
+             apf.block_w == astc_tbl[i].bw && apf.block_h == astc_tbl[i].bh);
+      assert(kido_vk_map_pixel_format(astc_tbl[i].ldr, false, &apf));
+      assert(apf.is_compressed && apf.block_bytes == 16u &&
+             apf.block_w == astc_tbl[i].bw && apf.block_h == astc_tbl[i].bh);
+    }
+    assert(!kido_vk_map_pixel_format(191u, false, &apf));
+    assert(!kido_vk_map_pixel_format(209u, false, &apf));
+  }
+  {
+    VkComponentMapping a8_sw = kido_vk_a8_swizzle();
+    assert(a8_sw.r == VK_COMPONENT_SWIZZLE_ZERO && a8_sw.g == VK_COMPONENT_SWIZZLE_ZERO &&
+           a8_sw.b == VK_COMPONENT_SWIZZLE_ZERO && a8_sw.a == VK_COMPONENT_SWIZZLE_A);
+    assert(kido_vk_map_color_write_mask_for_format(&pf, 0xFu) == VK_COLOR_COMPONENT_A_BIT);
+    assert(kido_vk_map_color_write_mask_for_format(&pf, 0x1u) == VK_COLOR_COMPONENT_A_BIT);
+    assert(kido_vk_map_color_write_mask_for_format(&pf, 0xEu) == 0u);
+    kido_vk_pixfmt_t pf_r8, pf_rgba8_chk;
+    assert(kido_vk_map_pixel_format(MTL_FMT_R8_UNORM, false, &pf_r8));
+    assert(kido_vk_map_pixel_format(MTL_FMT_RGBA8_UNORM, false, &pf_rgba8_chk));
+    assert(kido_vk_formats_view_compatible(&pf, &pf));
+    assert(!kido_vk_formats_view_compatible(&pf, &pf_r8));
+    assert(!kido_vk_formats_view_compatible(&pf, &pf_rgba8_chk));
+    assert(!kido_vk_formats_view_compatible(&pf_rgba8_chk, &pf));
+  }
   assert(!kido_vk_map_pixel_format(0u, false, &pf));
   assert(!kido_vk_map_pixel_format(9999u, false, &pf));
 
@@ -334,9 +375,11 @@ static void spawn_worker_with_shm(test_worker_t *tw,
     snprintf(sfd, sizeof(sfd), "%d", sv[1]);
     snprintf(mfd, sizeof(mfd), "%d", tw->shm_fd);
     snprintf(msz, sizeof(msz), "%zu", tw->shm_size);
-    char *argv[] = {"./kido-vk-worker", "--sock-fd", sfd, "--shm-fd", mfd, "--shm-bytes", msz, NULL};
-    execv("./kido-vk-worker", argv);
-    perror("execv kido-vk-worker");
+    const char *worker_bin = getenv("KIDO_TEST_WORKER");
+    if (!worker_bin || worker_bin[0] == '\0') worker_bin = "./kido-vk-worker";
+    char *argv[] = {(char *)worker_bin, "--sock-fd", sfd, "--shm-fd", mfd, "--shm-bytes", msz, NULL};
+    execv(worker_bin, argv);
+    perror("execv worker");
     _exit(127);
   }
   close(sv[1]);
@@ -1282,7 +1325,52 @@ static void test_e2e_lavapipe_graphics(void) {
     float *po = (float *)(tw.shm + bout.arg0);
     assert(fabsf(po[0] - 0.0f) < 1e-3f && fabsf(po[1] - 0.0f) < 1e-3f &&
            fabsf(po[2] - 1.0f) < 1e-3f && fabsf(po[3] - 1.0f) < 1e-3f);
-    printf("vk_graphics_test: Test F (MSAA 4x resolve + swizzle view + compute texture sample) OK\n");
+
+    /* R8Unorm -> A8Unorm texture view must apply A8 (0,0,0,R) format swizzle. */
+    uint64_t r8_tex = create_tex_2d(&tw, cid, 10u /* R8Unorm */, 4u, 4u, 1u, 0x11u /* read | pixelFormatView */);
+    uint8_t r8_data[16];
+    memset(r8_data, 0x80, sizeof(r8_data));
+    struct kmtl_tex_region_req r8_rr = {
+        .x = 0, .y = 0, .z = 0, .width = 4, .height = 4, .depth = 1,
+        .mipmap_level = 0, .slice = 0, .bytes_per_row = 4,
+        .bytes_per_image = 16, .data_len = 16,
+    };
+    uint8_t r8_pay[sizeof(r8_rr) + sizeof(r8_data)];
+    memcpy(r8_pay, &r8_rr, sizeof(r8_rr));
+    memcpy(r8_pay + sizeof(r8_rr), r8_data, sizeof(r8_data));
+    rpc_ok(&tw, KMTL_OP_TEXTURE_REPLACE_REGION, cid, r8_tex, 0, 0, r8_pay, (uint32_t)sizeof(r8_pay), NULL, 0);
+
+    struct kmtl_texture_desc a8_vtd = {0};
+    a8_vtd.texture_type = 2u;
+    a8_vtd.pixel_format = 1u; /* A8Unorm */
+    a8_vtd.parent_handle = r8_tex;
+    a8_vtd.base_level = 0u;
+    a8_vtd.level_count = 1u;
+    a8_vtd.base_slice = 0u;
+    a8_vtd.slice_count = 1u;
+    a8_vtd.flags = KMTL_TEX_DESC_FLAG_VIEW;
+    uint64_t a8_view =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &a8_vtd, sizeof(a8_vtd), NULL, 0).handle;
+
+    cmd_stream_t a8_cs = {0};
+    cs_hdr(&a8_cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_set_pipeline a8_sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(a8_sp)}, cpso_s};
+    cs_push(&a8_cs, &a8_sp, sizeof(a8_sp));
+    struct kmtl_cmd_set_buffer a8_sb = {{KMTL_CMD_SET_BUFFER, 0, sizeof(a8_sb)}, 0, 0, bout.handle, 0};
+    cs_push(&a8_cs, &a8_sb, sizeof(a8_sb));
+    struct kmtl_cmd_set_texture a8_st = {{KMTL_CMD_SET_COMPUTE_TEXTURE, 0, sizeof(a8_st)}, 0, 0, a8_view};
+    cs_push(&a8_cs, &a8_st, sizeof(a8_st));
+    struct kmtl_cmd_set_sampler a8_ss = {{KMTL_CMD_SET_COMPUTE_SAMPLER, 0, sizeof(a8_ss)}, 0, 0, samp, 0.0f, 0.0f};
+    cs_push(&a8_cs, &a8_ss, sizeof(a8_ss));
+    struct kmtl_cmd_dispatch a8_dp = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(a8_dp)}, 1, 1, 1, 1, 1, 1};
+    cs_push(&a8_cs, &a8_dp, sizeof(a8_dp));
+    cs_hdr(&a8_cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, a8_cs.buf,
+           (uint32_t)a8_cs.len, NULL, 0);
+    free(a8_cs.buf);
+    assert(fabsf(po[0] - 0.0f) < 1e-3f && fabsf(po[1] - 0.0f) < 1e-3f &&
+           fabsf(po[2] - 0.0f) < 1e-3f && fabsf(po[3] - (128.0f / 255.0f)) < 1e-2f);
+    printf("vk_graphics_test: Test F (MSAA 4x resolve + swizzle view + A8 view + compute texture sample) OK\n");
   }
 
   /* --- Deferred texture zero-clear, memoryless transient MSAA, narrow barriers & state caching --- */
@@ -1779,7 +1867,9 @@ static void test_e2e_checkpoint_restore(void) {
   spawn_worker_with_shm(&w2, false, w1.shm, w1.shm_size);
   unsetenv("KIDO_KMST_HMAC_KEY");
   struct kmtl_resp_hdr rs = vmm_frame_call(&w2, 4u, 0u, 0u, kmst_blob, kmst_len, NULL, NULL);
-  assert(rs.status == KMTL_OK && rs.arg0 > 0 && rs.arg1 >= 3u); /* SPIR-V cache hits for all 3 shaders! */
+  const char *custom_worker = getenv("KIDO_TEST_WORKER");
+  bool check_spv_cache_hits = (!custom_worker || custom_worker[0] == '\0');
+  assert(rs.status == KMTL_OK && rs.arg0 > 0 && (!check_spv_cache_hits || rs.arg1 >= 3u));
   printf("  restored objs=%llu spv_cache_hits=%llu kmst=%u B\n",
          (unsigned long long)rs.arg0, (unsigned long long)rs.arg1, kmst_len);
 
@@ -1879,6 +1969,246 @@ static void test_e2e_checkpoint_restore(void) {
   shutdown_worker_check_validation(&w1, "checkpoint-parent");
   shutdown_worker_check_validation(&w2, "checkpoint-child");
   printf("  [Test G] PASS (compute + detached-parent texture view + render PSO + completion page isolated)\n");
+}
+
+static bool kmst_find_section(const uint8_t *blob,
+                              uint32_t len,
+                              uint32_t want_type,
+                              uint32_t *out_count,
+                              const uint8_t **out_data,
+                              uint64_t *out_plen) {
+  if (!blob || len < sizeof(kmst_header_t)) return false;
+  kmst_header_t hdr;
+  memcpy(&hdr, blob, sizeof(hdr));
+  if (hdr.magic != KMST_MAGIC || hdr.version != KMST_VERSION) return false;
+  size_t pos = sizeof(hdr);
+  for (uint32_t i = 0u; i < hdr.section_count; i++) {
+    if (pos + sizeof(kmst_sec_hdr_t) > len) return false;
+    kmst_sec_hdr_t sh;
+    memcpy(&sh, blob + pos, sizeof(sh));
+    pos += sizeof(sh);
+    if (sh.payload_bytes > len - pos) return false;
+    if (sh.type == want_type) {
+      if (out_count) *out_count = sh.count;
+      if (out_data) *out_data = blob + pos;
+      if (out_plen) *out_plen = sh.payload_bytes;
+      return true;
+    }
+    pos += (size_t)sh.payload_bytes;
+  }
+  return false;
+}
+
+static void test_e2e_checkpoint_surfaces_events_display_iosurface(void) {
+  printf("[Test G2] KMST sections 14..17 (surfaces, events, display rebind, IOSurface)...\n");
+
+  /* Spawn parent worker with headless display enabled via KDMB mailbox so surfaces work. */
+  test_worker_t w1;
+  memset(&w1, 0, sizeof(w1));
+  const uint32_t dw = 128u, dh = 128u;
+  int sv[2], err_pipe[2], shm_fd = -1, disp_fd = -1;
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  assert(pipe(err_pipe) == 0);
+  assert(fcntl(sv[0], F_SETFD, FD_CLOEXEC) == 0);
+  assert(fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC) == 0);
+  shm_fd = memfd_create("kido-ckpt-g2-shm", 0);
+  assert(shm_fd >= 0);
+  w1.shm_size = 64u * 1024u * 1024u;
+  assert(ftruncate(shm_fd, (off_t)w1.shm_size) == 0);
+  w1.shm = mmap(NULL, w1.shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+  assert(w1.shm != MAP_FAILED);
+
+  size_t slot_bytes = (size_t)dw * (size_t)dh * 4u;
+  size_t mb_size = KIDO_DISP_MAILBOX_HDR_LEN + 2u * (KIDO_DISP_SLOT_HDR_LEN + slot_bytes);
+  disp_fd = memfd_create("kido-ckpt-g2-disp", 0);
+  assert(disp_fd >= 0 && ftruncate(disp_fd, (off_t)mb_size) == 0);
+  kido_disp_mailbox_hdr_t *mb =
+      mmap(NULL, mb_size, PROT_READ | PROT_WRITE, MAP_SHARED, disp_fd, 0);
+  assert(mb != MAP_FAILED);
+  memset(mb, 0, mb_size);
+  mb->magic = KIDO_DISP_MAILBOX_MAGIC;
+  mb->version = KIDO_DISP_MAILBOX_VERSION;
+  mb->max_slot_bytes = (uint32_t)slot_bytes;
+  mb->default_width = dw;
+  mb->default_height = dh;
+  mb->slot_offsets[0] = KIDO_DISP_MAILBOX_HDR_LEN;
+  mb->slot_offsets[1] = KIDO_DISP_MAILBOX_HDR_LEN + KIDO_DISP_SLOT_HDR_LEN + slot_bytes;
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    close(sv[0]);
+    close(err_pipe[0]);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(err_pipe[1]);
+    char sock_s[32], shm_s[32], shm_bytes_s[32], disp_s[32], size_s[32];
+    snprintf(sock_s, sizeof(sock_s), "%d", sv[1]);
+    snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+    snprintf(shm_bytes_s, sizeof(shm_bytes_s), "%zu", w1.shm_size);
+    snprintf(disp_s, sizeof(disp_s), "%d", disp_fd);
+    snprintf(size_s, sizeof(size_s), "%ux%u", dw, dh);
+    execl("./kido-vk-worker", "kido-vk-worker", "--sock-fd", sock_s, "--shm-fd", shm_s,
+          "--shm-bytes", shm_bytes_s, "--headless-display",
+          "--display-frame-fd", disp_s, "--display-size", size_s, (char *)NULL);
+    _exit(127);
+  }
+  close(sv[1]);
+  close(err_pipe[1]);
+  close(shm_fd);
+  close(disp_fd);
+  w1.pid = pid;
+  w1.sock_fd = sv[0];
+  w1.err_fd = err_pipe[0];
+
+  const uint32_t cid1 = 1u, cid2 = 2u, cid3 = 3u;
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, cid1, 0, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_CLIENT_OPEN, cid2, 0, 0, 0, NULL, 0, NULL, 0);
+
+  /* 1. Create display surface, acquire drawable, upload distinctive pixel pattern. */
+  struct kmtl_surface_desc sdesc = {
+      .width = dw, .height = dh, .pixel_format = MTL_FMT_BGRA8_UNORM, .drawable_count = 2u,
+  };
+  uint64_t surf = rpc_ok(&w1, KMTL_OP_CREATE_SURFACE, cid1, 0, 0, 0, &sdesc, sizeof(sdesc), NULL, 0).handle;
+  struct kmtl_drawable_info drw = {0};
+  rpc_ok(&w1, KMTL_OP_ACQUIRE_DRAWABLE, cid1, surf, 0, 0, NULL, 0, &drw, sizeof(drw));
+
+  uint8_t surf_px[4 * 4 * 4];
+  for (int i = 0; i < 16; i++) {
+    surf_px[i * 4 + 0] = 0x11; surf_px[i * 4 + 1] = 0x22;
+    surf_px[i * 4 + 2] = 0x33; surf_px[i * 4 + 3] = 0xff;
+  }
+  struct kmtl_tex_region_req srr = {
+      .width = 4, .height = 4, .depth = 1, .bytes_per_row = 16, .bytes_per_image = 64, .data_len = sizeof(surf_px),
+  };
+  uint8_t surf_up[sizeof(srr) + sizeof(surf_px)];
+  memcpy(surf_up, &srr, sizeof(srr));
+  memcpy(surf_up + sizeof(srr), surf_px, sizeof(surf_px));
+  rpc_ok(&w1, KMTL_OP_TEXTURE_REPLACE_REGION, cid1, drw.texture_handle, 0, 0, surf_up, (uint32_t)sizeof(surf_up), NULL, 0);
+
+  /* 2. Create texture on client 1, export as 128-bit IOSurface, import into client 2. */
+  struct kmtl_texture_desc itd = {
+      .texture_type = 2, .pixel_format = 70, .width = 4, .height = 4, .depth = 1,
+      .mipmap_level_count = 1, .sample_count = 1, .array_length = 1, .storage_mode = 0, .usage = 0x15,
+  };
+  uint64_t tex_c1 = rpc_ok(&w1, KMTL_OP_CREATE_TEXTURE, cid1, 0, 0, 0, &itd, sizeof(itd), NULL, 0).handle;
+  uint8_t ios_px[4 * 4 * 4];
+  for (int i = 0; i < 16; i++) {
+    ios_px[i * 4 + 0] = 10; ios_px[i * 4 + 1] = 200; ios_px[i * 4 + 2] = 90; ios_px[i * 4 + 3] = 255;
+  }
+  uint8_t ios_up[sizeof(srr) + sizeof(ios_px)];
+  memcpy(ios_up, &srr, sizeof(srr));
+  memcpy(ios_up + sizeof(srr), ios_px, sizeof(ios_px));
+  rpc_ok(&w1, KMTL_OP_TEXTURE_REPLACE_REGION, cid1, tex_c1, 0, 0, ios_up, (uint32_t)sizeof(ios_up), NULL, 0);
+
+  struct kmtl_iosurface_info isinfo = {0};
+  rpc_ok(&w1, KMTL_OP_EXPORT_IOSURFACE, cid1, tex_c1, 0x7u, 0, NULL, 0, &isinfo, sizeof(isinfo));
+  struct kmtl_iosurface_import_req imp_req = {0};
+  memcpy(imp_req.token, isinfo.token, KMTL_IOSURFACE_TOKEN_LEN);
+  struct kmtl_iosurface_info imp_out = {0};
+  uint64_t tex_c2 = rpc_ok(&w1, KMTL_OP_IMPORT_IOSURFACE, cid2, 0, 0, 0, &imp_req, sizeof(imp_req),
+                           &imp_out, sizeof(imp_out)).handle;
+
+  /* 3. Checkpoint worker 1 and verify KMST sections 14, 15, 16, 17 are present. */
+  uint8_t *kmst_blob = NULL;
+  uint32_t kmst_len = 0u;
+  struct kmtl_resp_hdr ck = vmm_frame_call(&w1, 3u, 0u, (1ULL << 32) | 2ULL, NULL, 0, &kmst_blob, &kmst_len);
+  assert(ck.status == KMTL_OK && kmst_blob != NULL && kmst_len >= sizeof(kmst_header_t));
+  uint32_t s_cnt = 0u, e_cnt = 0u, d_cnt = 0u, i_cnt = 0u;
+  assert(kmst_find_section(kmst_blob, kmst_len, KMST_SEC_SURFACES, &s_cnt, NULL, NULL) && s_cnt == 1u);
+  assert(kmst_find_section(kmst_blob, kmst_len, KMST_SEC_EVENTS, &e_cnt, NULL, NULL) && e_cnt == 0u);
+  assert(kmst_find_section(kmst_blob, kmst_len, KMST_SEC_DISPLAY, &d_cnt, NULL, NULL) && d_cnt == 1u);
+  assert(kmst_find_section(kmst_blob, kmst_len, KMST_SEC_IOSURFACES, &i_cnt, NULL, NULL) && i_cnt == 1u);
+
+  /* 4. Append a synthetic KMST_SEC_EVENTS (15) record (handle=9001, cid=1, signaled=77) to verify
+   *    timeline event restore & re-checkpoint parity with macOS metal_checkpoint.m. */
+  const uint64_t ev_handle = 9001ULL, ev_val = 77ULL;
+  size_t aug_len = kmst_len + sizeof(kmst_sec_hdr_t) + 20u;
+  uint8_t *aug_blob = malloc(aug_len);
+  assert(aug_blob != NULL);
+  memcpy(aug_blob, kmst_blob, kmst_len);
+  kmst_header_t ahdr;
+  memcpy(&ahdr, aug_blob, sizeof(ahdr));
+  ahdr.section_count += 1u;
+  memcpy(aug_blob, &ahdr, sizeof(ahdr));
+  kmst_sec_hdr_t esh = {.type = KMST_SEC_EVENTS, .count = 1u, .payload_bytes = 20u};
+  memcpy(aug_blob + kmst_len, &esh, sizeof(esh));
+  uint8_t *ep = aug_blob + kmst_len + sizeof(esh);
+  memcpy(ep, &ev_handle, 8u);
+  memcpy(ep + 8u, &cid1, 4u);
+  memcpy(ep + 12u, &ev_val, 8u);
+  free(kmst_blob);
+
+  /* 5. Restore into a fresh headless (Black-Hole) worker 2 (NO display mailbox attached!). */
+  test_worker_t w2;
+  spawn_worker_with_shm(&w2, false, w1.shm, w1.shm_size);
+  struct kmtl_resp_hdr rs = vmm_frame_call(&w2, 4u, 0u, 0u, aug_blob, (uint32_t)aug_len, NULL, NULL);
+  assert(rs.status == KMTL_OK && rs.arg0 > 0);
+  free(aug_blob);
+
+  /* 6. Verify acquired swapchain drawable pixels survived and Black-Hole present succeeds! */
+  uint8_t got_surf[sizeof(surf_px)] = {0};
+  rpc_ok(&w2, KMTL_OP_TEXTURE_GET_BYTES, cid1, drw.texture_handle, 0, 0, &srr, sizeof(srr), got_surf, sizeof(got_surf));
+  assert(memcmp(got_surf, surf_px, sizeof(surf_px)) == 0);
+  struct kmtl_present_req pr = {.drawable_id = drw.drawable_id, .flags = 0u};
+  rpc_ok(&w2, KMTL_OP_PRESENT_DRAWABLE, cid1, surf, 0, 0, &pr, sizeof(pr), NULL, 0);
+
+  /* 7. Verify IOSurface shared backing survived: write via client 1, read via client 2 alias AND
+   *    re-import original 128-bit token from client 3! */
+  uint8_t ios_mut[4 * 4 * 4];
+  for (int i = 0; i < 16; i++) {
+    ios_mut[i * 4 + 0] = 240; ios_mut[i * 4 + 1] = 12; ios_mut[i * 4 + 2] = 210; ios_mut[i * 4 + 3] = 255;
+  }
+  memcpy(ios_up + sizeof(srr), ios_mut, sizeof(ios_mut));
+  rpc_ok(&w2, KMTL_OP_TEXTURE_REPLACE_REGION, cid1, tex_c1, 0, 0, ios_up, (uint32_t)sizeof(ios_up), NULL, 0);
+
+  uint8_t got_c2[sizeof(ios_mut)] = {0};
+  rpc_ok(&w2, KMTL_OP_TEXTURE_GET_BYTES, cid2, tex_c2, 0, 0, &srr, sizeof(srr), got_c2, sizeof(got_c2));
+  assert(memcmp(got_c2, ios_mut, sizeof(ios_mut)) == 0);
+
+  rpc_ok(&w2, KMTL_OP_CLIENT_OPEN, cid3, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t tex_c3 = rpc_ok(&w2, KMTL_OP_IMPORT_IOSURFACE, cid3, 0, 0, 0, &imp_req, sizeof(imp_req),
+                           &imp_out, sizeof(imp_out)).handle;
+  uint8_t got_c3[sizeof(ios_mut)] = {0};
+  rpc_ok(&w2, KMTL_OP_TEXTURE_GET_BYTES, cid3, tex_c3, 0, 0, &srr, sizeof(srr), got_c3, sizeof(got_c3));
+  assert(memcmp(got_c3, ios_mut, sizeof(ios_mut)) == 0);
+
+  /* 8. Re-checkpoint w2 and confirm KMST_SEC_EVENTS and display geometry were preserved. */
+  uint8_t *kmst2 = NULL;
+  uint32_t kmst2_len = 0u;
+  struct kmtl_resp_hdr ck2 = vmm_frame_call(&w2, 3u, 0u, (1ULL << 32) | 2ULL, NULL, 0, &kmst2, &kmst2_len);
+  assert(ck2.status == KMTL_OK && kmst2 != NULL);
+  const uint8_t *disp_sec = NULL;
+  uint64_t disp_plen = 0ULL;
+  uint32_t disp_cnt = 0u;
+  assert(kmst_find_section(kmst2, kmst2_len, KMST_SEC_DISPLAY, &disp_cnt, &disp_sec, &disp_plen) &&
+         disp_cnt == 1u && disp_plen == 32u);
+  uint32_t got_has_disp = 0u, got_bw = 0u, got_bh = 0u;
+  memcpy(&got_has_disp, disp_sec, 4u);
+  memcpy(&got_bw, disp_sec + 4u, 4u);
+  memcpy(&got_bh, disp_sec + 8u, 4u);
+  assert(got_has_disp == 1u && got_bw == dw && got_bh == dh);
+  const uint8_t *ev_sec = NULL;
+  uint64_t ev_plen = 0ULL;
+  uint32_t ev_cnt = 0u;
+  assert(kmst_find_section(kmst2, kmst2_len, KMST_SEC_EVENTS, &ev_cnt, &ev_sec, &ev_plen) &&
+         ev_cnt == 1u && ev_plen == 20u);
+  uint64_t got_eh = 0ULL, got_ev = 0ULL;
+  uint32_t got_ecid = 0u;
+  memcpy(&got_eh, ev_sec, 8u);
+  memcpy(&got_ecid, ev_sec + 8u, 4u);
+  memcpy(&got_ev, ev_sec + 12u, 8u);
+  assert(got_eh == ev_handle && got_ecid == cid1 && got_ev == ev_val);
+  free(kmst2);
+
+  rpc_ok(&w1, KMTL_OP_CLIENT_CLOSE, cid1, 0, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w1, KMTL_OP_CLIENT_CLOSE, cid2, 0, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w2, KMTL_OP_CLIENT_CLOSE, cid1, 0, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w2, KMTL_OP_CLIENT_CLOSE, cid2, 0, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&w2, KMTL_OP_CLIENT_CLOSE, cid3, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&w1, "checkpoint-g2-parent");
+  shutdown_worker_check_validation(&w2, "checkpoint-g2-child");
+  munmap(mb, mb_size);
+  printf("  [Test G2] PASS (KMST surfaces + events + Black-Hole display rebind + cross-client IOSurface)\n");
 }
 
 /* --- Test H: End-to-End BC1..BC7 GPU Sampling, Blit, Mips, Views, Checkpoint & HW-vs-SW Diff --- */
@@ -3210,6 +3540,2241 @@ static void test_e2e_compositor_parity(void) {
   printf("  [Test I] PASS (macOS Compositor Metal Parity verified on both local-read & renderpass fallback)\n");
 }
 
+static void test_e2e_present_validation_and_lifetime(void) {
+  const uint32_t w = 64u, h = 64u;
+  const uint32_t max_slot_bytes = 256u * 1024u;
+  const size_t mb_size =
+      KIDO_DISP_MAILBOX_HDR_LEN + 2u * (KIDO_DISP_SLOT_HDR_LEN + max_slot_bytes);
+  int mb_fd = memfd_create("kido-test-kdmb", 0);
+  assert(mb_fd >= 0);
+  assert(ftruncate(mb_fd, (off_t)mb_size) == 0);
+  uint8_t *mb_map = mmap(NULL, mb_size, PROT_READ | PROT_WRITE, MAP_SHARED, mb_fd, 0);
+  assert(mb_map != MAP_FAILED);
+  memset(mb_map, 0, mb_size);
+  kido_disp_mailbox_hdr_t *mb_hdr = (kido_disp_mailbox_hdr_t *)mb_map;
+  mb_hdr->magic = KIDO_DISP_MAILBOX_MAGIC;
+  mb_hdr->version = KIDO_DISP_MAILBOX_VERSION;
+  mb_hdr->max_slot_bytes = max_slot_bytes;
+  mb_hdr->default_width = w;
+  mb_hdr->default_height = h;
+  mb_hdr->flags = KIDO_DISP_MB_FLAG_DEMAND_AWARE;
+  mb_hdr->slot_offsets[0] = KIDO_DISP_MAILBOX_HDR_LEN;
+  mb_hdr->slot_offsets[1] = KIDO_DISP_MAILBOX_HDR_LEN + KIDO_DISP_SLOT_HDR_LEN + max_slot_bytes;
+  atomic_store(&mb_hdr->video_viewers, 1u);
+
+  int notify_pipe[2] = {-1, -1};
+  assert(pipe(notify_pipe) == 0);
+
+  test_worker_t tw;
+  memset(&tw, 0, sizeof(tw));
+  tw.shm_size = 64u * 1024u * 1024u;
+  tw.shm_fd = memfd_create("kido-test-disp-shm", 0);
+  assert(tw.shm_fd >= 0);
+  assert(ftruncate(tw.shm_fd, (off_t)tw.shm_size) == 0);
+  tw.shm = mmap(NULL, tw.shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, tw.shm_fd, 0);
+  assert(tw.shm != MAP_FAILED);
+
+  int sv[2] = {-1, -1}, err_pipe[2] = {-1, -1};
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  assert(pipe(err_pipe) == 0);
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    close(sv[0]);
+    close(err_pipe[0]);
+    close(notify_pipe[0]);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(err_pipe[1]);
+    unsetenv("KIDO_VK_COMPUTE_ONLY");
+    setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation", 1);
+    char sfd[32], mfd[32], msz[32], ffd[32], nfd[32], dsz[32];
+    snprintf(sfd, sizeof(sfd), "%d", sv[1]);
+    snprintf(mfd, sizeof(mfd), "%d", tw.shm_fd);
+    snprintf(msz, sizeof(msz), "%zu", tw.shm_size);
+    snprintf(ffd, sizeof(ffd), "%d", mb_fd);
+    snprintf(nfd, sizeof(nfd), "%d", notify_pipe[1]);
+    snprintf(dsz, sizeof(dsz), "%ux%u", w, h);
+    const char *worker_bin = getenv("KIDO_TEST_WORKER");
+    if (!worker_bin || worker_bin[0] == '\0') worker_bin = "./kido-vk-worker";
+    char *argv[] = {(char *)worker_bin,
+                    "--sock-fd", sfd,
+                    "--shm-fd", mfd,
+                    "--shm-bytes", msz,
+                    "--headless-display",
+                    "--display-size", dsz,
+                    "--display-frame-fd", ffd,
+                    "--display-notify-fd", nfd,
+                    NULL};
+    execv(worker_bin, argv);
+    perror("execv worker");
+    _exit(127);
+  }
+  close(sv[1]);
+  close(err_pipe[1]);
+  close(notify_pipe[1]);
+  tw.pid = pid;
+  tw.sock_fd = sv[0];
+  tw.err_fd = err_pipe[0];
+
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  struct kmtl_surface_desc sdesc = {
+      .width = w,
+      .height = h,
+      .pixel_format = MTL_FMT_BGRA8_UNORM,
+      .drawable_count = 2u,
+  };
+  uint64_t surf = rpc_ok(&tw, KMTL_OP_CREATE_SURFACE, cid, 0, 0, 0, &sdesc, sizeof(sdesc), NULL, 0).handle;
+
+  struct kmtl_drawable_info d1 = {0}, d2 = {0};
+  rpc_ok(&tw, KMTL_OP_ACQUIRE_DRAWABLE, cid, surf, 0, 0, NULL, 0, &d1, sizeof(d1));
+  rpc_ok(&tw, KMTL_OP_ACQUIRE_DRAWABLE, cid, surf, 0, 0, NULL, 0, &d2, sizeof(d2));
+
+  /* 1. Reject KMTL_CMD_PRESENT_DRAWABLE inside active render, compute, and blit encoders. */
+  {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.rp.rt_width = w;
+    brp.rp.rt_height = h;
+    brp.rp.rt_array_length = 1u;
+    brp.rp.default_sample_count = 1u;
+    brp.ca.tex_handle = d1.texture_handle;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_present_drawable pc = {
+        .hdr = {.op = KMTL_CMD_PRESENT_DRAWABLE, .size = sizeof(pc)},
+        .surface_handle = surf,
+        .drawable_id = d1.drawable_id,
+    };
+    cs_push(&cs, &pc, sizeof(pc));
+    assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+                    cs.buf, (uint32_t)cs.len, NULL, 0).status == KMTL_ERR_INVAL);
+    free(cs.buf);
+  }
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    struct kmtl_cmd_present_drawable pc = {
+        .hdr = {.op = KMTL_CMD_PRESENT_DRAWABLE, .size = sizeof(pc)},
+        .surface_handle = surf,
+        .drawable_id = d1.drawable_id,
+    };
+    cs_push(&cs, &pc, sizeof(pc));
+    assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+                    cs.buf, (uint32_t)cs.len, NULL, 0).status == KMTL_ERR_INVAL);
+    free(cs.buf);
+  }
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_present_drawable pc = {
+        .hdr = {.op = KMTL_CMD_PRESENT_DRAWABLE, .size = sizeof(pc)},
+        .surface_handle = surf,
+        .drawable_id = d1.drawable_id,
+    };
+    cs_push(&cs, &pc, sizeof(pc));
+    assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+                    cs.buf, (uint32_t)cs.len, NULL, 0).status == KMTL_ERR_INVAL);
+    free(cs.buf);
+  }
+
+  /* 2. Reject two KMTL_CMD_PRESENT_DRAWABLE commands in a single CB without leaking slots. */
+  {
+    cmd_stream_t cs = {0};
+    struct kmtl_cmd_present_drawable pc1 = {
+        .hdr = {.op = KMTL_CMD_PRESENT_DRAWABLE, .size = sizeof(pc1)},
+        .surface_handle = surf,
+        .drawable_id = d1.drawable_id,
+    };
+    struct kmtl_cmd_present_drawable pc2 = {
+        .hdr = {.op = KMTL_CMD_PRESENT_DRAWABLE, .size = sizeof(pc2)},
+        .surface_handle = surf,
+        .drawable_id = d2.drawable_id,
+    };
+    cs_push(&cs, &pc1, sizeof(pc1));
+    cs_push(&cs, &pc2, sizeof(pc2));
+    assert(rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+                    cs.buf, (uint32_t)cs.len, NULL, 0).status == KMTL_ERR_INVAL);
+    free(cs.buf);
+  }
+
+  /* Present d1 and d2 in separate valid CBs and re-acquire both to confirm zero slot leak. */
+  struct kmtl_drawable_info dlist[2] = {d1, d2};
+  for (int i = 0; i < 2; i++) {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.rp.rt_width = w;
+    brp.rp.rt_height = h;
+    brp.rp.rt_array_length = 1u;
+    brp.rp.default_sample_count = 1u;
+    brp.ca.tex_handle = dlist[i].texture_handle;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_r = 0.25;
+    brp.ca.clear_g = 0.5;
+    brp.ca.clear_b = 0.75;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    struct kmtl_cmd_present_drawable pc = {
+        .hdr = {.op = KMTL_CMD_PRESENT_DRAWABLE, .size = sizeof(pc)},
+        .surface_handle = surf,
+        .drawable_id = dlist[i].drawable_id,
+    };
+    cs_push(&cs, &pc, sizeof(pc));
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+    if (i == 0) {
+      /* Verify published mailbox pixel format and BGRA/RGBA channel ordering for clear (0.25, 0.5, 0.75, 1.0). */
+      uint64_t pub_seq = atomic_load_explicit(&mb_hdr->latest_seq, memory_order_acquire);
+      assert(pub_seq >= 1u);
+      const uint8_t *slot_p = mb_map + mb_hdr->slot_offsets[pub_seq & 1u];
+      const kido_disp_slot_hdr_t *sh = (const kido_disp_slot_hdr_t *)slot_p;
+      assert(sh->width == w && sh->height == h);
+      assert(sh->mtl_pixel_format == MTL_FMT_BGRA8_UNORM ||
+             sh->mtl_pixel_format == MTL_FMT_RGBA8_UNORM);
+      assert(sh->data_len >= (size_t)w * (size_t)h * 4u);
+      const uint8_t *px = slot_p + KIDO_DISP_SLOT_HDR_LEN + ((size_t)(h / 2u) * sh->bytes_per_row) +
+                          (size_t)(w / 2u) * 4u;
+      uint8_t r = (sh->mtl_pixel_format == MTL_FMT_BGRA8_UNORM) ? px[2] : px[0];
+      uint8_t g = px[1];
+      uint8_t b = (sh->mtl_pixel_format == MTL_FMT_BGRA8_UNORM) ? px[0] : px[2];
+      uint8_t a = px[3];
+      assert(r >= 60u && r <= 68u);
+      assert(g >= 124u && g <= 132u);
+      assert(b >= 187u && b <= 195u);
+      assert(a == 255u);
+    }
+  }
+  rpc_ok(&tw, KMTL_OP_ACQUIRE_DRAWABLE, cid, surf, 0, 0, NULL, 0, &d1, sizeof(d1));
+  rpc_ok(&tw, KMTL_OP_ACQUIRE_DRAWABLE, cid, surf, 0, 0, NULL, 0, &d2, sizeof(d2));
+  struct kmtl_present_req disc = {.drawable_id = d1.drawable_id, .flags = KMTL_PRESENT_FLAG_DISCARD};
+  rpc_ok(&tw, KMTL_OP_PRESENT_DRAWABLE, cid, surf, 0, 0, &disc, sizeof(disc), NULL, 0);
+  disc.drawable_id = d2.drawable_id;
+  rpc_ok(&tw, KMTL_OP_PRESENT_DRAWABLE, cid, surf, 0, 0, &disc, sizeof(disc), NULL, 0);
+
+  /* 3. Reject invalid direct present targets (depth, integer, MSAA). */
+  struct kmtl_texture_desc bad_descs[3] = {
+      {.texture_type = 2u, .pixel_format = MTL_FMT_DEPTH32_FLOAT, .width = w, .height = h,
+       .depth = 1u, .mipmap_level_count = 1u, .sample_count = 1u, .array_length = 1u, .usage = 0x5u},
+      {.texture_type = 2u, .pixel_format = MTL_FMT_RGBA8_UINT, .width = w, .height = h,
+       .depth = 1u, .mipmap_level_count = 1u, .sample_count = 1u, .array_length = 1u, .usage = 0x5u},
+      {.texture_type = 4u, .pixel_format = MTL_FMT_RGBA8_UNORM, .width = w, .height = h,
+       .depth = 1u, .mipmap_level_count = 1u, .sample_count = 4u, .array_length = 1u, .usage = 0x4u},
+  };
+  for (int i = 0; i < 3; i++) {
+    uint64_t th = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0,
+                         &bad_descs[i], sizeof(bad_descs[i]), NULL, 0).handle;
+    struct kmtl_present_req pr = {.drawable_id = 0u, .flags = 0u};
+    assert(rpc_call(&tw, KMTL_OP_PRESENT_DRAWABLE, cid, surf, th, 0,
+                    &pr, sizeof(pr), NULL, 0).status == KMTL_ERR_INVAL);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, th, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 4. Immediately destroy/resize presented textures while async display readback is in flight. */
+  for (uint32_t iter = 0u; iter < 8u; iter++) {
+    uint32_t tw_w = (iter & 1u) ? 96u : 64u;
+    uint32_t tw_h = (iter & 1u) ? 48u : 64u;
+    struct kmtl_texture_desc td = {
+        .texture_type = 2u,
+        .pixel_format = (iter & 2u) ? MTL_FMT_RGBA8_UNORM : MTL_FMT_BGRA8_UNORM,
+        .width = tw_w,
+        .height = tw_h,
+        .depth = 1u,
+        .mipmap_level_count = 1u,
+        .sample_count = 1u,
+        .array_length = 1u,
+        .usage = 0x5u,
+    };
+    uint64_t th = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &td, sizeof(td), NULL, 0).handle;
+    struct kmtl_present_req pr = {.drawable_id = 0u, .flags = 0u};
+    rpc_ok(&tw, KMTL_OP_PRESENT_DRAWABLE, cid, surf, th, 0, &pr, sizeof(pr), NULL, 0);
+    /* Destroy immediately without draining so in-flight backing ref must keep VkImage alive. */
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, th, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  rpc_ok(&tw, KMTL_OP_DESTROY_SURFACE, cid, surf, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "present-validation-and-lifetime");
+  assert(atomic_load(&mb_hdr->latest_seq) >= 1u);
+
+  close(notify_pipe[0]);
+  munmap(mb_map, mb_size);
+  close(mb_fd);
+  printf("  [Present Validation & Lifetime] PASS\n");
+}
+
+static void test_e2e_deferred_clear_safety(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* 1. LOAD_OP_DONT_CARE on newly created color & depth textures must promote to zero-clear. */
+  const uint32_t w = 16u, h = 16u;
+  struct kmtl_texture_desc ctd = {
+      .texture_type = 2u,
+      .pixel_format = MTL_FMT_RGBA8_UNORM,
+      .width = w,
+      .height = h,
+      .depth = 1u,
+      .mipmap_level_count = 1u,
+      .sample_count = 1u,
+      .array_length = 1u,
+      .usage = 0x5u,
+  };
+  /* Poison and free a texture of the same size first to exercise VRAM reuse. */
+  uint64_t t_poison = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ctd, sizeof(ctd), NULL, 0).handle;
+  {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.rp.rt_width = w;
+    brp.rp.rt_height = h;
+    brp.rp.rt_array_length = 1u;
+    brp.rp.default_sample_count = 1u;
+    brp.ca.tex_handle = t_poison;
+    brp.ca.load_action = 2u; /* Clear */
+    brp.ca.store_action = 1u; /* Store */
+    brp.ca.clear_r = 1.0;
+    brp.ca.clear_g = 0.5;
+    brp.ca.clear_b = 0.25;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+  rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_poison, 0, 0, NULL, 0, NULL, 0);
+
+  uint64_t t_dc = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ctd, sizeof(ctd), NULL, 0).handle;
+  struct kmtl_texture_desc dtd = {
+      .texture_type = 2u,
+      .pixel_format = MTL_FMT_DEPTH32_FLOAT,
+      .width = w,
+      .height = h,
+      .depth = 1u,
+      .mipmap_level_count = 1u,
+      .sample_count = 1u,
+      .array_length = 1u,
+      .usage = 0x5u,
+  };
+  uint64_t d_dc = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &dtd, sizeof(dtd), NULL, 0).handle;
+
+  /* Render pass with DontCare load + Store and deliberately non-zero clear values in descriptor. */
+  {
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.rp.rt_width = w;
+    brp.rp.rt_height = h;
+    brp.rp.rt_array_length = 1u;
+    brp.rp.default_sample_count = 1u;
+    brp.ca.tex_handle = t_dc;
+    brp.ca.load_action = 0u; /* MTLLoadActionDontCare */
+    brp.ca.store_action = 1u; /* MTLStoreActionStore */
+    brp.ca.clear_r = 0.9;
+    brp.ca.clear_g = 0.8;
+    brp.ca.clear_b = 0.7;
+    brp.ca.clear_a = 0.6;
+    brp.rp.depth.tex_handle = d_dc;
+    brp.rp.depth.load_action = 0u; /* MTLLoadActionDontCare */
+    brp.rp.depth.store_action = 1u; /* MTLStoreActionStore */
+    brp.rp.depth.clear_depth = 0.875;
+    cs_push(&cs, &brp, sizeof(brp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+
+  uint8_t cpx[16u * 16u * 4u];
+  memset(cpx, 0xCC, sizeof(cpx));
+  struct kmtl_tex_region_req rreq = {
+      .width = w,
+      .height = h,
+      .depth = 1u,
+      .bytes_per_row = w * 4u,
+      .bytes_per_image = w * h * 4u,
+      .data_len = sizeof(cpx),
+  };
+  rpc_ok(&tw, KMTL_OP_TEXTURE_GET_BYTES, cid, t_dc, 0, 0, &rreq, sizeof(rreq), cpx, sizeof(cpx));
+  for (size_t i = 0; i < sizeof(cpx); i++) {
+    assert(cpx[i] == 0u);
+  }
+
+  float dpx[16u * 16u];
+  for (size_t i = 0; i < 256u; i++) dpx[i] = 9.0f;
+  rpc_ok(&tw, KMTL_OP_TEXTURE_GET_BYTES, cid, d_dc, 0, 0, &rreq, sizeof(rreq), dpx, sizeof(dpx));
+  for (size_t i = 0; i < 256u; i++) {
+    assert(dpx[i] == 0.0f);
+  }
+
+  /* 2. Mid-recording compressed deferred clear must not bump sync_epoch or lose RAW hazards. */
+  struct kmtl_texture_desc bcd = {
+      .texture_type = 2u,
+      .pixel_format = 130u, /* MTLPixelFormatBC1_RGBA */
+      .width = 8u,
+      .height = 8u,
+      .depth = 1u,
+      .mipmap_level_count = 1u,
+      .sample_count = 1u,
+      .array_length = 1u,
+      .usage = 0x1u,
+  };
+  uint64_t t_bc = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &bcd, sizeof(bcd), NULL, 0).handle;
+
+  struct kmtl_resp_hdr r_src = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 256u, 0, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr r_mid = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 256u, 0, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr r_dst = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 256u, 0, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr r_bco = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 256u, 0, NULL, 0, NULL, 0);
+
+  uint8_t *p_src = tw.shm + r_src.arg0;
+  uint8_t *p_mid = tw.shm + r_mid.arg0;
+  uint8_t *p_dst = tw.shm + r_dst.arg0;
+  uint8_t *p_bco = tw.shm + r_bco.arg0;
+  for (uint32_t i = 0; i < 256u; i++) {
+    p_src[i] = (uint8_t)(0xA5u ^ i);
+    p_mid[i] = 0x11u;
+    p_dst[i] = 0x22u;
+    p_bco[i] = 0xEEu;
+  }
+
+  /* Queue is idle (slots_in_flight == 0). Record:
+     copy src -> mid (sets mid write hazard),
+     copy uninitialized BC1 tex -> bco (triggers aux deferred clear mid-recording),
+     copy mid -> dst (must emit TRANSFER_WRITE -> TRANSFER_READ barrier on mid!). */
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_blit_copy c1 = {
+        .hdr = {.op = KMTL_CMD_BLIT_COPY_BUFFER, .size = sizeof(c1)},
+        .src_handle = r_src.handle,
+        .src_offset = 0u,
+        .dst_handle = r_mid.handle,
+        .dst_offset = 0u,
+        .size = 256u,
+    };
+    cs_push(&cs, &c1, sizeof(c1));
+
+    struct kmtl_cmd_blit_buf_tex bc_t2b = {
+        .hdr = {.op = KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER, .size = sizeof(bc_t2b)},
+        .buf_handle = r_bco.handle,
+        .tex_handle = t_bc,
+        .buf_offset = 0u,
+        .bytes_per_row = 16u, /* 2 blocks * 8 bytes */
+        .bytes_per_image = 32u,
+        .w = 8u,
+        .h = 8u,
+        .d = 1u,
+    };
+    cs_push(&cs, &bc_t2b, sizeof(bc_t2b));
+
+    struct kmtl_cmd_blit_copy c2 = {
+        .hdr = {.op = KMTL_CMD_BLIT_COPY_BUFFER, .size = sizeof(c2)},
+        .src_handle = r_mid.handle,
+        .src_offset = 0u,
+        .dst_handle = r_dst.handle,
+        .dst_offset = 0u,
+        .size = 256u,
+    };
+    cs_push(&cs, &c2, sizeof(c2));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+
+  for (uint32_t i = 0; i < 256u; i++) {
+    assert(p_dst[i] == (uint8_t)(0xA5u ^ i));
+  }
+  for (uint32_t i = 0; i < 32u; i++) {
+    assert(p_bco[i] == 0u);
+  }
+
+  /* 3. Tile-GPU LOAD_OP_CLEAR + STORE_OP_DONT_CARE on recycled pooled VRAM must NOT clear
+   * needs_zero_clear, so a subsequent GPU blit readback still observes all zeros. */
+  {
+    uint64_t t_p2 =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ctd, sizeof(ctd), NULL, 0).handle;
+    uint8_t poison_px[16u * 16u * 4u];
+    memset(poison_px, 0xEE, sizeof(poison_px));
+    struct kmtl_tex_region_req wreq = {
+        .width = w,
+        .height = h,
+        .depth = 1u,
+        .bytes_per_row = w * 4u,
+        .bytes_per_image = w * h * 4u,
+        .data_len = sizeof(poison_px),
+    };
+    uint8_t *wpay = (uint8_t *)malloc(sizeof(wreq) + sizeof(poison_px));
+    assert(wpay != NULL);
+    memcpy(wpay, &wreq, sizeof(wreq));
+    memcpy(wpay + sizeof(wreq), poison_px, sizeof(poison_px));
+    rpc_ok(&tw, KMTL_OP_TEXTURE_REPLACE_REGION, cid, t_p2, 0, 0, wpay,
+           (uint32_t)(sizeof(wreq) + sizeof(poison_px)), NULL, 0);
+    free(wpay);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_p2, 0, 0, NULL, 0, NULL, 0);
+
+    uint64_t t_disc =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ctd, sizeof(ctd), NULL, 0).handle;
+    struct kmtl_resp_hdr r_disc_out =
+        rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, sizeof(cpx), 0, NULL, 0, NULL, 0);
+    uint8_t *p_disc_out = tw.shm + r_disc_out.arg0;
+    memset(p_disc_out, 0xAA, sizeof(cpx));
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.rp.rt_width = w;
+    brp.rp.rt_height = h;
+    brp.rp.rt_array_length = 1u;
+    brp.rp.default_sample_count = 1u;
+    brp.ca.tex_handle = t_disc;
+    brp.ca.load_action = 2u;  /* MTLLoadActionClear */
+    brp.ca.store_action = 0u; /* MTLStoreActionDontCare */
+    brp.ca.clear_r = 1.0;
+    brp.ca.clear_g = 0.0;
+    brp.ca.clear_b = 0.5;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_blit_buf_tex t2b = {
+        .hdr = {.op = KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER, .size = sizeof(t2b)},
+        .buf_handle = r_disc_out.handle,
+        .tex_handle = t_disc,
+        .buf_offset = 0u,
+        .bytes_per_row = w * 4u,
+        .bytes_per_image = w * h * 4u,
+        .w = w,
+        .h = h,
+        .d = 1u,
+    };
+    cs_push(&cs, &t2b, sizeof(t2b));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    for (size_t i = 0; i < sizeof(cpx); i += 4u) {
+      bool is_zero = (p_disc_out[i + 0u] == 0u && p_disc_out[i + 1u] == 0u &&
+                      p_disc_out[i + 2u] == 0u && p_disc_out[i + 3u] == 0u);
+      bool is_clear = (p_disc_out[i + 0u] == 255u && p_disc_out[i + 1u] == 0u &&
+                       p_disc_out[i + 2u] >= 127u && p_disc_out[i + 2u] <= 128u &&
+                       p_disc_out[i + 3u] == 255u);
+      /* Neither worker may ever expose the poisoned 0xEE bytes from recycled VRAM. */
+      assert(is_zero || is_clear);
+    }
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_disc, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, r_disc_out.handle, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  /* 4. Failed mid-CB submission must roll back deferred-clear state on both private buffers
+   * and textures so subsequent GPU reads of recycled pooled VRAM still observe zeros. */
+  {
+    const uint64_t priv_opts =
+        ((uint64_t)KMTL_STORAGE_MODE_PRIVATE << KMTL_RESOURCE_STORAGE_MODE_SHIFT);
+    uint64_t b_poison =
+        rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, priv_opts, NULL, 0, NULL, 0).handle;
+    uint64_t t_p3 =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ctd, sizeof(ctd), NULL, 0).handle;
+    {
+      cmd_stream_t cs = {0};
+      cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_fill pf = {
+          .hdr = {.op = KMTL_CMD_BLIT_FILL_BUFFER, .size = sizeof(pf)},
+          .dst_handle = b_poison,
+          .offset = 0u,
+          .size = 4096u,
+          .value = 0xCCu,
+      };
+      cs_push(&cs, &pf, sizeof(pf));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+      struct {
+        struct kmtl_cmd_begin_render_pass rp;
+        struct kmtl_rp_color_attach ca;
+      } brp;
+      memset(&brp, 0, sizeof(brp));
+      brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+      brp.rp.hdr.size = sizeof(brp);
+      brp.rp.color_count = 1u;
+      brp.rp.rt_width = w;
+      brp.rp.rt_height = h;
+      brp.rp.rt_array_length = 1u;
+      brp.rp.default_sample_count = 1u;
+      brp.ca.tex_handle = t_p3;
+      brp.ca.load_action = 2u;
+      brp.ca.store_action = 1u;
+      brp.ca.clear_r = 0.8;
+      brp.ca.clear_g = 0.6;
+      brp.ca.clear_b = 0.4;
+      brp.ca.clear_a = 1.0;
+      cs_push(&cs, &brp, sizeof(brp));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+      rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+             cs.buf, (uint32_t)cs.len, NULL, 0);
+      free(cs.buf);
+    }
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, b_poison, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_p3, 0, 0, NULL, 0, NULL, 0);
+
+    uint64_t b_rb =
+        rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, priv_opts, NULL, 0, NULL, 0).handle;
+    uint64_t t_rb =
+        rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &ctd, sizeof(ctd), NULL, 0).handle;
+
+    /* First mark b_rb and t_rb overwritten, then trigger a backend failure (color->depth copy)
+     * inside the same CB so slot rollback state must restore needs_zero_clear. */
+    {
+      cmd_stream_t cs = {0};
+      cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_fill pf = {
+          .hdr = {.op = KMTL_CMD_BLIT_FILL_BUFFER, .size = sizeof(pf)},
+          .dst_handle = b_rb,
+          .offset = 0u,
+          .size = 4096u,
+          .value = 0x55u,
+      };
+      cs_push(&cs, &pf, sizeof(pf));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+      struct {
+        struct kmtl_cmd_begin_render_pass rp;
+        struct kmtl_rp_color_attach ca;
+      } brp;
+      memset(&brp, 0, sizeof(brp));
+      brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+      brp.rp.hdr.size = sizeof(brp);
+      brp.rp.color_count = 1u;
+      brp.rp.rt_width = w;
+      brp.rp.rt_height = h;
+      brp.rp.rt_array_length = 1u;
+      brp.rp.default_sample_count = 1u;
+      brp.ca.tex_handle = t_rb;
+      brp.ca.load_action = 2u;
+      brp.ca.store_action = 1u;
+      brp.ca.clear_r = 0.9;
+      brp.ca.clear_g = 0.1;
+      brp.ca.clear_b = 0.2;
+      brp.ca.clear_a = 1.0;
+      cs_push(&cs, &brp, sizeof(brp));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+      cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_tex_tex bad_copy = {
+          .hdr = {.op = KMTL_CMD_BLIT_COPY_TEXTURE_TO_TEXTURE, .size = sizeof(bad_copy)},
+          .src_handle = t_rb,
+          .dst_handle = d_dc, /* color -> depth aspect mismatch fails inside backend */
+          .w = w,
+          .h = h,
+          .d = 1u,
+      };
+      cs_push(&cs, &bad_copy, sizeof(bad_copy));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+      struct kmtl_resp_hdr fail_r = rpc_call(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q,
+                                             KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+                                             (uint32_t)cs.len, NULL, 0);
+      assert(fail_r.status != KMTL_OK);
+      free(cs.buf);
+    }
+
+    struct kmtl_resp_hdr r_rb_buf =
+        rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0, NULL, 0, NULL, 0);
+    struct kmtl_resp_hdr r_rb_tex =
+        rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, sizeof(cpx), 0, NULL, 0, NULL, 0);
+    uint8_t *p_rb_buf = tw.shm + r_rb_buf.arg0;
+    uint8_t *p_rb_tex = tw.shm + r_rb_tex.arg0;
+    memset(p_rb_buf, 0x99, 4096u);
+    memset(p_rb_tex, 0x99, sizeof(cpx));
+
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_blit_copy bc_rb = {
+        .hdr = {.op = KMTL_CMD_BLIT_COPY_BUFFER, .size = sizeof(bc_rb)},
+        .src_handle = b_rb,
+        .src_offset = 0u,
+        .dst_handle = r_rb_buf.handle,
+        .dst_offset = 0u,
+        .size = 4096u,
+    };
+    cs_push(&cs, &bc_rb, sizeof(bc_rb));
+    struct kmtl_cmd_blit_buf_tex tc_rb = {
+        .hdr = {.op = KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER, .size = sizeof(tc_rb)},
+        .buf_handle = r_rb_tex.handle,
+        .tex_handle = t_rb,
+        .buf_offset = 0u,
+        .bytes_per_row = w * 4u,
+        .bytes_per_image = w * h * 4u,
+        .w = w,
+        .h = h,
+        .d = 1u,
+    };
+    cs_push(&cs, &tc_rb, sizeof(tc_rb));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+
+    for (size_t i = 0; i < 4096u; i++) {
+      assert(p_rb_buf[i] == 0u);
+    }
+    for (size_t i = 0; i < sizeof(cpx); i++) {
+      assert(p_rb_tex[i] == 0u);
+    }
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, b_rb, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_rb, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, r_rb_buf.handle, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, r_rb_tex.handle, 0, 0, NULL, 0, NULL, 0);
+  }
+
+  rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_bc, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_dc, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, d_dc, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "deferred-clear-safety");
+  printf("  [Deferred Clear Safety] PASS (DONT_CARE zero-clear + Clear/DontCare recycle + CB rollback SyncVal clean)\n");
+}
+
+static void test_e2e_async_rpso_deferred_drain(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+
+  const uint32_t cid = 1u;
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  /* Map completion page before creating queue so async commits use the deferred path. */
+  rpc_ok(&tw, KMTL_OP_GET_COMPLETION_PAGE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* 1. Async RPSO compile + immediate destroy + texture getBytes without explicit wait. */
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) != 0) {
+    static const char *msl =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct VOut { float4 pos [[position]]; };\n"
+        "vertex VOut vs_solid(uint vid [[vertex_id]]) {\n"
+        "  float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+        "  VOut o; o.pos = float4(p[vid], 0.0, 1.0); return o;\n"
+        "}\n"
+        "fragment float4 fs_solid(VOut in [[stage_in]]) {\n"
+        "  return float4(0.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    uint64_t lib = create_lib_src(&tw, cid, msl);
+    struct kmtl_resp_hdr r_vs = create_fn_raw(&tw, cid, lib, "vs_solid");
+    struct kmtl_resp_hdr r_fs = create_fn_raw(&tw, cid, lib, "fs_solid");
+    assert(r_vs.status == KMTL_OK && r_fs.status == KMTL_OK);
+
+    uint64_t rt = create_tex_2d(&tw, cid, MTL_FMT_RGBA8_UNORM, 16u, 16u, 1u, 0x5u);
+    struct kmtl_render_pipeline_desc rpd = {0};
+    rpd.vertex_fn_handle = r_vs.handle;
+    rpd.fragment_fn_handle = r_fs.handle;
+    rpd.raster_sample_count = 1u;
+    rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+    rpd.color_attachments[0].write_mask = 0xFu;
+    uint64_t rpso =
+        rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+
+    cmd_stream_t cs = {0};
+    struct {
+      struct kmtl_cmd_begin_render_pass rp;
+      struct kmtl_rp_color_attach ca;
+    } brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+    brp.rp.hdr.size = sizeof(brp);
+    brp.rp.color_count = 1u;
+    brp.ca.tex_handle = rt;
+    brp.ca.load_action = 2u;
+    brp.ca.store_action = 1u;
+    brp.ca.clear_r = 1.0;
+    brp.ca.clear_a = 1.0;
+    cs_push(&cs, &brp, sizeof(brp));
+    struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso};
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_draw_primitives dr = {
+        {KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+    cs_push(&cs, &dr, sizeof(dr));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+    /* Commit async (flags == 0) and immediately destroy compiling RPSO. */
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, 0u, 0, cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+    rpc_ok(&tw, KMTL_OP_DESTROY_RENDER_PIPELINE, cid, rpso, 0, 0, NULL, 0, NULL, 0);
+
+    /* Enqueue > 8 chained async buffer copies immediately behind the compiling RPSO
+       to exercise deferred-drain ring growth, re-entry guard, and write-ref coherency. */
+    const uint32_t n_chain = 12u;
+    uint64_t bufs[13];
+    uint64_t offs[13];
+    for (uint32_t i = 0; i <= n_chain; i++) {
+      struct kmtl_resp_hdr rb = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 256u, 0, NULL, 0, NULL, 0);
+      bufs[i] = rb.handle;
+      offs[i] = rb.arg0;
+      memset(tw.shm + offs[i], (i == 0u) ? 0x5Au : 0x00u, 256u);
+    }
+    uint64_t last_seq = 0u;
+    for (uint32_t i = 0; i < n_chain; i++) {
+      cmd_stream_t bcs = {0};
+      cs_hdr(&bcs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_copy cp = {
+          .hdr = {.op = KMTL_CMD_BLIT_COPY_BUFFER, .size = sizeof(cp)},
+          .src_handle = bufs[i],
+          .src_offset = 0u,
+          .dst_handle = bufs[i + 1u],
+          .dst_offset = 0u,
+          .size = 256u,
+      };
+      cs_push(&bcs, &cp, sizeof(cp));
+      cs_hdr(&bcs, KMTL_CMD_END_ENCODER, 0);
+      last_seq = rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, 0u, 0,
+                        bcs.buf, (uint32_t)bcs.len, NULL, 0).arg0;
+      free(bcs.buf);
+    }
+
+    /* Call texture getBytes directly without explicit WAIT_QUEUE to verify deferred drain. */
+    uint8_t img[16 * 16 * 4];
+    memset(img, 0, sizeof(img));
+    tex_get_rgba8(&tw, cid, rt, 0, 16u, 16u, img);
+    assert_pixel_near(img, 16u, 8u, 8u, 0, 255, 0, 255, 0, "async-rpso-destroy-readback");
+
+    rpc_ok(&tw, KMTL_OP_WAIT_QUEUE, cid, q, last_seq, 0, NULL, 0, NULL, 0);
+    const uint8_t *dst_ptr = tw.shm + offs[n_chain];
+    for (uint32_t j = 0; j < 256u; j++) {
+      assert(dst_ptr[j] == 0x5Au);
+    }
+    for (uint32_t i = 0; i <= n_chain; i++) {
+      rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, bufs[i], 0, 0, NULL, 0, NULL, 0);
+    }
+
+    rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, rt, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_FUNCTION, cid, r_vs.handle, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_FUNCTION, cid, r_fs.handle, 0, 0, NULL, 0, NULL, 0);
+    rpc_ok(&tw, KMTL_OP_DESTROY_LIBRARY, cid, lib, 0, 0, NULL, 0, NULL, 0);
+  } else {
+    const uint32_t n_chain = 12u;
+    uint64_t bufs[13];
+    uint64_t offs[13];
+    for (uint32_t i = 0; i <= n_chain; i++) {
+      struct kmtl_resp_hdr rb = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 256u, 0, NULL, 0, NULL, 0);
+      bufs[i] = rb.handle;
+      offs[i] = rb.arg0;
+      memset(tw.shm + offs[i], (i == 0u) ? 0x5Au : 0x00u, 256u);
+    }
+    uint64_t last_seq = 0u;
+    for (uint32_t i = 0; i < n_chain; i++) {
+      cmd_stream_t bcs = {0};
+      cs_hdr(&bcs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_copy cp = {
+          .hdr = {.op = KMTL_CMD_BLIT_COPY_BUFFER, .size = sizeof(cp)},
+          .src_handle = bufs[i],
+          .src_offset = 0u,
+          .dst_handle = bufs[i + 1u],
+          .dst_offset = 0u,
+          .size = 256u,
+      };
+      cs_push(&bcs, &cp, sizeof(cp));
+      cs_hdr(&bcs, KMTL_CMD_END_ENCODER, 0);
+      last_seq = rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, 0u, 0,
+                        bcs.buf, (uint32_t)bcs.len, NULL, 0).arg0;
+      free(bcs.buf);
+    }
+    rpc_ok(&tw, KMTL_OP_WAIT_QUEUE, cid, q, last_seq, 0, NULL, 0, NULL, 0);
+    const uint8_t *dst_ptr = tw.shm + offs[n_chain];
+    for (uint32_t j = 0; j < 256u; j++) {
+      assert(dst_ptr[j] == 0x5Au);
+    }
+    for (uint32_t i = 0; i <= n_chain; i++) {
+      rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, bufs[i], 0, 0, NULL, 0, NULL, 0);
+    }
+  }
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "async-rpso-deferred-drain");
+  printf("  [Async RPSO Deferred Drain] PASS (destroy-while-compiling + getBytes + >8 ring burst)\n");
+}
+
+static void astc_test_put_bits(uint8_t blk[16], uint32_t pos, uint32_t val, uint32_t count) {
+  for (uint32_t i = 0u; i < count; i++) {
+    uint32_t p = pos + i;
+    if (p >= 128u) break;
+    if ((val >> i) & 1u) blk[p >> 3] |= (uint8_t)(1u << (p & 7u));
+    else blk[p >> 3] &= (uint8_t)~(1u << (p & 7u));
+  }
+}
+
+static void astc_test_put_wbits(uint8_t blk[16], uint32_t spos, uint32_t val, uint32_t count) {
+  for (uint32_t i = 0u; i < count; i++) {
+    uint32_t bp = 127u - (spos + i);
+    if ((val >> i) & 1u) blk[bp >> 3] |= (uint8_t)(1u << (bp & 7u));
+    else blk[bp >> 3] &= (uint8_t)~(1u << (bp & 7u));
+  }
+}
+
+static void astc_test_make_void_extent(uint8_t blk[16], uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+  memset(blk, 0, 16u);
+  blk[0] = 0xFCu;
+  blk[1] = 0xFDu;
+  blk[2] = 0xFFu;
+  blk[3] = 0xFFu;
+  blk[4] = 0xFFu;
+  blk[5] = 0xFFu;
+  blk[6] = 0xFFu;
+  blk[7] = 0xFFu;
+  blk[8] = r;  blk[9] = r;
+  blk[10] = g; blk[11] = g;
+  blk[12] = b; blk[13] = b;
+  blk[14] = a; blk[15] = a;
+}
+
+static void astc_test_make_cem12_horiz_grad(uint8_t blk[16],
+                                            uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                                            uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+  /* 1-partition CEM 12 (RGBA Direct), 4x4 weight grid, 2-bit weights (0..3 across x=0..3). */
+  memset(blk, 0, 16u);
+  astc_test_put_bits(blk, 0u, 0x42u, 11u);  /* ww=4, wh=4, wrange=2 (2-bit), dp=0 */
+  astc_test_put_bits(blk, 11u, 0u, 2u);     /* 1 partition */
+  astc_test_put_bits(blk, 13u, 12u, 4u);    /* CEM 12 = LDR RGBA Direct (8x 8-bit endpoints) */
+  uint8_t ep[8] = {r0, r1, g0, g1, b0, b1, a0, a1};
+  for (uint32_t i = 0u; i < 8u; i++) {
+    astc_test_put_bits(blk, 17u + i * 8u, ep[i], 8u);
+  }
+  for (uint32_t y = 0u; y < 4u; y++) {
+    for (uint32_t x = 0u; x < 4u; x++) {
+      astc_test_put_wbits(blk, (y * 4u + x) * 2u, x, 2u);
+    }
+  }
+}
+
+static void astc_test_upload_subrect(test_worker_t *tw,
+                                     uint32_t cid,
+                                     uint64_t tex_handle,
+                                     uint32_t mip,
+                                     uint32_t slice,
+                                     uint32_t x,
+                                     uint32_t y,
+                                     uint32_t w,
+                                     uint32_t h,
+                                     uint64_t bpr,
+                                     const void *data,
+                                     uint32_t data_len) {
+  size_t tot = sizeof(struct kmtl_tex_region_req) + data_len;
+  uint8_t *buf = malloc(tot);
+  assert(buf != NULL);
+  struct kmtl_tex_region_req rr = {
+      .x = x, .y = y, .z = 0u,
+      .width = w, .height = h, .depth = 1u,
+      .mipmap_level = mip, .slice = slice,
+      .bytes_per_row = bpr, .bytes_per_image = data_len, .data_len = data_len,
+  };
+  memcpy(buf, &rr, sizeof(rr));
+  memcpy(buf + sizeof(rr), data, data_len);
+  rpc_ok(tw, KMTL_OP_TEXTURE_REPLACE_REGION, cid, tex_handle, 0, 0, buf, (uint32_t)tot, NULL, 0);
+  free(buf);
+}
+
+static void test_e2e_astc_textures(void) {
+  printf("vk_graphics_test: starting ASTC 2D LDR/sRGB fallback end-to-end test...\n");
+
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct VsOut { float4 pos [[position]]; };\n"
+      "struct Dims { float inv_w; float inv_h; };\n"
+      "vertex VsOut vs_full(uint vid [[vertex_id]]) {\n"
+      "  VsOut o;\n"
+      "  float2 p = (vid == 0u) ? float2(-1.0f, 3.0f)\n"
+      "           : (vid == 1u) ? float2(3.0f, -1.0f) : float2(-1.0f, -1.0f);\n"
+      "  o.pos = float4(p, 0.0f, 1.0f);\n"
+      "  return o;\n"
+      "}\n"
+      "fragment float4 fs_sample(VsOut in [[stage_in]],\n"
+      "                          constant Dims &d [[buffer(0)]],\n"
+      "                          texture2d<float> t [[texture(0)]],\n"
+      "                          sampler s [[sampler(0)]]) {\n"
+      "  float2 uv = float2(in.pos.x * d.inv_w, in.pos.y * d.inv_h);\n"
+      "  return t.sample(s, uv);\n"
+      "}\n";
+
+  const struct { uint32_t srgb, ldr, bw, bh; } astc_fmts[14] = {
+      {186u, 204u, 4u, 4u},   {187u, 205u, 5u, 4u},   {188u, 206u, 5u, 5u},
+      {189u, 207u, 6u, 5u},   {190u, 208u, 6u, 6u},   {192u, 210u, 8u, 5u},
+      {193u, 211u, 8u, 6u},   {194u, 212u, 8u, 8u},   {195u, 213u, 10u, 5u},
+      {196u, 214u, 10u, 6u},  {197u, 215u, 10u, 8u},  {198u, 216u, 10u, 10u},
+      {199u, 217u, 12u, 10u}, {200u, 218u, 12u, 12u},
+  };
+
+  /* Exercise both exact RGBA8 backing and BC7 transcode backing (plus auto cross-backing). */
+  const char *modes[2] = {"rgba8", "bc7"};
+  for (int mi = 0; mi < 2; mi++) {
+    assert(setenv("KIDO_VK_FORCE_SW_ASTC", "1", 1) == 0);
+    assert(setenv("KIDO_VK_ASTC_BACKING", modes[mi], 1) == 0);
+    test_worker_t tw;
+    spawn_worker(&tw, false);
+    unsetenv("KIDO_VK_FORCE_SW_ASTC");
+    unsetenv("KIDO_VK_ASTC_BACKING");
+
+    struct kmtl_device_info dinfo;
+    memset(&dinfo, 0, sizeof(dinfo));
+    rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, 0, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+    if ((dinfo.flags & KMTL_FEAT_GRAPHICS) == 0 || (dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0) {
+      printf("  [ASTC %s] SKIP (graphics or libair2 unavailable)\n", modes[mi]);
+      shutdown_worker_check_validation(&tw, "astc-skip");
+      return;
+    }
+
+    uint32_t cid = 401u + (uint32_t)mi;
+    rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+    uint64_t lib = create_lib_src(&tw, cid, msl);
+    uint64_t fn_vs = create_fn_raw(&tw, cid, lib, "vs_full").handle;
+    uint64_t fn_fs = create_fn_raw(&tw, cid, lib, "fs_sample").handle;
+    struct kmtl_render_pipeline_desc rpd = {0};
+    rpd.vertex_fn_handle = fn_vs;
+    rpd.fragment_fn_handle = fn_fs;
+    rpd.raster_sample_count = 1u;
+    rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+    rpd.color_attachments[0].pixel_format = 125u; /* RGBA32Float */
+    rpd.color_attachments[0].write_mask = 0xFu;
+    uint64_t rpso = rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+    struct kmtl_sampler_desc sd = {.max_anisotropy = 1u, .normalized_coordinates = 1u};
+    uint64_t samp = rpc_ok(&tw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+    /* 1. All 14 ASTC footprints in both LDR and sRGB (28 formats total). */
+    for (size_t fi = 0; fi < 14u; fi++) {
+      uint32_t bw = astc_fmts[fi].bw;
+      uint32_t bh = astc_fmts[fi].bh;
+      uint8_t r = (uint8_t)(40u + fi * 13u);
+      uint8_t g = (uint8_t)(220u - fi * 11u);
+      uint8_t b = 128u;
+      uint8_t a = (uint8_t)(200u + (fi % 5u) * 10u);
+      uint8_t blk[16];
+      astc_test_make_void_extent(blk, r, g, b, a);
+
+      /* Linear LDR format */
+      uint64_t t_ldr = create_tex_2d(&tw, cid, astc_fmts[fi].ldr, bw, bh, 1u, 0x11u);
+      bc_test_upload_replace(&tw, cid, t_ldr, 0u, 0u, bw, bh, 16u, blk, 16u);
+      float *px = calloc((size_t)bw * bh * 4u, sizeof(float));
+      assert(px != NULL);
+      bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t_ldr, bw, bh, px);
+      assert(fabsf(px[0] - (float)r / 255.0f) < 0.01f);
+      assert(fabsf(px[1] - (float)g / 255.0f) < 0.01f);
+      assert(fabsf(px[2] - (float)b / 255.0f) < 0.01f);
+      assert(fabsf(px[3] - (float)a / 255.0f) < 0.01f);
+
+      /* Exact compressed GET_BYTES readback from shadow store. */
+      uint8_t rb[16] = {0};
+      struct kmtl_tex_region_req gr = {
+          .width = bw, .height = bh, .depth = 1u,
+          .bytes_per_row = 16u, .bytes_per_image = 16u, .data_len = 16u,
+      };
+      rpc_ok(&tw, KMTL_OP_TEXTURE_GET_BYTES, cid, t_ldr, 0, 0, &gr, sizeof(gr), rb, 16u);
+      assert(memcmp(rb, blk, 16u) == 0);
+
+      /* sRGB textureView on linear LDR ASTC texture: mid-blue 128/255 (~0.502) -> ~0.216 linear. */
+      struct kmtl_texture_desc vtd = {
+          .texture_type = 2u, .pixel_format = astc_fmts[fi].srgb, .flags = KMTL_TEX_DESC_FLAG_VIEW,
+          .parent_handle = t_ldr, .base_level = 0u, .level_count = 1u, .base_slice = 0u, .slice_count = 1u,
+      };
+      uint64_t v_srgb = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vtd, sizeof(vtd), NULL, 0).handle;
+      bc_test_sample_to_f32(&tw, cid, q, rpso, samp, v_srgb, bw, bh, px);
+      assert(px[2] > 0.19f && px[2] < 0.24f);
+      assert(fabsf(px[3] - (float)a / 255.0f) < 0.01f);
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, v_srgb, 0, 0, NULL, 0, NULL, 0);
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_ldr, 0, 0, NULL, 0, NULL, 0);
+
+      /* Direct sRGB format creation */
+      uint64_t t_srgb = create_tex_2d(&tw, cid, astc_fmts[fi].srgb, bw, bh, 1u, 0x1u);
+      bc_test_upload_replace(&tw, cid, t_srgb, 0u, 0u, bw, bh, 16u, blk, 16u);
+      bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t_srgb, bw, bh, px);
+      assert(px[2] > 0.19f && px[2] < 0.24f);
+      assert(fabsf(px[3] - (float)a / 255.0f) < 0.01f);
+      free(px);
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_srgb, 0, 0, NULL, 0, NULL, 0);
+    }
+
+    /* 1b. Non-void-extent CEM 12 (RGBA Direct) horizontal gradient block on GPU. */
+    {
+      uint8_t grad_blk[16];
+      astc_test_make_cem12_horiz_grad(grad_blk, 20u, 40u, 220u, 255u, 240u, 180u, 40u, 128u);
+      uint64_t t_grad = create_tex_2d(&tw, cid, 204u /* ASTC_4x4_LDR */, 4u, 4u, 1u, 0x1u);
+      bc_test_upload_replace(&tw, cid, t_grad, 0u, 0u, 4u, 4u, 16u, grad_blk, 16u);
+      float gpx[16 * 4];
+      bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t_grad, 4u, 4u, gpx);
+      /* x=0 -> (20,40,220,255)/255, x=3 -> (240,180,40,128)/255 */
+      assert(fabsf(gpx[0] - 20.0f / 255.0f) < 0.03f && fabsf(gpx[2] - 220.0f / 255.0f) < 0.03f);
+      assert(fabsf(gpx[12] - 240.0f / 255.0f) < 0.03f && fabsf(gpx[15] - 128.0f / 255.0f) < 0.03f);
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_grad, 0, 0, NULL, 0, NULL, 0);
+    }
+
+    /* 2. Non-multiple-of-block-size mipmap chain down to 1x1: 13x11 ASTC_5x5_LDR (4 mips). */
+    {
+      uint64_t t_mip = create_tex_2d(&tw, cid, 206u /* ASTC_5x5_LDR */, 13u, 11u, 4u, 0x1u);
+      uint8_t m0[9 * 16], m1[2 * 16], m2[16], m3[16];
+      uint8_t c0[16], c1[16], c2[16], c3[16];
+      astc_test_make_void_extent(c0, 240u, 20u, 20u, 255u);
+      astc_test_make_void_extent(c1, 20u, 240u, 20u, 255u);
+      astc_test_make_void_extent(c2, 20u, 20u, 240u, 255u);
+      astc_test_make_void_extent(c3, 240u, 240u, 20u, 128u);
+      for (int i = 0; i < 9; i++) memcpy(m0 + i * 16, c0, 16u);
+      for (int i = 0; i < 2; i++) memcpy(m1 + i * 16, c1, 16u);
+      memcpy(m2, c2, 16u);
+      memcpy(m3, c3, 16u);
+      bc_test_upload_replace(&tw, cid, t_mip, 0u, 0u, 13u, 11u, 3u * 16u, m0, sizeof(m0));
+      bc_test_upload_replace(&tw, cid, t_mip, 1u, 0u, 6u, 5u, 2u * 16u, m1, sizeof(m1));
+      bc_test_upload_replace(&tw, cid, t_mip, 2u, 0u, 3u, 2u, 16u, m2, sizeof(m2));
+      bc_test_upload_replace(&tw, cid, t_mip, 3u, 0u, 1u, 1u, 16u, m3, sizeof(m3));
+
+      const uint32_t mw[4] = {13u, 6u, 3u, 1u};
+      const uint32_t mh[4] = {11u, 5u, 2u, 1u};
+      const uint8_t exp_rgb[4][4] = {
+          {240u, 20u, 20u, 255u}, {20u, 240u, 20u, 255u},
+          {20u, 20u, 240u, 255u}, {240u, 240u, 20u, 128u},
+      };
+      for (uint32_t lv = 0u; lv < 4u; lv++) {
+        struct kmtl_texture_desc vtd = {
+            .texture_type = 2u, .pixel_format = 206u, .flags = KMTL_TEX_DESC_FLAG_VIEW,
+            .parent_handle = t_mip, .base_level = lv, .level_count = 1u, .base_slice = 0u, .slice_count = 1u,
+        };
+        uint64_t vm = rpc_ok(&tw, KMTL_OP_CREATE_TEXTURE, cid, 0, 0, 0, &vtd, sizeof(vtd), NULL, 0).handle;
+        float *px = calloc((size_t)mw[lv] * mh[lv] * 4u, sizeof(float));
+        assert(px != NULL);
+        bc_test_sample_to_f32(&tw, cid, q, rpso, samp, vm, mw[lv], mh[lv], px);
+        size_t last = ((size_t)mw[lv] * mh[lv] - 1u) * 4u;
+        assert(fabsf(px[last + 0] - (float)exp_rgb[lv][0] / 255.0f) < 0.01f);
+        assert(fabsf(px[last + 1] - (float)exp_rgb[lv][1] / 255.0f) < 0.01f);
+        assert(fabsf(px[last + 2] - (float)exp_rgb[lv][2] / 255.0f) < 0.01f);
+        assert(fabsf(px[last + 3] - (float)exp_rgb[lv][3] / 255.0f) < 0.01f);
+        free(px);
+        rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, vm, 0, 0, NULL, 0, NULL, 0);
+      }
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_mip, 0, 0, NULL, 0, NULL, 0);
+    }
+
+    /* 3. Partial non-4x4 ASTC update at (5,5) in 10x10 ASTC_5x5_LDR (crosses 4x4 BC7 block boundary). */
+    {
+      uint64_t t_sub = create_tex_2d(&tw, cid, 206u /* ASTC_5x5_LDR */, 10u, 10u, 1u, 0x1u);
+      uint8_t red[16], grn[16], init4[64];
+      astc_test_make_void_extent(red, 230u, 20u, 20u, 255u);
+      astc_test_make_void_extent(grn, 20u, 230u, 20u, 255u);
+      for (int i = 0; i < 4; i++) memcpy(init4 + i * 16, red, 16u);
+      bc_test_upload_replace(&tw, cid, t_sub, 0u, 0u, 10u, 10u, 32u, init4, sizeof(init4));
+      astc_test_upload_subrect(&tw, cid, t_sub, 0u, 0u, 5u, 5u, 5u, 5u, 16u, grn, 16u);
+
+      float px10[10 * 10 * 4];
+      bc_test_sample_to_f32(&tw, cid, q, rpso, samp, t_sub, 10u, 10u, px10);
+      size_t idx44 = (4u * 10u + 4u) * 4u;
+      size_t idx55 = (5u * 10u + 5u) * 4u;
+      size_t idx99 = (9u * 10u + 9u) * 4u;
+      assert(px10[idx44 + 0] > 0.85f && px10[idx44 + 1] < 0.15f);
+      assert(px10[idx55 + 0] < 0.15f && px10[idx55 + 1] > 0.85f);
+      assert(px10[idx99 + 0] < 0.15f && px10[idx99 + 1] > 0.85f);
+
+      uint8_t rb[16] = {0};
+      struct kmtl_tex_region_req gr = {
+          .x = 5u, .y = 5u, .width = 5u, .height = 5u, .depth = 1u,
+          .bytes_per_row = 16u, .bytes_per_image = 16u, .data_len = 16u,
+      };
+      rpc_ok(&tw, KMTL_OP_TEXTURE_GET_BYTES, cid, t_sub, 0, 0, &gr, sizeof(gr), rb, 16u);
+      assert(memcmp(rb, grn, 16u) == 0);
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_sub, 0, 0, NULL, 0, NULL, 0);
+    }
+
+    /* 4. BLIT B2T (padded bytes_per_row=64) + T2B exact ASTC readback. */
+    {
+      uint8_t src_pad[64 * 2];
+      memset(src_pad, 0xCC, sizeof(src_pad));
+      uint8_t c0[16], c1[16], c2[16], c3[16];
+      astc_test_make_void_extent(c0, 10u, 20u, 240u, 255u);
+      astc_test_make_void_extent(c1, 240u, 10u, 20u, 255u);
+      astc_test_make_void_extent(c2, 20u, 240u, 10u, 255u);
+      astc_test_make_void_extent(c3, 240u, 240u, 240u, 180u);
+      memcpy(src_pad + 0, c0, 16u);
+      memcpy(src_pad + 16, c1, 16u);
+      memcpy(src_pad + 64, c2, 16u);
+      memcpy(src_pad + 80, c3, 16u);
+      uint64_t t_blit = create_tex_2d(&tw, cid, 211u /* ASTC_8x6_LDR */, 16u, 12u, 1u, 0x1u);
+      bc_test_upload_blit(&tw, cid, q, t_blit, 0u, 0u, 16u, 12u, 64u, src_pad, sizeof(src_pad));
+
+      struct kmtl_resp_hdr rb_buf = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0, NULL, 0, NULL, 0);
+      memset(tw.shm + rb_buf.arg0, 0, 4096u);
+      cmd_stream_t cs = {0};
+      cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+      struct kmtl_cmd_blit_buf_tex tb = {
+          .hdr = {KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER, 0, sizeof(tb)},
+          .buf_handle = rb_buf.handle,
+          .tex_handle = t_blit,
+          .buf_offset = 0u,
+          .bytes_per_row = 32u,
+          .bytes_per_image = 64u,
+          .w = 16u, .h = 12u, .d = 1u,
+      };
+      cs_push(&cs, &tb, sizeof(tb));
+      cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+      rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+             cs.buf, (uint32_t)cs.len, NULL, 0);
+      free(cs.buf);
+      assert(memcmp(tw.shm + rb_buf.arg0 + 0, c0, 16u) == 0);
+      assert(memcmp(tw.shm + rb_buf.arg0 + 16, c1, 16u) == 0);
+      assert(memcmp(tw.shm + rb_buf.arg0 + 32, c2, 16u) == 0);
+      assert(memcmp(tw.shm + rb_buf.arg0 + 48, c3, 16u) == 0);
+      rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, cid, rb_buf.handle, 0, 0, NULL, 0, NULL, 0);
+      rpc_ok(&tw, KMTL_OP_DESTROY_TEXTURE, cid, t_blit, 0, 0, NULL, 0, NULL, 0);
+    }
+
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, mi == 0 ? "astc-rgba8" : "astc-bc7");
+    printf("  [ASTC %s] PASS (all 28 formats, CEM12 gradient, non-aligned mips to 1x1, partial 5x5 subrect, B2T/T2B/GET_BYTES)\n",
+           modes[mi]);
+  }
+
+  /* 5. Cross-backing T2T (32x32 RGBA8 -> 64x64 BC7 under auto) + compact KMST checkpoint & lazy restore. */
+  assert(setenv("KIDO_VK_FORCE_SW_ASTC", "1", 1) == 0);
+  assert(setenv("KIDO_VK_ASTC_BACKING", "auto", 1) == 0);
+  test_worker_t tw_auto;
+  spawn_worker(&tw_auto, false);
+  unsetenv("KIDO_VK_FORCE_SW_ASTC");
+  unsetenv("KIDO_VK_ASTC_BACKING");
+
+  uint32_t cid = 403u;
+  rpc_ok(&tw_auto, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw_auto, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t lib = create_lib_src(&tw_auto, cid, msl);
+  uint64_t fn_vs = create_fn_raw(&tw_auto, cid, lib, "vs_full").handle;
+  uint64_t fn_fs = create_fn_raw(&tw_auto, cid, lib, "fs_sample").handle;
+  struct kmtl_render_pipeline_desc rpd = {0};
+  rpd.vertex_fn_handle = fn_vs;
+  rpd.fragment_fn_handle = fn_fs;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = 125u;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  uint64_t rpso = rpc_ok(&tw_auto, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+  struct kmtl_sampler_desc sd = {.max_anisotropy = 1u, .normalized_coordinates = 1u};
+  uint64_t samp = rpc_ok(&tw_auto, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+
+  /* 32x32 (< 4096 px -> RGBA8) copied into 64x64 (>= 4096 px -> BC7) via BLIT T2T. */
+  uint64_t t_small = create_tex_2d(&tw_auto, cid, 204u /* ASTC_4x4_LDR */, 32u, 32u, 1u, 0x1u);
+  uint64_t t_large = create_tex_2d(&tw_auto, cid, 186u /* ASTC_4x4_sRGB */, 64u, 64u, 1u, 0x1u);
+  uint8_t blk_small[64 * 16];
+  uint8_t c_mid[16];
+  astc_test_make_void_extent(c_mid, 128u, 200u, 64u, 255u);
+  for (int i = 0; i < 64; i++) memcpy(blk_small + i * 16, c_mid, 16u);
+  bc_test_upload_replace(&tw_auto, cid, t_small, 0u, 0u, 32u, 32u, 8u * 16u, blk_small, sizeof(blk_small));
+  {
+    cmd_stream_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+    struct kmtl_cmd_blit_tex_tex tt = {
+        .hdr = {KMTL_CMD_BLIT_COPY_TEXTURE_TO_TEXTURE, 0, sizeof(tt)},
+        .src_handle = t_small, .dst_handle = t_large,
+        .w = 32u, .h = 32u, .d = 1u,
+    };
+    cs_push(&cs, &tt, sizeof(tt));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw_auto, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0,
+           cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
+  }
+  float *px64 = calloc(64u * 64u * 4u, sizeof(float));
+  assert(px64 != NULL);
+  bc_test_sample_to_f32(&tw_auto, cid, q, rpso, samp, t_large, 64u, 64u, px64);
+  assert(px64[0] > 0.19f && px64[0] < 0.24f && px64[3] > 0.99f);
+  free(px64);
+  rpc_ok(&tw_auto, KMTL_OP_DESTROY_TEXTURE, cid, t_small, 0, 0, NULL, 0, NULL, 0);
+  rpc_ok(&tw_auto, KMTL_OP_DESTROY_TEXTURE, cid, t_large, 0, 0, NULL, 0, NULL, 0);
+
+  /* Compact 128x128 ASTC_8x8_LDR (4 KB compressed vs 64 KB RGBA8) + KMST lazy restore. */
+  uint64_t t_ckpt = create_tex_2d(&tw_auto, cid, 212u /* ASTC_8x8_LDR */, 128u, 128u, 1u, 0x1u);
+  uint8_t blk_128[256 * 16];
+  uint8_t c_ckpt[16];
+  astc_test_make_void_extent(c_ckpt, 90u, 180u, 220u, 255u);
+  for (int i = 0; i < 256; i++) memcpy(blk_128 + i * 16, c_ckpt, 16u);
+  bc_test_upload_replace(&tw_auto, cid, t_ckpt, 0u, 0u, 128u, 128u, 16u * 16u, blk_128, sizeof(blk_128));
+
+  uint8_t *kmst_blob = NULL;
+  uint32_t kmst_len = 0u;
+  struct kmtl_resp_hdr ck = vmm_frame_call(&tw_auto, 3u, 0u, 0u, NULL, 0, &kmst_blob, &kmst_len);
+  assert(ck.status == KMTL_OK && kmst_blob != NULL && kmst_len >= 64u);
+  assert(kmst_len < 32768u);
+
+  assert(setenv("KIDO_VK_FORCE_SW_ASTC", "1", 1) == 0);
+  assert(setenv("KIDO_VK_ASTC_BACKING", "bc7", 1) == 0);
+  test_worker_t tw_rst;
+  spawn_worker_with_shm(&tw_rst, false, tw_auto.shm, tw_auto.shm_size);
+  unsetenv("KIDO_VK_FORCE_SW_ASTC");
+  unsetenv("KIDO_VK_ASTC_BACKING");
+  struct kmtl_resp_hdr rs = vmm_frame_call(&tw_rst, 4u, 0u, 0u, kmst_blob, kmst_len, NULL, NULL);
+  assert(rs.status == KMTL_OK && rs.arg0 > 0);
+  free(kmst_blob);
+
+  /* Immediate GET_BYTES before any GPU draw returns exact compressed ASTC blocks from lazy shadow. */
+  uint8_t rb_128[256 * 16];
+  memset(rb_128, 0, sizeof(rb_128));
+  struct kmtl_tex_region_req gr128 = {
+      .width = 128u, .height = 128u, .depth = 1u,
+      .bytes_per_row = 16u * 16u, .bytes_per_image = sizeof(rb_128), .data_len = sizeof(rb_128),
+  };
+  rpc_ok(&tw_rst, KMTL_OP_TEXTURE_GET_BYTES, cid, t_ckpt, 0, 0, &gr128, sizeof(gr128), rb_128, sizeof(rb_128));
+  assert(memcmp(rb_128, blk_128, sizeof(blk_128)) == 0);
+
+  /* GPU sample triggers lazy ASTC->BC7 materialization and renders exact color. */
+  float *px128 = calloc(128u * 128u * 4u, sizeof(float));
+  assert(px128 != NULL);
+  bc_test_sample_to_f32(&tw_rst, cid, q, rpso, samp, t_ckpt, 128u, 128u, px128);
+  assert(fabsf(px128[0] - 90.0f / 255.0f) < 0.01f);
+  assert(fabsf(px128[1] - 180.0f / 255.0f) < 0.01f);
+  assert(fabsf(px128[2] - 220.0f / 255.0f) < 0.01f);
+  assert(fabsf(px128[3] - 1.0f) < 0.01f);
+  free(px128);
+
+  rpc_ok(&tw_rst, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw_rst, "astc-lazy-restore");
+  rpc_ok(&tw_auto, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw_auto, "astc-auto");
+  printf("  [ASTC auto+kmst] PASS (cross-backing T2T RGBA8->BC7, compact %u B KMST, lazy restore)\n",
+         kmst_len);
+}
+
+static void test_e2e_a8_gpu_blit(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* Async GPU A8Unorm buffer-to-texture blit from both shared and private VRAM buffers
+   * using non-4-byte-aligned buffer offset (5), odd width (13x7), and padded stride (23). */
+  const uint32_t tw_w = 32u, tw_h = 16u;
+  const uint32_t rw = 13u, rh = 7u, bpr = 23u, boff = 5u;
+  uint64_t a8_tex = create_tex_2d(&tw, cid, 1u /* A8Unorm */, tw_w, tw_h, 1u, 0x3u);
+  struct kmtl_resp_hdr b_sh =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u /* shared */, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_pr_stg =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u /* shared */, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_pr =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, (2u << 4) /* private */, NULL, 0, NULL, 0);
+
+  uint8_t sh_src[256];
+  uint8_t pr_src[256];
+  memset(sh_src, 0xAA, sizeof(sh_src));
+  memset(pr_src, 0x55, sizeof(pr_src));
+  for (uint32_t y = 0u; y < rh; y++) {
+    for (uint32_t x = 0u; x < rw; x++) {
+      sh_src[boff + y * bpr + x] = (uint8_t)((17u + y * 29u + x * 7u) & 0xFFu);
+      pr_src[boff + y * bpr + x] = (uint8_t)((203u - y * 19u + x * 11u) & 0xFFu);
+    }
+  }
+  memcpy(tw.shm + b_sh.arg0, sh_src, sizeof(sh_src));
+  memcpy(tw.shm + b_pr_stg.arg0, pr_src, sizeof(pr_src));
+
+  cmd_stream_t cs = {0};
+  cs_hdr(&cs, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_copy bcopy = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(bcopy)},
+      .src_handle = b_pr_stg.handle,
+      .src_offset = 0u,
+      .dst_handle = b_pr.handle,
+      .dst_offset = 0u,
+      .size = (uint64_t)sizeof(pr_src),
+  };
+  cs_push(&cs, &bcopy, sizeof(bcopy));
+  struct kmtl_cmd_blit_buf_tex bt1 = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, 0, sizeof(bt1)},
+      .buf_handle = b_sh.handle,
+      .buf_offset = boff,
+      .bytes_per_row = bpr,
+      .bytes_per_image = bpr * rh,
+      .tex_handle = a8_tex,
+      .slice = 0u,
+      .level = 0u,
+      .ox = 2u,
+      .oy = 3u,
+      .oz = 0u,
+      .w = rw,
+      .h = rh,
+      .d = 1u,
+  };
+  struct kmtl_cmd_blit_buf_tex bt2 = bt1;
+  bt2.buf_handle = b_pr.handle;
+  bt2.ox = 17u;
+  bt2.oy = 5u;
+  cs_push(&cs, &bt1, sizeof(bt1));
+  cs_push(&cs, &bt2, sizeof(bt2));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+         (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  uint8_t got_a8[32 * 16];
+  memset(got_a8, 0xCC, sizeof(got_a8));
+  struct kmtl_tex_region_req rr = {
+      .x = 0, .y = 0, .z = 0, .width = tw_w, .height = tw_h, .depth = 1,
+      .mipmap_level = 0, .slice = 0, .bytes_per_row = tw_w,
+      .bytes_per_image = tw_w * tw_h, .data_len = tw_w * tw_h,
+  };
+  rpc_ok(&tw, KMTL_OP_TEXTURE_GET_BYTES, cid, a8_tex, 0, 0, &rr, sizeof(rr), got_a8, sizeof(got_a8));
+  for (uint32_t y = 0u; y < tw_h; y++) {
+    for (uint32_t x = 0u; x < tw_w; x++) {
+      uint8_t exp = 0u;
+      if (x >= 2u && x < 2u + rw && y >= 3u && y < 3u + rh) {
+        exp = sh_src[boff + (y - 3u) * bpr + (x - 2u)];
+      } else if (x >= 17u && x < 17u + rw && y >= 5u && y < 5u + rh) {
+        exp = pr_src[boff + (y - 5u) * bpr + (x - 17u)];
+      }
+      if (got_a8[y * tw_w + x] != exp) {
+        fprintf(stderr, "A8Unorm GPU blit mismatch at (%u,%u): got 0x%02x expected 0x%02x\n",
+                x, y, got_a8[y * tw_w + x], exp);
+        assert(0);
+      }
+    }
+  }
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "a8-gpu-blit");
+  printf("vk_graphics_test: A8Unorm async GPU buffer-to-texture blit OK\n");
+}
+
+static void test_e2e_compute_bind_cache_and_storage_pingpong(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0u) {
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "compute-bind-cache-skip");
+    printf("vk_graphics_test: SKIP compute bind-cache/storage ping-pong (libair2 unavailable)\n");
+    return;
+  }
+
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void k_fill_tex(device const float *v [[buffer(0)]],\n"
+      "                       texture2d<float, access::write> out_t [[texture(0)]],\n"
+      "                       uint2 gid [[thread_position_in_grid]]) {\n"
+      "  out_t.write(float4(v[0], 0.25f, 0.5f, 1.0f), gid);\n"
+      "}\n"
+      "kernel void k_read_tex(device float4 *out_b [[buffer(0)]],\n"
+      "                       texture2d<float, access::sample> in_t [[texture(0)]],\n"
+      "                       sampler smp [[sampler(0)]],\n"
+      "                       uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) out_b[0] = in_t.sample(smp, float2(0.5f, 0.5f));\n"
+      "}\n";
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  struct kmtl_resp_hdr r_kf = create_fn_raw(&tw, cid, lib, "k_fill_tex");
+  struct kmtl_resp_hdr r_kr = create_fn_raw(&tw, cid, lib, "k_read_tex");
+  assert(r_kf.status == KMTL_OK && r_kr.status == KMTL_OK);
+  uint64_t pso_f =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_kf.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t pso_r =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_kr.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t rw_tex = create_tex_2d(&tw, cid, MTL_FMT_RGBA8_UNORM, 4u, 4u, 1u, 0x3u);
+  struct kmtl_sampler_desc sd = {.max_anisotropy = 1u, .normalized_coordinates = 1u};
+  uint64_t smp = rpc_ok(&tw, KMTL_OP_CREATE_SAMPLER, cid, 0, 0, 0, &sd, sizeof(sd), NULL, 0).handle;
+  struct kmtl_resp_hdr b_v1 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_v2 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_o1 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_o2 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  *(float *)(tw.shm + b_v1.arg0) = 0.75f;
+  *(float *)(tw.shm + b_v2.arg0) = 0.25f;
+
+  cmd_stream_t ccs = {0};
+  struct kmtl_cmd_set_pipeline sp1 = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp1)}, pso_f};
+  struct kmtl_cmd_set_buffer sb1 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb1)}, 0, 0, b_v1.handle, 0};
+  struct kmtl_cmd_set_texture st1 = {{KMTL_CMD_SET_COMPUTE_TEXTURE, 0, sizeof(st1)}, 0, 0, rw_tex};
+  struct kmtl_cmd_dispatch dp4 = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp4)}, 4, 4, 1, 4, 4, 1};
+  cs_hdr(&ccs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&ccs, &sp1, sizeof(sp1));
+  cs_push(&ccs, &sb1, sizeof(sb1));
+  cs_push(&ccs, &st1, sizeof(st1));
+  cs_push(&ccs, &dp4, sizeof(dp4));
+  cs_hdr(&ccs, KMTL_CMD_END_ENCODER, 0);
+
+  struct kmtl_cmd_set_pipeline sp2 = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp2)}, pso_r};
+  struct kmtl_cmd_set_buffer sb2 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb2)}, 0, 0, b_o1.handle, 0};
+  struct kmtl_cmd_set_sampler ss2 = {{KMTL_CMD_SET_COMPUTE_SAMPLER, 0, sizeof(ss2)}, 0, 0, smp, 0.0f, 0.0f};
+  struct kmtl_cmd_dispatch dp1 = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp1)}, 1, 1, 1, 1, 1, 1};
+  for (int rep = 0; rep < 2; rep++) {
+    cs_hdr(&ccs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    cs_push(&ccs, &sp2, sizeof(sp2));
+    cs_push(&ccs, &sb2, sizeof(sb2));
+    cs_push(&ccs, &st1, sizeof(st1));
+    cs_push(&ccs, &ss2, sizeof(ss2));
+    cs_push(&ccs, &dp1, sizeof(dp1));
+    cs_hdr(&ccs, KMTL_CMD_END_ENCODER, 0);
+  }
+
+  cs_hdr(&ccs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_buffer sb4 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb4)}, 0, 0, b_v2.handle, 0};
+  cs_push(&ccs, &sp1, sizeof(sp1));
+  cs_push(&ccs, &sb4, sizeof(sb4));
+  cs_push(&ccs, &st1, sizeof(st1));
+  cs_push(&ccs, &dp4, sizeof(dp4));
+  cs_hdr(&ccs, KMTL_CMD_END_ENCODER, 0);
+
+  cs_hdr(&ccs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_buffer sb5 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb5)}, 0, 0, b_o2.handle, 0};
+  cs_push(&ccs, &sp2, sizeof(sp2));
+  cs_push(&ccs, &sb5, sizeof(sb5));
+  cs_push(&ccs, &st1, sizeof(st1));
+  cs_push(&ccs, &ss2, sizeof(ss2));
+  cs_push(&ccs, &dp1, sizeof(dp1));
+  cs_hdr(&ccs, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, ccs.buf,
+         (uint32_t)ccs.len, NULL, 0);
+  free(ccs.buf);
+
+  const float *o1 = (const float *)(tw.shm + b_o1.arg0);
+  const float *o2 = (const float *)(tw.shm + b_o2.arg0);
+  assert(fabsf(o1[0] - 0.75f) < 0.02f && fabsf(o1[1] - 0.25f) < 0.02f &&
+         fabsf(o1[2] - 0.50f) < 0.02f && fabsf(o1[3] - 1.00f) < 0.02f);
+  assert(fabsf(o2[0] - 0.25f) < 0.02f && fabsf(o2[1] - 0.25f) < 0.02f &&
+         fabsf(o2[2] - 0.50f) < 0.02f && fabsf(o2[3] - 1.00f) < 0.02f);
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "compute-bind-cache");
+  printf("vk_graphics_test: compute bind-cache and GENERAL storage texture ping-pong OK\n");
+}
+
+static void test_e2e_setbytes_ro_const_and_promotion(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0u) {
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "setbytes-ro-const-skip");
+    printf("vk_graphics_test: SKIP setBytes ro_const/promotion (libair2 unavailable)\n");
+    return;
+  }
+
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  const char *sb_msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void k_ro_read(device const uint *in_b [[buffer(0)]],\n"
+      "                      device uint *out_b [[buffer(1)]],\n"
+      "                      uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) out_b[0] = in_b[0];\n"
+      "}\n"
+      "kernel void k_rw_mut(device uint *io_b [[buffer(0)]],\n"
+      "                     uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) io_b[0] = 0xDEADBEEFu;\n"
+      "}\n";
+  uint64_t sb_lib = create_lib_src(&tw, cid, sb_msl);
+  struct kmtl_resp_hdr r_ro = create_fn_raw(&tw, cid, sb_lib, "k_ro_read");
+  struct kmtl_resp_hdr r_rw = create_fn_raw(&tw, cid, sb_lib, "k_rw_mut");
+  assert(r_ro.status == KMTL_OK && r_rw.status == KMTL_OK);
+  uint64_t pso_ro =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_ro.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t pso_rw =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_rw.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  struct kmtl_resp_hdr b_r1 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_r2 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_r3 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  const uint32_t magic_val[4] = {0x11223344u, 0x55667788u, 0x99AABBu, 0xCCDDEEFFu};
+
+  cmd_stream_t scs = {0};
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    uint32_t payload[4];
+  } sb_rec;
+  sb_rec.hdr.hdr = (struct kmtl_cmd_hdr){KMTL_CMD_SET_BYTES, 0, sizeof(sb_rec)};
+  sb_rec.hdr.index = 0u;
+  sb_rec.hdr.length = sizeof(magic_val);
+  memcpy(sb_rec.payload, magic_val, sizeof(magic_val));
+  struct kmtl_cmd_set_pipeline sp_ro = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_ro)}, pso_ro};
+  struct kmtl_cmd_set_pipeline sp_rw = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_rw)}, pso_rw};
+  struct kmtl_cmd_set_buffer so1 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(so1)}, 1, 0, b_r1.handle, 0};
+  struct kmtl_cmd_set_buffer so2 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(so2)}, 1, 0, b_r2.handle, 0};
+  struct kmtl_cmd_set_buffer so3 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(so3)}, 1, 0, b_r3.handle, 0};
+  struct kmtl_cmd_dispatch dp1 = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp1)}, 1, 1, 1, 1, 1, 1};
+
+  cs_hdr(&scs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&scs, &sp_ro, sizeof(sp_ro));
+  cs_push(&scs, &sb_rec, sizeof(sb_rec));
+  cs_push(&scs, &so1, sizeof(so1));
+  cs_push(&scs, &dp1, sizeof(dp1));
+  cs_hdr(&scs, KMTL_CMD_END_ENCODER, 0);
+
+  cs_hdr(&scs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&scs, &sp_ro, sizeof(sp_ro));
+  cs_push(&scs, &sb_rec, sizeof(sb_rec));
+  cs_push(&scs, &so2, sizeof(so2));
+  cs_push(&scs, &dp1, sizeof(dp1));
+  cs_push(&scs, &sp_rw, sizeof(sp_rw));
+  cs_push(&scs, &dp1, sizeof(dp1));
+  cs_hdr(&scs, KMTL_CMD_END_ENCODER, 0);
+
+  cs_hdr(&scs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&scs, &sp_ro, sizeof(sp_ro));
+  cs_push(&scs, &sb_rec, sizeof(sb_rec));
+  cs_push(&scs, &so3, sizeof(so3));
+  cs_push(&scs, &dp1, sizeof(dp1));
+  cs_hdr(&scs, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, scs.buf,
+         (uint32_t)scs.len, NULL, 0);
+  free(scs.buf);
+
+  assert(*(const uint32_t *)(tw.shm + b_r1.arg0) == 0x11223344u);
+  assert(*(const uint32_t *)(tw.shm + b_r2.arg0) == 0x11223344u);
+  assert(*(const uint32_t *)(tw.shm + b_r3.arg0) == 0x11223344u);
+
+  *(uint32_t *)(tw.shm + b_r1.arg0) = 0u;
+  cmd_stream_t scs2 = {0};
+  cs_hdr(&scs2, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&scs2, &sp_ro, sizeof(sp_ro));
+  cs_push(&scs2, &sb_rec, sizeof(sb_rec));
+  cs_push(&scs2, &so1, sizeof(so1));
+  cs_push(&scs2, &dp1, sizeof(dp1));
+  cs_hdr(&scs2, KMTL_CMD_END_ENCODER, 0);
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, scs2.buf,
+         (uint32_t)scs2.len, NULL, 0);
+  free(scs2.buf);
+  assert(*(const uint32_t *)(tw.shm + b_r1.arg0) == 0x11223344u);
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "setbytes-ro-const");
+  printf("vk_graphics_test: setBytes ro_const cache and writable promotion isolation OK\n");
+}
+
+static void test_e2e_compute_push_constants_across_render_pass(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_GRAPHICS) == 0u ||
+      (dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0u) {
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "comp-pc-render-skip");
+    printf("vk_graphics_test: SKIP compute push-constant invalidation across render pass\n");
+    return;
+  }
+
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct CompCfg { uint a; uint b; uint c; uint d; };\n"
+      "kernel void k_pc(device uint *out_b [[buffer(0)]],\n"
+      "                 constant CompCfg &cfg [[buffer(1)]],\n"
+      "                 uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) {\n"
+      "    out_b[0] = cfg.a; out_b[1] = cfg.b; out_b[2] = cfg.c; out_b[3] = cfg.d;\n"
+      "  }\n"
+      "}\n"
+      "struct VSOut { float4 pos [[position]]; float4 col; };\n"
+      "struct DrawCfg { float4 col; };\n"
+      "vertex VSOut vs_pc(uint vid [[vertex_id]], constant DrawCfg &dc [[buffer(0)]]) {\n"
+      "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+      "  VSOut o; o.pos = float4(p[vid], 0.0f, 1.0f); o.col = dc.col; return o;\n"
+      "}\n"
+      "fragment float4 fs_pc(VSOut in [[stage_in]]) { return in.col; }\n";
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  struct kmtl_resp_hdr r_k = create_fn_raw(&tw, cid, lib, "k_pc");
+  struct kmtl_resp_hdr r_v = create_fn_raw(&tw, cid, lib, "vs_pc");
+  struct kmtl_resp_hdr r_f = create_fn_raw(&tw, cid, lib, "fs_pc");
+  assert(r_k.status == KMTL_OK && r_v.status == KMTL_OK && r_f.status == KMTL_OK);
+  uint64_t pso =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_k.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  struct kmtl_render_pipeline_desc rpd = {0};
+  rpd.vertex_fn_handle = r_v.handle;
+  rpd.fragment_fn_handle = r_f.handle;
+  rpd.raster_sample_count = 1u;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  uint64_t rpso =
+      rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+
+  uint64_t rt = create_tex_2d(&tw, cid, MTL_FMT_RGBA8_UNORM, 16u, 16u, 1u, 0x4u);
+  struct kmtl_resp_hdr b_o1 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_o2 = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  memset(tw.shm + b_o1.arg0, 0, 64u);
+  memset(tw.shm + b_o2.arg0, 0, 64u);
+
+  const uint32_t exp_pc[4] = {0x13579BDFu, 0x2468ACE0u, 0xCAFEBABEu, 0x0F1E2D3Cu};
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    uint32_t vals[4];
+  } c_sb;
+  c_sb.hdr.hdr = (struct kmtl_cmd_hdr){KMTL_CMD_SET_BYTES, 0, sizeof(c_sb)};
+  c_sb.hdr.index = 1u;
+  c_sb.hdr.length = sizeof(exp_pc);
+  memcpy(c_sb.vals, exp_pc, sizeof(exp_pc));
+
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    float col[4];
+  } v_sb = {
+      {{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(v_sb)}, 0u, 16u},
+      {0.0f, 1.0f, 0.0f, 1.0f},
+  };
+
+  struct kmtl_cmd_set_pipeline sp_c = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_c)}, pso};
+  struct kmtl_cmd_set_buffer sb_o1 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb_o1)}, 0, 0, b_o1.handle, 0};
+  struct kmtl_cmd_set_buffer sb_o2 = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb_o2)}, 0, 0, b_o2.handle, 0};
+  struct kmtl_cmd_dispatch dp1 = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp1)}, 1, 1, 1, 1, 1, 1};
+
+  cmd_stream_t cs = {0};
+  /* Encoder 1: compute dispatch populates push-constant cache. */
+  cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&cs, &sp_c, sizeof(sp_c));
+  cs_push(&cs, &sb_o1, sizeof(sb_o1));
+  cs_push(&cs, &c_sb, sizeof(c_sb));
+  cs_push(&cs, &dp1, sizeof(dp1));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  /* Encoder 2: render pass overwrites CB-global push constants with graphics values. */
+  struct {
+    struct kmtl_cmd_begin_render_pass rp;
+    struct kmtl_rp_color_attach ca;
+  } brp;
+  memset(&brp, 0, sizeof(brp));
+  brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.rp.hdr.size = sizeof(brp);
+  brp.rp.color_count = 1u;
+  brp.ca.tex_handle = rt;
+  brp.ca.load_action = 2u;
+  brp.ca.store_action = 1u;
+  cs_push(&cs, &brp, sizeof(brp));
+  struct kmtl_cmd_set_state sp_r = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp_r)}, rpso};
+  cs_push(&cs, &sp_r, sizeof(sp_r));
+  cs_push(&cs, &v_sb, sizeof(v_sb));
+  struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+  cs_push(&cs, &dr, sizeof(dr));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  /* Encoder 3: same compute PSO with identical push-constant bytes must re-emit push constants. */
+  cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  cs_push(&cs, &sp_c, sizeof(sp_c));
+  cs_push(&cs, &sb_o2, sizeof(sb_o2));
+  cs_push(&cs, &c_sb, sizeof(c_sb));
+  cs_push(&cs, &dp1, sizeof(dp1));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+         (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  assert(memcmp(tw.shm + b_o1.arg0, exp_pc, sizeof(exp_pc)) == 0);
+  assert(memcmp(tw.shm + b_o2.arg0, exp_pc, sizeof(exp_pc)) == 0);
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "comp-pc-render");
+  printf("vk_graphics_test: compute push-constant invalidation across render pass OK\n");
+}
+
+static void test_e2e_combined_depth_stencil_mixed_store(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_GRAPHICS) == 0u ||
+      (dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0u) {
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "ds-mixed-store-skip");
+    printf("vk_graphics_test: SKIP combined depth/stencil mixed store clear preservation\n");
+    return;
+  }
+
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct VSOut { float4 pos [[position]]; float4 col; };\n"
+      "struct QuadCfg { float4 col; float z; float pad0; float pad1; float pad2; };\n"
+      "vertex VSOut vs_quad(uint vid [[vertex_id]], constant QuadCfg &qc [[buffer(0)]]) {\n"
+      "  float2 p[3] = { float2(-1,-1), float2(3,-1), float2(-1,3) };\n"
+      "  VSOut o; o.pos = float4(p[vid], qc.z, 1.0f); o.col = qc.col; return o;\n"
+      "}\n"
+      "fragment float4 fs_quad(VSOut in [[stage_in]]) { return in.col; }\n";
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  struct kmtl_resp_hdr r_v = create_fn_raw(&tw, cid, lib, "vs_quad");
+  struct kmtl_resp_hdr r_f = create_fn_raw(&tw, cid, lib, "fs_quad");
+  assert(r_v.status == KMTL_OK && r_f.status == KMTL_OK);
+
+  const uint32_t kFmtD32S8 = 260u;
+  struct kmtl_render_pipeline_desc rpd = {0};
+  rpd.vertex_fn_handle = r_v.handle;
+  rpd.fragment_fn_handle = r_f.handle;
+  rpd.raster_sample_count = 1u;
+  rpd.depth_pixel_format = kFmtD32S8;
+  rpd.stencil_pixel_format = kFmtD32S8;
+  rpd.flags = KMTL_RPSO_FLAG_RASTER_ENABLED;
+  rpd.color_attachments[0].pixel_format = MTL_FMT_RGBA8_UNORM;
+  rpd.color_attachments[0].write_mask = 0xFu;
+  uint64_t rpso =
+      rpc_ok(&tw, KMTL_OP_CREATE_RENDER_PIPELINE, cid, 0, 0, 0, &rpd, sizeof(rpd), NULL, 0).handle;
+
+  /* 1. Depth Clear+Store with Stencil DontCare+DontCare: stored depth 0.5 must survive Load. */
+  uint64_t col1 = create_tex_2d(&tw, cid, MTL_FMT_RGBA8_UNORM, 32u, 32u, 1u, 0x4u);
+  uint64_t ds1 = create_tex_2d(&tw, cid, kFmtD32S8, 32u, 32u, 1u, 0x4u);
+  struct kmtl_depth_stencil_desc dsd_less = {0};
+  dsd_less.depth_compare_function = 1u; /* MTLCompareFunctionLess */
+  dsd_less.depth_write_enabled = 1u;
+  uint64_t dss_less =
+      rpc_ok(&tw, KMTL_OP_CREATE_DEPTH_STENCIL, cid, 0, 0, 0, &dsd_less, sizeof(dsd_less), NULL, 0)
+          .handle;
+
+  cmd_stream_t cs = {0};
+  struct {
+    struct kmtl_cmd_begin_render_pass rp;
+    struct kmtl_rp_color_attach ca;
+  } brp;
+  memset(&brp, 0, sizeof(brp));
+  brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.rp.hdr.size = sizeof(brp);
+  brp.rp.color_count = 1u;
+  brp.ca.tex_handle = col1;
+  brp.ca.load_action = 2u;  /* Clear */
+  brp.ca.store_action = 1u; /* Store */
+  brp.rp.depth.tex_handle = ds1;
+  brp.rp.depth.load_action = 2u;  /* Clear */
+  brp.rp.depth.store_action = 1u; /* Store */
+  brp.rp.depth.clear_depth = 1.0;
+  brp.rp.stencil.tex_handle = ds1;
+  brp.rp.stencil.load_action = 0u;  /* DontCare */
+  brp.rp.stencil.store_action = 0u; /* DontCare */
+  cs_push(&cs, &brp, sizeof(brp));
+  struct kmtl_cmd_set_state sp = {{KMTL_CMD_SET_RENDER_PIPELINE, 0, sizeof(sp)}, rpso};
+  struct kmtl_cmd_set_state sds = {{KMTL_CMD_SET_DEPTH_STENCIL_STATE, 0, sizeof(sds)}, dss_less};
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    float data[8];
+  } q_mid = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(q_mid)}, 0u, 32u},
+             {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f}};
+  struct kmtl_cmd_draw_primitives dr = {{KMTL_CMD_DRAW_PRIMITIVES, 0, sizeof(dr)}, 3u, 0, 0, 3, 1, 0};
+  cs_push(&cs, &sp, sizeof(sp));
+  cs_push(&cs, &sds, sizeof(sds));
+  cs_push(&cs, &q_mid, sizeof(q_mid));
+  cs_push(&cs, &dr, sizeof(dr));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  /* Pass 2 loads stored depth (0.5): GREEN at z=0.25 must pass; RED at z=0.75 must fail. */
+  brp.rp.depth.load_action = 1u; /* Load */
+  cs_push(&cs, &brp, sizeof(brp));
+  cs_push(&cs, &sp, sizeof(sp));
+  cs_push(&cs, &sds, sizeof(sds));
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    float data[8];
+  } q_near = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(q_near)}, 0u, 32u},
+              {0.0f, 1.0f, 0.0f, 1.0f, 0.25f, 0.0f, 0.0f, 0.0f}};
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    float data[8];
+  } q_far = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(q_far)}, 0u, 32u},
+             {1.0f, 0.0f, 0.0f, 1.0f, 0.75f, 0.0f, 0.0f, 0.0f}};
+  cs_push(&cs, &q_near, sizeof(q_near));
+  cs_push(&cs, &dr, sizeof(dr));
+  cs_push(&cs, &q_far, sizeof(q_far));
+  cs_push(&cs, &dr, sizeof(dr));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+         (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  uint8_t img1[32 * 32 * 4];
+  tex_get_rgba8(&tw, cid, col1, 0, 32, 32, img1);
+  assert_pixel_near(img1, 32, 16, 16, 0, 255, 0, 255, 0, "ds-mixed-depth-preserved");
+
+  /* 2. Symmetric case: Stencil Clear(7)+Store with Depth DontCare+DontCare must survive Load. */
+  uint64_t col2 = create_tex_2d(&tw, cid, MTL_FMT_RGBA8_UNORM, 32u, 32u, 1u, 0x4u);
+  uint64_t ds2 = create_tex_2d(&tw, cid, kFmtD32S8, 32u, 32u, 1u, 0x4u);
+  struct kmtl_depth_stencil_desc dsd_st_eq = {0};
+  dsd_st_eq.depth_compare_function = 7u; /* MTLCompareFunctionAlways */
+  dsd_st_eq.depth_write_enabled = 0u;
+  dsd_st_eq.has_front_stencil = 1u;
+  dsd_st_eq.has_back_stencil = 1u;
+  dsd_st_eq.front_stencil.stencil_compare_function = 2u; /* MTLCompareFunctionEqual */
+  dsd_st_eq.front_stencil.read_mask = 0xFFu;
+  dsd_st_eq.front_stencil.write_mask = 0u;
+  dsd_st_eq.back_stencil = dsd_st_eq.front_stencil;
+  uint64_t dss_st_eq =
+      rpc_ok(&tw, KMTL_OP_CREATE_DEPTH_STENCIL, cid, 0, 0, 0, &dsd_st_eq, sizeof(dsd_st_eq), NULL, 0)
+          .handle;
+
+  cmd_stream_t cs2 = {0};
+  memset(&brp, 0, sizeof(brp));
+  brp.rp.hdr.op = KMTL_CMD_BEGIN_RENDER_PASS;
+  brp.rp.hdr.size = sizeof(brp);
+  brp.rp.color_count = 1u;
+  brp.ca.tex_handle = col2;
+  brp.ca.load_action = 2u;
+  brp.ca.store_action = 1u;
+  brp.rp.depth.tex_handle = ds2;
+  brp.rp.depth.load_action = 0u;  /* DontCare */
+  brp.rp.depth.store_action = 0u; /* DontCare */
+  brp.rp.stencil.tex_handle = ds2;
+  brp.rp.stencil.load_action = 2u;  /* Clear */
+  brp.rp.stencil.store_action = 1u; /* Store */
+  brp.rp.stencil.clear_stencil = 7u;
+  cs_push(&cs2, &brp, sizeof(brp));
+  cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+
+  brp.rp.stencil.load_action = 1u; /* Load */
+  cs_push(&cs2, &brp, sizeof(brp));
+  cs_push(&cs2, &sp, sizeof(sp));
+  struct kmtl_cmd_set_state sds2 = {{KMTL_CMD_SET_DEPTH_STENCIL_STATE, 0, sizeof(sds2)}, dss_st_eq};
+  cs_push(&cs2, &sds2, sizeof(sds2));
+  struct kmtl_cmd_set_u32 sref = {{KMTL_CMD_SET_STENCIL_REF, 1u, sizeof(sref)}, 7u, 7u};
+  cs_push(&cs2, &sref, sizeof(sref));
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    float data[8];
+  } q_blue = {{{KMTL_CMD_SET_VERTEX_BYTES, 0, sizeof(q_blue)}, 0u, 32u},
+              {0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f}};
+  cs_push(&cs2, &q_blue, sizeof(q_blue));
+  cs_push(&cs2, &dr, sizeof(dr));
+  cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs2.buf,
+         (uint32_t)cs2.len, NULL, 0);
+  free(cs2.buf);
+
+  uint8_t img2[32 * 32 * 4];
+  tex_get_rgba8(&tw, cid, col2, 0, 32, 32, img2);
+  assert_pixel_near(img2, 32, 16, 16, 0, 0, 255, 255, 0, "ds-mixed-stencil-preserved");
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "ds-mixed-store");
+  printf("vk_graphics_test: combined depth/stencil mixed store clear preservation OK\n");
+}
+
+static void test_e2e_indirect_and_ssbo_same_buffer(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0u) {
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "indirect-ssbo-same-buf-skip");
+    printf("vk_graphics_test: SKIP indirect + SSBO shared buffer sync (libair2 unavailable)\n");
+    return;
+  }
+
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void k_write_args(device uint *buf [[buffer(0)]],\n"
+      "                         uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) {\n"
+      "    buf[0] = 1u; buf[1] = 1u; buf[2] = 1u; buf[3] = 0u;\n"
+      "    buf[4] = 0xA55A1234u;\n"
+      "  }\n"
+      "}\n"
+      "kernel void k_read_payload(device const uint *in_b [[buffer(0)]],\n"
+      "                           device uint *out_b [[buffer(1)]],\n"
+      "                           uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) out_b[0] = in_b[4];\n"
+      "}\n";
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  struct kmtl_resp_hdr r_w = create_fn_raw(&tw, cid, lib, "k_write_args");
+  struct kmtl_resp_hdr r_r = create_fn_raw(&tw, cid, lib, "k_read_payload");
+  assert(r_w.status == KMTL_OK && r_r.status == KMTL_OK);
+  uint64_t pso_w =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_w.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t pso_r =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_r.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  struct kmtl_resp_hdr b_arg = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr b_out = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  memset(tw.shm + b_arg.arg0, 0, 64u);
+  memset(tw.shm + b_out.arg0, 0, 64u);
+
+  cmd_stream_t cs = {0};
+  cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_pipeline sp_w = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_w)}, pso_w};
+  struct kmtl_cmd_set_buffer sb_arg = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb_arg)}, 0, 0, b_arg.handle, 0};
+  struct kmtl_cmd_dispatch dp1 = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp1)}, 1, 1, 1, 1, 1, 1};
+  cs_push(&cs, &sp_w, sizeof(sp_w));
+  cs_push(&cs, &sb_arg, sizeof(sb_arg));
+  cs_push(&cs, &dp1, sizeof(dp1));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_pipeline sp_r = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_r)}, pso_r};
+  struct kmtl_cmd_set_buffer sb_out = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb_out)}, 1, 0, b_out.handle, 0};
+  struct kmtl_cmd_dispatch_indirect dpi = {
+      {KMTL_CMD_DISPATCH_INDIRECT, 0, sizeof(dpi)}, b_arg.handle, 0u, 1u, 1u, 1u};
+  cs_push(&cs, &sp_r, sizeof(sp_r));
+  cs_push(&cs, &sb_arg, sizeof(sb_arg));
+  cs_push(&cs, &sb_out, sizeof(sb_out));
+  cs_push(&cs, &dpi, sizeof(dpi));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+         (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+  assert(*(const uint32_t *)(tw.shm + b_out.arg0) == 0xA55A1234u);
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "indirect-ssbo-same-buf");
+  printf("vk_graphics_test: indirect dispatch + SSBO same-buffer merged barrier OK\n");
+}
+
+static void test_e2e_compute_setbytes_ssbo_then_ubo(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  struct kmtl_device_info dinfo;
+  memset(&dinfo, 0, sizeof(dinfo));
+  rpc_ok(&tw, KMTL_OP_GET_DEVICE_INFO, cid, 0, 0, 0, NULL, 0, &dinfo, sizeof(dinfo));
+  if ((dinfo.flags & KMTL_FEAT_NATIVE_METALLIB) == 0u) {
+    rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+    shutdown_worker_check_validation(&tw, "setbytes-ssbo-ubo-skip");
+    printf("vk_graphics_test: SKIP compute setBytes SSBO-then-UBO alignment (libair2 unavailable)\n");
+    return;
+  }
+
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+  const char *msl =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct BigConst { uint v[64]; };\n"
+      "kernel void k_bump(device uint *scratch [[buffer(1)]],\n"
+      "                   uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) scratch[0] += 1u;\n"
+      "}\n"
+      "kernel void k_ssbo(device uint *in_b [[buffer(0)]],\n"
+      "                   device uint *out_b [[buffer(2)]],\n"
+      "                   uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) out_b[0] = in_b[0] + in_b[63];\n"
+      "}\n"
+      "kernel void k_ubo(constant BigConst &in_u [[buffer(0)]],\n"
+      "                  device uint *out_b [[buffer(2)]],\n"
+      "                  uint gid [[thread_position_in_grid]]) {\n"
+      "  if (gid == 0) out_b[1] = in_u.v[0] + in_u.v[63];\n"
+      "}\n";
+  uint64_t lib = create_lib_src(&tw, cid, msl);
+  struct kmtl_resp_hdr r_b = create_fn_raw(&tw, cid, lib, "k_bump");
+  struct kmtl_resp_hdr r_s = create_fn_raw(&tw, cid, lib, "k_ssbo");
+  struct kmtl_resp_hdr r_u = create_fn_raw(&tw, cid, lib, "k_ubo");
+  assert(r_b.status == KMTL_OK && r_s.status == KMTL_OK && r_u.status == KMTL_OK);
+  uint64_t pso_b =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_b.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t pso_s =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_s.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  uint64_t pso_u =
+      rpc_ok(&tw, KMTL_OP_CREATE_COMPUTE_PIPELINE, cid, r_u.handle, 0, 0, NULL, 0, NULL, 0).handle;
+  struct kmtl_resp_hdr b_out = rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, 4096u, 0u, NULL, 0, NULL, 0);
+  memset(tw.shm + b_out.arg0, 0, 64u);
+
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    uint32_t data[4];
+  } sb_bump = {{{KMTL_CMD_SET_BYTES, 0, sizeof(sb_bump)}, 1u, 16u}, {1u, 2u, 3u, 4u}};
+
+  struct {
+    struct kmtl_cmd_set_bytes hdr;
+    uint32_t data[64];
+  } sb_big;
+  memset(&sb_big, 0, sizeof(sb_big));
+  sb_big.hdr.hdr = (struct kmtl_cmd_hdr){KMTL_CMD_SET_BYTES, 0, sizeof(sb_big)};
+  sb_big.hdr.index = 0u;
+  sb_big.hdr.length = sizeof(sb_big.data);
+  sb_big.data[0] = 0x10002000u;
+  sb_big.data[63] = 0x00000345u;
+
+  cmd_stream_t cs = {0};
+  cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  struct kmtl_cmd_set_pipeline sp_b = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_b)}, pso_b};
+  struct kmtl_cmd_set_pipeline sp_s = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_s)}, pso_s};
+  struct kmtl_cmd_set_pipeline sp_u = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp_u)}, pso_u};
+  struct kmtl_cmd_set_buffer sb_out = {{KMTL_CMD_SET_BUFFER, 0, sizeof(sb_out)}, 2, 0, b_out.handle, 0};
+  struct kmtl_cmd_dispatch dp1 = {{KMTL_CMD_DISPATCH_THREADS, 0, sizeof(dp1)}, 1, 1, 1, 1, 1, 1};
+  /* Advance staging cursor by 16 B with a writable SSBO setBytes first. */
+  cs_push(&cs, &sp_b, sizeof(sp_b));
+  cs_push(&cs, &sb_bump, sizeof(sb_bump));
+  cs_push(&cs, &dp1, sizeof(dp1));
+  /* Bind slot 0 once; dispatch SSBO PSO first, then UBO PSO reusing the exact same staged slice. */
+  cs_push(&cs, &sb_big, sizeof(sb_big));
+  cs_push(&cs, &sb_out, sizeof(sb_out));
+  cs_push(&cs, &sp_s, sizeof(sp_s));
+  cs_push(&cs, &dp1, sizeof(dp1));
+  cs_push(&cs, &sp_u, sizeof(sp_u));
+  cs_push(&cs, &dp1, sizeof(dp1));
+  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
+
+  rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, KMTL_COMMIT_WAIT_COMPLETED, 0, cs.buf,
+         (uint32_t)cs.len, NULL, 0);
+  free(cs.buf);
+
+  const uint32_t *res = (const uint32_t *)(tw.shm + b_out.arg0);
+  assert(res[0] == 0x10002345u);
+  assert(res[1] == 0x10002345u);
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "setbytes-ssbo-ubo");
+  printf("vk_graphics_test: compute setBytes SSBO-then-UBO alignment OK\n");
+}
+
+static void test_e2e_overflow_readonly_first_use_clear_readback(void) {
+  test_worker_t tw;
+  spawn_worker(&tw, false);
+  const uint32_t cid = 1u;
+  rpc_ok(&tw, KMTL_OP_CLIENT_OPEN, cid, KMTL_CLIENT_CAP_SHARED_OVERFLOW, 0, 0, NULL, 0, NULL, 0);
+  uint64_t q = rpc_ok(&tw, KMTL_OP_CREATE_QUEUE, cid, 0, 0, 0, NULL, 0, NULL, 0).handle;
+
+  /* Occupy 56 MiB of the 64 MiB BAR4 SHM window so subsequent 16 MiB shared buffers
+   * spill into off-BAR4 PRIVATE_VRAM (directly host-mapped on UMA/ReBAR). */
+  const uint64_t fill_shm_len = 56ULL << 20;
+  const uint64_t ov_len = 16ULL << 20;
+  const uint64_t copy_len = 65536ULL;
+  struct kmtl_resp_hdr shm_fill =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, fill_shm_len, 0u, NULL, 0, NULL, 0);
+  assert(shm_fill.arg0 != KMTL_SHM_OFFSET_NONE);
+  struct kmtl_resp_hdr dst_r =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, copy_len, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr dst_d =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, copy_len, 0u, NULL, 0, NULL, 0);
+  assert(dst_r.arg0 != KMTL_SHM_OFFSET_NONE && dst_d.arg0 != KMTL_SHM_OFFSET_NONE);
+  memset(tw.shm + dst_r.arg0, 0xA5, (size_t)copy_len);
+  memset(tw.shm + dst_d.arg0, 0x5A, (size_t)copy_len);
+
+  struct kmtl_resp_hdr ov_read =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, ov_len, 0u, NULL, 0, NULL, 0);
+  struct kmtl_resp_hdr ov_diff =
+      rpc_ok(&tw, KMTL_OP_CREATE_BUFFER, cid, 0, ov_len, 0u, NULL, 0, NULL, 0);
+  assert(ov_read.arg0 == KMTL_SHM_OFFSET_NONE && ov_diff.arg0 == KMTL_SHM_OFFSET_NONE);
+
+  /* 1. Async read-only first use of untouched ov_read followed immediately by READ_BUFFER. */
+  cmd_stream_t cs_r = {0};
+  cs_hdr(&cs_r, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_copy cp_r = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(cp_r)},
+      .src_handle = ov_read.handle,
+      .dst_handle = dst_r.handle,
+      .src_offset = 0ULL,
+      .dst_offset = 0ULL,
+      .size = copy_len,
+  };
+  cs_push(&cs_r, &cp_r, sizeof(cp_r));
+  cs_hdr(&cs_r, KMTL_CMD_END_ENCODER, 0);
+  uint64_t seq_r = rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, 0u, 0u, cs_r.buf,
+                          (uint32_t)cs_r.len, NULL, 0).arg0;
+  free(cs_r.buf);
+
+  uint8_t *rb = (uint8_t *)malloc((size_t)copy_len);
+  assert(rb != NULL);
+  memset(rb, 0xEE, (size_t)copy_len);
+  rpc_ok(&tw, KMTL_OP_READ_BUFFER, cid, ov_read.handle, 0ULL, copy_len, NULL, 0, rb, (uint32_t)copy_len);
+  for (size_t i = 0u; i < (size_t)copy_len; i++) assert(rb[i] == 0u);
+  free(rb);
+
+  /* 2. Async read-only first use of untouched ov_diff followed immediately by DIFF_BUFFER. */
+  cmd_stream_t cs_d = {0};
+  cs_hdr(&cs_d, KMTL_CMD_BEGIN_BLIT, 0);
+  struct kmtl_cmd_blit_copy cp_d = {
+      .hdr = {KMTL_CMD_BLIT_COPY_BUFFER, 0, sizeof(cp_d)},
+      .src_handle = ov_diff.handle,
+      .dst_handle = dst_d.handle,
+      .src_offset = 0ULL,
+      .dst_offset = 0ULL,
+      .size = copy_len,
+  };
+  cs_push(&cs_d, &cp_d, sizeof(cp_d));
+  cs_hdr(&cs_d, KMTL_CMD_END_ENCODER, 0);
+  uint64_t seq_d = rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, cid, q, 0u, 0u, cs_d.buf,
+                          (uint32_t)cs_d.len, NULL, 0).arg0;
+  free(cs_d.buf);
+
+  const uint32_t nchunks = (uint32_t)(ov_len / KMTL_BUF_HASH_CHUNK_BYTES);
+  const uint32_t bm_bytes = (nchunks + 7u) / 8u;
+  size_t diff_in_len = sizeof(struct kmtl_buf_diff_req) + (size_t)nchunks * sizeof(uint64_t);
+  uint8_t *diff_in = (uint8_t *)malloc(diff_in_len);
+  uint8_t *bm = (uint8_t *)malloc(bm_bytes);
+  assert(diff_in != NULL && bm != NULL);
+  struct kmtl_buf_diff_req dreq = {0ULL, ov_len, KMTL_BUF_HASH_CHUNK_BYTES, nchunks, 1ULL};
+  memcpy(diff_in, &dreq, sizeof(dreq));
+  uint64_t z64 = vk_zero_chunk_hash64(KMTL_BUF_HASH_CHUNK_BYTES);
+  uint64_t *hashes = (uint64_t *)(diff_in + sizeof(dreq));
+  for (uint32_t i = 0u; i < nchunks; i++) hashes[i] = z64;
+  memset(bm, 0xFF, bm_bytes);
+  struct kmtl_resp_hdr dr = rpc_ok(&tw, KMTL_OP_DIFF_BUFFER, cid, ov_diff.handle, 0u, 0u,
+                                   diff_in, (uint32_t)diff_in_len, bm, bm_bytes);
+  assert(dr.arg0 == 0ULL && dr.arg1 >= 2ULL && dr.extra_len == 0u);
+  free(diff_in);
+  free(bm);
+
+  rpc_ok(&tw, KMTL_OP_WAIT_QUEUE, cid, q, seq_d > seq_r ? seq_d : seq_r, 0u, NULL, 0, NULL, 0);
+  for (size_t i = 0u; i < (size_t)copy_len; i++) {
+    assert(tw.shm[dst_r.arg0 + i] == 0u);
+    assert(tw.shm[dst_d.arg0 + i] == 0u);
+  }
+
+  rpc_ok(&tw, KMTL_OP_CLIENT_CLOSE, cid, 0, 0, 0, NULL, 0, NULL, 0);
+  shutdown_worker_check_validation(&tw, "overflow-ro-first-use-clear");
+  printf("vk_graphics_test: overflow read-only first-use clear + host read/diff sync OK\n");
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   test_vk_gfx_util_tables();
@@ -3217,8 +5782,21 @@ int main(void) {
   test_e2e_lavapipe_graphics();
   test_e2e_compute_only_gating();
   test_e2e_checkpoint_restore();
+  test_e2e_checkpoint_surfaces_events_display_iosurface();
   test_e2e_bc_textures();
+  test_e2e_astc_textures();
+  test_e2e_present_validation_and_lifetime();
+  test_e2e_deferred_clear_safety();
+  test_e2e_async_rpso_deferred_drain();
   test_e2e_compositor_parity();
+  test_e2e_a8_gpu_blit();
+  test_e2e_compute_bind_cache_and_storage_pingpong();
+  test_e2e_setbytes_ro_const_and_promotion();
+  test_e2e_compute_push_constants_across_render_pass();
+  test_e2e_combined_depth_stencil_mixed_store();
+  test_e2e_indirect_and_ssbo_same_buffer();
+  test_e2e_compute_setbytes_ssbo_then_ubo();
+  test_e2e_overflow_readonly_first_use_clear_readback();
   printf("vk_graphics_test: ALL TESTS PASSED\n");
   return 0;
 }

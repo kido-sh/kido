@@ -520,7 +520,9 @@ impl Drop for VirtioNpu {
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some(h) = self.thread.lock().unwrap().take() {
-            let _ = h.join();
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
         }
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.kill();
@@ -595,7 +597,8 @@ fn npu_worker_loop(
                     }
                 };
 
-                if let Some(vpci) = npu.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                let vpci = npu.vpci.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                if let Some(vpci) = vpci {
                     vpci.complete_used_with_write(0, head_index, expected_gen, &out_segs, &reply);
                 }
             }

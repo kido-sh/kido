@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_CPU_ID: usize = 1023;
 const MAX_CPU_RANGE: usize = 1024;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuInfo {
     pub id: usize,
@@ -48,6 +49,7 @@ pub fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
     Ok(set.into_iter().collect())
 }
 
+#[allow(dead_code)]
 fn arm_part_tier(midr: Option<u64>) -> u32 {
     let Some(m) = midr else {
         return 0;
@@ -64,6 +66,7 @@ fn arm_part_tier(midr: Option<u64>) -> u32 {
     }
 }
 
+#[allow(dead_code)]
 pub fn select_best_homogeneous_cluster(cpus: &[CpuInfo]) -> Vec<usize> {
     if cpus.is_empty() {
         return Vec::new();
@@ -112,6 +115,7 @@ pub fn select_best_homogeneous_cluster(cpus: &[CpuInfo]) -> Vec<usize> {
 /// - Explicit `pin_spec` (`--pin-cpus`) always returns the parsed CPU list.
 /// - Auto mode selects the best homogeneous cluster from `allowed` and returns
 ///   an empty list when all allowed CPUs are already homogeneous.
+#[allow(dead_code)]
 pub fn resolve_process_affinity_cpus(
     pin_spec: Option<&str>,
     allowed: &[CpuInfo],
@@ -136,23 +140,81 @@ pub fn resolve_process_affinity_cpus(
 /// `vcpu[i]` to `pin_cpus[i % len]`. On heterogeneous ARM64 hosts, this keeps every
 /// vCPU strictly inside the homogeneous `MIDR_EL1` cluster while allowing the host
 /// scheduler to balance concurrent VMs across all cores in that cluster.
+#[allow(dead_code)]
 pub fn vcpu_affinity_cpus(pin_cpus: &[usize]) -> Vec<usize> {
     pin_cpus.to_vec()
 }
 
+/// Computes the host CPU affinity mask for vCPU `cpu_idx`.
+///
+/// When `explicit_pin` is true and the operator supplied at least as many CPUs as
+/// `num_vcpus`, each vCPU is pinned 1:1 to `pin_cpus[cpu_idx]` for deterministic cache
+/// locality and zero vCPU migration. Otherwise, returns the full resolved cluster mask
+/// so concurrent VMs share the homogeneous cluster without colliding on core 0.
+#[allow(dead_code)]
+pub fn vcpu_pin_for_index(
+    pin_cpus: &[usize],
+    cpu_idx: usize,
+    num_vcpus: usize,
+    explicit_pin: bool,
+) -> Vec<usize> {
+    if explicit_pin && num_vcpus > 0 && pin_cpus.len() >= num_vcpus && cpu_idx < pin_cpus.len() {
+        return vec![pin_cpus[cpu_idx]];
+    }
+    vcpu_affinity_cpus(pin_cpus)
+}
+
+/// Computes spare host CPUs suitable for background I/O threads (such as web display
+/// encoding/streaming) by taking `allowed` CPUs disjoint from both `vcpu_cpus` and `gpu_cpus`.
+/// Returns an empty list when no disjoint spare cores remain.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+pub fn host_io_affinity_cpus(
+    allowed: &[usize],
+    vcpu_cpus: &[usize],
+    gpu_cpus: &[usize],
+) -> Vec<usize> {
+    if vcpu_cpus.is_empty() && gpu_cpus.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<usize> = allowed
+        .iter()
+        .copied()
+        .filter(|cpu| !vcpu_cpus.contains(cpu) && !gpu_cpus.contains(cpu))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(target_os = "linux")]
-pub fn pin_current_thread(cpus: &[usize]) -> Result<(), String> {
+pub fn build_cpu_set(cpus: &[usize]) -> Option<libc::cpu_set_t> {
     if cpus.is_empty() {
-        return Ok(());
+        return None;
     }
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
+        let mut any = false;
         for &cpu in cpus {
             if cpu < libc::CPU_SETSIZE as usize {
                 libc::CPU_SET(cpu, &mut set);
+                any = true;
             }
         }
+        if any {
+            Some(set)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pin_current_thread(cpus: &[usize]) -> Result<(), String> {
+    let Some(set) = build_cpu_set(cpus) else {
+        return Ok(());
+    };
+    unsafe {
         let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         if rc != 0 {
             let err = std::io::Error::last_os_error();
@@ -163,7 +225,7 @@ pub fn pin_current_thread(cpus: &[usize]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_allowed_cpus() -> Vec<usize> {
+pub fn read_allowed_cpus() -> Vec<usize> {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
@@ -181,6 +243,7 @@ fn read_allowed_cpus() -> Vec<usize> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn read_sysfs_u64(path: &str) -> Option<u64> {
     let raw = std::fs::read_to_string(path).ok()?;
     let s = raw.trim();
@@ -192,6 +255,7 @@ fn read_sysfs_u64(path: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn resolve_and_pin_process(pin_spec: Option<&str>) -> Result<Vec<usize>, String> {
     let cpus = if pin_spec.is_some() {
         resolve_process_affinity_cpus(pin_spec, &[])?
@@ -318,5 +382,25 @@ mod tests {
         assert_eq!(vcpu_affinity_cpus(&explicit_subset), vec![8, 9, 10, 11]);
         let explicit_single = resolve_process_affinity_cpus(Some("6"), &cpus).unwrap();
         assert_eq!(vcpu_affinity_cpus(&explicit_single), vec![6]);
+    }
+
+    #[test]
+    fn host_io_affinity_excludes_vcpu_and_gpu_cores() {
+        let all: Vec<usize> = (0..12).collect();
+        let vcpus = vec![0, 1, 6, 7, 10, 11];
+        let gpu = vec![8, 9];
+        assert_eq!(
+            host_io_affinity_cpus(&all, &vcpus, &gpu),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(host_io_affinity_cpus(&all, &[], &[]), Vec::<usize>::new());
+        assert_eq!(
+            host_io_affinity_cpus(&[0, 1, 8, 9], &[0, 1], &[8, 9]),
+            Vec::<usize>::new()
+        );
+        assert_eq!(vcpu_pin_for_index(&vcpus, 0, 6, true), vec![0]);
+        assert_eq!(vcpu_pin_for_index(&vcpus, 5, 6, true), vec![11]);
+        assert_eq!(vcpu_pin_for_index(&vcpus, 0, 6, false), vcpus);
+        assert_eq!(vcpu_pin_for_index(&[0, 1], 0, 4, true), vec![0, 1]);
     }
 }

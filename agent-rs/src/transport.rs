@@ -1,20 +1,29 @@
 use std::io::{self, Read, Write};
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", test))]
 use std::os::fd::FromRawFd;
 use std::time::Duration;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+    allow(dead_code)
+)]
 pub const AF_VSOCK: libc::c_int = 40;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+    allow(dead_code)
+)]
 pub const VMADDR_CID_HOST: u32 = 2;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+    allow(dead_code)
+)]
 pub const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
 pub const DEFAULT_VSOCK_PORT: u32 = 1023;
 pub const PRIVILEGED_PORT_LIMIT: u32 = 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 const MAX_REJECTED_VSOCK_ACCEPTS_PER_POLL: usize = 64;
 
 /// Returns true ONLY when a guest vsock port is in the privileged range (`1..1024`)
@@ -27,15 +36,18 @@ pub const fn is_privileged_vsock_port(port: u32) -> bool {
 /// Returns true ONLY when the accepted `AF_VSOCK` peer is the hypervisor host (`VMADDR_CID_HOST = 2`),
 /// rejecting guest-local (`VMADDR_CID_LOCAL = 1`) and sibling guest CIDs (`>= 3`).
 #[must_use]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+    allow(dead_code)
+)]
 pub const fn is_allowed_vsock_peer_cid(peer_cid: u32) -> bool {
     peer_cid == VMADDR_CID_HOST
 }
 
-/// Linux `struct sockaddr_vm` (uapi/linux/vm_sockets.h), 16 bytes in host byte order.
+/// Linux `struct sockaddr_vm` (`uapi/linux/vm_sockets.h`), 16 bytes in host byte order.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SockAddrVm {
+pub struct SockAddrVmLinux {
     pub svm_family: u16,
     pub svm_reserved1: u16,
     pub svm_port: u32,
@@ -44,12 +56,41 @@ pub struct SockAddrVm {
     pub svm_zero: [u8; 3],
 }
 
-const _: () = assert!(size_of::<SockAddrVm>() == 16);
-const _: () = assert!(size_of::<SockAddrVm>() == size_of::<libc::sockaddr>());
+/// Darwin `struct sockaddr_vm` (`<sys/vsock.h>`), 12 bytes in host byte order.
+///
+/// XNU declares this struct with `__attribute__((__packed__))`; every field sits at its
+/// natural offset (`0, 1, 2, 4, 8`) with zero internal or trailing padding (`size_of == 12`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SockAddrVmDarwin {
+    pub svm_len: u8,
+    pub svm_family: u8,
+    pub svm_reserved1: u16,
+    pub svm_port: u32,
+    pub svm_cid: u32,
+}
 
-impl SockAddrVm {
+const _: () = {
+    assert!(size_of::<SockAddrVmLinux>() == 16);
+    assert!(size_of::<SockAddrVmLinux>() == size_of::<libc::sockaddr>());
+    assert!(offset_of!(SockAddrVmLinux, svm_family) == 0);
+    assert!(offset_of!(SockAddrVmLinux, svm_reserved1) == 2);
+    assert!(offset_of!(SockAddrVmLinux, svm_port) == 4);
+    assert!(offset_of!(SockAddrVmLinux, svm_cid) == 8);
+    assert!(offset_of!(SockAddrVmLinux, svm_flags) == 12);
+    assert!(offset_of!(SockAddrVmLinux, svm_zero) == 13);
+
+    assert!(size_of::<SockAddrVmDarwin>() == 12);
+    assert!(offset_of!(SockAddrVmDarwin, svm_len) == 0);
+    assert!(offset_of!(SockAddrVmDarwin, svm_family) == 1);
+    assert!(offset_of!(SockAddrVmDarwin, svm_reserved1) == 2);
+    assert!(offset_of!(SockAddrVmDarwin, svm_port) == 4);
+    assert!(offset_of!(SockAddrVmDarwin, svm_cid) == 8);
+};
+
+#[allow(dead_code)]
+impl SockAddrVmLinux {
     #[must_use]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn new(cid: u32, port: u32) -> Self {
         Self {
             svm_family: AF_VSOCK as u16,
@@ -62,21 +103,71 @@ impl SockAddrVm {
     }
 
     #[must_use]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn any(port: u32) -> Self {
         Self::new(VMADDR_CID_ANY, port)
     }
+
+    #[must_use]
+    pub const fn family(self) -> u16 {
+        self.svm_family
+    }
+
+    #[must_use]
+    pub const fn has_valid_len(self) -> bool {
+        true
+    }
 }
+
+#[allow(dead_code)]
+impl SockAddrVmDarwin {
+    #[must_use]
+    pub const fn new(cid: u32, port: u32) -> Self {
+        Self {
+            svm_len: size_of::<Self>() as u8,
+            svm_family: AF_VSOCK as u8,
+            svm_reserved1: 0,
+            svm_port: port,
+            svm_cid: cid,
+        }
+    }
+
+    #[must_use]
+    pub const fn any(port: u32) -> Self {
+        Self::new(VMADDR_CID_ANY, port)
+    }
+
+    #[must_use]
+    pub const fn family(self) -> u16 {
+        self.svm_family as u16
+    }
+
+    #[must_use]
+    pub const fn has_valid_len(self) -> bool {
+        (self.svm_len as usize) >= size_of::<Self>()
+    }
+}
+
+/// Platform-native `struct sockaddr_vm` matching the target kernel's socket ABI.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub type SockAddrVm = SockAddrVmDarwin;
+
+/// Platform-native `struct sockaddr_vm` matching the target kernel's socket ABI.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub type SockAddrVm = SockAddrVmLinux;
 
 /// Returns true when the OS error indicates the host/guest kernel or VMM does not expose
 /// `AF_VSOCK` / `virtio-vsock`, so the agent should skip vsock and continue with TCP.
 #[must_use]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+    allow(dead_code)
+)]
 pub fn is_vsock_unsupported_errno(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(
             libc::EAFNOSUPPORT
+                | libc::EPFNOSUPPORT
                 | libc::EPROTONOSUPPORT
                 | libc::ENODEV
                 | libc::ENOENT
@@ -130,7 +221,7 @@ pub struct VsockStream {
 }
 
 impl VsockStream {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", test))]
     pub(crate) fn from_owned_fd(fd: OwnedFd, peer_cid: u32, peer_port: u32) -> Self {
         Self {
             fd,
@@ -229,22 +320,29 @@ impl Write for VsockStream {
 
 #[derive(Debug)]
 pub struct VsockListener {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+        allow(dead_code)
+    )]
     fd: OwnedFd,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+        allow(dead_code)
+    )]
     port: u32,
 }
 
 impl VsockListener {
     /// Binds a non-blocking `AF_VSOCK` listener on `(VMADDR_CID_ANY, port)`.
     /// Returns `Ok(None)` when `port == 0` or when the platform/kernel lacks vsock support
-    /// (`EAFNOSUPPORT`, `EPROTONOSUPPORT`, `ENODEV`, `ENOENT`, `EOPNOTSUPP`).
+    /// (`EAFNOSUPPORT`, `EPFNOSUPPORT`, `EPROTONOSUPPORT`, `ENODEV`, `ENOENT`, `EOPNOTSUPP`).
     pub fn bind(port: u32) -> io::Result<Option<Self>> {
         if port == 0 {
             return Ok(None);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
         {
+            #[cfg(target_os = "linux")]
             let raw_fd = unsafe {
                 libc::socket(
                     AF_VSOCK,
@@ -252,6 +350,8 @@ impl VsockListener {
                     0,
                 )
             };
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let raw_fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
             if raw_fd < 0 {
                 let err = io::Error::last_os_error();
                 if is_vsock_unsupported_errno(&err) {
@@ -260,6 +360,20 @@ impl VsockListener {
                 return Err(err);
             }
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+                if flags < 0
+                    || unsafe {
+                        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                    } < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             let one: libc::c_int = 1;
             unsafe {
                 let _ = libc::setsockopt(
@@ -294,7 +408,7 @@ impl VsockListener {
             }
             Ok(Some(Self { fd, port }))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
         {
             Ok(None)
         }
@@ -306,7 +420,7 @@ impl VsockListener {
     }
 
     pub fn accept_cloexec(&self) -> io::Result<Option<VsockStream>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
         {
             for _ in 0..MAX_REJECTED_VSOCK_ACCEPTS_PER_POLL {
                 let _fork_guard = crate::FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
@@ -330,6 +444,8 @@ impl VsockListener {
                     return Err(err);
                 }
                 let valid_host_peer = (peer_len as usize) >= size_of::<SockAddrVm>()
+                    && peer.has_valid_len()
+                    && peer.family() == AF_VSOCK as u16
                     && is_allowed_vsock_peer_cid(peer.svm_cid);
                 if !valid_host_peer {
                     unsafe {
@@ -363,7 +479,7 @@ impl VsockListener {
             }
             Ok(None)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
         {
             let _ = &self.fd;
             Ok(None)
@@ -503,7 +619,6 @@ mod tests {
         assert!(is_privileged_vsock_port(DEFAULT_VSOCK_PORT));
         assert!(!is_privileged_vsock_port(0));
         assert!(!is_privileged_vsock_port(1024));
-        assert_eq!(size_of::<SockAddrVm>(), 16);
         assert!(is_allowed_vsock_peer_cid(VMADDR_CID_HOST));
         for bad_cid in [0u32, 1, 3, 42, VMADDR_CID_ANY] {
             assert!(
@@ -512,19 +627,74 @@ mod tests {
             );
         }
 
-        let sa = SockAddrVm::any(DEFAULT_VSOCK_PORT);
-        assert_eq!(sa.svm_family, 40);
-        assert_eq!(sa.svm_reserved1, 0);
-        assert_eq!(sa.svm_port, 1023);
-        assert_eq!(sa.svm_cid, 0xFFFF_FFFF);
-        assert_eq!(sa.svm_flags, 0);
-        assert_eq!(sa.svm_zero, [0; 3]);
+        // Verify Linux uapi/linux/vm_sockets.h 16-byte layout and byte offsets.
+        assert_eq!(size_of::<SockAddrVmLinux>(), 16);
+        let linux_sa = SockAddrVmLinux::any(DEFAULT_VSOCK_PORT);
+        assert_eq!(linux_sa.svm_family, 40);
+        assert_eq!(linux_sa.family(), 40);
+        assert_eq!(linux_sa.svm_reserved1, 0);
+        assert_eq!(linux_sa.svm_port, 1023);
+        assert_eq!(linux_sa.svm_cid, 0xFFFF_FFFF);
+        assert_eq!(linux_sa.svm_flags, 0);
+        assert_eq!(linux_sa.svm_zero, [0; 3]);
+        assert!(linux_sa.has_valid_len());
+        let linux_bytes: [u8; 16] = unsafe { std::mem::transmute(linux_sa) };
+        assert_eq!(&linux_bytes[0..2], &40u16.to_ne_bytes());
+        assert_eq!(&linux_bytes[2..4], &0u16.to_ne_bytes());
+        assert_eq!(&linux_bytes[4..8], &DEFAULT_VSOCK_PORT.to_ne_bytes());
+        assert_eq!(&linux_bytes[8..12], &VMADDR_CID_ANY.to_ne_bytes());
+        assert_eq!(&linux_bytes[12..16], &[0, 0, 0, 0]);
+
+        // Verify Darwin <sys/vsock.h> 12-byte layout and byte offsets.
+        assert_eq!(size_of::<SockAddrVmDarwin>(), 12);
+        let darwin_sa = SockAddrVmDarwin::new(VMADDR_CID_HOST, DEFAULT_VSOCK_PORT);
+        assert_eq!(darwin_sa.svm_len, 12);
+        assert_eq!(darwin_sa.svm_family, 40);
+        assert_eq!(darwin_sa.family(), 40);
+        assert_eq!(darwin_sa.svm_reserved1, 0);
+        assert_eq!(darwin_sa.svm_port, 1023);
+        assert_eq!(darwin_sa.svm_cid, 2);
+        assert!(darwin_sa.has_valid_len());
+        let darwin_short = SockAddrVmDarwin {
+            svm_len: 8,
+            ..darwin_sa
+        };
+        assert!(!darwin_short.has_valid_len());
+        let darwin_bytes: [u8; 12] = unsafe { std::mem::transmute(darwin_sa) };
+        assert_eq!(darwin_bytes[0], 12);
+        assert_eq!(darwin_bytes[1], 40);
+        assert_eq!(&darwin_bytes[2..4], &0u16.to_ne_bytes());
+        assert_eq!(&darwin_bytes[4..8], &DEFAULT_VSOCK_PORT.to_ne_bytes());
+        assert_eq!(&darwin_bytes[8..12], &VMADDR_CID_HOST.to_ne_bytes());
+
+        // Verify the platform alias matches the host target OS ABI.
+        let native_sa = SockAddrVm::any(DEFAULT_VSOCK_PORT);
+        assert_eq!(native_sa.family(), 40);
+        assert_eq!(native_sa.svm_reserved1, 0);
+        assert_eq!(native_sa.svm_port, DEFAULT_VSOCK_PORT);
+        assert_eq!(native_sa.svm_cid, VMADDR_CID_ANY);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            assert_eq!(size_of::<SockAddrVm>(), 12);
+            assert_eq!(native_sa.svm_len, 12);
+            assert_eq!(native_sa.svm_family, 40u8);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            assert_eq!(size_of::<SockAddrVm>(), 16);
+            assert_eq!(native_sa.svm_family, 40u16);
+            assert_eq!(native_sa.svm_flags, 0);
+            assert_eq!(native_sa.svm_zero, [0; 3]);
+        }
     }
 
     #[test]
     fn vsock_unsupported_errno_and_graceful_bind_skip() {
         assert!(is_vsock_unsupported_errno(&io::Error::from_raw_os_error(
             libc::EAFNOSUPPORT
+        )));
+        assert!(is_vsock_unsupported_errno(&io::Error::from_raw_os_error(
+            libc::EPFNOSUPPORT
         )));
         assert!(is_vsock_unsupported_errno(&io::Error::from_raw_os_error(
             libc::EPROTONOSUPPORT
@@ -536,9 +706,9 @@ mod tests {
             libc::EADDRINUSE
         )));
         assert!(VsockListener::bind(0).unwrap().is_none());
-        // On non-Linux hosts (or Linux hosts without vsock), bind must gracefully succeed with
-        // None or Some; on Linux with vsock loaded as an unprivileged test user, privileged port
-        // < 1024 may fail with PermissionDenied.
+        // On hosts without a kernel vsock transport (e.g. bare-metal macOS or Linux without
+        // vsock loaded), bind returns Ok(None); on Linux with vsock loaded as an unprivileged
+        // test user, privileged port < 1024 may fail with PermissionDenied.
         match VsockListener::bind(DEFAULT_VSOCK_PORT) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}

@@ -50,7 +50,7 @@ const SSHSIG_PEM_PREFIX: &str = "-----BEGIN SSH SIGNATURE-----";
 const LEGACY_ROOT_ENVELOPE_SCHEMA: &str = "kido-kl-root-envelope-v1";
 const LEGACY_ROOT_METADATA_SCHEMA: &str = "kido-kl-root-v1";
 
-/// Verification policy controlling whether classical-only primitives are accepted.
+/// Verification policy enforcing post-quantum primitives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrustPolicy {
     /// Strict NIST Category 5 / CNSA 2.0 policy: accepts only FIPS 205
@@ -58,8 +58,6 @@ pub enum TrustPolicy {
     /// Classical-only algorithms (Ed25519, RSA, ECDSA, SHA-256) are rejected fail-closed.
     #[default]
     Cnsa2Max,
-    /// Explicit compatibility mode for legacy v1 Ed25519 / SHA-256 fixtures only.
-    LegacyV1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2092,10 +2090,6 @@ fn validate_pq_root_metadata(
 mod tests {
     use super::*;
     use crate::OsVersion;
-    #[cfg(feature = "legacy-v1")]
-    use crate::{Timestamp, TrustedKeys, verify_timestamp_with_policy};
-    #[cfg(feature = "legacy-v1")]
-    use std::process::Command;
     use std::time::Instant;
     use time::Duration;
 
@@ -2274,57 +2268,26 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "legacy-v1")]
     #[test]
     fn cnsa2_max_policy_rejects_classical_ed25519_keys_and_signatures() {
         assert_eq!(TrustPolicy::default(), TrustPolicy::Cnsa2Max);
 
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("legacy");
-        let ok = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", "legacy", "-f"])
-            .arg(&key_path)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-
-        let pub_text = std::fs::read_to_string(dir.path().join("legacy.pub")).unwrap();
-        let msg_path = dir.path().join("msg");
-        let target = RepoTarget::new("v1", OsVersion::parse("26.5").unwrap(), "25F79", "latest")
-            .unwrap();
-        let now = OffsetDateTime::now_utc();
-        let ts = Timestamp {
-            version: 1,
-            expires: (now + Duration::days(1)).format(&Rfc3339).unwrap(),
-            target: target.clone(),
-            indexes: BTreeMap::new(),
-        };
-        let msg = serde_json::to_vec(&ts).unwrap();
-        std::fs::write(&msg_path, &msg).unwrap();
-        let ok = Command::new("ssh-keygen")
-            .args(["-q", "-Y", "sign", "-n", "kl@kido.sh", "-f"])
-            .arg(&key_path)
-            .arg(&msg_path)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-        let sig_pem = std::fs::read(msg_path.with_extension("sig")).unwrap();
+        let pub_text = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA test";
+        let sig_pem = b"-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
 
         // 1. PqVerifyingKey and PqTrustedKeySet reject ssh-ed25519 keys.
         assert!(matches!(
-            PqVerifyingKey::parse_encoded(&pub_text, TrustPolicy::Cnsa2Max),
+            PqVerifyingKey::parse_encoded(pub_text, TrustPolicy::Cnsa2Max),
             Err(Error::ClassicalAlgorithmRejected { .. })
         ));
         assert!(matches!(
-            PqTrustedKeySet::parse(&pub_text, TrustPolicy::Cnsa2Max),
+            PqTrustedKeySet::parse(pub_text, TrustPolicy::Cnsa2Max),
             Err(Error::ClassicalAlgorithmRejected { .. })
         ));
 
         // 2. PqSignature rejects both OpenSSH PEM and JSON ed25519 algorithm tags.
         assert!(matches!(
-            PqSignature::parse_json(&sig_pem, TrustPolicy::Cnsa2Max),
+            PqSignature::parse_json(sig_pem, TrustPolicy::Cnsa2Max),
             Err(Error::ClassicalAlgorithmRejected { .. })
         ));
         let fake_ed_json = serde_json::json!({
@@ -2341,41 +2304,6 @@ mod tests {
             ),
             Err(Error::ClassicalAlgorithmRejected { .. })
         ));
-
-        // 3. Legacy TrustedKeys verify_with_policy rejects classical Ed25519 under Cnsa2Max
-        //    and accepts only when LegacyV1 is explicitly chosen.
-        let legacy_keys = TrustedKeys::parse(&pub_text).unwrap();
-        assert!(matches!(
-            legacy_keys.verify_with_policy(TrustPolicy::Cnsa2Max, "kl@kido.sh", &msg, &sig_pem),
-            Err(Error::ClassicalAlgorithmRejected { .. })
-        ));
-        assert!(matches!(
-            verify_timestamp_with_policy(
-                TrustPolicy::Cnsa2Max,
-                &legacy_keys,
-                "kl@kido.sh",
-                &msg,
-                &sig_pem,
-                &target,
-                now,
-                0
-            ),
-            Err(Error::ClassicalAlgorithmRejected { .. })
-        ));
-        legacy_keys
-            .verify_with_policy(TrustPolicy::LegacyV1, "kl@kido.sh", &msg, &sig_pem)
-            .unwrap();
-        verify_timestamp_with_policy(
-            TrustPolicy::LegacyV1,
-            &legacy_keys,
-            "kl@kido.sh",
-            &msg,
-            &sig_pem,
-            &target,
-            now,
-            0,
-        )
-        .unwrap();
     }
 
     #[test]

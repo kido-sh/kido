@@ -5,7 +5,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::cow_io::{
     advise_dontneed_strict, open_file_in_dir_nofollow, open_subdir_nofollow, read_exact_at_retry,
@@ -16,6 +17,10 @@ use crate::cow3::format::{
     PhysAddr, SegmentHeader, MAX_SEG_ID, SEG_FLAG_ENC, SEG_HDR_BYTES,
 };
 use crate::crypto::{zeroize_bytes, Aes256Xts};
+
+const SEG_PREALLOC_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const SEG_PREALLOC_MIN_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const SEG_PREALLOC_ZERO_SLICE_BYTES: usize = 256 * 1024;
 
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
@@ -58,7 +63,8 @@ impl Drop for AlignedPageBuf {
 #[derive(Debug, Default)]
 pub struct SegmentIoCounters {
     pub phys_bytes_written: AtomicU64,
-    pub phys_bytes_read: AtomicU64,
+    pub prealloc_bytes_written: AtomicU64,
+    pub phys_bytes_read: Arc<AtomicU64>,
     pub seg_opens: AtomicU64,
     pub seg_evictions: AtomicU64,
 }
@@ -72,14 +78,21 @@ pub struct SegmentStore {
     isolation: IsolationProfile,
     read_only: bool,
     cipher: Option<Aes256Xts>,
-    open_ro: HashMap<u32, (File, u64)>,
+    open_ro: HashMap<u32, (Arc<File>, u64)>,
     ro_lru: VecDeque<(u32, u64)>,
     lru_tick: u64,
     active_seg_id: u32,
-    active_file: Option<File>,
+    active_file: Option<Arc<File>>,
+    active_dirty: AtomicBool,
     active_tail: u64,
+    active_alloc_len: u64,
     next_seg_id: u32,
+    scanned_max_seg_id: bool,
     counters: SegmentIoCounters,
+    #[cfg(test)]
+    prezero_fail_after: Option<usize>,
+    #[cfg(test)]
+    fail_open_ro_emfile_in: Option<usize>,
 }
 
 impl SegmentStore {
@@ -97,6 +110,7 @@ impl SegmentStore {
         manifest_next_seg_id: u32,
         manifest_active_seg_id: u32,
         manifest_active_tail: u64,
+        active_seg_quarantined: bool,
     ) -> Result<Self, String> {
         Self::open_inner(
             arena_dir_fd,
@@ -112,6 +126,44 @@ impl SegmentStore {
             manifest_next_seg_id,
             manifest_active_seg_id,
             manifest_active_tail,
+            active_seg_quarantined,
+            false,
+        )
+    }
+
+    /// Fast read-write open for short-lived shared-arena commits: resumes `manifest_active_seg_id`
+    /// via a single `openat` + header verify and defers `scan_existing_segments()` until rotation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_rw_fast(
+        arena_dir_fd: RawFd,
+        segs_dir: PathBuf,
+        segs_subdir_name: &str,
+        arena_uuid: [u8; 16],
+        segment_max_bytes: u64,
+        fd_lru_cap: usize,
+        isolation: IsolationProfile,
+        cipher: Option<Aes256Xts>,
+        manifest_next_seg_id: u32,
+        manifest_active_seg_id: u32,
+        manifest_active_tail: u64,
+        active_seg_quarantined: bool,
+    ) -> Result<Self, String> {
+        Self::open_inner(
+            arena_dir_fd,
+            segs_dir,
+            segs_subdir_name,
+            arena_uuid,
+            segment_max_bytes,
+            fd_lru_cap,
+            isolation,
+            false,
+            false,
+            cipher,
+            manifest_next_seg_id,
+            manifest_active_seg_id,
+            manifest_active_tail,
+            active_seg_quarantined,
+            true,
         )
     }
 
@@ -144,6 +196,8 @@ impl SegmentStore {
             manifest_next_seg_id,
             manifest_active_seg_id,
             manifest_active_tail,
+            true,
+            false,
         )
     }
 
@@ -162,6 +216,8 @@ impl SegmentStore {
         manifest_next_seg_id: u32,
         manifest_active_seg_id: u32,
         manifest_active_tail: u64,
+        active_seg_quarantined: bool,
+        defer_dir_scan: bool,
     ) -> Result<Self, String> {
         let valid_cipher =
             if allow_unencrypted_ro_strict && read_only && isolation.is_hardened() {
@@ -191,68 +247,137 @@ impl SegmentStore {
             lru_tick: 0,
             active_seg_id: 0,
             active_file: None,
+            active_dirty: AtomicBool::new(false),
             active_tail: 0,
+            active_alloc_len: 0,
             next_seg_id: manifest_next_seg_id.max(1),
+            scanned_max_seg_id: read_only,
             counters: SegmentIoCounters::default(),
+            #[cfg(test)]
+            prezero_fail_after: None,
+            #[cfg(test)]
+            fail_open_ro_emfile_in: None,
         };
 
         // Read-only opens (e.g., shared-arena ephemeral forks) never allocate new segment IDs
         // or append to an active segment, so skip the O(N) directory scan of segs/ and open
         // only manifest-referenced segments lazily via get_or_open_ro (which validates headers).
         if !read_only {
-            let existing = store
-                .scan_existing_segments()
-                .map_err(|e| format!("scan segments dir: {e}"))?;
-            let mut max_on_disk: u32 = 0;
-            let mut active_on_disk_len: Option<u64> = None;
-            for (sid, len) in existing {
-                if sid > max_on_disk {
-                    max_on_disk = sid;
+            let active_on_disk_len: Option<u64> = if !defer_dir_scan {
+                let existing = store
+                    .scan_existing_segments()
+                    .map_err(|e| format!("scan segments dir: {e}"))?;
+                let mut max_on_disk: u32 = 0;
+                let mut active_len: Option<u64> = None;
+                for (sid, len) in existing {
+                    if sid > max_on_disk {
+                        max_on_disk = sid;
+                    }
+                    if sid == manifest_active_seg_id {
+                        active_len = Some(len);
+                    }
                 }
-                if sid == manifest_active_seg_id {
-                    active_on_disk_len = Some(len);
+                if max_on_disk >= store.next_seg_id {
+                    let next = max_on_disk
+                        .checked_add(1)
+                        .filter(|&v| v <= MAX_SEG_ID)
+                        .ok_or_else(|| "KIDOCOW3 segment ID space exhausted".to_string())?;
+                    store.next_seg_id = next;
                 }
-            }
-            if max_on_disk >= store.next_seg_id {
-                let next = max_on_disk
-                    .checked_add(1)
-                    .filter(|&v| v <= MAX_SEG_ID)
-                    .ok_or_else(|| "KIDOCOW3 segment ID space exhausted".to_string())?;
-                store.next_seg_id = next;
-            }
+                store.scanned_max_seg_id = true;
+                active_len
+            } else {
+                None
+            };
 
             // Under hardened isolation, always rotate to a fresh segment ID on reopen so
             // no power-loss pre-allocated data page can ever reuse an AES-256-XTS tweak.
-            if isolation == IsolationProfile::Standard && manifest_active_seg_id > 0 {
-                if let Some(len) = active_on_disk_len {
-                    if len == manifest_active_tail
-                        && len >= SEG_HDR_BYTES as u64
-                        && len.is_multiple_of(COW_BLOCK_SIZE)
-                        && len < segment_max_bytes
-                    {
-                        let name = Self::segment_name(manifest_active_seg_id);
-                        let file = open_file_in_dir_nofollow(
-                            store.segs_dir_fd.as_raw_fd(),
-                            &name,
-                            true,
-                            false,
-                            false,
-                            0o600,
-                        )
-                        .map_err(|e| format!("open active segment {manifest_active_seg_id}: {e}"))?;
-                        store
-                            .verify_segment_header(&file, manifest_active_seg_id)
-                            .map_err(|e| {
-                                format!("verify active segment {manifest_active_seg_id}: {e}")
+            // Never resume a segment that has already been quarantined by GC.
+            if isolation == IsolationProfile::Standard
+                && manifest_active_seg_id > 0
+                && !active_seg_quarantined
+                && manifest_active_tail >= SEG_HDR_BYTES as u64
+                && manifest_active_tail.is_multiple_of(COW_BLOCK_SIZE)
+                && manifest_active_tail <= segment_max_bytes
+            {
+                let expected_prealloc = if segment_max_bytes >= SEG_PREALLOC_MIN_MAX_BYTES
+                    && manifest_active_tail > SEG_HDR_BYTES as u64
+                {
+                    manifest_active_tail
+                        .next_multiple_of(SEG_PREALLOC_CHUNK_BYTES)
+                        .min(segment_max_bytes)
+                } else {
+                    manifest_active_tail
+                };
+                let can_try = active_on_disk_len
+                    .is_none_or(|len| len == manifest_active_tail || len == expected_prealloc);
+                if can_try {
+                    let name = Self::segment_name(manifest_active_seg_id);
+                    match open_file_in_dir_nofollow(
+                        store.segs_dir_fd.as_raw_fd(),
+                        &name,
+                        true,
+                        false,
+                        false,
+                        0o600,
+                    ) {
+                        Ok(file) => {
+                            let meta = file.metadata().map_err(|e| {
+                                format!("stat active segment {manifest_active_seg_id}: {e}")
                             })?;
-                        store.active_seg_id = manifest_active_seg_id;
-                        store.active_file = Some(file);
-                        store.active_tail = len;
+                            let len = meta.len();
+                            if len == manifest_active_tail || len == expected_prealloc {
+                                store
+                                    .verify_segment_header(&file, manifest_active_seg_id)
+                                    .map_err(|e| {
+                                        format!(
+                                            "verify active segment {manifest_active_seg_id}: {e}"
+                                        )
+                                    })?;
+                                store.active_seg_id = manifest_active_seg_id;
+                                store.active_file = Some(Arc::new(file));
+                                // A resumed Standard segment may have unsynced pages in page
+                                // cache from a prior writer or crash; mark dirty so the next
+                                // sync_active() / sync_durable() always flushes it durably.
+                                store.active_dirty.store(true, Ordering::Release);
+                                store.active_tail = manifest_active_tail;
+                                store.active_alloc_len = len;
+                            }
+                        }
+                        Err(CowError::Io(libc::ENOENT)) if defer_dir_scan => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "open active segment {manifest_active_seg_id}: {e}"
+                            ));
+                        }
                     }
                 }
             }
         }
         Ok(store)
+    }
+
+    pub fn prealloc_bytes_written(&self) -> u64 {
+        self.counters.prealloc_bytes_written.load(Ordering::Relaxed)
+    }
+
+    pub fn phys_bytes_read_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.counters.phys_bytes_read)
+    }
+
+    #[cfg(test)]
+    pub fn set_prezero_fail_after_for_test(&mut self, limit: Option<usize>) {
+        self.prezero_fail_after = limit;
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_open_ro_with_emfile_after(&mut self, opens_before_fail: Option<usize>) {
+        self.fail_open_ro_emfile_in = opens_before_fail;
+    }
+
+    #[cfg(test)]
+    pub fn is_active_dirty_for_test(&self) -> bool {
+        self.active_dirty.load(Ordering::Acquire)
     }
 
     pub fn segs_dir(&self) -> &Path {
@@ -309,9 +434,30 @@ impl SegmentStore {
 
     pub fn reset_counters(&self) {
         self.counters.phys_bytes_written.store(0, Ordering::Relaxed);
+        self.counters
+            .prealloc_bytes_written
+            .store(0, Ordering::Relaxed);
         self.counters.phys_bytes_read.store(0, Ordering::Relaxed);
         self.counters.seg_opens.store(0, Ordering::Relaxed);
         self.counters.seg_evictions.store(0, Ordering::Relaxed);
+    }
+
+    pub fn absorb_write_counters_from(&self, other: &Self) {
+        let phys = other.counters.phys_bytes_written.swap(0, Ordering::Relaxed);
+        if phys > 0 {
+            self.counters
+                .phys_bytes_written
+                .fetch_add(phys, Ordering::Relaxed);
+        }
+        let prealloc = other
+            .counters
+            .prealloc_bytes_written
+            .swap(0, Ordering::Relaxed);
+        if prealloc > 0 {
+            self.counters
+                .prealloc_bytes_written
+                .fetch_add(prealloc, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -370,8 +516,26 @@ impl SegmentStore {
         if self.read_only {
             return Err(CowError::ReadOnly);
         }
+        if !self.scanned_max_seg_id {
+            let existing = self.scan_existing_segments()?;
+            let mut max_on_disk: u32 = 0;
+            for (sid, _) in existing {
+                if sid > max_on_disk {
+                    max_on_disk = sid;
+                }
+            }
+            if max_on_disk >= self.next_seg_id {
+                self.next_seg_id = max_on_disk
+                    .checked_add(1)
+                    .filter(|&v| v <= MAX_SEG_ID)
+                    .ok_or(CowError::NoSpace)?;
+            }
+            self.scanned_max_seg_id = true;
+        }
         if let Some(prev) = self.active_file.take() {
-            sync_data_retry(&prev)?;
+            if self.active_dirty.swap(false, Ordering::AcqRel) {
+                sync_data_retry(&prev)?;
+            }
             if self.isolation.uses_direct_io() {
                 advise_dontneed_strict(&prev);
             }
@@ -382,6 +546,14 @@ impl SegmentStore {
         }
         self.next_seg_id = seg_id.checked_add(1).ok_or(CowError::NoSpace)?;
 
+        #[cfg(test)]
+        if let Some(ref mut countdown) = self.fail_open_ro_emfile_in {
+            if *countdown == 0 {
+                self.fail_open_ro_emfile_in = None;
+                return Err(CowError::Io(libc::EMFILE));
+            }
+            *countdown -= 1;
+        }
         let name = Self::segment_name(seg_id);
         let direct = self.isolation.uses_direct_io();
         let file = open_file_in_dir_nofollow(
@@ -420,21 +592,97 @@ impl SegmentStore {
             .phys_bytes_written
             .fetch_add(SEG_HDR_BYTES as u64, Ordering::Relaxed);
         self.active_seg_id = seg_id;
-        self.active_file = Some(file);
+        self.active_file = Some(Arc::new(file));
+        self.active_dirty.store(false, Ordering::Release);
         self.active_tail = SEG_HDR_BYTES as u64;
+        self.active_alloc_len = SEG_HDR_BYTES as u64;
         Ok(())
     }
 
     pub fn seal_active(&mut self) -> Result<(), CowError> {
         if let Some(prev) = self.active_file.take() {
-            sync_data_retry(&prev)?;
+            if self.active_dirty.swap(false, Ordering::AcqRel) {
+                sync_data_retry(&prev)?;
+            }
             if self.isolation.uses_direct_io() {
                 advise_dontneed_strict(&prev);
             }
         }
         self.active_seg_id = 0;
         self.active_tail = 0;
+        self.active_alloc_len = 0;
         Ok(())
+    }
+
+    fn prezero_active_chunk_if_needed(&mut self, prev_tail: u64, needed_end: u64) {
+        if self.isolation != IsolationProfile::Standard
+            || self.cipher.is_some()
+            || self.segment_max_bytes < SEG_PREALLOC_MIN_MAX_BYTES
+            || prev_tail <= SEG_HDR_BYTES as u64
+            || needed_end <= self.active_alloc_len
+        {
+            return;
+        }
+        let prev_alloc = self.active_alloc_len.max(needed_end);
+        let target = needed_end
+            .next_multiple_of(SEG_PREALLOC_CHUNK_BYTES)
+            .min(self.segment_max_bytes);
+        if target <= prev_alloc {
+            return;
+        }
+        let Some(ref file) = self.active_file else {
+            return;
+        };
+        let zeros = vec![0u8; SEG_PREALLOC_ZERO_SLICE_BYTES];
+        let mut off = prev_alloc;
+        let mut written: u64 = 0;
+        while off < target {
+            let chunk = ((target - off) as usize).min(zeros.len());
+            #[cfg(test)]
+            if let Some(limit) = self.prezero_fail_after {
+                if (written as usize).saturating_add(chunk) > limit {
+                    let partial = limit.saturating_sub(written as usize);
+                    if partial > 0 && write_all_at_retry(file, &zeros[..partial], off).is_ok() {
+                        written += partial as u64;
+                        off += partial as u64;
+                    }
+                    if file.set_len(prev_alloc).is_err() {
+                        self.active_alloc_len = file
+                            .metadata()
+                            .map(|m| m.len())
+                            .unwrap_or_else(|_| self.active_alloc_len.max(off));
+                    }
+                    if written > 0 {
+                        self.counters
+                            .prealloc_bytes_written
+                            .fetch_add(written, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
+            if write_all_at_retry(file, &zeros[..chunk], off).is_err() {
+                if file.set_len(prev_alloc).is_err() {
+                    self.active_alloc_len = file
+                        .metadata()
+                        .map(|m| m.len())
+                        .unwrap_or_else(|_| self.active_alloc_len.max(off));
+                }
+                if written > 0 {
+                    self.counters
+                        .prealloc_bytes_written
+                        .fetch_add(written, Ordering::Relaxed);
+                }
+                return;
+            }
+            off += chunk as u64;
+            written += chunk as u64;
+        }
+        self.active_alloc_len = target;
+        if written > 0 {
+            self.counters
+                .prealloc_bytes_written
+                .fetch_add(written, Ordering::Relaxed);
+        }
     }
 
     /// Appends a 4 KiB-aligned payload (`plain_pages`) to the active segment,
@@ -464,6 +712,9 @@ impl SegmentStore {
 
         let seg_id = self.active_seg_id;
         let write_off = self.active_tail;
+        let write_end = write_off + len;
+        // Write required payload first so speculative trailing pre-zeroing can never
+        // exhaust space ahead of the payload under tight disk quota.
         let write_res = {
             let file = self.active_file.as_ref().ok_or(CowError::Io(libc::EIO))?;
             if let Some(ref cipher) = self.cipher {
@@ -487,31 +738,42 @@ impl SegmentStore {
                     advise_dontneed_strict(&prev);
                 }
             }
+            self.active_dirty.store(false, Ordering::Release);
             self.active_seg_id = 0;
             self.active_tail = 0;
+            self.active_alloc_len = 0;
             return Err(e);
         }
         self.active_tail += len;
+        self.active_dirty.store(true, Ordering::Release);
         self.counters
             .phys_bytes_written
             .fetch_add(len, Ordering::Relaxed);
+        self.prezero_active_chunk_if_needed(write_off, write_end);
+        if self.active_tail > self.active_alloc_len {
+            self.active_alloc_len = self.active_tail;
+        }
         PhysAddr::encode_alloc(seg_id, write_off)
     }
 
     pub fn sync_active(&self) -> Result<(), CowError> {
         if let Some(ref file) = self.active_file {
-            sync_data_retry(file)?;
+            if self.active_dirty.load(Ordering::Acquire) {
+                sync_data_retry(file)?;
+                self.active_dirty.store(false, Ordering::Release);
+            }
         }
         Ok(())
     }
 
-    fn get_or_open_ro(&mut self, seg_id: u32) -> Result<&File, CowError> {
-        if let Some((_, gen)) = self.open_ro.get_mut(&seg_id) {
+    fn get_or_open_ro_arc(&mut self, seg_id: u32) -> Result<Arc<File>, CowError> {
+        if let Some((f, gen)) = self.open_ro.get_mut(&seg_id) {
             self.lru_tick = self.lru_tick.wrapping_add(1);
             *gen = self.lru_tick;
+            let cloned = Arc::clone(f);
             self.ro_lru.push_back((seg_id, self.lru_tick));
             self.compact_ro_lru();
-            return Ok(&self.open_ro.get(&seg_id).unwrap().0);
+            return Ok(cloned);
         }
 
         while self.open_ro.len() >= self.fd_lru_cap {
@@ -531,6 +793,14 @@ impl SegmentStore {
             }
         }
 
+        #[cfg(test)]
+        if let Some(ref mut countdown) = self.fail_open_ro_emfile_in {
+            if *countdown == 0 {
+                self.fail_open_ro_emfile_in = None;
+                return Err(CowError::Io(libc::EMFILE));
+            }
+            *countdown -= 1;
+        }
         let name = Self::segment_name(seg_id);
         let direct = self.isolation.uses_direct_io();
         let file = open_file_in_dir_nofollow(
@@ -546,10 +816,56 @@ impl SegmentStore {
 
         self.lru_tick = self.lru_tick.wrapping_add(1);
         let gen = self.lru_tick;
-        self.open_ro.insert(seg_id, (file, gen));
+        let arc = Arc::new(file);
+        self.open_ro.insert(seg_id, (Arc::clone(&arc), gen));
         self.ro_lru.push_back((seg_id, gen));
         self.compact_ro_lru();
-        Ok(&self.open_ro.get(&seg_id).unwrap().0)
+        Ok(arc)
+    }
+
+    fn get_or_open_ro(&mut self, seg_id: u32) -> Result<&File, CowError> {
+        let _ = self.get_or_open_ro_arc(seg_id)?;
+        Ok(self.open_ro.get(&seg_id).unwrap().0.as_ref())
+    }
+
+    pub fn validate_unencrypted_seg_range(
+        &self,
+        byte_off: u64,
+        len: usize,
+    ) -> Result<(), CowError> {
+        if self.cipher.is_some() || self.isolation.uses_direct_io() {
+            return Err(CowError::Unsupported);
+        }
+        if len == 0
+            || byte_off < SEG_HDR_BYTES as u64
+            || byte_off
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.segment_max_bytes)
+        {
+            return Err(CowError::InvalidFormat);
+        }
+        Ok(())
+    }
+
+    /// Resolves a cloned `Arc<File>` handle for an unencrypted, buffered segment so callers
+    /// can release arena/disk locks before issuing concurrent `preadv(2)` syscalls.
+    pub fn open_unencrypted_seg_file_arc(
+        &mut self,
+        seg_id: u32,
+        byte_off: u64,
+        len: usize,
+    ) -> Result<Arc<File>, CowError> {
+        self.validate_unencrypted_seg_range(byte_off, len)?;
+        let file = if self.active_seg_id == seg_id {
+            if let Some(ref af) = self.active_file {
+                Arc::clone(af)
+            } else {
+                self.get_or_open_ro_arc(seg_id)?
+            }
+        } else {
+            self.get_or_open_ro_arc(seg_id)?
+        };
+        Ok(file)
     }
 
     fn compact_ro_lru(&mut self) {
@@ -563,6 +879,51 @@ impl SegmentStore {
             self.ro_lru.clear();
             self.ro_lru.extend(active);
         }
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    pub fn uses_direct_io(&self) -> bool {
+        self.isolation.uses_direct_io()
+    }
+
+    /// Invokes `f(file, byte_off, len)` on the underlying segment FD for unencrypted, buffered
+    /// direct reads without copying through an intermediate host buffer.
+    pub fn with_unencrypted_seg_file<F>(
+        &mut self,
+        seg_id: u32,
+        byte_off: u64,
+        len: usize,
+        f: F,
+    ) -> Result<(), CowError>
+    where
+        F: FnOnce(&File, u64, usize) -> Result<(), CowError>,
+    {
+        if self.cipher.is_some() || self.isolation.uses_direct_io() {
+            return Err(CowError::Unsupported);
+        }
+        if len == 0
+            || byte_off < SEG_HDR_BYTES as u64
+            || byte_off
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.segment_max_bytes)
+        {
+            return Err(CowError::InvalidFormat);
+        }
+        let use_active = self.active_seg_id == seg_id && self.active_file.is_some();
+        if use_active {
+            let file = self.active_file.as_ref().unwrap();
+            f(file, byte_off, len)?;
+        } else {
+            let file = self.get_or_open_ro(seg_id)?;
+            f(file, byte_off, len)?;
+        }
+        self.counters
+            .phys_bytes_read
+            .fetch_add(len as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn read_pages(&mut self, phys: u64, dst: &mut [u8]) -> Result<(), CowError> {
@@ -685,6 +1046,14 @@ impl SegmentStore {
             return Err(CowError::Io(libc::EBUSY));
         }
         self.evict_ro(seg_id);
+        #[cfg(test)]
+        if let Some(ref mut countdown) = self.fail_open_ro_emfile_in {
+            if *countdown == 0 {
+                self.fail_open_ro_emfile_in = None;
+                return Err(CowError::Io(libc::EMFILE));
+            }
+            *countdown -= 1;
+        }
         let name = Self::segment_name(seg_id);
         let c_name = CString::new(name.as_bytes()).map_err(|_| CowError::InvalidFormat)?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };

@@ -64,7 +64,8 @@ opt-level = 3
 opt-level = "z"
 lto = true
 codegen-units = 1
-strip = true
+debug = false
+strip = "symbols"
 panic = "abort"
 
 [profile.release.package.kido-aead]

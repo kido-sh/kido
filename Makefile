@@ -7,14 +7,16 @@
 GO          ?= go
 CARGO       ?= cargo
 CODESIGN    ?= codesign
-HOST_OS     := $(shell $(GO) env GOHOSTOS)
-HOST_ARCH   := $(shell $(GO) env GOHOSTARCH)
+HOST_OS     := $(shell $(GO) env GOHOSTOS 2>/dev/null || uname -s | tr A-Z a-z)
+HOST_ARCH   := $(shell $(GO) env GOHOSTARCH 2>/dev/null || uname -m | sed 's/aarch64/arm64/;s/x86_64/amd64/')
 TARGET_OS   ?= $(if $(GOOS),$(GOOS),$(HOST_OS))
 TARGET_ARCH ?= $(if $(GOARCH),$(GOARCH),$(HOST_ARCH))
 HAVE_VULKAN_HDR    := $(shell test -f /usr/include/vulkan/vulkan.h && echo yes || echo no)
 BUILD_VK_WORKER    ?= yes
 REQUIRE_VK_WORKER  ?= 0
 BUILD_LINUX_AGENTS ?= yes
+STRIP              ?= strip
+ENABLE_AIR2        ?= 0
 PREFIX      ?= /usr/local
 DESTDIR     ?=
 # Where builds and release archives go.
@@ -54,15 +56,15 @@ ifeq ($(TARGET_OS),darwin)
 BINARIES      := kido kido-d kido-agent kido-vmm
 BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(LINUX_AGENT_TARGETS)
 ifeq ($(TARGET_ARCH),arm64)
-BINARIES      += kido-vmm-hvf
-BUILD_TARGETS += $(OUT)/kido-vmm-hvf
+BINARIES      += kido-vmm-hvf kido-metal-worker
+BUILD_TARGETS += $(OUT)/kido-vmm-hvf $(OUT)/kido-metal-worker
 endif
 SIGN_DEP      := sign
 KIDO_ENV      := GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
-BINARIES      := kido kido-d kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(LINUX_AGENT_TARGETS)
+BINARIES      := kido kido-d kido-agent kido-vmm kido-wl-sink
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(OUT)/kido-wl-sink $(LINUX_AGENT_TARGETS)
 ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 BINARIES      += kido-probe
 BUILD_TARGETS += $(OUT)/kido-probe
@@ -75,8 +77,8 @@ SIGN_DEP      := build
 KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
-BINARIES      := kido kido-d kido-agent kido-vmm
-BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(LINUX_AGENT_TARGETS)
+BINARIES      := kido kido-d kido-agent kido-vmm kido-wl-sink
+BUILD_TARGETS := $(OUT)/kido $(OUT)/kido-d $(OUT)/kido-agent $(OUT)/kido-vmm $(OUT)/kido-wl-sink $(LINUX_AGENT_TARGETS)
 SIGN_DEP      := build
 KIDO_ENV      := CGO_ENABLED=0 GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH)
 HAVE_VMM      := yes
@@ -96,11 +98,46 @@ endif
 
 SHA256       := $(shell if command -v shasum >/dev/null 2>&1; then echo "shasum -a 256"; else echo "sha256sum"; fi)
 ENTITLEMENTS := packaging/entitlements
-LDFLAGS      := -s -w -X main.version=$(VERSION) -X github.com/kido-sh/kido/internal/runtime.Version=$(VERSION) -X github.com/kido-sh/kido/internal/setup.DevQEMU=$(DEV_QEMU) -X github.com/kido-sh/kido/internal/runtime.DevVMM=$(DEV_VMM)
-GOBUILD       = $(GO) build -trimpath -ldflags '$(LDFLAGS)'
+REPO_ROOT       := $(abspath .)
+PARENT_ROOT     := $(abspath ..)
+CARGO_HOME_DIR  := $(if $(CARGO_HOME),$(CARGO_HOME),$(HOME)/.cargo)
+RUSTUP_HOME_DIR := $(if $(RUSTUP_HOME),$(RUSTUP_HOME),$(HOME)/.rustup)
+RUST_SYSROOT    := $(shell rustc --print sysroot 2>/dev/null)
+RUST_REMAP_FLAGS := --remap-path-prefix=$(HOME)=/build --remap-path-prefix=$(CARGO_HOME_DIR)=/deps --remap-path-prefix=$(RUSTUP_HOME_DIR)=/toolchain --remap-path-prefix=$(PARENT_ROOT)=/ws --remap-path-prefix=$(REPO_ROOT)=/src $(if $(RUST_SYSROOT),--remap-path-prefix=$(RUST_SYSROOT)=/rustc,)
+RUST_MUSL_LINK_FLAGS := -C linker-flavor=ld.lld -C link-self-contained=yes
+C_RELEASE_FLAGS := -fvisibility=hidden -ffile-prefix-map=$(HOME)=/build -ffile-prefix-map=$(PARENT_ROOT)=/ws -ffile-prefix-map=$(REPO_ROOT)=/src
+LLVM_OBJCOPY    := $(shell command -v llvm-objcopy 2>/dev/null || (test -x /opt/homebrew/opt/llvm/bin/llvm-objcopy && echo /opt/homebrew/opt/llvm/bin/llvm-objcopy) || (test -x /usr/local/opt/llvm/bin/llvm-objcopy && echo /usr/local/opt/llvm/bin/llvm-objcopy) || true)
+LLVM_STRIP      := $(shell command -v llvm-strip 2>/dev/null || (test -x /opt/homebrew/opt/llvm/bin/llvm-strip && echo /opt/homebrew/opt/llvm/bin/llvm-strip) || (test -x /usr/local/opt/llvm/bin/llvm-strip && echo /usr/local/opt/llvm/bin/llvm-strip) || true)
+# Strip an ELF binary safely for target arch $(2) (arm64|amd64). Only use host GNU
+# objcopy/strip when target arch matches HOST_ARCH on Linux; use multi-arch LLVM or
+# arch-prefixed binutils for foreign-arch ELFs, otherwise skip cleanly (Rust release
+# strip = "symbols" already strips .symtab and DWARF).
+STRIP_ELF        = \
+	if [ -n "$(LLVM_OBJCOPY)" ]; then \
+	  "$(LLVM_OBJCOPY)" --strip-all --remove-section=.comment --remove-section=.note.gnu.build-id "$(1)"; \
+	elif [ -n "$(LLVM_STRIP)" ]; then \
+	  "$(LLVM_STRIP)" --strip-all "$(1)"; \
+	elif [ "$(HOST_OS)-$(HOST_ARCH)" = "linux-$(2)" ]; then \
+	  if command -v objcopy >/dev/null 2>&1; then \
+	    objcopy --strip-all --remove-section=.comment --remove-section=.note.gnu.build-id "$(1)"; \
+	  elif command -v $(STRIP) >/dev/null 2>&1; then \
+	    $(STRIP) --strip-all "$(1)"; \
+	  fi; \
+	elif [ "$(2)" = "arm64" ] && command -v aarch64-linux-gnu-objcopy >/dev/null 2>&1; then \
+	  aarch64-linux-gnu-objcopy --strip-all --remove-section=.comment --remove-section=.note.gnu.build-id "$(1)"; \
+	elif [ "$(2)" = "arm64" ] && command -v aarch64-linux-gnu-strip >/dev/null 2>&1; then \
+	  aarch64-linux-gnu-strip --strip-all "$(1)"; \
+	elif [ "$(2)" = "amd64" ] && command -v x86_64-linux-gnu-objcopy >/dev/null 2>&1; then \
+	  x86_64-linux-gnu-objcopy --strip-all --remove-section=.comment --remove-section=.note.gnu.build-id "$(1)"; \
+	elif [ "$(2)" = "amd64" ] && command -v x86_64-linux-gnu-strip >/dev/null 2>&1; then \
+	  x86_64-linux-gnu-strip --strip-all "$(1)"; \
+	fi
+STRIP_MACHO      = $(STRIP) "$(1)" && $(CODESIGN) --force --sign - "$(1)"
+LDFLAGS      := -s -w -buildid= -X main.version=$(VERSION) -X github.com/kido-sh/kido/internal/runtime.Version=$(VERSION) -X github.com/kido-sh/kido/internal/setup.DevQEMU=$(DEV_QEMU) -X github.com/kido-sh/kido/internal/runtime.DevVMM=$(DEV_VMM)
+GOBUILD       = $(GO) build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)'
 GO_SOURCES   := $(shell find . -path ./.git -prune -o -name '*.go' -print) go.mod go.sum
 AGENT_RS_SOURCES  := $(shell find agent-rs/src agent-rs/crates -name '*.rs' 2>/dev/null) agent-rs/Cargo.toml agent-rs/Cargo.lock agent-rs/.cargo/config.toml
-VMM_LINUX_SOURCES := $(shell find vmm-linux/src -name '*.rs' 2>/dev/null) vmm-linux/Cargo.toml vmm-linux/Cargo.lock vmm-linux/.cargo/config.toml
+VMM_LINUX_SOURCES := $(shell find vmm-linux/src vmm-linux/audio-ipc/src vmm-linux/display-ipc/src vmm-linux/wl-sink/src -name '*.rs' -o -name '*.m' -o -name '*.h' 2>/dev/null) vmm-linux/build.rs vmm-linux/Cargo.toml vmm-linux/Cargo.lock vmm-linux/audio-ipc/Cargo.toml vmm-linux/display-ipc/Cargo.toml vmm-linux/wl-sink/Cargo.toml vmm-linux/.cargo/config.toml $(VMM_EXTRA_SOURCES)
 HAVE_AGENT   := $(wildcard agent/*.go)
 
 BINDIR     = $(DESTDIR)$(PREFIX)/bin
@@ -114,7 +151,7 @@ DIST_NAME    := kido-$(VERSION)-$(TARGET_OS)-$(TARGET_ARCH)
 DIST_ROOT    := $(DISTDIR)/$(DIST_NAME)
 DIST_TAR     := $(DISTDIR)/$(DIST_NAME).tar.gz
 
-.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm vet clean help kido-agent-linux kido-agent-linux-amd64 FORCE
+.PHONY: all build sign sign-status dist sign-dist install uninstall test test-vmm check-strip vet clean help kido-agent-linux kido-agent-linux-amd64 kido-launch FORCE
 
 all: build
 
@@ -143,48 +180,81 @@ kido-agent-linux: $(OUT)/kido-agent-linux
 
 $(OUT)/kido-agent-linux: $(AGENT_RS_SOURCES)
 	@mkdir -p $(OUT)
-	cd agent-rs && $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
+	cd agent-rs && RUSTFLAGS="$(RUST_MUSL_LINK_FLAGS) $(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
 	install -m 0755 agent-rs/target/aarch64-unknown-linux-musl/release/kido-agent $@
+	@$(call STRIP_ELF,$@,arm64)
 
 kido-agent-linux-amd64: $(OUT)/kido-agent-linux-amd64
 
 $(OUT)/kido-agent-linux-amd64: $(AGENT_RS_SOURCES)
 	@mkdir -p $(OUT)
-	cd agent-rs && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
+	cd agent-rs && RUSTFLAGS="$(RUST_MUSL_LINK_FLAGS) $(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
 	install -m 0755 agent-rs/target/x86_64-unknown-linux-musl/release/kido-agent $@
+	@$(call STRIP_ELF,$@,amd64)
+
+kido-launch: $(OUT)/kido-launch
+
+$(OUT)/kido-launch: $(wildcard launch/*.c launch/*.h) launch/Makefile
+	@mkdir -p $(OUT)
+	$(MAKE) -C launch OUT="$(abspath $@)"
+
 
 ifeq ($(TARGET_OS),darwin)
 # The Virtualization.framework helper; `make sign` gives it com.apple.security.virtualization.
-$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/metal_raytracing.m vmm/metal_raytracing.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
+$(OUT)/kido-vmm: vmm/kido-vmm.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/metal_raytracing.m vmm/metal_raytracing.h vmm/kmtl_chunk_hash.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm/notify.c vmm/notify.h vmm/nat_proxy.c vmm/nat_proxy.h
 	@mkdir -p $(OUT)
-	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 \
+	xcrun clang -fobjc-arc -O2 $(C_RELEASE_FLAGS) -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=13.0 \
 	  -framework AppKit -framework CoreServices -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization -framework vmnet -o $@ vmm/kido-vmm.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/metal_raytracing.m vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm/notify.c vmm/nat_proxy.c
+	@$(call STRIP_MACHO,$@)
 
 # Native Hypervisor.framework MAP_PRIVATE CoW microVM helper; `make sign` gives it com.apple.security.hypervisor.
 $(OUT)/kido-vmm-hvf: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
-	cd vmm-linux && $(CARGO) build --release --locked
+	cd vmm-linux && RUSTFLAGS="$(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --bin kido-vmm
 	install -m 0755 vmm-linux/target/release/kido-vmm $@
+	@$(call STRIP_MACHO,$@)
+
+
+# Native macOS Apple Silicon Metal UDS worker for kido-vmm-hvf.
+$(OUT)/kido-metal-worker: vmm/kido-metal-worker.m vmm/metal.m vmm/metal.h vmm/metal_checkpoint.m vmm/metal_checkpoint.h vmm/metal_graphics.m vmm/metal_graphics.h vmm/metal_display.m vmm/metal_display.h vmm/metal_iosurface.m vmm/metal_iosurface.h vmm/metal_raytracing.m vmm/metal_raytracing.h vmm/kmtl_chunk_hash.h vmm/kmtl_gfx_table.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_input.c vmm/kmtl_input.h vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_hotplug.c vmm/kmtl_hotplug.h vmm/kmtl_trace.c vmm/kmtl_trace.h vmm-linux/gpu-worker/core/kmtl_core_display.c vmm-linux/gpu-worker/core/kmtl_core_display.h
+	@mkdir -p $(OUT)
+	xcrun clang -fobjc-arc -O2 $(C_RELEASE_FLAGS) -Wall -Wextra -Werror -Wno-unused-parameter -mmacosx-version-min=13.0 \
+	  -framework AppKit -framework CoreServices -framework Foundation -framework GameController -framework Metal -framework QuartzCore -framework Virtualization -o $@ \
+	  vmm/kido-metal-worker.m vmm/metal.m vmm/metal_checkpoint.m vmm/metal_graphics.m vmm/metal_display.m vmm/metal_iosurface.m vmm/metal_raytracing.m \
+	  vmm/kmtl_surface.c vmm/kmtl_input.c vmm/kmtl_shm.c vmm/kmtl_hotplug.c vmm/kmtl_trace.c vmm-linux/gpu-worker/core/kmtl_core_display.c
+	@$(call STRIP_MACHO,$@)
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
-	cd vmm-linux && $(CARGO) build --release --locked --target aarch64-unknown-linux-musl
+	cd vmm-linux && RUSTFLAGS="$(RUST_MUSL_LINK_FLAGS) $(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --target aarch64-unknown-linux-musl --bin kido-vmm
 	install -m 0755 vmm-linux/target/aarch64-unknown-linux-musl/release/kido-vmm $@
+	@$(call STRIP_ELF,$@,arm64)
+$(OUT)/kido-wl-sink: $(VMM_LINUX_SOURCES)
+	@mkdir -p $(OUT)
+	cd vmm-linux && RUSTFLAGS="$(RUST_MUSL_LINK_FLAGS) $(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --target aarch64-unknown-linux-musl -p kido-wl-sink --bin kido-wl-sink
+	install -m 0755 vmm-linux/target/aarch64-unknown-linux-musl/release/kido-wl-sink $@
+	@$(call STRIP_ELF,$@,arm64)
 ifeq ($(HOST_OS)-$(HOST_ARCH)-$(HAVE_VULKAN_HDR),linux-arm64-yes)
 $(OUT)/kido-probe: vmm-linux/kido-probe/kido-probe.c vmm-linux/kido-probe/Makefile
 	@mkdir -p $(OUT)
 	$(MAKE) -C vmm-linux/kido-probe OUT="$(abspath $@)"
 ifeq ($(BUILD_VK_WORKER),yes)
-$(OUT)/kido-vk-worker: vmm-linux/vk-worker/kido-vk-worker.c vmm-linux/vk-worker/air2_bridge.c vmm-linux/vk-worker/air2_bridge.h vmm-linux/vk-worker/vk_gfx_util.c vmm-linux/vk-worker/vk_gfx_util.h vmm-linux/vk-worker/vk_kmst.c vmm-linux/vk-worker/vk_kmst.h vmm-linux/vk-worker/vk_checkpoint_impl.h vmm-linux/vk-worker/Makefile vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h
+$(OUT)/kido-vk-worker: $(wildcard vmm-linux/vk-worker/*.c vmm-linux/vk-worker/*.h vmm-linux/gpu-worker/core/*.c vmm-linux/gpu-worker/core/*.h vmm-linux/gpu-worker/backends/vk_common/*.c vmm-linux/gpu-worker/backends/vk_common/*.h) vmm-linux/vk-worker/Makefile vmm-linux/gpu-worker/Makefile vmm/kmtl_proto.h vmm/kmtl_shm.c vmm/kmtl_shm.h vmm/kmtl_surface.c vmm/kmtl_surface.h vmm/kmtl_chunk_hash.h
 	@mkdir -p $(OUT)
-	$(MAKE) -C vmm-linux/vk-worker OUT="$(abspath $@)"
+	$(MAKE) -C vmm-linux/vk-worker $(if $(ENABLE_AIR2),ENABLE_AIR2=$(ENABLE_AIR2),) OUT="$(abspath $@)"
 endif
 endif
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
 $(OUT)/kido-vmm: $(VMM_LINUX_SOURCES)
 	@mkdir -p $(OUT)
-	cd vmm-linux && $(CARGO) build --release --locked --target x86_64-unknown-linux-musl
+	cd vmm-linux && RUSTFLAGS="$(RUST_MUSL_LINK_FLAGS) $(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --target x86_64-unknown-linux-musl --bin kido-vmm
 	install -m 0755 vmm-linux/target/x86_64-unknown-linux-musl/release/kido-vmm $@
+	@$(call STRIP_ELF,$@,amd64)
+$(OUT)/kido-wl-sink: $(VMM_LINUX_SOURCES)
+	@mkdir -p $(OUT)
+	cd vmm-linux && RUSTFLAGS="$(RUST_MUSL_LINK_FLAGS) $(RUST_REMAP_FLAGS)" $(CARGO) build --release --locked --target x86_64-unknown-linux-musl -p kido-wl-sink --bin kido-wl-sink
+	install -m 0755 vmm-linux/target/x86_64-unknown-linux-musl/release/kido-wl-sink $@
+	@$(call STRIP_ELF,$@,amd64)
 endif
 
 ifeq ($(TARGET_OS),darwin)
@@ -281,12 +351,17 @@ endif
 ifeq ($(TARGET_OS),darwin)
 	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
 	@if [ -f "$(OUT)/kido-vmm-hvf" ]; then install -m 0755 "$(OUT)/kido-vmm-hvf" "$(DIST_ROOT)/libexec/kido/kido-vmm-hvf"; fi
+ifeq ($(TARGET_ARCH),arm64)
+	@if [ ! -f "$(OUT)/kido-metal-worker" ]; then echo "error: $(OUT)/kido-metal-worker is missing; a darwin/arm64 release needs the Metal worker" >&2; exit 1; fi
+	install -m 0755 "$(OUT)/kido-metal-worker" "$(DIST_ROOT)/libexec/kido/kido-metal-worker"
+endif
 endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
 	@if [ "$(REQUIRE_VK_WORKER)" = "1" ] && [ ! -f "$(OUT)/kido-vk-worker" ]; then \
 	  echo "error: $(OUT)/kido-vk-worker is missing (install libvulkan-dev and rebuild on linux/arm64)" >&2; exit 1; \
 	fi
+	@if [ -f "$(OUT)/kido-wl-sink" ]; then install -m 0755 "$(OUT)/kido-wl-sink" "$(DIST_ROOT)/libexec/kido/kido-wl-sink"; fi
 	@if [ -f "$(OUT)/kido-probe" ]; then install -m 0755 "$(OUT)/kido-probe" "$(DIST_ROOT)/libexec/kido/kido-probe"; fi
 	@if [ -f "$(OUT)/kido-vk-worker" ]; then \
 	  install -m 0755 "$(OUT)/kido-vk-worker" "$(DISTDIR)/kido-vk-worker-$(VERSION)-linux-arm64"; \
@@ -295,6 +370,7 @@ ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	fi
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
 	install -m 0755 $(OUT)/kido-d $(DIST_ROOT)/bin/kido-d
+	@if [ -f "$(OUT)/kido-wl-sink" ]; then install -m 0755 "$(OUT)/kido-wl-sink" "$(DIST_ROOT)/libexec/kido/kido-wl-sink"; fi
 endif
 	install -m 0644 README.md $(DIST_ROOT)/share/doc/kido/README.md
 	install -m 0644 LICENSE $(DIST_ROOT)/share/doc/kido/LICENSE
@@ -330,30 +406,43 @@ ifeq ($(HAVE_VMM),yes)
 endif
 ifeq ($(TARGET_OS),darwin)
 	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
-	@if [ -f "$(OUT)/kido-vmm-hvf" ]; then echo "install -m 0755 $(OUT)/kido-vmm-hvf $(LIBEXECDIR)/kido-vmm-hvf"; \
-	  install -m 0755 "$(OUT)/kido-vmm-hvf" "$(LIBEXECDIR)/kido-vmm-hvf"; fi
+	@for h in kido-vmm-hvf kido-metal-worker; do \
+	  if [ -f "$(OUT)/$$h" ]; then echo "install -m 0755 $(OUT)/$$h $(LIBEXECDIR)/$$h"; \
+	    install -m 0755 "$(OUT)/$$h" "$(LIBEXECDIR)/$$h"; fi; \
+	done
 endif
 ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-arm64)
 	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
-	@for h in kido-vk-worker kido-probe; do \
+	@for h in kido-wl-sink kido-vk-worker kido-probe; do \
 	  if [ -f "$(OUT)/$$h" ]; then echo "install -m 0755 $(OUT)/$$h $(LIBEXECDIR)/$$h"; \
 	    install -m 0755 "$(OUT)/$$h" "$(LIBEXECDIR)/$$h"; fi; \
 	done
 else ifeq ($(TARGET_OS)-$(TARGET_ARCH),linux-amd64)
 	install -m 0755 $(OUT)/kido-d $(BINDIR)/kido-d
+	@if [ -f "$(OUT)/kido-wl-sink" ]; then echo "install -m 0755 $(OUT)/kido-wl-sink $(LIBEXECDIR)/kido-wl-sink"; \
+	  install -m 0755 "$(OUT)/kido-wl-sink" "$(LIBEXECDIR)/kido-wl-sink"; fi
 endif
 	install -m 0644 README.md $(DOCDIR)/README.md
 	install -m 0644 LICENSE $(DOCDIR)/LICENSE
 
 uninstall:
-	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-agent-linux $(LIBEXECDIR)/kido-agent-linux-arm64 $(LIBEXECDIR)/kido-agent-linux-amd64 $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-vmm-hvf $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
+	rm -f $(BINDIR)/kido $(BINDIR)/kido-d $(LIBEXECDIR)/kido-agent $(LIBEXECDIR)/kido-agent-linux $(LIBEXECDIR)/kido-agent-linux-arm64 $(LIBEXECDIR)/kido-agent-linux-amd64 $(LIBEXECDIR)/kido-vmm $(LIBEXECDIR)/kido-wl-sink $(LIBEXECDIR)/kido-vmm-hvf $(LIBEXECDIR)/kido-metal-worker $(LIBEXECDIR)/kido-vk-worker $(LIBEXECDIR)/kido-probe $(DOCDIR)/README.md $(DOCDIR)/LICENSE
 	-rmdir $(LIBEXECDIR) $(DOCDIR) 2>/dev/null
+
+check-strip: $(SIGN_DEP)
+	@bins=""; \
+	for b in $(BUILD_TARGETS); do \
+	  if [ -f "$$b" ]; then bins="$$bins $$b"; fi; \
+	done; \
+	bash scripts/check-release-strip.sh $$bins
 
 ifeq ($(TARGET_OS),darwin)
 test: test-vmm
+	bash scripts/check-kmtl-proto.sh
 	$(GO) test ./...
 else
 test:
+	bash scripts/check-kmtl-proto.sh
 	$(GO) test ./...
 endif
 

@@ -18,11 +18,8 @@ const (
 	vmmHVFComm   = "kido-vmm-hvf"
 )
 
-// DevHVFVMM is an optional development build path for kido-vmm-hvf.
-var DevHVFVMM string
-
 // HVFVMMPath locates kido-vmm-hvf via $KIDO_VMM_HVF, next to the kido binary,
-// in ../libexec/kido, or DevHVFVMM; returns "" when not installed.
+// or in ../libexec/kido; returns "" when not installed.
 func HVFVMMPath() string {
 	if p := os.Getenv("KIDO_VMM_HVF"); p != "" {
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0o111 != 0 {
@@ -47,9 +44,6 @@ func hvfVMMCandidates(exe string) []string {
 		}
 		dir := filepath.Dir(exe)
 		out = append(out, filepath.Join(dir, vmmHVFComm), filepath.Join(dir, "..", "libexec", "kido", vmmHVFComm))
-	}
-	if DevHVFVMM != "" {
-		out = append(out, DevHVFVMM)
 	}
 	return out
 }

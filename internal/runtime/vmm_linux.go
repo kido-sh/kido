@@ -28,7 +28,6 @@ import (
 
 const (
 	vkWorkerComm         = "kido-vk-worker"
-	npuWorkerComm        = "kido-npu-worker"
 	workerManifestSubdir = "metal-workers.d"
 	workerDirEtc         = "/etc/kido/" + workerManifestSubdir
 	workerDirLocal       = "/usr/local/share/kido/" + workerManifestSubdir
@@ -386,39 +385,6 @@ func explicitNPUWorker(info *Info) string {
 		return info.NPUWorker
 	}
 	if p := os.Getenv("KIDO_NPU_WORKER"); p != "" {
-		return p
-	}
-	return ""
-}
-
-func NPUWorkerPath() string {
-	if p := os.Getenv("KIDO_NPU_WORKER"); p != "" {
-		if isExecutableRegularFile(p) {
-			return p
-		}
-		return ""
-	}
-	var dirs []string
-	if vmm := VMMPath(); vmm != "" {
-		if real, err := filepath.EvalSymlinks(vmm); err == nil {
-			vmm = real
-		}
-		dirs = append(dirs, filepath.Dir(vmm))
-	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		if real, err := filepath.EvalSymlinks(exe); err == nil {
-			exe = real
-		}
-		d := filepath.Dir(exe)
-		dirs = append(dirs, d, filepath.Join(d, "..", "libexec", "kido"))
-	}
-	for _, d := range dirs {
-		p := filepath.Join(d, npuWorkerComm)
-		if isExecutableRegularFile(p) {
-			return p
-		}
-	}
-	if p, err := exec.LookPath(npuWorkerComm); err == nil {
 		return p
 	}
 	return ""

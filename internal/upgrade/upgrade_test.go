@@ -455,6 +455,7 @@ func TestLinuxTarballAndRequired(t *testing.T) {
 		"libexec/kido/kido-agent-linux-amd64": "linux-amd64-agent 0.2.0",
 		"libexec/kido/kido-vmm":               "vmm 0.2.0",
 		"libexec/kido/kido-vmm-hvf":           "vmm-hvf 0.2.0",
+		"libexec/kido/kido-metal-worker":      "metal-worker 0.2.0",
 		"share/doc/kido/README.md":            "readme",
 		"share/doc/kido/LICENSE":              "license",
 	}
@@ -464,10 +465,22 @@ func TestLinuxTarballAndRequired(t *testing.T) {
 	}
 	darwinStaged, err := stageFor(darwinTgz, t.TempDir(), requiredFiles("darwin", "arm64"))
 	if err != nil {
-		t.Fatalf("stageFor darwin/arm64 with hvf and linux agents: %v", err)
+		t.Fatalf("stageFor darwin/arm64 with hvf, metal-worker, and linux agents: %v", err)
 	}
 	if len(darwinStaged) != len(darwinFiles) {
 		t.Fatalf("staged %d darwin files, want %d", len(darwinStaged), len(darwinFiles))
+	}
+	foundMetalWorker := false
+	for _, sf := range darwinStaged {
+		if strings.HasSuffix(sf.dst, filepath.Join("libexec", "kido", "kido-metal-worker")) {
+			foundMetalWorker = true
+			if fi, err := os.Stat(sf.tmp); err != nil || fi.Mode().Perm() != 0o755 {
+				t.Fatalf("kido-metal-worker staged mode=%v err=%v, want 0755", fi, err)
+			}
+		}
+	}
+	if !foundMetalWorker {
+		t.Fatal("libexec/kido/kido-metal-worker was not staged from darwin/arm64 tarball")
 	}
 
 	delete(linuxFiles, "libexec/kido/kido-vmm")

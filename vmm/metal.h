@@ -36,6 +36,7 @@ typedef struct {
 } kmtl_quotas_t;
 
 void kido_vmm_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+NSData *_Nullable kmtl_upgrade_synthetic_mtlb_v1_to_v2(NSData *src);
 
 #if defined(__MAC_27_0)
 

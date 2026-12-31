@@ -18,10 +18,19 @@ use crate::net::egress::{
     MAX_SNAPSHOT_DOMAIN_IP_ENTRIES, MAX_SNAPSHOT_DOMAIN_LEN, MIN_SNAPSHOT_DNS_TTL_SECS,
 };
 use crate::pci::{PciBusSnapshot, PciSlotSnapshot};
+use crate::pci_msi::{MsixSnapshot, MSIX_VECTORS};
 use crate::pl011::Pl011Snapshot;
 use crate::pl031::Pl031Snapshot;
-use crate::virtio::pci::VirtioPciSnapshot;
+use crate::virtio::input::VirtioInputSnapshot;
+use crate::virtio::pci::{VirtioPciSnapshot, MSIX_NO_VECTOR};
 use crate::virtio::queue::VirtQueueSnapshot;
+use crate::virtio::sound::{
+    VirtioSoundSnapshot, VirtioSoundStreamSnapshot, NUM_STREAMS as VIRTIO_SOUND_NUM_STREAMS,
+};
+use crate::vmgenid::{
+    validate_vmgenid_header, validate_vmgenid_snapshot, VmGenIdSnapshot, VMGENID_GUID_LEN,
+    VMGENID_NONCE_LEN, VMGENID_TLV_LEN,
+};
 
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"KIDOSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -106,9 +115,271 @@ pub struct VgicSnapshot {
     pub hvf_gic_state: Vec<u8>,
 }
 
-/// Optional trailing TLV tag inside a `KIDOSNP1` payload carrying `NetEngine.domain_ip_cache`.
+/// Optional trailing TLV tags inside a `KIDOSNP1` payload.
 pub const SNAP_EXT_TAG_DOMAIN_IP_CACHE: u16 = 0x0001;
+pub const SNAP_EXT_TAG_PCI_MSIX: u16 = 0x0003;
+pub const SNAP_EXT_TAG_VIRTIO_INPUT: u16 = 0x0005;
+pub const SNAP_EXT_TAG_VIRTIO_SOUND: u16 = 0x0006;
+pub const SNAP_EXT_TAG_VMGENID: u16 = 0x0007;
+pub const SNAP_EXT_TAG_VGIC_ITS: u16 = 0x0008;
+pub const SNAP_EXT_TAG_HVF_META: u16 = 0x0009;
 const MAX_SNAP_EXT_TLVS: usize = 64;
+const MAX_VGIC_ITS_REGS: usize = 32;
+
+/// Serializable KVM ARM64 GICv3 ITS register state (`SNAP_EXT_TAG_VGIC_ITS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VgicItsSnapshot {
+    pub base_addr: u64,
+    pub regs: Vec<(u64, u64)>,
+}
+
+/// Bitflags carried in `SNAP_EXT_TAG_HVF_META`.
+pub const HVF_META_FLAG_TSO_POLICY: u64 = 1 << 0;
+pub const HVF_META_KNOWN_FLAGS_MASK: u64 = HVF_META_FLAG_TSO_POLICY;
+
+/// Metadata for macOS HVF snapshots (`SNAP_EXT_TAG_HVF_META`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HvfMetaSnapshot {
+    pub flags: u64,
+    pub ipa_granule_bytes: u32,
+}
+
+impl HvfMetaSnapshot {
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub fn tso_policy(&self) -> bool {
+        (self.flags & HVF_META_FLAG_TSO_POLICY) != 0
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if (self.flags & !HVF_META_KNOWN_FLAGS_MASK) != 0 {
+            return Err(format!(
+                "hvf_meta TLV contains unknown flag bits {:#x}",
+                self.flags & !HVF_META_KNOWN_FLAGS_MASK
+            ));
+        }
+        if self.ipa_granule_bytes != 4096 && self.ipa_granule_bytes != 16384 {
+            return Err(format!(
+                "hvf_meta TLV has invalid ipa_granule_bytes {} (expected 4096 or 16384)",
+                self.ipa_granule_bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PciMsixTlvEntry {
+    pub(crate) dev_num: u8,
+    pub(crate) config_generation: u8,
+    pub(crate) msix_config_vec: u16,
+    pub(crate) queue_msix_vectors: Vec<u16>,
+    pub(crate) msix: Option<MsixSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotExtensionTlvs {
+    pub domain_ip_cache: Vec<DomainIpSnapshotEntry>,
+    pub(crate) pci_msix: Vec<PciMsixTlvEntry>,
+    pub virtio_inputs: Vec<VirtioInputSnapshot>,
+    pub virtio_sound: Option<VirtioSoundSnapshot>,
+    pub vmgenid: Option<VmGenIdSnapshot>,
+    pub vgic_its: Option<VgicItsSnapshot>,
+    pub hvf_meta: Option<HvfMetaSnapshot>,
+}
+
+fn push_tlv(out: &mut Vec<u8>, tag: u16, body: &[u8], label: &str) -> Result<(), String> {
+    let body_len = u32::try_from(body.len())
+        .map_err(|_| format!("{label} TLV length overflows u32"))?;
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+
+fn slot_needs_pci_msix_tlv(slot: &PciSlotSnapshot) -> bool {
+    slot.msix.is_some()
+        || slot.virtio.config_generation != 0
+        || slot.virtio.msix_config_vec != MSIX_NO_VECTOR
+        || slot
+            .virtio
+            .queue_msix_vectors
+            .iter()
+            .any(|&v| v != MSIX_NO_VECTOR)
+}
+
+pub(crate) fn append_pci_msix_tlv(
+    out: &mut Vec<u8>,
+    slots: &[PciSlotSnapshot],
+) -> Result<(), String> {
+    let entries: Vec<&PciSlotSnapshot> = slots
+        .iter()
+        .filter(|s| slot_needs_pci_msix_tlv(s))
+        .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if entries.len() > MAX_PCI_SLOTS {
+        return Err(format!(
+            "pci_msix TLV slot count {} exceeds limit {MAX_PCI_SLOTS}",
+            entries.len()
+        ));
+    }
+    let mut body = Vec::with_capacity(4 + entries.len() * 160);
+    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for slot in entries {
+        if slot.virtio.queue_msix_vectors.len() > MAX_QUEUES_PER_DEV {
+            return Err(format!(
+                "pci_msix TLV slot {} queue vector count {} exceeds limit {MAX_QUEUES_PER_DEV}",
+                slot.dev_num,
+                slot.virtio.queue_msix_vectors.len()
+            ));
+        }
+        body.push(slot.dev_num);
+        body.push(slot.virtio.config_generation);
+        body.extend_from_slice(&slot.virtio.msix_config_vec.to_le_bytes());
+        body.extend_from_slice(&(slot.virtio.queue_msix_vectors.len() as u16).to_le_bytes());
+        for &vec_id in &slot.virtio.queue_msix_vectors {
+            body.extend_from_slice(&vec_id.to_le_bytes());
+        }
+        if let Some(ref msix) = slot.msix {
+            body.push(1);
+            body.push(u8::from(msix.enabled));
+            body.push(u8::from(msix.func_mask));
+            body.extend_from_slice(&msix.pba.to_le_bytes());
+            body.extend_from_slice(&(MSIX_VECTORS as u16).to_le_bytes());
+            for row in &msix.table {
+                for &word in row {
+                    body.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        } else {
+            body.push(0);
+        }
+    }
+    push_tlv(out, SNAP_EXT_TAG_PCI_MSIX, &body, "pci_msix")
+}
+
+
+pub(crate) fn append_virtio_input_tlv(
+    out: &mut Vec<u8>,
+    inputs: &[VirtioInputSnapshot],
+) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    if inputs.len() > MAX_PCI_SLOTS {
+        return Err(format!(
+            "virtio_input TLV count {} exceeds limit {MAX_PCI_SLOTS}",
+            inputs.len()
+        ));
+    }
+    let mut body = Vec::with_capacity(4 + inputs.len() * 7);
+    body.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+    for inp in inputs {
+        body.push(inp.dev_num);
+        body.push(inp.select);
+        body.push(inp.subsel);
+        body.extend_from_slice(&inp.led_state.to_le_bytes());
+    }
+    push_tlv(out, SNAP_EXT_TAG_VIRTIO_INPUT, &body, "virtio_input")
+}
+
+pub(crate) fn append_virtio_sound_tlv(
+    out: &mut Vec<u8>,
+    sound: Option<&VirtioSoundSnapshot>,
+) -> Result<(), String> {
+    let Some(snd) = sound else {
+        return Ok(());
+    };
+    if snd.dev_num == 0 || snd.dev_num > 31 {
+        return Err(format!(
+            "invalid virtio_sound snapshot slot {}",
+            snd.dev_num
+        ));
+    }
+    if snd.streams.len() > VIRTIO_SOUND_NUM_STREAMS as usize {
+        return Err(format!(
+            "virtio_sound snapshot stream count {} exceeds limit {VIRTIO_SOUND_NUM_STREAMS}",
+            snd.streams.len()
+        ));
+    }
+    let mut body = Vec::with_capacity(5 + snd.streams.len() * 20);
+    body.push(snd.dev_num);
+    body.extend_from_slice(&(snd.streams.len() as u32).to_le_bytes());
+    for s in &snd.streams {
+        body.extend_from_slice(&s.stream_id.to_le_bytes());
+        body.push(s.state);
+        body.push(s.channels);
+        body.push(s.format);
+        body.push(s.rate);
+        body.extend_from_slice(&s.buffer_bytes.to_le_bytes());
+        body.extend_from_slice(&s.period_bytes.to_le_bytes());
+        body.extend_from_slice(&s.features.to_le_bytes());
+    }
+    push_tlv(out, SNAP_EXT_TAG_VIRTIO_SOUND, &body, "virtio_sound")
+}
+
+pub(crate) fn append_vmgenid_tlv(
+    out: &mut Vec<u8>,
+    vmgenid: Option<&VmGenIdSnapshot>,
+) -> Result<(), String> {
+    let Some(vg) = vmgenid else {
+        return Ok(());
+    };
+    validate_vmgenid_header(vg)?;
+    let mut body = Vec::with_capacity(VMGENID_TLV_LEN);
+    body.extend_from_slice(&vg.version.to_le_bytes());
+    body.extend_from_slice(&vg.flags.to_le_bytes());
+    body.extend_from_slice(&vg.spi.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    body.extend_from_slice(&vg.ram_gpa.to_le_bytes());
+    body.extend_from_slice(&vg.ram_size.to_le_bytes());
+    body.extend_from_slice(&vg.fork_epoch.to_le_bytes());
+    body.extend_from_slice(&vg.gen_id);
+    body.extend_from_slice(&vg.instance_nonce);
+    debug_assert_eq!(body.len(), VMGENID_TLV_LEN);
+    let res = push_tlv(out, SNAP_EXT_TAG_VMGENID, &body, "vmgenid");
+    kido_vmm::crypto::zeroize_bytes(&mut body);
+    res
+}
+
+pub(crate) fn append_vgic_its_tlv(
+    out: &mut Vec<u8>,
+    its: Option<&VgicItsSnapshot>,
+) -> Result<(), String> {
+    let Some(its) = its else {
+        return Ok(());
+    };
+    arm64_kvm_restore::validate_vgic_its_snapshot(its)?;
+    let mut body = Vec::with_capacity(12 + its.regs.len() * 16);
+    body.extend_from_slice(&its.base_addr.to_le_bytes());
+    body.extend_from_slice(&(its.regs.len() as u32).to_le_bytes());
+    for &(off, val) in &its.regs {
+        body.extend_from_slice(&off.to_le_bytes());
+        body.extend_from_slice(&val.to_le_bytes());
+    }
+    push_tlv(out, SNAP_EXT_TAG_VGIC_ITS, &body, "vgic_its")
+}
+
+pub(crate) fn append_hvf_meta_tlv(
+    out: &mut Vec<u8>,
+    meta: Option<HvfMetaSnapshot>,
+) -> Result<(), String> {
+    let Some(meta) = meta else {
+        return Ok(());
+    };
+    meta.validate()?;
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(&meta.flags.to_le_bytes());
+    body.extend_from_slice(&meta.ipa_granule_bytes.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    push_tlv(out, SNAP_EXT_TAG_HVF_META, &body, "hvf_meta")
+}
 
 /// Encodes `entries` as an optional `KIDOSNP1` trailing TLV (`tag: u16, len: u32, payload`).
 /// Emits zero bytes when `entries` is empty so legacy byte-exact snapshots remain unchanged.
@@ -156,19 +427,24 @@ pub(crate) fn append_domain_ip_cache_tlv(
 }
 
 /// Decodes optional trailing TLV sections from the remainder of a `KIDOSNP1` payload.
-/// Returns an empty `Vec` when `tail` is empty (backwards-compatible with legacy snapshots).
-/// Malformed framing, duplicate tags, oversize counts (`> 4096`), invalid entries,
-/// and unknown tags are rejected.
-pub(crate) fn decode_snapshot_extension_tlvs(
-    tail: &[u8],
-) -> Result<Vec<DomainIpSnapshotEntry>, String> {
+/// Returns default empty extensions when `tail` is empty (backwards-compatible with legacy
+/// snapshots). Unknown TLV tags with valid framing are skipped cleanly for forward compatibility,
+/// while malformed framing, duplicate known tags, oversize counts, invalid entries, and
+/// trailing bytes inside known payloads fail closed.
+pub(crate) fn decode_snapshot_extension_tlvs(tail: &[u8]) -> Result<SnapshotExtensionTlvs, String> {
     if tail.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SnapshotExtensionTlvs::default());
     }
     let mut pos = 0usize;
     let mut tlv_count = 0usize;
     let mut seen_dns_cache = false;
-    let mut dns_entries = Vec::new();
+    let mut seen_pci_msix = false;
+    let mut seen_virtio_input = false;
+    let mut seen_virtio_sound = false;
+    let mut seen_vmgenid = false;
+    let mut seen_vgic_its = false;
+    let mut seen_hvf_meta = false;
+    let mut out = SnapshotExtensionTlvs::default();
     while pos < tail.len() {
         tlv_count += 1;
         if tlv_count > MAX_SNAP_EXT_TLVS {
@@ -205,7 +481,8 @@ pub(crate) fn decode_snapshot_extension_tlvs(
                     ));
                 }
                 let mut vp = 4usize;
-                dns_entries.reserve(count.min((val.len() - 4) / 10));
+                out.domain_ip_cache
+                    .reserve(count.min((val.len() - 4) / 10));
                 for _ in 0..count {
                     if val.len() - vp < 10 {
                         return Err("truncated domain_ip_cache TLV entry header".to_string());
@@ -241,7 +518,7 @@ pub(crate) fn decode_snapshot_extension_tlvs(
                         "malformed domain_ip_cache TLV entry (invalid FQDN)".to_string()
                     })?;
                     let ttl = raw_ttl.clamp(MIN_SNAPSHOT_DNS_TTL_SECS, MAX_SNAPSHOT_DNS_TTL_SECS);
-                    dns_entries.push(DomainIpSnapshotEntry {
+                    out.domain_ip_cache.push(DomainIpSnapshotEntry {
                         domain: norm,
                         ipv4,
                         remaining_ttl_secs: ttl,
@@ -251,12 +528,262 @@ pub(crate) fn decode_snapshot_extension_tlvs(
                     return Err("trailing bytes in domain_ip_cache snapshot TLV".to_string());
                 }
             }
-            other => {
-                return Err(format!("unknown snapshot extension TLV tag {other:#06x}"));
+            SNAP_EXT_TAG_PCI_MSIX => {
+                if seen_pci_msix {
+                    return Err("duplicate pci_msix snapshot TLV".to_string());
+                }
+                seen_pci_msix = true;
+                let mut tr = Reader::new(val);
+                let count = tr.read_len(MAX_PCI_SLOTS, "pci_msix_slots")?;
+                let mut seen_devs = 0u32;
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let dev_num = tr.read_u8()?;
+                    if dev_num == 0 || dev_num > 31 {
+                        return Err(format!(
+                            "invalid pci_msix snapshot TLV slot {dev_num}"
+                        ));
+                    }
+                    let dev_bit = 1u32 << dev_num;
+                    if (seen_devs & dev_bit) != 0 {
+                        return Err(format!(
+                            "duplicate pci_msix snapshot TLV entry for slot {dev_num}"
+                        ));
+                    }
+                    seen_devs |= dev_bit;
+                    let config_generation = tr.read_u8()?;
+                    let msix_config_vec = tr.read_u16()?;
+                    let q_cnt = tr.read_u16()? as usize;
+                    if q_cnt > MAX_QUEUES_PER_DEV {
+                        return Err(format!(
+                            "pci_msix TLV slot {dev_num} queue vector count {q_cnt} exceeds limit {MAX_QUEUES_PER_DEV}"
+                        ));
+                    }
+                    let mut queue_msix_vectors = Vec::with_capacity(q_cnt);
+                    for _ in 0..q_cnt {
+                        queue_msix_vectors.push(tr.read_u16()?);
+                    }
+                    let has_msix = tr.read_bool()?;
+                    let msix = if has_msix {
+                        let enabled = tr.read_bool()?;
+                        let func_mask = tr.read_bool()?;
+                        let pba = tr.read_u64()?;
+                        let vec_cnt = tr.read_u16()? as usize;
+                        if vec_cnt != MSIX_VECTORS {
+                            return Err(format!(
+                                "pci_msix TLV slot {dev_num} vector count {vec_cnt} != {MSIX_VECTORS}"
+                            ));
+                        }
+                        let mut table = [[0u32; 4]; MSIX_VECTORS];
+                        for row in &mut table {
+                            for word in row.iter_mut() {
+                                *word = tr.read_u32()?;
+                            }
+                        }
+                        Some(MsixSnapshot {
+                            enabled,
+                            func_mask,
+                            table,
+                            pba,
+                        })
+                    } else {
+                        None
+                    };
+                    entries.push(PciMsixTlvEntry {
+                        dev_num,
+                        config_generation,
+                        msix_config_vec,
+                        queue_msix_vectors,
+                        msix,
+                    });
+                }
+                tr.finish()?;
+                out.pci_msix = entries;
+            }
+            SNAP_EXT_TAG_VIRTIO_INPUT => {
+                if seen_virtio_input {
+                    return Err("duplicate virtio_input snapshot TLV".to_string());
+                }
+                seen_virtio_input = true;
+                let mut tr = Reader::new(val);
+                let count = tr.read_len(MAX_PCI_SLOTS, "virtio_input")?;
+                let mut seen_devs = 0u32;
+                let mut inputs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let dev_num = tr.read_u8()?;
+                    if dev_num == 0 || dev_num > 31 {
+                        return Err(format!(
+                            "invalid virtio_input snapshot TLV slot {dev_num}"
+                        ));
+                    }
+                    let dev_bit = 1u32 << dev_num;
+                    if (seen_devs & dev_bit) != 0 {
+                        return Err(format!(
+                            "duplicate virtio_input snapshot TLV entry for slot {dev_num}"
+                        ));
+                    }
+                    seen_devs |= dev_bit;
+                    let select = tr.read_u8()?;
+                    let subsel = tr.read_u8()?;
+                    let led_state = tr.read_u32()?;
+                    inputs.push(VirtioInputSnapshot {
+                        dev_num,
+                        select,
+                        subsel,
+                        led_state,
+                    });
+                }
+                tr.finish()?;
+                out.virtio_inputs = inputs;
+            }
+            SNAP_EXT_TAG_VIRTIO_SOUND => {
+                if seen_virtio_sound {
+                    return Err("duplicate virtio_sound snapshot TLV".to_string());
+                }
+                seen_virtio_sound = true;
+                let mut tr = Reader::new(val);
+                let dev_num = tr.read_u8()?;
+                if dev_num == 0 || dev_num > 31 {
+                    return Err(format!(
+                        "invalid virtio_sound snapshot TLV slot {dev_num}"
+                    ));
+                }
+                let count = tr.read_len(VIRTIO_SOUND_NUM_STREAMS as usize, "virtio_sound")?;
+                if count != VIRTIO_SOUND_NUM_STREAMS as usize {
+                    return Err(format!(
+                        "virtio_sound snapshot TLV has {count} streams (expected {VIRTIO_SOUND_NUM_STREAMS})"
+                    ));
+                }
+                let mut seen_streams = 0u32;
+                let mut streams = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let stream_id = tr.read_u32()?;
+                    if stream_id >= VIRTIO_SOUND_NUM_STREAMS {
+                        return Err(format!(
+                            "invalid virtio_sound snapshot TLV stream_id {stream_id}"
+                        ));
+                    }
+                    let bit = 1u32 << stream_id;
+                    if (seen_streams & bit) != 0 {
+                        return Err(format!(
+                            "duplicate virtio_sound snapshot TLV stream_id {stream_id}"
+                        ));
+                    }
+                    seen_streams |= bit;
+                    let state = tr.read_u8()?;
+                    let channels = tr.read_u8()?;
+                    let format = tr.read_u8()?;
+                    let rate = tr.read_u8()?;
+                    let buffer_bytes = tr.read_u32()?;
+                    let period_bytes = tr.read_u32()?;
+                    let features = tr.read_u32()?;
+                    streams.push(VirtioSoundStreamSnapshot {
+                        stream_id,
+                        state,
+                        buffer_bytes,
+                        period_bytes,
+                        features,
+                        channels,
+                        format,
+                        rate,
+                    });
+                }
+                tr.finish()?;
+                out.virtio_sound = Some(VirtioSoundSnapshot { dev_num, streams });
+            }
+            SNAP_EXT_TAG_VMGENID => {
+                if seen_vmgenid {
+                    return Err("duplicate vmgenid snapshot TLV".to_string());
+                }
+                seen_vmgenid = true;
+                if val.len() != VMGENID_TLV_LEN {
+                    return Err(format!(
+                        "invalid vmgenid snapshot TLV length {} (expected {VMGENID_TLV_LEN})",
+                        val.len()
+                    ));
+                }
+                let mut tr = Reader::new(val);
+                let version = tr.read_u32()?;
+                let flags = tr.read_u32()?;
+                let spi = tr.read_u32()?;
+                let reserved = tr.read_u32()?;
+                if reserved != 0 {
+                    return Err(format!(
+                        "invalid non-zero reserved word {reserved:#x} in vmgenid snapshot TLV"
+                    ));
+                }
+                let ram_gpa = tr.read_u64()?;
+                let ram_size = tr.read_u64()?;
+                let fork_epoch = tr.read_u64()?;
+                let mut gen_id = [0u8; VMGENID_GUID_LEN];
+                gen_id.copy_from_slice(tr.read_exact(VMGENID_GUID_LEN)?);
+                let mut instance_nonce = [0u8; VMGENID_NONCE_LEN];
+                instance_nonce.copy_from_slice(tr.read_exact(VMGENID_NONCE_LEN)?);
+                tr.finish()?;
+                let snap = VmGenIdSnapshot {
+                    version,
+                    flags,
+                    spi,
+                    ram_gpa,
+                    ram_size,
+                    fork_epoch,
+                    gen_id,
+                    instance_nonce,
+                };
+                validate_vmgenid_header(&snap)?;
+                out.vmgenid = Some(snap);
+            }
+            SNAP_EXT_TAG_VGIC_ITS => {
+                if seen_vgic_its {
+                    return Err("duplicate vgic_its snapshot TLV".to_string());
+                }
+                seen_vgic_its = true;
+                let mut tr = Reader::new(val);
+                let base_addr = tr.read_u64()?;
+                let count = tr.read_len(MAX_VGIC_ITS_REGS, "vgic_its_regs")?;
+                let mut regs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let off = tr.read_u64()?;
+                    let reg_val = tr.read_u64()?;
+                    regs.push((off, reg_val));
+                }
+                tr.finish()?;
+                let its_snap = VgicItsSnapshot { base_addr, regs };
+                arm64_kvm_restore::validate_vgic_its_snapshot(&its_snap)?;
+                out.vgic_its = Some(its_snap);
+            }
+            SNAP_EXT_TAG_HVF_META => {
+                if seen_hvf_meta {
+                    return Err("duplicate hvf_meta snapshot TLV".to_string());
+                }
+                seen_hvf_meta = true;
+                if val.len() != 16 {
+                    return Err(format!(
+                        "invalid hvf_meta snapshot TLV length {} (expected 16)",
+                        val.len()
+                    ));
+                }
+                let flags = u64::from_le_bytes(val[0..8].try_into().unwrap());
+                let ipa_granule_bytes = u32::from_le_bytes(val[8..12].try_into().unwrap());
+                let reserved = u32::from_le_bytes(val[12..16].try_into().unwrap());
+                if reserved != 0 {
+                    return Err(format!(
+                        "invalid non-zero reserved word {reserved:#x} in hvf_meta snapshot TLV"
+                    ));
+                }
+                let meta = HvfMetaSnapshot {
+                    flags,
+                    ipa_granule_bytes,
+                };
+                meta.validate()?;
+                out.hvf_meta = Some(meta);
+            }
+            _ => {
+                // Unknown trailing TLV with valid framing is skipped cleanly for forward compatibility.
             }
         }
     }
-    Ok(dns_entries)
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +793,10 @@ pub struct DevicesSnapshot {
     pub pl031: Pl031Snapshot,
     pub pci: PciBusSnapshot,
     pub domain_ip_cache: Vec<DomainIpSnapshotEntry>,
+    pub virtio_inputs: Vec<VirtioInputSnapshot>,
+    pub virtio_sound: Option<VirtioSoundSnapshot>,
+    pub vmgenid: Option<VmGenIdSnapshot>,
+    pub hvf_meta: Option<HvfMetaSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,19 +807,8 @@ pub struct VmSnapshot {
     pub devices: DevicesSnapshot,
 }
 
+pub use kido_vmm::capabilities::current_host_page_size;
 pub use kido_vmm::crypto::crc32c;
-
-pub fn current_host_page_size() -> u32 {
-    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if ps >= MIN_HOST_PAGE_SIZE as libc::c_long
-        && ps <= u32::MAX as libc::c_long
-        && (ps as u32).is_power_of_two()
-    {
-        ps as u32
-    } else {
-        MIN_HOST_PAGE_SIZE as u32
-    }
-}
 
 pub fn validate_snapshot_ram_pages_with_max(
     ram_size: u64,
@@ -467,7 +987,16 @@ impl<'a> Reader<'a> {
 }
 
 impl VmSnapshot {
+    #[allow(dead_code)]
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.encode_with_its(None)
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub fn encode_with_its(&self, vgic_its: Option<&VgicItsSnapshot>) -> Result<Vec<u8>, String> {
         let mut w = Writer::new();
 
         // Meta
@@ -637,6 +1166,18 @@ impl VmSnapshot {
         }
 
         append_domain_ip_cache_tlv(&mut w.buf, &self.devices.domain_ip_cache)?;
+        append_pci_msix_tlv(&mut w.buf, &self.devices.pci.slots)?;
+        append_virtio_input_tlv(&mut w.buf, &self.devices.virtio_inputs)?;
+        append_virtio_sound_tlv(&mut w.buf, self.devices.virtio_sound.as_ref())?;
+        append_vmgenid_tlv(&mut w.buf, self.devices.vmgenid.as_ref())?;
+        append_vgic_its_tlv(&mut w.buf, vgic_its)?;
+        if self.devices.hvf_meta.is_some() && self.meta.arch_id != ARCH_HVF_AARCH64 {
+            return Err(format!(
+                "hvf_meta snapshot TLV requires ARCH_HVF_AARCH64 ({ARCH_HVF_AARCH64}), got arch_id {}",
+                self.meta.arch_id
+            ));
+        }
+        append_hvf_meta_tlv(&mut w.buf, self.devices.hvf_meta)?;
 
         let payload = w.buf;
         if payload.len() > MAX_STATE_PAYLOAD {
@@ -655,7 +1196,12 @@ impl VmSnapshot {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub fn decode(raw: &[u8]) -> Result<Self, String> {
+        Self::decode_with_its(raw).map(|(snap, _)| snap)
+    }
+
+    pub fn decode_with_its(raw: &[u8]) -> Result<(Self, Option<VgicItsSnapshot>), String> {
         if raw.len() < HEADER_BYTES {
             return Err(format!(
                 "snapshot state too small ({} bytes, need >= {HEADER_BYTES})",
@@ -955,42 +1501,129 @@ impl VmSnapshot {
                     driver_feature_select,
                     driver_features,
                     device_status,
+                    config_generation: 0,
                     queue_select,
+                    msix_config_vec: MSIX_NO_VECTOR,
+                    queue_msix_vectors: Vec::new(),
                     isr_status,
                     intx_disabled,
                     bus_master,
                     queues,
                 },
+                msix: None,
             });
         }
 
         let tail_len = r.remaining();
-        let domain_ip_cache = if tail_len > 0 {
+        let mut exts = if tail_len > 0 {
             let tail = r.read_exact(tail_len)?;
             decode_snapshot_extension_tlvs(tail)?
         } else {
-            Vec::new()
+            SnapshotExtensionTlvs::default()
         };
         r.finish()?;
-        Ok(Self {
-            meta,
-            vcpus,
-            vgic,
-            devices: DevicesSnapshot {
-                spi_sources,
-                pl011,
-                pl031,
-                pci: PciBusSnapshot {
-                    host_bridge_config,
-                    slots,
+
+        for entry in exts.pci_msix.drain(..) {
+            let Some(slot) = slots.iter_mut().find(|s| s.dev_num == entry.dev_num) else {
+                return Err(format!(
+                    "pci_msix snapshot TLV references unknown PCI slot {}",
+                    entry.dev_num
+                ));
+            };
+            if !entry.queue_msix_vectors.is_empty()
+                && entry.queue_msix_vectors.len() != slot.virtio.queues.len()
+            {
+                return Err(format!(
+                    "pci_msix snapshot TLV slot {} queue vector count {} != queue count {}",
+                    entry.dev_num,
+                    entry.queue_msix_vectors.len(),
+                    slot.virtio.queues.len()
+                ));
+            }
+            slot.virtio.config_generation = entry.config_generation;
+            slot.virtio.msix_config_vec = entry.msix_config_vec;
+            slot.virtio.queue_msix_vectors = entry.queue_msix_vectors;
+            slot.msix = entry.msix;
+        }
+
+        if let Some(ref vg) = exts.vmgenid {
+            let mmio_only_required = false;
+            validate_vmgenid_snapshot(
+                vg,
+                meta.ram_base,
+                meta.ram_size,
+                meta.host_page_size,
+                mmio_only_required,
+            )?;
+            if spi_sources[vg.spi as usize] != 0 {
+                return Err(format!(
+                    "vmgenid snapshot SPI {} conflicts with restored level spi_sources mask {:#x}",
+                    vg.spi, spi_sources[vg.spi as usize]
+                ));
+            }
+        }
+        if exts.vgic_its.is_some()
+            && (meta.arch_id != ARCH_AARCH64 || meta.gic_version != GicVersion::V3)
+        {
+            return Err(
+                "vgic_its snapshot TLV is only valid for Linux KVM ARM64 GICv3 snapshots"
+                    .to_string(),
+            );
+        }
+
+        if exts.hvf_meta.is_some() && meta.arch_id != ARCH_HVF_AARCH64 {
+            return Err(format!(
+                "hvf_meta snapshot TLV is only valid for ARCH_HVF_AARCH64 ({ARCH_HVF_AARCH64}), got arch_id {}",
+                meta.arch_id
+            ));
+        }
+
+        let vgic_its = exts.vgic_its;
+        Ok((
+            Self {
+                meta,
+                vcpus,
+                vgic,
+                devices: DevicesSnapshot {
+                    spi_sources,
+                    pl011,
+                    pl031,
+                    pci: PciBusSnapshot {
+                        host_bridge_config,
+                        slots,
+                    },
+                    domain_ip_cache: exts.domain_ip_cache,
+                    virtio_inputs: exts.virtio_inputs,
+                    virtio_sound: exts.virtio_sound,
+                    vmgenid: exts.vmgenid,
+                    hvf_meta: exts.hvf_meta,
                 },
-                domain_ip_cache,
             },
-        })
+            vgic_its,
+        ))
     }
 
+    #[allow(dead_code)]
     pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
-        let bytes = self.encode()?;
+        self.write_to_file_with_sync(path, true)
+    }
+
+    #[allow(dead_code)]
+    pub fn write_to_file_with_sync(&self, path: &Path, durable: bool) -> Result<(), String> {
+        self.write_to_file_with_sync_and_its(path, durable, None)
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub fn write_to_file_with_sync_and_its(
+        &self,
+        path: &Path,
+        durable: bool,
+        vgic_its: Option<&VgicItsSnapshot>,
+    ) -> Result<(), String> {
+        let bytes = self.encode_with_its(vgic_its)?;
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1000,7 +1633,10 @@ impl VmSnapshot {
             .map_err(|e| format!("create snapshot state '{}': {e}", path.display()))?;
         let write_res = (|| -> io::Result<()> {
             f.write_all(&bytes)?;
-            f.sync_all()
+            if durable {
+                f.sync_all()?;
+            }
+            Ok(())
         })();
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(path);
@@ -1040,7 +1676,14 @@ impl VmSnapshot {
         Self::decode(&buf)
     }
 
-    pub fn read_from_opened_file(mut f: File) -> Result<Self, String> {
+    #[allow(dead_code)]
+    pub fn read_from_opened_file(f: File) -> Result<Self, String> {
+        Self::read_from_opened_file_with_its(f).map(|(s, _)| s)
+    }
+
+    pub fn read_from_opened_file_with_its(
+        mut f: File,
+    ) -> Result<(Self, Option<VgicItsSnapshot>), String> {
         let meta = f
             .metadata()
             .map_err(|e| format!("stat snapshot state fd: {e}"))?;
@@ -1057,7 +1700,7 @@ impl VmSnapshot {
         let mut buf = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut buf)
             .map_err(|e| format!("read snapshot state fd: {e}"))?;
-        Self::decode(&buf)
+        Self::decode_with_its(&buf)
     }
 }
 
@@ -1174,7 +1817,12 @@ impl HotSet {
         Ok(Self { extents })
     }
 
+    #[allow(dead_code)]
     pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        self.write_to_file_with_sync(path, true)
+    }
+
+    pub fn write_to_file_with_sync(&self, path: &Path, sync: bool) -> Result<(), String> {
         let bytes = self.encode()?;
         let mut f = OpenOptions::new()
             .write(true)
@@ -1185,7 +1833,10 @@ impl HotSet {
             .map_err(|e| format!("create snapshot hotset '{}': {e}", path.display()))?;
         let res = (|| -> io::Result<()> {
             f.write_all(&bytes)?;
-            f.sync_all()
+            if sync {
+                f.sync_data()?;
+            }
+            Ok(())
         })();
         if let Err(e) = res {
             let _ = std::fs::remove_file(path);
@@ -1293,6 +1944,11 @@ impl SnapshotDir {
 pub struct ParsedSnapshot {
     pub state: VmSnapshot,
     pub hotset: Option<HotSet>,
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub vgic_its: Option<VgicItsSnapshot>,
 }
 
 impl ParsedSnapshot {
@@ -1300,21 +1956,29 @@ impl ParsedSnapshot {
         let state_file = dir
             .open_file_ro(STATE_FILE_NAME)
             .map_err(|e| format!("open snapshot '{STATE_FILE_NAME}': {e}"))?;
-        let state = VmSnapshot::read_from_opened_file(state_file)?;
+        let (state, vgic_its) = VmSnapshot::read_from_opened_file_with_its(state_file)?;
         let hotset = match dir.open_optional_file_ro(HOTSET_FILE_NAME)? {
             Some(hf) => Some(HotSet::read_from_opened_file(hf, state.meta.ram_size)?),
             None => None,
         };
-        Ok(Self { state, hotset })
+        Ok(Self {
+            state,
+            hotset,
+            vgic_its,
+        })
     }
 
     pub fn load_from_fds(state_file: File, hotset_file: Option<File>) -> Result<Self, String> {
-        let state = VmSnapshot::read_from_opened_file(state_file)?;
+        let (state, vgic_its) = VmSnapshot::read_from_opened_file_with_its(state_file)?;
         let hotset = match hotset_file {
             Some(hf) => Some(HotSet::read_from_opened_file(hf, state.meta.ram_size)?),
             None => None,
         };
-        Ok(Self { state, hotset })
+        Ok(Self {
+            state,
+            hotset,
+            vgic_its,
+        })
     }
 }
 
@@ -1374,12 +2038,16 @@ impl SnapshotCache {
                 return Ok(Arc::clone(hit));
             }
         }
-        let state = VmSnapshot::read_from_opened_file(state_file)?;
+        let (state, vgic_its) = VmSnapshot::read_from_opened_file_with_its(state_file)?;
         let hotset = match dir.open_optional_file_ro(HOTSET_FILE_NAME)? {
             Some(hf) => Some(HotSet::read_from_opened_file(hf, state.meta.ram_size)?),
             None => None,
         };
-        let parsed = Arc::new(ParsedSnapshot { state, hotset });
+        let parsed = Arc::new(ParsedSnapshot {
+            state,
+            hotset,
+            vgic_its,
+        });
         let mut guard = self.inner.lock().unwrap();
         if let Some(existing) = guard.entries.get(&key) {
             return Ok(Arc::clone(existing));
@@ -1557,8 +2225,202 @@ pub fn validate_snapshot_dir(raw: &str) -> Result<std::path::PathBuf, String> {
     allow(dead_code)
 )]
 pub mod arm64_kvm_restore {
-    use super::VcpuReg;
+    use super::{VcpuReg, VcpuSnapshot, VgicItsSnapshot, MAX_VGIC_ITS_REGS};
     use crate::boot::GicVersion;
+
+    // GICv3 ITS register offsets (ARM IHI 0069 / Linux KVM KVM_DEV_ARM_VGIC_GRP_ITS_REGS).
+    pub const GITS_CTLR: u64 = 0x0000;
+    pub const GITS_IIDR: u64 = 0x0004;
+    pub const GITS_CBASER: u64 = 0x0080;
+    pub const GITS_CWRITER: u64 = 0x0088;
+    pub const GITS_CREADR: u64 = 0x0090;
+    pub const GITS_BASER_BASE: u64 = 0x0100;
+    pub const GITS_BASER_COUNT: usize = 8;
+
+    /// Returns true if `off` is a valid architectural GICv3 ITS state register offset.
+    pub const fn is_valid_vgic_its_reg_offset(off: u64) -> bool {
+        if matches!(
+            off,
+            GITS_CTLR | GITS_IIDR | GITS_CBASER | GITS_CWRITER | GITS_CREADR
+        ) {
+            return true;
+        }
+        off >= GITS_BASER_BASE
+            && off < GITS_BASER_BASE + (GITS_BASER_COUNT as u64) * 8
+            && ((off - GITS_BASER_BASE) & 7) == 0
+    }
+
+    /// Validates `VgicItsSnapshot` alignment, register allowlist, uniqueness, and mandatory
+    /// register presence (`GITS_IIDR`, `GITS_CBASER`, `GITS_CREADR`, `GITS_CWRITER`,
+    /// `GITS_BASER[0..7]`, `GITS_CTLR`).
+    pub fn validate_vgic_its_snapshot(its: &VgicItsSnapshot) -> Result<(), String> {
+        if its.base_addr == 0 || (its.base_addr & 0xffff) != 0 {
+            return Err(format!(
+                "invalid vgic_its snapshot base_addr {:#x} (must be non-zero 64 KiB aligned)",
+                its.base_addr
+            ));
+        }
+        if its.regs.len() > MAX_VGIC_ITS_REGS {
+            return Err(format!(
+                "vgic_its snapshot register count {} exceeds limit {MAX_VGIC_ITS_REGS}",
+                its.regs.len()
+            ));
+        }
+        let mut seen = Vec::with_capacity(its.regs.len());
+        let mut has_iidr = false;
+        let mut has_cbaser = false;
+        let mut has_creadr = false;
+        let mut has_cwriter = false;
+        let mut has_ctlr = false;
+        let mut baser_mask: u8 = 0;
+        for &(off, _) in &its.regs {
+            if !is_valid_vgic_its_reg_offset(off) {
+                return Err(format!(
+                    "unsupported vgic_its snapshot register offset {off:#x}"
+                ));
+            }
+            if seen.contains(&off) {
+                return Err(format!(
+                    "duplicate vgic_its snapshot register offset {off:#x}"
+                ));
+            }
+            seen.push(off);
+            match off {
+                GITS_IIDR => has_iidr = true,
+                GITS_CBASER => has_cbaser = true,
+                GITS_CREADR => has_creadr = true,
+                GITS_CWRITER => has_cwriter = true,
+                GITS_CTLR => has_ctlr = true,
+                _ => {
+                    let idx = ((off - GITS_BASER_BASE) / 8) as usize;
+                    if idx < GITS_BASER_COUNT {
+                        baser_mask |= 1u8 << idx;
+                    }
+                }
+            }
+        }
+        if !(has_iidr
+            && has_cbaser
+            && has_creadr
+            && has_cwriter
+            && has_ctlr
+            && baser_mask == u8::MAX)
+        {
+            return Err(
+                "vgic_its snapshot missing mandatory register (require IIDR, CBASER, CREADR, CWRITER, BASER[0..7], CTLR)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns ITS registers ordered strictly per Linux KVM restore requirements:
+    /// `GITS_IIDR -> GITS_CBASER -> GITS_CREADR -> GITS_CWRITER -> GITS_BASER[0..7]`
+    /// before `KVM_DEV_ARM_ITS_RESTORE_TABLES`, plus `GITS_CTLR` to write last.
+    pub fn ordered_vgic_its_restore_regs(
+        its: &VgicItsSnapshot,
+    ) -> Result<(Vec<(u64, u64)>, u64), String> {
+        validate_vgic_its_snapshot(its)?;
+        let find_reg = |target: u64| -> Option<u64> {
+            its.regs
+                .iter()
+                .find_map(|&(off, val)| (off == target).then_some(val))
+        };
+        let mut pre_table = Vec::with_capacity(4 + GITS_BASER_COUNT);
+        for off in [GITS_IIDR, GITS_CBASER, GITS_CREADR, GITS_CWRITER] {
+            let val = find_reg(off).ok_or_else(|| format!("missing mandatory ITS reg {off:#x}"))?;
+            pre_table.push((off, val));
+        }
+        for i in 0..GITS_BASER_COUNT {
+            let off = GITS_BASER_BASE + (i as u64) * 8;
+            let val = find_reg(off).ok_or_else(|| format!("missing mandatory GITS_BASER{i}"))?;
+            pre_table.push((off, val));
+        }
+        let ctlr = find_reg(GITS_CTLR).ok_or_else(|| "missing mandatory GITS_CTLR".to_string())?;
+        Ok((pre_table, ctlr))
+    }
+
+    /// Splits a 64-bit GICv3 Distributor/Redistributor register (`GICD_IROUTER`,
+    /// `GICR_PROPBASER`, `GICR_PENDBASER`) into `(lo_u32, hi_u32)` for Linux KVM's 32-bit
+    /// `KVM_DEV_ARM_VGIC_GRP_{DIST,REDIST}_REGS` ioctl ABI.
+    #[inline]
+    pub const fn split_u64_le(val: u64) -> (u32, u32) {
+        (val as u32, (val >> 32) as u32)
+    }
+
+    /// Combines `(lo_u32, hi_u32)` read via two 32-bit KVM vGIC ioctls (`attr` and `attr + 4`)
+    /// into a full 64-bit architectural register value without truncating bits `[63:32]`.
+    #[inline]
+    pub const fn join_u32_le(lo: u32, hi: u32) -> u64 {
+        (lo as u64) | ((hi as u64) << 32)
+    }
+
+    /// Reads a 64-bit vGIC register through two 32-bit accesses at `attr` and `attr + 4`.
+    pub fn gic_read_u64_split32<E>(
+        attr: u64,
+        mut read_u32: impl FnMut(u64) -> Result<u32, E>,
+    ) -> Result<u64, E> {
+        let lo = read_u32(attr)?;
+        let hi = read_u32(attr + 4)?;
+        Ok(join_u32_le(lo, hi))
+    }
+
+    /// Writes a 64-bit vGIC register through two 32-bit accesses at `attr` and `attr + 4`.
+    pub fn gic_write_u64_split32<E>(
+        attr: u64,
+        val: u64,
+        mut write_u32: impl FnMut(u64, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (lo, hi) = split_u64_le(val);
+        write_u32(attr, lo)?;
+        write_u32(attr + 4, hi)
+    }
+
+    /// Evaluates an errno returned by `KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES`.
+    /// When ITS is active (`has_its == true`), every error fails closed; when ITS is absent,
+    /// only `ENXIO`/`EOPNOTSUPP` is ignored as expected.
+    pub fn check_save_pending_tables_errno(has_its: bool, errno: i32) -> Result<(), String> {
+        if !has_its && matches!(errno, libc::ENXIO | libc::EOPNOTSUPP) {
+            return Ok(());
+        }
+        Err(format!(
+            "VGIC_V3 SAVE_PENDING_TABLES failed (has_its={has_its}, errno={errno})"
+        ))
+    }
+
+    /// Returns true only when `vcpus` is non-empty and every vCPU snapshot carries an
+    /// identical, non-empty set of `KVM_REG_ARM_DEMUX` cache geometry registers, making it
+    /// safe to skip host `probe_host_cache_geometry()` during KVM restore initialization.
+    pub fn snapshot_has_complete_demux_coverage(vcpus: &[VcpuSnapshot]) -> bool {
+        let Some(first) = vcpus.first() else {
+            return false;
+        };
+        let mut baseline: Vec<u64> = first
+            .regs
+            .iter()
+            .map(|r| r.id)
+            .filter(|&id| ((id as u32) & KVM_REG_ARM_COPROC_MASK) == KVM_REG_ARM_DEMUX)
+            .collect();
+        if baseline.is_empty() {
+            return false;
+        }
+        baseline.sort_unstable();
+        baseline.dedup();
+        for vcpu in &vcpus[1..] {
+            let mut ids: Vec<u64> = vcpu
+                .regs
+                .iter()
+                .map(|r| r.id)
+                .filter(|&id| ((id as u32) & KVM_REG_ARM_COPROC_MASK) == KVM_REG_ARM_DEMUX)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids != baseline {
+                return false;
+            }
+        }
+        true
+    }
 
     // Linux UAPI ARM64 KVM register ID bitfields (arch/arm64/include/uapi/asm/kvm.h).
     // Verified at compile time against `kvm_bindings` in `kvm.rs` on Linux ARM64.
@@ -1739,8 +2601,65 @@ pub mod arm64_kvm_restore {
         }
     }
 
+    /// Builds an O(1) lookup table of vCPU 0 register values for multi-vCPU restore.
+    pub fn build_vcpu0_reg_map(regs: &[VcpuReg]) -> std::collections::HashMap<u64, &[u8]> {
+        let mut map = std::collections::HashMap::with_capacity(regs.len());
+        for r in regs {
+            map.insert(r.id, r.data.as_slice());
+        }
+        map
+    }
+
+    /// Decides whether restoring `(reg_id, data)` via `KVM_SET_ONE_REG` is provably
+    /// redundant on a freshly initialized vCPU, using O(1) `vcpu0_map` lookup and
+    /// optionally forcing restoration of `KVM_REG_ARM_DEMUX` (`CCSIDR_EL1`) registers
+    /// when host cache-geometry sysfs probing was skipped at restore init.
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_skip_reg_restore_fast(
+        reg_id: u64,
+        data: &[u8],
+        cpu_idx: usize,
+        expected_mpidr: u64,
+        same_host_cpu: bool,
+        restore_demux_regs: bool,
+        vcpu0_map: Option<&std::collections::HashMap<u64, &[u8]>>,
+    ) -> bool {
+        if reg_id == SYSREG_MPIDR_EL1 {
+            return data == expected_mpidr.to_le_bytes();
+        }
+        if restore_demux_regs && (((reg_id as u32) & KVM_REG_ARM_COPROC_MASK) == KVM_REG_ARM_DEMUX)
+        {
+            return false;
+        }
+        if is_readonly_id_or_cache_reg(reg_id) {
+            if same_host_cpu {
+                return true;
+            }
+            if cpu_idx > 0 {
+                if let Some(base) = vcpu0_map {
+                    if base.get(&reg_id).is_some_and(|&v| v == data) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if is_vm_wide_fw_reg(reg_id) {
+            if cpu_idx > 0 {
+                if let Some(base) = vcpu0_map {
+                    if base.get(&reg_id).is_some_and(|&v| v == data) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        is_reset_zero_reg(reg_id) && is_all_zero(data)
+    }
+
     /// Decides whether restoring `(reg_id, data)` via `KVM_SET_ONE_REG` is provably
     /// redundant on a freshly initialized vCPU.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn should_skip_reg_restore(
         reg_id: u64,
         data: &[u8],
@@ -2008,7 +2927,10 @@ mod tests {
                                 | VIRTIO_STATUS_DRIVER
                                 | VIRTIO_STATUS_FEATURES_OK
                                 | VIRTIO_STATUS_DRIVER_OK,
+                            config_generation: 0,
                             queue_select: 0,
+                            msix_config_vec: MSIX_NO_VECTOR,
+                            queue_msix_vectors: Vec::new(),
                             isr_status: 1,
                             intx_disabled: false,
                             bus_master: true,
@@ -2033,9 +2955,14 @@ mod tests {
                                 },
                             ],
                         },
+                        msix: None,
                     }],
                 },
                 domain_ip_cache: Vec::new(),
+                virtio_inputs: Vec::new(),
+                virtio_sound: None,
+                vmgenid: None,
+                hvf_meta: None,
             },
         }
     }
@@ -2153,6 +3080,192 @@ mod tests {
         assert!(decode_snapshot_extension_tlvs(&make_single_tlv(0, b"a.com")).is_err());
         assert!(decode_snapshot_extension_tlvs(&make_single_tlv(60, b"\xff\xfe.com")).is_err());
         assert!(decode_snapshot_extension_tlvs(&make_single_tlv(60, b"bad host!.com")).is_err());
+    }
+
+    #[test]
+    fn extension_tlvs_roundtrip_unknown_skip_and_fail_closed() {
+        let mut snap = sample_snapshot();
+        let mut table = [[0u32; 4]; MSIX_VECTORS];
+        table[0] = [0x0902_0040, 0, 72, 0];
+        table[1] = [0x0902_0040, 0, 73, 1];
+        snap.devices.pci.slots[0].virtio.config_generation = 3;
+        snap.devices.pci.slots[0].virtio.msix_config_vec = 0;
+        snap.devices.pci.slots[0].virtio.queue_msix_vectors = vec![1, 2];
+        snap.devices.pci.slots[0].msix = Some(MsixSnapshot {
+            enabled: true,
+            func_mask: false,
+            table,
+            pba: 0b10,
+        });
+        snap.devices.virtio_inputs = vec![
+            VirtioInputSnapshot {
+                dev_num: 26,
+                select: 0x11,
+                subsel: 0x01,
+                led_state: 0x05,
+            },
+            VirtioInputSnapshot {
+                dev_num: 27,
+                select: 0x12,
+                subsel: 0x00,
+                led_state: 0,
+            },
+        ];
+
+        let encoded = snap.encode().unwrap();
+        let decoded = VmSnapshot::decode(&encoded).unwrap();
+        assert_eq!(decoded, snap);
+
+        // Unknown trailing TLV with valid framing is skipped cleanly.
+        let mut with_unknown = Vec::new();
+        with_unknown.extend_from_slice(&0x7fffu16.to_le_bytes());
+        with_unknown.extend_from_slice(&4u32.to_le_bytes());
+        with_unknown.extend_from_slice(&[1, 2, 3, 4]);
+        append_virtio_input_tlv(&mut with_unknown, &snap.devices.virtio_inputs).unwrap();
+        let parsed = decode_snapshot_extension_tlvs(&with_unknown).unwrap();
+        assert_eq!(parsed.virtio_inputs, snap.devices.virtio_inputs);
+
+        // VirtioSound TLV roundtrip and corrupt-slot rejection.
+        let sound_snap = VirtioSoundSnapshot {
+            dev_num: 23,
+            streams: vec![
+                VirtioSoundStreamSnapshot {
+                    stream_id: 0,
+                    state: 3,
+                    buffer_bytes: 15_360,
+                    period_bytes: 3_840,
+                    features: 0,
+                    channels: 2,
+                    format: 19,
+                    rate: 7,
+                },
+                VirtioSoundStreamSnapshot {
+                    stream_id: 1,
+                    state: 0,
+                    buffer_bytes: 0,
+                    period_bytes: 0,
+                    features: 0,
+                    channels: 0,
+                    format: 0,
+                    rate: 0,
+                },
+            ],
+        };
+        let mut snd_tlv = Vec::new();
+        append_virtio_sound_tlv(&mut snd_tlv, Some(&sound_snap)).unwrap();
+        let parsed_snd = decode_snapshot_extension_tlvs(&snd_tlv).unwrap();
+        assert_eq!(parsed_snd.virtio_sound, Some(sound_snap));
+
+        // Duplicate virtio_sound TLV is rejected.
+        let mut dup_snd = snd_tlv.clone();
+        dup_snd.extend_from_slice(&snd_tlv);
+        assert!(decode_snapshot_extension_tlvs(&dup_snd).is_err());
+
+        // Truncated virtio_sound TLV with fewer than 2 streams is rejected fail-closed.
+        let truncated_snap = VirtioSoundSnapshot {
+            dev_num: 23,
+            streams: vec![VirtioSoundStreamSnapshot {
+                stream_id: 0,
+                state: 0,
+                buffer_bytes: 0,
+                period_bytes: 0,
+                features: 0,
+                channels: 0,
+                format: 0,
+                rate: 0,
+            }],
+        };
+        let mut trunc_tlv = Vec::new();
+        append_virtio_sound_tlv(&mut trunc_tlv, Some(&truncated_snap)).unwrap();
+        assert!(decode_snapshot_extension_tlvs(&trunc_tlv).is_err());
+
+        // Truncated TLV header and truncated TLV payload fail closed.
+        assert!(decode_snapshot_extension_tlvs(&with_unknown[..3]).is_err());
+        assert!(decode_snapshot_extension_tlvs(&with_unknown[..with_unknown.len() - 1]).is_err());
+    }
+
+
+    #[test]
+    fn snapshot_vmgenid_tlv_roundtrip_legacy_compat_and_rejection() {
+        use crate::vmgenid::{
+            VMGENID_DEFAULT_REGION_SIZE, VMGENID_FLAG_FORKED, VMGENID_FLAG_HAS_NONCE,
+            VMGENID_FLAG_HAS_RAM_PAGE, VMGENID_SPI, VMGENID_TLV_VERSION,
+        };
+
+        // 1. Pre-VMGenID legacy payload without any trailing extension bytes decodes cleanly
+        //    with vmgenid == None, and re-encoding produces byte-identical output.
+        let legacy = sample_snapshot();
+        let legacy_raw = legacy.encode().unwrap();
+        let legacy_payload_len =
+            u32::from_le_bytes(legacy_raw[12..16].try_into().unwrap()) as usize;
+        assert_eq!(legacy_raw.len(), HEADER_BYTES + legacy_payload_len);
+        let legacy_dec = VmSnapshot::decode(&legacy_raw).unwrap();
+        assert_eq!(legacy_dec.devices.vmgenid, None);
+        assert_eq!(legacy_dec.encode().unwrap(), legacy_raw);
+
+        // 2. Roundtrip with canonical top-of-RAM VMGenID TLV preserves every field bit-exact
+        //    and appends exactly 6 (TLV header) + 72 (VMGENID payload) bytes.
+        let mut snap = sample_snapshot();
+        let vg = VmGenIdSnapshot {
+            version: VMGENID_TLV_VERSION,
+            flags: VMGENID_FLAG_HAS_RAM_PAGE | VMGENID_FLAG_HAS_NONCE | VMGENID_FLAG_FORKED,
+            spi: VMGENID_SPI,
+            ram_gpa: snap.meta.ram_base + snap.meta.ram_size - VMGENID_DEFAULT_REGION_SIZE,
+            ram_size: VMGENID_DEFAULT_REGION_SIZE,
+            fork_epoch: 7,
+            gen_id: [0x12; VMGENID_GUID_LEN],
+            instance_nonce: [0x34; VMGENID_NONCE_LEN],
+        };
+        snap.devices.vmgenid = Some(vg.clone());
+        let raw = snap.encode().unwrap();
+        assert_eq!(raw.len(), legacy_raw.len() + 6 + VMGENID_TLV_LEN);
+        let dec = VmSnapshot::decode(&raw).unwrap();
+        assert_eq!(dec.devices.vmgenid.as_ref(), Some(&vg));
+
+        // 3. Duplicate VMGenID TLV fails closed.
+        let mut dup = Vec::new();
+        append_vmgenid_tlv(&mut dup, Some(&vg)).unwrap();
+        append_vmgenid_tlv(&mut dup, Some(&vg)).unwrap();
+        assert!(decode_snapshot_extension_tlvs(&dup).is_err());
+
+        // 4. Truncated, bad-version, unknown-flag, bad-SPI, and non-zero reserved wire TLVs fail closed.
+        let mut valid_tlv = Vec::new();
+        append_vmgenid_tlv(&mut valid_tlv, Some(&vg)).unwrap();
+        assert_eq!(valid_tlv.len(), 6 + VMGENID_TLV_LEN);
+
+        assert!(decode_snapshot_extension_tlvs(&valid_tlv[..22]).is_err());
+        let mut bad_ver = valid_tlv.clone();
+        bad_ver[6..10].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&bad_ver).is_err());
+
+        let mut bad_flags = valid_tlv.clone();
+        bad_flags[10..14].copy_from_slice(&0xffff_0000u32.to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&bad_flags).is_err());
+
+        let mut bad_spi = valid_tlv.clone();
+        bad_spi[14..18].copy_from_slice(&(VMGENID_SPI + 1).to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&bad_spi).is_err());
+
+        let mut bad_rsv = valid_tlv.clone();
+        bad_rsv[18..22].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&bad_rsv).is_err());
+
+        // 5. Non-canonical in-RAM GPA (e.g. KERNEL_GPA) fails closed during decode.
+        let mut bad_gpa = sample_snapshot();
+        bad_gpa.devices.vmgenid = Some(VmGenIdSnapshot {
+            ram_gpa: bad_gpa.meta.ram_base + 0x0020_0000,
+            ..vg.clone()
+        });
+        let bad_gpa_raw = bad_gpa.encode().unwrap();
+        assert!(VmSnapshot::decode(&bad_gpa_raw).is_err());
+
+
+        // 7. Restored spi_sources conflict on VMGENID_SPI fails closed during decode.
+        let mut spi_conflict = sample_snapshot();
+        spi_conflict.devices.spi_sources[VMGENID_SPI as usize] = 1;
+        spi_conflict.devices.vmgenid = Some(vg);
+        let spi_conflict_raw = spi_conflict.encode().unwrap();
+        assert!(VmSnapshot::decode(&spi_conflict_raw).is_err());
     }
 
     #[test]
@@ -3394,5 +4507,349 @@ mod tests {
             normal_strip,
             vec![(0xc000_0080, 0xd01), (0xc000_0100, 0x7fff_0000)]
         );
+    }
+
+    #[test]
+    fn hvf_meta_tlv_roundtrip_and_strict_validation() {
+        // Legacy snapshot without hvf_meta stays byte-identical and decodes as None.
+        let legacy = sample_snapshot();
+        let legacy_bytes = legacy.encode().unwrap();
+        let legacy_dec = VmSnapshot::decode(&legacy_bytes).unwrap();
+        assert_eq!(legacy_dec.devices.hvf_meta, None);
+
+        // HVF snapshot with hvf_meta roundtrips cleanly for 4 KiB and 16 KiB granules.
+        for (flags, granule) in [
+            (0u64, 16384u32),
+            (HVF_META_FLAG_TSO_POLICY, 4096u32),
+            (0u64, 4096u32),
+            (HVF_META_FLAG_TSO_POLICY, 16384u32),
+        ] {
+            let mut snap = sample_snapshot();
+            snap.meta.arch_id = ARCH_HVF_AARCH64;
+            snap.vgic.hvf_gic_state = vec![0xaa, 0xbb, 0xcc, 0xdd];
+            snap.devices.hvf_meta = Some(HvfMetaSnapshot {
+                flags,
+                ipa_granule_bytes: granule,
+            });
+            let encoded = snap.encode().unwrap();
+            let decoded = VmSnapshot::decode(&encoded).unwrap();
+            assert_eq!(decoded.devices.hvf_meta, snap.devices.hvf_meta);
+        }
+
+        // Non-HVF arch_id with hvf_meta must fail closed on both encode and decode.
+        let mut bad_arch = sample_snapshot();
+        bad_arch.meta.arch_id = ARCH_AARCH64;
+        bad_arch.devices.hvf_meta = Some(HvfMetaSnapshot {
+            flags: HVF_META_FLAG_TSO_POLICY,
+            ipa_granule_bytes: 4096,
+        });
+        assert!(bad_arch.encode().is_err());
+
+        let mut bad_arch_tail = Vec::new();
+        append_hvf_meta_tlv(&mut bad_arch_tail, bad_arch.devices.hvf_meta).unwrap();
+        let mut bad_arch_payload = legacy_bytes[HEADER_BYTES..].to_vec();
+        bad_arch_payload.extend_from_slice(&bad_arch_tail);
+        let mut bad_arch_wire = Vec::with_capacity(HEADER_BYTES + bad_arch_payload.len());
+        bad_arch_wire.extend_from_slice(&SNAPSHOT_MAGIC);
+        bad_arch_wire.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        bad_arch_wire.extend_from_slice(&(bad_arch_payload.len() as u32).to_le_bytes());
+        bad_arch_wire.extend_from_slice(&crc32c(&bad_arch_payload).to_le_bytes());
+        bad_arch_wire.extend_from_slice(&bad_arch_payload);
+        assert!(VmSnapshot::decode(&bad_arch_wire).is_err());
+
+        // Malformed TLV payloads (unknown flags, bad granule, non-zero reserved, bad len, duplicate)
+        // must all fail closed.
+        let make_raw_tlv = |body: &[u8]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&SNAP_EXT_TAG_HVF_META.to_le_bytes());
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.extend_from_slice(body);
+            buf
+        };
+        // Short length
+        assert!(decode_snapshot_extension_tlvs(&make_raw_tlv(&[0u8; 12])).is_err());
+        // Unknown flag bit
+        let mut bad_flags = [0u8; 16];
+        bad_flags[0..8].copy_from_slice(&(1u64 << 1).to_le_bytes());
+        bad_flags[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&make_raw_tlv(&bad_flags)).is_err());
+        // Unsupported granule size
+        let mut bad_gran = [0u8; 16];
+        bad_gran[8..12].copy_from_slice(&8192u32.to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&make_raw_tlv(&bad_gran)).is_err());
+        // Non-zero reserved word
+        let mut bad_res = [0u8; 16];
+        bad_res[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        bad_res[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_snapshot_extension_tlvs(&make_raw_tlv(&bad_res)).is_err());
+        // Duplicate TLV
+        let mut dup = Vec::new();
+        append_hvf_meta_tlv(
+            &mut dup,
+            Some(HvfMetaSnapshot {
+                flags: 0,
+                ipa_granule_bytes: 4096,
+            }),
+        )
+        .unwrap();
+        append_hvf_meta_tlv(
+            &mut dup,
+            Some(HvfMetaSnapshot {
+                flags: 0,
+                ipa_granule_bytes: 4096,
+            }),
+        )
+        .unwrap();
+        assert!(decode_snapshot_extension_tlvs(&dup).is_err());
+    }
+
+    #[test]
+    fn vgic_its_tlv_roundtrip_and_fast_demux_restore_policy() {
+        let snap = sample_snapshot();
+        let mut its_regs = vec![
+            (arm64_kvm_restore::GITS_IIDR, 0x4b00_043b),
+            (arm64_kvm_restore::GITS_CBASER, 0x8000_0000_4100_0000),
+            (arm64_kvm_restore::GITS_CREADR, 0x0000_0100),
+            (arm64_kvm_restore::GITS_CWRITER, 0x0000_0100),
+        ];
+        for i in 0..arm64_kvm_restore::GITS_BASER_COUNT {
+            its_regs.push((
+                arm64_kvm_restore::GITS_BASER_BASE + (i as u64) * 8,
+                if i == 0 { 0x9907_0000_4101_0000 } else { 0 },
+            ));
+        }
+        its_regs.push((arm64_kvm_restore::GITS_CTLR, 0x8000_0001));
+        let its = VgicItsSnapshot {
+            base_addr: crate::boot::GIC_ITS_BASE,
+            regs: its_regs,
+        };
+
+        // Roundtrip with VGIC_ITS TLV preserves exact ITS base + registers.
+        let encoded = snap.encode_with_its(Some(&its)).unwrap();
+        let (decoded, decoded_its) = VmSnapshot::decode_with_its(&encoded).unwrap();
+        assert_eq!(decoded, snap);
+        assert_eq!(decoded_its, Some(its.clone()));
+
+        // Legacy snapshots without VGIC_ITS decode with None.
+        let legacy = snap.encode().unwrap();
+        let (decoded_legacy, legacy_its) = VmSnapshot::decode_with_its(&legacy).unwrap();
+        assert_eq!(decoded_legacy, snap);
+        assert!(legacy_its.is_none());
+
+        // Non-GICv3 snapshot carrying VGIC_ITS must fail closed.
+        let mut gicv2_snap = snap.clone();
+        gicv2_snap.meta.gic_version = GicVersion::V2;
+        gicv2_snap.vgic.gic_version = GicVersion::V2;
+        let bad_gicv2 = gicv2_snap.encode_with_its(Some(&its)).unwrap();
+        assert!(VmSnapshot::decode_with_its(&bad_gicv2).is_err());
+
+        // Unaligned ITS base address fails closed on encode.
+        let bad_its = VgicItsSnapshot {
+            base_addr: 0x0808_0004,
+            regs: its.regs.clone(),
+        };
+        assert!(snap.encode_with_its(Some(&bad_its)).is_err());
+
+        // Missing mandatory ITS register (CTLR or any GITS_BASER[0..7]), unknown register
+        // offset, and duplicate offsets all fail closed on both encode and decode.
+        let mut missing_ctlr = its.clone();
+        missing_ctlr
+            .regs
+            .retain(|&(off, _)| off != arm64_kvm_restore::GITS_CTLR);
+        assert!(snap.encode_with_its(Some(&missing_ctlr)).is_err());
+
+        let mut missing_baser7 = its.clone();
+        missing_baser7
+            .regs
+            .retain(|&(off, _)| off != arm64_kvm_restore::GITS_BASER_BASE + 7 * 8);
+        assert!(snap.encode_with_its(Some(&missing_baser7)).is_err());
+
+        let mut unknown_off = its.clone();
+        unknown_off.regs.push((0x0140, 6)); // past GITS_BASER7
+        assert!(snap.encode_with_its(Some(&unknown_off)).is_err());
+
+        let mut dup_its = its.clone();
+        dup_its.regs.push((arm64_kvm_restore::GITS_CBASER, 3));
+        assert!(snap.encode_with_its(Some(&dup_its)).is_err());
+
+        // Scrambled ITS register input is ordered strictly as IIDR -> CBASER -> CREADR ->
+        // CWRITER -> BASER[0..7] ascending, with CTLR separated for post-RESTORE_TABLES.
+        let mut scrambled_regs = vec![
+            (arm64_kvm_restore::GITS_CTLR, 0x8000_0001),
+            (arm64_kvm_restore::GITS_BASER_BASE + 16, 0x3333),
+            (arm64_kvm_restore::GITS_CREADR, 0x100),
+            (arm64_kvm_restore::GITS_BASER_BASE, 0x1111),
+            (arm64_kvm_restore::GITS_CWRITER, 0x120),
+            (arm64_kvm_restore::GITS_CBASER, 0x8000_0001_4000_0000),
+            (arm64_kvm_restore::GITS_IIDR, 0x4b00_043b),
+        ];
+        for i in [7usize, 5, 3, 1, 6, 4] {
+            scrambled_regs.push((
+                arm64_kvm_restore::GITS_BASER_BASE + (i as u64) * 8,
+                0x1000 + i as u64,
+            ));
+        }
+        let scrambled = VgicItsSnapshot {
+            base_addr: crate::boot::GIC_ITS_BASE,
+            regs: scrambled_regs,
+        };
+        let (pre_table, ctlr) = arm64_kvm_restore::ordered_vgic_its_restore_regs(&scrambled).unwrap();
+        assert_eq!(
+            pre_table,
+            vec![
+                (arm64_kvm_restore::GITS_IIDR, 0x4b00_043b),
+                (arm64_kvm_restore::GITS_CBASER, 0x8000_0001_4000_0000),
+                (arm64_kvm_restore::GITS_CREADR, 0x100),
+                (arm64_kvm_restore::GITS_CWRITER, 0x120),
+                (arm64_kvm_restore::GITS_BASER_BASE, 0x1111),
+                (arm64_kvm_restore::GITS_BASER_BASE + 8, 0x1001),
+                (arm64_kvm_restore::GITS_BASER_BASE + 16, 0x3333),
+                (arm64_kvm_restore::GITS_BASER_BASE + 24, 0x1003),
+                (arm64_kvm_restore::GITS_BASER_BASE + 32, 0x1004),
+                (arm64_kvm_restore::GITS_BASER_BASE + 40, 0x1005),
+                (arm64_kvm_restore::GITS_BASER_BASE + 48, 0x1006),
+                (arm64_kvm_restore::GITS_BASER_BASE + 56, 0x1007),
+            ]
+        );
+        assert_eq!(ctlr, 0x8000_0001);
+
+        // 64-bit GICv3 redistributor/distributor split-32 ioctl roundtrip preserves bits [63:32]
+        // (GPA > 4 GiB, OuterCache, PTZ, and IROUTER Aff3).
+        let mut reg_map = HashMap::<u64, u32>::new();
+        let high_propbaser: u64 = (1u64 << 56) | 0x0000_0001_4200_000f;
+        let high_pendbaser: u64 = (1u64 << 62) | 0x0000_0002_8400_0000;
+        let high_irouter: u64 = (0xabu64 << 32) | 0x0001_0002;
+        arm64_kvm_restore::gic_write_u64_split32(0x70, high_propbaser, |a, v| {
+            reg_map.insert(a, v);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        arm64_kvm_restore::gic_write_u64_split32(0x78, high_pendbaser, |a, v| {
+            reg_map.insert(a, v);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        arm64_kvm_restore::gic_write_u64_split32(0x6100, high_irouter, |a, v| {
+            reg_map.insert(a, v);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(
+            arm64_kvm_restore::gic_read_u64_split32(0x70, |a| Ok::<u32, ()>(reg_map[&a])).unwrap(),
+            high_propbaser
+        );
+        assert_eq!(
+            arm64_kvm_restore::gic_read_u64_split32(0x78, |a| Ok::<u32, ()>(reg_map[&a])).unwrap(),
+            high_pendbaser
+        );
+        assert_eq!(
+            arm64_kvm_restore::gic_read_u64_split32(0x6100, |a| Ok::<u32, ()>(reg_map[&a])).unwrap(),
+            high_irouter
+        );
+
+        // SAVE_PENDING_TABLES error policy: ITS active fails closed on every errno;
+        // non-ITS allows only ENXIO/EOPNOTSUPP.
+        assert!(arm64_kvm_restore::check_save_pending_tables_errno(true, libc::ENXIO).is_err());
+        assert!(arm64_kvm_restore::check_save_pending_tables_errno(true, libc::EFAULT).is_err());
+        assert!(arm64_kvm_restore::check_save_pending_tables_errno(false, libc::ENXIO).is_ok());
+        assert!(arm64_kvm_restore::check_save_pending_tables_errno(false, libc::EOPNOTSUPP).is_ok());
+        assert!(arm64_kvm_restore::check_save_pending_tables_errno(false, libc::EFAULT).is_err());
+
+        // Fast restore filter: restore_demux_regs=true forces KVM_REG_ARM_DEMUX restoration
+        // even on same_host_cpu, while O(1) vcpu0_map skips matching VM-wide FW regs on vCPU 1.
+        let demux_id = arm64_kvm_restore::KVM_REG_ARM64
+            | arm64_kvm_restore::KVM_REG_SIZE_U32
+            | (arm64_kvm_restore::KVM_REG_ARM_DEMUX as u64);
+        let demux_id_l2 = demux_id | 2;
+        let fw_id = arm64_kvm_restore::KVM_REG_ARM64
+            | arm64_kvm_restore::KVM_REG_SIZE_U64
+            | (arm64_kvm_restore::KVM_REG_ARM_FW as u64);
+        let v0_regs = vec![
+            VcpuReg {
+                id: demux_id,
+                data: 0x701f_e01au32.to_le_bytes().to_vec(),
+            },
+            VcpuReg {
+                id: fw_id,
+                data: 0x0001_0001u64.to_le_bytes().to_vec(),
+            },
+        ];
+
+        // Complete DEMUX coverage requires every vCPU to carry matching DEMUX register sets.
+        let full_vcpus = vec![
+            VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 0,
+                regs: v0_regs.clone(),
+            },
+            VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 1,
+                regs: vec![VcpuReg {
+                    id: demux_id,
+                    data: 0x701f_e01au32.to_le_bytes().to_vec(),
+                }],
+            },
+        ];
+        assert!(arm64_kvm_restore::snapshot_has_complete_demux_coverage(&full_vcpus));
+        let partial_vcpus = vec![
+            VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 0,
+                regs: v0_regs.clone(),
+            },
+            VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 1,
+                regs: vec![],
+            },
+        ];
+        assert!(!arm64_kvm_restore::snapshot_has_complete_demux_coverage(&partial_vcpus));
+        let mismatched_vcpus = vec![
+            VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 0,
+                regs: vec![
+                    VcpuReg { id: demux_id, data: vec![0; 4] },
+                    VcpuReg { id: demux_id_l2, data: vec![0; 4] },
+                ],
+            },
+            VcpuSnapshot {
+                mp_state: 0,
+                mpidr: 1,
+                regs: vec![VcpuReg { id: demux_id, data: vec![0; 4] }],
+            },
+        ];
+        assert!(!arm64_kvm_restore::snapshot_has_complete_demux_coverage(&mismatched_vcpus));
+        assert!(!arm64_kvm_restore::snapshot_has_complete_demux_coverage(&[]));
+
+        let v0_map = arm64_kvm_restore::build_vcpu0_reg_map(&v0_regs);
+        assert!(arm64_kvm_restore::should_skip_reg_restore_fast(
+            demux_id,
+            &v0_regs[0].data,
+            0,
+            0x8000_0000,
+            true,
+            false,
+            None,
+        ));
+        assert!(!arm64_kvm_restore::should_skip_reg_restore_fast(
+            demux_id,
+            &v0_regs[0].data,
+            0,
+            0x8000_0000,
+            true,
+            true,
+            None,
+        ));
+        assert!(arm64_kvm_restore::should_skip_reg_restore_fast(
+            fw_id,
+            &v0_regs[1].data,
+            1,
+            0x8000_0001,
+            true,
+            true,
+            Some(&v0_map),
+        ));
     }
 }

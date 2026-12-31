@@ -198,10 +198,145 @@ static void test_quotas_and_bpr_alignment(void) {
   printf("[PASS] test_quotas_and_bpr_alignment\n");
 }
 
+static void test_checkpoint_restore_entry_and_validation(void) {
+  kido_vk_iosurf_table_t tbl;
+  assert(kido_vk_iosurf_table_init(&tbl, 8u, 4u));
+
+  mock_backing_t bk = {.id = 42u, .ref_count = 1u, .dropped = 0u};
+  kido_vk_iosurf_meta_t meta = {
+      .width = 640u,
+      .height = 480u,
+      .pixel_format = 80u,
+      .bytes_per_row = 2560u,
+      .texture_type = 2u,
+      .storage_mode = KMTL_STORAGE_MODE_SHARED,
+      .usage = 0x5u,
+      .flags = 0x3u,
+  };
+  uint8_t tok[KMTL_IOSURFACE_TOKEN_LEN];
+  for (uint32_t i = 0u; i < KMTL_IOSURFACE_TOKEN_LEN; i++) tok[i] = (uint8_t)(0xa0u + i);
+  uint8_t zero_tok[KMTL_IOSURFACE_TOKEN_LEN] = {0};
+
+  kido_vk_iosurf_holder_t holders[2] = {
+      {.handle = 500u, .client_id = 1u},
+      {.handle = 600u, .client_id = 2u},
+  };
+  bool took_ref = false;
+
+  /* All-zero token and empty holder list must fail closed. */
+  assert(kido_vk_iosurf_restore_entry(&tbl, zero_tok, &bk, &meta, holders, 2u, &took_ref) ==
+         KMTL_ERR_INVAL);
+  assert(!took_ref);
+  assert(kido_vk_iosurf_restore_entry(&tbl, tok, &bk, &meta, holders, 0u, &took_ref) ==
+         KMTL_ERR_INVAL);
+
+  /* Valid restore succeeds and preserves exact 128-bit token and both holders. */
+  assert(kido_vk_iosurf_restore_entry(&tbl, tok, &bk, &meta, holders, 2u, &took_ref) == KMTL_OK);
+  assert(took_ref);
+  bk.ref_count++;
+
+  /* Duplicate token fails closed. */
+  took_ref = false;
+  assert(kido_vk_iosurf_restore_entry(&tbl, tok, &bk, &meta, holders, 1u, &took_ref) ==
+         KMTL_ERR_INVAL);
+  assert(!took_ref);
+
+  /* Duplicate backing under a distinct token and holder fails closed. */
+  uint8_t tok2[KMTL_IOSURFACE_TOKEN_LEN];
+  for (uint32_t i = 0u; i < KMTL_IOSURFACE_TOKEN_LEN; i++) tok2[i] = (uint8_t)(0xb0u + i);
+  kido_vk_iosurf_holder_t fresh_holder = {.handle = 700u, .client_id = 3u};
+  assert(kido_vk_iosurf_restore_entry(&tbl, tok2, &bk, &meta, &fresh_holder, 1u, &took_ref) ==
+         KMTL_ERR_INVAL);
+  assert(!took_ref);
+
+  /* Already-registered holder handle under a distinct backing fails closed. */
+  mock_backing_t bk2 = {.id = 43u, .ref_count = 1u, .dropped = 0u};
+  kido_vk_iosurf_holder_t dup_existing = {.handle = 500u, .client_id = 3u};
+  assert(kido_vk_iosurf_restore_entry(&tbl, tok2, &bk2, &meta, &dup_existing, 1u, &took_ref) ==
+         KMTL_ERR_INVAL);
+  assert(!took_ref);
+
+  /* Duplicate holder handle within a single restore entry fails closed. */
+  kido_vk_iosurf_holder_t dup_within[2] = {
+      {.handle = 701u, .client_id = 3u},
+      {.handle = 701u, .client_id = 3u},
+  };
+  assert(kido_vk_iosurf_restore_entry(&tbl, tok2, &bk2, &meta, dup_within, 2u, &took_ref) ==
+         KMTL_ERR_INVAL);
+  assert(!took_ref);
+
+  kido_vk_iosurf_entry_t *found = kido_vk_iosurf_lookup_token(&tbl, tok);
+  assert(found != NULL && found->backing == &bk && found->holder_count == 2u);
+  assert(found->meta.bytes_per_row == 2560u && found->meta.flags == 0x3u);
+
+  uint32_t drops = 0u;
+  kido_vk_iosurf_release_handle(&tbl, 500u, mock_drop_backing, &drops);
+  assert(drops == 0u);
+  kido_vk_iosurf_release_handle(&tbl, 600u, mock_drop_backing, &drops);
+  assert(drops == 1u && bk.ref_count == 1u);
+  kido_vk_iosurf_table_destroy(&tbl, mock_drop_backing, &drops);
+  printf("[PASS] test_checkpoint_restore_entry_and_validation\n");
+}
+
+static void test_grant_attenuation_and_scoped_token_reuse(void) {
+  uint32_t eff = 0u;
+  /* Zero override inherits grant verbatim. */
+  assert(kido_vk_iosurf_attenuate_usage(0x5u, 0u, &eff) && eff == 0x5u);
+  /* Strict subset attenuates grant. */
+  assert(kido_vk_iosurf_attenuate_usage(0x5u, 0x1u, &eff) && eff == 0x1u);
+  assert(kido_vk_iosurf_attenuate_usage(0x5u, 0x5u, &eff) && eff == 0x5u);
+  /* Attempting to widen grant fails closed (never bitwise-ORs). */
+  assert(!kido_vk_iosurf_attenuate_usage(0x1u, 0x5u, &eff));
+  assert(!kido_vk_iosurf_attenuate_usage(0x1u, 0x2u, &eff));
+  assert(!kido_vk_iosurf_attenuate_usage(0x0u, 0x1u, &eff));
+
+  kido_vk_iosurf_table_t tbl;
+  assert(kido_vk_iosurf_table_init(&tbl, 8u, 8u));
+  mock_backing_t bk = {.id = 99u, .ref_count = 1u, .dropped = 0u};
+  kido_vk_iosurf_meta_t wide = {
+      .width = 64u, .height = 64u, .depth = 1u, .mip_levels = 1u, .sample_count = 1u,
+      .array_length = 1u, .pixel_format = 80u, .bytes_per_row = 256u,
+      .texture_type = 2u, .storage_mode = KMTL_STORAGE_MODE_SHARED,
+      .usage = 0x5u, .base_level = 0u, .level_count = 1u, .base_slice = 0u, .slice_count = 1u,
+  };
+  kido_vk_iosurf_entry_t *e_wide = NULL;
+  bool took1 = false;
+  assert(kido_vk_iosurf_export(&tbl, 10u, 1u, &bk, &wide, &e_wide, &took1) == KMTL_OK && took1);
+  bk.ref_count++;
+
+  /* A narrower imported handle re-exported MUST get a distinct grant/token (cannot recover wide). */
+  kido_vk_iosurf_meta_t narrow = wide;
+  narrow.usage = 0x1u;
+  kido_vk_iosurf_entry_t *e_narrow = NULL;
+  bool took2 = false;
+  assert(kido_vk_iosurf_export(&tbl, 20u, 2u, &bk, &narrow, &e_narrow, &took2) == KMTL_OK && took2);
+  bk.ref_count++;
+  assert(e_narrow != e_wide);
+  assert(memcmp(e_narrow->token, e_wide->token, KMTL_IOSURFACE_TOKEN_LEN) != 0);
+  assert(e_narrow->meta.usage == 0x1u);
+
+  /* Different view range on same backing also gets a distinct token. */
+  kido_vk_iosurf_meta_t subview = wide;
+  subview.base_level = 1u;
+  kido_vk_iosurf_entry_t *e_sub = NULL;
+  bool took3 = false;
+  assert(kido_vk_iosurf_export(&tbl, 30u, 1u, &bk, &subview, &e_sub, &took3) == KMTL_OK && took3);
+  bk.ref_count++;
+  assert(e_sub != e_wide && e_sub != e_narrow);
+
+  uint32_t drops = 0u;
+  kido_vk_iosurf_table_destroy(&tbl, mock_drop_backing, &drops);
+  assert(drops == 3u);
+  assert(bk.ref_count == 1u);
+  printf("[PASS] test_grant_attenuation_and_scoped_token_reuse\n");
+}
+
 int main(void) {
   test_export_import_sharing_and_refcount();
   test_forged_and_zero_tokens_rejected();
   test_quotas_and_bpr_alignment();
+  test_checkpoint_restore_entry_and_validation();
+  test_grant_attenuation_and_scoped_token_reuse();
   printf("vk_iosurface_test: ALL PASSED\n");
   return 0;
 }

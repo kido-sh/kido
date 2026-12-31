@@ -1,0 +1,9 @@
+[package]
+name = "kido-audio-ipc"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency shared-memory audio IPC wire protocol for kido-vmm and kido-audio-worker"
+
+[dependencies]
+libc = "0.2"

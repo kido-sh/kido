@@ -1,13 +1,16 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::io::{BufRead, BufReader};
+use std::io::Write;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::arm64_decode::{
     decode_arm64_nisv_insn, sign_extend_nisv, translate_arm64_va, NisvKind,
@@ -16,6 +19,7 @@ use crate::boot::{
     mpidr_to_dt_affinity, read_urandom_seed, EcamLayout, GicVersion, FDT_GPA, GICD_BASE, GICD_SIZE,
     GICR_FRAME_SIZE, HVF_GICR_BASE, HVF_GICR_SIZE, PCIE_MMIO32_BASE,
 };
+use crate::cli::IpaGranule;
 use crate::hvf_sys::{
     hv_check, hv_gic_config_create, hv_gic_config_set_distributor_base,
     hv_gic_config_set_redistributor_base, hv_gic_create, hv_gic_get_distributor_reg,
@@ -25,40 +29,43 @@ use crate::hvf_sys::{
     hv_gic_set_redistributor_reg, hv_gic_set_spi, hv_gic_set_state, hv_gic_state_create,
     hv_gic_state_get_data, hv_gic_state_get_size, hv_vcpu_config_create, hv_vcpu_create,
     hv_vcpu_destroy, hv_vcpu_get_reg, hv_vcpu_get_simd_fp_reg, hv_vcpu_get_sys_reg,
-    hv_vcpu_get_vtimer_mask, hv_vcpu_get_vtimer_offset, hv_vcpu_run, hv_vcpu_set_reg,
-    hv_vcpu_set_simd_fp_reg, hv_vcpu_set_sys_reg, hv_vcpu_set_vtimer_mask,
+    hv_vcpu_get_vtimer_mask, hv_vcpu_get_vtimer_offset, hv_vcpu_invalidate_tlb, hv_vcpu_run,
+    hv_vcpu_set_reg, hv_vcpu_set_simd_fp_reg, hv_vcpu_set_sys_reg, hv_vcpu_set_vtimer_mask,
     hv_vcpu_set_vtimer_offset, hv_vcpus_exit, hv_vm_config_create,
-    hv_vm_config_get_default_ipa_size, hv_vm_config_get_max_ipa_size, hv_vm_config_set_ipa_size,
-    hv_vm_create, hv_vm_destroy, hv_vm_get_max_vcpu_count, hv_vm_map, hv_vm_unmap,
-    mach_absolute_time, os_release, HvVcpu,
-    HvVcpuExit, HV_EXIT_CANCELED, HV_EXIT_EXCEPTION, HV_EXIT_VTIMER, HV_GIC_ICC_AP0R0,
-    HV_GIC_ICC_AP1R0, HV_GIC_ICC_BPR0, HV_GIC_ICC_BPR1, HV_GIC_ICC_CTLR, HV_GIC_ICC_IGRPEN0,
-    HV_GIC_ICC_IGRPEN1, HV_GIC_ICC_PMR, HV_GIC_ICC_SRE, HV_MEMORY_EXEC, HV_MEMORY_READ,
-    HV_MEMORY_WRITE, HV_REG_CPSR, HV_REG_FPCR, HV_REG_FPSR, HV_REG_PC, HV_REG_X0, HV_REG_X30,
-    HV_SIMD_Q0, HV_SIMD_Q31, HV_SUCCESS, HV_SYS_ACTLR, HV_SYS_AFSR0, HV_SYS_AFSR1,
-    HV_SYS_AMAIR_EL1, HV_SYS_APDAKEYHI, HV_SYS_APDAKEYLO, HV_SYS_APDBKEYHI, HV_SYS_APDBKEYLO,
-    HV_SYS_APGAKEYHI, HV_SYS_APGAKEYLO, HV_SYS_APIAKEYHI, HV_SYS_APIAKEYLO, HV_SYS_APIBKEYHI,
-    HV_SYS_APIBKEYLO, HV_SYS_CNTKCTL, HV_SYS_CNTP_CTL, HV_SYS_CNTP_CVAL, HV_SYS_CNTV_CTL,
-    HV_SYS_CNTV_CVAL, HV_SYS_CONTEXTIDR, HV_SYS_CPACR, HV_SYS_CSSELR, HV_SYS_DBGBCR0,
-    HV_SYS_DBGBVR0, HV_SYS_DBGWCR0, HV_SYS_DBGWVR0, HV_SYS_ELR_EL1, HV_SYS_ESR_EL1, HV_SYS_FAR_EL1,
-    HV_SYS_ID_MMFR0, HV_SYS_MAIR_EL1, HV_SYS_MDCCINT, HV_SYS_MDSCR, HV_SYS_MPIDR, HV_SYS_PAR_EL1,
-    HV_SYS_SCTLR, HV_SYS_SCXTNUM_EL0, HV_SYS_SCXTNUM_EL1, HV_SYS_SMCR, HV_SYS_SMPRI,
-    HV_SYS_SPSR_EL1, HV_SYS_SP_EL0, HV_SYS_SP_EL1, HV_SYS_TCR, HV_SYS_TPIDR2_EL0,
-    HV_SYS_TPIDRRO_EL0, HV_SYS_TPIDR_EL0, HV_SYS_TPIDR_EL1, HV_SYS_TTBR0, HV_SYS_TTBR1,
-    HV_SYS_VBAR_EL1, HV_UNSUPPORTED,
+    hv_vm_config_get_default_ipa_granule, hv_vm_config_get_default_ipa_size,
+    hv_vm_config_get_ipa_granule, hv_vm_config_get_max_ipa_size, hv_vm_config_set_ipa_granule,
+    hv_vm_config_set_ipa_size, hv_vm_create, hv_vm_destroy, hv_vm_get_max_vcpu_count, hv_vm_map,
+    hv_vm_protect, hv_vm_unmap, mach_absolute_time, os_release, probe_sysctl_ipa_bits,
+    supports_ipa_granule_api, supports_vcpu_invalidate_tlb, HvIpaGranule, HvMemoryFlags, HvTlbiOp,
+    HvVcpu, HvVcpuExit, HV_ACTLR_ENTSO, HV_EXIT_CANCELED, HV_EXIT_EXCEPTION, HV_EXIT_VTIMER,
+    HV_GIC_ICC_AP0R0, HV_GIC_ICC_AP1R0, HV_GIC_ICC_BPR0, HV_GIC_ICC_BPR1, HV_GIC_ICC_CTLR,
+    HV_GIC_ICC_IGRPEN0, HV_GIC_ICC_IGRPEN1, HV_GIC_ICC_PMR, HV_GIC_ICC_SRE, HV_IPA_GRANULE_16KB,
+    HV_IPA_GRANULE_4KB, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_REG_CPSR, HV_REG_FPCR,
+    HV_REG_FPSR, HV_REG_PC, HV_REG_X0, HV_REG_X30, HV_SIMD_Q0, HV_SIMD_Q31, HV_SUCCESS,
+    HV_SYS_ACTLR, HV_SYS_AFSR0, HV_SYS_AFSR1, HV_SYS_AMAIR_EL1, HV_SYS_APDAKEYHI, HV_SYS_APDAKEYLO,
+    HV_SYS_APDBKEYHI, HV_SYS_APDBKEYLO, HV_SYS_APGAKEYHI, HV_SYS_APGAKEYLO, HV_SYS_APIAKEYHI,
+    HV_SYS_APIAKEYLO, HV_SYS_APIBKEYHI, HV_SYS_APIBKEYLO, HV_SYS_CNTKCTL, HV_SYS_CNTP_CTL,
+    HV_SYS_CNTP_CVAL, HV_SYS_CNTV_CTL, HV_SYS_CNTV_CVAL, HV_SYS_CONTEXTIDR, HV_SYS_CPACR,
+    HV_SYS_CSSELR, HV_SYS_DBGBCR0, HV_SYS_DBGBVR0, HV_SYS_DBGWCR0, HV_SYS_DBGWVR0, HV_SYS_ELR_EL1,
+    HV_SYS_ESR_EL1, HV_SYS_FAR_EL1, HV_SYS_ID_MMFR0, HV_SYS_MAIR_EL1, HV_SYS_MDCCINT, HV_SYS_MDSCR,
+    HV_SYS_MPIDR, HV_SYS_PAR_EL1, HV_SYS_SCTLR, HV_SYS_SCXTNUM_EL0, HV_SYS_SCXTNUM_EL1,
+    HV_SYS_SMCR, HV_SYS_SMPRI, HV_SYS_SPSR_EL1, HV_SYS_SP_EL0, HV_SYS_SP_EL1, HV_SYS_TCR,
+    HV_SYS_TPIDR2_EL0, HV_SYS_TPIDRRO_EL0, HV_SYS_TPIDR_EL0, HV_SYS_TPIDR_EL1, HV_SYS_TTBR0,
+    HV_SYS_TTBR1, HV_SYS_VBAR_EL1, HV_UNSUPPORTED,
 };
 use crate::irq::{SpiBackend, SpiMux};
 use crate::memory::GuestMemory;
 use crate::mmio::MmioBus;
-use crate::pci::PciBus;
+use crate::pci::{PciBus, ShmRegionMapper};
 use crate::pl011::Pl011;
 use crate::pl031::Pl031;
+use crate::virtio::metal::{Bar4SliceMapper, ShmBacking, ShmDirtySync, VirtioMetal};
 use crate::slot::signal_ready_fd;
 use crate::snapshot::{
-    compute_fork_cntvct, current_host_page_size, validate_snapshot_dir, DevicesSnapshot, HotSet,
-    SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot, VmSnapshot, ARCH_HVF_AARCH64,
-    DEFAULT_HOTSET_MAX_BYTES, HOTSET_FILE_NAME, MAX_HOTSET_EXTENTS, MAX_HVF_GIC_BLOB,
-    RAM_FILE_NAME, STATE_FILE_NAME,
+    compute_fork_cntvct, compute_resumed_cntvct, current_host_page_size, validate_snapshot_dir,
+    DevicesSnapshot, HvfMetaSnapshot, SnapshotMeta, VcpuReg, VcpuSnapshot, VgicSnapshot,
+    VmSnapshot, ARCH_HVF_AARCH64, HVF_META_FLAG_TSO_POLICY, MAX_HVF_GIC_BLOB,
+    MAX_RESUME_CLOCK_ADVANCE_NS,
 };
 use crate::virtio::blk::VirtioBlk;
 
@@ -83,6 +90,20 @@ const EC_SYSREG: u64 = 0x18;
 const EC_DABT_LOW: u64 = 0x24;
 const DABT_ISS_S1PTW: u64 = 1 << 7;
 const DABT_ISS_CM: u64 = 1 << 8;
+
+// Trapped MSR/MRS system register ISS identifier mask (Op0, Op2, Op1, CRn, CRm).
+const SYSREG_ISS_ID_MASK: u64 = 0x003f_fc1e;
+
+const fn encode_sysreg_iss_id(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+    ((op0 & 0x3) << 20)
+        | ((op2 & 0x7) << 17)
+        | ((op1 & 0x7) << 14)
+        | ((crn & 0xf) << 10)
+        | ((crm & 0xf) << 1)
+}
+
+// ACTLR_EL1 = S3_0_C1_C0_1 (Op0=3, Op1=0, CRn=1, CRm=0, Op2=1).
+const SYSREG_ISS_ACTLR_EL1: u64 = encode_sysreg_iss_id(3, 0, 1, 0, 1);
 
 // Byte-accessible GICv3 IPRIORITYR register windows (ARM IHI 0069).
 const GICD_IPRIORITYR_START: u16 = 0x0400;
@@ -336,11 +357,36 @@ impl SpiBackend for HvfSpiBackend {
     }
 }
 
+impl crate::pci_msi::MsiBackend for HvfSpiBackend {
+    fn inject_msi_spi(&self, spi: u32) {
+        // GICv2m MSIs are edge-triggered SPIs. Asserting high triggers an edge in HVF's
+        // hardware GICv3 and clearing low is ignored for edge-configured SPIs while
+        // preventing level-mode latching before guest configuration completes.
+        let _ = unsafe { hv_gic_set_spi(32 + spi, true) };
+        let _ = unsafe { hv_gic_set_spi(32 + spi, false) };
+    }
+}
+
+impl crate::vmgenid::VmGenIdIrqBackend for HvfVm {
+    fn inject_edge_spi(&self, spi: u32) -> Result<(), String> {
+        let intid = 32 + spi;
+        for active in [true, false] {
+            let rc = unsafe { hv_gic_set_spi(intid, active) };
+            if rc != HV_SUCCESS {
+                return Err(format!(
+                    "hv_gic_set_spi(INTID {intid}, active={active}) failed: {rc:#x}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct HvfSnapshotContext {
     pub control_listener: Option<UnixListener>,
     pub control_stream: Option<UnixStream>,
     pub control_peer_pid: Option<libc::pid_t>,
-    pub allow_snapshot: bool,
+    pub snapshot_block_reason: Option<&'static str>,
     pub mem: Arc<GuestMemory>,
     pub parent_ram: Option<(std::path::PathBuf, Option<crate::memory::FileIdentity>)>,
     pub ecam: EcamLayout,
@@ -352,6 +398,260 @@ pub struct HvfSnapshotContext {
     pub pl031: Arc<Pl031>,
     pub pci_bus: Arc<PciBus>,
     pub ready_msg: &'static str,
+    pub virtio_inputs: Vec<(u8, Arc<crate::virtio::input::VirtioInput>)>,
+    pub virtio_sound: Option<(u8, Arc<crate::virtio::sound::VirtioSound>)>,
+    pub vmgenid: Option<Arc<crate::vmgenid::VmGenId>>,
+    pub metal: Option<Arc<VirtioMetal>>,
+}
+
+struct HvfBar4Slice {
+    bar4_offset: u64,
+    backing: Arc<ShmBacking>,
+    mapped_gpa: Option<u64>,
+}
+
+struct HvfBar4State {
+    vm_alive: bool,
+    ipa_granule: ActiveIpaGranule,
+    ipa_bits: u32,
+    bar4_gpa: Option<u64>,
+    slices: BTreeMap<u32, HvfBar4Slice>,
+    quarantined: Vec<HvfBar4Slice>,
+}
+
+/// Dynamic per-slice HVF BAR4 mapper using `hv_vm_map`/`hv_vm_unmap`.
+pub struct HvfBar4Mapper {
+    state: Mutex<HvfBar4State>,
+}
+
+impl HvfBar4Mapper {
+    fn new(ipa_granule: ActiveIpaGranule, ipa_bits: u32) -> Self {
+        Self {
+            state: Mutex::new(HvfBar4State {
+                vm_alive: true,
+                ipa_granule,
+                ipa_bits,
+                bar4_gpa: None,
+                slices: BTreeMap::new(),
+                quarantined: Vec::new(),
+            }),
+        }
+    }
+
+    fn invalidate_vm(&self) {
+        let mut st = self.state.lock().unwrap();
+        if !st.vm_alive {
+            return;
+        }
+        for entry in st.slices.values_mut() {
+            if let Err(e) = Self::unmap_slice_locked(true, entry) {
+                eprintln!("kido-vmm-hvf: bar4 teardown unmap failed: {e}");
+            }
+        }
+        for entry in &mut st.quarantined {
+            if let Err(e) = Self::unmap_slice_locked(true, entry) {
+                eprintln!("kido-vmm-hvf: bar4 quarantined teardown unmap failed: {e}");
+            }
+        }
+        st.vm_alive = false;
+        st.bar4_gpa = None;
+        st.slices.clear();
+        st.quarantined.clear();
+    }
+
+    fn map_slice_locked(
+        vm_alive: bool,
+        ipa_granule: ActiveIpaGranule,
+        ipa_bits: u32,
+        gpa: u64,
+        entry: &mut HvfBar4Slice,
+    ) -> Result<(), String> {
+        if !vm_alive {
+            return Err("HVF VM is no longer active".to_string());
+        }
+        let target_gpa = gpa
+            .checked_add(entry.bar4_offset)
+            .ok_or_else(|| "BAR4 slice GPA overflow".to_string())?;
+        validate_ipa_region(
+            entry.backing.host_ptr() as u64,
+            target_gpa,
+            entry.backing.size(),
+            ipa_granule,
+            ipa_bits,
+        )?;
+        if entry.mapped_gpa == Some(target_gpa) {
+            return Ok(());
+        }
+        if entry.mapped_gpa.is_some() {
+            Self::unmap_slice_locked(vm_alive, entry)?;
+        }
+        hv_check(
+            unsafe {
+                hv_vm_map(
+                    entry.backing.host_ptr().cast(),
+                    target_gpa,
+                    entry.backing.size() as usize,
+                    HV_MEMORY_READ | HV_MEMORY_WRITE,
+                )
+            },
+            "hv_vm_map(bar4)",
+        )?;
+        entry.mapped_gpa = Some(target_gpa);
+        Ok(())
+    }
+
+    fn unmap_slice_locked(vm_alive: bool, entry: &mut HvfBar4Slice) -> Result<(), String> {
+        if let Some(old_gpa) = entry.mapped_gpa {
+            if vm_alive {
+                hv_check(
+                    unsafe { hv_vm_unmap(old_gpa, entry.backing.size() as usize) },
+                    "hv_vm_unmap(bar4)",
+                )?;
+            }
+            entry.mapped_gpa = None;
+        }
+        Ok(())
+    }
+}
+
+impl ShmRegionMapper for HvfBar4Mapper {
+    fn map(&self, gpa: u64) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        if !st.vm_alive {
+            return Err("HVF VM is no longer active".to_string());
+        }
+        if st.bar4_gpa == Some(gpa) {
+            return Ok(());
+        }
+        let alive = st.vm_alive;
+        let ipa_granule = st.ipa_granule;
+        let ipa_bits = st.ipa_bits;
+        // Unmap any slices currently mapped at a previous BAR4 base before relocating.
+        for entry in st.slices.values_mut() {
+            Self::unmap_slice_locked(alive, entry)?;
+        }
+        st.bar4_gpa = Some(gpa);
+        let mut map_err: Option<String> = None;
+        for entry in st.slices.values_mut() {
+            if let Err(e) = Self::map_slice_locked(alive, ipa_granule, ipa_bits, gpa, entry) {
+                map_err = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = map_err {
+            for rollback in st.slices.values_mut() {
+                if let Err(re) = Self::unmap_slice_locked(alive, rollback) {
+                    eprintln!("kido-vmm-hvf: bar4 map rollback unmap failed: {re}");
+                }
+            }
+            st.bar4_gpa = None;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn unmap(&self) {
+        let mut st = self.state.lock().unwrap();
+        let alive = st.vm_alive;
+        for entry in st.slices.values_mut() {
+            if let Err(e) = Self::unmap_slice_locked(alive, entry) {
+                eprintln!("kido-vmm-hvf: bar4 unmap failed: {e}");
+            }
+        }
+        st.bar4_gpa = None;
+    }
+}
+
+impl Bar4SliceMapper for HvfBar4Mapper {
+    fn map_slice(
+        &self,
+        slice_id: u32,
+        bar4_offset: u64,
+        backing: Arc<ShmBacking>,
+        _dma_coherent: bool,
+    ) -> Result<Option<Arc<dyn ShmDirtySync>>, String> {
+        let mut st = self.state.lock().unwrap();
+        if !st.vm_alive {
+            return Err("HVF VM is no longer active".to_string());
+        }
+        let alive = st.vm_alive;
+        let ipa_granule = st.ipa_granule;
+        let ipa_bits = st.ipa_bits;
+        if let Some(mut old) = st.slices.remove(&slice_id) {
+            if let Err(e) = Self::unmap_slice_locked(alive, &mut old) {
+                st.quarantined.push(old);
+                return Err(e);
+            }
+        }
+        let mut entry = HvfBar4Slice {
+            bar4_offset,
+            backing,
+            mapped_gpa: None,
+        };
+        if let Some(gpa) = st.bar4_gpa {
+            Self::map_slice_locked(alive, ipa_granule, ipa_bits, gpa, &mut entry)?;
+        }
+        st.slices.insert(slice_id, entry);
+        // Apple Silicon UMA is hardware cache-coherent between guest vCPUs and host Metal GPU.
+        Ok(None)
+    }
+
+    fn unmap_slice(&self, slice_id: u32) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        let alive = st.vm_alive;
+        if let Some(mut old) = st.slices.remove(&slice_id) {
+            if let Err(e) = Self::unmap_slice_locked(alive, &mut old) {
+                st.quarantined.push(old);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn bar4_gpa(&self) -> Option<u64> {
+        self.state.lock().unwrap().bar4_gpa
+    }
+}
+
+impl Drop for HvfBar4Mapper {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HvfVmOptions {
+    pub tso: bool,
+    pub ipa_granule: IpaGranule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveIpaGranule {
+    Granule4K,
+    Granule16K,
+}
+
+impl ActiveIpaGranule {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Granule4K => 4096,
+            Self::Granule16K => 16384,
+        }
+    }
+
+    pub const fn hv_granule(self) -> HvIpaGranule {
+        match self {
+            Self::Granule4K => HV_IPA_GRANULE_4KB,
+            Self::Granule16K => HV_IPA_GRANULE_16KB,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Granule4K => "4k",
+            Self::Granule16K => "16k",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -359,17 +659,22 @@ struct BootStart {
     entry_pc: u64,
     x0: u64,
     vtimer_offset: u64,
+    sctlr_override: Option<u64>,
+    cpacr_override: Option<u64>,
+    tso_enabled: bool,
 }
 
 struct RestoreJob {
     snap: Arc<VmSnapshot>,
     vtimer_offset: u64,
+    force_tso: bool,
 }
 
 enum VcpuStage {
     WaitingInit,
     ConfigureColdBoot(BootStart),
     ConfigureRestore(Arc<RestoreJob>),
+    InvalidateTlb(HvTlbiOp, u64),
     Running,
     Shutdown,
 }
@@ -390,9 +695,22 @@ struct SharedState {
     vcpu_ids: Vec<HvVcpu>,
     redist_bases: Vec<u64>,
     id_aa64mmfr0_el1: u64,
+    ptrauth_enabled: bool,
+    tso_supported: bool,
+    tso_enabled: bool,
 
     paused: bool,
     parked: usize,
+    current_vtimer_offset: Option<u64>,
+    paused_at: Option<Instant>,
+    paused_at_ticks: Option<u64>,
+    resume_clock_epoch: u64,
+    resume_clock_done: usize,
+    resume_vtimer_offset: Option<u64>,
+    tlbi_epoch: u64,
+    tlbi_done: usize,
+    tlbi_req: Option<(HvTlbiOp, u64)>,
+    tlbi_err: Option<String>,
     capture_epoch: u64,
     capture_now: u64,
     captured: usize,
@@ -408,19 +726,24 @@ struct SharedState {
 pub struct HvfVm {
     num_cpus: usize,
     ipa_bits: u32,
+    ipa_granule: ActiveIpaGranule,
+    tso_requested: bool,
     gicr_base: u64,
     gicr_size: u64,
     mpidrs: Vec<u64>,
     mem: Option<Arc<GuestMemory>>,
+    dispatch_mu: Mutex<()>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     vm_created: bool,
+    bar4_mapper: Arc<HvfBar4Mapper>,
 }
 
 const HVF_MAX_GICR_CPUS: usize = (HVF_GICR_SIZE / GICR_FRAME_SIZE) as usize;
 const HVF_MAX_IPA_BITS: u32 = 48;
+const HVF_4K_DEFAULT_CEILING_BITS: u32 = 40;
 
 /// Probes the maximum vCPU count supported by macOS Hypervisor.framework on this host,
 /// clamped only by the hardware GICv3 redistributor window (`HVF_GICR_SIZE / GICR_FRAME_SIZE`).
@@ -449,44 +772,305 @@ pub fn max_ipa_bits() -> u32 {
     40
 }
 
-fn select_hvf_ipa_bits(max_ipa: u32, def_ipa: u32, expected_ipa: Option<u32>) -> Result<u32, String> {
-    match expected_ipa {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedIpaPlan {
+    granule: ActiveIpaGranule,
+    set_granule: bool,
+    ipa_bits: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostIpaCaps {
+    granule_api_available: bool,
+    default_granule: Option<HvIpaGranule>,
+    host_page_size: usize,
+    hv_max_ipa: u32,
+    hv_def_ipa: u32,
+    sysctl_4k_bits: Option<u32>,
+    sysctl_16k_bits: Option<u32>,
+}
+
+fn resolve_ipa_granule_and_ceiling(
+    requested: IpaGranule,
+    expected_ipa: Option<u32>,
+    caps: &HostIpaCaps,
+) -> Result<ResolvedIpaPlan, String> {
+    let (granule, set_granule) = match requested {
+        IpaGranule::Granule4K => {
+            if !caps.granule_api_available {
+                return Err(
+                    "--ipa-granule 4k requires macOS 26+ Hypervisor.framework (hv_vm_config_set_ipa_granule unavailable)"
+                        .to_string(),
+                );
+            }
+            (ActiveIpaGranule::Granule4K, true)
+        }
+        IpaGranule::Granule16K => {
+            if caps.granule_api_available {
+                (ActiveIpaGranule::Granule16K, true)
+            } else if caps.host_page_size == 16384 {
+                (ActiveIpaGranule::Granule16K, false)
+            } else {
+                return Err(
+                    "--ipa-granule 16k requires macOS 26+ Hypervisor.framework or a 16 KiB host page size"
+                        .to_string(),
+                );
+            }
+        }
+        IpaGranule::Auto => {
+            let active = match caps.default_granule {
+                Some(HV_IPA_GRANULE_4KB) => ActiveIpaGranule::Granule4K,
+                Some(HV_IPA_GRANULE_16KB) => ActiveIpaGranule::Granule16K,
+                _ if caps.host_page_size == 4096 => ActiveIpaGranule::Granule4K,
+                _ => ActiveIpaGranule::Granule16K,
+            };
+            (active, false)
+        }
+    };
+
+    let granule_ceiling = match granule {
+        ActiveIpaGranule::Granule4K => caps
+            .sysctl_4k_bits
+            .unwrap_or(HVF_4K_DEFAULT_CEILING_BITS)
+            .min(HVF_MAX_IPA_BITS),
+        ActiveIpaGranule::Granule16K => caps
+            .sysctl_16k_bits
+            .unwrap_or(HVF_MAX_IPA_BITS)
+            .min(HVF_MAX_IPA_BITS),
+    };
+
+    let raw_max = if caps.hv_max_ipa > 0 {
+        caps.hv_max_ipa
+    } else {
+        caps.hv_def_ipa
+    };
+    if raw_max == 0 {
+        return Err("hv_vm_config_get_max_ipa_size returned 0".to_string());
+    }
+    let effective_max = raw_max.min(granule_ceiling).min(HVF_MAX_IPA_BITS);
+    let ipa_bits = match expected_ipa {
         Some(bits) => {
-            if bits == 0 || bits > max_ipa {
+            if bits == 0 || bits > effective_max {
                 return Err(format!(
-                    "snapshot requires {bits}-bit IPA, host HVF max is {max_ipa}-bit"
+                    "snapshot requires {bits}-bit IPA, but {} IPA granule ceiling is {effective_max}-bit (hv_max={raw_max}, granule_ceiling={granule_ceiling})",
+                    granule.as_str()
                 ));
             }
-            Ok(bits)
+            bits
         }
-        None => {
-            let best = if max_ipa > 0 { max_ipa } else { def_ipa };
-            if best == 0 {
-                return Err("hv_vm_config_get_max_ipa_size returned 0".to_string());
-            }
-            Ok(best.min(HVF_MAX_IPA_BITS))
+        None => effective_max,
+    };
+
+    Ok(ResolvedIpaPlan {
+        granule,
+        set_granule,
+        ipa_bits,
+    })
+}
+
+/// Resolves the Stage-2 IPA granule to use when creating a fresh HVF VM for `--restore`.
+/// - `Auto` inherits the snapshot's recorded granule from `hvf_meta` (or stays `Auto` for legacy snapshots).
+/// - An explicit `--ipa-granule 4k|16k` must match `hvf_meta` when present; mismatches fail closed.
+pub(crate) fn resolve_restore_hvf_ipa_granule(
+    requested: IpaGranule,
+    snap_hvf_meta: Option<HvfMetaSnapshot>,
+) -> Result<IpaGranule, String> {
+    let Some(meta) = snap_hvf_meta else {
+        return Ok(requested);
+    };
+    meta.validate()?;
+    let snap_granule = match meta.ipa_granule_bytes {
+        4096 => IpaGranule::Granule4K,
+        16384 => IpaGranule::Granule16K,
+        other => {
+            return Err(format!(
+                "snapshot hvf_meta has unsupported ipa_granule_bytes {other}"
+            ));
         }
+    };
+    match requested {
+        IpaGranule::Auto => Ok(snap_granule),
+        explicit if explicit == snap_granule => Ok(explicit),
+        explicit => Err(format!(
+            "snapshot requires {} Stage-2 IPA granule, incompatible with --ipa-granule {}",
+            snap_granule.as_str(),
+            explicit.as_str()
+        )),
     }
 }
 
-fn create_hv_vm_with_ipa(ipa_bits: u32) -> Result<(), String> {
+/// Validates that a pre-warmed HVF slot's Stage-2 IPA granule matches the incoming snapshot.
+/// - When `hvf_meta` is present, exact granule equality is required.
+/// - Legacy snapshots without `hvf_meta` are accepted on 16 KiB slots and rejected on 4 KiB slots.
+pub(crate) fn validate_slot_hvf_ipa_granule(
+    slot_granule: ActiveIpaGranule,
+    snap_hvf_meta: Option<HvfMetaSnapshot>,
+) -> Result<(), String> {
+    match snap_hvf_meta {
+        Some(meta) => {
+            meta.validate()?;
+            if u64::from(meta.ipa_granule_bytes) != slot_granule.bytes() {
+                return Err(format!(
+                    "slot uses {} ({} bytes) Stage-2 IPA granule, snapshot requires {} bytes",
+                    slot_granule.as_str(),
+                    slot_granule.bytes(),
+                    meta.ipa_granule_bytes
+                ));
+            }
+            Ok(())
+        }
+        None => match slot_granule {
+            ActiveIpaGranule::Granule16K => Ok(()),
+            ActiveIpaGranule::Granule4K => Err(
+                "slot uses 4k Stage-2 IPA granule, but legacy snapshot omits hvf_meta granule metadata"
+                    .to_string(),
+            ),
+        },
+    }
+}
+
+/// Validates host pointer, IPA base, mapping size alignment against `granule`, and
+/// checks that `[ipa, ipa + size)` stays within the `ipa_bits` address space ceiling.
+pub fn validate_ipa_region(
+    host_addr: u64,
+    ipa: u64,
+    size: u64,
+    granule: ActiveIpaGranule,
+    ipa_bits: u32,
+) -> Result<(), String> {
+    let align = granule.bytes();
+    if size == 0 {
+        return Err("HVF memory region size must be > 0".to_string());
+    }
+    if (host_addr & (align - 1)) != 0 {
+        return Err(format!(
+            "HVF host address {host_addr:#x} is not {}-aligned ({align} bytes)",
+            granule.as_str()
+        ));
+    }
+    if (ipa & (align - 1)) != 0 {
+        return Err(format!(
+            "HVF IPA {ipa:#x} is not {}-aligned ({align} bytes)",
+            granule.as_str()
+        ));
+    }
+    if (size & (align - 1)) != 0 {
+        return Err(format!(
+            "HVF mapping size {size:#x} is not a multiple of {} ({align} bytes)",
+            granule.as_str()
+        ));
+    }
+    let end = ipa
+        .checked_add(size)
+        .ok_or_else(|| format!("HVF IPA region {ipa:#x}+{size:#x} overflows u64"))?;
+    let max_ipa = 1u64.checked_shl(ipa_bits).unwrap_or(u64::MAX);
+    if end > max_ipa {
+        return Err(format!(
+            "HVF IPA region {ipa:#x}..{end:#x} exceeds {ipa_bits}-bit {} IPA ceiling {max_ipa:#x}",
+            granule.as_str()
+        ));
+    }
+    Ok(())
+}
+
+fn create_hv_vm_with_config(
+    ipa_bits: u32,
+    granule: ActiveIpaGranule,
+    set_granule: bool,
+) -> Result<(), String> {
     let vm_cfg = unsafe { hv_vm_config_create() };
     if vm_cfg.is_null() {
         return Err("hv_vm_config_create returned null".to_string());
     }
-    let ipa_rc = unsafe { hv_vm_config_set_ipa_size(vm_cfg, ipa_bits) };
-    if ipa_rc != HV_SUCCESS {
-        unsafe { os_release(vm_cfg) };
-        return hv_check(ipa_rc, "hv_vm_config_set_ipa_size");
-    }
-    let create_rc = unsafe { hv_vm_create(vm_cfg) };
+    let res = (|| -> Result<(), String> {
+        if set_granule {
+            let gran_rc =
+                unsafe { hv_vm_config_set_ipa_granule(vm_cfg, granule.hv_granule()) };
+            if gran_rc == HV_UNSUPPORTED {
+                return Err(format!(
+                    "--ipa-granule {} is unsupported on this host (requires macOS 26+ Hypervisor.framework)",
+                    granule.as_str()
+                ));
+            }
+            hv_check(gran_rc, "hv_vm_config_set_ipa_granule")?;
+            let mut got = u32::MAX;
+            if unsafe { hv_vm_config_get_ipa_granule(vm_cfg, &mut got) } == HV_SUCCESS
+                && got != granule.hv_granule()
+            {
+                return Err(format!(
+                    "hv_vm_config_get_ipa_granule returned {got}, expected {} ({})",
+                    granule.hv_granule(),
+                    granule.as_str()
+                ));
+            }
+        }
+        hv_check(
+            unsafe { hv_vm_config_set_ipa_size(vm_cfg, ipa_bits) },
+            "hv_vm_config_set_ipa_size",
+        )?;
+        hv_check(unsafe { hv_vm_create(vm_cfg) }, "hv_vm_create")
+    })();
     unsafe { os_release(vm_cfg) };
-    hv_check(create_rc, "hv_vm_create")
+    res
+}
+
+/// Enables Apple Silicon hardware TSO (`ACTLR_EL1.EnTSO`, bit 1) on the current thread's
+/// vCPU via read-modify-write and verifies the bit latches on readback.
+pub fn enable_vcpu_tso(vcpu: HvVcpu) -> Result<(), String> {
+    let mut cur = 0u64;
+    let get_rc = unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_ACTLR, &mut cur) };
+    if get_rc == HV_UNSUPPORTED {
+        return Err(
+            "hardware TSO (--tso) is unsupported on this host (requires Apple Silicon on macOS 15+)"
+                .to_string(),
+        );
+    }
+    hv_check(get_rc, "hv_vcpu_get_sys_reg(ACTLR_EL1)")?;
+    let desired = cur | HV_ACTLR_ENTSO;
+    let set_rc = unsafe { hv_vcpu_set_sys_reg(vcpu, HV_SYS_ACTLR, desired) };
+    if set_rc == HV_UNSUPPORTED {
+        return Err(
+            "hardware TSO (--tso) is unsupported on this host (requires Apple Silicon on macOS 15+)"
+                .to_string(),
+        );
+    }
+    hv_check(set_rc, "hv_vcpu_set_sys_reg(ACTLR_EL1.EnTSO)")?;
+    let mut verify = 0u64;
+    hv_check(
+        unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_ACTLR, &mut verify) },
+        "hv_vcpu_get_sys_reg(ACTLR_EL1 verify)",
+    )?;
+    if (verify & HV_ACTLR_ENTSO) == 0 {
+        return Err(format!(
+            "hardware TSO (--tso) did not latch: ACTLR_EL1 read back {verify:#x} (expected bit 1 EnTSO set)"
+        ));
+    }
+    Ok(())
+}
+
+/// Invalidates EL1 TLB entries on the owning vCPU thread via macOS 27+ `hv_vcpu_invalidate_tlb`.
+pub fn invalidate_vcpu_tlb(vcpu: HvVcpu, op: HvTlbiOp, param: u64) -> Result<(), String> {
+    let rc = unsafe { hv_vcpu_invalidate_tlb(vcpu, op, param) };
+    if rc == HV_UNSUPPORTED {
+        return Err(
+            "hv_vcpu_invalidate_tlb is unsupported on this host (requires macOS 27+ Hypervisor.framework)"
+                .to_string(),
+        );
+    }
+    hv_check(rc, "hv_vcpu_invalidate_tlb")
 }
 
 impl HvfVm {
     pub fn create(mem: Arc<GuestMemory>, num_cpus: usize) -> Result<Self, String> {
-        let mut vm = Self::create_empty(num_cpus, None)?;
+        Self::create_with_options(mem, num_cpus, HvfVmOptions::default())
+    }
+
+    pub fn create_with_options(
+        mem: Arc<GuestMemory>,
+        num_cpus: usize,
+        opts: HvfVmOptions,
+    ) -> Result<Self, String> {
+        let mut vm = Self::create_empty_with_options(num_cpus, None, opts)?;
         vm.attach_memory(mem)?;
         Ok(vm)
     }
@@ -495,14 +1079,37 @@ impl HvfVm {
         num_cpus: usize,
         expected_ipa_bits: u32,
     ) -> Result<Self, String> {
-        Self::create_empty(num_cpus, Some(expected_ipa_bits))
+        Self::create_empty_for_restore_with_options(
+            num_cpus,
+            expected_ipa_bits,
+            HvfVmOptions::default(),
+        )
+    }
+
+    pub fn create_empty_for_restore_with_options(
+        num_cpus: usize,
+        expected_ipa_bits: u32,
+        opts: HvfVmOptions,
+    ) -> Result<Self, String> {
+        Self::create_empty_with_options(num_cpus, Some(expected_ipa_bits), opts)
     }
 
     pub fn create_empty_slot(num_cpus: usize) -> Result<Self, String> {
-        Self::create_empty(num_cpus, None)
+        Self::create_empty_slot_with_options(num_cpus, HvfVmOptions::default())
     }
 
-    fn create_empty(num_cpus: usize, expected_ipa: Option<u32>) -> Result<Self, String> {
+    pub fn create_empty_slot_with_options(
+        num_cpus: usize,
+        opts: HvfVmOptions,
+    ) -> Result<Self, String> {
+        Self::create_empty_with_options(num_cpus, None, opts)
+    }
+
+    fn create_empty_with_options(
+        num_cpus: usize,
+        expected_ipa: Option<u32>,
+        opts: HvfVmOptions,
+    ) -> Result<Self, String> {
         let hw_max = max_vcpus();
         if num_cpus == 0 || num_cpus > hw_max {
             return Err(format!(
@@ -517,11 +1124,38 @@ impl HvfVm {
             "hv_vm_config_get_max_ipa_size",
         )?;
         let _ = unsafe { hv_vm_config_get_default_ipa_size(&mut def_ipa) };
-        let desired_ipa = select_hvf_ipa_bits(max_ipa, def_ipa, expected_ipa)?;
-        let actual_ipa = match create_hv_vm_with_ipa(desired_ipa) {
-            Ok(()) => desired_ipa,
-            Err(_) if expected_ipa.is_none() && desired_ipa > 40 => {
-                create_hv_vm_with_ipa(40)?;
+
+        let granule_api = supports_ipa_granule_api();
+        let default_granule = if granule_api {
+            let mut g = u32::MAX;
+            if unsafe { hv_vm_config_get_default_ipa_granule(&mut g) } == HV_SUCCESS {
+                Some(g)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let host_page = current_host_page_size() as usize;
+        let sysctl_4k = probe_sysctl_ipa_bits(HV_IPA_GRANULE_4KB);
+        let sysctl_16k = probe_sysctl_ipa_bits(HV_IPA_GRANULE_16KB);
+
+        let caps = HostIpaCaps {
+            granule_api_available: granule_api,
+            default_granule,
+            host_page_size: host_page,
+            hv_max_ipa: max_ipa,
+            hv_def_ipa: def_ipa,
+            sysctl_4k_bits: sysctl_4k,
+            sysctl_16k_bits: sysctl_16k,
+        };
+        let plan = resolve_ipa_granule_and_ceiling(opts.ipa_granule, expected_ipa, &caps)?;
+
+        let actual_ipa = match create_hv_vm_with_config(plan.ipa_bits, plan.granule, plan.set_granule)
+        {
+            Ok(()) => plan.ipa_bits,
+            Err(_) if expected_ipa.is_none() && plan.ipa_bits > 40 => {
+                create_hv_vm_with_config(40, plan.granule, plan.set_granule)?;
                 40
             }
             Err(e) => return Err(e),
@@ -602,8 +1236,21 @@ impl HvfVm {
                 vcpu_ids: vec![0; num_cpus],
                 redist_bases: vec![0; num_cpus],
                 id_aa64mmfr0_el1: 0,
+                ptrauth_enabled: false,
+                tso_supported: false,
+                tso_enabled: opts.tso,
                 paused: false,
                 parked: 0,
+                current_vtimer_offset: None,
+                paused_at: None,
+                paused_at_ticks: None,
+                resume_clock_epoch: 0,
+                resume_clock_done: 0,
+                resume_vtimer_offset: None,
+                tlbi_epoch: 0,
+                tlbi_done: 0,
+                tlbi_req: None,
+                tlbi_err: None,
                 capture_epoch: 0,
                 capture_now: 0,
                 captured: 0,
@@ -628,6 +1275,7 @@ impl HvfVm {
             let t_gicr_base = HVF_GICR_BASE;
             let t_gicr_size = gicr_size;
             let t_redist_each = redist_each_u64;
+            let initial_tso = opts.tso;
             let h = match thread::Builder::new()
                 .name(format!("hvf-vcpu-{cpu_idx}"))
                 .spawn(move || {
@@ -638,6 +1286,7 @@ impl HvfVm {
                         t_gicr_base,
                         t_gicr_size,
                         t_redist_each,
+                        initial_tso,
                         t_shared,
                         t_shutdown,
                         t_paused,
@@ -684,15 +1333,19 @@ impl HvfVm {
         Ok(Self {
             num_cpus,
             ipa_bits: actual_ipa,
+            ipa_granule: plan.granule,
+            tso_requested: opts.tso,
             gicr_base: HVF_GICR_BASE,
             gicr_size,
             mpidrs,
             mem: None,
+            dispatch_mu: Mutex::new(()),
             shared,
             shutdown,
             paused_flag,
             handles,
             vm_created: true,
+            bar4_mapper: Arc::new(HvfBar4Mapper::new(plan.granule, actual_ipa)),
         })
     }
 
@@ -700,14 +1353,13 @@ impl HvfVm {
         if self.mem.is_some() {
             return Err("HVF guest RAM is already attached".to_string());
         }
-        let max_ipa = 1u64.checked_shl(self.ipa_bits).unwrap_or(u64::MAX);
-        if mem.end() > max_ipa {
-            return Err(format!(
-                "guest RAM end {:#x} exceeds HVF IPA limit {max_ipa:#x} ({}-bit)",
-                mem.end(),
-                self.ipa_bits
-            ));
-        }
+        validate_ipa_region(
+            mem.host_ptr() as u64,
+            mem.base(),
+            mem.len() as u64,
+            self.ipa_granule,
+            self.ipa_bits,
+        )?;
         hv_check(
             unsafe {
                 hv_vm_map(
@@ -721,6 +1373,42 @@ impl HvfVm {
         )?;
         self.mem = Some(mem);
         Ok(())
+    }
+
+    /// Maps an arbitrary granule-aligned host region into the VM's IPA space after validating
+    /// alignment against `self.ipa_granule` (4 KiB or 16 KiB) and the active IPA ceiling.
+    pub unsafe fn map_region(
+        &self,
+        host_ptr: *mut std::ffi::c_void,
+        ipa: u64,
+        size: usize,
+        flags: HvMemoryFlags,
+    ) -> Result<(), String> {
+        validate_ipa_region(
+            host_ptr as u64,
+            ipa,
+            size as u64,
+            self.ipa_granule,
+            self.ipa_bits,
+        )?;
+        hv_check(hv_vm_map(host_ptr, ipa, size, flags), "hv_vm_map")
+    }
+
+    /// Unmaps an IPA region after validating granule alignment and IPA bounds.
+    pub unsafe fn unmap_region(&self, ipa: u64, size: usize) -> Result<(), String> {
+        validate_ipa_region(0, ipa, size as u64, self.ipa_granule, self.ipa_bits)?;
+        hv_check(hv_vm_unmap(ipa, size), "hv_vm_unmap")
+    }
+
+    /// Updates permissions on a mapped IPA region after validating granule alignment and bounds.
+    pub unsafe fn protect_region(
+        &self,
+        ipa: u64,
+        size: usize,
+        flags: HvMemoryFlags,
+    ) -> Result<(), String> {
+        validate_ipa_region(0, ipa, size as u64, self.ipa_granule, self.ipa_bits)?;
+        hv_check(hv_vm_protect(ipa, size, flags), "hv_vm_protect")
     }
 
     pub fn gic_version(&self) -> GicVersion {
@@ -739,6 +1427,14 @@ impl HvfVm {
         Arc::new(HvfSpiBackend)
     }
 
+    pub fn msi_backend(&self) -> Arc<dyn crate::pci_msi::MsiBackend> {
+        Arc::new(HvfSpiBackend)
+    }
+
+    pub fn bar4_mapper(&self) -> Arc<HvfBar4Mapper> {
+        Arc::clone(&self.bar4_mapper)
+    }
+
     pub fn mpidrs(&self) -> &[u64] {
         &self.mpidrs
     }
@@ -747,19 +1443,105 @@ impl HvfVm {
         self.shared.0.lock().unwrap().id_aa64mmfr0_el1
     }
 
+    pub fn ptrauth_enabled(&self) -> bool {
+        self.shared.0.lock().unwrap().ptrauth_enabled
+    }
+
+    pub fn cntfrq_el0(&self) -> u64 {
+        let freq: u64;
+        unsafe {
+            std::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+        }
+        freq
+    }
+
     pub fn ipa_bits(&self) -> u32 {
         self.ipa_bits
     }
 
+    pub fn ipa_granule(&self) -> ActiveIpaGranule {
+        self.ipa_granule
+    }
+
+    pub fn tso_enabled(&self) -> bool {
+        self.shared.0.lock().unwrap().tso_enabled
+    }
+
+    pub fn tso_supported(&self) -> bool {
+        self.shared.0.lock().unwrap().tso_supported
+    }
+
+    /// Dispatches a hardware EL1 TLB invalidation (`hv_vcpu_invalidate_tlb`, macOS 27+)
+    /// onto every vCPU's owning thread. May be invoked either prior to `run()` or while
+    /// all vCPUs are paused/parked. Concurrent callers are serialized and fail closed
+    /// if the VM is shutting down.
+    pub fn invalidate_tlb_all(&self, op: HvTlbiOp, param: u64) -> Result<(), String> {
+        if !supports_vcpu_invalidate_tlb() {
+            return Err(
+                "hv_vcpu_invalidate_tlb is unsupported on this host (requires macOS 27+ Hypervisor.framework)"
+                    .to_string(),
+            );
+        }
+        let _dispatch = self.dispatch_mu.lock().unwrap();
+        let (mu, cv) = &*self.shared;
+        let mut st = mu.lock().unwrap();
+        if self.shutdown.load(Ordering::Acquire) || matches!(st.stage, VcpuStage::Shutdown) {
+            return Err("HVF VM is shutting down".to_string());
+        }
+        if matches!(st.stage, VcpuStage::Running) {
+            if !st.paused || st.parked < self.num_cpus {
+                return Err(
+                    "VM must be paused with all vCPUs parked before invalidate_tlb_all".to_string(),
+                );
+            }
+            st.tlbi_req = Some((op, param));
+            st.tlbi_done = 0;
+            st.tlbi_err = None;
+            st.tlbi_epoch = st.tlbi_epoch.wrapping_add(1).max(1);
+            cv.notify_all();
+            while st.tlbi_done < self.num_cpus
+                && !self.shutdown.load(Ordering::Acquire)
+                && !matches!(st.stage, VcpuStage::Shutdown)
+            {
+                st = cv.wait(st).unwrap();
+            }
+            if let Some(err) = st.tlbi_err.take() {
+                return Err(err);
+            }
+            if self.shutdown.load(Ordering::Acquire)
+                || matches!(st.stage, VcpuStage::Shutdown)
+                || st.tlbi_done < self.num_cpus
+            {
+                return Err(format!(
+                    "HVF VM shut down during invalidate_tlb_all ({}/{} vCPUs completed)",
+                    st.tlbi_done, self.num_cpus
+                ));
+            }
+            Ok(())
+        } else {
+            drop(st);
+            self.run_stage_sync_locked(VcpuStage::InvalidateTlb(op, param))
+        }
+    }
+
     pub fn configure_vcpu0_boot(&self, kernel_gpa: u64) -> Result<(), String> {
         let now = unsafe { mach_absolute_time() };
+        let tso_enabled = {
+            let mut st = self.shared.0.lock().unwrap();
+            st.current_vtimer_offset = Some(now);
+            st.tso_enabled
+        };
         let start = BootStart {
             entry_pc: kernel_gpa,
             x0: FDT_GPA,
             vtimer_offset: now,
+            sctlr_override: None,
+            cpacr_override: None,
+            tso_enabled,
         };
         self.run_stage_sync(VcpuStage::ConfigureColdBoot(start))
     }
+
 
     pub fn restore_state(&self, snap: &VmSnapshot) -> Result<(), String> {
         if snap.meta.arch_id != ARCH_HVF_AARCH64 {
@@ -778,20 +1560,27 @@ impl HvfVm {
         if snap.vgic.hvf_gic_state.is_empty() {
             return Err("snapshot is missing HVF GICv3 state blob".to_string());
         }
+        if let Some(meta) = snap.devices.hvf_meta {
+            meta.validate()?;
+            if u64::from(meta.ipa_granule_bytes) != self.ipa_granule.bytes() {
+                return Err(format!(
+                    "snapshot requires {}-byte Stage-2 IPA granule, but VM uses {} ({} bytes)",
+                    meta.ipa_granule_bytes,
+                    self.ipa_granule.as_str(),
+                    self.ipa_granule.bytes()
+                ));
+            }
+        }
         for (idx, v) in snap.vcpus.iter().enumerate() {
             validate_hvf_vcpu_snapshot(v).map_err(|e| format!("vcpu{idx}: {e}"))?;
         }
-
-        // Restore GICv3 distributor/redistributor state BEFORE vCPUs run (hv_gic.h:256).
-        hv_check(
-            unsafe {
-                hv_gic_set_state(
-                    snap.vgic.hvf_gic_state.as_ptr().cast(),
-                    snap.vgic.hvf_gic_state.len(),
-                )
-            },
-            "hv_gic_set_state",
-        )?;
+        let next_tso_enabled = self.tso_requested || snapshot_tso_policy(snap);
+        if next_tso_enabled && !self.tso_supported() {
+            return Err(
+                "snapshot or --tso requires hardware TSO (ACTLR_EL1.EnTSO), which is unsupported on this host"
+                    .to_string(),
+            );
+        }
 
         // Compute one synchronized monotonic CNTVCT_EL0 epoch across all SMP vCPUs.
         let mut max_saved_cntvct = 0u64;
@@ -808,26 +1597,69 @@ impl HvfVm {
         let now = unsafe { mach_absolute_time() };
         let vtimer_offset = now.wrapping_sub(fork_cntvct);
 
+        // Restore GICv3 distributor/redistributor state BEFORE vCPUs run (hv_gic.h:256).
+        hv_check(
+            unsafe {
+                hv_gic_set_state(
+                    snap.vgic.hvf_gic_state.as_ptr().cast(),
+                    snap.vgic.hvf_gic_state.len(),
+                )
+            },
+            "hv_gic_set_state",
+        )?;
+
         let job = Arc::new(RestoreJob {
             snap: Arc::new(snap.clone()),
             vtimer_offset,
+            force_tso: self.tso_requested,
         });
-        self.run_stage_sync(VcpuStage::ConfigureRestore(job))
+        self.run_stage_sync(VcpuStage::ConfigureRestore(job))?;
+
+        // Commit VM-wide restore state only after both GIC and all vCPU restores succeed.
+        {
+            let mut st = self.shared.0.lock().unwrap();
+            st.tso_enabled = next_tso_enabled;
+            st.current_vtimer_offset = Some(vtimer_offset);
+        }
+        Ok(())
     }
 
     fn run_stage_sync(&self, stage: VcpuStage) -> Result<(), String> {
+        let _dispatch = self.dispatch_mu.lock().unwrap();
+        self.run_stage_sync_locked(stage)
+    }
+
+    fn run_stage_sync_locked(&self, stage: VcpuStage) -> Result<(), String> {
         let (mu, cv) = &*self.shared;
         let mut st = mu.lock().unwrap();
+        if self.shutdown.load(Ordering::Acquire) || matches!(st.stage, VcpuStage::Shutdown) {
+            return Err("HVF VM is shutting down".to_string());
+        }
+        if matches!(st.stage, VcpuStage::Running) {
+            return Err("HVF VM is already running".to_string());
+        }
         st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
         st.stage_done = 0;
         st.stage_err = None;
         st.stage = stage;
         cv.notify_all();
-        while st.stage_done < self.num_cpus && !self.shutdown.load(Ordering::Acquire) {
+        while st.stage_done < self.num_cpus
+            && !self.shutdown.load(Ordering::Acquire)
+            && !matches!(st.stage, VcpuStage::Shutdown)
+        {
             st = cv.wait(st).unwrap();
         }
         if let Some(err) = st.stage_err.take() {
             return Err(err);
+        }
+        if self.shutdown.load(Ordering::Acquire)
+            || matches!(st.stage, VcpuStage::Shutdown)
+            || st.stage_done < self.num_cpus
+        {
+            return Err(format!(
+                "HVF VM shut down during vCPU dispatch ({}/{} vCPUs completed)",
+                st.stage_done, self.num_cpus
+            ));
         }
         Ok(())
     }
@@ -854,7 +1686,17 @@ impl HvfVm {
         FP: Fn(),
         FR: Fn(),
     {
-        let (wake_r, wake_w) = create_nonblock_pipe()?;
+        let (wake_r, wake_w) = match create_nonblock_pipe() {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.stop_and_join_vcpus();
+                if let Some(ref metal) = snap_ctx.metal {
+                    metal.shutdown();
+                }
+                self.teardown_vm();
+                return Err(e);
+            }
+        };
         let mut ctrl_channel = snap_ctx
             .control_stream
             .map(crate::ControlFdChannel::new);
@@ -888,6 +1730,10 @@ impl HvfVm {
 
         let num_vcpus = self.num_cpus;
         let ipa_bits = self.ipa_bits;
+        let cntfrq_hz = match self.cntfrq_el0() {
+            0 => 24_000_000,
+            f => f,
+        };
         let mut is_paused = false;
         let mut vm_clock = crate::metrics::VmRuntimeClock::new();
         let net_metrics = snap_ctx.net_pause.metrics();
@@ -914,6 +1760,10 @@ impl HvfVm {
                 let (g, _) = cv.wait_timeout(st, Duration::from_millis(5)).unwrap();
                 st = g;
             }
+            if !self.shutdown.load(Ordering::Acquire) {
+                st.paused_at = Some(Instant::now());
+                st.paused_at_ticks = Some(unsafe { mach_absolute_time() });
+            }
             drop(st);
             if !self.shutdown.load(Ordering::Acquire) {
                 on_pause();
@@ -929,9 +1779,40 @@ impl HvfVm {
             if !self.shutdown.load(Ordering::Acquire) {
                 on_resume();
             }
-            self.paused_flag.store(false, Ordering::Release);
             let (mu, cv) = &*self.shared;
             let mut st = mu.lock().unwrap();
+            let paused_at = st.paused_at.take();
+            let paused_at_ticks = st.paused_at_ticks.take();
+            if !self.shutdown.load(Ordering::Acquire) {
+                if let (Some(cur_off), Some(paused_at), Some(pause_ticks)) =
+                    (st.current_vtimer_offset, paused_at, paused_at_ticks)
+                {
+                    let elapsed_ns =
+                        u64::try_from(paused_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let resume_now = unsafe { mach_absolute_time() };
+                    if let Some(new_off) = compute_resumed_hvf_vtimer_offset(
+                        cur_off,
+                        pause_ticks,
+                        resume_now,
+                        elapsed_ns,
+                        cntfrq_hz,
+                        MAX_RESUME_CLOCK_ADVANCE_NS,
+                    ) {
+                        st.current_vtimer_offset = Some(new_off);
+                        st.resume_vtimer_offset = Some(new_off);
+                        st.resume_clock_done = 0;
+                        st.resume_clock_epoch = st.resume_clock_epoch.wrapping_add(1).max(1);
+                        cv.notify_all();
+                        while st.resume_clock_done < num_vcpus
+                            && !self.shutdown.load(Ordering::Acquire)
+                        {
+                            let (g, _) = cv.wait_timeout(st, Duration::from_millis(10)).unwrap();
+                            st = g;
+                        }
+                    }
+                }
+            }
+            self.paused_flag.store(false, Ordering::Release);
             st.paused = false;
             cv.notify_all();
             drop(st);
@@ -959,9 +1840,9 @@ impl HvfVm {
             )
         };
 
-        let do_snapshot = |cmd_arg: &str, is_paused: bool| -> Result<(), String> {
-            if !snap_ctx.allow_snapshot {
-                return Err("cannot snapshot VM with live virtio-fs shares".to_string());
+        let do_snapshot = |cmd_arg: &str, is_paused: bool, durable: bool| -> Result<(), String> {
+            if let Some(reason) = snap_ctx.snapshot_block_reason {
+                return Err(reason.to_string());
             }
             if !is_paused {
                 return Err("VM must be paused before snapshot".to_string());
@@ -971,12 +1852,41 @@ impl HvfVm {
             }
             let (dir_str, explicit_parent) = crate::parse_snapshot_cmd(cmd_arg)?;
             let dir = validate_snapshot_dir(dir_str)?;
+            if let Some(ref metal) = snap_ctx.metal {
+                metal.drain_prewarmed_pool();
+                metal.quiesce_for_snapshot()?;
+            }
 
-            // Capture all vCPUs on their owning threads using one synchronized timestamp.
-            let capture_now = unsafe { mach_absolute_time() };
-            let vcpu_snaps = {
+            // Capture all vCPUs on their owning threads using one synchronized timestamp,
+            // clamping long pauses (> 50 ms) so snapshots never bake in multi-second jumps.
+            let raw_now = unsafe { mach_absolute_time() };
+            let (vcpu_snaps, vm_tso_policy) = {
                 let (mu, cv) = &*self.shared;
                 let mut st = mu.lock().unwrap();
+                let capture_now = match (
+                    st.current_vtimer_offset,
+                    st.paused_at,
+                    st.paused_at_ticks,
+                ) {
+                    (Some(cur_off), Some(paused_at), Some(pause_ticks)) => {
+                        let elapsed_ns =
+                            u64::try_from(paused_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        match compute_resumed_hvf_vtimer_offset(
+                            cur_off,
+                            pause_ticks,
+                            raw_now,
+                            elapsed_ns,
+                            cntfrq_hz,
+                            MAX_RESUME_CLOCK_ADVANCE_NS,
+                        ) {
+                            Some(clamped_off) => {
+                                raw_now.wrapping_sub(clamped_off.wrapping_sub(cur_off))
+                            }
+                            None => raw_now,
+                        }
+                    }
+                    _ => raw_now,
+                };
                 st.capture_now = capture_now;
                 st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
                 st.captured = 0;
@@ -997,7 +1907,7 @@ impl HvfVm {
                         None => return Err(format!("missing vcpu{idx} snapshot")),
                     }
                 }
-                out
+                (out, st.tso_enabled)
             };
 
             let gic_blob = capture_hvf_gic_state()?;
@@ -1017,110 +1927,68 @@ impl HvfVm {
             };
 
             let pci_snap = snap_ctx.pci_bus.snapshot()?;
+            let hvf_meta = HvfMetaSnapshot {
+                flags: if vm_tso_policy {
+                    HVF_META_FLAG_TSO_POLICY
+                } else {
+                    0
+                },
+                ipa_granule_bytes: self.ipa_granule.bytes() as u32,
+            };
             let devices = DevicesSnapshot {
                 spi_sources: snap_ctx.spi_mux.snapshot(),
                 pl011: snap_ctx.pl011.snapshot(),
                 pl031: snap_ctx.pl031.snapshot(),
                 pci: pci_snap,
                 domain_ip_cache: snap_ctx.net_pause.domain_ip_cache_snapshot(),
-            };
-
-            let ram_path = dir.join(RAM_FILE_NAME);
-            let state_path = dir.join(STATE_FILE_NAME);
-            let hotset_path = dir.join(HOTSET_FILE_NAME);
-            let hot_extents = snap_ctx
-                .mem
-                .collect_hot_extents(DEFAULT_HOTSET_MAX_BYTES, MAX_HOTSET_EXTENTS);
-            let parent_ref = match explicit_parent {
-                Some(p) => {
-                    let id = snap_ctx
-                        .parent_ram
-                        .as_ref()
-                        .filter(|(known, _)| known.as_path() == p)
-                        .and_then(|(_, id)| *id);
-                    Some((p, id))
-                }
-                None => snap_ctx
-                    .parent_ram
+                virtio_inputs: snap_ctx
+                    .virtio_inputs
+                    .iter()
+                    .map(|(slot, dev)| dev.snapshot_state(*slot))
+                    .collect(),
+                virtio_sound: snap_ctx
+                    .virtio_sound
                     .as_ref()
-                    .map(|(p, id)| (p.as_path(), *id)),
+                    .map(|(slot, dev)| dev.snapshot_state(*slot)),
+                vmgenid: snap_ctx.vmgenid.as_ref().map(|v| v.snapshot()),
+                hvf_meta: Some(hvf_meta),
             };
-            let nonzero_pages = snap_ctx.mem.save_snapshot_ram(&ram_path, parent_ref)?;
 
-            if !hot_extents.is_empty() {
-                let hotset = HotSet {
-                    extents: hot_extents,
-                };
-                if let Err(e) = hotset.write_to_file(&hotset_path) {
-                    let _ = std::fs::remove_file(&ram_path);
-                    return Err(e);
-                }
-            }
-
-            let mut committed_cow3_snap: Option<u64> = None;
-            if let Some(ref blk) = snap_ctx.root_blk {
-                if blk.is_cow3() {
-                    let snap_dst = dir.join("cow3.snap");
-                    match blk.commit_cow3_snapshot_to_file(&snap_dst) {
-                        Ok(snap_id) => committed_cow3_snap = Some(snap_id),
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&ram_path);
-                            let _ = std::fs::remove_file(&hotset_path);
-                            return Err(format!("commit KIDOCOW3 root disk snapshot: {e}"));
-                        }
-                    }
-                } else if blk.is_ephemeral() {
-                    let cow_dst = dir.join("disk.cow");
-                    if let Err(e) = blk.promote_to_cow2(&cow_dst) {
-                        let _ = std::fs::remove_file(&ram_path);
-                        let _ = std::fs::remove_file(&hotset_path);
-                        return Err(format!("promote ephemeral root disk: {e}"));
-                    }
-                }
-            }
-
-            let vm_snap = VmSnapshot {
-                meta: SnapshotMeta {
-                    arch_id: ARCH_HVF_AARCH64,
-                    gic_version: GicVersion::V3,
-                    host_page_size: current_host_page_size(),
-                    ipa_bits,
-                    ecam_base: snap_ctx.ecam.base,
-                    ecam_size: snap_ctx.ecam.size,
-                    ram_base: snap_ctx.mem.base(),
-                    ram_size: snap_ctx.mem.len() as u64,
-                    ram_nonzero_pages: nonzero_pages,
-                    num_cpus: num_vcpus as u32,
-                    guest_mac: snap_ctx.net_pause.guest_mac(),
-                    disk_sizes: snap_ctx.disk_sizes.clone(),
+            crate::persist_snapshot_artifacts(
+                &dir,
+                &snap_ctx.mem,
+                snap_ctx.parent_ram.as_ref(),
+                explicit_parent,
+                durable,
+                snap_ctx.metal.as_ref(),
+                snap_ctx.root_blk.as_ref(),
+                |state_path, nonzero_pages| {
+                    let vm_snap = VmSnapshot {
+                        meta: SnapshotMeta {
+                            arch_id: ARCH_HVF_AARCH64,
+                            gic_version: GicVersion::V3,
+                            host_page_size: current_host_page_size(),
+                            ipa_bits,
+                            ecam_base: snap_ctx.ecam.base,
+                            ecam_size: snap_ctx.ecam.size,
+                            ram_base: snap_ctx.mem.base(),
+                            ram_size: snap_ctx.mem.len() as u64,
+                            ram_nonzero_pages: nonzero_pages,
+                            num_cpus: num_vcpus as u32,
+                            guest_mac: snap_ctx.net_pause.guest_mac(),
+                            disk_sizes: snap_ctx.disk_sizes.clone(),
+                        },
+                        vcpus: vcpu_snaps,
+                        vgic: vgic_snap,
+                        devices,
+                    };
+                    vm_snap.write_to_file_with_sync(state_path, durable)
                 },
-                vcpus: vcpu_snaps,
-                vgic: vgic_snap,
-                devices,
-            };
-            if let Err(e) = vm_snap.write_to_file(&state_path) {
-                let _ = std::fs::remove_file(&ram_path);
-                let _ = std::fs::remove_file(&hotset_path);
-                let _ = std::fs::remove_file(dir.join("disk.cow"));
-                let _ = std::fs::remove_file(dir.join("cow3.snap"));
-                if let (Some(snap_id), Some(blk)) =
-                    (committed_cow3_snap, snap_ctx.root_blk.as_ref())
-                {
-                    let _ = blk.delete_cow3_snapshot(snap_id);
-                }
-                return Err(e);
-            }
-            Ok(())
+            )
         };
 
         let do_promote_disk = |dst_str: &str, is_paused: bool| -> Result<(), String> {
-            if !is_paused {
-                return Err("VM must be paused before PROMOTE_DISK".to_string());
-            }
-            let Some(ref blk) = snap_ctx.root_blk else {
-                return Err("VM has no root disk attached".to_string());
-            };
-            blk.handle_promote_disk_cmd(dst_str)
+            crate::promote_root_disk(snap_ctx.root_blk.as_ref(), dst_str, is_paused)
         };
 
         let mut fds = vec![
@@ -1203,6 +2071,7 @@ impl HvfVm {
                                 &do_snapshot,
                                 &do_promote_disk,
                                 &do_metrics,
+                                snap_ctx.metal.as_ref(),
                             ),
                         };
                         if !ch.write_reply(reply.as_bytes(), Duration::from_secs(5)) {
@@ -1229,6 +2098,7 @@ impl HvfVm {
                                         &do_snapshot,
                                         &do_promote_disk,
                                         &do_metrics,
+                                        snap_ctx.metal.as_ref(),
                                     );
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1241,11 +2111,15 @@ impl HvfVm {
             }
         }
 
-        // Teardown: unpause + signal shutdown + wake all vCPUs + join before destroying VM.
+        // Teardown: unpause + signal shutdown + wake all vCPUs + join, then stop
+        // auxiliary workers and VirtioMetal BEFORE destroying HVF VM.
         self.stop_and_join_vcpus();
         let err = self.shared.0.lock().unwrap().first_err.take();
         drop(wake_w);
         drop(wake_r);
+        if let Some(ref metal) = snap_ctx.metal {
+            metal.shutdown();
+        }
         self.teardown_vm();
         match err {
             Some(e) => Err(e),
@@ -1271,6 +2145,7 @@ impl HvfVm {
     }
 
     fn teardown_vm(&mut self) {
+        self.bar4_mapper.invalidate_vm();
         if let Some(mem) = self.mem.take() {
             unsafe {
                 let _ = hv_vm_unmap(mem.base(), mem.len());
@@ -1300,6 +2175,7 @@ fn vcpu_thread_main(
     gicr_base: u64,
     gicr_size: u64,
     redist_each: u64,
+    initial_tso: bool,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
@@ -1326,7 +2202,7 @@ fn vcpu_thread_main(
     }
 
     // Set MPIDR_EL1 immediately so GICv3 redistributor affinity matches FDT /cpus.
-    let init_res = (|| -> Result<(u64, u64, u64), String> {
+    let init_res = (|| -> Result<(u64, u64, u64, bool, bool), String> {
         hv_check(
             unsafe { hv_vcpu_set_sys_reg(vcpu, HV_SYS_MPIDR, mpidr) },
             "hv_vcpu_set_sys_reg(MPIDR_EL1)",
@@ -1338,15 +2214,24 @@ fn vcpu_thread_main(
         )?;
         let mut default_sctlr = 0u64;
         let _ = unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_SCTLR, &mut default_sctlr) };
+        let mut apia_lo = 0u64;
+        let ptrauth_ok =
+            unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_APIAKEYLO, &mut apia_lo) } == HV_SUCCESS;
+        let mut actlr_probe = 0u64;
+        let tso_ok =
+            unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_ACTLR, &mut actlr_probe) } == HV_SUCCESS;
+        if initial_tso {
+            enable_vcpu_tso(vcpu)?;
+        }
         let mut redist_base = 0u64;
         hv_check(
             unsafe { hv_gic_get_redistributor_base(vcpu, &mut redist_base) },
             "hv_gic_get_redistributor_base",
         )?;
-        Ok((mmfr0, default_sctlr, redist_base))
+        Ok((mmfr0, default_sctlr, redist_base, ptrauth_ok, tso_ok))
     })();
 
-    let (mmfr0, default_sctlr, redist_base) = match init_res {
+    let (mmfr0, default_sctlr, redist_base, ptrauth_ok, tso_ok) = match init_res {
         Ok(vals) => vals,
         Err(e) => {
             unsafe {
@@ -1369,14 +2254,16 @@ fn vcpu_thread_main(
         st.redist_bases[cpu_idx] = redist_base;
         if cpu_idx == 0 {
             st.id_aa64mmfr0_el1 = mmfr0;
+            st.ptrauth_enabled = ptrauth_ok;
+            st.tso_supported = tso_ok;
         }
         st.created_count += 1;
         cv.notify_all();
     }
 
-    // Initialization loop: wait for ColdBoot / Restore configuration, then Running / Shutdown.
+    // Initialization loop: wait for ColdBoot / Restore / TLBI configuration, then Running / Shutdown.
     let mut last_stage_epoch = 0u64;
-    let (mmio, mem) = loop {
+    let (mmio, mem, pv_hvc_enabled) = loop {
         let (mu, cv) = &*shared;
         let mut st = mu.lock().unwrap();
         while st.stage_epoch == last_stage_epoch && !shutdown.load(Ordering::Acquire) {
@@ -1400,43 +2287,68 @@ fn vcpu_thread_main(
                 return;
             }
             VcpuStage::ConfigureColdBoot(boot) => {
+                let handled_epoch = last_stage_epoch;
                 let boot = *boot;
                 drop(st);
                 let res = configure_vcpu_cold_boot(vcpu, cpu_idx, boot, default_sctlr);
                 let mut st = mu.lock().unwrap();
-                if let Err(e) = res {
-                    if st.stage_err.is_none() {
-                        st.stage_err = Some(format!("vcpu{cpu_idx} boot setup: {e}"));
+                if st.stage_epoch == handled_epoch {
+                    if let Err(e) = res {
+                        if st.stage_err.is_none() {
+                            st.stage_err = Some(format!("vcpu{cpu_idx} boot setup: {e}"));
+                        }
+                    } else {
+                        st.psci[cpu_idx].online = cpu_idx == 0;
+                        st.psci[cpu_idx].pending_on = None;
                     }
+                    st.stage_done += 1;
+                    cv.notify_all();
                 }
-                st.psci[cpu_idx].online = cpu_idx == 0;
-                st.psci[cpu_idx].pending_on = None;
-                st.stage_done += 1;
-                cv.notify_all();
             }
             VcpuStage::ConfigureRestore(job) => {
+                let handled_epoch = last_stage_epoch;
                 let job = Arc::clone(job);
                 drop(st);
                 let vcpu_snap = &job.snap.vcpus[cpu_idx];
-                let res = restore_vcpu_state(vcpu, vcpu_snap, job.vtimer_offset);
+                let res = restore_vcpu_state(vcpu, vcpu_snap, job.vtimer_offset, job.force_tso);
                 let online = vcpu_snap.mp_state == 0;
                 let mut st = mu.lock().unwrap();
-                if let Err(e) = res {
-                    if st.stage_err.is_none() {
-                        st.stage_err = Some(format!("vcpu{cpu_idx} restore: {e}"));
+                if st.stage_epoch == handled_epoch {
+                    if let Err(e) = res {
+                        if st.stage_err.is_none() {
+                            st.stage_err = Some(format!("vcpu{cpu_idx} restore: {e}"));
+                        }
+                    } else {
+                        st.psci[cpu_idx].online = online;
+                        st.psci[cpu_idx].pending_on = None;
                     }
+                    st.stage_done += 1;
+                    cv.notify_all();
                 }
-                st.psci[cpu_idx].online = online;
-                st.psci[cpu_idx].pending_on = None;
-                st.stage_done += 1;
-                cv.notify_all();
+            }
+            VcpuStage::InvalidateTlb(op, param) => {
+                let handled_epoch = last_stage_epoch;
+                let (op, param) = (*op, *param);
+                drop(st);
+                let res = invalidate_vcpu_tlb(vcpu, op, param);
+                let mut st = mu.lock().unwrap();
+                if st.stage_epoch == handled_epoch {
+                    if let Err(e) = res {
+                        if st.stage_err.is_none() {
+                            st.stage_err = Some(format!("vcpu{cpu_idx} invalidate_tlb: {e}"));
+                        }
+                    }
+                    st.stage_done += 1;
+                    cv.notify_all();
+                }
             }
             VcpuStage::Running => {
                 let mmio = st.runtime_mmio.clone();
                 let mem = st.runtime_mem.clone();
+                let pv_hvc_enabled = false;
                 drop(st);
                 match (mmio, mem) {
-                    (Some(m), Some(gm)) => break (m, gm),
+                    (Some(m), Some(gm)) => break (m, gm, pv_hvc_enabled),
                     _ => {
                         unsafe {
                             let _ = hv_vcpu_destroy(vcpu);
@@ -1450,33 +2362,90 @@ fn vcpu_thread_main(
 
     // Main vCPU execution loop.
     let mut last_capture_epoch = 0u64;
+    let mut last_resume_clock_epoch = 0u64;
+    let mut last_tlbi_epoch = 0u64;
     while !shutdown.load(Ordering::Acquire) {
-        // Check pause barrier or powered-off PSCI state.
+        // Check pause barrier, powered-off PSCI state, or pending PSCI_CPU_ON wakeup.
         let need_park = paused_flag.load(Ordering::Acquire) || {
             let st = shared.0.lock().unwrap();
-            st.paused || !st.psci[cpu_idx].online
+            st.paused || !st.psci[cpu_idx].online || st.psci[cpu_idx].pending_on.is_some()
         };
         if need_park {
+            let mut vcpu0_offset = None;
+            if cpu_idx == 0 {
+                let mut off = 0u64;
+                if unsafe { hv_vcpu_get_vtimer_offset(vcpu, &mut off) } == HV_SUCCESS {
+                    vcpu0_offset = Some(off);
+                }
+            }
             let (mu, cv) = &*shared;
             let mut st = mu.lock().unwrap();
+            if let Some(off) = vcpu0_offset {
+                st.current_vtimer_offset = Some(off);
+            }
             st.parked += 1;
             cv.notify_all();
-            let mut wakeup_boot: Option<(u64, u64)> = None;
+            let mut wakeup_boot: Option<(u64, u64, bool)> = None;
             while !shutdown.load(Ordering::Acquire) {
+                if st.resume_clock_epoch != last_resume_clock_epoch {
+                    last_resume_clock_epoch = st.resume_clock_epoch;
+                    let new_off = st.resume_vtimer_offset;
+                    drop(st);
+                    if let Some(off) = new_off {
+                        let _ = unsafe { hv_vcpu_set_vtimer_offset(vcpu, off) };
+                    }
+                    st = mu.lock().unwrap();
+                    st.resume_clock_done += 1;
+                    cv.notify_all();
+                    continue;
+                }
+                if st.tlbi_epoch != last_tlbi_epoch {
+                    let handled_tlbi_epoch = st.tlbi_epoch;
+                    last_tlbi_epoch = handled_tlbi_epoch;
+                    let req = st.tlbi_req;
+                    drop(st);
+                    let res = match req {
+                        Some((op, param)) => invalidate_vcpu_tlb(vcpu, op, param),
+                        None => Ok(()),
+                    };
+                    st = mu.lock().unwrap();
+                    if st.tlbi_epoch == handled_tlbi_epoch {
+                        if let Err(e) = res {
+                            if st.tlbi_err.is_none() {
+                                st.tlbi_err = Some(format!("vcpu{cpu_idx} invalidate_tlb: {e}"));
+                            }
+                        }
+                        st.tlbi_done += 1;
+                        cv.notify_all();
+                    }
+                    continue;
+                }
                 if st.capture_epoch != last_capture_epoch {
                     last_capture_epoch = st.capture_epoch;
                     let capture_now = st.capture_now;
                     let is_online = st.psci[cpu_idx].online;
+                    let tso_enabled = st.tso_enabled;
                     let pending = st.psci[cpu_idx].pending_on.take();
                     drop(st);
-                    let cap = match pending {
-                        Some((entry_pc, ctx_id)) => {
-                            configure_vcpu_psci_on(vcpu, entry_pc, ctx_id, default_sctlr)
-                                .and_then(|()| capture_vcpu_state(vcpu, mpidr, is_online, capture_now))
-                        }
-                        None => capture_vcpu_state(vcpu, mpidr, is_online, capture_now),
-                    };
+                    let (cap, restore_pending) = materialize_pending_psci_for_capture(
+                        pending,
+                        |entry_pc, ctx_id| {
+                            configure_vcpu_psci_on(
+                                vcpu,
+                                entry_pc,
+                                ctx_id,
+                                default_sctlr,
+                                tso_enabled,
+                            )
+                        },
+                        || capture_vcpu_state(vcpu, mpidr, is_online, capture_now),
+                    );
                     st = mu.lock().unwrap();
+                    if let Some(pending_req) = restore_pending {
+                        if st.psci[cpu_idx].pending_on.is_none() {
+                            st.psci[cpu_idx].pending_on = Some(pending_req);
+                        }
+                    }
                     st.vcpu_snaps[cpu_idx] = Some(cap);
                     st.captured += 1;
                     cv.notify_all();
@@ -1484,7 +2453,8 @@ fn vcpu_thread_main(
                 }
                 if !st.paused {
                     if let Some((entry, ctx_id)) = st.psci[cpu_idx].pending_on.take() {
-                        wakeup_boot = Some((entry, ctx_id));
+                        let tso_enabled = st.tso_enabled;
+                        wakeup_boot = Some((entry, ctx_id, tso_enabled));
                         break;
                     }
                     if st.psci[cpu_idx].online {
@@ -1500,8 +2470,10 @@ fn vcpu_thread_main(
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            if let Some((entry_pc, ctx_id)) = wakeup_boot {
-                if let Err(e) = configure_vcpu_psci_on(vcpu, entry_pc, ctx_id, default_sctlr) {
+            if let Some((entry_pc, ctx_id, tso_enabled)) = wakeup_boot {
+                if let Err(e) =
+                    configure_vcpu_psci_on(vcpu, entry_pc, ctx_id, default_sctlr, tso_enabled)
+                {
                     record_err_and_shutdown(&shared, &shutdown, format!("vcpu{cpu_idx}: {e}"));
                     break;
                 }
@@ -1553,6 +2525,7 @@ fn vcpu_thread_main(
                             &mpidrs,
                             &mem,
                             advance_pc,
+                            pv_hvc_enabled,
                             &shared,
                             &shutdown,
                         )
@@ -1689,6 +2662,9 @@ fn configure_vcpu_cold_boot(
         unsafe { hv_vcpu_set_vtimer_offset(vcpu, boot.vtimer_offset) },
         "hv_vcpu_set_vtimer_offset",
     )?;
+    if boot.tso_enabled {
+        enable_vcpu_tso(vcpu)?;
+    }
     if cpu_idx == 0 {
         set_reg(vcpu, HV_REG_CPSR, PSTATE_EL1H_MASKED)?;
         set_reg(vcpu, HV_REG_PC, boot.entry_pc)?;
@@ -1696,10 +2672,34 @@ fn configure_vcpu_cold_boot(
         set_reg(vcpu, HV_REG_X0 + 1, 0)?;
         set_reg(vcpu, HV_REG_X0 + 2, 0)?;
         set_reg(vcpu, HV_REG_X0 + 3, 0)?;
-        // Ensure MMU and caches are off per ARM64 Linux boot protocol.
-        set_sys_reg(vcpu, HV_SYS_SCTLR, default_sctlr & !((1 << 0) | (1 << 2) | (1 << 12)))?;
+        // Ensure MMU and caches are off per ARM64 boot protocol unless overridden.
+        let sctlr = boot
+            .sctlr_override
+            .unwrap_or(default_sctlr & !((1 << 0) | (1 << 2) | (1 << 12)));
+        set_sys_reg(vcpu, HV_SYS_SCTLR, sctlr)?;
+        if let Some(cpacr) = boot.cpacr_override {
+            set_sys_reg(vcpu, HV_SYS_CPACR, cpacr)?;
+        }
     }
     Ok(())
+}
+
+fn materialize_pending_psci_for_capture<T, FInit, FCap>(
+    pending: Option<(u64, u64)>,
+    init_psci: FInit,
+    capture: FCap,
+) -> (Result<T, String>, Option<(u64, u64)>)
+where
+    FInit: FnOnce(u64, u64) -> Result<(), String>,
+    FCap: FnOnce() -> Result<T, String>,
+{
+    match pending {
+        Some((entry_pc, ctx_id)) => match init_psci(entry_pc, ctx_id) {
+            Ok(()) => (capture(), None),
+            Err(e) => (Err(e), Some((entry_pc, ctx_id))),
+        },
+        None => (capture(), None),
+    }
 }
 
 fn configure_vcpu_psci_on(
@@ -1707,6 +2707,7 @@ fn configure_vcpu_psci_on(
     entry_pc: u64,
     context_id: u64,
     default_sctlr: u64,
+    tso_enabled: bool,
 ) -> Result<(), String> {
     set_reg(vcpu, HV_REG_CPSR, PSTATE_EL1H_MASKED)?;
     set_reg(vcpu, HV_REG_PC, entry_pc)?;
@@ -1721,6 +2722,9 @@ fn configure_vcpu_psci_on(
     )?;
     set_sys_reg(vcpu, HV_SYS_SP_EL0, 0)?;
     set_sys_reg(vcpu, HV_SYS_SP_EL1, 0)?;
+    if tso_enabled {
+        enable_vcpu_tso(vcpu)?;
+    }
     Ok(())
 }
 
@@ -2153,13 +3157,48 @@ fn hvf_gic_nisv_mmio(
     }
 }
 
+#[inline]
+fn is_trapped_actlr_el1(iss: u64) -> bool {
+    (iss & SYSREG_ISS_ID_MASK) == SYSREG_ISS_ACTLR_EL1
+}
+
+/// Masks a guest `ACTLR_EL1` write strictly to the HVF-exposed `EnTSO` bit (bit 1).
+#[inline]
+fn mask_actlr_el1_write(val: u64) -> u64 {
+    val & HV_ACTLR_ENTSO
+}
+
 fn handle_trapped_sysreg(vcpu: HvVcpu, iss: u64) -> Result<(), String> {
     let is_read = (iss & 1) != 0;
-    if is_read {
-        let rt = ((iss >> 5) & 0x1f) as u32;
-        if rt != 31 {
-            set_reg(vcpu, HV_REG_X0 + rt, 0)?;
+    let rt = ((iss >> 5) & 0x1f) as u32;
+    if is_trapped_actlr_el1(iss) {
+        if is_read {
+            let mut val = 0u64;
+            let rc = unsafe { hv_vcpu_get_sys_reg(vcpu, HV_SYS_ACTLR, &mut val) };
+            let out = if rc == HV_SUCCESS {
+                val & HV_ACTLR_ENTSO
+            } else {
+                0
+            };
+            if rt != 31 {
+                set_reg(vcpu, HV_REG_X0 + rt, out)?;
+            }
+        } else {
+            let raw = if rt == 31 {
+                0
+            } else {
+                get_reg(vcpu, HV_REG_X0 + rt)?
+            };
+            let masked = mask_actlr_el1_write(raw);
+            let rc = unsafe { hv_vcpu_set_sys_reg(vcpu, HV_SYS_ACTLR, masked) };
+            if rc != HV_SUCCESS && rc != HV_UNSUPPORTED {
+                hv_check(rc, "hv_vcpu_set_sys_reg(ACTLR_EL1 trap)")?;
+            }
         }
+        return advance_vcpu_pc(vcpu);
+    }
+    if is_read && rt != 31 {
+        set_reg(vcpu, HV_REG_X0 + rt, 0)?;
     }
     advance_vcpu_pc(vcpu)
 }
@@ -2218,12 +3257,15 @@ fn validate_psci_affinity_info(
     Ok(idx)
 }
 
+
+#[allow(clippy::too_many_arguments)]
 fn handle_psci_smccc(
     vcpu: HvVcpu,
     cpu_idx: usize,
     mpidrs: &[u64],
     mem: &GuestMemory,
     advance_pc: bool,
+    pv_hvc_enabled: bool,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -2231,6 +3273,8 @@ fn handle_psci_smccc(
     let x1 = get_reg(vcpu, HV_REG_X0 + 1)?;
     let x2 = get_reg(vcpu, HV_REG_X0 + 2)?;
     let x3 = get_reg(vcpu, HV_REG_X0 + 3)?;
+
+    let _ = pv_hvc_enabled;
 
     let ret = match fn_id {
         PSCI_VERSION => 0x0001_0000,
@@ -2321,6 +3365,35 @@ fn handle_psci_smccc(
 #[inline]
 fn tag_reg(tag: u64, id: u64) -> u64 {
     (tag << REG_TAG_SHIFT) | id
+}
+
+/// Computes a clamped HVF `vtimer_offset` (`CNTVOFF_EL2`) after a pause so guest
+/// `CNTVCT_EL0 = mach_absolute_time() - vtimer_offset` never jumps forward by more
+/// than `max_advance_ns` (50 ms) while preserving strict monotonicity.
+///
+/// Returns `Some(new_vtimer_offset)` only when `elapsed_ns > max_advance_ns` and
+/// elapsed hardware counter ticks exceed the clamped advance; otherwise returns
+/// `None`, leaving the live hardware virtual timer offset untouched.
+fn compute_resumed_hvf_vtimer_offset(
+    current_vtimer_offset: u64,
+    pause_now_ticks: u64,
+    resume_now_ticks: u64,
+    elapsed_ns: u64,
+    cntfrq_hz: u64,
+    max_advance_ns: u64,
+) -> Option<u64> {
+    if cntfrq_hz == 0 || max_advance_ns == 0 || elapsed_ns <= max_advance_ns {
+        return None;
+    }
+    let saved_cntvct = pause_now_ticks.wrapping_sub(current_vtimer_offset);
+    let target_cntvct =
+        compute_resumed_cntvct(saved_cntvct, elapsed_ns, cntfrq_hz, max_advance_ns);
+    let delta_ticks = target_cntvct.saturating_sub(saved_cntvct);
+    let elapsed_ticks = resume_now_ticks.wrapping_sub(pause_now_ticks);
+    if elapsed_ticks <= delta_ticks {
+        return None;
+    }
+    Some(resume_now_ticks.wrapping_sub(target_cntvct))
 }
 
 fn find_saved_cntvct(vcpu_snap: &VcpuSnapshot) -> Option<u64> {
@@ -2507,10 +3580,32 @@ fn validate_hvf_vcpu_snapshot(snap: &VcpuSnapshot) -> Result<(), String> {
     Ok(())
 }
 
+fn vcpu_snap_has_tso(v: &VcpuSnapshot) -> bool {
+    let want = tag_reg(REG_TAG_SYS, HV_SYS_ACTLR as u64);
+    v.regs.iter().any(|r| {
+        r.id == want
+            && r.data.len() == 8
+            && (u64::from_le_bytes(r.data[..8].try_into().unwrap()) & HV_ACTLR_ENTSO) != 0
+    })
+}
+
+/// Resolves the VM-wide `PSCI_CPU_ON` hardware TSO policy for a snapshot.
+/// When `SNAP_EXT_TAG_HVF_META` is present, uses the explicit VM-wide policy flag so
+/// dynamic per-vCPU `MSR ACTLR_EL1` writes do not bleed into VM-wide policy.
+/// For legacy snapshots without `hvf_meta`, enables VM-wide TSO policy only when
+/// every captured vCPU had `ACTLR_EL1.EnTSO=1`.
+fn snapshot_tso_policy(snap: &VmSnapshot) -> bool {
+    if let Some(meta) = snap.devices.hvf_meta {
+        return meta.tso_policy();
+    }
+    !snap.vcpus.is_empty() && snap.vcpus.iter().all(vcpu_snap_has_tso)
+}
+
 fn restore_vcpu_state(
     vcpu: HvVcpu,
     snap: &VcpuSnapshot,
     vtimer_offset: u64,
+    force_tso: bool,
 ) -> Result<(), String> {
     validate_hvf_vcpu_snapshot(snap)?;
 
@@ -2519,6 +3614,7 @@ fn restore_vcpu_state(
         "hv_vcpu_set_vtimer_offset",
     )?;
 
+    let mut saw_actlr = false;
     for reg in &snap.regs {
         let tag = reg.id >> REG_TAG_SHIFT;
         let sub = (reg.id & 0xffff_ffff) as u32;
@@ -2538,6 +3634,42 @@ fn restore_vcpu_state(
                 let val = u64::from_le_bytes(reg.data[..8].try_into().unwrap());
                 let sr = u16::try_from(sub)
                     .map_err(|_| format!("invalid HVF sysreg id {sub:#x} exceeds u16"))?;
+                if sr == HV_SYS_ACTLR {
+                    saw_actlr = true;
+                    let target = if force_tso { val | HV_ACTLR_ENTSO } else { val };
+                    let rc = unsafe { hv_vcpu_set_sys_reg(vcpu, sr, target) };
+                    if rc == HV_UNSUPPORTED {
+                        if (target & HV_ACTLR_ENTSO) != 0 {
+                            return Err(
+                                "snapshot or --tso requires hardware TSO (ACTLR_EL1.EnTSO=1), which is unsupported on this host"
+                                    .to_string(),
+                            );
+                        }
+                        continue;
+                    }
+                    if rc != HV_SUCCESS {
+                        let mut cur = 0u64;
+                        if unsafe { hv_vcpu_get_sys_reg(vcpu, sr, &mut cur) } == HV_SUCCESS
+                            && cur == target
+                        {
+                            continue;
+                        }
+                        hv_check(rc, "hv_vcpu_set_sys_reg(ACTLR_EL1)")?;
+                    }
+                    if (target & HV_ACTLR_ENTSO) != 0 {
+                        let mut verify = 0u64;
+                        hv_check(
+                            unsafe { hv_vcpu_get_sys_reg(vcpu, sr, &mut verify) },
+                            "hv_vcpu_get_sys_reg(ACTLR_EL1 verify)",
+                        )?;
+                        if (verify & HV_ACTLR_ENTSO) == 0 {
+                            return Err(format!(
+                                "restored ACTLR_EL1.EnTSO did not latch: read back {verify:#x}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 let rc = unsafe { hv_vcpu_set_sys_reg(vcpu, sr, val) };
                 if rc != HV_SUCCESS && rc != HV_UNSUPPORTED {
                     let mut cur = 0u64;
@@ -2574,6 +3706,12 @@ fn restore_vcpu_state(
                 return Err(format!("unknown HVF register tag {other} for {:#x}", reg.id));
             }
         }
+    }
+    if force_tso && !saw_actlr {
+        enable_vcpu_tso(vcpu)?;
+    }
+    if supports_vcpu_invalidate_tlb() {
+        let _ = unsafe { hv_vcpu_invalidate_tlb(vcpu, HvTlbiOp::Vmalle1is, 0) };
     }
     Ok(())
 }
@@ -2622,51 +3760,44 @@ fn dispatch_hvf_control_command<FP, FR, FS, FD, FM>(
     do_snapshot: &FS,
     do_promote_disk: &FD,
     do_metrics: &FM,
+    metal: Option<&Arc<VirtioMetal>>,
 ) -> String
 where
     FP: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
     FR: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
-    FS: Fn(&str, bool) -> Result<(), String>,
+    FS: Fn(&str, bool, bool) -> Result<(), String>,
     FD: Fn(&str, bool) -> Result<(), String>,
     FM: Fn(&crate::metrics::VmRuntimeClock) -> String,
 {
-    if trimmed == "PAUSE" {
-        do_pause(is_paused, vm_clock);
-        if *is_paused {
-            "OK\n".to_string()
-        } else {
-            "ERR failed to pause VM\n".to_string()
-        }
-    } else if trimmed == "RESUME" {
-        do_resume(is_paused, vm_clock);
-        "OK\n".to_string()
-    } else if trimmed == "STATUS" {
-        if *is_paused {
-            "OK paused\n".to_string()
-        } else {
-            "OK running\n".to_string()
-        }
-    } else if trimmed == "METRICS" {
-        format!("OK {}\n", do_metrics(vm_clock))
-    } else if let Some(dir) = trimmed.strip_prefix("SNAPSHOT ") {
-        match do_snapshot(dir, *is_paused) {
-            Ok(()) => "OK\n".to_string(),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if let Some(dst) = trimmed.strip_prefix("PROMOTE_DISK ") {
-        match do_promote_disk(dst, *is_paused) {
-            Ok(()) => "OK\n".to_string(),
-            Err(e) => format!("ERR {}\n", e.replace(['\r', '\n'], " ")),
-        }
-    } else if trimmed == "RAID1_EPOCH_START"
+    let core = crate::CoreControlHandlers {
+        do_pause,
+        do_resume,
+        do_snapshot,
+        allow_snapshot_fast: true,
+        do_promote_disk,
+        do_metrics,
+        metal,
+    };
+    if let Some(reply) =
+        crate::try_dispatch_core_control_command(trimmed, is_paused, vm_clock, &core)
+    {
+        return reply;
+    }
+    if trimmed == "RAID1_EPOCH_START"
         || trimmed.starts_with("RAID1_EPOCH_START ")
         || trimmed == "RAID1_EPOCH_STOP"
         || trimmed == "RAID1_EPOCH_CAPTURE"
         || trimmed.starts_with("RAID1_EPOCH_CAPTURE ")
     {
         "ERR RAID1 epoch replication is unsupported on macOS HVF (requires Linux KVM dirty-page logging)\n".to_string()
-    } else if trimmed == "GPU_LS" {
-        "OK []\n".to_string()
+    } else if trimmed.starts_with("GPU_ATTACH") || trimmed.starts_with("GPU_DETACH") {
+        match metal {
+            Some(m) => match m.handle_control_command(trimmed) {
+                Ok(out) => format!("OK {out}\n"),
+                Err(e) => crate::format_control_err(e),
+            },
+            None => "ERR virtio-metal device is not available on this VM\n".to_string(),
+        }
     } else {
         "ERR unknown command\n".to_string()
     }
@@ -2683,40 +3814,21 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
     do_snapshot: &FS,
     do_promote_disk: &FD,
     do_metrics: &FM,
+    metal: Option<&Arc<VirtioMetal>>,
 ) where
     FP: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
     FR: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
-    FS: Fn(&str, bool) -> Result<(), String>,
+    FS: Fn(&str, bool, bool) -> Result<(), String>,
     FD: Fn(&str, bool) -> Result<(), String>,
     FM: Fn(&crate::metrics::VmRuntimeClock) -> String,
 {
-    if !crate::check_control_peer_cred(&stream, expected_peer_pid) {
-        return;
-    }
-    // macOS/BSD accept() inherits O_NONBLOCK from the non-blocking UnixListener.
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let Ok(reader_stream) = stream.try_clone() else {
+    let Some(item) = crate::read_control_client_line(&stream, expected_peer_pid) else {
         return;
     };
-    let mut reader = BufReader::new(std::io::Read::take(
-        reader_stream,
-        crate::MAX_CONTROL_CMD_BYTES as u64,
-    ));
-    let mut line = String::new();
-    let Ok(n) = reader.read_line(&mut line) else {
-        return;
-    };
-    if n == 0 {
-        return;
-    }
-    let reply = if line.contains('\0') {
-        "ERR invalid command\n".to_string()
-    } else if n >= crate::MAX_CONTROL_CMD_BYTES && !line.ends_with('\n') {
-        "ERR command too long\n".to_string()
-    } else {
-        dispatch_hvf_control_command(
+    let reply = match item {
+        crate::ControlFdLine::Invalid => "ERR invalid command\n".to_string(),
+        crate::ControlFdLine::TooLong => "ERR command too long\n".to_string(),
+        crate::ControlFdLine::Command(line) => dispatch_hvf_control_command(
             line.trim_end_matches(&['\r', '\n'][..]),
             is_paused,
             vm_clock,
@@ -2725,7 +3837,8 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
             do_snapshot,
             do_promote_disk,
             do_metrics,
-        )
+            metal,
+        ),
     };
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.flush();
@@ -2883,7 +3996,7 @@ mod tests {
             unsafe { hv_gic_set_state(gic_blob.as_ptr().cast(), gic_blob.len()) },
             HV_SUCCESS
         );
-        restore_vcpu_state(vcpu2, &vcpu_snap, 0).expect("restore_vcpu_state");
+        restore_vcpu_state(vcpu2, &vcpu_snap, 0, false).expect("restore_vcpu_state");
         assert_eq!(get_reg(vcpu2, HV_REG_X0 + 1).unwrap(), 0x42);
         assert_eq!(get_reg(vcpu2, HV_REG_PC).unwrap(), RAM_BASE + 12);
 
@@ -3384,14 +4497,87 @@ mod tests {
         let probed_ipa = max_ipa_bits();
         assert!((36..=HVF_MAX_IPA_BITS).contains(&probed_ipa));
 
-        // Verify select_hvf_ipa_bits no longer clamps 42/44/48-bit hosts down to 40-bit.
-        assert_eq!(select_hvf_ipa_bits(40, 36, None).unwrap(), 40);
-        assert_eq!(select_hvf_ipa_bits(42, 36, None).unwrap(), 42);
-        assert_eq!(select_hvf_ipa_bits(44, 36, None).unwrap(), 44);
-        assert_eq!(select_hvf_ipa_bits(48, 36, None).unwrap(), 48);
-        assert_eq!(select_hvf_ipa_bits(52, 36, None).unwrap(), 48);
-        assert_eq!(select_hvf_ipa_bits(44, 36, Some(42)).unwrap(), 42);
-        assert!(select_hvf_ipa_bits(40, 36, Some(44)).is_err());
+        // Verify resolve_ipa_granule_and_ceiling does not artificially clamp 16K 42/44/48-bit hosts.
+        let p40 = resolve_ipa_granule_and_ceiling(
+            IpaGranule::Auto,
+            None,
+            &HostIpaCaps {
+                granule_api_available: false,
+                default_granule: None,
+                host_page_size: 16384,
+                hv_max_ipa: 40,
+                hv_def_ipa: 36,
+                sysctl_4k_bits: Some(40),
+                sysctl_16k_bits: Some(42),
+            },
+        )
+        .unwrap();
+        assert_eq!(p40.ipa_bits, 40);
+        assert_eq!(p40.granule, ActiveIpaGranule::Granule16K);
+        assert!(!p40.set_granule);
+
+        let p42 = resolve_ipa_granule_and_ceiling(
+            IpaGranule::Auto,
+            None,
+            &HostIpaCaps {
+                granule_api_available: true,
+                default_granule: Some(HV_IPA_GRANULE_16KB),
+                host_page_size: 16384,
+                hv_max_ipa: 42,
+                hv_def_ipa: 36,
+                sysctl_4k_bits: Some(40),
+                sysctl_16k_bits: Some(42),
+            },
+        )
+        .unwrap();
+        assert_eq!(p42.ipa_bits, 42);
+        assert_eq!(p42.granule, ActiveIpaGranule::Granule16K);
+
+        let p48 = resolve_ipa_granule_and_ceiling(
+            IpaGranule::Auto,
+            None,
+            &HostIpaCaps {
+                granule_api_available: false,
+                default_granule: None,
+                host_page_size: 16384,
+                hv_max_ipa: 52,
+                hv_def_ipa: 36,
+                sysctl_4k_bits: None,
+                sysctl_16k_bits: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(p48.ipa_bits, 48);
+
+        let snap42 = resolve_ipa_granule_and_ceiling(
+            IpaGranule::Auto,
+            Some(42),
+            &HostIpaCaps {
+                granule_api_available: false,
+                default_granule: None,
+                host_page_size: 16384,
+                hv_max_ipa: 44,
+                hv_def_ipa: 36,
+                sysctl_4k_bits: Some(40),
+                sysctl_16k_bits: Some(44),
+            },
+        )
+        .unwrap();
+        assert_eq!(snap42.ipa_bits, 42);
+        assert!(resolve_ipa_granule_and_ceiling(
+            IpaGranule::Auto,
+            Some(44),
+            &HostIpaCaps {
+                granule_api_available: false,
+                default_granule: None,
+                host_page_size: 16384,
+                hv_max_ipa: 40,
+                hv_def_ipa: 36,
+                sysctl_4k_bits: Some(40),
+                sysctl_16k_bits: Some(40),
+            },
+        )
+        .is_err());
     }
 
     #[test]
@@ -3433,7 +4619,18 @@ mod tests {
                 *p = false;
                 clk.on_resume();
             };
-            let do_snap = |_: &str, _: bool| -> Result<(), String> { Ok(()) };
+            let do_snap = |dir: &str, paused: bool, durable: bool| -> Result<(), String> {
+                if !paused {
+                    return Err("not paused".to_string());
+                }
+                if dir == "expect-durable" && !durable {
+                    return Err("expected durable".to_string());
+                }
+                if dir == "expect-fast" && durable {
+                    return Err("expected fast".to_string());
+                }
+                Ok(())
+            };
             let do_promote = |_: &str, _: bool| -> Result<(), String> { Ok(()) };
             let do_metrics = |clk: &crate::metrics::VmRuntimeClock| -> String {
                 let (uptime_ns, paused_ns, paused_now) = clk.snapshot();
@@ -3449,7 +4646,7 @@ mod tests {
                 )
             };
             let mut handled = 0usize;
-            while handled < 5 {
+            while handled < 7 {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         handle_control_client(
@@ -3462,6 +4659,7 @@ mod tests {
                             &do_snap,
                             &do_promote,
                             &do_metrics,
+                            None,
                         );
                         handled += 1;
                     }
@@ -3501,10 +4699,1415 @@ mod tests {
         assert!(m2.contains("\"paused\":true"));
         assert!(!m2.contains("\"paused_ns\":0"));
 
+        // 2b. SNAPSHOT passes durable=true and SNAPSHOT_FAST passes durable=false.
+        assert_eq!(send_cmd("SNAPSHOT expect-durable"), "OK\n");
+        assert_eq!(send_cmd("SNAPSHOT_FAST expect-fast"), "OK\n");
+
         // 3. RESUME -> OK.
         assert_eq!(send_cmd("RESUME"), "OK\n");
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn hvf_bar4_mapper_maps_relocates_and_unmaps_shared_shm() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+        let mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let vm = HvfVm::create(Arc::clone(&mem), 1).expect("HvfVm::create");
+        let mapper = vm.bar4_mapper();
+        let shm = ShmBacking::new_shared(64 * 1024).expect("ShmBacking::new_shared");
+
+        // Pre-register slice before PCI BAR4 is assigned, then map BAR4 at a 64-bit GPA.
+        let ds = mapper
+            .map_slice(1, 0, Arc::clone(&shm), true)
+            .expect("map_slice before bar4 gpa");
+        assert!(ds.is_none());
+        assert_eq!(mapper.bar4_gpa(), None);
+
+        let gpa1 = 0x1_0000_0000u64;
+        mapper.map(gpa1).expect("map BAR4 at gpa1");
+        assert_eq!(mapper.bar4_gpa(), Some(gpa1));
+
+        // Relocate BAR4 to a new GPA and add a second slice while BAR4 is live.
+        let gpa2 = 0x1_2000_0000u64;
+        mapper.map(gpa2).expect("relocate BAR4 to gpa2");
+        assert_eq!(mapper.bar4_gpa(), Some(gpa2));
+
+        let shm2 = ShmBacking::new_shared(64 * 1024).expect("ShmBacking::new_shared 2");
+        mapper
+            .map_slice(2, 64 * 1024, shm2, true)
+            .expect("map_slice while bar4 live");
+
+        mapper.unmap_slice(1).expect("unmap_slice(1)");
+        mapper.unmap();
+        assert_eq!(mapper.bar4_gpa(), None);
+
+        // Dropping VM invalidates the mapper under its mutex; subsequent map calls must fail closed.
+        drop(vm);
+        assert!(mapper.map(gpa1).is_err());
+        assert!(mapper.map_slice(3, 0, Arc::clone(&shm), true).is_err());
+        drop(mapper);
+    }
+
+    #[test]
+    fn hvf_pause_resume_vtimer_offset_clamp_preserves_monotonicity() {
+        let cap = MAX_RESUME_CLOCK_ADVANCE_NS;
+        let hz_24m = 24_000_000u64;
+        let cap_ticks_24m = 1_200_000u64; // 50 ms at 24 MHz
+
+        let init_off = 10_000_000_000u64;
+        let pause_ticks = init_off + 500_000_000; // guest CNTVCT = 500_000_000
+        let saved_cntvct = pause_ticks.wrapping_sub(init_off);
+
+        // Short pauses (<= 50 ms) and invalid parameters do not perturb vtimer_offset.
+        assert_eq!(
+            compute_resumed_hvf_vtimer_offset(init_off, pause_ticks, pause_ticks, 0, hz_24m, cap),
+            None
+        );
+        assert_eq!(
+            compute_resumed_hvf_vtimer_offset(
+                init_off,
+                pause_ticks,
+                pause_ticks + 240_000,
+                10_000_000,
+                hz_24m,
+                cap,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_resumed_hvf_vtimer_offset(
+                init_off,
+                pause_ticks,
+                pause_ticks + cap_ticks_24m,
+                cap,
+                hz_24m,
+                cap,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_resumed_hvf_vtimer_offset(
+                init_off,
+                pause_ticks,
+                pause_ticks + 24_000_000,
+                1_000_000_000,
+                0,
+                cap,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_resumed_hvf_vtimer_offset(
+                init_off,
+                pause_ticks,
+                pause_ticks + 24_000_000,
+                1_000_000_000,
+                hz_24m,
+                0,
+            ),
+            None
+        );
+
+        // Clock-source skew guard: elapsed_ns > 50 ms but hardware counter ticks <= 50 ms.
+        assert_eq!(
+            compute_resumed_hvf_vtimer_offset(
+                init_off,
+                pause_ticks,
+                pause_ticks + cap_ticks_24m,
+                cap + 1,
+                hz_24m,
+                cap,
+            ),
+            None
+        );
+
+        // 10-hour pause clamps guest CNTVCT advance to exactly +50 ms (1_200_000 ticks at 24 MHz).
+        let ten_hours_ns = 10 * 3600 * 1_000_000_000u64;
+        let ten_hours_ticks = 10 * 3600 * hz_24m;
+        let resume_ticks = pause_ticks + ten_hours_ticks;
+        let new_off = compute_resumed_hvf_vtimer_offset(
+            init_off,
+            pause_ticks,
+            resume_ticks,
+            ten_hours_ns,
+            hz_24m,
+            cap,
+        )
+        .expect("10-hour pause must clamp vtimer_offset");
+        assert_eq!(
+            resume_ticks.wrapping_sub(new_off),
+            saved_cntvct + cap_ticks_24m
+        );
+        assert_eq!(
+            new_off.wrapping_sub(init_off),
+            ten_hours_ticks - cap_ticks_24m
+        );
+
+        // Consecutive pause/resume cycles stay strictly monotonic and cumulative.
+        let run_ticks = 480_000u64; // 20 ms running
+        let pause2_ticks = resume_ticks + run_ticks;
+        let pause2_cntvct = pause2_ticks.wrapping_sub(new_off);
+        assert_eq!(pause2_cntvct, saved_cntvct + cap_ticks_24m + run_ticks);
+        let five_sec_ns = 5 * 1_000_000_000u64;
+        let five_sec_ticks = 5 * hz_24m;
+        let resume2_ticks = pause2_ticks + five_sec_ticks;
+        let new_off2 = compute_resumed_hvf_vtimer_offset(
+            new_off,
+            pause2_ticks,
+            resume2_ticks,
+            five_sec_ns,
+            hz_24m,
+            cap,
+        )
+        .expect("second long pause must clamp vtimer_offset");
+        assert_eq!(
+            resume2_ticks.wrapping_sub(new_off2),
+            pause2_cntvct + cap_ticks_24m
+        );
+
+        // Wrapping vtimer_offset (restored snapshot whose saved CNTVCT > host mach_absolute_time()).
+        let restored_cntvct = 0x0000_1234_5678_9abcu64;
+        let host_ticks = 0x0000_0000_1000_0000u64;
+        let wrap_off = host_ticks.wrapping_sub(restored_cntvct);
+        let resume_wrap_ticks = host_ticks + 2 * hz_24m;
+        let new_wrap_off = compute_resumed_hvf_vtimer_offset(
+            wrap_off,
+            host_ticks,
+            resume_wrap_ticks,
+            2_000_000_000,
+            hz_24m,
+            cap,
+        )
+        .expect("wrapped offset must clamp cleanly");
+        assert_eq!(
+            resume_wrap_ticks.wrapping_sub(new_wrap_off),
+            restored_cntvct + cap_ticks_24m
+        );
+
+        // 1 GHz architectural counter frequency: 50 ms = 50_000_000 ticks.
+        let hz_1g = 1_000_000_000u64;
+        let resume_1g = pause_ticks + 2 * hz_1g;
+        let off_1g = compute_resumed_hvf_vtimer_offset(
+            init_off,
+            pause_ticks,
+            resume_1g,
+            2_000_000_000,
+            hz_1g,
+            cap,
+        )
+        .expect("1 GHz pause must clamp");
+        assert_eq!(resume_1g.wrapping_sub(off_1g), saved_cntvct + 50_000_000);
+    }
+
+    #[test]
+    fn hvf_ipa_granule_resolution_and_ceiling_validation() {
+        let caps_legacy = HostIpaCaps {
+            granule_api_available: false,
+            default_granule: None,
+            host_page_size: 16384,
+            hv_max_ipa: 42,
+            hv_def_ipa: 36,
+            sysctl_4k_bits: Some(40),
+            sysctl_16k_bits: Some(42),
+        };
+        let caps_modern = HostIpaCaps {
+            granule_api_available: true,
+            default_granule: Some(HV_IPA_GRANULE_16KB),
+            ..caps_legacy
+        };
+
+        // Explicit 4K granule requires macOS 26+ API; fails cleanly when unavailable.
+        let err = resolve_ipa_granule_and_ceiling(IpaGranule::Granule4K, None, &caps_legacy)
+            .unwrap_err();
+        assert!(err.contains("macOS 26+"), "unexpected error: {err}");
+
+        // On macOS 26+ with 42-bit 16K and 40-bit (1 TiB) 4K, 4K clamps IPA to 40-bit.
+        let plan_4k =
+            resolve_ipa_granule_and_ceiling(IpaGranule::Granule4K, None, &caps_modern).unwrap();
+        assert_eq!(plan_4k.granule, ActiveIpaGranule::Granule4K);
+        assert!(plan_4k.set_granule);
+        assert_eq!(plan_4k.ipa_bits, 40);
+
+        // Restoring a 42-bit snapshot onto a 4K granule (1 TiB / 40-bit ceiling) must fail closed.
+        let err42 = resolve_ipa_granule_and_ceiling(IpaGranule::Granule4K, Some(42), &caps_modern)
+            .unwrap_err();
+        assert!(
+            err42.contains("42-bit") && err42.contains("40-bit"),
+            "unexpected error: {err42}"
+        );
+
+        // Explicit 16K granule works on macOS 15 (no API, 16K host page) without calling set_granule.
+        let plan_16k_legacy = resolve_ipa_granule_and_ceiling(
+            IpaGranule::Granule16K,
+            None,
+            &HostIpaCaps {
+                hv_max_ipa: 40,
+                sysctl_4k_bits: None,
+                sysctl_16k_bits: None,
+                ..caps_legacy
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_16k_legacy.granule, ActiveIpaGranule::Granule16K);
+        assert!(!plan_16k_legacy.set_granule);
+        assert_eq!(plan_16k_legacy.ipa_bits, 40);
+
+        // Explicit 16K granule calls set_granule when API is present.
+        let plan_16k_api =
+            resolve_ipa_granule_and_ceiling(IpaGranule::Granule16K, None, &caps_modern).unwrap();
+        assert_eq!(plan_16k_api.granule, ActiveIpaGranule::Granule16K);
+        assert!(plan_16k_api.set_granule);
+        assert_eq!(plan_16k_api.ipa_bits, 42);
+    }
+
+    #[test]
+    fn hvf_ipa_region_alignment_and_ceiling_validation() {
+        // 4K granule accepts 4K-aligned VA, IPA, and size within 40-bit (1 TiB) ceiling.
+        assert!(validate_ipa_region(0x1000, 0x4000_1000, 4096, ActiveIpaGranule::Granule4K, 40).is_ok());
+        assert!(validate_ipa_region(0x0, (1u64 << 40) - 4096, 4096, ActiveIpaGranule::Granule4K, 40).is_ok());
+
+        // 4K granule rejects 2K misalignment, zero size, overflow, and exceeding 1 TiB.
+        assert!(validate_ipa_region(0x800, 0x4000_0000, 4096, ActiveIpaGranule::Granule4K, 40).is_err());
+        assert!(validate_ipa_region(0x1000, 0x4000_0800, 4096, ActiveIpaGranule::Granule4K, 40).is_err());
+        assert!(validate_ipa_region(0x1000, 0x4000_1000, 2048, ActiveIpaGranule::Granule4K, 40).is_err());
+        assert!(validate_ipa_region(0x1000, 0x4000_1000, 0, ActiveIpaGranule::Granule4K, 40).is_err());
+        assert!(validate_ipa_region(0x0, u64::MAX - 4095, 8192, ActiveIpaGranule::Granule4K, 48).is_err());
+        assert!(validate_ipa_region(0x0, 1u64 << 40, 4096, ActiveIpaGranule::Granule4K, 40).is_err());
+
+        // 16K granule rejects 4K-only alignment and enforces 42-bit (4 TiB) ceiling.
+        assert!(validate_ipa_region(0x1000, 0x4000_0000, 16384, ActiveIpaGranule::Granule16K, 42).is_err());
+        assert!(validate_ipa_region(0x4000, 0x4000_1000, 16384, ActiveIpaGranule::Granule16K, 42).is_err());
+        assert!(validate_ipa_region(0x4000, 0x4000_0000, 4096, ActiveIpaGranule::Granule16K, 42).is_err());
+        assert!(validate_ipa_region(0x4000, (1u64 << 42) - 16384, 16384, ActiveIpaGranule::Granule16K, 42).is_ok());
+        assert!(validate_ipa_region(0x4000, 1u64 << 42, 16384, ActiveIpaGranule::Granule16K, 42).is_err());
+    }
+
+    #[test]
+    fn hvf_actlr_el1_trapped_sysreg_iss_and_masking() {
+        // ACTLR_EL1 = S3_0_C1_C0_1 with Rt=5 read (dir=1) and Rt=12 write (dir=0).
+        let read_x5 = SYSREG_ISS_ACTLR_EL1 | (5 << 5) | 1;
+        let write_x12 = SYSREG_ISS_ACTLR_EL1 | (12 << 5);
+        assert!(is_trapped_actlr_el1(read_x5));
+        assert!(is_trapped_actlr_el1(write_x12));
+
+        // SCTLR_EL1 = S3_0_C1_C0_0 must not match ACTLR_EL1.
+        let sctlr_read = encode_sysreg_iss_id(3, 0, 1, 0, 0) | 1;
+        assert!(!is_trapped_actlr_el1(sctlr_read));
+
+        // Mask strips all bits except bit 1 (EnTSO).
+        assert_eq!(mask_actlr_el1_write(0), 0);
+        assert_eq!(mask_actlr_el1_write(HV_ACTLR_ENTSO), HV_ACTLR_ENTSO);
+        assert_eq!(mask_actlr_el1_write(0x12), HV_ACTLR_ENTSO);
+        assert_eq!(mask_actlr_el1_write(u64::MAX), HV_ACTLR_ENTSO);
+        assert_eq!(mask_actlr_el1_write(1 << 4), 0);
+    }
+
+    #[test]
+    fn hvf_tso_entso_smp_propagation_and_snapshot_restore() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+
+        let mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let vm = HvfVm::create_with_options(
+            Arc::clone(&mem),
+            2,
+            HvfVmOptions {
+                tso: true,
+                ipa_granule: IpaGranule::Auto,
+            },
+        )
+        .expect("HvfVm::create_with_options(tso=true)");
+        assert!(vm.tso_supported(), "macOS 15+ Apple Silicon HVF should support ACTLR_EL1.EnTSO");
+        assert!(vm.tso_enabled(), "HvfVm should record tso_enabled=true");
+
+        let entry_pc = RAM_BASE + 0x1000;
+        let sec_pc = RAM_BASE + 0x2000;
+        vm.configure_vcpu0_boot(entry_pc).expect("configure_vcpu0_boot");
+
+        let pl011 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(vm.spi_backend()).line(1, 0),
+        ));
+        let pl031 = Arc::new(Pl031::new());
+        let pci_bus = Arc::new(PciBus::new());
+        let ecam = crate::boot::ecam_layout_for_pa_bits(vm.ipa_bits());
+        let mmio = Arc::new(MmioBus::new(pl011, pl031, pci_bus, ecam));
+
+        // Park vCPUs with pending PSCI_CPU_ON on vCPU 1 and capture snapshot:
+        // verifies EnTSO propagates to both vCPU 0 and PSCI-started secondary vCPU 1.
+        vm.paused_flag.store(true, Ordering::Release);
+        let captured = {
+            let (mu, cv) = &*vm.shared;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            st.psci[1].online = true;
+            st.psci[1].pending_on = Some((sec_pc, 0x55aa));
+            st.runtime_mmio = Some(mmio);
+            st.runtime_mem = Some(Arc::clone(&mem));
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+            while st.parked < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            st.capture_now = unsafe { mach_absolute_time() };
+            st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
+            st.captured = 0;
+            st.vcpu_snaps.fill(None);
+            cv.notify_all();
+            while st.captured < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            let snap0 = st.vcpu_snaps[0].take().unwrap().unwrap();
+            let snap1 = st.vcpu_snaps[1].take().unwrap().unwrap();
+            let actlr_id = tag_reg(REG_TAG_SYS, HV_SYS_ACTLR as u64);
+            let get_actlr = |s: &VcpuSnapshot| -> Option<u64> {
+                s.regs
+                    .iter()
+                    .find(|r| r.id == actlr_id)
+                    .map(|r| u64::from_le_bytes(r.data[..8].try_into().unwrap()))
+            };
+            assert_eq!(get_actlr(&snap0), Some(HV_ACTLR_ENTSO), "vcpu0 ACTLR_EL1.EnTSO must be 1");
+            assert_eq!(
+                get_actlr(&snap1),
+                Some(HV_ACTLR_ENTSO),
+                "PSCI secondary vcpu1 ACTLR_EL1.EnTSO must be 1"
+            );
+            let gic_blob = capture_hvf_gic_state().expect("capture_hvf_gic_state");
+            VmSnapshot {
+                meta: SnapshotMeta {
+                    arch_id: ARCH_HVF_AARCH64,
+                    gic_version: GicVersion::V3,
+                    host_page_size: current_host_page_size(),
+                    ipa_bits: vm.ipa_bits(),
+                    ecam_base: ecam.base,
+                    ecam_size: ecam.size,
+                    ram_base: RAM_BASE,
+                    ram_size: mem.len() as u64,
+                    ram_nonzero_pages: 0,
+                    num_cpus: 2,
+                    guest_mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+                    disk_sizes: Vec::new(),
+                },
+                vcpus: vec![snap0, snap1],
+                vgic: VgicSnapshot {
+                    gic_version: GicVersion::V3,
+                    nr_irqs: HVF_VGIC_NR_IRQS,
+                    dist_u32: Vec::new(),
+                    dist_u64: Vec::new(),
+                    redist_u32: Vec::new(),
+                    redist_u64: Vec::new(),
+                    cpu_sysregs: Vec::new(),
+                    gicv2_banked_dist: Vec::new(),
+                    gicv2_cpu_regs: Vec::new(),
+                    level_ppi: Vec::new(),
+                    level_spi: Vec::new(),
+                    hvf_gic_state: gic_blob,
+                },
+                devices: DevicesSnapshot {
+                    spi_sources: [0u64; crate::irq::MAX_SPIS],
+                    pl011: crate::pl011::Pl011Snapshot {
+                        rx_fifo: Vec::new(),
+                        rsr: 0,
+                        ilpr: 0,
+                        ibrd: 0,
+                        fbrd: 0,
+                        lcr_h: 0,
+                        cr: 0,
+                        ifls: 0,
+                        imsc: 0,
+                        ris: 0,
+                        dmacr: 0,
+                    },
+                    pl031: crate::pl031::Pl031Snapshot {
+                        mr: 0,
+                        lr: 0,
+                        cr: 1,
+                        imsc: 0,
+                        ris: 0,
+                    },
+                    pci: crate::pci::PciBusSnapshot {
+                        host_bridge_config: [0u8; 256],
+                        slots: Vec::new(),
+                    },
+                    domain_ip_cache: Vec::new(),
+                    virtio_inputs: Vec::new(),
+                    virtio_sound: None,
+                    vmgenid: None,
+                    hvf_meta: Some(HvfMetaSnapshot {
+                        flags: HVF_META_FLAG_TSO_POLICY,
+                        ipa_granule_bytes: vm.ipa_granule().bytes() as u32,
+                    }),
+                },
+            }
+        };
+        assert!(snapshot_tso_policy(&captured));
+        drop(vm);
+
+        // Restore into a fresh VM without --tso: snapshot's EnTSO=1 must be preserved on all vCPUs.
+        let mut vm2 = HvfVm::create_empty_for_restore(2, captured.meta.ipa_bits)
+            .expect("create_empty_for_restore");
+        vm2.attach_memory(Arc::clone(&mem)).expect("attach_memory");
+        assert!(!vm2.tso_enabled(), "fresh non-TSO VM starts with tso_enabled=false");
+        vm2.restore_state(&captured).expect("restore_state preserves TSO");
+        assert!(
+            vm2.tso_enabled(),
+            "restore_state must set tso_enabled=true when restored snapshot has TSO policy"
+        );
+        drop(vm2);
+
+        // Restore a WO snapshot (ACTLR=0, hvf_meta flags=0) into a VM with --tso: EnTSO=1 must be forced on.
+        let mut wo_snap = captured;
+        wo_snap.devices.hvf_meta = Some(HvfMetaSnapshot {
+            flags: 0,
+            ipa_granule_bytes: wo_snap
+                .devices
+                .hvf_meta
+                .map_or(16384, |m| m.ipa_granule_bytes),
+        });
+        let actlr_id = tag_reg(REG_TAG_SYS, HV_SYS_ACTLR as u64);
+        for v in &mut wo_snap.vcpus {
+            for r in &mut v.regs {
+                if r.id == actlr_id {
+                    r.data = 0u64.to_le_bytes().to_vec();
+                }
+            }
+        }
+        assert!(!snapshot_tso_policy(&wo_snap));
+        let mut vm3 = HvfVm::create_empty_for_restore_with_options(
+            2,
+            wo_snap.meta.ipa_bits,
+            HvfVmOptions {
+                tso: true,
+                ipa_granule: IpaGranule::Auto,
+            },
+        )
+        .expect("create_empty_for_restore_with_options(tso=true)");
+        vm3.attach_memory(Arc::clone(&mem)).expect("attach_memory");
+        vm3.restore_state(&wo_snap).expect("restore_state with --tso override");
+        assert!(vm3.tso_enabled());
+        drop(vm3);
+
+        // 2. End-to-end live SMP PSCI_CPU_ON64 test: vCPU 0 brings up vCPU 1 via HVC,
+        // both vCPUs execute MRS ACTLR_EL1 and write their observed values into shared RAM,
+        // then vCPU 0 issues PSCI_SYSTEM_OFF.
+        let smp_mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let out0_gpa = RAM_BASE + 0x8000;
+        let out1_gpa = RAM_BASE + 0x8008;
+        let sec_entry = RAM_BASE + 0x2000;
+        // vCPU 0 program at RAM_BASE:
+        //   mrs  x4, actlr_el1          (0xd538_1024)
+        //   str  x4, [x10]              (0xf900_0144)  ; store vcpu0 ACTLR into out0_gpa
+        //   movz x0, #0x0003            (0xd280_0060)  ; PSCI_CPU_ON64 = 0xc400_0003
+        //   movk x0, #0xc400, lsl #16   (0xf2b8_8000)
+        //   movz x1, #1                 (0xd280_0021)  ; target MPIDR affinity = 1
+        //   mov  x2, x11                (0xaa0b_03e2)  ; entry_pc = sec_entry
+        //   mov  x3, x12                (0xaa0c_03e3)  ; context_id = out1_gpa
+        //   hvc  #0                     (0xd400_0002)
+        // loop:
+        //   ldar x5, [x12]              (0xc8df_fd85)  ; wait for vcpu1 to write non-zero
+        //   cbz  x5, loop (-4)          (0xb4ff_ffe5)
+        //   movz x0, #0x0008            (0xd280_0100)  ; PSCI_SYSTEM_OFF = 0x8400_0008
+        //   movk x0, #0x8400, lsl #16   (0xf2b0_8000)
+        //   hvc  #0                     (0xd400_0002)
+        // Use simple movz/movk for addresses so we don't rely on x10..x12 init:
+        //   x10 = RAM_BASE + 0x8000 = 0x4000_8000
+        //   x11 = RAM_BASE + 0x2000 = 0x4000_2000
+        //   x12 = RAM_BASE + 0x8008 = 0x4000_8008
+        let v0_code: [u32; 19] = [
+            0xd290_000a, // movz x10, #0x8000
+            0xf2a8_000a, // movk x10, #0x4000, lsl #16
+            0xd284_000b, // movz x11, #0x2000
+            0xf2a8_000b, // movk x11, #0x4000, lsl #16
+            0xd290_010c, // movz x12, #0x8008
+            0xf2a8_000c, // movk x12, #0x4000, lsl #16
+            0xd538_1024, // mrs  x4, actlr_el1
+            0xf900_0144, // str  x4, [x10]
+            0xd280_0060, // movz x0, #0x0003
+            0xf2b8_8000, // movk x0, #0xc400, lsl #16 (PSCI_CPU_ON64)
+            0xd280_0021, // movz x1, #1
+            0xaa0b_03e2, // mov  x2, x11
+            0xaa0c_03e3, // mov  x3, x12
+            0xd400_0002, // hvc  #0
+            0xc8df_fd85, // ldar x5, [x12]
+            0xb4ff_ffe5, // cbz  x5, -4
+            0xd280_0100, // movz x0, #0x0008
+            0xf2b0_8000, // movk x0, #0x8400, lsl #16 (PSCI_SYSTEM_OFF)
+            0xd400_0002, // hvc  #0
+        ];
+        for (i, insn) in v0_code.iter().enumerate() {
+            smp_mem
+                .write_slice(RAM_BASE + (i as u64) * 4, &insn.to_le_bytes())
+                .unwrap();
+        }
+        // vCPU 1 program at sec_entry (x0 = out1_gpa):
+        //   mrs  x4, actlr_el1          (0xd538_1024)
+        //   orr  x4, x4, #0x100         (0xb278_0084) ; set marker bit 8 so non-zero even if 0
+        //   stlr x4, [x0]               (0xc89f_fc04)
+        //   b    .                      (0x1400_0000)
+        let v1_code: [u32; 4] = [0xd538_1024, 0xb278_0084, 0xc89f_fc04, 0x1400_0000];
+        for (i, insn) in v1_code.iter().enumerate() {
+            smp_mem
+                .write_slice(sec_entry + (i as u64) * 4, &insn.to_le_bytes())
+                .unwrap();
+        }
+        unsafe {
+            extern "C" {
+                fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+            }
+            sys_icache_invalidate(smp_mem.host_ptr().cast(), 0x4000);
+        }
+
+        let mut smp_vm = HvfVm::create_with_options(
+            Arc::clone(&smp_mem),
+            2,
+            HvfVmOptions {
+                tso: true,
+                ipa_granule: IpaGranule::Auto,
+            },
+        )
+        .expect("smp HvfVm with tso=true");
+        smp_vm.configure_vcpu0_boot(RAM_BASE).unwrap();
+        let smp_pl011 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(smp_vm.spi_backend()).line(1, 0),
+        ));
+        let smp_pl031 = Arc::new(Pl031::new());
+        let smp_pci = Arc::new(PciBus::new());
+        let smp_ecam = crate::boot::ecam_layout_for_pa_bits(smp_vm.ipa_bits());
+        let smp_mmio = Arc::new(MmioBus::new(smp_pl011, smp_pl031, smp_pci, smp_ecam));
+        let (wake_r, wake_w) = create_nonblock_pipe().unwrap();
+        {
+            let (mu, cv) = &*smp_vm.shared;
+            let mut st = mu.lock().unwrap();
+            st.runtime_mmio = Some(smp_mmio);
+            st.runtime_mem = Some(Arc::clone(&smp_mem));
+            st.wake_write_fd = wake_w.as_raw_fd();
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !smp_vm.shutdown.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 2-vCPU PSCI_CPU_ON + EnTSO guest to execute PSCI_SYSTEM_OFF"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        smp_vm.stop_and_join_vcpus();
+        let run_err = smp_vm.shared.0.lock().unwrap().first_err.take();
+        drop(wake_w);
+        drop(wake_r);
+        drop(smp_vm);
+        assert_eq!(run_err, None, "unexpected vCPU error during SMP TSO test");
+        let mut b0 = [0u8; 8];
+        let mut b1 = [0u8; 8];
+        smp_mem.read_slice(out0_gpa, &mut b0).unwrap();
+        smp_mem.read_slice(out1_gpa, &mut b1).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(b0),
+            HV_ACTLR_ENTSO,
+            "vCPU 0 guest MRS ACTLR_EL1 must observe EnTSO=1"
+        );
+        assert_eq!(
+            u64::from_le_bytes(b1),
+            0x100 | HV_ACTLR_ENTSO,
+            "PSCI secondary vCPU 1 guest MRS ACTLR_EL1 must observe EnTSO=1"
+        );
+    }
+
+    #[test]
+    fn hvf_4k_ipa_granule_live_mapping_and_guest_execution() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+        if !supports_ipa_granule_api() {
+            eprintln!("skipping 4K IPA granule hardware test (requires macOS 26+)");
+            return;
+        }
+
+        // 1. Verify HvfVm created with 4K IPA granule maps a 4K-aligned (non-16K) region cleanly.
+        let vm = HvfVm::create_empty_slot_with_options(
+            1,
+            HvfVmOptions {
+                tso: true,
+                ipa_granule: IpaGranule::Granule4K,
+            },
+        )
+        .expect("HvfVm with 4K IPA granule");
+        assert_eq!(vm.ipa_granule(), ActiveIpaGranule::Granule4K);
+        assert!(
+            vm.ipa_bits() <= 40,
+            "4K IPA granule ceiling must not exceed 40-bit (1 TiB), got {}",
+            vm.ipa_bits()
+        );
+
+        let backing = GuestMemory::allocate(RAM_BASE, 64 * 1024).unwrap();
+        let host_4k = unsafe { backing.host_ptr().add(4096) };
+        let ipa_4k = RAM_BASE + 0x1000;
+        // Misaligned 2K size must fail validation before hv_vm_map.
+        assert!(unsafe {
+            vm.map_region(host_4k.cast(), ipa_4k, 2048, HV_MEMORY_READ | HV_MEMORY_WRITE)
+        }
+        .is_err());
+        // 4K-aligned VA + 4K-aligned IPA + 4K size succeeds under 4K granule.
+        unsafe {
+            vm.map_region(
+                host_4k.cast(),
+                ipa_4k,
+                4096,
+                HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+            )
+            .expect("4K map_region at non-16K IPA");
+            vm.protect_region(ipa_4k, 4096, HV_MEMORY_READ | HV_MEMORY_EXEC)
+                .expect("4K protect_region");
+            vm.unmap_region(ipa_4k, 4096).expect("4K unmap_region");
+        }
+        drop(vm);
+
+        // 2. Verify guest execution directly from a 4K-aligned non-16K IPA page with TSO active.
+        create_hv_vm_with_config(40, ActiveIpaGranule::Granule4K, true)
+            .expect("create 4K IPA VM");
+        // Program at ipa_4k (RAM_BASE + 0x1000):
+        //   mrs x0, actlr_el1       (0xd538_1020)
+        //   mov x2, #0x1337         (0xd282_66e2)
+        //   str x2, [x1]            (0xf900_0022)
+        //   hvc #0                  (0xd400_0002)
+        let code: [u32; 4] = [0xd538_1020, 0xd282_66e2, 0xf900_0022, 0xd400_0002];
+        for (i, insn) in code.iter().enumerate() {
+            backing
+                .write_slice(RAM_BASE + 4096 + (i as u64) * 4, &insn.to_le_bytes())
+                .unwrap();
+        }
+        unsafe {
+            extern "C" {
+                fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+            }
+            sys_icache_invalidate(backing.host_ptr().add(4096).cast(), 64);
+        }
+        let data_ipa = RAM_BASE + 0x3000;
+        let data_host = unsafe { backing.host_ptr().add(0x3000) };
+        hv_check(
+            unsafe {
+                hv_vm_map(
+                    host_4k.cast(),
+                    ipa_4k,
+                    4096,
+                    HV_MEMORY_READ | HV_MEMORY_EXEC,
+                )
+            },
+            "hv_vm_map(4k code)",
+        )
+        .unwrap();
+        hv_check(
+            unsafe {
+                hv_vm_map(
+                    data_host.cast(),
+                    data_ipa,
+                    4096,
+                    HV_MEMORY_READ | HV_MEMORY_WRITE,
+                )
+            },
+            "hv_vm_map(4k data)",
+        )
+        .unwrap();
+
+        let mut vcpu: HvVcpu = 0;
+        let mut exit_ptr: *const HvVcpuExit = std::ptr::null();
+        hv_check(
+            unsafe { hv_vcpu_create(&mut vcpu, &mut exit_ptr, std::ptr::null_mut()) },
+            "hv_vcpu_create",
+        )
+        .unwrap();
+        enable_vcpu_tso(vcpu).expect("enable_vcpu_tso");
+        set_reg(vcpu, HV_REG_CPSR, PSTATE_EL1H_MASKED).unwrap();
+        set_reg(vcpu, HV_REG_PC, ipa_4k).unwrap();
+        set_reg(vcpu, HV_REG_X0 + 1, data_ipa).unwrap();
+        hv_check(unsafe { hv_vcpu_run(vcpu) }, "hv_vcpu_run").unwrap();
+        let exit = unsafe { *exit_ptr };
+        assert_eq!(exit.reason, HV_EXIT_EXCEPTION);
+        assert_eq!((exit.exception.syndrome >> 26) & 0x3f, EC_HVC64);
+        assert_eq!(
+            get_reg(vcpu, HV_REG_X0).unwrap(),
+            HV_ACTLR_ENTSO,
+            "guest MRS ACTLR_EL1 must observe EnTSO=1"
+        );
+        let mut written = [0u8; 8];
+        backing.read_slice(RAM_BASE + 0x3000, &mut written).unwrap();
+        assert_eq!(u64::from_le_bytes(written), 0x1337);
+
+        unsafe {
+            let _ = hv_vcpu_destroy(vcpu);
+            let _ = hv_vm_unmap(ipa_4k, 4096);
+            let _ = hv_vm_unmap(data_ipa, 4096);
+            let _ = hv_vm_destroy();
+        }
+
+        // 3. Verify 16K granule rejects 4K-only IPA alignment before calling hv_vm_map.
+        let vm16 = HvfVm::create_empty_slot_with_options(
+            1,
+            HvfVmOptions {
+                tso: false,
+                ipa_granule: IpaGranule::Granule16K,
+            },
+        )
+        .expect("HvfVm with 16K IPA granule");
+        assert_eq!(vm16.ipa_granule(), ActiveIpaGranule::Granule16K);
+        assert!(unsafe {
+            vm16.map_region(host_4k.cast(), ipa_4k, 4096, HV_MEMORY_READ | HV_MEMORY_WRITE)
+        }
+        .is_err());
+        drop(vm16);
+    }
+
+    #[test]
+    fn hvf_vcpu_invalidate_tlb_live_ops_and_stage1_shootdown() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+        if !supports_vcpu_invalidate_tlb() {
+            eprintln!("skipping hv_vcpu_invalidate_tlb hardware test (requires macOS 27+)");
+            return;
+        }
+
+        // 1. Verify HvfVm::invalidate_tlb_all succeeds on a multi-vCPU VM both pre-run() and while paused.
+        let vm = HvfVm::create_empty_slot(2).expect("HvfVm::create_empty_slot(2)");
+        vm.invalidate_tlb_all(HvTlbiOp::Vmalle1is, crate::hvf_sys::tlbi_vmall_param())
+            .expect("invalidate_tlb_all(VMALLE1IS) pre-run");
+        vm.invalidate_tlb_all(HvTlbiOp::Aside1is, crate::hvf_sys::tlbi_asid_param(1))
+            .expect("invalidate_tlb_all(ASIDE1IS) pre-run");
+
+        let pause_mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let pl011 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(vm.spi_backend()).line(1, 0),
+        ));
+        let pl031 = Arc::new(Pl031::new());
+        let pci_bus = Arc::new(PciBus::new());
+        let ecam = crate::boot::ecam_layout_for_pa_bits(vm.ipa_bits());
+        let mmio = Arc::new(MmioBus::new(pl011, pl031, pci_bus, ecam));
+        vm.paused_flag.store(true, Ordering::Release);
+        {
+            let (mu, cv) = &*vm.shared;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            st.runtime_mmio = Some(mmio);
+            st.runtime_mem = Some(pause_mem);
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+            while st.parked < 2 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        vm.invalidate_tlb_all(HvTlbiOp::Vmalle1is, crate::hvf_sys::tlbi_vmall_param())
+            .expect("invalidate_tlb_all(VMALLE1IS) while paused");
+        drop(vm);
+
+        // 2. Verify all 10 HvTlbiOp variants + live Stage-1 4K PTE shootdown via VAE1IS.
+        hv_check(unsafe { hv_vm_create(std::ptr::null_mut()) }, "hv_vm_create").unwrap();
+        let ram_len = 2 * 1024 * 1024;
+        let mem = GuestMemory::allocate(RAM_BASE, ram_len).unwrap();
+        hv_check(
+            unsafe {
+                hv_vm_map(
+                    mem.host_ptr().cast(),
+                    RAM_BASE,
+                    ram_len,
+                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+                )
+            },
+            "hv_vm_map",
+        )
+        .unwrap();
+
+        let mut vcpu: HvVcpu = 0;
+        let mut exit_ptr: *const HvVcpuExit = std::ptr::null();
+        hv_check(
+            unsafe { hv_vcpu_create(&mut vcpu, &mut exit_ptr, std::ptr::null_mut()) },
+            "hv_vcpu_create",
+        )
+        .unwrap();
+
+        for &op in &crate::hvf_sys::HV_TLBI_ALL_OPS {
+            invalidate_vcpu_tlb(vcpu, op, 0)
+                .unwrap_or_else(|e| panic!("TLBI op {op:?} failed: {e}"));
+        }
+
+        // Build 3-level 4 KiB Stage-1 page tables (39-bit VA, T0SZ=25):
+        //   VA 0x4000_0000..0x8000_0000 -> 1 GiB identity block (RAM_BASE)
+        //   VA 0x0000_0000..0x0000_1000 -> 4 KiB page_a initially, remapped to page_b via TLBI.
+        let l1_pa = RAM_BASE + 0x10_000;
+        let l2_pa = RAM_BASE + 0x11_000;
+        let l3_pa = RAM_BASE + 0x12_000;
+        let page_a_pa = RAM_BASE + 0x20_000;
+        let page_b_pa = RAM_BASE + 0x21_000;
+
+        let pte_table = |pa: u64| pa | 0b11;
+        let pte_block = |pa: u64| pa | (1 << 10) | (3 << 8) | 0b01; // AF | SH_IS | Block
+        let pte_page = |pa: u64| pa | (1 << 10) | (3 << 8) | 0b11; // AF | SH_IS | Page
+
+        mem.write_slice(l1_pa, &pte_table(l2_pa).to_le_bytes()).unwrap();
+        mem.write_slice(l1_pa + 8, &pte_block(RAM_BASE).to_le_bytes())
+            .unwrap();
+        mem.write_slice(l2_pa, &pte_table(l3_pa).to_le_bytes()).unwrap();
+        mem.write_slice(l3_pa, &pte_page(page_a_pa).to_le_bytes())
+            .unwrap();
+        mem.write_slice(page_a_pa, &0x1111_2222_3333_4444u64.to_le_bytes())
+            .unwrap();
+        mem.write_slice(page_b_pa, &0x5555_6666_7777_8888u64.to_le_bytes())
+            .unwrap();
+
+        // Guest program at RAM_BASE:
+        //   ldr x0, [x2]   (0xf940_0040) -> reads VA 0x0 -> page_a
+        //   hvc #0         (0xd400_0002)
+        //   ldr x1, [x2]   (0xf940_0041) -> reads VA 0x0 after host PTE update + VAE1IS -> page_b
+        //   hvc #0         (0xd400_0002)
+        let code: [u32; 4] = [0xf940_0040, 0xd400_0002, 0xf940_0041, 0xd400_0002];
+        for (i, insn) in code.iter().enumerate() {
+            mem.write_slice(RAM_BASE + (i as u64) * 4, &insn.to_le_bytes())
+                .unwrap();
+        }
+        unsafe {
+            extern "C" {
+                fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+            }
+            sys_icache_invalidate(mem.host_ptr().cast(), 64);
+        }
+
+        let tcr = 25u64
+            | (0b01 << 8)
+            | (0b01 << 10)
+            | (0b11 << 12)
+            | (1 << 23)
+            | (0b010u64 << 32);
+        let default_sctlr = get_sys_reg(vcpu, HV_SYS_SCTLR).unwrap();
+        set_sys_reg(vcpu, HV_SYS_MAIR_EL1, 0xff).unwrap();
+        set_sys_reg(vcpu, HV_SYS_TCR, tcr).unwrap();
+        set_sys_reg(vcpu, HV_SYS_TTBR0, l1_pa).unwrap();
+        set_sys_reg(vcpu, HV_SYS_SCTLR, default_sctlr | (1 << 0) | (1 << 2) | (1 << 12)).unwrap();
+        set_reg(vcpu, HV_REG_CPSR, PSTATE_EL1H_MASKED).unwrap();
+        set_reg(vcpu, HV_REG_PC, RAM_BASE).unwrap();
+        set_reg(vcpu, HV_REG_X0 + 2, 0).unwrap();
+
+        hv_check(unsafe { hv_vcpu_run(vcpu) }, "hv_vcpu_run #1").unwrap();
+        assert_eq!(get_reg(vcpu, HV_REG_X0).unwrap(), 0x1111_2222_3333_4444);
+
+        // Update L3 PTE from page_a to page_b and invalidate VA 0x0 with HV_TLBI_OP_VAE1IS.
+        mem.write_slice(l3_pa, &pte_page(page_b_pa).to_le_bytes())
+            .unwrap();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        invalidate_vcpu_tlb(vcpu, HvTlbiOp::Vae1is, crate::hvf_sys::tlbi_va_param(0, 0))
+            .expect("invalidate_vcpu_tlb(VAE1IS)");
+
+        hv_check(unsafe { hv_vcpu_run(vcpu) }, "hv_vcpu_run #2").unwrap();
+        assert_eq!(
+            get_reg(vcpu, HV_REG_X0 + 1).unwrap(),
+            0x5555_6666_7777_8888,
+            "guest must observe remapped page_b after hv_vcpu_invalidate_tlb(VAE1IS)"
+        );
+
+        unsafe {
+            let _ = hv_vcpu_destroy(vcpu);
+            let _ = hv_vm_unmap(RAM_BASE, ram_len);
+            let _ = hv_vm_destroy();
+        }
+    }
+
+    #[test]
+    fn hvf_capture_epoch_restores_pending_on_when_psci_init_fails() {
+        // Failed PSCI_CPU_ON init during snapshot capture must return Err, skip capture,
+        // and restore pending_on so a subsequent resume cannot run an uninitialized vCPU.
+        let mut capture_called = false;
+        let (res, restored) = materialize_pending_psci_for_capture(
+            Some((0x4000_2000, 0x55aa)),
+            |_pc, _ctx| Err("injected TSO init error".to_string()),
+            || {
+                capture_called = true;
+                Ok::<u64, String>(42)
+            },
+        );
+        assert!(res.is_err());
+        assert!(!capture_called);
+        assert_eq!(restored, Some((0x4000_2000, 0x55aa)));
+
+        // Successful PSCI_CPU_ON init consumes pending_on even if capture later succeeds or fails.
+        let (ok_res, ok_restored) = materialize_pending_psci_for_capture(
+            Some((0x4000_2000, 0x55aa)),
+            |pc, ctx| {
+                assert_eq!((pc, ctx), (0x4000_2000, 0x55aa));
+                Ok(())
+            },
+            || Ok::<u64, String>(99),
+        );
+        assert_eq!(ok_res.unwrap(), 99);
+        assert_eq!(ok_restored, None);
+
+        let (cap_err_res, cap_err_restored) = materialize_pending_psci_for_capture(
+            Some((0x4000_2000, 0x55aa)),
+            |_pc, _ctx| Ok(()),
+            || Err::<u64, String>("capture failed after init".to_string()),
+        );
+        assert!(cap_err_res.is_err());
+        assert_eq!(cap_err_restored, None);
+
+        // No pending_on skips init and captures directly.
+        let mut init_called = false;
+        let (none_res, none_restored) = materialize_pending_psci_for_capture(
+            None,
+            |_pc, _ctx| {
+                init_called = true;
+                Ok(())
+            },
+            || Ok::<u64, String>(7),
+        );
+        assert!(!init_called);
+        assert_eq!(none_res.unwrap(), 7);
+        assert_eq!(none_restored, None);
+    }
+
+    #[test]
+    fn hvf_restore_granule_resolution_and_slot_validation() {
+        let meta_4k = HvfMetaSnapshot {
+            flags: 0,
+            ipa_granule_bytes: 4096,
+        };
+        let meta_16k = HvfMetaSnapshot {
+            flags: HVF_META_FLAG_TSO_POLICY,
+            ipa_granule_bytes: 16384,
+        };
+
+        // Legacy snapshots without hvf_meta preserve the requested CLI granule.
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Auto, None).unwrap(),
+            IpaGranule::Auto
+        );
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Granule4K, None).unwrap(),
+            IpaGranule::Granule4K
+        );
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Granule16K, None).unwrap(),
+            IpaGranule::Granule16K
+        );
+
+        // Auto inherits the snapshot's recorded Stage-2 IPA granule; mismatches fail closed.
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Auto, Some(meta_4k)).unwrap(),
+            IpaGranule::Granule4K
+        );
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Granule4K, Some(meta_4k)).unwrap(),
+            IpaGranule::Granule4K
+        );
+        assert!(resolve_restore_hvf_ipa_granule(IpaGranule::Granule16K, Some(meta_4k)).is_err());
+
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Auto, Some(meta_16k)).unwrap(),
+            IpaGranule::Granule16K
+        );
+        assert_eq!(
+            resolve_restore_hvf_ipa_granule(IpaGranule::Granule16K, Some(meta_16k)).unwrap(),
+            IpaGranule::Granule16K
+        );
+        assert!(resolve_restore_hvf_ipa_granule(IpaGranule::Granule4K, Some(meta_16k)).is_err());
+
+        // Malformed hvf_meta fails closed.
+        let bad_gran = HvfMetaSnapshot {
+            flags: 0,
+            ipa_granule_bytes: 8192,
+        };
+        let bad_flags = HvfMetaSnapshot {
+            flags: 1 << 3,
+            ipa_granule_bytes: 4096,
+        };
+        assert!(resolve_restore_hvf_ipa_granule(IpaGranule::Auto, Some(bad_gran)).is_err());
+        assert!(resolve_restore_hvf_ipa_granule(IpaGranule::Auto, Some(bad_flags)).is_err());
+
+        // Warm-slot validation enforces exact match when hvf_meta is present and rejects
+        // legacy snapshots on 4K slots while allowing them on default 16K slots.
+        assert!(validate_slot_hvf_ipa_granule(ActiveIpaGranule::Granule4K, Some(meta_4k)).is_ok());
+        assert!(
+            validate_slot_hvf_ipa_granule(ActiveIpaGranule::Granule4K, Some(meta_16k)).is_err()
+        );
+        assert!(validate_slot_hvf_ipa_granule(ActiveIpaGranule::Granule4K, None).is_err());
+        assert!(
+            validate_slot_hvf_ipa_granule(ActiveIpaGranule::Granule16K, Some(meta_16k)).is_ok()
+        );
+        assert!(
+            validate_slot_hvf_ipa_granule(ActiveIpaGranule::Granule16K, Some(meta_4k)).is_err()
+        );
+        assert!(validate_slot_hvf_ipa_granule(ActiveIpaGranule::Granule16K, None).is_ok());
+    }
+
+    #[test]
+    fn hvf_invalidate_tlb_and_stage_sync_fail_closed_on_shutdown() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+        if !supports_vcpu_invalidate_tlb() {
+            eprintln!("skipping hv_vcpu_invalidate_tlb hardware test (requires macOS 27+)");
+            return;
+        }
+
+        // 1. Concurrent &self invalidate_tlb_all callers must be serialized cleanly both pre-run
+        // and while paused in VcpuStage::Running without epoch corruption.
+        let vm = HvfVm::create_empty_slot(2).expect("HvfVm::create_empty_slot(2)");
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                for _ in 0..20 {
+                    vm.invalidate_tlb_all(HvTlbiOp::Vmalle1is, crate::hvf_sys::tlbi_vmall_param())
+                        .expect("concurrent pre-run invalidate_tlb_all #1");
+                }
+            });
+            let t2 = s.spawn(|| {
+                for i in 0..20u16 {
+                    vm.invalidate_tlb_all(HvTlbiOp::Aside1is, crate::hvf_sys::tlbi_asid_param(i))
+                        .expect("concurrent pre-run invalidate_tlb_all #2");
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        let pause_mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let pl011 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(vm.spi_backend()).line(1, 0),
+        ));
+        let pl031 = Arc::new(Pl031::new());
+        let pci_bus = Arc::new(PciBus::new());
+        let ecam = crate::boot::ecam_layout_for_pa_bits(vm.ipa_bits());
+        let mmio = Arc::new(MmioBus::new(pl011, pl031, pci_bus, ecam));
+        vm.paused_flag.store(true, Ordering::Release);
+        {
+            let (mu, cv) = &*vm.shared;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            st.runtime_mmio = Some(mmio);
+            st.runtime_mem = Some(pause_mem);
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+            while st.parked < 2 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                for _ in 0..20 {
+                    vm.invalidate_tlb_all(HvTlbiOp::Vmalle1is, crate::hvf_sys::tlbi_vmall_param())
+                        .expect("concurrent paused invalidate_tlb_all #1");
+                }
+            });
+            let t2 = s.spawn(|| {
+                for i in 0..20u16 {
+                    vm.invalidate_tlb_all(HvTlbiOp::Aside1is, crate::hvf_sys::tlbi_asid_param(i))
+                        .expect("concurrent paused invalidate_tlb_all #2");
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        // Setting shutdown while paused/running must make invalidate_tlb_all fail closed.
+        vm.shutdown.store(true, Ordering::Release);
+        vm.shared.1.notify_all();
+        assert!(
+            vm.invalidate_tlb_all(HvTlbiOp::Vmalle1is, 0).is_err(),
+            "invalidate_tlb_all must fail closed when shutdown is active"
+        );
+        drop(vm);
+
+        // 2. VcpuStage::Shutdown must never be overwritten and must reject both invalidate_tlb_all
+        // and run_stage_sync even if the atomic shutdown flag is not checked first.
+        let mut vm2 = HvfVm::create_empty_slot(1).expect("HvfVm::create_empty_slot(1)");
+        vm2.stop_and_join_vcpus();
+        assert!(vm2.invalidate_tlb_all(HvTlbiOp::Vmalle1is, 0).is_err());
+        assert!(vm2
+            .run_stage_sync(VcpuStage::InvalidateTlb(HvTlbiOp::Vmalle1is, 0))
+            .is_err());
+        assert!(matches!(
+            vm2.shared.0.lock().unwrap().stage,
+            VcpuStage::Shutdown
+        ));
+
+        vm2.shutdown.store(false, Ordering::Release);
+        assert!(vm2.invalidate_tlb_all(HvTlbiOp::Vmalle1is, 0).is_err());
+        assert!(vm2
+            .run_stage_sync(VcpuStage::InvalidateTlb(HvTlbiOp::Vmalle1is, 0))
+            .is_err());
+        assert!(
+            matches!(vm2.shared.0.lock().unwrap().stage, VcpuStage::Shutdown),
+            "VcpuStage::Shutdown must not be overwritten by invalidate_tlb_all or run_stage_sync"
+        );
+        vm2.shutdown.store(true, Ordering::Release);
+        drop(vm2);
+    }
+
+    #[test]
+    fn hvf_mixed_tso_snapshot_policy_and_atomic_restore_state() {
+        let _guard = HVF_TEST_LOCK.lock().unwrap();
+        if !hvf_entitled() {
+            eprintln!("skipping live HVF hardware test (test binary lacks com.apple.security.hypervisor)");
+            return;
+        }
+        let mem = Arc::new(GuestMemory::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap());
+        let vm = HvfVm::create_with_options(
+            Arc::clone(&mem),
+            2,
+            HvfVmOptions {
+                tso: false,
+                ipa_granule: IpaGranule::Granule16K,
+            },
+        )
+        .expect("non-TSO 16K HvfVm");
+        if !vm.tso_supported() {
+            eprintln!("skipping live HVF mixed-TSO test (host lacks ACTLR_EL1.EnTSO)");
+            return;
+        }
+        vm.configure_vcpu0_boot(RAM_BASE + 0x1000).unwrap();
+
+        let pl011 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(vm.spi_backend()).line(1, 0),
+        ));
+        let pl031 = Arc::new(Pl031::new());
+        let pci_bus = Arc::new(PciBus::new());
+        let ecam = crate::boot::ecam_layout_for_pa_bits(vm.ipa_bits());
+        let mmio = Arc::new(MmioBus::new(pl011, pl031, pci_bus, ecam));
+        vm.paused_flag.store(true, Ordering::Release);
+        let mut base_snap = {
+            let (mu, cv) = &*vm.shared;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            st.runtime_mmio = Some(mmio);
+            st.runtime_mem = Some(Arc::clone(&mem));
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+            while st.parked < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            st.capture_now = unsafe { mach_absolute_time() };
+            st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
+            st.captured = 0;
+            st.vcpu_snaps.fill(None);
+            cv.notify_all();
+            while st.captured < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            let snap0 = st.vcpu_snaps[0].take().unwrap().unwrap();
+            let snap1 = st.vcpu_snaps[1].take().unwrap().unwrap();
+            let gic_blob = capture_hvf_gic_state().expect("capture_hvf_gic_state");
+            VmSnapshot {
+                meta: SnapshotMeta {
+                    arch_id: ARCH_HVF_AARCH64,
+                    gic_version: GicVersion::V3,
+                    host_page_size: current_host_page_size(),
+                    ipa_bits: vm.ipa_bits(),
+                    ecam_base: ecam.base,
+                    ecam_size: ecam.size,
+                    ram_base: RAM_BASE,
+                    ram_size: mem.len() as u64,
+                    ram_nonzero_pages: 0,
+                    num_cpus: 2,
+                    guest_mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+                    disk_sizes: Vec::new(),
+                },
+                vcpus: vec![snap0, snap1],
+                vgic: VgicSnapshot {
+                    gic_version: GicVersion::V3,
+                    nr_irqs: HVF_VGIC_NR_IRQS,
+                    dist_u32: Vec::new(),
+                    dist_u64: Vec::new(),
+                    redist_u32: Vec::new(),
+                    redist_u64: Vec::new(),
+                    cpu_sysregs: Vec::new(),
+                    gicv2_banked_dist: Vec::new(),
+                    gicv2_cpu_regs: Vec::new(),
+                    level_ppi: Vec::new(),
+                    level_spi: Vec::new(),
+                    hvf_gic_state: gic_blob,
+                },
+                devices: DevicesSnapshot {
+                    spi_sources: [0u64; crate::irq::MAX_SPIS],
+                    pl011: crate::pl011::Pl011Snapshot {
+                        rx_fifo: Vec::new(),
+                        rsr: 0,
+                        ilpr: 0,
+                        ibrd: 0,
+                        fbrd: 0,
+                        lcr_h: 0,
+                        cr: 0,
+                        ifls: 0,
+                        imsc: 0,
+                        ris: 0,
+                        dmacr: 0,
+                    },
+                    pl031: crate::pl031::Pl031Snapshot {
+                        mr: 0,
+                        lr: 0,
+                        cr: 1,
+                        imsc: 0,
+                        ris: 0,
+                    },
+                    pci: crate::pci::PciBusSnapshot {
+                        host_bridge_config: [0u8; 256],
+                        slots: Vec::new(),
+                    },
+                    domain_ip_cache: Vec::new(),
+                    virtio_inputs: Vec::new(),
+                    virtio_sound: None,
+                    vmgenid: None,
+                    hvf_meta: Some(HvfMetaSnapshot {
+                        flags: 0,
+                        ipa_granule_bytes: 16384,
+                    }),
+                },
+            }
+        };
+        drop(vm);
+
+        // Simulate dynamic guest MSR ACTLR_EL1=EnTSO on vCPU 0 only while vCPU 1 stays 0.
+        let actlr_id = tag_reg(REG_TAG_SYS, HV_SYS_ACTLR as u64);
+        let set_snap_actlr = |v: &mut VcpuSnapshot, val: u64| {
+            let mut found = false;
+            for r in &mut v.regs {
+                if r.id == actlr_id {
+                    r.data = val.to_le_bytes().to_vec();
+                    found = true;
+                }
+            }
+            assert!(found, "captured vCPU snapshot must contain ACTLR_EL1");
+        };
+        set_snap_actlr(&mut base_snap.vcpus[0], HV_ACTLR_ENTSO);
+        set_snap_actlr(&mut base_snap.vcpus[1], 0);
+
+        // Neither hvf_meta(flags=0) nor legacy (hvf_meta=None) may bleed single-vCPU EnTSO
+        // into VM-wide PSCI_CPU_ON policy.
+        assert!(!snapshot_tso_policy(&base_snap));
+        let mut mixed_legacy = base_snap.clone();
+        mixed_legacy.devices.hvf_meta = None;
+        assert!(!snapshot_tso_policy(&mixed_legacy));
+        set_snap_actlr(&mut mixed_legacy.vcpus[1], HV_ACTLR_ENTSO);
+        assert!(snapshot_tso_policy(&mixed_legacy));
+
+        // 1. Failed restore_state calls (granule mismatch, bad GIC blob, bad vCPU register)
+        // must fail closed without mutating VM state.
+        let mut vm2 = HvfVm::create_empty_for_restore_with_options(
+            2,
+            base_snap.meta.ipa_bits,
+            HvfVmOptions {
+                tso: false,
+                ipa_granule: IpaGranule::Granule16K,
+            },
+        )
+        .expect("create_empty_for_restore_with_options(16K)");
+        vm2.attach_memory(Arc::clone(&mem)).expect("attach_memory");
+        assert!(!vm2.tso_enabled());
+
+        // 1a. Mismatched 4K granule on a 16K VM fails before mutating VM state.
+        let mut wrong_gran = base_snap.clone();
+        wrong_gran.devices.hvf_meta = Some(HvfMetaSnapshot {
+            flags: HVF_META_FLAG_TSO_POLICY,
+            ipa_granule_bytes: 4096,
+        });
+        assert!(vm2.restore_state(&wrong_gran).is_err());
+        assert!(!vm2.tso_enabled());
+
+        // 1b. Corrupt GIC state blob fails inside hv_gic_set_state without mutating VM state.
+        let mut bad_gic = base_snap.clone();
+        bad_gic.devices.hvf_meta = Some(HvfMetaSnapshot {
+            flags: HVF_META_FLAG_TSO_POLICY,
+            ipa_granule_bytes: 16384,
+        });
+        bad_gic.vgic.hvf_gic_state = vec![0xff; 8];
+        assert!(vm2.restore_state(&bad_gic).is_err());
+        assert!(!vm2.tso_enabled());
+
+        // 1c. Invalid ACTLR_EL1 value fails inside ConfigureRestore without mutating VM state.
+        let mut bad_actlr = base_snap.clone();
+        bad_actlr.devices.hvf_meta = Some(HvfMetaSnapshot {
+            flags: HVF_META_FLAG_TSO_POLICY,
+            ipa_granule_bytes: 16384,
+        });
+        set_snap_actlr(&mut bad_actlr.vcpus[0], 0xdead);
+        assert!(vm2.restore_state(&bad_actlr).is_err());
+        assert!(!vm2.tso_enabled());
+
+        // 2. Restoring the mixed-TSO snapshot preserves per-vCPU ACTLR_EL1 while keeping
+        // VM-wide tso_enabled == false.
+        vm2.restore_state(&base_snap)
+            .expect("restore mixed-TSO snapshot");
+        assert!(
+            !vm2.tso_enabled(),
+            "dynamic per-vCPU EnTSO must not bleed into VM-wide PSCI_CPU_ON TSO policy"
+        );
+        let pl011_2 = Arc::new(Pl011::new(
+            crate::pl011::ConsoleSink::stdout(),
+            crate::irq::SpiMux::new(vm2.spi_backend()).line(1, 0),
+        ));
+        let pl031_2 = Arc::new(Pl031::new());
+        let pci_bus_2 = Arc::new(PciBus::new());
+        let mmio_2 = Arc::new(MmioBus::new(pl011_2, pl031_2, pci_bus_2, ecam));
+        vm2.paused_flag.store(true, Ordering::Release);
+        {
+            let (mu, cv) = &*vm2.shared;
+            let mut st = mu.lock().unwrap();
+            st.paused = true;
+            st.runtime_mmio = Some(mmio_2);
+            st.runtime_mem = Some(Arc::clone(&mem));
+            st.stage_epoch = st.stage_epoch.wrapping_add(1).max(1);
+            st.stage = VcpuStage::Running;
+            cv.notify_all();
+            while st.parked < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            st.capture_now = unsafe { mach_absolute_time() };
+            st.capture_epoch = st.capture_epoch.wrapping_add(1).max(1);
+            st.captured = 0;
+            st.vcpu_snaps.fill(None);
+            cv.notify_all();
+            while st.captured < 2 {
+                st = cv.wait(st).unwrap();
+            }
+            let s0 = st.vcpu_snaps[0].take().unwrap().unwrap();
+            let s1 = st.vcpu_snaps[1].take().unwrap().unwrap();
+            let get_actlr = |s: &VcpuSnapshot| -> Option<u64> {
+                s.regs
+                    .iter()
+                    .find(|r| r.id == actlr_id)
+                    .map(|r| u64::from_le_bytes(r.data[..8].try_into().unwrap()))
+            };
+            assert_eq!(
+                get_actlr(&s0),
+                Some(HV_ACTLR_ENTSO),
+                "vCPU 0 must retain its dynamic EnTSO=1 across snapshot restore"
+            );
+            assert_eq!(
+                get_actlr(&s1),
+                Some(0),
+                "vCPU 1 must retain its EnTSO=0 across snapshot restore"
+            );
+        }
+        drop(vm2);
     }
 }

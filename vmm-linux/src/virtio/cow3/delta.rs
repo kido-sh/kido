@@ -37,6 +37,9 @@ const MAX_DELTA_EXTENTS: u64 = 16 * 1024 * 1024;
 /// Upper bound on total expanded block entries (`data + tombstone`) loaded into memory during
 /// `KC3DLT01` delta verification/import (1M entries = 16 MiB index, 4 GiB logical delta).
 pub const MAX_DELTA_IMPORT_ENTRIES: u64 = 1_048_576;
+/// Maximum KC3DLT01 body size buffered in memory to compute the raw file SHA-256 in a single
+/// pass without re-reading the exported delta from disk (covers paused finalize increments).
+const SMALL_DELTA_HASH_MEM_CAP: usize = 4 * 1024 * 1024;
 const DELTA_BODY_DOMAIN: &[u8; 16] = b"KC3DLT01-BODY001";
 const DELTA_STREAM_DOMAIN: &[u8; 16] = b"KC3DLT01-FULL001";
 
@@ -196,6 +199,9 @@ pub struct DeltaExportStats {
     pub units_skipped: u64,
     pub base_sha256: [u8; 32],
     pub stream_sha256: [u8; 32],
+    /// Raw SHA-256 of the complete on-disk `KC3DLT01` file bytes when computed in-memory
+    /// during export (`body <= 4 MiB`), eliminating a full post-export disk re-read.
+    pub file_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +241,15 @@ fn compute_stream_sha256(hdr_raw: &[u8; DELTA_HDR_BYTES], body_sha256: &[u8; 32]
     h.finalize()
 }
 
+struct DeltaWriteSummary {
+    extent_count: u64,
+    data_blocks: u64,
+    tombstone_blocks: u64,
+    bytes_written: u64,
+    stream_sha256: [u8; 32],
+    file_sha256: Option<[u8; 32]>,
+}
+
 struct DeltaStreamWriter<'a> {
     file: &'a File,
     write_pos: u64,
@@ -246,6 +261,10 @@ struct DeltaStreamWriter<'a> {
     pending_start: u64,
     pending_count: u64,
     pending_buf: ZeroizingBytes,
+    /// Optional zeroizing raw body accumulator capped at `SMALL_DELTA_HASH_MEM_CAP` so
+    /// small deltas return the exact raw file SHA-256 without re-reading from disk or
+    /// leaving decrypted XTS plaintext in unzeroized heap memory.
+    raw_body_mem: Option<ZeroizingBytes>,
 }
 
 impl<'a> DeltaStreamWriter<'a> {
@@ -268,7 +287,18 @@ impl<'a> DeltaStreamWriter<'a> {
             pending_buf: ZeroizingBytes::with_capacity(
                 (MAX_DATA_EXTENT_BLOCKS as usize) * COW_BLOCK_SIZE_USIZE,
             ),
+            raw_body_mem: Some(ZeroizingBytes::with_capacity(0)),
         })
+    }
+
+    fn record_raw_body_chunk(&mut self, bytes: &[u8]) {
+        if let Some(ref mut mem) = self.raw_body_mem {
+            if mem.0.len().saturating_add(bytes.len()) <= SMALL_DELTA_HASH_MEM_CAP {
+                mem.0.extend_from_slice(bytes);
+            } else {
+                self.raw_body_mem = None;
+            }
+        }
     }
 
     fn flush_pending(&mut self) -> Result<(), String> {
@@ -280,12 +310,21 @@ impl<'a> DeltaStreamWriter<'a> {
             .map_err(|e| format!("write KC3DLT01 extent header: {e}"))?;
         self.write_pos += DELTA_EXT_HDR_BYTES as u64;
         self.body_hasher.update(&ext_hdr);
+        self.record_raw_body_chunk(&ext_hdr);
 
         if self.pending_kind == DELTA_KIND_DATA {
             write_all_at_retry(self.file, &self.pending_buf.0, self.write_pos)
                 .map_err(|e| format!("write KC3DLT01 extent payload: {e}"))?;
             self.write_pos += self.pending_buf.0.len() as u64;
             self.body_hasher.update(&self.pending_buf.0);
+            if let Some(ref mut mem) = self.raw_body_mem {
+                if mem.0.len().saturating_add(self.pending_buf.0.len()) <= SMALL_DELTA_HASH_MEM_CAP
+                {
+                    mem.0.extend_from_slice(&self.pending_buf.0);
+                } else {
+                    self.raw_body_mem = None;
+                }
+            }
             self.data_blocks += self.pending_count;
             self.pending_buf.clear_zeroized();
         } else {
@@ -335,7 +374,7 @@ impl<'a> DeltaStreamWriter<'a> {
         source_snap_id: u64,
         parent_snap_id: u64,
         base_sha256: [u8; 32],
-    ) -> Result<(u64, u64, u64, u64, [u8; 32]), String> {
+    ) -> Result<DeltaWriteSummary, String> {
         self.flush_pending()?;
         let body_sha256 = self.body_hasher.finalize();
         let hdr = DeltaHeader {
@@ -357,19 +396,28 @@ impl<'a> DeltaStreamWriter<'a> {
         trailer[0..8].copy_from_slice(&DELTA_TRAILER_MAGIC);
         trailer[8..40].copy_from_slice(&stream_sha256);
 
+        let file_sha256 = self.raw_body_mem.take().map(|body_mem| {
+            let mut fh = Sha256::new();
+            fh.update(&hdr_raw);
+            fh.update(&body_mem.0);
+            fh.update(&trailer);
+            fh.finalize()
+        });
+
         write_all_at_retry(self.file, &trailer, self.write_pos)
             .map_err(|e| format!("write KC3DLT01 trailer: {e}"))?;
         let total_bytes = self.write_pos + DELTA_TRAILER_BYTES as u64;
         write_all_at_retry(self.file, &hdr_raw, 0)
             .map_err(|e| format!("write KC3DLT01 header: {e}"))?;
         sync_all_retry(self.file).map_err(|e| format!("sync KC3DLT01 delta: {e}"))?;
-        Ok((
-            self.extent_count,
-            self.data_blocks,
-            self.tombstone_blocks,
-            total_bytes,
+        Ok(DeltaWriteSummary {
+            extent_count: self.extent_count,
+            data_blocks: self.data_blocks,
+            tombstone_blocks: self.tombstone_blocks,
+            bytes_written: total_bytes,
             stream_sha256,
-        ))
+            file_sha256,
+        })
     }
 }
 
@@ -1001,14 +1049,13 @@ impl Cow3Arena {
                 }
             }
 
-            let (extent_count, data_blocks, tombstone_blocks, bytes_written, stream_sha256) =
-                writer.finish(
-                    flags,
-                    self.hdr.disk_bytes,
-                    source_snap_id,
-                    parent_snap_id,
-                    self.hdr.base_sha256,
-                )?;
+            let summary = writer.finish(
+                flags,
+                self.hdr.disk_bytes,
+                source_snap_id,
+                parent_snap_id,
+                self.hdr.base_sha256,
+            )?;
 
             let rc = unsafe {
                 libc::renameat(
@@ -1032,15 +1079,16 @@ impl Cow3Arena {
                 source_snap_id,
                 parent_snap_id,
                 disk_bytes: self.hdr.disk_bytes,
-                extent_count,
-                data_blocks,
-                tombstone_blocks,
-                bytes_written,
+                extent_count: summary.extent_count,
+                data_blocks: summary.data_blocks,
+                tombstone_blocks: summary.tombstone_blocks,
+                bytes_written: summary.bytes_written,
                 subtrees_skipped_l0: skipped_l0,
                 subtrees_skipped_l1: skipped_l1,
                 units_skipped: skipped_units,
                 base_sha256: self.hdr.base_sha256,
-                stream_sha256,
+                stream_sha256: summary.stream_sha256,
+                file_sha256: summary.file_sha256,
             })
         })();
 
@@ -1093,6 +1141,12 @@ impl Cow3Arena {
             return Err(
                 "KC3DLT01 base_sha256 does not match destination arena base image".to_string(),
             );
+        }
+        if hdr.parent_snap_id != 0 && parent_snap_id == 0 {
+            return Err(format!(
+                "KC3DLT01 incremental delta requires non-zero destination parent snapshot (delta parent_snap_id={})",
+                hdr.parent_snap_id
+            ));
         }
 
         let total_entries_u64 = hdr
@@ -1638,6 +1692,46 @@ mod tests {
         assert!(
             if_err.contains("exceeded header limit"),
             "unexpected in-flight error: {if_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kc3dlt01_import_rejects_incremental_delta_onto_parent_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "kido-cow3-delta-reject-inc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0x22u8; 64 * 1024]).unwrap();
+
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        let cfg = Cow3Config::layout_4k();
+        let src_arena = Cow3Arena::create(&src_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut src_disk = Cow3Disk::from_arena(src_arena, None, false).unwrap();
+        src_disk.write_at(0, &[0xAAu8; 4096]).unwrap();
+        let s1 = src_disk.commit_snapshot().unwrap();
+        src_disk.write_at(4096, &[0xBBu8; 4096]).unwrap();
+        let s2 = src_disk.commit_snapshot().unwrap();
+
+        let inc_path = dir.join("inc.kc3d");
+        let stats = src_disk.export_delta_snapshot(s2, s1, &inc_path).unwrap();
+        assert_eq!(stats.parent_snap_id, s1);
+
+        let mut dst_arena = Cow3Arena::create(&dst_dir, &base_path, cfg, None).unwrap();
+        let err = dst_arena
+            .import_delta(&inc_path, 0)
+            .expect_err("importing incremental delta onto parent 0 must fail closed");
+        assert!(
+            err.contains("requires non-zero destination parent snapshot"),
+            "unexpected error: {err}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

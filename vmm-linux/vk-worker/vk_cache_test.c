@@ -103,7 +103,16 @@ static void test_roundtrip_and_corruption_rejection(const char *dir) {
   assert(read_crc == write_crc);
   assert(memcmp(read_buf, payload, sizeof(payload)) == 0);
   free(read_buf);
-  printf("  [PASS] atomic save & verified load round-trip\n");
+  read_buf = NULL;
+  assert(!kmtl_cache_read_blob_capped(path, &key, sizeof(payload) - 1u,
+                                      &read_buf, &read_len, NULL));
+  assert(read_buf == NULL);
+  assert(kmtl_cache_read_blob_capped(path, &key, sizeof(payload),
+                                     &read_buf, &read_len, NULL));
+  assert(read_len == sizeof(payload));
+  free(read_buf);
+  read_buf = NULL;
+  printf("  [PASS] atomic save & verified load round-trip (with per-caller cap)\n");
 
   /* 2. Key mismatches: UUID, driverVersion, vendorID, deviceID, air2_abi_tag. */
   kido_vk_cache_key_t bad_key = key;
@@ -203,10 +212,17 @@ static void test_disabled_open_and_debounce_state(void) {
   VkDevice fake_dev = (VkDevice)(uintptr_t)0x1;
   assert(kido_vk_cache_open(&c, fake_dev, &key, "none"));
   assert(!c.enabled);
+  assert(c.max_bytes == KIDO_VK_CACHE_MAX_BYTES);
   assert(kido_vk_cache_handle(&c) == VK_NULL_HANDLE);
   kido_vk_cache_mark_dirty(&c, 1000ULL);
   assert(!c.dirty);
   assert(!kido_vk_cache_maybe_flush(&c, fake_dev, 10000000000ULL));
+  kido_vk_cache_close(&c, fake_dev);
+
+  assert(kido_vk_cache_open_capped(&c, fake_dev, &key, "none",
+                                   KIDO_VK_CACHE_MALI_SOFT_MAX_BYTES));
+  assert(!c.enabled);
+  assert(c.max_bytes == KIDO_VK_CACHE_MALI_SOFT_MAX_BYTES);
   kido_vk_cache_close(&c, fake_dev);
 
   /* Verify mark_dirty & debounce timer gating without triggering Vulkan when below debounce. */

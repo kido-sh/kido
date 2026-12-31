@@ -197,6 +197,16 @@ static inline KidoMetalBufferSlot *_Nullable lookupClientBuffer(const kmtl_gfx_s
 }
 
 API_AVAILABLE(macos(27.0))
+static inline const uint8_t *_Nullable kmtlSlotCpuReadPtr(KidoMetalBufferSlot *slot) {
+  if (!slot) return NULL;
+  if (!slot.isPrivate && slot.hostPtr) return (const uint8_t *)slot.hostPtr;
+  if (slot.mtlBuffer && slot.mtlBuffer.storageMode != MTLStorageModePrivate) {
+    return (const uint8_t *)slot.mtlBuffer.contents;
+  }
+  return NULL;
+}
+
+API_AVAILABLE(macos(27.0))
 static inline KidoMetalAccelStructEntry *_Nullable lookupClientAccelStruct(const kmtl_gfx_state_t *g,
                                                                            uint64_t handle,
                                                                            uint32_t clientId) {
@@ -315,11 +325,12 @@ API_AVAILABLE(macos(27.0))
         if (pins && overflowOut) kmtl_pin_buffer(pins, overflowOut, vSlot);
 
         if (iSlot) {
-          if (!iSlot.isPrivate && iSlot.hostPtr) {
+          const uint8_t *idxCpuBase = kmtlSlotCpuReadPtr(iSlot);
+          if (idxCpuBase) {
             uint64_t vAvail = vReqLen - g.vertex_buf_offset;
             uint64_t numVerts = 1ULL + (vAvail - fmtBytes) / (uint64_t)stride;
             uint64_t idxCount = (uint64_t)g.triangle_count * 3ULL;
-            const uint8_t *iBase = (const uint8_t *)iSlot.hostPtr + g.index_buf_offset;
+            const uint8_t *iBase = idxCpuBase + g.index_buf_offset;
             if (g.index_type == 0u) {
               for (uint64_t k = 0; k < idxCount; k++) {
                 uint16_t idx16 = 0u;
@@ -425,9 +436,7 @@ API_AVAILABLE(macos(27.0))
           if (badReasonOut) *badReasonOut = @"invalid TLAS instance descriptor buffer handle";
           return nil;
         }
-        const uint8_t *hostInstPtr = (!instSlot.isPrivate && instSlot.hostPtr)
-                                         ? (const uint8_t *)instSlot.hostPtr
-                                         : NULL;
+        const uint8_t *hostInstPtr = kmtlSlotCpuReadPtr(instSlot);
         if (!kmtl_rt_validate_instance_buffer(hostInstPtr,
                                               instSlot.requestedLen,
                                               desc->instance_buf_offset,

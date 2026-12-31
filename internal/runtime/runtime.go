@@ -223,7 +223,7 @@ func (i *Info) container() *engine.Container {
 		GPUMaxMetal: i.GPUMaxMetal, GPUMinFamily: i.GPUMinFamily, GPUMaxFamily: i.GPUMaxFamily,
 		GPUDrainTimeoutMs: cloneInt64Ptr(i.GPUDrainTimeoutMs),
 		NPU:               i.NPU, NPUMemoryMB: i.NPUMemoryMB, NPUWorker: i.NPUWorker,
-		Display:           i.Display, DisplaySize: i.DisplaySize, DisplayTitle: i.DisplayTitle,
+		Display: i.Display, DisplaySize: i.DisplaySize, DisplayTitle: i.DisplayTitle,
 		DisplayCapture: i.DisplayCapture, Labels: i.Labels,
 	}
 }

@@ -29,12 +29,27 @@ pub fn monotonic_boottime_ns() -> u64 {
         .saturating_add(ts.tv_nsec as u64)
 }
 
-/// Tracks monotonic VM uptime and cumulative paused duration across `PAUSE`/`RESUME` transitions.
+/// Per-snapshot timing measurement returned when recording a completed `SNAPSHOT*` RPC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotTimingSample {
+    pub pause_us: u64,
+    pub total_us: u64,
+    pub durable: bool,
+}
+
+/// Tracks monotonic VM uptime, cumulative paused duration, and snapshot timing telemetry
+/// across `PAUSE`/`SNAPSHOT*`/`RESUME` transitions.
 #[derive(Debug, Clone, Copy)]
 pub struct VmRuntimeClock {
     start_ns: u64,
     paused_accum_ns: u64,
     pause_started_ns: Option<u64>,
+    last_pause_window_ns: u64,
+    snapshot_count: u64,
+    last_snapshot_durable: bool,
+    last_snapshot_total_us: u64,
+    last_snapshot_pause_us: u64,
+    total_snapshot_us: u64,
 }
 
 impl VmRuntimeClock {
@@ -47,6 +62,12 @@ impl VmRuntimeClock {
             start_ns,
             paused_accum_ns: 0,
             pause_started_ns: None,
+            last_pause_window_ns: 0,
+            snapshot_count: 0,
+            last_snapshot_durable: false,
+            last_snapshot_total_us: 0,
+            last_snapshot_pause_us: 0,
+            total_snapshot_us: 0,
         }
     }
 
@@ -66,10 +87,49 @@ impl VmRuntimeClock {
 
     pub fn on_resume_at(&mut self, now_ns: u64) {
         if let Some(since) = self.pause_started_ns.take() {
-            self.paused_accum_ns = self
-                .paused_accum_ns
-                .saturating_add(now_ns.saturating_sub(since));
+            let window_ns = now_ns.saturating_sub(since);
+            self.last_pause_window_ns = window_ns;
+            self.paused_accum_ns = self.paused_accum_ns.saturating_add(window_ns);
         }
+    }
+
+    /// Records a completed snapshot persistence window `[start_ns, end_ns]` and returns
+    /// microsecond timing telemetry (`pause_us` since `PAUSE` began, `total_us` for persist).
+    pub fn record_snapshot_at(
+        &mut self,
+        start_ns: u64,
+        end_ns: u64,
+        durable: bool,
+    ) -> SnapshotTimingSample {
+        let total_us = end_ns.saturating_sub(start_ns) / 1_000;
+        let pause_us = self
+            .pause_started_ns
+            .map(|since| end_ns.saturating_sub(since) / 1_000)
+            .unwrap_or(total_us)
+            .max(total_us);
+        self.snapshot_count = self.snapshot_count.saturating_add(1);
+        self.last_snapshot_durable = durable;
+        self.last_snapshot_total_us = total_us;
+        self.last_snapshot_pause_us = pause_us;
+        self.total_snapshot_us = self.total_snapshot_us.saturating_add(total_us);
+        SnapshotTimingSample {
+            pause_us,
+            total_us,
+            durable,
+        }
+    }
+
+    /// Formats a compact single-line JSON summary for the `SNAPSHOT_STATS` control RPC.
+    pub fn format_snapshot_stats_json(&self) -> String {
+        format!(
+            "{{\"count\":{},\"last_durable\":{},\"last_total_us\":{},\"last_pause_us\":{},\"last_pause_window_us\":{},\"total_snapshot_us\":{}}}",
+            self.snapshot_count,
+            self.last_snapshot_durable,
+            self.last_snapshot_total_us,
+            self.last_snapshot_pause_us,
+            self.last_pause_window_ns / 1_000,
+            self.total_snapshot_us,
+        )
     }
 
     /// Returns `(uptime_ns, paused_ns, is_paused)` at the current monotonic clock instant.
@@ -194,5 +254,22 @@ mod tests {
         let a = monotonic_boottime_ns();
         let b = monotonic_boottime_ns();
         assert!(b >= a);
+    }
+
+    #[test]
+    fn snapshot_timing_records_pause_and_total_microseconds() {
+        let mut clk = VmRuntimeClock::with_start_ns(1_000_000);
+        clk.on_pause_at(2_000_000);
+        let sample = clk.record_snapshot_at(2_500_000, 4_250_000, false);
+        assert_eq!(sample.total_us, 1_750);
+        assert_eq!(sample.pause_us, 2_250);
+        assert!(!sample.durable);
+        clk.on_resume_at(4_500_000);
+
+        let stats = clk.format_snapshot_stats_json();
+        assert_eq!(
+            stats,
+            "{\"count\":1,\"last_durable\":false,\"last_total_us\":1750,\"last_pause_us\":2250,\"last_pause_window_us\":2500,\"total_snapshot_us\":1750}"
+        );
     }
 }

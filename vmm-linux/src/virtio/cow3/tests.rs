@@ -2146,9 +2146,2169 @@ fn tenant_cow3_ro_open_uses_verified_v3_cache_while_strict_bypasses_and_tamper_f
     sha256_cache_write_tag(&cache_dir, "v3", strict_key_meta, &[0xFFu8; 32]);
     let _ro2 =
         Cow3Arena::open_ro_shared(&strict_arena, &strict_base, None, false, Some(&skey)).unwrap();
+    assert!(
+        !strict_arena.join("base.sha256.cache").exists(),
+        "strict Cow3Arena must never create arena-local base.sha256.cache"
+    );
+
+    // 3. Standard arena sidecar cache survives missing XDG v3 cache and fails closed on tamper.
+    let std_base = dir.join("std-sidecar-base.img");
+    let _stdb = write_pattern_base(&std_base, 256 * 1024);
+    let std_key = sha256_cache_key(&File::open(&std_base).unwrap()).unwrap();
+    let std_v3 = v3_cache_path(std_key);
+    cache_cleanup.push(std_v3.clone());
+    let std_arena = dir.join("std-sidecar-arena");
+    {
+        let _a = Cow3Arena::create(&std_arena, &std_base, Cow3Config::layout_4k(), None).unwrap();
+        assert!(std_arena.join("base.sha256.cache").exists());
+    }
+    // Remove global XDG v3 cache entry; reopening arena must hit arena-local sidecar cleanly.
+    let _ = std::fs::remove_file(&std_v3);
+    {
+        let _ro = Cow3Arena::open_ro_shared(&std_arena, &std_base, None, false, None).unwrap();
+    }
 
     for cf in cache_cleanup {
         let _ = std::fs::remove_file(&cf);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_large_sparse_over_3gib_spill_unwritable_cwd_and_reopen_consistency() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tmp_dir("cow3-3gib-spill");
+    let base_path = dir.join("base-3p5gib.img");
+    // 3.5 GiB sparse base image spanning 4 distinct L0 radix slots (> 3 GiB logical disk).
+    let disk_bytes: u64 = 3_758_096_384; // 3.5 GiB
+    let base_sentinels: &[(u64, u8)] = &[
+        (0, 0x11),
+        (512 * 1024 * 1024, 0x22),
+        (1024 * 1024 * 1024 + 4096, 0x33),
+        (2 * 1024 * 1024 * 1024 + 12 * 4096, 0x44),
+        (3 * 1024 * 1024 * 1024 + 8192, 0x55),
+        (disk_bytes - 4096, 0x66),
+    ];
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&base_path)
+            .unwrap();
+        f.set_len(disk_bytes).unwrap();
+        for &(off, pat) in base_sentinels {
+            f.write_all_at(&[pat; 4096], off).unwrap();
+        }
+    }
+
+    let arena_dir = dir.join("arena");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 64 * 1024 * 1024;
+    cfg.sync_on_commit = false;
+    {
+        let _arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    }
+
+    // Simulate an unwritable/Landlock-denied cwd as spill_dir (chmod 0500 on non-root)
+    // alongside a non-existent fallback path; persistent Cow3Disk MUST spill via arena_dir_fd.
+    let blocked_spill_dir = dir.join("blocked-spill-cwd");
+    std::fs::create_dir_all(&blocked_spill_dir).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&blocked_spill_dir, std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+    }
+    let tip_file = dir.join("cow3.tip");
+
+    // Use the real 128 MiB default ram_budget and write a 160 MiB continuous burst (spilling
+    // > 32 MiB to arena_dir_fd SpillStore across multiple 64 MiB segment rotations) PLUS
+    // sparse writes spanning > 3 GiB across all 4 L0 radix slots.
+    let burst_mib: usize = 160;
+    let burst_base_off: u64 = 3 * 1024 * 1024 * 1024; // starts at 3.0 GiB -> ends at 3.156 GiB
+    let sparse_writes: &[(u64, u8)] = &[
+        (4096, 0xa1),
+        (1024 * 1024 * 1024 + 8192, 0xa2),
+        (2 * 1024 * 1024 * 1024 + 4096, 0xa3),
+        (disk_bytes - 8192, 0xa4),
+    ];
+
+    let final_tip = {
+        let patch = Cow3ConfigPatch {
+            ram_budget: Some(128 * 1024 * 1024),
+            sync_on_commit: Some(false),
+            ..Default::default()
+        };
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            0,
+            Some(&patch),
+            false,
+            false,
+            None,
+            blocked_spill_dir.clone(),
+            Some(tip_file.clone()),
+        )
+        .unwrap();
+
+        for &(off, pat) in sparse_writes {
+            disk.write_at(off, &[pat; 4096]).unwrap();
+        }
+
+        // Stream 160 MiB at 3.0 GiB offset in 1 MiB writes without flushing in between so
+        // dirty blocks exceed the 128 MiB ram_budget and spill heavily via arena_dir_fd.
+        let mut chunk = vec![0u8; 1024 * 1024];
+        for m in 0..burst_mib {
+            for (p_idx, page) in chunk.chunks_exact_mut(4096).enumerate() {
+                let tag = ((m * 257 + p_idx * 13) & 0xff) as u8;
+                page.fill(tag);
+                page[0..8].copy_from_slice(&((m as u64) * 256 + p_idx as u64).to_le_bytes());
+            }
+            disk.write_at(burst_base_off + (m as u64) * (1024 * 1024), &chunk)
+                .unwrap();
+        }
+        assert!(
+            disk.ram_used_bytes() <= 128 * 1024 * 1024,
+            "RAM usage exceeded 128 MiB budget: {}",
+            disk.ram_used_bytes()
+        );
+
+        // Verify readback of spilled blocks BEFORE flush.
+        let mut page_buf = [0u8; 4096];
+        for &(off, pat) in sparse_writes {
+            disk.read_at(off, &mut page_buf).unwrap();
+            assert!(
+                page_buf.iter().all(|&b| b == pat),
+                "pre-flush readback mismatch for spilled sparse block at {off:#x}"
+            );
+        }
+
+        disk.flush(true).unwrap();
+        disk.active_snap_id()
+    };
+
+    let recorded_tip: u64 = std::fs::read_to_string(&tip_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(recorded_tip, final_tip);
+    assert!(final_tip >= 1);
+
+    let seg_count = std::fs::read_dir(arena_dir.join("segs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+    assert!(
+        seg_count >= 3,
+        "160 MiB flush into 64 MiB segments should rotate >= 3 segments (got {seg_count})"
+    );
+
+    // Reopen fresh from disk at final_tip and verify untouched base sentinels, sparse writes
+    // across > 3 GiB, and sampled/boundary pages across the entire 160 MiB burst.
+    {
+        let mut reopened = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            recorded_tip,
+            None,
+            true,
+            true,
+            None,
+            dir.join("ro-spill"),
+            None,
+        )
+        .unwrap();
+        let mut page_buf = [0u8; 4096];
+        for &(off, pat) in base_sentinels {
+            if off >= burst_base_off && off < burst_base_off + (burst_mib as u64) * 1024 * 1024 {
+                continue;
+            }
+            reopened.read_at(off, &mut page_buf).unwrap();
+            assert!(
+                page_buf.iter().all(|&b| b == pat),
+                "base sentinel corrupted at {off:#x}"
+            );
+        }
+        for &(off, pat) in sparse_writes {
+            reopened.read_at(off, &mut page_buf).unwrap();
+            assert!(
+                page_buf.iter().all(|&b| b == pat),
+                "reopened sparse write mismatch at {off:#x}"
+            );
+        }
+        for m in [0usize, 1, 31, 63, 64, 127, 128, 129, burst_mib - 1] {
+            for p_idx in [0usize, 17, 255] {
+                let off = burst_base_off + (m as u64) * (1024 * 1024) + (p_idx as u64) * 4096;
+                reopened.read_at(off, &mut page_buf).unwrap();
+                let want_seq = (m as u64) * 256 + p_idx as u64;
+                let want_tag = ((m * 257 + p_idx * 13) & 0xff) as u8;
+                assert_eq!(
+                    u64::from_le_bytes(page_buf[0..8].try_into().unwrap()),
+                    want_seq,
+                    "burst seq mismatch at m={m} p={p_idx}"
+                );
+                assert!(
+                    page_buf[8..].iter().all(|&b| b == want_tag),
+                    "burst payload mismatch at m={m} p={p_idx}"
+                );
+            }
+        }
+    }
+
+    if unsafe { libc::geteuid() } != 0 {
+        let _ = std::fs::set_permissions(&blocked_spill_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_write_at_atomicity_prevents_torn_flush_on_quota_or_spill_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tmp_dir("cow3-write-atomic");
+    let base_path = dir.join("base.img");
+    let base_bytes = write_pattern_base(&base_path, 256 * 1024);
+
+    // 1. Quota exhaustion on block 3 of a 4-block write MUST leave blocks 0..2 completely
+    //    untouched so a subsequent flush never commits a torn partial write.
+    let arena_quota = dir.join("arena-quota");
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.disk_quota = 4 * 4096; // room for 4 dirty blocks total
+    cfg.ram_budget = 64 * 1024;
+    cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&arena_quota, &base_path, cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Populate blocks 0 and 1 with valid committed transaction A.
+        disk.write_at(0, &[0xAAu8; 8192]).unwrap();
+        disk.flush(true).unwrap();
+
+        // Write block 2 (now 3 of 4 quota blocks used, 1 block left).
+        disk.write_at(2 * 4096, &[0xBBu8; 4096]).unwrap();
+
+        // Attempt a 4-block multi-block write across blocks 0..4 (needs 2 new blocks: blk 3
+        // exceeds quota; blk 0, 1 are already committed so new dirty allocs for 0, 1, 3 = 3 > 1).
+        let torn_payload = vec![0xEEu8; 4 * 4096];
+        assert_eq!(disk.write_at(0, &torn_payload), Err(CowError::NoSpace));
+
+        // Every block must retain its exact pre-failure bytes (ZERO torn blocks!).
+        let mut got = vec![0u8; 4 * 4096];
+        disk.read_at(0, &mut got).unwrap();
+        assert!(got[0..8192].iter().all(|&b| b == 0xAA));
+        assert!(got[8192..12288].iter().all(|&b| b == 0xBB));
+        assert_eq!(&got[12288..16384], &base_bytes[12288..16384]);
+
+        disk.flush(true).unwrap();
+    }
+
+    // Reopen and verify committed state has ZERO bytes from the failed 0xEE write.
+    {
+        let mut reopened = Cow3Disk::open_from_path(
+            &arena_quota.join(HEADER_FILE_NAME),
+            &base_path,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let mut got = vec![0u8; 4 * 4096];
+        reopened.read_at(0, &mut got).unwrap();
+        assert!(got[0..8192].iter().all(|&b| b == 0xAA));
+        assert!(got[8192..12288].iter().all(|&b| b == 0xBB));
+        assert_eq!(&got[12288..16384], &base_bytes[12288..16384]);
+    }
+
+    // 2. Spill creation failure mid multi-block write MUST also be strictly atomic (no partial
+    //    blocks mutated before the block that triggers spill).
+    if unsafe { libc::geteuid() } != 0 {
+        let arena_spill = dir.join("arena-spill-fail");
+        let mut scfg = Cow3Config::layout_4k();
+        scfg.ram_budget = 8 * 1024; // 2 blocks fit in RAM
+        scfg.sync_on_commit = false;
+        {
+            let _a = Cow3Arena::create(&arena_spill, &base_path, scfg, None).unwrap();
+        }
+        let ro_spill_dir = dir.join("ro-spill");
+        std::fs::create_dir_all(&ro_spill_dir).unwrap();
+        std::fs::set_permissions(&ro_spill_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let patch = Cow3ConfigPatch {
+            ram_budget: Some(8 * 1024),
+            ..Default::default()
+        };
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_spill,
+            &base_path,
+            0,
+            Some(&patch),
+            false,
+            true,
+            None,
+            ro_spill_dir.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Fill 1 block in RAM (block 0 = 0x41).
+        disk.write_at(0, &[0x41u8; 4096]).unwrap();
+
+        // Make arena_spill temporarily read-only too so BOTH spill_dir and arena_dir_fd fail EACCES.
+        std::fs::set_permissions(&arena_spill, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Attempt a 4-block write spanning blocks 0..4 (exceeds 2-block ram_budget -> requires spill).
+        let write_res = disk.write_at(0, &[0x99u8; 4 * 4096]);
+        std::fs::set_permissions(&arena_spill, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ro_spill_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(write_res.is_err(), "expected spill EACCES error");
+
+        // Block 0 MUST still be 0x41 and blocks 1..4 MUST still match base (zero torn mutation!).
+        let mut got = vec![0u8; 4 * 4096];
+        disk.read_at(0, &mut got).unwrap();
+        assert!(got[0..4096].iter().all(|&b| b == 0x41));
+        assert_eq!(&got[4096..16384], &base_bytes[4096..16384]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_shared_writer_300_flushes_spill_discard_and_reboot_reopen_consistency() {
+    let dir = unique_tmp_dir("cow3-300-flushes");
+    let base_path = dir.join("base.img");
+    let disk_size = 2 * 1024 * 1024usize; // 2 MiB (512 blocks)
+    let base_bytes = write_pattern_base(&base_path, disk_size);
+    let arena_dir = dir.join("arena");
+    let tip_file = dir.join("cow3.tip");
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 1024 * 1024; // 1 MiB segments -> forces many rotations across 300 flushes
+    cfg.ram_budget = 16 * 1024; // 4 blocks in RAM -> forces heavy spilling every flush
+    cfg.sync_on_commit = false;
+    {
+        let _arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    }
+
+    let mut shadow = base_bytes.clone();
+    let mut prng: u64 = 0x517c_c1b7_2722_0a95;
+    let mut next_u64 = || -> u64 {
+        prng ^= prng << 13;
+        prng ^= prng >> 7;
+        prng ^= prng << 17;
+        prng
+    };
+
+    let patch = Cow3ConfigPatch {
+        ram_budget: Some(16 * 1024),
+        sync_on_commit: Some(false),
+        ..Default::default()
+    };
+
+    let final_tip = {
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            0,
+            Some(&patch),
+            false,
+            false,
+            None,
+            dir.join("unused-spill"),
+            Some(tip_file.clone()),
+        )
+        .unwrap();
+
+        for round in 0..300u32 {
+            // Mix multi-block writes (> ram_budget to force direct spill + eviction),
+            // unaligned 512-byte partial-block RMW writes, spilled-block overwrites, and discards.
+            let num_ops = 4 + (next_u64() % 5) as usize;
+            for op in 0..num_ops {
+                let kind = (next_u64() % 10) as u8;
+                if kind < 6 {
+                    // Multi-block write (up to 6 blocks = 24 KiB > 16 KiB ram_budget).
+                    let sectors = 1 + (next_u64() % 48) as usize;
+                    let len = sectors * 512;
+                    let max_sec = (disk_size - len) / 512;
+                    let start_off = ((next_u64() as usize) % (max_sec + 1)) * 512;
+                    let mut payload = vec![0u8; len];
+                    let seed = ((round as usize).wrapping_mul(37) + op * 11) as u8;
+                    for (idx, b) in payload.iter_mut().enumerate() {
+                        *b = seed.wrapping_add((idx as u8).wrapping_mul(7));
+                    }
+                    disk.write_at(start_off as u64, &payload).unwrap();
+                    shadow[start_off..start_off + len].copy_from_slice(&payload);
+                } else if kind < 8 {
+                    // Discard (mix of full 4 KiB blocks and unaligned 512 B sectors).
+                    let sectors = 1 + (next_u64() % 16) as usize;
+                    let len = sectors * 512;
+                    let max_sec = (disk_size - len) / 512;
+                    let start_off = ((next_u64() as usize) % (max_sec + 1)) * 512;
+                    disk.discard_range(start_off as u64, len as u64).unwrap();
+                    shadow[start_off..start_off + len].fill(0);
+                } else {
+                    // Spot readback verification against shadow before flush.
+                    let sectors = 1 + (next_u64() % 32) as usize;
+                    let len = sectors * 512;
+                    let max_sec = (disk_size - len) / 512;
+                    let start_off = ((next_u64() as usize) % (max_sec + 1)) * 512;
+                    let mut got = vec![0u8; len];
+                    disk.read_at(start_off as u64, &mut got).unwrap();
+                    assert_eq!(
+                        got,
+                        shadow[start_off..start_off + len],
+                        "pre-flush mismatch on round {round} op {op} at {start_off:#x}"
+                    );
+                }
+            }
+            assert!(
+                disk.ram_used_bytes() <= 16 * 1024,
+                "ram_used_bytes {} exceeded 16 KiB on round {round}",
+                disk.ram_used_bytes()
+            );
+            disk.flush(true).unwrap();
+        }
+        disk.active_snap_id()
+    };
+
+    let recorded_tip: u64 = std::fs::read_to_string(&tip_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(recorded_tip, final_tip);
+    assert!(recorded_tip >= 270, "expected >= 270 flushes, got {recorded_tip}");
+
+    // 1. Clean reboot reopen at recorded_tip must match shadow bit-for-bit across entire disk.
+    {
+        let mut reopened = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            recorded_tip,
+            None,
+            true,
+            true,
+            None,
+            dir.join("ro-spill"),
+            None,
+        )
+        .unwrap();
+        let mut full = vec![0u8; disk_size];
+        reopened.read_at(0, &mut full).unwrap();
+        assert_eq!(full, shadow, "clean reboot reopen mismatch at TIP={recorded_tip}");
+    }
+
+    // 2. Simulate abrupt crash: dirty blocks without flush (auto_commit_on_flush=false) +
+    //    torn partial manifest frame appended to manifest.log. Reopening must recover cleanly
+    //    to recorded_tip with 100% bit-exact shadow equality.
+    {
+        let mut crash_disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            recorded_tip,
+            Some(&patch),
+            false,
+            false,
+            None,
+            dir.join("crash-spill"),
+            Some(tip_file.clone()),
+        )
+        .unwrap();
+        crash_disk.set_auto_commit_on_flush(false);
+        crash_disk.write_at(0, &[0xFFu8; 32 * 1024]).unwrap();
+        drop(crash_disk);
+    }
+    {
+        use std::io::Write;
+        let mut mf = OpenOptions::new()
+            .append(true)
+            .open(arena_dir.join(MANIFEST_FILE_NAME))
+            .unwrap();
+        let mut torn = Vec::new();
+        torn.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+        torn.extend_from_slice(&64u32.to_le_bytes());
+        torn.push(5); // REC_CREATE_SNAP_V2
+        torn.extend_from_slice(&[0u8; 11]); // truncated mid-record
+        mf.write_all(&torn).unwrap();
+        mf.sync_all().unwrap();
+    }
+
+    {
+        let mut recovered = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        assert!(recovered.recovered_torn_tail());
+        let mut full = vec![0u8; disk_size];
+        recovered
+            .read_snapshot_range(recorded_tip, 0, &mut full)
+            .unwrap();
+        assert_eq!(
+            full, shadow,
+            "post-crash recovered image mismatch at TIP={recorded_tip}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_hardened_spill_unique_xts_tweaks_and_discard_flush_barrier() {
+    let dir = unique_tmp_dir("cow3-xts-spill-barrier");
+    let base_path = dir.join("base.img");
+    let base_bytes = write_pattern_base(&base_path, 512 * 1024);
+
+    // 1. Strict encrypted spill: repeatedly spill, reload, overwrite, and re-spill the same
+    //    blocks under tiny ram_budget (both direct-spill=0 and 2-block RAM budget).
+    for ram_budget in [0u64, 8 * 1024] {
+        let arena_dir = dir.join(format!("strict-{ram_budget}"));
+        let key_path = arena_dir.join("master.key");
+        let key = generate_strict_key_file(&key_path).unwrap();
+        let mut cfg = Cow3Config::layout_4k();
+        cfg.isolation = IsolationProfile::Strict;
+        cfg.dedup_offline = false;
+        cfg.ram_budget = ram_budget;
+        cfg.sync_on_commit = false;
+
+        let tip_file = dir.join(format!("tip-{ram_budget}"));
+        {
+            let _a = Cow3Arena::create_with_key(&arena_dir, &base_path, cfg, Some(&key)).unwrap();
+        }
+        let patch = Cow3ConfigPatch {
+            ram_budget: Some(ram_budget),
+            sync_on_commit: Some(false),
+            ..Default::default()
+        };
+        let spill_dir = dir.join(format!("spill-{ram_budget}"));
+        std::fs::create_dir_all(&spill_dir).unwrap();
+
+        let snap = {
+            let mut disk = Cow3Disk::open_shared_arena(
+                &arena_dir,
+                &base_path,
+                0,
+                Some(&patch),
+                false,
+                false,
+                Some(ZeroizingKey(key.0)),
+                spill_dir,
+                Some(tip_file.clone()),
+            )
+            .unwrap();
+            for iter in 0..8u8 {
+                // Write 6 blocks (exceeds both 0 and 8 KiB budgets) overwriting the same logical
+                // blocks across iterations so every re-spill uses a distinct XTS tweak.
+                let mut payload = vec![0u8; 6 * 4096];
+                for b in 0..6usize {
+                    payload[b * 4096..(b + 1) * 4096].fill(0x20 + iter * 8 + b as u8);
+                }
+                disk.write_at(0, &payload).unwrap();
+                let mut verify = vec![0u8; 6 * 4096];
+                disk.read_at(0, &mut verify).unwrap();
+                assert_eq!(verify, payload);
+            }
+            disk.flush(true).unwrap();
+            disk.active_snap_id()
+        };
+
+        let mut ro = Cow3Arena::open_ro_shared(&arena_dir, &base_path, None, false, Some(&key))
+            .unwrap();
+        let mut out = vec![0u8; 6 * 4096];
+        ro.read_snapshot_range(snap, 0, &mut out).unwrap();
+        for b in 0..6usize {
+            assert!(out[b * 4096..(b + 1) * 4096]
+                .iter()
+                .all(|&v| v == 0x20 + 7 * 8 + b as u8));
+        }
+    }
+
+    // 2. Large discard while uncommitted dirty data writes are pending MUST NOT commit
+    //    unflushed data writes ahead of guest VIRTIO_BLK_T_FLUSH.
+    let barrier_arena = dir.join("barrier-arena");
+    let big_base = dir.join("big-base.img");
+    {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&big_base)
+            .unwrap();
+        f.set_len(32 * 1024 * 1024).unwrap(); // 8192 blocks
+        f.write_all_at(&base_bytes[..4096], 0).unwrap();
+    }
+    let mut bcfg = Cow3Config::layout_4k();
+    bcfg.ram_budget = 64 * 1024; // max_pending_tombstones clamps to MIN_PENDING_TOMBSTONES = 4096
+    bcfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&barrier_arena, &big_base, bcfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        let snap_before = disk.active_snap_id();
+
+        // Dirty block 0 without flushing, then discard 5000 blocks (> max_pending_tombstones).
+        disk.write_at(0, &[0xDDu8; 4096]).unwrap();
+        disk.discard_range(4096, 5000 * 4096).unwrap();
+        assert_eq!(
+            disk.active_snap_id(),
+            snap_before,
+            "discard with pending dirty data must not break flush barrier by committing early"
+        );
+
+        disk.flush(true).unwrap();
+        assert!(disk.active_snap_id() > snap_before);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_incremental_manifest_shared_flush_direct_seg_read_and_inram_overwrite() {
+    use crate::cow3::DirectReadExtent;
+    let dir = unique_tmp_dir("cow3-fastpaths");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_path = dir.join("cow3.tip");
+    let disk_bytes = 256 * 4096usize;
+    let base_data = write_pattern_base(&base_path, disk_bytes);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    drop(arena);
+
+    // Open two concurrent shared-arena writers against the same arena.
+    let mut disk_a = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.join("spill-a"),
+        Some(tip_path.clone()),
+    )
+    .unwrap();
+    let mut disk_b = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.join("spill-b"),
+        None,
+    )
+    .unwrap();
+
+    // 1. Single-block InRam overwrite fast path + atomicity on read_src error.
+    disk_a.write_at(4096, &[0x33u8; 4096]).unwrap();
+    disk_a.write_at(4096 + 512, &[0x77u8; 512]).unwrap();
+    let err = disk_a.write_at_from_fn(4096, 4096, |_, _| Err(CowError::Io(libc::EIO)));
+    assert_eq!(err, Err(CowError::Io(libc::EIO)));
+    let mut blk1 = [0u8; 4096];
+    disk_a.read_at(4096, &mut blk1).unwrap();
+    assert!(blk1[..512].iter().all(|&b| b == 0x33));
+    assert!(blk1[512..1024].iter().all(|&b| b == 0x77));
+    assert!(blk1[1024..].iter().all(|&b| b == 0x33));
+
+    // 2. Repeated flushes on disk_a exercise 0-byte incremental manifest reload & active seg reuse.
+    disk_a.write_at(8192, &[0x44u8; 4096]).unwrap();
+    disk_a.flush(true).unwrap();
+    let tip1 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert_eq!(tip1, disk_a.active_snap_id());
+
+    // 3. Concurrent commit by disk_b appends to manifest.log; disk_a must replay delta cleanly.
+    disk_b.write_at(16384, &[0x55u8; 4096]).unwrap();
+    let snap_b = disk_b.commit_snapshot().unwrap();
+    assert!(snap_b > tip1);
+
+    // 4. External manifest checkpoint replaces manifest.log inode; disk_a must fall back seamlessly.
+    {
+        let mut meta_arena = Cow3Arena::open_meta_rw_blocking(&arena_dir, None, None).unwrap();
+        meta_arena.checkpoint_manifest().unwrap();
+    }
+    disk_a.write_at(12288, &[0x66u8; 4096]).unwrap();
+    disk_a.flush(true).unwrap();
+    let tip2 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(tip2 > snap_b);
+
+    // 5. Lock-free plan_direct_read spans Base (blk 0) + committed Seg (blk 1..=3) + Base (blk 4).
+    let plan = disk_a
+        .plan_direct_read(0, 5 * 4096)
+        .unwrap()
+        .expect("mixed Base + unencrypted Seg read must return a lock-free DirectReadPlan");
+    assert!(
+        plan.extents
+            .iter()
+            .any(|e| matches!(e, DirectReadExtent::Seg { .. })),
+        "expected coalesced DirectReadExtent::Seg in plan"
+    );
+    let mut assembled = Vec::with_capacity(5 * 4096);
+    for ext in plan.extents {
+        match ext {
+            DirectReadExtent::Base { file_off, len } => {
+                let mut tmp = vec![0u8; len];
+                plan.base_file.read_exact_at(&mut tmp, file_off).unwrap();
+                assembled.extend_from_slice(&tmp);
+            }
+            DirectReadExtent::Seg {
+                file,
+                file_off,
+                len,
+            } => {
+                let mut tmp = vec![0u8; len];
+                file.read_exact_at(&mut tmp, file_off).unwrap();
+                assembled.extend_from_slice(&tmp);
+            }
+            DirectReadExtent::Zero { len } => {
+                assembled.resize(assembled.len() + len, 0);
+            }
+        }
+    }
+    assert_eq!(&assembled[0..4096], &base_data[0..4096]);
+    assert_eq!(&assembled[4096..8192], &blk1[..]);
+    assert!(assembled[8192..12288].iter().all(|&b| b == 0x44));
+    assert!(assembled[12288..16384].iter().all(|&b| b == 0x66));
+    assert_eq!(&assembled[16384..20480], &base_data[16384..20480]);
+
+    drop(disk_a);
+    drop(disk_b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_prezeroed_manifest_segment_and_atomic_tip_survive_reopen_and_external_replace() {
+    let dir = unique_tmp_dir("prezero-tip");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_path = dir.join("cow3.tip");
+    let _base = write_pattern_base(&base_path, 512 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 64 * 1024 * 1024;
+    cfg.sync_on_commit = true;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    drop(arena);
+
+    let mut disk = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.clone(),
+        Some(tip_path.clone()),
+    )
+    .unwrap();
+
+    // Drive enough synced flushes to cross the 4 KiB manifest pre-zeroing watermark and
+    // trigger 4 MiB active segment pre-zeroing with atomic tip updates.
+    for round in 1u8..=40 {
+        let off = ((round as u64) % 16) * 4096;
+        disk.write_at(off, &[round; 4096]).unwrap();
+        disk.flush(true).unwrap();
+    }
+
+    let tip_before = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+
+    disk.write_at(0, &[0x99u8; 4096]).unwrap();
+    disk.flush(true).unwrap();
+    let tip_mid = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(tip_mid > tip_before);
+
+    // Externally replacing tip_path still persists the next flush cleanly.
+    write_tip_file_atomic(&tip_path, tip_mid).unwrap();
+    disk.write_at(4096, &[0x77u8; 4096]).unwrap();
+    disk.flush(true).unwrap();
+    let tip_final = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(tip_final > tip_mid);
+
+    // While live, manifest.log carries its 256 KiB pre-zeroed chunk and a concurrent RO
+    // reopen must read it cleanly without flagging a torn tail.
+    let live_man_len = std::fs::metadata(arena_dir.join(MANIFEST_FILE_NAME))
+        .unwrap()
+        .len();
+    assert_eq!(live_man_len, 256 * 1024);
+    {
+        let mut live_ro = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+        assert!(!live_ro.recovered_torn_tail());
+        let mut buf = [0u8; 4096];
+        live_ro.read_snapshot_range(tip_final, 0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x99));
+    }
+    drop(disk);
+
+    // Clean shutdown trims manifest.log back to exact valid record length.
+    let closed_man_len = std::fs::metadata(arena_dir.join(MANIFEST_FILE_NAME))
+        .unwrap()
+        .len();
+    assert!(closed_man_len < live_man_len && closed_man_len > 4096);
+
+    // Reopen fresh arena from disk: pre-zeroed segment tail and trimmed manifest must NOT
+    // flag torn tail and must read back every committed block bit-exact.
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    assert!(!reopened.recovered_torn_tail());
+    let mut buf = [0u8; 4096];
+    reopened.read_snapshot_range(tip_final, 0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x99));
+    reopened
+        .read_snapshot_range(tip_final, 4096, &mut buf)
+        .unwrap();
+    assert!(buf.iter().all(|&b| b == 0x77));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_prezeroed_manifest_recovers_all_torn_tail_variants_in_rw_and_ro_modes() {
+    let dir = unique_tmp_dir("prezero-torn-tail");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_path = dir.join("cow3.tip");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 64 * 1024 * 1024;
+    cfg.sync_on_commit = true;
+    drop(Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap());
+
+    let mut disk = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.clone(),
+        Some(tip_path.clone()),
+    )
+    .unwrap();
+    for round in 1u8..=45 {
+        disk.write_at(((round as u64) % 8) * 4096, &[round; 4096])
+            .unwrap();
+        disk.flush(true).unwrap();
+    }
+    disk.write_at(0, &[0xCCu8; 4096]).unwrap();
+    disk.flush(true).unwrap();
+    let committed_tip = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+
+    // Capture the live 256 KiB pre-zeroed manifest bytes and exact valid record end.
+    let man_path = arena_dir.join(MANIFEST_FILE_NAME);
+    let live_man_bytes = std::fs::read(&man_path).unwrap();
+    assert_eq!(live_man_bytes.len(), 256 * 1024);
+    let valid_end = disk.arena().manifest_file_len() as usize;
+    assert!(valid_end > 4096 && valid_end + 128 < live_man_bytes.len());
+    drop(disk);
+
+    let magic = crate::cow3::format::MAN_MAGIC.to_le_bytes();
+    let variants: [(&str, Vec<u8>); 4] = [
+        // (a) 4-byte MAN_MAGIC flushed with zeroed rec_len == 0 in pre-zeroed chunk.
+        ("magic_only_zero_len", magic.to_vec()),
+        // (b) Valid magic + partial/undersized rec_len (8 bytes) in pre-zeroed chunk.
+        ("short_invalid_rec_len", {
+            let mut v = magic.to_vec();
+            v.extend_from_slice(&8u32.to_le_bytes());
+            v.push(5); // REC_CREATE_SNAP_V2
+            v
+        }),
+        // (c) Valid header + valid rec_len + non-zero payload with bad CRC inside 256 KiB chunk.
+        ("corrupt_crc_inside_chunk", {
+            let mut v = magic.to_vec();
+            v.extend_from_slice(&32u32.to_le_bytes());
+            v.push(5); // REC_CREATE_SNAP_V2
+            v.extend_from_slice(&[0u8; 3]); // reserved
+            v.extend_from_slice(&[0x55u8; 16]); // torn payload
+            v.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // bad CRC
+            v
+        }),
+        // (d) Out-of-order page flush: magic bytes stay 0x00000000 while later bytes are non-zero.
+        ("out_of_order_zero_magic", {
+            let mut v = vec![0u8; 64];
+            v[32..48].fill(0xAA);
+            v
+        }),
+    ];
+
+    for (name, torn_bytes) in variants {
+        let mut damaged = live_man_bytes.clone();
+        damaged[valid_end..valid_end + torn_bytes.len()].copy_from_slice(&torn_bytes);
+        std::fs::write(&man_path, &damaged).unwrap();
+
+        // RO reopen must recover cleanly without failing closed.
+        {
+            let mut ro = Cow3Arena::open(&arena_dir, &base_path, None, true, None)
+                .unwrap_or_else(|e| panic!("RO reopen failed for torn variant {name}: {e}"));
+            assert!(
+                ro.recovered_torn_tail(),
+                "RO reopen must report recovered_torn_tail for {name}"
+            );
+            let mut buf = [0u8; 4096];
+            ro.read_snapshot_range(committed_tip, 0, &mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == 0xCC));
+        }
+
+        // Shared-writer incremental reopen + new flush must truncate torn tail cleanly.
+        {
+            let mut rw_disk = Cow3Disk::open_shared_arena(
+                &arena_dir,
+                &base_path,
+                committed_tip,
+                None,
+                false,
+                false,
+                None,
+                dir.clone(),
+                Some(tip_path.clone()),
+            )
+            .unwrap_or_else(|e| panic!("shared open failed for {name}: {e}"));
+            rw_disk.write_at(4096, &[0xDDu8; 4096]).unwrap();
+            rw_disk
+                .flush(true)
+                .unwrap_or_else(|e| panic!("post-recovery flush failed for {name}: {e}"));
+            let next_tip = std::fs::read_to_string(&tip_path)
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap();
+            drop(rw_disk);
+
+            // Reopen fresh RW arena after post-recovery commit -> zero torn tail, bit-exact.
+            let mut check = Cow3Arena::open(&arena_dir, &base_path, None, false, None)
+                .unwrap_or_else(|e| panic!("final reopen failed for {name}: {e}"));
+            assert!(!check.recovered_torn_tail());
+            let mut b0 = [0u8; 4096];
+            let mut b1 = [0u8; 4096];
+            check.read_snapshot_range(next_tip, 0, &mut b0).unwrap();
+            check.read_snapshot_range(next_tip, 4096, &mut b1).unwrap();
+            assert!(b0.iter().all(|&b| b == 0xCC));
+            assert!(b1.iter().all(|&b| b == 0xDD));
+        }
+
+        // Restore clean live_man_bytes for the next variant.
+        std::fs::write(&man_path, &live_man_bytes).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_batch_eviction_rolls_back_dirty_blocks_and_ram_usage_on_spill_open_error() {
+    let dir = unique_tmp_dir("evict-spill-err");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.ram_budget = 16 * 1024; // 4 blocks in RAM
+    cfg.sync_on_commit = false;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Fill all 4 RAM blocks cleanly (no spill yet).
+    for i in 0u64..4 {
+        disk.write_at(i * 4096, &[(0x30 + i as u8); 4096]).unwrap();
+    }
+    assert_eq!(disk.dirty_len_for_test(), 4);
+    assert_eq!(disk.ram_used_bytes_for_test(), 16 * 1024);
+
+    // Force ensure_spill() to fail when a 5th block triggers eviction.
+    disk.set_fail_spill_open_for_test(true);
+    let err = disk.write_at(4 * 4096, &[0x99u8; 4096]).unwrap_err();
+    assert_eq!(err, CowError::Io(libc::EMFILE));
+
+    // All 4 previously acknowledged dirty blocks and RAM accounting must remain intact.
+    assert_eq!(disk.dirty_len_for_test(), 4);
+    assert_eq!(disk.ram_used_bytes_for_test(), 16 * 1024);
+    for i in 0u64..4 {
+        let mut buf = [0u8; 4096];
+        disk.read_at(i * 4096, &mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&b| b == 0x30 + i as u8),
+            "previously acknowledged dirty block {i} was lost after spill open failure"
+        );
+    }
+
+    // Re-enabling spill allows eviction, write, and commit to succeed cleanly.
+    disk.set_fail_spill_open_for_test(false);
+    disk.write_at(4 * 4096, &[0x99u8; 4096]).unwrap();
+    let sid = disk.commit_snapshot().unwrap();
+    let mut check = [0u8; 4096];
+    disk.arena_mut().read_snapshot_range(sid, 0, &mut check).unwrap();
+    assert!(check.iter().all(|&b| b == 0x30));
+    disk.arena_mut()
+        .read_snapshot_range(sid, 4 * 4096, &mut check)
+        .unwrap();
+    assert!(check.iter().all(|&b| b == 0x99));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_shared_writer_pins_manifest_fd_preventing_external_replace_stale_cache() {
+    let dir = unique_tmp_dir("manifest-fd-pin");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_a = dir.join("tip-a");
+    let tip_b = dir.join("tip-b");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    drop(Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap());
+
+    let mut disk_a = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.join("spill-a"),
+        Some(tip_a.clone()),
+    )
+    .unwrap();
+    let mut disk_b = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.join("spill-b"),
+        Some(tip_b.clone()),
+    )
+    .unwrap();
+
+    // disk_a commits and triggers a manifest checkpoint (new inode); sync_cached_state_from
+    // must pin that new inode read-only so external checkpoints cannot reuse its inode number.
+    disk_a.write_at(0, &[0x41u8; 4096]).unwrap();
+    let snap_a1 = disk_a.commit_snapshot().unwrap();
+    {
+        let mut admin = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        admin.checkpoint_manifest().unwrap();
+    }
+    // disk_a syncs to the checkpointed inode and pins it.
+    disk_a.write_at(4096, &[0x42u8; 4096]).unwrap();
+    let snap_a2 = disk_a.commit_snapshot().unwrap();
+
+    // Meanwhile disk_b commits and an external checkpoint replaces manifest.log repeatedly.
+    disk_b.write_at(8192, &[0x43u8; 4096]).unwrap();
+    let snap_b1 = disk_b.commit_snapshot().unwrap();
+    for _ in 0..3 {
+        let mut admin = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        admin.checkpoint_manifest().unwrap();
+    }
+
+    // disk_a commits again: it MUST detect the replaced manifest inode (zero stale state)
+    // and preserve snap_b1 alongside its own new snapshot.
+    disk_a.write_at(12288, &[0x44u8; 4096]).unwrap();
+    let snap_a3 = disk_a.commit_snapshot().unwrap();
+    drop(disk_a);
+    drop(disk_b);
+
+    let mut verify = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+    assert!(verify.snapshot_record(snap_a1).is_some());
+    assert!(verify.snapshot_record(snap_a2).is_some());
+    assert!(verify.snapshot_record(snap_b1).is_some());
+    assert!(verify.snapshot_record(snap_a3).is_some());
+    let mut buf = [0u8; 4096];
+    verify.read_snapshot_range(snap_b1, 8192, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x43));
+    verify.read_snapshot_range(snap_a3, 12288, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x44));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_atomic_tip_update_replaces_inode_and_preserves_snapshot_on_post_rename_sync_error() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = unique_tmp_dir("atomic-tip-sync-err");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_path = dir.join("cow3.tip");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    drop(Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap());
+
+    let mut disk = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        dir.clone(),
+        Some(tip_path.clone()),
+    )
+    .unwrap();
+
+    // Flush 1 creates cow3.tip atomically.
+    disk.write_at(0, &[0x11u8; 4096]).unwrap();
+    disk.flush(true).unwrap();
+    let ino1 = std::fs::metadata(&tip_path).unwrap().ino();
+    let tip1 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+
+    // Flush 2 replaces cow3.tip atomically via temp+fsync+renameat (never in-place).
+    // Keep old inode pinned so filesystem cannot recycle ino1 immediately.
+    let _pin_old = File::open(&tip_path).unwrap();
+    disk.write_at(4096, &[0x22u8; 4096]).unwrap();
+    disk.flush(true).unwrap();
+    let ino2 = std::fs::metadata(&tip_path).unwrap().ino();
+    assert_ne!(ino1, ino2, "atomic tip update must publish a fresh inode");
+    let tip2 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(tip2 > tip1);
+
+    // Simulate directory fsync failure AFTER renameat has already published tip3.
+    // The flush returns an error, but MUST NOT delete the published snapshot!
+    disk.set_fail_tip_post_rename_sync_for_test(true);
+    disk.write_at(8192, &[0x33u8; 4096]).unwrap();
+    assert!(disk.flush(true).is_err());
+    let tip3 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(tip3 > tip2);
+
+    // Before a newer tip succeeds, tip3 MUST remain intact and bootable in the arena.
+    {
+        let mut mid = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+        assert!(
+            mid.snapshot_record(tip3).is_some(),
+            "published tip snapshot {tip3} must not be deleted on post-rename sync error"
+        );
+        let mut buf = [0u8; 4096];
+        mid.read_snapshot_range(tip3, 8192, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x33));
+    }
+
+    // Once a subsequent flush publishes tip4 durably, the previously orphaned tip3 MUST
+    // be retired cleanly instead of leaking as a permanent GC root.
+    disk.set_fail_tip_post_rename_sync_for_test(false);
+    disk.write_at(8192, &[0x34u8; 4096]).unwrap();
+    disk.flush(true).unwrap();
+    let tip4 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    assert!(tip4 > tip3);
+    disk.set_auto_commit_on_flush(false);
+    drop(disk);
+
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    assert!(
+        reopened.snapshot_record(tip4).is_some(),
+        "latest durable tip snapshot {tip4} must be present"
+    );
+    assert!(
+        reopened.snapshot_record(tip3).is_none(),
+        "orphaned post-rename tip snapshot {tip3} must be retired after tip4 publishes durably"
+    );
+    let mut buf = [0u8; 4096];
+    reopened.read_snapshot_range(tip4, 8192, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x34));
+
+    // Pre-rename tip error (missing parent directory) must still roll back cleanly.
+    let bad_tip = dir.join("missing-subdir").join("cow3.tip");
+    let snap_count_before = reopened.snapshot_count();
+    drop(reopened);
+    let mut bad_disk = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        tip4,
+        None,
+        false,
+        false,
+        None,
+        dir.clone(),
+        Some(bad_tip),
+    )
+    .unwrap();
+    bad_disk.write_at(12288, &[0x44u8; 4096]).unwrap();
+    assert!(bad_disk.flush(true).is_err());
+    bad_disk.set_auto_commit_on_flush(false);
+    drop(bad_disk);
+    let verify = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+    assert_eq!(
+        verify.snapshot_count(),
+        snap_count_before,
+        "pre-rename tip write error must roll back the uncommitted snapshot"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_resumed_standard_active_segment_starts_dirty_for_sync_durable() {
+    let dir = unique_tmp_dir("resumed-seg-dirty");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        disk.write_at(0, &[0x7Au8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap();
+    }
+
+    // Reopening a Standard arena that resumes an existing active segment must mark
+    // active_dirty=true so sync_durable() / forced-sync commits never skip fdatasync.
+    let reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    assert!(
+        reopened.is_active_segment_dirty_for_test(),
+        "resumed Standard active segment must start dirty"
+    );
+    reopened.sync_durable().unwrap();
+    assert!(
+        !reopened.is_active_segment_dirty_for_test(),
+        "sync_durable() must flush and clear active_dirty on resumed segment"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_prezero_failure_rolls_back_file_length_without_failing_payload_write() {
+    let dir = unique_tmp_dir("prezero-rollback");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 64 * 1024 * 1024;
+    cfg.sync_on_commit = true;
+    let mut arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    // Inject pre-zero failure partway into trailing zero padding on both manifest and segment.
+    arena.set_manifest_prezero_fail_after_for_test(Some(4096));
+    arena.set_segment_prezero_fail_after_for_test(Some(4096));
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Drive enough synced commits to cross both the segment (> 4 KiB) and manifest (>= 4 KiB)
+    // pre-zeroing watermarks. Every commit MUST succeed and roll back partial padding cleanly.
+    let mut last_snap = 0u64;
+    for round in 1u8..=45 {
+        disk.write_at(((round as u64) % 8) * 4096, &[round; 4096])
+            .unwrap();
+        last_snap = disk.commit_snapshot().unwrap();
+    }
+
+    let man_len = std::fs::metadata(arena_dir.join(MANIFEST_FILE_NAME))
+        .unwrap()
+        .len();
+    assert_eq!(
+        man_len,
+        disk.arena().manifest_file_len(),
+        "failed manifest pre-zero must truncate back to exact valid record end"
+    );
+    let seg_len = std::fs::metadata(
+        arena_dir
+            .join(crate::cow3::disk::SEGS_DIR_NAME)
+            .join("seg-00000001.kc3"),
+    )
+    .unwrap()
+    .len();
+    assert!(
+        seg_len < 4 * 1024 * 1024,
+        "failed segment pre-zero must not leave unaligned/partial 4 MiB padding (len={seg_len})"
+    );
+    assert!(
+        disk.arena().prealloc_bytes_written() > 0,
+        "partial pre-zero bytes written before rollback must be accounted separately"
+    );
+    drop(disk);
+
+    // Fresh reopen must see zero torn tail and bit-exact committed blocks.
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    assert!(!reopened.recovered_torn_tail());
+    let mut buf = [0u8; 4096];
+    reopened
+        .read_snapshot_range(last_snap, (45 % 8) * 4096, &mut buf)
+        .unwrap();
+    assert!(buf.iter().all(|&b| b == 45));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_plan_direct_read_caps_unique_segment_handles_and_falls_back_cleanly() {
+    let dir = unique_tmp_dir("direct-read-fd-cap");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 4 * 1024 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    // Minimum 1 MiB segment cap; writing ~960 KiB filler per commit forces 4 distinct
+    // segments while fd_lru_cap=4 caps direct-read plans at max_seg_handles = 2.
+    cfg.segment_max_bytes = 1024 * 1024;
+    cfg.fd_lru_cap = 4;
+    cfg.sync_on_commit = false;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Create 4 distinct segments: each commit writes 4 KiB at block i plus ~960 KiB filler
+    // at high offsets so the next commit rotates to a fresh segment file.
+    let filler = vec![0xEEu8; 960 * 1024];
+    for i in 0u64..4 {
+        disk.write_at(i * 4096, &[(0x60 + i as u8); 4096]).unwrap();
+        disk.write_at(1024 * 1024, &filler).unwrap();
+        disk.commit_snapshot().unwrap();
+    }
+
+    // 1-2 segment read succeeds via lock-free DirectReadPlan and defers phys_bytes_read
+    // accounting until completed reads are reported.
+    let read_before = disk.arena().phys_bytes_read();
+    let small_plan = disk.plan_direct_read(0, 8192).unwrap();
+    assert!(
+        small_plan.is_some(),
+        "read within segment handle cap must produce a DirectReadPlan"
+    );
+    assert_eq!(
+        disk.arena().phys_bytes_read(),
+        read_before,
+        "plan_direct_read must not pre-charge phys_bytes_read before I/O completes"
+    );
+    let plan = small_plan.unwrap();
+    plan.record_seg_bytes_read(8192);
+    assert_eq!(disk.arena().phys_bytes_read(), read_before + 8192);
+
+    // 4-segment read exceeds max_seg_handles (=2) and must fall back cleanly to Ok(None)
+    // without exceeding fd_lru_cap or returning IOERR.
+    let wide_plan = disk.plan_direct_read(0, 4 * 4096).unwrap();
+    assert!(
+        wide_plan.is_none(),
+        "multi-segment read exceeding handle cap must return Ok(None) for locked fallback"
+    );
+
+    // Full locked read returns bit-exact data across all 4 segments within fd_lru_cap.
+    let mut full = vec![0u8; 4 * 4096];
+    disk.read_at(0, &mut full).unwrap();
+    for i in 0usize..4 {
+        assert!(full[i * 4096..(i + 1) * 4096]
+            .iter()
+            .all(|&b| b == 0x60 + i as u8));
+    }
+    assert!(disk.arena().open_ro_fd_count() <= 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_manifest_sync_failure_rolls_back_write_pos_and_retries_without_duplicate_snap_id() {
+    let dir = unique_tmp_dir("manifest-sync-rollback");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Commit snap 1 cleanly.
+    disk.write_at(0, &[0x11u8; 4096]).unwrap();
+    let snap1 = disk.commit_snapshot().unwrap();
+    let pos_after_snap1 = disk.arena().manifest_file_len();
+
+    // Inject transient fdatasync failure on CreateSnap(snap1 + 1).
+    disk.write_at(4096, &[0x22u8; 4096]).unwrap();
+    disk.arena_mut().set_manifest_fail_sync_once_for_test(true);
+    assert!(
+        disk.commit_snapshot().is_err(),
+        "injected manifest sync failure must fail commit_snapshot()"
+    );
+    assert_eq!(
+        disk.arena().manifest_file_len(),
+        pos_after_snap1,
+        "write_pos must NOT advance when manifest fdatasync fails"
+    );
+    assert_eq!(
+        std::fs::metadata(arena_dir.join(MANIFEST_FILE_NAME))
+            .unwrap()
+            .len(),
+        pos_after_snap1,
+        "failed manifest append must truncate back to previous write_pos"
+    );
+
+    // Retry commit_snapshot(): must succeed with the same snap_id without leaving a
+    // duplicate CreateSnap record in manifest.log.
+    let snap2 = disk.commit_snapshot().unwrap();
+    assert_eq!(snap2, snap1 + 1);
+    drop(disk);
+
+    // Reopen fresh arena from disk: full replay must succeed with zero duplicate snap_id
+    // errors and bit-exact data for both snapshots.
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+    assert!(!reopened.recovered_torn_tail());
+    assert!(reopened.snapshot_record(snap1).is_some());
+    assert!(reopened.snapshot_record(snap2).is_some());
+    let mut buf = [0u8; 4096];
+    reopened.read_snapshot_range(snap2, 4096, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x22));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_manifest_recovers_non_aligned_partial_prezero_and_torn_frame_zero_tail() {
+    let dir = unique_tmp_dir("manifest-partial-prezero");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+    // Commit enough records so manifest.log has valid records past 4 KiB and pre-zeroing
+    // is accounted in prealloc_bytes_written() and cleared by reset_io_counters().
+    let mut last_snap = 0u64;
+    for round in 1u8..=45 {
+        disk.write_at(((round as u64) % 8) * 4096, &[round; 4096])
+            .unwrap();
+        last_snap = disk.commit_snapshot().unwrap();
+    }
+    assert!(
+        disk.arena().prealloc_bytes_written() > 0,
+        "manifest and segment pre-zeroing must be accounted in prealloc_bytes_written()"
+    );
+    disk.arena().reset_io_counters();
+    assert_eq!(
+        disk.arena().prealloc_bytes_written(),
+        0,
+        "reset_io_counters() must reset prealloc_bytes_written() to 0"
+    );
+    drop(disk);
+
+    let man_path = arena_dir.join(MANIFEST_FILE_NAME);
+    let clean = std::fs::read(&man_path).unwrap();
+    let valid_end = clean.len();
+    assert!(valid_end > 4096);
+
+    // Case 1: Non-256-KiB-aligned partial pre-zero tail (e.g. +192 KiB > MAX_MAN_REC_BYTES,
+    // simulating power loss midway through 256 KiB pre-zeroing after the record synced).
+    let mut partial_zeros = clean.clone();
+    partial_zeros.extend_from_slice(&vec![0u8; 192 * 1024]);
+    assert_ne!(partial_zeros.len() % (256 * 1024), 0);
+    std::fs::write(&man_path, &partial_zeros).unwrap();
+    {
+        let ro = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+        assert!(ro.recovered_torn_tail());
+        assert_eq!(ro.latest_snap_id(), last_snap);
+    }
+    {
+        let rw = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        assert!(rw.recovered_torn_tail());
+        assert_eq!(rw.latest_snap_id(), last_snap);
+        assert_eq!(rw.manifest_file_len() as usize, valid_end);
+        assert_eq!(std::fs::metadata(&man_path).unwrap().len() as usize, valid_end);
+    }
+
+    // Case 2: Torn frame (bad CRC) followed by non-256-KiB-aligned bounded zero padding.
+    let mut torn_plus_pad = clean.clone();
+    let rec_len: u32 = 64;
+    torn_plus_pad.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    torn_plus_pad.extend_from_slice(&rec_len.to_le_bytes());
+    torn_plus_pad.push(5); // REC_CREATE_SNAP_V2
+    torn_plus_pad.extend_from_slice(&[0u8; 3]);
+    torn_plus_pad.extend_from_slice(&[0x5Au8; 52]); // bad CRC
+    torn_plus_pad.extend_from_slice(&vec![0u8; 64 * 1024]); // non-256-KiB-aligned zero pad
+    assert_ne!(torn_plus_pad.len() % (256 * 1024), 0);
+    std::fs::write(&man_path, &torn_plus_pad).unwrap();
+    {
+        let ro = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+        assert!(ro.recovered_torn_tail());
+        assert_eq!(ro.latest_snap_id(), last_snap);
+    }
+    {
+        let rw = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        assert!(rw.recovered_torn_tail());
+        assert_eq!(rw.latest_snap_id(), last_snap);
+        assert_eq!(rw.manifest_file_len() as usize, valid_end);
+    }
+
+    // Case 3: Torn frame followed by a LATER valid frame (mid-log corruption) MUST still fail closed!
+    let mut mid_corrupt = clean.clone();
+    mid_corrupt.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    mid_corrupt.extend_from_slice(&rec_len.to_le_bytes());
+    mid_corrupt.push(5);
+    mid_corrupt.extend_from_slice(&[0u8; 3]);
+    mid_corrupt.extend_from_slice(&[0x5Au8; 52]);
+    // Append a valid DeleteSnap frame after the corrupt frame.
+    let mut del_frame = Vec::new();
+    del_frame.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    del_frame.extend_from_slice(&32u32.to_le_bytes());
+    del_frame.push(2); // REC_DELETE_SNAP
+    del_frame.extend_from_slice(&[0u8; 3]);
+    del_frame.extend_from_slice(&1u64.to_le_bytes());
+    del_frame.extend_from_slice(&999u64.to_le_bytes());
+    let del_crc = crate::crypto::crc32c(&del_frame);
+    del_frame.extend_from_slice(&del_crc.to_le_bytes());
+    mid_corrupt.extend_from_slice(&del_frame);
+    mid_corrupt.extend_from_slice(&vec![0u8; 64 * 1024]);
+    std::fs::write(&man_path, &mid_corrupt).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, true, None).is_err(),
+        "mid-log corruption followed by a later valid frame must still fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_plan_direct_read_reuses_pinned_seg_fd_and_falls_back_on_radix_emfile() {
+    use std::sync::Arc;
+    use crate::cow3::DirectReadExtent;
+
+    let dir = unique_tmp_dir("direct-read-reuse-emfile");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 4 * 1024 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.segment_max_bytes = 1024 * 1024;
+    cfg.fd_lru_cap = 4; // max_seg_handles = 2
+    cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        // Commit 1 -> seg 1 holds block 0 and block 2 (plus filler so commit 2 rotates to seg 2).
+        let filler = vec![0xEEu8; 960 * 1024];
+        disk.write_at(0, &[0xA1u8; 4096]).unwrap();
+        disk.write_at(2 * 4096, &[0xA3u8; 4096]).unwrap();
+        disk.write_at(1024 * 1024, &filler).unwrap();
+        disk.commit_snapshot().unwrap();
+
+        // Commit 2 -> seg 2 holds block 1 (plus filler so commit 3 rotates to seg 3).
+        disk.write_at(4096, &[0xB2u8; 4096]).unwrap();
+        disk.write_at(2 * 1024 * 1024, &filler).unwrap();
+        disk.commit_snapshot().unwrap();
+    }
+
+    // Reopen read-only with fd_lru_cap = 4 (max_seg_handles = 2).
+    let arena = Cow3Arena::open(&arena_dir, &base_path, Some(&cfg), true, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, true).unwrap();
+
+    // Part A: Single 3-block read [0..3] visits seg 1 -> seg 2 -> seg 1.
+    // Even if seg 1 is revisited, plan_direct_read MUST reuse the exact same Arc<File>
+    // (zero duplicate FD opens for seg 1).
+    disk.arena().reset_io_counters();
+    let plan = disk
+        .plan_direct_read(0, 3 * 4096)
+        .unwrap()
+        .expect("2-segment interleaved read within cap must produce DirectReadPlan");
+    assert_eq!(plan.extents.len(), 3);
+    let f0 = match &plan.extents[0] {
+        DirectReadExtent::Seg { file, .. } => Arc::clone(file),
+        other => panic!("expected Seg extent 0, got {other:?}"),
+    };
+    let f1 = match &plan.extents[1] {
+        DirectReadExtent::Seg { file, .. } => Arc::clone(file),
+        other => panic!("expected Seg extent 1, got {other:?}"),
+    };
+    let f2 = match &plan.extents[2] {
+        DirectReadExtent::Seg { file, .. } => Arc::clone(file),
+        other => panic!("expected Seg extent 2, got {other:?}"),
+    };
+    assert!(
+        Arc::ptr_eq(&f0, &f2),
+        "revisited segment inside plan_direct_read must reuse pinned Arc<File>"
+    );
+    assert!(!Arc::ptr_eq(&f0, &f1));
+    assert!(
+        disk.arena().segments.seg_opens() <= 2,
+        "revisited segment must not open duplicate OS FDs (opens={})",
+        disk.arena().segments.seg_opens()
+    );
+    drop(plan);
+
+    // Part B: EMFILE during resolve_block_in_l0 radix node load must fall back to Ok(None)
+    // rather than bubbling up as Err(CowError::Io(EMFILE)) -> guest IOERR.
+    let fresh_arena = Cow3Arena::open(&arena_dir, &base_path, Some(&cfg), true, None).unwrap();
+    let mut fresh_disk = Cow3Disk::from_arena(fresh_arena, None, true).unwrap();
+    fresh_disk.arena_mut().clear_radix_cache();
+    fresh_disk
+        .arena_mut()
+        .fail_next_open_ro_with_emfile_after(Some(0));
+    let fallback = fresh_disk
+        .plan_direct_read(0, 3 * 4096)
+        .expect("EMFILE during radix load in plan_direct_read must fall back cleanly to Ok(None)");
+    assert!(
+        fallback.is_none(),
+        "EMFILE during radix metadata open must return Ok(None) for locked fallback"
+    );
+
+    // Locked fallback read succeeds bit-exact after the transient EMFILE clears.
+    let mut buf = vec![0u8; 3 * 4096];
+    fresh_disk.read_at(0, &mut buf).unwrap();
+    assert!(buf[..4096].iter().all(|&b| b == 0xA1));
+    assert!(buf[4096..8192].iter().all(|&b| b == 0xB2));
+    assert!(buf[8192..].iter().all(|&b| b == 0xA3));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_ram_pool_stays_within_budget_exact_lru_rollback_and_full_segment_resync() {
+    let dir = unique_tmp_dir("pool-lru-fullseg");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 2 * 1024 * 1024);
+
+    // 1. RAM pool cap respects remaining budget (live + pooled <= ram_budget) and preserves
+    //    exact interleaved LRU order when a spill open fails during eviction with skip_range.
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.ram_budget = 64 * 1024; // 16 blocks max
+    cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+
+        for blk in 0u64..16 {
+            disk.write_at(blk * 4096, &[blk as u8; 4096]).unwrap();
+        }
+        assert_eq!(disk.ram_used_bytes_for_test(), 64 * 1024);
+        assert_eq!(disk.free_ram_blocks_len_for_test(), 0);
+        let lru_before = disk.lru_live_block_order_for_test();
+        assert_eq!(lru_before, (0u64..16).collect::<Vec<_>>());
+
+        // Populate 16 dirty blocks with an interleaved order where blocks 4 and 5 are NOT dirty:
+        // LRU = [0, 2, 1, 3, 6, 7, ..., 17].
+        // Writing contiguous [2, 3, 4, 5] requires net_add = 2 blocks (batch_cap = 2) with
+        // skip_range = (2, 5), so eviction pops 0 (victim), 2 (deferred), 1 (victim).
+        // Rollback MUST restore exact interleaved order [0, 2, 1, 3, ...] (not [2, 0, 1, 3, ...]).
+        disk.commit_snapshot().unwrap();
+        assert!(
+            disk.ram_used_bytes_for_test()
+                + (disk.free_ram_blocks_len_for_test() as u64) * 4096
+                <= 64 * 1024,
+            "live + pooled RAM blocks must never exceed ram_budget"
+        );
+        let interleaved: Vec<u64> = vec![0, 2, 1, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+        for &blk in &interleaved {
+            disk.write_at(blk * 4096, &[blk as u8; 4096]).unwrap();
+        }
+        assert_eq!(disk.lru_live_block_order_for_test(), interleaved);
+        assert!(
+            disk.ram_used_bytes_for_test()
+                + (disk.free_ram_blocks_len_for_test() as u64) * 4096
+                <= 64 * 1024
+        );
+
+        disk.set_fail_spill_open_for_test(true);
+        let err = disk.write_at(2 * 4096, &[0x99u8; 4 * 4096]);
+        assert!(err.is_err());
+        assert_eq!(
+            disk.lru_live_block_order_for_test(),
+            interleaved,
+            "eviction rollback must preserve exact interleaved LRU order"
+        );
+        disk.set_fail_spill_open_for_test(false);
+        disk.set_auto_commit_on_flush(false);
+    }
+
+    // 2. Exactly full unsynced Standard active segment (active_tail == segment_max_bytes)
+    //    must still be reopened dirty so sync_durable() flushes it cleanly.
+    let full_dir = dir.join("full-seg-arena");
+    let mut full_cfg = Cow3Config::layout_4k();
+    full_cfg.segment_max_bytes = 1024 * 1024; // 1 MiB exact (4 KiB hdr + 255 * 4 KiB pages)
+    full_cfg.sync_on_commit = false;
+    {
+        let arena = Cow3Arena::create(&full_dir, &base_path, full_cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        // Fill segment 1 until active_tail reaches exact 1 MiB (or fill in small commits so we
+        // can stop cleanly when active_tail == segment_max_bytes).
+        // Each 4 KiB layout commit writes data pages + L1 (1) + Leaf (1) = N + 2 pages.
+        // 255 payload pages = 253 data blocks + 1 leaf + 1 L1 = exact 255 pages -> 1,048,576 B!
+        let payload = vec![0x5Cu8; 253 * 4096];
+        disk.write_at(0, &payload).unwrap();
+        disk.commit_snapshot().unwrap();
+        assert_eq!(
+            std::fs::metadata(
+                full_dir
+                    .join(crate::cow3::disk::SEGS_DIR_NAME)
+                    .join("seg-00000001.kc3")
+            )
+            .unwrap()
+            .len(),
+            1024 * 1024,
+            "seg-00000001.kc3 must be exactly full (segment_max_bytes)"
+        );
+    }
+    let reopened = Cow3Arena::open(&full_dir, &base_path, None, false, None).unwrap();
+    assert!(
+        reopened.is_active_segment_dirty_for_test(),
+        "reopened exactly-full Standard active segment must start dirty for sync_durable()"
+    );
+    reopened.sync_durable().unwrap();
+    assert!(!reopened.is_active_segment_dirty_for_test());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_ro_open_does_not_seed_incremental_baseline_before_locked_rw_commit() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = unique_tmp_dir("ro-no-incremental-seed");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    let snap1 = {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        disk.write_at(0, &[0x11u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap()
+    };
+    let man_path = arena_dir.join(MANIFEST_FILE_NAME);
+    let len_after_snap1 = std::fs::metadata(&man_path).unwrap().len();
+
+    // Commit snap 2A (0x22) on the manifest inode.
+    let snap2a = {
+        let arena = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, Some(snap1), false).unwrap();
+        disk.write_at(4096, &[0x22u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap()
+    };
+    let meta_2a = std::fs::metadata(&man_path).unwrap();
+
+    // Open a lock-free RO shared disk: its manifest file_id MUST remain unpinned (`None`)
+    // until a flock-verified RW session completes.
+    let mut shared = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        snap1,
+        None,
+        false,
+        false,
+        None,
+        dir.join("spill"),
+        Some(dir.join("cow3.tip")),
+    )
+    .unwrap();
+    assert!(
+        !shared.arena().manifest_file_id_is_pinned_for_test(),
+        "lock-free RO open must not seed a pinned incremental file_id"
+    );
+
+    // Simulate a rolled-back + same-size-replaced manifest prefix on the EXACT SAME inode:
+    // truncate manifest.log in-place back to snap1 and commit a different snap 2B (0x33)
+    // with identical file length and identical (dev, ino).
+    {
+        let mf = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&man_path)
+            .unwrap();
+        mf.set_len(len_after_snap1).unwrap();
+        mf.sync_all().unwrap();
+    }
+    let snap2b = {
+        let arena = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, Some(snap1), false).unwrap();
+        disk.write_at(4096, &[0x33u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap()
+    };
+    assert_eq!(snap2b, snap2a);
+    let meta_2b = std::fs::metadata(&man_path).unwrap();
+    assert_eq!(meta_2b.dev(), meta_2a.dev());
+    assert_eq!(meta_2b.ino(), meta_2a.ino());
+    assert_eq!(meta_2b.len(), meta_2a.len());
+
+    // First locked RW commit from `shared`: MUST replay from disk rather than trusting its
+    // unverified RO baseline (so snap2b's 0x33 state is preserved, and write counters roll up).
+    shared.arena().reset_io_counters();
+    shared.write_at(8192, &[0x44u8; 4096]).unwrap();
+    let snap3 = shared.commit_snapshot().unwrap();
+    assert!(
+        shared.arena().manifest_file_id_is_pinned_for_test(),
+        "locked RW commit must promote and pin the flock-verified file_id"
+    );
+    assert!(
+        shared.arena().phys_bytes_written() > 0,
+        "shared writer commit must roll rw_segments write counters back into arena"
+    );
+
+    // Subsequent verified RW commit reuses the pinned incremental path cleanly.
+    shared.write_at(12288, &[0x55u8; 4096]).unwrap();
+    let snap4 = shared.commit_snapshot().unwrap();
+    shared.set_auto_commit_on_flush(false);
+    drop(shared);
+
+    // Fresh reopen verifies snap2b (0x33, NOT stale 0x22), snap3, and snap4 are intact.
+    let mut verify = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+    let mut buf = [0u8; 4096];
+    verify.read_snapshot_range(snap2b, 4096, &mut buf).unwrap();
+    assert!(
+        buf.iter().all(|&b| b == 0x33),
+        "first locked RW commit must replay disk rather than overwriting with stale RO state"
+    );
+    verify.read_snapshot_range(snap3, 8192, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x44));
+    verify.read_snapshot_range(snap4, 12288, &mut buf).unwrap();
+    assert!(buf.iter().all(|&b| b == 0x55));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_sub_4k_never_preallocated_manifest_fails_closed_on_damaged_crc_and_zero_tail() {
+    let dir = unique_tmp_dir("sub4k-manifest-fail-closed");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    {
+        let arena = Cow3Arena::create(&arena_dir, &base_path, cfg.clone(), None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        disk.write_at(0, &[0x11u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap();
+        disk.write_at(4096, &[0x22u8; 4096]).unwrap();
+        disk.commit_snapshot().unwrap();
+    }
+
+    let man_path = arena_dir.join(MANIFEST_FILE_NAME);
+    let clean_small = std::fs::read(&man_path).unwrap();
+    assert!(
+        clean_small.len() < 4096,
+        "test requires a < 4 KiB never-preallocated manifest (got {} B)",
+        clean_small.len()
+    );
+
+    // Case A: Damaged CRC record followed by a zeroed 4 KiB sector in a < 4 KiB manifest
+    // MUST fail closed (never silently truncated as prealloc zero padding).
+    let mut bad_crc_zero_tail = clean_small.clone();
+    bad_crc_zero_tail.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    bad_crc_zero_tail.extend_from_slice(&64u32.to_le_bytes());
+    bad_crc_zero_tail.push(5); // REC_CREATE_SNAP_V2
+    bad_crc_zero_tail.extend_from_slice(&[0u8; 3]);
+    bad_crc_zero_tail.extend_from_slice(&[0x5Au8; 52]); // damaged CRC
+    bad_crc_zero_tail.extend_from_slice(&[0u8; 4096]);
+    std::fs::write(&man_path, &bad_crc_zero_tail).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, true, None).is_err(),
+        "< 4 KiB manifest with damaged CRC + zeroed tail must fail closed (RO)"
+    );
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, false, None).is_err(),
+        "< 4 KiB manifest with damaged CRC + zeroed tail must fail closed (RW)"
+    );
+
+    // Case B: Non-zero reserved bytes followed by a zeroed 4 KiB sector in a < 4 KiB manifest
+    // MUST fail closed.
+    let mut bad_rsv_zero_tail = clean_small.clone();
+    bad_rsv_zero_tail.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    bad_rsv_zero_tail.extend_from_slice(&64u32.to_le_bytes());
+    bad_rsv_zero_tail.push(5);
+    bad_rsv_zero_tail.extend_from_slice(&[0xFF, 0x00, 0x00]); // non-zero reserved
+    bad_rsv_zero_tail.extend_from_slice(&[0x33u8; 52]);
+    bad_rsv_zero_tail.extend_from_slice(&[0u8; 4096]);
+    std::fs::write(&man_path, &bad_rsv_zero_tail).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, true, None).is_err(),
+        "< 4 KiB manifest with bad reserved bytes + zeroed tail must fail closed"
+    );
+
+    // Case C: 4-byte MAN_MAGIC with rec_len == 0 followed by a zeroed 4 KiB sector in a
+    // < 4 KiB manifest MUST fail closed.
+    let mut bad_len_zero_tail = clean_small.clone();
+    bad_len_zero_tail.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    bad_len_zero_tail.extend_from_slice(&[0u8; 4096]);
+    std::fs::write(&man_path, &bad_len_zero_tail).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, true, None).is_err(),
+        "< 4 KiB manifest with rec_len==0 + zeroed tail must fail closed"
+    );
+
+    // Case D: Even on a >= 4 KiB manifest, trailing zeros extending PAST the writer's
+    // 256 KiB chunk boundary (`abs_rec_end.next_multiple_of(256 KiB)`) MUST fail closed.
+    std::fs::write(&man_path, &clean_small).unwrap();
+    {
+        let arena = Cow3Arena::open(&arena_dir, &base_path, None, false, None).unwrap();
+        let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+        for round in 3u8..=45 {
+            disk.write_at(((round as u64) % 8) * 4096, &[round; 4096])
+                .unwrap();
+            disk.commit_snapshot().unwrap();
+        }
+    }
+    let clean_big = std::fs::read(&man_path).unwrap();
+    assert!(clean_big.len() >= 4096);
+    let mut past_chunk = clean_big.clone();
+    past_chunk.extend_from_slice(&crate::cow3::format::MAN_MAGIC.to_le_bytes());
+    past_chunk.extend_from_slice(&64u32.to_le_bytes());
+    past_chunk.push(5);
+    past_chunk.extend_from_slice(&[0u8; 3]);
+    past_chunk.extend_from_slice(&[0x5Au8; 52]); // damaged CRC
+    // Pad strictly past next 256 KiB chunk boundary (e.g. +260 KiB zeros > 256 KiB chunk).
+    let abs_rec_end = past_chunk.len();
+    let overshoot = abs_rec_end.next_multiple_of(256 * 1024) - abs_rec_end + 4096;
+    past_chunk.extend_from_slice(&vec![0u8; overshoot]);
+    std::fs::write(&man_path, &past_chunk).unwrap();
+    assert!(
+        Cow3Arena::open(&arena_dir, &base_path, None, true, None).is_err(),
+        "zero padding crossing past 256 KiB prealloc boundary must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_shared_flush_coalesces_manifest_retire_sync_and_unlocks_arena_during_tip_publish() {
+    use std::os::unix::io::AsRawFd;
+    let dir = unique_tmp_dir("shared-flush-batched-retire");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_path = dir.join("cow3.tip");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    drop(Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap());
+
+    {
+        let mut disk = Cow3Disk::open_shared_arena(
+            &arena_dir,
+            &base_path,
+            0,
+            None,
+            false,
+            false,
+            None,
+            dir.clone(),
+            Some(tip_path.clone()),
+        )
+        .unwrap();
+        disk.arena().reset_io_counters();
+
+        // 8 consecutive dirty flushes in shared tip-file mode must execute at most 1 manifest
+        // sync per flush (coalescing prior superseded tip deletions into the next commit's
+        // CreateSnap+DeleteSnap batch instead of running a separate DeleteSnap manifest sync).
+        for round in 1u8..=8 {
+            disk.write_at(0, &[round; 4096]).unwrap();
+            disk.flush(true).unwrap();
+        }
+        assert_eq!(
+            disk.arena().manifest_sync_count(),
+            8,
+            "expected exactly 1 manifest sync per shared dirty flush (got {})",
+            disk.arena().manifest_sync_count()
+        );
+
+        // Prepare flush 9 and verify that before tip publish completes:
+        // (1) disk reads still observe exact written data (dirty overlay intact),
+        // (2) arena header flock is NOT held (a second shared writer can commit concurrently).
+        disk.write_at(4096, &[0x99u8; 4096]).unwrap();
+        let prep = disk
+            .prepare_shared_flush(true)
+            .unwrap()
+            .expect("shared tip flush must return PreparedSharedFlushTip");
+        let mut read_buf = [0u8; 4096];
+        disk.read_at(4096, &mut read_buf).unwrap();
+        assert!(read_buf.iter().all(|&b| b == 0x99));
+
+        // Non-blocking flock on header.kc3 must succeed immediately during unlocked tip publish.
+        let hdr = File::open(arena_dir.join(HEADER_FILE_NAME)).unwrap();
+        let rc = unsafe { libc::flock(hdr.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            rc, 0,
+            "arena header flock must be released before cow3.tip fsync/rename"
+        );
+        drop(hdr);
+
+        let pub_res = Cow3Disk::publish_shared_flush_tip(&prep);
+        assert!(pub_res.is_ok());
+        disk.finish_shared_flush(prep, pub_res).unwrap();
+    }
+
+    // Drop must drain the final deferred superseded tip so only the latest tip remains live.
+    let tip_id: u64 = std::fs::read_to_string(&tip_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+    assert_eq!(reopened.snapshot_count(), 1);
+    assert!(reopened.snapshot_record(tip_id).is_some());
+    let mut verify = [0u8; 4096];
+    reopened.read_snapshot_range(tip_id, 0, &mut verify).unwrap();
+    assert!(verify.iter().all(|&b| b == 8));
+    reopened
+        .read_snapshot_range(tip_id, 4096, &mut verify)
+        .unwrap();
+    assert!(verify.iter().all(|&b| b == 0x99));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_exclusive_flush_retires_previous_tip_in_single_manifest_sync() {
+    let dir = unique_tmp_dir("exclusive-flush-single-sync");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let _base = write_pattern_base(&base_path, 256 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    let arena = Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap();
+    let mut disk = Cow3Disk::from_arena(arena, None, false).unwrap();
+    disk.arena().reset_io_counters();
+
+    for round in 1u8..=6 {
+        disk.write_at(0, &[round; 4096]).unwrap();
+        disk.flush(true).unwrap();
+        assert!(disk.arena().snapshot_count() <= 1);
+    }
+    assert_eq!(
+        disk.arena().manifest_sync_count(),
+        6,
+        "exclusive dirty flush must batch CreateSnap+DeleteSnap into 1 manifest sync"
+    );
+    drop(disk);
+
+    let mut reopened = Cow3Arena::open(&arena_dir, &base_path, None, true, None).unwrap();
+    assert_eq!(reopened.snapshot_count(), 1);
+    let latest = reopened.latest_snap_id();
+    let mut verify = [0u8; 4096];
+    reopened
+        .read_snapshot_range(latest, 0, &mut verify)
+        .unwrap();
+    assert!(verify.iter().all(|&b| b == 6));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow3_delete_snapshot_rejects_post_rename_sync_pending_tip() {
+    let dir = unique_tmp_dir("reject-post-rename-delete");
+    let base_path = dir.join("base.img");
+    let arena_dir = dir.join("arena");
+    let tip_path = dir.join("cow3.tip");
+    let spill_dir = dir.join("spill");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let _base = write_pattern_base(&base_path, 128 * 1024);
+
+    let mut cfg = Cow3Config::layout_4k();
+    cfg.sync_on_commit = true;
+    drop(Cow3Arena::create(&arena_dir, &base_path, cfg, None).unwrap());
+
+    let mut disk = Cow3Disk::open_shared_arena(
+        &arena_dir,
+        &base_path,
+        0,
+        None,
+        false,
+        false,
+        None,
+        spill_dir,
+        Some(tip_path.clone()),
+    )
+    .unwrap();
+    disk.write_at(0, &[0x77u8; 4096]).unwrap();
+    let prep = disk.prepare_shared_flush(true).unwrap().unwrap();
+    let committed_id = prep.committed_id;
+    // Publish tip via rename, then simulate a PostRenameSync parent-dir fsync failure.
+    Cow3Disk::publish_shared_flush_tip(&prep).unwrap();
+    assert!(disk
+        .finish_shared_flush(
+            prep,
+            Err(super::TipWriteError::PostRenameSync(
+                "simulated EIO".to_string()
+            )),
+        )
+        .is_err());
+
+    // committed_id is now live on disk in cow3.tip and tracked in pending_retire_tips;
+    // delete_snapshot MUST reject deleting it.
+    let err = disk
+        .delete_snapshot(committed_id)
+        .expect_err("must reject deleting PostRenameSync live tip snapshot");
+    assert!(err.contains("published tip snapshot"), "unexpected: {err}");
+
+    // Follow-up successful flush moves committed_id into deferred_retire_tips. If a direct
+    // delete_snapshot(committed_id) fails (e.g. arena header locked or invalid state),
+    // deferred_retire_tips MUST retain committed_id until deletion actually succeeds.
+    disk.write_at(4096, &[0x88u8; 4096]).unwrap();
+    let prep2 = disk.prepare_shared_flush(true).unwrap().unwrap();
+    Cow3Disk::publish_shared_flush_tip(&prep2).unwrap();
+    disk.finish_shared_flush(prep2, Ok(())).unwrap();
+    assert!(disk.has_deferred_retire_tips());
+    // Deleting a non-existent ID fails without disturbing deferred_retire_tips.
+    assert!(disk.delete_snapshot(999_999).is_err());
+    assert!(disk.has_deferred_retire_tips());
+    // Temporarily move manifest.log aside so deleting committed_id fails deterministically
+    // regardless of host UID (including root with CAP_DAC_OVERRIDE), and verify
+    // deferred_retire_tips stays intact until deletion actually succeeds.
+    let manifest_path = arena_dir.join("manifest.log");
+    let manifest_backup = arena_dir.join("manifest.log.tmp_missing");
+    std::fs::rename(&manifest_path, &manifest_backup).unwrap();
+    let del_res = disk.delete_snapshot(committed_id);
+    std::fs::rename(&manifest_backup, &manifest_path).unwrap();
+    assert!(
+        del_res.is_err(),
+        "deleting snapshot while manifest.log is missing must fail"
+    );
+    assert!(
+        disk.has_deferred_retire_tips(),
+        "failed delete_snapshot must not strip snap_id from deferred_retire_tips"
+    );
+    disk.delete_snapshot(committed_id)
+        .expect("restored manifest.log must allow deleting deferred tip snapshot");
+    assert!(
+        !disk.has_deferred_retire_tips(),
+        "successful delete_snapshot must clear snap_id from deferred_retire_tips"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

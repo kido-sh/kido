@@ -1484,6 +1484,10 @@ impl MemCowDisk {
         self.disk_bytes
     }
 
+    pub fn is_encrypted(&self) -> bool {
+        self.isolation.is_hardened()
+    }
+
     pub fn isolation(&self) -> IsolationProfile {
         self.isolation
     }

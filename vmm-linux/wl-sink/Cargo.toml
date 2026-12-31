@@ -1,0 +1,18 @@
+[package]
+name = "kido-wl-sink"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Out-of-process pure-Rust native Wayland window and DRM lease display sink for kido-vmm"
+
+[lib]
+name = "kido_wl_sink"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kido-wl-sink"
+path = "src/main.rs"
+
+[dependencies]
+kido-display-ipc = { path = "../display-ipc" }
+libc = "0.2"

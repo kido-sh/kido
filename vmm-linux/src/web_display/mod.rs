@@ -42,6 +42,56 @@ use self::input::INPUT_RING_DEFAULT_CAP;
 /// Self-contained single-page HTML5 canvas viewer (zero external CDN/npm dependencies).
 pub const VIEWER_HTML: &str = include_str!("viewer.html");
 
+const FRAME_BUF_POOL_MAX_ENTRIES: usize = 4;
+
+#[derive(Debug, Default)]
+pub(super) struct FrameBufPool {
+    rgba_bufs: Mutex<Vec<Vec<u8>>>,
+    wire_bufs: Mutex<Vec<Vec<u8>>>,
+}
+
+impl FrameBufPool {
+    fn take_rgba(&self) -> Vec<u8> {
+        self.rgba_bufs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+
+    fn put_rgba(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_FRAME_BYTES {
+            return;
+        }
+        let mut pool = self.rgba_bufs.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < FRAME_BUF_POOL_MAX_ENTRIES {
+            pool.push(buf);
+        }
+    }
+
+    fn take_wire(&self) -> Vec<u8> {
+        let mut buf = self
+            .wire_bufs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    fn put_wire(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_FRAME_BYTES + FRAME_WIRE_HEADER_LEN + 1024 {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.wire_bufs.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < FRAME_BUF_POOL_MAX_ENTRIES {
+            pool.push(buf);
+        }
+    }
+}
+
 /// A published, immutable RGBA8 frame stored in the latest-frame swap slot.
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -52,7 +102,36 @@ pub struct PublishedFrame {
     pub mtl_pixel_format: u32,
     pub timestamp_ms: u32,
     pub rgba: Vec<u8>,
-    pub wire_packet: Vec<u8>,
+    pub wire_header: [u8; FRAME_WIRE_HEADER_LEN],
+    pub wire_rle: Option<Vec<u8>>,
+    pool: Option<Arc<FrameBufPool>>,
+}
+
+impl PublishedFrame {
+    #[cfg(test)]
+    pub fn wire_encoding(&self) -> u8 {
+        self.wire_header[5]
+    }
+
+    #[cfg(test)]
+    pub fn wire_len(&self) -> usize {
+        if let Some(ref pkt) = self.wire_rle {
+            pkt.len()
+        } else {
+            FRAME_WIRE_HEADER_LEN + self.rgba.len()
+        }
+    }
+}
+
+impl Drop for PublishedFrame {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.put_rgba(std::mem::take(&mut self.rgba));
+            if let Some(pkt) = self.wire_rle.take() {
+                pool.put_wire(pkt);
+            }
+        }
+    }
 }
 
 struct FrameSlot {
@@ -64,17 +143,28 @@ struct FrameSlot {
     last_fps_x10: u32,
 }
 
+struct GamepadDispatchState {
+    owner: Option<u64>,
+    listener: Option<GamepadEventListener>,
+}
+
 /// Non-blocking latest-frame swap slot + HTTP/WebSocket server + input bridge.
 pub struct WebDisplayServer {
     local_addr: SocketAddr,
     token: Option<String>,
     max_viewers: usize,
+    default_input_only: bool,
     frame_seq: AtomicU64,
     dropped_frames: AtomicU64,
     active_viewers: AtomicUsize,
+    video_viewers: AtomicUsize,
+    next_ws_conn_id: AtomicU64,
+    mailbox: Mutex<Option<Arc<DisplayMailbox>>>,
     slot: Mutex<FrameSlot>,
     slot_cv: Condvar,
+    buf_pool: Arc<FrameBufPool>,
     input: WebInputQueue,
+    gamepad_dispatch: Mutex<GamepadDispatchState>,
     start_instant: Instant,
     shutdown: AtomicBool,
     wake_write_fd: Mutex<Option<RawFd>>,
@@ -93,6 +183,12 @@ impl WebDisplayServer {
                 cfg.width, cfg.height
             ));
         }
+        if cfg.token.is_none() && !cfg.bind_addr.ip().is_loopback() {
+            return Err(format!(
+                "unauthenticated web display cannot bind to non-loopback address {}",
+                cfg.bind_addr
+            ));
+        }
         let max_viewers = cfg.max_viewers.clamp(1, MAX_ALLOWED_VIEWERS);
         let listener = TcpListener::bind(cfg.bind_addr)
             .map_err(|e| format!("bind web display on {}: {e}", cfg.bind_addr))?;
@@ -109,9 +205,13 @@ impl WebDisplayServer {
             local_addr,
             token: cfg.token,
             max_viewers,
+            default_input_only: cfg.default_input_only,
             frame_seq: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             active_viewers: AtomicUsize::new(0),
+            video_viewers: AtomicUsize::new(0),
+            next_ws_conn_id: AtomicU64::new(1),
+            mailbox: Mutex::new(None),
             slot: Mutex::new(FrameSlot {
                 latest: None,
                 default_width: cfg.width,
@@ -121,7 +221,12 @@ impl WebDisplayServer {
                 last_fps_x10: 0,
             }),
             slot_cv: Condvar::new(),
+            buf_pool: Arc::new(FrameBufPool::default()),
             input: WebInputQueue::new(INPUT_RING_DEFAULT_CAP),
+            gamepad_dispatch: Mutex::new(GamepadDispatchState {
+                owner: None,
+                listener: None,
+            }),
             start_instant: Instant::now(),
             shutdown: AtomicBool::new(false),
             wake_write_fd: Mutex::new(Some(wake_w)),
@@ -159,6 +264,12 @@ impl WebDisplayServer {
         (s.default_width, s.default_height)
     }
 
+    pub fn set_default_size(&self, width: u32, height: u32) {
+        let mut s = self.slot.lock().unwrap();
+        s.default_width = width;
+        s.default_height = height;
+    }
+
     pub fn frame_seq(&self) -> u64 {
         self.frame_seq.load(Ordering::Acquire)
     }
@@ -171,8 +282,201 @@ impl WebDisplayServer {
         self.active_viewers.load(Ordering::Acquire)
     }
 
+    pub fn video_viewers(&self) -> usize {
+        self.video_viewers.load(Ordering::Acquire)
+    }
+
+    pub fn default_input_only(&self) -> bool {
+        self.default_input_only
+    }
+
+    /// Attaches the shared `KDMB` mailbox so viewer subscribe/unsubscribe and one-shot
+    /// snapshot requests immediately steer `kido-vk-worker` GPU->CPU readback.
+    pub fn attach_mailbox(&self, mb: Arc<DisplayMailbox>) {
+        let cur_video = self.video_viewers.load(Ordering::Acquire).min(u32::MAX as usize) as u32;
+        mb.set_video_viewers(cur_video);
+        *self.mailbox.lock().unwrap() = Some(mb);
+    }
+
+    pub(super) fn add_video_viewer(&self) {
+        let now = self.video_viewers.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref mb) = *self.mailbox.lock().unwrap() {
+            mb.set_video_viewers(now.min(u32::MAX as usize) as u32);
+        }
+    }
+
+    pub(super) fn remove_video_viewer(&self) {
+        let prev = self.video_viewers.fetch_sub(1, Ordering::AcqRel);
+        let now = prev.saturating_sub(1);
+        if let Some(ref mb) = *self.mailbox.lock().unwrap() {
+            mb.set_video_viewers(now.min(u32::MAX as usize) as u32);
+        }
+    }
+
+    /// Requests a fresh frame from the GPU worker when no video viewers are active (input-only
+    /// mode) and waits briefly for the new frame to arrive, falling back to the cached latest frame.
+    pub(super) fn capture_snapshot_frame(&self, wait_timeout: Duration) -> Option<Arc<PublishedFrame>> {
+        let had_seq = self.frame_seq.load(Ordering::Acquire);
+        let requested = if self.video_viewers.load(Ordering::Acquire) == 0 {
+            if let Some(ref mb) = *self.mailbox.lock().unwrap() {
+                let _ = mb.request_snapshot();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if requested && !wait_timeout.is_zero() {
+            let deadline = Instant::now() + wait_timeout;
+            let mut guard = self.slot.lock().unwrap();
+            while !self.shutdown.load(Ordering::Acquire) {
+                if let Some(ref f) = guard.latest {
+                    if f.seq > had_seq {
+                        return Some(Arc::clone(f));
+                    }
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (g, _) = self
+                    .slot_cv
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap();
+                guard = g;
+            }
+            return guard.latest.clone();
+        }
+        self.latest_frame()
+    }
+
     pub fn input_queue(&self) -> &WebInputQueue {
         &self.input
+    }
+
+    pub(super) fn alloc_ws_conn_id(&self) -> u64 {
+        self.next_ws_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Registers a host listener for incoming WebSocket gamepad frames.
+    pub fn set_on_gamepad(&self, cb: GamepadEventListener) {
+        self.gamepad_dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listener = Some(cb);
+    }
+
+    /// Atomically assigns gamepad ownership to `conn_id` and emits `state`.
+    /// Serializing ownership and emission prevents a disconnecting prior viewer from
+    /// overtaking a newer viewer's active input.
+    pub(super) fn dispatch_gamepad(&self, conn_id: u64, state: WebGamepadState) {
+        let mut g = self
+            .gamepad_dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.owner = Some(conn_id);
+        if let Some(ref listener) = g.listener {
+            listener(state);
+        }
+    }
+
+    /// Releases gamepad ownership for `conn_id` on disconnect, emitting a neutral
+    /// centered state ONLY if `conn_id` is still the active gamepad owner.
+    pub(super) fn release_gamepad(&self, conn_id: u64) {
+        let mut g = self
+            .gamepad_dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.owner == Some(conn_id) {
+            g.owner = None;
+            if let Some(ref listener) = g.listener {
+                listener(WebGamepadState::default());
+            }
+        }
+    }
+
+    /// Reads the latest mailbox frame with `seq > last_seq` directly into a pooled RGBA8
+    /// buffer (zero steady-state heap allocations) and publishes it into the swap slot.
+    /// Returns `Ok(Some((mailbox_seq, width, height)))` when a new frame was published.
+    pub fn publish_from_mailbox(
+        &self,
+        mailbox: &DisplayMailbox,
+        last_seq: u64,
+        row_scratch: &mut Vec<u8>,
+    ) -> Result<Option<(u64, u32, u32)>, String> {
+        let mut rgba = self.buf_pool.take_rgba();
+        match mailbox.read_latest_rgba8_into(last_seq, row_scratch, &mut rgba) {
+            Ok(Some((seq, w, h, pf))) => {
+                self.publish_rgba_frame(w, h, pf, rgba);
+                Ok(Some((seq, w, h)))
+            }
+            Ok(None) => {
+                self.buf_pool.put_rgba(rgba);
+                Ok(None)
+            }
+            Err(e) => {
+                self.buf_pool.put_rgba(rgba);
+                Err(e)
+            }
+        }
+    }
+
+    fn publish_rgba_frame(
+        &self,
+        width: u32,
+        height: u32,
+        mtl_pixel_format: u32,
+        rgba: Vec<u8>,
+    ) -> u64 {
+        let seq = self.frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let ts_ms = (self.start_instant.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
+
+        let mut rle_pkt = self.buf_pool.take_wire();
+        let (wire_header, used_rle) =
+            encode_frame_wire_into(seq, width, height, ts_ms, &rgba, &mut rle_pkt);
+        let wire_rle = if used_rle {
+            Some(rle_pkt)
+        } else {
+            self.buf_pool.put_wire(rle_pkt);
+            None
+        };
+
+        let frame = Arc::new(PublishedFrame {
+            seq,
+            width,
+            height,
+            mtl_pixel_format,
+            timestamp_ms: ts_ms,
+            rgba,
+            wire_header,
+            wire_rle,
+            pool: Some(Arc::clone(&self.buf_pool)),
+        });
+
+        let replaced = {
+            let mut slot = self.slot.lock().unwrap();
+            let prev = if slot.latest.as_ref().is_none_or(|f| seq >= f.seq) {
+                slot.default_width = width;
+                slot.default_height = height;
+                slot.latest.replace(frame)
+            } else {
+                Some(frame)
+            };
+            slot.fps_window_frames = slot.fps_window_frames.saturating_add(1);
+            let elapsed = slot.fps_window_start.elapsed();
+            if elapsed >= Duration::from_millis(500) {
+                let ms = elapsed.as_millis().max(1) as u64;
+                let fps_x10 = ((u64::from(slot.fps_window_frames) * 10_000) / ms) as u32;
+                slot.last_fps_x10 = fps_x10;
+                slot.fps_window_frames = 0;
+                slot.fps_window_start = Instant::now();
+            }
+            self.slot_cv.notify_all();
+            prev
+        };
+        drop(replaced);
+        seq
     }
 
     /// Publishes a newly presented GPU frame into the latest-frame swap slot without ever
@@ -185,35 +489,14 @@ impl WebDisplayServer {
         pixels: &[u8],
         bytes_per_row: usize,
     ) -> Result<u64, String> {
-        let rgba = convert_to_rgba8(width, height, mtl_pixel_format, pixels, bytes_per_row)?;
-        let seq = self.frame_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let ts_ms = (self.start_instant.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
-        let wire_packet = build_frame_wire_packet(seq, width, height, ts_ms, &rgba);
-        let frame = Arc::new(PublishedFrame {
-            seq,
-            width,
-            height,
-            mtl_pixel_format,
-            timestamp_ms: ts_ms,
-            rgba,
-            wire_packet,
-        });
-
-        let mut slot = self.slot.lock().unwrap();
-        slot.latest = Some(frame);
-        slot.default_width = width;
-        slot.default_height = height;
-        slot.fps_window_frames = slot.fps_window_frames.saturating_add(1);
-        let elapsed = slot.fps_window_start.elapsed();
-        if elapsed >= Duration::from_millis(500) {
-            let ms = elapsed.as_millis().max(1) as u64;
-            let fps_x10 = ((u64::from(slot.fps_window_frames) * 10_000) / ms) as u32;
-            slot.last_fps_x10 = fps_x10;
-            slot.fps_window_frames = 0;
-            slot.fps_window_start = Instant::now();
+        let mut rgba = self.buf_pool.take_rgba();
+        if let Err(e) =
+            convert_to_rgba8_into(width, height, mtl_pixel_format, pixels, bytes_per_row, &mut rgba)
+        {
+            self.buf_pool.put_rgba(rgba);
+            return Err(e);
         }
-        self.slot_cv.notify_all();
-        Ok(seq)
+        Ok(self.publish_rgba_frame(width, height, mtl_pixel_format, rgba))
     }
 
     pub fn latest_frame(&self) -> Option<Arc<PublishedFrame>> {
@@ -293,15 +576,18 @@ impl WebDisplayServer {
         &self,
         last_sent_seq: u64,
         conn_closed: &AtomicBool,
+        video_enabled: &AtomicBool,
     ) -> Option<Arc<PublishedFrame>> {
         let mut guard = self.slot.lock().unwrap();
         loop {
             if self.shutdown.load(Ordering::Acquire) || conn_closed.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some(ref f) = guard.latest {
-                if f.seq > last_sent_seq {
-                    return Some(Arc::clone(f));
+            if video_enabled.load(Ordering::Acquire) {
+                if let Some(ref f) = guard.latest {
+                    if f.seq > last_sent_seq {
+                        return Some(Arc::clone(f));
+                    }
                 }
             }
             let (g, _) = self
