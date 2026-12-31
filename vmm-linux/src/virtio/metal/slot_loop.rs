@@ -21,6 +21,16 @@ use super::proto::*;
 use super::worker::{slot_state_name, ClientBinding, SlotSummary};
 use super::VirtioMetal;
 
+fn atomic_saturating_sub_one(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 pub(super) struct SlotRuntime {
     pub(super) slot_id: u32,
     pub(super) generation: u32,
@@ -889,11 +899,8 @@ pub(super) fn slot_worker_loop(
                                         if !old.removed {
                                             if let Some(old_slot) = st.slots.get(&old.slot_id) {
                                                 if old_slot.generation == old.generation {
-                                                    #[allow(deprecated)]
-                                                    let _ = old_slot.active_clients.fetch_update(
-                                                        Ordering::AcqRel,
-                                                        Ordering::Acquire,
-                                                        |c| Some(c.saturating_sub(1)),
+                                                    atomic_saturating_sub_one(
+                                                        &old_slot.active_clients,
                                                     );
                                                     metal.state_cv.notify_all();
                                                 }
@@ -939,12 +946,7 @@ pub(super) fn slot_worker_loop(
                             });
                             if matches_slot {
                                 st.clients.remove(&client_id);
-                                #[allow(deprecated)]
-                                let _ = slot.active_clients.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |c| Some(c.saturating_sub(1)),
-                                );
+                                atomic_saturating_sub_one(&slot.active_clients);
                                 metal.state_cv.notify_all();
                             }
                         }

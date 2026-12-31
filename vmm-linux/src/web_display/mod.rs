@@ -545,15 +545,19 @@ impl WebDisplayServer {
     }
 
     pub(super) fn try_acquire_viewer(&self) -> bool {
-        self.active_viewers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur < self.max_viewers {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        let mut cur = self.active_viewers.load(Ordering::Acquire);
+        while cur < self.max_viewers {
+            match self.active_viewers.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
     }
 
     pub(super) fn release_viewer(&self) {
