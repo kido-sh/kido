@@ -3857,9 +3857,7 @@ impl Cow3Disk {
 
                 match spill_res {
                     Ok(slots) => {
-                        for (victim_opt, (slot, tweak)) in
-                            victims.into_iter().zip(slots.into_iter())
-                        {
+                        for (victim_opt, (slot, tweak)) in victims.into_iter().zip(slots) {
                             let (blk, _, old) = victim_opt.unwrap();
                             self.ram_used_bytes =
                                 self.ram_used_bytes.saturating_sub(COW_BLOCK_SIZE);

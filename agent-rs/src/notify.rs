@@ -384,6 +384,7 @@ impl MountTable for SysMounts {
 
 #[cfg(target_os = "linux")]
 impl MountTable for SysMounts {
+    #[allow(clippy::unnecessary_cast)]
     fn list(&self) -> io::Result<Vec<MountInfo>> {
         let raw = read_bounded_mountinfo("/proc/self/mountinfo")?;
         Ok(parse_proc_mountinfo(&raw, |maj, min| {

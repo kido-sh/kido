@@ -5,6 +5,8 @@
 //! truncating or unlinking a committed destination inode after `renameat` succeeds
 //! (even if a post-rename `sync_dir_fd` fails).
 
+#![allow(clippy::unnecessary_cast)]
+
 use std::ffi::CString;
 use std::fs::File;
 use std::io;

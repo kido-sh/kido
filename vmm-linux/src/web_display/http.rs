@@ -197,13 +197,12 @@ fn parse_authority(raw: &str) -> Option<(String, Option<u16>)> {
         let tail = &rest[close + 1..];
         let port = if tail.is_empty() {
             None
-        } else if let Some(port_str) = tail.strip_prefix(':') {
+        } else {
+            let port_str = tail.strip_prefix(':')?;
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             Some(port_str.parse::<u16>().ok()?)
-        } else {
-            return None;
         };
         return Some((format!("[{}]", addr.to_ascii_lowercase()), port));
     }
