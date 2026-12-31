@@ -4269,6 +4269,7 @@ fn initial_attach_parked_thread_wakes_on_drop_without_explicit_shutdown() {
     let exited = Arc::new(AtomicBool::new(false));
     let exited_bg = Arc::clone(&exited);
     let shutdown_sig = Arc::clone(&metal.initial_attach_shutdown);
+    let (bg_dropped_tx, bg_dropped_rx) = std::sync::mpsc::sync_channel::<()>(1);
     metal.initial_attach_pending.store(true, Ordering::Release);
     let weak = Arc::downgrade(&metal);
     let metal_bg = Arc::clone(&metal);
@@ -4279,6 +4280,7 @@ fn initial_attach_parked_thread_wakes_on_drop_without_explicit_shutdown() {
             metal_bg.initial_attach_cv.notify_all();
         }
         drop(metal_bg);
+        let _ = bg_dropped_tx.send(());
         let (ref mu, ref cv) = *shutdown_sig;
         let mut stopped = mu.lock().unwrap();
         while !*stopped {
@@ -4291,6 +4293,10 @@ fn initial_attach_parked_thread_wakes_on_drop_without_explicit_shutdown() {
     // Synchronization entry points wait for initial attach readiness cleanly.
     metal.quiesce_for_snapshot().unwrap();
     assert!(!metal.initial_attach_pending.load(Ordering::Acquire));
+
+    // Wait until the background thread releases its temporary Arc clone before dropping
+    // the main Arc so Drop deterministically runs on this thread and joins the parked worker.
+    bg_dropped_rx.recv().unwrap();
 
     // Dropping the last Arc without calling shutdown() must run Drop, wake the parked
     // thread, and reclaim VirtioMetal cleanly without an Arc reference cycle.

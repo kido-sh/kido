@@ -2721,9 +2721,10 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(reader.cached_sparse_sha256(), Some(d1));
         assert!(reader.cached_sha256().is_none());
+        let max_ms = if cfg!(debug_assertions) { 5000.0 } else { 500.0 };
         assert!(
-            elapsed_ms < 500.0,
-            "2 GiB sparse strict verification took {elapsed_ms:.1} ms (expected well under 500 ms)"
+            elapsed_ms < max_ms,
+            "2 GiB sparse strict verification took {elapsed_ms:.1} ms (expected under {max_ms:.0} ms)"
         );
 
         // Verify v3 cache tag is isolated from v1 and never written when use_cache == false.
