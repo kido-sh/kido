@@ -939,18 +939,21 @@ static void test_fd_checkpoint_and_large_texture(const char *worker_bin, bool te
 
 /* Test 7: Single monotonic --gpu-drain-timeout failing fast with KMTL_ERR_BUSY (-16), worker stays alive. */
 static void test_monotonic_drain_timeout(const char *worker_bin) {
-  /* Heavy compute shader doing deterministic CPU/GPU work so Lavapipe takes ~30-60 ms per CB. */
+  /* Heavy compute shader doing non-linear bitwise+multiply work seeded from the buffer so
+   * LLVM SCEV cannot fold the loop to O(1) and Lavapipe takes comfortably > 20 ms across 6 CBs. */
   const char *glsl_spin =
       "#version 450\n"
       "layout(local_size_x_id = 65536, local_size_y_id = 65537, local_size_z_id = 65538) in;\n"
       "layout(set = 0, binding = 0) buffer OutBuf { uint data[]; } out_buf;\n"
       "void main() {\n"
       "  uint id = gl_GlobalInvocationID.x;\n"
-      "  uint x = id ^ 0x9e3779b9u;\n"
+      "  uint x = out_buf.data[id] ^ (id * 0x9e3779b9u + 0x7f4a7c15u);\n"
       "  for (uint i = 0u; i < 2000000u; i++) {\n"
-      "    x = x * 1664525u + 1013904223u;\n"
+      "    x ^= x >> 13u;\n"
+      "    x = x * 0x45d9f3bu + 0x9e3779b9u;\n"
+      "    x ^= x >> 16u;\n"
       "  }\n"
-      "  out_buf.data[id] = x;\n"
+      "  out_buf.data[id] = x | 1u;\n"
       "}\n";
   size_t spv_len = 0;
   uint8_t *spv = compile_glsl_comp(glsl_spin, &spv_len);
