@@ -170,6 +170,23 @@ static void test_core_split_modules(void) {
   assert(!prof.dma_coherent);
   assert(prof.dmabuf_tail_guard_bytes == 16384u);
   assert((prof.air2_quirk_flags & KMTL_AIR2_QUIRK_HEADER_SPEC_OPT) != 0u);
+  assert(kmtl_profile_should_use_sync_fd_fence(prof.is_software, true, NULL));
+  assert(!kmtl_profile_should_use_sync_fd_fence(prof.is_software, true, "1"));
+  assert(!kmtl_profile_should_use_sync_fd_fence(prof.is_software, false, NULL));
+
+  kmtl_gpu_profile_core_input_t sw_pin;
+  memset(&sw_pin, 0, sizeof(sw_pin));
+  sw_pin.vendor_id = 0x10005u;
+  sw_pin.device_name = "llvmpipe (LLVM 22.1.2, 256 bits)";
+  sw_pin.device_class = KMTL_GPU_CLASS_CPU;
+  sw_pin.driver_is_software = true;
+  sw_pin.host_page_size = 4096u;
+  sw_pin.shm_size = 256ULL << 20;
+  kmtl_gpu_profile_t sw_prof;
+  assert(kmtl_profile_build(&sw_pin, &sw_prof));
+  assert(sw_prof.is_software);
+  assert(sw_prof.prefer_staging_tier);
+  assert(!kmtl_profile_should_use_sync_fd_fence(sw_prof.is_software, true, NULL));
 
   /* Core KMS spec + ring test. */
   kido_vk_kms_spec_t kspec;

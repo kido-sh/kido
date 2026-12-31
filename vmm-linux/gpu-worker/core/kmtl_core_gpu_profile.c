@@ -109,6 +109,15 @@ bool kmtl_profile_should_probe_dma_coherency(fw_dma_coh_t fw_coh,
   return import_coherent_cached;
 }
 
+bool kmtl_profile_should_use_sync_fd_fence(bool is_software,
+                                           bool has_ext_fence_fd,
+                                           const char *no_fence_fd_env) {
+  /* Mesa Lavapipe advertises SYNC_FD exportability but blocks in vkGetFenceFdKHR
+   * waiting for completion before returning fd=-1 because CPU drivers lack kernel DRM sync_file FDs. */
+  if (!has_ext_fence_fd || is_software || no_fence_fd_env != NULL) return false;
+  return true;
+}
+
 uint32_t kmtl_profile_compute_tail_guard_bytes(kmtl_gpu_vendor_t vendor_kind,
                                                uint64_t probed_pad,
                                                uint32_t host_page_size) {

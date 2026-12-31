@@ -114,6 +114,10 @@ bool kmtl_profile_should_probe_dma_coherency(fw_dma_coh_t fw_coh,
                                              const char *env_override,
                                              bool is_arm64);
 
+bool kmtl_profile_should_use_sync_fd_fence(bool is_software,
+                                           bool has_ext_fence_fd,
+                                           const char *no_fence_fd_env);
+
 uint32_t kmtl_profile_compute_tail_guard_bytes(kmtl_gpu_vendor_t vendor_kind,
                                                uint64_t probed_pad,
                                                uint32_t host_page_size);

@@ -414,6 +414,12 @@ static bool selftest_gpu_profiles(void) {
       prof.air2_quirk_flags != KMTL_AIR2_QUIRK_NONE) {
     return false;
   }
+  if (kmtl_profile_should_use_sync_fd_fence(prof.is_software, true, NULL) ||
+      !kmtl_profile_should_use_sync_fd_fence(false, true, NULL) ||
+      kmtl_profile_should_use_sync_fd_fence(false, true, "1") ||
+      kmtl_profile_should_use_sync_fd_fence(false, false, NULL)) {
+    return false;
+  }
 
   return true;
 }

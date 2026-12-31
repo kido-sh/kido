@@ -665,7 +665,10 @@ bool vk_init(worker_t *w) {
     enabled_exts[enabled_ext_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
     w->has_ext_sem_fd = true;
   }
-  if (has_ext_fence_fd && getenv("KIDO_VK_NO_FENCE_FD") == NULL) {
+  /* Mesa Lavapipe advertises SYNC_FD exportability but blocks in vkGetFenceFdKHR
+   * waiting for completion before returning fd=-1 because CPU drivers lack kernel DRM sync_file FDs. */
+  if (kmtl_profile_should_use_sync_fd_fence(w->profile.is_software, has_ext_fence_fd,
+                                            getenv("KIDO_VK_NO_FENCE_FD"))) {
     VkPhysicalDeviceExternalFenceInfo efi = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
         .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
