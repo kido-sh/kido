@@ -970,32 +970,39 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
   close(seed_fd);
   assert(rst.status == KMTL_OK);
 
-  uint64_t boff = 0;
-  uint64_t b = create_buf(&tw, 1u, 65536u, &boff);
-  cs_t cs = {0};
-  cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+  /* Allocate 6 distinct output buffers so tier=staging never hits the per-buffer
+   * inflight staging-memcpy hazard drain inside rpc_ok(), keeping all 6 CBs genuinely in flight. */
+  uint64_t boffs[6] = {0};
+  uint64_t bufs[6] = {0};
   struct kmtl_cmd_set_pipeline sp = {{KMTL_CMD_SET_PIPELINE, 0, sizeof(sp)}, 20u};
-  cs_push(&cs, &sp, sizeof(sp));
-  struct kmtl_cmd_set_buffer sb = {
-      .hdr = {KMTL_CMD_SET_BUFFER, 0, sizeof(sb)},
-      .index = 0u,
-      .buf_handle = b,
-      .offset = 0u,
-  };
-  cs_push(&cs, &sb, sizeof(sb));
   struct kmtl_cmd_dispatch dp = {{KMTL_CMD_DISPATCH_THREADGROUPS, 0, sizeof(dp)}, 16, 1, 1, 16, 1, 1};
-  cs_push(&cs, &dp, sizeof(dp));
-  cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
-
-  /* Enqueue 6 heavy CBs asynchronously so total drain time is >> 40 ms. */
   for (int i = 0; i < 6; i++) {
+    bufs[i] = create_buf(&tw, 1u, 65536u, &boffs[i]);
+    memset(tw.shm + boffs[i], 0, 65536u);
+  }
+
+  /* Enqueue 6 heavy CBs asynchronously on distinct buffers so total drain time is >> 20 ms. */
+  for (int i = 0; i < 6; i++) {
+    cs_t cs = {0};
+    cs_hdr(&cs, KMTL_CMD_BEGIN_COMPUTE, 0);
+    cs_push(&cs, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer sb = {
+        .hdr = {KMTL_CMD_SET_BUFFER, 0, sizeof(sb)},
+        .index = 0u,
+        .buf_handle = bufs[i],
+        .offset = 0u,
+    };
+    cs_push(&cs, &sb, sizeof(sb));
+    cs_push(&cs, &dp, sizeof(dp));
+    cs_hdr(&cs, KMTL_CMD_END_ENCODER, 0);
     rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, 1u, 10u, 0, 0, cs.buf, (uint32_t)cs.len, NULL, 0);
+    free(cs.buf);
   }
 
   int ckpt_fd = memfd_create("vk-uncap-busy", MFD_CLOEXEC);
   assert(ckpt_fd >= 0);
   uint64_t t0 = now_ms();
-  /* 1) Explicit CLI --gpu-drain-timeout=40 + req.handle=0 -> EBUSY in ~40 ms! */
+  /* 1) Explicit CLI --gpu-drain-timeout=20 + req.handle=0 -> EBUSY in ~20 ms! */
   struct kmtl_resp_hdr r_busy = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0, 0, 2u,
                                                NULL, 0, NULL, 0, &ckpt_fd, 1);
   uint64_t elapsed_busy = now_ms() - t0;
@@ -1004,41 +1011,47 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
             r_busy.status, (unsigned long long)elapsed_busy);
     abort();
   }
-  /* 2) Explicit unlimited override req.handle=UINT64_MAX overrides CLI 40 ms and succeeds! */
+  /* 2) Explicit unlimited override req.handle=UINT64_MAX overrides CLI 20 ms and succeeds! */
   struct kmtl_resp_hdr r_ok = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, UINT64_MAX, 0, 2u,
                                              NULL, 0, NULL, 0, &ckpt_fd, 1);
   assert(r_ok.status == KMTL_OK && r_ok.arg0 > sizeof(kmst_header_t));
-  uint32_t word0 = 0;
-  memcpy(&word0, tw.shm + boff, 4);
-  assert(word0 != 0u);
+  for (int i = 0; i < 6; i++) {
+    uint32_t word0 = 0;
+    memcpy(&word0, tw.shm + boffs[i], 4);
+    assert(word0 != 0u);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, 1u, bufs[i], 0, 0, NULL, 0, NULL, 0);
+  }
   stop_worker(&tw);
 
-  /* 3) Worker started WITHOUT --gpu-drain-timeout: per-request req.handle=40 -> EBUSY, handle=0 -> unlimited OK! */
+  /* 3) Worker started WITHOUT --gpu-drain-timeout: per-request req.handle=20 -> EBUSY, handle=0 -> unlimited OK! */
   start_worker_ex(&tw, worker_bin, shm_size, -1, NULL, 0);
   seed_fd = build_spirv_seed_kmst_fd(1u, 10u, 20u, 1u, spv, spv_len, shm_size, &seed_bytes);
   rst = send_frame_raw(&tw, KMTL_FRAME_RESTORE_FD, 0, 0, 0, UINT64_MAX, seed_bytes,
                        NULL, 0, NULL, 0, &seed_fd, 1);
   close(seed_fd);
   assert(rst.status == KMTL_OK);
-  uint64_t boff2 = 0;
-  uint64_t b2 = create_buf(&tw, 1u, 65536u, &boff2);
-  cs_t cs2 = {0};
-  cs_hdr(&cs2, KMTL_CMD_BEGIN_COMPUTE, 0);
-  cs_push(&cs2, &sp, sizeof(sp));
-  struct kmtl_cmd_set_buffer sb2 = {
-      .hdr = {KMTL_CMD_SET_BUFFER, 0, sizeof(sb2)},
-      .index = 0u,
-      .buf_handle = b2,
-      .offset = 0u,
-  };
-  cs_push(&cs2, &sb2, sizeof(sb2));
-  cs_push(&cs2, &dp, sizeof(dp));
-  cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+  uint64_t boffs2[6] = {0};
+  uint64_t bufs2[6] = {0};
   for (int i = 0; i < 6; i++) {
-    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, 1u, 10u, 0, 0, cs2.buf, (uint32_t)cs2.len, NULL, 0);
+    bufs2[i] = create_buf(&tw, 1u, 65536u, &boffs2[i]);
+    memset(tw.shm + boffs2[i], 0, 65536u);
   }
-  free(cs2.buf);
-  free(cs.buf);
+  for (int i = 0; i < 6; i++) {
+    cs_t cs2 = {0};
+    cs_hdr(&cs2, KMTL_CMD_BEGIN_COMPUTE, 0);
+    cs_push(&cs2, &sp, sizeof(sp));
+    struct kmtl_cmd_set_buffer sb2 = {
+        .hdr = {KMTL_CMD_SET_BUFFER, 0, sizeof(sb2)},
+        .index = 0u,
+        .buf_handle = bufs2[i],
+        .offset = 0u,
+    };
+    cs_push(&cs2, &sb2, sizeof(sb2));
+    cs_push(&cs2, &dp, sizeof(dp));
+    cs_hdr(&cs2, KMTL_CMD_END_ENCODER, 0);
+    rpc_ok(&tw, KMTL_OP_COMMIT_COMMAND_BUFFER, 1u, 10u, 0, 0, cs2.buf, (uint32_t)cs2.len, NULL, 0);
+    free(cs2.buf);
+  }
 
   uint64_t t1 = now_ms();
   struct kmtl_resp_hdr r_req_busy = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 20ULL, 0, 2u,
@@ -1053,9 +1066,12 @@ static void test_monotonic_drain_timeout(const char *worker_bin) {
   struct kmtl_resp_hdr r_unlim = send_frame_raw(&tw, KMTL_FRAME_CHECKPOINT_FD, 0, 0, 0ULL, 0, 2u,
                                                 NULL, 0, NULL, 0, &ckpt_fd, 1);
   assert(r_unlim.status == KMTL_OK && r_unlim.arg0 > sizeof(kmst_header_t));
-  word0 = 0;
-  memcpy(&word0, tw.shm + boff2, 4);
-  assert(word0 != 0u);
+  for (int i = 0; i < 6; i++) {
+    uint32_t word0 = 0;
+    memcpy(&word0, tw.shm + boffs2[i], 4);
+    assert(word0 != 0u);
+    rpc_ok(&tw, KMTL_OP_DESTROY_BUFFER, 1u, bufs2[i], 0, 0, NULL, 0, NULL, 0);
+  }
 
   close(ckpt_fd);
   stop_worker(&tw);
