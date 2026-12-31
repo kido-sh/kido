@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 //! Empirical profiling benchmark for `kido_vmm::snapshot_codec`.
 //!
 //! Measures on real hardware:

@@ -474,8 +474,8 @@ impl XhciState {
     }
 
     fn cancel_slot_all(&mut self, sid: usize) {
-        for dci in 1..32 {
-            self.slots[sid].endpoints[dci].clear_parked();
+        for ep in &mut self.slots[sid].endpoints[1..32] {
+            ep.clear_parked();
         }
         if self.slot_port_is_live(sid) {
             let port_num = self.slots[sid].port_num;
@@ -789,12 +789,12 @@ impl XhciState {
             TRB_CMD_ENABLE_SLOT => {
                 let limit = self.max_slots_en();
                 let mut chosen = 0u8;
-                for id in 1..=limit {
-                    if !self.slots[id].enabled {
-                        self.slots[id].reset();
-                        self.slots[id].enabled = true;
-                        self.slots[id].lifecycle = SlotLifecycleState::Disabled;
-                        chosen = id as u8;
+                for (offset, slot) in self.slots[1..=limit].iter_mut().enumerate() {
+                    if !slot.enabled {
+                        slot.reset();
+                        slot.enabled = true;
+                        slot.lifecycle = SlotLifecycleState::Disabled;
+                        chosen = (offset + 1) as u8;
                         break;
                     }
                 }
@@ -1284,8 +1284,9 @@ impl XhciState {
                 let _ = Self::write_slot_ctx(mem, dev_ctx_ptr, &out_slot);
             }
         }
-        for dci in 1..32usize {
-            if (icc.add_flags & (1u32 << dci)) != 0 && self.slots[sid].endpoints[dci].enabled {
+        for (offset, ep) in self.slots[sid].endpoints[1..32].iter_mut().enumerate() {
+            let dci = offset + 1;
+            if (icc.add_flags & (1u32 << dci)) != 0 && ep.enabled {
                 let Some(in_gpa) = input_ptr.checked_add(((dci as u64) + 1) * CTX_SIZE) else {
                     return CC_TRB_ERROR;
                 };
@@ -1298,7 +1299,7 @@ impl XhciState {
                     let mps = in_ep.max_packet_size().max(1);
                     out_ep.set_max_packet_size(mps);
                     out_ep.set_avg_trb_len(in_ep.avg_trb_len());
-                    self.slots[sid].endpoints[dci].max_packet_size = mps;
+                    ep.max_packet_size = mps;
                     let _ = Self::write_ep_ctx(mem, out_gpa, &out_ep);
                 }
             }
@@ -1415,8 +1416,9 @@ impl XhciState {
             }
         }
         let dev_ctx_ptr = self.slots[sid].dev_ctx_ptr;
-        for dci in 2..32 {
-            self.slots[sid].endpoints[dci] = EndpointState::default();
+        for (offset, ep) in self.slots[sid].endpoints[2..32].iter_mut().enumerate() {
+            let dci = offset + 2;
+            *ep = EndpointState::default();
             if dev_ctx_ptr != 0 {
                 if let Some(ep_gpa) = dev_ctx_ptr.checked_add((dci as u64) * CTX_SIZE) {
                     if let Some(mut ctx) = Self::read_ep_ctx(mem, ep_gpa) {
@@ -2833,10 +2835,10 @@ impl XhciController {
             };
             // Invalidate backend URB tokens on bound slots while preserving `has_parked_td`
             // so a guest Stop Endpoint still emits `CC_STOPPED_LENGTH_INVALID` once.
-            for sid in 1..=XHCI_MAX_SLOTS {
-                if st.slots[sid].enabled && st.slots[sid].port_num == port_id {
-                    for dci in 1..32 {
-                        st.slots[sid].endpoints[dci].pending_td_token = None;
+            for slot in &mut st.slots[1..=XHCI_MAX_SLOTS] {
+                if slot.enabled && slot.port_num == port_id {
+                    for ep in &mut slot.endpoints[1..32] {
+                        ep.pending_td_token = None;
                     }
                 }
             }
@@ -3126,10 +3128,10 @@ impl XhciController {
                     let port_num = (idx + 1) as u8;
                     // Invalidate backend URB tokens on bound slots while preserving `has_parked_td`
                     // so a guest Stop Endpoint still emits `CC_STOPPED_LENGTH_INVALID` once.
-                    for sid in 1..=XHCI_MAX_SLOTS {
-                        if st.slots[sid].enabled && st.slots[sid].port_num == port_num {
-                            for dci in 1..32 {
-                                st.slots[sid].endpoints[dci].pending_td_token = None;
+                    for slot in &mut st.slots[1..=XHCI_MAX_SLOTS] {
+                        if slot.enabled && slot.port_num == port_num {
+                            for ep in &mut slot.endpoints[1..32] {
+                                ep.pending_td_token = None;
                             }
                         }
                     }
@@ -5014,7 +5016,7 @@ mod tests {
             &mem,
             CMD_RING_GPA + TRB_SIZE,
             Trb {
-                param: u64::MAX & !0x0f,
+                param: !0x0f,
                 status: 0,
                 control: ((TRB_CMD_ADDRESS_DEVICE as u32) << 10) | (1u32 << 24) | TRB_CTRL_CYCLE,
             },

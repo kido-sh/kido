@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 //! End-to-end multi-VM integration tests for `kido-audio-worker` over real `AF_UNIX`
 //! (`SOCK_SEQPACKET` + `SCM_RIGHTS` sealed `memfd` on Linux) and control sockets.
 

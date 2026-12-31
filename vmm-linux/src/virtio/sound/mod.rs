@@ -822,10 +822,7 @@ impl SoundInner {
                         let in_stream = &mut st.streams[STREAM_ID_INPUT as usize];
                         if in_stream.state == PcmStreamState::Running {
                             if let Some(params) = in_stream.params {
-                                loop {
-                                    let Some(front) = in_stream.pending_rx.front_mut() else {
-                                        break;
-                                    };
+                                while let Some(front) = in_stream.pending_rx.front_mut() {
                                     if front.complete_at.is_none() {
                                         let dur = Duration::from_nanos(pcm_duration_ns(
                                             front.payload_len,

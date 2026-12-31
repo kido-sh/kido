@@ -799,24 +799,23 @@ impl VirtioDevice for VirtioNpuAdapter {
                 reserved_bytes: reserved,
             };
 
-            let send_res = self.0.tx.lock().unwrap().as_ref().map(|tx| tx.try_send(msg));
-            match send_res {
-                Some(Ok(())) => {}
-                Some(Err(TrySendError::Full(_))) => {
-                    self.0.inflight_bytes.fetch_sub(reserved, Ordering::AcqRel);
-                    let err_resp = make_error_resp(KNPU_ERR_BUSY);
-                    let written = scatter_write(mem, &out_segs, &err_resp);
-                    if queue.push_used(mem, chain.head_index, written) {
-                        raise_irq = true;
-                    }
+            let send_err_code = {
+                let tx_guard = self.0.tx.lock().unwrap();
+                match tx_guard.as_ref() {
+                    Some(tx) => match tx.try_send(msg) {
+                        Ok(()) => None,
+                        Err(TrySendError::Full(_)) => Some(KNPU_ERR_BUSY),
+                        Err(TrySendError::Disconnected(_)) => Some(KNPU_ERR_DEVICE),
+                    },
+                    None => Some(KNPU_ERR_DEVICE),
                 }
-                Some(Err(TrySendError::Disconnected(_))) | None => {
-                    self.0.inflight_bytes.fetch_sub(reserved, Ordering::AcqRel);
-                    let err_resp = make_error_resp(KNPU_ERR_DEVICE);
-                    let written = scatter_write(mem, &out_segs, &err_resp);
-                    if queue.push_used(mem, chain.head_index, written) {
-                        raise_irq = true;
-                    }
+            };
+            if let Some(code) = send_err_code {
+                self.0.inflight_bytes.fetch_sub(reserved, Ordering::AcqRel);
+                let err_resp = make_error_resp(code);
+                let written = scatter_write(mem, &out_segs, &err_resp);
+                if queue.push_used(mem, chain.head_index, written) {
+                    raise_irq = true;
                 }
             }
         }

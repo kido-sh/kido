@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 //! Standalone out-of-process multi-VM audio mixer and microphone router for Kido.
 //!
 //! Keeps all host audio backend integration (PipeWire, Linux ALSA ioctl, or headless
