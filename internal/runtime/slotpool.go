@@ -279,6 +279,7 @@ type SlotClaimRPC struct {
 	MAC               string              `json:"mac,omitempty"`
 	Forwards          []string            `json:"forwards,omitempty"`
 	Restrict          bool                `json:"restrict,omitempty"`
+	NetUnix           string              `json:"netUnix,omitempty"`
 	NetEgress         string              `json:"netEgress,omitempty"`
 	ConsoleLog        string              `json:"consoleLog,omitempty"`
 	StateFile         string              `json:"stateFile,omitempty"`
@@ -1114,8 +1115,22 @@ func formatSlotClaimPayload(req SlotClaimRPC, hasHotset bool, parentRAM string) 
 			return "", err
 		}
 	}
+	if req.Restrict && req.NetUnix != "" {
+		return "", errors.New("slot claim cannot combine restrict and netUnix")
+	}
+	if req.NetEgress != "" && req.NetUnix != "" {
+		return "", errors.New("slot claim cannot combine netEgress and netUnix")
+	}
 	if req.Restrict {
 		b.WriteString("restrict=1\n")
+	}
+	if req.NetUnix != "" {
+		if err := checkUnixNetworkPath(req.NetUnix); err != nil {
+			return "", fmt.Errorf("slot claim netUnix: %w", err)
+		}
+		if err := writeKV("net_unix", req.NetUnix); err != nil {
+			return "", err
+		}
 	}
 	if err := writeKV("net_egress", req.NetEgress); err != nil {
 		return "", err
@@ -1849,6 +1864,11 @@ func validateTenantClaimPaths(home, tenantID string, req SlotClaimRPC) error {
 			return fmt.Errorf("tenant %q diskConf containment: %w", tenantID, err)
 		}
 	}
+	if req.NetUnix != "" {
+		if _, err := VerifyContainedSocket(filepath.Join(tState, "networks"), req.NetUnix); err != nil {
+			return fmt.Errorf("tenant %q netUnix containment: %w", tenantID, err)
+		}
+	}
 	if req.DiskBase != "" && filepath.IsAbs(req.DiskBase) {
 		allowed := false
 		for _, root := range []string{arenasRoot, snapsRoot, ctrsRoot, imagesRoot} {
@@ -2087,12 +2107,29 @@ func (d *SlotPoolDaemon) handleFork(ctx context.Context, req SlotClaimRPC) SlotC
 			return SlotClaimResponse{OK: false, Error: ierr.Error()}
 		}
 	}
+	if path, ok := UnixNetworkPath(fReq.Network); ok {
+		if err := checkUnixNetworkPath(path); err != nil {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("--network %s: %v", fReq.Network, err)}
+		}
+		if tenantID != "" {
+			tState, serr := tenantStateDir(d.daemonHome(), tenantID)
+			if serr != nil {
+				return SlotClaimResponse{OK: false, Error: serr.Error()}
+			}
+			if _, cerr := VerifyContainedSocket(filepath.Join(tState, "networks"), path); cerr != nil {
+				return SlotClaimResponse{OK: false, Error: fmt.Sprintf("tenant %q netUnix containment: %v", tenantID, cerr)}
+			}
+		}
+		if strings.TrimSpace(fReq.NetEgress) != "" {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("--net-egress %q conflicts with --network %s", fReq.NetEgress, fReq.Network)}
+		}
+	}
 	normEgress, egErr := d.enforceDaemonNetEgress(fReq.NetEgress, fReq.Network == NetworkNone)
 	if egErr != nil {
 		return SlotClaimResponse{OK: false, Error: egErr.Error()}
 	}
 	normEnvEgress := ""
-	if normEgress == "" && fReq.Network != NetworkNone && strings.TrimSpace(fReq.EnvNetEgress) != "" {
+	if normEgress == "" && fReq.Network != NetworkNone && !IsUnixNetwork(fReq.Network) && strings.TrimSpace(fReq.EnvNetEgress) != "" {
 		normEnvEgress, egErr = d.enforceDaemonNetEgress(fReq.EnvNetEgress, false)
 		if egErr != nil {
 			return SlotClaimResponse{OK: false, Error: egErr.Error()}
@@ -2396,6 +2433,17 @@ func (d *SlotPoolDaemon) handleClaim(ctx context.Context, req SlotClaimRPC) Slot
 	effIso, err := d.enforceDaemonIsolation(req.Isolation)
 	if err != nil {
 		return SlotClaimResponse{OK: false, Error: err.Error()}
+	}
+	if req.NetUnix != "" {
+		if err := checkUnixNetworkPath(req.NetUnix); err != nil {
+			return SlotClaimResponse{OK: false, Error: fmt.Sprintf("invalid netUnix: %v", err)}
+		}
+		if req.Restrict {
+			return SlotClaimResponse{OK: false, Error: "slot claim cannot combine restrict and netUnix"}
+		}
+		if strings.TrimSpace(req.NetEgress) != "" {
+			return SlotClaimResponse{OK: false, Error: "slot claim cannot combine netEgress and netUnix"}
+		}
 	}
 	normEgress, egErr := d.enforceDaemonNetEgress(req.NetEgress, req.Restrict)
 	if egErr != nil {

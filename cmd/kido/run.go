@@ -144,7 +144,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	user := fs.String("u", "", "user name or uid[:gid]")
 	fs.StringVar(user, "user", "", "user name or uid[:gid]")
 	cpus := fs.Int("cpus", 0, "virtual CPUs (default 2)")
-	network := fs.String("network", "", "a network from 'kido network create' (vz backend), or none: no outside access (published ports still work)")
+	network := fs.String("network", "", "a network from 'kido network create' (vz backend), none: no outside access (published ports still work), or unix:PATH (kvm/hvf backends): TCP connections and DNS lookups go to the socket at PATH")
 	netEgress := fs.String("net-egress", "", "outbound egress firewall policy: standard, public-only, allowlist, or none (plus optional allow=CIDR,dns=IP,max-conns=N,max-conn-rate=N,max-conn-burst=N)")
 	memory := fs.String("memory", "", "memory in MB, or with an m/g suffix (default 1024)")
 	fs.StringVar(memory, "m", "", "memory (same as --memory)")

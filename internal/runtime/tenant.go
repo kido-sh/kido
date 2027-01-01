@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -233,6 +235,69 @@ func VerifyContainedFile(rootDir, targetFile string) (string, error) {
 		return "", fmt.Errorf("path %q under %q is not a regular file", targetFile, cleanRoot)
 	}
 	if err := verifyEvalSymlinksPrefix(cleanRoot, cleanTarget); err != nil {
+		return "", err
+	}
+	return cleanTarget, nil
+}
+
+// VerifyContainedSocket verifies that targetSock is an existing Unix domain
+// socket strictly inside rootDir, owned by the current effective UID, with zero
+// symlink escapes and private (owner-only, non-group/world-writable) directories
+// along the entire path from rootDir down to the socket's parent directory.
+func VerifyContainedSocket(rootDir, targetSock string) (string, error) {
+	cleanRoot, cleanTarget, rel, err := cleanRelativeUnderRoot(rootDir, targetSock)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return "", fmt.Errorf("socket path %q must be inside %q", targetSock, cleanRoot)
+	}
+	if err := checkPrivateDir(cleanRoot, false); err != nil {
+		return "", fmt.Errorf("socket root %q permissions: %w", cleanRoot, err)
+	}
+	parentRel := filepath.Dir(rel)
+	base := filepath.Base(rel)
+	if base == "" || base == "." || base == ".." {
+		return "", fmt.Errorf("invalid socket name %q in %q", base, targetSock)
+	}
+
+	parentFD, parentMode, err := openPathBeneathNoSymlinks(cleanRoot, parentRel)
+	if err != nil {
+		return "", fmt.Errorf("socket parent %q escapes or is invalid under %q: %w", targetSock, cleanRoot, err)
+	}
+	defer syscall.Close(parentFD)
+	if parentMode&syscall.S_IFMT != syscall.S_IFDIR {
+		return "", fmt.Errorf("socket parent of %q under %q is not a directory", targetSock, cleanRoot)
+	}
+	var parentSt unix.Stat_t
+	if err := unix.Fstat(parentFD, &parentSt); err != nil {
+		return "", fmt.Errorf("fstat socket parent of %q: %w", targetSock, err)
+	}
+	if int(parentSt.Uid) != os.Geteuid() || uint32(parentSt.Mode)&0o022 != 0 {
+		return "", fmt.Errorf("socket parent of %q must be owned by uid %d and not group/world writable", targetSock, os.Geteuid())
+	}
+
+	if parentRel != "." {
+		cur := cleanRoot
+		for _, part := range strings.Split(parentRel, string(filepath.Separator)) {
+			cur = filepath.Join(cur, part)
+			if err := checkPrivateDir(cur, false); err != nil {
+				return "", fmt.Errorf("socket parent %q permissions: %w", cur, err)
+			}
+		}
+	}
+
+	var st unix.Stat_t
+	if err := unix.Fstatat(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return "", fmt.Errorf("stat socket %q under %q: %w", targetSock, cleanRoot, err)
+	}
+	if uint32(st.Mode)&syscall.S_IFMT != syscall.S_IFSOCK {
+		return "", fmt.Errorf("path %q under %q is not a unix socket", targetSock, cleanRoot)
+	}
+	if int(st.Uid) != os.Geteuid() {
+		return "", fmt.Errorf("socket %q is owned by uid %d, not daemon uid %d", targetSock, st.Uid, os.Geteuid())
+	}
+	if err := verifyEvalSymlinksPrefix(cleanRoot, filepath.Dir(cleanTarget)); err != nil {
 		return "", err
 	}
 	return cleanTarget, nil

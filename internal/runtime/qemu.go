@@ -227,15 +227,23 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.Network == "default" || opts.Network == "bridge" {
 		opts.Network = ""
 	}
-	if opts.Network != "" && opts.Network != NetworkNone {
+	if err := checkUnixNetwork(opts.Network, backend); err != nil {
+		return nil, err
+	}
+	if path, ok := UnixNetworkPath(opts.Network); ok && r.tenantID != "" {
+		if _, cerr := VerifyContainedSocket(filepath.Join(r.StateRoot(), "networks"), path); cerr != nil {
+			return nil, fmt.Errorf("--network %s: tenant %q socket containment: %w", opts.Network, r.tenantID, cerr)
+		}
+	}
+	if opts.Network != "" && opts.Network != NetworkNone && !IsUnixNetwork(opts.Network) {
 		if backend != backendVZ {
-			name := "QEMU"
 			if backend == backendKVM {
-				name = "the kvm backend"
-			} else if backend == backendHVF {
-				name = "the hvf backend"
+				return nil, fmt.Errorf("--network %s: networks need the vz backend (KIDO_BACKEND=vz); the kvm backend has the default network, none, and unix:PATH", opts.Network)
 			}
-			return nil, fmt.Errorf("--network %s: networks need the vz backend (KIDO_BACKEND=vz); %s has the default network and none", opts.Network, name)
+			if backend == backendHVF {
+				return nil, fmt.Errorf("--network %s: networks need the vz backend (KIDO_BACKEND=vz); the hvf backend has the default network, none, and unix:PATH", opts.Network)
+			}
+			return nil, fmt.Errorf("--network %s: networks need the vz backend (KIDO_BACKEND=vz); QEMU only has the default network and none", opts.Network)
 		}
 		n, err := r.GetNetwork(opts.Network)
 		if err != nil {

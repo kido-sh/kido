@@ -184,6 +184,21 @@ ends.
     then keeps the subnet reserved until about a minute after the last VM on vmnet stops (from
     any tool), and the next start waits up to two minutes for it.
   - The host reaches every container's address.
+- **Linux KVM and macOS HVF backends**: `kido-vmm` runs the guest network itself, with NAT to the
+  host network and DNS from the host `/etc/resolv.conf`. `--network none` resets outbound TCP and
+  drops UDP and DNS. `--network unix:PATH` hands each outbound TCP connection the guest opens, and
+  each DNS lookup, to the process listening on the Unix socket at PATH, which decides what it
+  reaches. Other outbound UDP is dropped. Each request is one connection to PATH starting with a
+  single line:
+  - `connect IP PORT`: the process answers `+`, and the connection then carries the guest bytes
+    both ways; or it answers `-` (or closes), and the guest connection is reset.
+  - `lookup NAME`: the process answers with zero or more IPv4 addresses separated by spaces and a
+    newline, then closes. No address is NXDOMAIN; closing without a newline is SERVFAIL. Only A
+    queries in class IN are looked up; other queries get an empty NOERROR answer. Names containing
+    bytes outside `!`..`~` or a dot inside a label get SERVFAIL without a lookup.
+
+  kido's own agent channel and published ports (`-p`) stay inside `kido-vmm` and never reach PATH.
+  `--network unix:PATH` cannot be combined with `--net-egress`.
 - **Published ports** (`-p`) bind to 127.0.0.1 unless you name another address, on both backends
   and with `--network none`. kido does not use vmnet's own port forwarding, because it would also
   listen on the Mac's LAN addresses. For UDP on the Virtualization.framework backend, each client

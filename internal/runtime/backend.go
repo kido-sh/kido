@@ -89,7 +89,7 @@ func (r *Runtime) resolveContainerBackend(imgOS string, opts engine.CreateOption
 		netName = ""
 	}
 	if !r.BackendExplicit && r.Backend == backendVZ &&
-		!opts.GPU && !opts.Display && (netName == "" || netName == NetworkNone) &&
+		!opts.GPU && !opts.Display && (netName == "" || netName == NetworkNone || IsUnixNetwork(netName)) &&
 		IsLinuxGuest(imgOS) && hvfSupportedCheck() == nil && HVFVMMPath() != "" {
 		return backendHVF
 	}

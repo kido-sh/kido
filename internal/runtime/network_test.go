@@ -2,8 +2,11 @@ package runtime
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -276,5 +279,158 @@ func TestFreeSubnetSpillsBeyond127AndSkipsNetEngine(t *testing.T) {
 	}
 	if _, err := freeSubnet(allTaken); err == nil || !strings.Contains(err.Error(), "no free subnet left") {
 		t.Fatalf("full exhaustion err = %v, want no free subnet left", err)
+	}
+}
+
+func TestUnixNetworkPathClaimsAndTenantSocketContainment(t *testing.T) {
+	// 1. UnixNetworkPath MUST return ("", false) when the unix: prefix is absent.
+	for _, nonUnix := range []string{"", NetworkNone, "nat", "default", "bridge", "my-net"} {
+		if got, ok := UnixNetworkPath(nonUnix); ok || got != "" {
+			t.Fatalf("UnixNetworkPath(%q) = (%q, %v), want (\"\", false)", nonUnix, got, ok)
+		}
+		if IsUnixNetwork(nonUnix) {
+			t.Fatalf("IsUnixNetwork(%q) = true, want false", nonUnix)
+		}
+	}
+	if got, ok := UnixNetworkPath("unix:/run/proxy/net.sock"); !ok || got != "/run/proxy/net.sock" {
+		t.Fatalf("UnixNetworkPath(unix:/run/proxy/net.sock) = (%q, %v)", got, ok)
+	}
+
+	// 2. Warm-slot claim payloads: --network none must never smuggle "none" into NetUnix.
+	noneNetUnix, _ := UnixNetworkPath(NetworkNone)
+	nonePayload, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", Restrict: true, NetUnix: noneNetUnix}, false, "")
+	if err != nil {
+		t.Fatalf("formatSlotClaimPayload(--network none): %v", err)
+	}
+	if !strings.Contains(nonePayload, "restrict=1\n") || strings.Contains(nonePayload, "net_unix=") {
+		t.Fatalf("unexpected --network none slot claim payload: %q", nonePayload)
+	}
+	unixPath, _ := UnixNetworkPath("unix:/run/proxy/net.sock")
+	unixPayload, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", NetUnix: unixPath}, false, "")
+	if err != nil || !strings.Contains(unixPayload, "net_unix=/run/proxy/net.sock\n") {
+		t.Fatalf("formatSlotClaimPayload(unix) = (%q, %v)", unixPayload, err)
+	}
+	if _, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", Restrict: true, NetUnix: unixPath}, false, ""); err == nil {
+		t.Fatal("expected slot claim to reject restrict + netUnix")
+	}
+	if _, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", NetEgress: "public-only", NetUnix: unixPath}, false, ""); err == nil {
+		t.Fatal("expected slot claim to reject netEgress + netUnix")
+	}
+
+	// 3. Cross-platform rust VMM args, backend checks, and egress resolution.
+	info := &Info{ID: "a1b2c3d4e5f6", CPUs: 2, MemoryMB: 1024, Network: "unix:/run/proxy/net.sock"}
+	bootArgs := rustVMMBootArgs(info, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false, nil)
+	restoreArgs := rustVMMRestoreArgs(info, "/snap", "02:dc:72:a1:b2:c3", 41234, nil, nil, false, nil, 0)
+	for name, args := range map[string][]string{"boot": bootArgs, "restore": restoreArgs} {
+		at := slices.Index(args, "--net-unix")
+		if at < 0 || at+1 >= len(args) || args[at+1] != "/run/proxy/net.sock" {
+			t.Errorf("%s args missing --net-unix /run/proxy/net.sock: %v", name, args)
+		}
+		if slices.Contains(args, "--restrict") {
+			t.Errorf("%s args must not set --restrict with --net-unix: %v", name, args)
+		}
+	}
+	for _, bad := range []string{"unix:net.sock", "unix:/run/../net.sock", "unix:/run/./net.sock", "unix:/", "unix:", "unix:/run/net\nsock"} {
+		if err := checkUnixNetwork(bad, backendKVM); err == nil {
+			t.Errorf("checkUnixNetwork(%q) accepted invalid path", bad)
+		}
+	}
+	for _, unsupported := range []string{backendVZ, backendQEMU} {
+		if err := checkUnixNetwork("unix:/run/proxy/net.sock", unsupported); err == nil {
+			t.Errorf("checkUnixNetwork accepted unsupported backend %q", unsupported)
+		}
+	}
+	for _, supported := range []string{backendKVM, backendHVF} {
+		if err := checkUnixNetwork("unix:/run/proxy/net.sock", supported); err != nil {
+			t.Errorf("checkUnixNetwork(%s): %v", supported, err)
+		}
+	}
+	if _, err := ResolveNetEgress("public-only", "", IsolationStandard, IsolationStandard, "unix:/run/proxy/net.sock"); err == nil {
+		t.Error("expected ResolveNetEgress to reject --net-egress with unix:PATH")
+	}
+	if got, err := ResolveNetEgress("", "public-only", IsolationStandard, IsolationStandard, "unix:/run/proxy/net.sock"); err != nil || got != "" {
+		t.Errorf("expected ResolveNetEgress to clear inherited egress on unix:PATH, got (%q, %v)", got, err)
+	}
+	if rb := resolveRollbackNetEgress(&Info{Network: "unix:/run/proxy/net.sock", NetEgress: "public-only"}, IsolationStrict, ""); rb != "" {
+		t.Errorf("expected resolveRollbackNetEgress to return empty on unix:PATH, got %q", rb)
+	}
+
+	// 4. Tenant socket containment: VerifyContainedSocket requires an existing Unix socket
+	// inside a daemon-private directory tree with zero symlinks or group/other write bits.
+	shortTmp, err := os.MkdirTemp("/tmp", "kido-usock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortTmp) })
+	if err := os.Chmod(shortTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	netsRoot := filepath.Join(shortTmp, "networks")
+	if err := os.Mkdir(netsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(netsRoot, "p")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(subDir, "n.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	defer ln.Close()
+
+	if got, err := VerifyContainedSocket(netsRoot, sockPath); err != nil || got != sockPath {
+		t.Fatalf("VerifyContainedSocket valid socket = (%q, %v)", got, err)
+	}
+
+	// Reject regular file, non-existent path, symlink escape, and group-writable parent dir.
+	regPath := filepath.Join(netsRoot, "reg.sock")
+	if err := os.WriteFile(regPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyContainedSocket(netsRoot, regPath); err == nil {
+		t.Error("expected VerifyContainedSocket to reject regular file")
+	}
+	if _, err := VerifyContainedSocket(netsRoot, filepath.Join(netsRoot, "missing.sock")); err == nil {
+		t.Error("expected VerifyContainedSocket to reject missing socket")
+	}
+
+	outsideDir := filepath.Join(shortTmp, "outside")
+	if err := os.Mkdir(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outSock := filepath.Join(outsideDir, "o.sock")
+	outLn, err := net.Listen("unix", outSock)
+	if err != nil {
+		t.Fatalf("listen outside socket: %v", err)
+	}
+	defer outLn.Close()
+	if _, err := VerifyContainedSocket(netsRoot, outSock); err == nil {
+		t.Error("expected VerifyContainedSocket to reject socket outside networks root")
+	}
+	linkSock := filepath.Join(netsRoot, "link.sock")
+	if err := os.Symlink(outSock, linkSock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyContainedSocket(netsRoot, linkSock); err == nil {
+		t.Error("expected VerifyContainedSocket to reject symlinked socket")
+	}
+
+	openDir := filepath.Join(netsRoot, "open")
+	if err := os.Mkdir(openDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(openDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	openSock := filepath.Join(openDir, "w.sock")
+	openLn, err := net.Listen("unix", openSock)
+	if err != nil {
+		t.Fatalf("listen group-writable dir socket: %v", err)
+	}
+	defer openLn.Close()
+	if _, err := VerifyContainedSocket(netsRoot, openSock); err == nil {
+		t.Error("expected VerifyContainedSocket to reject group-writable parent directory")
 	}
 }

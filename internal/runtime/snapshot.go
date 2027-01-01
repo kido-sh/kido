@@ -1894,9 +1894,17 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	default:
 		targetNet = opts.Network
 	}
-	if targetNet != "" && targetNet != NetworkNone {
+	if err := checkUnixNetwork(targetNet, snap.Backend); err != nil {
+		return nil, err
+	}
+	if path, ok := UnixNetworkPath(targetNet); ok && r.tenantID != "" {
+		if _, cerr := VerifyContainedSocket(filepath.Join(r.StateRoot(), "networks"), path); cerr != nil {
+			return nil, fmt.Errorf("--network %s: tenant %q socket containment: %w", targetNet, r.tenantID, cerr)
+		}
+	}
+	if targetNet != "" && targetNet != NetworkNone && !IsUnixNetwork(targetNet) {
 		if snap.Backend != backendVZ {
-			return nil, fmt.Errorf("--network %s: user networks require the vz backend; the kvm backend supports default and none", targetNet)
+			return nil, fmt.Errorf("--network %s: user networks require the vz backend; the kvm and hvf backends support default, none, and unix:PATH", targetNet)
 		}
 		n, err := r.GetNetwork(targetNet)
 		if err != nil {
@@ -1916,7 +1924,7 @@ func (r *Runtime) forkFromSnapshot(ctx context.Context, snap *Snapshot, snapDir 
 	if err != nil {
 		return nil, err
 	}
-	if netEgress == "" && targetNet != NetworkNone && strings.TrimSpace(opts.EnvNetEgress) != "" {
+	if netEgress == "" && targetNet != NetworkNone && !IsUnixNetwork(targetNet) && strings.TrimSpace(opts.EnvNetEgress) != "" {
 		envNorm, eerr := NormalizeNetEgress(opts.EnvNetEgress)
 		if eerr != nil {
 			return nil, eerr

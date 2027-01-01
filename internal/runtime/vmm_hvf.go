@@ -347,7 +347,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				diskQuotaSet = info.DiskQuota != ""
 			}
 			claimNetEgress := info.NetEgress
-			if claimNetEgress == "" && info.Network != NetworkNone && !isHardenedIsolation(r.enforcedMinIsolation()) {
+			if claimNetEgress == "" && info.Network != NetworkNone && !IsUnixNetwork(info.Network) && !isHardenedIsolation(r.enforcedMinIsolation()) {
 				if envSpec := strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS")); envSpec != "" {
 					if _, eerr := NormalizeNetEgress(envSpec); eerr != nil {
 						return eerr
@@ -382,6 +382,7 @@ func (r *Runtime) hvfRestore(ctx context.Context, info *Info, snap *Snapshot, sn
 				MAC:              forkMAC,
 				Forwards:         forwards,
 				Restrict:         info.Network == NetworkNone,
+				NetUnix:          func() string { p, _ := UnixNetworkPath(info.Network); return p }(),
 				NetEgress:        claimNetEgress,
 				ConsoleLog:       "console.log",
 				StateFile:        "vmm.state",

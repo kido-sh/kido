@@ -186,7 +186,13 @@ func ResolveNetEgress(explicit, inherited, sourceIsolation, targetIsolation, net
 		if network == NetworkNone && NetEgressMode(exp) != egressModeNone {
 			return "", fmt.Errorf("--net-egress %q conflicts with --network none (requires none)", exp)
 		}
+		if IsUnixNetwork(network) {
+			return "", fmt.Errorf("--net-egress %q conflicts with --network %s", exp, network)
+		}
 		return exp, nil
+	}
+	if IsUnixNetwork(network) {
+		return "", nil
 	}
 	if network == NetworkNone {
 		if NetEgressMode(inh) == egressModeNone {
@@ -205,6 +211,9 @@ func resolveRollbackNetEgress(oldInfo *Info, targetIsolation, explicitNetEgress 
 		return explicitNetEgress
 	}
 	if oldInfo == nil {
+		return ""
+	}
+	if IsUnixNetwork(oldInfo.Network) {
 		return ""
 	}
 	if oldInfo.Network == NetworkNone {

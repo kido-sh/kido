@@ -255,7 +255,7 @@ func (c *DaemonClient) PrewarmSnapshotForTenant(ctx context.Context, tenantID, s
 // without spawning a kido CLI process.
 func (c *DaemonClient) Fork(ctx context.Context, source string, opts ForkOptions) (*ForkRPCResult, error) {
 	envNetEgress := opts.EnvNetEgress
-	if envNetEgress == "" && strings.TrimSpace(opts.NetEgress) == "" && opts.Network != NetworkNone {
+	if envNetEgress == "" && strings.TrimSpace(opts.NetEgress) == "" && opts.Network != NetworkNone && !IsUnixNetwork(opts.Network) {
 		envNetEgress = strings.TrimSpace(os.Getenv("KIDO_NET_EGRESS"))
 	}
 	isolation := opts.Isolation

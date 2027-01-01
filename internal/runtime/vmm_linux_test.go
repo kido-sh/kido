@@ -130,6 +130,62 @@ func TestKVMBootArgs(t *testing.T) {
 	}
 }
 
+func TestKVMAndHVFArgsForUnixNetwork(t *testing.T) {
+	info := &Info{ID: "a1b2c3d4e5f6", CPUs: 2, MemoryMB: 1024, Network: "unix:/run/proxy/net.sock"}
+	boot := kvmBootArgs(info, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false)
+	restore := kvmRestoreArgs(info, "/snap", "02:dc:72:a1:b2:c3", 41234, nil, nil, false, false, 0)
+	hvfBoot := rustVMMBootArgs(info, "/img", "02:dc:72:a1:b2:c3", 41234, nil, nil, false, nil)
+	for name, args := range map[string][]string{"kvm-boot": boot, "kvm-restore": restore, "hvf-boot": hvfBoot} {
+		at := slices.Index(args, "--net-unix")
+		if at < 0 || at+1 >= len(args) || args[at+1] != "/run/proxy/net.sock" {
+			t.Errorf("%s args lack --net-unix /run/proxy/net.sock: %v", name, args)
+		}
+		if slices.Contains(args, "--restrict") {
+			t.Errorf("%s args restrict a unix network: %v", name, args)
+		}
+		if !slices.Contains(args, "tcp:127.0.0.1:41234:10.0.2.15:1023") {
+			t.Errorf("%s args lack the agent forward: %v", name, args)
+		}
+	}
+
+	payload, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", NetUnix: "/run/proxy/net.sock"}, false, "")
+	if err != nil || !strings.Contains(payload, "net_unix=/run/proxy/net.sock\n") {
+		t.Errorf("slot claim lacks net_unix: %q %v", payload, err)
+	}
+	if _, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", Restrict: true, NetUnix: "/run/proxy/net.sock"}, false, ""); err == nil {
+		t.Error("expected slot claim to reject restrict + netUnix")
+	}
+	if _, err := formatSlotClaimPayload(SlotClaimRPC{Op: "claim", NetEgress: "public-only", NetUnix: "/run/proxy/net.sock"}, false, ""); err == nil {
+		t.Error("expected slot claim to reject netEgress + netUnix")
+	}
+
+	for _, bad := range []string{"unix:net.sock", "unix:/run/../net.sock", "unix:/run/./net.sock", "unix:/", "unix:", "unix:/run/net\nsock"} {
+		if err := checkUnixNetwork(bad, backendKVM); err == nil {
+			t.Errorf("checkUnixNetwork(%q) accepted a bad path", bad)
+		}
+	}
+	for _, unsupported := range []string{backendVZ, backendQEMU} {
+		if err := checkUnixNetwork("unix:/run/proxy/net.sock", unsupported); err == nil {
+			t.Errorf("checkUnixNetwork accepted unsupported backend %q", unsupported)
+		}
+	}
+	for _, supported := range []string{backendKVM, backendHVF} {
+		if err := checkUnixNetwork("unix:/run/proxy/net.sock", supported); err != nil {
+			t.Errorf("checkUnixNetwork(%s): %v", supported, err)
+		}
+	}
+
+	if _, err := ResolveNetEgress("public-only", "", IsolationStandard, IsolationStandard, "unix:/run/proxy/net.sock"); err == nil {
+		t.Error("expected ResolveNetEgress to reject --net-egress with unix:PATH")
+	}
+	if got, err := ResolveNetEgress("", "public-only", IsolationStandard, IsolationStandard, "unix:/run/proxy/net.sock"); err != nil || got != "" {
+		t.Errorf("expected ResolveNetEgress to clear inherited egress on unix:PATH, got (%q, %v)", got, err)
+	}
+	if rb := resolveRollbackNetEgress(&Info{Network: "unix:/run/proxy/net.sock", NetEgress: "public-only"}, IsolationStrict, ""); rb != "" {
+		t.Errorf("expected resolveRollbackNetEgress to return empty on unix:PATH, got %q", rb)
+	}
+}
+
 func TestVKWorkerPathAndGPUSupportedLinux(t *testing.T) {
 	if err := gpuSupported(backendVZ, ""); err == nil {
 		t.Fatal("expected gpuSupported(backendVZ) to fail on Linux")

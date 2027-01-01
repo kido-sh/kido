@@ -118,6 +118,9 @@ func rustVMMBootArgsWithDisk(info *Info, imgDir, mac string, agentPort int, pinC
 	if info.Network == NetworkNone {
 		args = append(args, "--restrict")
 	}
+	if path, ok := UnixNetworkPath(info.Network); ok {
+		args = append(args, "--net-unix", path)
+	}
 	if info.NetEgress != "" {
 		args = append(args, "--net-egress", info.NetEgress)
 	}
@@ -177,6 +180,9 @@ func rustVMMRestoreArgsWithDisk(info *Info, snapDir, mac string, agentPort int, 
 	}
 	if info.Network == NetworkNone {
 		args = append(args, "--restrict")
+	}
+	if path, ok := UnixNetworkPath(info.Network); ok {
+		args = append(args, "--net-unix", path)
 	}
 	if info.NetEgress != "" {
 		args = append(args, "--net-egress", info.NetEgress)

@@ -33,6 +33,55 @@ import (
 // it, nothing else does.
 const NetworkNone = "none"
 
+// networkUnixPrefix selects a rust-VMM network that hands guest outbound TCP connections and
+// DNS A/IN lookups to the process listening on a Unix domain socket: unix:/abs/path.sock.
+const networkUnixPrefix = "unix:"
+
+// UnixNetworkPath returns the socket path of a unix:PATH network.
+func UnixNetworkPath(network string) (string, bool) {
+	path, ok := strings.CutPrefix(network, networkUnixPrefix)
+	if !ok {
+		return "", false
+	}
+	return path, true
+}
+
+// IsUnixNetwork reports whether network uses the unix:PATH proxy transport.
+func IsUnixNetwork(network string) bool {
+	_, ok := UnixNetworkPath(network)
+	return ok
+}
+
+func checkUnixNetworkPath(path string) error {
+	if path == "" || path == "/" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("the socket path %q must be absolute and clean", path)
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7f {
+			return fmt.Errorf("the socket path %q contains a disallowed control byte", path)
+		}
+	}
+	maxLen := len(syscall.RawSockaddrUnix{}.Path) - 1
+	if maxLen > 0 && len(path) > maxLen {
+		return fmt.Errorf("the socket path %q exceeds %d bytes", path, maxLen)
+	}
+	return nil
+}
+
+func checkUnixNetwork(network, backend string) error {
+	path, ok := UnixNetworkPath(network)
+	if !ok {
+		return nil
+	}
+	if !isRustVMMBackend(backend) {
+		return fmt.Errorf("--network %s: unix networks require the kvm or hvf backend", network)
+	}
+	if err := checkUnixNetworkPath(path); err != nil {
+		return fmt.Errorf("--network %s: %w", network, err)
+	}
+	return nil
+}
+
 var (
 	ErrNoNetwork     = errors.New("no such network")
 	reservedNetworks = map[string]bool{NetworkNone: true, "default": true, "bridge": true, "host": true}
