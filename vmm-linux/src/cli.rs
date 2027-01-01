@@ -6,7 +6,9 @@ use std::time::Duration;
 use crate::memory::{
     default_slot_max_ram_mib, probe_max_ram_bytes, ThpPolicy, ENV_THP_POLICY, MIN_RAM_SIZE,
 };
-use crate::net::{parse_forward, parse_mac, ForwardSpec, DEFAULT_GUEST_MAC};
+use crate::net::{
+    parse_forward, parse_mac, validate_net_unix_path, ForwardSpec, DEFAULT_GUEST_MAC,
+};
 use crate::notify::validate_notify_fd;
 use crate::pl011::DEFAULT_CONSOLE_MAX_BYTES;
 use crate::snapshot::MAX_SNAP_VCPUS;
@@ -387,6 +389,7 @@ pub(crate) struct CliConfig {
     pub(crate) mac_explicit: bool,
     pub(crate) forwards: Vec<ForwardSpec>,
     pub(crate) restrict: bool,
+    pub(crate) net_unix: Option<PathBuf>,
     pub(crate) net_egress: Option<String>,
     pub(crate) blocked_host_ipv4: Vec<std::net::Ipv4Addr>,
     pub(crate) no_host_net: bool,
@@ -537,7 +540,7 @@ pub(crate) fn usage() -> ! {
          [--console-log PATH | --console PATH] [--console-max BYTES] [--pin-cpus auto|all-pcores|none|LIST | --pin-pcores] [--gpu-pin-cpus LIST] [--power-profile auto|performance] \
          [--state-file PATH] [--control-sock PATH [--control-peer-pid PID] | --control-fd N] [--ready-fd N] [--disk-sync full|none] [--blk-workers auto|N] \
          [--mac AA:BB:CC:DD:EE:FF] [--forward tcp|udp:HOST_IP:HOST_PORT:[GUEST_IP:]GUEST_PORT | unix:HOST_SOCK:[GUEST_IP:]GUEST_PORT] \
-         [--restrict] [--net-egress SPEC] [--block-host-ipv4 IPV4 ...] [--no-host-net] [--hugepages] [--thp auto|always|never] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
+         [--restrict | --net-unix PATH] [--net-egress SPEC] [--block-host-ipv4 IPV4 ...] [--no-host-net] [--hugepages] [--thp auto|always|never] [--isolation standard|tenant|strict] [--core-sched-share-pid PID] \
          [--vsock-cid CID] \
          [--gpu] [--no-guest-dmabuf] [--gpu-memory MIB] [--gpu-bar-size SIZE] [--gpu-max-slots N] \
          [--gpu-drain-timeout MS] [--gpu-worker PATH] [--gpu-backend SPEC] [--gpu-trace PATH] \
@@ -634,6 +637,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
     let mut mac_explicit = false;
     let mut forwards: Vec<ForwardSpec> = Vec::new();
     let mut restrict = false;
+    let mut net_unix: Option<PathBuf> = None;
     let mut net_egress: Option<String> = None;
     let mut blocked_host_ipv4: Vec<std::net::Ipv4Addr> = Vec::new();
     let mut no_host_net = false;
@@ -976,6 +980,9 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
                 mac_explicit = true;
             }
             "--forward" => forwards.push(parse_forward(&val)?),
+            "--net-unix" => {
+                net_unix = Some(validate_net_unix_path(&val)?);
+            }
             "--net-egress" => {
                 if val.trim().is_empty() {
                     return Err("empty value for --net-egress".to_string());
@@ -1707,26 +1714,36 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
         }
     }
 
-    let parsed_egress = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
-        net_egress.as_deref(),
-        None,
-        false,
-        restrict,
-        isolation.is_hardened(),
-        &blocked_host_ipv4,
-    )
-    .map_err(|e| {
-        if isolation.is_hardened() {
-            format!("--isolation {}: {e}", isolation.as_str())
-        } else {
-            e
+    if restrict && net_unix.is_some() {
+        return Err("--restrict and --net-unix cannot be combined".to_string());
+    }
+    if net_egress.is_some() && net_unix.is_some() {
+        return Err("--net-egress and --net-unix cannot be combined".to_string());
+    }
+
+    if net_unix.is_none() {
+        let parsed_egress = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
+            net_egress.as_deref(),
+            None,
+            false,
+            restrict,
+            isolation.is_hardened(),
+            &blocked_host_ipv4,
+        )
+        .map_err(|e| {
+            if isolation.is_hardened() {
+                format!("--isolation {}: {e}", isolation.as_str())
+            } else {
+                e
+            }
+        })?;
+        if no_host_net && net_egress.is_some() && parsed_egress.mode != crate::net::EgressMode::None
+        {
+            return Err(
+                "--no-host-net cannot be combined with active --net-egress (only --net-egress=none is allowed)"
+                    .to_string(),
+            );
         }
-    })?;
-    if no_host_net && net_egress.is_some() && parsed_egress.mode != crate::net::EgressMode::None {
-        return Err(
-            "--no-host-net cannot be combined with active --net-egress (only --net-egress=none is allowed)"
-                .to_string(),
-        );
     }
 
     let power_profile = if let Some(parsed) = power_profile_cli {
@@ -1810,6 +1827,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
         mac_explicit,
         forwards,
         restrict,
+        net_unix,
         net_egress,
         blocked_host_ipv4,
         no_host_net,
@@ -2085,6 +2103,17 @@ pub(crate) fn resolve_egress_policy_with_env(
     env_spec: Option<&str>,
     env_strict: bool,
 ) -> Result<crate::net::EgressPolicy, String> {
+    if cfg.net_unix.is_some() {
+        if cfg.restrict {
+            return Err("--restrict and --net-unix cannot be combined".to_string());
+        }
+        if cfg.net_egress.is_some() {
+            return Err("--net-egress and --net-unix cannot be combined".to_string());
+        }
+        // Keep in-VMM direct AF_INET egress fail-closed; outbound TCP/DNS go exclusively to net_unix.
+        return Ok(crate::net::EgressPolicy::deny_all()
+            .with_blocked_host_ipv4s(cfg.blocked_host_ipv4.iter().copied()));
+    }
     if cfg.no_host_net {
         if let Some(spec) = cfg.net_egress.as_deref() {
             let parsed = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
@@ -2243,7 +2272,17 @@ pub(crate) fn apply_slot_claim_with_env_full(
         }
     }
 
-    let next_net_egress = if let Some(spec) = claim.net_egress {
+    let next_net_unix = claim.net_unix.or_else(|| cfg.net_unix.clone());
+    if next_net_unix.is_some() && claim.restrict {
+        return Err("slot claim cannot combine restrict and net_unix".to_string());
+    }
+    if next_net_unix.is_some() && claim.net_egress.is_some() {
+        return Err("slot claim cannot combine net_egress and net_unix".to_string());
+    }
+
+    let next_net_egress = if next_net_unix.is_some() {
+        None
+    } else if let Some(spec) = claim.net_egress {
         let parsed = crate::net::EgressPolicy::from_spec(&spec)?;
         if eff_isolation.is_hardened() {
             parsed.validate_for_hardened_isolation().map_err(|e| {
@@ -2267,28 +2306,30 @@ pub(crate) fn apply_slot_claim_with_env_full(
     } else {
         cfg.net_egress.clone()
     };
-    let resolved_egress = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
-        next_net_egress.as_deref(),
-        env_spec,
-        env_strict,
-        claim.restrict,
-        eff_isolation.is_hardened(),
-        &cfg.blocked_host_ipv4,
-    )
-    .map_err(|e| {
-        if eff_isolation.is_hardened() {
-            format!("{} slot: {e}", eff_isolation.as_str())
-        } else {
-            e
+    if next_net_unix.is_none() {
+        let resolved_egress = crate::net::EgressPolicy::from_cli_and_env_with_blocked_hosts(
+            next_net_egress.as_deref(),
+            env_spec,
+            env_strict,
+            claim.restrict,
+            eff_isolation.is_hardened(),
+            &cfg.blocked_host_ipv4,
+        )
+        .map_err(|e| {
+            if eff_isolation.is_hardened() {
+                format!("{} slot: {e}", eff_isolation.as_str())
+            } else {
+                e
+            }
+        })?;
+        if cfg.no_host_net
+            && next_net_egress.is_some()
+            && resolved_egress.mode != crate::net::EgressMode::None
+        {
+            return Err(
+                "slot claim cannot enable active net_egress when --no-host-net is set".to_string(),
+            );
         }
-    })?;
-    if cfg.no_host_net
-        && next_net_egress.is_some()
-        && resolved_egress.mode != crate::net::EgressMode::None
-    {
-        return Err(
-            "slot claim cannot enable active net_egress when --no-host-net is set".to_string(),
-        );
     }
 
     if let Some(ref patch) = disk_cow3_patch {
@@ -2346,6 +2387,7 @@ pub(crate) fn apply_slot_claim_with_env_full(
     }
     cfg.forwards = claim.forwards;
     cfg.restrict = claim.restrict;
+    cfg.net_unix = next_net_unix;
     cfg.net_egress = next_net_egress;
     cfg.console_log = claim.console_log;
     cfg.console_max = claim.console_max;
@@ -2536,6 +2578,18 @@ pub(crate) fn collect_vmm_landlock_policy(cfg: &CliConfig) -> crate::hardening::
         }
     }
 
+    // Grant ResolveUnixSocket ONLY on the exact configured proxy socket inode (never a
+    // directory, and enforced via S_IFSOCK on the opened O_PATH|O_NOFOLLOW descriptor).
+    if let Some(ref sock) = cfg.net_unix {
+        if sock.is_absolute()
+            && !sock
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            policy.push_unix_connect_socket(sock.clone());
+        }
+    }
+
     policy.no_host_net = cfg.no_host_net;
     policy
 }
@@ -2576,7 +2630,10 @@ pub(crate) fn apply_host_audio_landlock_policy(
 /// Returns true if `path` is a shared per-user runtime root (such as `/run/user/<uid>`
 /// or bare `$XDG_RUNTIME_DIR`) that hosts unrelated desktop/systemd/D-Bus sockets and
 /// must never be opened as a Landlock directory rule.
-#[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
 fn is_broad_runtime_user_dir(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let norm = s.trim_end_matches('/');
@@ -6194,5 +6251,84 @@ mod tests {
             .map(String::from)
         )
         .is_err());
+    }
+
+    #[test]
+    fn cli_parses_net_unix_rejects_conflicts_and_wires_landlock_and_slot_claim() {
+        let base = |extra: &[&str]| {
+            ["kido-vmm", "--kernel", "/k", "--initrd", "/i"]
+                .iter()
+                .chain(extra)
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        };
+        let cfg = parse_args(base(&["--net-unix", "/run/proxy/net.sock"])).unwrap();
+        assert_eq!(cfg.net_unix, Some(PathBuf::from("/run/proxy/net.sock")));
+        assert!(!cfg.restrict);
+        assert_eq!(
+            resolve_egress_policy_with_env(&cfg, Some("standard"), false)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::None
+        );
+
+        // Compatible with hardened isolation and --no-host-net.
+        let hardened = parse_args(base(&[
+            "--net-unix",
+            "/run/proxy/net.sock",
+            "--isolation",
+            "strict",
+            "--no-host-net",
+        ]))
+        .unwrap();
+        assert_eq!(
+            resolve_egress_policy_with_env(&hardened, None, true)
+                .unwrap()
+                .mode,
+            crate::net::EgressMode::None
+        );
+        let ll = collect_vmm_landlock_policy(&hardened);
+        assert!(
+            ll.unix_connect_sockets
+                .contains(&PathBuf::from("/run/proxy/net.sock")),
+            "exact proxy socket must get ResolveUnixSocket Landlock rule: {:?}",
+            ll.unix_connect_sockets
+        );
+        assert!(
+            ll.unix_connect_paths.is_empty(),
+            "parent directory must not be granted ResolveUnix: {:?}",
+            ll.unix_connect_paths
+        );
+
+        // Rejects relative/traversal paths and conflicts with --restrict or --net-egress.
+        assert!(parse_args(base(&["--net-unix", "net.sock"])).is_err());
+        assert!(parse_args(base(&["--net-unix", "/run/../net.sock"])).is_err());
+        assert!(parse_args(base(&["--net-unix", "/run/proxy/net.sock", "--restrict"])).is_err());
+        assert!(parse_args(base(&[
+            "--net-unix",
+            "/run/proxy/net.sock",
+            "--net-egress",
+            "public-only",
+        ]))
+        .is_err());
+
+        // Warm slot claim propagates net_unix cleanly under strict isolation too.
+        let mut slot_cfg = parse_args(
+            ["kido-vmm", "--slot-wait", "4", "--isolation", "strict"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        let claim = crate::slot::parse_slot_claim(
+            "CLAIM\nwork_dir=/tmp/kido-slot-work\ndisk=disk.img\nnet_unix=/run/proxy/net.sock\nisolation=strict\nEND\n",
+            1024,
+        )
+        .unwrap();
+        apply_slot_claim_with_env(&mut slot_cfg, claim, None, true).unwrap();
+        assert_eq!(
+            slot_cfg.net_unix,
+            Some(PathBuf::from("/run/proxy/net.sock"))
+        );
+        assert_eq!(slot_cfg.net_egress, None);
     }
 }

@@ -5,7 +5,9 @@ use std::io::Write;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 
-use crate::net::{parse_forward, parse_mac, ForwardSpec, DEFAULT_GUEST_MAC};
+use crate::net::{
+    parse_forward, parse_mac, validate_net_unix_path, ForwardSpec, DEFAULT_GUEST_MAC,
+};
 use crate::virtio::blk::DiskSyncMode;
 use crate::virtio::cow::{
     DiskMode, IsolationProfile, DEFAULT_DISK_QUOTA, DEFAULT_DISK_RAM_BUDGET, MAX_COW_CHAIN_DEPTH,
@@ -60,6 +62,7 @@ pub struct SlotClaim {
     pub mac: Option<[u8; 6]>,
     pub forwards: Vec<ForwardSpec>,
     pub restrict: bool,
+    pub net_unix: Option<PathBuf>,
     pub net_egress: Option<String>,
     pub console_log: Option<PathBuf>,
     pub console_max: u64,
@@ -190,6 +193,7 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
         mac: None,
         forwards: Vec::new(),
         restrict: false,
+        net_unix: None,
         net_egress: None,
         console_log: None,
         console_max: default_console_max,
@@ -297,6 +301,12 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
                 claim.forwards.push(fwd);
             }
             "restrict" => claim.restrict = parse_bool01(k, v)?,
+            "net_unix" => {
+                if claim.net_unix.is_some() {
+                    return Err("duplicate net_unix in slot claim".to_string());
+                }
+                claim.net_unix = Some(validate_net_unix_path(v)?);
+            }
             "net_egress" => {
                 if claim.net_egress.is_some() {
                     return Err("duplicate net_egress in slot claim".to_string());
@@ -364,6 +374,12 @@ pub fn parse_slot_claim(raw: &str, default_console_max: u64) -> Result<SlotClaim
     }
     if !saw_end {
         return Err("slot claim missing END terminator".to_string());
+    }
+    if claim.net_unix.is_some() && claim.restrict {
+        return Err("slot claim cannot combine restrict and net_unix".to_string());
+    }
+    if claim.net_unix.is_some() && claim.net_egress.is_some() {
+        return Err("slot claim cannot combine net_egress and net_unix".to_string());
     }
     if claim.extra_disks.len() > 28 {
         return Err("too many extra disks in slot claim".to_string());
@@ -717,6 +733,25 @@ mod tests {
             assert!(
                 parse_slot_claim(&format!("CLAIM\nvsock_cid={bad}\nEND\n"), 1024).is_err(),
                 "slot claim vsock_cid={bad} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_claim_carries_and_validates_net_unix() {
+        let claim = parse_slot_claim("CLAIM\nnet_unix=/run/proxy/net.sock\nEND\n", 1024).unwrap();
+        assert_eq!(claim.net_unix, Some(PathBuf::from("/run/proxy/net.sock")));
+        assert_eq!(parse_slot_claim("CLAIM\nEND\n", 1024).unwrap().net_unix, None);
+        for bad in [
+            "CLAIM\nnet_unix=net.sock\nEND\n",
+            "CLAIM\nnet_unix=/run/../net.sock\nEND\n",
+            "CLAIM\nnet_unix=/run/proxy/net.sock\nrestrict=1\nEND\n",
+            "CLAIM\nnet_unix=/run/proxy/net.sock\nnet_egress=public-only\nEND\n",
+            "CLAIM\nnet_unix=/run/proxy/a.sock\nnet_unix=/run/proxy/b.sock\nEND\n",
+        ] {
+            assert!(
+                parse_slot_claim(bad, 1024).is_err(),
+                "expected slot claim to fail: {bad:?}"
             );
         }
     }

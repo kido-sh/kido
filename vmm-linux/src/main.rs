@@ -1169,12 +1169,13 @@ fn run_prepared_vm(
 
         let egress_policy = resolve_egress_policy(&cfg)?;
         let net_channel = NetChannel::new();
-        let mut net_engine = NetEngine::bind_with_policy(
+        let mut net_engine = NetEngine::bind_with_policy_and_unix(
             Arc::clone(&net_channel),
             net_mac,
             &cfg.forwards,
             crate::net::NetQuotaConfig::default(),
             egress_policy,
+            cfg.net_unix.clone(),
         )?;
         if let Some(ref ps) = parsed_snap {
             let _ = net_engine.restore_domain_ip_cache(&ps.state.devices.domain_ip_cache);
@@ -2921,12 +2922,13 @@ fn run_prepared_hvf_vm(
 
     let egress_policy = resolve_egress_policy(&cfg)?;
     let net_channel = NetChannel::new();
-    let mut net_engine = NetEngine::bind_with_policy(
+    let mut net_engine = NetEngine::bind_with_policy_and_unix(
         Arc::clone(&net_channel),
         net_mac,
         &cfg.forwards,
         crate::net::NetQuotaConfig::default(),
         egress_policy,
+        cfg.net_unix.clone(),
     )?;
     if let Some(ref ps) = parsed_snap {
         let _ = net_engine.restore_domain_ip_cache(&ps.state.devices.domain_ip_cache);

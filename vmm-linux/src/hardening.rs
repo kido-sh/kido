@@ -217,6 +217,7 @@ enum LandlockAccessKind {
     ShareReadWrite,
     DeviceIoctl,
     ResolveUnix,
+    ResolveUnixSocket,
 }
 
 #[allow(dead_code)]
@@ -237,9 +238,9 @@ const fn landlock_rule_access_mask_for_entry(
 ) -> u64 {
     if is_sock && !is_dir {
         let raw = match kind {
-            LandlockAccessKind::ReadWrite | LandlockAccessKind::ResolveUnix => {
-                LANDLOCK_ACCESS_FS_RESOLVE_UNIX
-            }
+            LandlockAccessKind::ReadWrite
+            | LandlockAccessKind::ResolveUnix
+            | LandlockAccessKind::ResolveUnixSocket => LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
             _ => 0,
         };
         return raw & handled;
@@ -309,6 +310,7 @@ const fn landlock_rule_access_mask_for_entry(
         }
         (LandlockAccessKind::ResolveUnix, true) => LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
         (LandlockAccessKind::ResolveUnix, false) => 0,
+        (LandlockAccessKind::ResolveUnixSocket, _) => 0,
     };
     raw & handled
 }
@@ -322,6 +324,7 @@ pub struct LandlockPolicy {
     pub share_rw_paths: Vec<PathBuf>,
     pub device_ioctl_paths: Vec<PathBuf>,
     pub unix_connect_paths: Vec<PathBuf>,
+    pub unix_connect_sockets: Vec<PathBuf>,
     pub no_host_net: bool,
 }
 
@@ -361,6 +364,13 @@ impl LandlockPolicy {
     pub fn push_unix_connect(&mut self, path: PathBuf) {
         if !self.unix_connect_paths.contains(&path) {
             self.unix_connect_paths.push(path);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_unix_connect_socket(&mut self, path: PathBuf) {
+        if !self.unix_connect_sockets.contains(&path) {
+            self.unix_connect_sockets.push(path);
         }
     }
 }
@@ -760,13 +770,17 @@ pub fn apply_landlock_filesystem_confinement_quiet(
     };
 
     let mut rules_added = 0usize;
-    let groups: [(&[PathBuf], LandlockAccessKind); 6] = [
+    let groups: [(&[PathBuf], LandlockAccessKind); 7] = [
         (&policy.rw_paths, LandlockAccessKind::ReadWrite),
         (&policy.ro_paths, LandlockAccessKind::ReadOnly),
         (&policy.share_rw_paths, LandlockAccessKind::ShareReadWrite),
         (&policy.share_ro_paths, LandlockAccessKind::ShareReadOnly),
         (&policy.device_ioctl_paths, LandlockAccessKind::DeviceIoctl),
         (&policy.unix_connect_paths, LandlockAccessKind::ResolveUnix),
+        (
+            &policy.unix_connect_sockets,
+            LandlockAccessKind::ResolveUnixSocket,
+        ),
     ];
     for (paths, kind) in groups {
         for path in paths {
@@ -806,6 +820,12 @@ pub fn apply_landlock_filesystem_confinement_quiet(
             }
             let is_dir = file_type == libc::S_IFDIR;
             let is_sock = file_type == libc::S_IFSOCK;
+            if kind == LandlockAccessKind::ResolveUnixSocket && !is_sock {
+                return Err(format!(
+                    "landlock unix socket path '{}' must be a unix socket",
+                    path.display()
+                ));
+            }
             let allowed_access =
                 landlock_rule_access_mask_for_entry(kind, is_dir, is_sock, handled);
             if allowed_access == 0 {
@@ -1611,6 +1631,34 @@ mod tests {
         assert_eq!(
             landlock_rule_access_mask_for_entry(
                 LandlockAccessKind::ResolveUnix,
+                false,
+                false,
+                handled_v9,
+            ),
+            0
+        );
+        // ResolveUnixSocket MUST authorize only an actual socket inode, never a directory.
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnixSocket,
+                false,
+                true,
+                handled_v9,
+            ),
+            LANDLOCK_ACCESS_FS_RESOLVE_UNIX
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnixSocket,
+                true,
+                false,
+                handled_v9,
+            ),
+            0
+        );
+        assert_eq!(
+            landlock_rule_access_mask_for_entry(
+                LandlockAccessKind::ResolveUnixSocket,
                 false,
                 false,
                 handled_v9,
