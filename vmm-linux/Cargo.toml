@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "kido-vmm"
 path = "src/main.rs"
 
+[[bin]]
+name = "kido-ipsw"
+path = "src/bin/kido_ipsw.rs"
+
 
 [[example]]
 name = "cow3_bench"

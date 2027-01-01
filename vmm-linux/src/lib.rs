@@ -6,6 +6,7 @@ pub mod capabilities;
 pub mod cow_io;
 pub mod cpu_topology;
 pub mod crypto;
+pub mod ipsw;
 pub mod lzfse;
 pub mod power_profile;
 pub mod snapshot_codec;
