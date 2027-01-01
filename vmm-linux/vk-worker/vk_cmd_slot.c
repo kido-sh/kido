@@ -1070,6 +1070,10 @@ void cmd_slot_trim_idle(worker_t *w, size_t keep_max) {
 
 void worker_bump_sync_epoch(worker_t *w) {
   if (!w || w->recording_cb) return;
+  if (w->seamless.enabled && w->seamless.inflight_count > 0u) {
+    kido_vk_seamless_poll_retire(w);
+    if (w->seamless.inflight_count > 0u) return;
+  }
   w->sync_epoch++;
   if (w->sync_epoch == 0ULL) {
     for (size_t i = 0; i < w->buffers_cap; i++) {
@@ -1473,6 +1477,9 @@ bool drain_inflight_for_backing(worker_t *w, const vk_image_backing_t *bk) {
   if (!poll_retire_completed(w)) return false;
   while (w->slots_in_flight > 0 && bk->inflight_refs > 0u) {
     if (!retire_oldest_slot(w, NULL)) return false;
+  }
+  if (w->seamless.enabled && !kido_vk_seamless_drain_backing(w, bk)) {
+    return false;
   }
   return true;
 }

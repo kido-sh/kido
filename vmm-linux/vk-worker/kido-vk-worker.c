@@ -378,6 +378,9 @@ bool reset_all(worker_t *w) {
   deferred_cb_drop_all(w);
   VkResult idle_res = w->device ? vkDeviceWaitIdle(w->device) : VK_SUCCESS;
   if (idle_res != VK_SUCCESS) {
+    if (idle_res == VK_ERROR_DEVICE_LOST && w->seamless.enabled) {
+      w->seamless.device_lost = true;
+    }
     return false;
   }
   if (!drained) {
@@ -392,6 +395,12 @@ bool reset_all(worker_t *w) {
     worker_web_rb_harvest(w, true);
     if (w->kms.enabled) {
       kido_vk_kms_drain(&w->kms, worker_fence_timeout_ns(w));
+    }
+    if (w->seamless.enabled && !kido_vk_seamless_drain(w)) {
+      return false;
+    }
+    if (w->seamless.enabled) {
+      kido_vk_seamless_clear_display_present(w);
     }
     cmd_slot_trim_idle(w, KMTL_INIT_CMD_SLOTS);
   }
@@ -464,6 +473,13 @@ bool reset_all(worker_t *w) {
     slot_scrub_staging(w, w->all_slots[i]);
   }
   w->tex_vram_bytes = 0ULL;
+  if (w->seamless.enabled) {
+    w->tex_vram_bytes = w->seamless.unorm_mid_alloc_bytes +
+                        w->seamless.srgb_mid_alloc_bytes +
+                        w->seamless.mask_mid_alloc_bytes +
+                        w->seamless.display_snaps[0].alloc_bytes +
+                        w->seamless.display_snaps[1].alloc_bytes;
+  }
   w->private_buf_vram_bytes = 0ULL;
   w->used_bytes = 0ULL;
   w->next_handle = 1ULL;
@@ -713,6 +729,10 @@ static bool handle_rpc(worker_t *w,
   if (frame_kind == KMTL_FRAME_VMM_QUIESCE) {
     if (!deferred_cb_drain_all(w, false, 0ULL, NULL) || !drain_all_inflight(w)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "GPU quiesce drain failed", out_cap);
+      return false;
+    }
+    if (w->seamless.enabled && !kido_vk_seamless_drain(w)) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "GPU seamless drain failed", out_cap);
       return false;
     }
     if (w->gpu_dirty_count > 0 && !flush_gpu_dirty_buffers(w, 0u)) {
@@ -1350,13 +1370,16 @@ static void pin_main_thread_to_fast_allowed_cpus(worker_t *w) {
 
 static bool wait_for_rpc_or_retire(worker_t *w) {
   while (w->slots_in_flight > 0 || w->deferred_cb_len > 0u || async_compiler_has_pending(w)) {
+    if (w->seamless.enabled && kido_vk_seamless_stop_requested()) return false;
     if (!poll_retire_completed(w)) return false;
     if (w->kms.enabled) kido_vk_kms_poll_events(&w->kms);
+    if (w->seamless.enabled) kido_vk_seamless_service_nonblock(w);
     bool has_compile = async_compiler_has_pending(w);
     if (w->slots_in_flight == 0 && w->deferred_cb_len == 0u && !has_compile) break;
 
     enum {
       WORKER_WAIT_POLL_FDS = 3u
+      + KIDO_SEAMLESS_MAX_POLL_FDS
     };
     struct pollfd pfds[WORKER_WAIT_POLL_FDS];
     nfds_t nfds = 1;
@@ -1375,6 +1398,11 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
         fence_idx = (int)nfds;
         pfds[nfds++] = (struct pollfd){.fd = head->sync_fd, .events = POLLIN, .revents = 0};
       }
+    }
+    nfds_t coh_start = nfds;
+    if (w->seamless.enabled) {
+      nfds += kido_vk_seamless_fill_pollfds(
+          w, pfds + nfds, (nfds_t)(sizeof(pfds) / sizeof(pfds[0])) - nfds);
     }
 
     struct timespec ts;
@@ -1402,7 +1430,17 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
       ts.tv_nsec = 50000000L; /* 50 ms periodic safety wakeup */
       pts = &ts;
     }
+    if (w->seamless.enabled && w->seamless.deferred_reply_slots > 0u) {
+      if (!pts || ts.tv_sec > 0 || ts.tv_nsec > 250000L) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = 250000L;
+        pts = &ts;
+      }
+    }
     int pr = ppoll(pfds, nfds, pts, NULL);
+    if (pr >= 0 && w->seamless.enabled && w->seamless.deferred_reply_slots > 0u) {
+      kido_vk_seamless_poll_retire(w);
+    }
     if (pr > 0) {
       if (fence_idx >= 0 && (pfds[fence_idx].revents & (POLLIN | POLLERR | POLLHUP)) &&
           w->slots_in_flight > 0) {
@@ -1413,10 +1451,21 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
       if (retire_ready) {
         if (!poll_retire_completed(w)) return false;
       }
+      if (w->seamless.enabled && nfds > coh_start) {
+        if (kido_vk_seamless_stop_requested()) return false;
+        for (nfds_t ci = coh_start; ci < nfds; ci++) {
+          if (pfds[ci].revents != 0) {
+            kido_vk_seamless_service_nonblock(w);
+            break;
+          }
+        }
+        if (kido_vk_seamless_stop_requested()) return false;
+      }
       if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
     }
     if (pr < 0) {
       if (errno == EINTR) {
+        if (w->seamless.enabled && kido_vk_seamless_stop_requested()) return false;
         continue;
       }
       break;
@@ -1427,6 +1476,12 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
     /* Only flush pipeline cache after sustained RPC inactivity so active workloads never stall. */
     bool watch_drm = (w->kms.enabled && w->kms.drm_fd >= 0);
     for (;;) {
+      if (w->seamless.enabled) {
+        if (kido_vk_seamless_stop_requested()) return false;
+        if (w->seamless.deferred_reply_slots > 0u) {
+          kido_vk_seamless_poll_retire(w);
+        }
+      }
       uint64_t now = monotonic_ns();
       uint64_t ref_ns = w->pipe_cache.dirty_since_ns;
       if (w->last_rpc_ns > ref_ns) ref_ns = w->last_rpc_ns;
@@ -1443,8 +1498,15 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
           .tv_sec = (time_t)(rem_ns / 1000000000ULL),
           .tv_nsec = (long)(rem_ns % 1000000000ULL),
       };
+      if (w->seamless.enabled && w->seamless.deferred_reply_slots > 0u) {
+        if (ts.tv_sec > 0 || ts.tv_nsec > 250000L) {
+          ts.tv_sec = 0;
+          ts.tv_nsec = 250000L;
+        }
+      }
       enum {
         WORKER_IDLE_POLL_FDS = 2u
+        + KIDO_SEAMLESS_MAX_POLL_FDS
       };
       struct pollfd idle_pfds[WORKER_IDLE_POLL_FDS];
       nfds_t idle_nfds = 1;
@@ -1455,7 +1517,15 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
         idle_pfds[idle_nfds++] = (struct pollfd){
             .fd = w->kms.drm_fd, .events = POLLIN, .revents = 0};
       }
+      nfds_t idle_coh_start = idle_nfds;
+      if (w->seamless.enabled) {
+        idle_nfds += kido_vk_seamless_fill_pollfds(
+            w, idle_pfds + idle_nfds, (nfds_t)(sizeof(idle_pfds) / sizeof(idle_pfds[0])) - idle_nfds);
+      }
       int pr = ppoll(idle_pfds, idle_nfds, &ts, NULL);
+      if (pr >= 0 && w->seamless.enabled && w->seamless.deferred_reply_slots > 0u) {
+        kido_vk_seamless_poll_retire(w);
+      }
       if (pr > 0) {
         if (drm_idx >= 0) {
           if (idle_pfds[drm_idx].revents & POLLIN) {
@@ -1465,11 +1535,22 @@ static bool wait_for_rpc_or_retire(worker_t *w) {
             watch_drm = false;
           }
         }
+        if (w->seamless.enabled && idle_nfds > idle_coh_start) {
+          if (kido_vk_seamless_stop_requested()) return false;
+          for (nfds_t ci = idle_coh_start; ci < idle_nfds; ci++) {
+            if (idle_pfds[ci].revents != 0) {
+              kido_vk_seamless_service_nonblock(w);
+              break;
+            }
+          }
+          if (kido_vk_seamless_stop_requested()) return false;
+        }
         if (idle_pfds[0].revents == 0) continue;
         break;
       }
       if (pr < 0) {
         if (errno == EINTR) {
+          if (w->seamless.enabled && kido_vk_seamless_stop_requested()) return false;
           continue;
         }
         break;
@@ -1539,6 +1620,7 @@ static void print_usage(void) {
           "  --headless-display           --display-size WxH\n"
           "  --display-frame-fd FD        --display-notify-fd FD\n"
           "  --kms-display auto|CARD[:CONNECTOR[:WxH[@HZ]]]\n"
+          "  --seamless-sock UNIX_PATH (opt-in zero-copy IOSurface-to-DMA-BUF blit server)\n"
           "  --unsafe-no-robust-buffer-access (dev-only escape hatch when GPU lacks robustBufferAccess)\n"
           "  --unsafe-trust-unkeyed-kmst-spirv (dev-only: allow unkeyed KMST SPIR-V cache entries)\n");
 }
@@ -1828,6 +1910,12 @@ int main(int argc, char **argv) {
     } else if (match_flag_val(argc, argv, &i, "--kms-display", &val)) {
       if (!val || val[0] == '\0' || strlen(val) >= sizeof(w.kms_spec)) { print_usage(); return 2; }
       snprintf(w.kms_spec, sizeof(w.kms_spec), "%s", val);
+    } else if (match_flag_val(argc, argv, &i, "--seamless-sock", &val)) {
+      if (!val || val[0] == '\0' || strlen(val) >= sizeof(w.seamless_sock_path)) {
+        print_usage();
+        return 2;
+      }
+      snprintf(w.seamless_sock_path, sizeof(w.seamless_sock_path), "%s", val);
     } else if (match_flag_val(argc, argv, &i, "--air-cache", &val)) {
       kmtl_air_cache_mode_t parsed_mode = KMTL_AIR_CACHE_OFF;
       if (!val || val[0] == '\0' || strlen(val) >= sizeof(w.air_cache_mode_arg) ||
@@ -1927,12 +2015,24 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (w.seamless_sock_path[0] != '\0') {
+    if (!kido_vk_seamless_init(&w, w.seamless_sock_path)) {
+      kido_vk_kms_destroy(&w.kms);
+      vk_destroy_device_objects(&w);
+      return 1;
+    }
+  }
 
   for (;;) {
     if ((w.slots_in_flight > 0 || w.deferred_cb_len > 0u ||
          async_compiler_has_pending(&w) || w.pipe_cache.dirty) &&
         !wait_for_rpc_or_retire(&w)) {
       break;
+    }
+    if (w.seamless.enabled) {
+      if (!kido_vk_seamless_wait_until_rpc_ready(&w)) {
+        break;
+      }
     }
     uint8_t frame_hdr[1 + sizeof(struct kmtl_req_hdr) + 8];
     int passed_fd = -1;
@@ -2024,6 +2124,9 @@ int main(int argc, char **argv) {
 #if defined(__aarch64__)
   flush_pool_destroy(&w);
 #endif
+  if (w.seamless.enabled) {
+    kido_vk_seamless_destroy(&w, clean_reset);
+  }
   if (clean_reset) {
     worker_web_rb_destroy(&w);
     kido_vk_kms_destroy(&w.kms);

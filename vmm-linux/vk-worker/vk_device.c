@@ -117,6 +117,7 @@ bool vk_init(worker_t *w) {
   bool has_ext_mem_fd = false;
   bool has_ext_dmabuf = false;
   bool has_ext_drm_mod = false;
+  bool has_ext_qf_foreign = false;
   bool has_ext_img_fmt_list = false;
   bool has_ext_sem_fd = false;
   bool has_ext_fence_fd = false;
@@ -148,6 +149,9 @@ bool vk_init(worker_t *w) {
       if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) has_ext_mem_fd = true;
       if (strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_ext_dmabuf = true;
       if (strcmp(exts[i].extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0) has_ext_drm_mod = true;
+#ifdef VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME
+      if (strcmp(exts[i].extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) has_ext_qf_foreign = true;
+#endif
       if (strcmp(exts[i].extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) has_ext_img_fmt_list = true;
       if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0) has_ext_sem_fd = true;
       if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME) == 0) has_ext_fence_fd = true;
@@ -660,6 +664,12 @@ bool vk_init(worker_t *w) {
       enabled_exts[enabled_ext_count++] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
       w->has_drm_mod_ext = true;
     }
+#ifdef VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME
+    if (has_ext_qf_foreign) {
+      enabled_exts[enabled_ext_count++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+      w->has_queue_family_foreign = true;
+    }
+#endif
   }
   if (has_ext_sem_fd) {
     enabled_exts[enabled_ext_count++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;

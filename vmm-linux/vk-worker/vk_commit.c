@@ -937,6 +937,12 @@ static bool commit_record_and_submit(vk_commit_ctx_t *ctx,
       (void)present_texture(w, ptx, VK_NULL_HANDLE, NULL, 0u, KIDO_PRESENT_KMS, NULL);
     }
   }
+  if (slot->has_present && w->seamless.enabled) {
+    vk_texture_t *ptx = find_texture(w, slot->present_tex_handle, req->client_id);
+    if (ptx) {
+      kido_vk_seamless_record_display_present(w, ptx);
+    }
+  }
 
   if (!early_replied) {
     seq = ++q->submitted_seq;

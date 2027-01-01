@@ -159,10 +159,13 @@ VK_COMMON_HDRS := $(wildcard $(VK_COMMON_DIR)/*.h)
 VK_COMMON_GFX_SRCS := $(VK_COMMON_DIR)/vk_common_gfx_format.c $(VK_COMMON_DIR)/vk_common_gfx_state.c $(VK_COMMON_DIR)/vk_common_gfx_spv.c
 
 WORKER_HDRS := vk_worker_internal.h vk_gpu_profile.h air2_bridge.h vk_a8_alias.h vk_bc_decode.h vk_cache.h vk_display.h vk_dmabuf_sync.h vk_gfx_align.h vk_gfx_util.h vk_iosurface.h vk_kms.h vk_kmst.h vk_raytracing.h vk_readback_sync.h vk_sb_lib_cache.h vk_spec_const.h vk_spv_link.h vk_spv_storage_fmt.h vk_tg_spec.h vk_tlas_ref_journal.h ../../vmm/kmtl_surface.h $(CORE_HDRS) $(VK_COMMON_HDRS) $(KMTL_PROTO_HDR) $(KMTL_SHM_HDR)
+WORKER_HDRS += vk_seamless.h vk_seamless_matte_spv.h
 COMMIT_HDRS := vk_commit_internal.h $(WORKER_HDRS)
 CKPT_HDRS := vk_checkpoint_internal.h $(WORKER_HDRS)
 CORE_OBJS := kido-vk-worker.o vk_device.o vk_gpu_profile.o vk_buffer.o vk_cmd_slot.o vk_selftest.o vk_air_sandbox.o vk_spv_link.o
+CORE_OBJS += vk_seamless_core.o vk_seamless.o
 EXTRA_WORKER_TESTS :=
+EXTRA_WORKER_TESTS += vk_seamless_test vk_seamless_matte_test
 CKPT_OBJS := vk_checkpoint_save.o vk_checkpoint_restore.o
 COMMIT_OBJS := vk_draw_state.o vk_cmd_validate.o vk_cmd_compute.o vk_cmd_blit.o vk_render_hoist.o vk_cmd_render.o vk_commit.o
 
@@ -190,6 +193,11 @@ vk_air_sandbox.o: vk_air_sandbox.c $(WORKER_HDRS)
 vk_spv_link.o: vk_spv_link.c vk_spv_link.h
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -c -o $@ vk_spv_link.c
 
+vk_seamless_core.o: vk_seamless_core.c vk_seamless.h
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) -DKIDO_VK_SEAMLESS_NO_VULKAN -c -o $@ vk_seamless_core.c
+
+vk_seamless.o: vk_seamless.c $(WORKER_HDRS)
+	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_seamless.c
 
 vk_checkpoint_save.o: vk_checkpoint_save.c $(CKPT_HDRS)
 	$(CC) $(CFLAGS) $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) -I../../vmm $(AIR_CFLAGS) -c -o $@ vk_checkpoint_save.c
@@ -250,6 +258,13 @@ test: vk_a8_alias_test vk_astc_decode_test vk_bc_decode_test vk_cache_test $(EXT
 	./vk_astc_decode_test
 	./vk_bc_decode_test
 	./vk_cache_test
+	./vk_seamless_test
+	./vk_seamless_matte_test
+	@if command -v spirv-as >/dev/null 2>&1 && command -v spirv-val >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then \
+	  $(MAKE) check-seamless-matte-spv; \
+	else \
+	  echo "check-seamless-matte-spv skipped (requires spirv-as, spirv-val, and python3)"; \
+	fi
 	./vk_compiler_sandbox_test
 	./vk_display_test
 	./vk_dmabuf_sync_test
@@ -280,6 +295,27 @@ vk_bc_decode_test: vk_bc_decode_test.c $(VK_COMMON_DIR)/vk_common_bc_decode.c $(
 vk_cache_test: vk_cache_test.c vk_cache.c vk_cache.h $(CORE_DIR)/core/kmtl_core_cache.c $(CORE_DIR)/core/kmtl_core_cache.h
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_cache_test.c vk_cache.c $(CORE_DIR)/core/kmtl_core_cache.c $(LDFLAGS)
 
+vk_seamless_test: vk_seamless_test.c vk_seamless_core.c vk_seamless.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -DKIDO_VK_SEAMLESS_NO_VULKAN $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_seamless_test.c vk_seamless_core.c -lm
+
+vk_seamless_matte_test: vk_seamless_matte_test.c vk_seamless_core.c vk_seamless.h vk_seamless_matte_spv.h
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -DKIDO_VK_SEAMLESS_NO_VULKAN $(HARDEN_CFLAGS) $(HARDEN_LDFLAGS) -o $@ vk_seamless_matte_test.c vk_seamless_core.c -lm
+
+.PHONY: check-seamless-matte-spv
+check-seamless-matte-spv: vk_seamless_matte.spvasm vk_seamless_matte_spv.h
+	@td=$$(mktemp -d); trap 'rm -rf "$$td"' EXIT; \
+	spirv-as --target-env spv1.3 vk_seamless_matte.spvasm -o "$$td/u.spv" && \
+	awk '$$0 != "OpCapability StorageImageWriteWithoutFormat" { gsub("2 Unknown", "2 Rgba8"); print }' vk_seamless_matte.spvasm > "$$td/r.spvasm" && \
+	spirv-as --target-env spv1.3 "$$td/r.spvasm" -o "$$td/r.spv" && \
+	for env in vulkan1.1 vulkan1.2 vulkan1.3; do \
+	  spirv-val --target-env "$$env" "$$td/u.spv" && \
+	  spirv-val --target-env "$$env" "$$td/r.spv" || exit 1; \
+	done && \
+	python3 -c 'import struct,sys; \
+	fmt=lambda n,p:"static const uint32_t %s[] = {\n%s\n};"%(n,"\n".join("    "+", ".join("0x%08xu"%x for x in w[i:i+8])+"," for w in [struct.unpack("<%dI"%(len(d)//4),d) for d in [open(p,"rb").read()]] for i in range(0,len(w),8))); \
+	sys.stdout.write("/*\n * Copyright (c) 2026 The kido authors\n * SPDX-License-Identifier: Apache-2.0\n *\n * Generated from vk_seamless_matte.spvasm via spirv-as (--target-env spv1.3)\n * and verified with spirv-val across vulkan1.1, vulkan1.2, and vulkan1.3.\n */\n#pragma once\n\n#include <stdint.h>\n\n"+fmt("k_seamless_matte_unknown_spv",sys.argv[1])+"\n\n"+fmt("k_seamless_matte_rgba8_spv",sys.argv[2])+"\n")' "$$td/u.spv" "$$td/r.spv" > "$$td/gen.h" && \
+	(cmp -s "$$td/gen.h" vk_seamless_matte_spv.h || { echo "check-seamless-matte-spv: FAIL (vk_seamless_matte_spv.h out of date with vk_seamless_matte.spvasm)" >&2; exit 1; }) && \
+	echo "check-seamless-matte-spv: PASS"
 
 vk_compiler_sandbox_test: vk_compiler_sandbox_test.c $(VK_COMMON_DIR)/vk_common_compiler_seccomp.c $(VK_COMMON_DIR)/vk_common_compiler_seccomp.h $(VK_COMMON_DIR)/vk_common_compiler_sandbox.c $(VK_COMMON_DIR)/vk_common_compiler_sandbox.h $(KMTL_PROTO_HDR)
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror $(HARDEN_CFLAGS) $(KMTL_CFLAGS) $(VK_COMMON_INC) $(HARDEN_LDFLAGS) -o $@ vk_compiler_sandbox_test.c $(VK_COMMON_DIR)/vk_common_compiler_seccomp.c $(VK_COMMON_DIR)/vk_common_compiler_sandbox.c

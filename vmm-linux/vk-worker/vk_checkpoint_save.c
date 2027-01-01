@@ -813,6 +813,24 @@ static bool ckpt_quiesce_worker(worker_t *w,
     send_err(w->sock_fd, KMTL_ERR_GPU, "failed to quiesce in-flight GPU work for checkpoint", out_cap);
     return false;
   }
+  if (w->seamless.enabled) {
+    kido_vk_seamless_poll_retire(w);
+    if (w->seamless.device_lost) {
+      send_err(w->sock_fd, KMTL_ERR_GPU, "failed to quiesce seamless GPU work for checkpoint", out_cap);
+      return false;
+    }
+    if (w->seamless.inflight_count > 0u) {
+      if (!ckpt_remaining_timeout_ms(has_deadline, deadline_ns, &rem_ms, &timed_out) ||
+          !kido_vk_seamless_drain_timeout(w, rem_ms, &timed_out)) {
+        if (timed_out) {
+          *out_keep_alive = send_err(w->sock_fd, KMTL_ERR_BUSY, "GPU drain timed out during checkpoint", out_cap);
+          return false;
+        }
+        send_err(w->sock_fd, KMTL_ERR_GPU, "failed to quiesce seamless GPU work for checkpoint", out_cap);
+        return false;
+      }
+    }
+  }
   if (!flush_gpu_dirty_buffers(w, 0u)) {
     send_err(w->sock_fd, KMTL_ERR_GPU, "failed to flush GPU-dirty buffers for checkpoint", out_cap);
     return false;
@@ -821,6 +839,9 @@ static bool ckpt_quiesce_worker(worker_t *w,
   if (w->queue) {
     VkResult qwr = vkQueueWaitIdle(w->queue);
     if (qwr != VK_SUCCESS) {
+      if (qwr == VK_ERROR_DEVICE_LOST && w->seamless.enabled) {
+        w->seamless.device_lost = true;
+      }
       send_err(w->sock_fd, KMTL_ERR_GPU, "vkQueueWaitIdle failed during checkpoint", out_cap);
       return false;
     }

@@ -30,6 +30,7 @@ struct kmtl_buf_diff_req {
 #include "vk_astc_decode.h"
 #include "vk_bc_decode.h"
 #include "vk_cache.h"
+#include "vk_seamless.h"
 #include "vk_display.h"
 #include "vk_dmabuf_sync.h"
 #include "vk_gfx_align.h"
@@ -1202,6 +1203,7 @@ typedef struct {
   uint64_t host_ptr_align;
   bool has_dmabuf_ext;
   bool has_drm_mod_ext;
+  bool has_queue_family_foreign;
   bool has_ext_sem_fd;
   bool has_ext_fence_fd;
   bool has_host_ptr_ext;
@@ -1344,6 +1346,8 @@ typedef struct {
   kido_vk_display_t display;
   kido_vk_kms_t kms;
   char kms_spec[160];
+  kido_vk_seamless_t seamless;
+  char seamless_sock_path[KIDO_SEAMLESS_SOCK_PATH_MAX];
   VkImage web_blit_img;
   VkDeviceMemory web_blit_mem;
   VkImageLayout web_blit_layout;
@@ -2552,5 +2556,19 @@ bool handle_commit(worker_t *w,
                    uint32_t out_cap,
                    bool host_preflushed);
 
+/* Opt-in zero-copy Seamless DMA-BUF blit server (vk_seamless.c) */
+bool kido_vk_seamless_init(worker_t *w, const char *sock_path);
+bool kido_vk_seamless_stop_requested(void);
+bool kido_vk_seamless_has_inflight_backing(const worker_t *w, const vk_image_backing_t *bk);
+bool kido_vk_seamless_drain_backing(worker_t *w, const vk_image_backing_t *bk);
+void kido_vk_seamless_poll_retire(worker_t *w);
+void kido_vk_seamless_service_nonblock(worker_t *w);
+nfds_t kido_vk_seamless_fill_pollfds(const worker_t *w, struct pollfd *pfds, nfds_t cap);
+bool kido_vk_seamless_wait_until_rpc_ready(worker_t *w);
+bool kido_vk_seamless_drain_timeout(worker_t *w, uint64_t timeout_ms, bool *out_timed_out);
+bool kido_vk_seamless_drain(worker_t *w);
+void kido_vk_seamless_record_display_present(worker_t *w, const vk_texture_t *tx);
+void kido_vk_seamless_clear_display_present(worker_t *w);
+void kido_vk_seamless_destroy(worker_t *w, bool clean_vk);
 
 #endif /* KIDO_VK_WORKER_INTERNAL_H */

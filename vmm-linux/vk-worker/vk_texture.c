@@ -2966,6 +2966,7 @@ bool handle_texture_transfer(worker_t *w,
     }
 
     if ((t->backing->inflight_refs > 0u || w->deferred_cb_len > 0u
+         || kido_vk_seamless_has_inflight_backing(w, t->backing)
         ) &&
         !drain_inflight_for_backing(w, t->backing)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
@@ -3031,6 +3032,7 @@ bool handle_texture_transfer(worker_t *w,
       return send_err(w->sock_fd, KMTL_ERR_INVAL, "replaceRegion bounds exceed BC texture or payload", out_cap);
     }
     if ((t->backing->inflight_refs > 0u || w->deferred_cb_len > 0u
+         || kido_vk_seamless_has_inflight_backing(w, t->backing)
         ) &&
         !drain_inflight_for_backing(w, t->backing)) {
       send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
@@ -3402,6 +3404,7 @@ bool handle_texture_transfer(worker_t *w,
 
   /* Selective drain: wait only for in-flight slots touching this texture backing (and any deferred CBs). */
   if ((xfer_bk->inflight_refs > 0u || w->deferred_cb_len > 0u
+       || kido_vk_seamless_has_inflight_backing(w, xfer_bk)
       ) &&
       !drain_inflight_for_backing(w, xfer_bk)) {
     send_err(w->sock_fd, KMTL_ERR_GPU, "in-flight GPU command buffer failed", out_cap);
@@ -4214,6 +4217,9 @@ bool handle_display_rpc(worker_t *w,
     if (tx) {
       (void)present_texture(w, tx, VK_NULL_HANDLE, NULL, 0u,
                             KIDO_PRESENT_KMS | KIDO_PRESENT_WEB, NULL);
+      if (w->seamless.enabled) {
+        kido_vk_seamless_record_display_present(w, tx);
+      }
     }
     if (!direct_tex && s) {
       (void)kmtl_surface_finish_present(s, sidx, sgen);

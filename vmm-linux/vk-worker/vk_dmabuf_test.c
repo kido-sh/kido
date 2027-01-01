@@ -626,7 +626,7 @@ int main(int argc, char **argv) {
     printf("vk_dmabuf_test: VRAM zeroize refusal on GUEST_DMABUF PASS\n");
   }
 
-  /* 4c. Auxiliary WRITE_BUFFER / READ_BUFFER / DIFF_BUFFER coherence on GUEST_DMABUF. */
+  /* 4c. Auxiliary WRITE_BUFFER / READ_BUFFER / DIFF_BUFFER coherency on GUEST_DMABUF. */
   {
     const uint32_t aux_len = 2u * KMTL_BUF_HASH_CHUNK_BYTES; /* 128 KiB = 2 full 64 KiB hash chunks */
     assert(aux_len <= buf_bytes);
@@ -687,7 +687,7 @@ int main(int argc, char **argv) {
     free(expected_aux);
     free(rb_buf);
     free(wr_pat);
-    printf("vk_dmabuf_test: auxiliary WRITE/READ/DIFF_BUFFER coherence PASS\n");
+    printf("vk_dmabuf_test: auxiliary WRITE/READ/DIFF_BUFFER coherency PASS\n");
   }
 
   /* 4d. Unaligned SSBO offset (+4B) + render vertex buffer on GUEST_DMABUF. */
