@@ -431,15 +431,27 @@ func appendLandlockRWArgs(args []string, dirs ...string) []string {
 	return args
 }
 
-func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool) []string {
-	var accelArgs []string
+func appendKVMUSBArgs(args []string, info *Info) []string {
+	for _, spec := range info.USB {
+		args = append(args, "--usb-passthrough", spec)
+	}
+	return args
+}
+
+func kvmDeviceArgs(info *Info) []string {
+	var devArgs []string
 	if info.GPU {
-		accelArgs = appendKVMGPUArgs(accelArgs, info)
+		devArgs = appendKVMGPUArgs(devArgs, info)
 	}
 	if info.NPU {
-		accelArgs = appendKVMNPUArgs(accelArgs, info)
+		devArgs = appendKVMNPUArgs(devArgs, info)
 	}
-	return rustVMMBootArgs(info, imgDir, mac, agentPort, pinCPUs, mountArgs, cow, accelArgs)
+	devArgs = appendKVMUSBArgs(devArgs, info)
+	return devArgs
+}
+
+func kvmBootArgs(info *Info, imgDir, mac string, agentPort int, pinCPUs []int, mountArgs []string, cow bool) []string {
+	return rustVMMBootArgs(info, imgDir, mac, agentPort, pinCPUs, mountArgs, cow, kvmDeviceArgs(info))
 }
 
 func appendKVMGPUArgs(args []string, info *Info) []string {
@@ -601,14 +613,7 @@ func (r *Runtime) kvmBoot(ctx context.Context, info *Info) error {
 		return err
 	}
 	mac := kvmMAC(info.ID)
-	var accelArgs []string
-	if info.GPU {
-		accelArgs = appendKVMGPUArgs(accelArgs, info)
-	}
-	if info.NPU {
-		accelArgs = appendKVMNPUArgs(accelArgs, info)
-	}
-	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, accelArgs)
+	args := rustVMMBootArgsWithDisk(info, ref.Dir(r.Home), mac, agentPort, plan.PinCPUs, margs, cow, cow3DiskArgs, kvmDeviceArgs(info))
 	args = appendLandlockRWArgs(args, snapsDir)
 	args = appendCoreSchedShareArg(args, info.Isolation, r.findLiveTenantAnchorPID())
 	readyR, readyW, err := os.Pipe()

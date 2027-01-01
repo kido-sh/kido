@@ -261,13 +261,56 @@ Copy mounts (files, and directories on QEMU, with an image without the label or 
 - Changes are lost if the VM dies without a stop. `kido commit` includes the copy.
 - The target must be absolute, and missing or empty in the image. System paths are refused.
 
+## USB passthrough (`--usb`)
+
+Pass host USB devices into a container with repeatable `--usb` flags on `kido run` or `kido create`
+(up to 4 USB 2.0 devices and up to 4 USB 3.0 devices, 8 root-hub ports total per VM):
+
+    kido run --usb 1050:0407 darwin /bin/sh
+    kido run --usb 0403:6001:FT1A2B3C --usb 0403:6001:FT9D8E7F darwin /bin/sh
+    kido run --usb 1:5 darwin /bin/sh
+
+Accepted selector formats (two 1 to 3 digit decimal fields like `1:5` or `002:017` are reserved
+for `BUS:ADDR` even if `:SERIAL` is appended; use 4-digit or `0x`-prefixed hex like `0001:0005:SN1`
+or `0x1:0x5:SN1` for hex IDs with a serial):
+
+- `VID:PID`: hex vendor and product IDs (for example `1050:0407` or `0x05ac:0x12a8`). When multiple
+  identical devices share the same `VID:PID`, kido fails with a list of matching `BUS:ADDR` and
+  serial values so you can target one deterministically.
+- `VID:PID:SERIAL`: matches `idVendor`, `idProduct`, and `/sys/bus/usb/devices/*/serial`
+  (case-sensitive). Recommended when multiple identical development boards or adapters are attached,
+  or when persisting a container across `kido start` / `--restart`.
+- `BUS:ADDR`: decimal USB bus (`1..255`) and device address (`1..127`). Note that Linux reassigns
+  `BUS:ADDR` on replug and reboot, so `--restart` cannot be combined with `BUS:ADDR` selectors;
+  prefer `VID:PID:SERIAL` for non-ephemeral containers.
+
+Backend notes:
+
+- **Linux arm64 (`kvm`)**: supported via kido-vmm's xHCI 1.1 controller and `usbdevfs`. The guest
+  kernel must include the xHCI host controller driver and the appropriate USB class drivers for the
+  attached device. Your host user needs read/write access to `/dev/bus/usb/BBB/DDD` (via udev rules
+  or group membership). USB hubs (device-class or interface-class `0x09`) are refused to avoid
+  disconnecting downstream host devices.
+  - Interfaces are claimed atomically without stealing devices already claimed by another `usbfs`
+    process. Host kernel drivers on claimed interfaces are detached while the VM runs and reattached
+    on clean VM exit; after `kido kill`, `kido stop -t 0`, or a VMM crash, host drivers stay unbound
+    until the device is replugged (or you write the interface name to `/sys/bus/usb/drivers_probe`).
+  - Physically unplugging a passed-through device cleanly detaches its xHCI root-hub port in the
+    guest (hot-reattach requires restarting the container).
+  - `--usb` cannot be combined with hardened `--isolation` (`tenant`/`strict`), and live snapshots
+    and forks are refused while USB devices are attached.
+- **macOS (`vz` / `hvf`), Linux `x86_64`, and `qemu`**: not currently supported on the CLI. On
+  macOS 27, Apple's `VZUSBPassthroughDeviceConfiguration` requires an `AAUSBAccessory` obtained
+  through `AccessoryAccess.framework`, which Apple restricts to Dock-visible `.app` bundles signed
+  with the provisioned `com.apple.developer.accessory-access.usb` entitlement.
+
 ## Commands
 
 `kido COMMAND --help` lists every flag.
 
 | Command | What it does |
 |---|---|
-| `run` | Create a container from an image and run a command in it (`-it --rm -d --name -e --env-file -w -u -p -v --mount --copy-mounts --network --cpus -m --entrypoint --pull --restart`) |
+| `run` | Create a container from an image and run a command in it (`-it --rm -d --name -e --env-file -w -u -p -v --mount --copy-mounts --network --cpus -m --usb --entrypoint --pull --restart`) |
 | `create`, `start`, `stop`, `restart`, `kill`, `wait` | Container lifecycle (`start -a -i`, `kill -s`). `stop` and `restart` send SIGTERM to the main process, wait `-t` seconds (default 10), then send SIGKILL. Only then do they sync live `-v` mounts, copy copied ones back and power off. With `-t 0` they kill the VM at once, like `kill`, and do none of that |
 | `exec` | Run a command in a running container (`-it -d -e --env-file -w -u`) |
 | `top` | Run `ps` in the container's VM (`ps -ef` by default, or the `ps` options given after the container) |

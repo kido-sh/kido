@@ -423,6 +423,9 @@ func (r *Runtime) checkForkable(info *Info) error {
 		}
 		return fmt.Errorf("container %s uses backend %q; memory snapshots and forks require the vz/hvf (macOS) or kvm (Linux) backend", info.Name, backend)
 	}
+	if len(info.USB) > 0 {
+		return fmt.Errorf("container %s has host USB passthrough (--usb); live snapshots and forks are not supported with attached USB devices", info.Name)
+	}
 	sockPath := r.file(info.ID, "control.sock")
 	sockSt, sockErr := os.Lstat(sockPath)
 	if info.GPU {

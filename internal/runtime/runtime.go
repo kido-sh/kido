@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -161,6 +162,7 @@ type Info struct {
 	NPU               bool                 `json:"npu,omitempty"`
 	NPUMemoryMB       int                  `json:"npuMemoryMB,omitempty"`
 	NPUWorker         string               `json:"npuWorker,omitempty"`
+	USB               []string             `json:"usb,omitempty"`
 	Display           bool                 `json:"display,omitempty"`
 	DisplaySize       string               `json:"displaySize,omitempty"`
 	DisplayTitle      string               `json:"displayTitle,omitempty"`
@@ -223,6 +225,7 @@ func (i *Info) container() *engine.Container {
 		GPUMaxMetal: i.GPUMaxMetal, GPUMinFamily: i.GPUMinFamily, GPUMaxFamily: i.GPUMaxFamily,
 		GPUDrainTimeoutMs: cloneInt64Ptr(i.GPUDrainTimeoutMs),
 		NPU:               i.NPU, NPUMemoryMB: i.NPUMemoryMB, NPUWorker: i.NPUWorker,
+		USB:     slices.Clone(i.USB),
 		Display: i.Display, DisplaySize: i.DisplaySize, DisplayTitle: i.DisplayTitle,
 		DisplayCapture: i.DisplayCapture, Labels: i.Labels,
 	}

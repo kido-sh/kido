@@ -135,6 +135,16 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 			return nil, fmt.Errorf("--npu-memory %d: must be between 64 and 4096 MB", opts.NPUMemoryMB)
 		}
 	}
+	if len(opts.USB) > 0 {
+		usbSpecs, err := ParseUSBPassthroughSpecs(opts.USB)
+		if err != nil {
+			return nil, err
+		}
+		if err := usbSupported(backend); err != nil {
+			return nil, err
+		}
+		opts.USB = usbSpecs
+	}
 	if opts.Display && !opts.GPU {
 		return nil, errors.New("--display requires --gpu")
 	}
@@ -281,6 +291,9 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 	if opts.NPU && isHardenedIsolation(isolation) {
 		return nil, fmt.Errorf("--isolation=%s does not permit VirtioNPU (--npu/--npu-worker)", isolation)
 	}
+	if len(opts.USB) > 0 && isHardenedIsolation(isolation) {
+		return nil, fmt.Errorf("--isolation=%s does not permit host USB passthrough (--usb)", isolation)
+	}
 	netEgress, err := ResolveNetEgress(opts.NetEgress, "", "", isolation, opts.Network)
 	if err != nil {
 		return nil, err
@@ -322,6 +335,7 @@ func (r *Runtime) prepare(ctx context.Context, opts engine.CreateOptions) (*Info
 		info.NPU = opts.NPU
 		info.NPUMemoryMB = opts.NPUMemoryMB
 		info.NPUWorker = opts.NPUWorker
+		info.USB = opts.USB
 		info.Display = opts.Display
 		info.DisplaySize = opts.DisplaySize
 		info.DisplayTitle = opts.DisplayTitle

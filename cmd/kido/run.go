@@ -161,6 +161,8 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	npu := fs.Bool("npu", false, "enable VirtioNPU accelerator passthrough (Linux kvm backend)")
 	npuMemory := fs.String("npu-memory", "", "NPU shared memory aperture in MB, or with an m/g suffix (requires --npu)")
 	npuWorker := fs.String("npu-worker", "", "path to a VirtioNPU worker binary (Linux kvm backend, requires --npu)")
+	var usbDevices ctrList
+	fs.Var(&usbDevices, "usb", "pass through a host USB device: VID:PID[:SERIAL] or BUS:ADDR (Linux arm64 kvm backend, repeatable)")
 	display := fs.Bool("display", false, "open a live native macOS Metal display window (requires --gpu)")
 	displaySize := fs.String("display-size", "", "initial display window size as WxH, e.g. 1280x720 (requires --display)")
 	displayTitle := fs.String("display-title", "", "display window title (requires --display)")
@@ -178,7 +180,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 	hugepages := fs.Bool("hugepages", false, "enable MADV_HUGEPAGE transparent hugepages for VM memory")
 	isolation := fs.String("isolation", runtime.IsolationStandard, "host isolation profile: standard, tenant, or strict")
 	mounts := ctrMountFlags(fs)
-	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "net-egress", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "npu-memory", "npu-worker", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-preset", "disk-profile", "disk-conf", "disk-opt", "disk-ram-budget", "disk-quota", "isolation"}
+	valued := []string{"name", "e", "env", "p", "publish", "w", "workdir", "u", "user", "cpus", "network", "net-egress", "memory", "m", "gpu-memory", "gpu-worker", "gpu-trace", "gpu-mode", "gpu-min-metal", "gpu-max-metal", "gpu-min-family", "gpu-max-family", "gpu-drain-timeout", "npu-memory", "npu-worker", "usb", "display-size", "display-title", "display-capture", "entrypoint", "v", "volume", "mount", "env-file", "pull", "restart", "disk-mode", "disk-preset", "disk-profile", "disk-conf", "disk-opt", "disk-ram-budget", "disk-quota", "isolation"}
 	if err := fs.Parse(ctrExpand(args, "itd", valued...)); err != nil {
 		return 125
 	}
@@ -229,6 +231,13 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 		if npuWorkerPath != "" {
 			return ctrFail(errors.New("--npu-worker requires --npu"))
 		}
+	}
+	usbSpecs, err := runtime.ParseUSBPassthroughSpecs(usbDevices)
+	if err != nil {
+		return ctrFail(err)
+	}
+	if policy != "" && runtime.HasUSBBusAddrSpec(usbSpecs) {
+		return ctrFail(errors.New("--restart cannot be combined with volatile BUS:ADDR --usb selectors; use VID:PID or VID:PID:SERIAL"))
 	}
 	gpuDrainMs, err := ctrGPUDrainTimeout(*gpuDrainTimeout)
 	if err != nil {
@@ -312,6 +321,7 @@ func ctrRunOrCreate(ctx context.Context, cmdName string, args []string) int {
 		GPUWorker: workerPath, GPUTrace: tracePath, GPUMode: *gpuMode, GPUMinMetal: *gpuMinMetal, GPUMaxMetal: *gpuMaxMetal,
 		GPUMinFamily: *gpuMinFamily, GPUMaxFamily: *gpuMaxFamily, GPUDrainTimeoutMs: gpuDrainMs,
 		NPU: *npu, NPUMemoryMB: npuMem, NPUWorker: npuWorkerPath,
+		USB:     usbSpecs,
 		Display: *display, DisplaySize: normDisplaySize,
 		DisplayTitle: *displayTitle, DisplayCapture: capturePath, Network: *network, NetEgress: *netEgress, CopyMounts: mounts.copyDirs,
 		AutoRemove: *autoRemove, DiskMode: *diskMode, DiskPreset: *diskPreset, DiskConf: diskConfPath, DiskOpts: []string(diskOpts),

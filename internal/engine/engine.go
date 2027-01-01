@@ -41,6 +41,8 @@ type CreateOptions struct {
 	NPU               bool
 	NPUMemoryMB       int
 	NPUWorker         string
+	// USB holds host USB passthrough selectors (VID:PID[:SERIAL] or BUS:ADDR).
+	USB               []string
 	Display           bool
 	DisplaySize       string
 	DisplayTitle      string
@@ -108,10 +110,11 @@ type Container struct {
 	GPUMaxMetal       string
 	GPUMinFamily      string
 	GPUMaxFamily      string
-	GPUDrainTimeoutMs *int64 `json:"gpuDrainTimeoutMs,omitempty"`
-	NPU               bool   `json:"npu,omitempty"`
-	NPUMemoryMB       int    `json:"npuMemoryMB,omitempty"`
-	NPUWorker         string `json:"npuWorker,omitempty"`
+	GPUDrainTimeoutMs *int64   `json:"gpuDrainTimeoutMs,omitempty"`
+	NPU               bool     `json:"npu,omitempty"`
+	NPUMemoryMB       int      `json:"npuMemoryMB,omitempty"`
+	NPUWorker         string   `json:"npuWorker,omitempty"`
+	USB               []string `json:"usb,omitempty"`
 	Display           bool
 	DisplaySize       string
 	DisplayTitle      string
