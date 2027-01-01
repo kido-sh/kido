@@ -202,6 +202,7 @@ func TestPrepareUSBValidation(t *testing.T) {
 	home := privateTempDir(t)
 	seedTestImage(t, home)
 	seedTestImageWithPlatform(t, home, "linux-host", GuestOSLinux, goruntime.GOARCH)
+	seedTestImageWithPlatform(t, home, "linux-arm64", GuestOSLinux, GuestArchARM64)
 	ctx := context.Background()
 
 	for _, tc := range []struct {
@@ -211,7 +212,7 @@ func TestPrepareUSBValidation(t *testing.T) {
 	}{
 		{backendQEMU, "darwin", "qemu"},
 		{backendVZ, "darwin", "vz"},
-		{backendHVF, "linux-host", "hvf"},
+		{backendHVF, "linux-arm64", "hvf"},
 	} {
 		r := &Runtime{Home: home, Backend: tc.backend}
 		err := func() error {
