@@ -42,25 +42,25 @@ type CreateOptions struct {
 	NPUMemoryMB       int
 	NPUWorker         string
 	// USB holds host USB passthrough selectors (VID:PID[:SERIAL] or BUS:ADDR).
-	USB               []string
-	Display           bool
-	DisplaySize       string
-	DisplayTitle      string
-	DisplayCapture    string
-	Labels            map[string]string
-	Mounts            []Mount
-	CopyMounts        bool     // copy directories in and back even where they could be mounted live
-	Network           string   // "": user-mode NAT; "none": the guest reaches neither the host nor the outside
-	NetEgress         string   // optional egress firewall policy ("standard", "public-only", "allowlist", "none", ...)
-	AutoRemove        bool     // true when --rm is passed; routes --disk-mode=auto to ephemeral
-	DiskMode          string   // auto, ephemeral, or persistent
-	DiskPreset        string   // balanced, large-blob, or ephemeral
-	DiskConf          string   // optional path to kido-disk.conf
-	DiskOpts          []string // repeatable KEY=VAL overrides for KIDOCOW3
-	DiskRAMBudget     string   // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
-	DiskQuota         string   // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
-	Hugepages         bool     // opt-in MADV_HUGEPAGE (cold boot defaults enabled; fork defaults disabled)
-	Isolation         string   // standard, tenant, or strict
+	USB            []string
+	Display        bool
+	DisplaySize    string
+	DisplayTitle   string
+	DisplayCapture string
+	Labels         map[string]string
+	Mounts         []Mount
+	CopyMounts     bool     // copy directories in and back even where they could be mounted live
+	Network        string   // "": user-mode NAT; "none": the guest reaches neither the host nor the outside
+	NetEgress      string   // optional egress firewall policy ("standard", "public-only", "allowlist", "none", ...)
+	AutoRemove     bool     // true when --rm is passed; routes --disk-mode=auto to ephemeral
+	DiskMode       string   // auto, ephemeral, or persistent
+	DiskPreset     string   // balanced, large-blob, or ephemeral
+	DiskConf       string   // optional path to kido-disk.conf
+	DiskOpts       []string // repeatable KEY=VAL overrides for KIDOCOW3
+	DiskRAMBudget  string   // soft RAM ceiling for ephemeral MemCowDisk (default 128M)
+	DiskQuota      string   // hard write quota for ephemeral MemCowDisk (default 0 = unlimited)
+	Hugepages      bool     // opt-in MADV_HUGEPAGE (cold boot defaults enabled; fork defaults disabled)
+	Isolation      string   // standard, tenant, or strict
 }
 
 type ProcessSpec struct {
