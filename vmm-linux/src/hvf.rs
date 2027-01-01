@@ -70,6 +70,10 @@ use crate::snapshot::{
 use crate::virtio::blk::VirtioBlk;
 
 const PSTATE_EL1H_MASKED: u64 = 0x3c5;
+const SCTLR_EL1_VMA2_BOOT: u64 = 0x30d0_0800;
+const CPACR_EL1_FPEN_FULL: u64 = 3 << 20;
+const APPLE_PV_HVC_MASK: u32 = 0xffff_0000;
+const APPLE_PV_HVC_PREFIX: u32 = 0xc100_0000;
 const HVF_VGIC_NR_IRQS: u32 = 128;
 
 // Tagged VcpuReg.id classes inside ARCH_HVF_AARCH64 state.bin.
@@ -387,6 +391,7 @@ pub struct HvfSnapshotContext {
     pub control_stream: Option<UnixStream>,
     pub control_peer_pid: Option<libc::pid_t>,
     pub snapshot_block_reason: Option<&'static str>,
+    pub cold_only_reason: Option<&'static str>,
     pub mem: Arc<GuestMemory>,
     pub parent_ram: Option<(std::path::PathBuf, Option<crate::memory::FileIdentity>)>,
     pub ecam: EcamLayout,
@@ -698,6 +703,7 @@ struct SharedState {
     ptrauth_enabled: bool,
     tso_supported: bool,
     tso_enabled: bool,
+    apple_vma2: bool,
 
     paused: bool,
     parked: usize,
@@ -1239,6 +1245,7 @@ impl HvfVm {
                 ptrauth_enabled: false,
                 tso_supported: false,
                 tso_enabled: opts.tso,
+                apple_vma2: false,
                 paused: false,
                 parked: 0,
                 current_vtimer_offset: None,
@@ -1528,6 +1535,7 @@ impl HvfVm {
         let now = unsafe { mach_absolute_time() };
         let tso_enabled = {
             let mut st = self.shared.0.lock().unwrap();
+            st.apple_vma2 = false;
             st.current_vtimer_offset = Some(now);
             st.tso_enabled
         };
@@ -1542,6 +1550,24 @@ impl HvfVm {
         self.run_stage_sync(VcpuStage::ConfigureColdBoot(start))
     }
 
+    pub fn configure_vcpu0_vma2_boot(&self, entry_pa: u64, boot_args_pa: u64) -> Result<(), String> {
+        let now = unsafe { mach_absolute_time() };
+        let tso_enabled = {
+            let mut st = self.shared.0.lock().unwrap();
+            st.apple_vma2 = true;
+            st.current_vtimer_offset = Some(now);
+            st.tso_enabled
+        };
+        let start = BootStart {
+            entry_pc: entry_pa,
+            x0: boot_args_pa,
+            vtimer_offset: now,
+            sctlr_override: Some(SCTLR_EL1_VMA2_BOOT),
+            cpacr_override: Some(CPACR_EL1_FPEN_FULL),
+            tso_enabled,
+        };
+        self.run_stage_sync(VcpuStage::ConfigureColdBoot(start))
+    }
 
     pub fn restore_state(&self, snap: &VmSnapshot) -> Result<(), String> {
         if snap.meta.arch_id != ARCH_HVF_AARCH64 {
@@ -2072,6 +2098,7 @@ impl HvfVm {
                                 &do_promote_disk,
                                 &do_metrics,
                                 snap_ctx.metal.as_ref(),
+                                snap_ctx.cold_only_reason,
                             ),
                         };
                         if !ch.write_reply(reply.as_bytes(), Duration::from_secs(5)) {
@@ -2099,6 +2126,7 @@ impl HvfVm {
                                         &do_promote_disk,
                                         &do_metrics,
                                         snap_ctx.metal.as_ref(),
+                                        snap_ctx.cold_only_reason,
                                     );
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -2345,7 +2373,7 @@ fn vcpu_thread_main(
             VcpuStage::Running => {
                 let mmio = st.runtime_mmio.clone();
                 let mem = st.runtime_mem.clone();
-                let pv_hvc_enabled = false;
+                let pv_hvc_enabled = st.apple_vma2;
                 drop(st);
                 match (mmio, mem) {
                     (Some(m), Some(gm)) => break (m, gm, pv_hvc_enabled),
@@ -3258,6 +3286,20 @@ fn validate_psci_affinity_info(
 }
 
 
+#[inline]
+fn is_apple_pv_hvc(fn_id: u32) -> bool {
+    (fn_id & APPLE_PV_HVC_MASK) == APPLE_PV_HVC_PREFIX
+}
+
+#[inline]
+fn apple_pv_hvc_result(apple_vma2: bool, fn_id: u32) -> Option<u64> {
+    if apple_vma2 && is_apple_pv_hvc(fn_id) {
+        Some(PSCI_RET_SUCCESS)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_psci_smccc(
     vcpu: HvVcpu,
@@ -3274,7 +3316,15 @@ fn handle_psci_smccc(
     let x2 = get_reg(vcpu, HV_REG_X0 + 2)?;
     let x3 = get_reg(vcpu, HV_REG_X0 + 3)?;
 
-    let _ = pv_hvc_enabled;
+    // Apple vma2 paravirtualized hypercalls (0xC100xxxx) expect 0 in x0.
+    // Strictly gated on vma2 guests so non-vma2 guests receive NOT_SUPPORTED.
+    if let Some(ret) = apple_pv_hvc_result(pv_hvc_enabled, fn_id) {
+        set_reg(vcpu, HV_REG_X0, ret)?;
+        if advance_pc {
+            advance_vcpu_pc(vcpu)?;
+        }
+        return Ok(());
+    }
 
     let ret = match fn_id {
         PSCI_VERSION => 0x0001_0000,
@@ -3761,6 +3811,7 @@ fn dispatch_hvf_control_command<FP, FR, FS, FD, FM>(
     do_promote_disk: &FD,
     do_metrics: &FM,
     metal: Option<&Arc<VirtioMetal>>,
+    cold_only_reason: Option<&'static str>,
 ) -> String
 where
     FP: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
@@ -3777,6 +3828,7 @@ where
         do_promote_disk,
         do_metrics,
         metal,
+        cold_only_reason,
     };
     if let Some(reply) =
         crate::try_dispatch_core_control_command(trimmed, is_paused, vm_clock, &core)
@@ -3815,6 +3867,7 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
     do_promote_disk: &FD,
     do_metrics: &FM,
     metal: Option<&Arc<VirtioMetal>>,
+    cold_only_reason: Option<&'static str>,
 ) where
     FP: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
     FR: Fn(&mut bool, &mut crate::metrics::VmRuntimeClock),
@@ -3838,6 +3891,7 @@ fn handle_control_client<FP, FR, FS, FD, FM>(
             do_promote_disk,
             do_metrics,
             metal,
+            cold_only_reason,
         ),
     };
     let _ = stream.write_all(reply.as_bytes());
@@ -4659,6 +4713,7 @@ mod tests {
                             &do_snap,
                             &do_promote,
                             &do_metrics,
+                            None,
                             None,
                         );
                         handled += 1;
@@ -6109,5 +6164,20 @@ mod tests {
             );
         }
         drop(vm2);
+    }
+
+    #[test]
+    fn hvf_vma2_pv_hvc_classification_and_gating() {
+        assert!(is_apple_pv_hvc(0xc100_0000));
+        assert!(is_apple_pv_hvc(0xc100_4740));
+        assert!(is_apple_pv_hvc(0xc100_ffff));
+        assert!(!is_apple_pv_hvc(PSCI_VERSION));
+        assert!(!is_apple_pv_hvc(PSCI_CPU_ON64));
+        assert!(!is_apple_pv_hvc(SMCCC_VERSION));
+        assert!(!is_apple_pv_hvc(0xc101_0000));
+
+        assert_eq!(apple_pv_hvc_result(true, 0xc100_4740), Some(PSCI_RET_SUCCESS));
+        assert_eq!(apple_pv_hvc_result(false, 0xc100_4740), None);
+        assert_eq!(apple_pv_hvc_result(true, PSCI_VERSION), None);
     }
 }

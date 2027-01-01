@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "audio-ipc", "audio-worker", "display-ipc", "wl-sink"]
+members = [".", "audio-ipc", "audio-worker", "display-ipc", "vma2-xlate", "wl-sink"]
 
 [package]
 name = "kido-vmm"
@@ -28,6 +28,7 @@ libc = "0.2"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "auto-icmp-echo-reply", "segmentation-offload"] }
 vm-fdt = "0.3"
 kido-display-ipc = { path = "display-ipc" }
+vma2-xlate = { path = "vma2-xlate" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))'.dependencies]
 kvm-bindings = "0.14"

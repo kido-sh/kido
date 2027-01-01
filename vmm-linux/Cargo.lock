@@ -109,6 +109,7 @@ dependencies = [
  "libc",
  "smoltcp",
  "vm-fdt",
+ "vma2-xlate",
 ]
 
 [[package]]
@@ -233,6 +234,9 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e21282841a059bb62627ce8441c491f09603622cd5a21c43bfedc85a2952f23"
 
+[[package]]
+name = "vma2-xlate"
+version = "0.1.0"
 
 [[package]]
 name = "vmm-sys-util"

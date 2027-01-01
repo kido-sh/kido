@@ -905,6 +905,30 @@ pub(crate) struct CoreControlHandlers<'a> {
     pub(crate) do_promote_disk: &'a dyn Fn(&str, bool) -> Result<(), String>,
     pub(crate) do_metrics: &'a dyn Fn(&crate::metrics::VmRuntimeClock) -> String,
     pub(crate) metal: Option<&'a std::sync::Arc<crate::virtio::metal::VirtioMetal>>,
+    pub(crate) cold_only_reason: Option<&'static str>,
+}
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
+pub(crate) fn is_cold_only_blocked_control_cmd(trimmed: &str) -> bool {
+    trimmed == "SNAPSHOT_STATS"
+        || trimmed.starts_with("SNAPSHOT ")
+        || trimmed.starts_with("SNAPSHOT_FAST ")
+        || trimmed.starts_with("SNAPSHOT_TIMED ")
+        || trimmed.starts_with("SNAPSHOT_FAST_TIMED ")
+        || trimmed.starts_with("PROMOTE_DISK ")
+        || trimmed.starts_with("COW3_EXPORT_DELTA ")
+        || trimmed == "MIGRATE_PRECOPY_START"
+        || trimmed.starts_with("MIGRATE_PRECOPY_START ")
+        || trimmed.starts_with("MIGRATE_PRECOPY_ROUND ")
+        || trimmed == "MIGRATE_PRECOPY_ABORT"
+        || trimmed.starts_with("MIGRATE_FINALIZE ")
+        || trimmed == "RAID1_EPOCH_START"
+        || trimmed.starts_with("RAID1_EPOCH_START ")
+        || trimmed.starts_with("RAID1_EPOCH_CAPTURE ")
+        || trimmed == "RAID1_EPOCH_STOP"
 }
 
 #[cfg(any(
@@ -917,6 +941,11 @@ pub(crate) fn try_dispatch_core_control_command(
     vm_clock: &mut crate::metrics::VmRuntimeClock,
     h: &CoreControlHandlers<'_>,
 ) -> Option<String> {
+    if let Some(reason) = h.cold_only_reason {
+        if is_cold_only_blocked_control_cmd(trimmed) {
+            return Some(format_control_err(reason));
+        }
+    }
     if trimmed == "PAUSE" {
         (h.do_pause)(is_paused, vm_clock);
         Some(if *is_paused {
@@ -1178,7 +1207,54 @@ mod tests {
             do_promote_disk: &do_promote,
             do_metrics: &do_metrics,
             metal: None,
+            cold_only_reason: None,
         };
+
+        let cold_handlers = CoreControlHandlers {
+            cold_only_reason: Some("--apple-vma2 supports cold single-node boot only in this build"),
+            ..handlers
+        };
+        let want_err = "ERR --apple-vma2 supports cold single-node boot only in this build\n";
+        for blocked in [
+            "SNAPSHOT /tmp/s",
+            "SNAPSHOT_FAST /tmp/s",
+            "SNAPSHOT_TIMED /tmp/s",
+            "SNAPSHOT_FAST_TIMED /tmp/s",
+            "SNAPSHOT_STATS",
+            "PROMOTE_DISK /tmp/d",
+            "COW3_EXPORT_DELTA /tmp/delta",
+            "MIGRATE_PRECOPY_START",
+            "MIGRATE_PRECOPY_START max_rounds=4",
+            "MIGRATE_PRECOPY_ROUND /tmp/r0",
+            "MIGRATE_PRECOPY_ABORT",
+            "MIGRATE_FINALIZE /tmp/m",
+            "RAID1_EPOCH_START",
+            "RAID1_EPOCH_START period=10",
+            "RAID1_EPOCH_CAPTURE /tmp/e",
+            "RAID1_EPOCH_STOP",
+        ] {
+            assert_eq!(
+                try_dispatch_core_control_command(
+                    blocked,
+                    &mut is_paused,
+                    &mut vm_clock,
+                    &cold_handlers,
+                )
+                .as_deref(),
+                Some(want_err),
+                "expected cold-only rejection for {blocked}"
+            );
+        }
+        assert_eq!(
+            try_dispatch_core_control_command(
+                "STATUS",
+                &mut is_paused,
+                &mut vm_clock,
+                &cold_handlers,
+            )
+            .as_deref(),
+            Some("OK running\n")
+        );
 
         let caps = try_dispatch_core_control_command("CAPS", &mut is_paused, &mut vm_clock, &handlers)
             .expect("CAPS reply");

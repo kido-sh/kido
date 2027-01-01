@@ -7,6 +7,7 @@ use crate::pci::PciBus;
 use crate::pl011::Pl011;
 use crate::pl031::Pl031;
 use crate::pci_msi::{Gicv2mFrame, GICV2M_BASE, GICV2M_SIZE};
+use crate::vma2::nvram::{Vma2Nvram, VMA2_NVRAM_MMIO_BASE, VMA2_NVRAM_MMIO_SIZE};
 use crate::vmgenid::{VmGenId, VMGENID_MMIO_BASE, VMGENID_MMIO_SIZE};
 
 pub struct MmioBus {
@@ -15,6 +16,7 @@ pub struct MmioBus {
     pci: Arc<PciBus>,
     ecam: EcamLayout,
     gicv2m: Option<Arc<Gicv2mFrame>>,
+    vma2_nvram: Option<Arc<Vma2Nvram>>,
     vmgenid: Option<Arc<VmGenId>>,
 }
 
@@ -26,6 +28,7 @@ impl MmioBus {
             pci,
             ecam,
             gicv2m: None,
+            vma2_nvram: None,
             vmgenid: None,
         }
     }
@@ -39,6 +42,12 @@ impl MmioBus {
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub fn with_gicv2m(mut self, gicv2m: Arc<Gicv2mFrame>) -> Self {
         self.gicv2m = Some(gicv2m);
+        self
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub fn with_vma2_nvram(mut self, nvram: Arc<Vma2Nvram>) -> Self {
+        self.vma2_nvram = Some(nvram);
         self
     }
 
@@ -86,6 +95,14 @@ impl MmioBus {
             self.pci.ecam_read(off, data);
         } else if Self::in_range(addr, data.len(), PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE).is_some() {
             self.pci.bar_read(addr, data);
+        } else if let Some(off) =
+            Self::in_range(addr, data.len(), VMA2_NVRAM_MMIO_BASE, VMA2_NVRAM_MMIO_SIZE)
+        {
+            if let Some(ref nvram) = self.vma2_nvram {
+                nvram.mmio_read(off, data);
+            } else {
+                data.fill(0);
+            }
         } else {
             data.fill(0);
         }
@@ -109,6 +126,12 @@ impl MmioBus {
             self.pci.ecam_write(off, data);
         } else if Self::in_range(addr, data.len(), PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE).is_some() {
             self.pci.bar_write(addr, data);
+        } else if let Some(off) =
+            Self::in_range(addr, data.len(), VMA2_NVRAM_MMIO_BASE, VMA2_NVRAM_MMIO_SIZE)
+        {
+            if let Some(ref nvram) = self.vma2_nvram {
+                nvram.mmio_write(off, data);
+            }
         }
     }
 }

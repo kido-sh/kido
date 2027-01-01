@@ -284,7 +284,7 @@ impl WaylandSinkClient {
         let is_dmabuf = (pres.present_flags & KDSP_PRESENT_FLAG_DMABUF) != 0;
         let is_alpha = (pres.present_flags & KDSP_PRESENT_FLAG_ALPHA) != 0
             || pres.drm_fourcc == DRM_FORMAT_ARGB8888
-            || self.cfg.coherence_alpha;
+            || self.cfg.seamless_alpha;
 
         let buffer_id = if is_dmabuf {
             let deadline = Instant::now() + DMABUF_CREATE_TIMEOUT;

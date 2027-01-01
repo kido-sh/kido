@@ -1,0 +1,24 @@
+[package]
+name = "vma2-xlate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Clean-room ARMv8.3+ arm64e to ARMv8.2-A (Cortex-A76) offline kernelcache translator and verifier"
+
+[lib]
+name = "vma2_xlate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vma2-xlate"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

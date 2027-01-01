@@ -19,7 +19,7 @@ use kido_display_ipc::{
     RegisterDmabufSlotPayload, RegisterShmSlotPayload, KDSP_ABI_VERSION, KDSP_CAP_DMABUF_ARGB8888,
     KDSP_CAP_DMABUF_XRGB8888, KDSP_CAP_DRM_LEASE, KDSP_CAP_FRACTIONAL_SCALE,
     KDSP_CAP_POINTER_CONSTRAINTS, KDSP_CAP_POINTER_GESTURES, KDSP_CAP_RELATIVE_POINTER,
-    KDSP_CAP_SHM, KDSP_CAP_SHORTCUTS_INHIBIT, KDSP_HELLO_FLAG_COHERENCE_ALPHA,
+    KDSP_CAP_SHM, KDSP_CAP_SHORTCUTS_INHIBIT, KDSP_HELLO_FLAG_SEAMLESS_ALPHA,
     KDSP_HELLO_FLAG_FULLSCREEN, KDSP_INPUT_FOCUS, KDSP_INPUT_KEY, KDSP_INPUT_POINTER_ABS,
     KDSP_MSG_FRAME_RELEASE, KDSP_MSG_HELLO, KDSP_MSG_HELLO_ACK, KDSP_MSG_INPUT_EVENT,
     KDSP_MSG_OUTPUT_INFO, KDSP_MSG_PRESENT, KDSP_MSG_QUIESCE_ACK, KDSP_MSG_QUIESCE_REQ,
@@ -51,7 +51,7 @@ pub struct WaylandSinkConfig {
     pub output_name: Option<String>,
     pub fullscreen: bool,
     pub escape_chord: EscapeChordSpec,
-    pub coherence_alpha: bool,
+    pub seamless_alpha: bool,
     pub drm_lease_connector: Option<String>,
 }
 
@@ -65,7 +65,7 @@ impl Default for WaylandSinkConfig {
             output_name: None,
             fullscreen: false,
             escape_chord: EscapeChordSpec::default(),
-            coherence_alpha: false,
+            seamless_alpha: false,
             drm_lease_connector: None,
         }
     }
@@ -886,8 +886,8 @@ impl WaylandSinkClient {
             self.generation = hdr.generation;
             self.fb_width = hello.width.max(1);
             self.fb_height = hello.height.max(1);
-            if (hello.hello_flags & KDSP_HELLO_FLAG_COHERENCE_ALPHA) != 0 {
-                self.cfg.coherence_alpha = true;
+            if (hello.hello_flags & KDSP_HELLO_FLAG_SEAMLESS_ALPHA) != 0 {
+                self.cfg.seamless_alpha = true;
             }
             if (hello.hello_flags & KDSP_HELLO_FLAG_FULLSCREEN) != 0 {
                 self.cfg.fullscreen = true;

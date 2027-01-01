@@ -1552,6 +1552,7 @@ fn dispatch_x86_control_command(
         do_promote_disk: h.do_promote_disk,
         do_metrics: h.do_metrics,
         metal: None,
+        cold_only_reason: None,
     };
     if let Some(reply) =
         crate::try_dispatch_core_control_command(trimmed, is_paused, vm_clock, &core)

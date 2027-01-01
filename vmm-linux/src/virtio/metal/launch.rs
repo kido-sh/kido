@@ -906,6 +906,27 @@ impl VirtioMetal {
         args
     }
 
+    /// Returns `--seamless-sock <path>` for `kido-vk-worker` when Seamless
+    /// seamless window capture is enabled.
+    pub(crate) fn worker_seamless_sock_args(
+        worker_path: &Path,
+        seamless_sock: Option<&str>,
+    ) -> Vec<String> {
+        let Some(sock_path) = seamless_sock.filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        if Self::is_kido_vk_worker(worker_path) {
+            vec!["--seamless-sock".to_string(), sock_path.to_string()]
+        } else {
+            eprintln!(
+                "kido-vmm: warning: ignoring --seamless-sock '{}' because GPU worker '{}' is not kido-vk-worker",
+                sock_path,
+                worker_path.display()
+            );
+            Vec::new()
+        }
+    }
+
     /// Returns `--kms-display <spec>` for built-in Linux workers that support
     /// direct DRM/KMS scanout.
     pub(crate) fn worker_kms_display_args(
@@ -1083,6 +1104,11 @@ impl VirtioMetal {
         if !kms_args.is_empty() {
             cmd.args(&kms_args);
         }
+        let seamless_sock = self.seamless_sock.lock().unwrap().clone();
+        let coh_args = Self::worker_seamless_sock_args(worker_path, seamless_sock.as_deref());
+        if !coh_args.is_empty() {
+            cmd.args(&coh_args);
+        }
         let limit_args = Self::worker_resource_limit_args(worker_path, shm_bytes, drain_timeout);
         if !limit_args.is_empty() {
             cmd.args(&limit_args);
@@ -1215,6 +1241,15 @@ mod tests {
         assert!(VirtioMetal::worker_kms_display_args(metal_bin, Some(spec)).is_empty());
         assert!(VirtioMetal::worker_kms_display_args(null_bin, Some(spec)).is_empty());
         assert!(VirtioMetal::worker_kms_display_args(custom_bin, Some(spec)).is_empty());
+
+        let coh = "/run/kido-seamless.sock";
+        assert_eq!(
+            VirtioMetal::worker_seamless_sock_args(vk_bin, Some(coh)),
+            vec!["--seamless-sock".to_string(), coh.to_string()]
+        );
+        assert!(VirtioMetal::worker_seamless_sock_args(vk_bin, None).is_empty());
+        assert!(VirtioMetal::worker_seamless_sock_args(vk_bin, Some("")).is_empty());
+        assert!(VirtioMetal::worker_seamless_sock_args(metal_bin, Some(coh)).is_empty());
     }
 
 

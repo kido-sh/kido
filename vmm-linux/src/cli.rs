@@ -114,6 +114,225 @@ pub(crate) struct DiskSpec {
     pub(crate) read_only: bool,
 }
 
+/// Cold-boot configuration for single-node Apple `vma2` macOS guests.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) struct Vma2CliConfig {
+    pub(crate) enabled: bool,
+    pub(crate) devicetree: Option<PathBuf>,
+    pub(crate) trustcaches: Vec<PathBuf>,
+    pub(crate) ramdisk: Option<PathBuf>,
+    pub(crate) patch: bool,
+    pub(crate) full_os: bool,
+    pub(crate) isa_compat: Option<bool>,
+    pub(crate) el1_shim: Option<PathBuf>,
+    pub(crate) sip: Option<u64>,
+    pub(crate) guest_profile: crate::vma2::adt::Vma2GuestProfile,
+    pub(crate) boot_uuid: Option<String>,
+    pub(crate) preboot_uuid: Option<String>,
+    pub(crate) os_version: Option<String>,
+    pub(crate) auxkc: Option<PathBuf>,
+    pub(crate) nvram: Option<PathBuf>,
+    pub(crate) verbose: bool,
+    pub(crate) host_overrides: crate::vma2::host_info::Vma2HostOverrides,
+}
+
+#[derive(Default)]
+struct Vma2CliDraft {
+    enabled: bool,
+    devicetree: Option<PathBuf>,
+    trustcaches: Vec<PathBuf>,
+    ramdisk: Option<PathBuf>,
+    patch: Option<bool>,
+    full_os: bool,
+    isa_compat: Option<bool>,
+    el1_shim: Option<PathBuf>,
+    sip: Option<u64>,
+    guest_profile: Option<crate::vma2::adt::Vma2GuestProfile>,
+    boot_uuid: Option<String>,
+    preboot_uuid: Option<String>,
+    os_version: Option<String>,
+    auxkc: Option<PathBuf>,
+    nvram: Option<PathBuf>,
+    verbose: bool,
+    host_overrides: crate::vma2::host_info::Vma2HostOverrides,
+}
+
+impl Vma2CliDraft {
+    fn has_cold_boot_opts(&self) -> bool {
+        self.devicetree.is_some()
+            || !self.trustcaches.is_empty()
+            || self.ramdisk.is_some()
+            || self.patch.is_some()
+            || self.full_os
+            || self.isa_compat.is_some()
+            || self.el1_shim.is_some()
+            || self.sip.is_some()
+            || self.guest_profile.is_some()
+            || self.boot_uuid.is_some()
+            || self.preboot_uuid.is_some()
+            || self.os_version.is_some()
+            || self.auxkc.is_some()
+            || self.nvram.is_some()
+            || self.verbose
+            || self.host_overrides.chip_name.is_some()
+            || self.host_overrides.product_name.is_some()
+            || self.host_overrides.dram_type.is_some()
+            || self.host_overrides.dram_vendor.is_some()
+            || self.host_overrides.display_name.is_some()
+    }
+
+    fn apply_display_hints(
+        &mut self,
+        kms_display: &mut Option<String>,
+        explicit_web_size: Option<(u32, u32)>,
+        explicit_wayland_size: Option<(u32, u32)>,
+        display_scale: Option<u32>,
+        display_refresh: Option<u32>,
+    ) -> Result<(), String> {
+        if let Some(ref mut kms_spec) = kms_display {
+            let hints = crate::vma2::host_info::parse_kms_display_hints(kms_spec);
+            self.host_overrides.use_drm_edid_mode = true;
+            self.host_overrides.kms_card_hint = hints.card;
+            self.host_overrides.kms_connector_hint = hints.connector;
+            if let (Some(w), Some(h)) = (hints.width, hints.height) {
+                self.host_overrides.display_preferred_w = Some(w);
+                self.host_overrides.display_preferred_h = Some(h);
+            }
+            if let Some(hz) = display_refresh {
+                match (
+                    hints.width.is_some() && hints.height.is_some(),
+                    hints.refresh_hz,
+                ) {
+                    (true, Some(kms_hz)) if kms_hz != hz => {
+                        return Err(format!(
+                            "--display-refresh {hz} conflicts with --kms-display refresh @{kms_hz}"
+                        ));
+                    }
+                    (true, None) => {
+                        let updated = format!("{kms_spec}@{hz}");
+                        if updated.len() >= 160 {
+                            return Err(format!(
+                                "--kms-display spec too long after adding @{hz}"
+                            ));
+                        }
+                        *kms_spec = updated;
+                    }
+                    (false, _) => {
+                        return Err(
+                            "--display-refresh with --kms-display requires explicit WxH in --kms-display (e.g. card0:DP-1:3840x2160@120)"
+                                .to_string(),
+                        );
+                    }
+                    (true, Some(_)) => {}
+                }
+            }
+            if let Some(hz) = hints.refresh_hz {
+                self.host_overrides.display_preferred_refresh_mhz = Some(hz.saturating_mul(1000));
+            }
+            if let Some(tr) = hints.transport {
+                self.host_overrides.display_transport = Some(tr);
+            }
+        }
+        if let Some((w, h)) = explicit_web_size {
+            if self.host_overrides.display_preferred_w.is_none() {
+                self.host_overrides.display_preferred_w = Some(w);
+                self.host_overrides.display_preferred_h = Some(h);
+            }
+        }
+        if let Some((w, h)) = explicit_wayland_size {
+            if self.host_overrides.display_preferred_w.is_none() {
+                self.host_overrides.display_preferred_w = Some(w);
+                self.host_overrides.display_preferred_h = Some(h);
+            }
+        }
+        if let Some(sc) = display_scale {
+            self.host_overrides.display_scale_120 =
+                Some(sc * crate::vma2::host_info::KIDO_DISPLAY_SCALE_1X);
+        }
+        if let Some(hz) = display_refresh {
+            self.host_overrides.display_preferred_refresh_mhz = Some(hz.saturating_mul(1000));
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        self,
+        restore_active: bool,
+        slot_wait_active: bool,
+        wayland_enabled: bool,
+        display_scale: Option<u32>,
+        display_refresh: Option<u32>,
+    ) -> Result<Vma2CliConfig, String> {
+        let has_opts = self.has_cold_boot_opts();
+        #[cfg(not(target_arch = "aarch64"))]
+        if self.enabled || has_opts {
+            return Err("--apple-vma2 is supported on ARM64 hosts only".to_string());
+        }
+        if self.enabled && (restore_active || slot_wait_active) {
+            return Err(
+                "--apple-vma2 supports cold single-node boot only in this build".to_string(),
+            );
+        }
+        if restore_active && has_opts {
+            return Err(
+                "--devicetree/--trustcache/--ramdisk/--vma2-* cold-boot options cannot be combined with --restore"
+                    .to_string(),
+            );
+        }
+        if !self.enabled && has_opts {
+            return Err(
+                "--devicetree/--trustcache/--ramdisk/--vma2-* options require --apple-vma2"
+                    .to_string(),
+            );
+        }
+        if !self.enabled
+            && !wayland_enabled
+            && (display_scale.is_some() || display_refresh.is_some())
+        {
+            return Err(
+                "--display-scale/--display-refresh require --apple-vma2 or --wayland-display/--display-ipc"
+                    .to_string(),
+            );
+        }
+        if self.enabled && self.devicetree.is_none() {
+            return Err("--apple-vma2 requires --devicetree PATH".to_string());
+        }
+        let guest_profile = self
+            .guest_profile
+            .unwrap_or(crate::vma2::adt::Vma2GuestProfile::Stock);
+        let patch = self.patch.unwrap_or(self.enabled);
+        let sip = self.sip.or(match guest_profile {
+            crate::vma2::adt::Vma2GuestProfile::DevFast => {
+                Some(crate::vma2::adt::VMA2_DEV_FAST_SIP)
+            }
+            crate::vma2::adt::Vma2GuestProfile::Stock if self.full_os => {
+                Some(crate::vma2::macho::VMA2_DEFAULT_FULL_OS_SIP)
+            }
+            crate::vma2::adt::Vma2GuestProfile::Stock => None,
+        });
+        Ok(Vma2CliConfig {
+            enabled: self.enabled,
+            devicetree: self.devicetree,
+            trustcaches: self.trustcaches,
+            ramdisk: self.ramdisk,
+            patch,
+            full_os: self.full_os,
+            isa_compat: self.isa_compat,
+            el1_shim: self.el1_shim,
+            sip,
+            guest_profile,
+            boot_uuid: self.boot_uuid,
+            preboot_uuid: self.preboot_uuid,
+            os_version: self.os_version,
+            auxkc: self.auxkc,
+            nvram: self.nvram,
+            verbose: self.verbose,
+            host_overrides: self.host_overrides,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CliConfig {
     pub(crate) kernel: Option<PathBuf>,
@@ -215,6 +434,8 @@ pub(crate) struct CliConfig {
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) kms_display: Option<String>,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) seamless_sock: Option<String>,
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) wayland_display: bool,
     #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
     pub(crate) display_ipc: Option<PathBuf>,
@@ -259,6 +480,8 @@ pub(crate) struct CliConfig {
     pub(crate) usb_gamepad: bool,
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub(crate) usb_passthrough: Vec<UsbPassthroughSpec>,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(crate) vma2: Vma2CliConfig,
 }
 
 impl CliConfig {
@@ -438,6 +661,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
     let mut web_display_size_raw: Option<String> = None;
     let mut web_display_input_only = false;
     let mut kms_display_raw: Option<String> = None;
+    let mut seamless_sock_raw: Option<String> = None;
     let mut wayland_display = false;
     let mut display_ipc_raw: Option<String> = None;
     let mut wayland_output_raw: Option<String> = None;
@@ -460,8 +684,37 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
     let mut usb_gamepad = false;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut usb_passthrough: Vec<UsbPassthroughSpec> = Vec::new();
+    let mut vma2_draft = Vma2CliDraft::default();
 
     while let Some(flag) = iter.next() {
+        if flag == "--apple-vma2" {
+            vma2_draft.enabled = true;
+            continue;
+        }
+        if flag == "--vma2-verbose" {
+            vma2_draft.verbose = true;
+            continue;
+        }
+        if flag == "--vma2-patch" {
+            vma2_draft.patch = Some(true);
+            continue;
+        }
+        if flag == "--no-vma2-patch" {
+            vma2_draft.patch = Some(false);
+            continue;
+        }
+        if flag == "--vma2-full-os" {
+            vma2_draft.full_os = true;
+            continue;
+        }
+        if flag == "--vma2-isa-compat" {
+            vma2_draft.isa_compat = Some(true);
+            continue;
+        }
+        if flag == "--no-vma2-isa-compat" {
+            vma2_draft.isa_compat = Some(false);
+            continue;
+        }
         if flag == "--restrict" {
             restrict = true;
             continue;
@@ -831,6 +1084,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
             "--web-display-token" => web_display_token_raw = Some(val),
             "--web-display-size" => web_display_size_raw = Some(val),
             "--kms-display" => kms_display_raw = Some(val),
+            "--seamless-sock" => seamless_sock_raw = Some(val),
             "--display-ipc" => display_ipc_raw = Some(val),
             "--wayland-output" => wayland_output_raw = Some(val),
             "--wayland-size" => wayland_size_raw = Some(val),
@@ -912,6 +1166,41 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
                     usb_xhci = true;
                 }
             }
+            "--devicetree" => vma2_draft.devicetree = Some(PathBuf::from(val)),
+            "--trustcache" => vma2_draft.trustcaches.push(PathBuf::from(val)),
+            "--ramdisk" => vma2_draft.ramdisk = Some(PathBuf::from(val)),
+            "--vma2-el1-shim" => vma2_draft.el1_shim = Some(PathBuf::from(val)),
+            "--vma2-sip" => {
+                let raw = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X"));
+                let parsed = if let Some(hex) = raw {
+                    u64::from_str_radix(hex, 16)
+                } else {
+                    val.parse::<u64>()
+                }
+                .map_err(|_| format!("invalid --vma2-sip '{val}'"))?;
+                vma2_draft.sip = Some(parsed);
+            }
+            "--guest-profile" => {
+                vma2_draft.guest_profile =
+                    Some(crate::vma2::adt::Vma2GuestProfile::parse(&val)?);
+            }
+            "--vma2-boot-uuid" => {
+                vma2_draft.boot_uuid = Some(crate::vma2::adt::validate_uuid_str(&val)?);
+            }
+            "--vma2-preboot-uuid" => {
+                vma2_draft.preboot_uuid = Some(crate::vma2::adt::validate_uuid_str(&val)?);
+            }
+            "--vma2-os-version" => {
+                crate::vma2::adt::validate_os_version_str(&val)?;
+                vma2_draft.os_version = Some(val);
+            }
+            "--vma2-auxkc" => vma2_draft.auxkc = Some(PathBuf::from(val)),
+            "--vma2-nvram" => vma2_draft.nvram = Some(PathBuf::from(val)),
+            "--vma2-chip-name" => vma2_draft.host_overrides.chip_name = Some(val),
+            "--vma2-product-name" => vma2_draft.host_overrides.product_name = Some(val),
+            "--vma2-dram-type" => vma2_draft.host_overrides.dram_type = Some(val),
+            "--vma2-dram-vendor" => vma2_draft.host_overrides.dram_vendor = Some(val),
+            "--vma2-display-name" => vma2_draft.host_overrides.display_name = Some(val),
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
@@ -1088,6 +1377,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
                 .to_string(),
         );
     }
+    let wayland_size_explicit = wayland_size_raw.is_some();
     let wayland_size = match wayland_size_raw {
         Some(ref raw) => web_display::parse_web_display_size(raw)?,
         None => (
@@ -1095,7 +1385,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
             web_display::DEFAULT_DISPLAY_HEIGHT,
         ),
     };
-    let kms_display = match kms_display_raw {
+    let mut kms_display = match kms_display_raw {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.len() >= 160 || trimmed.contains("..") {
@@ -1105,6 +1395,35 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
         }
         None => None,
     };
+    let seamless_sock = match seamless_sock_raw {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() >= 104 || trimmed.contains('\0') {
+                return Err(format!("invalid --seamless-sock path '{raw}'"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    if seamless_sock.is_some() && !gpu {
+        return Err("--seamless-sock requires --gpu".to_string());
+    }
+    if seamless_sock.is_some() && gpu_profile.mode == GpuMode::Compute {
+        return Err(
+            "--seamless-sock requires graphics capability (cannot be combined with --gpu-mode compute)"
+                .to_string(),
+        );
+    }
+    if seamless_sock.is_some() && restore.is_some() {
+        return Err("--seamless-sock cannot be combined with --restore".to_string());
+    }
+    if seamless_sock.is_some() && slot_wait_fd.is_some() {
+        return Err("--seamless-sock cannot be combined with --slot-wait".to_string());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if seamless_sock.is_some() {
+        return Err("--seamless-sock is supported on Linux hosts with kido-vk-worker only".to_string());
+    }
     if kms_display.is_some() && !gpu {
         return Err("--kms-display requires --gpu".to_string());
     }
@@ -1120,6 +1439,13 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
     };
     if web_display.is_some() && !gpu {
         return Err("--web-display requires --gpu".to_string());
+    }
+    if seamless_sock.is_some() && web_display.is_none() && kms_display.is_none() && !wayland_enabled
+    {
+        return Err(
+            "--seamless-sock requires an active display path (--web-display, --kms-display, or --wayland-display)"
+                .to_string(),
+        );
     }
     if wayland_enabled && (web_display.is_some() || kms_display.is_some()) {
         return Err(
@@ -1152,6 +1478,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
         )?,
         None => None,
     };
+    let web_display_size_explicit = web_display_size_raw.is_some();
     let web_display_size = match web_display_size_raw {
         Some(ref raw) => web_display::parse_web_display_size(raw)?,
         None => (
@@ -1159,6 +1486,22 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
             web_display::DEFAULT_DISPLAY_HEIGHT,
         ),
     };
+    if vma2_draft.enabled {
+        vma2_draft.apply_display_hints(
+            &mut kms_display,
+            web_display_size_explicit.then_some(web_display_size),
+            wayland_size_explicit.then_some(wayland_size),
+            display_scale,
+            display_refresh,
+        )?;
+    }
+    let vma2 = vma2_draft.finalize(
+        restore.is_some(),
+        slot_wait_fd.is_some(),
+        wayland_enabled,
+        display_scale,
+        display_refresh,
+    )?;
     gpu_profile.validate_config()?;
     let gpu_memory_explicit = gpu_memory_mib != 0;
     if gpu {
@@ -1229,7 +1572,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
                 .to_string(),
         );
     }
-    let default_audio_on = false;
+    let default_audio_on = vma2.enabled;
     let want_sound_cold = resolve_sound_slot_plan(
         restore.is_some(),
         audio,
@@ -1495,6 +1838,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
         web_display_size,
         web_display_input_only,
         kms_display,
+        seamless_sock,
         wayland_display,
         display_ipc,
         wayland_output,
@@ -1515,6 +1859,7 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
         usb_xhci,
         usb_gamepad,
         usb_passthrough,
+        vma2,
     })
 }
 
@@ -5373,6 +5718,159 @@ mod tests {
         assert!(invalid.is_err());
     }
 
+
+    #[test]
+    fn parse_apple_vma2_cold_boot_and_reject_restore_or_slot_wait() {
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let err = parse_args(
+                [
+                    "kido-vmm",
+                    "--apple-vma2",
+                    "--kernel",
+                    "/tmp/kernelcache.release.vma2",
+                    "--devicetree",
+                    "/tmp/DeviceTree.vma2macosap.im4p",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "--apple-vma2 is supported on ARM64 hosts only");
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[allow(unused_mut)]
+            let mut argv = vec![
+                "kido-vmm",
+                "--apple-vma2",
+                "--vma2-full-os",
+                "--kernel",
+                "/tmp/kernelcache.release.vma2",
+                "--devicetree",
+                "/tmp/DeviceTree.vma2macosap.im4p",
+                "--trustcache",
+                "/tmp/tc1.trustcache",
+                "--vma2-nvram",
+                "/tmp/nvram.bin",
+                "--vma2-sip",
+                "0x0",
+                "--vma2-boot-uuid",
+                "12345678-1234-4321-8765-123456789abc",
+                "--vma2-preboot-uuid",
+                "11111111-2222-3333-4444-555555555555",
+                "--vma2-os-version",
+                "26.3.91.0.0,0",
+                "--gpu",
+                "--web-display",
+                "127.0.0.1:8090",
+            ];
+            #[cfg(target_os = "linux")]
+            argv.extend(["--seamless-sock", "/run/kido-seamless.sock"]);
+            let cfg = parse_args(argv.iter().map(|s| s.to_string())).unwrap();
+            assert!(cfg.vma2.enabled);
+            assert!(cfg.vma2.patch);
+            assert!(cfg.vma2.full_os);
+            assert_eq!(cfg.vma2.sip, Some(0x0));
+            assert_eq!(
+                cfg.vma2.boot_uuid.as_deref(),
+                Some("12345678-1234-4321-8765-123456789ABC")
+            );
+            assert_eq!(
+                cfg.vma2.preboot_uuid.as_deref(),
+                Some("11111111-2222-3333-4444-555555555555")
+            );
+            assert_eq!(cfg.vma2.os_version.as_deref(), Some("26.3.91.0.0,0"));
+            #[cfg(target_os = "linux")]
+            assert_eq!(cfg.seamless_sock.as_deref(), Some("/run/kido-seamless.sock"));
+            #[cfg(not(target_os = "linux"))]
+            assert!(cfg.seamless_sock.is_none());
+            assert_eq!(
+                resolve_sound_slot_plan(
+                    false,
+                    cfg.audio,
+                    cfg.vma2.enabled,
+                    false,
+                    false,
+                    false,
+                    cfg.isolation.is_hardened(),
+                ),
+                Some(AudioBackendMode::Auto)
+            );
+
+            let restore_err = parse_args(
+                ["kido-vmm", "--apple-vma2", "--restore", "/tmp/snap"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                restore_err,
+                "--apple-vma2 supports cold single-node boot only in this build"
+            );
+
+            let slot_err = parse_args(
+                ["kido-vmm", "--apple-vma2", "--slot-wait", "5"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                slot_err,
+                "--apple-vma2 supports cold single-node boot only in this build"
+            );
+
+            for bad in [
+                vec!["kido-vmm", "--apple-vma2", "--kernel", "/tmp/kc"],
+                vec!["kido-vmm", "--kernel", "/tmp/kc", "--devicetree", "/tmp/dt"],
+                vec!["kido-vmm", "--kernel", "/tmp/kc", "--vma2-nvram", "/tmp/nv.bin"],
+                vec!["kido-vmm", "--kernel", "/tmp/kc", "--seamless-sock", "/run/c.sock"],
+                vec![
+                    "kido-vmm",
+                    "--kernel",
+                    "/tmp/kc",
+                    "--gpu",
+                    "--seamless-sock",
+                    "/run/c.sock",
+                ],
+                vec![
+                    "kido-vmm",
+                    "--kernel",
+                    "/tmp/kc",
+                    "--gpu",
+                    "--web-display",
+                    "127.0.0.1:8090",
+                    "--slot-wait",
+                    "5",
+                    "--seamless-sock",
+                    "/run/c.sock",
+                ],
+                vec![
+                    "kido-vmm",
+                    "--kernel",
+                    "/tmp/kc",
+                    "--gpu",
+                    "--gpu-mode",
+                    "compute",
+                    "--seamless-sock",
+                    "/run/c.sock",
+                ],
+                vec![
+                    "kido-vmm",
+                    "--restore",
+                    "/tmp/snap",
+                    "--gpu",
+                    "--seamless-sock",
+                    "/run/c.sock",
+                ],
+            ] {
+                assert!(
+                    parse_args(bad.iter().map(|s| s.to_string())).is_err(),
+                    "expected invalid args to fail: {bad:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_thp_policy_flags_and_hugepages_interaction() {

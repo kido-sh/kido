@@ -288,6 +288,16 @@ const SYSREG_ID_AA64MMFR0_EL1: u64 = arm64_sys_reg(3, 0, 0, 7, 0);
 #[cfg(target_os = "linux")]
 const SYSREG_CNTFRQ_EL0: u64 = arm64_sys_reg(3, 3, 14, 0, 0);
 #[cfg(target_os = "linux")]
+const SYSREG_CPACR_EL1: u64 = arm64_sys_reg(3, 0, 1, 0, 2);
+#[cfg(target_os = "linux")]
+const SCTLR_EL1_VMA2_BOOT: u64 = 0x30d0_0800;
+#[cfg(target_os = "linux")]
+const CPACR_EL1_FPEN_FULL: u64 = 3 << 20;
+#[cfg(target_os = "linux")]
+const APPLE_PV_HVC_MASK: u64 = 0xffff_ffff_ffff_0000;
+#[cfg(target_os = "linux")]
+const APPLE_PV_HVC_PREFIX: u64 = 0xc100_0000;
+#[cfg(target_os = "linux")]
 const SMCCC_RET_NOT_SUPPORTED: u64 = u64::MAX;
 
 // Compile-time ABI parity checks between pure-Rust `arm64_kvm_restore` UAPI constants
@@ -1270,6 +1280,7 @@ pub struct SnapshotContext {
     pub control_peer_pid: Option<libc::pid_t>,
     pub allow_snapshot: bool,
     pub snapshot_block_reason: Option<&'static str>,
+    pub cold_only_reason: Option<&'static str>,
     pub mem: Arc<GuestMemory>,
     pub parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
     pub ecam: EcamLayout,
@@ -1341,6 +1352,15 @@ pub fn max_ipa_bits() -> u32 {
 }
 
 
+/// Options controlling ARM64 KVM vCPU ISA feature exposure for single-node `vma2` guests.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vma2KvmOptions {
+    pub request_ptrauth: bool,
+    pub isa_compat: Option<bool>,
+    pub timebase_patch_eligible: bool,
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub struct KvmVm {
     vcpus: Vec<VcpuFd>,
@@ -1360,6 +1380,7 @@ pub struct KvmVm {
     #[allow(dead_code)]
     cntfrq_el0: u64,
     ptrauth_enabled: bool,
+    apple_vma2: bool,
     ipa_bits: u32,
     manual_dirty_clear: bool,
     skipped_host_ccsidr_probe: bool,
@@ -1377,7 +1398,29 @@ impl KvmVm {
             None,
             false,
             false,
+            None,
             true,
+            false,
+            false,
+        )
+    }
+
+    pub fn create_for_vma2_with_options(
+        mem: Arc<GuestMemory>,
+        num_cpus: usize,
+        opts: Vma2KvmOptions,
+    ) -> Result<Self, String> {
+        let req_pauth = opts.request_ptrauth && opts.isa_compat != Some(true);
+        Self::create_inner(
+            Some(mem),
+            num_cpus,
+            true,
+            None,
+            None,
+            req_pauth,
+            true,
+            Some(opts),
+            false,
             false,
             false,
         )
@@ -1403,6 +1446,7 @@ impl KvmVm {
             Some(expected_ipa_bits),
             enable_ptrauth,
             cap_psci_v1_1,
+            None,
             enable_gicv3_its,
             skip_host_ccsidr_probe,
             false,
@@ -1435,6 +1479,7 @@ impl KvmVm {
             None,
             false,
             false,
+            None,
             false,
             false,
             true,
@@ -1604,6 +1649,7 @@ impl KvmVm {
         expected_ipa_bits: Option<u32>,
         request_ptrauth: bool,
         cap_psci_v1_1: bool,
+        vma2_opts: Option<Vma2KvmOptions>,
         enable_gicv3_its: bool,
         skip_host_ccsidr_probe: bool,
         defer_vgic_v3_init: bool,
@@ -1726,7 +1772,11 @@ impl KvmVm {
         let mut midr_el1 = 0u64;
         let mut id_aa64mmfr0_el1 = 0u64;
         let mut cntfrq_el0 = 0u64;
-        let _ = skip_host_ccsidr_probe;
+        let host_cache_geom = if skip_host_ccsidr_probe || vma2_opts.is_none() {
+            None
+        } else {
+            Some(crate::vma2::host_info::probe_host_cache_geometry())
+        };
 
         for idx in 0..num_cpus {
             let vcpu = vm
@@ -1765,6 +1815,20 @@ impl KvmVm {
                     }
                     freq
                 });
+            }
+
+            if let Some(opts) = vma2_opts {
+                let policy = crate::vma2::cpu_isa::Vma2IsaPolicy {
+                    ptrauth_enabled,
+                    isa_compat: opts.isa_compat.unwrap_or(!ptrauth_enabled),
+                    timebase_scaled: opts.timebase_patch_eligible
+                        && cntfrq_el0 != crate::vma2::timebase::APPLE_TIMEBASE_HZ,
+                };
+                let _ = crate::vma2::kvm_vcpu::apply_vma2_isa_sanitization(&vcpu, idx, policy);
+            }
+
+            if let Some(ref geom) = host_cache_geom {
+                crate::vma2::kvm_vcpu::apply_host_ccsidr_geometry(&vcpu, idx, geom);
             }
 
 
@@ -1827,6 +1891,7 @@ impl KvmVm {
             id_aa64mmfr0_el1,
             cntfrq_el0,
             ptrauth_enabled,
+            apple_vma2: vma2_opts.is_some(),
             ipa_bits,
             manual_dirty_clear,
             skipped_host_ccsidr_probe: skip_host_ccsidr_probe,
@@ -2129,6 +2194,25 @@ impl KvmVm {
         Ok(())
     }
 
+    pub fn configure_vcpu0_vma2_boot(&self, entry_pa: u64, boot_args_pa: u64) -> Result<(), String> {
+        let vcpu0 = self
+            .vcpus
+            .first()
+            .ok_or_else(|| "no vcpu0 available".to_string())?;
+        set_reg_u64(vcpu0, REG_PSTATE, PSTATE_EL1H_MASKED)
+            .map_err(|e| format!("set vcpu0 PSTATE: {e}"))?;
+        set_reg_u64(vcpu0, SYSREG_SCTLR_EL1, SCTLR_EL1_VMA2_BOOT)
+            .map_err(|e| format!("set vcpu0 SCTLR_EL1: {e}"))?;
+        set_reg_u64(vcpu0, SYSREG_CPACR_EL1, CPACR_EL1_FPEN_FULL)
+            .map_err(|e| format!("set vcpu0 CPACR_EL1: {e}"))?;
+        set_reg_u64(vcpu0, REG_PC, entry_pa).map_err(|e| format!("set vcpu0 PC: {e}"))?;
+        set_reg_u64(vcpu0, REG_X0, boot_args_pa).map_err(|e| format!("set vcpu0 x0: {e}"))?;
+        set_reg_u64(vcpu0, REG_X1, 0).map_err(|e| format!("set vcpu0 x1: {e}"))?;
+        set_reg_u64(vcpu0, REG_X2, 0).map_err(|e| format!("set vcpu0 x2: {e}"))?;
+        set_reg_u64(vcpu0, REG_X3, 0).map_err(|e| format!("set vcpu0 x3: {e}"))?;
+        Ok(())
+    }
+
 
     #[allow(dead_code)]
     pub fn restore_state(&self, snap: &VmSnapshot) -> Result<(), String> {
@@ -2313,6 +2397,7 @@ impl KvmVm {
             }
         }
 
+        let apple_vma2 = self.apple_vma2;
         let mut handles = Vec::with_capacity(num_vcpus);
         for (cpu_idx, mut vcpu) in self.vcpus.into_iter().enumerate() {
             let t_mmio = Arc::clone(&mmio);
@@ -2466,7 +2551,14 @@ impl KvmVm {
                                 drain_pending_kick_sig();
                             }
                             Ok(VcpuExit::Hypercall(hc)) => {
-                                let ret = SMCCC_RET_NOT_SUPPORTED;
+                                // Apple vma2 paravirtualized hypercalls (0xC100xxxx) expect 0 in x0.
+                                let ret = if apple_vma2
+                                    && (hc.nr & APPLE_PV_HVC_MASK) == APPLE_PV_HVC_PREFIX
+                                {
+                                    0
+                                } else {
+                                    SMCCC_RET_NOT_SUPPORTED
+                                };
                                 *hc.ret = ret;
                                 let _ = set_reg_u64(&vcpu, REG_X0, ret);
                             }
@@ -2916,6 +3008,7 @@ impl KvmVm {
                     do_metrics: &do_metrics,
                     metal: snap_ctx.metal.as_ref(),
                     gpu_ctrl: &gpu_ctrl,
+                    cold_only_reason: snap_ctx.cold_only_reason,
                 };
                 if let Some(ref mut ch) = ctrl_channel {
                     let (lines, mut eof) = ch.drain_lines();
@@ -3269,6 +3362,7 @@ fn dispatch_control_command_sync(
         do_promote_disk: h.do_promote_disk,
         do_metrics: h.do_metrics,
         metal: h.metal,
+        cold_only_reason: h.cold_only_reason,
     };
     if let Some(reply) =
         crate::try_dispatch_core_control_command(trimmed, is_paused, vm_clock, &core)
@@ -3443,6 +3537,7 @@ struct ControlHandlers<'a> {
     do_metrics: &'a dyn Fn(&crate::metrics::VmRuntimeClock) -> String,
     metal: Option<&'a Arc<VirtioMetal>>,
     gpu_ctrl: &'a GpuControlDispatcher,
+    cold_only_reason: Option<&'static str>,
 }
 
 #[cfg(target_os = "linux")]

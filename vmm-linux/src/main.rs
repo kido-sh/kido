@@ -24,6 +24,8 @@ mod irq;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod kvm;
 mod kvm_migration;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+mod lzfse;
 mod memory;
 mod metrics;
 mod migration;
@@ -49,6 +51,8 @@ mod usb;
 mod virtio;
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod vmgenid;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+mod vma2;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 mod web_display;
 #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
@@ -278,6 +282,7 @@ fn run_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), String> {
         pa_bits,
         Some(parsed),
         parent_ram,
+        None,
         None,
         ctrl_fd,
         "CLAIMED ok\n",
@@ -680,6 +685,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
     let mut ready_fd = cfg.ready_fd.map(take_passed_fd);
 
     write_state(cfg.state_file.as_deref(), "starting");
+    let mut cold_vma2_nvram: Option<std::sync::Arc<crate::vma2::nvram::Vma2Nvram>> = None;
     let setup = (|| -> Result<_, String> {
         if cfg.isolation.is_hardened() {
             apply_isolation_hardening(cfg.isolation, cfg.core_sched_share_pid)?;
@@ -780,6 +786,53 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                     ));
                 }
                 break 'boot (mem, vm, ecam, pa_bits, Some(parsed), parent_ram, None);
+            }
+            if cfg.vma2.enabled {
+                let requested_ram = cfg.memory_mib * 1024 * 1024;
+                let ram_size = requested_ram
+                    .checked_add(crate::vma2::VMA2_RAM_HEADROOM_BYTES)
+                    .ok_or_else(|| "guest RAM size + vma2 headroom overflow".to_string())?;
+                let use_shared_memfd = should_use_shared_memfd(&cfg);
+                let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation)
+                    .with_shared_memfd(use_shared_memfd)
+                    .with_thp(cfg.thp);
+                let mem = Arc::new(
+                    GuestMemory::allocate_cold_boot(RAM_BASE, ram_size, map_opts)
+                        .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
+                );
+                let vm = KvmVm::create_for_vma2_with_options(
+                    Arc::clone(&mem),
+                    cfg.cpus,
+                    crate::kvm::Vma2KvmOptions {
+                        request_ptrauth: cfg.vma2.isa_compat != Some(true),
+                        isa_compat: cfg.vma2.isa_compat,
+                        timebase_patch_eligible: cfg.vma2.patch && cfg.vma2.full_os,
+                    },
+                )?;
+                let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+                let (ecam, loaded, vma2_nvram) = crate::vma2::launch::load_vma2_guest(
+                    &cfg,
+                    &mem,
+                    requested_ram,
+                    &crate::vma2::launch::Vma2GuestHw {
+                        mpidrs: vm.mpidrs(),
+                        gic_version: vm.gic_version(),
+                        gicr_base: vm.gicr_base(),
+                        gicr_size: vm.gicr_size(),
+                        pa_bits,
+                        cntfrq_hz: vm.cntfrq_el0(),
+                        ptrauth_enabled: vm.ptrauth_enabled(),
+                    },
+                    "kido-vmm",
+                )?;
+                cold_vma2_nvram = vma2_nvram;
+                let vma2_vmgenid = Arc::new(crate::vmgenid::VmGenId::new_cold_boot(
+                    None,
+                    cfg.mac,
+                    cfg.vsock_cid,
+                )?);
+                vm.configure_vcpu0_vma2_boot(loaded.entry_pa, loaded.boot_args_pa)?;
+                break 'boot (mem, vm, ecam, pa_bits, None, None, Some(vma2_vmgenid));
             }
             let mut boot_args = resolve_boot_args(&cfg)?;
             let ram_size = cfg.memory_mib * 1024 * 1024;
@@ -903,6 +956,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
         pa_bits,
         parsed_snap,
         parent_ram,
+        cold_vma2_nvram,
         cold_vmgenid,
         ready_fd,
         "READY\n",
@@ -923,6 +977,7 @@ fn run_prepared_vm(
     pa_bits: u32,
     parsed_snap: Option<crate::snapshot::ParsedSnapshot>,
     parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
+    vma2_nvram: Option<std::sync::Arc<crate::vma2::nvram::Vma2Nvram>>,
     cold_vmgenid: Option<std::sync::Arc<crate::vmgenid::VmGenId>>,
     mut ready_fd: Option<std::os::unix::io::OwnedFd>,
     ready_msg: &'static str,
@@ -1006,7 +1061,7 @@ fn run_prepared_vm(
             cfg.pin_cpus.as_deref(),
         );
         let num_vcpus = vm.mpidrs().len();
-        let prefer_auto_het_pin = false;
+        let prefer_auto_het_pin = cfg.vma2.enabled && cpu_topo.is_heterogeneous();
         let pin_plan = match cfg.pin_cpus.as_deref() {
             Some(spec) => {
                 let policy = crate::cpu_topology::PinPolicy::parse(spec)?;
@@ -1135,7 +1190,7 @@ fn run_prepared_vm(
         let pl011 = Arc::new(Pl011::new(sink, spi_mux.line(PL011_SPI, 0)));
         let pl031 = Arc::new(Pl031::new());
 
-        let (guest_is_apple_pv, use_gicv2m) = (false, false);
+        let (guest_is_apple_pv, use_gicv2m) = (cfg.vma2.enabled, cfg.vma2.enabled);
 
         let snap_msi_state = parsed_snap.as_ref().map(|p| {
             (
@@ -1333,6 +1388,15 @@ fn run_prepared_vm(
                 kmst_bar_size,
                 default_gpu_bar_size_for_pa_bits(pa_bits),
             )?;
+            if guest_is_apple_pv && bar_size > crate::vma2::pci::VMA2_MAX_BAR4_SIZE {
+                if cfg.gpu_bar_size.is_some() {
+                    return Err(format!(
+                        "--gpu-bar-size {bar_size:#x} exceeds Apple vma2 IOPCIFamily 64-bit BAR limit ({:#x})",
+                        crate::vma2::pci::VMA2_MAX_BAR4_SIZE
+                    ));
+                }
+                bar_size = crate::vma2::pci::VMA2_MAX_BAR4_SIZE;
+            }
             if bar_size > ecam.mmio64_size {
                 if cfg.gpu_bar_size.is_some() {
                     return Err(format!(
@@ -1401,6 +1465,9 @@ fn run_prepared_vm(
             if let Some(ref kms_spec) = cfg.kms_display {
                 metal.set_kms_display(kms_spec.clone());
             }
+            if let Some(ref coh_sock) = cfg.seamless_sock {
+                metal.set_seamless_sock(coh_sock.clone());
+            }
             if cfg.wayland_display || cfg.display_ipc.is_some() {
                 use crate::virtio::metal::{
                     generate_display_vm_id, DisplayMode, DisplaySink, IpcDisplaySink,
@@ -1426,7 +1493,7 @@ fn run_prepared_vm(
                         fullscreen: cfg.wayland_fullscreen,
                         title: "Kido macOS".to_string(),
                         mode,
-                        coherence_alpha: false,
+                        seamless_alpha: false,
                         escape_chord: None,
                     };
                     IpcDisplaySink::spawn_wayland_sink(&launch_cfg, vm_id, generation)?
@@ -1886,6 +1953,9 @@ fn run_prepared_vm(
         if let Some(ref frame) = gicv2m_frame {
             mmio_bus = mmio_bus.with_gicv2m(Arc::clone(frame));
         }
+        if let Some(ref nvram) = vma2_nvram {
+            mmio_bus = mmio_bus.with_vma2_nvram(Arc::clone(nvram));
+        }
         if let Some(ref vg) = vmgenid {
             mmio_bus = mmio_bus.with_vmgenid(Arc::clone(vg));
         }
@@ -2103,7 +2173,13 @@ fn run_prepared_vm(
     let vsock_on_resume = vsock_dev.clone();
     let metal_on_resume = metal_dev.clone();
 
-    let snapshot_block_reason: Option<&'static str> = if !cfg.shares.is_empty() {
+    let cold_only_reason = cfg
+        .vma2
+        .enabled
+        .then_some("--apple-vma2 supports cold single-node boot only in this build");
+    let snapshot_block_reason: Option<&'static str> = if let Some(reason) = cold_only_reason {
+        Some(reason)
+    } else if !cfg.shares.is_empty() {
         Some("cannot snapshot VM with live virtio-fs shares")
     } else if cfg.wants_usb_xhci() {
         Some("cannot snapshot VM with live xHCI USB controller")
@@ -2118,6 +2194,7 @@ fn run_prepared_vm(
         control_peer_pid,
         allow_snapshot: snapshot_block_reason.is_none(),
         snapshot_block_reason,
+        cold_only_reason,
         mem: Arc::clone(&mem),
         parent_ram,
         ecam,
@@ -2208,6 +2285,11 @@ fn run_prepared_vm(
     drop(sig_fd);
 
     pci_bus.flush_all();
+    if let Some(ref nvram) = vma2_nvram {
+        if let Err(e) = nvram.flush_if_dirty() {
+            eprintln!("kido-vmm: final vma2 nvram flush failed: {e}");
+        }
+    }
     if guest_is_apple_pv {
         if let Some(summary) = pci_bus.msix_bus_summary() {
             eprintln!("[kido-vmm] pcie summary: {summary}");
@@ -2455,6 +2537,7 @@ fn run_hvf_slot_wait(mut cfg: CliConfig, ctrl_raw_fd: RawFd) -> Result<(), Strin
         Some(parsed),
         parent_ram,
         None,
+        None,
         &mut ctrl_fd,
         "CLAIMED ok\n",
     ) {
@@ -2533,7 +2616,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             apply_baseline_process_hardening()?;
         }
         let sig_pipe = setup_control_signal_pipe()?;
-
+        let mut cold_vma2_nvram: Option<std::sync::Arc<crate::vma2::nvram::Vma2Nvram>> = None;
         let (mem, vm, ecam, parsed_snap, parent_ram, cold_vmgenid) = 'boot: {
             if let Some(ref snap_dir_path) = cfg.restore {
                 let snap_dir = SnapshotDir::open_readonly(snap_dir_path)?;
@@ -2627,6 +2710,46 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
                 vm.attach_memory(Arc::clone(&mem))?;
                 break 'boot (mem, vm, ecam, Some(parsed), parent_ram, None);
             }
+            if cfg.vma2.enabled {
+                let requested_ram = cfg.memory_mib * 1024 * 1024;
+                let ram_size = requested_ram
+                    .checked_add(crate::vma2::VMA2_RAM_HEADROOM_BYTES)
+                    .ok_or_else(|| "guest RAM size + vma2 headroom overflow".to_string())?;
+                let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation).with_thp(cfg.thp);
+                let mem = Arc::new(
+                    GuestMemory::allocate_cold_boot(RAM_BASE, ram_size, map_opts)
+                        .map_err(|e| format!("allocate {ram_size} bytes guest RAM: {e}"))?,
+                );
+                let hvf_opts = HvfVmOptions {
+                    tso: cfg.tso,
+                    ipa_granule: cfg.ipa_granule,
+                };
+                let vm = HvfVm::create_with_options(Arc::clone(&mem), cfg.cpus, hvf_opts)?;
+                let pa_bits = decode_pa_bits(vm.id_aa64mmfr0_el1()).min(vm.ipa_bits());
+                let (ecam, loaded, vma2_nvram) = crate::vma2::launch::load_vma2_guest(
+                    &cfg,
+                    &mem,
+                    requested_ram,
+                    &crate::vma2::launch::Vma2GuestHw {
+                        mpidrs: vm.mpidrs(),
+                        gic_version: vm.gic_version(),
+                        gicr_base: vm.gicr_base(),
+                        gicr_size: vm.gicr_size(),
+                        pa_bits,
+                        cntfrq_hz: vm.cntfrq_el0(),
+                        ptrauth_enabled: vm.ptrauth_enabled(),
+                    },
+                    "kido-vmm-hvf",
+                )?;
+                cold_vma2_nvram = vma2_nvram;
+                let vma2_vmgenid = Arc::new(crate::vmgenid::VmGenId::new_cold_boot(
+                    None,
+                    cfg.mac,
+                    cfg.vsock_cid,
+                )?);
+                vm.configure_vcpu0_vma2_boot(loaded.entry_pa, loaded.boot_args_pa)?;
+                break 'boot (mem, vm, ecam, None, None, Some(vma2_vmgenid));
+            }
             let mut boot_args = resolve_boot_args(&cfg)?;
             let ram_size = cfg.memory_mib * 1024 * 1024;
             let map_opts = MemoryMappingOptions::cold_boot(cfg.isolation).with_thp(cfg.thp);
@@ -2710,6 +2833,7 @@ fn run_vm(cfg: CliConfig) -> Result<(), String> {
             ecam,
             parsed_snap,
             parent_ram,
+            cold_vma2_nvram,
             cold_vmgenid,
             &mut ready_fd,
             "READY\n",
@@ -2731,6 +2855,7 @@ fn run_prepared_hvf_vm(
     ecam: crate::boot::EcamLayout,
     parsed_snap: Option<crate::snapshot::ParsedSnapshot>,
     parent_ram: Option<(PathBuf, Option<crate::memory::FileIdentity>)>,
+    vma2_nvram: Option<std::sync::Arc<crate::vma2::nvram::Vma2Nvram>>,
     cold_vmgenid: Option<std::sync::Arc<crate::vmgenid::VmGenId>>,
     ready_fd: &mut Option<std::os::unix::io::OwnedFd>,
     ready_msg: &'static str,
@@ -2817,7 +2942,7 @@ fn run_prepared_hvf_vm(
     let pl011 = Arc::new(Pl011::new(sink, spi_mux.line(PL011_SPI, 0)));
     let pl031 = Arc::new(Pl031::new());
 
-    let (guest_is_apple_pv, use_gicv2m) = (false, false);
+    let (guest_is_apple_pv, use_gicv2m) = (cfg.vma2.enabled, cfg.vma2.enabled);
 
     let (gicv2m_frame, mut pci_bus) =
         new_pci_bus_for_platform(use_gicv2m, ecam, vm.msi_backend(), "kido-vmm-hvf");
@@ -2893,6 +3018,15 @@ fn run_prepared_hvf_vm(
             kmst_bar_size,
             default_gpu_bar_size_for_pa_bits(pa_bits),
         )?;
+        if guest_is_apple_pv && bar_size > crate::vma2::pci::VMA2_MAX_BAR4_SIZE {
+            if cfg.gpu_bar_size.is_some() {
+                return Err(format!(
+                    "--gpu-bar-size {bar_size:#x} exceeds Apple vma2 IOPCIFamily 64-bit BAR limit ({:#x})",
+                    crate::vma2::pci::VMA2_MAX_BAR4_SIZE
+                ));
+            }
+            bar_size = crate::vma2::pci::VMA2_MAX_BAR4_SIZE;
+        }
         if bar_size > ecam.mmio64_size {
             if cfg.gpu_bar_size.is_some() {
                 return Err(format!(
@@ -3228,6 +3362,9 @@ fn run_prepared_hvf_vm(
     if let Some(ref frame) = gicv2m_frame {
         mmio_bus = mmio_bus.with_gicv2m(Arc::clone(frame));
     }
+    if let Some(ref nvram) = vma2_nvram {
+        mmio_bus = mmio_bus.with_vma2_nvram(Arc::clone(nvram));
+    }
     if let Some(ref vg) = vmgenid {
         mmio_bus = mmio_bus.with_vmgenid(Arc::clone(vg));
     }
@@ -3256,7 +3393,13 @@ fn run_prepared_hvf_vm(
     let net_on_pause = Arc::clone(&net_pause);
     let net_on_resume = Arc::clone(&net_pause);
 
-    let snapshot_block_reason: Option<&'static str> = if !cfg.shares.is_empty() {
+    let cold_only_reason = cfg
+        .vma2
+        .enabled
+        .then_some("--apple-vma2 supports cold single-node boot only in this build");
+    let snapshot_block_reason: Option<&'static str> = if let Some(reason) = cold_only_reason {
+        Some(reason)
+    } else if !cfg.shares.is_empty() {
         Some("cannot snapshot VM with live virtio-fs shares")
     } else if cfg.wants_usb_xhci() {
         Some("cannot snapshot VM with live USB xHCI controller")
@@ -3269,6 +3412,7 @@ fn run_prepared_hvf_vm(
         control_stream,
         control_peer_pid,
         snapshot_block_reason,
+        cold_only_reason,
         mem: Arc::clone(&mem),
         parent_ram,
         ecam,
@@ -3328,6 +3472,11 @@ fn run_prepared_hvf_vm(
     drop(sig_pipe);
 
     pci_bus.flush_all();
+    if let Some(ref nvram) = vma2_nvram {
+        if let Err(e) = nvram.flush_if_dirty() {
+            eprintln!("kido-vmm-hvf: final vma2 nvram flush failed: {e}");
+        }
+    }
     if guest_is_apple_pv {
         if let Some(summary) = pci_bus.msix_bus_summary() {
             eprintln!("[kido-vmm] pcie summary: {summary}");

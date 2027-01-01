@@ -40,7 +40,7 @@ pub const KDSP_MSG_OUTPUT_INFO: u16 = 106;
 
 // Hello / capability bitmasks (shared between VMM and sink).
 pub const KDSP_HELLO_FLAG_FULLSCREEN: u32 = 1 << 0;
-pub const KDSP_HELLO_FLAG_COHERENCE_ALPHA: u32 = 1 << 1;
+pub const KDSP_HELLO_FLAG_SEAMLESS_ALPHA: u32 = 1 << 1;
 pub const KDSP_HELLO_FLAG_SHM_CAP: u32 = 1 << 2;
 pub const KDSP_HELLO_FLAG_DMABUF_CAP: u32 = 1 << 3;
 

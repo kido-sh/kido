@@ -723,7 +723,10 @@ impl VirtioMetal {
             return Err("EBUSY: VM is shutting down".to_string());
         }
         let target = self.resolve_attach_target(&req)?;
-        let prewarm_key = if self.policy.strict_isolation || target.disp_sink.is_some() {
+        let prewarm_key = if self.policy.strict_isolation
+            || target.disp_sink.is_some()
+            || self.seamless_sock.lock().unwrap().is_some()
+        {
             None
         } else {
             Some(format!(

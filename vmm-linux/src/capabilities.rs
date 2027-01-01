@@ -13,6 +13,7 @@ pub struct VmmCapabilities {
     pub arch: &'static str,
     pub backend: &'static str,
     pub host_page_size: u32,
+    pub apple_vma2: bool,
     pub gpu_kmst: bool,
     pub cow3: bool,
     pub snapshot_fast: bool,
@@ -227,6 +228,7 @@ pub fn probe() -> VmmCapabilities {
         arch: std::env::consts::ARCH,
         backend,
         host_page_size: current_host_page_size(),
+        apple_vma2: is_arm64_vmm,
         gpu_kmst: is_arm64_vmm,
         cow3: true,
         snapshot_fast: has_vmm_backend,
@@ -301,6 +303,7 @@ impl VmmCapabilities {
             json_escape(self.backend),
             self.host_page_size,
         );
+        out.push_str(&format!("\"apple_vma2\":{},", self.apple_vma2));
         out.push_str(&format!(
             concat!(
                 "\"gpu_kmst\":{},\"cow3\":{},",
@@ -351,6 +354,7 @@ impl VmmCapabilities {
             "version={}\nos={}\narch={}\nbackend={}\nhost_page_size={}\n",
             self.version, self.os, self.arch, self.backend, self.host_page_size,
         );
+        out.push_str(&format!("apple_vma2={}\n", self.apple_vma2));
         out.push_str(&format!(
             "gpu_kmst={}\ncow3={}\nsnapshot_fast={}\nsnapshot_stats={}\nsnapshot_timed={}\nslot_wait={}\n",
             self.gpu_kmst,
@@ -411,6 +415,7 @@ mod tests {
             "\"version\":",
             "\"arch\":",
             "\"host_page_size\":",
+            "\"apple_vma2\":",
             "\"gpu_kmst\":",
             "\"cow3\":",
             "\"snapshot_fast\":",

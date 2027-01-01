@@ -61,7 +61,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<CliOpts, String>
         match arg.as_str() {
             "--probe" => probe = true,
             "--fullscreen" => sink_cfg.fullscreen = true,
-            "--coherence-alpha" => sink_cfg.coherence_alpha = true,
+            "--seamless-alpha" => sink_cfg.seamless_alpha = true,
             "--ipc-fd" => {
                 let v = iter.next().ok_or("--ipc-fd requires a value")?;
                 let fd: RawFd = v.parse().map_err(|_| format!("invalid --ipc-fd '{v}'"))?;
@@ -106,7 +106,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<CliOpts, String>
             "-h" | "--help" => {
                 eprintln!(
                     "Usage: kido-wl-sink [--probe | --drm-lease CONNECTOR [--lease-fd-sock PATH] | --ipc-fd N | --ipc-sock PATH]\n\
-                     Options: --wayland-display NAME --title STR --size WxH --output CONNECTOR --fullscreen --escape-chord CHORD --coherence-alpha"
+                     Options: --wayland-display NAME --title STR --size WxH --output CONNECTOR --fullscreen --escape-chord CHORD --seamless-alpha"
                 );
                 std::process::exit(0);
             }
@@ -411,7 +411,7 @@ mod cli_tests {
                 "8192x8192",
                 "--escape-chord",
                 "rightctrl+rightalt",
-                "--coherence-alpha",
+                "--seamless-alpha",
             ]
             .into_iter()
             .map(String::from),
@@ -419,7 +419,7 @@ mod cli_tests {
         .unwrap();
         assert_eq!(dual.sink_cfg.output_name.as_deref(), Some("HDMI-A-2"));
         assert!(dual.sink_cfg.fullscreen);
-        assert!(dual.sink_cfg.coherence_alpha);
+        assert!(dual.sink_cfg.seamless_alpha);
         assert_eq!(
             (dual.sink_cfg.initial_width, dual.sink_cfg.initial_height),
             (8192, 8192)

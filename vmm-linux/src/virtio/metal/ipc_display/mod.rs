@@ -36,7 +36,7 @@ pub use kido_display_ipc::{
     KDSP_CAP_DMABUF_ARGB8888, KDSP_CAP_DMABUF_XRGB8888, KDSP_CAP_DRM_LEASE,
     KDSP_CAP_FRACTIONAL_SCALE, KDSP_CAP_POINTER_CONSTRAINTS, KDSP_CAP_POINTER_GESTURES,
     KDSP_CAP_RELATIVE_POINTER, KDSP_CAP_SHM, KDSP_CAP_SHORTCUTS_INHIBIT,
-    KDSP_HELLO_FLAG_COHERENCE_ALPHA, KDSP_HELLO_FLAG_DMABUF_CAP, KDSP_HELLO_FLAG_FULLSCREEN,
+    KDSP_HELLO_FLAG_SEAMLESS_ALPHA, KDSP_HELLO_FLAG_DMABUF_CAP, KDSP_HELLO_FLAG_FULLSCREEN,
     KDSP_HELLO_FLAG_SHM_CAP, KDSP_INPUT_FLAG_PRECISE, KDSP_INPUT_FLAG_RELATIVE,
     KDSP_INPUT_FLAG_REPEAT, KDSP_INPUT_FOCUS, KDSP_INPUT_GESTURE_PINCH, KDSP_INPUT_GESTURE_SWIPE,
     KDSP_INPUT_KEY, KDSP_INPUT_POINTER_ABS, KDSP_INPUT_POINTER_BTN, KDSP_INPUT_POINTER_REL,
@@ -73,7 +73,7 @@ pub struct WaylandSinkLaunchConfig {
     pub fullscreen: bool,
     pub title: String,
     pub mode: DisplayMode,
-    pub coherence_alpha: bool,
+    pub seamless_alpha: bool,
     pub escape_chord: Option<String>,
 }
 
@@ -85,7 +85,7 @@ impl Default for WaylandSinkLaunchConfig {
             fullscreen: false,
             title: "Kido macOS".to_string(),
             mode: DisplayMode::standard(1280, 720),
-            coherence_alpha: false,
+            seamless_alpha: false,
             escape_chord: None,
         }
     }
@@ -345,8 +345,8 @@ impl IpcDisplaySink {
         if cfg.fullscreen {
             cmd.arg("--fullscreen");
         }
-        if cfg.coherence_alpha {
-            cmd.arg("--coherence-alpha");
+        if cfg.seamless_alpha {
+            cmd.arg("--seamless-alpha");
         }
         if let Some(ref chord) = cfg.escape_chord {
             cmd.args(["--escape-chord", chord]);
@@ -398,8 +398,8 @@ impl IpcDisplaySink {
         if cfg.fullscreen {
             hello_flags |= KDSP_HELLO_FLAG_FULLSCREEN;
         }
-        if cfg.coherence_alpha {
-            hello_flags |= KDSP_HELLO_FLAG_COHERENCE_ALPHA;
+        if cfg.seamless_alpha {
+            hello_flags |= KDSP_HELLO_FLAG_SEAMLESS_ALPHA;
         }
 
         Self::from_connected_fd_with_timeout(

@@ -40,7 +40,7 @@ pub use display::{
 #[allow(unused_imports)]
 pub use ipc_display::{
     generate_display_vm_id, DamageRect, DisplayInputPayload, DisplayIpcHeader, IpcDisplaySink,
-    IpcInputBridge, WaylandSinkLaunchConfig, KDSP_HELLO_FLAG_COHERENCE_ALPHA,
+    IpcInputBridge, WaylandSinkLaunchConfig, KDSP_HELLO_FLAG_SEAMLESS_ALPHA,
     KDSP_HELLO_FLAG_DMABUF_CAP, KDSP_HELLO_FLAG_FULLSCREEN, KDSP_HELLO_FLAG_SHM_CAP,
 };
 
@@ -130,6 +130,7 @@ pub struct VirtioMetal {
     vpci: Mutex<Option<Weak<VirtioPciDevice>>>,
     display_sink: Mutex<Option<Arc<dyn DisplaySink>>>,
     kms_display: Mutex<Option<String>>,
+    seamless_sock: Mutex<Option<String>>,
     gpu_pin_cpus: Mutex<Vec<usize>>,
     guest_mem: Mutex<Option<Arc<GuestMemory>>>,
     guest_udmabuf: Option<Arc<GuestUdmabufContext>>,
@@ -203,6 +204,7 @@ impl VirtioMetal {
             vpci: Mutex::new(None),
             display_sink: Mutex::new(None),
             kms_display: Mutex::new(None),
+            seamless_sock: Mutex::new(None),
             gpu_pin_cpus: Mutex::new(Vec::new()),
             guest_mem: Mutex::new(None),
             guest_udmabuf: GuestUdmabufContext::try_open(),
@@ -266,6 +268,11 @@ impl VirtioMetal {
     #[allow(dead_code)]
     pub fn set_kms_display(&self, spec: String) {
         *self.kms_display.lock().unwrap() = Some(spec);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_seamless_sock(&self, path: String) {
+        *self.seamless_sock.lock().unwrap() = Some(path);
     }
 
     #[allow(dead_code)]
