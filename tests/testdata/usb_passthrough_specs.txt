@@ -1,0 +1,71 @@
+# Shared USB passthrough selector grammar test vectors.
+# Consumed by both Rust (`vmm-linux`) and Go (`internal/runtime`) unit tests to
+# guarantee exact cross-language parser parity.
+#
+# Format (tab-separated):
+#   OK<TAB><input><TAB><canonical>
+#   ERR<TAB><input>
+#
+# Escape sequences decoded in <input> and <canonical>:
+#   \n  \r  \t  \\  \xHH  \u{HHHH}
+
+# Valid VID:PID and VID:PID:SERIAL
+OK	1050:0407	1050:0407
+OK	0x05ac:0x12a8	05ac:12a8
+OK	0x05AC:0x12A8	05ac:12a8
+OK	0X05ac:0X12a8	05ac:12a8
+OK	0001:0005	0001:0005
+OK	1:0005	0001:0005
+OK	1050:407	1050:0407
+OK	12:3a	0012:003a
+OK	0403:6001:FT1A2B3C	0403:6001:FT1A2B3C
+OK	0x2e8a:0x0005:00:11:22:33:44:55	2e8a:0005:00:11:22:33:44:55
+OK	1050:0407:Board-A 01	1050:0407:Board-A 01
+OK	1050:0407:--isolation=none	1050:0407:--isolation=none
+OK	1050:0407:a=b	1050:0407:a=b
+
+# Valid BUS:ADDR
+OK	1:5	1:5
+OK	002:017	2:17
+OK	12:34	12:34
+OK	255:127	255:127
+
+# Malformed / rejected selectors
+ERR	
+ERR	1050
+ERR	:0407
+ERR	1050:
+ERR	0000:0000
+ERR	0000:0000:SN1
+ERR	0:5
+ERR	1:0
+ERR	1:128
+ERR	256:1
+ERR	1:2:3
+ERR	1:2:SN1
+ERR	1050:0407:
+ERR	1050:0407:\x20\x20\x20
+ERR	1050:0407:\x20SN1
+ERR	1050:0407:SN1\x20
+ERR	1050:0407:\x20SN1\x20
+ERR	\x201050:0407
+ERR	1050:0407\x20
+ERR	1050\x20:0407
+ERR	1050:\x200407
+ERR	\u{00a0}1050:0407
+ERR	1050:0407\u{00a0}
+ERR	1050:0407:SN1\n
+ERR	1050:0407:SN1\r
+ERR	1050:0407:SN1\t
+ERR	1050:0407:SN\x001
+ERR	1050:0407:SN\x7f1
+ERR	1050:0407:SN\u{0085}1
+ERR	1050:0407:SN\u{202e}1
+ERR	1050:0407:SN\u{2066}1
+ERR	1050:0407:SN\u{200e}1
+ERR	1050:zzzz:SN1
+ERR	10500:0407:SN1
+ERR	10500:1
+ERR	+1:5
+ERR	-1:5
+ERR	--usb

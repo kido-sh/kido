@@ -221,4 +221,11 @@ pub trait UsbDevice: Send + Sync {
     fn poll_fd(&self) -> Option<std::os::unix::io::RawFd> {
         None
     }
+
+    /// Returns true once the underlying host device has permanently disconnected
+    /// (for example physical USB unplug returning `ENODEV`), signalling xHCI to
+    /// detach the root-hub port and emit a Port Status Change event.
+    fn is_disconnected(&self) -> bool {
+        false
+    }
 }

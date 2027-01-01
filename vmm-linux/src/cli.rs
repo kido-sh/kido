@@ -551,7 +551,7 @@ pub(crate) fn usage() -> ! {
          [--input-evdev PATH|auto ...] [--input-evdev-grab] \
          [--audio none|auto|null|ipc:SOCKET | --sound] [--audio-ipc PATH] [--audio-vm-id ID] [--audio-mic share|exclusive:TARGET|mute] \
          [--npu] [--npu-memory MIB] [--npu-worker PATH] \
-         [--usb-xhci] [--usb-gamepad] [--usb-passthrough VID:PID|BUS:ADDR ...] \
+         [--usb-xhci] [--usb-gamepad] [--usb-passthrough VID:PID[:SERIAL]|BUS:ADDR ...] \
          [--probe-cpu-topology [--cpus N]] [--capabilities [--json]] [--version]"
     );
     std::process::exit(2);
@@ -1164,10 +1164,13 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
                         ));
                     }
                     let spec = UsbPassthroughSpec::parse(&val)?;
-                    if matches!(spec, UsbPassthroughSpec::BusAddr { .. })
-                        && usb_passthrough.contains(&spec)
+                    if let Some(existing) = usb_passthrough
+                        .iter()
+                        .find(|other| spec.conflicts_with(other))
                     {
-                        return Err(format!("duplicate --usb-passthrough entry '{spec}'"));
+                        return Err(format!(
+                            "conflicting or duplicate --usb-passthrough entries '{existing}' and '{spec}'"
+                        ));
                     }
                     usb_passthrough.push(spec);
                     usb_xhci = true;
@@ -1712,6 +1715,13 @@ pub(crate) fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliC
                 ));
             }
         }
+    }
+
+    if !usb_passthrough.is_empty() && isolation.is_hardened() {
+        return Err(format!(
+            "--isolation={} does not permit --usb-passthrough",
+            isolation.as_str()
+        ));
     }
 
     if restrict && net_unix.is_some() {
@@ -5554,6 +5564,7 @@ mod tests {
                 "/tmp/Image",
                 "--usb-passthrough",
                 "1050:0407",
+                "--usb-passthrough=0403:6001:FT1A2B3C",
                 "--usb-passthrough=1:5",
             ]
             .iter()
@@ -5569,18 +5580,45 @@ mod tests {
                     UsbPassthroughSpec::VidPid {
                         vendor_id: 0x1050,
                         product_id: 0x0407,
+                        serial: None,
+                    },
+                    UsbPassthroughSpec::VidPid {
+                        vendor_id: 0x0403,
+                        product_id: 0x6001,
+                        serial: Some("FT1A2B3C".to_string()),
                     },
                     UsbPassthroughSpec::BusAddr { bus: 1, addr: 5 },
                 ]
             );
-            // Duplicate bus:addr specs must be rejected.
+            // Duplicate or overlapping bus:addr, vid:pid, and vid:pid:serial specs must be rejected.
+            for (a, b) in [
+                ("1:5", "1:5"),
+                ("0403:6001:FT1A2B3C", "0403:6001:FT1A2B3C"),
+                ("1050:0407", "1050:0407"),
+                ("1050:0407", "1050:0407:SN1"),
+                ("1050:0407:SN1", "1050:0407"),
+            ] {
+                assert!(parse_args(
+                    [
+                        "kido-vmm",
+                        "--kernel",
+                        "/tmp/Image",
+                        &format!("--usb-passthrough={a}"),
+                        &format!("--usb-passthrough={b}"),
+                    ]
+                    .iter()
+                    .map(|s| s.to_string()),
+                )
+                .is_err());
+            }
+            // Hardened isolation must reject --usb-passthrough.
             assert!(parse_args(
                 [
                     "kido-vmm",
                     "--kernel",
                     "/tmp/Image",
-                    "--usb-passthrough=1:5",
-                    "--usb-passthrough=1:5",
+                    "--isolation=strict",
+                    "--usb-passthrough=0403:6001:FT1A2B3C",
                 ]
                 .iter()
                 .map(|s| s.to_string()),

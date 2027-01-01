@@ -2864,62 +2864,77 @@ impl XhciController {
         Ok(())
     }
 
-    /// Drains ready host URB completions and completes any parked Control, Bulk, or
-    /// Interrupt transfer descriptors across all enabled slots and running endpoints.
+    /// Drains ready host URB completions, detaches permanently disconnected host
+    /// devices (preventing `POLLHUP` spin), and completes any parked Control, Bulk,
+    /// or Interrupt transfer descriptors across all enabled slots and running endpoints.
     pub fn poll_async_transfers(&self) {
         let bme = self.bus_master.load(Ordering::Acquire);
-        if !bme {
-            return;
-        }
         let msix_en = self.msix_enabled();
         let intx_dis = self.intx_disabled.load(Ordering::Acquire);
+        let mut disconnected_ports = Vec::new();
         let mut actions = IrqActions::default();
         {
             let mut st = self.state.lock().unwrap();
-            if !st.running() {
-                return;
-            }
-            for port in &mut st.ports {
+            for (idx, port) in st.ports.iter_mut().enumerate() {
                 if let Some(ref mut dev) = port.device {
                     dev.poll_completions();
+                    if dev.is_disconnected() {
+                        disconnected_ports.push((idx + 1) as u8);
+                    }
                 }
             }
-            for sid in 1..=XHCI_MAX_SLOTS {
-                if !st.slots[sid].enabled || !st.slot_port_is_live(sid) {
-                    continue;
-                }
-                let port_num = st.slots[sid].port_num;
-                for dci in 1..32usize {
-                    let ep = &st.slots[sid].endpoints[dci];
-                    if !ep.enabled || ep.ep_state != EP_STATE_RUNNING {
+            if bme && st.running() {
+                for sid in 1..=XHCI_MAX_SLOTS {
+                    if !st.slots[sid].enabled || !st.slot_port_is_live(sid) {
                         continue;
                     }
-                    let (usb_ep_addr, _) = dci_to_usb_ep(dci as u8);
-                    let has_parked = ep.has_parked_td;
-                    let ready = st.ports[(port_num - 1) as usize]
+                    let port_num = st.slots[sid].port_num;
+                    if disconnected_ports.contains(&port_num) {
+                        continue;
+                    }
+                    for dci in 1..32usize {
+                        let ep = &st.slots[sid].endpoints[dci];
+                        if !ep.enabled || ep.ep_state != EP_STATE_RUNNING {
+                            continue;
+                        }
+                        let (usb_ep_addr, _) = dci_to_usb_ep(dci as u8);
+                        let has_parked = ep.has_parked_td;
+                        let ready = st.ports[(port_num - 1) as usize]
+                            .device
+                            .as_ref()
+                            .is_some_and(|d| {
+                                d.has_ready_transfer(usb_ep_addr)
+                                    || (ep.ep_type == EP_TYPE_INTR_IN
+                                        && d.has_pending_interrupt(usb_ep_addr))
+                            });
+                        if ready && (has_parked || ep.ep_type == EP_TYPE_INTR_IN) {
+                            st.process_transfer_ring(
+                                &self.mem,
+                                &self.irq_line,
+                                bme,
+                                sid,
+                                dci,
+                                msix_en,
+                                intx_dis,
+                                &mut actions,
+                            );
+                        }
+                    }
+                    if st.ports[(port_num - 1) as usize]
                         .device
                         .as_ref()
-                        .is_some_and(|d| {
-                            d.has_ready_transfer(usb_ep_addr)
-                                || (ep.ep_type == EP_TYPE_INTR_IN
-                                    && d.has_pending_interrupt(usb_ep_addr))
-                        });
-                    if ready && (has_parked || ep.ep_type == EP_TYPE_INTR_IN) {
-                        st.process_transfer_ring(
-                            &self.mem,
-                            &self.irq_line,
-                            bme,
-                            sid,
-                            dci,
-                            msix_en,
-                            intx_dis,
-                            &mut actions,
-                        );
+                        .is_some_and(|d| d.is_disconnected())
+                        && !disconnected_ports.contains(&port_num)
+                    {
+                        disconnected_ports.push(port_num);
                     }
                 }
             }
         }
         self.flush_msix_actions(actions);
+        for port_id in disconnected_ports {
+            let _ = self.detach_device(port_id);
+        }
     }
 
     /// Backwards-compatible wrapper that polls all asynchronous USB endpoints.
@@ -6609,5 +6624,68 @@ mod tests {
         let mut ep_st = [0u8; 2];
         mem.read_slice(DATA_BUF_GPA + 0x200, &mut ep_st).unwrap();
         assert_eq!(ep_st, [1, 0]);
+    }
+
+    #[test]
+    fn poll_async_transfers_detaches_disconnected_host_usb_device() {
+        use crate::usb::device::{UsbDeviceInfo, UsbSpeed};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        struct DisconnectingHostDevice {
+            unplugged: Arc<AtomicBool>,
+        }
+
+        impl UsbDevice for DisconnectingHostDevice {
+            fn info(&self) -> UsbDeviceInfo {
+                UsbDeviceInfo {
+                    vendor_id: 0x0403,
+                    product_id: 0x6001,
+                    speed: UsbSpeed::High,
+                    name: "MockHostUSB".to_string(),
+                }
+            }
+
+            fn reset(&mut self) {}
+
+            fn control_transfer(
+                &mut self,
+                _setup: &SetupPacket,
+                _data: &mut [u8],
+            ) -> UsbTransferResult {
+                UsbTransferResult::Error
+            }
+
+            fn data_transfer(
+                &mut self,
+                _ep_addr: u8,
+                _kind: UsbEndpointKind,
+                _data: &mut [u8],
+            ) -> UsbTransferResult {
+                UsbTransferResult::Error
+            }
+
+            fn is_disconnected(&self) -> bool {
+                self.unplugged.load(AtomicOrdering::Acquire)
+            }
+        }
+
+        let mem = Arc::new(GuestMemory::from_vec(RAM_BASE, vec![0u8; 128 * 1024]));
+        let mux = SpiMux::new(MockSpiBackend::new());
+        let xhci = XhciController::new(mem, mux.line(5, 24));
+        let unplugged = Arc::new(AtomicBool::new(false));
+        let port = xhci
+            .attach_device(Box::new(DisconnectingHostDevice {
+                unplugged: Arc::clone(&unplugged),
+            }))
+            .unwrap();
+        let port_reg = XHCI_PORT_BASE + u64::from(port - 1) * 0x10;
+        assert_ne!(read32(&xhci, port_reg) & PORTSC_CCS, 0);
+
+        // Even before USBCMD.RS / BME is enabled, unplugging detaches the port cleanly.
+        unplugged.store(true, AtomicOrdering::Release);
+        xhci.poll_async_transfers();
+        let portsc = read32(&xhci, port_reg);
+        assert_eq!(portsc & PORTSC_CCS, 0);
+        assert_ne!(portsc & PORTSC_CSC, 0);
     }
 }
