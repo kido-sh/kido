@@ -139,6 +139,18 @@ Both portable `arm64` and Apple Silicon `arm64e` (PAC) packages are published. S
 [docs/kl.md](docs/kl.md) and [kido.sh/docs/kl](https://kido.sh/docs/kl/) for commands, mirror
 configuration, and the Ed25519 + SHA-256 verification model.
 
+## ARM64 Linux KVM macOS Boot (`vma2`) and Seamless Mode
+
+In addition to `KidoDarwin` containers, `kido-vmm` includes standalone single-node ARM64 `vma2`
+cold-boot support, the pure-Rust `kido-ipsw` bundle builder, and VMM-native **Seamless Mode**
+Wayland windows (`vmm-linux/seamless/`, `seamless-agent/`, and `kido-vk-worker --seamless-sock`)
+for ARM64 Linux KVM hosts such as Orange Pi 6 Plus (CIX P1), Apple Silicon Asahi Linux, and
+Raspberry Pi 5.
+
+- Build, cold-boot, and Seamless Mode setup guide: [docs/vma2-linux-arm64.md](docs/vma2-linux-arm64.md)
+- Open-source scope and non-Apple interoperability research policy: [POLICY.md](POLICY.md)
+- Adding an ARM64 board quirk profile: [CONTRIBUTING.md](CONTRIBUTING.md)
+
 ## Troubleshooting
 
 Run `kido doctor`. Every failed check prints its fix.
