@@ -772,8 +772,7 @@ mod tests {
                     let rm = (w >> 16) & 0x1f;
                     let rn = (w >> 5) & 0x1f;
                     let rd = w & 0x1f;
-                    let d = self.read_x(rm);
-                    let q = if d == 0 { 0 } else { self.read_x(rn) / d };
+                    let q = self.read_x(rn).checked_div(self.read_x(rm)).unwrap_or(0);
                     self.write_x(rd, q);
                 } else if (w & 0xffe0_fc00) == 0x9bc0_7c00 {
                     // umulh Xd, Xn, Xm

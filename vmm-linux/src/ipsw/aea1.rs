@@ -327,9 +327,9 @@ impl Fp {
 
     fn to_be_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for i in 0..8 {
+        for (i, word) in self.0.iter().enumerate() {
             let off = (7 - i) * 4;
-            out[off..off + 4].copy_from_slice(&self.0[i].to_be_bytes());
+            out[off..off + 4].copy_from_slice(&word.to_be_bytes());
         }
         out
     }

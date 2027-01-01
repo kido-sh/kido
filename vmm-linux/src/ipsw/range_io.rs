@@ -216,10 +216,7 @@ fn read_http_headers_bounded<R: BufRead>(
 
     let mut content_length = None;
     let mut location = None;
-    loop {
-        let Some(line) = read_bounded_line(reader, budget)? else {
-            break;
-        };
+    while let Some(line) = read_bounded_line(reader, budget)? {
         if line == "\r\n" || line == "\n" {
             break;
         }

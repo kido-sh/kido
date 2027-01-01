@@ -416,8 +416,8 @@ fn parse_v1_header(src: &[u8], off: usize) -> Result<(V1BlockHeader, usize), Str
         d_state: read_u16_le(src, off + 48)?,
         freq: [0u16; TOTAL_FREQ_SYMBOLS],
     };
-    for i in 0..TOTAL_FREQ_SYMBOLS {
-        h.freq[i] = read_u16_le(src, off + 50 + i * 2)?;
+    for (i, freq) in h.freq.iter_mut().enumerate() {
+        *freq = read_u16_le(src, off + 50 + i * 2)?;
     }
     Ok((h, V1_HDR_SIZE))
 }

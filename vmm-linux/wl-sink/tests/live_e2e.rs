@@ -105,9 +105,7 @@ fn create_sealed_shm_with_pattern(size: usize, pattern: [u8; 4]) -> OwnedFd {
     assert_ne!(mapped, libc::MAP_FAILED);
     unsafe {
         let slice = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), size);
-        for px in slice.chunks_exact_mut(4) {
-            px.copy_from_slice(&pattern);
-        }
+        slice.as_chunks_mut::<4>().0.fill(pattern);
         libc::munmap(mapped, size);
     }
     owned

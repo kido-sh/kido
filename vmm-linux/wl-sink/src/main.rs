@@ -185,7 +185,7 @@ fn adopt_and_validate_ipc_fd(raw_fd: RawFd) -> Result<OwnedFd, String> {
 
 fn send_leased_fd_over_unix_sock(sock_path: &Path, leased_fd: RawFd) -> Result<(), String> {
     let conn = connect_ipc_socket(sock_path)?;
-    let byte = [b'L'];
+    let byte = *b"L";
     let mut iov = libc::iovec {
         iov_base: byte.as_ptr() as *mut libc::c_void,
         iov_len: 1,
