@@ -4249,6 +4249,9 @@ impl NetEngine {
                 continue;
             }
 
+            // Wait for `send_queue() == 0` before closing: smoltcp 0.14 returns early
+            // on zero-ack-len segments in `State::LastAck` before updating `remote_win_len`,
+            // which would drop guest zero-window updates if queued data remained.
             if sess.host_eof
                 && sess.dns_tx_buf.is_empty()
                 && sock.send_queue() == 0
@@ -4296,7 +4299,11 @@ impl NetEngine {
             }
 
             let cur_state = sock.state();
+            let pending_host_close = sess.host_eof
+                && sess.dns_tx_buf.is_empty()
+                && matches!(cur_state, State::Established | State::CloseWait);
             let keep_timed = sess_throttled
+                || pending_host_close
                 || matches!(
                     cur_state,
                     State::Listen | State::Closed | State::TimeWait | State::SynSent
@@ -5702,8 +5709,8 @@ mod tests {
         let host_thread = thread::spawn(move || {
             let mut s =
                 TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host_port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
             let mut req = Vec::new();
             s.read_to_end(&mut req).unwrap();
             assert_eq!(req, b"GET\n");
@@ -5715,14 +5722,21 @@ mod tests {
         let mut tx = Vec::new();
         let mut gc = StdInstant::now();
         let start = StdInstant::now();
+        let mut last_progress = start;
         let mut sent_req = false;
         let mut got = Vec::with_capacity(payload_len);
         let mut guest_saw_eof = false;
+        let mut guest_aborted = false;
 
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(15)
+            && last_progress.elapsed() < Duration::from_secs(5)
+        {
+            let prev_len = got.len();
+            let mut moved = false;
             eng.step(&mut ev, &mut tx, &mut gc, false);
             while let Some(frame) = ch.pop_rx_for_guest() {
                 guest_phy.ingress.push_back(frame);
+                moved = true;
             }
             let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
             guest_iface.poll(now, &mut guest_phy, &mut guest_socks);
@@ -5732,6 +5746,8 @@ mod tests {
                     gs.send_slice(b"GET\n").unwrap();
                     gs.close();
                     sent_req = true;
+                    last_progress = StdInstant::now();
+                    moved = true;
                 }
                 while gs.can_recv() {
                     let mut tmp = [0u8; 4096];
@@ -5740,18 +5756,31 @@ mod tests {
                         Ok(n) => got.extend_from_slice(&tmp[..n]),
                     }
                 }
-                if sent_req && matches!(gs.state(), State::Closed | State::TimeWait) {
-                    guest_saw_eof = true;
+                if sent_req {
+                    match gs.state() {
+                        State::TimeWait => guest_saw_eof = true,
+                        State::Closed => {
+                            guest_aborted = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
+            }
+            if got.len() != prev_len {
+                last_progress = StdInstant::now();
             }
             guest_iface.poll(now, &mut guest_phy, &mut guest_socks);
             while let Some(frame) = guest_phy.egress.pop_front() {
                 ch.push_tx_from_guest(frame);
+                moved = true;
             }
             if guest_saw_eof && host_thread.is_finished() {
                 break;
             }
-            thread::sleep(Duration::from_millis(1));
+            if !moved {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
 
         let host_done = host_thread.is_finished();
@@ -5762,14 +5791,150 @@ mod tests {
             .map(|s| {
                 let st = s.handle.map(|h| {
                     let sk = eng.sockets.get::<TcpSocket>(h);
-                    (sk.state(), sk.send_queue())
+                    (sk.state(), sk.send_queue(), sk.send_capacity())
                 });
-                (st, s.host_eof, s.guest_eof, s.host.is_some())
+                (
+                    st,
+                    s.host_eof,
+                    s.guest_eof,
+                    s.host_readable,
+                    s.poller_interest,
+                    s.host.is_some(),
+                )
             })
             .collect();
         assert!(
-            guest_saw_eof,
-            "guest did not observe clean host FIN: sent_req={sent_req} got_len={} gs_state={:?} host_done={host_done} eng={sess_diag:?}",
+            !guest_aborted && guest_saw_eof,
+            "guest did not observe clean host FIN: sent_req={sent_req} aborted={guest_aborted} got_len={} gs_state={:?} host_done={host_done} eng={sess_diag:?}",
+            got.len(),
+            guest_socks.get::<TcpSocket>(srv_h).state(),
+        );
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn half_closed_chunked_host_response_with_backpressure_and_blocking_loop() {
+        let ch = NetChannel::new();
+        let fwd = parse_forward("tcp:127.0.0.1:0:1023").unwrap();
+        let eng = NetEngine::bind(Arc::clone(&ch), DEFAULT_GUEST_MAC, &[fwd], true).unwrap();
+        let host_port = eng.bound_tcp_port(0).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (pause_ctrl, net_handle) = eng.spawn(Arc::clone(&shutdown)).unwrap();
+
+        let payload_len = 256 * 1024usize;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(53)) & 0xff) as u8)
+            .collect();
+        let expected_send = expected.clone();
+
+        let host_thread = thread::spawn(move || {
+            let mut s =
+                TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host_port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+            let mut req = Vec::new();
+            s.read_to_end(&mut req).unwrap();
+            assert_eq!(req, b"GET\n");
+            // Write in non-power-of-two chunks with brief pauses to force host
+            // WouldBlock transitions and Poller EV_READ <-> 0 re-arming mid-stream.
+            for (idx, chunk) in expected_send.chunks(10_000).enumerate() {
+                s.write_all(chunk).unwrap();
+                if idx % 4 == 3 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let _ = s.shutdown(Shutdown::Write);
+        });
+
+        let mut guest_phy = VirtioPhy::new();
+        let mut gcfg =
+            IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(DEFAULT_GUEST_MAC)));
+        gcfg.random_seed = 0x8888;
+        let mut guest_iface = Interface::new(gcfg, &mut guest_phy, SmolInstant::from_millis(0));
+        guest_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(smol_ipv4(GUEST_IP)), 24));
+        });
+        let _ = guest_iface
+            .routes_mut()
+            .add_default_ipv4_route(smol_ipv4(GATEWAY_IP));
+        let mut guest_socks = SocketSet::new(vec![]);
+        let mut srv = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 8192]),
+            TcpSocketBuffer::new(vec![0u8; 8192]),
+        );
+        srv.listen(1023).unwrap();
+        let srv_h = guest_socks.add(srv);
+
+        let start = StdInstant::now();
+        let mut last_progress = start;
+        let mut sent_req = false;
+        let mut got = Vec::with_capacity(payload_len);
+        let mut guest_saw_eof = false;
+        let mut guest_aborted = false;
+
+        while start.elapsed() < Duration::from_secs(15)
+            && last_progress.elapsed() < Duration::from_secs(5)
+        {
+            let prev_len = got.len();
+            let mut moved = false;
+            while let Some(frame) = ch.pop_rx_for_guest() {
+                guest_phy.ingress.push_back(frame);
+                moved = true;
+            }
+            let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+            guest_iface.poll(now, &mut guest_phy, &mut guest_socks);
+            {
+                let gs = guest_socks.get_mut::<TcpSocket>(srv_h);
+                if !sent_req && gs.state() == State::Established && gs.can_send() {
+                    gs.send_slice(b"GET\n").unwrap();
+                    gs.close();
+                    sent_req = true;
+                    last_progress = StdInstant::now();
+                    moved = true;
+                }
+                while gs.can_recv() {
+                    let mut tmp = [0u8; 4096];
+                    match gs.recv_slice(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                if sent_req {
+                    match gs.state() {
+                        State::TimeWait => guest_saw_eof = true,
+                        State::Closed => {
+                            guest_aborted = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if got.len() != prev_len {
+                last_progress = StdInstant::now();
+            }
+            guest_iface.poll(now, &mut guest_phy, &mut guest_socks);
+            while let Some(frame) = guest_phy.egress.pop_front() {
+                ch.push_tx_from_guest(frame);
+                moved = true;
+            }
+            if guest_saw_eof && host_thread.is_finished() {
+                break;
+            }
+            if !moved {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        host_thread.join().unwrap();
+        shutdown.store(true, Ordering::Release);
+        pause_ctrl.wake_shutdown();
+        net_handle.join().unwrap();
+
+        assert!(
+            !guest_aborted && guest_saw_eof,
+            "guest did not observe clean host FIN over blocking loop: sent_req={sent_req} aborted={guest_aborted} got_len={} gs_state={:?}",
             got.len(),
             guest_socks.get::<TcpSocket>(srv_h).state(),
         );
